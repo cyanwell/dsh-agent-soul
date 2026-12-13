@@ -6,7 +6,12 @@
 //   3. soul_federation_inbox  （读/可选签收：拉取发给本平台的协作消息与任务）
 //   4. soul_federation_reply  （写：回复并自动路由回源平台，保留 correlationId）
 
-import { FEDERATION_MESSAGE_KINDS, FEDERATION_PRIORITIES } from './mesh.mjs';
+import {
+  FEDERATION_MESSAGE_KINDS,
+  FEDERATION_PRIORITIES,
+  hasWave7CoordinationIntent,
+} from './mesh.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 export const FEDERATION_MCP_TOOL_NAMES = Object.freeze([
   'soul_federation_peers',
@@ -108,6 +113,22 @@ export const FEDERATION_MCP_TOOL_DEFS = Object.freeze([
           items: { type: 'string' },
           description: '可选：已经过的节点链，若包含 toPeer 将触发 LOOP_PREVENTED 硬拒',
         },
+        coordinationVersion: {
+          type: 'string',
+          description: '可选：Wave 7 跨宿主协调协议版本（如 coord-v1）；设置后强制分流至协调引擎，绝不降级旧投递',
+        },
+        originInstanceId: {
+          type: 'string',
+          description: '可选：Wave 7 来源宿主实例 ID（由已认证上下文绑定核验）',
+        },
+        targetInstanceId: {
+          type: 'string',
+          description: '可选：Wave 7 目标宿主实例 ID',
+        },
+        targetChannel: {
+          type: 'string',
+          description: '可选：Wave 7 目标任务频道标识',
+        },
       },
       required: ['toPeer'],
     },
@@ -198,7 +219,11 @@ export function isFederationMcpTool(name) {
  * 分派执行 4 个联邦 MCP 工具。
  * 约定：若 name 不属于联邦工具返回 null；命中时返回 JSON 字符串（与 src/adapters/mcp-tools.mjs 一致）。
  */
-export async function handleFederationMcpTool(name, args, { mesh, sessionRouter = null } = {}) {
+export async function handleFederationMcpTool(
+  name,
+  args,
+  { mesh, sessionRouter = null, coordination = null, readonly = undefined, authContext = null } = {},
+) {
   const toolName = String(name || '');
   if (!TOOL_NAME_SET.has(toolName)) return null;
 
@@ -211,6 +236,8 @@ export async function handleFederationMcpTool(name, args, { mesh, sessionRouter 
   }
 
   const router = sessionRouter || (typeof mesh.getSessionRouter === 'function' ? mesh.getSessionRouter() : null) || globalThis.__sessionRouter || null;
+  const coord = coordination || (typeof mesh.getCoordination === 'function' ? mesh.getCoordination() : null) || null;
+  const isReadonly = typeof readonly === 'boolean' ? readonly : readonlyEnabled();
   const a = args && typeof args === 'object' ? args : {};
 
   if (toolName === 'soul_federation_peers') {
@@ -231,7 +258,7 @@ export async function handleFederationMcpTool(name, args, { mesh, sessionRouter 
   }
 
   if (toolName === 'soul_federation_send') {
-    const res = await mesh.sendMessage({
+    const sendInput = {
       fromPeer: a.fromPeer || 'agent-soul',
       toPeer: a.toPeer,
       kind: a.kind || 'message',
@@ -249,7 +276,40 @@ export async function handleFederationMcpTool(name, args, { mesh, sessionRouter 
       sessionId: a.sessionId,
       autoHeal: a.autoHeal,
       deliverToSession: a.deliverToSession,
-    });
+      ...(a.coordinationVersion !== undefined ? { coordinationVersion: a.coordinationVersion } : {}),
+      ...(a.originInstanceId !== undefined ? { originInstanceId: a.originInstanceId } : {}),
+      ...(a.targetInstanceId !== undefined ? { targetInstanceId: a.targetInstanceId } : {}),
+      ...(a.targetChannel !== undefined ? { targetChannel: a.targetChannel } : {}),
+      ...(a.execution !== undefined ? { execution: a.execution } : {}),
+    };
+
+    // Wave 7 硬分流：带 coordinationVersion 或执行意图时绝不降级走旧直投
+    if (hasWave7CoordinationIntent(sendInput)) {
+      if (isReadonly) {
+        return JSON.stringify({
+          ok: false,
+          statusCode: 403,
+          code: 'SOUL_READONLY',
+          error: '只读模式下禁止提交 Wave 7 跨宿主协调作业',
+        }, null, 2);
+      }
+      if (!coord || typeof coord.submitJob !== 'function') {
+        return JSON.stringify({
+          ok: false,
+          statusCode: 503,
+          code: 'COORDINATION_UNAVAILABLE',
+          error: 'Wave 7 跨宿主协调引擎未初始化，拒绝降级走旧版投递',
+        }, null, 2);
+      }
+      const res = await coord.submitJob(sendInput, {
+        authenticatedHostInstanceId: (authContext && authContext.authenticatedHostInstanceId) || undefined,
+        kernelEnvelope: (authContext && authContext.kernelEnvelope) || { stampedBy: 'kernel', adapter: 'mcp', spoofAttemptDetected: false },
+        readonly: isReadonly,
+      });
+      return JSON.stringify(res, null, 2);
+    }
+
+    const res = await mesh.sendMessage(sendInput);
     return JSON.stringify(res, null, 2);
   }
 

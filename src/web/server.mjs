@@ -55,6 +55,11 @@ import { isThemeStorePath, handleThemeStoreApi } from './theme-store-http.mjs';
 import { isGithubCollabPath, handleGithubCollabApi } from './github-collab-http.mjs';
 import { handleToolOutputsHttp, normalizeFramesForUi } from './tool-outputs-http.mjs';
 import { getHarnessesOverview } from '../adapters/harnesses.mjs';
+import { generateOnboardingPrompt } from '../adapters/onboarding-prompts.mjs';
+import { createPairingRegistry } from '../federation/pairing.mjs';
+import { createCoordinationEngine } from '../federation/coordination.mjs';
+import { createVerificationEngine } from '../federation/verification.mjs';
+import { isFederationPath, isWave7HarnessPath, handleWave7CoordinationApi, handleFederationApi } from '../federation/http.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
 //   判据和显示分家，就会各漂各的（「两把尺子」这个坑本项目付过一次代价）。
 import { degradationCard, DEFAULT as DEGRADATION_DEFAULT } from '../organs/degradation.mjs';
@@ -1355,7 +1360,7 @@ function createDefaultGitStatusProvider(repoRoot) {
   });
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({ dataDir: (config && config.dataDir) || undefined });
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
@@ -1457,6 +1462,129 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const devAccountSvc = devAccountService || createDevAccountService({
     cloudBaseUrl: (config && config.devAccount && config.devAccount.cloudBaseUrl) || undefined,
   });
+  // —— v4.0 Wave 7：原生 Ed25519 配对、跨宿主协调与闭环验收引擎薄挂载 ——
+  const wave7CoreInstanceId = String(
+    (control && control.coreInstanceId)
+    || (pairingRegistryIn && typeof pairingRegistryIn.getCoreInstanceId === 'function' ? pairingRegistryIn.getCoreInstanceId() : '')
+    || (config && config.coreInstanceId)
+    || ''
+  ).trim() || undefined;
+  const pairingRegistry = pairingRegistryIn || createPairingRegistry({
+    dataDir: (config && config.dataDir) || null,
+    coreInstanceId: wave7CoreInstanceId,
+    readonly: () => readonlyEnabled(),
+    onRevoke: (ev) => {
+      try {
+        if (control && typeof control.revokeTrustedKey === 'function' && ev && ev.keyId) {
+          control.revokeTrustedKey(ev.keyId);
+        }
+        if (control && typeof control.revokeHostInstance === 'function' && ev && ev.hostInstanceId) {
+          control.revokeHostInstance(ev.hostInstanceId, 'key_revoked');
+        }
+      } catch {}
+    },
+    onRotate: (ev) => {
+      try {
+        if (control && typeof control.revokeTrustedKey === 'function' && ev && ev.previousKeyId) {
+          control.revokeTrustedKey(ev.previousKeyId);
+        }
+      } catch {}
+    },
+    log: (m) => { if (!config?.quiet) console.log('  ' + m); },
+  });
+  const resolvedWave7CoreId = (typeof pairingRegistry.getCoreInstanceId === 'function'
+    ? pairingRegistry.getCoreInstanceId()
+    : wave7CoreInstanceId) || 'core-local';
+  const coordinationEngine = coordinationEngineIn
+    || (federationMesh && typeof federationMesh.getCoordination === 'function' ? federationMesh.getCoordination() : null)
+    || createCoordinationEngine({
+      pairingRegistry,
+      dataDir: (config && config.dataDir) || null,
+      coreInstanceId: resolvedWave7CoreId,
+      readonly: () => readonlyEnabled(),
+      // P1-6：绝不注入假/no-op 成功执行器；未配置时交由协调引擎原生 fail-closed（DRAFT_RUNNER_UNAVAILABLE / EXECUTOR_UNAVAILABLE）
+      draftRunner: typeof wave7DraftRunner === 'function' ? wave7DraftRunner : null,
+      executionRunner: typeof wave7ExecutionRunner === 'function' ? wave7ExecutionRunner : null,
+      log: (m) => { if (!config?.quiet) console.log('  ' + m); },
+    });
+  const verificationEngine = verificationEngineIn || createVerificationEngine({
+    pairingRegistry,
+    coordination: coordinationEngine,
+    readonly: () => readonlyEnabled(),
+    // P1-6：绝不注入假绿探针或代写执行器；未配置时交由验收引擎原生标为 not_probed / fail-closed
+    defaultProbes: typeof wave7VerificationProbes === 'function' ? wave7VerificationProbes : null,
+    defaultExecutionRunner: typeof wave7VerificationRunner === 'function' ? wave7VerificationRunner : null,
+    log: (m) => { if (!config?.quiet) console.log('  ' + m); },
+  });
+  const resolveExactLoopbackHostOrigin = (req, expectedPort) => {
+    const rawHost = req && req.headers && req.headers.host;
+    const hostStr = String(Array.isArray(rawHost) ? rawHost[0] : (rawHost || '')).trim();
+    if (!hostStr || /[\r\n\0\s/\\?#@]/.test(hostStr)) return null;
+    let parsedHost;
+    try { parsedHost = new URL('http://' + hostStr); } catch { return null; }
+    if (parsedHost.username || parsedHost.password || parsedHost.search || parsedHost.hash) return null;
+    if (parsedHost.pathname && parsedHost.pathname !== '/') return null;
+    const h = parsedHost.hostname.toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') return null;
+    const hPort = parsedHost.port ? Number(parsedHost.port) : 80;
+    if (!Number.isInteger(hPort) || hPort !== Number(expectedPort)) return null;
+    return {
+      hostname: h,
+      port: hPort,
+      rawHost: hostStr,
+      origin: `http://${hostStr}`,
+    };
+  };
+  const isStrictWave7Origin = (req, expectedPort, { requireOrigin = true } = {}) => {
+    const expected = resolveExactLoopbackHostOrigin(req, expectedPort);
+    if (!expected) return false;
+    const rawOrigin = req && req.headers && req.headers.origin;
+    if (rawOrigin === undefined || rawOrigin === null || rawOrigin === '') {
+      return !requireOrigin;
+    }
+    const originStr = String(Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin).trim();
+    if (!originStr) return !requireOrigin;
+    // P1-1 严格精确匹配 http://<req.headers.host>（拒绝尾斜杠、协议/大小写或任意 URL 归一化变体）
+    if (originStr !== `http://${expected.rawHost}`) return false;
+    let parsed;
+    try { parsed = new URL(originStr); } catch { return false; }
+    if (parsed.protocol !== 'http:') return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+    if (parsed.pathname && parsed.pathname !== '/') return false;
+    const oHost = parsed.hostname.toLowerCase();
+    const oPort = parsed.port ? Number(parsed.port) : 80;
+    return oHost === expected.hostname && oPort === expected.port;
+  };
+  const pairingOverviewStore = {
+    list() {
+      if (!pairingRegistry || typeof pairingRegistry.listHosts !== 'function') return [];
+      return pairingRegistry.listHosts({ includeLegacy: true }).map((h) => ({
+        ...h,
+        coreInstanceId: resolvedWave7CoreId,
+        keyFingerprint: h.fingerprint || null,
+        proofOfPossession: Boolean(h.trusted && h.status === 'active'),
+        verifiedAt: h.pairedAt || h.updatedAt || null,
+        confirmedAt: h.pairedAt || null,
+        revoked: h.status === 'revoked',
+      }));
+    },
+    resolveKey({ keyId, hostInstanceId }) {
+      if (!pairingRegistry || typeof pairingRegistry.getActiveKey !== 'function') return null;
+      const active = pairingRegistry.getActiveKey(hostInstanceId, keyId);
+      if (!active) return null;
+      return {
+        keyId: active.keyId,
+        hostInstanceId: active.hostInstanceId,
+        platformId: active.platformId,
+        publicKeyPem: active.publicKeyPem,
+        revoked: false,
+      };
+    },
+  };
+  if (control && !control.pairingStore) {
+    control.pairingStore = pairingOverviewStore;
+  }
+  const HARNESS_ONBOARDING_PROMPT_RE = /^\/api\/harnesses\/([^/]+)\/onboarding-prompt$/;
   const invalidateSessionListCache = () => {
     globalThis.__sessCache = null;
     globalThis.__sessCacheAt = 0;
@@ -1559,7 +1687,8 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
     //   位置很关键：在 readBody 之前 —— 否则 POST /api/turn 的帧已经 append 了，
     //   「拒绝」只是没写进响应，副作用已经发生（这个道理 readOnly 闸那一段已经写过了）。
     //   ★ 只读的 /api/health、/api/vitals、/api/questions 不设卡：界面要靠它们活着。
-    if (needsAuth(p, req.method, req) && !auth.ok(req, url)) {
+    const wave7WriteNeedsAuth = isWave7HarnessPath(p) && req.method !== 'GET' && req.method !== 'HEAD';
+    if ((needsAuth(p, req.method, req) || wave7WriteNeedsAuth) && !auth.ok(req, url)) {
       return json(res, 401, {
         ok: false, error: 'missing-or-bad-token',
         hint: '页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里',
@@ -1627,6 +1756,110 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
           writeRoutes: DEV_ACCOUNT_WRITE_ROUTES,
         });
         if (handled) return;
+      }
+
+      // —— v4.0 Wave 7：多宿主自接入提示词、Ed25519 配对、闭环验收与跨宿主协调作业路由 ——
+      const onboardingPromptMatch = HARNESS_ONBOARDING_PROMPT_RE.exec(p);
+      if (onboardingPromptMatch) {
+        if (!isGetOrHead) {
+          return json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' }, { 'Cache-Control': 'no-store' });
+        }
+        const rawHarnessId = decodeURIComponent(onboardingPromptMatch[1]);
+        const safeListenHost = (config && config.host && config.host !== '0.0.0.0' && config.host !== '::')
+          ? config.host
+          : '127.0.0.1';
+        try {
+          const bundle = generateOnboardingPrompt(rawHarnessId, {
+            host: safeListenHost,
+            port: actualPort,
+            mcpPath: '/mcp',
+          });
+          return json(res, 200, { ok: true, ...bundle }, { 'Cache-Control': 'no-store' });
+        } catch (err) {
+          if (err && err.code === 'UNKNOWN_HARNESS') {
+            return json(res, 404, { ok: false, code: 'UNKNOWN_HARNESS', error: err.message }, { 'Cache-Control': 'no-store' });
+          }
+          if (err && err.code === 'UNTRUSTED_ENDPOINT') {
+            return json(res, 400, { ok: false, code: 'UNTRUSTED_ENDPOINT', error: err.message }, { 'Cache-Control': 'no-store' });
+          }
+          return json(res, 500, { ok: false, code: 'ONBOARDING_PROMPT_ERROR', error: String((err && err.message) || err) }, { 'Cache-Control': 'no-store' });
+        }
+      }
+
+      const isWave7CoordRoute = isWave7HarnessPath(p)
+        || p === '/api/federation/jobs'
+        || p.startsWith('/api/federation/jobs/')
+        || p === '/api/federation/coordination/pause';
+      if (isWave7CoordRoute || isFederationPath(p)) {
+        // Wave 7 敏感读/写路由全量强制本机 loopback；传统联邦写路由同步强制 loopback
+        if ((isWave7CoordRoute || !isGetOrHead) && !isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, code: 'FORBIDDEN_NON_LOOPBACK', error: 'Wave 7 接口仅允许本机 loopback 访问' }, { 'Cache-Control': 'no-store' });
+        }
+        // Wave 7 写路由强制非空 Origin 且严格精确匹配 http://<req.headers.host>（scheme + 精确回环主机名 + 精确监听端口）；
+        // 敏感读路由若携带 Origin 同样必须精确同源匹配
+        const wave7OriginOk = isStrictWave7Origin(req, actualPort, { requireOrigin: !isGetOrHead });
+        if (isWave7CoordRoute && !wave7OriginOk) {
+          return json(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN', error: 'Wave 7 写请求必须携带与当前本机 Host 完全一致的 Origin（协议+主机名+端口）' }, { 'Cache-Control': 'no-store' });
+        }
+        // 严禁信任客户端自报的 x-host-instance-id 头或 requesterInstanceId 查询参数作为已认证宿主身份
+        const callerClaimedHeader = String((req.headers && req.headers['x-host-instance-id']) || '').trim();
+        const callerClaimedQuery = String(url.searchParams.get('requesterInstanceId') || '').trim();
+        const hasCallerClaimedPeer = Boolean(callerClaimedHeader || callerClaimedQuery);
+        let verifiedServerInstanceId = undefined;
+        if (typeof resolveWave7HostContext === 'function') {
+          try {
+            const resolvedCtx = resolveWave7HostContext(req, url);
+            if (resolvedCtx && typeof resolvedCtx.authenticatedHostInstanceId === 'string' && resolvedCtx.authenticatedHostInstanceId.trim()) {
+              verifiedServerInstanceId = resolvedCtx.authenticatedHostInstanceId.trim();
+            }
+          } catch {}
+        }
+        if (isWave7CoordRoute && hasCallerClaimedPeer && !verifiedServerInstanceId) {
+          return json(res, 403, {
+            ok: false,
+            code: 'UNVERIFIED_HOST_IDENTITY',
+            error: '拒绝未经服务端认证上下文核验的宿主身份头或查询参数',
+          }, { 'Cache-Control': 'no-store' });
+        }
+        const isTrustedLocalUi = Boolean(
+          isLoopbackReq(req)
+          && auth.ok(req, url)
+          && !hasCallerClaimedPeer
+          && wave7OriginOk
+        );
+        const wave7AuthContext = {
+          authenticatedHostInstanceId: verifiedServerInstanceId,
+          isTrustedLocal: isTrustedLocalUi,
+          trustedLocalUi: isTrustedLocalUi,
+        };
+        const exactHostOrigin = resolveExactLoopbackHostOrigin(req, actualPort);
+        const wave7AllowedOrigins = exactHostOrigin ? [exactHostOrigin.origin] : [];
+        if (isWave7CoordRoute) {
+          const handled = await handleWave7CoordinationApi(req, res, p, {
+            pairing: pairingRegistry,
+            coordination: coordinationEngine,
+            verification: verificationEngine,
+            auth,
+            requireAuth: true,
+            readonly: readonlyEnabled(),
+            authContext: wave7AuthContext,
+            allowedOrigins: wave7AllowedOrigins,
+          });
+          if (handled) return;
+        } else if (isFederationPath(p)) {
+          const handled = await handleFederationApi(req, res, p, {
+            mesh: federationMesh,
+            pairing: pairingRegistry,
+            coordination: coordinationEngine,
+            verification: verificationEngine,
+            auth,
+            requireAuthForWave7: true,
+            readonly: readonlyEnabled(),
+            authContext: wave7AuthContext,
+            allowedOrigins: wave7AllowedOrigins,
+          });
+          if (handled) return;
+        }
       }
 
       // —— 静态壳 ——
@@ -2919,7 +3152,27 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
         return;
       }
-      if (p === '/api/harnesses' && req.method === 'GET') {
+      if (p === '/api/harnesses' && isGetOrHead) {
+        if (url.searchParams.get('apiVersion') === '2') {
+          if (!isLoopbackReq(req)) {
+            return json(res, 403, { ok: false, code: 'FORBIDDEN_NON_LOOPBACK', error: 'Wave 7 宿主四态证据接口仅允许本机 loopback 访问' }, { 'Cache-Control': 'no-store' });
+          }
+          const safeListenHost = (config && config.host && config.host !== '0.0.0.0' && config.host !== '::')
+            ? config.host
+            : '127.0.0.1';
+          return json(res, 200, getHarnessesOverview({
+            apiVersion: 2,
+            controlHub: control,
+            pairingStore: pairingOverviewStore,
+            verificationStore: verificationStoreIn || null,
+            mcpEvidenceProvider,
+            echoEvidenceProvider,
+            coreInstanceId: resolvedWave7CoreId,
+            config,
+            port: actualPort,
+            host: safeListenHost,
+          }), { 'Cache-Control': 'no-store' });
+        }
         return json(res, 200, getHarnessesOverview({ controlHub: control, config, port: actualPort, host: config.host }));
       }
       if (isAvatarsPath(p)) {
@@ -5010,9 +5263,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
   // ★ 路径 /control：和 /mcp、UI 同一个端口（一个进程两个职责那套的延续）。
   if (control) {
     server.on('upgrade', (req, socket, head) => {
+      // P1-4：/control 控制通道严格仅限本机 loopback TCP 来源，即使服务绑定非回环地址也拒绝外部升级
+      if (!isLoopbackReq(req)) {
+        try {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        } catch {}
+        try { setTimeout(() => { try { socket.destroy(); } catch {} }, 100).unref(); } catch {}
+        return;
+      }
       const actualPort = (server.address() && server.address().port) || config.port;
-      const allowedHosts = Array.isArray(config.web && config.web.allowedHosts) ? config.web.allowedHosts : [];
-      const guardOpts = { port: actualPort, includeLan: config.host === '0.0.0.0', extra: allowedHosts };
+      const guardOpts = { port: actualPort, includeLan: false, extra: [] };
       if (!hostAllowed(req.headers && req.headers.host, guardOpts) || (req.headers && req.headers.origin && !originAllowed(req.headers.origin, guardOpts))) {
         rejectUpgrade(socket);
         return;
@@ -5022,7 +5282,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       if (p2 !== '/control') { try { socket.destroy(); } catch {} return; }
       try {
         const conn = wsAccept(req, socket);
-        if (conn) control.attach(conn);
+        if (conn) control.attach(conn, { protocolVersion: conn.protocolVersion });
       } catch (e) {
         try { socket.destroy(); } catch {}
       }

@@ -12,7 +12,94 @@
 //   {"type":"state","contextTokens":...,"contextWindow":...,"turnId":...,"outputTokens":0}
 //   **这就是「检测宿主上下文污染」的数据源** —— v4 拿它来判断思考是否在退化。
 
+import crypto from 'node:crypto';
+
 let seq = 0;
+let epochSeq = 0;
+
+export const CONTROL_V2_PROTOCOL_VERSION = 'control-v2';
+export const CONTROL_V2_SUBPROTOCOL = 'agent-soul.control.v2';
+export const CONTROL_V2_MAX_FRAME_BYTES = 65536;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15000;
+export const DEFAULT_LEASE_TTL_MS = 45000;
+const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 5000;
+const DEFAULT_AUTH_TIMEOUT_MS = 10000;
+const DEFAULT_RATE_WINDOW_MS = 10000;
+const DEFAULT_RATE_MAX_FRAMES = 120;
+const DEFAULT_NONCE_TTL_MS = 5 * 60 * 1000;
+const MAX_USED_NONCES = 4096;
+
+/**
+ * 构造 Wave 7 control-v2 挑战响应规范签名载荷（UTF-8 确定性 JSON 数组）。
+ * 绑定：[coreInstanceId, serverNonce, clientNonce, connectionEpoch, protocolVersion, hostInstanceId, keyId]
+ */
+export function buildControlAuthPayload({
+  coreInstanceId,
+  serverNonce,
+  clientNonce,
+  connectionEpoch,
+  protocolVersion = CONTROL_V2_PROTOCOL_VERSION,
+  hostInstanceId,
+  keyId,
+}) {
+  return JSON.stringify([
+    String(coreInstanceId || ''),
+    String(serverNonce || ''),
+    String(clientNonce || ''),
+    Number(connectionEpoch),
+    String(protocolVersion || ''),
+    String(hostInstanceId || ''),
+    String(keyId || ''),
+  ]);
+}
+
+/**
+ * 使用 Ed25519 公钥校验 control-v2 hello_auth 签名。
+ */
+export function verifyControlAuthSignature(params, signatureBase64, publicKeyInput) {
+  if (!signatureBase64 || typeof signatureBase64 !== 'string' || !publicKeyInput) return false;
+  try {
+    const pubKey = typeof publicKeyInput === 'string'
+      ? crypto.createPublicKey(publicKeyInput)
+      : publicKeyInput;
+    const payload = Buffer.from(buildControlAuthPayload(params), 'utf8');
+    const sig = Buffer.from(signatureBase64, 'base64');
+    if (sig.length === 0) return false;
+    return crypto.verify(null, payload, pubKey, sig);
+  } catch {
+    return false;
+  }
+}
+
+export function buildCoreWelcomePayload({
+  coreInstanceId,
+  serverNonce,
+  clientNonce,
+  connectionEpoch,
+  protocolVersion = CONTROL_V2_PROTOCOL_VERSION,
+  hostInstanceId,
+  keyId,
+}) {
+  return JSON.stringify([
+    'core-welcome',
+    String(coreInstanceId || ''),
+    String(serverNonce || ''),
+    String(clientNonce || ''),
+    Number(connectionEpoch),
+    String(protocolVersion || ''),
+    String(hostInstanceId || ''),
+    String(keyId || ''),
+  ]);
+}
+
+export function signCoreWelcome(params, corePrivateKeyInput) {
+  if (!corePrivateKeyInput) return null;
+  const privKey = typeof corePrivateKeyInput === 'string'
+    ? crypto.createPrivateKey(corePrivateKeyInput)
+    : corePrivateKeyInput;
+  const payload = Buffer.from(buildCoreWelcomePayload(params), 'utf8');
+  return crypto.sign(null, payload, privKey).toString('base64');
+}
 
 /** 宿主自报地址的唯一合法形状：本机回环 + 端口。 */
 const HOST_ORIGIN_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}$/;
@@ -72,8 +159,8 @@ function isCapabilityExplicitlyUnsupported(rec, cap, action) {
 export class ControlHub {
   constructor(opts) {
     const o = opts || {};
-    this.hosts = new Map();      // id → { id, host, caps:Set, meta, conn, at, state }
-    this.pending = new Map();    // 指令 id → { resolve, reject, timer }
+    this.hosts = new Map();      // id → { id, host, caps:Set, meta, conn, at, state, ... }
+    this.pending = new Map();    // 指令 id → { resolve, reject, timer, hostRecordId, hostInstanceId, connectionEpoch, cap, action }
     // ★★★ 2026-11-14（第 14 代）：**反向调用表**（宿主 → v4）。
     //   为什么需要：aurabot 的工具实现活在 v4 进程里，而工具必须挂在 DSH 的 agent 上 ——
     //   函数跨不了进程，所以 DSH 侧挂一个「转发器」，真实现登记在这里。
@@ -105,35 +192,404 @@ export class ControlHub {
     if (typeof o.onHostClose === 'function') this.hostCloseHooks.add(o.onHostClose);
     this.log = o.log || (() => {});
     this.onState = o.onState || (() => {});   // 宿主上报状态时回调（给换气/思考退化判断用）
+
+    // ── Wave 7 control-v2 加固配置（完全向后兼容旧构造参数）────────────────
+    this.coreInstanceId = String(o.coreInstanceId || ('core-' + crypto.randomBytes(8).toString('hex')));
+    this.maxFrameBytesV2 = Number.isFinite(Number(o.maxFrameBytesV2)) && Number(o.maxFrameBytesV2) > 0
+      ? Math.min(Math.floor(Number(o.maxFrameBytesV2)), CONTROL_V2_MAX_FRAME_BYTES)
+      : CONTROL_V2_MAX_FRAME_BYTES;
+    this.firstFrameTimeoutMs = Number.isFinite(Number(o.firstFrameTimeoutMs)) && Number(o.firstFrameTimeoutMs) > 0
+      ? Number(o.firstFrameTimeoutMs)
+      : DEFAULT_FIRST_FRAME_TIMEOUT_MS;
+    this.authTimeoutMs = Number.isFinite(Number(o.authTimeoutMs)) && Number(o.authTimeoutMs) > 0
+      ? Number(o.authTimeoutMs)
+      : DEFAULT_AUTH_TIMEOUT_MS;
+    this.rateLimitWindowMs = Number.isFinite(Number(o.rateLimitWindowMs)) && Number(o.rateLimitWindowMs) > 0
+      ? Number(o.rateLimitWindowMs)
+      : DEFAULT_RATE_WINDOW_MS;
+    this.rateLimitMaxFrames = Number.isFinite(Number(o.rateLimitMaxFrames)) && Number(o.rateLimitMaxFrames) > 0
+      ? Math.floor(Number(o.rateLimitMaxFrames))
+      : DEFAULT_RATE_MAX_FRAMES;
+    this.heartbeatIntervalMs = Number.isFinite(Number(o.heartbeatIntervalMs)) && Number(o.heartbeatIntervalMs) > 0
+      ? Number(o.heartbeatIntervalMs)
+      : DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.leaseTtlMs = Number.isFinite(Number(o.leaseTtlMs)) && Number(o.leaseTtlMs) > 0
+      ? Number(o.leaseTtlMs)
+      : DEFAULT_LEASE_TTL_MS;
+    this.leaseSweepIntervalMs = Number.isFinite(Number(o.leaseSweepIntervalMs)) && Number(o.leaseSweepIntervalMs) > 0
+      ? Number(o.leaseSweepIntervalMs)
+      : Math.min(5000, Math.max(50, Math.floor(this.leaseTtlMs / 3)));
+    this.nonceTtlMs = Number.isFinite(Number(o.nonceTtlMs)) && Number(o.nonceTtlMs) > 0
+      ? Number(o.nonceTtlMs)
+      : DEFAULT_NONCE_TTL_MS;
+    this.pairingStore = o.pairingStore || null;
+    this.corePrivateKey = o.corePrivateKey
+      ? (typeof o.corePrivateKey === 'string' ? crypto.createPrivateKey(o.corePrivateKey) : o.corePrivateKey)
+      : null;
+    this.resolvePublicKey = typeof o.resolvePublicKey === 'function'
+      ? o.resolvePublicKey
+      : (typeof o.keyVerifier === 'function' ? o.keyVerifier : null);
+    this.onEvidenceChange = typeof o.onEvidenceChange === 'function' ? o.onEvidenceChange : null;
+
+    /** keyId -> { keyId, hostInstanceId, platformId, publicKey, revoked, revokedAt } */
+    this.trustedKeys = new Map();
+    /** nonceKey -> expiresAtMs（防重放表） */
+    this.usedNonces = new Map();
+    this.leaseSweepTimer = null;
+  }
+
+  /** 注册一个受信任的宿主 Ed25519 公钥（供独立使用或测试使用）。 */
+  registerTrustedKey({ keyId, hostInstanceId, platformId = null, publicKeyPem = null, publicKey = null } = {}) {
+    const kid = String(keyId || '').trim();
+    const hid = String(hostInstanceId || '').trim();
+    const keyMaterial = publicKey || publicKeyPem;
+    if (!kid || !hid || !keyMaterial) {
+      throw new Error('registerTrustedKey requires keyId, hostInstanceId, and publicKey/publicKeyPem');
+    }
+    const rec = {
+      keyId: kid,
+      hostInstanceId: hid,
+      platformId: platformId ? String(platformId).trim().toLowerCase() : null,
+      publicKey: typeof keyMaterial === 'string' ? crypto.createPublicKey(keyMaterial) : keyMaterial,
+      revoked: false,
+      revokedAt: null,
+    };
+    this.trustedKeys.set(kid, rec);
+    return rec;
+  }
+
+  /** 吊销公钥并立刻断开匹配连接、废止其控制证据。 */
+  revokeTrustedKey(keyId) {
+    const kid = String(keyId || '').trim();
+    if (!kid) return 0;
+    const entry = this.trustedKeys.get(kid);
+    if (entry) {
+      entry.revoked = true;
+      entry.revokedAt = Date.now();
+    }
+    let evicted = 0;
+    for (const rec of [...this.hosts.values()]) {
+      if (rec.keyId === kid) {
+        this.#evictConnection(rec, 4003, 'key_revoked');
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
+  /** 按 hostInstanceId 立刻断开并废止其在线控制连接。 */
+  revokeHostInstance(hostInstanceId, reason = 'instance_revoked') {
+    const hid = String(hostInstanceId || '').trim();
+    if (!hid) return 0;
+    let evicted = 0;
+    for (const rec of [...this.hosts.values()]) {
+      if (rec.hostInstanceId === hid) {
+        this.#evictConnection(rec, 4003, reason);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
+  #lookupKeyRecord({ keyId, hostInstanceId, platformId }) {
+    if (this.resolvePublicKey) {
+      const r = this.resolvePublicKey({ keyId, hostInstanceId, platformId });
+      if (r) return r;
+    }
+    if (this.pairingStore) {
+      if (typeof this.pairingStore.resolveKey === 'function') {
+        const r = this.pairingStore.resolveKey({ keyId, hostInstanceId, platformId });
+        if (r) return r;
+      } else if (typeof this.pairingStore.getKey === 'function') {
+        const r = this.pairingStore.getKey(keyId);
+        if (r) return r;
+      }
+    }
+    return this.trustedKeys.get(keyId) || null;
+  }
+
+  #pruneNonces(now) {
+    if (this.usedNonces.size === 0) return;
+    for (const [k, exp] of this.usedNonces) {
+      if (exp <= now) this.usedNonces.delete(k);
+    }
+    while (this.usedNonces.size > MAX_USED_NONCES) {
+      const oldest = this.usedNonces.keys().next().value;
+      if (oldest === undefined) break;
+      this.usedNonces.delete(oldest);
+    }
+  }
+
+  #recordNonce(nonceKey, now) {
+    this.#pruneNonces(now);
+    this.usedNonces.set(nonceKey, now + this.nonceTtlMs);
+  }
+
+  #isNonceUsed(nonceKey, now) {
+    const exp = this.usedNonces.get(nonceKey);
+    if (exp === undefined) return false;
+    if (exp <= now) {
+      this.usedNonces.delete(nonceKey);
+      return false;
+    }
+    return true;
+  }
+
+  #clearRecTimers(rec) {
+    if (rec.firstFrameTimer) { clearTimeout(rec.firstFrameTimer); rec.firstFrameTimer = null; }
+    if (rec.authTimer) { clearTimeout(rec.authTimer); rec.authTimer = null; }
+  }
+
+  #rejectPendingForHost(rec, reason) {
+    for (const [cmdId, p] of [...this.pending.entries()]) {
+      if (p.hostRecordId === rec.id) {
+        clearTimeout(p.timer);
+        this.pending.delete(cmdId);
+        const err = new Error(reason || 'control_connection_closed');
+        err.code = reason || 'control_connection_closed';
+        try { p.reject(err); } catch {}
+      }
+    }
+  }
+
+  #emitEvidenceChange(type, rec, detail = null) {
+    if (!this.onEvidenceChange) return;
+    try {
+      this.onEvidenceChange({
+        type,
+        at: Date.now(),
+        coreInstanceId: this.coreInstanceId,
+        hostRecordId: rec.id,
+        hostInstanceId: rec.hostInstanceId || null,
+        platformId: rec.platformId || null,
+        keyId: rec.keyId || null,
+        protocolVersion: rec.protocolVersion,
+        connectionEpoch: rec.connectionEpoch,
+        verifiedControl: Boolean(rec.verifiedControl),
+        detail,
+      });
+    } catch {}
+  }
+
+  #evictConnection(rec, code = 4001, reason = 'lease_expired') {
+    this.#clearRecTimers(rec);
+    rec.verifiedControl = false;
+    rec.authState = 'evicted';
+    rec.evictedReason = reason;
+    rec.leaseExpiresAt = 0;
+    this.#rejectPendingForHost(rec, reason);
+    this.hosts.delete(rec.id);
+    this.#emitEvidenceChange('evicted', rec, reason);
+    try {
+      if (rec.conn && rec.conn.open && typeof rec.conn.send === 'function') {
+        rec.conn.send({ type: 'error', code: reason, reason });
+      }
+    } catch {}
+    try {
+      if (rec.conn && typeof rec.conn.close === 'function') {
+        rec.conn.close(code, reason);
+      }
+    } catch {}
+  }
+
+  #ensureLeaseSweepTimer() {
+    if (this.leaseSweepTimer) return;
+    this.leaseSweepTimer = setInterval(() => {
+      this.sweepExpiredLeases(Date.now());
+    }, this.leaseSweepIntervalMs);
+    if (this.leaseSweepTimer.unref) this.leaseSweepTimer.unref();
+  }
+
+  #maybeStopLeaseSweepTimer() {
+    if (!this.leaseSweepTimer) return;
+    for (const rec of this.hosts.values()) {
+      if (rec.protocolVersion === CONTROL_V2_PROTOCOL_VERSION) return;
+    }
+    clearInterval(this.leaseSweepTimer);
+    this.leaseSweepTimer = null;
+  }
+
+  /**
+   * 扫描并剔除所有应用层心跳租约过期的 control-v2 连接，立刻废止其控制证据。
+   * @param {number} [now]
+   * @returns {string[]} 被剔除的 hostRecordId 列表
+   */
+  sweepExpiredLeases(now = Date.now()) {
+    const evicted = [];
+    for (const rec of [...this.hosts.values()]) {
+      if (rec.protocolVersion !== CONTROL_V2_PROTOCOL_VERSION) continue;
+      if (rec.verifiedControl && (
+        (rec.leaseExpiresAt && now > rec.leaseExpiresAt)
+        || (rec.lastAppHeartbeatAt != null && (now - rec.lastAppHeartbeatAt) > this.leaseTtlMs)
+      )) {
+        evicted.push(rec.id);
+        this.log('控制租约超时剔除：' + (rec.hostInstanceId || rec.id));
+        this.#evictConnection(rec, 4001, 'lease_expired');
+      } else if (!rec.verifiedControl && rec.pendingChallenge && now > rec.pendingChallenge.expiresAt) {
+        evicted.push(rec.id);
+        this.log('控制挑战过期剔除：' + rec.id);
+        this.#evictConnection(rec, 4002, 'auth_timeout');
+      }
+    }
+    this.#maybeStopLeaseSweepTimer();
+    return evicted;
+  }
+
+  #issueV2Challenge(rec) {
+    const now = Date.now();
+    rec.protocolVersion = CONTROL_V2_PROTOCOL_VERSION;
+    rec.authState = 'awaiting_auth';
+    rec.verifiedControl = false;
+    rec.connectionEpoch = ++epochSeq;
+    if (rec.conn && typeof rec.conn.setMaxFrameBytes === 'function') {
+      rec.conn.setMaxFrameBytes(this.maxFrameBytesV2);
+    }
+    const serverNonce = crypto.randomBytes(24).toString('base64url');
+    const expiresAt = now + this.authTimeoutMs;
+    rec.pendingChallenge = { serverNonce, issuedAt: now, expiresAt };
+
+    this.#clearRecTimers(rec);
+    rec.firstFrameTimer = setTimeout(() => {
+      if (!rec.gotFirstFrame && this.hosts.has(rec.id)) {
+        this.#evictConnection(rec, 4008, 'first_frame_timeout');
+      }
+    }, this.firstFrameTimeoutMs);
+    if (rec.firstFrameTimer.unref) rec.firstFrameTimer.unref();
+
+    rec.authTimer = setTimeout(() => {
+      if (!rec.verifiedControl && this.hosts.has(rec.id)) {
+        this.#evictConnection(rec, 4002, 'auth_timeout');
+      }
+    }, this.authTimeoutMs);
+    if (rec.authTimer.unref) rec.authTimer.unref();
+
+    this.#ensureLeaseSweepTimer();
+    try {
+      rec.conn.send({
+        type: 'challenge',
+        protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+        coreInstanceId: this.coreInstanceId,
+        serverNonce,
+        connectionEpoch: rec.connectionEpoch,
+        expiresAt,
+        maxFrameBytes: this.maxFrameBytesV2,
+      });
+    } catch {}
+  }
+
+  #checkRateLimit(rec, now) {
+    const cutoff = now - this.rateLimitWindowMs;
+    const arr = rec.rateWindow;
+    while (arr.length && arr[0] < cutoff) arr.shift();
+    if (arr.length >= this.rateLimitMaxFrames) {
+      rec.rateLimitViolations = (rec.rateLimitViolations || 0) + 1;
+      try {
+        rec.conn.send({
+          type: 'error',
+          code: 'rate_limited',
+          reason: 'rate_limit_exceeded',
+          windowMs: this.rateLimitWindowMs,
+          maxFrames: this.rateLimitMaxFrames,
+        });
+      } catch {}
+      if (rec.rateLimitViolations >= 5) {
+        this.#evictConnection(rec, 4029, 'rate_limited');
+      }
+      return false;
+    }
+    arr.push(now);
+    return true;
   }
 
   /** 一条连接进来 */
-  attach(conn) {
+  attach(conn, attachOpts = {}) {
     const id = 'host-' + (++seq) + '-' + Date.now().toString(36);
+    const wantsV2 = Boolean(
+      (attachOpts && attachOpts.protocolVersion === CONTROL_V2_PROTOCOL_VERSION)
+      || (conn && conn.protocolVersion === CONTROL_V2_PROTOCOL_VERSION)
+      || (conn && conn.subprotocol === CONTROL_V2_SUBPROTOCOL),
+    );
     // ★ 2026-11-10（概览状态面板）：多记三样**排障时才需要**的东西 —— 这条桥怎么接的、
     //   派过几次活、最近一次为什么失败。它们不改路由行为，只是把「看不见的」记下来。
     const rec = {
       id, host: null, caps: new Set(), capabilities: null, meta: null, conn, at: Date.now(), state: null,
       transport: (conn && conn.transport) || 'ws',
       calls: 0, failures: 0, lastError: null, lastErrorAt: null,
+      protocolVersion: wantsV2 ? CONTROL_V2_PROTOCOL_VERSION : 'legacy',
+      authState: wantsV2 ? 'awaiting_auth' : 'legacy',
+      verifiedControl: false,
+      hostInstanceId: null,
+      platformId: null,
+      keyId: null,
+      connectionEpoch: null,
+      pendingChallenge: null,
+      authenticatedAt: null,
+      lastAppHeartbeatAt: null,
+      lastWsPongAt: null,
+      lastHeartbeatAt: null,
+      leaseExpiresAt: null,
+      gotFirstFrame: false,
+      firstFrameTimer: null,
+      authTimer: null,
+      rateWindow: [],
+      rateLimitViolations: 0,
+      unauthViolations: 0,
+      evictedReason: null,
     };
     this.hosts.set(id, rec);
 
+    if (conn) {
+      // P1-4：WS 协议层 pong 仅记录传输层活跃观测，绝不续期 control-v2 应用层控制租约 TTL
+      conn.onpong = () => {
+        rec.lastWsPongAt = Date.now();
+      };
+    }
+
     conn.onmessage = (raw) => {
+      const now = Date.now();
+      const rawStr = typeof raw === 'string' ? raw : String(raw || '');
+      if (rec.protocolVersion === CONTROL_V2_PROTOCOL_VERSION) {
+        if (Buffer.byteLength(rawStr, 'utf8') > this.maxFrameBytesV2) {
+          this.#evictConnection(rec, 1009, 'frame_too_large');
+          return;
+        }
+        if (!this.#checkRateLimit(rec, now)) return;
+      }
+      rec.gotFirstFrame = true;
+      if (rec.firstFrameTimer) { clearTimeout(rec.firstFrameTimer); rec.firstFrameTimer = null; }
       let m;
-      try { m = JSON.parse(raw); } catch { return; }
-      this.#onMessage(rec, m);
+      try { m = JSON.parse(rawStr); } catch {
+        if (rec.protocolVersion === CONTROL_V2_PROTOCOL_VERSION) {
+          try { rec.conn.send({ type: 'error', code: 'invalid_json', reason: 'malformed_json_frame' }); } catch {}
+        }
+        return;
+      }
+      if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+      this.#onMessage(rec, m, now);
     };
     conn.onclose = () => {
       // ★★ 断线时**不清** subSeq：它正是重连时 resumeFrom 的来源（契约 §2.2）。
       //   清掉等于「忘了我看到哪儿了」→ 补帧退化成全量重放 → 每条事件重复发一遍 QQ。
+      this.#clearRecTimers(rec);
+      const wasVerified = rec.verifiedControl;
+      rec.verifiedControl = false;
+      rec.leaseExpiresAt = 0;
+      this.#rejectPendingForHost(rec, 'connection_closed');
       this.hosts.delete(id);
+      this.#maybeStopLeaseSweepTimer();
+      if (wasVerified) this.#emitEvidenceChange('disconnected', rec, 'connection_closed');
       this.log('断开 ' + (rec.host || id));
       for (const fn of [...this.hostCloseHooks]) {
         try { fn(rec); } catch (e) { this.log('hostClose 回调出错: ' + ((e && e.message) || e)); }
       }
     };
-    this.log('连上 ' + id + '（等 hello）');
+
+    if (wantsV2) {
+      this.#issueV2Challenge(rec);
+      this.log('连上 ' + id + '（control-v2，已发挑战）');
+    } else {
+      this.log('连上 ' + id + '（等 hello）');
+    }
     return id;
   }
 
@@ -146,7 +602,10 @@ export class ControlHub {
    */
   closeAll(reason = 'shutdown') {
     let n = 0;
-    for (const [id, rec] of this.hosts) {
+    for (const [id, rec] of [...this.hosts.entries()]) {
+      this.#clearRecTimers(rec);
+      rec.verifiedControl = false;
+      this.#rejectPendingForHost(rec, String(reason));
       try {
         if (rec && rec.conn && typeof rec.conn.close === 'function') rec.conn.close(1001, String(reason).slice(0, 60));
         n++;
@@ -154,14 +613,227 @@ export class ControlHub {
       this.hosts.delete(id);
     }
     if (this.ackTimer) { clearTimeout(this.ackTimer); this.ackTimer = null; }
+    if (this.leaseSweepTimer) { clearInterval(this.leaseSweepTimer); this.leaseSweepTimer = null; }
     // ★ 待确认的 seq 不丢：留在 ackQueue 里等下次 ack() 触发（或者随进程退出一起消失，
     //   那时宿主那边也会断开 —— 它靠 resumeFrom 补，不靠这条 ack）。
     if (n && this.log) this.log('关闭宿主连接 ' + n + ' 条（' + reason + '）');
     return n;
   }
 
-  #onMessage(rec, m) {
+  #handleV2HelloAuth(rec, m, now) {
+    const fail = (code, reason, closeConn = false) => {
+      try {
+        rec.conn.send({ type: 'auth_error', code, reason, protocolVersion: CONTROL_V2_PROTOCOL_VERSION });
+      } catch {}
+      if (closeConn) this.#evictConnection(rec, 4003, code);
+    };
+
+    if (rec.verifiedControl) {
+      fail('already_authenticated', 'already_authenticated', false);
+      return;
+    }
+
+    const protocolVersion = String(m.protocolVersion || '');
+    if (protocolVersion !== CONTROL_V2_PROTOCOL_VERSION) {
+      fail('protocol_mismatch', 'unsupported_protocol_version', true);
+      return;
+    }
+
+    const challenge = rec.pendingChallenge;
+    const serverNonce = String(m.serverNonce || '');
+    const clientNonce = String(m.clientNonce || '');
+    const hostInstanceId = String(m.hostInstanceId || '').trim();
+    const keyId = String(m.keyId || '').trim();
+    const platformId = String(m.platformId || m.host || '').trim().toLowerCase() || null;
+    const connectionEpoch = Number(m.connectionEpoch);
+    const signature = typeof m.signature === 'string' ? m.signature.trim() : '';
+
+    if (!serverNonce || !clientNonce || !hostInstanceId || !keyId || !signature || !Number.isInteger(connectionEpoch)) {
+      fail('invalid_auth_frame', 'missing_required_auth_fields', false);
+      return;
+    }
+
+    if (this.#isNonceUsed('srv:' + serverNonce, now) || this.#isNonceUsed('cli:' + hostInstanceId + ':' + clientNonce, now)) {
+      fail('nonce_replay', 'challenge_or_client_nonce_replayed', true);
+      return;
+    }
+
+    if (!challenge) {
+      fail('no_active_challenge', 'challenge_not_issued_or_consumed', true);
+      return;
+    }
+    if (now > challenge.expiresAt) {
+      rec.pendingChallenge = null;
+      this.#recordNonce('srv:' + challenge.serverNonce, now);
+      fail('challenge_expired', 'challenge_expired', true);
+      return;
+    }
+    if (serverNonce !== challenge.serverNonce || connectionEpoch !== rec.connectionEpoch) {
+      fail('challenge_mismatch', 'server_nonce_or_epoch_mismatch', false);
+      return;
+    }
+
+    // 单次挑战消费并记录防重放（无论验签成败都不允许同一 serverNonce 被再次提交）
+    rec.pendingChallenge = null;
+    this.#recordNonce('srv:' + serverNonce, now);
+    this.#recordNonce('cli:' + hostInstanceId + ':' + clientNonce, now);
+
+    const keyRec = this.#lookupKeyRecord({ keyId, hostInstanceId, platformId });
+    if (!keyRec) {
+      fail('unknown_key', 'pairing_key_not_found', true);
+      return;
+    }
+    if (keyRec.revoked === true || keyRec.status === 'revoked') {
+      fail('key_revoked', 'pairing_key_revoked', true);
+      return;
+    }
+    if (keyRec.expiresAt && Number(keyRec.expiresAt) > 0 && now > Number(keyRec.expiresAt)) {
+      fail('key_expired', 'pairing_key_expired', true);
+      return;
+    }
+    if (keyRec.hostInstanceId && String(keyRec.hostInstanceId) !== hostInstanceId) {
+      fail('instance_mismatch', 'host_instance_id_mismatch', true);
+      return;
+    }
+    if (keyRec.platformId && platformId && String(keyRec.platformId).toLowerCase() !== platformId) {
+      fail('platform_mismatch', 'platform_id_mismatch', true);
+      return;
+    }
+
+    const publicKeyMaterial = keyRec.publicKey || keyRec.publicKeyPem || keyRec.key;
+    const validSig = verifyControlAuthSignature({
+      coreInstanceId: this.coreInstanceId,
+      serverNonce,
+      clientNonce,
+      connectionEpoch,
+      protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+      hostInstanceId,
+      keyId,
+    }, signature, publicKeyMaterial);
+
+    if (!validSig) {
+      fail('invalid_signature', 'ed25519_signature_invalid', true);
+      return;
+    }
+
+    this.#clearRecTimers(rec);
+    rec.verifiedControl = true;
+    rec.authState = 'authenticated';
+    rec.hostInstanceId = hostInstanceId;
+    rec.platformId = platformId || (keyRec.platformId ? String(keyRec.platformId).toLowerCase() : null);
+    rec.keyId = keyId;
+    rec.host = String(m.host || rec.platformId || hostInstanceId);
+    rec.caps = new Set(Array.isArray(m.caps) ? m.caps.map(String) : []);
+    rec.meta = (m.meta && typeof m.meta === 'object' && !Array.isArray(m.meta)) ? m.meta : {};
+    rec.capabilities = normalizeCapabilitiesMap(m.capabilities || (rec.meta && rec.meta.capabilities));
+    rec.authenticatedAt = now;
+    rec.lastAppHeartbeatAt = now;
+    rec.lastHeartbeatAt = now;
+    rec.leaseExpiresAt = now + this.leaseTtlMs;
+
+    this.#ensureLeaseSweepTimer();
+    this.#emitEvidenceChange('authenticated', rec);
+    this.log('hello_auth (control-v2): ' + rec.host + ' [' + hostInstanceId + '] epoch=' + rec.connectionEpoch);
+    const welcomeFrame = {
+      type: 'welcome',
+      protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+      id: rec.id,
+      you: rec.host,
+      coreInstanceId: this.coreInstanceId,
+      hostInstanceId: rec.hostInstanceId,
+      platformId: rec.platformId,
+      keyId: rec.keyId,
+      connectionEpoch: rec.connectionEpoch,
+      verifiedControl: true,
+      heartbeatIntervalMs: this.heartbeatIntervalMs,
+      leaseTtlMs: this.leaseTtlMs,
+      caps: [...rec.caps],
+    };
+    if (this.corePrivateKey) {
+      welcomeFrame.coreSignature = signCoreWelcome({
+        coreInstanceId: this.coreInstanceId,
+        serverNonce,
+        clientNonce,
+        connectionEpoch: rec.connectionEpoch,
+        protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+        hostInstanceId: rec.hostInstanceId,
+        keyId: rec.keyId,
+      }, this.corePrivateKey);
+    }
+    rec.conn.send(welcomeFrame);
+  }
+
+  #onMessage(rec, m, now = Date.now()) {
+    // 客户端可在未通过 HTTP subprotocol 协商时以首帧 hello_init 显式升入 control-v2
+    if (m.type === 'hello_init' && m.protocolVersion === CONTROL_V2_PROTOCOL_VERSION && !rec.verifiedControl && !rec.host) {
+      if (rec.protocolVersion !== CONTROL_V2_PROTOCOL_VERSION) {
+        this.#issueV2Challenge(rec);
+      }
+      return;
+    }
+
+    if (m.type === 'hello_auth') {
+      if (rec.protocolVersion !== CONTROL_V2_PROTOCOL_VERSION) {
+        try {
+          rec.conn.send({ type: 'auth_error', code: 'v2_not_negotiated', reason: 'control_v2_handshake_required' });
+        } catch {}
+        return;
+      }
+      this.#handleV2HelloAuth(rec, m, now);
+      return;
+    }
+
+    // ── control-v2 严格认证前置门禁：未通过 Ed25519 挑战前拒绝一切业务帧 ──
+    if (rec.protocolVersion === CONTROL_V2_PROTOCOL_VERSION && !rec.verifiedControl) {
+      rec.unauthViolations = (rec.unauthViolations || 0) + 1;
+      try {
+        rec.conn.send({
+          type: 'error',
+          code: 'auth_required',
+          reason: 'unauthenticated_frame_rejected',
+          frameType: String(m.type || 'unknown'),
+        });
+      } catch {}
+      if (rec.unauthViolations >= 3) {
+        this.#evictConnection(rec, 1008, 'unauthenticated_frames');
+      }
+      return;
+    }
+
+    // ── control-v2 应用层心跳续租（唯一可续租控制证据的路径）──
+    if (m.type === 'heartbeat') {
+      if (rec.protocolVersion === CONTROL_V2_PROTOCOL_VERSION) {
+        if (m.hostInstanceId !== undefined && String(m.hostInstanceId) !== rec.hostInstanceId) {
+          try { rec.conn.send({ type: 'error', code: 'instance_mismatch', reason: 'heartbeat_instance_mismatch' }); } catch {}
+          return;
+        }
+        if (m.connectionEpoch !== undefined && Number(m.connectionEpoch) !== rec.connectionEpoch) {
+          try { rec.conn.send({ type: 'error', code: 'epoch_mismatch', reason: 'heartbeat_epoch_mismatch' }); } catch {}
+          return;
+        }
+        rec.lastAppHeartbeatAt = now;
+        rec.lastHeartbeatAt = now;
+        rec.leaseExpiresAt = now + this.leaseTtlMs;
+        this.#emitEvidenceChange('heartbeat', rec);
+        try {
+          rec.conn.send({
+            type: 'heartbeat_ack',
+            protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+            connectionEpoch: rec.connectionEpoch,
+            serverTime: now,
+            leaseExpiresAt: rec.leaseExpiresAt,
+          });
+        } catch {}
+      }
+      return;
+    }
+
     if (m.type === 'hello') {
+      // 已认证的 control-v2 不允许回落覆盖旧 hello
+      if (rec.protocolVersion === CONTROL_V2_PROTOCOL_VERSION) {
+        try { rec.conn.send({ type: 'error', code: 'protocol_violation', reason: 'legacy_hello_disallowed_on_v2' }); } catch {}
+        return;
+      }
       rec.host = String(m.host || 'unknown');
       rec.caps = new Set(Array.isArray(m.caps) ? m.caps.map(String) : []);
       rec.meta = m.meta || {};
@@ -171,7 +843,7 @@ export class ControlHub {
       return;
     }
     if (m.type === 'state') {
-      rec.state = { ...m, at: Date.now() };
+      rec.state = { ...m, at: now };
       try { this.onState(rec, rec.state); } catch (e) { this.log('onState 出错: ' + e.message); }
       return;
     }
@@ -205,10 +877,39 @@ export class ControlHub {
     }
 
     if (m.type === 'result') {
-      const p = this.pending.get(m.id);
+      const reqId = m.id || m.requestId;
+      const p = this.pending.get(reqId);
       if (!p) return;
+      // 严格校验发回执的连接必须与发 exec 的连接一致
+      if (p.hostRecordId && p.hostRecordId !== rec.id) {
+        try { rec.conn.send({ type: 'error', code: 'result_binding_mismatch', reason: 'result_from_wrong_connection', id: reqId }); } catch {}
+        return;
+      }
+      // control-v2 严格校验 (hostInstanceId, connectionEpoch, requestId) 绑定
+      if (rec.protocolVersion === CONTROL_V2_PROTOCOL_VERSION) {
+        const resInstance = m.hostInstanceId !== undefined ? String(m.hostInstanceId) : '';
+        const resEpoch = Number(m.connectionEpoch);
+        const resReqId = m.requestId !== undefined ? String(m.requestId) : String(m.id || '');
+        const actionMismatch = m.action !== undefined && String(m.action) !== p.action;
+        if (
+          resInstance !== p.hostInstanceId
+          || resEpoch !== p.connectionEpoch
+          || resReqId !== reqId
+          || actionMismatch
+        ) {
+          try {
+            rec.conn.send({
+              type: 'error',
+              code: 'result_binding_mismatch',
+              reason: 'result_context_binding_mismatch',
+              id: reqId,
+            });
+          } catch {}
+          return;
+        }
+      }
       clearTimeout(p.timer);
-      this.pending.delete(m.id);
+      this.pending.delete(reqId);
       if (m.ok) p.resolve(m.data ?? null);
       else if (m.unsupported === true || m.reason === 'capability_unsupported') {
         // ★ 2026-12-02：宿主明确声明能力不支持，不计入故障计数，直接返回结构化 unsupported 结果。
@@ -249,7 +950,11 @@ export class ControlHub {
 
   /** 谁能做这件事 */
   whoHas(cap) {
-    return [...this.hosts.values()].filter((h) => h.caps.has(cap) && h.conn.open);
+    return [...this.hosts.values()].filter((h) => (
+      h.caps.has(cap)
+      && h.conn.open
+      && (h.protocolVersion !== CONTROL_V2_PROTOCOL_VERSION || h.verifiedControl === true)
+    ));
   }
 
   /** 查询某宿主是否声明支持某能力（true / false / 'unknown'）。 */
@@ -269,6 +974,9 @@ export class ControlHub {
   exec(hostId, cap, action, args, timeoutMs = 15000) {
     const h = this.hosts.get(hostId);
     if (!h || !h.conn.open) return Promise.reject(new Error('宿主不在: ' + hostId));
+    if (h.protocolVersion === CONTROL_V2_PROTOCOL_VERSION && !h.verifiedControl) {
+      return Promise.reject(new Error('宿主未完成控制通道鉴权: ' + hostId));
+    }
     // ★ 2026-12-02 能力矩阵拦截：若宿主显式声明该能力为 false/unsupported（如 Antigravity 的 events/subscribe / followup），
     //   直接返回结构化 unsupported，绝不发往宿主、绝不计入 failures 故障计数！
     if (isCapabilityExplicitlyUnsupported(h, cap, action)) {
@@ -308,8 +1016,23 @@ export class ControlHub {
         h.lastErrorAt = new Date().toISOString();
         reject(new Error(cap + '/' + action + ' 超时 ' + timeoutMs + 'ms'));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      h.conn.send({ type: 'exec', id, cap, action, args: args || {} });
+      this.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        hostRecordId: h.id,
+        hostInstanceId: h.hostInstanceId || null,
+        connectionEpoch: h.connectionEpoch || null,
+        cap,
+        action,
+      });
+      const frame = { type: 'exec', id, cap, action, args: args || {} };
+      if (h.protocolVersion === CONTROL_V2_PROTOCOL_VERSION) {
+        frame.requestId = id;
+        frame.hostInstanceId = h.hostInstanceId;
+        frame.connectionEpoch = h.connectionEpoch;
+      }
+      h.conn.send(frame);
     });
   }
 
@@ -351,6 +1074,40 @@ export class ControlHub {
     return null;
   }
 
+  /** 窄接口：返回已通过 control-v2 Ed25519 鉴权且租约未过期的宿主实例证据。 */
+  getVerifiedInstances({ now = Date.now() } = {}) {
+    const out = [];
+    for (const h of this.hosts.values()) {
+      if (h.protocolVersion !== CONTROL_V2_PROTOCOL_VERSION) continue;
+      const alive = Boolean(
+        h.verifiedControl
+        && h.conn
+        && h.conn.open
+        && (!h.leaseExpiresAt || now <= h.leaseExpiresAt)
+        && (h.lastAppHeartbeatAt == null || (now - h.lastAppHeartbeatAt) <= this.leaseTtlMs),
+      );
+      out.push({
+        coreInstanceId: this.coreInstanceId,
+        hostRecordId: h.id,
+        platformId: h.platformId || h.host || null,
+        hostInstanceId: h.hostInstanceId || null,
+        keyId: h.keyId || null,
+        protocolVersion: h.protocolVersion,
+        connectionEpoch: h.connectionEpoch,
+        verifiedControl: alive,
+        authenticatedAt: h.authenticatedAt || null,
+        lastAppHeartbeatAt: h.lastAppHeartbeatAt || null,
+        lastWsPongAt: h.lastWsPongAt || null,
+        lastHeartbeatAt: h.lastAppHeartbeatAt || null,
+        leaseExpiresAt: h.leaseExpiresAt || null,
+        caps: [...h.caps],
+        capabilities: h.capabilities ? { ...h.capabilities } : null,
+        meta: h.meta ? { ...h.meta } : null,
+      });
+    }
+    return out;
+  }
+
   /** 快照 —— 给面板和 MCP 工具看 */
   snapshot() {
     return [...this.hosts.values()].map((h) => ({
@@ -371,6 +1128,19 @@ export class ControlHub {
       lastError: h.lastError || null,
       lastErrorAt: h.lastErrorAt || null,
       connectedAt: new Date(h.at).toISOString(),
+      // Wave 7 control-v2 扩展字段（向后兼容旧消费者）
+      protocolVersion: h.protocolVersion || 'legacy',
+      verifiedControl: Boolean(h.verifiedControl),
+      coreInstanceId: this.coreInstanceId,
+      hostInstanceId: h.hostInstanceId || null,
+      platformId: h.platformId || null,
+      keyId: h.keyId || null,
+      connectionEpoch: h.connectionEpoch ?? null,
+      authenticatedAt: h.authenticatedAt || null,
+      lastAppHeartbeatAt: h.lastAppHeartbeatAt || null,
+      lastWsPongAt: h.lastWsPongAt || null,
+      lastHeartbeatAt: h.lastAppHeartbeatAt || null,
+      leaseExpiresAt: h.leaseExpiresAt || null,
       state: h.state ? {
         contextTokens: h.state.contextTokens ?? null,
         contextWindow: h.state.contextWindow ?? null,
@@ -415,6 +1185,7 @@ export class ControlHub {
   canDo(cap, action = '') {
     return [...this.hosts.values()].filter((h) => {
       if (!h.caps.has(cap) || !h.conn.open) return false;
+      if (h.protocolVersion === CONTROL_V2_PROTOCOL_VERSION && !h.verifiedControl) return false;
       if (isCapabilityExplicitlyUnsupported(h, cap, action)) return false;
       const stubs = h.meta && Array.isArray(h.meta.stubs) ? h.meta.stubs : [];
       return !stubs.includes(cap);

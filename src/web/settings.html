@@ -696,15 +696,17 @@
       <section class="as-card sec-anchor" id="sec-harnesses">
         <div class="sec-head">
           <div>
-            <h2>五平台宿主一键接入中心</h2>
-            <div class="sec-note">自动只读探测本机 DSH / Antigravity / Claude Code / Codex / ZCode 安装与控制通道在线态，提供 6 维能力矩阵与一键复制 MCP 配置。</div>
+            <h2>多宿主自接入中心与跨宿主协调</h2>
+            <div class="sec-note">四态诚实证据探测（Codex / Claude Code / Antigravity / OpenCode / Generic MCP + 兼容旧宿主 DSH / ZCode），支持自接入提示词、Ed25519 配对、9 字节闭环验收与跨宿主审批队列。</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
             <span class="as-pill ok" id="harnessSummary">探测中…</span>
             <button class="as-btn as-btn-ghost" id="btnRefreshHarnesses" type="button" style="padding:4px 10px;font-size:12px">重新探测</button>
           </div>
         </div>
-        <div class="as-grid-2" id="harnessGrid">
+        <div id="hostOnboardingCenterMount"><div class="as-empty">加载多宿主自接入中心中…</div></div>
+        <div id="coordinationQueueMount" style="margin-top:16px"><div class="as-empty">加载跨宿主协调队列中…</div></div>
+        <div class="as-grid-2" id="harnessGrid" style="display:none">
           <div class="as-skeleton" style="height:180px;border-radius:14px"></div>
           <div class="as-skeleton" style="height:180px;border-radius:14px"></div>
         </div>
@@ -1601,6 +1603,15 @@ $('btnReload').addEventListener('click', async () => {
   toast('已重新读取磁盘配置', 'ok');
 });
 $('btnRefreshHarnesses').addEventListener('click', async () => {
+  if (wave7HostOnboardingCtrl && typeof wave7HostOnboardingCtrl.refresh === 'function') {
+    const model = await wave7HostOnboardingCtrl.refresh();
+    updateWave7HarnessSummary(model);
+    if (wave7CoordinationQueueCtrl && typeof wave7CoordinationQueueCtrl.refresh === 'function') {
+      await wave7CoordinationQueueCtrl.refresh();
+    }
+    toast('多宿主四态证据与协调队列已刷新', 'ok');
+    return;
+  }
   await loadHarnesses();
   toast('五平台宿主探测已更新', 'ok');
 });
@@ -2133,7 +2144,58 @@ async function mountWave65SettingsPanels() {
   }
 }
 
+let wave7HostOnboardingCtrl = null;
+let wave7CoordinationQueueCtrl = null;
+
+function updateWave7HarnessSummary(model) {
+  const pill = $('harnessSummary');
+  if (!pill || !model || !Array.isArray(model.all)) return;
+  const all = model.all;
+  const fullLinked = all.filter((x) => x.linkState === 'full_linked').length;
+  const mcpOnly = all.filter((x) => x.linkState === 'mcp_only').length;
+  const detected = all.filter((x) => x.linkState !== 'not_installed').length;
+  pill.textContent = `全链路 ${fullLinked} · 仅 MCP ${mcpOnly} · 已发现 ${detected} / ${all.length}`;
+}
+
+async function mountWave7HostPanels() {
+  const onboardingEl = $('hostOnboardingCenterMount');
+  const queueEl = $('coordinationQueueMount');
+  if (!onboardingEl && !queueEl) return;
+
+  try {
+    const { mountHostOnboardingCenter, mountCoordinationQueue } = await import('/shared/host-onboarding.js');
+    if (onboardingEl) {
+      wave7HostOnboardingCtrl = mountHostOnboardingCenter(onboardingEl, {
+        apiGet: authedApiGet,
+        apiPost: authedApiPost,
+        copyText,
+        toast,
+      });
+      const model = await wave7HostOnboardingCtrl.refresh();
+      updateWave7HarnessSummary(model);
+      const legacyGrid = $('harnessGrid');
+      if (legacyGrid) legacyGrid.style.display = 'none';
+    }
+    if (queueEl) {
+      wave7CoordinationQueueCtrl = mountCoordinationQueue(queueEl, {
+        apiGet: authedApiGet,
+        apiPost: authedApiPost,
+        toast,
+      });
+      await wave7CoordinationQueueCtrl.refresh();
+    }
+  } catch (err) {
+    if (onboardingEl) {
+      onboardingEl.innerHTML = `<div class="as-empty" style="color:var(--status-bad)">多宿主自接入中心加载失败：${escapeHtml((err && err.message) || err)}</div>`;
+    }
+    const legacyGrid = $('harnessGrid');
+    if (legacyGrid) legacyGrid.style.display = '';
+    loadHarnesses();
+  }
+}
+
 mountWave65SettingsPanels();
+mountWave7HostPanels();
 </script>
 <script src="/notify-client.js" defer></script>
 <script type="module" src="/notify-settings.js"></script>

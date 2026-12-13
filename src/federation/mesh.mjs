@@ -52,6 +52,23 @@ export const FEDERATION_DELIVERY_STATES = Object.freeze({
 });
 
 /**
+ * 判断消息请求是否携带 Wave 7 跨宿主协调/执行意图。
+ * 一旦命中，必须在进入任何旧投递或 session-router 之前分流至协调引擎，且绝不降级走旧直投。
+ */
+export function hasWave7CoordinationIntent(input) {
+  if (!input || typeof input !== 'object') return false;
+  if (input.coordinationVersion != null && String(input.coordinationVersion).trim() !== '') return true;
+  if (input.execution != null) return true;
+  if (input.wave7 === true) return true;
+  const payload = input.payload;
+  if (payload && typeof payload === 'object') {
+    if (payload.coordinationVersion != null && String(payload.coordinationVersion).trim() !== '') return true;
+    if (payload.execution != null) return true;
+  }
+  return false;
+}
+
+/**
  * 规范化对端 6 轴能力契约（read / write / exec / federation / memory / tools）。
  * Fail-closed：未声明、缺失或非布尔 true 一律视为 false（不授权）。
  */
@@ -419,6 +436,7 @@ export function createFederationMesh({
   dataDir = null,
   control = null,
   sessionRouter = null,
+  coordination = null,
   harnessesProvider = null,
   localPeersProvider = null,
   guardRedact = null,
@@ -433,6 +451,7 @@ export function createFederationMesh({
   nowFn = Date.now,
 } = {}) {
   let routerRef = sessionRouter || null;
+  let coordinationRef = coordination || null;
   let localPeersRef = typeof localPeersProvider === 'function' ? localPeersProvider : null;
   const defaultKernelAdapter = normalizeAdapterId(kernelAdapter, 'federation-mesh');
   let adapterSpoofAttempts = 0;
@@ -944,6 +963,15 @@ export function createFederationMesh({
   }
 
   async function deliverSingle(input, kernelCtx = null) {
+    // 防御性守卫：Wave 7 协调意图绝不允许滑入旧版单播直投或 session-router
+    if (hasWave7CoordinationIntent(input)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: 'WAVE7_LEGACY_DELIVERY_FORBIDDEN',
+        error: 'Wave 7 跨宿主协调作业严禁降级走旧版直投分支',
+      };
+    }
     const fromPeer = normalizePeerId(input.fromPeer || 'agent-soul');
     const toPeer = normalizePeerId(input.toPeer);
     if (!fromPeer) {
@@ -1247,6 +1275,39 @@ export function createFederationMesh({
    */
   async function sendMessage(msg = {}, kernelCtx = null) {
     const input = msg && typeof msg === 'object' ? msg : {};
+
+    // Wave 7 硬分流：只要包含 coordinationVersion 或执行意图，必须在进入旧版广播/直投/session-router 之前截留！
+    // 任何无效请求一律 fail-closed 拒绝，严禁降级走旧直投。
+    if (hasWave7CoordinationIntent(input)) {
+      if (!coordinationRef || typeof coordinationRef.submitJob !== 'function') {
+        return {
+          ok: false,
+          statusCode: 503,
+          code: 'COORDINATION_UNAVAILABLE',
+          error: 'Wave 7 跨宿主协调引擎未初始化，拒绝降级走旧版投递',
+        };
+      }
+      const fromPeer = normalizePeerId(input.fromPeer || 'agent-soul');
+      const trustedAdapter = resolveTrustedAdapter(fromPeer, kernelCtx);
+      const rawClaimedAdapter = (input.from && typeof input.from === 'object' && input.from.adapter != null)
+        ? input.from.adapter
+        : (input.fromAdapter != null ? input.fromAdapter : null);
+      const spoofDetected = Boolean(rawClaimedAdapter && normalizeAdapterId(rawClaimedAdapter, '') !== trustedAdapter);
+      if (spoofDetected) adapterSpoofAttempts += 1;
+      const kernelEnvelope = (kernelCtx && kernelCtx.kernelEnvelope)
+        ? kernelCtx.kernelEnvelope
+        : {
+            stampedBy: 'kernel',
+            adapter: trustedAdapter,
+            spoofAttemptDetected: spoofDetected,
+          };
+      return coordinationRef.submitJob(input, {
+        authenticatedHostInstanceId: (kernelCtx && kernelCtx.authenticatedHostInstanceId) || undefined,
+        kernelEnvelope,
+        readonly: kernelCtx && kernelCtx.readonly === true,
+      });
+    }
+
     const fromPeer = normalizePeerId(input.fromPeer || 'agent-soul');
     const toPeer = normalizePeerId(input.toPeer);
     if (!toPeer) {
@@ -1681,6 +1742,12 @@ export function createFederationMesh({
     },
     getSessionRouter() {
       return routerRef;
+    },
+    setCoordination(coord) {
+      coordinationRef = coord || null;
+    },
+    getCoordination() {
+      return coordinationRef;
     },
     setLocalPeersProvider(fn) {
       localPeersRef = typeof fn === 'function' ? fn : null;

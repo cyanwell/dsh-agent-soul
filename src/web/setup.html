@@ -986,10 +986,11 @@
       </p>
 
       <div class="sec-subhead">
-        <strong>本机五平台 AI 宿主探测</strong>
+        <strong>本机多宿主探测与自接入中心</strong>
         <button type="button" class="as-btn as-btn-ghost" id="btnRefreshHosts" style="padding:4px 10px;font-size:12px">重新扫描</button>
       </div>
-      <div class="host-list" id="hostList">
+      <div id="setupHostOnboardingMount"><div class="as-empty">加载多宿主自接入中心中…</div></div>
+      <div class="host-list" id="hostList" style="display:none">
         <div class="as-skeleton" style="height:96px;border-radius:13px"></div>
         <div class="as-skeleton" style="height:96px;border-radius:13px"></div>
       </div>
@@ -2288,7 +2289,40 @@ $('fProbedSelect').addEventListener('change', () => {
   if (val) $('fModel').value = val;
 });
 
+let setupHostOnboardingCtrl = null;
+
+async function mountSetupHostOnboarding() {
+  const mountEl = $('setupHostOnboardingMount');
+  if (!mountEl) return;
+  try {
+    const { mountHostOnboardingCenter } = await import('/shared/host-onboarding.js');
+    setupHostOnboardingCtrl = mountHostOnboardingCenter(mountEl, {
+      apiGet,
+      apiPost,
+      copyText,
+      toast,
+      selectable: true,
+      initialSelected: [...S.selectedHosts],
+      onSelectionChange: (ids) => {
+        S.selectedHosts = new Set(Array.isArray(ids) ? ids : []);
+      },
+    });
+    await setupHostOnboardingCtrl.refresh();
+    const legacyHostList = $('hostList');
+    if (legacyHostList) legacyHostList.style.display = 'none';
+  } catch (err) {
+    mountEl.innerHTML = `<div class="as-empty" style="color:var(--status-bad)">多宿主自接入中心加载失败：${escapeHtml((err && err.message) || err)}</div>`;
+    const legacyHostList = $('hostList');
+    if (legacyHostList) legacyHostList.style.display = '';
+  }
+}
+
 $('btnRefreshHosts').addEventListener('click', async () => {
+  if (setupHostOnboardingCtrl && typeof setupHostOnboardingCtrl.refresh === 'function') {
+    await setupHostOnboardingCtrl.refresh();
+    toast('已刷新多宿主四态探测结果', 'ok');
+    return;
+  }
   const harRes = await apiGet('/api/harnesses').catch(() => ({ harnesses: [] }));
   S.harnesses = Array.isArray(harRes && harRes.harnesses) ? harRes.harnesses : [];
   renderHarnesses();
@@ -2420,6 +2454,7 @@ async function boot() {
   if (st && st.dsh && st.dsh.configured) $('fSyncRoot').value = st.dsh.configured;
   if (st && st.soul && st.soul.root) $('fSoulRoot').value = st.soul.root;
   renderHarnesses();
+  mountSetupHostOnboarding();
   renderCandidates();
   renderIndexStatus();
 

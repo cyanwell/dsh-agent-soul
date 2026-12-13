@@ -34,6 +34,38 @@ export const HARNESS_IDS = Object.freeze([
   'zcode',
 ]);
 
+export const PRIMARY_HARNESS_IDS = Object.freeze([
+  'codex',
+  'claude-code',
+  'antigravity',
+  'opencode',
+  'generic-mcp',
+]);
+
+export const LEGACY_HARNESS_IDS = Object.freeze([
+  'dsh',
+  'zcode',
+]);
+
+export const ALL_HARNESS_IDS = Object.freeze([
+  ...PRIMARY_HARNESS_IDS,
+  ...LEGACY_HARNESS_IDS,
+]);
+
+export const LINK_STATES = Object.freeze({
+  NOT_INSTALLED: 'not_installed',
+  INSTALLED_UNLINKED: 'installed_unlinked',
+  MCP_ONLY: 'mcp_only',
+  FULL_LINKED: 'full_linked',
+});
+
+export const EVIDENCE_TTLS_MS = Object.freeze({
+  CONTROL_HEARTBEAT_MS: 15 * 1000,
+  CONTROL_STALE_MS: 45 * 1000,
+  MCP_MS: 10 * 60 * 1000,
+  ECHO_MS: 15 * 60 * 1000,
+});
+
 export const DETECT_CACHE_TTL_MS = 30 * 1000;
 const DETECT_CACHE_MAX_ENTRIES = 128;
 
@@ -665,15 +697,17 @@ const DSH_HARNESS = {
       'agent-soul-http': {
         transport: 'streamable-http',
         url: httpUrl,
-        headers: { 'x-soul-token': '<TOKEN_FROM_data/token.txt>' },
+        headers: { 'x-soul-token': '${AGENT_SOUL_TOKEN}' },
       },
     };
     return {
       harness: 'dsh',
       format: 'json',
       targetFile: '~/.dsh/mcp-hub/servers.json',
+      credentialMode: 'env_or_helper_ref',
       snippet: JSON.stringify(serversSnippet, null, 2),
       pluginGuide: '启用 plugins/dsh-agent-soul-bridge 与 plugins/dsh-mcp-hub 即可获得完整控制通道与 MCP 工具。',
+      securityNote: '请通过环境变量 AGENT_SOUL_TOKEN、受信任的本地 header helper 或 stdio 中继注入凭据，切勿将明文令牌复制到聊天或配置文件。',
     };
   },
 };
@@ -740,7 +774,7 @@ const ANTIGRAVITY_HARNESS = {
         'agent-soul': {
           serverUrl: httpUrl,
           headers: {
-            'x-soul-token': '<TOKEN_FROM_data/token.txt>',
+            'x-soul-token': '${AGENT_SOUL_TOKEN}',
           },
         },
         'agent-soul-stdio': {
@@ -753,8 +787,10 @@ const ANTIGRAVITY_HARNESS = {
       harness: 'antigravity',
       format: 'json',
       targetFile: '~/.gemini/antigravity/mcp_config.json',
+      credentialMode: 'env_or_helper_ref',
       snippet: JSON.stringify(cfg, null, 2),
-      note: '将 agent-soul 段合并入 ~/.gemini/antigravity/mcp_config.json（优先 HTTP，备选 stdio）。',
+      note: '将 agent-soul 段合并入 ~/.gemini/antigravity/mcp_config.json（优先 HTTP 环境变量引用，无法安全引用时使用本地 stdio 中继）。',
+      securityNote: '禁止复制明文令牌值到配置文件或对话中；若客户端不支持环境变量展开，请改用 agent-soul-stdio 本地受信任中继。',
     };
   },
 };
@@ -817,20 +853,22 @@ const CLAUDE_CODE_HARNESS = {
           type: 'http',
           url: httpUrl,
           headers: {
-            'x-soul-token': '<TOKEN_FROM_data/token.txt>',
+            'x-soul-token': '${AGENT_SOUL_TOKEN}',
           },
         },
       },
     };
-    const cliCommand = `claude mcp add --transport http agent-soul ${httpUrl} --header "x-soul-token: <TOKEN_FROM_data/token.txt>"`;
+    const cliCommand = `claude mcp add --transport http agent-soul ${httpUrl} --header "x-soul-token: \${AGENT_SOUL_TOKEN}"`;
     const cliStdioCommand = `claude mcp add agent-soul -- ${opts.nodePath || 'node'} "${entry}"`;
     return {
       harness: 'claude-code',
       format: 'json',
       targetFile: '.mcp.json',
+      credentialMode: 'env_or_helper_ref',
       snippet: JSON.stringify(mcpJson, null, 2),
       cliCommand,
       cliStdioCommand,
+      securityNote: '仅通过受信任环境变量 ${AGENT_SOUL_TOKEN} 或本地 stdio 中继注入凭据，切勿将明文令牌写入仓库或聊天记录。',
     };
   },
 };
@@ -889,14 +927,15 @@ const CODEX_HARNESS = {
     const entry = opts.entryPath || '<AgentSoulDir>/src/adapters/mcp.mjs';
     const nodeBin = opts.nodePath || 'node';
     const toml = [
-      '# 加入 ~/.codex/config.toml',
+      '# 加入 ~/.codex/config.toml（仅合并 agent_soul 段，勿改其他配置）',
       '[mcp_servers.agent_soul]',
       `url = "${httpUrl}"`,
       '',
-      '[mcp_servers.agent_soul.http_headers]',
-      'x-soul-token = "<TOKEN_FROM_data/token.txt>"',
+      '# 安全凭据引用：从受信任进程环境变量 AGENT_SOUL_TOKEN 注入请求头（切勿写入明文令牌）',
+      '[mcp_servers.agent_soul.env_http_headers]',
+      'x-soul-token = "AGENT_SOUL_TOKEN"',
       '',
-      '# 或使用 stdio 传输：',
+      '# 若当前版本不支持 env_http_headers，请改用本地受信任 stdio 中继：',
       '# [mcp_servers.agent_soul_stdio]',
       `# command = "${nodeBin}"`,
       `# args = ["${entry}"]`,
@@ -905,7 +944,9 @@ const CODEX_HARNESS = {
       harness: 'codex',
       format: 'toml',
       targetFile: '~/.codex/config.toml',
+      credentialMode: 'env_or_helper_ref',
       snippet: toml,
+      securityNote: '使用 env_http_headers 引用环境变量 AGENT_SOUL_TOKEN 或本地受信任 stdio 中继，禁止复制明文令牌。',
     };
   },
 };
@@ -1003,7 +1044,7 @@ const ZCODE_HARNESS = {
           transport: 'http',
           url: httpUrl,
           headers: {
-            'x-soul-token': '<TOKEN_FROM_data/token.txt>',
+            'x-soul-token': '${AGENT_SOUL_TOKEN}',
           },
         },
         'agent-soul-stdio': {
@@ -1017,7 +1058,144 @@ const ZCODE_HARNESS = {
       harness: 'zcode',
       format: 'json',
       targetFile: '~/.zcode/mcp.json',
+      credentialMode: 'env_or_helper_ref',
       snippet: JSON.stringify(cfg, null, 2),
+      securityNote: '请使用环境变量 ${AGENT_SOUL_TOKEN} 或本地受信任 stdio 中继，严禁明文粘贴令牌。',
+    };
+  },
+};
+
+const OPENCODE_HARNESS = {
+  id: 'opencode',
+  name: 'OpenCode',
+  vendor: 'OpenCode',
+  description: '通过 OpenCode MCP 配置接入记忆与工具，并支持按版本校验只读会话导出与反向控制桥。',
+  capabilities: Object.freeze({
+    mcp: true,
+    sessionSync: true,
+    controlChannel: true,
+    activeWake: false,
+    contextSurgery: false,
+    hostStatus: true,
+  }),
+  detectInstalled(opts = {}) {
+    const det = detectHarnessV2('opencode', opts);
+    return {
+      installed: det.installed,
+      paths: det.paths,
+      redactedPaths: det.redactedPaths,
+      evidence: det.evidence,
+    };
+  },
+  async detectInstalledAsync(opts = {}) {
+    return this.detectInstalled(opts);
+  },
+  readSessions({ root = null, homeDir = os.homedir(), env = process.env } = {}) {
+    const dataRoot = root
+      || env.OPENCODE_DATA_DIR
+      || path.join(homeDir, '.local', 'share', 'opencode');
+    return {
+      ok: true,
+      harness: 'opencode',
+      root: redactHome(dataRoot, homeDir),
+      sessions: [],
+      note: 'OpenCode 会话同步仅消费经版本验证的只读导出或适配器，不直接猜测未知存储表结构。',
+    };
+  },
+  generateMcpConfig(opts = {}) {
+    const { httpUrl } = normalizeMcpUrls(opts);
+    const entry = opts.entryPath || '<AgentSoulDir>/src/adapters/mcp.mjs';
+    const cfg = {
+      $schema: 'https://opencode.ai/config.json',
+      mcp: {
+        'agent-soul': {
+          type: 'remote',
+          url: httpUrl,
+          enabled: true,
+          headers: {
+            'x-soul-token': '{env:AGENT_SOUL_TOKEN}',
+          },
+        },
+        'agent-soul-stdio': {
+          type: 'local',
+          enabled: false,
+          command: [opts.nodePath || 'node', entry],
+        },
+      },
+    };
+    return {
+      harness: 'opencode',
+      format: 'json',
+      targetFile: '~/.config/opencode/opencode.json',
+      credentialMode: 'env_or_helper_ref',
+      snippet: JSON.stringify(cfg, null, 2),
+      note: '按当前 OpenCode 版本 schema 合并 mcp.agent-soul 段（使用 {env:AGENT_SOUL_TOKEN} 引用环境变量，无法安全引用时启用本地 stdio 中继）。',
+      securityNote: '严禁将明文令牌写入 opencode.json 或贴入对话。',
+    };
+  },
+};
+
+const GENERIC_MCP_HARNESS = {
+  id: 'generic-mcp',
+  name: 'Generic MCP Client',
+  vendor: 'MCP Standard',
+  description: '面向任意标准 MCP 客户端的显式登记入口，首选 Streamable HTTP 凭据引用或受信任本地 stdio-to-HTTP 中继。',
+  capabilities: Object.freeze({
+    mcp: true,
+    sessionSync: false,
+    controlChannel: false,
+    activeWake: false,
+    contextSurgery: false,
+    hostStatus: false,
+  }),
+  detectInstalled(opts = {}) {
+    const det = detectHarnessV2('generic-mcp', opts);
+    return {
+      installed: det.installed,
+      paths: det.paths,
+      redactedPaths: det.redactedPaths,
+      evidence: det.evidence,
+    };
+  },
+  async detectInstalledAsync(opts = {}) {
+    return this.detectInstalled(opts);
+  },
+  readSessions() {
+    return {
+      ok: true,
+      harness: 'generic-mcp',
+      root: null,
+      sessions: [],
+      note: '通用 MCP 客户端无统一本地会话目录，需在登记后提供受支持的只读会话来源。',
+    };
+  },
+  generateMcpConfig(opts = {}) {
+    const { httpUrl } = normalizeMcpUrls(opts);
+    const entry = opts.entryPath || '<AgentSoulDir>/src/adapters/mcp.mjs';
+    const cfg = {
+      mcpServers: {
+        'agent-soul': {
+          transport: 'streamable-http',
+          url: httpUrl,
+          headers: {
+            'x-soul-token': '${AGENT_SOUL_TOKEN}',
+          },
+        },
+        'agent-soul-stdio-relay': {
+          transport: 'stdio',
+          command: opts.nodePath || 'node',
+          args: [entry],
+        },
+      },
+    };
+    return {
+      harness: 'generic-mcp',
+      format: 'json',
+      targetFile: '<client-mcp-config>.json',
+      credentialMode: 'env_or_helper_ref',
+      snippet: JSON.stringify(cfg, null, 2),
+      note: '首选 Streamable HTTP 并通过环境变量 AGENT_SOUL_TOKEN 注入请求头；不支持安全头引用时改用受信任本地 stdio 中继。',
+      securityNote: '切勿在聊天或配置文件中写入明文令牌。',
     };
   },
 };
@@ -1030,15 +1208,36 @@ export const HARNESS_REGISTRY = Object.freeze({
   zcode: ZCODE_HARNESS,
 });
 
+export const ALL_HARNESS_REGISTRY = Object.freeze({
+  codex: CODEX_HARNESS,
+  'claude-code': CLAUDE_CODE_HARNESS,
+  antigravity: ANTIGRAVITY_HARNESS,
+  opencode: OPENCODE_HARNESS,
+  'generic-mcp': GENERIC_MCP_HARNESS,
+  dsh: DSH_HARNESS,
+  zcode: ZCODE_HARNESS,
+});
+
 export function listHarnesses() {
   return HARNESS_IDS.map((id) => HARNESS_REGISTRY[id]);
 }
 
-export function getHarness(id) {
+export function listAllHarnesses() {
+  return ALL_HARNESS_IDS.map((id) => ALL_HARNESS_REGISTRY[id]);
+}
+
+export function normalizeHarnessId(id) {
   const key = String(id || '').trim().toLowerCase();
-  if (key === 'claude' || key === 'claudecode') return HARNESS_REGISTRY['claude-code'];
-  if (key === 'agy') return HARNESS_REGISTRY.antigravity;
-  return HARNESS_REGISTRY[key] || null;
+  if (key === 'claude' || key === 'claudecode' || key === 'claude_code') return 'claude-code';
+  if (key === 'agy') return 'antigravity';
+  if (key === 'open-code' || key === 'open_code') return 'opencode';
+  if (key === 'generic' || key === 'generic_mcp' || key === 'mcp') return 'generic-mcp';
+  return ALL_HARNESS_REGISTRY[key] ? key : null;
+}
+
+export function getHarness(id) {
+  const norm = normalizeHarnessId(id);
+  return norm ? ALL_HARNESS_REGISTRY[norm] : null;
 }
 
 function matchLiveConnections(harnessId, liveHosts) {
@@ -1053,11 +1252,1215 @@ function matchLiveConnections(harnessId, liveHosts) {
   });
 }
 
+// ── Wave 7 只读探测与四态实测证据引擎 ───────────────────────────────────────
+
+function collectTrustedBinDirs(homeDir, env, opts = {}) {
+  const dirs = [];
+  if (Array.isArray(opts.trustedBinDirs)) {
+    for (const d of opts.trustedBinDirs) {
+      if (d && typeof d === 'string') dirs.push(d);
+    }
+  } else {
+    const pathEnv = String((env && (env.PATH || env.Path)) || '');
+    if (pathEnv) {
+      for (const seg of pathEnv.split(path.delimiter)) {
+        const s = seg.trim();
+        if (s) dirs.push(s);
+      }
+    }
+    if (env && env.APPDATA) dirs.push(path.join(env.APPDATA, 'npm'));
+    if (env && env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA, 'Programs'));
+    if (homeDir) {
+      dirs.push(path.join(homeDir, '.local', 'bin'));
+      dirs.push(path.join(homeDir, '.npm-global', 'bin'));
+      dirs.push(path.join(homeDir, '.opencode', 'bin'));
+    }
+  }
+  return [...new Set(dirs)];
+}
+
+function findBinariesReadOnly(names, binDirs) {
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : ['', '.exe', '.cmd'];
+  const found = [];
+  for (const dir of binDirs) {
+    if (!dir) continue;
+    for (const base of names) {
+      for (const ext of exts) {
+        const full = path.join(dir, base + ext);
+        if (existsFile(full)) {
+          found.push(full);
+          break;
+        }
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+function extractRegisteredGenericClients(opts = {}) {
+  const out = [];
+  const pushItem = (item) => {
+    if (!item || typeof item !== 'object') return;
+    const plat = normalizeHarnessId(item.platformId || item.harnessId || item.platform || 'generic-mcp');
+    if (plat !== 'generic-mcp') return;
+    const hid = String(item.hostInstanceId || item.instanceId || item.id || '').trim();
+    if (!hid) return;
+    if (item.revoked === true || item.status === 'revoked') return;
+    out.push({
+      hostInstanceId: hid,
+      label: String(item.label || item.name || hid),
+      registeredAt: item.registeredAt || null,
+    });
+  };
+  if (Array.isArray(opts.registeredClients)) {
+    for (const c of opts.registeredClients) pushItem(c);
+  }
+  if (opts.config && Array.isArray(opts.config.genericMcpClients)) {
+    for (const c of opts.config.genericMcpClients) pushItem(c);
+  }
+  return out;
+}
+
+/**
+ * Wave 7 增强只读探测：
+ *   · 零 shell / 零子进程执行；
+ *   · 绝不读取 auth.json，也不因 auth.json 单独判安装或连通；
+ *   · Codex 明确区分 Desktop 与 CLI；
+ *   · Generic MCP 仅靠显式登记确认存在。
+ */
+export function detectHarnessV2(harnessId, opts = {}) {
+  const normId = normalizeHarnessId(harnessId);
+  const homeDir = opts.homeDir || os.homedir();
+  const env = opts.env || process.env;
+  const config = opts.config || null;
+  const workspaceDir = opts.workspaceDir || null;
+  const binDirs = collectTrustedBinDirs(homeDir, env, opts);
+
+  const mk = ({
+    installed = false,
+    paths = [],
+    evidence = [],
+    locationHints = [],
+    variants = [],
+    residualOnly = false,
+    reasonCodes = [],
+  }) => {
+    const uniqPaths = [...new Set(paths)];
+    return {
+      platformId: normId || String(harnessId || ''),
+      installed: Boolean(installed),
+      paths: uniqPaths,
+      redactedPaths: uniqPaths.map((p) => redactHome(p, homeDir)),
+      evidence: [...new Set(evidence)],
+      locationHints: [...new Set(locationHints)],
+      variants: [...new Set(variants)],
+      residualOnly: Boolean(residualOnly),
+      reasonCodes: [...new Set(reasonCodes)],
+    };
+  };
+
+  if (!normId) {
+    return mk({ installed: false, reasonCodes: ['unknown_harness'] });
+  }
+
+  if (normId === 'codex') {
+    const codexDir = (env && env.CODEX_HOME) ? path.resolve(env.CODEX_HOME) : path.join(homeDir, '.codex');
+    const paths = [];
+    const evidence = [];
+    const locationHints = [];
+    const variants = [];
+    const reasonCodes = [];
+
+    // 1. Codex Desktop 只读应用安装位置检测
+    const desktopCands = Array.isArray(opts.desktopInstallPaths)
+      ? opts.desktopInstallPaths
+      : [
+        env && env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'Codex') : null,
+        env && env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Codex') : null,
+        process.platform === 'darwin' ? '/Applications/Codex.app' : null,
+      ].filter(Boolean);
+    for (const p of desktopCands) {
+      if (existsAny(p)) {
+        paths.push(p);
+        evidence.push('codex_desktop_app');
+        variants.push('desktop');
+      }
+    }
+
+    // 2. Codex CLI 可信安装目录可执行文件只读检测（不调用 shell）
+    const cliBins = findBinariesReadOnly(['codex'], binDirs);
+    for (const b of cliBins) {
+      paths.push(b);
+      evidence.push('codex_cli_binary');
+      variants.push('cli');
+    }
+
+    // 3. 配置与会话目录仅作定位线索（绝不读取 auth.json）
+    const cfgToml = path.join(codexDir, 'config.toml');
+    const sessDir = path.join(codexDir, 'sessions');
+    const authFile = path.join(codexDir, 'auth.json');
+    if (existsFile(cfgToml)) {
+      locationHints.push(redactHome(cfgToml, homeDir));
+      evidence.push('codex_config_hint');
+      paths.push(codexDir);
+    }
+    if (existsDir(sessDir)) {
+      locationHints.push(redactHome(sessDir, homeDir));
+      evidence.push('codex_sessions_hint');
+      paths.push(codexDir);
+    }
+
+    const hasInstallOrConfig = variants.length > 0 || locationHints.length > 0;
+    if (!hasInstallOrConfig && existsFile(authFile)) {
+      // 仅残留 auth.json：绝不读取其内容，也绝不判为已安装或已连通！
+      reasonCodes.push('codex_auth_residual_only');
+      return mk({
+        installed: false,
+        paths: [],
+        evidence: [],
+        locationHints: [],
+        variants: [],
+        residualOnly: true,
+        reasonCodes,
+      });
+    }
+
+    if (!hasInstallOrConfig) reasonCodes.push('not_detected');
+    return mk({
+      installed: hasInstallOrConfig,
+      paths,
+      evidence,
+      locationHints,
+      variants,
+      residualOnly: false,
+      reasonCodes,
+    });
+  }
+
+  if (normId === 'claude-code') {
+    const claudeDir = (env && env.CLAUDE_CONFIG_DIR) ? path.resolve(env.CLAUDE_CONFIG_DIR) : path.join(homeDir, '.claude');
+    const paths = [];
+    const evidence = [];
+    const locationHints = [];
+    const variants = [];
+
+    const cliBins = findBinariesReadOnly(['claude'], binDirs);
+    for (const b of cliBins) {
+      paths.push(b);
+      evidence.push('claude_code_binary');
+      variants.push('cli');
+    }
+    const hintSpecs = [
+      { p: path.join(claudeDir, 'projects'), tag: 'claude_projects_hint', isDir: true },
+      { p: path.join(claudeDir, 'settings.json'), tag: 'claude_settings_hint', isDir: false },
+      { p: path.join(homeDir, '.claude.json'), tag: 'claude_user_config_hint', isDir: false },
+    ];
+    for (const h of hintSpecs) {
+      if (h.isDir ? existsDir(h.p) : existsFile(h.p)) {
+        locationHints.push(redactHome(h.p, homeDir));
+        evidence.push(h.tag);
+        paths.push(claudeDir);
+      }
+    }
+    const installed = variants.length > 0 || locationHints.length > 0;
+    return mk({
+      installed,
+      paths,
+      evidence,
+      locationHints,
+      variants,
+      reasonCodes: installed ? [] : ['not_detected'],
+    });
+  }
+
+  if (normId === 'antigravity') {
+    const agyRoot = (env && env.ANTIGRAVITY_HOME)
+      ? path.resolve(env.ANTIGRAVITY_HOME)
+      : path.join(homeDir, '.gemini', 'antigravity');
+    const paths = [];
+    const evidence = [];
+    const locationHints = [];
+    const variants = [];
+
+    const appCands = Array.isArray(opts.desktopInstallPaths)
+      ? opts.desktopInstallPaths
+      : [
+        env && env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'Antigravity') : null,
+        process.platform === 'darwin' ? '/Applications/Antigravity.app' : null,
+      ].filter(Boolean);
+    for (const p of appCands) {
+      if (existsAny(p)) {
+        paths.push(p);
+        evidence.push('antigravity_app');
+        variants.push('desktop');
+      }
+    }
+    const hintSpecs = [
+      { p: path.join(agyRoot, 'conversation_summaries.db'), tag: 'antigravity_db_hint' },
+      { p: path.join(agyRoot, 'mcp_config.json'), tag: 'antigravity_mcp_config_hint' },
+      { p: path.join(agyRoot, 'brain'), tag: 'antigravity_brain_hint' },
+      { p: path.join(agyRoot, 'conversations'), tag: 'antigravity_conversations_hint' },
+    ];
+    for (const h of hintSpecs) {
+      if (existsAny(h.p)) {
+        locationHints.push(redactHome(h.p, homeDir));
+        evidence.push(h.tag);
+        paths.push(agyRoot);
+      }
+    }
+    const installed = variants.length > 0 || locationHints.length > 0;
+    return mk({
+      installed,
+      paths,
+      evidence,
+      locationHints,
+      variants,
+      reasonCodes: installed ? [] : ['not_detected'],
+    });
+  }
+
+  if (normId === 'opencode') {
+    const cfgDir = (env && env.OPENCODE_CONFIG_DIR)
+      ? path.resolve(env.OPENCODE_CONFIG_DIR)
+      : path.join(homeDir, '.config', 'opencode');
+    const dataDir = (env && env.OPENCODE_DATA_DIR)
+      ? path.resolve(env.OPENCODE_DATA_DIR)
+      : path.join(homeDir, '.local', 'share', 'opencode');
+    const paths = [];
+    const evidence = [];
+    const locationHints = [];
+    const variants = [];
+
+    const cliBins = findBinariesReadOnly(['opencode'], binDirs);
+    for (const b of cliBins) {
+      paths.push(b);
+      evidence.push('opencode_binary');
+      variants.push('cli');
+    }
+    const hintSpecs = [
+      { p: path.join(cfgDir, 'opencode.json'), tag: 'opencode_config_hint' },
+      { p: path.join(cfgDir, 'config.json'), tag: 'opencode_legacy_config_hint' },
+      { p: dataDir, tag: 'opencode_data_dir_hint' },
+      workspaceDir ? { p: path.join(path.resolve(workspaceDir), 'opencode.json'), tag: 'opencode_workspace_config_hint' } : null,
+    ].filter(Boolean);
+    for (const h of hintSpecs) {
+      if (existsAny(h.p)) {
+        locationHints.push(redactHome(h.p, homeDir));
+        evidence.push(h.tag);
+        paths.push(h.p);
+      }
+    }
+    const installed = variants.length > 0 || locationHints.length > 0;
+    return mk({
+      installed,
+      paths,
+      evidence,
+      locationHints,
+      variants,
+      reasonCodes: installed ? [] : ['not_detected'],
+    });
+  }
+
+  if (normId === 'generic-mcp') {
+    const registered = extractRegisteredGenericClients(opts);
+    const hasReg = registered.length > 0;
+    return mk({
+      installed: hasReg,
+      paths: [],
+      evidence: hasReg ? ['explicit_client_registration'] : [],
+      locationHints: [],
+      variants: hasReg ? ['registered'] : [],
+      reasonCodes: hasReg ? [] : ['generic_client_not_registered'],
+    });
+  }
+
+  // Legacy hosts: dsh / zcode（复用只读路径探测，但仍由 v2 四态引擎严格验真）
+  const legacyDet = runDetectPlanSync(buildDetectPlan(normId, { homeDir, env, config, workspaceDir }));
+  return mk({
+    installed: legacyDet.installed,
+    paths: legacyDet.paths,
+    evidence: legacyDet.evidence,
+    locationHints: legacyDet.redactedPaths,
+    variants: legacyDet.installed ? ['legacy'] : [],
+    reasonCodes: legacyDet.installed ? [] : ['not_detected'],
+  });
+}
+
+function toTimestampMs(v) {
+  if (v == null) return null;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  const parsed = Date.parse(String(v));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function readRecordsFromStore(storeOrList, arg = undefined) {
+  if (!storeOrList) return [];
+  if (Array.isArray(storeOrList)) return storeOrList;
+  if (storeOrList instanceof Map) return [...storeOrList.values()];
+  if (typeof storeOrList === 'function') {
+    try {
+      const r = storeOrList(arg);
+      return Array.isArray(r) ? r : [];
+    } catch { return []; }
+  }
+  for (const method of ['list', 'listAll', 'snapshot', 'getAll', 'entries']) {
+    if (typeof storeOrList[method] === 'function') {
+      try {
+        const r = storeOrList[method](arg);
+        if (Array.isArray(r)) return r;
+        if (r && typeof r[Symbol.iterator] === 'function') return [...r];
+      } catch {}
+    }
+  }
+  return [];
+}
+
+const LINK_STATE_RANK = Object.freeze({
+  [LINK_STATES.NOT_INSTALLED]: 0,
+  [LINK_STATES.INSTALLED_UNLINKED]: 1,
+  [LINK_STATES.MCP_ONLY]: 2,
+  [LINK_STATES.FULL_LINKED]: 3,
+});
+
+function evaluatePairingEvidence(rec, now, coreInstanceId) {
+  if (!rec) {
+    return { valid: false, status: 'unpaired', keyId: null, keyFingerprint: null, verifiedAt: null, reasonCodes: ['pairing_missing'] };
+  }
+  if (rec.coreInstanceId && coreInstanceId && String(rec.coreInstanceId) !== String(coreInstanceId)) {
+    return { valid: false, status: 'core_mismatch', keyId: rec.keyId || null, keyFingerprint: rec.keyFingerprint || null, verifiedAt: null, reasonCodes: ['pairing_core_mismatch'] };
+  }
+  const revoked = rec.revoked === true || rec.status === 'revoked';
+  if (revoked) {
+    return {
+      valid: false,
+      revoked: true,
+      status: 'revoked',
+      keyId: rec.keyId || null,
+      keyFingerprint: rec.keyFingerprint || null,
+      revokedAt: toTimestampMs(rec.revokedAt),
+      verifiedAt: toTimestampMs(rec.verifiedAt || rec.confirmedAt),
+      reasonCodes: ['pairing_key_revoked'],
+    };
+  }
+  const exp = toTimestampMs(rec.expiresAt);
+  if (exp !== null && now > exp) {
+    return {
+      valid: false,
+      status: 'expired',
+      keyId: rec.keyId || null,
+      keyFingerprint: rec.keyFingerprint || null,
+      expiresAt: exp,
+      verifiedAt: toTimestampMs(rec.verifiedAt || rec.confirmedAt),
+      reasonCodes: ['pairing_key_expired'],
+    };
+  }
+  const active = rec.status === 'active' || rec.status === 'paired' || rec.active === true;
+  const pop = rec.proofOfPossession === true || rec.popVerified === true;
+  if (!active || !pop) {
+    return {
+      valid: false,
+      status: rec.status || 'pending',
+      keyId: rec.keyId || null,
+      keyFingerprint: rec.keyFingerprint || null,
+      verifiedAt: toTimestampMs(rec.verifiedAt || rec.confirmedAt),
+      reasonCodes: [!active ? 'pairing_not_active' : 'pairing_pop_unverified'],
+    };
+  }
+  const rotatedAt = toTimestampMs(rec.rotatedAt);
+  const activatedAt = toTimestampMs(rec.activatedAt);
+  const verifiedAt = toTimestampMs(rec.verifiedAt || rec.confirmedAt) || now;
+  const boundAt = rotatedAt ?? activatedAt ?? verifiedAt;
+  return {
+    valid: true,
+    revoked: false,
+    status: 'active',
+    keyId: rec.keyId || null,
+    keyFingerprint: rec.keyFingerprint || null,
+    verifiedAt,
+    rotatedAt,
+    boundAt,
+    expiresAt: exp,
+    reasonCodes: [],
+  };
+}
+
+function checkActiveBinding(rec, verifiedAt, prefix, binding = null) {
+  if (!binding) return null;
+  const { activeKeyId, activeKeyBoundAt, activeEpoch, activeEpochBoundAt } = binding;
+  const recKeyId = rec && rec.keyId != null ? String(rec.keyId).trim() : '';
+  const recEpoch = (rec && rec.connectionEpoch !== undefined && rec.connectionEpoch !== null)
+    ? Number(rec.connectionEpoch)
+    : null;
+
+  if (activeKeyId) {
+    if (recKeyId && recKeyId !== String(activeKeyId)) {
+      return `${prefix}_key_mismatch`;
+    }
+    if (!recKeyId && activeKeyBoundAt !== null && verifiedAt !== null && verifiedAt < activeKeyBoundAt) {
+      return `${prefix}_stale_for_active_key`;
+    }
+  }
+  if (activeEpoch !== null && activeEpoch !== undefined) {
+    if (recEpoch !== null && recEpoch !== Number(activeEpoch)) {
+      return `${prefix}_epoch_mismatch`;
+    }
+    if (recEpoch === null && activeEpochBoundAt !== null && verifiedAt !== null && verifiedAt < activeEpochBoundAt) {
+      return `${prefix}_stale_for_active_epoch`;
+    }
+  }
+  return null;
+}
+
+function evaluateMcpEvidence(rec, now, coreInstanceId, ttlMs, revoked, binding = null) {
+  if (revoked) {
+    return { valid: false, verifiedAt: null, expiresAt: null, protocolVersion: null, keyId: null, connectionEpoch: null, reasonCodes: ['key_revoked'] };
+  }
+  if (!rec) {
+    return { valid: false, verifiedAt: null, expiresAt: null, protocolVersion: null, keyId: null, connectionEpoch: null, reasonCodes: ['mcp_evidence_missing'] };
+  }
+  const recKeyId = rec.keyId || null;
+  const recEpoch = rec.connectionEpoch ?? null;
+  if (rec.invalidated === true) {
+    return { valid: false, verifiedAt: toTimestampMs(rec.verifiedAt), expiresAt: null, protocolVersion: rec.protocolVersion || null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: [rec.invalidatedReason || 'mcp_invalidated'] };
+  }
+  if (rec.coreInstanceId && coreInstanceId && String(rec.coreInstanceId) !== String(coreInstanceId)) {
+    return { valid: false, verifiedAt: null, expiresAt: null, protocolVersion: rec.protocolVersion || null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['mcp_core_mismatch'] };
+  }
+  // 严格拒绝假绿：必须同时完成受支持版本的 initialize + tools/list + 带一次性挑战的只读 tools/call
+  const initOk = rec.initializeOk === true;
+  const listOk = rec.toolsListOk === true;
+  const challengeOk = rec.challengeCallOk === true;
+  if (!initOk || !listOk || !challengeOk) {
+    const reasons = [];
+    if (!initOk) reasons.push('mcp_initialize_unverified');
+    if (!listOk) reasons.push('mcp_tools_list_unverified');
+    if (!challengeOk) reasons.push('mcp_challenge_call_unverified');
+    return {
+      valid: false,
+      verifiedAt: toTimestampMs(rec.verifiedAt),
+      expiresAt: null,
+      protocolVersion: rec.protocolVersion || null,
+      keyId: recKeyId,
+      connectionEpoch: recEpoch,
+      reasonCodes: reasons,
+    };
+  }
+  const verifiedAt = toTimestampMs(rec.verifiedAt);
+  if (verifiedAt === null) {
+    return { valid: false, verifiedAt: null, expiresAt: null, protocolVersion: rec.protocolVersion || null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['mcp_timestamp_missing'] };
+  }
+  const expiresAt = verifiedAt + ttlMs;
+  if (now > expiresAt) {
+    return { valid: false, verifiedAt, expiresAt, protocolVersion: rec.protocolVersion || null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['mcp_evidence_expired'] };
+  }
+  const bindErr = checkActiveBinding(rec, verifiedAt, 'mcp', binding);
+  if (bindErr) {
+    return { valid: false, verifiedAt, expiresAt, protocolVersion: rec.protocolVersion || null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: [bindErr] };
+  }
+  return {
+    valid: true,
+    verifiedAt,
+    expiresAt,
+    protocolVersion: rec.protocolVersion || null,
+    keyId: recKeyId,
+    connectionEpoch: recEpoch,
+    reasonCodes: [],
+  };
+}
+
+function evaluateControlEvidence(rec, now, coreInstanceId, staleMs, revoked, binding = null) {
+  if (revoked) {
+    return { valid: false, protocolVersion: null, connectionEpoch: null, keyId: null, lastHeartbeatAt: null, leaseExpiresAt: null, reasonCodes: ['key_revoked'] };
+  }
+  if (!rec) {
+    return { valid: false, protocolVersion: null, connectionEpoch: null, keyId: null, lastHeartbeatAt: null, leaseExpiresAt: null, reasonCodes: ['control_disconnected'] };
+  }
+  const recKeyId = rec.keyId || null;
+  if (rec.protocolVersion !== 'control-v2') {
+    return {
+      valid: false,
+      protocolVersion: rec.protocolVersion || 'legacy',
+      connectionEpoch: rec.connectionEpoch ?? null,
+      keyId: recKeyId,
+      lastHeartbeatAt: toTimestampMs(rec.lastAppHeartbeatAt ?? rec.lastHeartbeatAt),
+      leaseExpiresAt: toTimestampMs(rec.leaseExpiresAt),
+      reasonCodes: ['control_legacy_unverified'],
+    };
+  }
+  if (rec.coreInstanceId && coreInstanceId && String(rec.coreInstanceId) !== String(coreInstanceId)) {
+    return {
+      valid: false,
+      protocolVersion: rec.protocolVersion,
+      connectionEpoch: rec.connectionEpoch ?? null,
+      keyId: recKeyId,
+      lastHeartbeatAt: toTimestampMs(rec.lastAppHeartbeatAt ?? rec.lastHeartbeatAt),
+      leaseExpiresAt: toTimestampMs(rec.leaseExpiresAt),
+      reasonCodes: ['control_core_mismatch'],
+    };
+  }
+  if (rec.verifiedControl !== true) {
+    return {
+      valid: false,
+      protocolVersion: rec.protocolVersion,
+      connectionEpoch: rec.connectionEpoch ?? null,
+      keyId: recKeyId,
+      lastHeartbeatAt: toTimestampMs(rec.lastAppHeartbeatAt ?? rec.lastHeartbeatAt),
+      leaseExpiresAt: toTimestampMs(rec.leaseExpiresAt),
+      reasonCodes: ['control_unauthenticated'],
+    };
+  }
+  const authAt = toTimestampMs(rec.authenticatedAt);
+  if (binding && binding.activeKeyId) {
+    if (!recKeyId) {
+      return {
+        valid: false,
+        protocolVersion: rec.protocolVersion,
+        connectionEpoch: rec.connectionEpoch ?? null,
+        keyId: null,
+        lastHeartbeatAt: toTimestampMs(rec.lastAppHeartbeatAt ?? rec.lastHeartbeatAt),
+        leaseExpiresAt: toTimestampMs(rec.leaseExpiresAt),
+        authenticatedAt: authAt,
+        reasonCodes: ['control_key_missing'],
+      };
+    }
+    if (String(recKeyId) !== String(binding.activeKeyId)) {
+      return {
+        valid: false,
+        protocolVersion: rec.protocolVersion,
+        connectionEpoch: rec.connectionEpoch ?? null,
+        keyId: recKeyId,
+        lastHeartbeatAt: toTimestampMs(rec.lastAppHeartbeatAt ?? rec.lastHeartbeatAt),
+        leaseExpiresAt: toTimestampMs(rec.leaseExpiresAt),
+        authenticatedAt: authAt,
+        reasonCodes: ['control_key_mismatch'],
+      };
+    }
+    if (binding.keyRotatedAt !== null && authAt !== null && authAt < binding.keyRotatedAt) {
+      return {
+        valid: false,
+        protocolVersion: rec.protocolVersion,
+        connectionEpoch: rec.connectionEpoch ?? null,
+        keyId: recKeyId,
+        lastHeartbeatAt: toTimestampMs(rec.lastAppHeartbeatAt ?? rec.lastHeartbeatAt),
+        leaseExpiresAt: toTimestampMs(rec.leaseExpiresAt),
+        authenticatedAt: authAt,
+        reasonCodes: ['control_stale_for_active_key'],
+      };
+    }
+  }
+  // P1-4：优先采信应用层心跳 lastAppHeartbeatAt，不将协议层 WS pong 当作控制租约
+  const lastHb = toTimestampMs(rec.lastAppHeartbeatAt ?? rec.lastHeartbeatAt ?? rec.authenticatedAt);
+  const leaseExp = toTimestampMs(rec.leaseExpiresAt) ?? (lastHb !== null ? lastHb + staleMs : null);
+  if (lastHb === null || (now - lastHb) > staleMs || (leaseExp !== null && now > leaseExp)) {
+    return {
+      valid: false,
+      protocolVersion: rec.protocolVersion,
+      connectionEpoch: rec.connectionEpoch ?? null,
+      keyId: recKeyId,
+      lastHeartbeatAt: lastHb,
+      leaseExpiresAt: leaseExp,
+      authenticatedAt: authAt,
+      reasonCodes: ['control_heartbeat_expired'],
+    };
+  }
+  return {
+    valid: true,
+    protocolVersion: rec.protocolVersion,
+    connectionEpoch: rec.connectionEpoch ?? null,
+    keyId: recKeyId,
+    lastHeartbeatAt: lastHb,
+    leaseExpiresAt: leaseExp,
+    authenticatedAt: authAt,
+    reasonCodes: [],
+  };
+}
+
+function evaluateEchoEvidence(rec, now, coreInstanceId, ttlMs, revoked, binding = null) {
+  if (revoked) {
+    return { valid: false, verifiedAt: null, expiresAt: null, lastCommitFrameId: null, commitEpoch: null, keyId: null, connectionEpoch: null, reasonCodes: ['key_revoked'] };
+  }
+  if (!rec) {
+    return { valid: false, verifiedAt: null, expiresAt: null, lastCommitFrameId: null, commitEpoch: null, keyId: null, connectionEpoch: null, reasonCodes: ['echo_evidence_missing'] };
+  }
+  const recKeyId = rec.keyId || null;
+  const recEpoch = rec.connectionEpoch ?? null;
+  if (rec.invalidated === true) {
+    return { valid: false, verifiedAt: toTimestampMs(rec.verifiedAt), expiresAt: null, lastCommitFrameId: rec.lastCommitFrameId || null, commitEpoch: rec.commitEpoch ?? null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: [rec.invalidatedReason || 'echo_invalidated'] };
+  }
+  if (rec.coreInstanceId && coreInstanceId && String(rec.coreInstanceId) !== String(coreInstanceId)) {
+    return { valid: false, verifiedAt: null, expiresAt: null, lastCommitFrameId: rec.lastCommitFrameId || null, commitEpoch: rec.commitEpoch ?? null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['echo_core_mismatch'] };
+  }
+  if (rec.sameEchoDb === false) {
+    return { valid: false, verifiedAt: null, expiresAt: null, lastCommitFrameId: rec.lastCommitFrameId || null, commitEpoch: rec.commitEpoch ?? null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['echo_db_mismatch'] };
+  }
+  const hasCommit = Boolean(rec.lastCommitFrameId) || (Number(rec.committedFrames) > 0);
+  if (!hasCommit) {
+    return { valid: false, verifiedAt: null, expiresAt: null, lastCommitFrameId: null, commitEpoch: rec.commitEpoch ?? null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['echo_no_committed_frame'] };
+  }
+  const commitVerifiedAt = toTimestampMs(rec.lastCommitVerifiedAt ?? rec.verifiedAt ?? rec.lastCommitAt);
+  const workerHbAt = toTimestampMs(rec.workerHeartbeatAt);
+  // 支持无新聊天时通过「前次合格提交回查 + Worker 新鲜心跳」续期
+  const effectiveAt = (commitVerifiedAt !== null && workerHbAt !== null)
+    ? Math.min(Math.max(commitVerifiedAt, workerHbAt), Math.min(commitVerifiedAt, workerHbAt) + ttlMs)
+    : commitVerifiedAt;
+  if (effectiveAt === null) {
+    return { valid: false, verifiedAt: null, expiresAt: null, lastCommitFrameId: rec.lastCommitFrameId || null, commitEpoch: rec.commitEpoch ?? null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['echo_timestamp_missing'] };
+  }
+  const expiresAt = effectiveAt + ttlMs;
+  if (now > expiresAt) {
+    return { valid: false, verifiedAt: effectiveAt, expiresAt, lastCommitFrameId: rec.lastCommitFrameId || null, commitEpoch: rec.commitEpoch ?? null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: ['echo_evidence_expired'] };
+  }
+  const bindErr = checkActiveBinding(rec, effectiveAt, 'echo', binding);
+  if (bindErr) {
+    return { valid: false, verifiedAt: effectiveAt, expiresAt, lastCommitFrameId: rec.lastCommitFrameId || null, commitEpoch: rec.commitEpoch ?? null, keyId: recKeyId, connectionEpoch: recEpoch, reasonCodes: [bindErr] };
+  }
+  return {
+    valid: true,
+    verifiedAt: effectiveAt,
+    expiresAt,
+    lastCommitFrameId: rec.lastCommitFrameId || null,
+    commitEpoch: rec.commitEpoch ?? null,
+    keyId: recKeyId,
+    connectionEpoch: recEpoch,
+    committedFrames: Number.isFinite(Number(rec.committedFrames)) ? Number(rec.committedFrames) : 1,
+    reasonCodes: [],
+  };
+}
+
+function evaluateVerificationEvidence(rec, now, coreInstanceId, revoked, binding = null) {
+  const emptyCap = (reason) => ({ valid: false, verifiedAt: null, reasonCodes: [reason] });
+  if (revoked) {
+    return {
+      isolatedDraft: emptyCap('key_revoked'),
+      scopedExecute: emptyCap('key_revoked'),
+      targetedCancel: emptyCap('key_revoked'),
+      receiptVerified: emptyCap('key_revoked'),
+    };
+  }
+  if (!rec) {
+    return {
+      isolatedDraft: emptyCap('isolated_draft_unverified'),
+      scopedExecute: emptyCap('scoped_execute_unverified'),
+      targetedCancel: emptyCap('targeted_cancel_unverified'),
+      receiptVerified: emptyCap('receipt_loop_unverified'),
+    };
+  }
+  if (rec.coreInstanceId && coreInstanceId && String(rec.coreInstanceId) !== String(coreInstanceId)) {
+    return {
+      isolatedDraft: emptyCap('verification_core_mismatch'),
+      scopedExecute: emptyCap('verification_core_mismatch'),
+      targetedCancel: emptyCap('verification_core_mismatch'),
+      receiptVerified: emptyCap('verification_core_mismatch'),
+    };
+  }
+  const topBindErr = binding ? (
+    (binding.activeKeyId && rec.keyId && String(rec.keyId) !== String(binding.activeKeyId) ? 'verification_key_mismatch' : null)
+    || (binding.activeEpoch != null && rec.connectionEpoch != null && Number(rec.connectionEpoch) !== Number(binding.activeEpoch) ? 'verification_epoch_mismatch' : null)
+  ) : null;
+  if (topBindErr) {
+    return {
+      isolatedDraft: emptyCap(topBindErr),
+      scopedExecute: emptyCap(topBindErr),
+      targetedCancel: emptyCap(topBindErr),
+      receiptVerified: emptyCap(topBindErr),
+    };
+  }
+
+  const evalStep = (step, missingReason) => {
+    if (!step || step.passed !== true || step.invalidated === true) {
+      return emptyCap((step && step.reason) || missingReason);
+    }
+    const exp = toTimestampMs(step.expiresAt);
+    if (exp !== null && now > exp) {
+      return emptyCap(missingReason + '_expired');
+    }
+    const stepVerifiedAt = toTimestampMs(step.verifiedAt) || now;
+    if (binding && binding.keyRotatedAt !== null && stepVerifiedAt < binding.keyRotatedAt) {
+      return emptyCap(missingReason + '_stale_for_active_key');
+    }
+    return {
+      valid: true,
+      verifiedAt: stepVerifiedAt,
+      expiresAt: exp,
+      reasonCodes: [],
+    };
+  };
+
+  const receipt = rec.receiptVerified || rec.receipt || null;
+  let receiptEval;
+  if (!receipt || receipt.passed !== true || receipt.invalidated === true) {
+    receiptEval = emptyCap((receipt && receipt.reason) || 'receipt_loop_unverified');
+  } else {
+    const exp = toTimestampMs(receipt.expiresAt);
+    const receiptVerifiedAt = toTimestampMs(receipt.verifiedAt) || now;
+    const exact9 = receipt.receiptBytes === 9
+      && receipt.receiptExact === true
+      && receipt.hasBom !== true
+      && receipt.hasNewline !== true
+      && receipt.extraArtifacts !== true;
+    if (exp !== null && now > exp) {
+      receiptEval = emptyCap('receipt_loop_expired');
+    } else if (binding && binding.keyRotatedAt !== null && receiptVerifiedAt < binding.keyRotatedAt) {
+      receiptEval = emptyCap('receipt_loop_stale_for_active_key');
+    } else if (!exact9) {
+      receiptEval = emptyCap('receipt_format_invalid');
+    } else {
+      receiptEval = {
+        valid: true,
+        verifiedAt: receiptVerifiedAt,
+        expiresAt: exp,
+        approvalId: receipt.approvalId || null,
+        revisionHash: receipt.revisionHash || null,
+        runId: receipt.runId || null,
+        fileDigest: receipt.fileDigest || null,
+        reasonCodes: [],
+      };
+    }
+  }
+
+  return {
+    isolatedDraft: evalStep(rec.isolatedDraft, 'isolated_draft_unverified'),
+    scopedExecute: evalStep(rec.scopedExecute, 'scoped_execute_unverified'),
+    targetedCancel: evalStep(rec.targetedCancel, 'targeted_cancel_unverified'),
+    receiptVerified: receiptEval,
+  };
+}
+
+/**
+ * Wave 7 新版七项总览与四态诚实证据视图（GET /api/harnesses?apiVersion=2）。
+ *
+ * 铁律：
+ *   · 区分 primary (5) 与 legacy (2)；
+ *   · 严格按 (coreInstanceId, platformId, hostInstanceId, protocolVersion, connectionEpoch) 关联单实例证据；
+ *   · 绝不把多个实例的证据拼成绿灯，绝不把 auth.json 或配置文件存在当作 mcp_only / full_linked；
+ *   · 心跳 45s、MCP 10min、ECHO 15min 过期即降级，断线/吊销即时废止。
+ */
+export function getHarnessesOverviewV2(opts = {}) {
+  const o = opts || {};
+  const cfg = o.config || {};
+  const now = Number.isFinite(Number(o.now)) ? Number(o.now) : Date.now();
+  const port = Number(o.port || cfg.port) || 7310;
+  const host = String(o.host || cfg.host || '127.0.0.1');
+  const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  const baseUrl = `http://${displayHost}:${port}`;
+  const mcpPath = o.mcpPath || '/mcp';
+  const controlUrl = `ws://${displayHost}:${port}/control`;
+  const homeDir = o.homeDir || os.homedir();
+  const env = o.env || process.env;
+  const workspaceDir = o.workspaceDir || cfg.workspace || null;
+  const coreInstanceId = String(
+    o.coreInstanceId
+    || (o.controlHub && o.controlHub.coreInstanceId)
+    || cfg.coreInstanceId
+    || 'core-local',
+  );
+
+  const controlStaleMs = Number.isFinite(Number(o.controlStaleMs)) ? Number(o.controlStaleMs) : EVIDENCE_TTLS_MS.CONTROL_STALE_MS;
+  const mcpTtlMs = Number.isFinite(Number(o.mcpTtlMs)) ? Number(o.mcpTtlMs) : EVIDENCE_TTLS_MS.MCP_MS;
+  const echoTtlMs = Number.isFinite(Number(o.echoTtlMs)) ? Number(o.echoTtlMs) : EVIDENCE_TTLS_MS.ECHO_MS;
+
+  // 收集各维度原始证据，并严格按 (platformId, hostInstanceId) 分桶
+  const rawControl = [];
+  try {
+    if (o.controlHub && typeof o.controlHub.getVerifiedInstances === 'function') {
+      rawControl.push(...o.controlHub.getVerifiedInstances({ now }));
+    } else if (o.controlHub && typeof o.controlHub.snapshot === 'function') {
+      rawControl.push(...(o.controlHub.snapshot() || []));
+    }
+  } catch {}
+  if (Array.isArray(o.controlEvidence)) rawControl.push(...o.controlEvidence);
+
+  const rawPairing = [
+    ...readRecordsFromStore(o.pairingStore, { now }),
+    ...readRecordsFromStore(o.pairingRecords, { now }),
+  ];
+  const rawMcp = [
+    ...readRecordsFromStore(o.mcpEvidenceProvider, { now }),
+    ...readRecordsFromStore(o.mcpEvidence, { now }),
+  ];
+  const rawEcho = [
+    ...readRecordsFromStore(o.echoEvidenceProvider, { now }),
+    ...readRecordsFromStore(o.echoEvidence, { now }),
+  ];
+  const rawVerif = [
+    ...readRecordsFromStore(o.verificationStore, { now }),
+    ...readRecordsFromStore(o.verificationRecords, { now }),
+  ];
+  const registeredGeneric = extractRegisteredGenericClients(o);
+
+  const byPlatform = new Map();
+  for (const id of ALL_HARNESS_IDS) byPlatform.set(id, new Map());
+
+  const ensureBucket = (platformRaw, hostInstanceIdRaw) => {
+    const plat = normalizeHarnessId(platformRaw);
+    const hid = String(hostInstanceIdRaw || '').trim();
+    if (!plat || !hid) return null;
+    const platMap = byPlatform.get(plat);
+    if (!platMap.has(hid)) {
+      platMap.set(hid, {
+        platformId: plat,
+        hostInstanceId: hid,
+        variant: null,
+        protocolVersion: null,
+        connectionEpoch: null,
+        control: null,
+        pairing: null,
+        mcp: null,
+        echo: null,
+        verification: null,
+        registered: false,
+      });
+    }
+    return platMap.get(hid);
+  };
+
+  for (const c of registeredGeneric) {
+    const b = ensureBucket('generic-mcp', c.hostInstanceId);
+    if (b) b.registered = true;
+  }
+
+  for (const r of rawControl) {
+    if (!r || typeof r !== 'object') continue;
+    const plat = normalizeHarnessId(r.platformId || r.host);
+    const hid = r.hostInstanceId || (r.protocolVersion === 'legacy' ? null : r.id);
+    if (!plat || !hid) continue;
+    const b = ensureBucket(plat, hid);
+    if (!b) continue;
+    // 同一 hostInstanceId 若有更新代次连接，取最新 connectionEpoch
+    if (!b.control || Number(r.connectionEpoch || 0) >= Number(b.control.connectionEpoch || 0)) {
+      b.control = r;
+      b.protocolVersion = r.protocolVersion || b.protocolVersion;
+      b.connectionEpoch = r.connectionEpoch ?? b.connectionEpoch;
+      if (r.meta && r.meta.variant) b.variant = String(r.meta.variant);
+    }
+  }
+
+  for (const r of rawPairing) {
+    if (!r || typeof r !== 'object') continue;
+    const b = ensureBucket(r.platformId || r.harnessId || r.host, r.hostInstanceId || r.instanceId);
+    if (!b) continue;
+    const prev = b.pairing;
+    if (!prev) {
+      b.pairing = r;
+    } else {
+      const prevRevoked = prev.revoked === true || prev.status === 'revoked';
+      const nextRevoked = r.revoked === true || r.status === 'revoked';
+      const prevTs = toTimestampMs(prev.rotatedAt ?? prev.revokedAt ?? prev.verifiedAt ?? prev.confirmedAt) || 0;
+      const nextTs = toTimestampMs(r.rotatedAt ?? r.revokedAt ?? r.verifiedAt ?? r.confirmedAt) || 0;
+      const sameKey = prev.keyId && r.keyId && String(prev.keyId) === String(r.keyId);
+      if (sameKey && nextRevoked) {
+        b.pairing = r;
+      } else if (!nextRevoked && prevRevoked && nextTs >= prevTs) {
+        // 轮换后的新活跃密钥取代已吊销的旧密钥
+        b.pairing = r;
+      } else if (nextTs >= prevTs) {
+        b.pairing = r;
+      }
+    }
+    if (r.variant) b.variant = String(r.variant);
+  }
+
+  for (const r of rawMcp) {
+    if (!r || typeof r !== 'object') continue;
+    const b = ensureBucket(r.platformId || r.harnessId || r.host, r.hostInstanceId || r.instanceId);
+    if (!b) continue;
+    const prevT = toTimestampMs(b.mcp && b.mcp.verifiedAt) || 0;
+    const nextT = toTimestampMs(r.verifiedAt) || 0;
+    if (!b.mcp || nextT >= prevT) {
+      b.mcp = r;
+      if (!b.protocolVersion && r.protocolVersion) b.protocolVersion = r.protocolVersion;
+      if (r.variant) b.variant = String(r.variant);
+    }
+  }
+
+  for (const r of rawEcho) {
+    if (!r || typeof r !== 'object') continue;
+    const b = ensureBucket(r.platformId || r.harnessId || r.host, r.hostInstanceId || r.instanceId);
+    if (!b) continue;
+    const prevT = toTimestampMs(b.echo && (b.echo.lastCommitVerifiedAt || b.echo.verifiedAt)) || 0;
+    const nextT = toTimestampMs(r.lastCommitVerifiedAt || r.verifiedAt) || 0;
+    if (!b.echo || nextT >= prevT) {
+      b.echo = r;
+      if (r.variant) b.variant = String(r.variant);
+    }
+  }
+
+  for (const r of rawVerif) {
+    if (!r || typeof r !== 'object') continue;
+    const b = ensureBucket(r.platformId || r.harnessId || r.host, r.hostInstanceId || r.instanceId);
+    if (!b) continue;
+    b.verification = r;
+  }
+
+  const buildProjection = (harnessId, tier) => {
+    const h = ALL_HARNESS_REGISTRY[harnessId];
+    const detection = detectHarnessV2(harnessId, {
+      homeDir,
+      env,
+      config: cfg,
+      workspaceDir,
+      registeredClients: o.registeredClients,
+      trustedBinDirs: o.trustedBinDirs,
+      desktopInstallPaths: o.desktopInstallPaths,
+    });
+    const mcpConfig = h.generateMcpConfig({
+      baseUrl,
+      mcpPath,
+      dataDir: cfg.dataDir ? redactHome(cfg.dataDir, homeDir) : 'data',
+    });
+
+    const instanceBuckets = [...byPlatform.get(harnessId).values()];
+    const instances = instanceBuckets.map((b) => {
+      const pairing = evaluatePairingEvidence(b.pairing, now, coreInstanceId);
+      const isRevoked = pairing.revoked === true;
+      const control = evaluateControlEvidence(b.control, now, coreInstanceId, controlStaleMs, isRevoked, {
+        activeKeyId: pairing.valid ? pairing.keyId : null,
+        keyRotatedAt: pairing.valid ? (pairing.rotatedAt ?? null) : null,
+      });
+      // P1-5：统一校验 MCP / ECHO / Verification 与当前活跃 keyId 和 connectionEpoch 的绑定，
+      // 防止重连新 epoch 或轮换新 keyId 后把旧 epoch / 旧 key 的缓存证据拼成 full_linked。
+      const activeBinding = {
+        activeKeyId: (pairing.valid && pairing.keyId) || (control.valid && control.keyId) || null,
+        activeKeyBoundAt: pairing.valid ? (pairing.rotatedAt ?? pairing.boundAt ?? null) : null,
+        keyRotatedAt: pairing.valid ? (pairing.rotatedAt ?? null) : null,
+        activeEpoch: (control.valid && control.connectionEpoch != null) ? Number(control.connectionEpoch) : null,
+        activeEpochBoundAt: control.valid ? (control.authenticatedAt ?? null) : null,
+      };
+      const mcp = evaluateMcpEvidence(b.mcp, now, coreInstanceId, mcpTtlMs, isRevoked, activeBinding);
+      const echo = evaluateEchoEvidence(b.echo, now, coreInstanceId, echoTtlMs, isRevoked, activeBinding);
+      const verif = evaluateVerificationEvidence(b.verification, now, coreInstanceId, isRevoked, activeBinding);
+
+      // P1-5 Round 2 严格绑定门禁：进入 full_linked 必须满足：
+      //   1) pairing 活跃 keyId === control 鉴权 keyId，且 control 具备有效 connectionEpoch；
+      //   2) MCP 与 ECHO 均显式携带 keyId === activeKeyId 且 connectionEpoch === activeEpoch
+      //      （绝不允许缺失 keyId 或缺失 connectionEpoch 仅靠时间戳蒙混进入 full_linked）。
+      const bindingReasons = [];
+      const activeKeyId = (pairing.valid && pairing.keyId) ? String(pairing.keyId) : null;
+      const activeEpoch = (control.valid && control.connectionEpoch != null && Number.isInteger(Number(control.connectionEpoch)))
+        ? Number(control.connectionEpoch)
+        : null;
+      const pairingEpoch = (b.pairing && b.pairing.connectionEpoch !== null && b.pairing.connectionEpoch !== undefined && Number.isInteger(Number(b.pairing.connectionEpoch)))
+        ? Number(b.pairing.connectionEpoch)
+        : null;
+      const controlMatchesPairing = Boolean(
+        pairing.valid
+        && control.valid
+        && activeKeyId
+        && control.keyId
+        && String(control.keyId) === activeKeyId
+        && activeEpoch !== null
+        && pairingEpoch !== null
+        && pairingEpoch === activeEpoch,
+      );
+      if (pairing.valid && control.valid && !controlMatchesPairing) {
+        bindingReasons.push(pairingEpoch === null ? 'pairing_epoch_binding_missing' : 'pairing_control_binding_mismatch');
+      }
+
+      const mcpKeyId = mcp.keyId != null ? String(mcp.keyId).trim() : '';
+      const mcpEpoch = (mcp.connectionEpoch !== null && mcp.connectionEpoch !== undefined)
+        ? Number(mcp.connectionEpoch)
+        : null;
+      const echoKeyId = echo.keyId != null ? String(echo.keyId).trim() : '';
+      const echoEpoch = (echo.connectionEpoch !== null && echo.connectionEpoch !== undefined)
+        ? Number(echo.connectionEpoch)
+        : null;
+
+      let mcpExplicitlyBound = false;
+      let echoExplicitlyBound = false;
+      if (controlMatchesPairing) {
+        if (mcp.valid) {
+          if (!mcpKeyId) bindingReasons.push('mcp_key_binding_missing');
+          else if (mcpKeyId !== activeKeyId) bindingReasons.push('mcp_key_mismatch');
+          if (mcpEpoch === null || !Number.isInteger(mcpEpoch)) bindingReasons.push('mcp_epoch_binding_missing');
+          else if (mcpEpoch !== activeEpoch) bindingReasons.push('mcp_epoch_mismatch');
+          mcpExplicitlyBound = (mcpKeyId === activeKeyId) && (mcpEpoch === activeEpoch);
+        }
+        if (echo.valid) {
+          if (!echoKeyId) bindingReasons.push('echo_key_binding_missing');
+          else if (echoKeyId !== activeKeyId) bindingReasons.push('echo_key_mismatch');
+          if (echoEpoch === null || !Number.isInteger(echoEpoch)) bindingReasons.push('echo_epoch_binding_missing');
+          else if (echoEpoch !== activeEpoch) bindingReasons.push('echo_epoch_mismatch');
+          echoExplicitlyBound = (echoKeyId === activeKeyId) && (echoEpoch === activeEpoch);
+        }
+      }
+
+      const allFourValid = Boolean(
+        controlMatchesPairing
+        && mcp.valid
+        && echo.valid
+        && mcpExplicitlyBound
+        && echoExplicitlyBound,
+      );
+      let linkState;
+      if (allFourValid) {
+        linkState = LINK_STATES.FULL_LINKED;
+      } else if (mcp.valid) {
+        linkState = LINK_STATES.MCP_ONLY;
+      } else if (detection.installed || b.registered || pairing.status === 'active' || control.valid) {
+        linkState = LINK_STATES.INSTALLED_UNLINKED;
+      } else {
+        linkState = LINK_STATES.NOT_INSTALLED;
+      }
+
+      const reasonCodes = [
+        ...pairing.reasonCodes,
+        ...mcp.reasonCodes,
+        ...control.reasonCodes,
+        ...echo.reasonCodes,
+        ...bindingReasons,
+      ];
+
+      const verifiedCapabilities = {
+        mcp: mcp.valid,
+        control: control.valid,
+        echo: echo.valid,
+        pairing: pairing.valid,
+        isolatedDraft: verif.isolatedDraft.valid,
+        scopedExecute: verif.scopedExecute.valid,
+        targetedCancel: verif.targetedCancel.valid,
+        receiptVerified: verif.receiptVerified.valid,
+        taskExecutionReady: Boolean(
+          allFourValid
+          && verif.isolatedDraft.valid
+          && verif.scopedExecute.valid
+          && verif.targetedCancel.valid
+          && verif.receiptVerified.valid,
+        ),
+      };
+
+      return {
+        coreInstanceId,
+        platformId: harnessId,
+        hostInstanceId: b.hostInstanceId,
+        variant: b.variant || (detection.variants.length === 1 ? detection.variants[0] : null),
+        protocolVersion: control.protocolVersion || mcp.protocolVersion || b.protocolVersion || null,
+        connectionEpoch: control.connectionEpoch ?? b.connectionEpoch ?? null,
+        keyId: pairing.keyId || (b.control && b.control.keyId) || null,
+        linkState,
+        evidence: {
+          mcp,
+          control,
+          echo,
+          pairing,
+          isolatedDraft: verif.isolatedDraft,
+          scopedExecute: verif.scopedExecute,
+          targetedCancel: verif.targetedCancel,
+          receiptVerified: verif.receiptVerified,
+        },
+        verifiedCapabilities,
+        reasonCodes: [...new Set(reasonCodes)],
+      };
+    });
+
+    // 平台级状态：严格取单个实例能达到的最高档，绝不把多个实例的证据拼成绿灯！
+    let bestInstance = null;
+    for (const inst of instances) {
+      if (!bestInstance || LINK_STATE_RANK[inst.linkState] > LINK_STATE_RANK[bestInstance.linkState]) {
+        bestInstance = inst;
+      }
+    }
+
+    const linkState = bestInstance
+      ? bestInstance.linkState
+      : (detection.installed ? LINK_STATES.INSTALLED_UNLINKED : LINK_STATES.NOT_INSTALLED);
+
+    const platformReasonCodes = bestInstance
+      ? bestInstance.reasonCodes.slice()
+      : [...detection.reasonCodes, ...(detection.installed ? ['mcp_evidence_missing'] : [])];
+
+    const verifiedCapabilities = bestInstance
+      ? { ...bestInstance.verifiedCapabilities }
+      : {
+        mcp: false,
+        control: false,
+        echo: false,
+        pairing: false,
+        isolatedDraft: false,
+        scopedExecute: false,
+        targetedCancel: false,
+        receiptVerified: false,
+        taskExecutionReady: false,
+      };
+
+    return {
+      platformId: harnessId,
+      id: harnessId,
+      tier,
+      name: h.name,
+      vendor: h.vendor,
+      description: h.description,
+      installed: detection.installed || Boolean(bestInstance && bestInstance.linkState !== LINK_STATES.NOT_INSTALLED),
+      linkState,
+      detection: {
+        installed: detection.installed,
+        redactedPaths: detection.redactedPaths,
+        evidence: detection.evidence,
+        locationHints: detection.locationHints,
+        variants: detection.variants,
+        residualOnly: detection.residualOnly,
+      },
+      instances,
+      evidence: bestInstance ? bestInstance.evidence : null,
+      verifiedCapabilities,
+      declaredCapabilities: { ...h.capabilities },
+      requirements: {
+        mcp: 'Host-initiated initialize -> tools/list -> read-only tools/call with nonce challenge',
+        control: 'control-v2 Ed25519 challenge-response with 15s heartbeat / 45s lease',
+        echo: 'Idempotent commit receipt verifiable in unified ECHO database',
+        pairing: 'Active Ed25519 public key with proof of possession',
+        execution: 'Isolated draft + scoped execute + targeted cancel + 9-byte BRIDGE_OK receipt.txt verification',
+      },
+      reasonCodes: [...new Set(platformReasonCodes)],
+      mcpConfig,
+      onboardingPromptEndpoint: `${baseUrl}/api/harnesses/${harnessId}/onboarding-prompt`,
+    };
+  };
+
+  const primary = PRIMARY_HARNESS_IDS.map((id) => buildProjection(id, 'primary'));
+  const legacy = LEGACY_HARNESS_IDS.map((id) => buildProjection(id, 'legacy'));
+  const harnesses = [...primary, ...legacy];
+
+  const byLinkState = {
+    [LINK_STATES.NOT_INSTALLED]: 0,
+    [LINK_STATES.INSTALLED_UNLINKED]: 0,
+    [LINK_STATES.MCP_ONLY]: 0,
+    [LINK_STATES.FULL_LINKED]: 0,
+  };
+  for (const item of harnesses) {
+    byLinkState[item.linkState] = (byLinkState[item.linkState] || 0) + 1;
+  }
+
+  return {
+    ok: true,
+    apiVersion: 2,
+    coreInstanceId,
+    generatedAt: new Date(now).toISOString(),
+    endpoint: { baseUrl, mcpUrl: baseUrl + mcpPath, controlUrl },
+    ttlsMs: {
+      controlHeartbeatMs: EVIDENCE_TTLS_MS.CONTROL_HEARTBEAT_MS,
+      controlStaleMs,
+      mcpMs: mcpTtlMs,
+      echoMs: echoTtlMs,
+    },
+    summary: {
+      total: harnesses.length,
+      primaryCount: primary.length,
+      legacyCount: legacy.length,
+      byLinkState,
+    },
+    primary,
+    legacy,
+    harnesses,
+  };
+}
+
 /**
  * 供 GET /api/harnesses 直接调用的五平台总览（全程只读、零隐私泄漏）。
+ * 当传入 apiVersion: 2 时返回 Wave 7 七项总览与四态诚实证据视图。
  *
  * @param {{
- *   controlHub?: { snapshot?: () => any[] },
+ *   apiVersion?: number,
+ *   controlHub?: { snapshot?: () => any[], getVerifiedInstances?: (opts?: object) => any[] },
  *   config?: object,
  *   port?: number,
  *   host?: string,
@@ -1069,6 +2472,9 @@ function matchLiveConnections(harnessId, liveHosts) {
  */
 export function getHarnessesOverview(opts = {}) {
   const o = opts || {};
+  if (Number(o.apiVersion) === 2) {
+    return getHarnessesOverviewV2(o);
+  }
   const cfg = o.config || {};
   const port = Number(o.port || cfg.port) || 7310;
   const host = String(o.host || cfg.host || '127.0.0.1');

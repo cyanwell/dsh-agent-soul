@@ -459,6 +459,9 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/dev-account/developer-mode': '切换本机开发者模式状态',
   'POST /api/dev-account/submissions/preflight': '执行本地隐私预检并生成规范化 Manifest',
   'POST /api/dev-account/submissions': '通过 agentsoul.ink 代理提交产物并创建审核 PR',
+  // ★ v4.0 Wave 7：多宿主配对与跨宿主协调作业写面（精确路径）
+  'POST /api/federation/jobs': '创建 Wave 7 跨宿主隔离草稿与受控执行协调作业',
+  'POST /api/federation/coordination/pause': '切换 Wave 7 跨宿主协调紧急暂停 / 恢复状态（落盘 drafts.paused，恢复不自动重放）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -572,6 +575,31 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/coding\/runs\/[^/]+\/abort$/,
     why: '级联中止工程运行任务',
   },
+  // ★ v4.0 Wave 7：宿主 Ed25519 配对、隔离 9 字节闭环验收与跨宿主作业审批/取消带路径参数写面
+  {
+    method: 'POST',
+    route: 'POST /api/harnesses/:id/pair',
+    pattern: /^\/api\/harnesses\/[^/]+\/pair$/,
+    why: 'Wave 7 宿主 Ed25519 公钥配对生命周期写面（begin / confirm / rotate / revoke）',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/harnesses/:id/verify-loop',
+    pattern: /^\/api\/harnesses\/[^/]+\/verify-loop$/,
+    why: '启动 Wave 7 隔离 9 字节 receipt.txt 闭环验收（一次性空工作区）',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/federation/jobs/:jobId/decision',
+    pattern: /^\/api\/federation\/jobs\/[^/]+\/decision$/,
+    why: '提交源宿主 Ed25519 签署的跨宿主作业审批/拒绝决策（原子消费单次 approvalId）',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/federation/jobs/:jobId/cancel',
+    pattern: /^\/api\/federation\/jobs\/[^/]+\/cancel$/,
+    why: '对指定跨宿主协调作业执行定点取消（绝不触碰活跃桌面聊天）',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -675,6 +703,11 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/dev-account/status',
   '/api/dev-account/me',
   '/api/dev-account/submissions',
+  // ★ v4.0 Wave 7：多宿主自接入提示词、闭环验收状态查询与跨宿主协调作业只读视图（0 写盘）
+  '/api/harnesses/:id/onboarding-prompt',
+  '/api/harnesses/:id/verify-loop/:vid',
+  '/api/federation/jobs',
+  '/api/federation/jobs/:jobId',
 ];
 
 /**

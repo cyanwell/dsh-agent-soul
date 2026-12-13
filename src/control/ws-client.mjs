@@ -48,6 +48,79 @@ import https from 'node:https'
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const MAX_FRAME = 8 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 15000
+const DEFAULT_HEARTBEAT_MS = 15000
+
+export const CONTROL_V2_SUBPROTOCOL = 'agent-soul.control.v2'
+export const CONTROL_V2_PROTOCOL_VERSION = 'control-v2'
+
+/**
+ * 构造 Core welcome 双向鉴权规范载荷（当客户端固定了 corePublicKey 时使用）。
+ */
+export function buildCoreWelcomePayload ({
+  coreInstanceId,
+  serverNonce,
+  clientNonce,
+  connectionEpoch,
+  protocolVersion = CONTROL_V2_PROTOCOL_VERSION,
+  hostInstanceId,
+  keyId,
+}) {
+  return JSON.stringify([
+    'core-welcome',
+    String(coreInstanceId || ''),
+    String(serverNonce || ''),
+    String(clientNonce || ''),
+    Number(connectionEpoch),
+    String(protocolVersion || ''),
+    String(hostInstanceId || ''),
+    String(keyId || ''),
+  ])
+}
+
+/**
+ * 校验服务端 welcome 帧上的 Ed25519 coreSignature。
+ */
+export function verifyCoreWelcomeSignature (params, signatureBase64, corePublicKeyInput) {
+  if (!signatureBase64 || typeof signatureBase64 !== 'string' || !corePublicKeyInput) return false
+  try {
+    const pubKey = typeof corePublicKeyInput === 'string'
+      ? crypto.createPublicKey(corePublicKeyInput)
+      : corePublicKeyInput
+    const payload = Buffer.from(buildCoreWelcomePayload(params), 'utf8')
+    const sig = Buffer.from(signatureBase64, 'base64')
+    if (sig.length === 0) return false
+    return crypto.verify(null, payload, pubKey, sig)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 构造并签署 Wave 7 control-v2 挑战响应（Ed25519，base64 输出）。
+ */
+export function signControlAuthChallenge ({
+  coreInstanceId,
+  serverNonce,
+  clientNonce,
+  connectionEpoch,
+  protocolVersion = CONTROL_V2_PROTOCOL_VERSION,
+  hostInstanceId,
+  keyId,
+}, privateKeyInput) {
+  const payload = JSON.stringify([
+    String(coreInstanceId || ''),
+    String(serverNonce || ''),
+    String(clientNonce || ''),
+    Number(connectionEpoch),
+    String(protocolVersion || ''),
+    String(hostInstanceId || ''),
+    String(keyId || ''),
+  ])
+  const privKey = typeof privateKeyInput === 'string'
+    ? crypto.createPrivateKey(privateKeyInput)
+    : privateKeyInput
+  return crypto.sign(null, Buffer.from(payload, 'utf8'), privKey).toString('base64')
+}
 
 /**
  * 回执里 hint 的取值 —— **封闭集合，不许长成自由文本**。
@@ -110,7 +183,7 @@ function encodeFrame (opcode, payload) {
  * 低层连接：只负责「握手 + 收发帧 + 掉线告诉我」。
  * 协议层（hello / 回执 / 重连）在下面的 connect() 里。
  */
-function open ({ url, handlers = {} }) {
+function open ({ url, subprotocol = null, handlers = {} }) {
   const u = new URL(url)
   if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw new Error('只支持 ws:// 或 wss://，收到：' + url)
   const mod = u.protocol === 'wss:' ? https : http
@@ -123,9 +196,11 @@ function open ({ url, handlers = {} }) {
   let fragOpcode = 0
   let fragChunks = []
   let upgraded = false
+  let negotiatedSubprotocol = null
 
   const api = {
     get open () { return !!socket && !closed && !socket.destroyed },
+    get subprotocol () { return negotiatedSubprotocol },
     sendRaw (opcode, data) { return frame(opcode, data) },
     sendJson (obj) { return frame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')) },
     ping () { return frame(0x9, Buffer.alloc(0)) },
@@ -205,17 +280,20 @@ function open ({ url, handlers = {} }) {
     }
   }
 
+  const reqHeaders = {
+    Connection: 'Upgrade',
+    Upgrade: 'websocket',
+    'Sec-WebSocket-Key': key,
+    'Sec-WebSocket-Version': '13',
+  }
+  if (subprotocol) reqHeaders['Sec-WebSocket-Protocol'] = String(subprotocol)
+
   const req = mod.request({
     host: u.hostname,
     port: u.port || (u.protocol === 'wss:' ? 443 : 80),
     path: (u.pathname || '/') + (u.search || ''),
     method: 'GET',
-    headers: {
-      Connection: 'Upgrade',
-      Upgrade: 'websocket',
-      'Sec-WebSocket-Key': key,
-      'Sec-WebSocket-Version': '13',
-    },
+    headers: reqHeaders,
   })
 
   req.on('upgrade', (res, sock, head) => {
@@ -228,9 +306,11 @@ function open ({ url, handlers = {} }) {
       finish('握手校验失败')
       return
     }
+    negotiatedSubprotocol = res.headers['sec-websocket-protocol']
+      ? String(res.headers['sec-websocket-protocol']).trim()
+      : null
     socket = sock
     try { socket.setNoDelay(true) } catch { /* 老平台没有 */ }
-    if (head && head.length) { buf = Buffer.concat([buf, head]); drain() }
     socket.on('data', (d) => { buf = Buffer.concat([buf, d]); drain() })
     // ★★ 三个事件全接 —— 少一个就会出现「看着连着、其实死了」
     socket.on('end', () => finish('对端关闭（FIN）'))
@@ -239,7 +319,9 @@ function open ({ url, handlers = {} }) {
       try { handlers.onerror && handlers.onerror(e) } catch { /* */ }
       finish('socket error：' + String((e && e.message) || e))
     })
-    try { handlers.onopen && handlers.onopen() } catch { /* */ }
+    // 先通知 onopen 标记已连接，再排空随 101 一起到达的 challenge 帧，避免竞态
+    try { handlers.onopen && handlers.onopen(negotiatedSubprotocol) } catch { /* */ }
+    if (head && head.length) { buf = Buffer.concat([buf, head]); drain() }
   })
 
   req.on('response', (res) => {
@@ -270,7 +352,7 @@ function fmtMs (ms) {
 }
 
 /**
- * 连一条控制通道，并把「重连 / 重发 hello / exec 回执」全包掉。
+ * 连一条控制通道，并把「重连 / 重发 hello / control-v2 Ed25519 挑战签名 / exec 回执」全包掉。
  * @param {object} options
  * @returns {object} client
  */
@@ -278,38 +360,63 @@ export function connect (options = {}) {
   const cfg = {
     url: 'ws://127.0.0.1:7310/control',
     host: 'unknown',
+    platformId: null,
+    hostInstanceId: null,
+    keyId: null,
+    privateKey: null,
+    corePublicKey: null,
+    protocolVersion: null,
+    expectedCoreInstanceId: null,
     caps: [],
+    capabilities: null,
     meta: {},
     onExec: null,
+    onRejectedExec: null,
     onWelcome: null,
-    onState: null,      // ★ 只是「我发了一条 state」的回显钩子；入站帧只有 welcome / exec 两种
+    onChallenge: null,
+    onAuthError: null,
+    onState: null,      // ★ 只是「我发了一条 state」的回显钩子
     onOpen: null,
     onClose: null,
     onError: null,
     log: (m) => console.log(m),
     warn: (m) => console.warn(m),
     pingMs: 25000,
+    heartbeatMs: DEFAULT_HEARTBEAT_MS,
     autoReconnect: true,
-    reconnect: { min: 1000, max: 30000, factor: 2 },
+    reconnect: { min: 1000, max: 30000, factor: 2, jitter: 0.2 },
     execTimeoutMs: DEFAULT_TIMEOUT_MS,
     ...options,
   }
-  const rc = { min: 1000, max: 30000, factor: 2, ...(cfg.reconnect || {}) }
+  const rc = { min: 1000, max: 30000, factor: 2, jitter: 0.2, ...(cfg.reconnect || {}) }
+
+  const hasV2Credentials = Boolean(cfg.privateKey && cfg.keyId && cfg.hostInstanceId)
+  const useV2 = cfg.protocolVersion === CONTROL_V2_PROTOCOL_VERSION
+    || (cfg.protocolVersion == null && hasV2Credentials)
 
   const st = {
     ws: null,
     connected: false,
     helloed: false,
+    authenticated: false,
     hostId: '',
+    coreInstanceId: '',
+    connectionEpoch: null,
+    pendingServerNonce: null,
+    pendingClientNonce: null,
+    pendingEpoch: null,
+    negotiatedSubprotocol: null,
     attempts: 0,
     delay: rc.min,
     downSince: 0,
     loggedCap: false,
     retryTimer: null,
     pingTimer: null,
+    heartbeatTimer: null,
     stopped: false,
     sent: 0,
     received: 0,
+    rejectedExecs: 0,
     lastError: null,
   }
 
@@ -331,19 +438,110 @@ export function connect (options = {}) {
   }
 
   // ── 回执：这一层保证「抛什么都有回执」 ──────────────────────────
-  function buildResult (id, ok, payload) {
-    if (ok) return { type: 'result', id, ok: true, data: payload === undefined ? null : payload }
+  function buildResult (id, ok, payload, cmd = null) {
+    const v2Fields = useV2 ? {
+      requestId: id,
+      hostInstanceId: String(cfg.hostInstanceId || ''),
+      connectionEpoch: st.connectionEpoch,
+      ...(cmd && cmd.action ? { action: String(cmd.action) } : {}),
+    } : {}
+    if (ok) return { type: 'result', id, ...v2Fields, ok: true, data: payload === undefined ? null : payload }
     const err = payload
     const msg = String((err && err.message) || err)
     const hint = err && typeof err === 'object' && HINT_SET.has(err.hint) ? err.hint : undefined
-    const out = { type: 'result', id, ok: false, error: msg }
+    const out = { type: 'result', id, ...v2Fields, ok: false, error: msg }
     if (hint) out.hint = hint // ★ 只有登记过的 hint 才发出去，不让它长成第二个 error
     return out
   }
 
-  function replyResult (id, ok, payload) {
+  function replyResult (id, ok, payload, cmd = null) {
     if (!id) { warn('收到一条没有 id 的 exec，无法回执（协议要求必须有 id）'); return false }
-    return send(buildResult(id, ok, payload))
+    return send(buildResult(id, ok, payload, cmd))
+  }
+
+  function stopHeartbeat () {
+    if (st.heartbeatTimer) { clearInterval(st.heartbeatTimer); st.heartbeatTimer = null }
+  }
+
+  function sendHeartbeat () {
+    if (!useV2 || !st.authenticated || !st.connected) return false
+    return send({
+      type: 'heartbeat',
+      protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+      hostInstanceId: String(cfg.hostInstanceId || ''),
+      connectionEpoch: st.connectionEpoch,
+      ts: Date.now(),
+    })
+  }
+
+  function startHeartbeat () {
+    stopHeartbeat()
+    if (!useV2) return
+    const ms = Number(cfg.heartbeatMs) || 0
+    if (ms <= 0) return
+    st.heartbeatTimer = setInterval(() => {
+      try { sendHeartbeat() } catch { /* 下一跳会走 onclose */ }
+    }, ms)
+    if (st.heartbeatTimer.unref) st.heartbeatTimer.unref()
+  }
+
+  function handleChallenge (m) {
+    if (!useV2) return
+    if (typeof cfg.onChallenge === 'function') { try { cfg.onChallenge(m) } catch { /* */ } }
+    if (!hasV2Credentials) {
+      const err = new Error('control-v2 需要 privateKey / keyId / hostInstanceId')
+      st.lastError = err.message
+      if (typeof cfg.onError === 'function') { try { cfg.onError(err) } catch { /* */ } }
+      return
+    }
+    const coreInstanceId = String(m.coreInstanceId || '')
+    if (cfg.expectedCoreInstanceId && coreInstanceId !== String(cfg.expectedCoreInstanceId)) {
+      const err = new Error('coreInstanceId 不匹配：期望 ' + cfg.expectedCoreInstanceId + '，收到 ' + coreInstanceId)
+      st.lastError = err.message
+      if (typeof cfg.onError === 'function') { try { cfg.onError(err) } catch { /* */ } }
+      try { if (st.ws) st.ws.close() } catch { /* */ }
+      return
+    }
+    const serverNonce = String(m.serverNonce || '')
+    const connectionEpoch = Number(m.connectionEpoch)
+    if (!serverNonce || !Number.isInteger(connectionEpoch)) {
+      const err = new Error('非法 challenge 帧：缺少 serverNonce 或 connectionEpoch')
+      st.lastError = err.message
+      if (typeof cfg.onError === 'function') { try { cfg.onError(err) } catch { /* */ } }
+      try { if (st.ws) st.ws.close() } catch { /* */ }
+      return
+    }
+    const clientNonce = crypto.randomBytes(24).toString('base64url')
+    st.coreInstanceId = coreInstanceId
+    st.pendingServerNonce = serverNonce
+    st.pendingClientNonce = clientNonce
+    st.pendingEpoch = connectionEpoch
+    const signature = signControlAuthChallenge({
+      coreInstanceId,
+      serverNonce,
+      clientNonce,
+      connectionEpoch,
+      protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+      hostInstanceId: String(cfg.hostInstanceId),
+      keyId: String(cfg.keyId),
+    }, cfg.privateKey)
+
+    const authFrame = {
+      type: 'hello_auth',
+      protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+      host: String(cfg.host || cfg.platformId || cfg.hostInstanceId),
+      platformId: String(cfg.platformId || cfg.host || '').trim().toLowerCase() || undefined,
+      hostInstanceId: String(cfg.hostInstanceId),
+      keyId: String(cfg.keyId),
+      serverNonce,
+      clientNonce,
+      connectionEpoch,
+      caps: Array.isArray(cfg.caps) ? cfg.caps.map(String) : [],
+      ...(cfg.capabilities && typeof cfg.capabilities === 'object' ? { capabilities: cfg.capabilities } : {}),
+      meta: metaNow(),
+      signature,
+    }
+    send(authFrame)
   }
 
   // ── 入站 ────────────────────────────────────────────────────
@@ -353,26 +551,120 @@ export function connect (options = {}) {
     try { m = JSON.parse(raw) } catch { warn('收到非 JSON 帧，已忽略'); return }
     if (!m || typeof m !== 'object') return
 
+    if (m.type === 'challenge') { handleChallenge(m); return }
+    if (m.type === 'auth_error') {
+      st.authenticated = false
+      st.connectionEpoch = null
+      st.pendingServerNonce = null
+      st.pendingClientNonce = null
+      st.pendingEpoch = null
+      st.lastError = String(m.reason || m.code || 'auth_error')
+      warn('控制通道 v2 鉴权失败：' + st.lastError)
+      if (typeof cfg.onAuthError === 'function') { try { cfg.onAuthError(m) } catch { /* */ } }
+      return
+    }
     if (m.type === 'welcome') {
-      st.hostId = String(m.id || '')
+      if (useV2) {
+        const rejectWelcome = (code, reason) => {
+          st.authenticated = false
+          st.connectionEpoch = null
+          st.pendingServerNonce = null
+          st.pendingClientNonce = null
+          st.pendingEpoch = null
+          st.lastError = reason
+          warn('拒绝 control-v2 welcome（' + code + '）：' + reason)
+          const errFrame = { type: 'auth_error', code, reason }
+          if (typeof cfg.onAuthError === 'function') { try { cfg.onAuthError(errFrame) } catch { /* */ } }
+          if (typeof cfg.onError === 'function') { try { cfg.onError(new Error(reason)) } catch { /* */ } }
+          try { if (st.ws) st.ws.close() } catch { /* */ }
+        }
+
+        if (m.protocolVersion !== CONTROL_V2_PROTOCOL_VERSION || m.verifiedControl !== true) {
+          rejectWelcome('invalid_welcome', 'welcome missing control-v2 verifiedControl')
+          return
+        }
+        const welcomeEpoch = Number(m.connectionEpoch)
+        if (st.pendingEpoch == null || !Number.isInteger(welcomeEpoch) || welcomeEpoch !== st.pendingEpoch) {
+          rejectWelcome('welcome_epoch_mismatch', 'welcome connectionEpoch does not match pending challenge')
+          return
+        }
+        const welcomeCoreId = String(m.coreInstanceId || st.coreInstanceId || '')
+        if (cfg.expectedCoreInstanceId && welcomeCoreId !== String(cfg.expectedCoreInstanceId)) {
+          rejectWelcome('welcome_core_mismatch', 'welcome coreInstanceId mismatch')
+          return
+        }
+        const welcomeHostInstance = (typeof m.hostInstanceId === 'string') ? m.hostInstanceId.trim() : ''
+        if (!welcomeHostInstance || welcomeHostInstance !== String(cfg.hostInstanceId || '').trim()) {
+          rejectWelcome('welcome_instance_mismatch', 'welcome missing or mismatched hostInstanceId')
+          return
+        }
+        if (cfg.corePublicKey) {
+          const sigOk = verifyCoreWelcomeSignature({
+            coreInstanceId: welcomeCoreId,
+            serverNonce: st.pendingServerNonce,
+            clientNonce: st.pendingClientNonce,
+            connectionEpoch: welcomeEpoch,
+            protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+            hostInstanceId: String(cfg.hostInstanceId),
+            keyId: String(cfg.keyId),
+          }, m.coreSignature, cfg.corePublicKey)
+          if (!sigOk) {
+            rejectWelcome('invalid_core_signature', 'Core welcome Ed25519 signature verification failed')
+            return
+          }
+        }
+        st.hostId = String(m.id || '')
+        st.coreInstanceId = welcomeCoreId
+        st.connectionEpoch = welcomeEpoch
+        st.authenticated = true
+        st.pendingServerNonce = null
+        st.pendingClientNonce = null
+        st.pendingEpoch = null
+        startHeartbeat()
+      } else {
+        st.hostId = String(m.id || '')
+      }
       log('v4 认了我：id=' + st.hostId + ' you=' + String(m.you || '?') + ' caps=[' + (Array.isArray(m.caps) ? m.caps.join(',') : '') + ']')
       if (typeof cfg.onWelcome === 'function') { try { cfg.onWelcome(m) } catch { /* */ } }
       return
     }
     if (m.type === 'exec') { handleExec(m); return }
-    // 将来加新类型：静默放过，别因为不认识就把连接搞崩
+    // heartbeat_ack 或将来新类型：静默放过
   }
 
   function handleExec (m) {
-    const id = m && m.id
+    if (useV2) {
+      // P1-3 门禁：control-v2 未完成握手认证前绝不派发 exec，且每条 exec 必须匹配当前 connectionEpoch 与 hostInstanceId
+      if (!st.authenticated || st.connectionEpoch == null) {
+        st.rejectedExecs += 1
+        warn('拒绝未鉴权前收到的 exec 帧（control-v2）：id=' + String((m && (m.id || m.requestId)) || '?'))
+        if (typeof cfg.onRejectedExec === 'function') { try { cfg.onRejectedExec({ reason: 'exec_before_auth', frame: m }) } catch { /* */ } }
+        return
+      }
+      const execEpoch = Number(m && m.connectionEpoch)
+      if (!Number.isInteger(execEpoch) || execEpoch !== st.connectionEpoch) {
+        st.rejectedExecs += 1
+        warn('拒绝 connectionEpoch 不匹配的 exec 帧：期望 ' + String(st.connectionEpoch) + '，收到 ' + String(m && m.connectionEpoch))
+        if (typeof cfg.onRejectedExec === 'function') { try { cfg.onRejectedExec({ reason: 'exec_epoch_mismatch', frame: m }) } catch { /* */ } }
+        return
+      }
+      const execHostInstance = (m && typeof m.hostInstanceId === 'string') ? m.hostInstanceId.trim() : ''
+      if (!execHostInstance || execHostInstance !== String(cfg.hostInstanceId || '').trim()) {
+        st.rejectedExecs += 1
+        warn('拒绝缺少或 hostInstanceId 不匹配的 exec 帧：期望 ' + String(cfg.hostInstanceId) + '，收到 ' + String(m && m.hostInstanceId))
+        if (typeof cfg.onRejectedExec === 'function') { try { cfg.onRejectedExec({ reason: 'exec_instance_mismatch', frame: m }) } catch { /* */ } }
+        return
+      }
+    }
+    const id = m && (m.id || m.requestId)
     Promise.resolve()
       .then(() => (typeof cfg.onExec === 'function' ? cfg.onExec(m, client) : undefined))
       .then((data) => {
-        if (!replyResult(id, true, data)) warn('回执发不出去（连接已断），这条会被对端判超时：' + String(id))
+        if (!replyResult(id, true, data, m)) warn('回执发不出去（连接已断），这条会被对端判超时：' + String(id))
       })
       .catch((e) => {
         const why = String((e && e.message) || e)
-        if (!replyResult(id, false, e)) warn('失败回执发不出去（连接已断）：' + String(id) + '｜' + why)
+        if (!replyResult(id, false, e, m)) warn('失败回执发不出去（连接已断）：' + String(id) + '｜' + why)
       })
   }
 
@@ -390,10 +682,15 @@ export function connect (options = {}) {
   }
 
   function nextDelay () {
-    const d = st.delay
+    const base = st.delay
     const n = Math.min(Number(rc.max), Math.round(st.delay * Number(rc.factor || 2)))
     st.delay = Math.max(Number(rc.min), Number.isFinite(n) ? n : Number(rc.min))
-    return d
+    const jitter = Number.isFinite(Number(rc.jitter)) ? Math.max(0, Math.min(0.5, Number(rc.jitter))) : 0
+    if (jitter > 0) {
+      const spread = base * jitter
+      return Math.max(10, Math.round(base + (Math.random() * 2 - 1) * spread))
+    }
+    return base
   }
 
   function scheduleRetry (why) {
@@ -418,18 +715,25 @@ export function connect (options = {}) {
     const was = st.connected
     st.connected = false
     st.helloed = false
+    st.authenticated = false
+    st.connectionEpoch = null
+    st.pendingServerNonce = null
+    st.pendingClientNonce = null
+    st.pendingEpoch = null
     st.ws = null
     stopPing()
+    stopHeartbeat()
     if (st.stopped) return
     if (typeof cfg.onClose === 'function') { try { cfg.onClose(why) } catch { /* */ } }
     if (was) warn('控制通道断了（' + why + '）')
     scheduleRetry(why)
   }
 
-  function onOpen (ws) {
+  function onOpen (ws, negotiatedSubprotocol = null) {
     if (!ws || st.helloed) return
     st.helloed = true
     st.connected = true
+    st.negotiatedSubprotocol = negotiatedSubprotocol || ws.subprotocol || null
     const waited = st.downSince ? Date.now() - st.downSince : 0
     const tries = st.attempts
     st.attempts = 0
@@ -438,11 +742,29 @@ export function connect (options = {}) {
     st.loggedCap = false
     if (tries > 0) log('已重连 ' + cfg.url + '（重试 ' + tries + ' 次，空了 ' + fmtMs(waited) + '）')
     else log('已连上 ' + cfg.url)
-    // ★ hello 一定在这一步发 —— 对端的注册表只靠它认识我们；重连后同样要重发。
+
+    if (useV2) {
+      // 若服务端未通过 subprotocol 主动下发 challenge，则显式发 hello_init 触发 v2 挑战
+      if (st.negotiatedSubprotocol !== CONTROL_V2_SUBPROTOCOL) {
+        send({
+          type: 'hello_init',
+          protocolVersion: CONTROL_V2_PROTOCOL_VERSION,
+          hostInstanceId: String(cfg.hostInstanceId || ''),
+          platformId: String(cfg.platformId || cfg.host || '').trim().toLowerCase() || undefined,
+          keyId: String(cfg.keyId || ''),
+        })
+      }
+      startPing()
+      if (typeof cfg.onOpen === 'function') { try { cfg.onOpen({ protocolVersion: CONTROL_V2_PROTOCOL_VERSION }) } catch { /* */ } }
+      return
+    }
+
+    // ★ Legacy：hello 一定在这一步发 —— 对端的注册表只靠它认识我们；重连后同样要重发。
     const hello = {
       type: 'hello',
       host: String(cfg.host),
       caps: Array.isArray(cfg.caps) ? cfg.caps.map(String) : [],
+      ...(cfg.capabilities && typeof cfg.capabilities === 'object' ? { capabilities: cfg.capabilities } : {}),
       meta: metaNow(),
     }
     send(hello)
@@ -456,8 +778,9 @@ export function connect (options = {}) {
     try {
       cur = open({
         url: cfg.url,
+        subprotocol: useV2 ? CONTROL_V2_SUBPROTOCOL : null,
         handlers: {
-          onopen: () => onOpen(cur),
+          onopen: (sub) => onOpen(cur, sub),
           onmessage: onMessage,
           onclose: onClosed,
           onerror: (e) => {
@@ -472,13 +795,18 @@ export function connect (options = {}) {
     }
     st.ws = cur
     // 本地回环上握手可能同步完成，那时 onopen 里的 cur 还是 null —— 补一次
-    if (cur.open) onOpen(cur)
+    if (cur.open) onOpen(cur, cur.subprotocol)
   }
 
   const client = {
     get connected () { return st.connected },
+    get authenticated () { return st.authenticated },
+    get protocolVersion () { return useV2 ? CONTROL_V2_PROTOCOL_VERSION : 'legacy' },
     get hostId () { return st.hostId },
-    get stats () { return { sent: st.sent, received: st.received, attempts: st.attempts, lastError: st.lastError } },
+    get hostInstanceId () { return cfg.hostInstanceId || null },
+    get coreInstanceId () { return st.coreInstanceId || null },
+    get connectionEpoch () { return st.connectionEpoch },
+    get stats () { return { sent: st.sent, received: st.received, attempts: st.attempts, rejectedExecs: st.rejectedExecs, lastError: st.lastError } },
     /** 发一条 state（可选，每轮上报，供对端做「思考退化检测」） */
     state (payload) {
       const frame = { type: 'state', ...(payload && typeof payload === 'object' ? payload : {}) }
@@ -486,6 +814,8 @@ export function connect (options = {}) {
       if (ok && typeof cfg.onState === 'function') { try { cfg.onState(frame) } catch { /* */ } }
       return ok
     },
+    /** 主动发送一次 control-v2 应用层心跳续租 */
+    heartbeat () { return sendHeartbeat() },
     /** 低层：直接回一条 result（一般用不到，onExec 的 return/throw 已经覆盖） */
     result (id, ok, payload) { return replyResult(id, ok, payload) },
     /** 低层：发任意帧 */
@@ -493,11 +823,14 @@ export function connect (options = {}) {
     close () {
       st.stopped = true
       stopPing()
+      stopHeartbeat()
       if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = null }
       try { if (st.ws) st.ws.close() } catch { /* 已经死了 */ }
       st.ws = null
       st.connected = false
       st.helloed = false
+      st.authenticated = false
+      st.connectionEpoch = null
     },
   }
 
@@ -505,4 +838,13 @@ export function connect (options = {}) {
   return client
 }
 
-export default { connect, ExecRefused, HINTS }
+export default {
+  connect,
+  ExecRefused,
+  HINTS,
+  CONTROL_V2_SUBPROTOCOL,
+  CONTROL_V2_PROTOCOL_VERSION,
+  signControlAuthChallenge,
+  buildCoreWelcomePayload,
+  verifyCoreWelcomeSignature,
+}

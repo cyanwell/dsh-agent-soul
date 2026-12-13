@@ -13,28 +13,69 @@
 import crypto from 'node:crypto';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const LEGACY_MAX_FRAME_BYTES = 32 * 1024 * 1024;
+
+export const CONTROL_V2_SUBPROTOCOL = 'agent-soul.control.v2';
+export const CONTROL_V2_PROTOCOL_VERSION = 'control-v2';
+export const CONTROL_V2_MAX_FRAME_BYTES = 65536;
+
+function parseRequestedSubprotocols(headerVal) {
+  if (!headerVal) return [];
+  return String(headerVal)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 /** 握手：把 HTTP upgrade 请求变成一条 WS 连接 */
-export function accept(req, socket) {
+export function accept(req, socket, opts = {}) {
   const key = req.headers['sec-websocket-key'];
   if (!key) { socket.destroy(); return null; }
-  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
-  socket.write(
-    'HTTP/1.1 101 Switching Protocols\r\n' +
-    'Upgrade: websocket\r\n' +
-    'Connection: Upgrade\r\n' +
-    'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n'
-  );
-  return new Conn(socket);
+  const requested = parseRequestedSubprotocols(req.headers['sec-websocket-protocol']);
+  const wantsV2 = requested.includes(CONTROL_V2_SUBPROTOCOL) || requested.includes(CONTROL_V2_PROTOCOL_VERSION);
+  const subprotocol = wantsV2 ? CONTROL_V2_SUBPROTOCOL : null;
+  const protocolVersion = wantsV2 ? CONTROL_V2_PROTOCOL_VERSION : 'legacy';
+
+  const acceptKey = crypto.createHash('sha1').update(key + GUID).digest('base64');
+  const lines = [
+    'HTTP/1.1 101 Switching Protocols',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Accept: ' + acceptKey,
+  ];
+  if (subprotocol) {
+    lines.push('Sec-WebSocket-Protocol: ' + subprotocol);
+  }
+  socket.write(lines.join('\r\n') + '\r\n\r\n');
+
+  const defaultMax = wantsV2 ? CONTROL_V2_MAX_FRAME_BYTES : LEGACY_MAX_FRAME_BYTES;
+  const maxFrameBytes = Number.isFinite(Number(opts.maxFrameBytes)) && Number(opts.maxFrameBytes) > 0
+    ? (wantsV2 ? Math.min(Number(opts.maxFrameBytes), CONTROL_V2_MAX_FRAME_BYTES) : Number(opts.maxFrameBytes))
+    : defaultMax;
+
+  return new Conn(socket, { protocolVersion, subprotocol, maxFrameBytes });
 }
 
 export class Conn {
-  constructor(socket) {
+  constructor(socket, opts = {}) {
     this.socket = socket;
     this.buf = Buffer.alloc(0);
     this.open = true;
+    this.protocolVersion = opts.protocolVersion || 'legacy';
+    this.subprotocol = opts.subprotocol || null;
+    this.maxFrameBytes = Number.isFinite(Number(opts.maxFrameBytes)) && Number(opts.maxFrameBytes) > 0
+      ? Number(opts.maxFrameBytes)
+      : LEGACY_MAX_FRAME_BYTES;
+    this.lastActivityAt = Date.now();
     this.onmessage = null;
     this.onclose = null;
+    this.onpong = null;
+    this.onping = null;
+    this.closeCode = null;
+    this.closeReason = '';
+    this.#fragOpcode = 0;
+    this.#fragChunks = [];
+    this.#fragBytes = 0;
     this.closedPromise = new Promise((res) => { this.#resClosed = res; });
 
     socket.setNoDelay(true);
@@ -48,6 +89,14 @@ export class Conn {
     socket.on('error', () => this.#closed());
   }
   #resClosed = () => {};
+  #fragOpcode = 0;
+  #fragChunks = [];
+  #fragBytes = 0;
+
+  setMaxFrameBytes(limit) {
+    const n = Number(limit);
+    if (Number.isFinite(n) && n > 0) this.maxFrameBytes = Math.floor(n);
+  }
 
   #closed() {
     if (!this.open) return;
@@ -58,8 +107,9 @@ export class Conn {
 
   /** 从缓冲区里尽可能多地切出完整帧 */
   #drain() {
-    while (this.buf.length >= 2) {
+    while (this.open && this.buf.length >= 2) {
       const b0 = this.buf[0], b1 = this.buf[1];
+      const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
@@ -73,14 +123,11 @@ export class Conn {
         const hi = this.buf.readUInt32BE(2), lo = this.buf.readUInt32BE(6);
         len = hi * 2 ** 32 + lo; off = 10;
       }
-      // ★★★ 2026-11-13（第 13 代）：**1MB 这个前提已经过期了。**
-      //   原来写的是「控制通道只有短指令」—— 那在只有 followup/pruner 的时候成立。
-      //   现在多了 sessions.read，一次要回**几百到上千条会话帧**（实测 1200 帧 ≈ 2.4MB）。
-      //   ⇒ 超 1MB 就 close(1009) ⇒ Promise 永不 resolve ⇒ 30 秒超时，
-      //     而外面看到的只是「read 很慢」。**失败被包装成了慢。**
-      //   ★ 新上限 32MB：足够 1200 帧；仍然是个闸（不是无限制）。
-      //   ★ 真要更大的数据，应该走分页而不是抬无上限 —— 所以保留了闸。
-      if (len > 32 * 1024 * 1024) { this.close(1009, '帧太大（>32MB）'); return; }
+      // ★★★ 2026-11-13（第 13 代）：legacy 上限 32MB；Wave 7 control-v2 严格限制 <= 65536 字节。
+      if (len > this.maxFrameBytes) {
+        this.close(1009, 'frame_too_large');
+        return;
+      }
 
       const maskLen = masked ? 4 : 0;
       if (this.buf.length < off + maskLen + len) return;   // 还没收全
@@ -93,15 +140,50 @@ export class Conn {
         payload = out;
       }
       this.buf = this.buf.subarray(off + maskLen + len);
+      this.lastActivityAt = Date.now();
 
       if (opcode === 0x8) { this.close(); return; }          // close
-      if (opcode === 0x9) { this.#frame(0xa, payload); continue; }  // ping → pong
-      if (opcode === 0xa) continue;                           // pong，忽略
-      if (opcode === 0x1) {
-        try { this.onmessage && this.onmessage(payload.toString('utf8')); } catch {}
+      if (opcode === 0x9) {
+        this.#frame(0xa, payload);
+        try { this.onping && this.onping(payload); } catch {}
+        continue;
+      }  // ping → pong
+      if (opcode === 0xa) {
+        try { this.onpong && this.onpong(payload); } catch {}
+        continue;
+      }  // pong
+      if (opcode === 0x1 || opcode === 0x0) {
+        if (opcode === 0x1) {
+          if (fin && this.#fragChunks.length === 0) {
+            try { this.onmessage && this.onmessage(payload.toString('utf8')); } catch {}
+            continue;
+          }
+          this.#fragOpcode = 0x1;
+          this.#fragChunks = [Buffer.from(payload)];
+          this.#fragBytes = payload.length;
+        } else if (this.#fragOpcode === 0x1) {
+          this.#fragBytes += payload.length;
+          if (this.#fragBytes > this.maxFrameBytes) {
+            this.#fragOpcode = 0;
+            this.#fragChunks = [];
+            this.#fragBytes = 0;
+            this.close(1009, 'frame_too_large');
+            return;
+          }
+          this.#fragChunks.push(Buffer.from(payload));
+        } else {
+          continue;
+        }
+        if (fin) {
+          const all = Buffer.concat(this.#fragChunks);
+          this.#fragOpcode = 0;
+          this.#fragChunks = [];
+          this.#fragBytes = 0;
+          try { this.onmessage && this.onmessage(all.toString('utf8')); } catch {}
+        }
         continue;
       }
-      // 其它（二进制/续帧/控制保留）—— 我们不用，静默忽略
+      // 其它（二进制/控制保留）—— 我们不用，静默忽略
     }
   }
 
@@ -122,6 +204,14 @@ export class Conn {
     try { this.socket.write(Buffer.concat([head, data])); } catch { this.#closed(); }
   }
 
+  /** 发一条 WS ping */
+  ping(payload = Buffer.alloc(0)) {
+    if (!this.open) return false;
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+    this.#frame(0x9, buf);
+    return true;
+  }
+
   /** 发一条 JSON（自动序列化） */
   send(obj) {
     if (!this.open) return false;
@@ -131,9 +221,11 @@ export class Conn {
 
   close(code = 1000, reason = '') {
     if (!this.open) return;
-    const p = Buffer.alloc(2 + Buffer.byteLength(reason));
+    this.closeCode = code;
+    this.closeReason = String(reason || '');
+    const p = Buffer.alloc(2 + Buffer.byteLength(this.closeReason));
     p.writeUInt16BE(code, 0);
-    p.write(reason, 2, 'utf8');
+    p.write(this.closeReason, 2, 'utf8');
     this.#frame(0x8, p);
     setTimeout(() => { try { this.socket.end(); } catch {} }, 20);
     this.#closed();

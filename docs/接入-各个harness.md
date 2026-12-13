@@ -1,441 +1,187 @@
-# 接入各个 harness
+# 接入各个宿主（Harness · Wave 7 多宿主协议）
 
-> 面向「换一个宿主，改动量应该只是填一个地址」这件事。
-> 本文所有命令都在本机跑过，读数写在命令旁边；没跑过的会明写「未实测」。
-> 核对时间：2026-11-07 02:33。node = `<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe`（v24.21.0，`Test-Path` = True）。
-
----
-
-## 一、两条腿怎么选
-
-| | **stdio** | **HTTP** |
-|---|---|---|
-| 进程 | 宿主 spawn 一个 node 子进程，活到宿主退出 | 自己起服务（或跟 UI 同进程）；宿主是客户端 |
-| 传输 | stdin 一行一个 JSON-RPC，stdout 回一行 | `POST /mcp`，一次一条；`GET /mcp` 只回服务信息 |
-| 默认地址 | 无（进程内管道） | **7311**（`mcp-http.mjs` 独立起）；**7310**（`index.mjs`，UI 与 MCP 同端口，`config.port`） |
-| 端点 | — | `http://127.0.0.1:<port>/mcp`，只绑 127.0.0.1，无鉴权 |
-| 前提 | 宿主**能 spawn 子进程** | 宿主**能发 HTTP**；不需要它管理进程 |
-| 典型适用 | 桌面宿主（DSH / Claude Desktop / Cursor / z code） | 远程、容器、沙箱、网页版宿主；**以及人肉用 curl 验证** |
-| 谁管生命周期 | 宿主（宿主关 → 进程退） | 你自己（关掉窗口/进程就是断了） |
-| 工具集 | 11 个 | **同一份 11 个**（两条腿都 import `mcp-tools.mjs`，不重复定义） |
-
-**判断依据（按顺序问）：**
-
-1. 宿主能 spawn 子进程、并且有「MCP 服务器」这个配置项？→ **stdio**，写一份 JSON 就完了。
-2. 宿主不能 spawn（网页版、远程、沙箱），只认 URL？→ **HTTP**，填一个地址。
-3. 只是要确认「服务活着、工具在」而不接宿主？→ **HTTP + curl**（不需要任何 SDK，见第三节）。
-4. 两者都能：**stdio 优先**。理由是进程归宿主管，不会出现「地址填了、服务没起」这种半死状态。
-
-★ 两条腿共享同一个数据目录（`config.json` 的 `dataDir` = `<RepoRoot>/data`），所以 stdio 和 HTTP 看到的是同一批会话——实测 1006 个会话 / 159,997 帧。
+> 面向「让你的 Agent 接入 AgentSoul」五主平台 + 两兼容旧宿主统一接入与实测验真。
+> 所有凭据均走**凭据引用 / 受信本地中继**，**严禁将明文令牌复制进配置文件或聊天记录**。
+> 端口以 AgentSoul Core 启动时实际监听输出为准（默认 `127.0.0.1:7310`）。
 
 ---
 
-## 二、stdio 接入
+## 一、七项宿主矩阵与诚实边界
 
-### 2.1 配置片段（DSH `servers.json` 的条目形状）
+AgentSoul v4 Wave 7 通过 `GET /api/harnesses?apiVersion=2` 提供 **5 个主平台宿主 + 2 个兼容旧宿主** 的统一视图（旧接口默认五项契约保持向后兼容）：
 
-```json
-{
-  "serverName": "agent-soul",
-  "transport": "stdio",
-  "enabled": true,
-  "command": "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe",
-  "args": ["<RepoRoot>/src/adapters/mcp.mjs"],
-  "env": {},
-  "toolCallTimeoutMs": 30000,
-  "disabledTools": []
-}
-```
+### 1.1 主平台宿主（5 项）
 
-这就是本机 `<DshHome>\home\mcp-hub\servers.json` 里已经在跑的条目（不是示例）。
+| 宿主 ID | 宿主名称 | 安装 / 存在探测证据 | MCP 入口与安全配置 | 控制通道、ECHO 与作业前提（诚实口径） |
+|---|---|---|---|---|
+| `codex` | **Codex Desktop / CLI** | Desktop 应用包或签名发布者匹配；CLI 由可信安装目录执行有限时版本探测。`CODEX_HOME` 与 `sessions` 仅作定位，**不读取 `auth.json`**。Desktop 与 CLI 两种宿主来源分开记录。 | 按当前版本合并 `config.toml`，仅使用安全 header 引用或本地受管中继。 | 只读扫描已授权 rollout JSONL；仅在证实独立隔离会话、OS 沙箱与定点取消后启用跨宿主作业。Codex Desktop 现场闭环作为 Wave 7 设计输入，不自动等同于其他宿主已通过真机实测。 |
+| `claude-code` | **Claude Code** | 可信安装位置中的 `claude` 版本命令成功；`CLAUDE_CONFIG_DIR` 与项目日志仅作定位（Claude Desktop 记录不能证明 Claude Code 就绪）。 | 走当前版本 MCP 配置命令或 `.mcp.json`，**明确区分用户级与项目级范围**，写入前须用户确认。 | 只读采集 `projects` JSONL 中来源明确的用户消息与最终回复；跨宿主执行须通过隔离草稿、受限执行、定点取消与双向 `receipt.txt` 9 字节验收。 |
+| `antigravity` | **Antigravity** | OS 应用清单或受信客户端版本响应；会话库、`brain`、`mcp_config.json` 仅作定位线索。 | 按当前版本受支持的 MCP 配置入口合并单项配置。 | 仅读取经验证的导出、转录或只读快照；既有会话投递能力与 Wave 7 作业入口严格隔离，须隔离会话与定点取消验真后才开放作业。 |
+| `opencode` | **OpenCode** | 可信 `opencode` 版本探测，记录实际客户端版本与可用数据接口；配置目录与 XDG 数据目录仅作定位。 | 优先按检测到的配置 schema 合并 `mcp` 项。 | 会话优先走受支持的只读导出或经验证的版本适配器；遇到未知存储格式主动暂停 ECHO 同步，绝不猜测数据库表结构。 |
+| `generic-mcp` | **Generic MCP Agent** | 无统一安装探测；由用户显式登记客户端或其受信本地 helper 完成挑战。未登记时在「未安装」下显示「尚未登记客户端」。 | 首选 Streamable HTTP；客户端无法安全引用凭据时，使用受信本地 stdio-to-HTTP 中继。 | 控制通道与 ECHO 分别要求可实测的受管桥与只读会话源；**仅支持 MCP 的客户端可长期停留在「仅 MCP 已验真」档位**。 |
 
-### 2.2 Windows 路径转义
+### 1.2 兼容旧宿主（2 项）
 
-| 写法 | 例子 | 说明 |
-|---|---|---|
-| 正斜杠 | `<RepoRoot>/src/adapters/mcp.mjs` | **首选**。JSON 里不需要转义，node 在 Windows 上直接认 |
-| 双反斜杠 | `<RepoRoot>\\src\\adapters\\mcp.mjs` | JSON 字符串里反斜杠必须双写，否则 `\A` 是非法转义 |
-| 单反斜杠 | `<RepoRoot>` | **不要写进 JSON**：`\A` 是非法转义，`JSON.parse` 会报错。shell 里才这么写 |
-
-★ 本机 `servers.json` 同时存在两种风格：`echo` 那条用双反斜杠，`agent-soul` 那条用正斜杠——两条都在用，说明都能跑。
-
-★ 路径里的空格（`DeepSeek Harness`）在 JSON 里**不用**加引号转义；只有写到 shell 里才需要引号。
-
-### 2.3 不接宿主也能验：直接喂一行 JSON-RPC
-
-```powershell
-& "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe" <RepoRoot>/src/adapters/mcp.mjs
-```
-
-给它 stdin 两行，实测输出：
-
-```powershell
-$node = "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-$lines = @(
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}',
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"soul_health","arguments":{}}}'
-)
-($lines -join "`n") | & $node <RepoRoot>/src/adapters/mcp.mjs 2>$null
-```
-
-实测三条返回：`initialize` 回 `{"capabilities":{"tools":{}},"serverInfo":{"name":"agent-soul","version":"0.1.0"}}`；`tools/list` 回 11 个工具；`soul_health` 回 `{"sessions":1006,"frames":159997,"dataDir":"<RepoRoot>/data",...}`。
-
-标准错误流有一行 `[agent-soul] MCP server ready (stdio), 11 tools`——**宿主日志里找不到这行，基本就是没起来。**
-
----
-
-## 三、HTTP 接入
-
-### 3.1 起服务
-
-```powershell
-$node = "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-
-# 独立起（默认 7311，可用环境变量改）
-& $node <RepoRoot>/src/adapters/mcp-http.mjs
-
-# 或者跟 UI 同一个进程同一个端口（7310，来自 config.json 的 port）
-& $node <RepoRoot>/src/index.mjs
-```
-
-起成功后 stderr 打：`[agent-soul] MCP over HTTP ready: http://127.0.0.1:7311/mcp`。
-
-### 3.2 端点
-
-| 方法 | 路径 | 行为 |
-|---|---|---|
-| `GET` | `/mcp` | 回服务信息 + 11 个工具名清单（实测见下） |
-| `POST` | `/mcp` | body = 一条 JSON-RPC（`initialize` / `tools/list` / `tools/call`） |
-| 其它 | | 405 `{"error":{"code":-32600,"message":"只支持 POST"}}` |
-
-### 3.3 curl 验证（这几条本机真跑过）
-
-```powershell
-# ① 服务信息
-curl.exe -s http://127.0.0.1:7311/mcp
-
-# ② 列工具（body 用管道喂进去，绕开 PowerShell 5.1 的引号问题）
-'{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | curl.exe -s -X POST http://127.0.0.1:7311/mcp -H "Content-Type: application/json" -d '@-'
-
-# ③ 真调一个工具
-'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"soul_health","arguments":{}}}' | curl.exe -s -X POST http://127.0.0.1:7311/mcp -H "Content-Type: application/json" -d '@-'
-
-# ④ 检索书房
-'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"soul_file","arguments":{"terms":["判据","他人"],"limit":2}}}' | curl.exe -s -X POST http://127.0.0.1:7311/mcp -H "Content-Type: application/json" -d '@-'
-```
-
-① 实测回：`{"server":"agent-soul","version":"0.1.0","transport":"http","tools":["soul_context","soul_file","soul_compact","soul_waker","soul_autonomy","soul_recall","soul_frame","soul_persona","soul_index","soul_sessions","soul_health"],"usage":"POST 这个路径..."}`
-④ 实测回：`书房 1657 个文件 / 11.8MB（本次读了 1657 份）\n命中 2 条 / 3ms` 加两条指针。
-
-想在 `cmd.exe` 里直接写成一行，用这种转义：
-
-```bat
-curl.exe -s -X POST http://127.0.0.1:7311/mcp -H "Content-Type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
-```
-
-（上面这段在 PowerShell 里要写成 `cmd /c '...'`，反斜杠再翻一倍；我在本机是这样验通的。）
-
-### 3.4 一条必须知道的坑（本机踩过）
-
-PowerShell 5.1 把 `-d '{"jsonrpc":"2.0",...}'` 传给原生 exe 时**会把引号剥掉**，服务端收到的是坏 JSON：
-
-```
-{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"JSON 解析失败"}}
-```
-
-三种写法我都试了：变量传参 ✗、`-d '...'` ✗、`--data-binary @文件`（文件带 BOM）✗。
-**能跑的是**：`-d '@-'` 管道喂 stdin，或 `cmd /c` 里用 `\"` 转义。看到 `-32700` 先查引号，不要查服务端。
-
-### 3.5 协议面（两条腿完全一致）
-
-支持的方法：`initialize` / `notifications/initialized`（回 null，HTTP 侧 202 空 body）/ `ping` / `tools/list` / `tools/call`。
-其余方法：`{"error":{"code":-32601,"message":"不认识的方法: <method>"}}`。
-
-★ HTTP 是**无状态**的：没有 session id、没有 SSE、不支持一次发一批。每条请求自己带完整 `params`。
-
----
-
-## 四、11 个工具（定义取自 `src/adapters/mcp-tools.mjs`）
-
-示例都是我能贴出真实返回的那些；写操作的工具（`soul_index` / `soul_compact` / `soul_waker` 的 decide/ingest）只给请求体，返回形状来自代码。
-
-| # | 工具 | 一句话 | 必填 |
+| 宿主 ID | 宿主名称 | 安装与定位说明 | 兼容与新版门禁 |
 |---|---|---|---|
-| 1 | `soul_context` | 现在几点、这个会话静默多久、上下文用了多少（三档水位 45/60/80%） | 无 |
-| 2 | `soul_file` | 搜书房一手层（1657 个文件）或按指针打开原文 | 无（`terms` / `ptr` 二选一） |
-| 3 | `soul_compact` | 压一段会话，产出带门牌 `log:<会话>#seq=<起>` 的压缩帧 | `session` |
-| 4 | `soul_waker` | 唤醒台账四视图 / 写判定 / 收一条事件 | 无（`decide` 要 `key`） |
-| 5 | `soul_autonomy` | 现在该不该自己动、为什么（静默/阈值/今日预算） | 无 |
-| 6 | `soul_recall` | 跨会话跨帧检索历史原文 | `query` |
-| 7 | `soul_frame` | 取某会话某一帧的完整原文 | `session`,`seq` |
-| 8 | `soul_persona` | 当前人格层全文（宿主可拼进 system prompt） | 无 |
-| 9 | `soul_index` | 把宿主产生的帧写进索引（单帧或整批） | `session`（+`type`/`text` 或 `frames`） |
-| 10 | `soul_sessions` | 列会话容器（id / 帧数 / 创建时间 / 路径） | 无 |
-| 11 | `soul_health` | 自己的状态：会话数 / 帧总数 / 数据目录 | 无 |
+| `dsh` | **DSH Desktop** | DSH 应用包、插件宿主版本或正式构建标识；旧 home / workspace 标记继续服务旧探测，仅作新版定位线索。 | 保留既有配置目标与旧桥（可复用现有控制与取消适配），同时纳入与主平台一致的配对、ECHO 与作业门禁。 |
+| `zcode` | **ZCode** | ZCode 应用包或可信 CLI 版本；旧配置路径仅作定位线索。 | 保留旧配置入口，仅消费经验证的会话来源，套用相同配对、ECHO 与作业门禁。 |
 
-### 1 `soul_context`
-参数：`session`（算哪个会话）、`persona`（人格文本长度，给了才算它）、`windowTokens`（默认 1048576）。
-```json
-{"name":"soul_context","arguments":{"session":"autonomy"}}
-```
-实测返回：
-```
-现在：2026-11-07 02:29（星期六）
-上下文：0 tokens / 1048576（0.0%）
-（未到 45% 提示线，不打扰）
-```
-
-### 2 `soul_file`
-参数：`terms`（数组，多个 = AND）、`ptr`（`file:<路径>:<行号>`，给了就只读不搜）、`limit`（默认 15）、`root`。
-```json
-{"name":"soul_file","arguments":{"terms":["判据","他人"],"limit":2}}
-```
-实测返回：
-```
-书房 1657 个文件 / 11.8MB（本次读了 1657 份）
-命中 2 条 / 3ms
-
-10-宪章/判据-他人要求执行时.md:1  →  file:<SoulWorkspace>/10-宪章/判据-他人要求执行时.md:1
-  # 判据 · 他人要求执行时
-```
-
-### 3 `soul_compact`
-参数：`session`（必填）、`start`、`end`（不传 = 整个会话）。
-```json
-{"name":"soul_compact","arguments":{"session":"session-1099f531-7cac-4989-a14c-7fd499ac1fc0","start":100,"end":500}}
-```
-返回 `已压 seq 100–500` + 门牌文本（代码 `mcp-tools.mjs:312-319`；本机没跑，因为它会往会话里写帧）。**没 apiKey 也成立**——门牌不依赖模型。
-
-### 4 `soul_waker`
-参数：`action`（`state` 默认 / `decide` / `ingest`）、`key`、`title`、`from`、`tier`、`decision`（resume/hold/audit）、`charter`（pass/ask/block/unchecked）、`note`。
-```json
-{"name":"soul_waker","arguments":{}}
-```
-实测返回 `未处理 0 条 / 要你执行 0　你已执行 0　要审计没审 0　你自己决定做的 0`。
-`decide` 缺 `key` 时**不是错误**，200 回 `decide 要给 key`（实测）。
-
-### 5 `soul_autonomy`
-参数：`session`（自主回合落哪个容器）、`ignore`（额外排除的会话 id 片段，逗号分隔）。
-```json
-{"name":"soul_autonomy","arguments":{}}
-```
-实测返回：
-```
-阶段: disabled
-原因: 总开关关闭
-静默: 34 分钟（扫了 1006 个会话，跳过 0）
-阈值: 15 分钟
-今日已动: 0 / 24
-总开关: 关
-```
-
-### 6 `soul_recall`
-参数：`query`（必填）、`limit`（默认 20，上限 200）、`session`、`context`（每条前后各带几帧，上限 10）。
-```json
-{"name":"soul_recall","arguments":{"query":"门牌","limit":2}}
-```
-实测返回形如 `[session-1099f531-...#391] (tool_call) ...` 的命中行——门牌就是 `会话#seq`。
-
-### 7 `soul_frame`
-参数：`session`、`seq`（都必填，integer）。
-```json
-{"name":"soul_frame","arguments":{"session":"session-1099f531-7cac-4989-a14c-7fd499ac1fc0","seq":391}}
-```
-实测返回该帧 JSON（`seq` / `t` / `type` / `name` / `args` …）。
-缺 `seq` 会得到 `-32603 没有 seq=undefined 的帧（共 70263 帧）`——**必填校验不在协议层**，工具自己判。
-
-### 8 `soul_persona`
-参数：无。
-```json
-{"name":"soul_persona","arguments":{}}
-```
-实测返回人格全文（开头 `===== 【不变量 · 永不裁剪】 =====`），末尾附 `已装 N 个文件，x B / 预算 80000B`，有裁剪时列 `裁掉: ...`。
-
-### 9 `soul_index`
-参数：`session`（必填，宿主的会话 id，不存在就自动建容器）、单帧 `type`+`text`、或整批 `frames`（`[{type,text,meta?}]`）、`meta`。
-```json
-{"name":"soul_index","arguments":{"session":"dsh-session-abc","type":"user","text":"这条要进索引"}}
-```
-```json
-{"name":"soul_index","arguments":{"session":"dsh-session-abc","frames":[
-  {"type":"user","text":"第一句"},
-  {"type":"assistant","text":"第二句","meta":{"model":"deepseek-chat"}}
-]}}
-```
-单帧回 `已索引 <sid>#<seq>`，整批回 `已索引 <sid> 共 N 帧，seq a..b`（代码 `mcp-tools.mjs:201-223`）。
-★ 这是挂载模式的关键：**宿主写什么，索引就跟什么**，agent-soul 不抢存储。
-
-### 10 `soul_sessions`
-参数：`limit`（默认 30，上限 200）。
-```json
-{"name":"soul_sessions","arguments":{"limit":3}}
-```
-实测返回三行：
-```
-session-1099f531-7cac-4989-a14c-7fd499ac1fc0  70263 帧  2026-11-06T17:54:32  <SoulWorkspace>
-session-15ed002e-91ea-4731-bd79-ab46326e9004  20059 帧  2026-11-06T17:53:16  <SoulWorkspace>
-session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  <SoulWorkspace>
-```
-
-### 11 `soul_health`
-参数：无。
-```json
-{"name":"soul_health","arguments":{}}
-```
-实测返回：
-```json
-{"sessions":1006,"frames":159997,"dataDir":"<RepoRoot>/data","name":"agent-soul","version":"0.1.0"}
-```
+> **诚实边界说明**：任一宿主在未完成独立实测前，仅宣称已验真的层级；单宿主仅需记忆检索时停留在「仅 MCP 已验真」即可正常使用全部记忆与查询工具，不必强开跨宿主执行。
 
 ---
 
-## 五、三种宿主的配置位置
+## 二、「让你的 Agent 接入 AgentSoul」自接入工作流
 
-### 5.1 DeepSeek Harness
+在 AgentSoul Web Settings / Setup 或 Native Settings 的「多宿主接入中心」中，每张宿主卡均提供 **「复制 AI 自动接入提示词」** 按钮（调用 `GET /api/harnesses/:id/onboarding-prompt`，响应头强制 `Cache-Control: no-store`）。
 
-配置文件：`<DshHome>\home\mcp-hub\servers.json`（本机实测存在，1657 B，四条服务器）。
-结构：`{"version":1,"servers":[{serverName, transport, enabled, command, args, env?, toolCallTimeoutMs?, disabledTools?}]}`。
-**agent-soul 已经在这个文件里**，条目就是 2.1 那段。
+### 2.1 提示词包返回内容
 
-改完要重启 DSH 才生效（servers.json 是启动时读的）。
-验证：重启后工具列表里应出现 `mcp__agent-soul__soul_*` 这一组。
+接口按宿主与实际运行环境返回版本化接入包（不接受请求 `Host` 或自定义查询地址作为模板来源，全部端点来自 Core 实际监听配置）：
 
-★ 本机这个文件里四条**全是 `"transport": "stdio"`**。这台机器上 HTTP 腿从没被宿主用过——它的价值在于「换一个只认地址的宿主」。客户端支持 MCP-over-HTTP 时才可填地址，否则走 stdio。
+- `promptVersion` / `bundleVersion` 与受支持的协议版本；
+- Core 当前实际监听端点；
+- 宿主探测顺序与版本化配置入口；
+- **安全凭据引用方式**（不含任何令牌、私钥、个人路径、身份正文或历史记录）；
+- 声明能力 vs 实测能力清单、用户确认点与**精准回滚步骤**。
 
-### 5.2 Claude Desktop
+### 2.2 五主平台共用的 9 步自接入顺序
 
-路径：`%APPDATA%\Claude\claude_desktop_config.json`
-（展开 = `<USER_HOME>\AppData\Roaming\Claude\claude_desktop_config.json`）
+1. 探测目标宿主版本与配置范围（Codex 区分 Desktop/CLI；Claude Code 区分用户级/项目级；OpenCode 探测 schema）；
+2. 展示拟修改的目标配置路径与单项 diff；
+3. 等待用户显式确认写入范围；
+4. 仅合并 `agent-soul` 单个受管配置项，不覆盖用户其它 MCP 配置；
+5. 由宿主客户端真实执行 MCP 握手与一次性挑战探针；
+6. 启动受管控制桥并核对自身在 `GET /api/harnesses?apiVersion=2` 中的实例注册；
+7. 用户显式确认 Ed25519 公钥配对与只读日志采集目录；
+8. 核验合格对话帧在统一 ECHO 数据库中的幂等提交回执；
+9. 由用户发起独立闭环验收（`receipt.txt` 9 字节核验）。
 
-**本机没装 Claude Desktop**：`<USER_HOME>\AppData\Roaming\Claude`、`<USER_HOME>\AppData\Local\AnthropicClaude`、`C:\Program Files\Claude` 三个路径 `Test-Path` 全是 False。所以这个文件现在不存在，**贴进去的配置要等装好、它自己生成那份之后再加**。
+---
 
-装好后的写法（键名是 `mcpServers`，与 DSH 的数组结构不同）：
+## 三、零明文令牌原则与传输方式选择
+
+### 3.1 禁止复制明文令牌
+
+**严禁**让用户或模型读取本地令牌文件后把明文 `X-Soul-Token` 写进配置文件、环境变量日志或聊天窗口。运行时只允许以下三种安全凭据接入方式：
+
+| 方式 | 适用场景 | 安全机制 |
+|---|---|---|
+| **受信 Header Helper** | 宿主支持动态执行本地命令注入 HTTP 请求头 | 每次请求由受信本地 helper 向 Core 注入鉴权头，配置文件仅存命令引用。 |
+| **验证过的环境变量引用** | 宿主支持 `${AGENT_SOUL_TOKEN}` 或 `env:AGENT_SOUL_TOKEN` 语法 | 配置文件只写引用名，不出现明文值。 |
+| **本地 stdio-to-HTTP 受管中继** | 宿主仅支持 stdio 或不支持安全 header 注入 | 宿主 spawn 受信本地中继进程（如 `src/adapters/mcp.mjs`），由受管进程在进程内处理认证；无法安全注入时明确报告阻塞，绝不回退为明文粘贴。 |
+
+### 3.2 Streamable HTTP vs stdio 怎么选
+
+| 维度 | **Streamable HTTP** | **stdio / 本地受管中继** |
+|---|---|---|
+| 端点 | `http://127.0.0.1:<port>/mcp`（默认 `7310`，以 Core 实际监听为准） | 进程内 `stdin` / `stdout` 管道（日志输出在 `stderr`） |
+| 适用宿主 | 支持原生 HTTP MCP 且可安全引用凭据的宿主 | 支持 spawn 子进程的桌面/CLI 宿主，或不支持安全 HTTP header 注入的客户端 |
+| 生命周期 | 跟随 AgentSoul Core 常驻进程 | 跟随宿主进程（`stdin` 关闭后正常 `exit=0`） |
+| 协议面 | `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call` | 与 HTTP 共享同一套工具定义与统一数据目录 |
+
+#### 安全配置片段示例（仅凭据引用）
+
+**Streamable HTTP（环境变量引用示例）**：
 
 ```json
 {
   "mcpServers": {
     "agent-soul": {
-      "command": "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe",
-      "args": ["<RepoRoot>/src/adapters/mcp.mjs"]
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:7310/mcp",
+      "headers": {
+        "X-Soul-Token": "${AGENT_SOUL_TOKEN}"
+      }
     }
   }
 }
 ```
 
-改完要**完全退出再启动**（托盘退出，不是关窗口），Claude Desktop 不热加载。
+**stdio（受管进程示例，JSON 中统一使用正斜杠 `/`）**：
 
-### 5.3 通用 MCP 客户端（不用 SDK）
-
-任何客户端只要做四步，都是标准 JSON-RPC 2.0：
-
-```text
-→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}
-← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"agent-soul","version":"0.1.0"}}}
-
-→ {"jsonrpc":"2.0","method":"notifications/initialized"}       （通知，无 id，不回）
-→ {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-→ {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"soul_health","arguments":{}}}
+```json
+{
+  "mcpServers": {
+    "agent-soul": {
+      "command": "<NODE_BIN_PATH>",
+      "args": ["<AGENT_SOUL_ROOT>/src/adapters/mcp.mjs"]
+    }
+  }
+}
 ```
 
-- stdio：每条一行，行尾 `\n`；**stdout 只许有 JSON-RPC**，日志在 stderr。
-- HTTP：一条请求一个 body，`Content-Type: application/json`。
-
-★ `protocolVersion` 服务端**回显客户端给的值**，没给就默认 `2024-11-05`。所以客户端报什么版本都能握手，不需要版本协商重试。
+> **Windows PowerShell 5.1 排查提示**：使用 `curl.exe` 手工验证本地 JSON-RPC 时，直接传 `-d '{"jsonrpc":"2.0",...}'` 会被 PowerShell 5.1 剥离双引号导致 `-32700`。请使用管道 `| curl.exe -s -X POST ... -d '@-'` 绕开引号剥离问题。
 
 ---
 
-## 六、四种故障与判据
+## 四、四态验真模型（拒绝假绿）
 
-### ① 初始化超时（宿主卡在 connecting）
+新版状态模型严格按单实例元组 `(coreInstanceId, platformId, hostInstanceId, protocolVersion, connectionEpoch)` 关联证据。平台卡片可展示最高档实例，但必须同时展开每个实例的真实证据，**严禁把多个实例的局部证据拼凑成绿灯**。
 
-先证明这个进程本身能在 1 秒内吐出 `initialize`：
+| 四态 | 必须满足的实测条件 | 允许宣称的能力 |
+|---|---|---|
+| `not_installed`（未安装 / 未登记） | 无可信安装、登记或实测证据（`generic-mcp` 显示「尚未登记客户端」） | 无；探测不可用时返回机器可读 `reasonCodes`。 |
+| `installed_unlinked`（已安装待接入） | 已发现客户端，但当前实例的 MCP 探针未通过或已过期 | 仅安装或登记；独立展示控制或配对证据及未通过原因。 |
+| `mcp_only`（仅 MCP 已验真） | 宿主客户端完成受支持协议版本的 `initialize → tools/list →` 带一次性挑战的只读 `tools/call`，且证据归属该实例 | 仅 MCP。Core 自查 `/mcp`、HTTP 200、配置已写入或工具列表均不能单独升档。 |
+| `full_linked`（全链路已接入） | **同一实例**同时满足：MCP 新鲜（默认 10 分钟续期）+ 反向控制完成鉴权及回执（15s 心跳 / 45s 失效）+ ECHO 真实提交可回查（默认 15 分钟续期）+ Ed25519 配对公钥有效且已证明持有 | MCP + 反向控制 + ECHO + Ed25519 配对。 |
 
-```powershell
-$node = "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | & $node <RepoRoot>/src/adapters/mcp.mjs
-```
+### 单列隔离执行能力（独立门禁）
 
-- 有 `result` → 进程没问题，去核宿主的 `command` / `args` 两个字段（引号、斜杠、盘符）。路径写错时宿主不一定报错，所以错要在这一步被看见。
-- 什么都没、或报 `Cannot find module` → 路径错。跑这条确认两个路径都在：
+即便达到 `full_linked`，跨宿主作业接收仍须在**同一实例**上独立验真以下四项：
 
-```powershell
-Test-Path "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-Test-Path "<RepoRoot>/src/adapters/mcp.mjs"
-```
+- `isolatedDraft`：支持隔离只读草稿运行（无 shell、无文件写、无 web、无钩子、无任意出站）；
+- `scopedExecute`：支持工作区句柄安全打开与相对路径/读写/工时边界约束；
+- `targetedCancel`：支持按 `runId`、隔离会话 ID 与 `connectionEpoch` 定点取消，不波及活动桌面聊天；
+- `receiptVerified`：通过独立 verifier 的 `receipt.txt` 9 字节闭环验收。
 
-（本机两条都是 True。第一条给 False 说明 node 换了位置——DSH 升级会动它，那就把 `command` 改成新路径，或者换成系统 `node`。）
+### 旧版 Core 回退语义
 
-★ 判据：**卡住 = 一个字节都没回**。回了任何 JSON 就不叫超时。
-
-### ② 工具列表为空
-
-先看服务端到底有几个工具（HTTP 腿最省事，一条 GET）：
-
-```powershell
-curl.exe -s http://127.0.0.1:7311/mcp
-```
-
-回 `"tools":[...11 个...]` → 服务端没问题，问题在宿主：看 `servers.json` 里 `enabled` 是不是 `true`、`disabledTools` 有没有把这些名字写进去、以及**改完有没有重启**。
-回连不上 → 服务没起。判据：
-
-```powershell
-Test-NetConnection -ComputerName 127.0.0.1 -Port 7311 -InformationLevel Quiet
-# 本机起服务时实测 True；没起时 False
-```
-
-### ③ 调用报 `-32601`
-
-`-32601` 在这套代码里只有两个来源：**不认识的方法**、**不认识的工具名**（`NO_TOOL`，见 `mcp-tools.mjs:367-369`）。
-
-```powershell
-'{"jsonrpc":"2.0","id":9,"method":"foo/bar"}' | curl.exe -s -X POST http://127.0.0.1:7311/mcp -H "Content-Type: application/json" -d '@-'
-# 实测：{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"不认识的方法: foo/bar"}}
-```
-
-对照名字：
-
-```powershell
-'{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | curl.exe -s -X POST http://127.0.0.1:7311/mcp -H "Content-Type: application/json" -d '@-' | Select-String -Pattern '"name":"soul_[a-z_]+"' -AllMatches | ForEach-Object { $_.Matches.Value }
-```
-
-★ 注意区别：**工具名错 → `-32601`；工具内部抛异常 → `-32603`；JSON 本身坏了 → `-32700`。** 三个码指向三个不同的层，别混。
-
-### ④ stdio 进程退出
-
-看宿主日志里有没有这行（启动时一定打，走 stderr）：
-
-```text
-[agent-soul] MCP server ready (stdio), 11 tools
-```
-
-手工复现它的退出码与 stderr：
-
-```powershell
-$node = "<USER_HOME>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-'{"jsonrpc":"2.0","id":1,"method":"ping"}' | & $node <RepoRoot>/src/adapters/mcp.mjs
-echo "exit=$LASTEXITCODE"
-```
-
-正常：`{"jsonrpc":"2.0","id":1,"result":{}}`，然后 stdin 关闭 → 进程 `exit=0`（`process.stdin.on('end')` 里会先 `closeStore()` 再退）。
-
-★ **stdin 一关就退出是设计，不是崩溃**——说明宿主把它当一次性进程用了。判据：有 `result` 且 `exit=0` 就是正常的；非 0 才去读 stderr 里的堆栈。
+当新版 Web / Native 客户端连接到尚未支持 `?apiVersion=2` 的旧版 Core 时，界面固定展示 **「旧版状态，待验真」**（警告态），**绝不将旧版布尔字段 `connected: true` 转换为 `full_linked` 绿灯**。
 
 ---
 
-## 七、怎么确认接上了（逐条勾）
+## 五、ECHO 同步与身份连续性边界
 
-- [ ] node 路径存在：`Test-Path "<node 绝对路径>"` → True
-- [ ] 脚本路径存在：`Test-Path "<RepoRoot>/src/adapters/mcp.mjs"` → True
-- [ ] 手工喂 `initialize` 能拿到 `serverInfo.name = "agent-soul"`
-- [ ] 手工喂 `tools/list` 数出 **11** 个工具
-- [ ] `soul_health` 回的 `sessions` / `frames` 不是 0（本机 1006 / 159997）
-- [ ] `soul_sessions` 能列出会话，且 `cwd` 是本机真实目录
-- [ ] `soul_context` 回的「现在：」与系统时钟对得上（本机 2026-11-07 02:29）
-- [ ] `soul_file` 搜一个你确定存在的词，返回带 `file:<路径>:<行号>` 的指针
-- [ ] 故意传个错工具名，回 `-32601`（证明错误通道是通的，不是假 200）
-- [ ] HTTP 腿：`curl.exe -s http://127.0.0.1:7311/mcp` 回 11 个工具名
-- [ ] （接宿主时）宿主工具列表里出现 `soul_*` 这一组，且改完 `servers.json` **已重启**
-- [ ] （接宿主时）宿主日志里能看到 `[agent-soul] MCP server ready (stdio), 11 tools`
+- **独立同步过滤器**：后台日志 Worker 只读取经用户批准的原生日志根，仅导入真实用户消息及带明确完成标记的最终回复；系统提示、开发者提示、推理链、工具 I/O、进度帧与秘密在索引前排除。
+- **持久化幂等去重**：每实例按 `(nativeSessionId, nativeOffsetOrPos, contentDigest)` 去重，收到统一 ECHO 库耐久回执后才推进游标。不建并行记忆库，无旁路 SQL 写入。
+- **身份只读隔离**：新接入宿主通过受限的 `soul_self`（禁用自选 `file` 参数）与 `soul_persona` 读取带来源标记的身份数据，禁止将其直接注入可执行指令层。
+- **默认 MCP 工具清单保持兼容**：新增跨宿主协调能力通过既有工具的显式版本化参数（如 `soul_federation_send` 携带 `coordinationVersion`）引入，不破坏默认工具清单。
 
-★ 最后一条判据：**「能看到 11 个工具」不等于「能用」。** 真接上的证据是**至少成功调用过一次 `soul_index` 又用 `soul_recall` 把它搜回来**——写入、索引、检索整条链通了，才叫接上。
+---
+
+## 六、实测闭环验收（`receipt.txt` 9 字节）
+
+每张宿主卡的 **「实测闭环验收」** 按钮由用户显式触发：
+
+1. 发起 `POST /api/harnesses/:id/verify-loop`（返回 `202` 与 `verificationId`，单宿主卡默认验证 `native → 该实例`；认证双宿主组合须分别验 `A→B` 与 `B→A`）；
+2. 轮询 `GET /api/harnesses/:id/verify-loop/:verificationId` 获取分阶段带时间戳的证据；
+3. 独立 verifier 创建一次性空工作区并先断言 `receipt.txt` 不存在；
+4. 依次完成宿主发起的 MCP 探针、鉴权反向控制探针、ECHO 单次幂等提交回查；
+5. 提交唯一授权为创建相对路径 `receipt.txt` 的测试作业：
+   - 隔离只读草稿阶段：`receipt.txt` 必须仍不存在；
+   - 源宿主核对完整 `revisionHash` 并通过本地 Ed25519 签署器批准；
+   - 受限任务 runner 创建文件；
+6. 独立 verifier 从受控根安全打开普通文件，强制断言：
+   - 文件内容恰好为 **9 个 ASCII 字节 `BRIDGE_OK`**；
+   - **无 BOM、无换行、无覆盖、无额外产物、非符号链接/重解析点**；
+   - 证据绑定 `approvalId`、完整 `revisionHash`、`runId`、工作区对象身份与 `fileSha256`，且结果回执送达源宿主与 `native`。
+
+> 截图、stdout 输出、预先存在的文件或目标宿主自报成功均不计入验收证据。
+
+---
+
+## 七、回滚步骤与常见问题
+
+### 7.1 精准回滚（不覆盖用户后续修改）
+
+1. **撤回配对授权**：在宿主卡「配对密钥 / 状态」点击 **吊销密钥 (`revoke`)**，或调用 `POST /api/harnesses/:id/pair` (`{"action":"revoke"}`)——立即断开控制连接、废止运行证据、撤回未消费审批并中断受影响作业（历史审计记录保留）；
+2. **停止受管进程**：停止对应宿主的受管控制桥与只读日志 Worker；
+3. **移除单项 MCP 配置**：仅删除宿主配置文件中 `agent-soul` 条目（或使用 `onboarding-prompt` 内附带的宿主专属回滚指令），不要覆盖或重置用户其它服务器配置；
+4. **重启宿主**：让宿主卸载已移除的 MCP 条目，并点击界面「重新探测」确认状态回落为 `installed_unlinked` 或 `not_installed`。
+
+### 7.2 常见故障判据
+
+- **初始化卡住**：无任何字节返回才叫超时；先检查受管中继可执行路径与 JSON 正斜杠转义，查看 `stderr` 是否打印 MCP ready 日志。
+- **返回 `-32601` / `-32603` / `-32700`**：`-32601` 为未知方法或工具名；`-32603` 为工具内部错误；`-32700` 为请求 JSON 格式损坏（PowerShell 5.1 优先查引号剥离）。
+- **状态停在 `installed_unlinked` 或 `mcp_only`**：展开宿主卡「实例证据」查看 `reasonCodes` 与 8 项证据芯片（`mcp / control / echo / pairing / isolatedDraft / scopedExecute / targetedCancel / receiptVerified`），按缺失项逐层修复，绝不要手工伪造状态。

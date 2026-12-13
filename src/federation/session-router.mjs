@@ -16,6 +16,26 @@ import { redactHome } from '../util/redact-home.mjs';
 const DEFAULT_TIMEOUT_MS = 12000;
 const MAX_RECENT_DELIVERIES = 50;
 
+export function isWave7CoordinationInput(input) {
+  if (!input || typeof input !== 'object') return false;
+  if (input.coordinationVersion != null && String(input.coordinationVersion).trim() !== '') return true;
+  if (input.wave7 === true || input.wave7Job === true) return true;
+  if (input.execution != null && typeof input.execution === 'object') return true;
+  const payload = input.payload;
+  if (payload && typeof payload === 'object') {
+    if (payload.coordinationVersion != null && String(payload.coordinationVersion).trim() !== '') return true;
+    if (payload.execution != null && typeof payload.execution === 'object') return true;
+    if (payload.wave7Job === true) return true;
+  }
+  const meta = input.metadata;
+  if (meta && typeof meta === 'object') {
+    if (meta.coordinationVersion != null && String(meta.coordinationVersion).trim() !== '') return true;
+    if (meta.execution != null && typeof meta.execution === 'object') return true;
+    if (meta.wave7Job === true) return true;
+  }
+  return false;
+}
+
 export function normalizeHostId(raw) {
   const s = String(raw == null ? '' : raw).trim().toLowerCase();
   if (!s) return '';
@@ -143,6 +163,7 @@ export function createSessionRouter({
     queuedOffline: 0,
     failed: 0,
     rejectedReadonly: 0,
+    rejectedWave7: 0,
   };
 
   function seedDefaultHostConfigs() {
@@ -1354,6 +1375,19 @@ export function createSessionRouter({
         code: 'SOUL_READONLY',
         service: 'online',
         error: '只读模式下禁止向宿主会话真实投递或自愈拉起会话',
+      };
+    }
+
+    // Wave 7 硬隔离断言：协调作业/执行意图严禁泄漏到旧版会话直投路由
+    if (isWave7CoordinationInput(o)) {
+      stats.rejectedWave7 += 1;
+      return {
+        ok: false,
+        delivered: false,
+        healed: false,
+        statusCode: 403,
+        code: 'WAVE7_SESSION_ROUTE_FORBIDDEN',
+        error: 'Wave 7 跨宿主协调作业严禁进入旧版会话直投路由，请经协调引擎处理',
       };
     }
 
