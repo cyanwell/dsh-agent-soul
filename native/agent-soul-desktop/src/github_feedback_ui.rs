@@ -489,7 +489,11 @@ impl GithubFeedbackState {
     }
 
     /// 从内存字节安全添加一个附件（先校验数量、扩展名与体积上限）。
-    pub fn add_attachment_from_bytes(&mut self, raw_name: &str, bytes: &[u8]) -> Result<(), String> {
+    pub fn add_attachment_from_bytes(
+        &mut self,
+        raw_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
         if self.attachments.len() >= MAX_FEEDBACK_ATTACHMENTS {
             return Err(format!(
                 "最多只能附带 {} 个附件，请先移除不需要的文件。",
@@ -576,7 +580,8 @@ impl GithubFeedbackState {
                 MAX_FEEDBACK_ATTACHMENTS
             ));
         }
-        let meta = std::fs::metadata(path).map_err(|_| "无法读取指定文件，请确认路径存在且可读。".to_string())?;
+        let meta = std::fs::metadata(path)
+            .map_err(|_| "无法读取指定文件，请确认路径存在且可读。".to_string())?;
         if !meta.is_file() {
             return Err("仅支持添加普通文件，暂不支持直接拖入整个文件夹。".to_string());
         }
@@ -687,7 +692,9 @@ impl GithubFeedbackState {
                             .map(PathBuf::from)
                             .collect::<Vec<_>>()
                     })
-                    .map_err(|_| "打开本地文件选择框失败，可直接将文件拖拽至弹窗或粘贴路径。".to_string());
+                    .map_err(|_| {
+                        "打开本地文件选择框失败，可直接将文件拖拽至弹窗或粘贴路径。".to_string()
+                    });
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(res);
                 }
@@ -708,11 +715,7 @@ impl GithubFeedbackState {
 
     /// 消费后台文件选择框返回的路径并安全入列。
     fn drain_picker_results(&mut self) {
-        let taken = self
-            .picker_result
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let taken = self.picker_result.lock().ok().and_then(|mut g| g.take());
         let Some(res) = taken else {
             return;
         };
@@ -877,7 +880,10 @@ impl GithubFeedbackState {
         }
         // 真提交成功：这份预览用完了，再提交要重新预览
         self.preview = None;
-        let idempotent = v.get("idempotent").and_then(Value::as_bool).unwrap_or(false);
+        let idempotent = v
+            .get("idempotent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let is_pr_mode = v
             .get("submissionMode")
             .and_then(Value::as_str)
@@ -890,16 +896,14 @@ impl GithubFeedbackState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let issue_url = pr_url
-            .clone()
-            .or_else(|| {
-                v.get("issueUrl")
-                    .or_else(|| v.get("url"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
+        let issue_url = pr_url.clone().or_else(|| {
+            v.get("issueUrl")
+                .or_else(|| v.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
         let prefill_url = v
             .get("prefillUrl")
             .or_else(|| v.get("webPrUrl"))
@@ -981,12 +985,8 @@ pub fn render_github_feedback_modal(
     state: &mut GithubFeedbackState,
     elapsed: f32,
 ) -> Option<GithubFeedbackAction> {
-    let pop_t = ui_motion::animate_bool(
-        ctx,
-        Id::new("github_feedback_modal_pop"),
-        state.open,
-        0.16,
-    );
+    let pop_t =
+        ui_motion::animate_bool(ctx, Id::new("github_feedback_modal_pop"), state.open, 0.16);
     if !state.open && pop_t <= 0.01 {
         return None;
     }
@@ -1723,7 +1723,8 @@ fn render_attachments_card(
                         Ok(()) => {
                             state.attachment_path_input.clear();
                             state.notice = Some((
-                                "已添加本地附件，预览时将自动执行 EXIF 剥离与隐私脱敏。".to_string(),
+                                "已添加本地附件，预览时将自动执行 EXIF 剥离与隐私脱敏。"
+                                    .to_string(),
                                 true,
                             ));
                         }
@@ -1741,7 +1742,12 @@ fn render_attachments_card(
             let mut remove_idx: Option<usize> = None;
             for (idx, att) in state.attachments.iter().enumerate() {
                 Frame::NONE
-                    .fill(palette::mix_color(tp.surface_2, att.kind.accent(), 0.08, 224))
+                    .fill(palette::mix_color(
+                        tp.surface_2,
+                        att.kind.accent(),
+                        0.08,
+                        224,
+                    ))
                     .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(Margin::symmetric(10, 6))
@@ -1982,7 +1988,11 @@ fn render_gh_connection_card(
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
-                    if state.busy { "探测中..." } else { "刷新状态" },
+                    if state.busy {
+                        "探测中..."
+                    } else {
+                        "刷新状态"
+                    },
                     tp.accent_secondary,
                     false,
                     elapsed,
@@ -2024,7 +2034,8 @@ fn render_gh_connection_card(
                             {
                                 ui.ctx().copy_text(cmd.clone());
                                 state.notice = Some((
-                                    "已复制安装命令到剪贴板，在终端执行后点击刷新状态即可。".to_string(),
+                                    "已复制安装命令到剪贴板，在终端执行后点击刷新状态即可。"
+                                        .to_string(),
                                     true,
                                 ));
                             }
@@ -2294,7 +2305,10 @@ mod tests {
         assert_eq!(p.content_hash.as_deref(), Some(hash.as_str()));
         assert_eq!(p.title, "[Bug] 启动后白屏");
         assert_eq!(p.blocked_secrets, 1);
-        assert!(st.last_issue_url.is_none() && st.last_prefill_url.is_none(), "预览不算提交");
+        assert!(
+            st.last_issue_url.is_none() && st.last_prefill_url.is_none(),
+            "预览不算提交"
+        );
 
         // 改了正文：预览作废，只能重新预览；改回来又对得上
         st.body.push_str("（补充）");
@@ -2345,7 +2359,11 @@ mod tests {
             "previewExpiresInSec": 600
         }));
         let p = st.valid_preview().expect("预览");
-        assert_eq!(p.content_hash.as_deref(), Some("cd".repeat(32).as_str()), "统一成小写");
+        assert_eq!(
+            p.content_hash.as_deref(),
+            Some("cd".repeat(32).as_str()),
+            "统一成小写"
+        );
         // 本地有效期到了：不能再确认
         st.preview.as_mut().unwrap().expires_at = Instant::now()
             .checked_sub(Duration::from_secs(1))
@@ -2363,7 +2381,10 @@ mod tests {
             "body": "",
             "contentHash": "not-a-hash"
         }));
-        assert_eq!(st.valid_preview().map(|p| p.content_hash.clone()), Some(None));
+        assert_eq!(
+            st.valid_preview().map(|p| p.content_hash.clone()),
+            Some(None)
+        );
         // 真提交失败（例如正文超长）：预览请求的指纹清掉
         st.preview_request_fp = Some(1);
         st.apply_issue_submit_json(&json!({
@@ -2372,7 +2393,10 @@ mod tests {
             "error": "too long"
         }));
         assert!(st.preview_request_fp.is_none());
-        assert!(st.notice.as_ref().is_some_and(|(m, ok)| !*ok && m == "too long"));
+        assert!(st
+            .notice
+            .as_ref()
+            .is_some_and(|(m, ok)| !*ok && m == "too long"));
     }
 
     #[test]
@@ -2422,11 +2446,13 @@ mod tests {
 
         // 添加合法文本与图片附件并验证 fingerprint 绑定
         let fp0 = st.input_fingerprint();
-        st.add_attachment_from_bytes("shot.png", b"\x89PNG\r\n\x1a\nfake").unwrap();
+        st.add_attachment_from_bytes("shot.png", b"\x89PNG\r\n\x1a\nfake")
+            .unwrap();
         let fp1 = st.input_fingerprint();
         assert_ne!(fp0, fp1, "添加附件必须使输入指纹变化");
 
-        st.add_attachment_from_bytes("run.log", b"line 1\nline 2").unwrap();
+        st.add_attachment_from_bytes("run.log", b"line 1\nline 2")
+            .unwrap();
         let fp2 = st.input_fingerprint();
         assert_ne!(fp1, fp2);
 
@@ -2504,8 +2530,10 @@ mod tests {
         st.open = true;
         st.submit_mode = FeedbackSubmitMode::PullRequest;
         st.pr_target_path = "community/submissions/test-pack".to_string();
-        st.add_attachment_from_bytes("preview.png", b"\x89PNG\r\n\x1a\n1234").unwrap();
-        st.add_attachment_from_bytes("fix.patch", b"diff --git a/a b/b").unwrap();
+        st.add_attachment_from_bytes("preview.png", b"\x89PNG\r\n\x1a\n1234")
+            .unwrap();
+        st.add_attachment_from_bytes("fix.patch", b"diff --git a/a b/b")
+            .unwrap();
 
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let _ = render_github_feedback_modal(ctx, &mut st, 1.0);

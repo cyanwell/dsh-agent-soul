@@ -19,6 +19,8 @@
 //        · 包尾不再并进任何一条历史 user，也不再拼进 system —— 只在请求最后出现一次，下一次重新生成。
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { FRAME } from '../session/frame.mjs';
 import { estimateTokens, frameTokens } from './context-budget.mjs';
 import { buildRuntimeTail, normalizeTailSections } from './runtime-tail.mjs';
@@ -1256,6 +1258,69 @@ export function selectActiveWindowFrames(frames) {
   return { frames: selected, checkpoint, skippedBeforeCheckpoint };
 }
 
+/** Stream frames in bounded pages and retain only the active checkpoint epoch. */
+function readActiveFramesPaged(store, sessionId) {
+  if (!store || typeof store.dir !== 'function') return null;
+  let file;
+  try {
+    const dir = path.resolve(store.dir(sessionId));
+    const root = store.root ? path.resolve(store.root) : path.dirname(dir);
+    const rel = path.relative(root, dir);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
+    file = path.join(dir, 'frames.jsonl');
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+  } catch { return null; }
+
+  const scan = (visit) => {
+    const fd = fs.openSync(file, 'r');
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let carry = Buffer.alloc(0);
+    try {
+      while (true) {
+        const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+        if (!read) break;
+        const data = carry.length ? Buffer.concat([carry, buffer.subarray(0, read)]) : buffer.subarray(0, read);
+        let start = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          if (data[i] !== 10) continue;
+          const line = data.subarray(start, i).toString('utf8').trim();
+          start = i + 1;
+          if (!line) continue;
+          try { visit(JSON.parse(line)); } catch { /* malformed frames are ignored like SessionStore.load */ }
+        }
+        carry = Buffer.from(data.subarray(start));
+      }
+      if (carry.length) {
+        const line = carry.toString('utf8').trim();
+        if (line) try { visit(JSON.parse(line)); } catch { /* ignore a malformed final row */ }
+      }
+    } finally { fs.closeSync(fd); }
+  };
+
+  let checkpoint = null;
+  scan((frame) => {
+    if (frame && frame.type === SUMMARY_FRAME_TYPE && frame.kind !== 'dejavu-continuity') checkpoint = frame;
+  });
+  const selected = [];
+  let skippedBeforeCheckpoint = 0;
+  const coveredToSeq = checkpoint ? Number(checkpoint.coveredToSeq) : NaN;
+  const boundary = checkpoint ? (Number.isFinite(coveredToSeq) ? coveredToSeq : Number(checkpoint.seq)) : -Infinity;
+  scan((frame) => {
+    if (!frame || frame.type === FRAME.SESSION) return;
+    if (frame.type === SUMMARY_FRAME_TYPE) {
+      if (checkpoint && frame.seq === checkpoint.seq) selected.push(frame);
+      else if (checkpoint) skippedBeforeCheckpoint += 1;
+      return;
+    }
+    if (!DIALOG_FRAME_TYPES.has(frame.type)) return;
+    if (checkpoint && frame.seq === checkpoint.seq) { selected.push(frame); return; }
+    if (Number.isFinite(Number(frame.seq)) && Number(frame.seq) > boundary) selected.push(frame);
+    else if (checkpoint) skippedBeforeCheckpoint += 1;
+  });
+  return { frames: selected, skippedBeforeCheckpoint };
+}
+
 function cleanSnippet(text, maxLen = 140) {
   const s = String(text || '')
     .replace(/【本轮背景素材】[\s\S]*?【本轮背景素材结束】/g, ' ')
@@ -1446,14 +1511,16 @@ function planNativeCompaction({
 
   let rawFrames = null;
   try {
-    if (typeof store.tailFrames === 'function') {
-      const t = store.tailFrames(sid, Math.max(60, Number(maxFrames) || 400));
-      rawFrames = t ? t.frames : null;
-    } else if (typeof store.recent === 'function') {
-      rawFrames = store.recent(sid, Math.max(60, Number(maxFrames) || 400));
-    } else if (typeof store.load === 'function') {
+    const paged = readActiveFramesPaged(store, sid);
+    rawFrames = paged ? paged.frames : null;
+    if (rawFrames === null && typeof store.load === 'function') {
       const s = store.load(sid);
       rawFrames = s ? s.frames : null;
+    } else if (rawFrames === null && typeof store.tailFrames === 'function') {
+      const t = store.tailFrames(sid, Math.max(60, Number(maxFrames) || 400));
+      rawFrames = t ? t.frames : null;
+    } else if (rawFrames === null && typeof store.recent === 'function') {
+      rawFrames = store.recent(sid, Math.max(60, Number(maxFrames) || 400));
     }
   } catch (e) {
     return { done: true, result: { ok: false, compacted: false, error: '读取会话帧失败：' + String((e && e.message) || e) } };
@@ -2976,7 +3043,9 @@ export function prepareHarnessContext({
   memoryEnvelopeTokens = 16,
 } = {}) {
   const sid = String(sessionId || '');
-  const fetchLimit = Math.max(60, Number(maxFrames) || 160);
+  // maxFrames is a storage page hint. It must never truncate the active history
+  // before checkpoint selection, otherwise the prefix slides on every turn.
+  const fetchLimit = Number.MAX_SAFE_INTEGER;
   const budget = Math.max(2000, Number(maxTokens) || DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens);
   const watermark = clamp(
     Number(compactWatermarkRatio) || DEFAULT_CONTEXT_MANAGER_OPTS.compactWatermarkRatio,
@@ -2990,10 +3059,15 @@ export function prepareHarnessContext({
       : (prefixCacheMode === 'turn-fold' ? 'turn-fold' : 'cache-aware-turn-fold'));
 
   const loadAndProject = (forceBatchFold = false) => {
-    const raw = (store && typeof store.recent === 'function')
-      ? store.recent(sid, fetchLimit)
-      : [];
+    const paged = readActiveFramesPaged(store, sid);
+    let raw = paged ? paged.frames : [];
+    if (!raw.length && store && typeof store.load === 'function') {
+      const full = store.load(sid);
+      if (full && Array.isArray(full.frames)) raw = full.frames;
+    }
+    if (!raw.length && store && typeof store.recent === 'function') raw = store.recent(sid, fetchLimit);
     const win = selectActiveWindowFrames(raw);
+    if (paged) win.skippedBeforeCheckpoint = paged.skippedBeforeCheckpoint;
     const projected = effectiveCacheMode === 'sliding-fold'
       ? foldOldToolResultFrames(win.frames, {
           sessionId: sid,

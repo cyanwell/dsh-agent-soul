@@ -56,8 +56,8 @@ impl LocalHardwareSnapshot {
         } else {
             raw_vendor.to_ascii_lowercase()
         };
-        let has_discrete = hw.has_discrete_gpu
-            || classify_gpu_is_discrete(&gpu_name, &gpu_vendor, hw.gpu_vram_mb);
+        let has_discrete =
+            hw.has_discrete_gpu || classify_gpu_is_discrete(&gpu_name, &gpu_vendor, hw.gpu_vram_mb);
         let raw_source = hw.probe_source.as_deref().map(str::trim).unwrap_or("");
         Self {
             cpu_cores: hw.cpu_cores.max(1),
@@ -523,7 +523,10 @@ fn probe_windows_display_adapters() -> Vec<String> {
         let name = String::from_utf16_lossy(&dd.DeviceString[..end])
             .trim()
             .to_string();
-        if !name.is_empty() && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+        if !name.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
         {
             out.push(name);
         }

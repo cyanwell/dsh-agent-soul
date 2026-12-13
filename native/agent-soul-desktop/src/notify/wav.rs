@@ -279,7 +279,13 @@ pub fn prepare_wav_for_playback(src: &[u8], gain: f32) -> Result<PreparedWav, Wa
     let fact_body = layout.fact_range.clone().map(|r| &src[r]);
 
     let mut out = Vec::with_capacity(
-        12 + 8 + fmt_body.len() + 1 + fact_body.map_or(0, |f| 9 + f.len()) + 8 + data_body.len() + 1,
+        12 + 8
+            + fmt_body.len()
+            + 1
+            + fact_body.map_or(0, |f| 9 + f.len())
+            + 8
+            + data_body.len()
+            + 1,
     );
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&[0u8; 4]);
@@ -297,7 +303,8 @@ pub fn prepare_wav_for_playback(src: &[u8], gain: f32) -> Result<PreparedWav, Wa
     let mut scaled = false;
     let mut clipped_samples = 0;
     if layout.format.supports_gain() && (g - 1.0).abs() > 1e-6 {
-        clipped_samples = scale_pcm16_in_place(&mut out[data_start..data_start + data_body.len()], g);
+        clipped_samples =
+            scale_pcm16_in_place(&mut out[data_start..data_start + data_body.len()], g);
         scaled = true;
     }
     Ok(PreparedWav {

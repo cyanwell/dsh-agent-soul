@@ -12,11 +12,10 @@
 
 use crate::soul_gfx::fallback_cpu::build_sdf_surface_cpu_shapes;
 use crate::soul_gfx::gl_state::{
-    FastCallbackGuard, cached_has_8bit_stencil, is_gl_ready, probe_stencil_8bit_once,
+    cached_has_8bit_stencil, is_gl_ready, probe_stencil_8bit_once, FastCallbackGuard,
 };
 use crate::soul_gfx::{
-    SdfSurfacePassMode, SdfSurfaceStyle, emit_gl_sdf_draw, shadow_pad_points,
-    with_global_gl_engine,
+    emit_gl_sdf_draw, shadow_pad_points, with_global_gl_engine, SdfSurfacePassMode, SdfSurfaceStyle,
 };
 use eframe::glow::{self, HasContext};
 use egui::{Margin, Rect, Shape, Ui, UiBuilder};
@@ -51,13 +50,51 @@ pub fn with_sdf_clipped_surface<R>(
     // ── Pass 1: 写入局部 Stencil 掩码 (depth -> depth + 1) + 绘制阴影与渐变折射底 ──
     let cb_enter = egui::PaintCallback {
         rect: outer_rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
-            let gl = gl_painter.gl();
-            let restore_fbo = gl_painter.intermediate_fbo();
-            unsafe {
-                let _guard = FastCallbackGuard::new(gl, restore_fbo);
-                if !probe_stencil_8bit_once(gl) {
-                    // 若运行期首次发现无 8-bit Stencil，仍绘制完整 SDF 底板，不开启 STENCIL_TEST
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+            move |info, gl_painter| {
+                let gl = gl_painter.gl();
+                let restore_fbo = gl_painter.intermediate_fbo();
+                unsafe {
+                    let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                    if !probe_stencil_8bit_once(gl) {
+                        // 若运行期首次发现无 8-bit Stencil，仍绘制完整 SDF 底板，不开启 STENCIL_TEST
+                        with_global_gl_engine(gl, |eng| {
+                            emit_gl_sdf_draw(
+                                gl,
+                                eng,
+                                &info,
+                                inner_rect_val,
+                                pad_pt,
+                                &style_p1,
+                                SdfSurfacePassMode::ShadowAndFillOnly,
+                                false,
+                            );
+                        });
+                        return;
+                    }
+
+                    let clip = info.clip_rect_in_pixels();
+                    gl.enable(glow::SCISSOR_TEST);
+                    gl.scissor(
+                        clip.left_px,
+                        clip.from_bottom_px,
+                        clip.width_px,
+                        clip.height_px,
+                    );
+
+                    // 1) 先正常绘制外扩阴影与底板填充（不受内部 Stencil 限制）
+                    if depth == 0 {
+                        gl.disable(glow::STENCIL_TEST);
+                        gl.clear_stencil(0);
+                        gl.stencil_mask(0xFF);
+                        gl.clear(glow::STENCIL_BUFFER_BIT);
+                        gl.stencil_mask(0x00);
+                    } else {
+                        gl.enable(glow::STENCIL_TEST);
+                        gl.stencil_func(glow::EQUAL, depth as i32, 0xFF);
+                        gl.stencil_mask(0x00);
+                    }
+
                     with_global_gl_engine(gl, |eng| {
                         emit_gl_sdf_draw(
                             gl,
@@ -69,70 +106,34 @@ pub fn with_sdf_clipped_surface<R>(
                             SdfSurfacePassMode::ShadowAndFillOnly,
                             false,
                         );
+
+                        // 2) 仅对 SDF 内部像素 (d <= 0.0) 递增 Stencil 为 depth + 1（关闭颜色写）
+                        gl.enable(glow::STENCIL_TEST);
+                        gl.color_mask(false, false, false, false);
+                        gl.stencil_mask(0xFF);
+                        gl.stencil_func(glow::EQUAL, depth as i32, 0xFF);
+                        gl.stencil_op(glow::KEEP, glow::KEEP, glow::INCR);
+
+                        emit_gl_sdf_draw(
+                            gl,
+                            eng,
+                            &info,
+                            inner_rect_val,
+                            pad_pt,
+                            &style_p1,
+                            SdfSurfacePassMode::ShadowAndFillOnly,
+                            true,
+                        );
+
+                        // 3) 锁定 Stencil 掩码供后续 egui 子图元硬件裁切！
+                        gl.color_mask(true, true, true, true);
+                        gl.stencil_mask(0x00);
+                        gl.stencil_func(glow::EQUAL, (depth + 1) as i32, 0xFF);
+                        gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
                     });
-                    return;
                 }
-
-                let clip = info.clip_rect_in_pixels();
-                gl.enable(glow::SCISSOR_TEST);
-                gl.scissor(
-                    clip.left_px,
-                    clip.from_bottom_px,
-                    clip.width_px,
-                    clip.height_px,
-                );
-
-                // 1) 先正常绘制外扩阴影与底板填充（不受内部 Stencil 限制）
-                if depth == 0 {
-                    gl.disable(glow::STENCIL_TEST);
-                    gl.clear_stencil(0);
-                    gl.stencil_mask(0xFF);
-                    gl.clear(glow::STENCIL_BUFFER_BIT);
-                    gl.stencil_mask(0x00);
-                } else {
-                    gl.enable(glow::STENCIL_TEST);
-                    gl.stencil_func(glow::EQUAL, depth as i32, 0xFF);
-                    gl.stencil_mask(0x00);
-                }
-
-                with_global_gl_engine(gl, |eng| {
-                    emit_gl_sdf_draw(
-                        gl,
-                        eng,
-                        &info,
-                        inner_rect_val,
-                        pad_pt,
-                        &style_p1,
-                        SdfSurfacePassMode::ShadowAndFillOnly,
-                        false,
-                    );
-
-                    // 2) 仅对 SDF 内部像素 (d <= 0.0) 递增 Stencil 为 depth + 1（关闭颜色写）
-                    gl.enable(glow::STENCIL_TEST);
-                    gl.color_mask(false, false, false, false);
-                    gl.stencil_mask(0xFF);
-                    gl.stencil_func(glow::EQUAL, depth as i32, 0xFF);
-                    gl.stencil_op(glow::KEEP, glow::KEEP, glow::INCR);
-
-                    emit_gl_sdf_draw(
-                        gl,
-                        eng,
-                        &info,
-                        inner_rect_val,
-                        pad_pt,
-                        &style_p1,
-                        SdfSurfacePassMode::ShadowAndFillOnly,
-                        true,
-                    );
-
-                    // 3) 锁定 Stencil 掩码供后续 egui 子图元硬件裁切！
-                    gl.color_mask(true, true, true, true);
-                    gl.stencil_mask(0x00);
-                    gl.stencil_func(glow::EQUAL, (depth + 1) as i32, 0xFF);
-                    gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
-                });
-            }
-        })),
+            },
+        )),
     };
     ui.painter().add(Shape::Callback(cb_enter));
 
@@ -148,55 +149,57 @@ pub fn with_sdf_clipped_surface<R>(
     // ── Pass 2: 弹出 Stencil 层级 + 压顶绘制抗锯齿色柱、双细线与外描边 ────────
     let cb_exit = egui::PaintCallback {
         rect: outer_rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
-            let gl = gl_painter.gl();
-            let restore_fbo = gl_painter.intermediate_fbo();
-            unsafe {
-                let _guard = FastCallbackGuard::new(gl, restore_fbo);
-                let has_st = cached_has_8bit_stencil() == Some(true);
-                with_global_gl_engine(gl, |eng| {
-                    if has_st {
-                        if depth == 0 {
-                            gl.disable(glow::STENCIL_TEST);
-                            gl.stencil_mask(0x00);
-                        } else {
-                            // 嵌套情况：将内部 depth + 1 递减回外层 depth
-                            gl.enable(glow::STENCIL_TEST);
-                            gl.color_mask(false, false, false, false);
-                            gl.stencil_mask(0xFF);
-                            gl.stencil_func(glow::EQUAL, (depth + 1) as i32, 0xFF);
-                            gl.stencil_op(glow::KEEP, glow::KEEP, glow::DECR);
-                            emit_gl_sdf_draw(
-                                gl,
-                                eng,
-                                &info,
-                                inner_rect_val,
-                                pad_pt,
-                                &style_p2,
-                                SdfSurfacePassMode::ShadowAndFillOnly,
-                                true,
-                            );
-                            gl.color_mask(true, true, true, true);
-                            gl.stencil_mask(0x00);
-                            gl.stencil_func(glow::EQUAL, depth as i32, 0xFF);
-                            gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+            move |info, gl_painter| {
+                let gl = gl_painter.gl();
+                let restore_fbo = gl_painter.intermediate_fbo();
+                unsafe {
+                    let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                    let has_st = cached_has_8bit_stencil() == Some(true);
+                    with_global_gl_engine(gl, |eng| {
+                        if has_st {
+                            if depth == 0 {
+                                gl.disable(glow::STENCIL_TEST);
+                                gl.stencil_mask(0x00);
+                            } else {
+                                // 嵌套情况：将内部 depth + 1 递减回外层 depth
+                                gl.enable(glow::STENCIL_TEST);
+                                gl.color_mask(false, false, false, false);
+                                gl.stencil_mask(0xFF);
+                                gl.stencil_func(glow::EQUAL, (depth + 1) as i32, 0xFF);
+                                gl.stencil_op(glow::KEEP, glow::KEEP, glow::DECR);
+                                emit_gl_sdf_draw(
+                                    gl,
+                                    eng,
+                                    &info,
+                                    inner_rect_val,
+                                    pad_pt,
+                                    &style_p2,
+                                    SdfSurfacePassMode::ShadowAndFillOnly,
+                                    true,
+                                );
+                                gl.color_mask(true, true, true, true);
+                                gl.stencil_mask(0x00);
+                                gl.stencil_func(glow::EQUAL, depth as i32, 0xFF);
+                                gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+                            }
                         }
-                    }
 
-                    // 压顶绘制抗锯齿 3px 色柱、内缩双细线与外描边
-                    emit_gl_sdf_draw(
-                        gl,
-                        eng,
-                        &info,
-                        inner_rect_val,
-                        pad_pt,
-                        &style_p2,
-                        SdfSurfacePassMode::BorderAndRimOnly,
-                        false,
-                    );
-                });
-            }
-        })),
+                        // 压顶绘制抗锯齿 3px 色柱、内缩双细线与外描边
+                        emit_gl_sdf_draw(
+                            gl,
+                            eng,
+                            &info,
+                            inner_rect_val,
+                            pad_pt,
+                            &style_p2,
+                            SdfSurfacePassMode::BorderAndRimOnly,
+                            false,
+                        );
+                    });
+                }
+            },
+        )),
     };
     ui.painter().add(Shape::Callback(cb_exit));
 

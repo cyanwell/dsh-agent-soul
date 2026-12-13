@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openMetaStore, parsePtr } from '../db/index.mjs';
+import { clampInt } from '../util/clamp-int.mjs';
 import { withMetaWriteLock } from '../db/meta-lock.mjs';
 import { inspectLedgerMigration, isJsonlRetired, readRetiredReceipt, retiredReceiptPathFor } from '../db/ledger-migration.mjs';
 import { TYPES, LABEL, normId, localIso } from './ledger.mjs';
@@ -478,7 +479,7 @@ export function createLedgerService({
     list({ type = null, limit = 50, since = null, q = null, viewer = undefined, audience = null, scene = null } = {}) {
       const s = ensureStore();
       const db = s.db;
-      const cap = Math.max(1, Math.min(100000, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 50));
+      const cap = clampInt(limit, 50, 1, 100000);
       const where = [];
       const params = [];
       if (type !== undefined && type !== null && String(type).trim() !== '') {
@@ -520,6 +521,13 @@ export function createLedgerService({
         if (out.length >= cap) break;
       }
       return out;
+    },
+
+    /** Explicit paged view with count metadata. Existing list() remains array compatible. */
+    listPage(options = {}) {
+      const rows = service.list(options);
+      const totalCount = service.list({ ...options, limit: 100000 }).length;
+      return { items: rows, totalCount, returnedCount: rows.length, truncated: rows.length < totalCount };
     },
 
     /** 全量账本条目（按 row_id 升序；兼容 yantai 等全量消费者，支持可选 viewer 过滤与脱敏）。 */

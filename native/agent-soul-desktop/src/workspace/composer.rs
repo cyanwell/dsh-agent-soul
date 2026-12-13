@@ -63,14 +63,8 @@ pub enum ComposerAction {
     OpenPromptPreview,
     RemoveQueued(usize),
     ClearQueue,
-    DroppedImageBytes {
-        media_type: String,
-        bytes: Vec<u8>,
-    },
-    ShowNotice {
-        text: String,
-        ok: bool,
-    },
+    DroppedImageBytes { media_type: String, bytes: Vec<u8> },
+    ShowNotice { text: String, ok: bool },
 }
 
 /// 输入舱附加状态（提及胶囊、排队队列、弹窗标记、IME 与剪贴板贴图防抖）。
@@ -104,7 +98,10 @@ impl ComposerUiState {
         }
         let mut prefix = String::new();
         for chip in self.mentions.drain(..) {
-            prefix.push_str(&format!("[上下文 @{} · {}] {}\n", chip.kind, chip.label, chip.payload));
+            prefix.push_str(&format!(
+                "[上下文 @{} · {}] {}\n",
+                chip.kind, chip.label, chip.payload
+            ));
         }
         let body = raw.trim();
         if body.is_empty() {
@@ -117,7 +114,11 @@ impl ComposerUiState {
 
 const SLASH_ITEMS: &[(&str, &str, &str)] = &[
     ("/plan", "进入规划模式，拆解步骤与审阅方案", "规划"),
-    ("/team", "切至原生智能体团队指挥台 (Swarm x Committee)", "团队"),
+    (
+        "/team",
+        "切至原生智能体团队指挥台 (Swarm x Committee)",
+        "团队",
+    ),
     ("/cognitive", "切至原生认知哨兵 (DejaVu x HMM)", "认知"),
     ("/compact", "对当前会话执行换气上下文整理", "换气"),
     ("/rig", "展开右翼 SoulRig 灵境宽舞台", "灵境"),
@@ -126,7 +127,11 @@ const SLASH_ITEMS: &[(&str, &str, &str)] = &[
 
 const MENTION_ITEMS: &[(&str, &str, &str)] = &[
     ("echo", "ECHO 记忆库", "优先结合 ECHO FTS5 + 图记忆原文回答"),
-    ("ledger", "《墨》账本", "引用 SQLite mo_ledger 中的长期事实与约定"),
+    (
+        "ledger",
+        "《墨》账本",
+        "引用 SQLite mo_ledger 中的长期事实与约定",
+    ),
     ("memory", "既视感认知", "结合当前 HMM 认知态与既视感认识卡"),
     ("team", "团队上下文", "汇总当前活跃 Swarm / Committee 进度"),
 ];
@@ -174,7 +179,10 @@ pub fn render_composer(
                     .and_then(|e| e.to_str())
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_default();
-                let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif");
+                let is_img = matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
+                );
                 if is_img && model_supports_vision == Some(false) {
                     composer_state.vision_gate_warning = Some(format!(
                         "当前模型「{model_label}」尚未开启多模态图片识别，已温和拦截发图以避免上游报错。"
@@ -184,7 +192,11 @@ pub fn render_composer(
                 }
             } else if let Some(bytes) = f.bytes {
                 let name = f.name.to_ascii_lowercase();
-                if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") {
+                if name.ends_with(".png")
+                    || name.ends_with(".jpg")
+                    || name.ends_with(".jpeg")
+                    || name.ends_with(".webp")
+                {
                     if model_supports_vision == Some(false) {
                         composer_state.vision_gate_warning = Some(format!(
                             "当前模型「{model_label}」尚未开启多模态图片识别，已温和拦截发图以避免上游报错。"
@@ -210,10 +222,15 @@ pub fn render_composer(
     // 1. 排队等待消息队列预览条
     if !composer_state.queued_messages.is_empty() {
         let q_slot = ui.painter().add(Shape::Noop);
-        let q_inner = Frame::NONE.inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+        let q_inner = Frame::NONE
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(bold_text(
-                        format!("待发送队列 ({} 条 · 本轮结束后自动发送)", composer_state.queued_messages.len()),
+                        format!(
+                            "待发送队列 ({} 条 · 本轮结束后自动发送)",
+                            composer_state.queued_messages.len()
+                        ),
                         type_scale::MICRO,
                         tp.accent_highlight,
                     ));
@@ -248,7 +265,12 @@ pub fn render_composer(
         let q_st = SdfSurfaceStyle::from_theme(
             &tp,
             None,
-            Some(palette::mix_color(tp.surface_2, tp.accent_highlight, 0.08, 226)),
+            Some(palette::mix_color(
+                tp.surface_2,
+                tp.accent_highlight,
+                0.08,
+                226,
+            )),
             Some(tp.accent_highlight),
             Some(tp.accent_highlight),
             false,
@@ -269,32 +291,36 @@ pub fn render_composer(
         if !matched.is_empty() {
             let sl_slot = ui.painter().add(Shape::Noop);
             let sl_inner = Frame::NONE.inner_margin(Margin::same(9)).show(ui, |ui| {
-                    ui.label(mono_meta("Slash 快捷命令 (点击或回车执行)", type_scale::MICRO, tp.accent_primary));
-                    ui.add_space(4.0);
-                    for &&(cmd, desc, tag) in &matched {
-                        let resp = ui
-                            .horizontal(|ui| {
-                                semantic_badge(ui, &tp, cmd, tp.accent_primary);
-                                ui.label(
-                                    RichText::new(desc)
-                                        .size(type_scale::CAPTION)
-                                        .color(tp.text_primary),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(mono_meta(tag, type_scale::MICRO, tp.text_muted));
-                                });
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() {
-                            input_text.clear();
-                            actions.push(ComposerAction::ExecuteSlash(cmd.to_string()));
-                        }
+                ui.label(mono_meta(
+                    "Slash 快捷命令 (点击或回车执行)",
+                    type_scale::MICRO,
+                    tp.accent_primary,
+                ));
+                ui.add_space(4.0);
+                for &&(cmd, desc, tag) in &matched {
+                    let resp = ui
+                        .horizontal(|ui| {
+                            semantic_badge(ui, &tp, cmd, tp.accent_primary);
+                            ui.label(
+                                RichText::new(desc)
+                                    .size(type_scale::CAPTION)
+                                    .color(tp.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(mono_meta(tag, type_scale::MICRO, tp.text_muted));
+                            });
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                });
+                    if resp.clicked() {
+                        input_text.clear();
+                        actions.push(ComposerAction::ExecuteSlash(cmd.to_string()));
+                    }
+                }
+            });
             let sl_st = SdfSurfaceStyle::from_theme(
                 &tp,
                 None,
@@ -304,7 +330,12 @@ pub fn render_composer(
                 true,
                 None,
             );
-            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), sl_slot, sl_inner.response.rect, &sl_st);
+            soul_gfx::paint_sdf_surface_into_slot(
+                ui.painter(),
+                sl_slot,
+                sl_inner.response.rect,
+                &sl_st,
+            );
             ui.add_space(5.0);
         }
     }
@@ -317,7 +348,11 @@ pub fn render_composer(
                 .chars()
                 .last()
                 .is_some_and(char::is_whitespace);
-        if valid_prefix && !after_at.contains(' ') && !after_at.contains('\n') && after_at.len() <= 20 {
+        if valid_prefix
+            && !after_at.contains(' ')
+            && !after_at.contains('\n')
+            && after_at.len() <= 20
+        {
             let q = after_at.to_ascii_lowercase();
             let matched: Vec<_> = MENTION_ITEMS
                 .iter()
@@ -326,26 +361,40 @@ pub fn render_composer(
             if !matched.is_empty() {
                 let at_slot = ui.painter().add(Shape::Noop);
                 let at_inner = Frame::NONE.inner_margin(Margin::same(9)).show(ui, |ui| {
-                        ui.label(mono_meta("@ 上下文提及 (点击注入彩色微胶囊)", type_scale::MICRO, tp.accent_secondary));
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                            for &&(kind, label, payload) in &matched {
-                                if interactive_chip(ui, &tp, &format!("@{kind} · {label}"), false, tp.accent_secondary)
-                                    .clicked()
+                    ui.label(mono_meta(
+                        "@ 上下文提及 (点击注入彩色微胶囊)",
+                        type_scale::MICRO,
+                        tp.accent_secondary,
+                    ));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        for &&(kind, label, payload) in &matched {
+                            if interactive_chip(
+                                ui,
+                                &tp,
+                                &format!("@{kind} · {label}"),
+                                false,
+                                tp.accent_secondary,
+                            )
+                            .clicked()
+                            {
+                                input_text.truncate(at_pos);
+                                if !composer_state
+                                    .mentions
+                                    .iter()
+                                    .any(|m| m.kind == kind && m.label == label)
                                 {
-                                    input_text.truncate(at_pos);
-                                    if !composer_state.mentions.iter().any(|m| m.kind == kind && m.label == label) {
-                                        composer_state.mentions.push(MentionChip {
-                                            kind: kind.to_string(),
-                                            label: label.to_string(),
-                                            payload: payload.to_string(),
-                                        });
-                                    }
+                                    composer_state.mentions.push(MentionChip {
+                                        kind: kind.to_string(),
+                                        label: label.to_string(),
+                                        payload: payload.to_string(),
+                                    });
                                 }
                             }
-                        });
+                        }
                     });
+                });
                 let at_st = SdfSurfaceStyle::from_theme(
                     &tp,
                     None,
@@ -355,7 +404,12 @@ pub fn render_composer(
                     true,
                     None,
                 );
-                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), at_slot, at_inner.response.rect, &at_st);
+                soul_gfx::paint_sdf_surface_into_slot(
+                    ui.painter(),
+                    at_slot,
+                    at_inner.response.rect,
+                    &at_st,
+                );
                 ui.add_space(5.0);
             }
         }
@@ -373,8 +427,16 @@ pub fn render_composer(
     if let Some(warn_msg) = composer_state.vision_gate_warning.clone() {
         let mut dismiss_warn = false;
         Frame::NONE
-            .fill(palette::mix_color(tp.surface_2, tp.semantic_warn, 0.12, 234))
-            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_warn, 165)))
+            .fill(palette::mix_color(
+                tp.surface_2,
+                tp.semantic_warn,
+                0.12,
+                234,
+            ))
+            .stroke(Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.semantic_warn, 165),
+            ))
             .corner_radius(tp.chip_radius())
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
@@ -844,7 +906,13 @@ pub fn render_composer(
 
     let mut comp_st = SdfSurfaceStyle::from_theme(
         &tp,
-        Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 15.0 }),
+        Some(if tp.use_chamfer {
+            0.0
+        } else if is_editorial {
+            4.0
+        } else {
+            15.0
+        }),
         Some(if is_editorial {
             palette::with_alpha(tp.surface_1, 246)
         } else {
@@ -1016,23 +1084,37 @@ fn render_context_vitals_strip(
                 let mut cur_x = track_rect.left();
                 let pw = track_rect.width() * p_r;
                 if pw > 0.8 {
-                    let r = Rect::from_min_max(pos2(cur_x, track_rect.min.y), pos2(cur_x + pw, track_rect.max.y));
+                    let r = Rect::from_min_max(
+                        pos2(cur_x, track_rect.min.y),
+                        pos2(cur_x + pw, track_rect.max.y),
+                    );
                     p.rect_filled(r, cr, palette::with_alpha(tp.semantic_info, 225));
                     cur_x += pw;
                 }
                 let hw = track_rect.width() * h_r;
                 if hw > 0.8 {
-                    let r = Rect::from_min_max(pos2(cur_x, track_rect.min.y), pos2(cur_x + hw, track_rect.max.y));
-                    p.rect_filled(r, CornerRadius::ZERO, palette::with_alpha(bar_col, fill_alpha));
+                    let r = Rect::from_min_max(
+                        pos2(cur_x, track_rect.min.y),
+                        pos2(cur_x + hw, track_rect.max.y),
+                    );
+                    p.rect_filled(
+                        r,
+                        CornerRadius::ZERO,
+                        palette::with_alpha(bar_col, fill_alpha),
+                    );
                     cur_x += hw;
                 }
                 let ww = track_rect.width() * w_r;
                 if ww > 0.8 {
-                    let r = Rect::from_min_max(pos2(cur_x, track_rect.min.y), pos2(cur_x + ww, track_rect.max.y));
+                    let r = Rect::from_min_max(
+                        pos2(cur_x, track_rect.min.y),
+                        pos2(cur_x + ww, track_rect.max.y),
+                    );
                     p.rect_filled(r, cr, palette::with_alpha(tp.accent_secondary, 220));
                 }
             } else {
-                let fill_w = (track_rect.width() * ratio).max(if ratio > 0.002 { 3.0 } else { 0.0 });
+                let fill_w =
+                    (track_rect.width() * ratio).max(if ratio > 0.002 { 3.0 } else { 0.0 });
                 if fill_w > 0.5 {
                     let fill_rect = Rect::from_min_max(
                         track_rect.min,
@@ -1054,7 +1136,11 @@ fn render_context_vitals_strip(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            let btn_lbl = if huanqi_busy { "换气中..." } else { "换气" };
+            let btn_lbl = if huanqi_busy {
+                "换气中..."
+            } else {
+                "换气"
+            };
             let btn_resp = crate::ui_kit::micro_pill_button(
                 ui,
                 btn_lbl,
@@ -1118,7 +1204,11 @@ fn render_themed_cta_button(
         .x;
     let w = (text_w + 28.0).max(70.0).ceil();
     let h = 28.0_f32;
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1130,9 +1220,7 @@ fn render_themed_cta_button(
             && role == ControlRole::PrimaryCta
             && matches!(
                 cur_theme,
-                ThemeId::ObsidianPrism
-                    | ThemeId::NeoCeladonEditorial
-                    | ThemeId::SunlitConservatory
+                ThemeId::ObsidianPrism | ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
             );
 
         if is_solid_hero {
@@ -1143,7 +1231,11 @@ fn render_themed_cta_button(
             };
             let mut st = SdfSurfaceStyle::from_theme(
                 tp,
-                Some(if cur_theme == ThemeId::ObsidianPrism { 0.0 } else { 4.0 }),
+                Some(if cur_theme == ThemeId::ObsidianPrism {
+                    0.0
+                } else {
+                    4.0
+                }),
                 Some(fill),
                 Some(accent),
                 None,
@@ -1158,7 +1250,11 @@ fn render_themed_cta_button(
                 st.dual_rail_glow = if resp.hovered() { 0.35 } else { 0.16 };
             }
             st.border_width = 0.0;
-            st.shadow_blur = if cur_theme == ThemeId::ObsidianPrism { 10.0 } else { 0.0 };
+            st.shadow_blur = if cur_theme == ThemeId::ObsidianPrism {
+                10.0
+            } else {
+                0.0
+            };
             st.shadow_color = if cur_theme == ThemeId::ObsidianPrism {
                 palette::with_alpha(accent, 90)
             } else {
@@ -1206,7 +1302,10 @@ fn handle_dropped_path(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif");
+    let is_image = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
+    );
     if is_image {
         if cur_img_count >= MAX_PENDING_IMAGES {
             actions.push(ComposerAction::ShowNotice {

@@ -1613,7 +1613,11 @@ pub struct SessionPresetResponse {
 impl SessionPresetResponse {
     /// 返回有效只读标志（综合顶层 `readonly` 与内嵌 `preset` 字段）。
     pub fn effective_readonly(&self) -> bool {
-        self.readonly || self.preset.as_ref().is_some_and(HarnessPresetItem::is_readonly)
+        self.readonly
+            || self
+                .preset
+                .as_ref()
+                .is_some_and(HarnessPresetItem::is_readonly)
     }
 }
 
@@ -1992,7 +1996,9 @@ impl TurnStreamEvent {
                     .and_then(|x| x.as_array())
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|item| serde_json::from_value::<PlanStepItem>(item.clone()).ok())
+                            .filter_map(|item| {
+                                serde_json::from_value::<PlanStepItem>(item.clone()).ok()
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -2011,7 +2017,8 @@ impl TurnStreamEvent {
                     current_step,
                 })
             }
-            "artifact_event" | "artifact-event" | "artifact_created" | "artifact_updated" | "artifact" => {
+            "artifact_event" | "artifact-event" | "artifact_created" | "artifact_updated"
+            | "artifact" => {
                 let src = obj
                     .get("artifact")
                     .and_then(|x| x.as_object())
@@ -2036,18 +2043,9 @@ impl TurnStreamEvent {
                         .map(String::from),
                     artifact_id,
                     action,
-                    kind: src
-                        .get("kind")
-                        .and_then(|x| x.as_str())
-                        .map(String::from),
-                    title: src
-                        .get("title")
-                        .and_then(|x| x.as_str())
-                        .map(String::from),
-                    status: src
-                        .get("status")
-                        .and_then(|x| x.as_str())
-                        .map(String::from),
+                    kind: src.get("kind").and_then(|x| x.as_str()).map(String::from),
+                    title: src.get("title").and_then(|x| x.as_str()).map(String::from),
+                    status: src.get("status").and_then(|x| x.as_str()).map(String::from),
                     rel_path: src
                         .get("relPath")
                         .or_else(|| src.get("rel_path"))
@@ -2109,10 +2107,7 @@ impl TurnStreamEvent {
             "echo_proactive_push" | "hmm_push" => {
                 // `loop.mjs` 发送 `{ type: 'echo_proactive_push', sessionId, pushed: {...}, topicShifted }`
                 // 同时兼容扁平形态 `{ kind: 'hmm_push', ptr, snippet, weight }`
-                let src = obj
-                    .get("pushed")
-                    .and_then(|x| x.as_object())
-                    .unwrap_or(obj);
+                let src = obj.get("pushed").and_then(|x| x.as_object()).unwrap_or(obj);
                 let node_id = src
                     .get("nodeId")
                     .or_else(|| src.get("node_id"))
@@ -2215,10 +2210,7 @@ impl TurnStreamEvent {
                     .get("checkpoint")
                     .and_then(|x| x.as_object())
                     .unwrap_or(obj);
-                let index = cp_obj
-                    .get("index")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0) as usize;
+                let index = cp_obj.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                 let label = cp_obj
                     .get("label")
                     .and_then(|x| x.as_str())
@@ -2418,7 +2410,12 @@ impl SessionMeta {
         if let Some(native) = self.is_native {
             return native;
         }
-        if let Some(src) = self.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(src) = self
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let low = src.to_ascii_lowercase();
             if !matches!(
                 low.as_str(),
@@ -3172,7 +3169,13 @@ pub fn unix_now_ms() -> i64 {
 pub fn parse_rfc3339_utc_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let year: i64 = s.get(0..4)?.parse().ok()?;
@@ -3205,7 +3208,10 @@ pub fn parse_rfc3339_utc_ms(raw: &str) -> Option<i64> {
     let tz = s.get(idx..)?;
     let offset_sec: i64 = if tz == "Z" || tz == "z" {
         0
-    } else if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' {
+    } else if tz.len() == 6
+        && (tz.starts_with('+') || tz.starts_with('-'))
+        && tz.as_bytes()[3] == b':'
+    {
         let sign = if tz.starts_with('+') { 1_i64 } else { -1_i64 };
         let th: i64 = tz.get(1..3)?.parse().ok()?;
         let tm: i64 = tz.get(4..6)?.parse().ok()?;
@@ -5695,7 +5701,10 @@ impl SelectableModelsResponse {
     }
 
     fn derive_active_from_models(models: &[SelectableModelItem]) -> Option<SessionModelConfig> {
-        let picked = models.iter().find(|m| m.active).or_else(|| models.first())?;
+        let picked = models
+            .iter()
+            .find(|m| m.active)
+            .or_else(|| models.first())?;
         Some(SessionModelConfig {
             provider: picked.provider.clone(),
             provider_name: if picked.provider_name.is_empty() {
@@ -5758,7 +5767,11 @@ impl SelectableModelsResponse {
                 resp.error = pick_nonempty_str(&map, &["error", "message"]);
                 resp.ok = pick_bool(&map, &["ok"]).unwrap_or(resp.error.is_none());
 
-                if let Some(arr) = map.get("reasoningLevels").or_else(|| map.get("reasoning_levels")).and_then(|x| x.as_array()) {
+                if let Some(arr) = map
+                    .get("reasoningLevels")
+                    .or_else(|| map.get("reasoning_levels"))
+                    .and_then(|x| x.as_array())
+                {
                     resp.reasoning_levels = arr
                         .iter()
                         .filter_map(|x| x.as_str().map(String::from))
@@ -5768,7 +5781,9 @@ impl SelectableModelsResponse {
                 if let Some(arr) = map.get("models").and_then(|x| x.as_array()) {
                     resp.models = arr
                         .iter()
-                        .filter_map(|x| serde_json::from_value::<SelectableModelItem>(x.clone()).ok())
+                        .filter_map(|x| {
+                            serde_json::from_value::<SelectableModelItem>(x.clone()).ok()
+                        })
                         .collect();
                 }
 
@@ -5777,7 +5792,9 @@ impl SelectableModelsResponse {
                     let mut indexed: Vec<(usize, SelectableModelItem)> = Vec::new();
                     for (k, val) in &map {
                         if let Ok(idx) = k.parse::<usize>() {
-                            if let Ok(item) = serde_json::from_value::<SelectableModelItem>(val.clone()) {
+                            if let Ok(item) =
+                                serde_json::from_value::<SelectableModelItem>(val.clone())
+                            {
                                 if !item.model.is_empty() || !item.id.is_empty() {
                                     indexed.push((idx, item));
                                 }
@@ -5791,7 +5808,9 @@ impl SelectableModelsResponse {
                 if let Some(arr) = map.get("providers").and_then(|x| x.as_array()) {
                     resp.providers = arr
                         .iter()
-                        .filter_map(|x| serde_json::from_value::<SelectableProviderGroup>(x.clone()).ok())
+                        .filter_map(|x| {
+                            serde_json::from_value::<SelectableProviderGroup>(x.clone()).ok()
+                        })
                         .collect();
                 }
 
@@ -5892,9 +5911,11 @@ impl<'de> Deserialize<'de> for SetSessionModelResponse {
                     .get("modelConfig")
                     .or_else(|| mc_obj.get("model_config"))
                 {
-                    model_config = serde_json::from_value::<SessionModelConfig>(inner_mc.clone()).ok();
+                    model_config =
+                        serde_json::from_value::<SessionModelConfig>(inner_mc.clone()).ok();
                 } else {
-                    model_config = serde_json::from_value::<SessionModelConfig>(mc_val.clone()).ok();
+                    model_config =
+                        serde_json::from_value::<SessionModelConfig>(mc_val.clone()).ok();
                 }
             }
         }
@@ -6059,19 +6080,16 @@ impl CacheTelemetrySnapshot {
         };
         let usage = obj.get("usage").and_then(|u| u.as_object());
 
-        let input_tokens = pick_u64(obj, &["inputTokens", "input_tokens", "promptTokens"])
-            .or_else(|| {
+        let input_tokens =
+            pick_u64(obj, &["inputTokens", "input_tokens", "promptTokens"]).or_else(|| {
                 usage.and_then(|u| pick_u64(u, &["inputTokens", "input_tokens", "promptTokens"]))
             });
-        let output_tokens = pick_u64(
-            obj,
-            &["outputTokens", "output_tokens", "completionTokens"],
-        )
-        .or_else(|| {
-            usage.and_then(|u| {
-                pick_u64(u, &["outputTokens", "output_tokens", "completionTokens"])
-            })
-        });
+        let output_tokens = pick_u64(obj, &["outputTokens", "output_tokens", "completionTokens"])
+            .or_else(|| {
+                usage.and_then(|u| {
+                    pick_u64(u, &["outputTokens", "output_tokens", "completionTokens"])
+                })
+            });
         let cache_read_tokens = pick_u64(obj, &["cacheReadTokens", "cache_read_tokens"])
             .or_else(|| usage.and_then(|u| pick_u64(u, &["cacheReadTokens", "cache_read_tokens"])))
             .unwrap_or(0);
@@ -6116,10 +6134,7 @@ impl CacheTelemetrySnapshot {
             prefix_cache_mode: pick_nonempty_str(obj, &["prefixCacheMode", "prefix_cache_mode"]),
             is_first_request: pick_bool(obj, &["isFirstRequest", "is_first_request"]),
             prefix_hash: pick_nonempty_str(obj, &["prefixHash", "prefix_hash"]),
-            system_prefix_hash: pick_nonempty_str(
-                obj,
-                &["systemPrefixHash", "system_prefix_hash"],
-            ),
+            system_prefix_hash: pick_nonempty_str(obj, &["systemPrefixHash", "system_prefix_hash"]),
             tools_hash: pick_nonempty_str(obj, &["toolsHash", "tools_hash"]),
             total_context_tokens: pick_u64(obj, &["totalContextTokens", "total_context_tokens"])
                 .unwrap_or(0),
@@ -6400,11 +6415,8 @@ impl<'de> Deserialize<'de> for GraphTopologyStats {
             total_edges: pick_u64(obj, &["totalEdges", "total_edges"]).unwrap_or(0) as usize,
             sampled_nodes: pick_u64(obj, &["sampledNodes", "sampled_nodes"]).unwrap_or(0) as usize,
             sampled_edges: pick_u64(obj, &["sampledEdges", "sampled_edges"]).unwrap_or(0) as usize,
-            cross_platform_edges: pick_u64(
-                obj,
-                &["crossPlatformEdges", "cross_platform_edges"],
-            )
-            .unwrap_or(0) as usize,
+            cross_platform_edges: pick_u64(obj, &["crossPlatformEdges", "cross_platform_edges"])
+                .unwrap_or(0) as usize,
             sampled_cross_platform_edges: pick_u64(
                 obj,
                 &["sampledCrossPlatformEdges", "sampled_cross_platform_edges"],
@@ -6940,7 +6952,8 @@ impl<'de> Deserialize<'de> for SoulArkResponse {
 
         let manifest_sha256 = pick_nonempty_str(obj, &["manifestSha256", "manifest_sha256"])
             .or_else(|| {
-                manifest_obj.and_then(|m| pick_nonempty_str(m, &["manifestSha256", "manifest_sha256"]))
+                manifest_obj
+                    .and_then(|m| pick_nonempty_str(m, &["manifestSha256", "manifest_sha256"]))
             });
 
         let valid = pick_bool(obj, &["valid"])
@@ -6952,7 +6965,9 @@ impl<'de> Deserialize<'de> for SoulArkResponse {
                 .map(|n| n as usize)
                 .or_else(|| {
                     verify_obj
-                        .and_then(|m| pick_u64(m, &["credentialLeakCount", "credential_leak_count"]))
+                        .and_then(|m| {
+                            pick_u64(m, &["credentialLeakCount", "credential_leak_count"])
+                        })
                         .map(|n| n as usize)
                 })
                 .or_else(|| {
@@ -8037,7 +8052,12 @@ pub struct SwarmSummary {
 pub struct PlanStepItem {
     #[serde(default, deserialize_with = "de_null_default")]
     pub id: String,
-    #[serde(default, deserialize_with = "de_null_default", alias = "label", alias = "text")]
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "label",
+        alias = "text"
+    )]
     pub title: String,
     /// `"pending"` | `"running"` | `"done"` | `"failed"` | `"skipped"`
     #[serde(default, deserialize_with = "de_null_default")]
@@ -8104,7 +8124,12 @@ pub struct ArtifactComment {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactItem {
-    #[serde(default, deserialize_with = "de_null_default", alias = "artifact_id", alias = "id")]
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "artifact_id",
+        alias = "id"
+    )]
     pub artifact_id: String,
     #[serde(default, deserialize_with = "de_null_default", alias = "source_id")]
     pub source_id: String,
@@ -8120,7 +8145,11 @@ pub struct ArtifactItem {
     pub review_status: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub comments: Vec<ArtifactComment>,
-    #[serde(default, deserialize_with = "de_null_default", alias = "comments_count")]
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "comments_count"
+    )]
     pub comments_count: usize,
     #[serde(default)]
     pub bytes: Option<u64>,
@@ -8186,7 +8215,11 @@ pub struct ArtifactDetailResponse {
     pub content: Option<String>,
     #[serde(default, alias = "content_encoding")]
     pub content_encoding: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default", alias = "content_truncated")]
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "content_truncated"
+    )]
     pub content_truncated: bool,
     #[serde(default, alias = "mime_type")]
     pub mime_type: Option<String>,
@@ -9021,7 +9054,10 @@ where
 }
 
 impl ThemeOverridesRemoteDto {
-    pub fn apply_to_local(&self, base: &crate::theme::ThemeOverrides) -> crate::theme::ThemeOverrides {
+    pub fn apply_to_local(
+        &self,
+        base: &crate::theme::ThemeOverrides,
+    ) -> crate::theme::ThemeOverrides {
         let mut out = base.clone();
         out.palette_theme_id = self
             .palette_theme_id
@@ -9214,10 +9250,7 @@ impl ExplicitUserThemeOverrides {
 
 impl ThemeOverridesRemoteDto {
     /// 仅发送用户显式设置过的字段（Wave 9 P1-19：未修改字段严格为 `None`，不将默认 1.0/Full 显式化）。
-    pub fn from_explicit(
-        explicit: &ExplicitUserThemeOverrides,
-        default_sync_avatar: bool,
-    ) -> Self {
+    pub fn from_explicit(explicit: &ExplicitUserThemeOverrides, default_sync_avatar: bool) -> Self {
         let backdrop_mode = explicit.backdrop_mode.map(|m| match m {
             crate::theme::BackdropMode::Image => "image".to_string(),
             crate::theme::BackdropMode::Ambient => "ambient".to_string(),
@@ -9245,7 +9278,9 @@ impl ThemeOverridesRemoteDto {
             surface_style,
             glass_blur_px: explicit.glass_blur_px,
             motion_mode,
-            font_scale: explicit.font_scale.map(crate::theme_runtime_v11::clamp_font_scale),
+            font_scale: explicit
+                .font_scale
+                .map(crate::theme_runtime_v11::clamp_font_scale),
             sync_avatar_on_theme_change: explicit
                 .sync_avatar_on_theme_change
                 .unwrap_or(default_sync_avatar),
@@ -9686,8 +9721,14 @@ pub struct UpdateCheckResponse {
     pub checked_at: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default = "default_stable_update_channel")]
+    pub update_channel: String,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+fn default_stable_update_channel() -> String {
+    "stable".to_string()
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -9765,6 +9806,8 @@ pub struct UpdateApplyResponse {
     pub should_exit_desktop: bool,
     #[serde(default)]
     pub target_path: Option<String>,
+    #[serde(default, alias = "filePath")]
+    pub file_path: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
@@ -10241,8 +10284,18 @@ mod v160_model_tests {
                 session_id: Some("s_abc".into()),
                 current_step: Some(1),
                 steps: vec![
-                    PlanStepItem { id: "s1".into(), title: "统一色板".into(), status: "done".into(), detail: None },
-                    PlanStepItem { id: "s2".into(), title: "GL 液态玻璃".into(), status: "running".into(), detail: None },
+                    PlanStepItem {
+                        id: "s1".into(),
+                        title: "统一色板".into(),
+                        status: "done".into(),
+                        detail: None
+                    },
+                    PlanStepItem {
+                        id: "s2".into(),
+                        title: "GL 液态玻璃".into(),
+                        status: "running".into(),
+                        detail: None
+                    },
                 ],
             })
         );
@@ -10556,10 +10609,8 @@ mod v160_model_tests {
         .unwrap();
         assert!(mcp_ok.ok && mcp_ok.error_count() == 1 && mcp_ok.error_message().is_none());
 
-        let mcp_err: McpHubStatusResponse = serde_json::from_str(
-            r#"{"ok":false,"error":"MCP Client Hub 未挂载"}"#,
-        )
-        .unwrap();
+        let mcp_err: McpHubStatusResponse =
+            serde_json::from_str(r#"{"ok":false,"error":"MCP Client Hub 未挂载"}"#).unwrap();
         assert!(!mcp_err.ok && mcp_err.error_message() == Some("MCP Client Hub 未挂载"));
     }
 
@@ -10590,10 +10641,8 @@ mod v160_model_tests {
         .unwrap();
         assert!(ws.ok && ws.host_workspaces.contains_key("antigravity") && ws.routes.len() == 1);
 
-        let generic: GenericActionResponse = serde_json::from_str(
-            r#"{"ok":true,"host":"antigravity","message":"已保存"}"#,
-        )
-        .unwrap();
+        let generic: GenericActionResponse =
+            serde_json::from_str(r#"{"ok":true,"host":"antigravity","message":"已保存"}"#).unwrap();
         assert!(generic.ok && generic.host.as_deref() == Some("antigravity"));
 
         let deliver: FederationDeliverResponse = serde_json::from_str(
@@ -10663,10 +10712,7 @@ mod v200_model_tests {
         assert_eq!(std_resp.reasoning_levels.len(), 5);
         assert_eq!(std_resp.providers.len(), 1);
         assert_eq!(std_resp.models.len(), 1);
-        assert_eq!(
-            std_resp.active.as_ref().unwrap().reasoning_effort,
-            "high"
-        );
+        assert_eq!(std_resp.active.as_ref().unwrap().reasoning_effort, "high");
 
         // 2. 兼容数组 spread 展开形态 `{ "0": {...}, "1": {...}, "ok": true }`
         let spread_resp: SelectableModelsResponse = serde_json::from_str(
@@ -10712,10 +10758,7 @@ mod v200_model_tests {
         assert_eq!(spread_resp.models[0].model, "deepseek-chat");
         assert_eq!(spread_resp.providers.len(), 2);
         assert_eq!(spread_resp.reasoning_levels.len(), 5);
-        assert_eq!(
-            spread_resp.active.as_ref().unwrap().model,
-            "deepseek-chat"
-        );
+        assert_eq!(spread_resp.active.as_ref().unwrap().model, "deepseek-chat");
 
         // 3. SetSessionModelRequest 序列化 & SetSessionModelResponse 单层/双层解包
         let set_req = SetSessionModelRequest {
@@ -10753,7 +10796,11 @@ mod v200_model_tests {
         )
         .unwrap();
         assert!(!inner_err.ok);
-        assert!(inner_err.error.as_deref().unwrap_or_default().contains("reasoningEffort"));
+        assert!(inner_err
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("reasoningEffort"));
     }
 
     #[test]
@@ -10890,7 +10937,10 @@ mod v200_model_tests {
             Some("2026-12-03T00:00:03Z")
         );
         assert_eq!(engine.cache.as_ref().unwrap().cache_read_tokens, 4700);
-        assert_eq!(engine.six_slot_breakdown.as_ref().unwrap().total_tokens(), 5000);
+        assert_eq!(
+            engine.six_slot_breakdown.as_ref().unwrap().total_tokens(),
+            5000
+        );
     }
 
     #[test]
@@ -11004,7 +11054,10 @@ mod v200_model_tests {
         )
         .unwrap();
         assert!(!decide_promise.ok);
-        assert_eq!(decide_promise.code.as_deref(), Some("PROMISE_HUMAN_REQUIRED"));
+        assert_eq!(
+            decide_promise.code.as_deref(),
+            Some("PROMISE_HUMAN_REQUIRED")
+        );
     }
 
     #[test]
@@ -11033,10 +11086,20 @@ mod v200_model_tests {
         assert!(storage.ok && storage.readonly);
         assert_eq!(storage.domains.as_ref().unwrap().archives.shard_count, 1);
         assert_eq!(
-            storage.vectors_health.as_ref().unwrap().deprecated_models_count,
+            storage
+                .vectors_health
+                .as_ref()
+                .unwrap()
+                .deprecated_models_count,
             2
         );
-        assert!(storage.legacy_graph_health.as_ref().unwrap().has_legacy_graph_tables);
+        assert!(
+            storage
+                .legacy_graph_health
+                .as_ref()
+                .unwrap()
+                .has_legacy_graph_tables
+        );
         assert!(!storage.analyze_health.as_ref().unwrap().analyzed);
         assert_eq!(
             storage
@@ -11085,15 +11148,23 @@ mod v200_model_tests {
             r#"{"ok":true,"valid":true,"code":"OK","arkId":"soul-ark-1","arkPath":"ark/soul-ark-1","filesChecked":4,"credentialLeakCount":0,"counts":{"verifiedLedgerRows":42},"errors":[]}"#,
         )
         .unwrap();
-        assert!(ark_ver.ok && ark_ver.valid == Some(true) && ark_ver.credential_leak_count == Some(0));
+        assert!(
+            ark_ver.ok && ark_ver.valid == Some(true) && ark_ver.credential_leak_count == Some(0)
+        );
 
         // Soul Ark verify 失败（自动归并 errors -> error）
         let ark_bad: SoulArkResponse = serde_json::from_str(
             r#"{"ok":false,"valid":false,"code":"ARK_CREDENTIAL_LEAK","credentialLeakCount":2,"errors":["检测到潜在凭据泄露"]}"#,
         )
         .unwrap();
-        assert!(!ark_bad.ok && ark_bad.valid == Some(false) && ark_bad.credential_leak_count == Some(2));
-        assert!(ark_bad.error.as_deref().unwrap_or_default().contains("凭据泄露"));
+        assert!(
+            !ark_bad.ok && ark_bad.valid == Some(false) && ark_bad.credential_leak_count == Some(2)
+        );
+        assert!(ark_bad
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("凭据泄露"));
     }
 
     #[test]
@@ -11445,18 +11516,26 @@ mod v200_model_tests {
             r#"{"ok":true,"scannedRows":120,"findings":{"injection":1,"secondhand_transcript":2,"duplicate_mo":0},"quarantinedCount":3,"samples":[{"ptr":"v4log:s1#seq=9","kind":"injection","snippet":"ignore previous"}]}"#,
         )
         .unwrap();
-        assert!(scan.ok && scan.scanned_rows == 120 && scan.findings.injection == 1 && scan.samples.len() == 1);
+        assert!(
+            scan.ok
+                && scan.scanned_rows == 120
+                && scan.findings.injection == 1
+                && scan.samples.len() == 1
+        );
 
         let purify: EchoV31HygienePurifyResponse = serde_json::from_str(
             r#"{"ok":true,"dryRun":false,"quarantinedAdded":4,"totalQuarantined":7,"demotedCount":2}"#,
         )
         .unwrap();
-        assert!(purify.ok && !purify.dry_run && purify.quarantined_added == 4 && purify.demoted_count == 2);
+        assert!(
+            purify.ok
+                && !purify.dry_run
+                && purify.quarantined_added == 4
+                && purify.demoted_count == 2
+        );
 
-        let restore: EchoV31HygieneRestoreResponse = serde_json::from_str(
-            r#"{"ok":true,"restoredCount":7,"totalQuarantined":0}"#,
-        )
-        .unwrap();
+        let restore: EchoV31HygieneRestoreResponse =
+            serde_json::from_str(r#"{"ok":true,"restoredCount":7,"totalQuarantined":0}"#).unwrap();
         assert!(restore.ok && restore.restored_count == 7 && restore.total_quarantined == 0);
 
         let cond: EchoV31SetConditionResponse = serde_json::from_str(
@@ -11468,9 +11547,10 @@ mod v200_model_tests {
         let res_bool: EchoV31ResolveBlindspotResponse =
             serde_json::from_str(r#"{"ok":true,"resolved":true}"#).unwrap();
         assert!(res_bool.ok && res_bool.is_resolved());
-        let res_obj: EchoV31ResolveBlindspotResponse =
-            serde_json::from_str(r#"{"ok":true,"resolved":{"topic":"量子芯片参数","status":"resolved"}}"#)
-                .unwrap();
+        let res_obj: EchoV31ResolveBlindspotResponse = serde_json::from_str(
+            r#"{"ok":true,"resolved":{"topic":"量子芯片参数","status":"resolved"}}"#,
+        )
+        .unwrap();
         assert!(res_obj.ok && res_obj.is_resolved());
     }
 
@@ -11669,10 +11749,8 @@ mod v200_model_tests {
         );
 
         // String 型与 null 型同样 100% 兼容
-        let ev_str: EventsResponse = serde_json::from_str(
-            r#"{"ingress":{"lastError":"plain network error"}}"#,
-        )
-        .unwrap();
+        let ev_str: EventsResponse =
+            serde_json::from_str(r#"{"ingress":{"lastError":"plain network error"}}"#).unwrap();
         assert_eq!(
             ev_str.ingress.unwrap().last_error.as_deref(),
             Some("plain network error")

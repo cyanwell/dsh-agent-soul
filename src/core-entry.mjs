@@ -140,6 +140,7 @@ import { isDshTurboPath, handleDshTurboApi } from './native/dsh-turbo-http.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './web/avatars.mjs';
 import { createPluginHost } from './kernel/plugin-host.mjs';
 import { isPluginsPath, handlePluginsApi, hasPluginRoute, dispatchPluginRoute, bindPluginHost } from './kernel/plugins-http.mjs';
+import { isPluginMarketplacePath } from './web/plugin-marketplace-http.mjs';
 import { createBuiltinPluginDescriptors, createFirstClassRepoPluginDescriptors } from './plugins/index.mjs';
 import { createTeamHub } from './team/team-hub.mjs';
 import { disposeTeamSse } from './team/team-http.mjs';
@@ -1902,7 +1903,9 @@ server.on('request', (req, res) => {
         .catch(() => { try { res.destroy(); } catch {} });
       return;
     }
-    if (isPluginsPath(p0)) {
+    // Marketplace paths belong to the dedicated Core adapter mounted by server.mjs.
+    // Keep the existing plugin administration API for all other /api/plugins routes.
+    if (isPluginsPath(p0) && !isPluginMarketplacePath(p0)) {
       Promise.resolve(handlePluginsApi(req, res, p0, { pluginHost }))
         .catch(() => { try { res.destroy(); } catch {} });
       return;

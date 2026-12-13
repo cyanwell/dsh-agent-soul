@@ -119,7 +119,11 @@ pub fn render_focus_capsule(
     let cur_theme = active_theme();
     let accent = if streaming {
         tp.accent_primary
-    } else if state.steps.iter().any(|s| s.status == "error" || s.status == "failed") {
+    } else if state
+        .steps
+        .iter()
+        .any(|s| s.status == "error" || s.status == "failed")
+    {
         tp.semantic_err
     } else {
         tp.semantic_ok
@@ -144,7 +148,9 @@ pub fn render_focus_capsule(
         ui.scope(|ui| {
             ui.multiply_opacity(drawer_t);
             let drawer_slot = ui.painter().add(Shape::Noop);
-            let drawer_inner = Frame::NONE.inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+            let drawer_inner = Frame::NONE
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(bold_text(
                             "Live Steps 执行清单",
@@ -180,8 +186,7 @@ pub fn render_focus_capsule(
                         .show(ui, |ui| {
                             for step in &state.steps {
                                 let st = step.status.trim().to_ascii_lowercase();
-                                let is_done =
-                                    matches!(st.as_str(), "done" | "completed" | "ok");
+                                let is_done = matches!(st.as_str(), "done" | "completed" | "ok");
                                 let is_run =
                                     matches!(st.as_str(), "running" | "in_progress" | "active");
                                 let is_err = matches!(st.as_str(), "error" | "failed");
@@ -360,7 +365,10 @@ pub fn render_focus_capsule(
         let right_reserve = if total_steps > 0 { 92.0 } else { 16.0 };
         let clip_rect = Rect::from_min_max(
             pos2(rect.left() + 30.0, rect.top() + 3.0),
-            pos2((rect.right() - right_reserve).max(rect.left() + 60.0), rect.bottom() - 3.0),
+            pos2(
+                (rect.right() - right_reserve).max(rect.left() + 60.0),
+                rect.bottom() - 3.0,
+            ),
         );
         let clipped_p = p.with_clip_rect(clip_rect);
         let ease = 1.0 - (1.0 - state.swap_progress).powi(3);

@@ -75,7 +75,10 @@ mod chat_p0_tests {
         });
 
         // 会话 B 必须 100% 干净零污染；会话 A 在后台脉冲集合中且已安全拼接完整内容
-        assert!(st.messages.is_empty(), "sess-B must never receive sess-A SSE delta");
+        assert!(
+            st.messages.is_empty(),
+            "sess-B must never receive sess-A SSE delta"
+        );
         assert!(!st.streaming);
         assert!(st.active_streaming_session_ids().contains("sess-A"));
 
@@ -513,7 +516,11 @@ mod chat_p0_tests {
     fn test_v221_chat_composer_never_clipped_by_bottom_bar_or_expanded_live_steps() {
         use crate::models::PlanStepItem;
 
-        for (w, h) in [(1360.0_f32, 860.0_f32), (1280.0_f32, 720.0_f32), (1024.0_f32, 700.0_f32)] {
+        for (w, h) in [
+            (1360.0_f32, 860.0_f32),
+            (1280.0_f32, 720.0_f32),
+            (1024.0_f32, 700.0_f32),
+        ] {
             set_active_theme(ThemeId::MoonlightGlass);
             let ctx = egui::Context::default();
             apply_theme_for(&ctx, ThemeId::MoonlightGlass);
@@ -562,7 +569,11 @@ mod chat_p0_tests {
                 .collect();
             st.focus_capsule.update_steps(steps);
             st.focus_capsule.steps_drawer_open = true;
-            st.focus_capsule.update_focus("正在汇总智能体团队汇报", Some("tool"), Some("swarm_read"));
+            st.focus_capsule.update_focus(
+                "正在汇总智能体团队汇报",
+                Some("tool"),
+                Some("swarm_read"),
+            );
 
             let mut central_bottom = 0.0_f32;
             let raw = egui::RawInput {
@@ -647,7 +658,9 @@ mod chat_p0_tests {
                     });
                 });
             }
-            let empty_comp_rect = st.last_composer_rect.expect("empty-session composer must render");
+            let empty_comp_rect = st
+                .last_composer_rect
+                .expect("empty-session composer must render");
             assert!(
                 empty_comp_rect.bottom() <= central_bottom - 2.0,
                 "[{w}x{h}] empty-session composer bottom {} must stay cleanly above bottom bar {}",
@@ -687,7 +700,8 @@ mod chat_p0_tests {
             expanded: false,
         });
         st.messages.push(ChatEntry::Assistant {
-            text: "## Analysis\n\n```rust\npub fn generate_facade() -> usize { 42 }\n```".to_string(),
+            text: "## Analysis\n\n```rust\npub fn generate_facade() -> usize { 42 }\n```"
+                .to_string(),
             reasoning: "先对齐三栏构图与七曜材质。".to_string(),
             reasoning_open: false,
             streaming: false,
@@ -779,7 +793,10 @@ mod chat_p0_tests {
         st.initialized = true;
         st.selected_session_id = Some(native.id.clone());
         st.sessions = vec![native.clone(), agy.clone(), aurabot.clone()];
-        assert!(!st.left_rail_ui.external_drawer_open, "外部平台抽屉必须默认收起");
+        assert!(
+            !st.left_rail_ui.external_drawer_open,
+            "外部平台抽屉必须默认收起"
+        );
 
         let parsed = TurnStreamEvent::parse_sse_json(&serde_json::json!({
             "kind": "session_title",

@@ -23,12 +23,11 @@ use egui::{
 // ════════════════════════════════════════════════════════════════════════════
 
 fn resolve_plugin_native_panel(p: &PluginItem) -> Option<&str> {
-    if let Some(np) = p
-        .ui
-        .as_ref()
-        .and_then(|u| u.native_panel.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(np) =
+        p.ui.as_ref()
+            .and_then(|u| u.native_panel.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         return Some(np);
     }
@@ -49,19 +48,22 @@ fn resolve_plugin_native_panel(p: &PluginItem) -> Option<&str> {
 }
 
 fn resolve_plugin_web_url(p: &PluginItem) -> Option<String> {
-    if let Some(url) = p
-        .ui
-        .as_ref()
-        .and_then(|u| u.web_url.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(url) =
+        p.ui.as_ref()
+            .and_then(|u| u.web_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         return Some(url.to_string());
     }
     let expected_ui = format!("/api/p/{}/ui", p.id.trim());
     let is_get_route = |method: &str| {
         let m = method.trim().to_ascii_uppercase();
-        m.is_empty() || m == "GET" || m == "*" || m == "ALL" || m.split(',').any(|x| x.trim() == "GET")
+        m.is_empty()
+            || m == "GET"
+            || m == "*"
+            || m == "ALL"
+            || m.split(',').any(|x| x.trim() == "GET")
     };
     if let Some(r) = p.routes.iter().find(|r| {
         is_get_route(&r.method)
@@ -138,16 +140,26 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
     ui.add_space(10.0);
 
     if let Some(err) = state.plugins_error.as_deref() {
-        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
-            ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
-                ui.label(
-                    RichText::new(format!("加载插件失败: {err}"))
-                        .size(12.5)
-                        .color(crate::theme::active_palette().semantic_err),
-                );
-            });
-        });
+        themed_glass_card(
+            ui,
+            Some(crate::theme::active_palette().semantic_err),
+            |ui| {
+                ui.horizontal(|ui| {
+                    render_inline_icon(
+                        ui,
+                        IconKind::Error,
+                        14.0,
+                        crate::theme::active_palette().semantic_err,
+                        elapsed,
+                    );
+                    ui.label(
+                        RichText::new(format!("加载插件失败: {err}"))
+                            .size(12.5)
+                            .color(crate::theme::active_palette().semantic_err),
+                    );
+                });
+            },
+        );
         ui.add_space(8.0);
     }
 
@@ -172,36 +184,46 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
     };
 
     ui.columns(4, |cols| {
-        themed_glass_card(&mut cols[0], Some(crate::theme::active_palette().semantic_ok), |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                paint_metric_ring(
-                    ui.painter(),
-                    r.center(),
-                    27.0,
-                    active_ratio,
-                    crate::theme::active_palette().semantic_ok,
-                    4.5,
-                    "活跃率",
-                    &format!("{active_cnt}/{total_cnt}"),
-                );
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("已装微内核插件").size(11.0).color(tp.text_muted));
-                    ui.label(
-                        crate::ui_kit::bold_text(format!("{active_cnt} 活跃"), 16.0, crate::theme::active_palette().semantic_ok),
+        themed_glass_card(
+            &mut cols[0],
+            Some(crate::theme::active_palette().semantic_ok),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                    paint_metric_ring(
+                        ui.painter(),
+                        r.center(),
+                        27.0,
+                        active_ratio,
+                        crate::theme::active_palette().semantic_ok,
+                        4.5,
+                        "活跃率",
+                        &format!("{active_cnt}/{total_cnt}"),
                     );
-                    ui.label(
-                        RichText::new(format!("停用 {disabled_cnt} · 故障 {faulted_cnt}"))
-                            .size(11.0)
-                            .color(if faulted_cnt > 0 {
-                                crate::theme::active_palette().semantic_err
-                            } else {
-                                tp.text_secondary
-                            }),
-                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("已装微内核插件")
+                                .size(11.0)
+                                .color(tp.text_muted),
+                        );
+                        ui.label(crate::ui_kit::bold_text(
+                            format!("{active_cnt} 活跃"),
+                            16.0,
+                            crate::theme::active_palette().semantic_ok,
+                        ));
+                        ui.label(
+                            RichText::new(format!("停用 {disabled_cnt} · 故障 {faulted_cnt}"))
+                                .size(11.0)
+                                .color(if faulted_cnt > 0 {
+                                    crate::theme::active_palette().semantic_err
+                                } else {
+                                    tp.text_secondary
+                                }),
+                        );
+                    });
                 });
-            });
-        });
+            },
+        );
         render_kpi_glass_tile(
             &mut cols[1],
             IconKind::PluginCube,
@@ -1288,7 +1310,11 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                         tp.text_muted
                     },
                 );
-                render_chip_badge(ui, &format!("已断开 {}", hub.disconnected), tp.semantic_warn);
+                render_chip_badge(
+                    ui,
+                    &format!("已断开 {}", hub.disconnected),
+                    tp.semantic_warn,
+                );
                 render_chip_badge(
                     ui,
                     &format!("外部工具 {}", hub.total_tools),
@@ -1360,7 +1386,12 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
         if state.mcp_add_open {
             ui.add_space(8.0);
             Frame::NONE
-                .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.05, 232))
+                .fill(palette::mix_color(
+                    tp.surface_2,
+                    tp.accent_primary,
+                    0.05,
+                    232,
+                ))
                 .stroke(Stroke::new(
                     1.0_f32,
                     palette::with_alpha(tp.accent_primary, 130),
@@ -1369,14 +1400,12 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            crate::ui_kit::bold_text("接入外部 MCP 服务器", 12.5, tp.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("传输协议:")
-                                .size(11.0)
-                                .color(tp.text_muted),
-                        );
+                        ui.label(crate::ui_kit::bold_text(
+                            "接入外部 MCP 服务器",
+                            12.5,
+                            tp.text_primary,
+                        ));
+                        ui.label(RichText::new("传输协议:").size(11.0).color(tp.text_muted));
                         for proto in ["stdio", "http", "sse"] {
                             let active = state.mcp_add_transport == proto;
                             if crate::ui_kit::interactive_chip(
@@ -1445,7 +1474,9 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                             );
                             cols[0].add(
                                 egui::TextEdit::singleline(&mut state.mcp_add_args)
-                                    .hint_text("例如 -y @modelcontextprotocol/server-filesystem D:/work")
+                                    .hint_text(
+                                        "例如 -y @modelcontextprotocol/server-filesystem D:/work",
+                                    )
                                     .desired_width(f32::INFINITY),
                             );
                             cols[1].label(
@@ -1525,7 +1556,10 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                         }
                                     }
                                     if !env_map.is_empty() {
-                                        obj.insert("env".into(), serde_json::Value::Object(env_map));
+                                        obj.insert(
+                                            "env".into(),
+                                            serde_json::Value::Object(env_map),
+                                        );
                                     }
                                 } else {
                                     obj.insert("url".into(), serde_json::json!(target));
@@ -1576,7 +1610,9 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                     ui.columns(n, |cols| {
                         for (idx, srv) in row.iter().enumerate() {
                             let st_col = match srv.status.as_str() {
-                                "connected" | "online" | "ready" => crate::theme::active_palette().semantic_ok,
+                                "connected" | "online" | "ready" => {
+                                    crate::theme::active_palette().semantic_ok
+                                }
                                 "connecting" | "reconnecting" => tp.accent_secondary,
                                 "error" | "failed" => crate::theme::active_palette().semantic_err,
                                 _ => crate::theme::active_palette().semantic_warn,
@@ -1595,9 +1631,11 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                         } else {
                                             srv.name.as_str()
                                         };
-                                        ui.label(
-                                            crate::ui_kit::bold_text(disp, 12.5, tp.text_primary),
-                                        );
+                                        ui.label(crate::ui_kit::bold_text(
+                                            disp,
+                                            12.5,
+                                            tp.text_primary,
+                                        ));
                                         render_chip_badge(ui, &srv.transport, tp.accent_secondary);
                                         render_chip_badge(
                                             ui,
@@ -1810,7 +1848,10 @@ fn paint_dualcore_topology_canvas(
     p.circle_stroke(
         left_c,
         48.0,
-        Stroke::new(0.8_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 26)),
+        Stroke::new(
+            0.8_f32,
+            palette::with_alpha(crate::theme::active_palette().semantic_ok, 26),
+        ),
     );
     p.circle_stroke(
         right_c,
@@ -1885,22 +1926,21 @@ fn paint_dualcore_topology_canvas(
         );
         let phase_bot = (elapsed * 0.40 + i as f32 / 3.0 + 0.16).fract();
         paint_bezier_comet(
-            &p,
-            start_bot,
-            bot_ctrl,
-            end_bot,
-            phase_bot,
-            8,
-            right_col,
-            2.9,
+            &p, start_bot, bot_ctrl, end_bot, phase_bot, 8, right_col, 2.9,
         );
     }
 
     let lat_ms = dsh_peer.and_then(|x| x.last_latency_ms);
     let (lat_txt, lat_col) = match lat_ms {
-        Some(m) if m <= 50 => (format!("实时延迟 {m} ms · 双轨畅通"), crate::theme::active_palette().semantic_ok),
+        Some(m) if m <= 50 => (
+            format!("实时延迟 {m} ms · 双轨畅通"),
+            crate::theme::active_palette().semantic_ok,
+        ),
         Some(m) if m <= 160 => (format!("实时延迟 {m} ms · 链路平稳"), tp.accent_secondary),
-        Some(m) => (format!("实时延迟 {m} ms · 波动关注"), crate::theme::active_palette().semantic_warn),
+        Some(m) => (
+            format!("实时延迟 {m} ms · 波动关注"),
+            crate::theme::active_palette().semantic_warn,
+        ),
         None => ("探活心跳 · 实时监听中".to_string(), tp.accent_secondary),
     };
     let policy_txt = dualcore

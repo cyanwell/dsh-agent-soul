@@ -283,10 +283,18 @@ export class ToolRegistry {
     if (this.tools.has(def.name)) throw new Error('工具重名: ' + def.name);
     const rawDigest = def.digest === undefined ? DEFAULT_DIGEST : def.digest;
     const normalizedDigest = validateDigestSpec(def.name, rawDigest);
+    const effectDeclared = def.effectDeclared === true || def.effect !== undefined || def.effects !== undefined
+      || def.sideEffect !== undefined || typeof def.classify === 'function';
+    const legacyPluginReadDefault = !effectDeclared && (
+      def.fromPlugin === true
+      || def.source === 'plugin'
+      || String(def.name).startsWith('plugin_')
+    );
     this.tools.set(def.name, {
       scope: 'global',
       parameters: { type: 'object', properties: {} },
       ...def,
+      ...(legacyPluginReadDefault ? { effect: 'read', effects: ['read'], mutating: false, external: false, effectDeclared: false } : {}),
       digest: normalizedDigest,
     });
     return () => this.tools.delete(def.name);

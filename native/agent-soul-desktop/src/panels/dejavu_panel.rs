@@ -9,9 +9,7 @@ use crate::theme::active_palette;
 use crate::ui_kit::{
     action_pill_button, nav_pill_button, paint_pill_tray_into_slot, status_beacon, IconKind,
 };
-use egui::{
-    vec2, Align, Frame, Layout, Margin, RichText, ScrollArea, Shape, TextEdit, Ui,
-};
+use egui::{vec2, Align, Frame, Layout, Margin, RichText, ScrollArea, Shape, TextEdit, Ui};
 use serde_json::json;
 
 fn host_label_zh(host: &str) -> &'static str {
@@ -106,16 +104,26 @@ pub fn render_dejavu_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, e
     ui.add_space(10.0);
 
     if let Some(err) = state.dejavu_error.as_deref() {
-        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
-            ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
-                ui.label(
-                    RichText::new(format!("既视感接口异常: {err}"))
-                        .size(12.5)
-                        .color(crate::theme::active_palette().semantic_err),
-                );
-            });
-        });
+        themed_glass_card(
+            ui,
+            Some(crate::theme::active_palette().semantic_err),
+            |ui| {
+                ui.horizontal(|ui| {
+                    render_inline_icon(
+                        ui,
+                        IconKind::Error,
+                        14.0,
+                        crate::theme::active_palette().semantic_err,
+                        elapsed,
+                    );
+                    ui.label(
+                        RichText::new(format!("既视感接口异常: {err}"))
+                            .size(12.5)
+                            .color(crate::theme::active_palette().semantic_err),
+                    );
+                });
+            },
+        );
         ui.add_space(8.0);
     }
 
@@ -892,12 +900,7 @@ fn trigger_continuity_preview(api: &ApiHub, state: &mut PanelsState) {
     }));
 }
 
-fn render_dejavu_continuity_tab(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut PanelsState,
-    elapsed: f32,
-) {
+fn render_dejavu_continuity_tab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
 
     ScrollArea::vertical()
@@ -911,46 +914,52 @@ fn render_dejavu_continuity_tab(
                         .remaining_sec
                         .map(|s| format!("{} 分钟", s.div_ceil(60).max(1)))
                         .unwrap_or_else(|| "长期有效".to_string());
-                    themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    crate::ui_kit::bold_text("已装填：仅对下一个符合条件的真实人类新会话注入一次", 14.0, crate::theme::active_palette().semantic_warn),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "目标宿主: {} | 来源: {} | 约 {} tokens | 剩余: {}",
-                                        host_label_zh(&c.arm.target_host),
-                                        c.arm.source_summary,
-                                        c.arm.est_tokens,
-                                        rem
-                                    ))
-                                    .size(11.0)
-                                    .color(tp.text_secondary),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::Close),
-                                    "撤回装填",
-                                    crate::theme::active_palette().semantic_warn,
-                                    false,
-                                    elapsed,
-                                )
-                                .clicked()
-                                    && !state.dejavu_busy
-                                {
-                                    state.dejavu_busy = true;
-                                    api.dejavu_post_action(
-                                        "disarm",
-                                        "/api/p/dejavu/continuity/disarm",
-                                        json!({}),
+                    themed_glass_card(
+                        ui,
+                        Some(crate::theme::active_palette().semantic_warn),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(crate::ui_kit::bold_text(
+                                        "已装填：仅对下一个符合条件的真实人类新会话注入一次",
+                                        14.0,
+                                        crate::theme::active_palette().semantic_warn,
+                                    ));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "目标宿主: {} | 来源: {} | 约 {} tokens | 剩余: {}",
+                                            host_label_zh(&c.arm.target_host),
+                                            c.arm.source_summary,
+                                            c.arm.est_tokens,
+                                            rem
+                                        ))
+                                        .size(11.0)
+                                        .color(tp.text_secondary),
                                     );
-                                }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::Close),
+                                        "撤回装填",
+                                        crate::theme::active_palette().semantic_warn,
+                                        false,
+                                        elapsed,
+                                    )
+                                    .clicked()
+                                        && !state.dejavu_busy
+                                    {
+                                        state.dejavu_busy = true;
+                                        api.dejavu_post_action(
+                                            "disarm",
+                                            "/api/p/dejavu/continuity/disarm",
+                                            json!({}),
+                                        );
+                                    }
+                                });
                             });
-                        });
-                    });
+                        },
+                    );
                     ui.add_space(10.0);
                 }
             }
@@ -973,8 +982,15 @@ fn render_dejavu_continuity_tab(
                             ("session", "指定历史主会话"),
                         ] {
                             let sel = state.dejavu_init_mode == m;
-                            if action_pill_button(ui, None, lbl, crate::theme::active_palette().semantic_ok, sel, elapsed)
-                                .clicked()
+                            if action_pill_button(
+                                ui,
+                                None,
+                                lbl,
+                                crate::theme::active_palette().semantic_ok,
+                                sel,
+                                elapsed,
+                            )
+                            .clicked()
                             {
                                 state.dejavu_init_mode = m.to_string();
                                 trigger_continuity_preview(api, state);
@@ -1079,7 +1095,11 @@ fn render_dejavu_continuity_tab(
                     }
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("目标宿主:").size(11.0).color(tp.text_secondary));
+                        ui.label(
+                            RichText::new("目标宿主:")
+                                .size(11.0)
+                                .color(tp.text_secondary),
+                        );
                         for (h, lbl) in [
                             ("any", "任意宿主"),
                             ("antigravity", "Antigravity"),
@@ -1097,7 +1117,11 @@ fn render_dejavu_continuity_tab(
                     ui.add_space(6.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("热尾轮数:").size(11.0).color(tp.text_secondary));
+                        ui.label(
+                            RichText::new("热尾轮数:")
+                                .size(11.0)
+                                .color(tp.text_secondary),
+                        );
                         crate::ui_kit::styled_stepper(
                             ui,
                             &mut state.dejavu_init_turns,
@@ -1107,7 +1131,11 @@ fn render_dejavu_continuity_tab(
                             tp.accent_primary,
                         );
                         ui.add_space(8.0);
-                        ui.label(RichText::new("字数预算:").size(11.0).color(tp.text_secondary));
+                        ui.label(
+                            RichText::new("字数预算:")
+                                .size(11.0)
+                                .color(tp.text_secondary),
+                        );
                         crate::ui_kit::styled_stepper(
                             ui,
                             &mut state.dejavu_init_max_chars,
@@ -1117,7 +1145,11 @@ fn render_dejavu_continuity_tab(
                             tp.accent_secondary,
                         );
                         ui.add_space(8.0);
-                        ui.label(RichText::new("TTL(分):").size(11.0).color(tp.text_secondary));
+                        ui.label(
+                            RichText::new("TTL(分):")
+                                .size(11.0)
+                                .color(tp.text_secondary),
+                        );
                         crate::ui_kit::styled_stepper(
                             ui,
                             &mut state.dejavu_init_ttl_min,
@@ -1181,104 +1213,112 @@ fn render_dejavu_continuity_tab(
                             if !custom.is_empty() {
                                 payload["customText"] = json!(custom);
                             }
-                            api.dejavu_post_action(
-                                "arm",
-                                "/api/p/dejavu/continuity/arm",
-                                payload,
-                            );
+                            api.dejavu_post_action("arm", "/api/p/dejavu/continuity/arm", payload);
                         }
                     });
                 });
 
-                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().semantic_ok), |ui| {
-                    ui.horizontal(|ui| {
-                        render_section_title(
-                            ui,
-                            IconKind::InkLedger,
-                            "2. 注入内容实时预览 (装填前可编辑)",
-                            crate::theme::active_palette().semantic_ok,
-                            elapsed,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if state.dejavu_preview_tokens > 0 {
-                                render_chip_badge(
-                                    ui,
-                                    &format!(
-                                        "{} 字 / ~{} tok",
-                                        state.dejavu_preview_text.chars().count(),
-                                        state.dejavu_preview_tokens
-                                    ),
-                                    crate::theme::active_palette().semantic_info,
-                                );
-                            }
+                themed_glass_card(
+                    &mut cols[1],
+                    Some(crate::theme::active_palette().semantic_ok),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            render_section_title(
+                                ui,
+                                IconKind::InkLedger,
+                                "2. 注入内容实时预览 (装填前可编辑)",
+                                crate::theme::active_palette().semantic_ok,
+                                elapsed,
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if state.dejavu_preview_tokens > 0 {
+                                    render_chip_badge(
+                                        ui,
+                                        &format!(
+                                            "{} 字 / ~{} tok",
+                                            state.dejavu_preview_text.chars().count(),
+                                            state.dejavu_preview_tokens
+                                        ),
+                                        crate::theme::active_palette().semantic_info,
+                                    );
+                                }
+                            });
                         });
-                    });
-                    if !state.dejavu_preview_summary.is_empty() {
-                        ui.label(
-                            RichText::new(format!("来源: {}", state.dejavu_preview_summary))
-                                .size(11.0)
-                                .color(tp.text_muted),
+                        if !state.dejavu_preview_summary.is_empty() {
+                            ui.label(
+                                RichText::new(format!("来源: {}", state.dejavu_preview_summary))
+                                    .size(11.0)
+                                    .color(tp.text_muted),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.add(
+                            TextEdit::multiline(&mut state.dejavu_preview_text)
+                                .desired_rows(12)
+                                .desired_width(ui.available_width())
+                                .hint_text("点击左侧「生成 / 刷新预览」拉取真实对话原文与认识..."),
                         );
-                    }
-                    ui.add_space(6.0);
-                    ui.add(
-                        TextEdit::multiline(&mut state.dejavu_preview_text)
-                            .desired_rows(12)
-                            .desired_width(ui.available_width())
-                            .hint_text("点击左侧「生成 / 刷新预览」拉取真实对话原文与认识..."),
-                    );
-                });
+                    },
+                );
             });
 
             ui.add_space(12.0);
 
             // 消费审计日志
-            themed_glass_card(ui, Some(crate::theme::active_palette().accent_highlight), |ui| {
-                render_section_title(
-                    ui,
-                    IconKind::Layers,
-                    "新会话初始化消费审计日志",
-                    crate::theme::active_palette().accent_highlight,
-                    elapsed,
-                );
-                ui.add_space(6.0);
-                let logs = state
-                    .dejavu_continuity
-                    .as_ref()
-                    .map(|c| c.logs.as_slice())
-                    .unwrap_or(&[]);
-                if logs.is_empty() {
-                    ui.label(
-                        RichText::new("暂无新会话初始化消费记录")
-                            .size(12.5)
-                            .color(tp.text_muted),
+            themed_glass_card(
+                ui,
+                Some(crate::theme::active_palette().accent_highlight),
+                |ui| {
+                    render_section_title(
+                        ui,
+                        IconKind::Layers,
+                        "新会话初始化消费审计日志",
+                        crate::theme::active_palette().accent_highlight,
+                        elapsed,
                     );
-                } else {
-                    for l in logs.iter().take(15) {
-                        ui.horizontal_wrapped(|ui| {
-                            render_chip_badge(ui, &short_time(&l.at), tp.text_muted);
-                            render_chip_badge(ui, host_label_zh(&l.host), crate::theme::active_palette().semantic_ok);
-                            ui.label(
-                                RichText::new(truncate_chars(&l.session_id, 22))
-                                    .monospace()
+                    ui.add_space(6.0);
+                    let logs = state
+                        .dejavu_continuity
+                        .as_ref()
+                        .map(|c| c.logs.as_slice())
+                        .unwrap_or(&[]);
+                    if logs.is_empty() {
+                        ui.label(
+                            RichText::new("暂无新会话初始化消费记录")
+                                .size(12.5)
+                                .color(tp.text_muted),
+                        );
+                    } else {
+                        for l in logs.iter().take(15) {
+                            ui.horizontal_wrapped(|ui| {
+                                render_chip_badge(ui, &short_time(&l.at), tp.text_muted);
+                                render_chip_badge(
+                                    ui,
+                                    host_label_zh(&l.host),
+                                    crate::theme::active_palette().semantic_ok,
+                                );
+                                ui.label(
+                                    RichText::new(truncate_chars(&l.session_id, 22))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(tp.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({}字 / ~{} tok)",
+                                        truncate_chars(&l.source_summary, 36),
+                                        l.chars,
+                                        l.est_tokens
+                                    ))
                                     .size(11.0)
-                                    .color(tp.text_secondary),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} ({}字 / ~{} tok)",
-                                    truncate_chars(&l.source_summary, 36),
-                                    l.chars,
-                                    l.est_tokens
-                                ))
-                                .size(11.0)
-                                .color(tp.text_primary),
-                            );
-                        });
-                        ui.add_space(3.0);
+                                    .color(tp.text_primary),
+                                );
+                            });
+                            ui.add_space(3.0);
+                        }
                     }
-                }
-            });
+                },
+            );
         });
 }
 
@@ -1295,126 +1335,138 @@ fn render_dejavu_seeds_events_tab(
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             ui.columns(2, |cols| {
-                themed_glass_card(&mut cols[0], Some(crate::theme::active_palette().accent_highlight), |ui| {
-                    render_section_title(
-                        ui,
-                        IconKind::Sparkles,
-                        &format!("种子孵化池 ({})", state.dejavu_seeds.len()),
-                        crate::theme::active_palette().accent_highlight,
-                        elapsed,
-                    );
-                    ui.add_space(6.0);
-                    if state.dejavu_seeds.is_empty() {
-                        ui.label(
-                            RichText::new("孵化池为空（新话题跨 2 个不同会话复现后自动转正为认识卡）")
+                themed_glass_card(
+                    &mut cols[0],
+                    Some(crate::theme::active_palette().accent_highlight),
+                    |ui| {
+                        render_section_title(
+                            ui,
+                            IconKind::Sparkles,
+                            &format!("种子孵化池 ({})", state.dejavu_seeds.len()),
+                            crate::theme::active_palette().accent_highlight,
+                            elapsed,
+                        );
+                        ui.add_space(6.0);
+                        if state.dejavu_seeds.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "孵化池为空（新话题跨 2 个不同会话复现后自动转正为认识卡）",
+                                )
                                 .size(11.0)
                                 .color(tp.text_muted),
-                        );
-                    } else {
-                        let mut del_seed: Option<String> = None;
-                        for s in &state.dejavu_seeds {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        crate::ui_kit::bold_text(&s.seed_topic, 12.5, tp.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new(&s.note)
+                            );
+                        } else {
+                            let mut del_seed: Option<String> = None;
+                            for s in &state.dejavu_seeds {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(crate::ui_kit::bold_text(
+                                            &s.seed_topic,
+                                            12.5,
+                                            tp.text_primary,
+                                        ));
+                                        ui.label(
+                                            RichText::new(&s.note)
+                                                .size(11.0)
+                                                .color(tp.text_secondary),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} | {}",
+                                                short_time(&s.created_at),
+                                                truncate_chars(&s.trigger_ptr, 36)
+                                            ))
+                                            .monospace()
                                             .size(11.0)
-                                            .color(tp.text_secondary),
-                                    );
+                                            .color(tp.text_muted),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if action_pill_button(
+                                            ui,
+                                            Some(IconKind::Close),
+                                            "删除",
+                                            crate::theme::active_palette().semantic_err,
+                                            false,
+                                            elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            del_seed = Some(s.seed_id.clone());
+                                        }
+                                    });
+                                });
+                                ui.separator();
+                            }
+                            if let Some(sid) = del_seed {
+                                state.dejavu_busy = true;
+                                api.dejavu_post_action(
+                                    "seed_delete",
+                                    "/api/p/dejavu/seeds/delete",
+                                    json!({ "seedId": sid }),
+                                );
+                            }
+                        }
+                    },
+                );
+
+                themed_glass_card(
+                    &mut cols[1],
+                    Some(crate::theme::active_palette().semantic_warn),
+                    |ui| {
+                        render_section_title(
+                            ui,
+                            IconKind::Layers,
+                            &format!("G7 冲突与提炼审计日志 ({})", state.dejavu_events.len()),
+                            crate::theme::active_palette().semantic_warn,
+                            elapsed,
+                        );
+                        ui.add_space(6.0);
+                        if state.dejavu_events.is_empty() {
+                            ui.label(
+                                RichText::new("暂无异步提炼审计事件")
+                                    .size(11.0)
+                                    .color(tp.text_muted),
+                            );
+                        } else {
+                            for e in state.dejavu_events.iter().take(25) {
+                                let col = if e.action == "flip" {
+                                    crate::theme::active_palette().semantic_warn
+                                } else if e.action == "incubate_new_card" {
+                                    crate::theme::active_palette().semantic_ok
+                                } else {
+                                    tp.accent_secondary
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    status_beacon(ui, &e.action, col, e.action == "flip", elapsed);
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} | {}",
-                                            short_time(&s.created_at),
-                                            truncate_chars(&s.trigger_ptr, 36)
+                                            "{} | {} | {}/{} | +{:.2} -> {:.2}/T={:.2}",
+                                            short_time(&e.at),
+                                            e.card_id,
+                                            e.eff_relation,
+                                            e.hardness,
+                                            e.delta_score,
+                                            e.score_after,
+                                            e.threshold
                                         ))
                                         .monospace()
                                         .size(11.0)
-                                        .color(tp.text_muted),
+                                        .color(tp.text_secondary),
                                     );
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if action_pill_button(
-                                        ui,
-                                        Some(IconKind::Close),
-                                        "删除",
-                                        crate::theme::active_palette().semantic_err,
-                                        false,
-                                        elapsed,
-                                    )
-                                    .clicked()
-                                    {
-                                        del_seed = Some(s.seed_id.clone());
-                                    }
-                                });
-                            });
-                            ui.separator();
-                        }
-                        if let Some(sid) = del_seed {
-                            state.dejavu_busy = true;
-                            api.dejavu_post_action(
-                                "seed_delete",
-                                "/api/p/dejavu/seeds/delete",
-                                json!({ "seedId": sid }),
-                            );
-                        }
-                    }
-                });
-
-                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().semantic_warn), |ui| {
-                    render_section_title(
-                        ui,
-                        IconKind::Layers,
-                        &format!("G7 冲突与提炼审计日志 ({})", state.dejavu_events.len()),
-                        crate::theme::active_palette().semantic_warn,
-                        elapsed,
-                    );
-                    ui.add_space(6.0);
-                    if state.dejavu_events.is_empty() {
-                        ui.label(
-                            RichText::new("暂无异步提炼审计事件")
-                                .size(11.0)
-                                .color(tp.text_muted),
-                        );
-                    } else {
-                        for e in state.dejavu_events.iter().take(25) {
-                            let col = if e.action == "flip" {
-                                crate::theme::active_palette().semantic_warn
-                            } else if e.action == "incubate_new_card" {
-                                crate::theme::active_palette().semantic_ok
-                            } else {
-                                tp.accent_secondary
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                status_beacon(ui, &e.action, col, e.action == "flip", elapsed);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} | {} | {}/{} | +{:.2} -> {:.2}/T={:.2}",
-                                        short_time(&e.at),
-                                        e.card_id,
-                                        e.eff_relation,
-                                        e.hardness,
-                                        e.delta_score,
-                                        e.score_after,
-                                        e.threshold
-                                    ))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(tp.text_secondary),
-                                );
-                            });
-                            if !e.candidate.is_empty() {
-                                ui.label(
-                                    RichText::new(truncate_chars(&e.candidate, 80))
-                                        .size(11.0)
-                                        .color(tp.text_primary),
-                                );
+                                if !e.candidate.is_empty() {
+                                    ui.label(
+                                        RichText::new(truncate_chars(&e.candidate, 80))
+                                            .size(11.0)
+                                            .color(tp.text_primary),
+                                    );
+                                }
+                                ui.add_space(4.0);
                             }
-                            ui.add_space(4.0);
                         }
-                    }
-                });
+                    },
+                );
             });
         });
 }

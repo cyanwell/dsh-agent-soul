@@ -13,9 +13,7 @@ use crate::aurabot_ui::wizard::{
     detect_gateway_wizard_state, render_qq_identity_editor, render_snowluma_action_banner,
     GatewayWizardState,
 };
-use crate::theme::{
-    active_palette, contrast_on, palette, scaled_px, type_scale, ThemePalette,
-};
+use crate::theme::{active_palette, contrast_on, palette, scaled_px, type_scale, ThemePalette};
 use crate::ui_kit::{
     action_pill_button, bold_text, mono_meta, paint_glass_panel_into_slot, paint_icon,
     serif_heading, status_beacon, toggle_pill_switch, IconKind,
@@ -53,7 +51,13 @@ pub(crate) fn studio_card(
 }
 
 /// 语义徽章胶囊（前景文字自动经 `contrast_on` 保障高对比度）。
-pub(crate) fn semantic_chip(ui: &mut Ui, tp: &ThemePalette, label: &str, tone: Color32, solid: bool) {
+pub(crate) fn semantic_chip(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    label: &str,
+    tone: Color32,
+    solid: bool,
+) {
     let r = CornerRadius::same(tp.chip_radius());
     let (fill, text_col, border) = if solid {
         (tone, contrast_on(tone), Stroke::NONE)
@@ -75,11 +79,17 @@ pub(crate) fn semantic_chip(ui: &mut Ui, tp: &ThemePalette, label: &str, tone: C
 }
 
 /// 分区页头横幅（浅色走衬线展示字，深色走真 Bold 字重）。
-pub(crate) fn section_banner(ui: &mut Ui, tp: &ThemePalette, section: AurabotSection, elapsed: f32) {
+pub(crate) fn section_banner(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    section: AurabotSection,
+    elapsed: f32,
+) {
     let accent = section.group().accent(tp);
     ui.horizontal(|ui| {
         let icon_sz = scaled_px(18.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(icon_sz + 8.0, icon_sz + 8.0), egui::Sense::hover());
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(icon_sz + 8.0, icon_sz + 8.0), egui::Sense::hover());
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(tp.badge_radius()),
@@ -96,9 +106,17 @@ pub(crate) fn section_banner(ui: &mut Ui, tp: &ThemePalette, section: AurabotSec
         ui.add_space(6.0);
         ui.vertical(|ui| {
             if tp.is_light {
-                ui.label(serif_heading(section.label_zh(), type_scale::TITLE, tp.text_primary));
+                ui.label(serif_heading(
+                    section.label_zh(),
+                    type_scale::TITLE,
+                    tp.text_primary,
+                ));
             } else {
-                ui.label(bold_text(section.label_zh(), type_scale::TITLE, tp.text_primary));
+                ui.label(bold_text(
+                    section.label_zh(),
+                    type_scale::TITLE,
+                    tp.text_primary,
+                ));
             }
             ui.label(
                 RichText::new(section.subtitle_zh())
@@ -203,7 +221,10 @@ pub fn render_overview(
             let summary_txt = if missing.is_empty() {
                 "跟随 4 步引导完成网关检测、QQ 身份填写、人格挑选与群防刷屏设置，几分钟即可接通 QQ。".to_string()
             } else {
-                format!("当前待完成：{}。点击下方按钮顺着 4 步向导一次配好：", missing.join(" / "))
+                format!(
+                    "当前待完成：{}。点击下方按钮顺着 4 步向导一次配好：",
+                    missing.join(" / ")
+                )
             };
             ui.label(
                 RichText::new(summary_txt)
@@ -222,7 +243,11 @@ pub fn render_overview(
                 )
                 .clicked()
                 {
-                    let start_step = if gw_st == GatewayWizardState::Connected { 1 } else { 0 };
+                    let start_step = if gw_st == GatewayWizardState::Connected {
+                        1
+                    } else {
+                        0
+                    };
                     state.open_wizard(start_step);
                 }
                 if action_pill_button(
@@ -240,7 +265,11 @@ pub fn render_overview(
                 if action_pill_button(
                     ui,
                     Some(IconKind::SearchEcho),
-                    if ctx_info.qq_probe_busy { "探诊中..." } else { "探诊网关状态" },
+                    if ctx_info.qq_probe_busy {
+                        "探诊中..."
+                    } else {
+                        "探诊网关状态"
+                    },
                     tp.semantic_info,
                     false,
                     ctx_info.elapsed,
@@ -264,7 +293,9 @@ pub fn render_overview(
             }
         });
         ui.add_space(12.0);
-    } else if detect_gateway_wizard_state(state, ctx_info) == GatewayWizardState::SnowLumaHookPending {
+    } else if detect_gateway_wizard_state(state, ctx_info)
+        == GatewayWizardState::SnowLumaHookPending
+    {
         if let Some(a) = render_snowluma_action_banner(ui, &tp, state, ctx_info) {
             action = Some(a);
         }
@@ -279,7 +310,10 @@ pub fn render_overview(
     let u30 = state.usage.effective_30d();
 
     let today_tokens = format_tokens(today.total_tokens);
-    let today_cost = format!("今日约 ${:.4} / {} 次调用", today.total_cost_usd, today.total_calls);
+    let today_cost = format!(
+        "今日约 ${:.4} / {} 次调用",
+        today.total_cost_usd, today.total_calls
+    );
     let week_tokens = format_tokens(u7.total_tokens);
     let month_note = format!(
         "7日 {} 次 · 30日 {} · ${:.3}",
@@ -311,19 +345,47 @@ pub fn render_overview(
             let cell_w = ((avail - (cols as f32 - 1.0) * 10.0) / cols as f32).max(160.0);
             let cell_layout = egui::Layout::top_down(egui::Align::Min);
             ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
-                kpi_tile(ui, &tp, "今日 Token 用量", &today_tokens, &today_cost, tp.accent_primary);
+                kpi_tile(
+                    ui,
+                    &tp,
+                    "今日 Token 用量",
+                    &today_tokens,
+                    &today_cost,
+                    tp.accent_primary,
+                );
             });
             ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
-                kpi_tile(ui, &tp, "近 7 日用量", &week_tokens, &month_note, tp.accent_secondary);
+                kpi_tile(
+                    ui,
+                    &tp,
+                    "近 7 日用量",
+                    &week_tokens,
+                    &month_note,
+                    tp.accent_secondary,
+                );
             });
             if cols == 2 {
                 ui.end_row();
             }
             ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
-                kpi_tile(ui, &tp, "活跃社交会话", &sess_val, &sess_note, tp.accent_highlight);
+                kpi_tile(
+                    ui,
+                    &tp,
+                    "活跃社交会话",
+                    &sess_val,
+                    &sess_note,
+                    tp.accent_highlight,
+                );
             });
             ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
-                kpi_tile(ui, &tp, "断线补发队列", &outbox_val, &outbox_note, tp.semantic_info);
+                kpi_tile(
+                    ui,
+                    &tp,
+                    "断线补发队列",
+                    &outbox_val,
+                    &outbox_note,
+                    tp.semantic_info,
+                );
             });
             ui.end_row();
         });
@@ -364,13 +426,7 @@ pub fn render_overview(
                 true,
             );
 
-            semantic_chip(
-                ui,
-                &tp,
-                &ch_summary.qq_channel_label,
-                qq_tone,
-                false,
-            );
+            semantic_chip(ui, &tp, &ch_summary.qq_channel_label, qq_tone, false);
 
             semantic_chip(
                 ui,
@@ -428,14 +484,26 @@ pub fn render_overview(
             tp.text_secondary
         };
         Frame::NONE
-            .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.06, 210))
-            .stroke(Stroke::new(0.8_f32, palette::with_alpha(tp.accent_primary, 95)))
+            .fill(palette::mix_color(
+                tp.surface_2,
+                tp.accent_primary,
+                0.06,
+                210,
+            ))
+            .stroke(Stroke::new(
+                0.8_f32,
+                palette::with_alpha(tp.accent_primary, 95),
+            ))
             .corner_radius(CornerRadius::same(tp.chip_radius()))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(bold_text("单一真相配置路径:", type_scale::MICRO, tp.text_secondary));
+                    ui.label(bold_text(
+                        "单一真相配置路径:",
+                        type_scale::MICRO,
+                        tp.text_secondary,
+                    ));
                     ui.label(mono_meta(truth_cfg, type_scale::MICRO, tp.text_primary));
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -488,7 +556,11 @@ pub fn render_overview(
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
-                if state.busy { "刷新中..." } else { "同步全部遥测" },
+                if state.busy {
+                    "刷新中..."
+                } else {
+                    "同步全部遥测"
+                },
                 tp.accent_primary,
                 false,
                 ctx_info.elapsed,
@@ -504,18 +576,63 @@ pub fn render_overview(
 
     // 核心能力速览（点击芯片直达对应分区）
     studio_card(ui, &tp, None, false, |ui| {
-        card_heading(ui, &tp, "核心能力开关速览", "点击任意能力胶囊即可直达对应配置分区");
+        card_heading(
+            ui,
+            &tp,
+            "核心能力开关速览",
+            "点击任意能力胶囊即可直达对应配置分区",
+        );
         let caps = [
-            ("语音与 ASR", state.draft_config.voice.enabled, AurabotSection::VoiceAsr),
-            ("表情包", state.draft_config.stickers.enabled, AurabotSection::StickersImageGen),
-            ("AI 生图", state.draft_config.image_gen.enabled, AurabotSection::StickersImageGen),
-            ("空间日记", state.draft_config.diary.enabled, AurabotSection::QzoneDiary),
-            ("空间互动", state.draft_config.qzone_social.enabled, AurabotSection::QzoneDiary),
-            ("主动搭话", state.draft_config.speak_up.enabled, AurabotSection::ProactiveMood),
-            ("心情系统", state.draft_config.mood.enabled, AurabotSection::ProactiveMood),
-            ("B站值守", state.draft_config.bili.enabled, AurabotSection::BiliSong),
-            ("抖音值守", state.draft_config.douyin.enabled, AurabotSection::BiliSong),
-            ("AI 翻唱", state.draft_config.song.enabled, AurabotSection::BiliSong),
+            (
+                "语音与 ASR",
+                state.draft_config.voice.enabled,
+                AurabotSection::VoiceAsr,
+            ),
+            (
+                "表情包",
+                state.draft_config.stickers.enabled,
+                AurabotSection::StickersImageGen,
+            ),
+            (
+                "AI 生图",
+                state.draft_config.image_gen.enabled,
+                AurabotSection::StickersImageGen,
+            ),
+            (
+                "空间日记",
+                state.draft_config.diary.enabled,
+                AurabotSection::QzoneDiary,
+            ),
+            (
+                "空间互动",
+                state.draft_config.qzone_social.enabled,
+                AurabotSection::QzoneDiary,
+            ),
+            (
+                "主动搭话",
+                state.draft_config.speak_up.enabled,
+                AurabotSection::ProactiveMood,
+            ),
+            (
+                "心情系统",
+                state.draft_config.mood.enabled,
+                AurabotSection::ProactiveMood,
+            ),
+            (
+                "B站值守",
+                state.draft_config.bili.enabled,
+                AurabotSection::BiliSong,
+            ),
+            (
+                "抖音值守",
+                state.draft_config.douyin.enabled,
+                AurabotSection::BiliSong,
+            ),
+            (
+                "AI 翻唱",
+                state.draft_config.song.enabled,
+                AurabotSection::BiliSong,
+            ),
         ];
         ui.horizontal_wrapped(|ui| {
             for (name, on, target) in caps {
@@ -595,7 +712,12 @@ pub fn render_overview(
             .num_columns(2)
             .spacing(vec2(18.0, 6.0))
             .show(ui, |ui| {
-                kv_row(ui, &tp, "机器人 QQ", non_empty(&state.draft_config.bot_qq, "未填写"));
+                kv_row(
+                    ui,
+                    &tp,
+                    "机器人 QQ",
+                    non_empty(&state.draft_config.bot_qq, "未填写"),
+                );
                 kv_row(
                     ui,
                     &tp,
@@ -620,7 +742,11 @@ pub fn render_overview(
                     "受控头衔防护",
                     &format!(
                         "{} · 头衔「{}」 · 单人 {}s / 整群 {}s",
-                        if state.draft_config.title_filter.enabled { "开启" } else { "关闭" },
+                        if state.draft_config.title_filter.enabled {
+                            "开启"
+                        } else {
+                            "关闭"
+                        },
                         state.draft_config.title_filter.title,
                         state.draft_config.title_filter.at_cooldown_sec,
                         state.draft_config.title_filter.group_at_cooldown_sec
@@ -705,7 +831,11 @@ pub fn render_gateway(
             if action_pill_button(
                 ui,
                 Some(IconKind::SearchEcho),
-                if ctx_info.qq_probe_busy { "探测中..." } else { "一键探测 QQ 网关" },
+                if ctx_info.qq_probe_busy {
+                    "探测中..."
+                } else {
+                    "一键探测 QQ 网关"
+                },
                 tp.semantic_info,
                 false,
                 ctx_info.elapsed,
@@ -717,7 +847,11 @@ pub fn render_gateway(
             if action_pill_button(
                 ui,
                 Some(IconKind::FederationMesh),
-                if ctx_info.qq_connect_busy { "打通中..." } else { "一键打通 QQ / OneBot" },
+                if ctx_info.qq_connect_busy {
+                    "打通中..."
+                } else {
+                    "一键打通 QQ / OneBot"
+                },
                 tp.semantic_ok,
                 true,
                 ctx_info.elapsed,
@@ -764,14 +898,9 @@ pub fn render_gateway(
             "QQ 身份绑定（机器人 QQ 与主人 QQ）",
             "填好机器人小号与主人大号并点击「保存 QQ 身份」即可落盘，无需翻找其他页面",
         );
-        if let Some(a) = render_qq_identity_editor(
-            ui,
-            &tp,
-            state,
-            ctx_info,
-            "ab_gateway_identity_grid",
-            false,
-        ) {
+        if let Some(a) =
+            render_qq_identity_editor(ui, &tp, state, ctx_info, "ab_gateway_identity_grid", false)
+        {
             action = Some(a);
         }
     });
@@ -788,7 +917,11 @@ pub fn render_gateway(
         );
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("网关类型", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "网关类型",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             for (val, title) in [("snowluma", "SnowLuma 托管"), ("onebot", "标准 OneBot v11")] {
                 let selected = state.draft_config.gateway == val;
                 if action_pill_button(
@@ -889,7 +1022,11 @@ pub fn render_gateway(
             .num_columns(2)
             .spacing(vec2(14.0, 8.0))
             .show(ui, |ui| {
-                ui.label(bold_text("HTTP API 地址", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "HTTP API 地址",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.onebot.http_url)
@@ -902,7 +1039,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("正向 WS 地址", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "正向 WS 地址",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.onebot.ws_url)
@@ -915,7 +1056,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("OneBot 超时 (ms)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "OneBot 超时 (ms)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut tms = state.draft_config.onebot.timeout_ms as f32;
                 let tms_txt = format!("{:.0} ms", tms);
                 if crate::theme_center::themed_range_slider(
@@ -933,7 +1078,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("SnowLuma 目录", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "SnowLuma 目录",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.snowluma.dir)
@@ -946,7 +1095,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("SnowLuma HTTP 覆盖", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "SnowLuma HTTP 覆盖",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.snowluma.http_url)
@@ -959,7 +1112,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("SnowLuma WS 覆盖", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "SnowLuma WS 覆盖",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.snowluma.ws_url)
@@ -972,7 +1129,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("WebUI 端口", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "WebUI 端口",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut port_str = state.draft_config.snowluma.webui_port.to_string();
                 if ui
                     .add(
@@ -991,7 +1152,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("Token 脱敏状态", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "Token 脱敏状态",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     semantic_chip(
                         ui,
@@ -1074,7 +1239,11 @@ pub fn render_gateway(
             .num_columns(2)
             .spacing(vec2(14.0, 8.0))
             .show(ui, |ui| {
-                ui.label(bold_text("单文件大小上限", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "单文件大小上限",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut mb = state.draft_config.files.max_mb as f32;
                 let mb_txt = format!("{:.0} MB", mb);
                 if crate::theme_center::themed_range_slider(
@@ -1092,7 +1261,11 @@ pub fn render_gateway(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("QQ 会话工作区目录", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "QQ 会话工作区目录",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.workspace_dir)

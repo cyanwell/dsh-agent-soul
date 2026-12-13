@@ -18,7 +18,12 @@ use crate::chat::group_policy::{GroupPolicy, GroupPolicyOverride};
 /// 剥离字符串中的零宽字符并 trim。
 pub fn strip_zero_width_trim(s: &str) -> String {
     s.chars()
-        .filter(|c| !matches!(*c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'))
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'
+            )
+        })
         .collect::<String>()
         .trim()
         .to_string()
@@ -34,9 +39,8 @@ pub fn clean_qq_list(items: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for item in items {
-        for part in item.split(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；')
-        }) {
+        for part in item.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
+        {
             let q = clean_qq(part);
             if !q.is_empty() && seen.insert(q.clone()) {
                 out.push(q);
@@ -78,10 +82,7 @@ fn is_abs_path(s: &str) -> bool {
     if b.starts_with(b"/") {
         return true;
     }
-    b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'\\' || b[2] == b'/')
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
 fn secret_tail_hint(secret: &str) -> String {
@@ -1215,11 +1216,10 @@ impl AurabotConfig {
 
         // Merge
         self.merge.wait_sec = clamp_f64(self.merge.wait_sec, 2.5, 0.0, 30.0);
-        self.merge.max_sec =
-            clamp_f64(self.merge.max_sec, 8.0, 0.0, 60.0).max(self.merge.wait_sec);
+        self.merge.max_sec = clamp_f64(self.merge.max_sec, 8.0, 0.0, 60.0).max(self.merge.wait_sec);
         self.merge.group_wait_sec = clamp_f64(self.merge.group_wait_sec, 5.0, 0.0, 60.0);
-        self.merge.group_max_sec = clamp_f64(self.merge.group_max_sec, 15.0, 0.0, 120.0)
-            .max(self.merge.group_wait_sec);
+        self.merge.group_max_sec =
+            clamp_f64(self.merge.group_max_sec, 15.0, 0.0, 120.0).max(self.merge.group_wait_sec);
 
         // Group policy
         self.group.policy.normalize();
@@ -1254,7 +1254,10 @@ impl AurabotConfig {
         ) {
             self.image_gen.shape = "her".to_string();
         }
-        if !matches!(self.image_gen.provider.as_str(), "openai" | "custom" | "codex") {
+        if !matches!(
+            self.image_gen.provider.as_str(),
+            "openai" | "custom" | "codex"
+        ) {
             self.image_gen.provider = "openai".to_string();
         }
         self.image_gen.custom.method = if self.image_gen.custom.method.eq_ignore_ascii_case("POST")
@@ -1276,7 +1279,10 @@ impl AurabotConfig {
             .chars()
             .take(2000)
             .collect();
-        self.image_gen.custom.params.retain(|p| !p.key.trim().is_empty());
+        self.image_gen
+            .custom
+            .params
+            .retain(|p| !p.key.trim().is_empty());
         self.image_gen.custom.params.truncate(30);
 
         // Voice
@@ -1333,7 +1339,8 @@ impl AurabotConfig {
         if !matches!(self.security.ssrf_mode.as_str(), "strict" | "balanced") {
             self.security.ssrf_mode = "strict".to_string();
         }
-        self.qzone_social.friend_chance = clamp_f64(self.qzone_social.friend_chance, 0.30, 0.0, 1.0);
+        self.qzone_social.friend_chance =
+            clamp_f64(self.qzone_social.friend_chance, 0.30, 0.0, 1.0);
         self.qzone_social.owner_chance = clamp_f64(self.qzone_social.owner_chance, 0.70, 0.0, 1.0);
         self.qzone_social.max_per_day = self.qzone_social.max_per_day.clamp(0, 50);
         self.qzone_social.interval_min = self.qzone_social.interval_min.clamp(5, 1440);
@@ -1357,7 +1364,10 @@ impl AurabotConfig {
         self.douyin.max_runs_per_day = self.douyin.max_runs_per_day.clamp(0, 24);
         self.douyin.per_run = self.douyin.per_run.clamp(1, 10);
         self.douyin.max_watch_per_day = self.douyin.max_watch_per_day.clamp(0, 200);
-        if !matches!(self.douyin.share_bias.as_str(), "stingy" | "normal" | "proactive") {
+        if !matches!(
+            self.douyin.share_bias.as_str(),
+            "stingy" | "normal" | "proactive"
+        ) {
             self.douyin.share_bias = "proactive".to_string();
         }
         if !matches!(self.douyin.share_to.as_str(), "douyin" | "qq" | "both") {
@@ -1391,12 +1401,18 @@ impl AurabotConfig {
         }
 
         // Outbound policy
-        if !matches!(self.outbound_policy.tier.as_str(), "pass" | "gate" | "broker") {
+        if !matches!(
+            self.outbound_policy.tier.as_str(),
+            "pass" | "gate" | "broker"
+        ) {
             self.outbound_policy.tier = "pass".to_string();
         }
         if self.outbound_policy.active_policy == "speakup" {
             self.outbound_policy.active_policy = "purpose".to_string();
-        } else if !matches!(self.outbound_policy.active_policy.as_str(), "purpose" | "auto") {
+        } else if !matches!(
+            self.outbound_policy.active_policy.as_str(),
+            "purpose" | "auto"
+        ) {
             self.outbound_policy.active_policy = "auto".to_string();
         }
 
@@ -1620,7 +1636,8 @@ impl AurabotConfig {
         // 记录删除防复活与整图替换意图
         let has_allow_groups = get_json_path(&normalized_incoming, &["allow", "groups"]).is_some();
         let has_allowed_groups = get_json_path(&normalized_incoming, &["allowedGroups"]).is_some();
-        let explicit_overrides = get_json_path(&normalized_incoming, &["group", "overrides"]).cloned();
+        let explicit_overrides =
+            get_json_path(&normalized_incoming, &["group", "overrides"]).cloned();
 
         deep_merge_json(&mut base, &normalized_incoming);
 
@@ -2327,7 +2344,10 @@ fn coerce_to_csv_string(v: &Value) -> Value {
 
 fn value_to_hour_u8(v: &Value) -> Option<u8> {
     match v {
-        Value::Number(n) => n.as_u64().and_then(|u| u8::try_from(u).ok()).map(|h| h.min(23)),
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|u| u8::try_from(u).ok())
+            .map(|h| h.min(23)),
         Value::String(s) => s.trim().parse::<u8>().ok().map(|h| h.min(23)),
         _ => None,
     }

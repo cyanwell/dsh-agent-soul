@@ -63,7 +63,18 @@ test('H1: 主实例停用后运行时整体释放 —— HPA 借用不占引用�
   });
   const desc = aoDescriptor();
   host.registerBuiltin(desc);
-  await host.startAll();
+  // Do not let the real 15-second runtime interval race this lifecycle assertion
+  // when the full gate is under load. The HPA shadow timers below are invoked manually.
+  const mainIntervals = [];
+  const realMainSetInterval = globalThis.setInterval;
+  globalThis.setInterval = (fn, ms) => {
+    const timer = { fn, ms, unref() {} };
+    mainIntervals.push(timer);
+    return timer;
+  };
+  try { await host.startAll(); }
+  finally { globalThis.setInterval = realMainSetInterval; }
+  assert.equal(mainIntervals.length, 3, '主实例应注册三条受管理周期任务');
 
   // 记下 HPA 影子登记的周期任务（HPA 的 resource.interval 直接走全局 setInterval）
   const captured = [];
@@ -83,6 +94,8 @@ test('H1: 主实例停用后运行时整体释放 —— HPA 借用不占引用�
   try {
     assert.deepEqual(hpaLoad.failed, []);
     assert.equal(hpaLoad.loaded[0].state, 'active');
+    // Allow the single non-periodic startup warm-up to finish before counting timers.
+    await new Promise((r) => setTimeout(r, 2000));
 
     const svc = host.getService('alwaysOnIntent');
     const entry = [...POOL().values()].find((e) => e.runtime.orchestrator === svc.orchestrator);

@@ -462,6 +462,8 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/dev-account/device/start': '发起 RFC 8628 设备码授权流程',
   'POST /api/dev-account/device/poll': '轮询设备码授权状态并原子换取会话',
   'POST /api/dev-account/device/cancel': '取消当前设备码授权流程',
+  'POST /api/dev-account/email/activate': '请求邮箱发送官网激活链接，不接收密码',
+  'POST /api/dev-account/highest-debug-mode': '受开发者权限门控切换最高级调试模式',
   'POST /api/dev-account/logout': '登出开发者账号并清理本地 SecretStore',
   'POST /api/dev-account/developer-mode': '切换本机开发者模式状态',
   'POST /api/dev-account/submissions/preflight': '执行本地隐私预检并生成规范化 Manifest',

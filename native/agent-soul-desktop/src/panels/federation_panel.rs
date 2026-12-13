@@ -68,16 +68,26 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
     ui.add_space(10.0);
 
     if let Some(err) = state.fed_error.as_deref() {
-        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
-            ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
-                ui.label(
-                    RichText::new(format!("联邦接口异常: {err}"))
-                        .size(12.5)
-                        .color(crate::theme::active_palette().semantic_err),
-                );
-            });
-        });
+        themed_glass_card(
+            ui,
+            Some(crate::theme::active_palette().semantic_err),
+            |ui| {
+                ui.horizontal(|ui| {
+                    render_inline_icon(
+                        ui,
+                        IconKind::Error,
+                        14.0,
+                        crate::theme::active_palette().semantic_err,
+                        elapsed,
+                    );
+                    ui.label(
+                        RichText::new(format!("联邦接口异常: {err}"))
+                            .size(12.5)
+                            .color(crate::theme::active_palette().semantic_err),
+                    );
+                });
+            },
+        );
         ui.add_space(8.0);
     }
 
@@ -772,7 +782,10 @@ fn draw_federation_star_map(
         );
         p.line_segment(
             [center, head_p],
-            Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 48)),
+            Stroke::new(
+                1.0_f32,
+                palette::with_alpha(crate::theme::active_palette().semantic_ok, 48),
+            ),
         );
     }
 
@@ -825,7 +838,11 @@ fn draw_federation_star_map(
 
         if status == "online" || status == "standby" || is_sel {
             let bridge_pts = quad_bezier_points(center, ctrl, node_p, 24);
-            let line_a = if status == "online" || is_sel { 172 } else { 96 };
+            let line_a = if status == "online" || is_sel {
+                172
+            } else {
+                96
+            };
             p.add(Shape::line(
                 bridge_pts.clone(),
                 Stroke::new(4.8_f32, palette::with_alpha(col, 24)),
@@ -833,7 +850,11 @@ fn draw_federation_star_map(
             p.add(Shape::line(
                 bridge_pts,
                 Stroke::new(
-                    if is_sel || is_hovered { 2.0_f32 } else { 1.35_f32 },
+                    if is_sel || is_hovered {
+                        2.0_f32
+                    } else {
+                        1.35_f32
+                    },
                     palette::with_alpha(col, line_a),
                 ),
             ));
@@ -866,7 +887,11 @@ fn draw_federation_star_map(
                 let wr = r * (1.05 + wave * 1.65);
                 let wa = ((1.0 - wave).powf(2.0) * if is_sel { 130.0 } else { 95.0 }) as u8;
                 if wa > 2 {
-                    p.circle_stroke(node_p, wr, Stroke::new(1.25_f32, palette::with_alpha(col, wa)));
+                    p.circle_stroke(
+                        node_p,
+                        wr,
+                        Stroke::new(1.25_f32, palette::with_alpha(col, wa)),
+                    );
                 }
             }
             let pulse = 0.5 + 0.5 * (elapsed * 2.8 + idx as f32).sin();
@@ -880,18 +905,30 @@ fn draw_federation_star_map(
         }
 
         p.circle_filled(node_p, r, tp.bg_card);
-        p.circle_filled(node_p, r * 0.85, palette::mix_color(tp.bg_card, col, 0.22, 232));
+        p.circle_filled(
+            node_p,
+            r * 0.85,
+            palette::mix_color(tp.bg_card, col, 0.22, 232),
+        );
         p.circle_stroke(
             node_p,
             r,
             Stroke::new(if is_sel { 2.2_f32 } else { 1.4_f32 }, col),
         );
         p.circle_filled(node_p, 4.4, col);
-        p.circle_filled(node_p + vec2(-1.2, -1.2), 1.6, crate::theme::active_palette().specular_rim);
+        p.circle_filled(
+            node_p + vec2(-1.2, -1.2),
+            1.6,
+            crate::theme::active_palette().specular_rim,
+        );
 
         if unread > 0 {
             let badge_c = node_p + vec2(r * 0.92, -r * 0.92);
-            p.circle_filled(badge_c, 9.6, palette::with_alpha(crate::theme::active_palette().semantic_warn, 52));
+            p.circle_filled(
+                badge_c,
+                9.6,
+                palette::with_alpha(crate::theme::active_palette().semantic_warn, 52),
+            );
             p.circle_filled(badge_c, 7.8, crate::theme::active_palette().semantic_warn);
             p.text(
                 badge_c,
@@ -930,7 +967,12 @@ fn draw_federation_star_map(
         let t = i as f32 / 11.0;
         let gr = hub_r * (0.65 + t * 2.25) * hub_breathe;
         let col = if t < 0.45 {
-            palette::mix_color(crate::theme::active_palette().semantic_ok, tp.accent_primary, t / 0.45, 255)
+            palette::mix_color(
+                crate::theme::active_palette().semantic_ok,
+                tp.accent_primary,
+                t / 0.45,
+                255,
+            )
         } else {
             palette::mix_color(
                 tp.accent_primary,
@@ -953,7 +995,10 @@ fn draw_federation_star_map(
             a0,
             a0 + 0.52,
             8,
-            Stroke::new(1.1_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 118)),
+            Stroke::new(
+                1.1_f32,
+                palette::with_alpha(crate::theme::active_palette().semantic_ok, 118),
+            ),
         );
     }
     for s in 0..8 {

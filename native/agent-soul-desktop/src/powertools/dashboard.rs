@@ -1060,12 +1060,8 @@ impl Dashboard {
         if self.open_rx.is_some() {
             self.poll_open_result(ctx.input(|i| i.time));
         }
-        let pop_t = crate::ui_motion::animate_bool(
-            ctx,
-            Id::new("pt_dashboard_modal_pop"),
-            self.open,
-            0.17,
-        );
+        let pop_t =
+            crate::ui_motion::animate_bool(ctx, Id::new("pt_dashboard_modal_pop"), self.open, 0.17);
         if !self.open && pop_t <= 0.01 {
             self.was_open_last_frame = false;
             return;
@@ -1298,8 +1294,20 @@ impl Dashboard {
         let tab_h = 24.0;
         let track_w = widths.iter().sum::<f32>() + 2.0 * (widths.len() - 1) as f32 + 6.0;
         let track = Rect::from_center_size(rect.center(), vec2(track_w, tab_h + 6.0));
-        let track_r = if tp.use_chamfer { 3u8 } else if tp.is_light { 5u8 } else { 15u8 };
-        let ind_r = if tp.use_chamfer { 2u8 } else if tp.is_light { 4u8 } else { 12u8 };
+        let track_r = if tp.use_chamfer {
+            3u8
+        } else if tp.is_light {
+            5u8
+        } else {
+            15u8
+        };
+        let ind_r = if tp.use_chamfer {
+            2u8
+        } else if tp.is_light {
+            4u8
+        } else {
+            12u8
+        };
         p.rect_filled(
             track,
             CornerRadius::same(track_r),
@@ -1346,7 +1354,11 @@ impl Dashboard {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let col = if i == active {
-                if tp.is_light { tp.accent_primary } else { tp.text_primary }
+                if tp.is_light {
+                    tp.accent_primary
+                } else {
+                    tp.text_primary
+                }
             } else if resp.hovered() {
                 tp.text_primary
             } else {
@@ -1626,10 +1638,7 @@ impl Dashboard {
     ) -> bool {
         let tp = active_palette();
         let p = ui.painter().clone();
-        let kpi_fill = palette::with_alpha(
-            t.kpi_glaze(),
-            if tp.is_light { 246 } else { 222 },
-        );
+        let kpi_fill = palette::with_alpha(t.kpi_glaze(), if tp.is_light { 246 } else { 222 });
         let mut kst = SdfSurfaceStyle::from_theme(
             &tp,
             None,

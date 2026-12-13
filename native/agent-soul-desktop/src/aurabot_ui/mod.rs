@@ -13,20 +13,20 @@ pub mod sim_ops;
 pub mod state;
 pub mod wizard;
 
+#[cfg(test)]
+pub use state::AurabotSimulateRequest;
 pub use state::{
     resolve_aurabot_channel_status, AurabotContextInfo, AurabotGroup, AurabotLogEntry,
     AurabotModuleView, AurabotPersonaView, AurabotPublicConfigView, AurabotRustStatus,
     AurabotSection, AurabotSimulateResult, AurabotStickerView, AurabotStudioAction,
     AurabotStudioState, AurabotUsageSummaryView, AurabotUsageView, TitleFilterStatsView,
 };
-#[cfg(test)]
-pub use state::AurabotSimulateRequest;
 
 use crate::aurabot_ui::overview::{semantic_chip, studio_card};
 use crate::theme::{active_palette, contrast_on, palette, scaled_px, type_scale, ThemePalette};
 use crate::ui_kit::{
-    action_pill_button, bold_text, nav_pill_button, paint_glass_panel_into_slot,
-    paint_icon, paint_pill_tray_into_slot, status_beacon, toggle_pill_switch, IconKind,
+    action_pill_button, bold_text, nav_pill_button, paint_glass_panel_into_slot, paint_icon,
+    paint_pill_tray_into_slot, status_beacon, toggle_pill_switch, IconKind,
 };
 use crate::ui_motion::{self, MotionChannel, SpringConfig};
 use egui::{
@@ -111,7 +111,9 @@ pub fn render_aurabot_studio(
         SpringConfig::SNAPPY_TAB,
         MotionChannel::SpatialGeometry,
     );
-    state.springs.tick_and_request_repaint(ui.ctx(), ctx_info.dt);
+    state
+        .springs
+        .tick_and_request_repaint(ui.ctx(), ctx_info.dt);
 
     // 1. 顶部紧凑状态英雄条
     if let Some(a) = render_hero_bar(ui, &tp, state, ctx_info) {
@@ -168,15 +170,11 @@ pub fn render_aurabot_studio(
         let content_w = (avail_w - nav_w - 12.0).max(400.0);
         ui.horizontal_top(|ui| {
             // 左侧 6 组 16 视图分组导航栏（必须显式 Layout::top_down，防止继承外层 horizontal_top 导致文字重叠）
-            ui.allocate_ui_with_layout(
-                vec2(nav_w, body_h),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_min_width(nav_w);
-                    ui.set_max_width(nav_w);
-                    render_sidebar_nav(ui, &tp, state, ctx_info.elapsed, body_h);
-                },
-            );
+            ui.allocate_ui_with_layout(vec2(nav_w, body_h), Layout::top_down(Align::Min), |ui| {
+                ui.set_min_width(nav_w);
+                ui.set_max_width(nav_w);
+                render_sidebar_nav(ui, &tp, state, ctx_info.elapsed, body_h);
+            });
             ui.add_space(12.0);
             // 右侧滚动内容画布（同样显式 Layout::top_down）
             ui.allocate_ui_with_layout(
@@ -366,7 +364,8 @@ fn render_hero_bar(
             }
 
             let mut debug_mode = state.draft_config.debug;
-            if toggle_pill_switch(ui, &mut debug_mode, "调试模式", tp.accent_secondary).changed() {
+            if toggle_pill_switch(ui, &mut debug_mode, "调试模式", tp.accent_secondary).changed()
+            {
                 if !state.config_hydrated {
                     state.set_notice("配置尚未完成首次加载，请等待刷新后再切换开关", true);
                     action = Some(AurabotStudioAction::RefreshAll);
@@ -601,7 +600,14 @@ fn render_sidebar_nav(
                                     vec2(icon_sz + 2.0, icon_sz + 2.0),
                                     Sense::hover(),
                                 );
-                                paint_icon(ui.painter(), ir.center(), icon_sz, g_icon, g_accent, elapsed);
+                                paint_icon(
+                                    ui.painter(),
+                                    ir.center(),
+                                    icon_sz,
+                                    g_icon,
+                                    g_accent,
+                                    elapsed,
+                                );
                                 ui.label(bold_text(g_title, type_scale::MICRO, tp.text_muted));
                             });
                             ui.add_space(2.0);
@@ -824,8 +830,15 @@ fn render_compact_top_nav(
             let accent = cur_group.accent(tp);
             for &sec in cur_group.sections() {
                 let active = !state.wizard_open && state.active_section == sec;
-                if action_pill_button(ui, Some(sec.icon()), sec.label_zh(), accent, active, elapsed)
-                    .clicked()
+                if action_pill_button(
+                    ui,
+                    Some(sec.icon()),
+                    sec.label_zh(),
+                    accent,
+                    active,
+                    elapsed,
+                )
+                .clicked()
                 {
                     state.wizard_open = false;
                     state.active_section = sec;
@@ -925,7 +938,11 @@ fn render_dirty_action_bar(
                 if action_pill_button(
                     ui,
                     Some(IconKind::Check),
-                    if state.saving { "保存中..." } else { "保存生效" },
+                    if state.saving {
+                        "保存中..."
+                    } else {
+                        "保存生效"
+                    },
                     tp.semantic_ok,
                     true,
                     elapsed,
@@ -1074,8 +1091,14 @@ mod tests {
         // 再次发起保存但唯一通道写盘失败：绝不静默吞错，必须显性报错且保留 dirty=true
         st.begin_optimistic_save(Some(false), None, None, 1);
         let is_fatal = st.finish_failed_save();
-        assert!(is_fatal, "single-writer failure must surface loudly and never be swallowed");
-        assert!(st.dirty, "failed save must keep dirty=true so user knows changes are unsaved");
+        assert!(
+            is_fatal,
+            "single-writer failure must surface loudly and never be swallowed"
+        );
+        assert!(
+            st.dirty,
+            "failed save must keep dirty=true so user knows changes are unsaved"
+        );
         assert!(!st.saving);
         assert!(!st.is_save_locked());
 
@@ -1120,7 +1143,10 @@ mod tests {
     #[test]
     fn test_aurabot_qq_identity_validation_and_patch_serialization() {
         // 1. 清洗与边界校验（与原版 AuraBot 向导对齐）
-        assert_eq!(AurabotPublicConfigView::clean_qq_digits(" 123-456 789 "), "123456789");
+        assert_eq!(
+            AurabotPublicConfigView::clean_qq_digits(" 123-456 789 "),
+            "123456789"
+        );
         assert!(AurabotPublicConfigView::validate_qq_identity("1234", "987654321").is_err());
         assert!(AurabotPublicConfigView::validate_qq_identity("123456789", "123456789").is_err());
         let ok = AurabotPublicConfigView::validate_qq_identity(" 100001 ", " 200002 ").unwrap();
@@ -1167,7 +1193,10 @@ mod tests {
         let diff = st_guard.build_guarded_save_patch().expect("hydrated diff");
         let diff_obj = diff.as_object().expect("diff object");
         assert_eq!(diff_obj.len(), 1);
-        assert_eq!(diff_obj.get("ownerName").and_then(|v| v.as_str()), Some("新昵称"));
+        assert_eq!(
+            diff_obj.get("ownerName").and_then(|v| v.as_str()),
+            Some("新昵称")
+        );
         assert!(diff_obj.get("snowluma").is_none());
         assert!(diff_obj.get("bili").is_none());
         assert!(diff_obj.get("visionModel").is_none());
@@ -1250,7 +1279,10 @@ mod tests {
                     let _ = render_aurabot_studio(ui, &mut state, &pending_info);
                 });
             });
-            assert!(!out.shapes.is_empty(), "wizard step {step} produced empty shapes");
+            assert!(
+                !out.shapes.is_empty(),
+                "wizard step {step} produced empty shapes"
+            );
         }
 
         // 收起向导后渲染总览引导卡与行内快捷编辑
@@ -1317,7 +1349,10 @@ mod tests {
                     let _ = render_aurabot_studio(ui, &mut state, &info);
                 });
             });
-            assert!(!out.shapes.is_empty(), "section {sec:?} must render cleanly");
+            assert!(
+                !out.shapes.is_empty(),
+                "section {sec:?} must render cleanly"
+            );
         }
 
         set_active_theme(prev_theme);

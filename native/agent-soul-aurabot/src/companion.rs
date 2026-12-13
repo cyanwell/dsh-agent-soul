@@ -166,7 +166,9 @@ impl StickerLibrary {
             if score >= 1.5 {
                 let replace = match best {
                     None => true,
-                    Some((bs, bi)) => score > bs || ((score - bs).abs() < 1e-6 && it.uses > bi.uses),
+                    Some((bs, bi)) => {
+                        score > bs || ((score - bs).abs() < 1e-6 && it.uses > bi.uses)
+                    }
                 };
                 if replace {
                     best = Some((score, it));
@@ -263,10 +265,14 @@ pub fn mood_label(value: i32) -> &'static str {
 
 pub fn mood_style_hint(label: &str) -> &'static str {
     match label {
-        "超开心" => "话多一点、语气活泼，爱用语气词和感叹，更愿意发表情包、发语音，会主动接话、开玩笑",
+        "超开心" => {
+            "话多一点、语气活泼，爱用语气词和感叹，更愿意发表情包、发语音，会主动接话、开玩笑"
+        }
         "心情不错" => "语气轻快，爱开点小玩笑，回得积极一些",
         "有点低落" => "话少一点、句子短，回得有点懒，少发表情；有人关心你会慢慢好起来",
-        "不太开心" => "有点小脾气、带点委屈，回得简短，可能会怼一句（但别伤人）；被哄、被夸会消气",
+        "不太开心" => {
+            "有点小脾气、带点委屈，回得简短，可能会怼一句（但别伤人）；被哄、被夸会消气"
+        }
         _ => "",
     }
 }
@@ -295,7 +301,9 @@ impl MoodStore {
     pub fn load(&self) -> MoodState {
         fs::read_to_string(&self.path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<MoodState>(raw.trim_start_matches('\u{FEFF}')).ok())
+            .and_then(|raw| {
+                serde_json::from_str::<MoodState>(raw.trim_start_matches('\u{FEFF}')).ok()
+            })
             .unwrap_or_default()
     }
 
@@ -361,7 +369,9 @@ impl MoodStore {
         } else {
             format!("，因为{}", s.reason.trim())
         };
-        format!("（你现在{label}{because}。这会自然地影响你说话：{style}。不用说出来自己心情如何。）")
+        format!(
+            "（你现在{label}{because}。这会自然地影响你说话：{style}。不用说出来自己心情如何。）"
+        )
     }
 
     pub fn snapshot(&self, cfg: &AurabotConfig, now_ms: u64) -> MoodSnapshot {
@@ -430,7 +440,9 @@ impl DiaryStore {
     pub fn load(&self) -> DiaryState {
         fs::read_to_string(&self.path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<DiaryState>(raw.trim_start_matches('\u{FEFF}')).ok())
+            .and_then(|raw| {
+                serde_json::from_str::<DiaryState>(raw.trim_start_matches('\u{FEFF}')).ok()
+            })
             .unwrap_or_default()
     }
 
@@ -652,9 +664,12 @@ pub fn load_character_ref_images(
             let target = if p.is_absolute() {
                 p
             } else {
-                let safe_rel = p
-                    .components()
-                    .all(|c| !matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
+                let safe_rel = p.components().all(|c| {
+                    !matches!(
+                        c,
+                        Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                    )
+                });
                 if !safe_rel {
                     continue;
                 }
@@ -737,8 +752,7 @@ pub fn persist_turn_ref_images(
 
     // 轻量清理 30 分钟前的旧缓存文件，防止磁盘膨胀
     if let Ok(rd) = fs::read_dir(&dir) {
-        let cutoff = std::time::SystemTime::now()
-            .checked_sub(Duration::from_secs(30 * 60));
+        let cutoff = std::time::SystemTime::now().checked_sub(Duration::from_secs(30 * 60));
         if let Some(cut) = cutoff {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -830,9 +844,8 @@ pub fn build_multipart_image_edit_body(
     as_gif: bool,
     refs: &[ReferenceImageInput],
 ) -> Vec<u8> {
-    let mut body: Vec<u8> = Vec::with_capacity(
-        refs.iter().map(|r| r.bytes.len()).sum::<usize>() + prompt.len() + 1024,
-    );
+    let mut body: Vec<u8> =
+        Vec::with_capacity(refs.iter().map(|r| r.bytes.len()).sum::<usize>() + prompt.len() + 1024);
     let push_text = |buf: &mut Vec<u8>, name: &str, val: &str| {
         buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         buf.extend_from_slice(
@@ -993,9 +1006,12 @@ impl ImageGenClient {
                 let resolved = if p.is_absolute() {
                     Some(p)
                 } else if let Some(base) = aurabot_dir {
-                    let safe_rel = p
-                        .components()
-                        .all(|c| !matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
+                    let safe_rel = p.components().all(|c| {
+                        !matches!(
+                            c,
+                            Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                        )
+                    });
                     safe_rel.then(|| base.join(&p))
                 } else {
                     Some(p)
@@ -1046,7 +1062,10 @@ impl ImageGenClient {
             if base.ends_with("/images/edits") {
                 base.to_string()
             } else if base.ends_with("/images/generations") {
-                format!("{}/images/edits", base.trim_end_matches("/images/generations"))
+                format!(
+                    "{}/images/edits",
+                    base.trim_end_matches("/images/generations")
+                )
             } else if base.ends_with("/v1") {
                 format!("{base}/images/edits")
             } else {
@@ -1076,10 +1095,7 @@ impl ImageGenClient {
             .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| {
-                resolve_image_size(
-                    &ig.size,
-                    req.shape.as_deref().or(Some(ig.shape.as_str())),
-                )
+                resolve_image_size(&ig.size, req.shape.as_deref().or(Some(ig.shape.as_str())))
             });
 
         let api_key = Self::resolve_api_key_in_dir(cfg, aurabot_dir);
@@ -1128,7 +1144,11 @@ impl ImageGenClient {
             .map_err(|e| redact_secrets(&format!("读取生图响应失败: {e}"), &key_slice))?;
         if !status.is_success() {
             return Err(redact_secrets(
-                &format!("生图接口返回 HTTP {}: {}", status.as_u16(), &text[..text.len().min(300)]),
+                &format!(
+                    "生图接口返回 HTTP {}: {}",
+                    status.as_u16(),
+                    &text[..text.len().min(300)]
+                ),
                 &key_slice,
             ));
         }
@@ -1141,31 +1161,33 @@ impl ImageGenClient {
             .and_then(|arr| arr.first())
             .ok_or_else(|| "生图接口响应缺少 data[0]".to_string())?;
 
-        let bytes = if let Some(b64) = first.get("b64_json").and_then(Value::as_str) {
-            let clean = b64
-                .split_once("base64,")
-                .map(|(_, rhs)| rhs)
-                .unwrap_or(b64)
-                .trim();
-            B64.decode(clean)
-                .map_err(|e| format!("解码 b64_json 失败: {e}"))?
-        } else if let Some(url) = first.get("url").and_then(Value::as_str) {
-            let dl = self
-                .http
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| redact_secrets(&format!("下载生图 URL 失败: {e}"), &key_slice))?;
-            if !dl.status().is_success() {
-                return Err(format!("下载生图 URL 失败（HTTP {}）", dl.status().as_u16()));
-            }
-            dl.bytes()
-                .await
-                .map_err(|e| format!("读取生图字节流失败: {e}"))?
-                .to_vec()
-        } else {
-            return Err("生图接口既未返回 b64_json 也未返回 url".to_string());
-        };
+        let bytes =
+            if let Some(b64) = first.get("b64_json").and_then(Value::as_str) {
+                let clean = b64
+                    .split_once("base64,")
+                    .map(|(_, rhs)| rhs)
+                    .unwrap_or(b64)
+                    .trim();
+                B64.decode(clean)
+                    .map_err(|e| format!("解码 b64_json 失败: {e}"))?
+            } else if let Some(url) = first.get("url").and_then(Value::as_str) {
+                let dl =
+                    self.http.get(url).send().await.map_err(|e| {
+                        redact_secrets(&format!("下载生图 URL 失败: {e}"), &key_slice)
+                    })?;
+                if !dl.status().is_success() {
+                    return Err(format!(
+                        "下载生图 URL 失败（HTTP {}）",
+                        dl.status().as_u16()
+                    ));
+                }
+                dl.bytes()
+                    .await
+                    .map_err(|e| format!("读取生图字节流失败: {e}"))?
+                    .to_vec()
+            } else {
+                return Err("生图接口既未返回 b64_json 也未返回 url".to_string());
+            };
 
         let fmt = detect_image_format(&bytes);
         Ok(ImageGenOutput {

@@ -518,276 +518,299 @@ fn render_hmm_candidates_queue_card(
     let mut decide_req: Option<(String, &'static str)> = None;
     let mut open_ptr_req: Option<String> = None;
 
-    themed_glass_card(ui, Some(crate::theme::active_palette().accent_highlight), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            render_section_title(
-                ui,
-                IconKind::InkLedger,
-                "候选《墨》一键审核队列 (/api/echo/hmm/candidates)",
-                crate::theme::active_palette().accent_highlight,
-                elapsed,
-            );
-            render_chip_badge(
-                ui,
-                &format!("待审核 {pending_cnt}"),
-                if pending_cnt > 0 {
-                    crate::theme::active_palette().semantic_warn
-                } else {
-                    crate::theme::active_palette().semantic_ok
-                },
-            );
-            if filter_chip(
-                ui,
-                "仅看待审核",
-                Some(pending_cnt as u64),
-                !state.hmm_candidate_show_all,
-                crate::theme::active_palette().accent_highlight,
-                elapsed,
-            )
-            .clicked()
-            {
-                state.hmm_candidate_show_all = false;
-            }
-            if filter_chip(
-                ui,
-                "全部候选",
-                Some(total_cnt as u64),
-                state.hmm_candidate_show_all,
-                tp.accent_secondary,
-                elapsed,
-            )
-            .clicked()
-            {
-                state.hmm_candidate_show_all = true;
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action_pill_button(
+    themed_glass_card(
+        ui,
+        Some(crate::theme::active_palette().accent_highlight),
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                render_section_title(
                     ui,
-                    Some(IconKind::RefreshSync),
-                    if state.hmm_candidates_busy {
-                        "拉取中…"
+                    IconKind::InkLedger,
+                    "候选《墨》一键审核队列 (/api/echo/hmm/candidates)",
+                    crate::theme::active_palette().accent_highlight,
+                    elapsed,
+                );
+                render_chip_badge(
+                    ui,
+                    &format!("待审核 {pending_cnt}"),
+                    if pending_cnt > 0 {
+                        crate::theme::active_palette().semantic_warn
                     } else {
-                        "刷新候选队列"
+                        crate::theme::active_palette().semantic_ok
                     },
-                    tp.accent_secondary,
-                    false,
+                );
+                if filter_chip(
+                    ui,
+                    "仅看待审核",
+                    Some(pending_cnt as u64),
+                    !state.hmm_candidate_show_all,
+                    crate::theme::active_palette().accent_highlight,
                     elapsed,
                 )
                 .clicked()
-                    && !state.hmm_candidates_busy
                 {
-                    state.hmm_candidates_busy = true;
-                    state.hmm_candidates_error = None;
-                    api.fetch_hmm_candidates();
+                    state.hmm_candidate_show_all = false;
                 }
-            });
-        });
+                if filter_chip(
+                    ui,
+                    "全部候选",
+                    Some(total_cnt as u64),
+                    state.hmm_candidate_show_all,
+                    tp.accent_secondary,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.hmm_candidate_show_all = true;
+                }
 
-        // 最近一次审核决策回执（尤其原样呈现后端 promise 拒写安全红线提示）
-        if let Some(dec) = &state.hmm_candidate_last_decide {
-            ui.add_space(7.0);
-            let is_promise_guard = dec.code.as_deref() == Some("PROMISE_HUMAN_REQUIRED");
-            let col = if dec.ok {
-                crate::theme::active_palette().semantic_ok
-            } else if is_promise_guard {
-                crate::theme::active_palette().semantic_err
-            } else {
-                crate::theme::active_palette().semantic_warn
-            };
-            Frame::NONE
-                .fill(palette::mix_color(tp.bg_input, col, 0.14, 228))
-                .stroke(Stroke::new(1.1_f32, palette::with_alpha(col, 175)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        render_inline_icon(
-                            ui,
-                            if dec.ok {
-                                IconKind::Check
-                            } else if is_promise_guard {
-                                IconKind::Lock
-                            } else {
-                                IconKind::Warn
-                            },
-                            14.0,
-                            col,
-                            elapsed,
-                        );
-                        if let Some(code) = dec.code.as_deref().filter(|s| !s.is_empty()) {
-                            render_chip_badge(ui, code, col);
-                        }
-                        if dec.ok {
-                            let row_tag = dec
-                                .ledger_row
-                                .as_ref()
-                                .map(|r| format!("已采纳落库 墨:{}", r.row_id))
-                                .or_else(|| {
-                                    dec.candidate
-                                        .as_ref()
-                                        .and_then(|c| c.ledger_row_id)
-                                        .map(|id| format!("已采纳落库 墨:{id}"))
-                                })
-                                .unwrap_or_else(|| {
-                                    if dec.decision.as_deref() == Some("dismiss") {
-                                        "已搁置忽略该候选《墨》".to_string()
-                                    } else {
-                                        "候选《墨》审核已生效".to_string()
-                                    }
-                                });
-                            ui.label(RichText::new(row_tag).size(12.5).color(crate::theme::active_palette().semantic_ok));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        if state.hmm_candidates_busy {
+                            "拉取中…"
                         } else {
-                            let msg = dec
-                                .error
-                                .as_deref()
-                                .or(dec.reason.as_deref())
-                                .unwrap_or("审核决策被后端安全策略拒绝");
-                            ui.label(crate::ui_kit::bold_text(msg, 12.5, col));
-                        }
-                    });
+                            "刷新候选队列"
+                        },
+                        tp.accent_secondary,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                        && !state.hmm_candidates_busy
+                    {
+                        state.hmm_candidates_busy = true;
+                        state.hmm_candidates_error = None;
+                        api.fetch_hmm_candidates();
+                    }
                 });
-        }
+            });
 
-        if let Some(err) = state.hmm_candidates_error.as_deref() {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("候选《墨》队列异常: {err}"))
-                    .size(11.0)
-                    .color(crate::theme::active_palette().semantic_err),
-            );
-        }
-
-        ui.add_space(8.0);
-
-        let items = state
-            .hmm_candidates
-            .as_ref()
-            .map(|r| r.candidates.as_slice())
-            .unwrap_or(&[]);
-
-        let visible: Vec<_> = items
-            .iter()
-            .filter(|c| state.hmm_candidate_show_all || c.status.is_empty() || c.status == "pending")
-            .collect();
-
-        if visible.is_empty() {
-            render_empty_glass_notice(
-                ui,
-                IconKind::InkLedger,
-                if state.hmm_candidates_busy {
-                    "正在从后端拉取自动提炼的候选《墨》审核队列…"
+            // 最近一次审核决策回执（尤其原样呈现后端 promise 拒写安全红线提示）
+            if let Some(dec) = &state.hmm_candidate_last_decide {
+                ui.add_space(7.0);
+                let is_promise_guard = dec.code.as_deref() == Some("PROMISE_HUMAN_REQUIRED");
+                let col = if dec.ok {
+                    crate::theme::active_palette().semantic_ok
+                } else if is_promise_guard {
+                    crate::theme::active_palette().semantic_err
                 } else {
-                    "当前暂无待审核候选《墨》；HMM 在跨轮/跨平台高置信收敛后会自动提炼候选条目送入此审核队列。"
-                },
-                crate::theme::active_palette().accent_highlight,
-                elapsed,
-            );
-            return;
-        }
-
-        for cand in visible {
-            let ty_col = ledger_type_color(&cand.r#type);
-            let is_pending = cand.status.is_empty() || cand.status == "pending";
-            let is_busy_this = state.hmm_candidate_deciding_id.as_deref() == Some(cand.id.as_str());
-            render_semantic_accent_card(ui, ty_col, is_pending && cand.cross_platform, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let zh = ledger_type_label(&cand.r#type);
-                    render_chip_badge(ui, &format!("{} {zh}", cand.r#type), ty_col);
-                    if let Some(conf) = cand.confidence {
-                        let pct = (conf * 100.0).clamp(0.0, 100.0);
-                        render_chip_badge(
-                            ui,
-                            &format!("置信度 {pct:.0}%"),
-                            if conf >= 0.85 {
-                                crate::theme::active_palette().semantic_ok
-                            } else {
-                                tp.accent_secondary
-                            },
-                        );
-                    }
-                    if cand.cross_platform {
-                        render_chip_badge(ui, "跨平台汇聚", crate::theme::active_palette().seal_red);
-                    }
-                    let st_lbl = match cand.status.as_str() {
-                        "accepted" => ("已采纳落库", crate::theme::active_palette().semantic_ok),
-                        "dismissed" => ("已搁置忽略", tp.text_muted),
-                        _ => ("待审核 pending", crate::theme::active_palette().semantic_warn),
-                    };
-                    render_chip_badge(ui, st_lbl.0, st_lbl.1);
-                    if let Some(rid) = cand.ledger_row_id {
-                        render_chip_badge(ui, &format!("墨:{rid}"), crate::theme::active_palette().accent_highlight);
-                    }
-                    if !cand.session_id.is_empty() {
-                        ui.label(
-                            RichText::new(format!("会话 {}", cand.session_id))
-                                .monospace()
-                                .size(11.0)
-                                .color(tp.text_muted),
-                        );
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if is_pending {
-                            if action_pill_button(
+                    crate::theme::active_palette().semantic_warn
+                };
+                Frame::NONE
+                    .fill(palette::mix_color(tp.bg_input, col, 0.14, 228))
+                    .stroke(Stroke::new(1.1_f32, palette::with_alpha(col, 175)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            render_inline_icon(
                                 ui,
-                                Some(IconKind::Close),
-                                "搁置忽略",
-                                tp.text_secondary,
-                                false,
-                                elapsed,
-                            )
-                            .clicked()
-                                && !is_busy_this
-                            {
-                                decide_req = Some((cand.id.clone(), "dismiss"));
-                            }
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::Check),
-                                if is_busy_this {
-                                    "提交中…"
+                                if dec.ok {
+                                    IconKind::Check
+                                } else if is_promise_guard {
+                                    IconKind::Lock
                                 } else {
-                                    "一键采纳落库"
+                                    IconKind::Warn
                                 },
-                                crate::theme::active_palette().semantic_ok,
-                                !is_busy_this,
+                                14.0,
+                                col,
                                 elapsed,
-                            )
-                            .clicked()
-                                && !is_busy_this
-                            {
-                                decide_req = Some((cand.id.clone(), "accept"));
+                            );
+                            if let Some(code) = dec.code.as_deref().filter(|s| !s.is_empty()) {
+                                render_chip_badge(ui, code, col);
                             }
-                        }
-                        if let Some(ptr) = cand
-                            .primary_ptr
-                            .as_deref()
-                            .or(cand.r#ref.as_deref())
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::Layers),
-                                "原文",
-                                tp.accent_secondary,
-                                false,
-                                elapsed,
-                            )
-                            .clicked()
-                            {
-                                open_ptr_req = Some(ptr.to_string());
+                            if dec.ok {
+                                let row_tag = dec
+                                    .ledger_row
+                                    .as_ref()
+                                    .map(|r| format!("已采纳落库 墨:{}", r.row_id))
+                                    .or_else(|| {
+                                        dec.candidate
+                                            .as_ref()
+                                            .and_then(|c| c.ledger_row_id)
+                                            .map(|id| format!("已采纳落库 墨:{id}"))
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if dec.decision.as_deref() == Some("dismiss") {
+                                            "已搁置忽略该候选《墨》".to_string()
+                                        } else {
+                                            "候选《墨》审核已生效".to_string()
+                                        }
+                                    });
+                                ui.label(
+                                    RichText::new(row_tag)
+                                        .size(12.5)
+                                        .color(crate::theme::active_palette().semantic_ok),
+                                );
+                            } else {
+                                let msg = dec
+                                    .error
+                                    .as_deref()
+                                    .or(dec.reason.as_deref())
+                                    .unwrap_or("审核决策被后端安全策略拒绝");
+                                ui.label(crate::ui_kit::bold_text(msg, 12.5, col));
                             }
-                        }
+                        });
                     });
-                });
+            }
 
-                ui.add_space(5.0);
-                ui.label(RichText::new(&cand.text).size(12.5).color(tp.text_primary));
+            if let Some(err) = state.hmm_candidates_error.as_deref() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("候选《墨》队列异常: {err}"))
+                        .size(11.0)
+                        .color(crate::theme::active_palette().semantic_err),
+                );
+            }
 
-                if cand.r#type == "promise" && is_pending {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+            ui.add_space(8.0);
+
+            let items = state
+                .hmm_candidates
+                .as_ref()
+                .map(|r| r.candidates.as_slice())
+                .unwrap_or(&[]);
+
+            let visible: Vec<_> = items
+                .iter()
+                .filter(|c| {
+                    state.hmm_candidate_show_all || c.status.is_empty() || c.status == "pending"
+                })
+                .collect();
+
+            if visible.is_empty() {
+                render_empty_glass_notice(
+                    ui,
+                    IconKind::InkLedger,
+                    if state.hmm_candidates_busy {
+                        "正在从后端拉取自动提炼的候选《墨》审核队列…"
+                    } else {
+                        "当前暂无待审核候选《墨》；HMM 在跨轮/跨平台高置信收敛后会自动提炼候选条目送入此审核队列。"
+                    },
+                    crate::theme::active_palette().accent_highlight,
+                    elapsed,
+                );
+                return;
+            }
+
+            for cand in visible {
+                let ty_col = ledger_type_color(&cand.r#type);
+                let is_pending = cand.status.is_empty() || cand.status == "pending";
+                let is_busy_this =
+                    state.hmm_candidate_deciding_id.as_deref() == Some(cand.id.as_str());
+                render_semantic_accent_card(ui, ty_col, is_pending && cand.cross_platform, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let zh = ledger_type_label(&cand.r#type);
+                        render_chip_badge(ui, &format!("{} {zh}", cand.r#type), ty_col);
+                        if let Some(conf) = cand.confidence {
+                            let pct = (conf * 100.0).clamp(0.0, 100.0);
+                            render_chip_badge(
+                                ui,
+                                &format!("置信度 {pct:.0}%"),
+                                if conf >= 0.85 {
+                                    crate::theme::active_palette().semantic_ok
+                                } else {
+                                    tp.accent_secondary
+                                },
+                            );
+                        }
+                        if cand.cross_platform {
+                            render_chip_badge(
+                                ui,
+                                "跨平台汇聚",
+                                crate::theme::active_palette().seal_red,
+                            );
+                        }
+                        let st_lbl = match cand.status.as_str() {
+                            "accepted" => {
+                                ("已采纳落库", crate::theme::active_palette().semantic_ok)
+                            }
+                            "dismissed" => ("已搁置忽略", tp.text_muted),
+                            _ => (
+                                "待审核 pending",
+                                crate::theme::active_palette().semantic_warn,
+                            ),
+                        };
+                        render_chip_badge(ui, st_lbl.0, st_lbl.1);
+                        if let Some(rid) = cand.ledger_row_id {
+                            render_chip_badge(
+                                ui,
+                                &format!("墨:{rid}"),
+                                crate::theme::active_palette().accent_highlight,
+                            );
+                        }
+                        if !cand.session_id.is_empty() {
+                            ui.label(
+                                RichText::new(format!("会话 {}", cand.session_id))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(tp.text_muted),
+                            );
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if is_pending {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Close),
+                                    "搁置忽略",
+                                    tp.text_secondary,
+                                    false,
+                                    elapsed,
+                                )
+                                .clicked()
+                                    && !is_busy_this
+                                {
+                                    decide_req = Some((cand.id.clone(), "dismiss"));
+                                }
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Check),
+                                    if is_busy_this {
+                                        "提交中…"
+                                    } else {
+                                        "一键采纳落库"
+                                    },
+                                    crate::theme::active_palette().semantic_ok,
+                                    !is_busy_this,
+                                    elapsed,
+                                )
+                                .clicked()
+                                    && !is_busy_this
+                                {
+                                    decide_req = Some((cand.id.clone(), "accept"));
+                                }
+                            }
+                            if let Some(ptr) = cand
+                                .primary_ptr
+                                .as_deref()
+                                .or(cand.r#ref.as_deref())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Layers),
+                                    "原文",
+                                    tp.accent_secondary,
+                                    false,
+                                    elapsed,
+                                )
+                                .clicked()
+                                {
+                                    open_ptr_req = Some(ptr.to_string());
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(&cand.text).size(12.5).color(tp.text_primary));
+
+                    if cand.r#type == "promise" && is_pending {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                         render_inline_icon(ui, IconKind::Lock, 12.5, crate::theme::active_palette().semantic_err, elapsed);
                         ui.label(
                             RichText::new(
@@ -797,34 +820,36 @@ fn render_hmm_candidates_queue_card(
                             .color(crate::theme::active_palette().semantic_err),
                         );
                     });
-                }
+                    }
 
-                ui.add_space(5.0);
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(ptr) = cand.primary_ptr.as_deref().filter(|s| !s.trim().is_empty())
-                    {
-                        ui.label(
-                            RichText::new(format!("primary_ptr: {ptr}"))
-                                .monospace()
-                                .size(11.0)
-                                .color(crate::theme::active_palette().semantic_ok),
-                        );
-                    }
-                    if let Some(feel) = cand.feel.as_deref().filter(|s| !s.trim().is_empty()) {
-                        ui.label(
-                            RichText::new(format!("感受: {feel}"))
-                                .size(11.0)
-                                .color(crate::theme::active_palette().seal_red),
-                        );
-                    }
-                    for term in cand.source_terms.iter().take(6) {
-                        render_chip_badge(ui, term, tp.accent_secondary);
-                    }
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(ptr) =
+                            cand.primary_ptr.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            ui.label(
+                                RichText::new(format!("primary_ptr: {ptr}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(crate::theme::active_palette().semantic_ok),
+                            );
+                        }
+                        if let Some(feel) = cand.feel.as_deref().filter(|s| !s.trim().is_empty()) {
+                            ui.label(
+                                RichText::new(format!("感受: {feel}"))
+                                    .size(11.0)
+                                    .color(crate::theme::active_palette().seal_red),
+                            );
+                        }
+                        for term in cand.source_terms.iter().take(6) {
+                            render_chip_badge(ui, term, tp.accent_secondary);
+                        }
+                    });
                 });
-            });
-            ui.add_space(6.0);
-        }
-    });
+                ui.add_space(6.0);
+            }
+        },
+    );
 
     if let Some((cid, action)) = decide_req {
         state.hmm_candidate_deciding_id = Some(cid.clone());
@@ -891,9 +916,11 @@ fn render_hmm_session_windows_board(
             render_semantic_accent_card(ui, phase_col, is_cur, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     render_hmm_phase_glow_badge(ui, win.phase, elapsed);
-                    ui.label(
-                        crate::ui_kit::mono_meta(&win.session_id, 12.5, tp.text_primary),
-                    );
+                    ui.label(crate::ui_kit::mono_meta(
+                        &win.session_id,
+                        12.5,
+                        tp.text_primary,
+                    ));
                     render_chip_badge(
                         ui,
                         &format!("stageVersion v{}", win.stage_version),
@@ -954,15 +981,20 @@ fn render_hmm_session_windows_board(
                 ui.columns(2, |cols| {
                     Frame::NONE
                         .fill(palette::with_alpha(tp.bg_card, 210))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 120)))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette::with_alpha(tp.border_glass, 120),
+                        ))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(10))
                         .show(&mut cols[0], |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    crate::ui_kit::bold_text("当前已装载 activeChain", 11.0, crate::theme::active_palette().semantic_ok),
-                                );
+                                ui.label(crate::ui_kit::bold_text(
+                                    "当前已装载 activeChain",
+                                    11.0,
+                                    crate::theme::active_palette().semantic_ok,
+                                ));
                                 if let Some(w) = win.active_weight {
                                     render_chip_badge(
                                         ui,
@@ -1058,14 +1090,19 @@ fn render_hmm_session_windows_board(
 
                     Frame::NONE
                         .fill(palette::with_alpha(tp.bg_card, 210))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 120)))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette::with_alpha(tp.border_glass, 120),
+                        ))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(10))
                         .show(&mut cols[1], |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.label(
-                                crate::ui_kit::bold_text(format!("最近投递历史 ({} 条)", win.history.len()), 11.0, tp.accent_secondary),
-                            );
+                            ui.label(crate::ui_kit::bold_text(
+                                format!("最近投递历史 ({} 条)", win.history.len()),
+                                11.0,
+                                tp.accent_secondary,
+                            ));
                             ui.add_space(5.0);
                             if win.history.is_empty() {
                                 ui.label(
@@ -1091,7 +1128,9 @@ fn render_hmm_session_windows_board(
                                                 RichText::new(truncate_chars(p, 26))
                                                     .monospace()
                                                     .size(11.0)
-                                                    .color(crate::theme::active_palette().semantic_ok),
+                                                    .color(
+                                                        crate::theme::active_palette().semantic_ok,
+                                                    ),
                                             );
                                         } else if let Some(nid) = rec.node_id.as_deref() {
                                             ui.label(
@@ -1153,11 +1192,22 @@ fn render_hmm_top1_push_card(
 ) {
     let tp = active_palette();
     let pulse = 0.5 + 0.5 * (elapsed * 2.4).sin();
-    let glow_accent = palette::mix_color(crate::theme::active_palette().semantic_ok, tp.accent_primary, pulse * 0.45, 255);
+    let glow_accent = palette::mix_color(
+        crate::theme::active_palette().semantic_ok,
+        tp.accent_primary,
+        pulse * 0.45,
+        255,
+    );
 
     themed_glass_card(ui, Some(glow_accent), |ui| {
         ui.horizontal_wrapped(|ui| {
-            render_icon_disc(ui, IconKind::Sparkles, crate::theme::active_palette().semantic_ok, 30.0, elapsed);
+            render_icon_disc(
+                ui,
+                IconKind::Sparkles,
+                crate::theme::active_palette().semantic_ok,
+                30.0,
+                elapsed,
+            );
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal_wrapped(|ui| {
@@ -1193,7 +1243,13 @@ fn render_hmm_top1_push_card(
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pushed.acknowledged {
-                    status_beacon(ui, "已采纳", crate::theme::active_palette().semantic_ok, false, elapsed);
+                    status_beacon(
+                        ui,
+                        "已采纳",
+                        crate::theme::active_palette().semantic_ok,
+                        false,
+                        elapsed,
+                    );
                 } else if action_pill_button(
                     ui,
                     Some(IconKind::Check),
@@ -1242,7 +1298,12 @@ fn render_hmm_top1_push_card(
         ui.add_space(10.0);
 
         Frame::NONE
-            .fill(palette::mix_color(tp.bg_input, crate::theme::active_palette().semantic_ok, 0.08, 224))
+            .fill(palette::mix_color(
+                tp.bg_input,
+                crate::theme::active_palette().semantic_ok,
+                0.08,
+                224,
+            ))
             .stroke(Stroke::new(
                 1.0_f32,
                 palette::with_alpha(crate::theme::active_palette().semantic_ok, 118),
@@ -1323,7 +1384,11 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
                         render_chip_badge(ui, &format!("Turn {}", step.turn), tp.accent_secondary);
                         render_chip_badge(ui, kind_zh, col);
                         if let Some(d) = step.delta {
-                            render_chip_badge(ui, &format!("+{d:.3}"), crate::theme::active_palette().semantic_ok);
+                            render_chip_badge(
+                                ui,
+                                &format!("+{d:.3}"),
+                                crate::theme::active_palette().semantic_ok,
+                            );
                         }
                         if let Some(edge) = step.via_edge.as_deref() {
                             let ew = step

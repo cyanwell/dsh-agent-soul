@@ -100,7 +100,9 @@ fn build_onebot_client(cfg: &AurabotConfig) -> OneBotClient {
         cfg.effective_http_token(),
         cfg.effective_ws_token(),
     )
-    .with_timeout(Duration::from_millis(cfg.onebot.timeout_ms.clamp(1_000, 120_000)))
+    .with_timeout(Duration::from_millis(
+        cfg.onebot.timeout_ms.clamp(1_000, 120_000),
+    ))
 }
 
 impl TitleLookup for DynamicOneBotClient {
@@ -312,8 +314,13 @@ impl AurabotRuntimeState {
         let outbox_file = base.join("outbox.json");
         let mutes_file = base.join("mutes.json");
 
-        let mut boot_warnings: Vec<(&'static str, &'static str, &'static str, String, Option<String>)> =
-            Vec::new();
+        let mut boot_warnings: Vec<(
+            &'static str,
+            &'static str,
+            &'static str,
+            String,
+            Option<String>,
+        )> = Vec::new();
         let cfg = match AurabotConfig::load_from_path(&config_path) {
             Ok(c) => c,
             Err(err) => {
@@ -360,7 +367,8 @@ impl AurabotRuntimeState {
                 "warn",
                 "gateway",
                 "GATEWAY_URL_FALLBACK",
-                "当前 gateway=snowluma 但 snowluma HTTP/WS 地址留空，已自动平滑回退到 onebot 端点".to_string(),
+                "当前 gateway=snowluma 但 snowluma HTTP/WS 地址留空，已自动平滑回退到 onebot 端点"
+                    .to_string(),
                 Some(format!("channel={channel_id} http={eff_http} ws={eff_ws}")),
             ));
         }
@@ -374,7 +382,13 @@ impl AurabotRuntimeState {
             DEFAULT_OUTBOX_MAX_ITEMS,
             DEFAULT_OUTBOX_MAX_BYTES,
         );
-        let initial_tier = match cfg.outbound_policy.tier.trim().to_ascii_lowercase().as_str() {
+        let initial_tier = match cfg
+            .outbound_policy
+            .tier
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "gate" => OutboundTier::Gate,
             "broker" => OutboundTier::Broker,
             _ => OutboundTier::Pass,
@@ -402,7 +416,7 @@ impl AurabotRuntimeState {
         let (reload_tx, _reload_rx) = watch::channel(0u64);
         let instance_id = format!("rust-kernel-{}-{}", std::process::id(), now_millis());
 
-        Self {
+        let runtime = Self {
             api_state,
             config_path,
             db_path,
@@ -433,7 +447,12 @@ impl AurabotRuntimeState {
             sent_today: Arc::new(AtomicU64::new(0)),
             reload_tx,
             rand_counter: Arc::new(AtomicU64::new(1)),
-        }
+        };
+        *runtime.api_state.test_send_gateway.write() = Some(Arc::new(OneBotOutboxGateway::new(
+            runtime.clone(),
+            OutboundCause::Reply,
+        )));
+        runtime
     }
 
     #[allow(dead_code)]
@@ -482,16 +501,11 @@ impl AurabotRuntimeState {
 
     /// 启动期 SnowLuma 自动拉起门禁（纯函数便于单测，P1-1a）：
     /// 仅当 `enabled && gateway == "snowluma" && snowluma.auto_start` 且未设置 `AURABOT_NO_CONNECT=1` 时允许。
-    pub fn should_auto_start_snowluma(
-        cfg: &AurabotConfig,
-        no_connect_env: Option<&str>,
-    ) -> bool {
+    pub fn should_auto_start_snowluma(cfg: &AurabotConfig, no_connect_env: Option<&str>) -> bool {
         if is_truthy_flag(no_connect_env) {
             return false;
         }
-        cfg.enabled
-            && cfg.gateway.eq_ignore_ascii_case("snowluma")
-            && cfg.snowluma.auto_start
+        cfg.enabled && cfg.gateway.eq_ignore_ascii_case("snowluma") && cfg.snowluma.auto_start
     }
 
     /// 异步后台消费 `snowluma.auto_start`（防重入、零阻塞 Kernel 冷启动握手）。
@@ -584,12 +598,7 @@ impl AurabotRuntimeState {
         if !cfg.enabled {
             return false;
         }
-        if cfg
-            .extra
-            .get("rustDirectWs")
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
+        if cfg.extra.get("rustDirectWs").and_then(Value::as_bool) == Some(false) {
             return false;
         }
         if is_falsy_flag(rust_direct_ws_env) {
@@ -642,8 +651,17 @@ impl AurabotRuntimeState {
         None
     }
 
-    async fn post_core_presence_json(&self, path: &str, payload: &Value) -> Result<(u16, Value), String> {
-        let base = self.core_url.read().trim().trim_end_matches('/').to_string();
+    async fn post_core_presence_json(
+        &self,
+        path: &str,
+        payload: &Value,
+    ) -> Result<(u16, Value), String> {
+        let base = self
+            .core_url
+            .read()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         let endpoint = format!("{base}{path}");
         let parsed = parse_loopback_http_url(&endpoint)?;
         let body_bytes = serde_json::to_vec(payload).map_err(|e| format!("serialize_err:{e}"))?;
@@ -747,7 +765,10 @@ impl AurabotRuntimeState {
                 && !guard.instance_id.is_empty()
                 && body.get("reacquired").and_then(Value::as_bool) == Some(true)
                 && granted.lease_epoch == guard.lease_epoch;
-            if !same_channel_reacquire && guard.lease_epoch > 0 && granted.lease_epoch <= guard.lease_epoch {
+            if !same_channel_reacquire
+                && guard.lease_epoch > 0
+                && granted.lease_epoch <= guard.lease_epoch
+            {
                 return Err("lease_epoch_not_monotonic".to_string());
             }
             *guard = granted.clone();
@@ -1019,7 +1040,8 @@ impl AurabotRuntimeState {
             (cfg.gateway.eq_ignore_ascii_case("snowluma"), port)
         };
         if !is_sl {
-            self.snowluma_webui_reachable.store(false, Ordering::Release);
+            self.snowluma_webui_reachable
+                .store(false, Ordering::Release);
             return;
         }
         let probe = check_webui(port).await;
@@ -1122,7 +1144,8 @@ impl AurabotRuntimeState {
                             "AURABOT_NO_CONNECT=1"
                         } else if !cfg.enabled {
                             "config.enabled=false"
-                        } else if cfg.extra.get("rustDirectWs").and_then(Value::as_bool) == Some(false)
+                        } else if cfg.extra.get("rustDirectWs").and_then(Value::as_bool)
+                            == Some(false)
                             || is_falsy_flag(direct_env.as_deref())
                         {
                             "rustDirectWs=false"
@@ -1483,7 +1506,11 @@ impl AurabotRuntimeState {
         // 受控头衔成员的合成戳一戳直接拦截（与 title_filter 策略一致）
         if poke.kind == ChatKind::Group {
             if let Some(ref gid) = poke.group_id {
-                if self.api_state.title_filter.is_cached_title_hit(cfg, gid, &poke.user_id) {
+                if self
+                    .api_state
+                    .title_filter
+                    .is_cached_title_hit(cfg, gid, &poke.user_id)
+                {
                     return;
                 }
             }
@@ -1559,8 +1586,11 @@ impl AurabotRuntimeState {
             let domain = derive_command_identity_domain(cfg, &msg);
             let owner = is_owner(cfg, &msg.user_id);
             let access = check_allowed(cfg, &msg);
-            if domain == CommandIdentityDomain::OwnerPrivate || (cfg.enabled && (owner || access.allowed)) {
-                self.handle_slash_command(cfg, &msg, &cmd, domain, owner, now).await;
+            if domain == CommandIdentityDomain::OwnerPrivate
+                || (cfg.enabled && (owner || access.allowed))
+            {
+                self.handle_slash_command(cfg, &msg, &cmd, domain, owner, now)
+                    .await;
                 return;
             }
         }
@@ -1813,11 +1843,19 @@ impl AurabotRuntimeState {
                 self.notify_config_changed();
             }
             CommandAction::Remember { text } => {
-                self.append_memory_note(&msg.chat_id, &msg.user_id, msg.display_name(), &text, now_ms);
+                self.append_memory_note(
+                    &msg.chat_id,
+                    &msg.user_id,
+                    msg.display_name(),
+                    &text,
+                    now_ms,
+                );
             }
             CommandAction::DrawImage { prompt, as_gif } => {
                 let chat = match msg.kind {
-                    ChatKind::Group => ChatTarget::group(msg.group_id.clone(), msg.group_id.clone()),
+                    ChatKind::Group => {
+                        ChatTarget::group(msg.group_id.clone(), msg.group_id.clone())
+                    }
                     ChatKind::Private | ChatKind::System => {
                         ChatTarget::private(msg.user_id.clone(), msg.display_name().to_string())
                     }
@@ -1890,11 +1928,7 @@ impl AurabotRuntimeState {
             .list_outbox()
             .map(|v| v.len())
             .unwrap_or(0);
-        let outbox_mem_depth = self
-            .outbox
-            .try_lock()
-            .map(|q| q.len())
-            .unwrap_or(0);
+        let outbox_mem_depth = self.outbox.try_lock().map(|q| q.len()).unwrap_or(0);
         let outbox_depth = outbox_storage_depth.max(outbox_mem_depth);
         let usage = self
             .api_state
@@ -2218,7 +2252,10 @@ mod presence_lease_tests {
         cfg.gateway = "snowluma".to_string();
         cfg.snowluma.auto_start = true;
         assert!(AurabotRuntimeState::should_auto_start_snowluma(&cfg, None));
-        assert!(!AurabotRuntimeState::should_auto_start_snowluma(&cfg, Some("1")));
+        assert!(!AurabotRuntimeState::should_auto_start_snowluma(
+            &cfg,
+            Some("1")
+        ));
 
         cfg.snowluma.auto_start = false;
         assert!(!AurabotRuntimeState::should_auto_start_snowluma(&cfg, None));
@@ -2328,7 +2365,10 @@ mod presence_lease_tests {
             summary.get("dataDir").and_then(Value::as_str),
             Some("aurabot")
         );
-        assert!(summary.get("configPresent").and_then(Value::as_bool).is_some());
+        assert!(summary
+            .get("configPresent")
+            .and_then(Value::as_bool)
+            .is_some());
         assert_eq!(
             summary.pointer("/paths/config").and_then(Value::as_str),
             Some("aurabot/config.json")
@@ -2554,7 +2594,12 @@ mod presence_lease_tests {
             )
             .route(
                 "/api/presence/leases/release",
-                post(|| async { (http::StatusCode::OK, Json(json!({ "ok": true, "released": true }))) }),
+                post(|| async {
+                    (
+                        http::StatusCode::OK,
+                        Json(json!({ "ok": true, "released": true })),
+                    )
+                }),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

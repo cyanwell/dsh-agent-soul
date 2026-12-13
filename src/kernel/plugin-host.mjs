@@ -1352,7 +1352,7 @@ export class PluginHost {
           throw new Error('registerTool 需要 { name, handler }');
         }
         const toolName = String(def.name);
-        const unregister = host.tools.register(def);
+        const unregister = host.tools.register({ ...def, fromPlugin: true });
         owned.tools.add(toolName);
         return addDisposer(() => {
           try { unregister(); }

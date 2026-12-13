@@ -20,15 +20,69 @@ use crate::onebot::{GroupMemberInfo, OneBotSegment};
 pub const SILENCE_MARK: &str = "[沉默]";
 
 const MEMO_HEADERS: &[&str] = &[
-    "【目的】", "【需求】", "【情绪】", "【感受】", "【类型】", "【状态】", "【待续】", "【持续】",
-    "[目的]", "[需求]", "[情绪]", "[感受]", "[类型]", "[状态]", "[待续]", "[持续]",
+    "【目的】",
+    "【需求】",
+    "【情绪】",
+    "【感受】",
+    "【类型】",
+    "【状态】",
+    "【待续】",
+    "【持续】",
+    "[目的]",
+    "[需求]",
+    "[情绪]",
+    "[感受]",
+    "[类型]",
+    "[状态]",
+    "[待续]",
+    "[持续]",
 ];
 
 const BLOCK_HTML_TAGS: &[&str] = &[
-    "p", "div", "br", "li", "ul", "ol", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6",
-    "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup", "col",
-    "section", "article", "main", "nav", "header", "footer", "aside", "figure", "figcaption",
-    "blockquote", "pre", "hr", "form", "fieldset", "legend", "address", "details", "summary", "acp",
+    "p",
+    "div",
+    "br",
+    "li",
+    "ul",
+    "ol",
+    "dl",
+    "dt",
+    "dd",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "td",
+    "th",
+    "caption",
+    "colgroup",
+    "col",
+    "section",
+    "article",
+    "main",
+    "nav",
+    "header",
+    "footer",
+    "aside",
+    "figure",
+    "figcaption",
+    "blockquote",
+    "pre",
+    "hr",
+    "form",
+    "fieldset",
+    "legend",
+    "address",
+    "details",
+    "summary",
+    "acp",
 ];
 
 /// 代码围栏区间 `[start, end)`（字节偏移）。
@@ -344,10 +398,13 @@ pub fn strip_prompt_and_diary_leaks(text: &str) -> String {
                 in_runtime_block = false;
             }
 
-            if t.to_ascii_lowercase().starts_with("[memsearch] recall available")
+            if t.to_ascii_lowercase()
+                .starts_with("[memsearch] recall available")
                 || t.starts_with("Browser time zone for this request:")
                 || t.starts_with("Elapsed since the preceding ")
-                || (t.starts_with("Image ") && t.contains("sha256:") && t.contains("request preview "))
+                || (t.starts_with("Image ")
+                    && t.contains("sha256:")
+                    && t.contains("request preview "))
                 || t.starts_with("Normalized copy")
                 || t.starts_with("[image omitted ")
             {
@@ -370,7 +427,10 @@ fn is_runtime_kv_line(line: &str) -> bool {
         return false;
     }
     let mut chars = k.chars();
-    let first_upper = chars.next().map(|c| c.is_ascii_uppercase()).unwrap_or(false);
+    let first_upper = chars
+        .next()
+        .map(|c| c.is_ascii_uppercase())
+        .unwrap_or(false);
     first_upper && chars.all(|c| c.is_ascii_alphanumeric() || c == ' ')
 }
 
@@ -868,12 +928,7 @@ impl OutboundPolicyGovernor {
         }
     }
 
-    pub fn admit(
-        &mut self,
-        to: &str,
-        cause: OutboundCause,
-        allow_defer: bool,
-    ) -> OutboundVerdict {
+    pub fn admit(&mut self, to: &str, cause: OutboundCause, allow_defer: bool) -> OutboundVerdict {
         if cause == OutboundCause::Delegation {
             return OutboundVerdict {
                 action: OutboundAction::Allow,
@@ -883,7 +938,8 @@ impl OutboundPolicyGovernor {
             };
         }
 
-        let governed = !self.owner_qq.is_empty() && to.trim() == format!("private:{}", self.owner_qq);
+        let governed =
+            !self.owner_qq.is_empty() && to.trim() == format!("private:{}", self.owner_qq);
         if !governed {
             return OutboundVerdict {
                 action: OutboundAction::Allow,

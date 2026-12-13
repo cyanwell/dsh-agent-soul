@@ -576,8 +576,9 @@ impl SetupWizardState {
             last_embedder_poll: Instant::now() - Duration::from_secs(10),
             embedder_prev_dl_state: "idle".to_string(),
             autonomy_enabled: false,
-            notify_sound_hint: "桌面端已内置轻柔提示音与任务完成语音播报，随时可在「设置」中微调或静音。"
-                .to_string(),
+            notify_sound_hint:
+                "桌面端已内置轻柔提示音与任务完成语音播报，随时可在「设置」中微调或静音。"
+                    .to_string(),
             banner_notice: None,
         }
     }
@@ -601,7 +602,10 @@ impl SetupWizardState {
 
     /// 选中第 2 步主流供应商预设，自动填充默认 Base URL / 协议 / 推荐模型。
     pub fn select_provider_preset(&mut self, preset_id: &str) {
-        if let Some(p) = WIZARD_PROVIDER_PRESETS.iter().find(|item| item.id == preset_id) {
+        if let Some(p) = WIZARD_PROVIDER_PRESETS
+            .iter()
+            .find(|item| item.id == preset_id)
+        {
             self.preset_id = p.id.to_string();
             self.protocol = p.protocol.to_string();
             self.keyless = p.keyless;
@@ -624,8 +628,8 @@ impl SetupWizardState {
         if !self.open {
             return false;
         }
-        let running = self.index_sync_requesting
-            || self.index_status.as_ref().is_some_and(|st| st.running);
+        let running =
+            self.index_sync_requesting || self.index_status.as_ref().is_some_and(|st| st.running);
         if !running {
             return false;
         }
@@ -710,8 +714,10 @@ impl SetupWizardState {
                             .map(|d| d.state.as_str())
                             .unwrap_or("idle")
                             .to_string();
-                        let prev_dl_state =
-                            std::mem::replace(&mut self.reranker_prev_dl_state, next_dl_state.clone());
+                        let prev_dl_state = std::mem::replace(
+                            &mut self.reranker_prev_dl_state,
+                            next_dl_state.clone(),
+                        );
 
                         let mut toast: Option<(String, bool)> = None;
                         if prev_dl_state == "downloading" && next_dl_state == "ready" {
@@ -737,10 +743,7 @@ impl SetupWizardState {
                             self.reranker_notice = Some((msg.clone(), true));
                             toast = Some((msg, true));
                         } else if !st.ok {
-                            let err_txt = st
-                                .error
-                                .as_deref()
-                                .unwrap_or("未能读取本机硬件精排状态");
+                            let err_txt = st.error.as_deref().unwrap_or("未能读取本机硬件精排状态");
                             self.reranker_notice = Some((err_txt.to_string(), false));
                         }
 
@@ -1001,11 +1004,13 @@ impl SetupWizardState {
                                 self.preset_id = "custom".to_string();
                             }
                         }
-                        if let Some(proto) = llm.protocol.as_deref().filter(|s| !s.trim().is_empty())
+                        if let Some(proto) =
+                            llm.protocol.as_deref().filter(|s| !s.trim().is_empty())
                         {
                             self.protocol = proto.trim().to_ascii_lowercase();
                         }
-                        if let Some(url) = llm.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                        if let Some(url) = llm.base_url.as_deref().filter(|s| !s.trim().is_empty())
+                        {
                             self.base_url = url.trim().to_string();
                         }
                         if let Some(m) = llm.model.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1066,7 +1071,9 @@ impl SetupWizardState {
                                 .get("hint")
                                 .and_then(Value::as_str)
                                 .or_else(|| v.get("error").and_then(Value::as_str))
-                                .unwrap_or("未能连上目标模型端点，请检查 API Key、接口地址或网络代理。");
+                                .unwrap_or(
+                                    "未能连上目标模型端点，请检查 API Key、接口地址或网络代理。",
+                                );
                             self.probe_ok = Some(false);
                             self.probe_message = Some(err_txt.to_string());
                         }
@@ -1133,8 +1140,7 @@ impl SetupWizardState {
                 Err(err) => {
                     self.index_sync_requesting = false;
                     if self.open {
-                        self.index_sync_notice =
-                            Some((format!("读取索引状态失败: {err}"), false));
+                        self.index_sync_notice = Some((format!("读取索引状态失败: {err}"), false));
                     }
                 }
             },
@@ -1245,204 +1251,188 @@ pub fn render_setup_wizard_modal(
             ui.set_max_width(modal_w);
 
             let bg_slot = ui.painter().add(Shape::Noop);
-            let inner = Frame::NONE
-                .inner_margin(Margin::same(20))
-                .show(ui, |ui| {
-                    ui.set_min_width(content_w);
-                    ui.set_max_width(content_w);
+            let inner = Frame::NONE.inner_margin(Margin::same(20)).show(ui, |ui| {
+                ui.set_min_width(content_w);
+                ui.set_max_width(content_w);
 
-                    // ── 顶部标题栏与右上角「稍后再说」 ──
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                        let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 9 });
-                        ui.painter().rect_filled(
-                            ir,
-                            cr,
-                            palette::mix_color(tp.surface_2, tp.accent_primary, 0.18, 236),
-                        );
-                        ui.painter().rect_stroke(
-                            ir,
-                            cr,
-                            Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 150)),
-                            StrokeKind::Inside,
-                        );
-                        paint_icon(
-                            ui.painter(),
-                            ir.center(),
-                            17.0,
-                            IconKind::Sparkles,
-                            tp.accent_primary,
-                            elapsed,
-                        );
+                // ── 顶部标题栏与右上角「稍后再说」 ──
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 9 });
+                    ui.painter().rect_filled(
+                        ir,
+                        cr,
+                        palette::mix_color(tp.surface_2, tp.accent_primary, 0.18, 236),
+                    );
+                    ui.painter().rect_stroke(
+                        ir,
+                        cr,
+                        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 150)),
+                        StrokeKind::Inside,
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        ir.center(),
+                        17.0,
+                        IconKind::Sparkles,
+                        tp.accent_primary,
+                        elapsed,
+                    );
 
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.label(serif_heading(
-                                "AgentSoul 新手引导",
-                                type_scale::TITLE,
-                                tp.text_primary,
-                            ));
-                            ui.label(
-                                RichText::new("5 步完成主题、模型、记忆索引与首句对话，老手可随时跳过")
-                                    .size(scaled_px(type_scale::CAPTION))
-                                    .color(tp.text_secondary),
-                            );
-                        });
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::Close),
-                                "稍后再说",
-                                tp.text_secondary,
-                                false,
-                                elapsed,
-                            )
-                            .clicked()
-                            {
-                                dismiss_clicked = true;
-                            }
-                        });
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(serif_heading(
+                            "AgentSoul 新手引导",
+                            type_scale::TITLE,
+                            tp.text_primary,
+                        ));
+                        ui.label(
+                            RichText::new("5 步完成主题、模型、记忆索引与首句对话，老手可随时跳过")
+                                .size(scaled_px(type_scale::CAPTION))
+                                .color(tp.text_secondary),
+                        );
                     });
 
-                    ui.add_space(12.0);
-
-                    // ── 5 步横向进度条 ──
-                    let prev_step_before_bar = state.step;
-                    render_step_progress_bar(ui, &tp, state, elapsed);
-                    if prev_step_before_bar != SetupWizardStep::HostsIndex
-                        && state.step == SetupWizardStep::HostsIndex
-                        && action.is_none()
-                    {
-                        action = Some(SetupWizardAction::RefreshHostsAndIndex);
-                    }
-
-                    ui.add_space(12.0);
-
-                    // ── 步骤主体滚动区 ──
-                    ScrollArea::vertical()
-                        .id_salt("agentsoul_setup_wizard_body_scroll")
-                        .max_height(max_body_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_min_width(content_w);
-                            ui.set_max_width(content_w);
-
-                            let step_act = match state.step {
-                                SetupWizardStep::Theme => {
-                                    render_step_theme(ui, &tp, state, content_w, elapsed)
-                                }
-                                SetupWizardStep::Model => {
-                                    render_step_model(ui, &tp, state, content_w, elapsed)
-                                }
-                                SetupWizardStep::HostsIndex => {
-                                    render_step_hosts_index(
-                                        ui,
-                                        &tp,
-                                        state,
-                                        harnesses,
-                                        content_w,
-                                        elapsed,
-                                    )
-                                }
-                                SetupWizardStep::QuickPrefs => {
-                                    render_step_quick_prefs(ui, &tp, state, elapsed)
-                                }
-                                SetupWizardStep::ReadyChat => {
-                                    render_step_ready_chat(ui, &tp, state, elapsed)
-                                }
-                            };
-                            if step_act.is_some() {
-                                action = step_act;
-                            }
-                        });
-
-                    if let Some((msg, ok)) = &state.banner_notice {
-                        ui.add_space(8.0);
-                        let col = if *ok { tp.semantic_ok } else { tp.semantic_err };
-                        Frame::NONE
-                            .fill(palette::mix_color(tp.surface_2, col, 0.14, 224))
-                            .stroke(Stroke::new(0.9_f32, palette::with_alpha(col, 150)))
-                            .corner_radius(CornerRadius::same(tp.chip_radius().max(6)))
-                            .inner_margin(Margin::symmetric(12, 7))
-                            .show(ui, |ui| {
-                                ui.set_min_width(content_w - 24.0);
-                                ui.label(
-                                    RichText::new(msg)
-                                        .size(scaled_px(type_scale::CAPTION))
-                                        .color(tp.text_primary),
-                                );
-                            });
-                    }
-
-                    ui.add_space(12.0);
-
-                    // ── 底部导航栏：上一步 / 以后不再自动弹出 / 下一步或完成 ──
-                    ui.horizontal(|ui| {
-                        if state.step.index() > 0 {
-                            if action_pill_button(
-                                ui,
-                                None,
-                                "上一步",
-                                tp.text_secondary,
-                                false,
-                                elapsed,
-                            )
-                            .clicked()
-                            {
-                                state.step = state.step.prev();
-                            }
-                        } else {
-                            toggle_pill_switch(
-                                ui,
-                                &mut state.dont_auto_open_again,
-                                "以后不再自动弹出",
-                                tp.accent_secondary,
-                            );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Close),
+                            "稍后再说",
+                            tp.text_secondary,
+                            false,
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            dismiss_clicked = true;
                         }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if state.step == SetupWizardStep::ReadyChat {
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::Check),
-                                    "完成引导",
-                                    tp.semantic_ok,
-                                    true,
-                                    elapsed,
-                                )
-                                .clicked()
-                                {
-                                    action = Some(SetupWizardAction::FinishOnly);
-                                }
-                            } else {
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::ChevronRight),
-                                    "下一步",
-                                    tp.accent_primary,
-                                    true,
-                                    elapsed,
-                                )
-                                .clicked()
-                                {
-                                    let next_step = state.step.next();
-                                    state.step = next_step;
-                                    if next_step == SetupWizardStep::HostsIndex && action.is_none() {
-                                        action = Some(SetupWizardAction::RefreshHostsAndIndex);
-                                    }
-                                }
-                            }
-
-                            ui.add_space(6.0);
-                            ui.label(mono_meta(
-                                format!("第 {} / 5 步", state.step.index() + 1),
-                                type_scale::CAPTION,
-                                tp.text_muted,
-                            ));
-                        });
                     });
                 });
+
+                ui.add_space(12.0);
+
+                // ── 5 步横向进度条 ──
+                let prev_step_before_bar = state.step;
+                render_step_progress_bar(ui, &tp, state, elapsed);
+                if prev_step_before_bar != SetupWizardStep::HostsIndex
+                    && state.step == SetupWizardStep::HostsIndex
+                    && action.is_none()
+                {
+                    action = Some(SetupWizardAction::RefreshHostsAndIndex);
+                }
+
+                ui.add_space(12.0);
+
+                // ── 步骤主体滚动区 ──
+                ScrollArea::vertical()
+                    .id_salt("agentsoul_setup_wizard_body_scroll")
+                    .max_height(max_body_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(content_w);
+                        ui.set_max_width(content_w);
+
+                        let step_act = match state.step {
+                            SetupWizardStep::Theme => {
+                                render_step_theme(ui, &tp, state, content_w, elapsed)
+                            }
+                            SetupWizardStep::Model => {
+                                render_step_model(ui, &tp, state, content_w, elapsed)
+                            }
+                            SetupWizardStep::HostsIndex => render_step_hosts_index(
+                                ui, &tp, state, harnesses, content_w, elapsed,
+                            ),
+                            SetupWizardStep::QuickPrefs => {
+                                render_step_quick_prefs(ui, &tp, state, elapsed)
+                            }
+                            SetupWizardStep::ReadyChat => {
+                                render_step_ready_chat(ui, &tp, state, elapsed)
+                            }
+                        };
+                        if step_act.is_some() {
+                            action = step_act;
+                        }
+                    });
+
+                if let Some((msg, ok)) = &state.banner_notice {
+                    ui.add_space(8.0);
+                    let col = if *ok { tp.semantic_ok } else { tp.semantic_err };
+                    Frame::NONE
+                        .fill(palette::mix_color(tp.surface_2, col, 0.14, 224))
+                        .stroke(Stroke::new(0.9_f32, palette::with_alpha(col, 150)))
+                        .corner_radius(CornerRadius::same(tp.chip_radius().max(6)))
+                        .inner_margin(Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(content_w - 24.0);
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(scaled_px(type_scale::CAPTION))
+                                    .color(tp.text_primary),
+                            );
+                        });
+                }
+
+                ui.add_space(12.0);
+
+                // ── 底部导航栏：上一步 / 以后不再自动弹出 / 下一步或完成 ──
+                ui.horizontal(|ui| {
+                    if state.step.index() > 0 {
+                        if action_pill_button(ui, None, "上一步", tp.text_secondary, false, elapsed)
+                            .clicked()
+                        {
+                            state.step = state.step.prev();
+                        }
+                    } else {
+                        toggle_pill_switch(
+                            ui,
+                            &mut state.dont_auto_open_again,
+                            "以后不再自动弹出",
+                            tp.accent_secondary,
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if state.step == SetupWizardStep::ReadyChat {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Check),
+                                "完成引导",
+                                tp.semantic_ok,
+                                true,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                action = Some(SetupWizardAction::FinishOnly);
+                            }
+                        } else {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::ChevronRight),
+                                "下一步",
+                                tp.accent_primary,
+                                true,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                let next_step = state.step.next();
+                                state.step = next_step;
+                                if next_step == SetupWizardStep::HostsIndex && action.is_none() {
+                                    action = Some(SetupWizardAction::RefreshHostsAndIndex);
+                                }
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(mono_meta(
+                            format!("第 {} / 5 步", state.step.index() + 1),
+                            type_scale::CAPTION,
+                            tp.text_muted,
+                        ));
+                    });
+                });
+            });
 
             let mut style = SdfSurfaceStyle::from_theme(
                 &tp,
@@ -1454,7 +1444,12 @@ pub fn render_setup_wizard_modal(
                 None,
             );
             style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
-            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, inner.response.rect, &style);
+            soul_gfx::paint_sdf_surface_into_slot(
+                ui.painter(),
+                bg_slot,
+                inner.response.rect,
+                &style,
+            );
         });
 
     if dismiss_clicked && action.is_none() {
@@ -1512,9 +1507,9 @@ fn render_step_progress_bar(
             } else {
                 tp.text_secondary
             };
-            let galley = ui
-                .painter()
-                .layout_no_wrap(step.short_title().to_string(), font, text_col);
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(step.short_title().to_string(), font, text_col);
             let icon_w = if is_done { 15.0 } else { 0.0 };
             let sz = vec2((galley.size().x + icon_w + 18.0).ceil(), 26.0);
             let (rect, resp) = ui.allocate_exact_size(sz, Sense::click());
@@ -1524,8 +1519,12 @@ fn render_step_progress_bar(
             if ui.is_rect_visible(rect) {
                 let cr = CornerRadius::same(tp.chip_radius().max(7));
                 ui.painter().rect_filled(rect, cr, fill);
-                ui.painter()
-                    .rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    rect,
+                    cr,
+                    Stroke::new(1.0_f32, stroke_col),
+                    StrokeKind::Inside,
+                );
                 let mut x = rect.left() + 9.0;
                 if is_done {
                     paint_icon(
@@ -1799,10 +1798,7 @@ fn render_step_model(
             let summary = if state.keyless {
                 "当前模型已就绪 · 本地免 Key".to_string()
             } else if !state.active_model_summary.trim().is_empty() {
-                format!(
-                    "当前模型已就绪 · {}",
-                    state.active_model_summary.trim()
-                )
+                format!("当前模型已就绪 · {}", state.active_model_summary.trim())
             } else {
                 "当前模型已就绪".to_string()
             };
@@ -1852,7 +1848,11 @@ fn render_step_model(
         // 自定义中转站允许切换协议
         if state.preset_id == "custom" {
             ui.horizontal_wrapped(|ui| {
-                ui.label(bold_text("接口协议", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "接口协议",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 for (proto_id, proto_lbl) in [
                     ("openai", "OpenAI 兼容"),
                     ("anthropic", "Anthropic 原生"),
@@ -1892,7 +1892,11 @@ fn render_step_model(
         }
 
         ui.add_space(8.0);
-        ui.label(bold_text("默认模型", type_scale::CAPTION, tp.text_secondary));
+        ui.label(bold_text(
+            "默认模型",
+            type_scale::CAPTION,
+            tp.text_secondary,
+        ));
         ui.add_space(3.0);
         let model_resp = ui.add_sized(
             vec2(field_w, 28.0),
@@ -1908,14 +1912,19 @@ fn render_step_model(
         if state.keyless {
             Frame::NONE
                 .fill(palette::mix_color(tp.surface_2, tp.semantic_ok, 0.12, 215))
-                .stroke(Stroke::new(0.8_f32, palette::with_alpha(tp.semantic_ok, 125)))
+                .stroke(Stroke::new(
+                    0.8_f32,
+                    palette::with_alpha(tp.semantic_ok, 125),
+                ))
                 .corner_radius(CornerRadius::same(tp.chip_radius().max(6)))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("本地免 Key 模式：直接连接本机 Ollama 服务，无需填写 API Key。")
-                            .size(scaled_px(type_scale::CAPTION))
-                            .color(tp.text_primary),
+                        RichText::new(
+                            "本地免 Key 模式：直接连接本机 Ollama 服务，无需填写 API Key。",
+                        )
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_primary),
                     );
                 });
         } else {
@@ -1945,7 +1954,11 @@ fn render_step_model(
                 if action_pill_button(
                     ui,
                     None,
-                    if state.show_api_key { "隐藏" } else { "显示" },
+                    if state.show_api_key {
+                        "隐藏"
+                    } else {
+                        "显示"
+                    },
                     tp.text_secondary,
                     false,
                     elapsed,
@@ -2109,7 +2122,10 @@ fn render_step_hosts_index(
                 semantic_badge(
                     ui,
                     tp,
-                    &format!("已接入 {} / 已安装 {}", hr.connected_count, hr.installed_count),
+                    &format!(
+                        "已接入 {} / 已安装 {}",
+                        hr.connected_count, hr.installed_count
+                    ),
                     if hr.connected_count > 0 {
                         tp.semantic_ok
                     } else {
@@ -2180,8 +2196,8 @@ fn render_step_hosts_index(
     ui.add_space(10.0);
 
     // 区块 B：一键建立 / 同步 ECHO 记忆索引
-    let running = state.index_sync_requesting
-        || state.index_status.as_ref().is_some_and(|st| st.running);
+    let running =
+        state.index_sync_requesting || state.index_status.as_ref().is_some_and(|st| st.running);
     block_card(ui, tp, Some(tp.accent_primary), |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -2228,15 +2244,21 @@ fn render_step_hosts_index(
             }
         } else {
             ui.label(
-                RichText::new("点击下方按钮会立即触发后台增量同步，把本机历史会话写入可秒查的 ECHO 索引库。")
-                    .size(scaled_px(type_scale::CAPTION))
-                    .color(tp.text_secondary),
+                RichText::new(
+                    "点击下方按钮会立即触发后台增量同步，把本机历史会话写入可秒查的 ECHO 索引库。",
+                )
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
             );
         }
 
         if let Some((msg, ok)) = &state.index_sync_notice {
             ui.add_space(6.0);
-            let col = if *ok { tp.semantic_ok } else { tp.semantic_warn };
+            let col = if *ok {
+                tp.semantic_ok
+            } else {
+                tp.semantic_warn
+            };
             ui.label(
                 RichText::new(msg)
                     .size(scaled_px(type_scale::CAPTION))
@@ -2264,8 +2286,7 @@ fn render_step_hosts_index(
             {
                 state.index_sync_requesting = true;
                 state.last_index_poll = Instant::now();
-                state.index_sync_notice =
-                    Some(("正在请求后端建立记忆索引...".to_string(), true));
+                state.index_sync_notice = Some(("正在请求后端建立记忆索引...".to_string(), true));
                 act = Some(SetupWizardAction::TriggerIndexSync);
             }
 
@@ -2349,11 +2370,9 @@ fn render_flagship_embedder_hint_card(
 
         ui.add_space(5.0);
         ui.label(
-            RichText::new(
-                "不影响当前向导完成，安装后可在 ECHO 神经观测台随时热切换与增量建窗。",
-            )
-            .size(scaled_px(type_scale::CAPTION))
-            .color(tp.text_secondary),
+            RichText::new("不影响当前向导完成，安装后可在 ECHO 神经观测台随时热切换与增量建窗。")
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
         );
 
         if is_downloading {
@@ -2376,7 +2395,11 @@ fn render_flagship_embedder_hint_card(
                         .color(tp.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(mono_meta(format!("{pct}%"), type_scale::CAPTION, tp.accent_primary));
+                    ui.label(mono_meta(
+                        format!("{pct}%"),
+                        type_scale::CAPTION,
+                        tp.accent_primary,
+                    ));
                 });
             });
             ui.add_space(4.0);
@@ -2411,7 +2434,11 @@ fn render_flagship_embedder_hint_card(
             ui.label(
                 RichText::new(msg)
                     .size(scaled_px(type_scale::CAPTION))
-                    .color(if *ok { tp.semantic_ok } else { tp.semantic_warn }),
+                    .color(if *ok {
+                        tp.semantic_ok
+                    } else {
+                        tp.semantic_warn
+                    }),
             );
         }
 
@@ -2466,12 +2493,9 @@ fn render_reranker_card(
 
         let status_opt = state.reranker_status.clone();
         let status_ok = status_opt.as_ref().is_some_and(|s| s.ok);
-        let dl: Option<RerankerDownloadProgress> = status_opt
-            .as_ref()
-            .and_then(|s| s.download.clone());
-        let is_downloading = dl
-            .as_ref()
-            .is_some_and(|d| d.state == "downloading");
+        let dl: Option<RerankerDownloadProgress> =
+            status_opt.as_ref().and_then(|s| s.download.clone());
+        let is_downloading = dl.as_ref().is_some_and(|d| d.state == "downloading");
         let active_installed_tier = status_opt
             .as_ref()
             .and_then(|s| s.active_installed_tier.as_deref())
@@ -2533,9 +2557,8 @@ fn render_reranker_card(
         ui.add_space(8.0);
 
         // 2. 硬件探测摘要条
-        let (hw_summary_txt, hw_reason_txt, rec_badge_txt) = if let Some(st) = status_opt
-            .as_ref()
-            .filter(|s| s.ok)
+        let (hw_summary_txt, hw_reason_txt, rec_badge_txt) = if let Some(st) =
+            status_opt.as_ref().filter(|s| s.ok)
         {
             let hw_sum = st
                 .hardware
@@ -2586,14 +2609,26 @@ fn render_reranker_card(
         };
 
         Frame::NONE
-            .fill(palette::mix_color(tp.surface_2, tp.accent_secondary, 0.08, 224))
-            .stroke(Stroke::new(0.85_f32, palette::with_alpha(tp.border_glass, 145)))
+            .fill(palette::mix_color(
+                tp.surface_2,
+                tp.accent_secondary,
+                0.08,
+                224,
+            ))
+            .stroke(Stroke::new(
+                0.85_f32,
+                palette::with_alpha(tp.border_glass, 145),
+            ))
             .corner_radius(CornerRadius::same(tp.chip_radius().max(8)))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_min_width((card_inner_w - 24.0).max(200.0));
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(bold_text(&hw_summary_txt, type_scale::CAPTION, tp.text_primary));
+                    ui.label(bold_text(
+                        &hw_summary_txt,
+                        type_scale::CAPTION,
+                        tp.text_primary,
+                    ));
                     if let Some(badge) = rec_badge_txt.as_deref() {
                         semantic_badge(ui, tp, badge, tp.semantic_ok);
                     }
@@ -2613,7 +2648,8 @@ fn render_reranker_card(
                 .filter(|s| s.ok)
                 .and_then(|s| s.hardware.as_ref())
                 .map(|h| {
-                    let snap = crate::hardware_profile::LocalHardwareSnapshot::from_reranker_hardware(h);
+                    let snap =
+                        crate::hardware_profile::LocalHardwareSnapshot::from_reranker_hardware(h);
                     crate::hardware_profile::evaluate_hardware_for_lite_mode(&snap)
                 });
             let recommend_lite = backend_low_power
@@ -2713,109 +2749,111 @@ fn render_reranker_card(
                 card_inner_w
             };
 
-            let render_tier_tile = |ui: &mut Ui,
-                                    t: &RerankerTierInfo,
-                                    selected_tier: &mut String,
-                                    locked: bool| {
-                let is_sel = selected_tier.as_str() == t.tier.as_str();
-                let is_off = t.tier == "off";
-                let is_inst = t.installed && !is_off;
-                let border_col = if is_sel {
-                    tp.accent_primary
-                } else if t.recommended {
-                    palette::with_alpha(tp.semantic_ok, 165)
-                } else {
-                    palette::with_alpha(tp.border_glass, 140)
-                };
-                let fill_col = if is_sel {
-                    palette::mix_color(tp.surface_2, tp.accent_primary, 0.16, 238)
-                } else {
-                    palette::with_alpha(tp.surface_1, 214)
-                };
+            let render_tier_tile =
+                |ui: &mut Ui, t: &RerankerTierInfo, selected_tier: &mut String, locked: bool| {
+                    let is_sel = selected_tier.as_str() == t.tier.as_str();
+                    let is_off = t.tier == "off";
+                    let is_inst = t.installed && !is_off;
+                    let border_col = if is_sel {
+                        tp.accent_primary
+                    } else if t.recommended {
+                        palette::with_alpha(tp.semantic_ok, 165)
+                    } else {
+                        palette::with_alpha(tp.border_glass, 140)
+                    };
+                    let fill_col = if is_sel {
+                        palette::mix_color(tp.surface_2, tp.accent_primary, 0.16, 238)
+                    } else {
+                        palette::with_alpha(tp.surface_1, 214)
+                    };
 
-                let frame_resp = Frame::NONE
-                    .fill(fill_col)
-                    .stroke(Stroke::new(
-                        if is_sel { 1.6_f32 } else { 1.0_f32 },
-                        border_col,
-                    ))
-                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 5 } else { 10 }))
-                    .inner_margin(Margin::symmetric(10, 9))
-                    .show(ui, |ui| {
-                        ui.set_min_width((col_w - 20.0).max(140.0));
-                        ui.set_max_width((col_w - 20.0).max(140.0));
+                    let frame_resp = Frame::NONE
+                        .fill(fill_col)
+                        .stroke(Stroke::new(
+                            if is_sel { 1.6_f32 } else { 1.0_f32 },
+                            border_col,
+                        ))
+                        .corner_radius(CornerRadius::same(if tp.use_chamfer { 5 } else { 10 }))
+                        .inner_margin(Margin::symmetric(10, 9))
+                        .show(ui, |ui| {
+                            ui.set_min_width((col_w - 20.0).max(140.0));
+                            ui.set_max_width((col_w - 20.0).max(140.0));
 
-                        // 标题与徽章
-                        let title = if t.display_name.trim().is_empty() {
-                            t.tier.as_str()
-                        } else {
-                            t.display_name.as_str()
-                        };
-                        ui.label(bold_text(title, type_scale::CAPTION, tp.text_primary));
+                            // 标题与徽章
+                            let title = if t.display_name.trim().is_empty() {
+                                t.tier.as_str()
+                            } else {
+                                t.display_name.as_str()
+                            };
+                            ui.label(bold_text(title, type_scale::CAPTION, tp.text_primary));
 
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                            if t.recommended {
-                                semantic_badge(ui, tp, "为你推荐", tp.semantic_ok);
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                if t.recommended {
+                                    semantic_badge(ui, tp, "为你推荐", tp.semantic_ok);
+                                }
+                                if is_inst {
+                                    semantic_badge(ui, tp, "已安装", tp.semantic_info);
+                                }
+                                if is_sel {
+                                    semantic_badge(ui, tp, "当前已选", tp.accent_primary);
+                                }
+                            });
+
+                            ui.add_space(5.0);
+                            let size_text = if is_off {
+                                "0 MB · 零下载即用".to_string()
+                            } else if is_inst && t.installed_bytes > 0 {
+                                format!(
+                                    "约 {} MB（本地 {}）",
+                                    t.approx_size_mb,
+                                    format_bytes_human(t.installed_bytes)
+                                )
+                            } else {
+                                format!("约 {} MB", t.approx_size_mb)
+                            };
+                            let meta_line = if t.latency_hint.trim().is_empty() {
+                                size_text
+                            } else {
+                                format!("{size_text} · {}", t.latency_hint.trim())
+                            };
+                            ui.label(mono_meta(
+                                meta_line,
+                                type_scale::CAPTION,
+                                tp.accent_secondary,
+                            ));
+
+                            if !t.strengths.trim().is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(t.strengths.trim())
+                                        .size(scaled_px(type_scale::CAPTION))
+                                        .color(tp.text_primary),
+                                );
                             }
-                            if is_inst {
-                                semantic_badge(ui, tp, "已安装", tp.semantic_info);
-                            }
-                            if is_sel {
-                                semantic_badge(ui, tp, "当前已选", tp.accent_primary);
+                            if !t.recommended_for.trim().is_empty() {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(format!("适用：{}", t.recommended_for.trim()))
+                                        .size(scaled_px(type_scale::CAPTION))
+                                        .color(tp.text_muted),
+                                );
                             }
                         });
 
-                        ui.add_space(5.0);
-                        let size_text = if is_off {
-                            "0 MB · 零下载即用".to_string()
-                        } else if is_inst && t.installed_bytes > 0 {
-                            format!(
-                                "约 {} MB（本地 {}）",
-                                t.approx_size_mb,
-                                format_bytes_human(t.installed_bytes)
-                            )
-                        } else {
-                            format!("约 {} MB", t.approx_size_mb)
-                        };
-                        let meta_line = if t.latency_hint.trim().is_empty() {
-                            size_text
-                        } else {
-                            format!("{size_text} · {}", t.latency_hint.trim())
-                        };
-                        ui.label(mono_meta(meta_line, type_scale::CAPTION, tp.accent_secondary));
-
-                        if !t.strengths.trim().is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(t.strengths.trim())
-                                    .size(scaled_px(type_scale::CAPTION))
-                                    .color(tp.text_primary),
-                            );
-                        }
-                        if !t.recommended_for.trim().is_empty() {
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(format!("适用：{}", t.recommended_for.trim()))
-                                    .size(scaled_px(type_scale::CAPTION))
-                                    .color(tp.text_muted),
-                            );
-                        }
-                    });
-
-                let click_resp = ui.interact(
-                    frame_resp.response.rect,
-                    ui.id().with(("rerank_tier_card", t.tier.as_str())),
-                    Sense::click(),
-                );
-                if click_resp.hovered() && !locked {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if click_resp.clicked() && !locked {
-                    *selected_tier = t.tier.clone();
-                }
-            };
+                    let click_resp = ui.interact(
+                        frame_resp.response.rect,
+                        ui.id().with(("rerank_tier_card", t.tier.as_str())),
+                        Sense::click(),
+                    );
+                    if click_resp.hovered() && !locked {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if click_resp.clicked() && !locked {
+                        *selected_tier = t.tier.clone();
+                    }
+                };
 
             if three_cols {
                 ui.horizontal_top(|ui| {
@@ -2866,7 +2904,12 @@ fn render_reranker_card(
                 let label_txt = format!("正在下载 {dl_tier}（{bytes_txt}{file_suffix}）");
 
                 Frame::NONE
-                    .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.10, 224))
+                    .fill(palette::mix_color(
+                        tp.surface_2,
+                        tp.accent_primary,
+                        0.10,
+                        224,
+                    ))
                     .stroke(Stroke::new(
                         0.9_f32,
                         palette::with_alpha(tp.accent_primary, 155),
@@ -2891,8 +2934,7 @@ fn render_reranker_card(
                         });
                         ui.add_space(6.0);
                         let bar_w = (card_inner_w - 24.0).max(160.0);
-                        let (track_r, _) =
-                            ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+                        let (track_r, _) = ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
                         if ui.is_rect_visible(track_r) {
                             let p = ui.painter();
                             p.rect_filled(
@@ -2900,7 +2942,8 @@ fn render_reranker_card(
                                 CornerRadius::same(4),
                                 palette::with_alpha(tp.surface_0, 210),
                             );
-                            let fill_w = (track_r.width() * frac).max(if pct > 0 { 6.0 } else { 0.0 });
+                            let fill_w =
+                                (track_r.width() * frac).max(if pct > 0 { 6.0 } else { 0.0 });
                             if fill_w > 0.5 {
                                 let fill_r = egui::Rect::from_min_size(
                                     track_r.min,
@@ -2969,14 +3012,8 @@ fn render_reranker_card(
                         act = Some(SetupWizardAction::CancelRerankerDownload);
                     }
                 } else if !status_ok {
-                    let _ = action_pill_button(
-                        ui,
-                        None,
-                        "一键按需安装",
-                        tp.text_muted,
-                        false,
-                        elapsed,
-                    );
+                    let _ =
+                        action_pill_button(ui, None, "一键按需安装", tp.text_muted, false, elapsed);
                 } else if let Some(p) = picked {
                     if p.tier == "off" {
                         let _ = action_pill_button(
@@ -3039,14 +3076,8 @@ fn render_reranker_card(
                         }
                     }
                 } else {
-                    let _ = action_pill_button(
-                        ui,
-                        None,
-                        "一键按需安装",
-                        tp.text_muted,
-                        false,
-                        elapsed,
-                    );
+                    let _ =
+                        action_pill_button(ui, None, "一键按需安装", tp.text_muted, false, elapsed);
                 }
             });
         });
@@ -3054,7 +3085,11 @@ fn render_reranker_card(
         // 6. 底部状态提示行
         ui.add_space(6.0);
         if let Some((msg, ok)) = &state.reranker_notice {
-            let col = if *ok { tp.semantic_ok } else { tp.semantic_warn };
+            let col = if *ok {
+                tp.semantic_ok
+            } else {
+                tp.semantic_warn
+            };
             ui.label(
                 RichText::new(msg)
                     .size(scaled_px(type_scale::CAPTION))
@@ -3072,9 +3107,11 @@ fn render_reranker_card(
                 );
             } else if d.state == "cancelled" {
                 ui.label(
-                    RichText::new("已取消上次下载并清理临时文件。需要时可重新点击「一键按需安装」。")
-                        .size(scaled_px(type_scale::CAPTION))
-                        .color(tp.text_secondary),
+                    RichText::new(
+                        "已取消上次下载并清理临时文件。需要时可重新点击「一键按需安装」。",
+                    )
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
                 );
             } else {
                 ui.label(
@@ -3263,8 +3300,8 @@ fn render_step_ready_chat(
     // 自检清单卡片
     let model_ok = state.is_model_ready();
     let index_ok = state.is_index_ready();
-    let index_running = state.index_sync_requesting
-        || state.index_status.as_ref().is_some_and(|st| st.running);
+    let index_running =
+        state.index_sync_requesting || state.index_status.as_ref().is_some_and(|st| st.running);
 
     block_card(ui, tp, Some(tp.semantic_ok), |ui| {
         ui.set_min_width(ui.available_width());
@@ -3382,7 +3419,11 @@ fn render_step_ready_chat(
                 ui.label(
                     RichText::new(detail)
                         .size(scaled_px(type_scale::CAPTION))
-                        .color(if ok { tp.text_secondary } else { tp.semantic_warn }),
+                        .color(if ok {
+                            tp.text_secondary
+                        } else {
+                            tp.semantic_warn
+                        }),
                 );
             });
             ui.add_space(4.0);
@@ -3554,7 +3595,10 @@ mod tests {
         assert_eq!(st.probe_ok, Some(true));
         assert_eq!(
             st.probed_models,
-            vec!["claude-sonnet-4-5".to_string(), "claude-haiku-4-5".to_string()]
+            vec![
+                "claude-sonnet-4-5".to_string(),
+                "claude-haiku-4-5".to_string()
+            ]
         );
         assert!(st.is_model_ready());
 
@@ -3592,10 +3636,20 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(should_auto_open_setup_wizard(None, true, &fresh_status, false));
+        assert!(should_auto_open_setup_wizard(
+            None,
+            true,
+            &fresh_status,
+            false
+        ));
 
         // 2. Core 尚未在线 -> 绝不弹窗
-        assert!(!should_auto_open_setup_wizard(None, false, &fresh_status, false));
+        assert!(!should_auto_open_setup_wizard(
+            None,
+            false,
+            &fresh_status,
+            false
+        ));
 
         // 3. 本地已标记完成 -> 绝不弹窗
         assert!(!should_auto_open_setup_wizard(
@@ -3646,7 +3700,12 @@ mod tests {
         ));
 
         // 6. 同次启动已弹过一次 -> 绝不重复弹出
-        assert!(!should_auto_open_setup_wizard(None, true, &fresh_status, true));
+        assert!(!should_auto_open_setup_wizard(
+            None,
+            true,
+            &fresh_status,
+            true
+        ));
 
         // 7. 验证 lifecycle 持久化读写与向后兼容（保留旧字段）
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -3727,7 +3786,8 @@ mod tests {
                 apply_theme_for(&ctx, theme);
                 let mut st = SetupWizardState::new(theme);
                 st.open_at(SetupWizardStep::Theme, theme);
-                st.probed_models = vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()];
+                st.probed_models =
+                    vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()];
 
                 for step in SetupWizardStep::ALL {
                     st.step = step;

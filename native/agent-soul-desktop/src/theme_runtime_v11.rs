@@ -833,7 +833,8 @@ fn resolve_manifest_core(
                 .pointer("/meta/colorScheme")
                 .and_then(|v| v.as_str())
         })
-        .is_some_and(|s| s.eq_ignore_ascii_case("light"));
+        .is_some_and(|s| s.eq_ignore_ascii_case("light"))
+        || key.as_str().eq_ignore_ascii_case("tide-r2");
 
     let base_theme = match &key {
         ThemeKey::Builtin(id) => *id,
@@ -846,7 +847,11 @@ fn resolve_manifest_core(
         }
     };
 
-    let mut pal = base_theme.palette();
+    let mut pal = if key.as_str().eq_ignore_ascii_case("tide-r2") {
+        crate::theme::tide_r2_palette()
+    } else {
+        base_theme.palette()
+    };
     pal.is_light = is_light;
 
     // Resolve semantic tokens from either v1.1 `tokens` or legacy `palette`
@@ -2978,6 +2983,25 @@ mod tests {
                 }
             })
             .expect("egui default fonts must include at least one valid TTF/OTF")
+    }
+
+    #[test]
+    fn tide_r2_custom_theme_uses_desktop_palette_and_wcag_contract() {
+        let snapshot = ThemeSnapshot {
+            revision: 1,
+            digest: "tide-r2-test".to_string(),
+            active_theme_id: "tide-r2".to_string(),
+            manifest: json!({ "colorScheme": "light", "tokens": {}, "surface": {} }),
+            overrides: None,
+        };
+        let resolved = resolve_theme_snapshot(&snapshot).expect("Tide R2 snapshot resolves");
+        assert_eq!(resolved.key, ThemeKey::Custom("tide-r2".to_string()));
+        assert_eq!(
+            resolved.palette.accent_primary,
+            Color32::from_rgb(0x14, 0x56, 0x6C)
+        );
+        assert!(resolved.palette.double_border_inset > 0.0);
+        assert!(crate::theme::verify_palette_wcag_compliance("tide-r2", &resolved.palette).is_ok());
     }
 
     #[test]

@@ -777,11 +777,7 @@ impl SnowLumaManager {
     }
 }
 
-async fn login_webui(
-    client: &reqwest::Client,
-    base: &str,
-    pw: &str,
-) -> Result<String, String> {
+async fn login_webui(client: &reqwest::Client, base: &str, pw: &str) -> Result<String, String> {
     let login_resp = client
         .post(format!("{base}/api/login"))
         .json(&json!({ "password": pw }))
@@ -887,13 +883,16 @@ pub async fn attach_qq_processes_with_cache(
             }
             if !status.is_success() {
                 return Err(redact_secrets(
-                    &format!("获取 QQ 进程列表失败（HTTP {}）：{}", status.as_u16(), body_text),
+                    &format!(
+                        "获取 QQ 进程列表失败（HTTP {}）：{}",
+                        status.as_u16(),
+                        body_text
+                    ),
                     &[pw, &token],
                 ));
             }
-            let parsed: Value = serde_json::from_str(&body_text).map_err(|e| {
-                redact_secrets(&format!("解析进程列表失败: {e}"), &[pw, &token])
-            })?;
+            let parsed: Value = serde_json::from_str(&body_text)
+                .map_err(|e| redact_secrets(&format!("解析进程列表失败: {e}"), &[pw, &token]))?;
             if is_auth_expired_response(status, &body_text) {
                 return Err(redact_secrets(
                     &format!("获取 QQ 进程列表鉴权失败：{body_text}"),
@@ -915,7 +914,10 @@ pub async fn attach_qq_processes_with_cache(
     for item in &raw_list {
         let pid = item
             .get("pid")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
             .unwrap_or(0);
         if pid == 0 {
             continue;

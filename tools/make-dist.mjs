@@ -37,6 +37,7 @@ function loadLocalProdRoot() {
 
 const VER = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).version;
 const DEV = process.cwd();
+
 const PROD = process.env.AGENT_SOUL_PROD || loadLocalProdRoot();
 if (!PROD) { console.error('✗ 请设置环境变量 AGENT_SOUL_PROD 或配置 ~/.config/agent-soul/dev-paths.json'); process.exit(1); }
 const SHELL = path.join(DEV, 'dist/AgentSoul');          // 壳 + WebView2 dll + runtime

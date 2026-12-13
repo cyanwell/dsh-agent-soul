@@ -288,440 +288,439 @@ pub fn render_tool_group_card(
         }
     };
     let card_inner = Frame::NONE.inner_margin(inner_margin).show(ui, |ui| {
-            // 折叠摘要头行
-            let hdr_w = ui.available_width().max(180.0);
-            let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(hdr_w, 24.0), Sense::click());
-            if hdr_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if hdr_resp.clicked() {
-                if is_open {
-                    group_state.expanded_groups.remove(&span.start);
-                } else {
-                    group_state.expanded_groups.insert(span.start);
-                }
-            }
-
-            paint_chevron_rotated(
-                ui.painter(),
-                pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
-                11.0,
-                open_t,
-                accent,
-            );
-
-            // 状态脉冲点
-            let dot_c = pos2(hdr_rect.left() + 23.0, hdr_rect.center().y);
-            if span.running_count > 0 {
-                let pulse = 0.5 + 0.5 * (elapsed * 4.5).sin();
-                ui.painter()
-                    .circle_filled(dot_c, 5.2 + pulse * 1.8, palette::with_alpha(accent, 75));
-            }
-            ui.painter().circle_filled(dot_c, 3.1, accent);
-
-            let dur_str = if span.total_duration_ms >= 1000 {
-                format!("{:.1}s", span.total_duration_ms as f64 / 1000.0)
-            } else if span.total_duration_ms > 0 {
-                format!("{}ms", span.total_duration_ms)
-            } else if span.running_count > 0 {
-                "执行中".to_string()
+        // 折叠摘要头行
+        let hdr_w = ui.available_width().max(180.0);
+        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(hdr_w, 24.0), Sense::click());
+        if hdr_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if hdr_resp.clicked() {
+            if is_open {
+                group_state.expanded_groups.remove(&span.start);
             } else {
-                "已完成".to_string()
-            };
-            let summary = if span.running_count > 0 {
-                format!(
-                    "正在执行工具 · {} 次调用 (进行中 {})",
-                    span.total_count, span.running_count
-                )
-            } else if span.err_count > 0 {
-                format!(
-                    "执行耗时 {dur_str} · {} 次工具调用 ({} 异常)",
-                    span.total_count, span.err_count
-                )
-            } else {
-                format!("执行耗时 {dur_str} · {} 次工具调用", span.total_count)
-            };
+                group_state.expanded_groups.insert(span.start);
+            }
+        }
 
-            // 统计该工具组关联的 PTC 检查点进度（折叠态亦可见一步一回头进展）
-            let mut ptc_cp_total = 0usize;
-            let mut ptc_last_label: Option<String> = None;
-            for idx in span.start..span.end {
-                if let Some(ChatEntry::ToolCall {
-                    call_id,
-                    name,
-                    ok,
-                    ..
-                }) = messages.get(idx)
-                {
-                    let is_ptc = name == "soul_ptc_exec";
-                    let cps = group_state.checkpoints_for_call(
-                        call_id.as_deref(),
-                        is_ptc,
-                        ok.is_none(),
-                    );
-                    if !cps.is_empty() {
-                        ptc_cp_total += cps.len();
-                        if let Some(last) = cps.last() {
-                            ptc_last_label = Some(format!("#{} {}", last.index, last.label));
-                        }
+        paint_chevron_rotated(
+            ui.painter(),
+            pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
+            11.0,
+            open_t,
+            accent,
+        );
+
+        // 状态脉冲点
+        let dot_c = pos2(hdr_rect.left() + 23.0, hdr_rect.center().y);
+        if span.running_count > 0 {
+            let pulse = 0.5 + 0.5 * (elapsed * 4.5).sin();
+            ui.painter()
+                .circle_filled(dot_c, 5.2 + pulse * 1.8, palette::with_alpha(accent, 75));
+        }
+        ui.painter().circle_filled(dot_c, 3.1, accent);
+
+        let dur_str = if span.total_duration_ms >= 1000 {
+            format!("{:.1}s", span.total_duration_ms as f64 / 1000.0)
+        } else if span.total_duration_ms > 0 {
+            format!("{}ms", span.total_duration_ms)
+        } else if span.running_count > 0 {
+            "执行中".to_string()
+        } else {
+            "已完成".to_string()
+        };
+        let summary = if span.running_count > 0 {
+            format!(
+                "正在执行工具 · {} 次调用 (进行中 {})",
+                span.total_count, span.running_count
+            )
+        } else if span.err_count > 0 {
+            format!(
+                "执行耗时 {dur_str} · {} 次工具调用 ({} 异常)",
+                span.total_count, span.err_count
+            )
+        } else {
+            format!("执行耗时 {dur_str} · {} 次工具调用", span.total_count)
+        };
+
+        // 统计该工具组关联的 PTC 检查点进度（折叠态亦可见一步一回头进展）
+        let mut ptc_cp_total = 0usize;
+        let mut ptc_last_label: Option<String> = None;
+        for idx in span.start..span.end {
+            if let Some(ChatEntry::ToolCall {
+                call_id, name, ok, ..
+            }) = messages.get(idx)
+            {
+                let is_ptc = name == "soul_ptc_exec";
+                let cps =
+                    group_state.checkpoints_for_call(call_id.as_deref(), is_ptc, ok.is_none());
+                if !cps.is_empty() {
+                    ptc_cp_total += cps.len();
+                    if let Some(last) = cps.last() {
+                        ptc_last_label = Some(format!("#{} {}", last.index, last.label));
                     }
                 }
             }
-            let summary_line = if ptc_cp_total > 0 {
-                if let Some(lbl) = ptc_last_label.as_deref() {
-                    let clip_lbl: String = lbl.chars().take(24).collect();
-                    format!("{summary} · PTC {ptc_cp_total} 步 ({clip_lbl})")
-                } else {
-                    format!("{summary} · PTC {ptc_cp_total} 步")
-                }
+        }
+        let summary_line = if ptc_cp_total > 0 {
+            if let Some(lbl) = ptc_last_label.as_deref() {
+                let clip_lbl: String = lbl.chars().take(24).collect();
+                format!("{summary} · PTC {ptc_cp_total} 步 ({clip_lbl})")
             } else {
-                summary
+                format!("{summary} · PTC {ptc_cp_total} 步")
+            }
+        } else {
+            summary
+        };
+
+        ui.painter().text(
+            pos2(hdr_rect.left() + 34.0, hdr_rect.center().y),
+            Align2::LEFT_CENTER,
+            summary_line,
+            if cur_theme == ThemeId::ObsidianPrism {
+                FontId::monospace(type_scale::CAPTION - 0.5)
+            } else {
+                FontId::proportional(type_scale::CAPTION)
+            },
+            tp.text_primary,
+        );
+
+        if !span.primary_names.is_empty() {
+            let preview = span.primary_names.join(", ");
+            let clip: String = preview.chars().take(34).collect();
+            ui.painter().text(
+                pos2(hdr_rect.right() - 4.0, hdr_rect.center().y),
+                Align2::RIGHT_CENTER,
+                clip,
+                FontId::monospace(type_scale::MICRO),
+                tp.text_muted,
+            );
+        }
+
+        if open_t <= 0.03 {
+            return;
+        }
+
+        ui.add_space(6.0);
+        for idx in span.start..span.end {
+            let Some(ChatEntry::ToolCall {
+                call_id,
+                name,
+                args_summary,
+                result_summary,
+                ok,
+                parallel,
+                expanded,
+            }) = messages.get_mut(idx)
+            else {
+                continue;
             };
 
-            ui.painter().text(
-                pos2(hdr_rect.left() + 34.0, hdr_rect.center().y),
-                Align2::LEFT_CENTER,
-                summary_line,
-                if cur_theme == ThemeId::ObsidianPrism {
-                    FontId::monospace(type_scale::CAPTION - 0.5)
-                } else {
-                    FontId::proportional(type_scale::CAPTION)
-                },
-                tp.text_primary,
-            );
+            let row_col = match ok {
+                Some(true) => tp.semantic_ok,
+                Some(false) => tp.semantic_err,
+                None => tp.semantic_warn,
+            };
+            let cid_opt = call_id.clone();
+            let dur_ms = cid_opt
+                .as_deref()
+                .and_then(|c| group_state.durations_by_call.get(c).copied());
+            let is_trunc = cid_opt
+                .as_deref()
+                .is_some_and(|c| group_state.truncated_calls.contains(c));
+            let full_len = cid_opt
+                .as_deref()
+                .and_then(|c| group_state.full_lengths.get(c).copied());
+            let lookup_key = cid_opt
+                .as_deref()
+                .and_then(|c| group_state.output_refs.get(c).cloned())
+                .or_else(|| cid_opt.clone());
+            let cached_full = cid_opt
+                .as_deref()
+                .and_then(|c| group_state.full_outputs.get(c))
+                .or_else(|| {
+                    lookup_key
+                        .as_deref()
+                        .and_then(|k| group_state.full_outputs.get(k))
+                })
+                .cloned();
+            let is_loading = lookup_key
+                .as_deref()
+                .is_some_and(|k| group_state.loading_refs.contains(k));
+            let pointer_badge = extract_lossless_pointer_badge(result_summary.as_deref());
+            let is_lossless_folded = pointer_badge.is_some() || is_trunc;
+            let is_ptc_tool = name == "soul_ptc_exec";
+            let ptc_cps: Vec<PtcCheckpointItem> = group_state
+                .checkpoints_for_call(cid_opt.as_deref(), is_ptc_tool, ok.is_none())
+                .to_vec();
+            let ptc_desc = cid_opt
+                .as_deref()
+                .and_then(|c| group_state.ptc_description_by_call.get(c).cloned())
+                .or_else(|| {
+                    if is_ptc_tool && ok.is_none() {
+                        group_state.active_ptc_description.clone()
+                    } else {
+                        None
+                    }
+                });
 
-            if !span.primary_names.is_empty() {
-                let preview = span.primary_names.join(", ");
-                let clip: String = preview.chars().take(34).collect();
-                ui.painter().text(
-                    pos2(hdr_rect.right() - 4.0, hdr_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    clip,
-                    FontId::monospace(type_scale::MICRO),
-                    tp.text_muted,
-                );
-            }
-
-            if open_t <= 0.03 {
-                return;
-            }
-
-            ui.add_space(6.0);
-            for idx in span.start..span.end {
-                let Some(ChatEntry::ToolCall {
-                    call_id,
-                    name,
-                    args_summary,
-                    result_summary,
-                    ok,
-                    parallel,
-                    expanded,
-                }) = messages.get_mut(idx)
-                else {
-                    continue;
-                };
-
-                let row_col = match ok {
-                    Some(true) => tp.semantic_ok,
-                    Some(false) => tp.semantic_err,
-                    None => tp.semantic_warn,
-                };
-                let cid_opt = call_id.clone();
-                let dur_ms = cid_opt
-                    .as_deref()
-                    .and_then(|c| group_state.durations_by_call.get(c).copied());
-                let is_trunc = cid_opt
-                    .as_deref()
-                    .is_some_and(|c| group_state.truncated_calls.contains(c));
-                let full_len = cid_opt
-                    .as_deref()
-                    .and_then(|c| group_state.full_lengths.get(c).copied());
-                let lookup_key = cid_opt
-                    .as_deref()
-                    .and_then(|c| group_state.output_refs.get(c).cloned())
-                    .or_else(|| cid_opt.clone());
-                let cached_full = cid_opt
-                    .as_deref()
-                    .and_then(|c| group_state.full_outputs.get(c))
-                    .or_else(|| {
-                        lookup_key
-                            .as_deref()
-                            .and_then(|k| group_state.full_outputs.get(k))
-                    })
-                    .cloned();
-                let is_loading = lookup_key
-                    .as_deref()
-                    .is_some_and(|k| group_state.loading_refs.contains(k));
-                let pointer_badge = extract_lossless_pointer_badge(result_summary.as_deref());
-                let is_lossless_folded = pointer_badge.is_some() || is_trunc;
-                let is_ptc_tool = name == "soul_ptc_exec";
-                let ptc_cps: Vec<PtcCheckpointItem> = group_state
-                    .checkpoints_for_call(cid_opt.as_deref(), is_ptc_tool, ok.is_none())
-                    .to_vec();
-                let ptc_desc = cid_opt
-                    .as_deref()
-                    .and_then(|c| group_state.ptc_description_by_call.get(c).cloned())
-                    .or_else(|| {
-                        if is_ptc_tool && ok.is_none() {
-                            group_state.active_ptc_description.clone()
-                        } else {
-                            None
+            let row_slot = ui.painter().add(Shape::Noop);
+            let row_inner = Frame::NONE
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 9,
+                    top: 6,
+                    bottom: 6,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dr, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 2.8, row_col);
+                        ui.label(bold_text(
+                            name.as_str(),
+                            type_scale::CAPTION,
+                            tp.text_primary,
+                        ));
+                        if *parallel {
+                            semantic_badge(ui, &tp, "并行", tp.accent_highlight);
                         }
-                    });
+                        if !ptc_cps.is_empty() {
+                            semantic_badge(
+                                ui,
+                                &tp,
+                                &format!("PTC {} 步", ptc_cps.len()),
+                                tp.accent_primary,
+                            );
+                        }
+                        if let Some(ms) = dur_ms {
+                            ui.label(mono_meta(
+                                format!("{ms}ms"),
+                                type_scale::MICRO,
+                                tp.text_muted,
+                            ));
+                        }
+                        let st_txt = match ok {
+                            Some(true) => "成功",
+                            Some(false) => "异常",
+                            None => "运行中",
+                        };
+                        semantic_badge(ui, &tp, st_txt, row_col);
+                        if let Some(ptr_lbl) = pointer_badge.as_deref() {
+                            semantic_badge(ui, &tp, ptr_lbl, tp.accent_secondary);
+                        } else if is_trunc {
+                            let kb_lbl = full_len
+                                .map(|fl| format!("已折叠 {:.1}KB", fl as f64 / 1024.0))
+                                .unwrap_or_else(|| "已折叠".to_string());
+                            semantic_badge(ui, &tp, &kb_lbl, tp.accent_secondary);
+                        }
 
-                let row_slot = ui.painter().add(Shape::Noop);
-                let row_inner = Frame::NONE
-                    .inner_margin(Margin {
-                        left: 12,
-                        right: 9,
-                        top: 6,
-                        bottom: 6,
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (dr, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
-                            ui.painter().circle_filled(dr.center(), 2.8, row_col);
-                            ui.label(bold_text(name.as_str(), type_scale::CAPTION, tp.text_primary));
-                            if *parallel {
-                                semantic_badge(ui, &tp, "并行", tp.accent_highlight);
-                            }
-                            if !ptc_cps.is_empty() {
-                                semantic_badge(
-                                    ui,
-                                    &tp,
-                                    &format!("PTC {} 步", ptc_cps.len()),
-                                    tp.accent_primary,
-                                );
-                            }
-                            if let Some(ms) = dur_ms {
-                                ui.label(mono_meta(
-                                    format!("{ms}ms"),
-                                    type_scale::MICRO,
-                                    tp.text_muted,
-                                ));
-                            }
-                            let st_txt = match ok {
-                                Some(true) => "成功",
-                                Some(false) => "异常",
-                                None => "运行中",
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let toggle_lbl = if *expanded {
+                                "收起详情"
+                            } else {
+                                "查看详情"
                             };
-                            semantic_badge(ui, &tp, st_txt, row_col);
-                            if let Some(ptr_lbl) = pointer_badge.as_deref() {
-                                semantic_badge(ui, &tp, ptr_lbl, tp.accent_secondary);
-                            } else if is_trunc {
-                                let kb_lbl = full_len
-                                    .map(|fl| format!("已折叠 {:.1}KB", fl as f64 / 1024.0))
-                                    .unwrap_or_else(|| "已折叠".to_string());
-                                semantic_badge(ui, &tp, &kb_lbl, tp.accent_secondary);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(toggle_lbl)
+                                            .size(type_scale::MICRO)
+                                            .color(tp.accent_secondary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                *expanded = !*expanded;
                             }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let toggle_lbl = if *expanded { "收起详情" } else { "查看详情" };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(toggle_lbl)
-                                                .size(type_scale::MICRO)
-                                                .color(tp.accent_secondary),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .frame(false),
-                                    )
-                                    .clicked()
+                            // 按需拉取完整输出按钮（优先使用 callId / outputRef，无损指针态显示「无损回页」）
+                            if let (Some(sid), Some(oref)) = (session_id, lookup_key.clone()) {
+                                if cached_full.is_none()
+                                    && (is_lossless_folded || result_summary.is_some())
                                 {
-                                    *expanded = !*expanded;
-                                }
-
-                                // 按需拉取完整输出按钮（优先使用 callId / outputRef，无损指针态显示「无损回页」）
-                                if let (Some(sid), Some(oref)) = (session_id, lookup_key.clone()) {
-                                    if cached_full.is_none() && (is_lossless_folded || result_summary.is_some()) {
-                                        let lbl = if is_loading {
-                                            "回页中..."
-                                        } else if is_lossless_folded {
-                                            "无损回页"
-                                        } else {
-                                            "完整输出"
-                                        };
-                                        let resp = ui.add(
-                                            egui::Button::new(
-                                                RichText::new(lbl)
-                                                    .size(type_scale::MICRO)
-                                                    .color(tp.accent_primary),
-                                            )
-                                            .fill(palette::mix_color(
-                                                tp.surface_3,
-                                                tp.accent_primary,
-                                                0.10,
-                                                220,
-                                            ))
-                                            .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 5 })),
-                                        );
-                                        if resp.clicked() && !is_loading {
-                                            group_state.loading_refs.insert(oref.clone());
-                                            *expanded = true;
-                                            api.get_tool_output(sid.to_string(), oref);
-                                        }
+                                    let lbl = if is_loading {
+                                        "回页中..."
+                                    } else if is_lossless_folded {
+                                        "无损回页"
+                                    } else {
+                                        "完整输出"
+                                    };
+                                    let resp = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(lbl)
+                                                .size(type_scale::MICRO)
+                                                .color(tp.accent_primary),
+                                        )
+                                        .fill(palette::mix_color(
+                                            tp.surface_3,
+                                            tp.accent_primary,
+                                            0.10,
+                                            220,
+                                        ))
+                                        .corner_radius(
+                                            CornerRadius::same(if tp.use_chamfer { 2 } else { 5 }),
+                                        ),
+                                    );
+                                    if resp.clicked() && !is_loading {
+                                        group_state.loading_refs.insert(oref.clone());
+                                        *expanded = true;
+                                        api.get_tool_output(sid.to_string(), oref);
                                     }
                                 }
-                            });
+                            }
                         });
+                    });
 
-                        // PTC 检查点实时进展清单（有检查点即直接展示每一步进展）
-                        if !ptc_cps.is_empty() {
-                            ui.add_space(5.0);
-                            Frame::NONE
-                                .fill(palette::mix_color(
-                                    tp.surface_3,
-                                    tp.accent_primary,
-                                    if tp.is_light { 0.05 } else { 0.09 },
-                                    218,
-                                ))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    palette::with_alpha(tp.accent_primary, 110),
-                                ))
-                                .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 6 }))
-                                .inner_margin(Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
+                    // PTC 检查点实时进展清单（有检查点即直接展示每一步进展）
+                    if !ptc_cps.is_empty() {
+                        ui.add_space(5.0);
+                        Frame::NONE
+                            .fill(palette::mix_color(
+                                tp.surface_3,
+                                tp.accent_primary,
+                                if tp.is_light { 0.05 } else { 0.09 },
+                                218,
+                            ))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                palette::with_alpha(tp.accent_primary, 110),
+                            ))
+                            .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 6 }))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                                    ui.label(bold_text(
+                                        "PTC 阶段进度",
+                                        type_scale::MICRO,
+                                        tp.accent_primary,
+                                    ));
+                                    if let Some(desc) =
+                                        ptc_desc.as_deref().filter(|s| !s.trim().is_empty())
+                                    {
+                                        let clip: String = desc.chars().take(44).collect();
+                                        ui.label(mono_meta(clip, type_scale::MICRO, tp.text_muted));
+                                    }
+                                });
+                                ui.add_space(3.0);
+                                for cp in &ptc_cps {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
-                                        ui.label(bold_text(
-                                            "PTC 阶段进度",
+                                        ui.spacing_mut().item_spacing = vec2(5.0, 2.0);
+                                        ui.label(mono_meta(
+                                            format!("#{}", cp.index),
                                             type_scale::MICRO,
-                                            tp.accent_primary,
+                                            tp.accent_highlight,
                                         ));
-                                        if let Some(desc) =
-                                            ptc_desc.as_deref().filter(|s| !s.trim().is_empty())
-                                        {
-                                            let clip: String = desc.chars().take(44).collect();
+                                        ui.label(bold_text(
+                                            cp.label.as_str(),
+                                            type_scale::MICRO,
+                                            tp.text_primary,
+                                        ));
+                                        if !cp.data_summary.is_empty() {
+                                            let clip: String =
+                                                cp.data_summary.chars().take(96).collect();
                                             ui.label(mono_meta(
                                                 clip,
                                                 type_scale::MICRO,
-                                                tp.text_muted,
+                                                tp.text_secondary,
                                             ));
                                         }
+                                        if cp.truncated {
+                                            semantic_badge(ui, &tp, "已截断", tp.semantic_warn);
+                                        }
                                     });
-                                    ui.add_space(3.0);
-                                    for cp in &ptc_cps {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = vec2(5.0, 2.0);
-                                            ui.label(mono_meta(
-                                                format!("#{}", cp.index),
-                                                type_scale::MICRO,
-                                                tp.accent_highlight,
-                                            ));
-                                            ui.label(bold_text(
-                                                cp.label.as_str(),
-                                                type_scale::MICRO,
-                                                tp.text_primary,
-                                            ));
-                                            if !cp.data_summary.is_empty() {
-                                                let clip: String =
-                                                    cp.data_summary.chars().take(96).collect();
-                                                ui.label(mono_meta(
-                                                    clip,
-                                                    type_scale::MICRO,
-                                                    tp.text_secondary,
-                                                ));
-                                            }
-                                            if cp.truncated {
-                                                semantic_badge(
-                                                    ui,
-                                                    &tp,
-                                                    "已截断",
-                                                    tp.semantic_warn,
-                                                );
-                                            }
-                                        });
-                                    }
-                                });
-                        }
+                                }
+                            });
+                    }
 
-                        if *expanded {
-                            if !args_summary.trim().is_empty() {
+                    if *expanded {
+                        if !args_summary.trim().is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(mono_meta(
+                                format!("入参: {args_summary}"),
+                                type_scale::MICRO,
+                                tp.text_secondary,
+                            ));
+                        }
+                        if let Some(full) = cached_full {
+                            let body = if !full.content.is_empty() {
+                                full.content.as_str()
+                            } else {
+                                full.error.as_deref().unwrap_or("(无输出内容)")
+                            };
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(bold_text(
+                                    format!(
+                                        "完整工具输出 ({} 字符)",
+                                        full.full_length.unwrap_or_else(|| body.chars().count())
+                                    ),
+                                    type_scale::MICRO,
+                                    tp.semantic_ok,
+                                ));
+                                if crate::ui_kit::micro_pill_button(
+                                    ui,
+                                    "复制输出",
+                                    tp.accent_secondary,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(body.to_string());
+                                }
+                            });
+                            ScrollArea::vertical()
+                                .id_salt(format!("tool_full_out_{idx}"))
+                                .max_height(220.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.label(mono_meta(body, type_scale::MICRO, tp.text_primary));
+                                });
+                        } else if let Some(res) = result_summary.as_deref() {
+                            if !res.trim().is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(mono_meta(
-                                    format!("入参: {args_summary}"),
+                                    format!("摘要: {res}"),
                                     type_scale::MICRO,
                                     tp.text_secondary,
                                 ));
                             }
-                            if let Some(full) = cached_full {
-                                let body = if !full.content.is_empty() {
-                                    full.content.as_str()
-                                } else {
-                                    full.error.as_deref().unwrap_or("(无输出内容)")
-                                };
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(bold_text(
-                                        format!(
-                                            "完整工具输出 ({} 字符)",
-                                            full.full_length.unwrap_or_else(|| body.chars().count())
-                                        ),
-                                        type_scale::MICRO,
-                                        tp.semantic_ok,
-                                    ));
-                                    if crate::ui_kit::micro_pill_button(
-                                        ui,
-                                        "复制输出",
-                                        tp.accent_secondary,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        ui.ctx().copy_text(body.to_string());
-                                    }
-                                });
-                                ScrollArea::vertical()
-                                    .id_salt(format!("tool_full_out_{idx}"))
-                                    .max_height(220.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        ui.label(mono_meta(
-                                            body,
-                                            type_scale::MICRO,
-                                            tp.text_primary,
-                                        ));
-                                    });
-                            } else if let Some(res) = result_summary.as_deref() {
-                                if !res.trim().is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.label(mono_meta(
-                                        format!("摘要: {res}"),
-                                        type_scale::MICRO,
-                                        tp.text_secondary,
-                                    ));
-                                }
-                            }
                         }
-                    });
-                let mut row_st = SdfSurfaceStyle::from_theme(
-                    &tp,
-                    Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 7.0 }),
-                    Some(palette::with_alpha(
-                        tp.surface_2,
-                        if tp.is_light { 224 } else { 188 },
-                    )),
-                    Some(row_col),
-                    Some(row_col),
-                    false,
-                    None,
-                );
-                row_st.left_bar_width = 2.5;
-                row_st.shadow_blur = 0.0;
-                row_st.shadow_color = Color32::TRANSPARENT;
-                row_st.blur_layer = BlurSourceLayer::None;
-                soul_gfx::paint_sdf_surface_into_slot(
-                    ui.painter(),
-                    row_slot,
-                    row_inner.response.rect,
-                    &row_st,
-                );
-                ui.add_space(4.0);
-            }
-        });
+                    }
+                });
+            let mut row_st = SdfSurfaceStyle::from_theme(
+                &tp,
+                Some(if tp.use_chamfer {
+                    0.0
+                } else if is_editorial {
+                    4.0
+                } else {
+                    7.0
+                }),
+                Some(palette::with_alpha(
+                    tp.surface_2,
+                    if tp.is_light { 224 } else { 188 },
+                )),
+                Some(row_col),
+                Some(row_col),
+                false,
+                None,
+            );
+            row_st.left_bar_width = 2.5;
+            row_st.shadow_blur = 0.0;
+            row_st.shadow_color = Color32::TRANSPARENT;
+            row_st.blur_layer = BlurSourceLayer::None;
+            soul_gfx::paint_sdf_surface_into_slot(
+                ui.painter(),
+                row_slot,
+                row_inner.response.rect,
+                &row_st,
+            );
+            ui.add_space(4.0);
+        }
+    });
 
     let card_rect = card_inner.response.rect;
     if is_editorial && !is_open {
@@ -730,10 +729,7 @@ pub fn render_tool_group_card(
         ui.painter().set(
             bg_slot,
             Shape::Vec(vec![
-                Shape::line_segment(
-                    [card_rect.left_top(), card_rect.right_top()],
-                    line_stroke,
-                ),
+                Shape::line_segment([card_rect.left_top(), card_rect.right_top()], line_stroke),
                 Shape::line_segment(
                     [card_rect.left_bottom(), card_rect.right_bottom()],
                     line_stroke,
@@ -743,7 +739,13 @@ pub fn render_tool_group_card(
     } else {
         let mut st = SdfSurfaceStyle::from_theme(
             &tp,
-            Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 10.0 }),
+            Some(if tp.use_chamfer {
+                0.0
+            } else if is_editorial {
+                4.0
+            } else {
+                10.0
+            }),
             Some(bg),
             Some(accent),
             Some(accent),
@@ -849,7 +851,11 @@ pub fn render_inline_ask_user_cards(
                     if action_pill_button(
                         ui,
                         Some(IconKind::Sparkles),
-                        if is_busy { "提交中..." } else { "提交拍板" },
+                        if is_busy {
+                            "提交中..."
+                        } else {
+                            "提交拍板"
+                        },
                         tp.semantic_warn,
                         true,
                         elapsed,
@@ -877,7 +883,12 @@ pub fn render_inline_ask_user_cards(
             true,
             None,
         );
-        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), ask_slot, ask_inner.response.rect, &ask_st);
+        soul_gfx::paint_sdf_surface_into_slot(
+            ui.painter(),
+            ask_slot,
+            ask_inner.response.rect,
+            &ask_st,
+        );
         ui.add_space(6.0);
     }
 }
@@ -911,9 +922,13 @@ pub fn render_active_ptc_progress_strip(
                     4.5 + pulse * 1.4,
                     palette::with_alpha(tp.accent_primary, 75),
                 );
-                ui.painter().circle_filled(dr.center(), 2.8, tp.accent_primary);
+                ui.painter()
+                    .circle_filled(dr.center(), 2.8, tp.accent_primary);
                 ui.label(bold_text(
-                    format!("PTC 实时检查点 ({} 步)", group_state.active_ptc_checkpoints.len()),
+                    format!(
+                        "PTC 实时检查点 ({} 步)",
+                        group_state.active_ptc_checkpoints.len()
+                    ),
                     type_scale::CAPTION,
                     tp.accent_primary,
                 ));

@@ -146,7 +146,8 @@ pub fn validate_target_url(raw: &str) -> Result<String, String> {
         .host_str()
         .ok_or_else(|| "目标 URL 缺少主机名".to_string())?
         .to_ascii_lowercase();
-    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1";
+    let is_loopback =
+        host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1";
     if !is_loopback {
         return Err(format!(
             "安全限制：仅允许本机回环地址 (127.0.0.1 / localhost / ::1)，拒绝 {host}"
@@ -160,10 +161,7 @@ pub fn validate_target_url(raw: &str) -> Result<String, String> {
     let normalized = format!(
         "http://{}{}",
         host,
-        parsed
-            .port()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default()
+        parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
     Ok(normalized)
 }
@@ -324,7 +322,11 @@ pub fn heal_misplaced_root_current_txt(app_root: &Path) -> bool {
     let Some(root_ver) = parse_clean_version_str(&raw_root) else {
         return false;
     };
-    let candidate_entry = app_root.join("app").join(&root_ver).join("src").join("index.mjs");
+    let candidate_entry = app_root
+        .join("app")
+        .join(&root_ver)
+        .join("src")
+        .join("index.mjs");
     if !candidate_entry.is_file() {
         return false;
     }
@@ -386,7 +388,11 @@ pub fn discover_token(app_root: Option<&Path>) -> Option<String> {
 
     for p in paths {
         if let Ok(content) = fs::read_to_string(&p) {
-            let t = content.trim().trim_start_matches('\u{feff}').trim().to_string();
+            let t = content
+                .trim()
+                .trim_start_matches('\u{feff}')
+                .trim()
+                .to_string();
             if !t.is_empty() {
                 return Some(t);
             }
@@ -573,30 +579,15 @@ pub fn discover_assets(app_root: Option<&Path>) -> AssetManifest {
             "assets/live2d/talk.png",
             "assets/live2d/mouthOpen.png",
         ]),
-        alert: pick(&[
-            "avatars/default/alert.png",
-            "assets/live2d/alert.png",
-        ]),
-        happy: pick(&[
-            "avatars/default/happy.png",
-            "assets/live2d/happy.png",
-        ]),
-        think: pick(&[
-            "avatars/default/think.png",
-            "assets/live2d/think.png",
-        ]),
-        focus: pick(&[
-            "avatars/default/focus.png",
-            "assets/live2d/focus.png",
-        ]),
+        alert: pick(&["avatars/default/alert.png", "assets/live2d/alert.png"]),
+        happy: pick(&["avatars/default/happy.png", "assets/live2d/happy.png"]),
+        think: pick(&["avatars/default/think.png", "assets/live2d/think.png"]),
+        focus: pick(&["avatars/default/focus.png", "assets/live2d/focus.png"]),
         butterfly: pick(&[
             "avatars/default/butterfly.png",
             "assets/live2d/butterfly.png",
         ]),
-        sleepy: pick(&[
-            "avatars/default/sleepy.png",
-            "assets/live2d/sleepy.png",
-        ]),
+        sleepy: pick(&["avatars/default/sleepy.png", "assets/live2d/sleepy.png"]),
     }
 }
 
@@ -687,8 +678,16 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_root);
 
         // 1. 2.5.0 老升级脚本遗留：app/current.txt 仍为 2.5.0，根目录 current.txt 写了 3.1.0（含 BOM），app/3.1.0/src/index.mjs 存在
-        let old_entry = tmp_root.join("app").join("2.5.0").join("src").join("index.mjs");
-        let new_entry = tmp_root.join("app").join("3.1.0").join("src").join("index.mjs");
+        let old_entry = tmp_root
+            .join("app")
+            .join("2.5.0")
+            .join("src")
+            .join("index.mjs");
+        let new_entry = tmp_root
+            .join("app")
+            .join("3.1.0")
+            .join("src")
+            .join("index.mjs");
         fs::create_dir_all(old_entry.parent().unwrap()).unwrap();
         fs::create_dir_all(new_entry.parent().unwrap()).unwrap();
         fs::write(&old_entry, "// old core").unwrap();
@@ -709,11 +708,18 @@ mod tests {
         );
 
         // 2. 根目录 current.txt 版本更旧（2.4.0 < 3.1.0）-> 绝不降级 app/current.txt
-        let older_entry = tmp_root.join("app").join("2.4.0").join("src").join("index.mjs");
+        let older_entry = tmp_root
+            .join("app")
+            .join("2.4.0")
+            .join("src")
+            .join("index.mjs");
         fs::create_dir_all(older_entry.parent().unwrap()).unwrap();
         fs::write(&older_entry, "// older").unwrap();
         fs::write(tmp_root.join("current.txt"), "2.4.0\n").unwrap();
-        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        assert_eq!(
+            resolve_code_dir(&tmp_root),
+            tmp_root.join("app").join("3.1.0")
+        );
         assert_eq!(
             fs::read_to_string(tmp_root.join("app").join("current.txt")).unwrap(),
             "3.1.0\n"
@@ -721,16 +727,28 @@ mod tests {
 
         // 3. 根目录 current.txt 指向不存在的目录或路径穿越 -> 拒绝迁移
         fs::write(tmp_root.join("current.txt"), "9.9.9\n").unwrap();
-        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        assert_eq!(
+            resolve_code_dir(&tmp_root),
+            tmp_root.join("app").join("3.1.0")
+        );
         fs::write(tmp_root.join("current.txt"), "../evil\n").unwrap();
-        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        assert_eq!(
+            resolve_code_dir(&tmp_root),
+            tmp_root.join("app").join("3.1.0")
+        );
 
         // 4. app/current.txt 缺失时也能自动从根 current.txt 自愈创建
         fs::remove_file(tmp_root.join("app").join("current.txt")).unwrap();
         fs::write(tmp_root.join("current.txt"), "3.1.0").unwrap();
         assert!(is_agent_soul_root(&tmp_root));
-        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
-        assert_eq!(fs::read(tmp_root.join("app").join("current.txt")).unwrap(), b"3.1.0\n");
+        assert_eq!(
+            resolve_code_dir(&tmp_root),
+            tmp_root.join("app").join("3.1.0")
+        );
+        assert_eq!(
+            fs::read(tmp_root.join("app").join("current.txt")).unwrap(),
+            b"3.1.0\n"
+        );
         assert!(!tmp_root.join("current.txt").exists());
 
         let _ = fs::remove_dir_all(&tmp_root);

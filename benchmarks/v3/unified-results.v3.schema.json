@@ -1,0 +1,1339 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentSoul Unified Memory Benchmark Standard v3.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "standard",
+    "kind",
+    "asOf",
+    "evidence",
+    "systems",
+    "batches"
+  ],
+  "properties": {
+    "standard": {
+      "const": "agentsoul-memory/3.0"
+    },
+    "kind": {
+      "enum": [
+        "release",
+        "fragment",
+        "dry-run"
+      ]
+    },
+    "asOf": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 10,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": { "$ref": "#/$defs/artifact" }
+    },
+    "systems": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": { "$ref": "#/$defs/system" }
+    },
+    "batches": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": { "$ref": "#/$defs/batch" }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 88,
+      "pattern": "^[a-z][a-z0-9.-]*$"
+    },
+    "txt": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "\\S"
+    },
+    "sha": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "pct": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "rate": {
+      "anyOf": [
+        { "$ref": "#/$defs/pct" },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ms": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.000001,
+          "maximum": 10000000
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tokens": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "chars": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "count": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1986
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tier": {
+      "enum": [
+        "local_zero_llm",
+        "local_embed_only",
+        "local_offline_index",
+        "cloud_light_extract",
+        "cloud_heavy_reflect",
+        "cloud_closed_saas",
+        "no_index_full_context",
+        null
+      ]
+    },
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "role",
+        "tier",
+        "verbatim",
+        "reversible",
+        "negative"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "role": {
+          "enum": [
+            "entry",
+            "history",
+            "baseline",
+            "anchor",
+            "ablation",
+            "context",
+            "trial"
+          ]
+        },
+        "tier": { "$ref": "#/$defs/tier" },
+        "verbatim": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reversible": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "negative": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "sha256"
+      ],
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 110,
+          "pattern": "^[A-Za-z0-9_.一-龥-]+$"
+        },
+        "sha256": { "$ref": "#/$defs/sha" }
+      }
+    },
+    "arm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "score",
+        "chars",
+        "empty",
+        "top1",
+        "top3",
+        "p50",
+        "alternate"
+      ],
+      "properties": {
+        "score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 552
+        },
+        "chars": { "$ref": "#/$defs/chars" },
+        "empty": { "$ref": "#/$defs/count" },
+        "top1": { "$ref": "#/$defs/count" },
+        "top3": { "$ref": "#/$defs/count" },
+        "p50": { "$ref": "#/$defs/ms" },
+        "alternate": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "score",
+                "chars"
+              ],
+              "properties": {
+                "score": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 552
+                },
+                "chars": { "$ref": "#/$defs/chars" }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "decoy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "top1",
+        "top3",
+        "pre3",
+        "refusals"
+      ],
+      "properties": {
+        "top1": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 39
+        },
+        "top3": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 39
+        },
+        "pre3": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 39
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refusals": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 39
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "hrow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "arm",
+        "a",
+        "b",
+        "decoy"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "arm": {
+          "enum": [
+            "top1",
+            "top3",
+            "default"
+          ]
+        },
+        "a": { "$ref": "#/$defs/arm" },
+        "b": {
+          "anyOf": [
+            { "$ref": "#/$defs/arm" },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decoy": {
+          "anyOf": [
+            { "$ref": "#/$defs/decoy" },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "prow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "outcomes",
+        "tokens",
+        "p50"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "outcomes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "^[01UF]{500}$"
+        },
+        "tokens": { "$ref": "#/$defs/tokens" },
+        "p50": { "$ref": "#/$defs/ms" }
+      }
+    },
+    "orow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "overall",
+        "pref",
+        "abstention",
+        "tokens",
+        "p50",
+        "slice101"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "overall": { "$ref": "#/$defs/pct" },
+        "pref": { "$ref": "#/$defs/rate" },
+        "abstention": { "$ref": "#/$defs/rate" },
+        "tokens": { "$ref": "#/$defs/tokens" },
+        "p50": { "$ref": "#/$defs/ms" },
+        "slice101": { "$ref": "#/$defs/rate" }
+      }
+    },
+    "cat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "regex",
+        "strict",
+        "fp",
+        "fn",
+        "direct"
+      ],
+      "properties": {
+        "regex": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 446
+        },
+        "strict": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 446
+        },
+        "fp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 446
+        },
+        "fn": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 446
+        },
+        "direct": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 446
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "crow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "score",
+        "parts",
+        "tokens",
+        "p50",
+        "cat5",
+        "crag"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1540
+        },
+        "parts": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 841
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens": { "$ref": "#/$defs/tokens" },
+        "p50": { "$ref": "#/$defs/ms" },
+        "cat5": {
+          "anyOf": [
+            { "$ref": "#/$defs/cat" },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "crag": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "n"
+              ],
+              "properties": {
+                "action": {
+                  "enum": [
+                    "flag",
+                    "abstain"
+                  ]
+                },
+                "n": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1540
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "grow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ids",
+        "recall",
+        "falseAbstain",
+        "negative",
+        "stale",
+        "negation",
+        "mrr",
+        "p95",
+        "certified"
+      ],
+      "properties": {
+        "ids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": { "$ref": "#/$defs/id" }
+        },
+        "recall": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/pct" }
+        },
+        "falseAbstain": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 16
+          }
+        },
+        "negative": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "stale": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "negation": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "mrr": { "$ref": "#/$defs/pct" },
+        "p95": { "$ref": "#/$defs/ms" },
+        "certified": {
+          "type": "boolean"
+        }
+      }
+    },
+    "wrow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "prefix",
+        "turns",
+        "requests",
+        "roundTrips",
+        "verified",
+        "feedback",
+        "pollutions",
+        "leaks",
+        "detected"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "prefix": { "$ref": "#/$defs/pct" },
+        "turns": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 10000
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 100000
+        },
+        "roundTrips": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "verified": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "feedback": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "pollutions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "leaks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "detected": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        }
+      }
+    },
+    "hive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "scale",
+        "anchor",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "CN-LongDoc"
+        },
+        "type": {
+          "const": "hive"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "scale": {
+          "enum": [
+            "hits",
+            "percent"
+          ]
+        },
+        "anchor": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "a",
+                "b"
+              ],
+              "properties": {
+                "a": {
+                  "type": "number",
+                  "minimum": 0.01,
+                  "maximum": 552
+                },
+                "b": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0.01,
+                      "maximum": 476
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/hrow" }
+        }
+      }
+    },
+    "decoyOnly": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "CN-LongDoc"
+        },
+        "type": {
+          "const": "decoyOnly"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "top1",
+              "top3",
+              "p50"
+            ],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "top1": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 39
+              },
+              "top3": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 39
+              },
+              "p50": { "$ref": "#/$defs/ms" }
+            }
+          }
+        }
+      }
+    },
+    "paired": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "abs",
+        "anchor",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "EN-LongMem"
+        },
+        "type": {
+          "const": "paired"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "abs": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "^[01]{500}$"
+        },
+        "anchor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "tokens",
+            "outcomes"
+          ],
+          "properties": {
+            "id": { "$ref": "#/$defs/id" },
+            "tokens": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000000
+            },
+            "outcomes": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 101,
+              "pattern": "^[01UF]{101}$"
+            }
+          }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/prow" }
+        }
+      }
+    },
+    "overall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "anchor",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "EN-LongMem"
+        },
+        "type": {
+          "const": "overall"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "anchor": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "score",
+                "tokens",
+                "n",
+                "p50"
+              ],
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    { "$ref": "#/$defs/id" },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "score": { "$ref": "#/$defs/pct" },
+                "tokens": { "$ref": "#/$defs/tokens" },
+                "n": {
+                  "enum": [
+                    101,
+                    500
+                  ]
+                },
+                "p50": { "$ref": "#/$defs/ms" }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/orow" }
+        }
+      }
+    },
+    "core": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "scale",
+        "anchor",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "EN-MultiSession"
+        },
+        "type": {
+          "const": "core"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "scale": {
+          "enum": [
+            "hits",
+            "percent"
+          ]
+        },
+        "anchor": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "score",
+                "tokens",
+                "p50"
+              ],
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    { "$ref": "#/$defs/id" },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "score": {
+                  "type": "number",
+                  "minimum": 0.01,
+                  "maximum": 1540
+                },
+                "tokens": { "$ref": "#/$defs/tokens" },
+                "p50": { "$ref": "#/$defs/ms" }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/crow" }
+        }
+      }
+    },
+    "golden": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "Local-Governance"
+        },
+        "type": {
+          "const": "golden"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/grow" }
+        }
+      }
+    },
+    "legacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "Local-Governance"
+        },
+        "type": {
+          "const": "legacy"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "ids",
+              "reported"
+            ],
+            "properties": {
+              "ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": { "$ref": "#/$defs/id" }
+              },
+              "reported": { "$ref": "#/$defs/pct" }
+            }
+          }
+        }
+      }
+    },
+    "wave": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "Local-Governance"
+        },
+        "type": {
+          "const": "wave"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/wrow" }
+        }
+      }
+    },
+    "batch": {
+      "oneOf": [
+        { "$ref": "#/$defs/hive" },
+        { "$ref": "#/$defs/decoyOnly" },
+        { "$ref": "#/$defs/paired" },
+        { "$ref": "#/$defs/overall" },
+        { "$ref": "#/$defs/core" },
+        { "$ref": "#/$defs/golden" },
+        { "$ref": "#/$defs/legacy" },
+        { "$ref": "#/$defs/wave" }
+      ]
+    }
+  }
+}

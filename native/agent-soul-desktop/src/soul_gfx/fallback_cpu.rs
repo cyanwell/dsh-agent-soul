@@ -29,7 +29,11 @@ pub fn build_shape_perimeter_points(rect: Rect, shape: ClipShape) -> Vec<Pos2> {
             let mut pts = Vec::with_capacity(4 * (segs + 1));
             let corners = [
                 (pos2(rect.right() - r, rect.top() + r), -FRAC_PI_2, 0.0_f32),
-                (pos2(rect.right() - r, rect.bottom() - r), 0.0_f32, FRAC_PI_2),
+                (
+                    pos2(rect.right() - r, rect.bottom() - r),
+                    0.0_f32,
+                    FRAC_PI_2,
+                ),
                 (pos2(rect.left() + r, rect.bottom() - r), FRAC_PI_2, PI),
                 (pos2(rect.left() + r, rect.top() + r), PI, PI + FRAC_PI_2),
             ];
@@ -239,10 +243,14 @@ pub fn build_sdf_surface_cpu_shapes(
                     0.22 * glow_scale,
                 );
             } else {
-                let ga = ((style.border_color.a() as f32) * 0.22 * glow_scale).clamp(0.0, 96.0) as u8;
+                let ga =
+                    ((style.border_color.a() as f32) * 0.22 * glow_scale).clamp(0.0, 96.0) as u8;
                 out.push(Shape::closed_line(
                     outer_pts,
-                    Stroke::new((3.4 * glow_scale).clamp(1.5, 6.0), palette::with_alpha(style.border_color, ga)),
+                    Stroke::new(
+                        (3.4 * glow_scale).clamp(1.5, 6.0),
+                        palette::with_alpha(style.border_color, ga),
+                    ),
                 ));
             }
         }

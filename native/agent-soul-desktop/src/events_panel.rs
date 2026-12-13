@@ -17,12 +17,12 @@ use crate::ui_kit::{
     paint_glass_panel_into_slot, paint_icon, paint_obsidian_micro_brackets, paint_pill_tray,
     paint_pill_tray_into_slot, paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
 };
-use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin,
-    RichText, ScrollArea, Sense, Shape, Stroke, Ui,
-};
 #[cfg(test)]
 use egui::Rect;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText,
+    ScrollArea, Sense, Shape, Stroke, Ui,
+};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -527,7 +527,8 @@ impl EventsPanelState {
                     self.aurabot_studio.persona_dirty = false;
                     self.aurabot_studio.last_save_error = None;
                     self.aurabot_studio.last_save_succeeded_at = Some(std::time::Instant::now());
-                    self.aurabot_studio.set_notice("人格卡已保存并落盘同步", false);
+                    self.aurabot_studio
+                        .set_notice("人格卡已保存并落盘同步", false);
                     self.pending_aurabot_refresh = true;
                     Some(("人格卡已保存并落盘同步".to_string(), true))
                 }
@@ -563,7 +564,9 @@ impl EventsPanelState {
                                     && !target_title.is_empty()
                                     && sim_title == target_title
                                 {
-                                    parsed.title_filter_verdict = if self.aurabot_studio.sim_mentioned
+                                    parsed.title_filter_verdict = if self
+                                        .aurabot_studio
+                                        .sim_mentioned
                                         && self.aurabot_studio.draft_config.title_filter.allow_at
                                     {
                                         format!(
@@ -714,8 +717,8 @@ impl EventsPanelState {
                 self.aurabot_studio.backup_busy = false;
                 match res {
                     Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        let pretty = serde_json::to_string_pretty(val)
-                            .unwrap_or_else(|_| val.to_string());
+                        let pretty =
+                            serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
                         self.aurabot_studio.last_backup_preview = Some(pretty);
                         self.aurabot_studio
                             .set_notice("已生成脱敏配置与用量备份快照（零明文密钥）", false);
@@ -914,7 +917,8 @@ impl EventsPanelState {
                             if let Some(pos) = qs.open.iter().position(|x| x.id == *id) {
                                 let mut item = qs.open.remove(pos);
                                 item.status = "answered".to_string();
-                                item.answered_at = r.answered_at.clone().or_else(|| r.recorded_at.clone());
+                                item.answered_at =
+                                    r.answered_at.clone().or_else(|| r.recorded_at.clone());
                                 qs.answered.insert(0, item);
                             }
                         }
@@ -980,12 +984,7 @@ impl EventsPanelState {
 }
 
 /// 渲染原生事件、唤醒、拍板与 AuraBot 原生工坊中心（彻底移除任何外部浏览器跳转）。
-pub fn render_events_panel(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut EventsPanelState,
-    elapsed: f32,
-) {
+pub fn render_events_panel(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     state.ensure_loaded(api);
     state.flush_pending_refresh(api);
 
@@ -1022,7 +1021,10 @@ pub fn render_events_panel(
 
 /// 统一提取当前活跃的灵犀单通道入站租约条目（优先 `GET /api/presence/status`，
 /// 回退检查 `aurabot/events/outbox.presenceLease`；均无则返回 `None`）。
-fn resolve_active_presence_lease(state: &EventsPanelState, now_ms: i64) -> Option<PresenceLeaseItem> {
+fn resolve_active_presence_lease(
+    state: &EventsPanelState,
+    now_ms: i64,
+) -> Option<PresenceLeaseItem> {
     if let Some(ref ps) = state.presence_status {
         if let Some(ref leases) = ps.leases {
             if let Some(active) = leases.items.iter().find(|l| l.is_active_at(now_ms)) {
@@ -1040,8 +1042,18 @@ fn resolve_active_presence_lease(state: &EventsPanelState, now_ms: i64) -> Optio
         .events
         .as_ref()
         .and_then(|e| e.presence_lease.as_ref())
-        .or_else(|| state.outbox.as_ref().and_then(|o| o.presence_lease.as_ref()))
-        .or_else(|| state.aurabot.as_ref().and_then(|a| a.presence_lease.as_ref()));
+        .or_else(|| {
+            state
+                .outbox
+                .as_ref()
+                .and_then(|o| o.presence_lease.as_ref())
+        })
+        .or_else(|| {
+            state
+                .aurabot
+                .as_ref()
+                .and_then(|a| a.presence_lease.as_ref())
+        });
     fallback_val.and_then(|v| serde_json::from_value::<PresenceLeaseItem>(v.clone()).ok())
 }
 
@@ -1059,7 +1071,10 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
     if let Some(ref err) = state.presence_error {
         Frame::NONE
             .fill(palette::mix_color(tp.bg_card, tp.semantic_err, 0.14, 232))
-            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_err, 175)))
+            .stroke(Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.semantic_err, 175),
+            ))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
@@ -1127,8 +1142,16 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
             let ps = state.presence_status.as_ref().unwrap();
             let (active_cnt, stale_cnt) = if let Some(ref ls) = ps.leases {
                 if !ls.items.is_empty() {
-                    let a = ls.items.iter().filter(|l| l.is_active_at(now_ms) && !snapshot_stale).count();
-                    let s = ls.items.iter().filter(|l| l.is_stale_at(now_ms) || snapshot_stale).count();
+                    let a = ls
+                        .items
+                        .iter()
+                        .filter(|l| l.is_active_at(now_ms) && !snapshot_stale)
+                        .count();
+                    let s = ls
+                        .items
+                        .iter()
+                        .filter(|l| l.is_stale_at(now_ms) || snapshot_stale)
+                        .count();
                     (a, s)
                 } else if snapshot_stale {
                     (0, ls.active.saturating_add(ls.stale))
@@ -1152,7 +1175,11 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
                 } else {
                     ps.state.as_str()
                 },
-                if snapshot_stale { " · 快照已陈旧" } else { "" }
+                if snapshot_stale {
+                    " · 快照已陈旧"
+                } else {
+                    ""
+                }
             );
             mini_badge(ui, &badge_txt, col);
         } else if state.presence_legacy_fallback {
@@ -1167,17 +1194,16 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
     });
 }
 
-fn render_panel_banner(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut EventsPanelState,
-    elapsed: f32,
-) {
+fn render_panel_banner(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     let subtitle = if let Some(ref err) = state.presence_error {
-        format!("Presence 状态拉取失败（{}），请检查鉴权或 Core 健康状态", err.display_zh())
+        format!(
+            "Presence 状态拉取失败（{}），请检查鉴权或 Core 健康状态",
+            err.display_zh()
+        )
     } else if state.presence_status.is_some() {
-        "灵犀单通道入站租约、原生外联工坊、QQ 一键打通、唤醒审批、ask_user 拍板与诚实出站总线".to_string()
+        "灵犀单通道入站租约、原生外联工坊、QQ 一键打通、唤醒审批、ask_user 拍板与诚实出站总线"
+            .to_string()
     } else if state.presence_legacy_fallback {
         "旧版兼容视图 · Core 返回 HTTP 404 未启用新版 Presence，当前沿用原生外联工坊与事件入出站总线".to_string()
     } else {
@@ -1195,7 +1221,11 @@ fn render_panel_banner(
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
-                if state.refreshing { "同步中..." } else { "刷新全部" },
+                if state.refreshing {
+                    "同步中..."
+                } else {
+                    "刷新全部"
+                },
                 tp.accent_secondary,
                 true,
                 elapsed,
@@ -1232,9 +1262,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
             crate::theme::active_palette().semantic_err,
         ),
         Some(ab) => (
-            ab.state
-                .clone()
-                .unwrap_or_else(|| "待机".to_string()),
+            ab.state.clone().unwrap_or_else(|| "待机".to_string()),
             ab.mode.clone().unwrap_or_else(|| "builtin".to_string()),
             crate::theme::active_palette().semantic_warn,
         ),
@@ -1377,16 +1405,10 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
                 c_ui.horizontal(|ui| {
                     let (ir, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
                     paint_icon(ui.painter(), ir.center(), 12.5, *icon, *accent, elapsed);
-                    ui.label(
-                        RichText::new(*title)
-                            .size(11.0)
-                            .color(tp.text_muted),
-                    );
+                    ui.label(RichText::new(*title).size(11.0).color(tp.text_muted));
                 });
                 c_ui.add_space(4.0);
-                c_ui.label(
-                    crate::ui_kit::bold_text(val.as_str(), 20.0, *accent),
-                );
+                c_ui.label(crate::ui_kit::bold_text(val.as_str(), 20.0, *accent));
                 c_ui.add_space(2.0);
                 c_ui.label(
                     RichText::new(sub.as_str())
@@ -1399,12 +1421,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
     }
 }
 
-fn render_subtab_bar(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut EventsPanelState,
-    elapsed: f32,
-) {
+fn render_subtab_bar(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let w = ui.available_width().max(320.0);
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
@@ -1531,7 +1548,9 @@ fn render_aurabot_studio_tab(
                 state.dispatch_aurabot_rust_refresh(api);
             }
             AurabotStudioAction::ToggleEnabled(v) => {
-                state.aurabot_studio.begin_optimistic_save(Some(v), None, None, 1);
+                state
+                    .aurabot_studio
+                    .begin_optimistic_save(Some(v), None, None, 1);
                 api.save_aurabot_rust_config(json!({ "enabled": v }));
             }
             AurabotStudioAction::ToggleDryRun(v) => {
@@ -1651,7 +1670,9 @@ fn render_aurabot_studio_tab(
             }
             AurabotStudioAction::ClearRuntimeLogs => {
                 api.clear_aurabot_rust_logs();
-                state.aurabot_studio.set_notice("已清空 AuraBot 运行日志并重新拉取", false);
+                state
+                    .aurabot_studio
+                    .set_notice("已清空 AuraBot 运行日志并重新拉取", false);
             }
         }
     }
@@ -1690,8 +1711,14 @@ fn compute_qq_four_steps(state: &EventsPanelState) -> [QqTrackStepState; 4] {
     };
 
     // 1. 端口探测
-    let http_ok = probe.and_then(|p| p.http.as_ref()).map(|h| h.reachable).unwrap_or(false);
-    let ws_ok = probe.and_then(|p| p.ws.as_ref()).map(|w| w.reachable).unwrap_or(false);
+    let http_ok = probe
+        .and_then(|p| p.http.as_ref())
+        .map(|h| h.reachable)
+        .unwrap_or(false);
+    let ws_ok = probe
+        .and_then(|p| p.ws.as_ref())
+        .map(|w| w.reachable)
+        .unwrap_or(false);
     let s1 = if http_ok || ws_ok {
         QqTrackStepState::Done
     } else if state.probe_busy || state.connect_busy {
@@ -1783,14 +1810,23 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
             continue;
         }
         let seg_col = match (states[i], states[i + 1]) {
-            (QqTrackStepState::Done, QqTrackStepState::Done) => crate::theme::active_palette().semantic_ok,
+            (QqTrackStepState::Done, QqTrackStepState::Done) => {
+                crate::theme::active_palette().semantic_ok
+            }
             (QqTrackStepState::Done, QqTrackStepState::Active) => tp.accent_secondary,
-            (QqTrackStepState::Done, QqTrackStepState::Warn) => crate::theme::active_palette().semantic_warn,
-            (QqTrackStepState::Done, QqTrackStepState::Failed) => crate::theme::active_palette().semantic_err,
+            (QqTrackStepState::Done, QqTrackStepState::Warn) => {
+                crate::theme::active_palette().semantic_warn
+            }
+            (QqTrackStepState::Done, QqTrackStepState::Failed) => {
+                crate::theme::active_palette().semantic_err
+            }
             _ => palette::with_alpha(tp.border_glass, 165),
         };
         if states[i] == QqTrackStepState::Done {
-            p.line_segment([a, b], Stroke::new(4.2_f32, palette::with_alpha(seg_col, 34)));
+            p.line_segment(
+                [a, b],
+                Stroke::new(4.2_f32, palette::with_alpha(seg_col, 34)),
+            );
         }
         p.line_segment([a, b], Stroke::new(1.8_f32, seg_col));
     }
@@ -1889,12 +1925,7 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
     }
 }
 
-fn render_aurabot_qq_tab(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut EventsPanelState,
-    elapsed: f32,
-) {
+fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     let (qq_label, qq_col) = qq_status_badge_color(state.qq_probe.as_ref());
     let hero_accent = qq_hero_accent(state.qq_probe.as_ref());
@@ -2350,12 +2381,18 @@ fn render_aurabot_qq_tab(
                     accent,
                     elapsed,
                 );
-                ui.label(
-                    crate::ui_kit::bold_text("QQ / OneBot 一键打通执行轨迹", 14.0, tp.text_primary),
-                );
+                ui.label(crate::ui_kit::bold_text(
+                    "QQ / OneBot 一键打通执行轨迹",
+                    14.0,
+                    tp.text_primary,
+                ));
                 status_beacon(
                     ui,
-                    if conn.connected { "打通成功" } else { "待处理" },
+                    if conn.connected {
+                        "打通成功"
+                    } else {
+                        "待处理"
+                    },
                     accent,
                     conn.connected,
                     elapsed,
@@ -2391,13 +2428,11 @@ fn render_aurabot_qq_tab(
                                     scol,
                                     elapsed,
                                 );
-                                ui.label(
-                                    crate::ui_kit::bold_text(format!(
-                                        "{}. {}",
-                                        i + 1,
-                                        qq_step_title_zh(&step.id)
-                                    ), 12.5, scol),
-                                );
+                                ui.label(crate::ui_kit::bold_text(
+                                    format!("{}. {}", i + 1, qq_step_title_zh(&step.id)),
+                                    12.5,
+                                    scol,
+                                ));
                                 ui.label(
                                     RichText::new(step.detail.as_str())
                                         .size(12.5)
@@ -2417,15 +2452,9 @@ fn render_aurabot_qq_tab(
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
-                    ui.label(
-                        crate::ui_kit::bold_text("下一步指引", 11.0, accent),
-                    );
+                    ui.label(crate::ui_kit::bold_text("下一步指引", 11.0, accent));
                     ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(next_guide)
-                            .size(12.5)
-                            .color(tp.text_primary),
-                    );
+                    ui.label(RichText::new(next_guide).size(12.5).color(tp.text_primary));
                 });
         });
     }
@@ -2447,7 +2476,11 @@ fn build_waker_drill_request() -> WakerDecideRequest {
     }
 }
 
-fn build_waker_approve_request(key: &str, note: Option<String>, from_blocked: bool) -> WakerDecideRequest {
+fn build_waker_approve_request(
+    key: &str,
+    note: Option<String>,
+    from_blocked: bool,
+) -> WakerDecideRequest {
     WakerDecideRequest {
         key: key.to_string(),
         decision: Some("resume".to_string()),
@@ -2516,18 +2549,15 @@ fn waker_decision_label_zh(decision: &str) -> &str {
     }
 }
 
-fn render_waker_tab(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut EventsPanelState,
-    elapsed: f32,
-) {
+fn render_waker_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     glass_section_box(ui, tp.semantic_warn, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text("唤醒台账五视图", 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "唤醒台账五视图",
+                14.0,
+                tp.text_primary,
+            ));
             let filter_slot = ui.painter().add(Shape::Noop);
             let filter_inner = Frame::NONE
                 .inner_margin(Margin::symmetric(5, 3))
@@ -2584,7 +2614,11 @@ fn render_waker_tab(
                 if action_pill_button(
                     ui,
                     Some(IconKind::Play),
-                    if drill_busy { "演练中..." } else { "演练唤醒" },
+                    if drill_busy {
+                        "演练中..."
+                    } else {
+                        "演练唤醒"
+                    },
                     tp.accent_primary,
                     false,
                     elapsed,
@@ -2619,11 +2653,7 @@ fn render_waker_tab(
                 .and_then(|w| w.why.as_deref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("当前筛选视图下暂无唤醒记录。");
-            ui.label(
-                RichText::new(reason)
-                    .size(12.5)
-                    .color(tp.text_muted),
-            );
+            ui.label(RichText::new(reason).size(12.5).color(tp.text_muted));
             if let Some(w) = state.waker.as_ref() {
                 let non_empty_others: Vec<(WakerViewFilter, usize)> = WakerViewFilter::ALL
                     .into_iter()
@@ -2636,7 +2666,11 @@ fn render_waker_tab(
                             WakerViewFilter::Auto => w.counts.auto,
                             WakerViewFilter::Blocked => w.counts.blocked,
                         };
-                        if cnt > 0 { Some((f, cnt)) } else { None }
+                        if cnt > 0 {
+                            Some((f, cnt))
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 if !non_empty_others.is_empty() {
@@ -2834,10 +2868,8 @@ fn render_waker_tab(
                             .clicked()
                                 && !busy
                             {
-                                decide_req = Some(build_waker_audit_request(
-                                    &item.key,
-                                    non_empty(note_buf),
-                                ));
+                                decide_req =
+                                    Some(build_waker_audit_request(&item.key, non_empty(note_buf)));
                             }
                         }
                         if state.waker_filter != WakerViewFilter::Blocked {
@@ -2852,10 +2884,8 @@ fn render_waker_tab(
                             .clicked()
                                 && !busy
                             {
-                                decide_req = Some(build_waker_block_request(
-                                    &item.key,
-                                    non_empty(note_buf),
-                                ));
+                                decide_req =
+                                    Some(build_waker_block_request(&item.key, non_empty(note_buf)));
                             }
                         }
                     });
@@ -2875,12 +2905,7 @@ fn render_waker_tab(
 // 子页 3：向你提问 (Ask)
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn render_questions_tab(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut EventsPanelState,
-    elapsed: f32,
-) {
+fn render_questions_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     let open_list: Vec<QuestionItem> = state
         .questions
@@ -2896,9 +2921,11 @@ fn render_questions_tab(
     // 待答问题区
     glass_section_box(ui, tp.accent_primary, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text(format!("待你拍板的问题 ({})", open_list.len()), 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                format!("待你拍板的问题 ({})", open_list.len()),
+                14.0,
+                tp.text_primary,
+            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
                     ui,
@@ -2931,91 +2958,85 @@ fn render_questions_tab(
                     crate::theme::active_palette().semantic_warn
                 };
                 accent_item_card(ui, urg_col, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            mini_badge(
-                                ui,
-                                if q.urgency.is_empty() {
-                                    "待拍板"
-                                } else {
-                                    q.urgency.as_str()
-                                },
-                                urg_col,
-                            );
-                            if let Some(sid) = q.session_id.as_deref() {
-                                mini_badge(ui, &format!("会话 {sid}"), tp.accent_secondary);
-                            }
-                            if let Some(at) = q.asked_at.as_deref() {
-                                ui.label(
-                                    RichText::new(at)
-                                        .size(11.0)
-                                        .color(tp.text_muted),
-                                );
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.label(
-                            crate::ui_kit::bold_text(q.question.as_str(), 14.0, tp.text_primary),
-                        );
-                        if !q.detail.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(q.detail.as_str())
-                                    .size(12.5)
-                                    .color(tp.text_secondary),
-                            );
-                        }
-
-                        let draft = state.question_drafts.entry(q.id.clone()).or_default();
-                        if !q.options.is_empty() {
-                            ui.add_space(7.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new("建议选项:")
-                                        .size(11.0)
-                                        .color(tp.text_muted),
-                                );
-                                for opt in &q.options {
-                                    if mini_toggle_chip(ui, opt, draft == opt, tp.accent_secondary)
-                                        .clicked()
-                                    {
-                                        *draft = opt.clone();
-                                    }
-                                }
-                            });
-                        }
-
-                        ui.add_space(8.0);
-                        Frame::NONE
-                            .fill(tp.bg_input)
-                            .stroke(Stroke::new(1.0_f32, tp.border_glass))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(11, 8))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(draft)
-                                        .frame(false)
-                                        .hint_text("输入你的明确回答或指令...")
-                                        .desired_rows(2)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
-                        ui.add_space(8.0);
-                        let busy = state.answering_id.as_deref() == Some(q.id.as_str());
-                        let can_submit = !draft.trim().is_empty() && !busy;
-                        if action_pill_button(
+                    ui.horizontal_wrapped(|ui| {
+                        mini_badge(
                             ui,
-                            Some(IconKind::Check),
-                            if busy { "提交中..." } else { "提交回答" },
-                            crate::theme::active_palette().semantic_ok,
-                            can_submit,
-                            elapsed,
-                        )
-                        .clicked()
-                            && can_submit
-                        {
-                            submit_item = Some((q.id.clone(), draft.trim().to_string()));
+                            if q.urgency.is_empty() {
+                                "待拍板"
+                            } else {
+                                q.urgency.as_str()
+                            },
+                            urg_col,
+                        );
+                        if let Some(sid) = q.session_id.as_deref() {
+                            mini_badge(ui, &format!("会话 {sid}"), tp.accent_secondary);
+                        }
+                        if let Some(at) = q.asked_at.as_deref() {
+                            ui.label(RichText::new(at).size(11.0).color(tp.text_muted));
                         }
                     });
+                    ui.add_space(6.0);
+                    ui.label(crate::ui_kit::bold_text(
+                        q.question.as_str(),
+                        14.0,
+                        tp.text_primary,
+                    ));
+                    if !q.detail.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(q.detail.as_str())
+                                .size(12.5)
+                                .color(tp.text_secondary),
+                        );
+                    }
+
+                    let draft = state.question_drafts.entry(q.id.clone()).or_default();
+                    if !q.options.is_empty() {
+                        ui.add_space(7.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("建议选项:").size(11.0).color(tp.text_muted));
+                            for opt in &q.options {
+                                if mini_toggle_chip(ui, opt, draft == opt, tp.accent_secondary)
+                                    .clicked()
+                                {
+                                    *draft = opt.clone();
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    Frame::NONE
+                        .fill(tp.bg_input)
+                        .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(11, 8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(draft)
+                                    .frame(false)
+                                    .hint_text("输入你的明确回答或指令...")
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    let busy = state.answering_id.as_deref() == Some(q.id.as_str());
+                    let can_submit = !draft.trim().is_empty() && !busy;
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Check),
+                        if busy { "提交中..." } else { "提交回答" },
+                        crate::theme::active_palette().semantic_ok,
+                        can_submit,
+                        elapsed,
+                    )
+                    .clicked()
+                        && can_submit
+                    {
+                        submit_item = Some((q.id.clone(), draft.trim().to_string()));
+                    }
+                });
                 ui.add_space(10.0);
             }
             if let Some((qid, ans)) = submit_item {
@@ -3028,9 +3049,11 @@ fn render_questions_tab(
     // 历史已答问题区
     ui.add_space(12.0);
     glass_section_box(ui, tp.accent_secondary, |ui| {
-        ui.label(
-            crate::ui_kit::bold_text(format!("历史已答记录 ({})", answered_list.len()), 14.0, tp.text_primary),
-        );
+        ui.label(crate::ui_kit::bold_text(
+            format!("历史已答记录 ({})", answered_list.len()),
+            14.0,
+            tp.text_primary,
+        ));
         ui.add_space(8.0);
         if answered_list.is_empty() {
             ui.label(
@@ -3042,15 +3065,20 @@ fn render_questions_tab(
             for q in answered_list.iter().take(20) {
                 Frame::NONE
                     .fill(palette::with_alpha(tp.bg_card, 200))
-                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 100)))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        palette::with_alpha(tp.border_glass, 100),
+                    ))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             mini_badge(ui, "已回答", crate::theme::active_palette().semantic_ok);
-                            ui.label(
-                                crate::ui_kit::bold_text(q.question.as_str(), 12.5, tp.text_primary),
-                            );
+                            ui.label(crate::ui_kit::bold_text(
+                                q.question.as_str(),
+                                12.5,
+                                tp.text_primary,
+                            ));
                         });
                         if let Some(ans) = q.answer.as_deref() {
                             ui.add_space(3.0);
@@ -3078,17 +3106,14 @@ fn render_questions_tab(
 // 子页 4：事件总线与出站
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn render_bus_outbox_tab(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut EventsPanelState,
-    elapsed: f32,
-) {
+fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     ui.horizontal(|ui| {
-        ui.label(
-            crate::ui_kit::bold_text("入站事件接入与出站通道实时时间轴", 14.0, tp.text_primary),
-        );
+        ui.label(crate::ui_kit::bold_text(
+            "入站事件接入与出站通道实时时间轴",
+            14.0,
+            tp.text_primary,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if action_pill_button(
                 ui,
@@ -3391,7 +3416,10 @@ fn qq_status_badge_color(probe: Option<&QqProbeResponse>) -> (&'static str, Colo
     match probe.map(|p| p.status.as_str()) {
         Some("ready") => ("已打通在线", crate::theme::active_palette().semantic_ok),
         Some("not_logged_in") => ("待扫码登录", crate::theme::active_palette().semantic_warn),
-        Some("auth_failed") => ("Token 认证失败", crate::theme::active_palette().semantic_err),
+        Some("auth_failed") => (
+            "Token 认证失败",
+            crate::theme::active_palette().semantic_err,
+        ),
         _ => ("网关未启动", tp.text_muted),
     }
 }
@@ -3509,7 +3537,13 @@ fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: 
     });
     let mut st = SdfSurfaceStyle::from_theme(
         &tp,
-        Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 4.0 } else { 10.0 }),
+        Some(if tp.use_chamfer {
+            0.0
+        } else if tp.is_light {
+            4.0
+        } else {
+            10.0
+        }),
         Some(palette::mix_color(
             tp.bg_input,
             accent,
@@ -3530,11 +3564,7 @@ fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: 
 fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
     let tp = active_palette();
     ui.vertical(|ui| {
-        ui.label(
-            RichText::new(label)
-                .size(11.0)
-                .color(tp.text_secondary),
-        );
+        ui.label(RichText::new(label).size(11.0).color(tp.text_secondary));
         ui.add_space(3.0);
         let slot = ui.painter().add(Shape::Noop);
         let inner = Frame::NONE
@@ -3550,7 +3580,13 @@ fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret:
             });
         let mut st = SdfSurfaceStyle::from_theme(
             &tp,
-            Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 4.0 } else { 8.0 }),
+            Some(if tp.use_chamfer {
+                0.0
+            } else if tp.is_light {
+                4.0
+            } else {
+                8.0
+            }),
             Some(tp.bg_card),
             None,
             None,
@@ -3604,8 +3640,7 @@ pub(crate) fn parse_aurabot_rust_status_value(val: &Value) -> Option<AurabotRust
     if !body.is_object() {
         return None;
     }
-    let mut parsed =
-        serde_json::from_value::<AurabotRustStatus>(body.clone()).unwrap_or_default();
+    let mut parsed = serde_json::from_value::<AurabotRustStatus>(body.clone()).unwrap_or_default();
     let cfg = body.get("config").or_else(|| val.get("config"));
 
     if parsed.engine.trim().is_empty() {
@@ -3957,7 +3992,10 @@ mod events_p0_tests {
         assert!(st.connect_busy);
 
         assert_eq!(EventsSubTab::ALL.len(), 5);
-        assert_eq!(EventsPanelState::default().sub_tab, EventsSubTab::AurabotPanel);
+        assert_eq!(
+            EventsPanelState::default().sub_tab,
+            EventsSubTab::AurabotPanel
+        );
 
         for theme in ThemeId::ALL {
             set_active_theme(theme);
@@ -4075,7 +4113,9 @@ mod events_p0_tests {
             }"#,
         )
         .unwrap();
-        assert!(st.apply_ext_event(&ApiExtEvent::Waker(Ok(sample))).is_none());
+        assert!(st
+            .apply_ext_event(&ApiExtEvent::Waker(Ok(sample)))
+            .is_none());
 
         // 演练成功回执自动切回 Act
         st.waker_filter = WakerViewFilter::Blocked;
@@ -4201,7 +4241,7 @@ mod events_p0_tests {
 
         // 5) P0-2：ApiExtEvent::Events(Err(...)) 绝不能静默吞错，必须记录到 events_error 与 last_error
         let _ = st.apply_ext_event(&ApiExtEvent::Events(Err(
-            "decode error: invalid type".to_string(),
+            "decode error: invalid type".to_string()
         )));
         assert_eq!(
             st.events_error.as_deref(),

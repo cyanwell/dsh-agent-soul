@@ -93,9 +93,7 @@ impl SingleInstanceGuard {
         #[cfg(windows)]
         {
             use std::ptr;
-            use windows_sys::Win32::Foundation::{
-                CloseHandle, GetLastError, ERROR_ALREADY_EXISTS,
-            };
+            use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
             use windows_sys::Win32::System::Threading::CreateMutexW;
 
             let wide: Vec<u16> = mutex_name
@@ -173,7 +171,8 @@ fn window_title_match_priority(title: &str, visible: bool) -> Option<u8> {
     if trimmed.contains("AgentSoulTrayHost") {
         return None;
     }
-    if trimmed.contains("安装向导") || trimmed.contains("安装器") || trimmed.contains("卸载") {
+    if trimmed.contains("安装向导") || trimmed.contains("安装器") || trimmed.contains("卸载")
+    {
         return None;
     }
     if trimmed.contains("AgentSoul Native") {
@@ -313,7 +312,10 @@ pub fn focus_current_process_native_window() -> bool {
     };
 
     unsafe {
-        let _ = EnumWindows(Some(enum_self_proc), (&mut state as *mut SelfWindowSearch) as LPARAM);
+        let _ = EnumWindows(
+            Some(enum_self_proc),
+            (&mut state as *mut SelfWindowSearch) as LPARAM,
+        );
         if state.best_hwnd.is_null() {
             return false;
         }
@@ -452,6 +454,31 @@ pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), St
     })
 }
 
+/// 读取「关窗停 Core」偏好，缺失或损坏时保持兼容默认值 `true`。
+pub fn load_stop_core_on_exit_pref(data_dir: &Path) -> bool {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    value
+        .get("stopCoreOnExit")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// 保存「关窗停 Core」偏好并保留桌面设置文件中的其他字段。
+pub fn save_stop_core_on_exit_pref(data_dir: &Path, stop_on_exit: bool) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "stopCoreOnExit".to_string(),
+            serde_json::Value::Bool(stop_on_exit),
+        );
+    })
+}
+
 /// Wave 9 P1-18：读取用户持久化动态主题身份 `ThemeKey`（支持 `Builtin` 与 `Custom(slug)`），
 /// 防止社区自定义主题在重启后被退回默认内置枚举。
 pub fn load_desktop_theme_key_pref(data_dir: &Path) -> crate::theme_runtime_v11::ThemeKey {
@@ -514,7 +541,9 @@ pub fn load_desktop_custom_theme_snapshot(data_dir: &Path) -> Option<serde_json:
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
     let raw = fs::read_to_string(&path).ok()?;
     let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
-    val.get("customThemeSnapshot").cloned().filter(|v| v.is_object())
+    val.get("customThemeSnapshot")
+        .cloned()
+        .filter(|v| v.is_object())
 }
 
 /// 读取指定数据目录 `desktop-prefs.json` 中的 5 轴主题定制覆写（缺失或损坏时回退默认值并清洗边界）。
@@ -567,8 +596,7 @@ pub fn save_desktop_explicit_theme_overrides_in_dir(
     data_dir: &Path,
     explicit: &crate::models::ExplicitUserThemeOverrides,
 ) -> Result<(), String> {
-    let v = serde_json::to_value(explicit)
-        .map_err(|e| format!("序列化显式主题覆盖失败: {e}"))?;
+    let v = serde_json::to_value(explicit).map_err(|e| format!("序列化显式主题覆盖失败: {e}"))?;
     mutate_desktop_prefs(data_dir, |obj| {
         obj.insert("explicitThemeOverrides".to_string(), v);
     })
@@ -672,7 +700,10 @@ pub fn load_theater_centered_pref(data_dir: &Path) -> bool {
 /// 持久化液璃剧场居中平衡偏好（`"theaterCentered"`）到 `desktop-prefs.json`（保留其余既有字段）。
 pub fn save_theater_centered_pref(data_dir: &Path, centered: bool) -> Result<(), String> {
     mutate_desktop_prefs(data_dir, |obj| {
-        obj.insert("theaterCentered".to_string(), serde_json::Value::Bool(centered));
+        obj.insert(
+            "theaterCentered".to_string(),
+            serde_json::Value::Bool(centered),
+        );
     })
 }
 
@@ -743,8 +774,8 @@ where
     let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.{pid}.{nanos}.{seq}.tmp"));
 
     {
-        let mut f = fs::File::create(&tmp_path)
-            .map_err(|e| format!("创建临时偏好文件失败: {e}"))?;
+        let mut f =
+            fs::File::create(&tmp_path).map_err(|e| format!("创建临时偏好文件失败: {e}"))?;
         f.write_all(&bytes)
             .map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
         let _ = f.sync_all();
@@ -784,17 +815,17 @@ pub fn load_skipped_update_version(data_dir: &Path) -> Option<String> {
 }
 
 /// 持久化（或清除）用户已跳过的更新版本号到 `desktop-prefs.json`（保留其余既有键）。
-pub fn save_skipped_update_version(
-    data_dir: &Path,
-    version: Option<&str>,
-) -> Result<(), String> {
+pub fn save_skipped_update_version(data_dir: &Path, version: Option<&str>) -> Result<(), String> {
     let cleaned = version
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     mutate_desktop_prefs(data_dir, |obj| match cleaned {
         Some(v) => {
-            obj.insert("skippedUpdateVersion".to_string(), serde_json::Value::String(v));
+            obj.insert(
+                "skippedUpdateVersion".to_string(),
+                serde_json::Value::String(v),
+            );
         }
         None => {
             obj.remove("skippedUpdateVersion");
@@ -946,10 +977,7 @@ pub fn load_low_power_lite_prefs(data_dir: &Path) -> Option<LowPowerLitePrefs> {
 }
 
 /// 持久化纯白极简低功耗模式偏好到 `desktop-prefs.json`（保留其余既有键，原子落盘）。
-pub fn save_low_power_lite_prefs(
-    data_dir: &Path,
-    prefs: &LowPowerLitePrefs,
-) -> Result<(), String> {
+pub fn save_low_power_lite_prefs(data_dir: &Path, prefs: &LowPowerLitePrefs) -> Result<(), String> {
     let detail_val =
         serde_json::to_value(prefs).map_err(|e| format!("序列化极简低功耗偏好失败: {e}"))?;
     let enabled = prefs.enabled;
@@ -1797,9 +1825,11 @@ impl CoreLifecycle {
                 #[cfg(not(windows))]
                 let job_attached = false;
 
+                let prefs_dir = resolve_desktop_prefs_dir(cfg.app_root.as_deref());
+                let saved_stop_on_exit = load_stop_core_on_exit_pref(&prefs_dir);
                 Self {
                     ownership: CoreOwnership::SpawnedByDesktop { pid, job_attached },
-                    stop_on_exit: true,
+                    stop_on_exit: saved_stop_on_exit,
                     child: Some(child),
                     #[cfg(windows)]
                     job,
@@ -1965,7 +1995,12 @@ pub(crate) fn probe_onebot_ws_token(app_root: &Path) -> Option<String> {
     .into_iter()
     .find(|p| p.is_file())?;
 
-    run_onebot_token_probe(&runtime_node, &script, snow_cfg, Duration::from_millis(2500))
+    run_onebot_token_probe(
+        &runtime_node,
+        &script,
+        snow_cfg,
+        Duration::from_millis(2500),
+    )
 }
 
 fn run_onebot_token_probe(
@@ -2339,10 +2374,8 @@ mod tests {
 
     #[test]
     fn desktop_theme_pref_roundtrip_and_disabled_services() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "as-desktop-pref-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("as-desktop-pref-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
 
         // 1. 缺失文件优雅回退开源默认主题 AbyssalBiolume
@@ -2451,10 +2484,8 @@ mod tests {
         assert!(!parsed_relaunch.self_check);
 
         // 3c. 验证 skippedUpdateVersion 与 closeWindowBehavior 持久化且保留既有键
-        let pref_tmp = std::env::temp_dir().join(format!(
-            "as-desktop-v25-prefs-test-{}",
-            std::process::id()
-        ));
+        let pref_tmp =
+            std::env::temp_dir().join(format!("as-desktop-v25-prefs-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&pref_tmp);
         assert!(save_desktop_theme_pref(&pref_tmp, ThemeId::ObsidianPrism).is_ok());
         assert_eq!(load_skipped_update_version(&pref_tmp), None);
@@ -2463,7 +2494,10 @@ mod tests {
             load_skipped_update_version(&pref_tmp).as_deref(),
             Some("2.5.0")
         );
-        assert_eq!(load_close_window_behavior(&pref_tmp), CloseWindowBehavior::Ask);
+        assert_eq!(
+            load_close_window_behavior(&pref_tmp),
+            CloseWindowBehavior::Ask
+        );
         assert!(save_close_window_behavior(&pref_tmp, CloseWindowBehavior::HideToTray).is_ok());
         assert_eq!(
             load_close_window_behavior(&pref_tmp),
@@ -2490,10 +2524,8 @@ mod tests {
     fn desktop_theme_overrides_roundtrip_preserves_theme_key() {
         use crate::theme::{BackdropMode, MotionMode, SurfaceStyleOverride, ThemeOverrides};
 
-        let tmp_root = std::env::temp_dir().join(format!(
-            "as-desktop-overrides-test-{}",
-            std::process::id()
-        ));
+        let tmp_root =
+            std::env::temp_dir().join(format!("as-desktop-overrides-test-{}", std::process::id()));
         let data_dir = tmp_root.join("data");
         let _ = fs::remove_dir_all(&tmp_root);
 
@@ -2544,10 +2576,8 @@ mod tests {
     fn low_power_lite_prefs_roundtrip_preserves_all_existing_desktop_prefs() {
         use crate::theme::{BackdropMode, MotionMode};
 
-        let tmp_root = std::env::temp_dir().join(format!(
-            "as-desktop-lite-prefs-test-{}",
-            std::process::id()
-        ));
+        let tmp_root =
+            std::env::temp_dir().join(format!("as-desktop-lite-prefs-test-{}", std::process::id()));
         let data_dir = tmp_root.join("data");
         let _ = fs::remove_dir_all(&tmp_root);
 
@@ -2617,6 +2647,23 @@ mod tests {
         assert!(!load_theater_centered_pref(&data_dir));
         assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
 
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn stop_core_on_exit_pref_roundtrip_preserves_theme() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("as-stop-core-pref-test-{}", std::process::id()));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+        assert!(load_stop_core_on_exit_pref(&data_dir));
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::P3rReload).is_ok());
+        assert!(save_stop_core_on_exit_pref(&data_dir, false).is_ok());
+        assert!(!load_stop_core_on_exit_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+        assert!(save_stop_core_on_exit_pref(&data_dir, true).is_ok());
+        assert!(load_stop_core_on_exit_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
         let _ = fs::remove_dir_all(&tmp_root);
     }
 }

@@ -225,7 +225,11 @@ pub struct MicroRigManifest {
     pub canvas_width: u32,
     #[serde(default, alias = "canvasHeight")]
     pub canvas_height: u32,
-    #[serde(default = "default_master_image", alias = "masterFile", alias = "masterImage")]
+    #[serde(
+        default = "default_master_image",
+        alias = "masterFile",
+        alias = "masterImage"
+    )]
     pub master_image: String,
     #[serde(default = "default_breath_amp_y", alias = "breathAmpY")]
     pub breath_amp_y: f32,
@@ -409,10 +413,7 @@ pub fn pack_microrig_container(
     for (name, data) in blobs {
         validate_microrig_rel_path(name)?;
         if data.is_empty() || (data.len() as u64) > MAX_MICRORIG_FILE_BYTES {
-            return Err(format!(
-                "图像块 '{name}' 体积非法 ({} 字节)",
-                data.len()
-            ));
+            return Err(format!("图像块 '{name}' 体积非法 ({} 字节)", data.len()));
         }
         let name_bytes = name.as_bytes();
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -979,8 +980,13 @@ impl MicroMotionGlRenderer {
                     true,
                 ) {
                     Ok(vram_bytes) => {
-                        self.textures
-                            .insert(img.id.clone(), UploadedTex { handle: tex, vram_bytes });
+                        self.textures.insert(
+                            img.id.clone(),
+                            UploadedTex {
+                                handle: tex,
+                                vram_bytes,
+                            },
+                        );
                     }
                     Err(err) => {
                         gl.delete_texture(tex);
@@ -1196,7 +1202,7 @@ pub struct MicroMotionActor {
     // OpenGL 状态与显存观测
     gl_renderer: Arc<Mutex<Option<MicroMotionGlRenderer>>>,
     gl_error: Arc<Mutex<Option<String>>>,
-    vram_bytes: Arc< std::sync::atomic::AtomicU64 >,
+    vram_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MicroMotionActor {
@@ -2363,9 +2369,7 @@ impl StageActor for MicroMotionActor {
     fn needs_continuous_60fps(&self) -> bool {
         if crate::theme::active_motion_mode() == crate::theme::MotionMode::Off {
             // 动效关闭模式：仅在说话口型或过渡切片播放时唤醒，静止后 0% CPU 休眠
-            return self.active_clip.is_some()
-                || self.lip_smooth > 0.02
-                || self.pose_blend < 0.999;
+            return self.active_clip.is_some() || self.lip_smooth > 0.02 || self.pose_blend < 0.999;
         }
         self.active_clip.is_some()
             || self.blink_active
@@ -2492,11 +2496,12 @@ impl StageActor for MicroMotionActor {
             let from_mod = input.modulation.smile_boost.clamp(0.0, 1.0);
             let from_pat = smoothstep_range(0.0, 0.55, self.pat_smile_timer);
             let from_act_timer = smoothstep_range(0.0, 0.45, self.action_smile_timer) * 0.92;
-            let from_action = if matches!(input.action, Live2DAction::Happy | Live2DAction::Butterfly) {
-                0.82
-            } else {
-                0.0
-            };
+            let from_action =
+                if matches!(input.action, Live2DAction::Happy | Live2DAction::Butterfly) {
+                    0.82
+                } else {
+                    0.0
+                };
             from_mod
                 .max(from_pat)
                 .max(from_act_timer)
@@ -2509,10 +2514,7 @@ impl StageActor for MicroMotionActor {
             let from_mod = input.modulation.blush_boost.clamp(0.0, 1.0);
             let from_pat = smoothstep_range(0.0, 0.65, self.pat_blush_timer);
             let from_act_timer = smoothstep_range(0.0, 0.50, self.action_blush_timer) * 0.85;
-            from_mod
-                .max(from_pat)
-                .max(from_act_timer)
-                .clamp(0.0, 1.0)
+            from_mod.max(from_pat).max(from_act_timer).clamp(0.0, 1.0)
         };
         let target_eye_half = if input.zen_mode {
             0.0_f32
@@ -2527,7 +2529,8 @@ impl StageActor for MicroMotionActor {
             } else {
                 0.0
             };
-            let from_act_timer: f32 = smoothstep_range(0.0, 0.45, self.action_half_eye_timer) * 0.80;
+            let from_act_timer: f32 =
+                smoothstep_range(0.0, 0.45, self.action_half_eye_timer) * 0.80;
             from_action
                 .max(from_affective)
                 .max(from_act_timer)
@@ -2596,27 +2599,31 @@ impl StageActor for MicroMotionActor {
                 let chest_w = chest_v_env * chest_u_env;
 
                 // 四周边缘柔和衰减防视差拉扯画布外框
-                let border_soft =
-                    0.45 + 0.55 * (4.0 * u * (1.0 - u)).clamp(0.0, 1.0).sqrt();
+                let border_soft = 0.45 + 0.55 * (4.0 * u * (1.0 - u)).clamp(0.0, 1.0).sqrt();
 
                 // 1) 非对称胸廓呼吸：吸气微提肩 + 横向轻扩胸 + 头部极柔和联动上浮
-                let dx_breath = (u - 0.49) * cw * self.manifest.breath_amp_x * chest_w * breath_wave;
+                let dx_breath =
+                    (u - 0.49) * cw * self.manifest.breath_amp_x * chest_w * breath_wave;
                 let dy_breath = -ch
                     * self.manifest.breath_amp_y
                     * (0.78 * chest_w + 0.32 * head_env)
                     * breath_wave;
 
                 // 2) 鼠标 2.5D 伪深度轻视差 + 二阶弹簧微倾
-                let depth_focus = (0.35 + 0.65 * (1.0 - ((u - 0.5).hypot((v - 0.28) * 0.8)).min(1.0)))
+                let depth_focus = (0.35
+                    + 0.65 * (1.0 - ((u - 0.5).hypot((v - 0.28) * 0.8)).min(1.0)))
                     * border_soft;
-                let dx_parallax =
-                    (self.gaze_smooth[0] * 0.65 + self.body_spring.pos[0] * 0.55) * px_amp_x * depth_focus;
-                let dy_parallax =
-                    -(self.gaze_smooth[1] * 0.65 + self.body_spring.pos[1] * 0.55) * px_amp_y * depth_focus;
-                let head_tilt_dx = (0.34 - v).max(0.0) * self.gaze_smooth[0] * (cw * 0.008) * border_soft;
+                let dx_parallax = (self.gaze_smooth[0] * 0.65 + self.body_spring.pos[0] * 0.55)
+                    * px_amp_x
+                    * depth_focus;
+                let dy_parallax = -(self.gaze_smooth[1] * 0.65 + self.body_spring.pos[1] * 0.55)
+                    * px_amp_y
+                    * depth_focus;
+                let head_tilt_dx =
+                    (0.34 - v).max(0.0) * self.gaze_smooth[0] * (cw * 0.008) * border_soft;
 
-                let total_dx =
-                    (dx_breath + dx_parallax + head_tilt_dx + motion_sway_x * head_env) * pin_bottom;
+                let total_dx = (dx_breath + dx_parallax + head_tilt_dx + motion_sway_x * head_env)
+                    * pin_bottom;
                 let total_dy = (dy_breath
                     + dy_parallax
                     + nod_offset_y * head_env
@@ -2681,8 +2688,7 @@ impl StageActor for MicroMotionActor {
         };
 
         // 按层次组装绘制批次：底层外延 (z < 0) -> 过渡切片 / 主图多姿势交叉淡入 -> 锁位局部 ROI -> 顶层外延 (z >= 0)
-        let mut batches =
-            Vec::with_capacity(2 + self.roi_layers.len() + self.appendages.len());
+        let mut batches = Vec::with_capacity(2 + self.roi_layers.len() + self.appendages.len());
         let mut scene_clip_frame: Option<Arc<DecodedPremulImage>> = None;
         let mut scene_clip_seq: u64 = 0;
         let mut scene_clip_opacity: f32 = 0.0;
@@ -2694,7 +2700,8 @@ impl StageActor for MicroMotionActor {
                 batches.push(self.build_appendage_batch(app, appendage_opacity));
             }
         }
-        if let (Some(clip), Some(decoded_frame)) = (active_clip_snapshot.as_ref(), active_clip_frame)
+        if let (Some(clip), Some(decoded_frame)) =
+            (active_clip_snapshot.as_ref(), active_clip_frame)
         {
             let total_f = clip.frame_count.max(1) as f32;
             let seam_f = CLIP_SEAM_FEATHER_FRAMES.min((total_f * 0.45).max(0.5));
@@ -3075,10 +3082,9 @@ impl StageActor for MicroMotionActor {
             self.pat_smile_timer = 2.6;
             self.active_motion_timer = self.active_motion_timer.max(2.2);
             self.active_motion_name = Some("head_pat".to_string());
-            let matched_mid = region
-                .motion_id
-                .as_deref()
-                .is_some_and(|mid| self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC));
+            let matched_mid = region.motion_id.as_deref().is_some_and(|mid| {
+                self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC)
+            });
             if !matched_mid {
                 let _ = self.activate_pose_override_for_key("head_pat", INTERACTION_POSE_HOLD_SEC);
             }
@@ -3089,17 +3095,20 @@ impl StageActor for MicroMotionActor {
                 app.spring.inject_impulse(sign * 16.0, sign * 6.5);
             }
             custom_handled = true;
-        } else if rid_low.contains("cheek_poke") || rid_low.contains("cheek") || rid_low.contains("face") {
+        } else if rid_low.contains("cheek_poke")
+            || rid_low.contains("cheek")
+            || rid_low.contains("face")
+        {
             self.pat_blush_timer = self.pat_blush_timer.max(2.0);
             self.wink_timer = 1.4;
             self.active_motion_timer = self.active_motion_timer.max(1.5);
             self.active_motion_name = Some("cheek_poke".to_string());
-            let matched_mid = region
-                .motion_id
-                .as_deref()
-                .is_some_and(|mid| self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC));
+            let matched_mid = region.motion_id.as_deref().is_some_and(|mid| {
+                self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC)
+            });
             if !matched_mid {
-                let _ = self.activate_pose_override_for_key("cheek_poke", INTERACTION_POSE_HOLD_SEC);
+                let _ =
+                    self.activate_pose_override_for_key("cheek_poke", INTERACTION_POSE_HOLD_SEC);
             }
             self.body_spring.inject_impulse(-1.4, -0.55);
             for (idx, app) in self.appendages.iter_mut().enumerate() {
@@ -3113,10 +3122,9 @@ impl StageActor for MicroMotionActor {
         {
             self.active_motion_timer = self.active_motion_timer.max(1.8);
             self.active_motion_name = Some("hairpin_butterfly".to_string());
-            let matched_mid = region
-                .motion_id
-                .as_deref()
-                .is_some_and(|mid| self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC));
+            let matched_mid = region.motion_id.as_deref().is_some_and(|mid| {
+                self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC)
+            });
             if !matched_mid {
                 let _ = self
                     .activate_pose_override_for_key("hairpin_butterfly", INTERACTION_POSE_HOLD_SEC);
@@ -3212,8 +3220,8 @@ mod tests {
     #[test]
     fn test_single_portrait_12x16_breathing_parallax_and_grounded_pin() {
         let png = make_synthetic_rgba_png(256, 512, [90, 160, 230, 255]);
-        let mut actor =
-            MicroMotionActor::from_single_portrait_png("abyssal-whale", &png).expect("create actor");
+        let mut actor = MicroMotionActor::from_single_portrait_png("abyssal-whale", &png)
+            .expect("create actor");
         assert_eq!(actor.kind(), ActorKind::SinglePortraitMicro);
         assert_eq!(actor.canvas_size(), [256, 512]);
         assert!(actor.estimated_vram_bytes() >= 256 * 512 * 4);
@@ -3373,7 +3381,8 @@ mod tests {
             "masterFile": "master_clean.png"
         }"#
         .as_bytes();
-        let mut m: MicroRigManifest = serde_json::from_slice(studio_json).expect("parse studio microrig.json");
+        let mut m: MicroRigManifest =
+            serde_json::from_slice(studio_json).expect("parse studio microrig.json");
         m.normalize_studio_compat("fallback-id");
         assert_eq!(m.id, "高定微动立绘测试");
         assert_eq!(m.canvas_width, 1536);
@@ -3388,17 +3397,18 @@ mod tests {
         let patch_png = make_synthetic_rgba_png(40, 24, [180, 140, 235, 255]);
         let hair_png = make_synthetic_rgba_png(60, 100, [90, 100, 180, 255]);
 
-        let make_roi = |id: &str, role: RoiPatchRole, img: &str, rect_px: [u32; 4], gaze: [f32; 2]| {
-            RoiPatchSpec {
-                id: id.to_string(),
-                role,
-                image: img.to_string(),
-                rect_px,
-                feather_uv: 0.06,
-                z_order: 0,
-                gaze_shift_px: gaze,
-            }
-        };
+        let make_roi =
+            |id: &str, role: RoiPatchRole, img: &str, rect_px: [u32; 4], gaze: [f32; 2]| {
+                RoiPatchSpec {
+                    id: id.to_string(),
+                    role,
+                    image: img.to_string(),
+                    rect_px,
+                    feather_uv: 0.06,
+                    z_order: 0,
+                    gaze_shift_px: gaze,
+                }
+            };
 
         let manifest = MicroRigManifest {
             schema_version: 2,
@@ -3412,13 +3422,55 @@ mod tests {
             breath_period_sec: 3.6,
             parallax_px: [10.0, 6.0],
             roi_patches: vec![
-                make_roi("sclera", RoiPatchRole::EyeSclera, "sclera.png", [110, 100, 80, 26], [0.0, 0.0]),
-                make_roi("iris_l", RoiPatchRole::EyeIrisL, "iris_l.png", [118, 104, 24, 20], [0.0, 0.0]),
-                make_roi("iris_r", RoiPatchRole::EyeIrisR, "iris_r.png", [158, 104, 24, 20], [8.0, 4.0]),
-                make_roi("eye_half", RoiPatchRole::EyeHalf, "eye_half.png", [110, 100, 80, 26], [0.0, 0.0]),
-                make_roi("eye_closed", RoiPatchRole::EyeClosed, "eye_closed.png", [110, 100, 80, 26], [0.0, 0.0]),
-                make_roi("eye_smile", RoiPatchRole::EyeSmile, "eye_smile.png", [110, 100, 80, 26], [0.0, 0.0]),
-                make_roi("blush", RoiPatchRole::CheekBlush, "blush.png", [105, 130, 90, 22], [0.0, 0.0]),
+                make_roi(
+                    "sclera",
+                    RoiPatchRole::EyeSclera,
+                    "sclera.png",
+                    [110, 100, 80, 26],
+                    [0.0, 0.0],
+                ),
+                make_roi(
+                    "iris_l",
+                    RoiPatchRole::EyeIrisL,
+                    "iris_l.png",
+                    [118, 104, 24, 20],
+                    [0.0, 0.0],
+                ),
+                make_roi(
+                    "iris_r",
+                    RoiPatchRole::EyeIrisR,
+                    "iris_r.png",
+                    [158, 104, 24, 20],
+                    [8.0, 4.0],
+                ),
+                make_roi(
+                    "eye_half",
+                    RoiPatchRole::EyeHalf,
+                    "eye_half.png",
+                    [110, 100, 80, 26],
+                    [0.0, 0.0],
+                ),
+                make_roi(
+                    "eye_closed",
+                    RoiPatchRole::EyeClosed,
+                    "eye_closed.png",
+                    [110, 100, 80, 26],
+                    [0.0, 0.0],
+                ),
+                make_roi(
+                    "eye_smile",
+                    RoiPatchRole::EyeSmile,
+                    "eye_smile.png",
+                    [110, 100, 80, 26],
+                    [0.0, 0.0],
+                ),
+                make_roi(
+                    "blush",
+                    RoiPatchRole::CheekBlush,
+                    "blush.png",
+                    [105, 130, 90, 22],
+                    [0.0, 0.0],
+                ),
             ],
             spring_appendages: vec![
                 SpringAppendageSpec {
@@ -3477,7 +3529,8 @@ mod tests {
         }
         blobs.insert("hair.png".to_string(), hair_png);
 
-        let mut actor = MicroMotionActor::from_manifest_and_blobs(manifest, blobs).expect("load v2");
+        let mut actor =
+            MicroMotionActor::from_manifest_and_blobs(manifest, blobs).expect("load v2");
         assert!(actor.capabilities().supports_blink);
 
         // 1. 虹膜追视位移：gaze=[1.0, 0.0] 时 EyeIrisL 默认向右偏移约 +6px，EyeIrisR 自定义向右偏移约 +8px
@@ -3508,25 +3561,45 @@ mod tests {
         let base_r = actor.sample_master_deformed_point(158.0, 104.0);
         let dx_l = iris_l.vertices_xyuv[0] - base_l[0];
         let dx_r = iris_r.vertices_xyuv[0] - base_r[0];
-        assert!(dx_l > 5.0 && dx_l <= 6.05, "default iris_l shift_x expected ~6.0, got {dx_l}");
-        assert!(dx_r > 6.8 && dx_r <= 8.05, "custom iris_r shift_x expected ~8.0, got {dx_r}");
+        assert!(
+            dx_l > 5.0 && dx_l <= 6.05,
+            "default iris_l shift_x expected ~6.0, got {dx_l}"
+        );
+        assert!(
+            dx_r > 6.8 && dx_r <= 8.05,
+            "custom iris_r shift_x expected ~8.0, got {dx_r}"
+        );
 
         // 2. 闭眼与笑眼零穿帮门禁：blink > 0.55 或 smile > 0.45 时虹膜不透明度必须严格为 0.0
         actor.blink_value = 0.62;
-        assert_eq!(actor.roi_layer_opacity(RoiPatchRole::EyeIrisL, Live2DAction::Idle), 0.0);
-        assert_eq!(actor.roi_layer_opacity(RoiPatchRole::EyeIrisR, Live2DAction::Idle), 0.0);
+        assert_eq!(
+            actor.roi_layer_opacity(RoiPatchRole::EyeIrisL, Live2DAction::Idle),
+            0.0
+        );
+        assert_eq!(
+            actor.roi_layer_opacity(RoiPatchRole::EyeIrisR, Live2DAction::Idle),
+            0.0
+        );
         assert!(
             actor.roi_layer_opacity(RoiPatchRole::EyeSclera, Live2DAction::Idle) < 0.40,
             "sclera should dim while blinking"
         );
         actor.blink_value = 0.0;
         actor.smile_smooth = 0.52;
-        assert_eq!(actor.roi_layer_opacity(RoiPatchRole::EyeIrisL, Live2DAction::Idle), 0.0);
-        assert_eq!(actor.roi_layer_opacity(RoiPatchRole::EyeIrisR, Live2DAction::Idle), 0.0);
+        assert_eq!(
+            actor.roi_layer_opacity(RoiPatchRole::EyeIrisL, Live2DAction::Idle),
+            0.0
+        );
+        assert_eq!(
+            actor.roi_layer_opacity(RoiPatchRole::EyeIrisR, Live2DAction::Idle),
+            0.0
+        );
         actor.smile_smooth = 0.0;
 
         // 3. 摸头 head_pat 注入 2.8s 红晕 + 2.6s 笑眼，并随 dt 平滑衰减
-        let hit_head = actor.hit_test_and_interact(0.48, 0.12).expect("hit head_pat");
+        let hit_head = actor
+            .hit_test_and_interact(0.48, 0.12)
+            .expect("hit head_pat");
         assert_eq!(hit_head.region_id, "head_pat");
         assert!((actor.pat_blush_timer() - 2.8).abs() < 1e-4);
         assert!((actor.pat_smile_timer() - 2.6).abs() < 1e-4);
@@ -3534,12 +3607,23 @@ mod tests {
             inp.frame_id = f;
             actor.step(&inp);
         }
-        assert!(actor.effective_blush() > 0.75, "head_pat must lift blush_smooth");
-        assert!(actor.effective_smile() > 0.75, "head_pat must lift smile_smooth");
-        assert!(actor.pat_blush_timer() < 2.6, "pat_blush_timer must decay with dt");
+        assert!(
+            actor.effective_blush() > 0.75,
+            "head_pat must lift blush_smooth"
+        );
+        assert!(
+            actor.effective_smile() > 0.75,
+            "head_pat must lift smile_smooth"
+        );
+        assert!(
+            actor.pat_blush_timer() < 2.6,
+            "pat_blush_timer must decay with dt"
+        );
 
         // 4. 戳脸 cheek_poke 注入 wink_timer = 1.4，点击晶蝶发饰 hairpin_butterfly 定向注入高频弹簧脉冲
-        let hit_cheek = actor.hit_test_and_interact(0.50, 0.28).expect("hit cheek_poke");
+        let hit_cheek = actor
+            .hit_test_and_interact(0.50, 0.28)
+            .expect("hit cheek_poke");
         assert_eq!(hit_cheek.region_id, "cheek_poke");
         assert!((actor.wink_timer() - 1.4).abs() < 1e-4);
         assert!(actor.pat_blush_timer() >= 2.0);
@@ -3549,7 +3633,9 @@ mod tests {
             app.spring.pos = [0.0, 0.0];
             app.spring.vel = [0.0, 0.0];
         }
-        let hit_pin = actor.hit_test_and_interact(0.75, 0.12).expect("hit hairpin_butterfly");
+        let hit_pin = actor
+            .hit_test_and_interact(0.75, 0.12)
+            .expect("hit hairpin_butterfly");
         assert_eq!(hit_pin.region_id, "hairpin_butterfly");
         let pin_vel = actor
             .appendages
@@ -3935,7 +4021,9 @@ mod tests {
         );
 
         // 4. 摸头互动触发临时 shy 姿势 (~2.8s)，计时结束后自动淡回 master
-        let hit = actor.hit_test_and_interact(0.48, 0.12).expect("hit head_pat");
+        let hit = actor
+            .hit_test_and_interact(0.48, 0.12)
+            .expect("hit head_pat");
         assert_eq!(hit.region_id, "head_pat");
         inp.speaking = false;
         inp.lip_energy = 0.0;
@@ -4085,11 +4173,7 @@ mod tests {
         assert!(pack_microrig_container(&bad_enter, &blobs).is_err());
 
         let mut bad_exit = manifest.clone();
-        bad_exit.pose_variants[0]
-            .exit_clip
-            .as_mut()
-            .unwrap()
-            .frames[0] = "C:/abs.png".to_string();
+        bad_exit.pose_variants[0].exit_clip.as_mut().unwrap().frames[0] = "C:/abs.png".to_string();
         assert!(pack_microrig_container(&bad_exit, &blobs).is_err());
     }
 
@@ -4260,7 +4344,10 @@ mod tests {
             }
         }
         assert!(saw_start_seam, "first 2 frames should feather from master");
-        assert!(saw_mid_full, "middle frames should draw clip at opacity 1.0");
+        assert!(
+            saw_mid_full,
+            "middle frames should draw clip at opacity 1.0"
+        );
         assert!(saw_end_seam, "last 2 frames should feather into happy pose");
         assert_eq!(enter_indices.first().copied(), Some(0));
         assert_eq!(enter_indices.last().copied(), Some(7));
@@ -4301,7 +4388,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_exit_happy, "chained transition must play exit(happy) first");
+        assert!(
+            saw_exit_happy,
+            "chained transition must play exit(happy) first"
+        );
         assert!(
             saw_enter_think,
             "chained transition must seamlessly start enter(think) immediately after exit(happy)"
@@ -4448,7 +4538,10 @@ mod tests {
             frame_id += 1;
             actor.step(&inp);
             if let Some(clip) = actor.active_clip.as_ref() {
-                assert!(clip.reversed, "exit fallback must play enter_clip in reverse");
+                assert!(
+                    clip.reversed,
+                    "exit fallback must play enter_clip in reverse"
+                );
                 assert!(!clip.is_exit);
                 assert!(actor.master_weight().abs() < 1e-5);
                 let idx = actor.active_clip_frame_index().unwrap();

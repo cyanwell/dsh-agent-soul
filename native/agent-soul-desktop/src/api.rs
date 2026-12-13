@@ -1,42 +1,42 @@
 use crate::config::validate_target_url;
 use crate::models::{
-    AnswerQuestionResponse, AurabotActionResponse, AurabotStatusResponse, AutonomyResponse,
-    AvatarsListResponse,
-    CleanupResponse, ConfigSaveResponse, ConfigViewResponse, DiagnoseResponse, DiaryDocResponse,
-    DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
-    EchoDoctorResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse, EchoSearchResponse,
-    EchoSentinelResponse, EventsResponse, FederationDeliverResponse, FederationMessagesResponse,
-    FederationPeersResponse, FederationSendRequest, FederationWorkspacesResponse,
-    GenericActionResponse, GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse,
-    HarnessCompactResponse, HarnessStatusResponse, HarnessSteerResponse, HarnessesResponse,
+    AnswerQuestionResponse, ArtifactDetailResponse, ArtifactListResponse, ArtifactReviewResponse,
+    AurabotActionResponse, AurabotStatusResponse, AutonomyResponse, AvatarsListResponse,
+    CleanupResponse, CognitiveFeedbackResponse, CognitiveOverviewResponse, CognitiveQueryResponse,
+    CognitiveTimelineResponse, CommitteeGraphResponse, CommitteeOverviewResponse,
+    ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse, ContextVitalsResponse,
+    CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
+    DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
+    DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, DiagnoseResponse,
+    DiaryDocResponse, DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse,
+    EchoAuthorityViewResponse, EchoDoctorResponse, EchoEmbedderActionResponse,
+    EchoEmbedderStatusResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse,
+    EchoSearchResponse, EchoSentinelResponse, EchoV31HygienePurifyResponse,
+    EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse, EchoV31OverviewResponse,
+    EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse, EventsResponse,
+    FederationDeliverResponse, FederationMessagesResponse, FederationPeersResponse,
+    FederationSendRequest, FederationWorkspacesResponse, GenericActionResponse,
+    GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse, HarnessCompactResponse,
+    HarnessPresetsResponse, HarnessStatusResponse, HarnessSteerResponse, HarnessesResponse,
     HealthResponse, HmmActionResponse, HmmCandidateDecideResponse, HmmCandidatesResponse,
     HmmObserveResponse, HmmStateResponse, HuanqiAutoResponse, HuanqiInterveneResponse,
     HuanqiPanelResponse, IndexSyncStatusResponse, IndexSyncTriggerResponse, LedgerAppendRequest,
     LedgerAppendResponse, LedgerListResponse, LedgerStatsResponse, LedgerTraceResponse,
-    LlmModelsResponse, LlmProvidersResponse, McpHubActionResponse, McpHubStatusResponse,
-    OrgansResponse, OutboxResponse, PairingCodeResponse, PairingRevokeResponse,
-    PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse, PromptPreviewResponse,
-    QqConnectResponse, QqProbeResponse, QuestionsResponse, SearchResponse,
-    SelectableModelsResponse, SessionCreateResponse, SessionEngineSnapshot, SessionFramesResponse,
+    Live2dPetConfigResponse, LlmModelsResponse, LlmProvidersResponse, McpHubActionResponse,
+    McpHubStatusResponse, MicroRigValidateResponse, OrgansResponse, OutboxResponse,
+    PairingCodeResponse, PairingRevokeResponse, PairingStatusResponse, PluginSnapshotsResponse,
+    PluginsViewResponse, PresenceStatusResponse, PromptPreviewResponse, QqConnectResponse,
+    QqProbeResponse, QuestionsResponse, SearchResponse, SelectableModelsResponse,
+    SessionCreateResponse, SessionEngineSnapshot, SessionFramesResponse, SessionPresetResponse,
     SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse, SetupCompleteResponse,
     SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
-    StorageMaintainResponse, TieredStorageHealthResponse, TurnRequest, TurnStreamEvent,
-    VitalsResponse, WakerDecideRequest, WakerDecideResponse, WakerResponse,
-    CommitteeGraphResponse, CommitteeOverviewResponse, CoreRestartResponse, DejaVuActionResponse,
-    DejaVuCardsResponse, DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse,
-    DejaVuEventsResponse, DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse,
-    ArtifactDetailResponse, ArtifactListResponse, ArtifactReviewResponse,
-    CognitiveFeedbackResponse, CognitiveOverviewResponse, CognitiveQueryResponse,
-    CognitiveTimelineResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
+    StorageMaintainResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
     TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
     ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeDeleteResponse, ThemeImportResponse,
     ThemeOverridesRemoteDto, ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse,
-    ToolOutputResponse, UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus,
-    ContextHuanqiResponse, ContextVitalsResponse, MicroRigValidateResponse,
-    EchoV31HygienePurifyResponse, EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse,
-    EchoV31OverviewResponse, EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse,
-    EchoEmbedderActionResponse, EchoEmbedderStatusResponse,
-    HarnessPresetsResponse, Live2dPetConfigResponse, PresenceStatusResponse, SessionPresetResponse,
+    TieredStorageHealthResponse, ToolOutputResponse, TurnRequest, TurnStreamEvent,
+    UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus, VitalsResponse,
+    WakerDecideRequest, WakerDecideResponse, WakerResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -364,6 +364,10 @@ pub enum ApiEvent {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum ApiExtEvent {
+    DevEcosystem {
+        key: String,
+        result: Result<Value, String>,
+    },
     // ── 1. 真 SSE 流式对话 / 会话 / Harness Steer & Abort / Prompt ──
     TurnStream(TurnStreamEvent),
     TurnStreamSession {
@@ -775,6 +779,39 @@ impl ApiHub {
         })
     }
 
+    /// 开发者生态请求统一通过 Core loopback，并由现有 HTTP 层注入 X-Soul-Token。
+    pub fn dev_ecosystem_request(
+        &self,
+        key: String,
+        method: Method,
+        path: String,
+        payload: Option<Value>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = payload.map(|value| serde_json::to_vec(&value).unwrap_or_default());
+            let result =
+                request_json_lenient::<Value>(&cfg, method, &path, body, Duration::from_secs(12))
+                    .await;
+            send_ext(&tx, &repaint, ApiExtEvent::DevEcosystem { key, result });
+        });
+    }
+
+    pub fn fetch_dev_ecosystem(&self, key: &str, path: &str) {
+        self.dev_ecosystem_request(key.to_string(), Method::GET, path.to_string(), None);
+    }
+
+    pub fn post_dev_ecosystem(&self, key: &str, path: &str, payload: Value) {
+        self.dev_ecosystem_request(
+            key.to_string(),
+            Method::POST,
+            path.to_string(),
+            Some(payload),
+        );
+    }
+
     /// 绑定 egui 上下文以在每个 SSE Token 与异步响应到达时即时触发 60FPS 重绘。
     #[allow(dead_code)]
     pub fn attach_egui_ctx(&self, ctx: egui::Context) {
@@ -796,10 +833,15 @@ impl ApiHub {
     pub fn probe_health_blocking(&self, timeout_ms: u64) -> Option<HealthResponse> {
         let cfg = Arc::clone(&self.cfg);
         self.rt.block_on(async move {
-            let (status, body) =
-                http_request(&cfg, Method::GET, "/api/health", None, Duration::from_millis(timeout_ms))
-                    .await
-                    .ok()?;
+            let (status, body) = http_request(
+                &cfg,
+                Method::GET,
+                "/api/health",
+                None,
+                Duration::from_millis(timeout_ms),
+            )
+            .await
+            .ok()?;
             if !status.is_success() {
                 return None;
             }
@@ -892,7 +934,8 @@ impl ApiHub {
                 .append_pair("limit", &limit.clamp(1, 50).to_string())
                 .finish();
             let ep = format!("/api/echo/search?{encoded}");
-            let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(10)).await
+            let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(10))
+                .await
             {
                 Ok((status, body)) => match serde_json::from_slice::<EchoSearchResponse>(&body) {
                     Ok(parsed) => {
@@ -1021,13 +1064,12 @@ impl ApiHub {
                         match serde_json::from_slice::<SearchResponse>(&body) {
                             Ok(mut parsed) => {
                                 if parsed.engine.is_none() {
-                                    parsed.engine = Some(
-                                        if ep.contains("sessions") || ep.contains("kernel") {
+                                    parsed.engine =
+                                        Some(if ep.contains("sessions") || ep.contains("kernel") {
                                             "rust-2gram".to_string()
                                         } else {
                                             "session-frames".to_string()
-                                        },
-                                    );
+                                        });
                                 }
                                 final_res = Some(parsed);
                                 break;
@@ -1278,7 +1320,8 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let payload = serde_json::to_vec(&json!({ "sessionId": session_id })).unwrap_or_default();
+            let payload =
+                serde_json::to_vec(&json!({ "sessionId": session_id })).unwrap_or_default();
             let res = match http_request(
                 &cfg,
                 Method::POST,
@@ -1341,8 +1384,13 @@ impl ApiHub {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let payload = serde_json::to_vec(&json!({ "reason": reason })).unwrap_or_default();
-            match post_json_value(&cfg, "/api/plugins/snapshots", payload, Duration::from_secs(5))
-                .await
+            match post_json_value(
+                &cfg,
+                "/api/plugins/snapshots",
+                payload,
+                Duration::from_secs(5),
+            )
+            .await
             {
                 Ok(v) => {
                     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -1403,10 +1451,7 @@ impl ApiHub {
                             .unwrap_or("插件操作失败")
                             .to_string()
                     };
-                    let _ = tx.send(ApiEvent::PluginAction {
-                        ok,
-                        message: msg,
-                    });
+                    let _ = tx.send(ApiEvent::PluginAction { ok, message: msg });
                 }
                 Err(e) => {
                     let _ = tx.send(ApiEvent::PluginAction {
@@ -1422,7 +1467,8 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({ "snapshotId": snapshot_id })).unwrap_or_default();
+            let body =
+                serde_json::to_vec(&json!({ "snapshotId": snapshot_id })).unwrap_or_default();
             match post_json_value(&cfg, "/api/plugins/rollback", body, Duration::from_secs(8)).await
             {
                 Ok(v) => {
@@ -1435,10 +1481,7 @@ impl ApiHub {
                             .unwrap_or("回滚快照失败")
                             .to_string()
                     };
-                    let _ = tx.send(ApiEvent::PluginAction {
-                        ok,
-                        message: msg,
-                    });
+                    let _ = tx.send(ApiEvent::PluginAction { ok, message: msg });
                 }
                 Err(e) => {
                     let _ = tx.send(ApiEvent::PluginAction {
@@ -1454,9 +1497,12 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res =
-                get_json::<HarnessStatusResponse>(&cfg, "/api/harness/status", Duration::from_secs(4))
-                    .await;
+            let res = get_json::<HarnessStatusResponse>(
+                &cfg,
+                "/api/harness/status",
+                Duration::from_secs(4),
+            )
+            .await;
             let _ = tx.send(ApiEvent::HarnessStatus(res));
         });
     }
@@ -1496,7 +1542,9 @@ impl ApiHub {
                     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                     let msg = if ok {
                         match action.as_str() {
-                            "start" => format!("Rust DSH Turbo 反代已启动 (127.0.0.1:{listen_port})"),
+                            "start" => {
+                                format!("Rust DSH Turbo 反代已启动 (127.0.0.1:{listen_port})")
+                            }
                             "stop" => "Rust DSH Turbo 反代已停止".to_string(),
                             "purge" => "DSH Turbo 静态 LRU 缓存已清空".to_string(),
                             _ => format!("DSH Turbo {action} 完成"),
@@ -1507,10 +1555,7 @@ impl ApiHub {
                             .unwrap_or("DSH Turbo 操作失败")
                             .to_string()
                     };
-                    let _ = tx.send(ApiEvent::DshTurboAction {
-                        ok,
-                        message: msg,
-                    });
+                    let _ = tx.send(ApiEvent::DshTurboAction { ok, message: msg });
                 }
                 Err(e) => {
                     let _ = tx.send(ApiEvent::DshTurboAction {
@@ -1576,7 +1621,10 @@ impl ApiHub {
                         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
                         let summary = if let Some(dsh) = v.pointer("/results/dsh") {
-                            let state = dsh.get("state").and_then(|x| x.as_str()).unwrap_or("unknown");
+                            let state = dsh
+                                .get("state")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("unknown");
                             let ms = dsh
                                 .get("latencyMs")
                                 .and_then(|x| x.as_u64())
@@ -1639,7 +1687,8 @@ impl ApiHub {
                 .append_pair("limit", "30")
                 .finish();
             let path = format!("/api/federation/inbox?{qs}");
-            let res = get_json::<FederationMessagesResponse>(&cfg, &path, Duration::from_secs(4)).await;
+            let res =
+                get_json::<FederationMessagesResponse>(&cfg, &path, Duration::from_secs(4)).await;
             let _ = tx.send(ApiEvent::FederationInbox { peer, result: res });
         });
     }
@@ -1678,7 +1727,8 @@ impl ApiHub {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let body = serde_json::to_vec(&req).unwrap_or_default();
-            match post_json_value(&cfg, "/api/federation/send", body, Duration::from_secs(5)).await {
+            match post_json_value(&cfg, "/api/federation/send", body, Duration::from_secs(5)).await
+            {
                 Ok(v) => {
                     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                     let msg = if ok {
@@ -1797,8 +1847,9 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res = get_json::<SessionsListResponse>(&cfg, "/api/sessions", Duration::from_secs(6))
-                .await;
+            let res =
+                get_json::<SessionsListResponse>(&cfg, "/api/sessions", Duration::from_secs(6))
+                    .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::Sessions(res));
         });
     }
@@ -2108,10 +2159,12 @@ impl ApiHub {
                 format!("/api/session/{}/frames", encode_segment(&session_id))
             } else {
                 let tail = limit.clamp(1, 2000);
-                format!("/api/session/{}/frames?tail={tail}", encode_segment(&session_id))
+                format!(
+                    "/api/session/{}/frames?tail={tail}",
+                    encode_segment(&session_id)
+                )
             };
-            let res =
-                get_json::<SessionFramesResponse>(&cfg, &ep, Duration::from_secs(10)).await;
+            let res = get_json::<SessionFramesResponse>(&cfg, &ep, Duration::from_secs(10)).await;
             send_ext(
                 &tx_ext,
                 &repaint,
@@ -2160,8 +2213,7 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res =
-                get_json::<EventsResponse>(&cfg, "/api/events", Duration::from_secs(5)).await;
+            let res = get_json::<EventsResponse>(&cfg, "/api/events", Duration::from_secs(5)).await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::Events(res));
         });
     }
@@ -2173,8 +2225,7 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res =
-                get_json::<OutboxResponse>(&cfg, "/api/outbox", Duration::from_secs(5)).await;
+            let res = get_json::<OutboxResponse>(&cfg, "/api/outbox", Duration::from_secs(5)).await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::Outbox(res));
         });
     }
@@ -2427,7 +2478,10 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         let mut obj = serde_json::Map::new();
-        if let Some(qq) = target_qq.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if let Some(qq) = target_qq
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("targetQq".to_string(), Value::String(qq.clone()));
             obj.insert("userId".to_string(), Value::String(qq));
         }
@@ -2934,14 +2988,9 @@ impl ApiHub {
             } else {
                 "/api/themes/store"
             };
-            let res = request_json_lenient::<Value>(
-                &cfg,
-                Method::GET,
-                ep,
-                None,
-                Duration::from_secs(20),
-            )
-            .await;
+            let res =
+                request_json_lenient::<Value>(&cfg, Method::GET, ep, None, Duration::from_secs(20))
+                    .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeStoreCatalog(res));
         });
     }
@@ -3061,7 +3110,10 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
-        let ep = format!("/api/p/always-on-intent/{}", subpath.trim_start_matches('/'));
+        let ep = format!(
+            "/api/p/always-on-intent/{}",
+            subpath.trim_start_matches('/')
+        );
         self.rt.spawn(async move {
             let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<Value>(
@@ -3382,7 +3434,11 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let ep = if force { "/api/echo?force=1" } else { "/api/echo" };
+            let ep = if force {
+                "/api/echo?force=1"
+            } else {
+                "/api/echo"
+            };
             let res = request_json_lenient::<EchoDoctorResponse>(
                 &cfg,
                 Method::GET,
@@ -3452,7 +3508,11 @@ impl ApiHub {
                 Duration::from_secs(6),
             )
             .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::DiaryDoc { name, result: res });
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::DiaryDoc { name, result: res },
+            );
         });
     }
 
@@ -3465,8 +3525,7 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res =
-                get_json::<VitalsResponse>(&cfg, "/api/vitals", Duration::from_secs(4)).await;
+            let res = get_json::<VitalsResponse>(&cfg, "/api/vitals", Duration::from_secs(4)).await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::Vitals(res));
         });
     }
@@ -3478,8 +3537,7 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res =
-                get_json::<OrgansResponse>(&cfg, "/api/organs", Duration::from_secs(6)).await;
+            let res = get_json::<OrgansResponse>(&cfg, "/api/organs", Duration::from_secs(6)).await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::Organs(res));
         });
     }
@@ -3946,7 +4004,11 @@ impl ApiHub {
                 Duration::from_secs(8),
             )
             .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::FederationWorkspaceSaved(res));
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::FederationWorkspaceSaved(res),
+            );
         });
     }
 
@@ -4388,12 +4450,7 @@ impl ApiHub {
 
     /// 校验并导入/预演还原 Soul Ark 迁徙包（`POST /api/ark/import`）。
     #[allow(dead_code)]
-    pub fn import_soul_ark(
-        &self,
-        ark_path: String,
-        target_dir: Option<String>,
-        dry_run: bool,
-    ) {
+    pub fn import_soul_ark(&self, ark_path: String, target_dir: Option<String>, dry_run: bool) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -4748,12 +4805,7 @@ impl ApiHub {
 
     /// 对产物提交审批/评论决定（`POST /api/artifacts/:id/review`，如 `"proceed"` / `"comment"` / `"reject"`）。
     #[allow(dead_code)]
-    pub fn review_artifact(
-        &self,
-        artifact_id: String,
-        decision: String,
-        comment: Option<String>,
-    ) {
+    pub fn review_artifact(&self, artifact_id: String, decision: String, comment: Option<String>) {
         let comments = comment
             .as_deref()
             .map(str::trim)
@@ -4783,8 +4835,8 @@ impl ApiHub {
             if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
                 payload.insert("sessionId".into(), json!(sid.trim()));
             }
-            let body = serde_json::to_vec(&Value::Object(payload))
-                .unwrap_or_else(|_| b"{}".to_vec());
+            let body =
+                serde_json::to_vec(&Value::Object(payload)).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<ArtifactReviewResponse>(
                 &cfg,
                 Method::POST,
@@ -4986,7 +5038,11 @@ impl ApiHub {
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
             let mut final_res: Option<Result<CoreRestartResponse, String>> = None;
-            for path in ["/api/system/restart-core", "/api/core/restart", "/api/restart"] {
+            for path in [
+                "/api/system/restart-core",
+                "/api/core/restart",
+                "/api/restart",
+            ] {
                 match http_request(
                     &cfg,
                     Method::POST,
@@ -5142,13 +5198,7 @@ impl ApiHub {
     }
 
     /// 安全终止指定团队或分身（`POST /api/team/instances/:kind/:id/kill`）。
-    pub fn kill_team_instance(
-        &self,
-        kind: String,
-        id: String,
-        target: Option<String>,
-        all: bool,
-    ) {
+    pub fn kill_team_instance(&self, kind: String, id: String, target: Option<String>, all: bool) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -5212,12 +5262,7 @@ impl ApiHub {
     }
 
     /// 融合 HMM 上下文加权的既视感即时检索（`POST /api/cognitive/query`）。
-    pub fn query_cognitive(
-        &self,
-        text: String,
-        session_id: Option<String>,
-        top_k: Option<usize>,
-    ) {
+    pub fn query_cognitive(&self, text: String, session_id: Option<String>, top_k: Option<usize>) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -5658,7 +5703,11 @@ impl ApiHub {
                 Duration::from_secs(10),
             )
             .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeDeleted { id, result: res });
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeDeleted { id, result: res },
+            );
         });
     }
 
@@ -5669,10 +5718,38 @@ impl ApiHub {
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let st = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/status", None, Duration::from_secs(6)).await;
-            let tr = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/traces?limit=20", None, Duration::from_secs(6)).await;
-            let fit = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/fitness?limit=30", None, Duration::from_secs(6)).await;
-            let dar = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/darwin/status", None, Duration::from_secs(6)).await;
+            let st = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                "/api/echo/kernel/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let tr = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                "/api/echo/kernel/traces?limit=20",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let fit = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                "/api/echo/kernel/fitness?limit=30",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let dar = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                "/api/echo/darwin/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
             let bundle = match (st, tr, fit, dar) {
                 (Ok(s), t, f, d) => Ok(json!({
                     "status": s,
@@ -5817,8 +5894,8 @@ impl ApiHub {
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({ "all": true }))
-                .unwrap_or_else(|_| b"{}".to_vec());
+            let body =
+                serde_json::to_vec(&json!({ "all": true })).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<EchoV31HygieneRestoreResponse>(
                 &cfg,
                 Method::POST,
@@ -5868,8 +5945,8 @@ impl ApiHub {
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({ "topic": topic }))
-                .unwrap_or_else(|_| b"{}".to_vec());
+            let body =
+                serde_json::to_vec(&json!({ "topic": topic })).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<EchoV31ResolveBlindspotResponse>(
                 &cfg,
                 Method::POST,
@@ -6064,8 +6141,8 @@ impl ApiHub {
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({ "tier": tier }))
-                .unwrap_or_else(|_| b"{}".to_vec());
+            let body =
+                serde_json::to_vec(&json!({ "tier": tier })).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<RerankerActionResponse>(
                 &cfg,
                 Method::POST,
@@ -6322,7 +6399,12 @@ async fn run_turn_sse_stream(
     {
         payload_obj.insert("provider".into(), json!(p));
     }
-    if let Some(m) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(m) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         payload_obj.insert("model".into(), json!(m));
     }
     if let Some(eff) = req
@@ -6405,10 +6487,11 @@ async fn run_turn_sse_stream(
 
     let status = resp.status();
     if !status.is_success() {
-        let err_bytes = match tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect()).await {
-            Ok(Ok(col)) => col.to_bytes().to_vec(),
-            _ => Vec::new(),
-        };
+        let err_bytes =
+            match tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect()).await {
+                Ok(Ok(col)) => col.to_bytes().to_vec(),
+                _ => Vec::new(),
+            };
         emit_fail(extract_error_text(status, &err_bytes));
         return;
     }
@@ -6552,7 +6635,8 @@ async fn get_json<T: serde::de::DeserializeOwned>(
     if !status.is_success() {
         return Err(extract_error_text(status, &body));
     }
-    serde_json::from_slice::<T>(&body).map_err(|e| format!("JSON 反序列化失败 ({path_and_query}): {e}"))
+    serde_json::from_slice::<T>(&body)
+        .map_err(|e| format!("JSON 反序列化失败 ({path_and_query}): {e}"))
 }
 
 async fn post_json_value(
@@ -6602,10 +6686,7 @@ fn take_pooled_conn(addr: &str) -> Option<hyper::client::conn::http1::SendReques
     Some(pool.swap_remove(idx).sender)
 }
 
-fn return_pooled_conn(
-    addr: String,
-    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-) {
+fn return_pooled_conn(addr: String, sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>) {
     if sender.is_closed() {
         return;
     }
@@ -6627,7 +6708,12 @@ async fn dial_loopback_http1(
 ) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
     let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_addr))
         .await
-        .map_err(|_| format!("连接 {connect_addr} 超时 ({}ms)", connect_timeout.as_millis()))?
+        .map_err(|_| {
+            format!(
+                "连接 {connect_addr} 超时 ({}ms)",
+                connect_timeout.as_millis()
+            )
+        })?
         .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
     let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
@@ -6861,10 +6947,7 @@ mod v160_api_tests {
         );
         assert!(matches!(
             events[6],
-            TurnStreamEvent::End {
-                steps: Some(1),
-                ..
-            }
+            TurnStreamEvent::End { steps: Some(1), .. }
         ));
     }
 
@@ -7204,10 +7287,22 @@ mod v160_api_tests {
                 req_str.starts_with("POST /api/turn HTTP/1.1"),
                 "unexpected request: {req_str}"
             );
-            assert!(req_str.contains("\"sessionId\":\"s_v20_sse\""), "req={req_str}");
-            assert!(req_str.contains("\"provider\":\"anthropic\""), "req={req_str}");
-            assert!(req_str.contains("\"model\":\"claude-sonnet-4-5\""), "req={req_str}");
-            assert!(req_str.contains("\"reasoningEffort\":\"high\""), "req={req_str}");
+            assert!(
+                req_str.contains("\"sessionId\":\"s_v20_sse\""),
+                "req={req_str}"
+            );
+            assert!(
+                req_str.contains("\"provider\":\"anthropic\""),
+                "req={req_str}"
+            );
+            assert!(
+                req_str.contains("\"model\":\"claude-sonnet-4-5\""),
+                "req={req_str}"
+            );
+            assert!(
+                req_str.contains("\"reasoningEffort\":\"high\""),
+                "req={req_str}"
+            );
 
             let head = concat!(
                 "HTTP/1.1 200 OK\r\n",
@@ -7279,7 +7374,10 @@ mod v160_api_tests {
                 assert_eq!(snap.input_tokens, Some(5000));
                 assert_eq!(snap.output_tokens, Some(140));
                 assert_eq!(snap.cache_hit_ratio, Some(0.97));
-                assert_eq!(snap.six_slot_breakdown.as_ref().unwrap().total_tokens(), 5000);
+                assert_eq!(
+                    snap.six_slot_breakdown.as_ref().unwrap().total_tokens(),
+                    5000
+                );
             }
             other => panic!("expected CacheTelemetry at index 1, got {other:?}"),
         }
@@ -7535,13 +7633,15 @@ mod v160_api_tests {
         assert!(p_custom.get("downloadUrl").is_none());
 
         // 2) https:// 真实白名单外链：允许作为 downloadUrl 发送，默认 assetKey 回退 wallpapers4k
-        let https_url = "https://github.com/cyanwell/dsh-agent-soul/releases/download/v2.6/pack.zip";
+        let https_url =
+            "https://github.com/cyanwell/dsh-agent-soul/releases/download/v2.6/pack.zip";
         let p_https = build_theme_external_asset_payload("custom-aurora", https_url);
         assert_eq!(p_https.get("assetKey"), Some(&json!("wallpapers4k")));
         assert_eq!(p_https.get("downloadUrl"), Some(&json!(https_url)));
 
         // 3) 非 https 协议或空串：不发送 downloadUrl
-        let p_http = build_theme_external_asset_payload("custom-aurora", "http://example.com/a.zip");
+        let p_http =
+            build_theme_external_asset_payload("custom-aurora", "http://example.com/a.zip");
         assert_eq!(p_http.get("assetKey"), Some(&json!("wallpapers4k")));
         assert!(p_http.get("downloadUrl").is_none());
 
@@ -7578,7 +7678,9 @@ mod v160_api_tests {
             for _ in 0..4 {
                 let (mut sock, _) = listener.accept().unwrap();
                 let req = read_http_request_blocking(&mut sock);
-                let (status_line, body) = if req.starts_with("GET /api/echo/reranker/status?refresh=1 ") {
+                let (status_line, body) = if req
+                    .starts_with("GET /api/echo/reranker/status?refresh=1 ")
+                {
                     (
                         "HTTP/1.1 200 OK",
                         r#"{"ok":true,"hardware":{"platform":"win32","arch":"x64","cpuCores":16,"totalRamGb":32,"hasDiscreteGpu":true,"gpuName":"RTX 4060","gpuVramMb":8192,"gpuVendor":"nvidia","probeSource":"nvidia-smi","summary":"16 核 CPU · 32 GB 内存 · 8 GB 独显","detectedAt":"2026-12-10T00:00:00Z"},"recommendation":{"recommendedTier":"v2-m3","tier":"v2-m3","modelId":"BAAI/bge-reranker-v2-m3","executionMode":"gpu-with-cpu-fallback","headline":"推荐安装最强精排档","reason":"配有 8 GB 独显，推荐 v2-m3","summary":"16 核 CPU"},"tiers":[{"tier":"v2-m3","modelId":"BAAI/bge-reranker-v2-m3","displayName":"最强精排 · bge-reranker-v2-m3","shortName":"bge-reranker-v2-m3 (ONNX INT8)","approxSizeMb":550,"latencyHint":"GPU 15-35 ms","recommendedFor":"4 GB+ 独显","strengths":"多语长文本最强","recommended":true,"installed":false,"installedBytes":0,"missingFiles":["model_quantized.onnx"],"installedAt":null},{"tier":"off","modelId":null,"displayName":"暂不安装","shortName":"纯 P0","approxSizeMb":0,"latencyHint":"< 30 ms","recommendedFor":"内存 < 8 GB","strengths":"零下载","recommended":false,"installed":true,"installedBytes":0,"missingFiles":[],"installedAt":null}],"installedTiers":[],"activeInstalledTier":"off","download":{"state":"idle","activeTier":null,"useMirror":true,"currentFile":null,"filesCompleted":0,"filesTotal":0,"bytesDownloaded":0,"bytesTotal":0,"pct":0,"startedAt":null,"finishedAt":null,"error":null},"mirrorDefault":true,"ms":9}"#,
@@ -7586,7 +7688,10 @@ mod v160_api_tests {
                 } else if req.starts_with("POST /api/echo/reranker/install ") {
                     assert!(req.contains("\"tier\":\"v2-m3\""), "req={req}");
                     assert!(req.contains("\"useMirror\":true"), "req={req}");
-                    assert!(!req.contains("\"url\""), "must not send url override: {req}");
+                    assert!(
+                        !req.contains("\"url\""),
+                        "must not send url override: {req}"
+                    );
                     (
                         "HTTP/1.1 202 Accepted",
                         r#"{"ok":true,"accepted":true,"tier":"v2-m3","useMirror":true,"download":{"state":"downloading","activeTier":"v2-m3","useMirror":true,"currentFile":"model_quantized.onnx","filesCompleted":0,"filesTotal":3,"bytesDownloaded":1048576,"bytesTotal":576716800,"pct":1,"startedAt":"2026-12-10T00:00:01Z","finishedAt":null,"error":null},"ms":4}"#,

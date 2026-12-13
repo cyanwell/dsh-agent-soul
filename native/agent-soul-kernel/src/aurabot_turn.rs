@@ -40,7 +40,7 @@ use agent_soul_aurabot::media::{
 use agent_soul_aurabot::onebot::{now_millis, GroupMemberInfo, OneBotClient, OneBotSegment};
 use agent_soul_aurabot::persona::{render_rules_text, RulesKind};
 use agent_soul_aurabot::presence_bridge::{
-    derive_presence_channel_id, is_allowed_outbox_action, CoreOutboxEnvelope,
+    derive_presence_channel_id, is_allowed_outbox_action, CoreOutboxEnvelope, PresenceLeaseState,
 };
 #[cfg(test)]
 use agent_soul_aurabot::storage::PersistedOutboxRow;
@@ -70,10 +70,19 @@ const GROUP_MEMBER_CACHE_TTL_MS: u64 = 120_000;
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum OutboundDeliveryResult {
     DryRun,
-    Queued { queue_id: String },
-    Sent { message_id: Option<i64> },
-    Unconfirmed { reason: String },
-    Failed { reason: String },
+    Queued {
+        queue_id: String,
+    },
+    Sent {
+        message_id: Option<i64>,
+        external_message_id: Option<String>,
+    },
+    Unconfirmed {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl OutboundDeliveryResult {
@@ -85,7 +94,7 @@ impl OutboundDeliveryResult {
     #[allow(dead_code)]
     pub fn message_id(&self) -> Option<i64> {
         match self {
-            Self::Sent { message_id } => *message_id,
+            Self::Sent { message_id, .. } => *message_id,
             _ => None,
         }
     }
@@ -102,12 +111,7 @@ fn should_route_via_core_outbox(cfg: &AurabotConfig) -> bool {
     }
     #[cfg(test)]
     {
-        if cfg
-            .extra
-            .get("presenceCoreOutbox")
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
+        if cfg.extra.get("presenceCoreOutbox").and_then(Value::as_bool) == Some(true) {
             return true;
         }
         if matches!(
@@ -131,7 +135,13 @@ fn ensure_core_outbox_url_or_block(
     context: &str,
 ) -> Result<String, OutboundDeliveryResult> {
     let trimmed = core_url.trim();
-    if trimmed.is_empty() || parse_loopback_http_url(&format!("{}/api/presence/outbox/dispatch", trimmed.trim_end_matches('/'))).is_err() {
+    if trimmed.is_empty()
+        || parse_loopback_http_url(&format!(
+            "{}/api/presence/outbox/dispatch",
+            trimmed.trim_end_matches('/')
+        ))
+        .is_err()
+    {
         runtime.api_state.log_event(
             "warn",
             "outbox",
@@ -147,19 +157,38 @@ fn ensure_core_outbox_url_or_block(
 }
 
 async fn post_core_outbox_envelope(
+    runtime: &AurabotRuntimeState,
     core_base_url: &str,
     soul_token: Option<&str>,
     envelope: &CoreOutboxEnvelope,
+) -> OutboundDeliveryResult {
+    post_core_outbox_envelope_attempt(runtime, core_base_url, soul_token, envelope, false).await
+}
+
+async fn post_core_outbox_envelope_attempt(
+    runtime: &AurabotRuntimeState,
+    core_base_url: &str,
+    soul_token: Option<&str>,
+    envelope: &CoreOutboxEnvelope,
+    recovery_used: bool,
 ) -> OutboundDeliveryResult {
     let base = core_base_url.trim().trim_end_matches('/');
     let endpoint = format!("{base}/api/presence/outbox/dispatch");
     let parsed = match parse_loopback_http_url(&endpoint) {
         Ok(p) => p,
-        Err(e) => return OutboundDeliveryResult::Failed { reason: format!("core_url_invalid:{e}") },
+        Err(e) => {
+            return OutboundDeliveryResult::Failed {
+                reason: format!("core_url_invalid:{e}"),
+            }
+        }
     };
     let body_bytes = match serde_json::to_vec(envelope) {
         Ok(b) => b,
-        Err(e) => return OutboundDeliveryResult::Failed { reason: format!("envelope_serialize_err:{e}") },
+        Err(e) => {
+            return OutboundDeliveryResult::Failed {
+                reason: format!("envelope_serialize_err:{e}"),
+            }
+        }
     };
     let mut req_builder = http::Request::builder()
         .method(Method::POST)
@@ -175,18 +204,30 @@ async fn post_core_outbox_envelope(
     }
     let req = match req_builder.body(Full::new(Bytes::from(body_bytes))) {
         Ok(r) => r,
-        Err(e) => return OutboundDeliveryResult::Failed { reason: format!("build_req_err:{e}") },
+        Err(e) => {
+            return OutboundDeliveryResult::Failed {
+                reason: format!("build_req_err:{e}"),
+            }
+        }
     };
 
     // 连接建立前失败属于明确未发出的 Failed；请求发出后的超时/断连属于 Unconfirmed（严禁自动重发）
     let stream = match connect_loopback(&parsed, Duration::from_secs(5)).await {
         Ok(s) => s,
-        Err(e) => return OutboundDeliveryResult::Failed { reason: format!("core_outbox_connect_err:{e}") },
+        Err(e) => {
+            return OutboundDeliveryResult::Failed {
+                reason: format!("core_outbox_connect_err:{e}"),
+            }
+        }
     };
     let io = TokioIo::new(stream);
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
         Ok(pair) => pair,
-        Err(e) => return OutboundDeliveryResult::Failed { reason: format!("core_outbox_handshake_err:{e}") },
+        Err(e) => {
+            return OutboundDeliveryResult::Failed {
+                reason: format!("core_outbox_handshake_err:{e}"),
+            }
+        }
     };
     tokio::spawn(async move {
         let _ = conn.await;
@@ -206,22 +247,82 @@ async fn post_core_outbox_envelope(
         }
     };
     let status = resp.status();
-    let bytes = match tokio::time::timeout(Duration::from_secs(15), resp.into_body().collect()).await
-    {
-        Ok(Ok(c)) => c.to_bytes(),
-        Ok(Err(e)) => {
-            return OutboundDeliveryResult::Unconfirmed {
-                reason: format!("core_outbox_body_err:{e}"),
+    let bytes =
+        match tokio::time::timeout(Duration::from_secs(15), resp.into_body().collect()).await {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(e)) => {
+                return OutboundDeliveryResult::Unconfirmed {
+                    reason: format!("core_outbox_body_err:{e}"),
+                }
             }
-        }
-        Err(_) => {
-            return OutboundDeliveryResult::Unconfirmed {
-                reason: "core_outbox_body_timeout".to_string(),
+            Err(_) => {
+                return OutboundDeliveryResult::Unconfirmed {
+                    reason: "core_outbox_body_timeout".to_string(),
+                }
             }
-        }
-    };
+        };
 
     let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        let code = val.get("code").and_then(Value::as_str).unwrap_or("UNKNOWN");
+        let safe_code = restricted_core_error_code(code);
+        let error = val.get("error").and_then(Value::as_str).unwrap_or("");
+        let safe_error = restricted_core_error_message(error);
+        let expected_epoch = val
+            .get("expectedEpoch")
+            .and_then(Value::as_u64)
+            .map(|epoch| epoch.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let instance_digest = short_hash(&envelope.instance_id);
+        let handle_digest = envelope
+            .lease_handle
+            .as_deref()
+            .map(short_hash)
+            .unwrap_or_else(|| "none".to_string());
+        let chat_kind = if envelope.chat_id.starts_with("group:") {
+            "group"
+        } else if envelope.chat_id.starts_with("private:") {
+            "private"
+        } else {
+            "other"
+        };
+        runtime.api_state.log_event(
+            "warn", "outbox", "CORE_OUTBOX_HTTP_REJECTED",
+            &format!("core_outbox_http_{}:{} channelId={} chatType={} epoch={} expectedEpoch={} instance={} handle={} error={}", status.as_u16(), safe_code, envelope.channel_id, chat_kind, envelope.lease_epoch, expected_epoch, instance_digest, handle_digest, safe_error),
+            None,
+        );
+        if should_recover_lease(status.as_u16(), code, recovery_used) {
+            match runtime
+                .acquire_lease_from_core(&envelope.channel_id, 30_000)
+                .await
+            {
+                Ok(lease) => {
+                    let retry_envelope = CoreOutboxEnvelope {
+                        lease_epoch: lease.lease_epoch,
+                        instance_id: lease.instance_id.clone(),
+                        lease_handle: lease.lease_handle.clone(),
+                        ..envelope.clone()
+                    };
+                    return Box::pin(post_core_outbox_envelope_attempt(
+                        runtime,
+                        core_base_url,
+                        soul_token,
+                        &retry_envelope,
+                        true,
+                    ))
+                    .await;
+                }
+                Err(_) => {
+                    return OutboundDeliveryResult::Failed {
+                        reason: "core_outbox_lease_recovery_failed".to_string(),
+                    }
+                }
+            }
+        }
+        return OutboundDeliveryResult::Failed {
+            reason: format!("core_outbox_http_{}:{}", status.as_u16(), safe_code),
+        };
+    }
     let explicit_state = val
         .get("state")
         .or_else(|| val.get("deliveryState"))
@@ -240,9 +341,18 @@ async fn post_core_outbox_envelope(
                 .unwrap_or(&envelope.command_id)
                 .to_string(),
         },
-        "sent" | "confirmed" => OutboundDeliveryResult::Sent {
-            message_id: val.get("messageId").and_then(Value::as_i64),
-        },
+        "sent" | "confirmed" => {
+            let external_id = core_external_message_id(&val).map(str::to_string);
+            if external_id.is_none() {
+                return OutboundDeliveryResult::Unconfirmed {
+                    reason: "core_outbox_sent_without_external_message_id".to_string(),
+                };
+            }
+            OutboundDeliveryResult::Sent {
+                message_id: val.get("messageId").and_then(Value::as_i64),
+                external_message_id: external_id,
+            }
+        }
         "unconfirmed" | "uncertain" => OutboundDeliveryResult::Unconfirmed {
             reason: val
                 .get("reason")
@@ -272,6 +382,49 @@ async fn post_core_outbox_envelope(
             }
         }
     }
+}
+
+fn restricted_core_error_code(value: &str) -> String {
+    if !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c == '_' || c == '-')
+    {
+        value.to_string()
+    } else {
+        "INVALID".to_string()
+    }
+}
+
+fn should_recover_lease(status: u16, code: &str, recovery_used: bool) -> bool {
+    status == 403 && code == "LEASE_OWNERSHIP_MISMATCH" && !recovery_used
+}
+
+fn core_external_message_id(value: &Value) -> Option<&str> {
+    value
+        .get("externalMessageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+fn restricted_core_error_message(value: &str) -> String {
+    if !value.is_empty()
+        && value.len() <= 64
+        && value.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+    {
+        value.to_string()
+    } else {
+        "REDACTED".to_string()
+    }
+}
+
+fn short_hash(value: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut h);
+    format!("{:08x}", h.finish() as u32)
 }
 
 /// 具体 OneBot 出站网关：统一承载 `dryRun`、`CoreOutboxEnvelope` 白名单与租约门禁、
@@ -306,8 +459,18 @@ impl OneBotOutboxGateway {
         Err(OutboxGatewayError::BadTarget(chat_id.to_string()))
     }
 
-    fn admit_outbound(&self, chat_id: &str, cfg: &AurabotConfig) -> Result<Option<String>, OutboxGatewayError> {
-        let tier = match cfg.outbound_policy.tier.trim().to_ascii_lowercase().as_str() {
+    fn admit_outbound(
+        &self,
+        chat_id: &str,
+        cfg: &AurabotConfig,
+    ) -> Result<Option<String>, OutboxGatewayError> {
+        let tier = match cfg
+            .outbound_policy
+            .tier
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "gate" => OutboundTier::Gate,
             "broker" => OutboundTier::Broker,
             _ => OutboundTier::Pass,
@@ -348,7 +511,16 @@ impl OneBotOutboxGateway {
         };
         let queued_id = {
             let mut q = self.runtime.outbox.lock().await;
-            q.enqueue(action, chat_id, segments, params.clone(), kind, note, None, now)
+            q.enqueue(
+                action,
+                chat_id,
+                segments,
+                params.clone(),
+                kind,
+                note,
+                None,
+                now,
+            )
         };
         match queued_id {
             Ok(id) => {
@@ -369,7 +541,9 @@ impl OneBotOutboxGateway {
                     "warn",
                     "outbox",
                     "OUTBOX_ENQUEUED",
-                    &format!("OneBot 传输层暂不可达，已将消息加入待补发队列（尚未送达，chat={chat_id}）"),
+                    &format!(
+                        "OneBot 传输层暂不可达，已将消息加入待补发队列（尚未送达，chat={chat_id}）"
+                    ),
                     Some(&id),
                 );
                 Some(id)
@@ -385,10 +559,13 @@ impl OneBotOutboxGateway {
         chat_id: &str,
         payload: Value,
         now_ms: u64,
+        lease: &PresenceLeaseState,
     ) -> CoreOutboxEnvelope {
         let channel_id = derive_presence_channel_id(&cfg.gateway);
-        let lease = self.runtime.presence_lease_snapshot();
-        let cmd_id = format!("rust-ob-{now_ms}-{}", self.runtime.sent_today.load(Ordering::Relaxed));
+        let cmd_id = format!(
+            "rust-ob-{now_ms}-{}",
+            self.runtime.sent_today.load(Ordering::Relaxed)
+        );
         let idem_key = format!("{channel_id}:{chat_id}:{action}:{now_ms}");
         CoreOutboxEnvelope::new(
             cmd_id.clone(),
@@ -402,6 +579,7 @@ impl OneBotOutboxGateway {
             cfg.dry_run,
             payload,
         )
+        .with_lease_snapshot(lease.instance_id.clone(), lease.lease_handle.clone())
     }
 
     /// 诚实五态文本/富媒体段出站入口（P0-02 + P1-13）：
@@ -428,7 +606,11 @@ impl OneBotOutboxGateway {
 
         let (is_group, target_num) = match Self::parse_chat_target(chat_id) {
             Ok(v) => v,
-            Err(e) => return OutboundDeliveryResult::Failed { reason: e.to_string() },
+            Err(e) => {
+                return OutboundDeliveryResult::Failed {
+                    reason: e.to_string(),
+                }
+            }
         };
         let (action, params) = if is_group {
             (
@@ -444,7 +626,9 @@ impl OneBotOutboxGateway {
 
         let now = now_millis();
         let channel_id = derive_presence_channel_id(&cfg.gateway);
-        let envelope = self.build_outbox_envelope(&cfg, action, chat_id, params.clone(), now);
+        let lease = self.runtime.presence_lease_snapshot();
+        let envelope =
+            self.build_outbox_envelope(&cfg, action, chat_id, params.clone(), now, &lease);
         if let Err(reason) = envelope.validate_contract() {
             return OutboundDeliveryResult::Failed {
                 reason: reason.to_string(),
@@ -454,11 +638,11 @@ impl OneBotOutboxGateway {
         // P0-02：生产模式默认强制走 Core Outbox 唯一出站闸门，绝不静默回落直调 OneBot HTTP
         if should_route_via_core_outbox(&cfg) {
             let core_url_raw = self.runtime.core_url.read().clone();
-            let core_url = match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, chat_id) {
-                Ok(u) => u,
-                Err(blocked) => return blocked,
-            };
-            let lease = self.runtime.presence_lease_snapshot();
+            let core_url =
+                match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, chat_id) {
+                    Ok(u) => u,
+                    Err(blocked) => return blocked,
+                };
             if let Err(reason) = envelope.validate_for_core_dispatch(&lease, now) {
                 self.runtime.api_state.log_event(
                     "warn",
@@ -473,10 +657,20 @@ impl OneBotOutboxGateway {
             }
             let reserve_id = match self.admit_outbound(chat_id, &cfg) {
                 Ok(r) => r,
-                Err(e) => return OutboundDeliveryResult::Failed { reason: e.to_string() },
+                Err(e) => {
+                    return OutboundDeliveryResult::Failed {
+                        reason: e.to_string(),
+                    }
+                }
             };
             let soul_token = self.runtime.read_core_auth_token();
-            let out = post_core_outbox_envelope(&core_url, soul_token.as_deref(), &envelope).await;
+            let out = post_core_outbox_envelope(
+                &self.runtime,
+                &core_url,
+                soul_token.as_deref(),
+                &envelope,
+            )
+            .await;
             match &out {
                 OutboundDeliveryResult::Sent { .. } => {
                     self.settle_outbound(reserve_id.as_deref(), DeliveryOutcome::Sent);
@@ -528,7 +722,11 @@ impl OneBotOutboxGateway {
 
             let reserve_id = match self.admit_outbound(chat_id, &cfg) {
                 Ok(r) => r,
-                Err(e) => return OutboundDeliveryResult::Failed { reason: e.to_string() },
+                Err(e) => {
+                    return OutboundDeliveryResult::Failed {
+                        reason: e.to_string(),
+                    }
+                }
             };
             let client = self.runtime.onebot.current();
             let res = if is_group {
@@ -543,6 +741,7 @@ impl OneBotOutboxGateway {
                     self.runtime.sent_today.fetch_add(1, Ordering::Relaxed);
                     OutboundDeliveryResult::Sent {
                         message_id: Some(mid),
+                        external_message_id: None,
                     }
                 }
                 Err(err) if err.is_transport() => {
@@ -594,7 +793,11 @@ impl OneBotOutboxGateway {
         }
         let (is_group, target_num) = match Self::parse_chat_target(chat_id) {
             Ok(v) => v,
-            Err(e) => return OutboundDeliveryResult::Failed { reason: e.to_string() },
+            Err(e) => {
+                return OutboundDeliveryResult::Failed {
+                    reason: e.to_string(),
+                }
+            }
         };
         let uid = match user_id.trim().parse::<u64>() {
             Ok(u) => u,
@@ -612,7 +815,8 @@ impl OneBotOutboxGateway {
         } else {
             json!({ "user_id": uid })
         };
-        let envelope = self.build_outbox_envelope(&cfg, "send_poke", chat_id, params, now);
+        let lease = self.runtime.presence_lease_snapshot();
+        let envelope = self.build_outbox_envelope(&cfg, "send_poke", chat_id, params, now, &lease);
         if let Err(reason) = envelope.validate_contract() {
             return OutboundDeliveryResult::Failed {
                 reason: reason.to_string(),
@@ -621,18 +825,24 @@ impl OneBotOutboxGateway {
 
         if should_route_via_core_outbox(&cfg) {
             let core_url_raw = self.runtime.core_url.read().clone();
-            let core_url = match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, chat_id) {
-                Ok(u) => u,
-                Err(blocked) => return blocked,
-            };
-            let lease = self.runtime.presence_lease_snapshot();
+            let core_url =
+                match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, chat_id) {
+                    Ok(u) => u,
+                    Err(blocked) => return blocked,
+                };
             if let Err(reason) = envelope.validate_for_core_dispatch(&lease, now) {
                 return OutboundDeliveryResult::Failed {
                     reason: reason.to_string(),
                 };
             }
             let soul_token = self.runtime.read_core_auth_token();
-            return post_core_outbox_envelope(&core_url, soul_token.as_deref(), &envelope).await;
+            return post_core_outbox_envelope(
+                &self.runtime,
+                &core_url,
+                soul_token.as_deref(),
+                &envelope,
+            )
+            .await;
         }
 
         #[cfg(not(test))]
@@ -661,7 +871,10 @@ impl OneBotOutboxGateway {
             let client = self.runtime.onebot.current();
             let gid_opt = is_group.then_some(target_num);
             match client.send_poke(gid_opt, uid).await {
-                Ok(()) => OutboundDeliveryResult::Sent { message_id: None },
+                Ok(()) => OutboundDeliveryResult::Sent {
+                    message_id: None,
+                    external_message_id: None,
+                },
                 Err(err) if err.is_uncertain() => OutboundDeliveryResult::Unconfirmed {
                     reason: err.to_string(),
                 },
@@ -691,7 +904,9 @@ impl OneBotOutboxGateway {
         }
         let now = now_millis();
         let channel_id = derive_presence_channel_id(&cfg.gateway);
-        let envelope = self.build_outbox_envelope(&cfg, action, chat_id, params.clone(), now);
+        let lease = self.runtime.presence_lease_snapshot();
+        let envelope =
+            self.build_outbox_envelope(&cfg, action, chat_id, params.clone(), now, &lease);
         if let Err(reason) = envelope.validate_contract() {
             return OutboundDeliveryResult::Failed {
                 reason: reason.to_string(),
@@ -700,18 +915,24 @@ impl OneBotOutboxGateway {
 
         if should_route_via_core_outbox(&cfg) {
             let core_url_raw = self.runtime.core_url.read().clone();
-            let core_url = match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, chat_id) {
-                Ok(u) => u,
-                Err(blocked) => return blocked,
-            };
-            let lease = self.runtime.presence_lease_snapshot();
+            let core_url =
+                match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, chat_id) {
+                    Ok(u) => u,
+                    Err(blocked) => return blocked,
+                };
             if let Err(reason) = envelope.validate_for_core_dispatch(&lease, now) {
                 return OutboundDeliveryResult::Failed {
                     reason: reason.to_string(),
                 };
             }
             let soul_token = self.runtime.read_core_auth_token();
-            return post_core_outbox_envelope(&core_url, soul_token.as_deref(), &envelope).await;
+            return post_core_outbox_envelope(
+                &self.runtime,
+                &core_url,
+                soul_token.as_deref(),
+                &envelope,
+            )
+            .await;
         }
 
         #[cfg(not(test))]
@@ -739,7 +960,10 @@ impl OneBotOutboxGateway {
 
             let client = self.runtime.onebot.current();
             match client.call_action(action, params, None).await {
-                Ok(_) => OutboundDeliveryResult::Sent { message_id: None },
+                Ok(_) => OutboundDeliveryResult::Sent {
+                    message_id: None,
+                    external_message_id: None,
+                },
                 Err(err) if err.is_uncertain() => OutboundDeliveryResult::Unconfirmed {
                     reason: err.to_string(),
                 },
@@ -769,11 +993,11 @@ impl OutboxGateway for OneBotOutboxGateway {
     ) -> Pin<Box<dyn Future<Output = Result<Option<i64>, OutboxGatewayError>> + Send + 'a>> {
         Box::pin(async move {
             match self.dispatch_segments_honest(chat_id, segments, note).await {
-                OutboundDeliveryResult::Sent { message_id } => Ok(message_id),
+                OutboundDeliveryResult::Sent { message_id, .. } => Ok(message_id),
                 OutboundDeliveryResult::DryRun => Ok(None),
-                OutboundDeliveryResult::Queued { queue_id } => Err(OutboxGatewayError::Unavailable(
-                    format!("queued_not_delivered:{queue_id}"),
-                )),
+                OutboundDeliveryResult::Queued { queue_id } => Err(
+                    OutboxGatewayError::Unavailable(format!("queued_not_delivered:{queue_id}")),
+                ),
                 OutboundDeliveryResult::Unconfirmed { reason } => Err(
                     OutboxGatewayError::Unavailable(format!("unconfirmed:{reason}")),
                 ),
@@ -792,9 +1016,9 @@ impl OutboxGateway for OneBotOutboxGateway {
         Box::pin(async move {
             match self.dispatch_poke_honest(chat_id, user_id).await {
                 OutboundDeliveryResult::Sent { .. } | OutboundDeliveryResult::DryRun => Ok(()),
-                OutboundDeliveryResult::Queued { queue_id } => Err(OutboxGatewayError::Unavailable(
-                    format!("queued_not_delivered:{queue_id}"),
-                )),
+                OutboundDeliveryResult::Queued { queue_id } => Err(
+                    OutboxGatewayError::Unavailable(format!("queued_not_delivered:{queue_id}")),
+                ),
                 OutboundDeliveryResult::Unconfirmed { reason } => Err(
                     OutboxGatewayError::Unavailable(format!("unconfirmed:{reason}")),
                 ),
@@ -825,23 +1049,25 @@ impl OutboxGateway for OneBotOutboxGateway {
             let channel_id = derive_presence_channel_id(&cfg.gateway);
             if should_route_via_core_outbox(&cfg) {
                 let core_url_raw = self.runtime.core_url.read().clone();
-                let core_url = match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, action) {
-                    Ok(u) => u,
-                    Err(_) => {
-                        return Err(OutboxGatewayError::Rejected {
-                            action: action.to_string(),
-                            reason: "core_outbox_required".to_string(),
-                        });
-                    }
-                };
+                let core_url =
+                    match ensure_core_outbox_url_or_block(&self.runtime, &core_url_raw, action) {
+                        Ok(u) => u,
+                        Err(_) => {
+                            return Err(OutboxGatewayError::Rejected {
+                                action: action.to_string(),
+                                reason: "core_outbox_required".to_string(),
+                            });
+                        }
+                    };
+                let lease = self.runtime.presence_lease_snapshot();
                 let envelope = self.build_outbox_envelope(
                     &cfg,
                     action,
                     &format!("channel:{channel_id}"),
                     params,
                     now,
+                    &lease,
                 );
-                let lease = self.runtime.presence_lease_snapshot();
                 if let Err(reason) = envelope.validate_for_core_dispatch(&lease, now) {
                     return Err(OutboxGatewayError::Rejected {
                         action: action.to_string(),
@@ -849,10 +1075,15 @@ impl OutboxGateway for OneBotOutboxGateway {
                     });
                 }
                 let soul_token = self.runtime.read_core_auth_token();
-                return match post_core_outbox_envelope(&core_url, soul_token.as_deref(), &envelope)
-                    .await
+                return match post_core_outbox_envelope(
+                    &self.runtime,
+                    &core_url,
+                    soul_token.as_deref(),
+                    &envelope,
+                )
+                .await
                 {
-                    OutboundDeliveryResult::Sent { message_id } => {
+                    OutboundDeliveryResult::Sent { message_id, .. } => {
                         Ok(json!({ "state": "sent", "messageId": message_id }))
                     }
                     OutboundDeliveryResult::DryRun => Ok(json!({ "state": "dry_run" })),
@@ -895,6 +1126,43 @@ impl OutboxGateway for OneBotOutboxGateway {
                     .call_action(action, params, None)
                     .await
                     .map_err(|e| OutboxGatewayError::Unavailable(e.to_string()))
+            }
+        })
+    }
+}
+
+impl agent_soul_aurabot::http_api::TestSendGateway for OneBotOutboxGateway {
+    fn send_test<'a>(
+        &'a self,
+        chat_id: &'a str,
+        text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let segments = [OneBotSegment::text(text.to_string())];
+            let cfg = self.runtime.api_state.config.read().clone();
+            let core_outbox = should_route_via_core_outbox(&cfg);
+            match self
+                .dispatch_segments_honest(chat_id, &segments, "test-send")
+                .await
+            {
+                OutboundDeliveryResult::Sent {
+                    message_id,
+                    external_message_id,
+                } => {
+                    json!({"state":"sent", "coreOutbox":core_outbox, "externalMessageId":external_message_id, "messageId":message_id})
+                }
+                OutboundDeliveryResult::Queued { queue_id } => {
+                    json!({"state":"queued", "reason":queue_id})
+                }
+                OutboundDeliveryResult::Unconfirmed { reason } => {
+                    json!({"state":"unconfirmed", "reason":reason})
+                }
+                OutboundDeliveryResult::Failed { reason } => {
+                    json!({"state":"unconfirmed", "reason":reason})
+                }
+                OutboundDeliveryResult::DryRun => {
+                    json!({"state":"unconfirmed", "reason":"dry_run"})
+                }
             }
         })
     }
@@ -953,15 +1221,16 @@ pub async fn flush_outbox(runtime: &AurabotRuntimeState) -> (usize, usize, usize
         q.flush(now, |item| {
             #[cfg(test)]
             let client = client.clone();
-            let lease_c = lease.clone();
             let channel_c = channel_id.clone();
             let core_url_c = core_url_raw.clone();
             let token_c = soul_token.clone();
+            let runtime_c = runtime.clone();
             let id = item.id.clone();
             let chat_id = item.chat_id.clone();
             let action = item.action.clone();
             let params = item.params.clone();
             async move {
+                let lease_c = runtime_c.presence_lease_snapshot();
                 let envelope = CoreOutboxEnvelope::new(
                     id.clone(),
                     format!("flush:{id}"),
@@ -973,7 +1242,8 @@ pub async fn flush_outbox(runtime: &AurabotRuntimeState) -> (usize, usize, usize
                     now,
                     false,
                     params.clone(),
-                );
+                )
+                .with_lease_snapshot(lease_c.instance_id.clone(), lease_c.lease_handle.clone());
                 if let Err(reason) = envelope.validate_for_core_dispatch(&lease_c, now_millis()) {
                     return Err(agent_soul_aurabot::onebot::OneBotError::Api {
                         retcode: -403,
@@ -981,20 +1251,25 @@ pub async fn flush_outbox(runtime: &AurabotRuntimeState) -> (usize, usize, usize
                     });
                 }
                 if route_via_core {
-                    match post_core_outbox_envelope(&core_url_c, token_c.as_deref(), &envelope)
-                        .await
+                    match post_core_outbox_envelope(
+                        &runtime_c,
+                        &core_url_c,
+                        token_c.as_deref(),
+                        &envelope,
+                    )
+                    .await
                     {
-                        OutboundDeliveryResult::Sent { message_id } => {
+                        OutboundDeliveryResult::Sent { message_id, .. } => {
                             Ok(json!({ "state": "sent", "messageId": message_id }))
                         }
                         OutboundDeliveryResult::Unconfirmed { reason } => {
                             Err(agent_soul_aurabot::onebot::OneBotError::Uncertain(reason))
                         }
-                        OutboundDeliveryResult::Queued { queue_id } => Err(
-                            agent_soul_aurabot::onebot::OneBotError::Transport(format!(
+                        OutboundDeliveryResult::Queued { queue_id } => {
+                            Err(agent_soul_aurabot::onebot::OneBotError::Transport(format!(
                                 "core_outbox_still_queued:{queue_id}"
-                            )),
-                        ),
+                            )))
+                        }
                         OutboundDeliveryResult::DryRun => Ok(json!({ "state": "dry_run" })),
                         OutboundDeliveryResult::Failed { reason } => {
                             Err(agent_soul_aurabot::onebot::OneBotError::Transport(reason))
@@ -1316,7 +1591,10 @@ fn build_system_prompt(
     cfg: &AurabotConfig,
     turn: &TurnSnapshot,
 ) -> String {
-    let persona_body = runtime.api_state.personas.current_text(&cfg.persona.current);
+    let persona_body = runtime
+        .api_state
+        .personas
+        .current_text(&cfg.persona.current);
     build_static_system_prompt_parts(&persona_body, cfg, turn)
 }
 
@@ -1599,8 +1877,7 @@ where
         return (Vec::new(), false);
     }
 
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(total_timeout_secs.max(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(total_timeout_secs.max(1));
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<EncodedTurnImage> = Vec::new();
     let mut total_raw_bytes: usize = 0;
@@ -1725,7 +2002,9 @@ async fn collect_turn_images(
         Some(&client),
         TURN_IMAGES_TOTAL_TIMEOUT_SECS,
         |code, msg| {
-            runtime.api_state.log_event("warn", "vision", code, &msg, None);
+            runtime
+                .api_state
+                .log_event("warn", "vision", code, &msg, None);
         },
     )
     .await
@@ -1734,7 +2013,8 @@ async fn collect_turn_images(
 fn format_user_message_with_animation_hint(base_text: &str, has_animated: bool) -> String {
     if has_animated {
         if base_text.trim().is_empty() {
-            "（注：对方发来的是动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）".to_string()
+            "（注：对方发来的是动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）"
+                .to_string()
         } else {
             format!(
                 "{base_text}\n（注：对方发来的包含动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）"
@@ -1850,8 +2130,8 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     let user_message = format_user_message_with_animation_hint(&turn.prompt_text, has_animated);
 
     let img2img_ready = is_image_gen_ready(&cfg) && cfg.image_gen.img2img;
-    let has_character_ref = img2img_ready
-        && !load_character_ref_images(&cfg, &runtime.aurabot_dir).is_empty();
+    let has_character_ref =
+        img2img_ready && !load_character_ref_images(&cfg, &runtime.aurabot_dir).is_empty();
     let turn_ref_images = if img2img_ready && !encoded_images.is_empty() {
         persist_turn_ref_images(&runtime.aurabot_dir, &encoded_images, now_millis())
     } else {
@@ -1880,10 +2160,7 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     let resp = match call_core_aurabot_turn(&core_url, soul_token.as_deref(), &payload).await {
         Ok(r) => r,
         Err(err) => {
-            let safe_err = redact_secrets(
-                &err,
-                &[soul_token.as_deref().unwrap_or("")],
-            );
+            let safe_err = redact_secrets(&err, &[soul_token.as_deref().unwrap_or("")]);
             runtime.api_state.log_event(
                 "error",
                 "turn",
@@ -1995,7 +2272,9 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                     .dispatch_segments_honest(&turn.chat.chat_id, &sanitized, &text)
                     .await
                 {
-                    OutboundDeliveryResult::Sent { message_id: mid } => {
+                    OutboundDeliveryResult::Sent {
+                        message_id: mid, ..
+                    } => {
                         delivered_any = true;
                         last_mid = mid.or(last_mid);
                         delivered_parts.push(text.clone());
@@ -2059,7 +2338,9 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                     let clean = clean_outbound_text(&text);
                     if !clean.is_empty() {
                         let segs = [OneBotSegment::text(clean.clone())];
-                        if let OutboundDeliveryResult::Sent { message_id: mid } = gateway
+                        if let OutboundDeliveryResult::Sent {
+                            message_id: mid, ..
+                        } = gateway
                             .dispatch_segments_honest(&turn.chat.chat_id, &segs, &clean)
                             .await
                         {
@@ -2078,7 +2359,9 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                             .dispatch_segments_honest(&turn.chat.chat_id, &segs, "[语音]")
                             .await
                         {
-                            OutboundDeliveryResult::Sent { message_id: mid } => {
+                            OutboundDeliveryResult::Sent {
+                                message_id: mid, ..
+                            } => {
                                 delivered_any = true;
                                 last_mid = mid.or(last_mid);
                                 delivered_parts.push(format!("[语音] {text}"));
@@ -2091,7 +2374,8 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                                 );
                                 tokio::time::sleep(Duration::from_millis(VOICE_PAUSE_MS)).await;
                             }
-                            OutboundDeliveryResult::DryRun | OutboundDeliveryResult::Queued { .. } => {}
+                            OutboundDeliveryResult::DryRun
+                            | OutboundDeliveryResult::Queued { .. } => {}
                             OutboundDeliveryResult::Unconfirmed { reason } => {
                                 runtime.api_state.log_event(
                                     "warn",
@@ -2124,7 +2408,9 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                             None,
                         );
                         let segs = [OneBotSegment::text(text.clone())];
-                        if let OutboundDeliveryResult::Sent { message_id: mid } = gateway
+                        if let OutboundDeliveryResult::Sent {
+                            message_id: mid, ..
+                        } = gateway
                             .dispatch_segments_honest(&turn.chat.chat_id, &segs, &text)
                             .await
                         {
@@ -2145,7 +2431,9 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                     if full_path.exists() {
                         let file_url = path_to_file_url(&full_path);
                         let segs = [OneBotSegment::image(file_url)];
-                        if let OutboundDeliveryResult::Sent { message_id: mid } = gateway
+                        if let OutboundDeliveryResult::Sent {
+                            message_id: mid, ..
+                        } = gateway
                             .dispatch_segments_honest(
                                 &turn.chat.chat_id,
                                 &segs,
@@ -2176,7 +2464,8 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
             }
             ReplyAction::Image { source } => {
                 let norm_key = source.trim().to_ascii_lowercase();
-                let sent = send_reply_image_action(runtime, &gateway, &turn.chat.chat_id, &source).await;
+                let sent =
+                    send_reply_image_action(runtime, &gateway, &turn.chat.chat_id, &source).await;
                 if sent {
                     delivered_any = true;
                     sent_images.insert(norm_key);
@@ -2227,7 +2516,11 @@ fn strip_verbatim_disk_prefix(path: PathBuf) -> Result<PathBuf, String> {
     }
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         let b = rest.as_bytes();
-        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
+        {
             return Ok(PathBuf::from(rest));
         }
         return Err("安全拦截：规范化路径指向非法设备命名空间".to_string());
@@ -2236,10 +2529,13 @@ fn strip_verbatim_disk_prefix(path: PathBuf) -> Result<PathBuf, String> {
 }
 
 /// 校验 `[image:<local_path>]` 的本地文件必须严格位于受信图片目录内（防提示词注入外发 `config.json` / `.dpapi` / 任意宿主机文件）。
-fn resolve_trusted_outbound_local_image(source: &str, aurabot_dir: &Path) -> Result<PathBuf, String> {
+fn resolve_trusted_outbound_local_image(
+    source: &str,
+    aurabot_dir: &Path,
+) -> Result<PathBuf, String> {
     let raw_path = validate_safe_local_image_source(source)?;
-    let canonical = fs::canonicalize(&raw_path)
-        .map_err(|e| format!("无法规范化本地图片路径: {e}"))?;
+    let canonical =
+        fs::canonicalize(&raw_path).map_err(|e| format!("无法规范化本地图片路径: {e}"))?;
 
     let trusted_subdirs = [
         aurabot_dir.join("stickers"),
@@ -2303,7 +2599,10 @@ async fn send_reply_image_action(
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         let segs = [OneBotSegment::image(trimmed.to_string())];
-        return match gateway.dispatch_segments_honest(chat_id, &segs, "[图片]").await {
+        return match gateway
+            .dispatch_segments_honest(chat_id, &segs, "[图片]")
+            .await
+        {
             OutboundDeliveryResult::Sent { .. } => true,
             OutboundDeliveryResult::DryRun | OutboundDeliveryResult::Queued { .. } => false,
             OutboundDeliveryResult::Unconfirmed { reason } => {
@@ -2360,16 +2659,22 @@ async fn send_reply_image_action(
     // 其余一律视为本地文件路径（含 file://）：必须通过 UNC/目录白名单 + 流式 8MB + 严格图片魔数校验，绝不回落透传给网关
     match load_safe_outbound_local_image(trimmed, &runtime.aurabot_dir).await {
         Ok((trusted_path, buf)) => {
-            send_image_buffer(chat_id, &buf, Some(&trusted_path), "[图片]", |cid, segs, label| {
-                let gw = gateway.clone();
-                let cid_s = cid.to_string();
-                let lbl = label.to_string();
-                async move {
-                    gw.dispatch_segments_honest(&cid_s, &segs, &lbl)
-                        .await
-                        .is_confirmed_sent()
-                }
-            })
+            send_image_buffer(
+                chat_id,
+                &buf,
+                Some(&trusted_path),
+                "[图片]",
+                |cid, segs, label| {
+                    let gw = gateway.clone();
+                    let cid_s = cid.to_string();
+                    let lbl = label.to_string();
+                    async move {
+                        gw.dispatch_segments_honest(&cid_s, &segs, &lbl)
+                            .await
+                            .is_confirmed_sent()
+                    }
+                },
+            )
             .await
         }
         Err(err) => {
@@ -2403,7 +2708,9 @@ pub async fn run_draw_command_job(
 
     if !perm.allowed {
         let segs = [OneBotSegment::text(perm.message.clone())];
-        let _ = gateway.send_segments(&chat.chat_id, &segs, &perm.message).await;
+        let _ = gateway
+            .send_segments(&chat.chat_id, &segs, &perm.message)
+            .await;
         return;
     }
 
@@ -2578,7 +2885,11 @@ pub async fn execute_internal_draw_tool(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| req.chat_key.strip_prefix("private:").map(ToString::to_string))
+            .or_else(|| {
+                req.chat_key
+                    .strip_prefix("private:")
+                    .map(ToString::to_string)
+            })
             .unwrap_or_else(|| "unknown".to_string());
         ChatTarget::private(uid.clone(), uid)
     };
@@ -2693,10 +3004,53 @@ pub async fn execute_internal_draw_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_outbox_error_fields_are_restricted_and_redacted() {
+        assert_eq!(
+            restricted_core_error_code("LEASE_OWNERSHIP_MISMATCH"),
+            "LEASE_OWNERSHIP_MISMATCH"
+        );
+        assert_eq!(
+            restricted_core_error_code("private:12345 token=secret"),
+            "INVALID"
+        );
+        assert_eq!(
+            restricted_core_error_message("PRIVATE_USER_12345"),
+            "REDACTED"
+        );
+        assert_eq!(
+            restricted_core_error_message("LEASE_HANDLE_MISMATCH"),
+            "LEASE_HANDLE_MISMATCH"
+        );
+        assert_eq!(short_hash("lease-handle"), short_hash("lease-handle"));
+        assert_ne!(short_hash("handle-a"), "handle-a");
+        assert!(should_recover_lease(403, "LEASE_OWNERSHIP_MISMATCH", false));
+        assert!(!should_recover_lease(403, "PRESENCE_DISABLED", false));
+        assert!(!should_recover_lease(403, "CHANNEL_DISABLED", false));
+        assert!(!should_recover_lease(
+            409,
+            "LEASE_OWNERSHIP_MISMATCH",
+            false
+        ));
+        assert!(!should_recover_lease(403, "LEASE_OWNERSHIP_MISMATCH", true));
+        assert_eq!(
+            core_external_message_id(&json!({"externalMessageId":"real-id"})),
+            Some("real-id")
+        );
+        assert_eq!(
+            core_external_message_id(&json!({"externalMessageId":" "})),
+            None
+        );
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn sample_turn(chat: ChatTarget, prompt_text: &str, media: Vec<InboundMediaSegment>) -> TurnSnapshot {
+    fn sample_turn(
+        chat: ChatTarget,
+        prompt_text: &str,
+        media: Vec<InboundMediaSegment>,
+    ) -> TurnSnapshot {
         TurnSnapshot {
             session_id: format!("aurabot:{}", chat.chat_id),
             chat,
@@ -2870,7 +3224,8 @@ mod tests {
         gif_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]);
         for _ in 0..2 {
             gif_bytes.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
-            gif_bytes.extend_from_slice(&[0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+            gif_bytes
+                .extend_from_slice(&[0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
             gif_bytes.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00]);
         }
         gif_bytes.push(0x3B);
@@ -2963,7 +3318,11 @@ mod tests {
 
         // 3. 验证 turn payload 结构
         let cfg = AurabotConfig::default();
-        let turn = sample_turn(ChatTarget::private("20001", "用户甲"), "你看这两张图", segments);
+        let turn = sample_turn(
+            ChatTarget::private("20001", "用户甲"),
+            "你看这两张图",
+            segments,
+        );
         let user_msg = format_user_message_with_animation_hint(&turn.prompt_text, has_anim);
         assert!(user_msg.contains("动图/GIF"));
         let payload = build_core_turn_payload(
@@ -3210,13 +3569,15 @@ mod tests {
         let ob_c = onebot_hits.clone();
         let ob_app = Router::new().route(
             "/{action}",
-            post(move |axum::extract::Path(action): axum::extract::Path<String>| {
-                let ob_c = ob_c.clone();
-                async move {
-                    ob_c.lock().push(action);
-                    Json(json!({ "status": "ok", "retcode": 0, "data": { "message_id": 42 } }))
-                }
-            }),
+            post(
+                move |axum::extract::Path(action): axum::extract::Path<String>| {
+                    let ob_c = ob_c.clone();
+                    async move {
+                        ob_c.lock().push(action);
+                        Json(json!({ "status": "ok", "retcode": 0, "data": { "message_id": 42 } }))
+                    }
+                },
+            ),
         );
         let ob_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ob_port = ob_listener.local_addr().unwrap().port();
@@ -3226,35 +3587,91 @@ mod tests {
 
         let core_dispatches = Arc::new(SyncMutex::new(Vec::<Value>::new()));
         let cd_c = core_dispatches.clone();
-        let core_app = Router::new().route(
-            "/api/presence/outbox/dispatch",
-            post(move |Json(body): Json<Value>| {
-                let cd_c = cd_c.clone();
-                async move {
-                    cd_c.lock().push(body.clone());
-                    let txt = body.to_string();
-                    if txt.contains("trigger-unconfirmed") {
-                        return Json(json!({
-                            "ok": false,
-                            "state": "unconfirmed",
-                            "reason": "upstream_timeout_after_send"
-                        }));
-                    }
-                    if txt.contains("trigger-queued") {
-                        return Json(json!({
+        let mismatch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mismatch_c = mismatch_count.clone();
+        let core_app = Router::new()
+            .route(
+                "/api/presence/leases/acquire",
+                post(move |Json(body): Json<Value>| async move {
+                    let channel = body
+                        .get("channelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("qq_onebot");
+                    let instance = body
+                        .get("instanceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("instance");
+                    (
+                        http::StatusCode::OK,
+                        Json(json!({
                             "ok": true,
-                            "state": "queued",
-                            "commandId": "core-q-1"
-                        }));
+                            "leaseEpoch": 2,
+                            "leaseHandle": "refreshed-handle",
+                            "lease": {
+                                "channelId": channel,
+                                "state": "active",
+                                "runtime": "rust_connector",
+                                "instanceId": instance,
+                                "configVersion": 1,
+                                "leaseEpoch": 2,
+                                "expiresAtMs": now_millis() + 60_000
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/presence/outbox/dispatch",
+                post(move |Json(body): Json<Value>| {
+                    let cd_c = cd_c.clone();
+                    let mismatch_c = mismatch_c.clone();
+                    async move {
+                        cd_c.lock().push(body.clone());
+                        let txt = body.to_string();
+                        if txt.contains("trigger-mismatch")
+                            && mismatch_c.fetch_add(1, Ordering::AcqRel) == 0
+                        {
+                            return (
+                                http::StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "code": "LEASE_OWNERSHIP_MISMATCH",
+                                    "error": "LEASE_HANDLE_MISMATCH",
+                                    "expectedEpoch": 2
+                                })),
+                            );
+                        }
+                        if txt.contains("trigger-unconfirmed") {
+                            return (
+                                http::StatusCode::OK,
+                                Json(json!({
+                                    "ok": false,
+                                    "state": "unconfirmed",
+                                    "reason": "upstream_timeout_after_send"
+                                })),
+                            );
+                        }
+                        if txt.contains("trigger-queued") {
+                            return (
+                                http::StatusCode::OK,
+                                Json(json!({
+                                    "ok": true,
+                                    "state": "queued",
+                                    "commandId": "core-q-1"
+                                })),
+                            );
+                        }
+                        (
+                            http::StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "state": "sent",
+                                "messageId": 9876,
+                                "externalMessageId": "onebot-9876"
+                            })),
+                        )
                     }
-                    Json(json!({
-                        "ok": true,
-                        "state": "sent",
-                        "messageId": 9876
-                    }))
-                }
-            }),
-        );
+                }),
+            );
         let core_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let core_port = core_listener.local_addr().unwrap().port();
         let core_srv = tokio::spawn(async move {
@@ -3354,10 +3771,44 @@ mod tests {
         let sent_res = gw
             .dispatch_segments_honest("group:90000001", &[OneBotSegment::text("real-ok")], "ok")
             .await;
-        assert_eq!(sent_res, OutboundDeliveryResult::Sent { message_id: Some(9876) });
+        assert_eq!(
+            sent_res,
+            OutboundDeliveryResult::Sent {
+                message_id: Some(9876),
+                external_message_id: Some("onebot-9876".to_string())
+            }
+        );
         assert!(sent_res.is_confirmed_sent());
-        assert!(onebot_hits.lock().is_empty(), "Core Outbox mode must NEVER bypass to direct OneBot");
-        assert_eq!(core_dispatches.lock().len(), 3);
+
+        let recovered = gw
+            .dispatch_segments_honest(
+                "group:90000001",
+                &[OneBotSegment::text("trigger-mismatch")],
+                "recover",
+            )
+            .await;
+        assert!(recovered.is_confirmed_sent());
+        assert_eq!(
+            mismatch_count.load(Ordering::Acquire),
+            2,
+            "one rejection plus one retry"
+        );
+        let dispatches = core_dispatches.lock();
+        assert_eq!(
+            dispatches.len(),
+            5,
+            "mismatch must produce exactly one retry"
+        );
+        assert_eq!(dispatches[3]["leaseEpoch"], 1);
+        assert_eq!(dispatches[4]["leaseEpoch"], 2);
+        assert_eq!(dispatches[4]["instanceId"], rt.instance_id);
+        assert_eq!(dispatches[4]["leaseHandle"], "refreshed-handle");
+        drop(dispatches);
+        assert!(
+            onebot_hits.lock().is_empty(),
+            "Core Outbox mode must NEVER bypass to direct OneBot"
+        );
+        assert_eq!(core_dispatches.lock().len(), 5);
 
         // 4. P0-02：Core Outbox 地址非法时严禁回落直调 OneBot，返回 core_outbox_required 并记 OUTBOX_BYPASS_BLOCKED
         *rt.core_url.write() = String::new();
@@ -3374,7 +3825,10 @@ mod tests {
             onebot_hits.lock().is_empty(),
             "missing core_url must NEVER fall back to direct OneBot"
         );
-        let logs = rt.api_state.runtime_log.query(None, Some("outbox"), Some("OUTBOX_BYPASS_BLOCKED"), 10);
+        let logs =
+            rt.api_state
+                .runtime_log
+                .query(None, Some("outbox"), Some("OUTBOX_BYPASS_BLOCKED"), 10);
         assert!(logs.total >= 1, "expected OUTBOX_BYPASS_BLOCKED log entry");
         *rt.core_url.write() = core_url;
 

@@ -214,12 +214,10 @@ fn strip_urls_and_paths(text: &str) -> String {
 }
 
 fn is_windows_path_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '（' | '）' | '[' | ']'));
+    let trimmed =
+        token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '（' | '）' | '[' | ']'));
     let b = trimmed.as_bytes();
-    b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'\\' || b[2] == b'/')
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
 fn is_unix_path_token(token: &str) -> bool {
@@ -347,7 +345,11 @@ fn detect_audio_ext(bytes: &[u8], content_type: Option<&str>) -> &'static str {
 }
 
 /// 原子落盘音频文件（写入 `<uuid>.<ext>.part` 后 `rename` 替换，杜绝半截文件）。
-fn write_audio_atomic(output_dir: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, std::io::Error> {
+fn write_audio_atomic(
+    output_dir: &Path,
+    bytes: &[u8],
+    ext: &str,
+) -> Result<PathBuf, std::io::Error> {
     fs::create_dir_all(output_dir)?;
     let stem = Uuid::new_v4().to_string();
     let final_path = output_dir.join(format!("{stem}.{ext}"));
@@ -424,7 +426,9 @@ pub async fn synthesize_speech(
             }
             Err(http_err) => {
                 let combined = match breeze_err {
-                    Some(be) => format!("BreezeBlue 失败({be})；本地 HTTP TTS 回退失败({http_err})"),
+                    Some(be) => {
+                        format!("BreezeBlue 失败({be})；本地 HTTP TTS 回退失败({http_err})")
+                    }
                     None => format!("本地 HTTP TTS 失败: {http_err}"),
                 };
                 return Err(VoiceError::Request(redact_secrets(&combined, &[])));
@@ -523,7 +527,10 @@ async fn call_http_tts(
             .send()
             .await
             .map_err(|e| redact_secrets(&e.to_string(), &[]))?
-    } else if url_template.to_ascii_lowercase().ends_with("/v1/audio/speech") {
+    } else if url_template
+        .to_ascii_lowercase()
+        .ends_with("/v1/audio/speech")
+    {
         client
             .post(url_template)
             .json(&json!({

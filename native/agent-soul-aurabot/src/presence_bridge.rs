@@ -513,9 +513,7 @@ impl PresenceLeaseState {
     /// 强制要求租约 `channel_id` 与当前目标通道 `expected_channel_id` 精确相等。
     pub fn can_rust_consume_channel(&self, expected_channel_id: &str, now_ms: u64) -> bool {
         let expected = expected_channel_id.trim();
-        !expected.is_empty()
-            && self.channel_id.trim() == expected
-            && self.can_rust_consume(now_ms)
+        !expected.is_empty() && self.channel_id.trim() == expected && self.can_rust_consume(now_ms)
     }
 
     /// 返回导致 Rust 连接器被 fail-closed 阻断的原因码；若租约有效返回 `None`。
@@ -627,6 +625,10 @@ pub struct CoreOutboxEnvelope {
     pub action: String,
     pub source: String,
     pub lease_epoch: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_handle: Option<String>,
     pub trace_id: String,
     pub created_at_ms: u64,
     pub dry_run: bool,
@@ -656,11 +658,24 @@ impl CoreOutboxEnvelope {
             action: action.into().trim().to_string(),
             source: PRESENCE_OWNER_RUST_CONNECTOR.to_string(),
             lease_epoch,
+            instance_id: String::new(),
+            lease_handle: None,
             trace_id: trace_id.into().trim().to_string(),
             created_at_ms,
             dry_run,
             payload,
         }
+    }
+
+    /// Attach the atomic lease snapshot used for this dispatch.
+    pub fn with_lease_snapshot(
+        mut self,
+        instance_id: String,
+        lease_handle: Option<String>,
+    ) -> Self {
+        self.instance_id = instance_id;
+        self.lease_handle = lease_handle;
+        self
     }
 
     /// 静态契约校验（不依赖租约，供 Core 转发与离线门禁复用）。
@@ -737,11 +752,15 @@ mod tests {
     #[test]
     fn test_public_endpoint_projection_strips_userinfo_path_query_and_rejects_invalid() {
         assert_eq!(
-            project_public_endpoint_url("http://user:canary-pass@127.0.0.1:3000/secret-path?foo=canary-q#frag"),
+            project_public_endpoint_url(
+                "http://user:canary-pass@127.0.0.1:3000/secret-path?foo=canary-q#frag"
+            ),
             "http://127.0.0.1:3000"
         );
         assert_eq!(
-            project_public_endpoint_url("wss://token-user:canary-ws@example.com:8443/v1/ws?auth=canary-val"),
+            project_public_endpoint_url(
+                "wss://token-user:canary-ws@example.com:8443/v1/ws?auth=canary-val"
+            ),
             "wss://example.com:8443"
         );
         assert_eq!(
@@ -847,7 +866,16 @@ mod tests {
 
     #[test]
     fn test_derive_presence_channel_id_matches_core_lease_contract() {
-        for gw in ["", "snowluma", "SnowLuma", "onebot", "napcat", "qq", "qq_onebot", "onebot:snowluma"] {
+        for gw in [
+            "",
+            "snowluma",
+            "SnowLuma",
+            "onebot",
+            "napcat",
+            "qq",
+            "qq_onebot",
+            "onebot:snowluma",
+        ] {
             let cid = derive_presence_channel_id(gw);
             assert_eq!(cid, "qq_onebot", "gateway `{gw}` must map to qq_onebot");
         }
@@ -905,7 +933,10 @@ mod tests {
             rust_held.fail_closed_reason_for_channel("webhook_alt", now),
             Some("lease_channel_mismatch")
         );
-        assert_eq!(rust_held.lease_handle.as_deref(), Some("canary-lease-handle-never-expose"));
+        assert_eq!(
+            rust_held.lease_handle.as_deref(),
+            Some("canary-lease-handle-never-expose")
+        );
         let pub_json = serde_json::to_string(&rust_held).expect("serialize lease");
         assert!(!pub_json.contains("canary-lease-handle-never-expose"));
 

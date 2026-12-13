@@ -80,7 +80,9 @@ pub fn is_full_power_aurabot_preset(preset: &str, extra_private_presets: &[&str]
     if raw.is_empty() {
         return false;
     }
-    for blocked in ["social", "group", "chat", "guest", "public", "readonly", "sandbox"] {
+    for blocked in [
+        "social", "group", "chat", "guest", "public", "readonly", "sandbox",
+    ] {
         if raw.contains(blocked) {
             return false;
         }

@@ -749,6 +749,7 @@ test('任务 5 (P0-4)：deepseek-v4.1-flash 友好名 + 细粒度 reasoning_effo
     const store = new SessionStore(dir);
     const sid = store.create(dir, null, { id: 's_model_guard' }).id;
     const cfg = structuredClone(DEFAULTS);
+    cfg.dataDir = dir;
     cfg.llm = {
       ...cfg.llm,
       provider: 'deepseek-official',

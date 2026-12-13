@@ -1,9 +1,9 @@
 use crate::api::{ApiExtEvent, ApiHub};
 use crate::models::{
     ConfigSaveResponse, ConfigViewResponse, FederationDeliverResponse, FederationHostWorkspace,
-    FederationWorkspacesResponse, HarnessHostItem, HarnessesResponse, HostLinkState,
-    LlmModelInfo, LlmProviderInfo, ModelOverridePayload, PairingCodeResponse,
-    PairingStatusResponse, ProviderModelProfile, SetupStatusResponse, SoulArkResponse,
+    FederationWorkspacesResponse, HarnessHostItem, HarnessesResponse, HostLinkState, LlmModelInfo,
+    LlmProviderInfo, ModelOverridePayload, PairingCodeResponse, PairingStatusResponse,
+    ProviderModelProfile, SetupStatusResponse, SoulArkResponse,
 };
 use crate::notify::panel::{render_notify_settings_tab, NotifySettingsState};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
@@ -19,6 +19,12 @@ use egui::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Wave 2B modules are nested here to respect the main.rs ownership boundary.
+#[path = "dev_hub_panel.rs"]
+mod dev_hub_panel;
+#[path = "plugin_marketplace_ui.rs"]
+mod plugin_marketplace_ui;
 
 /// 供零豆腐块自检审计的设置与向导工作台固定中文标签（严禁易乱码 Unicode / Emoji）
 #[allow(dead_code)]
@@ -117,6 +123,7 @@ pub enum SettingsSubTab {
     MobilePairing,
     SoulArk,
     Notify,
+    DeveloperEcosystem,
 }
 
 impl SettingsSubTab {
@@ -137,6 +144,7 @@ impl SettingsSubTab {
             Self::MobilePairing => "手机配对与远程通道",
             Self::SoulArk => "灵魂方舟",
             Self::Notify => "提示音与语音播报",
+            Self::DeveloperEcosystem => "开发者账户与生态",
         }
     }
 
@@ -148,6 +156,7 @@ impl SettingsSubTab {
             Self::MobilePairing => "移动端 6 位配对码与远程通道授权管理",
             Self::SoulArk => "零凭据泄露加密导出、校验与离线恢复",
             Self::Notify => "桌面提示音与语音播报偏好配置",
+            Self::DeveloperEcosystem => "开发者账户、高级调试、实时交流与插件社区",
         }
     }
 
@@ -159,6 +168,7 @@ impl SettingsSubTab {
             Self::MobilePairing => IconKind::Lock,
             Self::SoulArk => IconKind::ArkShield,
             Self::Notify => IconKind::Play,
+            Self::DeveloperEcosystem => IconKind::ArkShield,
         }
     }
 
@@ -171,6 +181,7 @@ impl SettingsSubTab {
             Self::MobilePairing => tp.accent_secondary,
             Self::SoulArk => tp.accent_highlight,
             Self::Notify => tp.semantic_warn,
+            Self::DeveloperEcosystem => tp.semantic_info,
         }
     }
 }
@@ -274,7 +285,10 @@ impl ModelProfileEditorDraft {
         {
             Some(self.default_reasoning_effort.clone())
         } else {
-            efforts.first().cloned().or_else(|| Some("medium".to_string()))
+            efforts
+                .first()
+                .cloned()
+                .or_else(|| Some("medium".to_string()))
         };
         ModelOverridePayload {
             id: self.id.clone(),
@@ -285,8 +299,7 @@ impl ModelProfileEditorDraft {
             },
             input_modalities,
             supports_vision: self.supports_vision,
-            context_window: parse_token_shorthand(&self.context_window_text)
-                .filter(|&v| v >= 2048),
+            context_window: parse_token_shorthand(&self.context_window_text).filter(|&v| v >= 2048),
             max_tokens: parse_token_shorthand(&self.max_tokens_text).filter(|&v| v >= 256),
             supports_reasoning: self.supports_reasoning,
             reasoning_efforts: efforts,
@@ -689,9 +702,18 @@ impl SoulMechanismsDraft {
         let mut all = Map::new();
         let r2 = |v: f32| ((v as f64) * 100.0).round() / 100.0;
         all.insert("organs.huanqi.enabled".into(), json!(self.huanqi_enabled));
-        all.insert("huanqi.processGuard".into(), json!(self.huanqi_process_guard));
-        all.insert("context.watermark.warn".into(), json!(r2(self.watermark_warn)));
-        all.insert("context.watermark.alert".into(), json!(r2(self.watermark_alert)));
+        all.insert(
+            "huanqi.processGuard".into(),
+            json!(self.huanqi_process_guard),
+        );
+        all.insert(
+            "context.watermark.warn".into(),
+            json!(r2(self.watermark_warn)),
+        );
+        all.insert(
+            "context.watermark.alert".into(),
+            json!(r2(self.watermark_alert)),
+        );
         all.insert(
             "context.watermark.emergency".into(),
             json!(r2(self.watermark_emergency)),
@@ -701,12 +723,21 @@ impl SoulMechanismsDraft {
             json!(r2(self.compact_watermark_ratio)),
         );
         all.insert("context.compactRatio".into(), json!(r2(self.compact_ratio)));
-        all.insert("context.keepTailFrames".into(), json!(self.keep_tail_frames));
+        all.insert(
+            "context.keepTailFrames".into(),
+            json!(self.keep_tail_frames),
+        );
         all.insert("context.maxFrames".into(), json!(self.max_frames));
         all.insert("context.maxTokens".into(), json!(self.max_tokens));
         all.insert("context.windowTokens".into(), json!(self.window_tokens));
-        all.insert("organs.huanqi.stallThreshold".into(), json!(self.stall_threshold));
-        all.insert("organs.huanqi.containmentMin".into(), json!(r2(self.containment_min)));
+        all.insert(
+            "organs.huanqi.stallThreshold".into(),
+            json!(self.stall_threshold),
+        );
+        all.insert(
+            "organs.huanqi.containmentMin".into(),
+            json!(r2(self.containment_min)),
+        );
         all.insert(
             "organs.huanqi.autoPatrolMinutes".into(),
             json!(self.auto_patrol_minutes),
@@ -719,8 +750,14 @@ impl SoulMechanismsDraft {
             "organs.degradation.sameTurnGrowthMin".into(),
             json!(r2(self.deg_same_turn_growth_min)),
         );
-        all.insert("organs.degradation.watchAt".into(), json!(self.deg_watch_at));
-        all.insert("organs.degradation.interveneAt".into(), json!(self.deg_intervene_at));
+        all.insert(
+            "organs.degradation.watchAt".into(),
+            json!(self.deg_watch_at),
+        );
+        all.insert(
+            "organs.degradation.interveneAt".into(),
+            json!(self.deg_intervene_at),
+        );
         all.insert(
             "organs.degradation.breakZeroStreak".into(),
             json!(self.deg_break_zero_streak),
@@ -730,7 +767,10 @@ impl SoulMechanismsDraft {
             "autonomy.idleThresholdMinutes".into(),
             json!(self.autonomy_idle_threshold_min),
         );
-        all.insert("autonomy.warmupMinutes".into(), json!(self.autonomy_warmup_min));
+        all.insert(
+            "autonomy.warmupMinutes".into(),
+            json!(self.autonomy_warmup_min),
+        );
         all.insert(
             "autonomy.maxRunsPerDay".into(),
             json!(self.autonomy_max_runs_per_day),
@@ -739,9 +779,15 @@ impl SoulMechanismsDraft {
             "autonomy.quietHours".into(),
             parse_quiet_hours_to_json(&self.autonomy_quiet_hours),
         );
-        all.insert("autonomy.pushToHost".into(), json!(self.autonomy_push_to_host));
+        all.insert(
+            "autonomy.pushToHost".into(),
+            json!(self.autonomy_push_to_host),
+        );
         all.insert("echoLive.enabled".into(), json!(self.echo_live_enabled));
-        all.insert("echoLive.intervalSec".into(), json!(self.echo_live_interval_sec));
+        all.insert(
+            "echoLive.intervalSec".into(),
+            json!(self.echo_live_interval_sec),
+        );
         all.insert("index.autoSync".into(), json!(self.index_auto_sync));
         all.insert("index.intervalMin".into(), json!(self.index_interval_min));
         all.insert("hmm.enabled".into(), json!(self.hmm_enabled));
@@ -918,6 +964,11 @@ pub enum PetDesktopSettingsAction {
 pub struct SettingsPanelState {
     pub initialized: bool,
     pub sub_tab: SettingsSubTab,
+    pub dev_hub_email: String,
+    pub highest_debug_enabled: bool,
+    pub marketplace_query: String,
+    pub dev_hub_post: String,
+    pub dev_ecosystem_responses: BTreeMap<String, Value>,
     pub wizard_open: bool,
     pub wizard_step: u8, // 0, 1, 2
 
@@ -1064,6 +1115,11 @@ impl Default for SettingsPanelState {
         Self {
             initialized: false,
             sub_tab: SettingsSubTab::ModelAndCore,
+            dev_hub_email: String::new(),
+            highest_debug_enabled: false,
+            marketplace_query: String::new(),
+            dev_hub_post: String::new(),
+            dev_ecosystem_responses: BTreeMap::new(),
             wizard_open: false,
             wizard_step: 0,
             config_view: None,
@@ -1221,6 +1277,24 @@ impl SettingsPanelState {
     /// 消费 `ApiExtEvent` 更新设置与向导状态，返回可选 Toast `(消息, ok)`。
     pub fn apply_ext_event(&mut self, ev: &ApiExtEvent) -> Option<(String, bool)> {
         match ev {
+            ApiExtEvent::DevEcosystem { key, result } => {
+                match result {
+                    Ok(value) => {
+                        if key == "dev-probe" || key == "dev-highest-debug" {
+                            if let Some(enabled) = value.get("highestDebugEnabled").and_then(Value::as_bool) {
+                                self.highest_debug_enabled = enabled;
+                            }
+                        }
+                        self.dev_ecosystem_responses
+                            .insert(key.clone(), value.clone());
+                    }
+                    Err(error) => {
+                        self.dev_ecosystem_responses
+                            .insert(key.clone(), json!({"ok":false,"error":error}));
+                    }
+                }
+                None
+            }
             ApiExtEvent::Config(res) => {
                 match res {
                     Ok(view) => {
@@ -1365,11 +1439,9 @@ impl SettingsPanelState {
                                     if !self.managed_models.contains(m) {
                                         self.managed_models.push(m.clone());
                                     }
-                                    self.model_profile_drafts
-                                        .entry(m.clone())
-                                        .or_insert_with(|| {
-                                            ModelProfileEditorDraft::fallback_for_id(m)
-                                        });
+                                    self.model_profile_drafts.entry(m.clone()).or_insert_with(
+                                        || ModelProfileEditorDraft::fallback_for_id(m),
+                                    );
                                 }
                                 let prof_n = profiles.len();
                                 self.draft_probe_hint = Some((
@@ -1468,10 +1540,7 @@ impl SettingsPanelState {
                                 self.llm_form_dirty = false;
                                 let mut patch = Map::new();
                                 patch.insert("llm.provider".into(), json!(pid));
-                                if matches!(
-                                    proto.as_str(),
-                                    "openai" | "anthropic" | "gemini"
-                                ) {
+                                if matches!(proto.as_str(), "openai" | "anthropic" | "gemini") {
                                     patch.insert("llm.protocol".into(), json!(proto));
                                 }
                                 if !base_url.trim().is_empty() {
@@ -1568,7 +1637,10 @@ impl SettingsPanelState {
                 None
             }
 
-            ApiExtEvent::LlmModels { provider: _, result } => {
+            ApiExtEvent::LlmModels {
+                provider: _,
+                result,
+            } => {
                 if let Ok(list) = result {
                     self.models = list.models.clone();
                 }
@@ -1674,7 +1746,9 @@ impl SettingsPanelState {
                             .error
                             .clone()
                             .or_else(|| c.hint.clone())
-                            .unwrap_or_else(|| "当前无法生成配对码，请检查远程通道配置".to_string());
+                            .unwrap_or_else(|| {
+                                "当前无法生成配对码，请检查远程通道配置".to_string()
+                            });
                         Some((msg, false))
                     }
                     Err(e) => Some((format!("生成配对码失败: {e}"), false)),
@@ -1748,7 +1822,11 @@ impl SettingsPanelState {
                     Ok(d) => {
                         self.last_deliver_res = Some(d.clone());
                         if d.ok && d.delivered {
-                            let heal = if d.healed { " (已自愈拉起新会话)" } else { "" };
+                            let heal = if d.healed {
+                                " (已自愈拉起新会话)"
+                            } else {
+                                ""
+                            };
                             Some((
                                 format!(
                                     "已真实投递至 {} 会话 {}{heal}",
@@ -1783,7 +1861,10 @@ impl SettingsPanelState {
                             if leaks == 0 {
                                 Some(("灵魂方舟已脱敏导出（零凭据泄露认证通过）".to_string(), true))
                             } else {
-                                Some((format!("方舟导出检出 {leaks} 项潜在凭据风险，请核查"), false))
+                                Some((
+                                    format!("方舟导出检出 {leaks} 项潜在凭据风险，请核查"),
+                                    false,
+                                ))
                             }
                         } else {
                             Some((
@@ -1819,7 +1900,9 @@ impl SettingsPanelState {
                                 ark.error
                                     .clone()
                                     .or_else(|| ark.reason.clone())
-                                    .unwrap_or_else(|| "灵魂方舟校验未通过，存在篡改或凭据异常".to_string()),
+                                    .unwrap_or_else(|| {
+                                        "灵魂方舟校验未通过，存在篡改或凭据异常".to_string()
+                                    }),
                                 false,
                             ))
                         }
@@ -1835,7 +1918,10 @@ impl SettingsPanelState {
                         self.ark_last_import = Some(ark.clone());
                         if ark.ok && !ark.blocked {
                             if ark.dry_run {
-                                Some(("灵魂方舟演练预检通过（0 写入），可执行正式恢复".to_string(), true))
+                                Some((
+                                    "灵魂方舟演练预检通过（0 写入），可执行正式恢复".to_string(),
+                                    true,
+                                ))
                             } else {
                                 Some(("灵魂方舟已安全恢复完成".to_string(), true))
                             }
@@ -1861,7 +1947,9 @@ impl SettingsPanelState {
                             .message
                             .clone()
                             .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| "已向 Core 发送平滑重启指令，请稍候自动重连".to_string());
+                            .unwrap_or_else(|| {
+                                "已向 Core 发送平滑重启指令，请稍候自动重连".to_string()
+                            });
                         Some((msg, true))
                     }
                     Ok(r) => {
@@ -1917,15 +2005,11 @@ impl SettingsPanelState {
                     }
                     "llm.apiKeyRef" => {
                         if !skip_llm {
-                            let valid_ref = field
-                                .value
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| {
-                                    field.ref_valid == Some(true)
-                                        && !s.is_empty()
-                                        && is_valid_api_key_ref(s)
-                                });
+                            let valid_ref = field.value.as_str().map(str::trim).filter(|s| {
+                                field.ref_valid == Some(true)
+                                    && !s.is_empty()
+                                    && is_valid_api_key_ref(s)
+                            });
                             if let Some(s) = valid_ref {
                                 self.api_key_ref = s.to_string();
                             } else {
@@ -1936,8 +2020,10 @@ impl SettingsPanelState {
                     "llm.apiKey" => {
                         if !skip_llm {
                             self.has_saved_key = field.has_key.unwrap_or(false);
-                            self.saved_key_source =
-                                field.key_source.clone().unwrap_or_else(|| "none".to_string());
+                            self.saved_key_source = field
+                                .key_source
+                                .clone()
+                                .unwrap_or_else(|| "none".to_string());
                             if self.api_key_ref.trim().is_empty()
                                 && field.key_ref_valid == Some(true)
                             {
@@ -2102,8 +2188,10 @@ impl SettingsPanelState {
         for prof in &p.model_profiles {
             let clean = prof.id.trim();
             if is_clean_model_id(clean) {
-                self.model_profile_drafts
-                    .insert(clean.to_string(), ModelProfileEditorDraft::from_profile(prof));
+                self.model_profile_drafts.insert(
+                    clean.to_string(),
+                    ModelProfileEditorDraft::from_profile(prof),
+                );
             }
         }
         for mid in &self.managed_models {
@@ -2135,7 +2223,10 @@ impl SettingsPanelState {
     /// 构造 `POST /api/llm/provider-models` 的 `modelOverrides` 载荷：
     /// - 仅对 `has_custom_override == true` 的模型提交结构化覆写，绝不把未编辑模型固化为永久覆写；
     /// - 对点击过「恢复默认」显式清除覆写的模型，对应 key 传 JSON `null` 与后端合并协议对齐。
-    pub(crate) fn build_structured_model_overrides(&self, model_ids: &[String]) -> Map<String, Value> {
+    pub(crate) fn build_structured_model_overrides(
+        &self,
+        model_ids: &[String],
+    ) -> Map<String, Value> {
         let mut overrides = Map::new();
         for mid in model_ids {
             if self.cleared_model_overrides.contains(mid) {
@@ -2315,10 +2406,7 @@ fn is_valid_api_key_ref(raw: &str) -> bool {
     if let Some(slot) = s.strip_prefix("dpapi:") {
         is_valid_dpapi_slot(slot)
     } else if let Some(var) = s.strip_prefix("env:") {
-        !var.is_empty()
-            && var
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     } else {
         false
     }
@@ -2389,8 +2477,16 @@ pub fn render_settings_panel_with_theme_center(
                 if elapsed < *until {
                     let tp = active_palette();
                     Frame::NONE
-                        .fill(palette::mix_color(tp.bg_elevated, crate::theme::active_palette().semantic_ok, 0.14, 232))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 160)))
+                        .fill(palette::mix_color(
+                            tp.bg_elevated,
+                            crate::theme::active_palette().semantic_ok,
+                            0.14,
+                            232,
+                        ))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette::with_alpha(crate::theme::active_palette().semantic_ok, 160),
+                        ))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 7))
                         .show(ui, |ui| {
@@ -2405,9 +2501,11 @@ pub fn render_settings_panel_with_theme_center(
                                     crate::theme::active_palette().semantic_ok,
                                     elapsed,
                                 );
-                                ui.label(
-                                    crate::ui_kit::bold_text(msg.as_str(), 12.5, tp.text_primary),
-                                );
+                                ui.label(crate::ui_kit::bold_text(
+                                    msg.as_str(),
+                                    12.5,
+                                    tp.text_primary,
+                                ));
                             });
                         });
                     ui.add_space(8.0);
@@ -2433,6 +2531,25 @@ pub fn render_settings_panel_with_theme_center(
                 SettingsSubTab::SoulArk => render_soul_ark_tab(ui, api, state, elapsed),
                 SettingsSubTab::Notify => {
                     render_notify_settings_tab(ui, &mut state.notify, elapsed)
+                }
+                SettingsSubTab::DeveloperEcosystem => {
+                    dev_hub_panel::render(
+                        ui,
+                        api,
+                        &mut state.dev_hub_email,
+                        &mut state.highest_debug_enabled,
+                        &mut state.dev_hub_post,
+                        &state.dev_ecosystem_responses,
+                        elapsed,
+                    );
+                    ui.add_space(16.0);
+                    plugin_marketplace_ui::render(
+                        ui,
+                        api,
+                        &mut state.marketplace_query,
+                        &state.dev_ecosystem_responses,
+                        elapsed,
+                    );
                 }
             }
 
@@ -2490,7 +2607,12 @@ fn render_removable_model_chip(ui: &mut Ui, model: &str, is_default: bool) -> eg
             tp.accent_secondary
         };
         let fill = if resp.hovered() {
-            palette::mix_color(tp.bg_elevated, crate::theme::active_palette().semantic_warn, 0.20, 238)
+            palette::mix_color(
+                tp.bg_elevated,
+                crate::theme::active_palette().semantic_warn,
+                0.20,
+                238,
+            )
         } else if is_default {
             palette::mix_color(tp.bg_elevated, accent, 0.22, 236)
         } else {
@@ -2546,337 +2668,365 @@ fn render_custom_provider_modal(
                 .max_height(max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(r, CornerRadius::same(2), tp.accent_highlight);
-                ui.add_space(6.0);
-                ui.label(
-                    crate::ui_kit::bold_text(if state.editing_custom_id.is_some() {
-                        "编辑自定义供应商"
-                    } else {
-                        "新增自定义供应商"
-                    }, 16.0, tp.text_primary),
-                );
-            });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(if state.editing_custom_id.is_some() {
-                    "修改后点击保存立即生效；API Key 留空则沿用已保存凭据。"
-                } else {
-                    "保存后将作为自定义卡片加入供应商列表，并可立即切换为当前生效供应商。"
-                })
-                .size(11.0)
-                .color(tp.text_muted),
-            );
-            ui.add_space(10.0);
-
-            let themed_field =
-                |ui: &mut Ui, id_key: &str, label: &str, hint: &str, buf: &mut String, password: bool| {
-                    ui.label(RichText::new(label).size(11.0).color(tp.text_secondary));
-                    ui.add_space(3.0);
-                    let te_id = ui.make_persistent_id(id_key);
-                    let focused = ui.memory(|m| m.has_focus(te_id));
-                    let stroke = if focused {
-                        Stroke::new(1.4_f32, tp.accent_primary)
-                    } else {
-                        Stroke::new(1.0_f32, tp.border_glass)
-                    };
-                    Frame::NONE
-                        .fill(tp.bg_input)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(9, 6))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(buf)
-                                    .id(te_id)
-                                    .text_color(tp.text_primary)
-                                    .frame(false)
-                                    .password(password)
-                                    .hint_text(hint)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-                    ui.add_space(8.0);
-                };
-
-            if state.editing_custom_id.is_some() {
-                ui.label(
-                    RichText::new("ID（编辑时不可更改）")
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(2), tp.accent_highlight);
+                        ui.add_space(6.0);
+                        ui.label(crate::ui_kit::bold_text(
+                            if state.editing_custom_id.is_some() {
+                                "编辑自定义供应商"
+                            } else {
+                                "新增自定义供应商"
+                            },
+                            16.0,
+                            tp.text_primary,
+                        ));
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if state.editing_custom_id.is_some() {
+                            "修改后点击保存立即生效；API Key 留空则沿用已保存凭据。"
+                        } else {
+                            "保存后将作为自定义卡片加入供应商列表，并可立即切换为当前生效供应商。"
+                        })
                         .size(11.0)
-                        .color(tp.text_secondary),
-                );
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new(state.custom_form_id.as_str())
-                        .size(12.5)
-                        .monospace()
-                        .color(tp.accent_secondary),
-                );
-                ui.add_space(8.0);
-            } else {
-                themed_field(
-                    ui,
-                    "custom_prov_id",
-                    "ID（唯一标识，自动规范为小写字母/数字/连字符，留空按名称推导）",
-                    "例如 my-relay（可留空自动推导）",
-                    &mut state.custom_form_id,
-                    false,
-                );
-            }
-            themed_field(
-                ui,
-                "custom_prov_name",
-                "显示名称",
-                "例如 自定义中转站 / MyRelay",
-                &mut state.custom_form_name,
-                false,
-            );
-            themed_field(
-                ui,
-                "custom_prov_base_url",
-                "Base URL",
-                "https://api.example.com/v1",
-                &mut state.custom_form_base_url,
-                false,
-            );
-            themed_field(
-                ui,
-                "custom_prov_api_key",
-                if state.editing_custom_id.is_some() {
-                    "API Key（留空表示沿用已保存凭据）"
-                } else {
-                    "API Key（免 Key 本地端点可留空）"
-                },
-                "输入 API Key...",
-                &mut state.custom_form_api_key,
-                true,
-            );
+                        .color(tp.text_muted),
+                    );
+                    ui.add_space(10.0);
 
-            ui.label(
-                RichText::new("接口协议")
-                    .size(11.0)
-                    .color(tp.text_secondary),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                for pr in ["openai", "anthropic", "gemini"] {
-                    let active = state.custom_form_protocol.eq_ignore_ascii_case(pr);
-                    if mini_chip(ui, pr, active, tp.accent_secondary).clicked() {
-                        state.custom_form_protocol = pr.to_string();
-                    }
-                }
-            });
-            ui.add_space(9.0);
-
-            // 模型清单与按协议探测可用模型
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("模型清单（首个为默认模型）")
-                        .size(11.0)
-                        .color(tp.text_secondary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let lbl = if state.probe_state == 1 {
-                        "获取中..."
-                    } else {
-                        "获取可用模型"
+                    let themed_field = |ui: &mut Ui,
+                                        id_key: &str,
+                                        label: &str,
+                                        hint: &str,
+                                        buf: &mut String,
+                                        password: bool| {
+                        ui.label(RichText::new(label).size(11.0).color(tp.text_secondary));
+                        ui.add_space(3.0);
+                        let te_id = ui.make_persistent_id(id_key);
+                        let focused = ui.memory(|m| m.has_focus(te_id));
+                        let stroke = if focused {
+                            Stroke::new(1.4_f32, tp.accent_primary)
+                        } else {
+                            Stroke::new(1.0_f32, tp.border_glass)
+                        };
+                        Frame::NONE
+                            .fill(tp.bg_input)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(buf)
+                                        .id(te_id)
+                                        .text_color(tp.text_primary)
+                                        .frame(false)
+                                        .password(password)
+                                        .hint_text(hint)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                        ui.add_space(8.0);
                     };
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::RefreshSync),
-                        lbl,
-                        tp.accent_primary,
-                        state.probe_state != 1,
-                        elapsed,
-                    )
-                    .on_hover_text("按当前协议向端点探测可用模型列表")
-                    .clicked()
-                        && state.probe_state != 1
-                    {
-                        state.probe_state = 1;
-                        state.probe_error = None;
-                        api.probe_models(
-                            state.custom_form_base_url.trim().to_string(),
-                            state.custom_form_api_key.trim().to_string(),
-                            state.custom_form_protocol.clone(),
-                            state.custom_form_id.trim().to_string(),
-                        );
-                    }
-                });
-            });
-            ui.add_space(4.0);
 
-            match state.probe_state {
-                2 => {
-                    if state.probed_models.is_empty() {
+                    if state.editing_custom_id.is_some() {
                         ui.label(
-                            RichText::new("端点未返回模型，可在下方手动添加。")
+                            RichText::new("ID（编辑时不可更改）")
                                 .size(11.0)
-                                .color(crate::theme::active_palette().semantic_warn),
+                                .color(tp.text_secondary),
                         );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(state.custom_form_id.as_str())
+                                .size(12.5)
+                                .monospace()
+                                .color(tp.accent_secondary),
+                        );
+                        ui.add_space(8.0);
                     } else {
-                        ui.horizontal(|ui| {
+                        themed_field(
+                            ui,
+                            "custom_prov_id",
+                            "ID（唯一标识，自动规范为小写字母/数字/连字符，留空按名称推导）",
+                            "例如 my-relay（可留空自动推导）",
+                            &mut state.custom_form_id,
+                            false,
+                        );
+                    }
+                    themed_field(
+                        ui,
+                        "custom_prov_name",
+                        "显示名称",
+                        "例如 自定义中转站 / MyRelay",
+                        &mut state.custom_form_name,
+                        false,
+                    );
+                    themed_field(
+                        ui,
+                        "custom_prov_base_url",
+                        "Base URL",
+                        "https://api.example.com/v1",
+                        &mut state.custom_form_base_url,
+                        false,
+                    );
+                    themed_field(
+                        ui,
+                        "custom_prov_api_key",
+                        if state.editing_custom_id.is_some() {
+                            "API Key（留空表示沿用已保存凭据）"
+                        } else {
+                            "API Key（免 Key 本地端点可留空）"
+                        },
+                        "输入 API Key...",
+                        &mut state.custom_form_api_key,
+                        true,
+                    );
+
+                    ui.label(
+                        RichText::new("接口协议")
+                            .size(11.0)
+                            .color(tp.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        for pr in ["openai", "anthropic", "gemini"] {
+                            let active = state.custom_form_protocol.eq_ignore_ascii_case(pr);
+                            if mini_chip(ui, pr, active, tp.accent_secondary).clicked() {
+                                state.custom_form_protocol = pr.to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(9.0);
+
+                    // 模型清单与按协议探测可用模型
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("模型清单（首个为默认模型）")
+                                .size(11.0)
+                                .color(tp.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let lbl = if state.probe_state == 1 {
+                                "获取中..."
+                            } else {
+                                "获取可用模型"
+                            };
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::RefreshSync),
+                                lbl,
+                                tp.accent_primary,
+                                state.probe_state != 1,
+                                elapsed,
+                            )
+                            .on_hover_text("按当前协议向端点探测可用模型列表")
+                            .clicked()
+                                && state.probe_state != 1
+                            {
+                                state.probe_state = 1;
+                                state.probe_error = None;
+                                api.probe_models(
+                                    state.custom_form_base_url.trim().to_string(),
+                                    state.custom_form_api_key.trim().to_string(),
+                                    state.custom_form_protocol.clone(),
+                                    state.custom_form_id.trim().to_string(),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    match state.probe_state {
+                        2 => {
+                            if state.probed_models.is_empty() {
+                                ui.label(
+                                    RichText::new("端点未返回模型，可在下方手动添加。")
+                                        .size(11.0)
+                                        .color(crate::theme::active_palette().semantic_warn),
+                                );
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "探测到 {} 个模型",
+                                            state.probed_models.len()
+                                        ))
+                                        .size(11.0)
+                                        .color(tp.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    let all_selected = !state.probed_models.is_empty()
+                                        && state
+                                            .probed_models
+                                            .iter()
+                                            .all(|m| state.custom_form_models.contains(m));
+                                    let chip = if all_selected {
+                                        "取消全选"
+                                    } else {
+                                        "全选"
+                                    };
+                                    if mini_chip(ui, chip, all_selected, tp.accent_secondary)
+                                        .clicked()
+                                    {
+                                        if all_selected {
+                                            state.custom_form_models.clear();
+                                        } else {
+                                            state.custom_form_models = state.probed_models.clone();
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ScrollArea::vertical()
+                                    .id_salt("probe_models_scroll")
+                                    .max_height(140.0)
+                                    .show(ui, |ui| {
+                                        for m in state.probed_models.clone() {
+                                            let mut on = state.custom_form_models.contains(&m);
+                                            if crate::ui_kit::toggle_pill_switch(
+                                                ui,
+                                                &mut on,
+                                                m.as_str(),
+                                                tp.accent_primary,
+                                            )
+                                            .changed()
+                                            {
+                                                if on {
+                                                    if !state.custom_form_models.contains(&m) {
+                                                        state.custom_form_models.push(m);
+                                                    }
+                                                } else {
+                                                    state.custom_form_models.retain(|x| x != &m);
+                                                }
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                        3 => {
+                            let msg = state
+                                .probe_error
+                                .clone()
+                                .unwrap_or_else(|| "探测失败".to_string());
                             ui.label(
-                                RichText::new(format!("探测到 {} 个模型", state.probed_models.len()))
+                                RichText::new(msg)
+                                    .size(11.0)
+                                    .color(crate::theme::active_palette().semantic_warn),
+                            );
+                            ui.label(
+                                RichText::new("也可直接在下方手动填写模型名称。")
                                     .size(11.0)
                                     .color(tp.text_muted),
                             );
-                            ui.add_space(6.0);
-                            let all_selected = !state.probed_models.is_empty()
-                                && state
-                                    .probed_models
-                                    .iter()
-                                    .all(|m| state.custom_form_models.contains(m));
-                            let chip = if all_selected { "取消全选" } else { "全选" };
-                            if mini_chip(ui, chip, all_selected, tp.accent_secondary).clicked() {
-                                if all_selected {
-                                    state.custom_form_models.clear();
-                                } else {
-                                    state.custom_form_models = state.probed_models.clone();
+                        }
+                        _ => {}
+                    }
+
+                    if !state.custom_form_models.is_empty() {
+                        ui.add_space(6.0);
+                        let mut remove_idx: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                            for (i, m) in state.custom_form_models.iter().enumerate() {
+                                if render_removable_model_chip(ui, m, i == 0).clicked() {
+                                    remove_idx = Some(i);
                                 }
                             }
                         });
-                        ui.add_space(4.0);
-                        ScrollArea::vertical()
-                            .id_salt("probe_models_scroll")
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                for m in state.probed_models.clone() {
-                                    let mut on = state.custom_form_models.contains(&m);
-                                    if crate::ui_kit::toggle_pill_switch(
-                                        ui,
-                                        &mut on,
-                                        m.as_str(),
-                                        tp.accent_primary,
-                                    )
-                                    .changed()
-                                    {
-                                        if on {
-                                            if !state.custom_form_models.contains(&m) {
-                                                state.custom_form_models.push(m);
-                                            }
-                                        } else {
-                                            state.custom_form_models.retain(|x| x != &m);
-                                        }
-                                    }
-                                }
-                            });
-                    }
-                }
-                3 => {
-                    let msg = state
-                        .probe_error
-                        .clone()
-                        .unwrap_or_else(|| "探测失败".to_string());
-                    ui.label(RichText::new(msg).size(11.0).color(crate::theme::active_palette().semantic_warn));
-                    ui.label(
-                        RichText::new("也可直接在下方手动填写模型名称。")
-                            .size(11.0)
-                            .color(tp.text_muted),
-                    );
-                }
-                _ => {}
-            }
-
-            if !state.custom_form_models.is_empty() {
-                ui.add_space(6.0);
-                let mut remove_idx: Option<usize> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                    for (i, m) in state.custom_form_models.iter().enumerate() {
-                        if render_removable_model_chip(ui, m, i == 0).clicked() {
-                            remove_idx = Some(i);
+                        if let Some(i) = remove_idx {
+                            state.custom_form_models.remove(i);
                         }
                     }
-                });
-                if let Some(i) = remove_idx {
-                    state.custom_form_models.remove(i);
-                }
-            }
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let man_id = ui.make_persistent_id("custom_prov_manual_model");
-                let man_focused = ui.memory(|m| m.has_focus(man_id));
-                Frame::NONE
-                    .fill(tp.bg_input)
-                    .stroke(Stroke::new(
-                        if man_focused { 1.4_f32 } else { 1.0_f32 },
-                        if man_focused { tp.accent_primary } else { tp.border_glass },
-                    ))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(9, 6))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.custom_form_model)
-                                .id(man_id)
-                                .text_color(tp.text_primary)
-                                .frame(false)
-                                .hint_text("手动输入模型名，例如 gpt-4o / deepseek-chat")
-                                .desired_width(260.0),
-                        );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let man_id = ui.make_persistent_id("custom_prov_manual_model");
+                        let man_focused = ui.memory(|m| m.has_focus(man_id));
+                        Frame::NONE
+                            .fill(tp.bg_input)
+                            .stroke(Stroke::new(
+                                if man_focused { 1.4_f32 } else { 1.0_f32 },
+                                if man_focused {
+                                    tp.accent_primary
+                                } else {
+                                    tp.border_glass
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.custom_form_model)
+                                        .id(man_id)
+                                        .text_color(tp.text_primary)
+                                        .frame(false)
+                                        .hint_text("手动输入模型名，例如 gpt-4o / deepseek-chat")
+                                        .desired_width(260.0),
+                                );
+                            });
+                        ui.add_space(6.0);
+                        if action_pill_button(
+                            ui,
+                            None,
+                            "添加",
+                            tp.accent_secondary,
+                            !state.custom_form_model.trim().is_empty(),
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            let m = state.custom_form_model.trim().to_string();
+                            if is_clean_model_id(&m) && !state.custom_form_models.contains(&m) {
+                                state.custom_form_models.push(m);
+                            }
+                            state.custom_form_model.clear();
+                        }
                     });
-                ui.add_space(6.0);
-                if action_pill_button(
-                    ui,
-                    None,
-                    "添加",
-                    tp.accent_secondary,
-                    !state.custom_form_model.trim().is_empty(),
-                    elapsed,
-                )
-                .clicked()
-                {
-                    let m = state.custom_form_model.trim().to_string();
-                    if is_clean_model_id(&m) && !state.custom_form_models.contains(&m) {
-                        state.custom_form_models.push(m);
+
+                    ui.add_space(8.0);
+                    toggle_pill_switch(
+                        ui,
+                        &mut state.custom_form_activate_on_save,
+                        "保存后立即设为当前生效供应商",
+                        tp.semantic_ok,
+                    );
+
+                    if let Some(err) = &state.custom_form_error {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(err.as_str())
+                                .size(11.0)
+                                .color(crate::theme::active_palette().semantic_err),
+                        );
                     }
-                    state.custom_form_model.clear();
-                }
-            });
 
-            ui.add_space(8.0);
-            toggle_pill_switch(
-                ui,
-                &mut state.custom_form_activate_on_save,
-                "保存后立即设为当前生效供应商",
-                tp.semantic_ok,
-            );
-
-            if let Some(err) = &state.custom_form_error {
-                ui.add_space(8.0);
-                ui.label(RichText::new(err.as_str()).size(11.0).color(crate::theme::active_palette().semantic_err));
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let save_lbl = if state.custom_form_saving {
-                    "保存中..."
-                } else {
-                    "保存"
-                };
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::Check),
-                    save_lbl,
-                    tp.accent_highlight,
-                    !state.custom_form_saving,
-                    elapsed,
-                )
-                .clicked()
-                    && !state.custom_form_saving
-                {
-                    submit = true;
-                }
-                ui.add_space(8.0);
-                if action_pill_button(ui, None, "取消", tp.text_secondary, false, elapsed).clicked()
-                    && !state.custom_form_saving
-                {
-                    cancel = true;
-                }
-            });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let save_lbl = if state.custom_form_saving {
+                            "保存中..."
+                        } else {
+                            "保存"
+                        };
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Check),
+                            save_lbl,
+                            tp.accent_highlight,
+                            !state.custom_form_saving,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.custom_form_saving
+                        {
+                            submit = true;
+                        }
+                        ui.add_space(8.0);
+                        if action_pill_button(ui, None, "取消", tp.text_secondary, false, elapsed)
+                            .clicked()
+                            && !state.custom_form_saving
+                        {
+                            cancel = true;
+                        }
+                    });
                 });
         });
 
@@ -2915,9 +3065,15 @@ fn render_custom_provider_modal(
         let default_model = models.first().cloned().unwrap_or_default();
 
         let err: Option<String> = if id.is_empty() {
-            Some("无法从输入或名称推导出英文/数字 ID，请在 ID 栏填入如 my-relay 的小写英文标识".to_string())
+            Some(
+                "无法从输入或名称推导出英文/数字 ID，请在 ID 栏填入如 my-relay 的小写英文标识"
+                    .to_string(),
+            )
         } else if !is_valid_custom_provider_id(&id) {
-            Some("ID 须以小写字母或数字开头，仅含小写字母、数字、下划线或连字符，且不超过 48 个字符".to_string())
+            Some(
+                "ID 须以小写字母或数字开头，仅含小写字母、数字、下划线或连字符，且不超过 48 个字符"
+                    .to_string(),
+            )
         } else if name.is_empty() {
             Some("显示名称不能为空".to_string())
         } else if !base.starts_with("http://") && !base.starts_with("https://") {
@@ -2935,7 +3091,12 @@ fn render_custom_provider_modal(
             state.custom_form_error = None;
             state.custom_form_saving = true;
             state.pending_activate_custom_provider = if state.custom_form_activate_on_save {
-                Some((id.clone(), proto.clone(), base.clone(), default_model.clone()))
+                Some((
+                    id.clone(),
+                    proto.clone(),
+                    base.clone(),
+                    default_model.clone(),
+                ))
             } else {
                 None
             };
@@ -2971,12 +3132,17 @@ fn render_confirm_remove_provider_modal(
             ui.set_max_width(348.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(r, CornerRadius::same(2), crate::theme::active_palette().semantic_warn);
-                ui.add_space(6.0);
-                ui.label(
-                    crate::ui_kit::bold_text("删除自定义供应商", 16.0, tp.text_primary),
+                ui.painter().rect_filled(
+                    r,
+                    CornerRadius::same(2),
+                    crate::theme::active_palette().semantic_warn,
                 );
+                ui.add_space(6.0);
+                ui.label(crate::ui_kit::bold_text(
+                    "删除自定义供应商",
+                    16.0,
+                    tp.text_primary,
+                ));
             });
             ui.add_space(10.0);
             ui.label(
@@ -2992,7 +3158,15 @@ fn render_confirm_remove_provider_modal(
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if action_pill_button(ui, None, "确认删除", crate::theme::active_palette().semantic_warn, true, elapsed).clicked()
+                if action_pill_button(
+                    ui,
+                    None,
+                    "确认删除",
+                    crate::theme::active_palette().semantic_warn,
+                    true,
+                    elapsed,
+                )
+                .clicked()
                 {
                     decision = Some(true);
                 }
@@ -3039,9 +3213,11 @@ fn render_sync_models_modal(
                 ui.painter()
                     .rect_filled(r, CornerRadius::same(2), tp.accent_highlight);
                 ui.add_space(6.0);
-                ui.label(
-                    crate::ui_kit::bold_text("管理快捷模型", 16.0, tp.text_primary),
-                );
+                ui.label(crate::ui_kit::bold_text(
+                    "管理快捷模型",
+                    16.0,
+                    tp.text_primary,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if action_pill_button(ui, None, "关闭", tp.text_secondary, false, elapsed)
                         .clicked()
@@ -3167,7 +3343,11 @@ fn render_sync_models_modal(
                         ui.horizontal(|ui| {
                             if mini_chip(
                                 ui,
-                                if all_in { "全部移除" } else { "全部加入" },
+                                if all_in {
+                                    "全部移除"
+                                } else {
+                                    "全部加入"
+                                },
                                 all_in,
                                 tp.accent_secondary,
                             )
@@ -3217,7 +3397,11 @@ fn render_sync_models_modal(
                         .sync_error
                         .clone()
                         .unwrap_or_else(|| "拉取失败".to_string());
-                    ui.label(RichText::new(msg).size(11.0).color(crate::theme::active_palette().semantic_warn));
+                    ui.label(
+                        RichText::new(msg)
+                            .size(11.0)
+                            .color(crate::theme::active_palette().semantic_warn),
+                    );
                 }
                 _ => {}
             }
@@ -3265,12 +3449,7 @@ fn render_sync_models_modal(
     }
 }
 
-fn render_settings_header(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut SettingsPanelState,
-    elapsed: f32,
-) {
+fn render_settings_header(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState, elapsed: f32) {
     let tp = active_palette();
     crate::ui_kit::workspace_header(
         ui,
@@ -3336,7 +3515,10 @@ fn render_settings_subtabs(
             ui.set_min_width((w - 14.0).max(200.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                for tab in SettingsSubTab::ALL {
+                for tab in SettingsSubTab::ALL
+                    .into_iter()
+                    .chain([SettingsSubTab::DeveloperEcosystem])
+                {
                     let active = state.sub_tab == tab;
                     let accent = tab.accent();
                     let font = if active {
@@ -3415,6 +3597,14 @@ fn render_settings_subtabs(
                             }
                             SettingsSubTab::SoulArk => {}
                             SettingsSubTab::Notify => state.notify.request_reload(),
+                            SettingsSubTab::DeveloperEcosystem => {
+                                api.fetch_dev_ecosystem(
+                                    "dev-account-status",
+                                    "/api/dev-account/status",
+                                );
+                                api.fetch_dev_ecosystem("plugin-catalog", "/api/plugins/catalog");
+                                api.fetch_dev_ecosystem("dev-probe", "/api/dev/debug/status");
+                            }
                         }
                     }
                 }
@@ -3452,12 +3642,7 @@ fn render_settings_subtabs(
 // 子页 1：双世界主题画廊 + 模型与核心配置
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn render_model_core_tab(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut SettingsPanelState,
-    elapsed: f32,
-) {
+fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState, elapsed: f32) {
     let tp = active_palette();
 
     // ── 分区切换栏：模型与核心配置 / 灵魂机制 · 换气与自治 / Live2D 与桌宠浮窗 ──
@@ -3521,9 +3706,11 @@ fn render_model_core_tab(
     // ── 1. 供应商快速选择网格 ───────────────────────────────────────────────
     glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text("模型供应商快速选型 (支持 13+ 主流云端与本地免 Key 模型)", 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "模型供应商快速选型 (支持 13+ 主流云端与本地免 Key 模型)",
+                14.0,
+                tp.text_primary,
+            ));
             ui.label(
                 RichText::new(format!("已载入 {} 家", state.providers.len()))
                     .size(11.0)
@@ -3534,9 +3721,11 @@ fn render_model_core_tab(
 
         if state.providers.is_empty() {
             ui.label(
-                RichText::new("正在从 Core 拉取供应商清单，或可直接于下方手动填写 Base URL 与 Model。")
-                    .size(12.5)
-                    .color(tp.text_muted),
+                RichText::new(
+                    "正在从 Core 拉取供应商清单，或可直接于下方手动填写 Base URL 与 Model。",
+                )
+                .size(12.5)
+                .color(tp.text_muted),
             );
         } else {
             let mut providers_snapshot = state.providers.clone();
@@ -3569,8 +3758,11 @@ fn render_model_core_tab(
                                 pos2(card_resp.rect.right() - 13.0, card_resp.rect.top() + 13.0),
                                 vec2(20.0, 18.0),
                             );
-                            let del =
-                                ui.interact(del_rect, card_resp.id.with("prov_del"), Sense::click());
+                            let del = ui.interact(
+                                del_rect,
+                                card_resp.id.with("prov_del"),
+                                Sense::click(),
+                            );
                             let dc = del_rect.center();
                             ui.painter().circle_filled(
                                 dc,
@@ -3644,12 +3836,7 @@ fn render_model_core_tab(
                 p.rect_filled(
                     add_rect,
                     CornerRadius::same(12),
-                    palette::mix_color(
-                        tp.bg_card,
-                        tp.bg_elevated,
-                        ah,
-                        (182.0 + 44.0 * ah) as u8,
-                    ),
+                    palette::mix_color(tp.bg_card, tp.bg_elevated, ah, (182.0 + 44.0 * ah) as u8),
                 );
                 p.rect_stroke(
                     add_rect,
@@ -3681,7 +3868,9 @@ fn render_model_core_tab(
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             if add_resp
-                .on_hover_text("新增自定义 OpenAI / Anthropic / Gemini 兼容端点（双击已有自定义卡片可编辑）")
+                .on_hover_text(
+                    "新增自定义 OpenAI / Anthropic / Gemini 兼容端点（双击已有自定义卡片可编辑）",
+                )
                 .clicked()
             {
                 state.custom_form_open = true;
@@ -3705,11 +3894,19 @@ fn render_model_core_tab(
     // ── 2. 连接参数与零明文 API Key 配置 ────────────────────────────────────
     glass_section_box(ui, crate::theme::active_palette().semantic_ok, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text("模型端点与安全凭据", 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "模型端点与安全凭据",
+                14.0,
+                tp.text_primary,
+            ));
             if state.keyless {
-                status_beacon(ui, "本地免 Key 模式", crate::theme::active_palette().accent_highlight, false, elapsed);
+                status_beacon(
+                    ui,
+                    "本地免 Key 模式",
+                    crate::theme::active_palette().accent_highlight,
+                    false,
+                    elapsed,
+                );
             } else if state.has_saved_key {
                 let src_lbl = if state.saved_key_source.trim().is_empty()
                     || state.saved_key_source == "none"
@@ -3726,7 +3923,13 @@ fn render_model_core_tab(
                     elapsed,
                 );
             } else {
-                status_beacon(ui, "尚未配置 API Key", crate::theme::active_palette().semantic_warn, false, elapsed);
+                status_beacon(
+                    ui,
+                    "尚未配置 API Key",
+                    crate::theme::active_palette().semantic_warn,
+                    false,
+                    elapsed,
+                );
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3794,7 +3997,9 @@ fn render_model_core_tab(
                     !state.draft_probe_busy && !state.base_url.trim().is_empty(),
                     elapsed,
                 )
-                .on_hover_text("保存前直接用当前 Base URL 与 API Key 探测上游模型及其上下文/模态能力")
+                .on_hover_text(
+                    "保存前直接用当前 Base URL 与 API Key 探测上游模型及其上下文/模态能力",
+                )
                 .clicked()
                     && !state.draft_probe_busy
                     && !state.base_url.trim().is_empty()
@@ -3819,8 +4024,13 @@ fn render_model_core_tab(
                     .color(tp.text_secondary),
             );
             for pr in ["openai", "anthropic", "gemini"] {
-                if mini_chip(ui, pr, state.protocol.eq_ignore_ascii_case(pr), tp.accent_secondary)
-                    .clicked()
+                if mini_chip(
+                    ui,
+                    pr,
+                    state.protocol.eq_ignore_ascii_case(pr),
+                    tp.accent_secondary,
+                )
+                .clicked()
                 {
                     state.protocol = pr.to_string();
                     state.llm_form_dirty = true;
@@ -3904,7 +4114,14 @@ fn render_model_core_tab(
                         .color(tp.text_muted),
                 );
                 for m in suggested_models.iter().take(12) {
-                    if mini_chip(ui, m, state.model == *m, crate::theme::active_palette().semantic_ok).clicked() {
+                    if mini_chip(
+                        ui,
+                        m,
+                        state.model == *m,
+                        crate::theme::active_palette().semantic_ok,
+                    )
+                    .clicked()
+                    {
                         state.model = m.clone();
                     }
                 }
@@ -3931,7 +4148,11 @@ fn render_model_core_tab(
                 );
                 if mini_chip(
                     ui,
-                    if state.show_api_key { "隐藏明文" } else { "临时显隐" },
+                    if state.show_api_key {
+                        "隐藏明文"
+                    } else {
+                        "临时显隐"
+                    },
                     state.show_api_key,
                     crate::theme::active_palette().semantic_warn,
                 )
@@ -3980,7 +4201,11 @@ fn render_model_core_tab(
         // 草稿探测反馈条
         if let Some((hint, ok)) = &state.draft_probe_hint {
             ui.add_space(6.0);
-            let col = if *ok { tp.semantic_ok } else { tp.semantic_warn };
+            let col = if *ok {
+                tp.semantic_ok
+            } else {
+                tp.semantic_warn
+            };
             ui.label(
                 RichText::new(hint.as_str())
                     .size(crate::theme::scaled_px(type_scale::CAPTION))
@@ -3996,9 +4221,11 @@ fn render_model_core_tab(
 
     // ── 3. 核心运行参数 ─────────────────────────────────────────────────────
     glass_section_box(ui, tp.accent_primary, |ui| {
-        ui.label(
-            crate::ui_kit::bold_text("核心运行参数与引擎开关", 14.0, tp.text_primary),
-        );
+        ui.label(crate::ui_kit::bold_text(
+            "核心运行参数与引擎开关",
+            14.0,
+            tp.text_primary,
+        ));
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -4007,7 +4234,11 @@ fn render_model_core_tab(
                     .size(12.5)
                     .color(tp.text_secondary),
             );
-            for (val, label) in [(120_u32, "120 步"), (300_u32, "300 步"), (0_u32, "无限续航")] {
+            for (val, label) in [
+                (120_u32, "120 步"),
+                (300_u32, "300 步"),
+                (0_u32, "无限续航"),
+            ] {
                 let acc = if val == 0 {
                     crate::theme::active_palette().semantic_ok
                 } else {
@@ -4101,12 +4332,14 @@ fn render_model_core_tab(
                 .unwrap_or_default();
             if save.ok {
                 if save.restart_required.is_empty() {
-                    ui.label(
-                        crate::ui_kit::bold_text(format!(
+                    ui.label(crate::ui_kit::bold_text(
+                        format!(
                             "已落盘并实时热生效（无需重启） · 变更 {} 项{rb}",
                             save.changed.len()
-                        ), 11.0, crate::theme::active_palette().semantic_ok),
-                    );
+                        ),
+                        11.0,
+                        crate::theme::active_palette().semantic_ok,
+                    ));
                 } else {
                     let fields: Vec<String> = save
                         .restart_required
@@ -4168,7 +4401,11 @@ fn render_model_core_tab(
                     .first()
                     .map(|e| format!("校验失败 [{}]: {}", e.field, e.message))
                     .unwrap_or_else(|| "配置未写入磁盘".to_string());
-                ui.label(RichText::new(err_note).size(11.0).color(crate::theme::active_palette().semantic_err));
+                ui.label(
+                    RichText::new(err_note)
+                        .size(11.0)
+                        .color(crate::theme::active_palette().semantic_err),
+                );
             }
         }
     });
@@ -4187,12 +4424,8 @@ fn render_provider_card(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("prov_hov"),
-        resp.hovered(),
-        0.14,
-    );
+    let hov =
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("prov_hov"), resp.hovered(), 0.14);
     let sel = crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("prov_sel"), selected, 0.18);
 
     if ui.is_rect_visible(rect) {
@@ -4212,7 +4445,11 @@ fn render_provider_card(
             palette::mix_color(
                 active_base,
                 accent,
-                if tp.is_light { 0.09 } else { 0.16 * sel + 0.04 * hov },
+                if tp.is_light {
+                    0.09
+                } else {
+                    0.16 * sel + 0.04 * hov
+                },
                 if tp.is_light { 246 } else { 228 },
             )
         } else {
@@ -4220,7 +4457,11 @@ fn render_provider_card(
                 tp.bg_card,
                 hover_base,
                 hov,
-                if tp.is_light { 240 } else { (198.0 + 28.0 * hov) as u8 },
+                if tp.is_light {
+                    240
+                } else {
+                    (198.0 + 28.0 * hov) as u8
+                },
             )
         };
         let mut st = SdfSurfaceStyle::from_theme(
@@ -4326,8 +4567,16 @@ fn render_provider_card(
 
 const FIVE_HOSTS_SPEC: [(&str, &str, &str); 5] = [
     ("dsh", "DSH Desktop", "原生控制通道 + MCP + Turbo 加速"),
-    ("antigravity", "Antigravity", "IDE Agent 原生 MCP + 专属工作区直投"),
-    ("claude-code", "Claude Code", "CLI MCP 记忆接入与联邦信箱协作"),
+    (
+        "antigravity",
+        "Antigravity",
+        "IDE Agent 原生 MCP + 专属工作区直投",
+    ),
+    (
+        "claude-code",
+        "Claude Code",
+        "CLI MCP 记忆接入与联邦信箱协作",
+    ),
     ("codex", "OpenAI Codex CLI", "CLI MCP 工具桥接与图记忆检索"),
     ("zcode", "ZCode", "多平台 MCP 协议与跨会话联邦协作"),
 ];
@@ -4460,11 +4709,12 @@ fn render_provider_model_profiles_editor(
 
     const COLLAPSED_MODEL_LIMIT: usize = 24;
     let total_filtered = filtered_models.len();
-    let display_limit = if state.model_profiles_expanded_all || total_filtered <= COLLAPSED_MODEL_LIMIT {
-        total_filtered
-    } else {
-        COLLAPSED_MODEL_LIMIT
-    };
+    let display_limit =
+        if state.model_profiles_expanded_all || total_filtered <= COLLAPSED_MODEL_LIMIT {
+            total_filtered
+        } else {
+            COLLAPSED_MODEL_LIMIT
+        };
 
     let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
 
@@ -4561,15 +4811,11 @@ fn render_provider_model_profiles_editor(
                             .clicked()
                             {
                                 is_expanded = !is_expanded;
-                                state.expanded_model_config = if is_expanded {
-                                    Some(mid.clone())
-                                } else {
-                                    None
-                                };
-                                state.model_config_springs.set_target(
-                                    &spring_key,
-                                    if is_expanded { 1.0 } else { 0.0 },
-                                );
+                                state.expanded_model_config =
+                                    if is_expanded { Some(mid.clone()) } else { None };
+                                state
+                                    .model_config_springs
+                                    .set_target(&spring_key, if is_expanded { 1.0 } else { 0.0 });
                                 ui.ctx().request_repaint();
                             }
                         });
@@ -4624,10 +4870,8 @@ fn render_provider_model_profiles_editor(
                                         .color(tp.text_secondary),
                                 );
                                 for &(lbl, val) in CTX_WINDOW_PRESETS {
-                                    let active = draft
-                                        .context_window_text
-                                        .trim()
-                                        .eq_ignore_ascii_case(val);
+                                    let active =
+                                        draft.context_window_text.trim().eq_ignore_ascii_case(val);
                                     if mini_chip(ui, lbl, active, tp.accent_secondary).clicked() {
                                         draft.context_window_text = val.to_string();
                                         draft.context_window_source = "user".to_string();
@@ -4723,7 +4967,8 @@ fn render_provider_model_profiles_editor(
                                 {
                                     draft.has_custom_override = true;
                                     edited_custom = true;
-                                    if draft.supports_reasoning && draft.reasoning_efforts.is_empty()
+                                    if draft.supports_reasoning
+                                        && draft.reasoning_efforts.is_empty()
                                     {
                                         draft.reasoning_efforts =
                                             vec!["low".into(), "medium".into(), "high".into()];
@@ -4878,7 +5123,9 @@ fn render_provider_model_profiles_editor(
         });
     }
 
-    state.model_config_springs.tick_and_request_repaint(ui.ctx(), dt);
+    state
+        .model_config_springs
+        .tick_and_request_repaint(ui.ctx(), dt);
 }
 
 /// Wave 2 · Track 4：AgentSoul 独有灵魂机制设置窗（4 块高定卡片 + 热生效/需重启徽章 + 高级微调折叠）。
@@ -4967,7 +5214,9 @@ fn render_live2d_pet_section(ui: &mut Ui, state: &mut SettingsPanelState, elapse
             {
                 state
                     .pending_pet_actions
-                    .push(PetDesktopSettingsAction::SetInteractiveOverride(override_on));
+                    .push(PetDesktopSettingsAction::SetInteractiveOverride(
+                        override_on,
+                    ));
             }
 
             if action_pill_button(
@@ -5009,7 +5258,11 @@ fn render_live2d_pet_section(ui: &mut Ui, state: &mut SettingsPanelState, elapse
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            ui.label(RichText::new("功耗档位:").size(12.0).color(tp.text_secondary));
+            ui.label(
+                RichText::new("功耗档位:")
+                    .size(12.0)
+                    .color(tp.text_secondary),
+            );
             for (tier, lbl, hint) in [
                 (
                     PowerTier::Flagship60,
@@ -5048,7 +5301,11 @@ fn render_live2d_pet_section(ui: &mut Ui, state: &mut SettingsPanelState, elapse
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            ui.label(RichText::new("全屏免打扰:").size(12.0).color(tp.text_secondary));
+            ui.label(
+                RichText::new("全屏免打扰:")
+                    .size(12.0)
+                    .color(tp.text_secondary),
+            );
             for (pol, lbl) in [
                 (FullscreenPolicy::AutoHide, "全屏自动隐藏"),
                 (FullscreenPolicy::DndBubbleOnly, "全屏仅静默气泡"),
@@ -5074,7 +5331,11 @@ fn render_live2d_pet_section(ui: &mut Ui, state: &mut SettingsPanelState, elapse
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            ui.label(RichText::new("静止 0fps 休眠:").size(12.0).color(tp.text_secondary));
+            ui.label(
+                RichText::new("静止 0fps 休眠:")
+                    .size(12.0)
+                    .color(tp.text_secondary),
+            );
             for sec in [30_u64, 45, 90] {
                 if action_pill_button(
                     ui,
@@ -5180,7 +5441,11 @@ fn render_live2d_pet_section(ui: &mut Ui, state: &mut SettingsPanelState, elapse
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            ui.label(RichText::new("显存上限:").size(12.0).color(tp.text_secondary));
+            ui.label(
+                RichText::new("显存上限:")
+                    .size(12.0)
+                    .color(tp.text_secondary),
+            );
             let cur_budget_mb = (snap.vram_budget_kb / 1024) as u32;
             for mb in [96_u32, 128, 256, 512] {
                 if action_pill_button(
@@ -5281,7 +5546,8 @@ fn render_soul_mechanisms_tab(
                 {
                     let patch = state.soul_mech.build_patch();
                     if patch.is_empty() {
-                        state.last_error = Some("当前所有灵魂机制参数与运行值一致，无需重复保存".to_string());
+                        state.last_error =
+                            Some("当前所有灵魂机制参数与运行值一致，无需重复保存".to_string());
                     } else {
                         state.saving_soul_mech = true;
                         state.last_error = None;
@@ -5392,7 +5658,8 @@ fn render_soul_mechanisms_tab(
             state.soul_mech.watermark_alert = (state.soul_mech.watermark_warn + 0.05).min(0.92);
         }
         if state.soul_mech.watermark_emergency < state.soul_mech.watermark_alert + 0.05 {
-            state.soul_mech.watermark_emergency = (state.soul_mech.watermark_alert + 0.05).min(0.98);
+            state.soul_mech.watermark_emergency =
+                (state.soul_mech.watermark_alert + 0.05).min(0.98);
         }
 
         render_mech_ratio_slider(
@@ -5982,13 +6249,18 @@ fn render_hosts_workspaces_tab(
     // ── 1. 五大平台宿主高定三态卡片网格 ─────────────────────────────────────
     glass_section_box(ui, crate::theme::active_palette().semantic_ok, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text("5 大平台宿主接入矩阵 (严格三态分离)", 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "5 大平台宿主接入矩阵 (严格三态分离)",
+                14.0,
+                tp.text_primary,
+            ));
             if let Some(hr) = harnesses {
                 mini_badge(
                     ui,
-                    &format!("已接入 {} / 已安装 {}", hr.connected_count, hr.installed_count),
+                    &format!(
+                        "已接入 {} / 已安装 {}",
+                        hr.connected_count, hr.installed_count
+                    ),
                     crate::theme::active_palette().semantic_ok,
                 );
             }
@@ -6027,8 +6299,13 @@ fn render_hosts_workspaces_tab(
                 ui.spacing_mut().item_spacing.x = gap;
                 for (id, display_name, desc, link_state) in chunk {
                     let (state_col, state_txt) = match link_state {
-                        HostLinkState::Connected => (crate::theme::active_palette().semantic_ok, "已接入控制通道"),
-                        HostLinkState::InstalledOnly => (crate::theme::active_palette().semantic_warn, "本机已安装·待接入"),
+                        HostLinkState::Connected => {
+                            (crate::theme::active_palette().semantic_ok, "已接入控制通道")
+                        }
+                        HostLinkState::InstalledOnly => (
+                            crate::theme::active_palette().semantic_warn,
+                            "本机已安装·待接入",
+                        ),
                         HostLinkState::NotInstalled => (tp.text_muted, "未检测到安装"),
                     };
                     let (rect, _) = ui.allocate_exact_size(vec2(card_w, 140.0), Sense::hover());
@@ -6050,7 +6327,11 @@ fn render_hosts_workspaces_tab(
                         CornerRadius::same(3),
                         palette::with_alpha(
                             state_col,
-                            if *link_state == HostLinkState::NotInstalled { 22 } else { 52 },
+                            if *link_state == HostLinkState::NotInstalled {
+                                22
+                            } else {
+                                52
+                            },
                         ),
                     );
                     ui.painter().rect_filled(
@@ -6058,7 +6339,11 @@ fn render_hosts_workspaces_tab(
                         CornerRadius::same(2),
                         palette::with_alpha(
                             state_col,
-                            if *link_state == HostLinkState::NotInstalled { 96 } else { 225 },
+                            if *link_state == HostLinkState::NotInstalled {
+                                96
+                            } else {
+                                225
+                            },
                         ),
                     );
 
@@ -6068,19 +6353,17 @@ fn render_hosts_workspaces_tab(
                             .layout(Layout::top_down(Align::Min)),
                     );
                     c_ui.horizontal(|ui| {
-                        ui.label(
-                            crate::ui_kit::bold_text(*display_name, 14.0, tp.text_primary),
-                        );
+                        ui.label(crate::ui_kit::bold_text(
+                            *display_name,
+                            14.0,
+                            tp.text_primary,
+                        ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             mini_badge(ui, state_txt, state_col);
                         });
                     });
                     c_ui.add_space(6.0);
-                    c_ui.label(
-                        RichText::new(*desc)
-                            .size(11.0)
-                            .color(tp.text_secondary),
-                    );
+                    c_ui.label(RichText::new(*desc).size(11.0).color(tp.text_secondary));
                     c_ui.add_space(12.0);
                     let copy_key = Id::new(("host_mcp_copied", *id));
                     let copied_until: f32 = c_ui
@@ -6129,9 +6412,11 @@ fn render_hosts_workspaces_tab(
     // ── 2. 宿主专属通信工作区配置卡 (GET/POST /api/federation/workspaces) ──
     glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text("宿主专属通信工作区配置", 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "宿主专属通信工作区配置",
+                14.0,
+                tp.text_primary,
+            ));
             for h in ["antigravity", "dsh", "native"] {
                 let online = state
                     .fed_workspaces
@@ -6195,7 +6480,11 @@ fn render_hosts_workspaces_tab(
             ui.horizontal_wrapped(|ui| {
                 status_beacon(
                     ui,
-                    if hw.online { "宿主在线" } else { "宿主离线 (支持信箱兜底)" },
+                    if hw.online {
+                        "宿主在线"
+                    } else {
+                        "宿主离线 (支持信箱兜底)"
+                    },
                     if hw.online {
                         crate::theme::active_palette().semantic_ok
                     } else {
@@ -6205,19 +6494,24 @@ fn render_hosts_workspaces_tab(
                     elapsed,
                 );
                 if let Some(live_sid) = hw.live_session_id.as_deref().filter(|s| !s.is_empty()) {
-                    mini_badge(ui, &format!("当前活跃会话: {live_sid}"), tp.accent_secondary);
+                    mini_badge(
+                        ui,
+                        &format!("当前活跃会话: {live_sid}"),
+                        tp.accent_secondary,
+                    );
                 }
             });
         }
 
         ui.add_space(9.0);
         let host_key = state.active_ws_host.clone();
-        let draft = state.ws_drafts.entry(host_key.clone()).or_insert_with(|| {
-            WorkspaceFormDraft {
+        let draft = state
+            .ws_drafts
+            .entry(host_key.clone())
+            .or_insert_with(|| WorkspaceFormDraft {
                 auto_heal: true,
                 ..Default::default()
-            }
-        });
+            });
 
         ui.columns(2, |cols| {
             labeled_input_box(
@@ -6464,9 +6758,11 @@ fn render_mobile_pairing_tab(
     // ── 1. 远程通道运行态横幅 ──────────────────────────────────────────────
     glass_section_box(ui, accent, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text("手机远程配对通道运行态", 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "手机远程配对通道运行态",
+                14.0,
+                tp.text_primary,
+            ));
             status_beacon(
                 ui,
                 if is_running {
@@ -6504,7 +6800,11 @@ fn render_mobile_pairing_tab(
                 .unwrap_or(
                     "手机远程配对通道当前未启用 (例如 OFF_BY_CONFIG)。如需用手机局域网安全连接，请在 config.json 中启用远程聊天通道 (chat.enabled = true) 并重启 Core。",
                 );
-            ui.label(RichText::new(guide).size(12.5).color(crate::theme::active_palette().semantic_warn));
+            ui.label(
+                RichText::new(guide)
+                    .size(12.5)
+                    .color(crate::theme::active_palette().semantic_warn),
+            );
         } else if let Some(s) = ps {
             let port_str = s
                 .port
@@ -6554,9 +6854,11 @@ fn render_mobile_pairing_tab(
                 tp.accent_primary,
                 elapsed,
             );
-            ui.label(
-                crate::ui_kit::bold_text("一次性 6 位手机配对码", 16.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "一次性 6 位手机配对码",
+                16.0,
+                tp.text_primary,
+            ));
         });
         ui.add_space(12.0);
 
@@ -6611,7 +6913,10 @@ fn render_mobile_pairing_tab(
                                 // 3-3 中央垂直星辉双点分隔
                                 let sep_x = x + mid_gap * 0.5;
                                 let sep_col = if has_code {
-                                    palette::with_alpha(crate::theme::active_palette().semantic_ok, 185)
+                                    palette::with_alpha(
+                                        crate::theme::active_palette().semantic_ok,
+                                        185,
+                                    )
                                 } else {
                                     palette::with_alpha(tp.text_muted, 110)
                                 };
@@ -6625,10 +6930,7 @@ fn render_mobile_pairing_tab(
                                 p.rect_filled(
                                     trect.expand(2.2),
                                     CornerRadius::same(15),
-                                    palette::with_alpha(
-                                        tile_accent,
-                                        (16.0 + 12.0 * breath) as u8,
-                                    ),
+                                    palette::with_alpha(tile_accent, (16.0 + 12.0 * breath) as u8),
                                 );
                             }
                             let tile_fill = if has_code {
@@ -6755,9 +7057,11 @@ fn render_mobile_pairing_tab(
     glass_section_box(ui, tp.accent_secondary, |ui| {
         let devices = ps.map(|s| s.devices.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(
-                crate::ui_kit::bold_text(format!("已配对手机设备 ({})", devices.len()), 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                format!("已配对手机设备 ({})", devices.len()),
+                14.0,
+                tp.text_primary,
+            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !devices.is_empty()
                     && action_pill_button(
@@ -6799,13 +7103,15 @@ fn render_mobile_pairing_tab(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(
-                                    crate::ui_kit::bold_text(if dev.label.is_empty() {
+                                ui.label(crate::ui_kit::bold_text(
+                                    if dev.label.is_empty() {
                                         dev.id.as_str()
                                     } else {
                                         dev.label.as_str()
-                                    }, 12.5, tp.text_primary),
-                                );
+                                    },
+                                    12.5,
+                                    tp.text_primary,
+                                ));
                                 ui.label(
                                     RichText::new(format!(
                                         "ID: {}  |  配对: {}  |  最后活跃: {}",
@@ -6918,13 +7224,7 @@ pub fn render_setup_wizard_overlay(
             // 顶栏：发光星核品牌标识 + 关闭跳过
             m_ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                paint_radial_glow(
-                    ui.painter(),
-                    ir.center(),
-                    18.0,
-                    tp.accent_highlight,
-                    48,
-                );
+                paint_radial_glow(ui.painter(), ir.center(), 18.0, tp.accent_highlight, 48);
                 paint_icon(
                     ui.painter(),
                     ir.center(),
@@ -6934,9 +7234,11 @@ pub fn render_setup_wizard_overlay(
                     elapsed,
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    crate::ui_kit::bold_text("AgentSoul v4 首启 3 步引导", 16.0, tp.text_primary),
-                );
+                ui.label(crate::ui_kit::bold_text(
+                    "AgentSoul v4 首启 3 步引导",
+                    16.0,
+                    tp.text_primary,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if action_pill_button(
                         ui,
@@ -6961,7 +7263,8 @@ pub fn render_setup_wizard_overlay(
 
             // 中部滚动内容区
             let body_h = (m_ui.available_height() - 48.0).max(200.0);
-            let body_rect = Rect::from_min_size(m_ui.cursor().min, vec2(m_ui.available_width(), body_h));
+            let body_rect =
+                Rect::from_min_size(m_ui.cursor().min, vec2(m_ui.available_width(), body_h));
             {
                 let mut body_ui = m_ui.new_child(
                     egui::UiBuilder::new()
@@ -6984,15 +7287,8 @@ pub fn render_setup_wizard_overlay(
             // 底部导航按钮条
             m_ui.horizontal(|ui| {
                 if state.wizard_step > 0
-                    && action_pill_button(
-                        ui,
-                        None,
-                        "上一步",
-                        tp.text_secondary,
-                        false,
-                        elapsed,
-                    )
-                    .clicked()
+                    && action_pill_button(ui, None, "上一步", tp.text_secondary, false, elapsed)
+                        .clicked()
                 {
                     state.wizard_step = state.wizard_step.saturating_sub(1);
                 }
@@ -7084,9 +7380,15 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
         if seg_done {
             p.line_segment(
                 [a, b],
-                Stroke::new(5.0_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 38)),
+                Stroke::new(
+                    5.0_f32,
+                    palette::with_alpha(crate::theme::active_palette().semantic_ok, 38),
+                ),
             );
-            p.line_segment([a, b], Stroke::new(2.0_f32, crate::theme::active_palette().semantic_ok));
+            p.line_segment(
+                [a, b],
+                Stroke::new(2.0_f32, crate::theme::active_palette().semantic_ok),
+            );
         } else {
             p.line_segment(
                 [a, b],
@@ -7115,12 +7417,21 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
                 Stroke::new(1.15_f32, palette::with_alpha(tp.accent_secondary, 150)),
             );
         } else if done {
-            p.circle_filled(c, 14.5, palette::with_alpha(crate::theme::active_palette().semantic_ok, 42));
+            p.circle_filled(
+                c,
+                14.5,
+                palette::with_alpha(crate::theme::active_palette().semantic_ok, 42),
+            );
         }
 
         let (fill, border_col) = if done {
             (
-                palette::mix_color(tp.bg_elevated, crate::theme::active_palette().semantic_ok, 0.40, 245),
+                palette::mix_color(
+                    tp.bg_elevated,
+                    crate::theme::active_palette().semantic_ok,
+                    0.40,
+                    245,
+                ),
                 crate::theme::active_palette().semantic_ok,
             )
         } else if active {
@@ -7191,7 +7502,13 @@ fn render_wizard_step_model(
                 } else {
                     p.name.as_str()
                 };
-                if mini_chip(ui, name, state.selected_provider == p.id, tp.accent_secondary).clicked()
+                if mini_chip(
+                    ui,
+                    name,
+                    state.selected_provider == p.id,
+                    tp.accent_secondary,
+                )
+                .clicked()
                 {
                     state.select_provider(p, api);
                 }
@@ -7202,13 +7519,23 @@ fn render_wizard_step_model(
 
     ui.horizontal_wrapped(|ui| {
         for pr in ["openai", "anthropic", "gemini"] {
-            if mini_chip(ui, pr, state.protocol.eq_ignore_ascii_case(pr), tp.accent_secondary)
-                .clicked()
+            if mini_chip(
+                ui,
+                pr,
+                state.protocol.eq_ignore_ascii_case(pr),
+                tp.accent_secondary,
+            )
+            .clicked()
             {
                 state.protocol = pr.to_string();
             }
         }
-        toggle_pill_switch(ui, &mut state.keyless, "本地免 Key 模式", crate::theme::active_palette().accent_highlight);
+        toggle_pill_switch(
+            ui,
+            &mut state.keyless,
+            "本地免 Key 模式",
+            crate::theme::active_palette().accent_highlight,
+        );
     });
     ui.add_space(8.0);
 
@@ -7239,7 +7566,11 @@ fn render_wizard_step_model(
             );
             if mini_chip(
                 ui,
-                if state.show_api_key { "隐藏" } else { "显示" },
+                if state.show_api_key {
+                    "隐藏"
+                } else {
+                    "显示"
+                },
                 state.show_api_key,
                 crate::theme::active_palette().semantic_warn,
             )
@@ -7308,7 +7639,9 @@ fn render_wizard_step_hosts(
     for (id, name, desc, link_state) in resolve_five_hosts(harnesses) {
         let (col, st_lbl) = match link_state {
             HostLinkState::Connected => (crate::theme::active_palette().semantic_ok, "已接入"),
-            HostLinkState::InstalledOnly => (crate::theme::active_palette().semantic_warn, "已安装"),
+            HostLinkState::InstalledOnly => {
+                (crate::theme::active_palette().semantic_warn, "已安装")
+            }
             HostLinkState::NotInstalled => (tp.text_muted, "未安装"),
         };
         Frame::NONE
@@ -7320,16 +7653,10 @@ fn render_wizard_step_hosts(
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                crate::ui_kit::bold_text(name, 12.5, tp.text_primary),
-                            );
+                            ui.label(crate::ui_kit::bold_text(name, 12.5, tp.text_primary));
                             mini_badge(ui, st_lbl, col);
                         });
-                        ui.label(
-                            RichText::new(desc)
-                                .size(11.0)
-                                .color(tp.text_secondary),
-                        );
+                        ui.label(RichText::new(desc).size(11.0).color(tp.text_secondary));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let wcopy_key = Id::new(("wiz_host_mcp_copied", id));
@@ -7344,7 +7671,11 @@ fn render_wizard_step_hosts(
                             } else {
                                 IconKind::PluginCube
                             }),
-                            if just_copied { "已复制" } else { "复制 MCP 配置" },
+                            if just_copied {
+                                "已复制"
+                            } else {
+                                "复制 MCP 配置"
+                            },
                             if just_copied {
                                 crate::theme::active_palette().semantic_ok
                             } else {
@@ -7358,10 +7689,8 @@ fn render_wizard_step_hosts(
                             ui.ctx().copy_text(build_host_mcp_snippet(id));
                             ui.ctx()
                                 .data_mut(|d| d.insert_temp(wcopy_key, elapsed + 2.2));
-                            state.copied_hint = Some((
-                                format!("已复制 {name} 的 MCP 接入配置"),
-                                elapsed + 2.5,
-                            ));
+                            state.copied_hint =
+                                Some((format!("已复制 {name} 的 MCP 接入配置"), elapsed + 2.5));
                         }
                     });
                 });
@@ -7389,9 +7718,11 @@ fn render_wizard_step_launch(
             elapsed,
         );
         ui.add_space(8.0);
-        ui.label(
-            crate::ui_kit::bold_text("一切准备就绪，即将启程", 16.0, tp.text_primary),
-        );
+        ui.label(crate::ui_kit::bold_text(
+            "一切准备就绪，即将启程",
+            16.0,
+            tp.text_primary,
+        ));
         ui.add_space(6.0);
         ui.label(
             RichText::new("以下为本次首启向导配置核对，后续随时可在设置页精细微调")
@@ -7422,8 +7753,18 @@ fn render_wizard_step_launch(
             let connected = harnesses.map(|h| h.connected_count).unwrap_or(0);
             let installed = harnesses.map(|h| h.installed_count).unwrap_or(0);
 
-            summary_line(ui, "对话模型", &model_disp, crate::theme::active_palette().semantic_ok);
-            summary_line(ui, "鉴权凭据", key_disp, crate::theme::active_palette().semantic_info);
+            summary_line(
+                ui,
+                "对话模型",
+                &model_disp,
+                crate::theme::active_palette().semantic_ok,
+            );
+            summary_line(
+                ui,
+                "鉴权凭据",
+                key_disp,
+                crate::theme::active_palette().semantic_info,
+            );
             summary_line(
                 ui,
                 "平台宿主",
@@ -7454,9 +7795,9 @@ fn resolve_five_hosts(
         .iter()
         .map(|&(id, name, desc)| {
             let matched: Option<&HarnessHostItem> = harnesses.and_then(|hr| {
-                hr.harnesses
-                    .iter()
-                    .find(|item| item.id.eq_ignore_ascii_case(id) || item.name.to_ascii_lowercase().contains(id))
+                hr.harnesses.iter().find(|item| {
+                    item.id.eq_ignore_ascii_case(id) || item.name.to_ascii_lowercase().contains(id)
+                })
             });
             let st = matched
                 .map(|m| m.link_state())
@@ -7469,14 +7810,12 @@ fn resolve_five_hosts(
 /// 生成零隐私、标准通用的 MCP 接入配置 JSON 片段（仅含本机回环端点与占位符，绝不含任何真实路径或密钥）。
 fn build_host_mcp_snippet(host_id: &str) -> String {
     match host_id {
-        "codex" => format!(
-            concat!(
-                "# AgentSoul v4 MCP 接入配置 (Codex CLI)\n",
-                "[mcp_servers.agent-soul]\n",
-                "url = \"http://127.0.0.1:7310/mcp\"\n",
-                "http_headers = {{ \"X-Soul-Token\" = \"<YOUR_SOUL_TOKEN>\" }}\n"
-            )
-        ),
+        "codex" => format!(concat!(
+            "# AgentSoul v4 MCP 接入配置 (Codex CLI)\n",
+            "[mcp_servers.agent-soul]\n",
+            "url = \"http://127.0.0.1:7310/mcp\"\n",
+            "http_headers = {{ \"X-Soul-Token\" = \"<YOUR_SOUL_TOKEN>\" }}\n"
+        )),
         _ => serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "agent-soul": {
@@ -7542,11 +7881,7 @@ pub(crate) fn labeled_input_box(
     let tp = active_palette();
     let mut changed = false;
     ui.vertical(|ui| {
-        ui.label(
-            RichText::new(label)
-                .size(11.0)
-                .color(tp.text_secondary),
-        );
+        ui.label(RichText::new(label).size(11.0).color(tp.text_secondary));
         ui.add_space(3.0);
         let te_id = ui.make_persistent_id(("labeled_input_box", label));
         let focused = ui.memory(|m| m.has_focus(te_id));
@@ -7620,11 +7955,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 // 紧凑外观摘要条（52px 一行，取代旧版重复 8 主题大卡画廊，点击直达主题中心）
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn render_compact_theme_summary_bar(
-    ui: &mut Ui,
-    state: &mut SettingsPanelState,
-    elapsed: f32,
-) {
+fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut SettingsPanelState, elapsed: f32) {
     let cur = active_theme();
     let tp = active_palette();
     let ov = crate::theme::active_theme_overrides();
@@ -7675,7 +8006,9 @@ fn render_compact_theme_summary_bar(
                         true,
                         elapsed,
                     )
-                    .on_hover_text("在原生主题中心切换八曜皮肤、实时试穿与五维混搭微调 (Ctrl+Shift+T)")
+                    .on_hover_text(
+                        "在原生主题中心切换八曜皮肤、实时试穿与五维混搭微调 (Ctrl+Shift+T)",
+                    )
                     .clicked()
                     {
                         state.open_theme_center();
@@ -7710,12 +8043,7 @@ fn render_compact_theme_summary_bar(
 // 子页 4：Soul Ark 灵魂方舟迁徙中心（一键脱敏导出 + SHA-256 校验 + 安全恢复/预演）
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn render_soul_ark_tab(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut SettingsPanelState,
-    elapsed: f32,
-) {
+fn render_soul_ark_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState, elapsed: f32) {
     let tp = active_palette();
 
     // ── 1. 一键脱敏导出区 ───────────────────────────────────────────────────
@@ -7730,10 +8058,16 @@ fn render_soul_ark_tab(
                 crate::theme::active_palette().accent_highlight,
                 elapsed,
             );
-            ui.label(
-                crate::ui_kit::bold_text("Soul Ark 灵魂方舟迁徙中心", 16.0, tp.text_primary),
+            ui.label(crate::ui_kit::bold_text(
+                "Soul Ark 灵魂方舟迁徙中心",
+                16.0,
+                tp.text_primary,
+            ));
+            mini_badge(
+                ui,
+                "零凭据泄露认证",
+                crate::theme::active_palette().semantic_ok,
             );
-            mini_badge(ui, "零凭据泄露认证", crate::theme::active_palette().semantic_ok);
         });
         ui.add_space(5.0);
         ui.label(
@@ -7809,9 +8143,11 @@ fn render_soul_ark_tab(
                 crate::theme::active_palette().semantic_info,
                 elapsed,
             );
-            ui.label(
-                crate::ui_kit::bold_text("完整性 SHA-256 校验与安全恢复", 14.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                "完整性 SHA-256 校验与安全恢复",
+                14.0,
+                tp.text_primary,
+            ));
         });
         ui.add_space(5.0);
         ui.label(
@@ -7963,26 +8299,44 @@ fn render_ark_result_card(
                     ui.painter(),
                     ir.center(),
                     13.5,
-                    if healthy { IconKind::Check } else { IconKind::Error },
+                    if healthy {
+                        IconKind::Check
+                    } else {
+                        IconKind::Error
+                    },
                     accent,
                     elapsed,
                 );
-                ui.label(
-                    crate::ui_kit::bold_text(heading, 12.5, accent),
-                );
+                ui.label(crate::ui_kit::bold_text(heading, 12.5, accent));
                 if leaks == 0 {
-                    mini_badge(ui, "零凭据泄露认证 (0 项)", crate::theme::active_palette().semantic_ok);
+                    mini_badge(
+                        ui,
+                        "零凭据泄露认证 (0 项)",
+                        crate::theme::active_palette().semantic_ok,
+                    );
                 } else {
-                    mini_badge(ui, &format!("检出凭据风险 {leaks} 项"), crate::theme::active_palette().semantic_err);
+                    mini_badge(
+                        ui,
+                        &format!("检出凭据风险 {leaks} 项"),
+                        crate::theme::active_palette().semantic_err,
+                    );
                 }
                 if let Some(fc) = ark.files_checked {
-                    mini_badge(ui, &format!("核验 {fc} 文件"), crate::theme::active_palette().semantic_info);
+                    mini_badge(
+                        ui,
+                        &format!("核验 {fc} 文件"),
+                        crate::theme::active_palette().semantic_info,
+                    );
                 }
                 if ark.dry_run {
                     mini_badge(ui, "Dry Run", crate::theme::active_palette().semantic_warn);
                 }
                 if ark.blocked {
-                    mini_badge(ui, "已安全拦截", crate::theme::active_palette().semantic_err);
+                    mini_badge(
+                        ui,
+                        "已安全拦截",
+                        crate::theme::active_palette().semantic_err,
+                    );
                 }
             });
 
@@ -7996,9 +8350,17 @@ fn render_ark_result_card(
                             .monospace()
                             .color(tp.text_primary),
                     );
-                    if mini_chip(ui, "复制路径", false, crate::theme::active_palette().semantic_info).clicked() {
+                    if mini_chip(
+                        ui,
+                        "复制路径",
+                        false,
+                        crate::theme::active_palette().semantic_info,
+                    )
+                    .clicked()
+                    {
                         ui.ctx().copy_text(path.to_string());
-                        state.copied_hint = Some(("已复制 Soul Ark 方舟路径".to_string(), elapsed + 2.2));
+                        state.copied_hint =
+                            Some(("已复制 Soul Ark 方舟路径".to_string(), elapsed + 2.2));
                     }
                 });
             }
@@ -8006,16 +8368,28 @@ fn render_ark_result_card(
             if let Some(sha) = ark.manifest_sha256.as_deref() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Manifest SHA-256:").size(11.0).color(tp.text_muted));
+                    ui.label(
+                        RichText::new("Manifest SHA-256:")
+                            .size(11.0)
+                            .color(tp.text_muted),
+                    );
                     ui.label(
                         RichText::new(sha)
                             .size(11.0)
                             .monospace()
                             .color(crate::theme::active_palette().accent_highlight),
                     );
-                    if mini_chip(ui, "复制摘要", false, crate::theme::active_palette().accent_highlight).clicked() {
+                    if mini_chip(
+                        ui,
+                        "复制摘要",
+                        false,
+                        crate::theme::active_palette().accent_highlight,
+                    )
+                    .clicked()
+                    {
                         ui.ctx().copy_text(sha.to_string());
-                        state.copied_hint = Some(("已复制 SHA-256 校验摘要".to_string(), elapsed + 2.2));
+                        state.copied_hint =
+                            Some(("已复制 SHA-256 校验摘要".to_string(), elapsed + 2.2));
                     }
                 });
             }
@@ -8045,7 +8419,11 @@ fn render_ark_result_card(
                                 Value::Bool(b) => if *b { "是" } else { "否" }.to_string(),
                                 other => other.to_string(),
                             };
-                            mini_badge(ui, &format!("{k}: {val_txt}"), crate::theme::active_palette().semantic_info);
+                            mini_badge(
+                                ui,
+                                &format!("{k}: {val_txt}"),
+                                crate::theme::active_palette().semantic_info,
+                            );
                         }
                     });
                 }
@@ -8609,9 +8987,17 @@ mod settings_p0_tests {
 
         // 2. 自定义供应商 ID 宽容规范化
         assert_eq!(normalize_custom_provider_id("MyRelay", ""), "myrelay");
-        assert_eq!(normalize_custom_provider_id(" My Relay 01 ", ""), "my-relay-01");
-        assert_eq!(normalize_custom_provider_id("", "OpenRouter Proxy"), "openrouter-proxy");
-        assert!(is_valid_custom_provider_id(&normalize_custom_provider_id("My Relay", "")));
+        assert_eq!(
+            normalize_custom_provider_id(" My Relay 01 ", ""),
+            "my-relay-01"
+        );
+        assert_eq!(
+            normalize_custom_provider_id("", "OpenRouter Proxy"),
+            "openrouter-proxy"
+        );
+        assert!(is_valid_custom_provider_id(&normalize_custom_provider_id(
+            "My Relay", ""
+        )));
 
         // 3. llm_form_dirty 防止异步 Config 回包冲掉用户正在填写的表单
         let mut st = SettingsPanelState::default();
@@ -8752,15 +9138,13 @@ mod settings_p0_tests {
                 "m-edited".to_string(),
                 "m-reset".to_string(),
             ],
-            model_profiles: vec![
-                ProviderModelProfile {
-                    id: "m-reset".to_string(),
-                    has_custom_override: true,
-                    context_window: 262_144,
-                    max_tokens: 16_384,
-                    ..Default::default()
-                },
-            ],
+            model_profiles: vec![ProviderModelProfile {
+                id: "m-reset".to_string(),
+                has_custom_override: true,
+                context_window: 262_144,
+                max_tokens: 16_384,
+                ..Default::default()
+            }],
             ..Default::default()
         });
 

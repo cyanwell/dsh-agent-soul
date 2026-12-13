@@ -5,7 +5,9 @@ use crate::peer_probe::{
 use axum::{
     body::Body,
     extract::State,
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri},
+    http::{
+        header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    },
     routing::get,
     Json, Router,
 };
@@ -193,7 +195,10 @@ fn has_no_store(headers: &HeaderMap) -> bool {
 }
 
 fn normalize_accept_encoding(headers: &HeaderMap) -> String {
-    let Some(raw) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+    let Some(raw) = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
         return String::new();
     };
     let lower = raw.to_ascii_lowercase();
@@ -236,10 +241,11 @@ fn collect_connection_header_names(headers: &HeaderMap) -> Vec<String> {
 }
 
 fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
-    let has_ws = headers
-        .get_all(header::UPGRADE)
-        .iter()
-        .any(|v| v.to_str().map(|s| s.eq_ignore_ascii_case("websocket")).unwrap_or(false));
+    let has_ws = headers.get_all(header::UPGRADE).iter().any(|v| {
+        v.to_str()
+            .map(|s| s.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false)
+    });
     if !has_ws {
         return false;
     }
@@ -467,7 +473,11 @@ fn prefers_json_error(req: &Request<Body>) -> bool {
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return true;
     }
-    if let Some(accept) = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+    if let Some(accept) = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+    {
         let lower = accept.to_ascii_lowercase();
         if lower.contains("application/json") && !lower.contains("text/html") {
             return true;
@@ -1193,7 +1203,14 @@ mod tests {
         ] {
             assert!(is_cacheable_static_path(p), "expected cacheable: {}", p);
         }
-        for p in ["/", "/index.html", "/api/chat", "/ws", "/data.json", "/noext"] {
+        for p in [
+            "/",
+            "/index.html",
+            "/api/chat",
+            "/ws",
+            "/data.json",
+            "/noext",
+        ] {
             assert!(!is_cacheable_static_path(p), "expected uncacheable: {}", p);
         }
     }
@@ -1235,10 +1252,8 @@ mod tests {
 
     #[test]
     fn test_cold_start_html_escapes_urls_and_contains_auto_poll() {
-        let html = render_cold_start_html(
-            "http://127.0.0.1:3080",
-            "http://127.0.0.1:7310/?x=<script>",
-        );
+        let html =
+            render_cold_start_html("http://127.0.0.1:3080", "http://127.0.0.1:7310/?x=<script>");
         assert!(html.contains("DSH 正在极速唤醒"));
         assert!(html.contains("/__turbo/health"));
         assert!(html.contains("AgentSoul 原生工作台"));
@@ -1255,10 +1270,7 @@ mod tests {
 
         let mgr = TurboProxyManager::new();
         // Reject non-loopback upstream (SSRF guard)
-        assert!(mgr
-            .start(0, "http://example.com:80", None)
-            .await
-            .is_err());
+        assert!(mgr.start(0, "http://example.com:80", None).await.is_err());
 
         let st = mgr
             .start(
@@ -1281,7 +1293,11 @@ mod tests {
             .expect("write");
         let mut raw = String::new();
         s.read_to_string(&mut raw).await.expect("read");
-        assert!(raw.starts_with("HTTP/1.1 503"), "got: {}", &raw[..raw.len().min(120)]);
+        assert!(
+            raw.starts_with("HTTP/1.1 503"),
+            "got: {}",
+            &raw[..raw.len().min(120)]
+        );
         assert!(raw.to_ascii_lowercase().contains("retry-after: 2"));
         assert!(raw.contains("DSH 正在极速唤醒"));
 
@@ -1289,9 +1305,11 @@ mod tests {
         let mut sh = TcpStream::connect(("127.0.0.1", st.listen_port))
             .await
             .expect("connect health");
-        sh.write_all(b"GET /__turbo/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write");
+        sh.write_all(
+            b"GET /__turbo/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write");
         let mut raw_h = String::new();
         sh.read_to_string(&mut raw_h).await.expect("read");
         assert!(raw_h.contains("\"upstreamOnline\":false"));
@@ -1334,11 +1352,18 @@ mod tests {
         let mut resp_buf = [0u8; 512];
         let n = ws_client.read(&mut resp_buf).await.expect("read 101");
         let hdr = String::from_utf8_lossy(&resp_buf[..n]);
-        assert!(hdr.starts_with("HTTP/1.1 101"), "expected 101, got: {}", hdr);
+        assert!(
+            hdr.starts_with("HTTP/1.1 101"),
+            "expected 101, got: {}",
+            hdr
+        );
         assert!(hdr.contains("test-accept"));
 
         // Send raw bytes through the upgraded full-duplex tunnel and confirm echo!
-        ws_client.write_all(b"hello-duplex-ws").await.expect("write payload");
+        ws_client
+            .write_all(b"hello-duplex-ws")
+            .await
+            .expect("write payload");
         let mut echo_buf = [0u8; 64];
         let en = ws_client.read(&mut echo_buf).await.expect("read echo");
         assert_eq!(&echo_buf[..en], b"hello-duplex-ws");

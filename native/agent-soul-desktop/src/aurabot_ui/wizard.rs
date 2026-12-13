@@ -41,11 +41,8 @@ pub fn detect_gateway_wizard_state(
     state: &AurabotStudioState,
     ctx_info: &AurabotContextInfo<'_>,
 ) -> GatewayWizardState {
-    let summary = resolve_aurabot_channel_status(
-        &state.status,
-        ctx_info,
-        state.draft_config.rust_direct_ws,
-    );
+    let summary =
+        resolve_aurabot_channel_status(&state.status, ctx_info, state.draft_config.rust_direct_ws);
     if summary.qq_channel_connected {
         return GatewayWizardState::Connected;
     }
@@ -117,7 +114,9 @@ pub fn open_local_snowluma_webui(ui: &Ui, port: u16) -> Result<String, String> {
         if ret > 32 {
             Ok(url)
         } else {
-            Err(format!("调用系统浏览器打开 {url} 失败 (ShellExecuteW={ret})"))
+            Err(format!(
+                "调用系统浏览器打开 {url} 失败 (ShellExecuteW={ret})"
+            ))
         }
     }
 
@@ -237,8 +236,16 @@ pub fn render_snowluma_action_banner(
         }
         GatewayWizardState::InstalledNotRunning => {
             Frame::NONE
-                .fill(palette::mix_color(tp.surface_2, tp.semantic_info, 0.12, 225))
-                .stroke(Stroke::new(0.9_f32, palette::with_alpha(tp.semantic_info, 150)))
+                .fill(palette::mix_color(
+                    tp.surface_2,
+                    tp.semantic_info,
+                    0.12,
+                    225,
+                ))
+                .stroke(Stroke::new(
+                    0.9_f32,
+                    palette::with_alpha(tp.semantic_info, 150),
+                ))
                 .corner_radius(CornerRadius::same(tp.chip_radius().max(8)))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
@@ -477,10 +484,7 @@ pub fn render_qq_identity_editor(
         .clicked()
         {
             if !state.config_hydrated {
-                state.set_notice(
-                    "配置尚未完成首次加载，请点击「刷新」后再保存 QQ 身份",
-                    true,
-                );
+                state.set_notice("配置尚未完成首次加载，请点击「刷新」后再保存 QQ 身份", true);
                 action = Some(AurabotStudioAction::RefreshAll);
             } else {
                 match AurabotPublicConfigView::validate_qq_identity(
@@ -527,7 +531,10 @@ pub fn render_setup_wizard(
         state.wizard_finish_pending_connect = false;
         if state.last_save_error.is_none() {
             state.wizard_open = false;
-            state.set_notice("新手引导配置已落盘，正在进入 QQ / OneBot 通道连通流程", false);
+            state.set_notice(
+                "新手引导配置已落盘，正在进入 QQ / OneBot 通道连通流程",
+                false,
+            );
             return Some(AurabotStudioAction::ConnectGateway);
         }
     }
@@ -693,7 +700,12 @@ pub fn render_setup_wizard(
                             state.wizard_step += 1;
                             if state.dirty {
                                 match state.build_guarded_save_patch() {
-                                    Ok(patch) if !patch.as_object().map(|m| m.is_empty()).unwrap_or(true) => {
+                                    Ok(patch)
+                                        if !patch
+                                            .as_object()
+                                            .map(|m| m.is_empty())
+                                            .unwrap_or(true) =>
+                                    {
                                         action = Some(AurabotStudioAction::SaveConfig(patch));
                                     }
                                     Ok(_) => {}
@@ -831,7 +843,11 @@ fn render_step_1_gateway(
                 let selected = state.draft_config.gateway == val;
                 if action_pill_button(
                     ui,
-                    if selected { Some(IconKind::Check) } else { None },
+                    if selected {
+                        Some(IconKind::Check)
+                    } else {
+                        None
+                    },
                     title,
                     tp.accent_primary,
                     selected,
@@ -886,7 +902,11 @@ fn render_step_1_gateway(
                 .num_columns(2)
                 .spacing(vec2(14.0, 8.0))
                 .show(ui, |ui| {
-                    ui.label(bold_text("OneBot HTTP 地址", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "OneBot HTTP 地址",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut state.draft_config.onebot.http_url)
@@ -899,7 +919,11 @@ fn render_step_1_gateway(
                     }
                     ui.end_row();
 
-                    ui.label(bold_text("OneBot 正向 WS 地址", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "OneBot 正向 WS 地址",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut state.draft_config.onebot.ws_url)
@@ -917,12 +941,18 @@ fn render_step_1_gateway(
                 .num_columns(2)
                 .spacing(vec2(14.0, 8.0))
                 .show(ui, |ui| {
-                    ui.label(bold_text("SnowLuma 安装目录", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "SnowLuma 安装目录",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut state.draft_config.snowluma.dir)
                                 .desired_width(input_w)
-                                .hint_text("推荐纯英文目录，如 C:\\Aurabot\\snowluma（留空自动探测）"),
+                                .hint_text(
+                                    "推荐纯英文目录，如 C:\\Aurabot\\snowluma（留空自动探测）",
+                                ),
                         )
                         .changed()
                     {
@@ -930,7 +960,11 @@ fn render_step_1_gateway(
                     }
                     ui.end_row();
 
-                    ui.label(bold_text("WebUI 控制台端口", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "WebUI 控制台端口",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     let mut p_str = state.draft_config.snowluma.webui_port.to_string();
                     if ui
                         .add(
@@ -1031,14 +1065,9 @@ fn render_step_2_identity(
             "强烈建议为机器人准备独立 QQ 小号；你的常用大号填在「主人 QQ 号」，群管与本机工具仅认主人",
         );
 
-        if let Some(a) = render_qq_identity_editor(
-            ui,
-            tp,
-            state,
-            ctx_info,
-            "ab_wiz_identity_grid",
-            false,
-        ) {
+        if let Some(a) =
+            render_qq_identity_editor(ui, tp, state, ctx_info, "ab_wiz_identity_grid", false)
+        {
             action = Some(a);
         }
     });
@@ -1068,7 +1097,11 @@ fn render_step_3_model_persona(
             let reuse_sel = !state.wizard_model_custom;
             if action_pill_button(
                 ui,
-                if reuse_sel { Some(IconKind::Check) } else { None },
+                if reuse_sel {
+                    Some(IconKind::Check)
+                } else {
+                    None
+                },
                 "复用 AgentSoul 主模型（推荐）",
                 tp.semantic_ok,
                 reuse_sel,
@@ -1087,7 +1120,11 @@ fn render_step_3_model_persona(
             let custom_sel = state.wizard_model_custom;
             if action_pill_button(
                 ui,
-                if custom_sel { Some(IconKind::Check) } else { None },
+                if custom_sel {
+                    Some(IconKind::Check)
+                } else {
+                    None
+                },
                 "自定义独立对话模型",
                 tp.accent_secondary,
                 custom_sel,
@@ -1107,7 +1144,11 @@ fn render_step_3_model_persona(
                 .num_columns(2)
                 .spacing(vec2(14.0, 8.0))
                 .show(ui, |ui| {
-                    ui.label(bold_text("模型供应商", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "模型供应商",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut state.draft_config.model.provider)
@@ -1120,7 +1161,11 @@ fn render_step_3_model_persona(
                     }
                     ui.end_row();
 
-                    ui.label(bold_text("模型名称", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "模型名称",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut state.draft_config.model.model)
@@ -1133,7 +1178,11 @@ fn render_step_3_model_persona(
                     }
                     ui.end_row();
 
-                    ui.label(bold_text("API Base URL（可选）", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "API Base URL（可选）",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut state.draft_config.model.base_url)
@@ -1208,7 +1257,12 @@ fn render_step_3_model_persona(
                 preview
             };
             Frame::NONE
-                .fill(palette::mix_color(tp.surface_2, tp.accent_highlight, 0.08, 215))
+                .fill(palette::mix_color(
+                    tp.surface_2,
+                    tp.accent_highlight,
+                    0.08,
+                    215,
+                ))
                 .corner_radius(CornerRadius::same(tp.chip_radius()))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -1273,16 +1327,16 @@ fn render_step_4_group_launch(
                     "适度参与讨论",
                     "插话概率 15%，90 秒冷却，每小时最多 6 次",
                 ),
-                (
-                    2u8,
-                    "积极互动",
-                    "插话概率 35%，开启 45 秒追聊窗口",
-                ),
+                (2u8, "积极互动", "插话概率 35%，开启 45 秒追聊窗口"),
             ] {
                 let selected = state.wizard_group_preset == preset;
                 if action_pill_button(
                     ui,
-                    if selected { Some(IconKind::Check) } else { None },
+                    if selected {
+                        Some(IconKind::Check)
+                    } else {
+                        None
+                    },
                     title,
                     if preset == 0 {
                         tp.semantic_ok
@@ -1304,7 +1358,11 @@ fn render_step_4_group_launch(
 
         // 可选快速加一个白名单测试群
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("测试群白名单（可选）", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "测试群白名单（可选）",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.wizard_test_group)
                     .desired_width(180.0)
@@ -1394,7 +1452,12 @@ fn render_step_4_group_launch(
 
         // 启航前核对摘要
         Frame::NONE
-            .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.08, 218))
+            .fill(palette::mix_color(
+                tp.surface_2,
+                tp.accent_primary,
+                0.08,
+                218,
+            ))
             .corner_radius(CornerRadius::same(tp.chip_radius()))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {

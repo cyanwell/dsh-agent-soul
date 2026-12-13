@@ -320,10 +320,41 @@ pub fn highlight_code_line(lang: &str, line: &str) -> Vec<SyntaxSpan> {
             "true", "false", "unsafe", "dyn", "extern",
         ],
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => &[
-            "function", "const", "let", "var", "return", "if", "else", "for", "while", "switch",
-            "case", "break", "continue", "class", "extends", "new", "import", "export", "from",
-            "default", "async", "await", "try", "catch", "finally", "throw", "typeof", "interface",
-            "type", "enum", "true", "false", "null", "undefined", "this",
+            "function",
+            "const",
+            "let",
+            "var",
+            "return",
+            "if",
+            "else",
+            "for",
+            "while",
+            "switch",
+            "case",
+            "break",
+            "continue",
+            "class",
+            "extends",
+            "new",
+            "import",
+            "export",
+            "from",
+            "default",
+            "async",
+            "await",
+            "try",
+            "catch",
+            "finally",
+            "throw",
+            "typeof",
+            "interface",
+            "type",
+            "enum",
+            "true",
+            "false",
+            "null",
+            "undefined",
+            "this",
         ],
         "py" | "python" => &[
             "def", "class", "return", "if", "elif", "else", "for", "while", "in", "not", "and",
@@ -399,9 +430,8 @@ pub fn highlight_code_line(lang: &str, line: &str) -> Vec<SyntaxSpan> {
             }
             let lit = &line[start..i];
             // JSON 键高亮（后面紧跟 `:`）
-            let is_json_key = l == "json"
-                && quote == b'"'
-                && line[i..].trim_start().starts_with(':');
+            let is_json_key =
+                l == "json" && quote == b'"' && line[i..].trim_start().starts_with(':');
             spans.push(SyntaxSpan {
                 kind: if is_json_key {
                     SyntaxKind::Key
@@ -491,7 +521,11 @@ fn syntax_color(kind: SyntaxKind) -> Color32 {
 
 /// 构造包含 **真粗体**、`*斜体*`、`~~删除线~~`、`` `行内代码` `` 与 `[文本](url)` 的富文本 `LayoutJob`。
 #[allow(dead_code)]
-pub fn build_inline_layout_job(text: &str, size: f32, base_color: Color32) -> (LayoutJob, Vec<(String, String)>) {
+pub fn build_inline_layout_job(
+    text: &str,
+    size: f32,
+    base_color: Color32,
+) -> (LayoutJob, Vec<(String, String)>) {
     build_inline_layout_job_with_family(text, size, base_color, font_family_bold())
 }
 
@@ -669,7 +703,12 @@ pub fn render_inline_markdown(ui: &mut Ui, text: &str, size: f32, base_color: Co
                                 .size(type_scale::MICRO)
                                 .color(tp.accent_primary),
                         )
-                        .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.08, 215))
+                        .fill(palette::mix_color(
+                            tp.surface_2,
+                            tp.accent_primary,
+                            0.08,
+                            215,
+                        ))
                         .stroke(Stroke::new(
                             1.0_f32,
                             palette::with_alpha(tp.accent_primary, 110),
@@ -690,12 +729,7 @@ pub fn render_inline_markdown(ui: &mut Ui, text: &str, size: f32, base_color: Co
 }
 
 /// 渲染完整 Markdown 正文（含 GFM 表格、多语言词法高亮代码块、连续合并引用块、真粗体与列表）。
-pub fn render_markdown_body(
-    ui: &mut Ui,
-    id_salt: &str,
-    content: &str,
-    elapsed: f32,
-) {
+pub fn render_markdown_body(ui: &mut Ui, id_salt: &str, content: &str, elapsed: f32) {
     let tp = active_palette();
     let blocks = parse_markdown_blocks(content);
     for (idx, block) in blocks.iter().enumerate() {
@@ -784,8 +818,11 @@ pub fn render_markdown_body(
                         ui.label(mono_meta(marker, type_scale::CAPTION, tp.accent_primary));
                     } else {
                         let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(pos2(r.center().x, r.center().y), 2.5, tp.accent_primary);
+                        ui.painter().circle_filled(
+                            pos2(r.center().x, r.center().y),
+                            2.5,
+                            tp.accent_primary,
+                        );
                     }
                     ui.vertical(|ui| {
                         render_inline_markdown(ui, text, type_scale::BODY, tp.text_primary);
@@ -846,10 +883,13 @@ pub fn render_markdown_body(
 
             MarkdownBlock::Rule => {
                 ui.add_space(4.0);
-                let (rr, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width().max(40.0), 6.0), Sense::hover());
+                let (rr, _) = ui
+                    .allocate_exact_size(vec2(ui.available_width().max(40.0), 6.0), Sense::hover());
                 ui.painter().line_segment(
-                    [pos2(rr.left(), rr.center().y), pos2(rr.right(), rr.center().y)],
+                    [
+                        pos2(rr.left(), rr.center().y),
+                        pos2(rr.right(), rr.center().y),
+                    ],
                     Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 160)),
                 );
                 ui.add_space(4.0);
@@ -871,26 +911,14 @@ pub fn render_markdown_body(
                 aligns,
                 rows,
             } => {
-                render_gfm_table(
-                    ui,
-                    &format!("{id_salt}_tbl_{idx}"),
-                    headers,
-                    aligns,
-                    rows,
-                );
+                render_gfm_table(ui, &format!("{id_salt}_tbl_{idx}"), headers, aligns, rows);
                 ui.add_space(6.0);
             }
         }
     }
 }
 
-fn render_highlighted_code_block(
-    ui: &mut Ui,
-    id_salt: &str,
-    lang: &str,
-    code: &str,
-    elapsed: f32,
-) {
+fn render_highlighted_code_block(ui: &mut Ui, id_salt: &str, lang: &str, code: &str, elapsed: f32) {
     let tp = active_palette();
     let cur_theme = active_theme();
     let is_editorial = matches!(
@@ -934,7 +962,11 @@ fn render_highlighted_code_block(
                         let copied_until: f32 =
                             ui.ctx().data(|d| d.get_temp(copy_id).unwrap_or(0.0));
                         let just_copied = copied_until > elapsed;
-                        let btn_lbl = if just_copied { "已复制" } else { "复制代码" };
+                        let btn_lbl = if just_copied {
+                            "已复制"
+                        } else {
+                            "复制代码"
+                        };
                         let btn_col = if just_copied {
                             tp.semantic_ok
                         } else {
@@ -966,7 +998,11 @@ fn render_highlighted_code_block(
                                 btn_lbl,
                                 FontId::proportional(type_scale::MICRO),
                                 if resp.hovered() || just_copied {
-                                    if just_copied { tp.semantic_ok } else { tp.text_primary }
+                                    if just_copied {
+                                        tp.semantic_ok
+                                    } else {
+                                        tp.text_primary
+                                    }
                                 } else {
                                     btn_col
                                 },
@@ -1043,7 +1079,13 @@ fn render_highlighted_code_block(
 
     let mut code_st = SdfSurfaceStyle::from_theme(
         &tp,
-        Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 10.0 }),
+        Some(if tp.use_chamfer {
+            0.0
+        } else if is_editorial {
+            4.0
+        } else {
+            10.0
+        }),
         Some(code_bg),
         Some(tp.accent_secondary),
         None,
@@ -1084,85 +1126,94 @@ fn render_gfm_table(
 
     let tbl_slot = ui.painter().add(Shape::Noop);
     let tbl_inner = Frame::NONE.inner_margin(Margin::same(6)).show(ui, |ui| {
-            ScrollArea::horizontal()
-                .id_salt(id_salt)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Grid::new(id_salt)
-                        .num_columns(headers.len().max(1))
-                        .spacing(vec2(14.0, 4.0))
-                        .striped(false)
-                        .show(ui, |ui| {
-                            // 表头行
-                            for (c_idx, h) in headers.iter().enumerate() {
+        ScrollArea::horizontal()
+            .id_salt(id_salt)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new(id_salt)
+                    .num_columns(headers.len().max(1))
+                    .spacing(vec2(14.0, 4.0))
+                    .striped(false)
+                    .show(ui, |ui| {
+                        // 表头行
+                        for (c_idx, h) in headers.iter().enumerate() {
+                            let align = aligns.get(c_idx).copied().unwrap_or(TableAlign::Left);
+                            Frame::NONE
+                                .fill(header_bg)
+                                .corner_radius(CornerRadius::same(
+                                    if is_editorial || tp.use_chamfer { 2 } else { 5 },
+                                ))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    let layout = match align {
+                                        TableAlign::Left => Layout::left_to_right(Align::Center),
+                                        TableAlign::Center => Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        TableAlign::Right => Layout::right_to_left(Align::Center),
+                                    };
+                                    ui.with_layout(layout, |ui| {
+                                        ui.label(bold_text(
+                                            h,
+                                            type_scale::CAPTION,
+                                            tp.text_primary,
+                                        ));
+                                    });
+                                });
+                        }
+                        ui.end_row();
+
+                        // 数据行（柔和斑马纹）
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            let row_fill = if r_idx % 2 == 1 {
+                                stripe_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            for (c_idx, cell) in row.iter().enumerate() {
                                 let align = aligns.get(c_idx).copied().unwrap_or(TableAlign::Left);
                                 Frame::NONE
-                                    .fill(header_bg)
-                                    .corner_radius(CornerRadius::same(if is_editorial || tp.use_chamfer { 2 } else { 5 }))
-                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .fill(row_fill)
+                                    .corner_radius(CornerRadius::same(
+                                        if is_editorial || tp.use_chamfer { 2 } else { 4 },
+                                    ))
+                                    .inner_margin(Margin::symmetric(8, 4))
                                     .show(ui, |ui| {
                                         let layout = match align {
-                                            TableAlign::Left => Layout::left_to_right(Align::Center),
-                                            TableAlign::Center => {
-                                                Layout::centered_and_justified(egui::Direction::LeftToRight)
+                                            TableAlign::Left => {
+                                                Layout::left_to_right(Align::Center)
                                             }
-                                            TableAlign::Right => Layout::right_to_left(Align::Center),
+                                            TableAlign::Center => Layout::centered_and_justified(
+                                                egui::Direction::LeftToRight,
+                                            ),
+                                            TableAlign::Right => {
+                                                Layout::right_to_left(Align::Center)
+                                            }
                                         };
                                         ui.with_layout(layout, |ui| {
-                                            ui.label(bold_text(
-                                                h,
+                                            let (job, _) = build_inline_layout_job(
+                                                cell,
                                                 type_scale::CAPTION,
-                                                tp.text_primary,
-                                            ));
+                                                tp.text_secondary,
+                                            );
+                                            ui.label(job);
                                         });
                                     });
                             }
                             ui.end_row();
-
-                            // 数据行（柔和斑马纹）
-                            for (r_idx, row) in rows.iter().enumerate() {
-                                let row_fill = if r_idx % 2 == 1 {
-                                    stripe_bg
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                for (c_idx, cell) in row.iter().enumerate() {
-                                    let align =
-                                        aligns.get(c_idx).copied().unwrap_or(TableAlign::Left);
-                                    Frame::NONE
-                                        .fill(row_fill)
-                                        .corner_radius(CornerRadius::same(if is_editorial || tp.use_chamfer { 2 } else { 4 }))
-                                        .inner_margin(Margin::symmetric(8, 4))
-                                        .show(ui, |ui| {
-                                            let layout = match align {
-                                                TableAlign::Left => {
-                                                    Layout::left_to_right(Align::Center)
-                                                }
-                                                TableAlign::Center => Layout::centered_and_justified(
-                                                    egui::Direction::LeftToRight,
-                                                ),
-                                                TableAlign::Right => {
-                                                    Layout::right_to_left(Align::Center)
-                                                }
-                                            };
-                                            ui.with_layout(layout, |ui| {
-                                                let (job, _) = build_inline_layout_job(
-                                                    cell,
-                                                    type_scale::CAPTION,
-                                                    tp.text_secondary,
-                                                );
-                                                ui.label(job);
-                                            });
-                                        });
-                                }
-                                ui.end_row();
-                            }
-                        });
-                });
-        });
+                        }
+                    });
+            });
+    });
     let mut tbl_st = SdfSurfaceStyle::from_theme(
         &tp,
-        Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 9.0 }),
+        Some(if tp.use_chamfer {
+            0.0
+        } else if is_editorial {
+            4.0
+        } else {
+            9.0
+        }),
         Some(tp.surface_1),
         None,
         None,
@@ -1174,12 +1225,7 @@ fn render_gfm_table(
         tbl_st.shadow_blur = 0.0;
         tbl_st.shadow_color = Color32::TRANSPARENT;
     }
-    soul_gfx::paint_sdf_surface_into_slot(
-        ui.painter(),
-        tbl_slot,
-        tbl_inner.response.rect,
-        &tbl_st,
-    );
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), tbl_slot, tbl_inner.response.rect, &tbl_st);
 }
 
 /// 渲染深度思考折叠区块（配备 `paint_chevron_rotated` 矢量箭头 0°->90° 平滑旋转）。
@@ -1336,12 +1382,7 @@ pub fn render_message_hover_actions_aligned(
         .ctx()
         .data(|d| d.get_temp::<bool>(bar_id.with("hovered")).unwrap_or(false));
     let effective_visible = visible || prev_bar_hovered;
-    let alpha_t = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        bar_id,
-        effective_visible,
-        0.12,
-    );
+    let alpha_t = crate::ui_motion::animate_bool(ui.ctx(), bar_id, effective_visible, 0.12);
     let effective_opacity = (0.38 + 0.62 * alpha_t).clamp(0.38, 1.0);
     let layout = if align_right {
         Layout::right_to_left(Align::Center)
@@ -1349,25 +1390,21 @@ pub fn render_message_hover_actions_aligned(
         Layout::left_to_right(Align::Center)
     };
     let mut act = None;
-    let bar_resp = ui.allocate_ui_with_layout(
-        vec2(ui.available_width().max(120.0), 24.0),
-        layout,
-        |ui| {
+    let bar_resp =
+        ui.allocate_ui_with_layout(vec2(ui.available_width().max(120.0), 24.0), layout, |ui| {
             let tp = active_palette();
             ui.scope(|ui| {
                 ui.multiply_opacity(effective_opacity);
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let btn = |ui: &mut Ui, label: &str| {
                     let resp = ui.add(
-                        egui::Button::new(
-                            RichText::new(label)
-                                .size(type_scale::MICRO)
-                                .color(if effective_visible {
-                                    tp.text_primary
-                                } else {
-                                    tp.text_secondary
-                                }),
-                        )
+                        egui::Button::new(RichText::new(label).size(type_scale::MICRO).color(
+                            if effective_visible {
+                                tp.text_primary
+                            } else {
+                                tp.text_secondary
+                            },
+                        ))
                         .fill(palette::with_alpha(
                             tp.surface_2,
                             if effective_visible { 232 } else { 196 },
@@ -1414,11 +1451,10 @@ pub fn render_message_hover_actions_aligned(
                 }
                 let _ = elapsed;
             });
-        },
-    );
+        });
     let bar_rect = bar_resp.response.rect;
-    let now_bar_hovered = bar_resp.response.hovered()
-        || ui.rect_contains_pointer(bar_rect.expand(4.0));
+    let now_bar_hovered =
+        bar_resp.response.hovered() || ui.rect_contains_pointer(bar_rect.expand(4.0));
     ui.ctx()
         .data_mut(|d| d.insert_temp(bar_id.with("hovered"), now_bar_hovered));
     (act, bar_rect)
@@ -1449,7 +1485,9 @@ mod tests {
         );
 
         let blocks = parse_markdown_blocks(md);
-        assert!(matches!(&blocks[0], MarkdownBlock::Heading { level: 1, text } if text == "标题一"));
+        assert!(
+            matches!(&blocks[0], MarkdownBlock::Heading { level: 1, text } if text == "标题一")
+        );
 
         // 连续 3 行引用必须合并为单个 Blockquote 块
         match &blocks[1] {
@@ -1484,8 +1522,12 @@ mod tests {
             MarkdownBlock::CodeBlock { lang, code } => {
                 assert_eq!(lang, "rust");
                 let l0 = highlight_code_line(lang, code.lines().next().unwrap());
-                assert!(l0.iter().any(|s| s.kind == SyntaxKind::Keyword && s.text == "pub"));
-                assert!(l0.iter().any(|s| s.kind == SyntaxKind::Keyword && s.text == "fn"));
+                assert!(l0
+                    .iter()
+                    .any(|s| s.kind == SyntaxKind::Keyword && s.text == "pub"));
+                assert!(l0
+                    .iter()
+                    .any(|s| s.kind == SyntaxKind::Keyword && s.text == "fn"));
 
                 let l1 = highlight_code_line(lang, code.lines().nth(1).unwrap());
                 assert!(l1.iter().any(|s| s.kind == SyntaxKind::Comment));

@@ -6,15 +6,15 @@
 //!   0.5px 宣纸乌丝栏、香槟金内缩双框、迎光高光扫掠与无头测试高精多边形 CPU 回退）。
 
 use crate::soul_gfx::{self, SdfSurfaceStyle};
-use crate::theme::{ThemePalette, palette};
-use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, pos2, vec2};
+use crate::theme::{palette, ThemePalette};
+use egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape};
 
 // ── AgentSoul v2.6 / v3.2 HORIZON & P3R GPU/CPU 美学渲染原语直接透出 ───────
 #[allow(unused_imports)]
 pub use crate::soul_gfx::aesthetics::{
-    MoodBeamState, paint_composer_role_beam, paint_horizon_event_horizon_backdrop,
+    paint_composer_role_beam, paint_horizon_event_horizon_backdrop,
     paint_horizon_island_lightblade, paint_mood_border_beam, paint_p3r_diagonal_wipe,
-    paint_p3r_prism_wipe, paint_rack_focus_scrim,
+    paint_p3r_prism_wipe, paint_rack_focus_scrim, MoodBeamState,
 };
 
 /// 查询当前进程是否启用了 `soul_gfx` OpenGL 3.3 硬件着色器通道。
@@ -86,15 +86,8 @@ pub fn build_liquid_glass_panel_shapes(
         Some(rounding)
     };
     let hover_local = mouse_pos.filter(|&m| rect.expand(56.0).contains(m));
-    let style = SdfSurfaceStyle::from_theme(
-        tp,
-        radius_override,
-        None,
-        accent,
-        None,
-        true,
-        hover_local,
-    );
+    let style =
+        SdfSurfaceStyle::from_theme(tp, radius_override, None, accent, None, true, hover_local);
     soul_gfx::build_sdf_surface_shapes(rect, &style)
 }
 
@@ -193,13 +186,7 @@ mod tests {
             let out = ctx.run(RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let rect = Rect::from_min_size(pos2(24.0, 24.0), vec2(260.0, 140.0));
-                    paint_liquid_glass_panel(
-                        ui.painter(),
-                        rect,
-                        14.0,
-                        &tp,
-                        Some(pos2(90.0, 70.0)),
-                    );
+                    paint_liquid_glass_panel(ui.painter(), rect, 14.0, &tp, Some(pos2(90.0, 70.0)));
                 });
             });
             assert!(

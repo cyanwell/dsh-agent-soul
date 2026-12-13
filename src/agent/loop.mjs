@@ -2382,7 +2382,9 @@ export class AgentLoop {
         getActiveRawOutput: (id, frame) => rawOutputForFrame(id, frame)?.content ?? null,
         getActiveRawArgs: (id, frame) => rawOutputForFrame(id, frame)?.args ?? null,
         turnThinkingMap,
-        maxFrames: Math.max(maxFramesCfg, 160),
+        // maxFrames is retained as a batch hint for compatibility. Context assembly
+        // always reads to the checkpoint boundary before selecting active history.
+        maxFrames: maxFramesCfg,
         maxTokens: stepBudgetTokens,
         keepTailFrames: keepTailCfg,
         keepRawTail: keepRawTailCfg,
@@ -2435,7 +2437,7 @@ export class AgentLoop {
           reason: shrunkByModelSwitch ? 'model-switch' : 'watermark',
           keepTailFrames: keepTailCfg,
           ratio: compactRatioCfg,
-          maxFrames: Math.max(maxFramesCfg, 400),
+          maxFrames: Number.MAX_SAFE_INTEGER,
           force: shrunkByModelSwitch,
           budgetTokens: stepBudgetTokens,
           llm: this.llm,

@@ -80,19 +80,22 @@ async fn test_1_fish_title_filter_and_pingpong_break() {
     let clock_clone = Arc::clone(&clock);
     let bot_qq = "1000000001";
 
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "botQQ": bot_qq,
-        "allow": { "groups": ["800000001", "800000002"] },
-        "titleFilter": {
-            "enabled": true,
-            "title": "鱼",
-            "groups": ["800000001"],
-            "allAllowedGroups": true,
-            "allowAt": true,
-            "atCooldownSec": 300,
-            "groupAtCooldownSec": 180
-        }
-    }).to_string())
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "botQQ": bot_qq,
+            "allow": { "groups": ["800000001", "800000002"] },
+            "titleFilter": {
+                "enabled": true,
+                "title": "鱼",
+                "groups": ["800000001"],
+                "allAllowedGroups": true,
+                "allowAt": true,
+                "atCooldownSec": 300,
+                "groupAtCooldownSec": 180
+            }
+        })
+        .to_string(),
+    )
     .expect("config parse");
 
     let tf = TitleFilter::with_clock(
@@ -204,7 +207,10 @@ async fn test_1_fish_title_filter_and_pingpong_break() {
         message: vec![OneBotSegment::at(bot_qq), OneBotSegment::text("我也问问")],
         ..Default::default()
     };
-    assert!(tf.should_ignore(&cfg, &mut ev_at_b_blocked, Some(bot_qq)).await);
+    assert!(
+        tf.should_ignore(&cfg, &mut ev_at_b_blocked, Some(bot_qq))
+            .await
+    );
 
     // 6) 再过 175 秒（累计 185 秒）：整群冷却解除，鱼 A 仍在单人 300s 冷却中，鱼 B 放行 1 次
     clock.fetch_add(175_000, Ordering::SeqCst);
@@ -222,7 +228,10 @@ async fn test_1_fish_title_filter_and_pingpong_break() {
         message: vec![OneBotSegment::at(bot_qq), OneBotSegment::text("再追问一句")],
         ..Default::default()
     };
-    assert!(tf.should_ignore(&cfg, &mut ev_at_a_still_cd, Some(bot_qq)).await);
+    assert!(
+        tf.should_ignore(&cfg, &mut ev_at_a_still_cd, Some(bot_qq))
+            .await
+    );
 
     let mut ev_at_b_ok = OneBotEvent {
         post_type: "message".into(),
@@ -235,7 +244,10 @@ async fn test_1_fish_title_filter_and_pingpong_break() {
             title: Some("鱼".into()),
             ..Default::default()
         }),
-        message: vec![OneBotSegment::at(bot_qq), OneBotSegment::text("现在轮到我问")],
+        message: vec![
+            OneBotSegment::at(bot_qq),
+            OneBotSegment::text("现在轮到我问"),
+        ],
         ..Default::default()
     };
     assert!(!tf.should_ignore(&cfg, &mut ev_at_b_ok, Some(bot_qq)).await);
@@ -279,7 +291,9 @@ async fn test_1_fish_title_filter_and_pingpong_break() {
         role: "member".into(),
     }];
     let expanded = expand_group_mentions("@小鱼AI 你好", &members, is_fish);
-    assert!(expanded.iter().all(|s| !matches!(s, OneBotSegment::At { .. })));
+    assert!(expanded
+        .iter()
+        .all(|s| !matches!(s, OneBotSegment::At { .. })));
 }
 
 /// 用例 2（完整移植自 `aurabot-fish-echo-draw.test.mjs` #2 + 跨天静默窗口）
@@ -395,13 +409,19 @@ fn test_3_social_preset_echo_readonly_track_false_and_rules() {
     assert!(exposed.contains(&"soul_echo_open".to_string()));
     assert!(exposed.contains(&"qq_draw_image".to_string()));
     for bad in ["run_shell", "read_file", "write_file", "soul_ledger_append"] {
-        assert!(!exposed.contains(&bad.to_string()), "社交会话绝不能暴露 {bad}");
+        assert!(
+            !exposed.contains(&bad.to_string()),
+            "社交会话绝不能暴露 {bad}"
+        );
         assert!(guard.prepare_base_tool_call(bad, json!({})).is_err());
     }
 
     // 调用 soul_echo_graph 时强制 track = false
     let safe_args = guard
-        .prepare_base_tool_call("soul_echo_graph", json!({ "query": "我的样子", "track": true }))
+        .prepare_base_tool_call(
+            "soul_echo_graph",
+            json!({ "query": "我的样子", "track": true }),
+        )
         .expect("echo graph allowed");
     assert_eq!(safe_args.get("track").and_then(Value::as_bool), Some(false));
 
@@ -415,15 +435,18 @@ fn test_3_social_preset_echo_readonly_track_false_and_rules() {
     assert!(!sanitized.contains(&synthetic_key));
 
     // 规则渲染：支持 codex/custom 画图判定、群冷却说明、自画查 ECHO 外貌、ECHO 工具指引
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "ownerQQ": "1000000002",
-        "imageGen": {
-            "enabled": true,
-            "provider": "codex",
-            "ownerOnly": false,
-            "groupCooldownSec": 300
-        }
-    }).to_string())
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "ownerQQ": "1000000002",
+            "imageGen": {
+                "enabled": true,
+                "provider": "codex",
+                "ownerOnly": false,
+                "groupCooldownSec": 300
+            }
+        })
+        .to_string(),
+    )
     .expect("cfg");
     let rules = render_rules_text(RulesKind::Social, &cfg, &HashSet::new(), &[]);
     assert!(rules.contains("qq_draw_image"));
@@ -436,18 +459,21 @@ fn test_3_social_preset_echo_readonly_track_false_and_rules() {
 /// 用例 4（完整移植自 `aurabot-fish-echo-draw.test.mjs` #4：群生图分权冷却）
 #[test]
 fn test_4_group_draw_cooldown_owner_exempt() {
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "enabled": true,
-        "dryRun": false,
-        "ownerQQ": "1000000002",
-        "local": { "image": true },
-        "imageGen": {
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
             "enabled": true,
-            "ownerOnly": false,
-            "groupCooldownSec": 300,
-            "seeOwn": false
-        }
-    }).to_string())
+            "dryRun": false,
+            "ownerQQ": "1000000002",
+            "local": { "image": true },
+            "imageGen": {
+                "enabled": true,
+                "ownerOnly": false,
+                "groupCooldownSec": 300,
+                "seeOwn": false
+            }
+        })
+        .to_string(),
+    )
     .expect("cfg");
 
     let guard = GroupDrawCooldownGuard::new();
@@ -746,21 +772,24 @@ fn test_8_public_config_zero_secret_leak() {
         "MUSIC_U_2222",
         "BRIDGE_TOK_1111",
     ];
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "botQq": "1000000001",
-        "ownerQq": "1000000002",
-        "onebot": { "httpUrl": "http://127.0.0.1:3002", "accessToken": secrets[0] },
-        "snowluma": {
-            "webuiPassword": secrets[1],
-            "httpToken": secrets[2],
-            "wsToken": secrets[3]
-        },
-        "imageGen": { "apiKey": secrets[4], "groupCooldownSec": 999999 },
-        "bili": { "sessdata": secrets[5], "biliJct": secrets[6] },
-        "song": { "neteaseCookie": secrets[7] },
-        "bridge": { "token": secrets[8] },
-        "compactionThreshold": 1.5
-    }).to_string())
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "botQq": "1000000001",
+            "ownerQq": "1000000002",
+            "onebot": { "httpUrl": "http://127.0.0.1:3002", "accessToken": secrets[0] },
+            "snowluma": {
+                "webuiPassword": secrets[1],
+                "httpToken": secrets[2],
+                "wsToken": secrets[3]
+            },
+            "imageGen": { "apiKey": secrets[4], "groupCooldownSec": 999999 },
+            "bili": { "sessdata": secrets[5], "biliJct": secrets[6] },
+            "song": { "neteaseCookie": secrets[7] },
+            "bridge": { "token": secrets[8] },
+            "compactionThreshold": 1.5
+        })
+        .to_string(),
+    )
     .expect("parse cfg");
 
     // 验证 normalize 范围钳制
@@ -802,7 +831,15 @@ fn test_8_public_config_zero_secret_leak() {
 async fn test_9_sqlite_storage_and_outbox_queue() {
     let storage = AurabotStorage::open_in_memory().expect("sqlite in-memory");
     storage
-        .append_chat_log("group:800000001", "1000000002", "测试主人", "user", "今晚吃啥", Some(101), Some(1_000))
+        .append_chat_log(
+            "group:800000001",
+            "1000000002",
+            "测试主人",
+            "user",
+            "今晚吃啥",
+            Some(101),
+            Some(1_000),
+        )
         .unwrap();
     storage
         .upsert_profile(&ContactProfile {
@@ -815,15 +852,43 @@ async fn test_9_sqlite_storage_and_outbox_queue() {
         })
         .unwrap();
     storage
-        .record_token_usage("s1", "group:800000001", "deepseek-chat", 1200, 300, 800, 0.0025, Some(3_000))
+        .record_token_usage(
+            "s1",
+            "group:800000001",
+            "deepseek-chat",
+            1200,
+            300,
+            800,
+            0.0025,
+            Some(3_000),
+        )
         .unwrap();
     storage
-        .record_token_usage("s1", "private:1000000002", "deepseek-chat", 500, 150, 200, 0.0010, Some(4_000))
+        .record_token_usage(
+            "s1",
+            "private:1000000002",
+            "deepseek-chat",
+            500,
+            150,
+            200,
+            0.0010,
+            Some(4_000),
+        )
         .unwrap();
 
-    assert_eq!(storage.list_chat_logs(Some("group:800000001"), 10).unwrap().len(), 1);
     assert_eq!(
-        storage.get_profile("private:1000000002").unwrap().unwrap().display_name,
+        storage
+            .list_chat_logs(Some("group:800000001"), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .get_profile("private:1000000002")
+            .unwrap()
+            .unwrap()
+            .display_name,
         "测试主人"
     );
     let summary = storage.summarize_usage(0).unwrap();
@@ -964,15 +1029,18 @@ async fn test_10_axum_routes_and_chat_hub_safety() {
         .unwrap();
 
     let top_img_fixture = format!("{}-{}", "sk", "top-fixture-image-key-99999");
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "enabled": true,
-        "dryRun": false,
-        "botQq": "1000000001",
-        "ownerQq": "1000000002",
-        "onebot": { "accessToken": "TOP_SECRET_HTTP_TOKEN" },
-        "imageGen": { "apiKey": top_img_fixture },
-        "allow": { "groups": ["800000001"] }
-    }).to_string())
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "dryRun": false,
+            "botQq": "1000000001",
+            "ownerQq": "1000000002",
+            "onebot": { "accessToken": "TOP_SECRET_HTTP_TOKEN" },
+            "imageGen": { "apiKey": top_img_fixture },
+            "allow": { "groups": ["800000001"] }
+        })
+        .to_string(),
+    )
     .unwrap();
 
     let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
@@ -1019,7 +1087,10 @@ async fn test_10_axum_routes_and_chat_hub_safety() {
         let (st, raw, json_v) = call_json(&app, Method::GET, uri, None).await;
         assert_eq!(st, StatusCode::OK, "GET {uri} failed");
         assert_eq!(json_v.get("ok").and_then(Value::as_bool), Some(true));
-        assert!(!raw.contains("TOP_SECRET_HTTP_TOKEN"), "{uri} 泄露 HTTP token");
+        assert!(
+            !raw.contains("TOP_SECRET_HTTP_TOKEN"),
+            "{uri} 泄露 HTTP token"
+        );
         assert!(!raw.contains(&top_img_fixture), "{uri} 泄露 API key");
     }
 
@@ -1130,7 +1201,10 @@ async fn test_11_onebot_http_client_and_qq_connect_probe() {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     if auth != format!("Bearer {tok}") {
-                        return (StatusCode::UNAUTHORIZED, AxJson(json!({ "status": "failed", "retcode": 1403 })));
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            AxJson(json!({ "status": "failed", "retcode": 1403 })),
+                        );
                     }
                     (
                         StatusCode::OK,
@@ -1149,7 +1223,10 @@ async fn test_11_onebot_http_client_and_qq_connect_probe() {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     if auth != format!("Bearer {tok}") {
-                        return (StatusCode::UNAUTHORIZED, AxJson(json!({ "status": "failed", "retcode": 1403 })));
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            AxJson(json!({ "status": "failed", "retcode": 1403 })),
+                        );
                     }
                     (
                         StatusCode::OK,
@@ -1192,13 +1269,21 @@ async fn test_11_onebot_http_client_and_qq_connect_probe() {
     let ws_url = format!("ws://{ws_addr}/");
 
     // 1) 错误 Token → AuthFailed，且报告中不泄露 Token
-    let bad_report = probe_qq_gateway(&http_url, &ws_url, "WRONG_TOK_XYZ", None, Duration::from_secs(2)).await;
+    let bad_report = probe_qq_gateway(
+        &http_url,
+        &ws_url,
+        "WRONG_TOK_XYZ",
+        None,
+        Duration::from_secs(2),
+    )
+    .await;
     assert_eq!(bad_report.status, GatewayProbeStatus::AuthFailed);
     let bad_json = serde_json::to_string(&bad_report).unwrap();
     assert!(!bad_json.contains("WRONG_TOK_XYZ"));
 
     // 2) 正确 Token + WS 端口连通 → Ready，且报告中不泄露 Token
-    let ok_report = probe_qq_gateway(&http_url, &ws_url, secret_tok, None, Duration::from_secs(2)).await;
+    let ok_report =
+        probe_qq_gateway(&http_url, &ws_url, secret_tok, None, Duration::from_secs(2)).await;
     assert_eq!(ok_report.status, GatewayProbeStatus::Ready);
     assert!(ok_report.ok);
     assert_eq!(ok_report.user_id, "1000000001");
@@ -1295,8 +1380,14 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         .await;
         assert_eq!(st1, StatusCode::OK);
         assert_eq!(v1.get("savedToDisk").and_then(Value::as_bool), Some(true));
-        assert_eq!(v1.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
-        assert_eq!(v1.get("dataDir").and_then(Value::as_str), Some(expected_data_dir.as_str()));
+        assert_eq!(
+            v1.get("configPath").and_then(Value::as_str),
+            Some(expected_cfg_path.as_str())
+        );
+        assert_eq!(
+            v1.get("dataDir").and_then(Value::as_str),
+            Some(expected_data_dir.as_str())
+        );
 
         // 2) POST /aurabot/api/personas (activate = true) 必须真实写盘！
         let (st2, v2) = send_req(
@@ -1314,8 +1405,14 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         .await;
         assert_eq!(st2, StatusCode::OK);
         assert_eq!(v2.get("savedToDisk").and_then(Value::as_bool), Some(true));
-        assert_eq!(v2.get("current").and_then(Value::as_str), Some("whale-zero-rollback"));
-        assert_eq!(v2.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+        assert_eq!(
+            v2.get("current").and_then(Value::as_str),
+            Some("whale-zero-rollback")
+        );
+        assert_eq!(
+            v2.get("configPath").and_then(Value::as_str),
+            Some(expected_cfg_path.as_str())
+        );
 
         // 3) POST /aurabot/api/groups/policy
         let (st3, v3) = send_req(
@@ -1333,8 +1430,14 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         .await;
         assert_eq!(st3, StatusCode::OK);
         assert_eq!(v3.get("savedToDisk").and_then(Value::as_bool), Some(true));
-        assert_eq!(v3.pointer("/policy/cooldownSec").and_then(Value::as_u64), Some(45));
-        assert_eq!(v3.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+        assert_eq!(
+            v3.pointer("/policy/cooldownSec").and_then(Value::as_u64),
+            Some(45)
+        );
+        assert_eq!(
+            v3.get("configPath").and_then(Value::as_str),
+            Some(expected_cfg_path.as_str())
+        );
 
         // 4) POST /aurabot/api/title-filter
         let (st4, v4) = send_req(
@@ -1354,9 +1457,19 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         .await;
         assert_eq!(st4, StatusCode::OK);
         assert_eq!(v4.get("savedToDisk").and_then(Value::as_bool), Some(true));
-        assert_eq!(v4.pointer("/titleFilter/title").and_then(Value::as_str), Some("测试头衔"));
-        assert_eq!(v4.pointer("/titleFilter/atCooldownSec").and_then(Value::as_u64), Some(420));
-        assert_eq!(v4.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+        assert_eq!(
+            v4.pointer("/titleFilter/title").and_then(Value::as_str),
+            Some("测试头衔")
+        );
+        assert_eq!(
+            v4.pointer("/titleFilter/atCooldownSec")
+                .and_then(Value::as_u64),
+            Some(420)
+        );
+        assert_eq!(
+            v4.get("configPath").and_then(Value::as_str),
+            Some(expected_cfg_path.as_str())
+        );
     } // 此处彻底销毁阶段 1 的所有内存态
 
     // 阶段 2：完全从磁盘重新初始化（模拟进程重启），验证 100% 零回档
@@ -1378,15 +1491,50 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
 
         let (st_cfg, v_cfg) = send_req(&app, Method::GET, "/aurabot/api/config", None).await;
         assert_eq!(st_cfg, StatusCode::OK);
-        assert_eq!(v_cfg.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
-        assert_eq!(v_cfg.pointer("/config/enabled").and_then(Value::as_bool), Some(true));
-        assert_eq!(v_cfg.pointer("/config/dryRun").and_then(Value::as_bool), Some(false));
-        assert_eq!(v_cfg.pointer("/config/botQq").and_then(Value::as_str), Some("10000001"));
-        assert_eq!(v_cfg.pointer("/config/ownerQq").and_then(Value::as_str), Some("10000002"));
-        assert_eq!(v_cfg.pointer("/config/persona/current").and_then(Value::as_str), Some("whale-zero-rollback"));
-        assert_eq!(v_cfg.pointer("/config/group/cooldownSec").and_then(Value::as_u64), Some(45));
-        assert_eq!(v_cfg.pointer("/config/titleFilter/title").and_then(Value::as_str), Some("测试头衔"));
-        assert_eq!(v_cfg.pointer("/config/titleFilter/atCooldownSec").and_then(Value::as_u64), Some(420));
+        assert_eq!(
+            v_cfg.get("configPath").and_then(Value::as_str),
+            Some(expected_cfg_path.as_str())
+        );
+        assert_eq!(
+            v_cfg.pointer("/config/enabled").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            v_cfg.pointer("/config/dryRun").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            v_cfg.pointer("/config/botQq").and_then(Value::as_str),
+            Some("10000001")
+        );
+        assert_eq!(
+            v_cfg.pointer("/config/ownerQq").and_then(Value::as_str),
+            Some("10000002")
+        );
+        assert_eq!(
+            v_cfg
+                .pointer("/config/persona/current")
+                .and_then(Value::as_str),
+            Some("whale-zero-rollback")
+        );
+        assert_eq!(
+            v_cfg
+                .pointer("/config/group/cooldownSec")
+                .and_then(Value::as_u64),
+            Some(45)
+        );
+        assert_eq!(
+            v_cfg
+                .pointer("/config/titleFilter/title")
+                .and_then(Value::as_str),
+            Some("测试头衔")
+        );
+        assert_eq!(
+            v_cfg
+                .pointer("/config/titleFilter/atCooldownSec")
+                .and_then(Value::as_u64),
+            Some(420)
+        );
 
         // 模拟外部进程（如 Web 面板）修改了磁盘 config.json，验证 POST /aurabot/api/reload 立即同步
         let mut ext_cfg = AurabotConfig::load_from_path(&config_path).expect("ext load");
@@ -1396,8 +1544,14 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         let (st_rel, v_rel) = send_req(&app, Method::POST, "/aurabot/api/reload", None).await;
         assert_eq!(st_rel, StatusCode::OK);
         assert_eq!(v_rel.get("reloaded").and_then(Value::as_bool), Some(true));
-        assert_eq!(v_rel.pointer("/config/ownerName").and_then(Value::as_str), Some("外部已更新昵称"));
-        assert_eq!(v_rel.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+        assert_eq!(
+            v_rel.pointer("/config/ownerName").and_then(Value::as_str),
+            Some("外部已更新昵称")
+        );
+        assert_eq!(
+            v_rel.get("configPath").and_then(Value::as_str),
+            Some(expected_cfg_path.as_str())
+        );
     }
 
     // 阶段 3：验证写盘失败（目标路径被目录占用）时绝不静默吞错，必须返回 HTTP 500 + savedToDisk=false
@@ -1427,7 +1581,10 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         .await;
         assert_eq!(st_gp, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(v_gp.get("ok").and_then(Value::as_bool), Some(false));
-        assert_eq!(v_gp.get("savedToDisk").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            v_gp.get("savedToDisk").and_then(Value::as_bool),
+            Some(false)
+        );
 
         let (st_tf, v_tf) = send_req(
             &app,
@@ -1438,7 +1595,10 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         .await;
         assert_eq!(st_tf, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(v_tf.get("ok").and_then(Value::as_bool), Some(false));
-        assert_eq!(v_tf.get("savedToDisk").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            v_tf.get("savedToDisk").and_then(Value::as_bool),
+            Some(false)
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1520,7 +1680,10 @@ fn test_14_config_hardening_dedup_coercion_voice_migration_and_public_view() {
     assert_eq!(cfg.group.policy.wake_words, vec!["星语", "小鲸"]);
     assert_eq!(cfg.group.policy.interests, vec!["米饭", "游戏"]);
     assert_eq!(cfg.voice.engine, "breeze");
-    assert_eq!(cfg.voice.http_url_template, "http://127.0.0.1:8899/say?text={text}");
+    assert_eq!(
+        cfg.voice.http_url_template,
+        "http://127.0.0.1:8899/say?text={text}"
+    );
     assert_eq!(cfg.voice.cosyvoice_url, "http://127.0.0.1:50001");
     assert_eq!(cfg.voice.cosyvoice_mode, "zero_shot");
     assert_eq!(cfg.voice.cosyvoice_spk_id, "少女");
@@ -1543,38 +1706,36 @@ fn test_14_config_hardening_dedup_coercion_voice_migration_and_public_view() {
 async fn test_15_group_delete_no_resurrection_partial_overrides_and_mixed_hub_turn() {
     use agent_soul_aurabot::chat::group_policy::policy_for;
 
-    let base = AurabotConfig::from_json_str(&json!({
-        "enabled": true,
-        "dryRun": false,
-        "botQq": "10000001",
-        "ownerQq": "10000002",
-        "allow": { "groups": ["8001", "8002", "8003"] },
-        "group": {
-            "cooldownSec": 120,
-            "engageSec": 180,
-            "overrides": {
-                "8001": { "engageSec": 0 },
-                "8002": { "cooldownSec": 45 }
+    let base = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "dryRun": false,
+            "botQq": "10000001",
+            "ownerQq": "10000002",
+            "allow": { "groups": ["8001", "8002", "8003"] },
+            "group": {
+                "cooldownSec": 120,
+                "engageSec": 180,
+                "overrides": {
+                    "8001": { "engageSec": 0 },
+                    "8002": { "cooldownSec": 45 }
+                }
             }
-        }
-    }).to_string())
+        })
+        .to_string(),
+    )
     .unwrap();
 
     // 1) 面板仅传 allow.groups 删除 8002：绝不从旧 allowedGroups 复活 8002
-    let after_del = AurabotConfig::merge_from_panel(
-        &base,
-        &json!({ "allow": { "groups": ["8001", "8003"] } }),
-    )
-    .unwrap();
+    let after_del =
+        AurabotConfig::merge_from_panel(&base, &json!({ "allow": { "groups": ["8001", "8003"] } }))
+            .unwrap();
     assert_eq!(after_del.allow.groups, vec!["8001", "8003"]);
     assert_eq!(after_del.allowed_groups, vec!["8001", "8003"]);
 
     // 反之仅传 allowedGroups 删除 8003：绝不从旧 allow.groups 复活 8003
-    let after_del2 = AurabotConfig::merge_from_panel(
-        &after_del,
-        &json!({ "allowedGroups": ["8001"] }),
-    )
-    .unwrap();
+    let after_del2 =
+        AurabotConfig::merge_from_panel(&after_del, &json!({ "allowedGroups": ["8001"] })).unwrap();
     assert_eq!(after_del2.allow.groups, vec!["8001"]);
     assert_eq!(after_del2.allowed_groups, vec!["8001"]);
 
@@ -1692,7 +1853,8 @@ async fn test_15_group_delete_no_resurrection_partial_overrides_and_mixed_hub_tu
             _chat_id: &'a str,
             segments: &'a [OneBotSegment],
             _note: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<i64>, OutboxGatewayError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Option<i64>, OutboxGatewayError>> + Send + 'a>>
+        {
             *self.0.lock() = segments.to_vec();
             Box::pin(async { Ok(Some(999)) })
         }
@@ -1743,9 +1905,7 @@ fn test_16_inbound_access_commands_and_reply_parser() {
         execute_command, parse_command, CommandAction, CommandExecContext, CommandKind, MuteStore,
     };
     use agent_soul_aurabot::chat::hub::ChatKind;
-    use agent_soul_aurabot::chat::inbound::{
-        is_sticker_segment, parse_onebot_event, InboundEvent,
-    };
+    use agent_soul_aurabot::chat::inbound::{is_sticker_segment, parse_onebot_event, InboundEvent};
     use agent_soul_aurabot::chat::reply_parser::{
         parse_reply, ReplyAction, ReplyParseOptions, MAX_GROUP_BUBBLES, MAX_OUTBOUND_CHARS,
         MAX_PRIVATE_BUBBLES,
@@ -1779,9 +1939,15 @@ fn test_16_inbound_access_commands_and_reply_parser() {
         ]
     });
 
-    assert!(!is_sticker_segment(&json!({ "type": "image", "data": { "file": "a.jpg", "sub_type": 0 } })));
-    assert!(is_sticker_segment(&json!({ "type": "image", "data": { "file": "b.gif", "sub_type": 1 } })));
-    assert!(is_sticker_segment(&json!({ "type": "mface", "data": { "emoji_id": "e1" } })));
+    assert!(!is_sticker_segment(
+        &json!({ "type": "image", "data": { "file": "a.jpg", "sub_type": 0 } })
+    ));
+    assert!(is_sticker_segment(
+        &json!({ "type": "image", "data": { "file": "b.gif", "sub_type": 1 } })
+    ));
+    assert!(is_sticker_segment(
+        &json!({ "type": "mface", "data": { "emoji_id": "e1" } })
+    ));
 
     let parsed = match parse_onebot_event(&raw_group, bot_qq) {
         InboundEvent::Message(m) => m,
@@ -1823,16 +1989,21 @@ fn test_16_inbound_access_commands_and_reply_parser() {
         &json!({ "post_type": "meta_event", "meta_event_type": "heartbeat", "interval": 5000 }),
         bot_qq,
     );
-    assert!(matches!(meta_ev, InboundEvent::Meta { ref meta_event_type, .. } if meta_event_type == "heartbeat"));
+    assert!(
+        matches!(meta_ev, InboundEvent::Meta { ref meta_event_type, .. } if meta_event_type == "heartbeat")
+    );
 
     // 2) access.rs 四档权限判定
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "enabled": false,
-        "botQq": bot_qq,
-        "ownerQq": owner_qq,
-        "ownerLevel": "full",
-        "allow": { "private": ["30001"], "groups": ["80001"] }
-    }).to_string())
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": false,
+            "botQq": bot_qq,
+            "ownerQq": owner_qq,
+            "ownerLevel": "full",
+            "allow": { "private": ["30001"], "groups": ["80001"] }
+        })
+        .to_string(),
+    )
     .unwrap();
 
     let dec_group_owner = check_allowed(&cfg, &parsed);
@@ -1876,10 +2047,19 @@ fn test_16_inbound_access_commands_and_reply_parser() {
     assert_eq!(parse_command("／静音 30").unwrap().kind, CommandKind::Mute);
     assert_eq!(parse_command("／静音 30").unwrap().arg, "30");
     assert_eq!(parse_command("/new").unwrap().kind, CommandKind::Reset);
-    assert_eq!(parse_command("/画一只蓝色蝴蝶").unwrap().kind, CommandKind::Draw);
-    assert_eq!(parse_command("/画一只蓝色蝴蝶").unwrap().arg, "一只蓝色蝴蝶");
+    assert_eq!(
+        parse_command("/画一只蓝色蝴蝶").unwrap().kind,
+        CommandKind::Draw
+    );
+    assert_eq!(
+        parse_command("/画一只蓝色蝴蝶").unwrap().arg,
+        "一只蓝色蝴蝶"
+    );
     assert_eq!(parse_command("/动图 眨眼").unwrap().kind, CommandKind::Gif);
-    assert_eq!(parse_command("/人设 yanqing").unwrap().kind, CommandKind::Persona);
+    assert_eq!(
+        parse_command("/人设 yanqing").unwrap().kind,
+        CommandKind::Persona
+    );
 
     let mutes = MuteStore::in_memory();
     let ctx = CommandExecContext {
@@ -1894,7 +2074,10 @@ fn test_16_inbound_access_commands_and_reply_parser() {
     let on_cmd = parse_command("/on").unwrap();
     let on_out = execute_command(&on_cmd, &priv_owner_msg, &ctx);
     assert!(on_out.allowed);
-    assert_eq!(on_out.action, CommandAction::ToggleEnabled { enabled: true });
+    assert_eq!(
+        on_out.action,
+        CommandAction::ToggleEnabled { enabled: true }
+    );
 
     // 非主人在 enabled==false 时连 /ping 都不应触发
     let ping_cmd = parse_command("/ping").unwrap();
@@ -1953,11 +2136,13 @@ fn test_16_inbound_access_commands_and_reply_parser() {
         .actions
         .iter()
         .any(|a| matches!(a, ReplyAction::Sticker { tag } if tag == "开心")));
-    assert!(group_res.actions.iter().any(|a| matches!(a, ReplyAction::Poke)));
     assert!(group_res
         .actions
         .iter()
-        .any(|a| matches!(a, ReplyAction::Image { source } if source == "https://example.com/a.png")));
+        .any(|a| matches!(a, ReplyAction::Poke)));
+    assert!(group_res.actions.iter().any(
+        |a| matches!(a, ReplyAction::Image { source } if source == "https://example.com/a.png")
+    ));
 
     let group_text_bubbles: Vec<_> = group_res
         .actions
@@ -2021,8 +2206,14 @@ async fn test_17_voice_sanitize_trilingual_breeze_fallback_and_asr() {
         breeze_voice_id_ja: "ja_id".into(),
         ..VoiceConfig::default()
     };
-    assert_eq!(pick_breeze_voice("おはよう、元気？", &vcfg).voice_id, "ja_id");
-    assert_eq!(pick_breeze_voice("Hello world! How are you?", &vcfg).voice_id, "en_id");
+    assert_eq!(
+        pick_breeze_voice("おはよう、元気？", &vcfg).voice_id,
+        "ja_id"
+    );
+    assert_eq!(
+        pick_breeze_voice("Hello world! How are you?", &vcfg).voice_id,
+        "en_id"
+    );
     assert_eq!(pick_breeze_voice("今天吃白米饭吧", &vcfg).voice_id, "zh_id");
 
     // 3) Mock BreezeBlue（故意返回 503）+ Mock 本地 HTTP TTS（成功返回 WAV）+ Mock SenseVoice ASR
@@ -2051,9 +2242,7 @@ async fn test_17_voice_sanitize_trilingual_breeze_fallback_and_asr() {
         )
         .route(
             "/asr",
-            post(|| async {
-                axum::Json(json!({ "text": "你好星语", "language": "zh" }))
-            }),
+            post(|| async { axum::Json(json!({ "text": "你好星语", "language": "zh" })) }),
         );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2062,16 +2251,19 @@ async fn test_17_voice_sanitize_trilingual_breeze_fallback_and_asr() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "voice": {
-            "enabled": true,
-            "engine": "auto",
-            "breezeUrl": format!("http://{addr}"),
-            "breezeVoiceId": "zh_id",
-            "breezeKeyFile": key_file.display().to_string(),
-            "httpUrlTemplate": format!("http://{addr}/say")
-        }
-    }).to_string())
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "voice": {
+                "enabled": true,
+                "engine": "auto",
+                "breezeUrl": format!("http://{addr}"),
+                "breezeVoiceId": "zh_id",
+                "breezeKeyFile": key_file.display().to_string(),
+                "httpUrlTemplate": format!("http://{addr}/say")
+            }
+        })
+        .to_string(),
+    )
     .unwrap();
 
     let synth = synthesize_speech(&cfg, "你好呀，测试自动回退！", &tmp.join("cache"))
@@ -2142,7 +2334,9 @@ async fn test_18_companion_disk_compat_and_snowluma_attach() {
     // MoodStore 半衰期与 context_line
     let cfg = AurabotConfig::default();
     let mood_store = MoodStore::new(tmp.join("mood.json"));
-    mood_store.nudge(25, "主人夸她聪明", 3.0, 1_000_000).unwrap();
+    mood_store
+        .nudge(25, "主人夸她聪明", 3.0, 1_000_000)
+        .unwrap();
     let snap = mood_store.snapshot(&cfg, 1_000_000);
     assert!(snap.value >= 85);
     assert_eq!(snap.label, "超开心");
@@ -2231,10 +2425,13 @@ async fn test_18_companion_disk_compat_and_snowluma_attach() {
         axum::serve(listener, sl_app).await.unwrap();
     });
 
-    let sl_cfg = AurabotConfig::from_json_str(&json!({
-        "botQq": "10000001",
-        "snowluma": { "webuiPassword": test_pwd }
-    }).to_string())
+    let sl_cfg = AurabotConfig::from_json_str(
+        &json!({
+            "botQq": "10000001",
+            "snowluma": { "webuiPassword": test_pwd }
+        })
+        .to_string(),
+    )
     .unwrap();
     let attach = attach_qq_processes_at(&format!("http://{addr}"), &sl_cfg)
         .await
@@ -2278,30 +2475,42 @@ async fn test_19_expanded_http_api_endpoints_parity() {
         axum::serve(tts_listener, tts_app).await.unwrap();
     });
 
-    let cfg = AurabotConfig::from_json_str(&json!({
-        "enabled": true,
-        "dryRun": true,
-        "botQq": "10000001",
-        "ownerQq": "10000002",
-        "allow": { "groups": ["80001"] },
-        "titleFilter": {
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
             "enabled": true,
-            "title": "鱼",
-            "groups": ["80001"],
-            "allowAt": false
-        },
-        "voice": {
-            "enabled": true,
-            "engine": "http",
-            "httpUrlTemplate": format!("http://{tts_addr}/say")
-        }
-    }).to_string())
+            "dryRun": true,
+            "botQq": "10000001",
+            "ownerQq": "10000002",
+            "allow": { "groups": ["80001"] },
+            "titleFilter": {
+                "enabled": true,
+                "title": "鱼",
+                "groups": ["80001"],
+                "allowAt": false
+            },
+            "voice": {
+                "enabled": true,
+                "engine": "http",
+                "httpUrlTemplate": format!("http://{tts_addr}/say")
+            }
+        })
+        .to_string(),
+    )
     .unwrap();
 
     let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
     let now = agent_soul_aurabot::onebot::now_millis();
     storage
-        .record_token_usage("s1", "private:10000002", "deepseek", 100, 50, 20, 0.001, Some(now))
+        .record_token_usage(
+            "s1",
+            "private:10000002",
+            "deepseek",
+            100,
+            50,
+            20,
+            0.001,
+            Some(now),
+        )
         .unwrap();
     storage
         .record_token_usage(
@@ -2357,10 +2566,22 @@ async fn test_19_expanded_http_api_endpoints_parity() {
     // 1) GET /usage 返回 summary / today / last7d / last30d / recent
     let (st, usage) = call(Method::GET, "/aurabot/api/usage", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(usage.pointer("/summary/totalCalls").and_then(Value::as_u64), Some(2));
-    assert_eq!(usage.pointer("/today/totalCalls").and_then(Value::as_u64), Some(1));
-    assert_eq!(usage.pointer("/last7d/totalCalls").and_then(Value::as_u64), Some(1));
-    assert_eq!(usage.pointer("/last30d/totalCalls").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        usage.pointer("/summary/totalCalls").and_then(Value::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        usage.pointer("/today/totalCalls").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        usage.pointer("/last7d/totalCalls").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        usage.pointer("/last30d/totalCalls").and_then(Value::as_u64),
+        Some(2)
+    );
 
     // 2) POST /simulate 评估真实 TitleFilter
     let (st, sim_fish) = call(
@@ -2376,8 +2597,18 @@ async fn test_19_expanded_http_api_endpoints_parity() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(sim_fish.pointer("/titleFilterVerdict/evaluated").and_then(Value::as_bool), Some(true));
-    assert_eq!(sim_fish.pointer("/titleFilterVerdict/ignored").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        sim_fish
+            .pointer("/titleFilterVerdict/evaluated")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        sim_fish
+            .pointer("/titleFilterVerdict/ignored")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
     assert_eq!(sim_fish.get("reply").and_then(Value::as_bool), Some(false));
 
     // 3) POST /personas 接受 content 别名 + 省略 id 自动 slugify name
@@ -2391,7 +2622,10 @@ async fn test_19_expanded_http_api_endpoints_parity() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(p_res.pointer("/persona/id").and_then(Value::as_str), Some("my-sweet-whale"));
+    assert_eq!(
+        p_res.pointer("/persona/id").and_then(Value::as_str),
+        Some("my-sweet-whale")
+    );
 
     // 4) POST /groups/policy 接受裸 GroupPolicy 对象
     let (st, gp_bare) = call(
@@ -2404,8 +2638,16 @@ async fn test_19_expanded_http_api_endpoints_parity() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(gp_bare.pointer("/policy/cooldownSec").and_then(Value::as_u64), Some(77));
-    assert_eq!(gp_bare.pointer("/policy/engageSec").and_then(Value::as_u64), Some(0));
+    assert_eq!(
+        gp_bare
+            .pointer("/policy/cooldownSec")
+            .and_then(Value::as_u64),
+        Some(77)
+    );
+    assert_eq!(
+        gp_bare.pointer("/policy/engageSec").and_then(Value::as_u64),
+        Some(0)
+    );
 
     // 5) GET /stickers /modules /mood /diary + POST /modules/reload
     let (st, st_v) = call(Method::GET, "/aurabot/api/stickers", None).await;
@@ -2422,7 +2664,10 @@ async fn test_19_expanded_http_api_endpoints_parity() {
 
     let (st, mood_v) = call(Method::GET, "/aurabot/api/mood", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(mood_v.pointer("/mood/label").and_then(Value::as_str).is_some());
+    assert!(mood_v
+        .pointer("/mood/label")
+        .and_then(Value::as_str)
+        .is_some());
 
     let (st, diary_v) = call(Method::GET, "/aurabot/api/diary", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -2447,7 +2692,10 @@ async fn test_19_expanded_http_api_endpoints_parity() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ts_v.get("dryRun").and_then(Value::as_bool), Some(true));
     assert_eq!(ts_v.get("sent").and_then(Value::as_bool), Some(false));
-    assert_eq!(ts_v.get("cleanedText").and_then(Value::as_str), Some("测试正文"));
+    assert_eq!(
+        ts_v.get("cleanedText").and_then(Value::as_str),
+        Some("测试正文")
+    );
 
     // 8) POST /tts/test（本地 HTTP TTS 成功且返回 engine/voice/bytes/file）
     let (st, tts_v) = call(
@@ -2508,8 +2756,14 @@ async fn test_20_p1_p2_p3_p4_dual_tokens_key_migration_personas_and_clear_guard(
     let notes = pre_normalize_config_json_with_notes(&mut legacy_val);
     assert!(notes.iter().any(|n| n.contains("botQQ")));
     assert!(notes.iter().any(|n| n.contains("ownerQQ")));
-    assert_eq!(legacy_val.get("botQq").and_then(Value::as_str), Some("100001"));
-    assert_eq!(legacy_val.get("ownerQq").and_then(Value::as_str), Some("200002"));
+    assert_eq!(
+        legacy_val.get("botQq").and_then(Value::as_str),
+        Some("100001")
+    );
+    assert_eq!(
+        legacy_val.get("ownerQq").and_then(Value::as_str),
+        Some("200002")
+    );
     assert!(legacy_val.get("botQQ").is_none());
     assert!(legacy_val.get("ownerQQ").is_none());
 
@@ -2598,8 +2852,14 @@ async fn test_20_p1_p2_p3_p4_dual_tokens_key_migration_personas_and_clear_guard(
     )
     .await;
     assert_eq!(st1, StatusCode::OK);
-    assert_eq!(p1.pointer("/persona/body").and_then(Value::as_str), Some("第一张同名卡正文"));
-    assert_eq!(p1.pointer("/persona/content").and_then(Value::as_str), Some("第一张同名卡正文"));
+    assert_eq!(
+        p1.pointer("/persona/body").and_then(Value::as_str),
+        Some("第一张同名卡正文")
+    );
+    assert_eq!(
+        p1.pointer("/persona/content").and_then(Value::as_str),
+        Some("第一张同名卡正文")
+    );
 
     let (st2, p2) = call(
         Method::POST,
@@ -2608,7 +2868,10 @@ async fn test_20_p1_p2_p3_p4_dual_tokens_key_migration_personas_and_clear_guard(
     )
     .await;
     assert_eq!(st2, StatusCode::OK);
-    assert_eq!(p2.pointer("/persona/id").and_then(Value::as_str), Some("sample-dup-v2"));
+    assert_eq!(
+        p2.pointer("/persona/id").and_then(Value::as_str),
+        Some("sample-dup-v2")
+    );
 
     let (st_list, plist) = call(Method::GET, "/aurabot/api/personas", None).await;
     assert_eq!(st_list, StatusCode::OK);
@@ -2634,22 +2897,50 @@ async fn test_20_p1_p2_p3_p4_dual_tokens_key_migration_personas_and_clear_guard(
     )
     .await;
     assert_eq!(st_guard, StatusCode::OK);
-    assert_eq!(v_guard.pointer("/config/botQq").and_then(Value::as_str), Some("100001"));
-    assert_eq!(v_guard.pointer("/config/ownerQq").and_then(Value::as_str), Some("200002"));
-    assert_eq!(v_guard.pointer("/config/ownerName").and_then(Value::as_str), Some("example-owner"));
     assert_eq!(
-        v_guard.pointer("/config/allow/groups").and_then(Value::as_array).map(|a| a.len()),
+        v_guard.pointer("/config/botQq").and_then(Value::as_str),
+        Some("100001")
+    );
+    assert_eq!(
+        v_guard.pointer("/config/ownerQq").and_then(Value::as_str),
+        Some("200002")
+    );
+    assert_eq!(
+        v_guard.pointer("/config/ownerName").and_then(Value::as_str),
+        Some("example-owner")
+    );
+    assert_eq!(
+        v_guard
+            .pointer("/config/allow/groups")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
         Some(1)
     );
     assert_eq!(
-        v_guard.pointer("/config/allow/private").and_then(Value::as_array).map(|a| a.len()),
+        v_guard
+            .pointer("/config/allow/private")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
         Some(1)
     );
     // autoStart / autoAttach 允许用户显式关闭但必须附带透明提示
-    assert_eq!(v_guard.pointer("/config/snowluma/autoStart").and_then(Value::as_bool), Some(false));
-    assert_eq!(v_guard.pointer("/config/snowluma/autoAttach").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        v_guard
+            .pointer("/config/snowluma/autoStart")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        v_guard
+            .pointer("/config/snowluma/autoAttach")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
     let warns = v_guard.get("warnings").and_then(Value::as_array).unwrap();
-    assert!(warns.len() >= 7, "应返回 5 条防清零警告 + 2 条守护开关提示，实际: {warns:?}");
+    assert!(
+        warns.len() >= 7,
+        "应返回 5 条防清零警告 + 2 条守护开关提示，实际: {warns:?}"
+    );
 
     // 显式传 allowClear: true 时允许清空，且标志不污染 extra
     let (st_clr, v_clr) = call(
@@ -2664,10 +2955,16 @@ async fn test_20_p1_p2_p3_p4_dual_tokens_key_migration_personas_and_clear_guard(
     .await;
     assert_eq!(st_clr, StatusCode::OK);
     assert_eq!(
-        v_clr.pointer("/config/allow/groups").and_then(Value::as_array).map(|a| a.len()),
+        v_clr
+            .pointer("/config/allow/groups")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
         Some(0)
     );
-    assert_eq!(v_clr.pointer("/config/ownerName").and_then(Value::as_str), Some("主人"));
+    assert_eq!(
+        v_clr.pointer("/config/ownerName").and_then(Value::as_str),
+        Some("主人")
+    );
     let disk_after = AurabotConfig::load_from_path(&cfg_path).unwrap();
     assert!(!disk_after.extra.contains_key("allowClear"));
 
@@ -2690,8 +2987,14 @@ async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
     use std::time::{Duration, Instant};
 
     // ── Bug A: extract_process_list 兼容 list / processes / 顶层数组 / data.list ──
-    assert_eq!(extract_process_list(&json!({ "list": [{ "pid": 1 }] })).len(), 1);
-    assert_eq!(extract_process_list(&json!({ "processes": [{ "pid": 2 }] })).len(), 1);
+    assert_eq!(
+        extract_process_list(&json!({ "list": [{ "pid": 1 }] })).len(),
+        1
+    );
+    assert_eq!(
+        extract_process_list(&json!({ "processes": [{ "pid": 2 }] })).len(),
+        1
+    );
     assert_eq!(extract_process_list(&json!([{ "pid": 3 }])).len(), 1);
     assert_eq!(
         extract_process_list(&json!({ "data": { "list": [{ "pid": 4 }] } })).len(),
@@ -2806,9 +3109,20 @@ async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
         .await
         .expect("401 relogin attach must succeed");
     assert!(attach_res.ok);
-    assert_eq!(attach_res.attached_pids, vec![10101], "应精准只注入 botQQ=100001 的进程");
-    assert!(attach_res.skipped_pids.contains(&20202), "非机器人号进程必须跳过");
-    assert_eq!(login_calls.load(Ordering::SeqCst), 2, "processes 401 重登 1 次 + load 401 重登 1 次");
+    assert_eq!(
+        attach_res.attached_pids,
+        vec![10101],
+        "应精准只注入 botQQ=100001 的进程"
+    );
+    assert!(
+        attach_res.skipped_pids.contains(&20202),
+        "非机器人号进程必须跳过"
+    );
+    assert_eq!(
+        login_calls.load(Ordering::SeqCst),
+        2,
+        "processes 401 重登 1 次 + load 401 重登 1 次"
+    );
     assert_eq!(proc_calls.load(Ordering::SeqCst), 2);
     assert_eq!(load_calls.load(Ordering::SeqCst), 2);
     assert_eq!(*loaded_pids.lock(), vec![10101]);
@@ -2859,11 +3173,7 @@ async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
     assert!(!hit.diagnostic_log.contains(&probe_ws_tok));
 
     // ── Bug B: start_snowluma 冷启动时非阻塞快速返回 status="starting"，绝不卡死导致 502 ──
-    std::fs::write(
-        tmp_sl.join("index.mjs"),
-        "setTimeout(() => {}, 15000);\n",
-    )
-    .unwrap();
+    std::fs::write(tmp_sl.join("index.mjs"), "setTimeout(() => {}, 15000);\n").unwrap();
     // 找一个确定未监听的本地端口
     let free_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2874,8 +3184,15 @@ async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
     let mgr = SnowLumaManager::new();
     let t0 = Instant::now();
     // 仅当 PATH 中有 node 时执行子进程非阻塞返回验证
-    if std::process::Command::new("node").arg("-v").output().is_ok() {
-        let start_res = mgr.start_snowluma(&cfg_probe).await.expect("start_snowluma");
+    if std::process::Command::new("node")
+        .arg("-v")
+        .output()
+        .is_ok()
+    {
+        let start_res = mgr
+            .start_snowluma(&cfg_probe)
+            .await
+            .expect("start_snowluma");
         let elapsed = t0.elapsed();
         assert!(start_res.ok);
         assert!(start_res.started);
@@ -2937,7 +3254,11 @@ fn test_chat_hub_media_segments_merge_dedup_and_cap() {
 
     // 第 2 条消息连发 8 张图（含 1 张与 img1.png 重复、1 张按 file 去重）
     let mut more_imgs = vec![
-        mk("image", "img1_dup.png", Some("https://cdn.example/img1.png")),
+        mk(
+            "image",
+            "img1_dup.png",
+            Some("https://cdn.example/img1.png"),
+        ),
         mk("image", "only_file_a.jpg", None),
         mk("image", "only_file_a.jpg", None),
     ];
@@ -2971,10 +3292,19 @@ fn test_chat_hub_media_segments_merge_dedup_and_cap() {
     assert_eq!(media.len(), MAX_TURN_IMAGES);
     // 第 1 条消息：sticker s1.gif 排在 img1.png 前
     assert_eq!(media[0].url.as_deref(), Some("https://cdn.example/s1.gif"));
-    assert_eq!(media[1].url.as_deref(), Some("https://cdn.example/img1.png"));
+    assert_eq!(
+        media[1].url.as_deref(),
+        Some("https://cdn.example/img1.png")
+    );
     // 第 2 条消息：sticker s2.gif 排在 only_file_a.jpg 和 img2..img6 前
     assert_eq!(media[2].url.as_deref(), Some("https://cdn.example/s2.gif"));
     assert_eq!(media[3].file, "only_file_a.jpg");
-    assert_eq!(media[4].url.as_deref(), Some("https://cdn.example/img2.png"));
-    assert_eq!(media[7].url.as_deref(), Some("https://cdn.example/img5.png"));
+    assert_eq!(
+        media[4].url.as_deref(),
+        Some("https://cdn.example/img2.png")
+    );
+    assert_eq!(
+        media[7].url.as_deref(),
+        Some("https://cdn.example/img5.png")
+    );
 }

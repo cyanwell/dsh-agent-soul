@@ -40,9 +40,29 @@ impl Default for GroupPolicy {
             min_recent_messages: 3,
             active_window_sec: 300,
             interests: [
-                "白米饭", "米饭", "吃饭", "好吃", "饿了", "游戏", "追剧", "番剧", "动漫", "猫",
-                "狗", "鲸鱼", "鱼", "睡觉", "熬夜", "困", "天气", "下雨", "表情包", "女仆",
-                "可爱", "奶茶", "甜品",
+                "白米饭",
+                "米饭",
+                "吃饭",
+                "好吃",
+                "饿了",
+                "游戏",
+                "追剧",
+                "番剧",
+                "动漫",
+                "猫",
+                "狗",
+                "鲸鱼",
+                "鱼",
+                "睡觉",
+                "熬夜",
+                "困",
+                "天气",
+                "下雨",
+                "表情包",
+                "女仆",
+                "可爱",
+                "奶茶",
+                "甜品",
             ]
             .into_iter()
             .map(ToString::to_string)
@@ -145,7 +165,11 @@ impl GroupPolicyOverride {
                 .collect();
         }
         if let Some(ch) = &mut self.interject_chance {
-            *ch = if ch.is_finite() { ch.clamp(0.0, 1.0) } else { 0.15 };
+            *ch = if ch.is_finite() {
+                ch.clamp(0.0, 1.0)
+            } else {
+                0.15
+            };
         }
         if let Some(v) = &mut self.cooldown_sec {
             *v = (*v).clamp(0, 86_400);
@@ -170,7 +194,11 @@ impl GroupPolicyOverride {
                 .collect();
         }
         if let Some(v) = &mut self.min_relevance {
-            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.25 };
+            *v = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.25
+            };
         }
         if let Some(v) = &mut self.burst_max {
             *v = (*v).clamp(1, 50);

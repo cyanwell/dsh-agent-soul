@@ -27,9 +27,7 @@ pub const DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(400);
 pub fn friendly_update_check_error(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if trimmed.contains("没有这个路由")
-        || lower.contains("404")
-        || lower.contains("not found")
+    if trimmed.contains("没有这个路由") || lower.contains("404") || lower.contains("not found")
     {
         format!(
             "当前后台 Core 版本偏旧，暂未内置更新接口；请点击顶部「重启 Core」同步至最新 v{APP_VERSION} 后重试。"
@@ -283,9 +281,26 @@ impl UpdateUiState {
                             "更新程序已就绪，正在优雅切换版本…".to_string()
                         }
                     });
-                actions.push(UpdateUiAction::Toast { text: msg, ok: true });
+                actions.push(UpdateUiAction::Toast {
+                    text: msg,
+                    ok: true,
+                });
                 if resp.should_exit_desktop {
                     self.modal_open = false;
+                    // 启动已校验的安装器时不经 PowerShell，避免把文件路径拼进命令脚本。
+                    #[cfg(target_os = "windows")]
+                    {
+                        let exe_cand = resp.file_path.as_deref().or(resp.target_path.as_deref());
+                        if let Some(path) = exe_cand {
+                            if path.to_ascii_lowercase().ends_with(".exe")
+                                && std::path::Path::new(path).is_file()
+                            {
+                                let _ = std::process::Command::new(path)
+                                    .args(["/SILENT", "/CLOSEAPPLICATIONS"])
+                                    .spawn();
+                            }
+                        }
+                    }
                     actions.push(UpdateUiAction::ExitDesktopForUpdate);
                 }
             }
@@ -383,7 +398,12 @@ pub fn render_update_status_pill(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let fill = if pulsing || resp.hovered() {
-            palette::mix_color(tp.bg_card, accent, if resp.hovered() { 0.22 } else { 0.14 }, 224)
+            palette::mix_color(
+                tp.bg_card,
+                accent,
+                if resp.hovered() { 0.22 } else { 0.14 },
+                224,
+            )
         } else {
             palette::with_alpha(tp.bg_input, 168)
         };
@@ -486,363 +506,385 @@ pub fn render_update_modal(
             ui.set_min_width(modal_w);
             ui.set_max_width(modal_w);
             let bg_slot = ui.painter().add(Shape::Noop);
-            let inner = Frame::NONE
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_min_width(content_w);
-                    ui.set_max_width(content_w);
+            let inner = Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_min_width(content_w);
+                ui.set_max_width(content_w);
 
-                    // 顶部标题栏
-                    ui.horizontal(|ui| {
-                        let (ic_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            ic_r.center(),
-                            12.5,
-                            palette::with_alpha(accent, 34),
-                        );
-                        paint_icon(
-                            ui.painter(),
-                            ic_r.center(),
-                            13.5,
-                            IconKind::Sparkles,
-                            accent,
-                            elapsed,
-                        );
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let title = if check_opt.as_ref().is_some_and(|c| c.has_update) {
-                                "发现 AgentSoul 新版本"
-                            } else {
-                                "AgentSoul 版本与更新"
-                            };
-                            ui.label(bold_text(title, 15.0, tp.text_primary));
-                            let sub = match &check_opt {
-                                Some(c) if c.has_update => {
-                                    let cur = if c.current_version.is_empty() {
-                                        APP_VERSION
-                                    } else {
-                                        c.current_version.as_str()
-                                    };
-                                    let pub_at = c
-                                        .published_at
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .map(|s| format!(" · 发布于 {}", s.chars().take(10).collect::<String>()))
-                                        .unwrap_or_default();
-                                    format!("当前 v{cur} → 最新 v{}{pub_at}", c.latest_version)
-                                }
-                                _ => format!("当前运行版本 v{APP_VERSION}"),
-                            };
-                            ui.label(RichText::new(sub).size(11.5).color(tp.text_secondary));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::Close),
-                                "",
-                                tp.text_secondary,
-                                false,
-                                elapsed,
-                            )
-                            .on_hover_text("关闭窗口 (Esc)")
-                            .clicked()
-                            {
-                                close_clicked = true;
+                // 顶部标题栏
+                ui.horizontal(|ui| {
+                    let (ic_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        ic_r.center(),
+                        12.5,
+                        palette::with_alpha(accent, 34),
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        ic_r.center(),
+                        13.5,
+                        IconKind::Sparkles,
+                        accent,
+                        elapsed,
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let title = if check_opt.as_ref().is_some_and(|c| c.has_update) {
+                            "发现 AgentSoul 新版本"
+                        } else {
+                            "AgentSoul 版本与更新"
+                        };
+                        ui.label(bold_text(title, 15.0, tp.text_primary));
+                        let sub = match &check_opt {
+                            Some(c) if c.has_update => {
+                                let cur = if c.current_version.is_empty() {
+                                    APP_VERSION
+                                } else {
+                                    c.current_version.as_str()
+                                };
+                                let pub_at = c
+                                    .published_at
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(|s| {
+                                        format!(
+                                            " · 发布于 {}",
+                                            s.chars().take(10).collect::<String>()
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                format!("当前 v{cur} → 最新 v{}{pub_at}", c.latest_version)
                             }
-                        });
+                            _ => format!("当前运行版本 v{APP_VERSION}"),
+                        };
+                        ui.label(RichText::new(sub).size(11.5).color(tp.text_secondary));
+                        let channel = check_opt
+                            .as_ref()
+                            .map(|c| c.update_channel.as_str())
+                            .unwrap_or("stable");
+                        ui.label(
+                            RichText::new(if channel == "preview" {
+                                "更新通道 · Preview"
+                            } else {
+                                "更新通道 · Stable"
+                            })
+                            .size(11.0)
+                            .color(tp.text_muted),
+                        );
                     });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Close),
+                            "",
+                            tp.text_secondary,
+                            false,
+                            elapsed,
+                        )
+                        .on_hover_text("关闭窗口 (Esc)")
+                        .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
 
-                    ui.add_space(10.0);
+                ui.add_space(10.0);
 
-                    // 更新亮点 / 发行说明区
-                    if let Some(c) = &check_opt {
-                        Frame::NONE
-                            .fill(palette::mix_color(tp.bg_card, accent, 0.06, 214))
-                            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 128)))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::same(12))
-                            .show(ui, |ui| {
-                                ui.set_min_width(content_w - 24.0);
-                                ui.set_max_width(content_w - 24.0);
-                                if let Some(rname) = c.release_name.as_deref().filter(|s| !s.trim().is_empty()) {
-                                    ui.add(egui::Label::new(bold_text(rname, 12.5, tp.text_primary)).wrap());
-                                    ui.add_space(4.0);
-                                }
-                                ScrollArea::vertical()
-                                    .id_salt("update_highlights_scroll")
-                                    .max_height(156.0)
-                                    .max_width(content_w - 24.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(content_w - 28.0);
-                                        if !c.highlights.is_empty() {
-                                            for item in &c.highlights {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!("• {item}"))
-                                                            .size(12.0)
-                                                            .color(tp.text_primary),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
-                                        } else if let Some(notes) = c.notes.as_deref().filter(|s| !s.trim().is_empty()) {
-                                            let preview: String = notes.chars().take(600).collect();
+                // 更新亮点 / 发行说明区
+                if let Some(c) = &check_opt {
+                    Frame::NONE
+                        .fill(palette::mix_color(tp.bg_card, accent, 0.06, 214))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette::with_alpha(tp.border_glass, 128),
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_width(content_w - 24.0);
+                            ui.set_max_width(content_w - 24.0);
+                            if let Some(rname) =
+                                c.release_name.as_deref().filter(|s| !s.trim().is_empty())
+                            {
+                                ui.add(
+                                    egui::Label::new(bold_text(rname, 12.5, tp.text_primary))
+                                        .wrap(),
+                                );
+                                ui.add_space(4.0);
+                            }
+                            ScrollArea::vertical()
+                                .id_salt("update_highlights_scroll")
+                                .max_height(156.0)
+                                .max_width(content_w - 24.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_max_width(content_w - 28.0);
+                                    if !c.highlights.is_empty() {
+                                        for item in &c.highlights {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(preview)
-                                                        .size(11.5)
-                                                        .color(tp.text_secondary),
+                                                    RichText::new(format!("• {item}"))
+                                                        .size(12.0)
+                                                        .color(tp.text_primary),
                                                 )
                                                 .wrap(),
                                             );
-                                        } else {
-                                            ui.label(
-                                                RichText::new(if c.has_update {
-                                                    "包含最新功能改进与稳定性修复。"
-                                                } else {
-                                                    "当前已是最新版本，无需升级。"
-                                                })
+                                        }
+                                    } else if let Some(notes) =
+                                        c.notes.as_deref().filter(|s| !s.trim().is_empty())
+                                    {
+                                        let preview: String = notes.chars().take(600).collect();
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(preview)
+                                                    .size(11.5)
+                                                    .color(tp.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(if c.has_update {
+                                                "包含最新功能改进与稳定性修复。"
+                                            } else {
+                                                "当前已是最新版本，无需升级。"
+                                            })
+                                            .size(11.5)
+                                            .color(tp.text_muted),
+                                        );
+                                    }
+                                });
+
+                            if let Some(url) = c
+                                .release_url
+                                .as_deref()
+                                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                            {
+                                ui.add_space(6.0);
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new("查看完整发布页 →")
                                                 .size(11.5)
+                                                .color(tp.accent_secondary)
+                                                .underline(),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(url)
+                                    .clicked()
+                                {
+                                    open_url = Some(url.to_string());
+                                }
+                            }
+                        });
+                } else if state.checking {
+                    ui.label(
+                        RichText::new("正在向本地 Core 请求最新版本信息…")
+                            .size(12.0)
+                            .color(tp.text_secondary),
+                    );
+                }
+
+                // 下载进度 + SHA256 校验状态区
+                if let Some(dl) = &dl_opt {
+                    if !dl.state.is_empty() && !dl.state.eq_ignore_ascii_case("idle") {
+                        ui.add_space(10.0);
+                        Frame::NONE
+                            .fill(palette::with_alpha(tp.bg_input, 200))
+                            .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 118)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(content_w - 20.0);
+                                ui.set_max_width(content_w - 20.0);
+                                let pct = dl.effective_pct();
+                                let status_zh = match dl.state.to_ascii_lowercase().as_str() {
+                                    "downloading" => format!("正在下载更新包… {pct:.1}%"),
+                                    "verifying" => "正在校验 SHA256 完整性…".to_string(),
+                                    "ready" => "下载并校验完成，随时可应用".to_string(),
+                                    "applying" => "正在应用更新…".to_string(),
+                                    "error" => "下载或校验失败".to_string(),
+                                    other => format!("状态：{other}"),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(bold_text(status_zh, 12.0, tp.text_primary));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if dl.total_bytes > 0 {
+                                            let cur_mb =
+                                                dl.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                            let tot_mb = dl.total_bytes as f64 / (1024.0 * 1024.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{cur_mb:.1} / {tot_mb:.1} MB"
+                                                ))
+                                                .font(FontId::monospace(11.0))
                                                 .color(tp.text_muted),
                                             );
                                         }
                                     });
+                                });
+                                ui.add_space(5.0);
+                                let (bar_r, _) = ui.allocate_exact_size(
+                                    vec2((content_w - 20.0).max(120.0), 7.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_r,
+                                    CornerRadius::same(4),
+                                    palette::with_alpha(tp.hairline, 128),
+                                );
+                                let fill_w = (bar_r.width() * (pct / 100.0).clamp(0.0, 1.0))
+                                    .max(if pct > 0.5 { 6.0 } else { 0.0 });
+                                if fill_w > 0.0 {
+                                    let bar_col = if dl.state.eq_ignore_ascii_case("error") {
+                                        tp.semantic_err
+                                    } else if dl.is_ready() {
+                                        tp.semantic_ok
+                                    } else {
+                                        accent
+                                    };
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            bar_r.min,
+                                            vec2(fill_w, bar_r.height()),
+                                        ),
+                                        CornerRadius::same(4),
+                                        bar_col,
+                                    );
+                                }
 
-                                if let Some(url) = c
-                                    .release_url
-                                    .as_deref()
-                                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-                                {
-                                    ui.add_space(6.0);
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new("查看完整发布页 →")
-                                                    .size(11.5)
-                                                    .color(tp.accent_secondary)
-                                                    .underline(),
-                                            )
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_text(url)
-                                        .clicked()
-                                    {
-                                        open_url = Some(url.to_string());
-                                    }
+                                let sha_txt = resolve_sha256_badge_text(
+                                    &dl.state,
+                                    dl.sha256_verified,
+                                    tp.semantic_ok,
+                                    tp.semantic_warn,
+                                    tp.semantic_err,
+                                );
+                                if let Some((txt, col)) = sha_txt {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(txt).size(11.0).color(col));
                                 }
                             });
-                    } else if state.checking {
-                        ui.label(
-                            RichText::new("正在向本地 Core 请求最新版本信息…")
-                                .size(12.0)
-                                .color(tp.text_secondary),
-                        );
                     }
+                }
 
-                    // 下载进度 + SHA256 校验状态区
-                    if let Some(dl) = &dl_opt {
-                        if !dl.state.is_empty() && !dl.state.eq_ignore_ascii_case("idle") {
-                            ui.add_space(10.0);
-                            Frame::NONE
-                                .fill(palette::with_alpha(tp.bg_input, 200))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    palette::with_alpha(accent, 118),
-                                ))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(content_w - 20.0);
-                                    ui.set_max_width(content_w - 20.0);
-                                    let pct = dl.effective_pct();
-                                    let status_zh = match dl.state.to_ascii_lowercase().as_str() {
-                                        "downloading" => format!("正在下载更新包… {pct:.1}%"),
-                                        "verifying" => "正在校验 SHA256 完整性…".to_string(),
-                                        "ready" => "下载并校验完成，随时可应用".to_string(),
-                                        "applying" => "正在应用更新…".to_string(),
-                                        "error" => "下载或校验失败".to_string(),
-                                        other => format!("状态：{other}"),
-                                    };
-                                    ui.horizontal(|ui| {
-                                        ui.label(bold_text(status_zh, 12.0, tp.text_primary));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if dl.total_bytes > 0 {
-                                                let cur_mb = dl.downloaded_bytes as f64 / (1024.0 * 1024.0);
-                                                let tot_mb = dl.total_bytes as f64 / (1024.0 * 1024.0);
-                                                ui.label(
-                                                    RichText::new(format!("{cur_mb:.1} / {tot_mb:.1} MB"))
-                                                        .font(FontId::monospace(11.0))
-                                                        .color(tp.text_muted),
-                                                );
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(5.0);
-                                    let (bar_r, _) = ui.allocate_exact_size(
-                                        vec2((content_w - 20.0).max(120.0), 7.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        bar_r,
-                                        CornerRadius::same(4),
-                                        palette::with_alpha(tp.hairline, 128),
-                                    );
-                                    let fill_w = (bar_r.width() * (pct / 100.0).clamp(0.0, 1.0)).max(
-                                        if pct > 0.5 { 6.0 } else { 0.0 },
-                                    );
-                                    if fill_w > 0.0 {
-                                        let bar_col = if dl.state.eq_ignore_ascii_case("error") {
-                                            tp.semantic_err
-                                        } else if dl.is_ready() {
-                                            tp.semantic_ok
-                                        } else {
-                                            accent
-                                        };
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_size(bar_r.min, vec2(fill_w, bar_r.height())),
-                                            CornerRadius::same(4),
-                                            bar_col,
-                                        );
-                                    }
+                if let Some(err) = state
+                    .apply_error
+                    .as_deref()
+                    .or(state.check_error.as_deref())
+                {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("提示：{err}"))
+                                .size(11.5)
+                                .color(tp.semantic_err),
+                        )
+                        .wrap(),
+                    );
+                }
 
-                                    let sha_txt = resolve_sha256_badge_text(
-                                        &dl.state,
-                                        dl.sha256_verified,
-                                        tp.semantic_ok,
-                                        tp.semantic_warn,
-                                        tp.semantic_err,
-                                    );
-                                    if let Some((txt, col)) = sha_txt {
-                                        ui.add_space(4.0);
-                                        ui.label(RichText::new(txt).size(11.0).color(col));
-                                    }
-                                });
-                        }
-                    }
+                ui.add_space(12.0);
+                let busy = state.is_downloading_or_verifying() || state.applying;
+                let has_update = check_opt
+                    .as_ref()
+                    .is_some_and(|c| c.ok && c.has_update && !c.latest_version.trim().is_empty());
 
-                    if let Some(err) = state.apply_error.as_deref().or(state.check_error.as_deref()) {
-                        ui.add_space(6.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("提示：{err}"))
-                                    .size(11.5)
-                                    .color(tp.semantic_err),
-                            )
-                            .wrap(),
-                        );
-                    }
-
-                    ui.add_space(12.0);
-                    let busy = state.is_downloading_or_verifying() || state.applying;
-                    let has_update = check_opt
-                        .as_ref()
-                        .is_some_and(|c| c.ok && c.has_update && !c.latest_version.trim().is_empty());
-
-                    // 操作按钮区（双模式 + 非强制）
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                        if has_update {
-                            let primary_lbl = if busy {
-                                "更新处理中…"
-                            } else {
-                                "一键无痛更新"
-                            };
-                            if ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    action_pill_button(
-                                        ui,
-                                        Some(IconKind::Sparkles),
-                                        primary_lbl,
-                                        tp.accent_primary,
-                                        true,
-                                        elapsed,
-                                    )
-                                    .on_hover_text("自动下载、SHA256 校验并热替或拉起安装器")
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                trigger_mode = Some("in_place");
-                            }
-
-                            if ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    action_pill_button(
-                                        ui,
-                                        Some(IconKind::Layers),
-                                        "下载后打开目录手点",
-                                        tp.accent_secondary,
-                                        false,
-                                        elapsed,
-                                    )
-                                    .on_hover_text("下载并校验完成后打开文件夹，由你自行双击安装或覆盖")
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                trigger_mode = Some("open_folder");
-                            }
-
-                            if action_pill_button(
-                                ui,
-                                None,
-                                "暂不更新",
-                                tp.text_secondary,
-                                false,
-                                elapsed,
-                            )
-                            .on_hover_text("关闭本次提醒（本次启动内不再自动弹出）")
+                // 操作按钮区（双模式 + 非强制）
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if has_update {
+                        let primary_lbl = if busy {
+                            "更新处理中…"
+                        } else {
+                            "一键无痛更新"
+                        };
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                action_pill_button(
+                                    ui,
+                                    Some(IconKind::Sparkles),
+                                    primary_lbl,
+                                    tp.accent_primary,
+                                    true,
+                                    elapsed,
+                                )
+                                .on_hover_text("自动下载、SHA256 校验并热替或拉起安装器")
+                            })
+                            .inner
                             .clicked()
-                            {
-                                close_clicked = true;
-                            }
+                        {
+                            trigger_mode = Some("in_place");
+                        }
 
-                            if action_pill_button(
-                                ui,
-                                None,
-                                "跳过此版本",
-                                tp.text_muted,
-                                false,
-                                elapsed,
-                            )
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                action_pill_button(
+                                    ui,
+                                    Some(IconKind::Layers),
+                                    "下载后打开目录手点",
+                                    tp.accent_secondary,
+                                    false,
+                                    elapsed,
+                                )
+                                .on_hover_text("下载并校验完成后打开文件夹，由你自行双击安装或覆盖")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            trigger_mode = Some("open_folder");
+                        }
+
+                        if action_pill_button(
+                            ui,
+                            None,
+                            "暂不更新",
+                            tp.text_secondary,
+                            false,
+                            elapsed,
+                        )
+                        .on_hover_text("关闭本次提醒（本次启动内不再自动弹出）")
+                        .clicked()
+                        {
+                            close_clicked = true;
+                        }
+
+                        if action_pill_button(ui, None, "跳过此版本", tp.text_muted, false, elapsed)
                             .on_hover_text("下次启动不再提醒此版本，可随时从底栏手动检查")
                             .clicked()
-                            {
-                                skip_clicked = true;
-                            }
-                        } else {
-                            if ui
-                                .add_enabled_ui(!state.checking, |ui| {
-                                    action_pill_button(
-                                        ui,
-                                        Some(IconKind::RefreshSync),
-                                        if state.checking { "检查中…" } else { "重新检查" },
-                                        tp.accent_primary,
-                                        true,
-                                        elapsed,
-                                    )
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                recheck_clicked = true;
-                            }
-                            if action_pill_button(
-                                ui,
-                                None,
-                                "关闭",
-                                tp.text_secondary,
-                                false,
-                                elapsed,
-                            )
-                            .clicked()
-                            {
-                                close_clicked = true;
-                            }
+                        {
+                            skip_clicked = true;
                         }
-                    });
+                    } else {
+                        if ui
+                            .add_enabled_ui(!state.checking, |ui| {
+                                action_pill_button(
+                                    ui,
+                                    Some(IconKind::RefreshSync),
+                                    if state.checking {
+                                        "检查中…"
+                                    } else {
+                                        "重新检查"
+                                    },
+                                    tp.accent_primary,
+                                    true,
+                                    elapsed,
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            recheck_clicked = true;
+                        }
+                        if action_pill_button(ui, None, "关闭", tp.text_secondary, false, elapsed)
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    }
                 });
+            });
 
             let modal_rect = inner.response.rect;
             let hover_pos = mouse_pos.filter(|&m| modal_rect.expand(48.0).contains(m));
@@ -869,15 +911,12 @@ pub fn render_update_modal(
     if let Some(mode) = trigger_mode {
         if let Some(ver) = state.latest_version_str().map(str::to_string) {
             state.apply_error = None;
-            let already_ready = state
-                .download_status
-                .as_ref()
-                .is_some_and(|d| {
-                    d.is_ready()
-                        && d.version
-                            .as_deref()
-                            .is_none_or(|dv| dv.eq_ignore_ascii_case(&ver))
-                });
+            let already_ready = state.download_status.as_ref().is_some_and(|d| {
+                d.is_ready()
+                    && d.version
+                        .as_deref()
+                        .is_none_or(|dv| dv.eq_ignore_ascii_case(&ver))
+            });
             if already_ready {
                 state.applying = true;
                 actions.push(UpdateUiAction::ApplyUpdate {
@@ -960,7 +999,9 @@ mod tests {
             current_version: "2.4.3".to_string(),
             latest_version: latest.to_string(),
             published_at: Some("2026-12-08T10:00:00Z".to_string()),
-            release_url: Some("https://github.com/agentsoul/agent-soul/releases/tag/v2.5.0".to_string()),
+            release_url: Some(
+                "https://github.com/agentsoul/agent-soul/releases/tag/v2.5.0".to_string(),
+            ),
             highlights: vec![
                 "彻底退役星系并无损迁移遥测到灵境".to_string(),
                 "修复 Capability 弹窗防撑爆护栏".to_string(),
@@ -1073,8 +1114,14 @@ mod tests {
         let warn = egui::Color32::YELLOW;
         let err = egui::Color32::RED;
 
-        assert_eq!(resolve_sha256_badge_text("idle", Some(false), ok, warn, err), None);
-        assert_eq!(resolve_sha256_badge_text("downloading", Some(false), ok, warn, err), None);
+        assert_eq!(
+            resolve_sha256_badge_text("idle", Some(false), ok, warn, err),
+            None
+        );
+        assert_eq!(
+            resolve_sha256_badge_text("downloading", Some(false), ok, warn, err),
+            None
+        );
         assert_eq!(
             resolve_sha256_badge_text("verifying", Some(false), ok, warn, err),
             Some(("SHA256 校验中…", warn))

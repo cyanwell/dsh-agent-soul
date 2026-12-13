@@ -274,10 +274,7 @@ impl TitleFilter {
         }
 
         let target = norm_title(&cfg.title_filter.title);
-        let sender_title = event
-            .sender
-            .as_ref()
-            .and_then(|s| s.title.as_deref());
+        let sender_title = event.sender.as_ref().and_then(|s| s.title.as_deref());
 
         let title = match self.title_of(gid_num, uid_num, sender_title).await {
             Ok(t) => t,
@@ -299,8 +296,7 @@ impl TitleFilter {
             .unwrap_or_else(|| cfg.bot_qq.clone());
 
         // 只有真实群消息（post_type == "message" 且 message_id != 0）才算真 @，排除戳一戳和 @all。
-        let is_real_message =
-            event.post_type == "message" && event.message_id.unwrap_or(0) != 0;
+        let is_real_message = event.post_type == "message" && event.message_id.unwrap_or(0) != 0;
 
         if cfg.title_filter.allow_at && is_real_message && has_direct_at_self(event, &self_id) {
             let now = (self.clock)();

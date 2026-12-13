@@ -504,8 +504,8 @@ export function createUpdateChecker(opts = {}) {
     allowLocalhostForTest: Boolean(opts.allowLocalhostForTest),
   };
 
-  let checkCache = null; // { at, etag, payload }
-  let checkInflight = null;
+  const checkCache = new Map(); // updateChannel -> { at, etag, releaseData }
+  const checkInflight = new Map();
 
   let downloadState = {
     state: 'idle', // 'idle' | 'downloading' | 'verifying' | 'ready' | 'error'
@@ -521,12 +521,47 @@ export function createUpdateChecker(opts = {}) {
   };
   let activeDownloadPromise = null;
 
-  function getReleaseUrl() {
-    if (opts.releaseUrl) return String(opts.releaseUrl);
+  function normalizeUpdateChannel(value) {
+    return String(value || '').trim().toLowerCase() === 'preview' ? 'preview' : 'stable';
+  }
+
+  function getReleaseUrl(channel) {
+    let url;
+    if (opts.releaseUrl) url = String(opts.releaseUrl);
     if (process.env.AGENT_SOUL_UPDATE_URL && process.env.AGENT_SOUL_UPDATE_URL.trim()) {
-      return process.env.AGENT_SOUL_UPDATE_URL.trim();
+      url = process.env.AGENT_SOUL_UPDATE_URL.trim();
     }
-    return DEFAULT_UPDATE_RELEASE_URL;
+    if (!url) url = DEFAULT_UPDATE_RELEASE_URL;
+    if (channel === 'preview' && /\/releases\/latest(?:\?.*)?$/i.test(url)) {
+      return url.replace(/\/releases\/latest(?:\?.*)?$/i, '/releases?per_page=100');
+    }
+    return url;
+  }
+
+  function releaseMatchesChannel(release, channel) {
+    if (!release || release.draft === true) return false;
+    const target = String(release.target_commitish || '').trim().toLowerCase();
+    if (opts.allowLocalhostForTest && channel === 'stable'
+      && typeof release.prerelease !== 'boolean' && !target) return true;
+    if (channel === 'preview') {
+      return release.prerelease === true && target === 'v4main';
+    }
+    return release.prerelease === false && target === 'asstable';
+  }
+
+  function selectChannelRelease(payload, channel, releaseUrl) {
+    const isOfficialStableLatest = channel === 'stable'
+      && /\/repos\/cyanwell\/dsh-agent-soul\/releases\/latest(?:\?.*)?$/i.test(releaseUrl);
+    const matches = (release) => releaseMatchesChannel(release, channel)
+      || (isOfficialStableLatest && release && release.draft !== true
+        && typeof release.prerelease !== 'boolean' && !String(release.target_commitish || '').trim());
+    if (!Array.isArray(payload)) return matches(payload) ? payload : null;
+    return payload
+      .filter(matches)
+      .sort((a, b) => compareSemver(
+        stripVersionPrefix(b.tag_name || b.name || ''),
+        stripVersionPrefix(a.tag_name || a.name || ''),
+      ))[0] || null;
   }
 
   function getCurrentVersion() {
@@ -591,28 +626,30 @@ export function createUpdateChecker(opts = {}) {
     };
   }
 
-  async function checkUpdate({ force = false } = {}) {
+  async function checkUpdate({ force = false, updateChannel = opts.updateChannel || process.env.AGENT_SOUL_UPDATE_CHANNEL || 'stable' } = {}) {
+    const channel = normalizeUpdateChannel(updateChannel);
+    const cached = checkCache.get(channel);
     const now = Date.now();
-    if (!force && checkCache && (now - checkCache.at) < cacheTtlMs) {
-      return buildCheckResponse(checkCache.releaseData, {
+    if (!force && cached && (now - cached.at) < cacheTtlMs) {
+      return { ...buildCheckResponse(cached.releaseData, {
         fromCache: true,
-        checkedAt: new Date(checkCache.at).toISOString(),
+        checkedAt: new Date(cached.at).toISOString(),
         ok: true,
         error: null,
-      });
+      }), updateChannel: channel };
     }
-    if (!force && checkInflight) {
-      return checkInflight;
+    if (!force && checkInflight.has(channel)) {
+      return checkInflight.get(channel);
     }
 
     const job = (async () => {
-      const releaseUrl = getReleaseUrl();
+      const releaseUrl = getReleaseUrl(channel);
       const headers = {
         Accept: 'application/vnd.github+json',
         'User-Agent': 'AgentSoul-Updater/' + getCurrentVersion(),
       };
-      if (checkCache && checkCache.etag) {
-        headers['If-None-Match'] = checkCache.etag;
+      if (cached && cached.etag) {
+        headers['If-None-Match'] = cached.etag;
       }
 
       const controller = new AbortController();
@@ -622,53 +659,59 @@ export function createUpdateChecker(opts = {}) {
         const res = await fetchImpl(releaseUrl, { method: 'GET', headers, signal: controller.signal });
         const checkedAt = new Date().toISOString();
 
-        if (res.status === 304 && checkCache && checkCache.releaseData) {
-          checkCache.at = Date.now();
-          return buildCheckResponse(checkCache.releaseData, {
+        if (res.status === 304 && cached && cached.releaseData) {
+          cached.at = Date.now();
+          return { ...buildCheckResponse(cached.releaseData, {
             fromCache: true,
             checkedAt,
             ok: true,
             error: null,
-          });
+          }), updateChannel: channel };
         }
 
         if (!res.ok) {
           const msg = `检查更新失败（HTTP ${res.status}）`;
-          if (checkCache && checkCache.releaseData) {
-            return buildCheckResponse(checkCache.releaseData, {
+          if (cached && cached.releaseData) {
+            return { ...buildCheckResponse(cached.releaseData, {
               fromCache: true,
               checkedAt,
               ok: false,
               error: msg,
-            });
+            }), updateChannel: channel };
           }
-          return buildCheckResponse(null, { fromCache: false, checkedAt, ok: false, error: msg });
+          return { ...buildCheckResponse(null, { fromCache: false, checkedAt, ok: false, error: msg }), updateChannel: channel };
         }
 
-        const releaseData = await res.json();
+        const responseData = await res.json();
+        const releaseData = selectChannelRelease(responseData, channel, releaseUrl);
         const etag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('etag') : null;
-        checkCache = { at: Date.now(), etag: etag || (checkCache && checkCache.etag) || null, releaseData };
-        return buildCheckResponse(releaseData, { fromCache: false, checkedAt, ok: true, error: null });
+        checkCache.set(channel, { at: Date.now(), etag: etag || (cached && cached.etag) || null, releaseData });
+        if (!releaseData) {
+          const msg = `没有找到属于 ${channel} 通道的正式发行版`;
+          return { ...buildCheckResponse(null, { fromCache: false, checkedAt, ok: false, error: msg }), updateChannel: channel };
+        }
+        return { ...buildCheckResponse(releaseData, { fromCache: false, checkedAt, ok: true, error: null }), updateChannel: channel };
       } catch (e) {
         const checkedAt = new Date().toISOString();
         const msg = '检查更新请求失败：' + String((e && e.message) || e);
-        if (checkCache && checkCache.releaseData) {
-          return buildCheckResponse(checkCache.releaseData, {
+        if (cached && cached.releaseData) {
+          return { ...buildCheckResponse(cached.releaseData, {
             fromCache: true,
             checkedAt,
             ok: false,
             error: msg,
-          });
+          }), updateChannel: channel };
         }
-        return buildCheckResponse(null, { fromCache: false, checkedAt, ok: false, error: msg });
+        return { ...buildCheckResponse(null, { fromCache: false, checkedAt, ok: false, error: msg }), updateChannel: channel };
       } finally {
         clearTimeout(timer);
       }
     })();
 
     if (!force) {
-      checkInflight = job.finally(() => { checkInflight = null; });
-      return checkInflight;
+      const inflight = job.finally(() => { checkInflight.delete(channel); });
+      checkInflight.set(channel, inflight);
+      return inflight;
     }
     return job;
   }
@@ -690,11 +733,13 @@ export function createUpdateChecker(opts = {}) {
       };
     }
 
-    let checkRes = checkCache && checkCache.releaseData
-      ? buildCheckResponse(checkCache.releaseData, { fromCache: true, ok: true })
-      : await checkUpdate({ force: false });
+    const channel = normalizeUpdateChannel(opts.updateChannel || process.env.AGENT_SOUL_UPDATE_CHANNEL || 'stable');
+    const cachedForChannel = checkCache.get(channel);
+    let checkRes = cachedForChannel && cachedForChannel.releaseData
+      ? { ...buildCheckResponse(cachedForChannel.releaseData, { fromCache: true, ok: true }), updateChannel: channel }
+      : await checkUpdate({ force: false, updateChannel: channel });
     if (version && checkRes.latestVersion && stripVersionPrefix(version) !== checkRes.latestVersion) {
-      checkRes = await checkUpdate({ force: true });
+      checkRes = await checkUpdate({ force: true, updateChannel: channel });
     }
     if (!checkRes.ok && !checkRes.latestVersion) {
       return {
@@ -985,19 +1030,21 @@ export function createUpdateChecker(opts = {}) {
       if (ext !== '.exe') {
         return { httpStatus: 400, body: { ok: false, error: '当前已下载的更新包不是 .exe 安装包，无法使用 launch_setup' } };
       }
-      const launchTimer = setTimeout(() => {
-        try {
-          spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
-        } catch { /* ignore */ }
-      }, launchDelayMs);
-      launchTimer.unref?.();
+      if (process.platform !== 'win32') {
+        const launchTimer = setTimeout(() => {
+          try {
+            spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
+          } catch { /* ignore */ }
+        }, launchDelayMs);
+        launchTimer.unref?.();
+      }
       return {
         httpStatus: 200,
         body: {
           ok: true,
           mode: m,
           shouldExitDesktop: true,
-          message: '即将拉起安装程序，请等待当前桌面端退出完成升级',
+          message: '即将静默安装更新并自动重启…',
           dirPath: verified.dirPath,
           filePath: verified.filePath,
         },

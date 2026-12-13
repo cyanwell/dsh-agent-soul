@@ -208,7 +208,11 @@ pub(crate) fn current_rss_mb() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(raw) = fs::read_to_string("/proc/self/statm") {
-            if let Some(pages) = raw.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(pages) = raw
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 return (pages * 4096) / 1048576;
             }
         }
@@ -447,7 +451,13 @@ async fn overview(State(st): State<AppState>, Query(q): Query<OverviewQuery>) ->
         } else {
             (None, 0)
         };
-        (sessions_cnt_idx, data_bytes_idx, cache_bytes_idx, sms, shits)
+        (
+            sessions_cnt_idx,
+            data_bytes_idx,
+            cache_bytes_idx,
+            sms,
+            shits,
+        )
     } else {
         // Never perform disk scanning while holding the index read lock.
         let disk_stats = tokio::task::spawn_blocking(move || {
@@ -659,8 +669,8 @@ async fn session_frames_handler(
 
     let data_dir = st.data_dir.clone();
     let sid_clone = sid.clone();
-    let res = tokio::task::spawn_blocking(move || read_frames(&data_dir, &sid_clone, lim, tail))
-        .await;
+    let res =
+        tokio::task::spawn_blocking(move || read_frames(&data_dir, &sid_clone, lim, tail)).await;
     match res {
         Ok(Some((header, frames))) => (
             StatusCode::OK,
@@ -745,7 +755,11 @@ async fn run_diagnose_request(
         if !is_valid_session_id(&want) {
             return Json(json!({ "ok": false, "error": "invalid session id" }));
         }
-        let direct = st.data_dir.join("sessions").join(&want).join("frames.jsonl");
+        let direct = st
+            .data_dir
+            .join("sessions")
+            .join(&want)
+            .join("frames.jsonl");
         if direct.is_file() {
             Some(want)
         } else {
@@ -946,10 +960,7 @@ struct SoulQuery {
     ttl: Option<u64>,
 }
 
-async fn soul_scan_handler(
-    State(st): State<AppState>,
-    Query(q): Query<SoulQuery>,
-) -> Json<Value> {
+async fn soul_scan_handler(State(st): State<AppState>, Query(q): Query<SoulQuery>) -> Json<Value> {
     let target = q
         .root
         .filter(|s| !s.trim().is_empty())
@@ -1138,10 +1149,15 @@ async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
 /// ★ 内核只绑 127.0.0.1、没有 token，`POST /kernel/shutdown`、`/aurabot/api/logs/clear` 这类不带请求体的 POST
 ///   任何网页都能用简单请求（form / no-cors fetch）打过来。浏览器发跨站 POST 必带 `Origin`，伪造不了；
 ///   Core（Node fetch）和桌面端的 HTTP 客户端不带 `Origin`，所以：写方法上带了非本机回环的 Origin 就 403。
-async fn reject_cross_site_writes(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+async fn reject_cross_site_writes(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
     let m = req.method();
-    let is_write = !(m == axum::http::Method::GET || m == axum::http::Method::HEAD || m == axum::http::Method::OPTIONS);
+    let is_write = !(m == axum::http::Method::GET
+        || m == axum::http::Method::HEAD
+        || m == axum::http::Method::OPTIONS);
     if is_write {
         if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
             if !origin.to_str().map(is_loopback_origin).unwrap_or(false) {
@@ -1158,13 +1174,22 @@ async fn reject_cross_site_writes(req: axum::extract::Request, next: axum::middl
 
 /// `http(s)://127.0.0.1[:port]`、`localhost`、`[::1]` 算本机；`null`（沙箱 iframe、file://）和其他一律不算。
 fn is_loopback_origin(origin: &str) -> bool {
-    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
         return false;
     };
     let host = if let Some(v6) = rest.strip_prefix('[') {
-        v6.split(']').next().map(|h| format!("[{h}]")).unwrap_or_default()
+        v6.split(']')
+            .next()
+            .map(|h| format!("[{h}]"))
+            .unwrap_or_default()
     } else {
-        rest.split([':', '/']).next().unwrap_or("").to_ascii_lowercase()
+        rest.split([':', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
     };
     matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
@@ -1354,10 +1379,19 @@ fn build_app(state: AppState) -> Router {
         .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
         .route("/kernel/aurabot/status", get(aurabot_kernel_status_handler))
         .route("/kernel/aurabot/draw", post(aurabot_kernel_draw_handler))
-        .route("/kernel/echo/ternary/search", post(echo_ternary_search_handler))
+        .route(
+            "/kernel/echo/ternary/search",
+            post(echo_ternary_search_handler),
+        )
         .route("/kernel/echo/ternary/sync", post(echo_ternary_sync_handler))
-        .route("/kernel/echo/ternary/status", get(echo_ternary_status_handler))
-        .route("/kernel/echo/ternary/invalidate", post(echo_ternary_invalidate_handler))
+        .route(
+            "/kernel/echo/ternary/status",
+            get(echo_ternary_status_handler),
+        )
+        .route(
+            "/kernel/echo/ternary/invalidate",
+            post(echo_ternary_invalidate_handler),
+        )
         .route("/kernel/shutdown", post(shutdown_handler))
         .with_state(state)
         // 同时暴露 `/aurabot/api/*` 与 `/kernel/aurabot/api/*` 兼容路由，方便 Core 与桌面端无缝切换
@@ -1381,6 +1415,28 @@ struct CliArgs {
     dsh_proxy_port: Option<u16>,
     dsh_upstream: Option<String>,
     soul_url: Option<String>,
+}
+
+fn validate_cli_args(args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" | "--version" | "-V" | "--watch-stdin" => i += 1,
+            "--data-dir" | "--port" | "--soul-root" | "--dsh-proxy-port" | "--dsh-upstream"
+            | "--soul-url" => {
+                if i + 1 >= args.len() || args[i + 1].starts_with('-') {
+                    return Err(format!("missing value for {}", args[i]));
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(())
+}
+
+fn print_usage() {
+    println!("agent-soul-kernel {}\nUsage: agent-soul-kernel [OPTIONS]\n\nOptions:\n  --data-dir <PATH>       Data directory (default: data)\n  --port <PORT>           HTTP port (default: 0)\n  --soul-root <PATH>      Soul root directory\n  --watch-stdin           Watch stdin for shutdown\n  --dsh-proxy-port <PORT> Start DSH proxy\n  --dsh-upstream <URL>    DSH upstream URL\n  --soul-url <URL>        Core URL\n  -h, --help              Print help\n  -V, --version           Print version", env!("CARGO_PKG_VERSION"));
 }
 
 fn parse_args_from<I>(iter: I) -> CliArgs
@@ -1455,7 +1511,20 @@ where
 
 #[tokio::main]
 async fn main() {
-    let cli = parse_args_from(std::env::args().skip(1));
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = validate_cli_args(&raw_args) {
+        eprintln!("error: {error}\nTry '--help' for usage.");
+        std::process::exit(2);
+    }
+    if raw_args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return;
+    }
+    if raw_args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let cli = parse_args_from(raw_args);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     let aurabot = aurabot_host::AurabotRuntimeState::init_with_core_url(
@@ -1484,14 +1553,20 @@ async fn main() {
     };
 
     // Pure-Rust AuraBot 常驻监督与回合循环：enabled==true 默认自动直连 WS，支持配置热重载无缝重连
-    let _ = state.aurabot.spawn_ws_worker_if_enabled(shutdown_rx.clone());
+    let _ = state
+        .aurabot
+        .spawn_ws_worker_if_enabled(shutdown_rx.clone());
 
     // Optional CLI startup of DSH Turbo Reverse Proxy (--dsh-proxy-port)
     let mut started_dsh_proxy_port: Option<u16> = None;
     if let Some(proxy_port) = cli.dsh_proxy_port {
         let upstream = cli.dsh_upstream.as_deref().unwrap_or(DEFAULT_UPSTREAM_URL);
         let soul = cli.soul_url.as_deref().unwrap_or(DEFAULT_SOUL_URL);
-        match state.turbo_proxy.start(proxy_port, upstream, Some(soul)).await {
+        match state
+            .turbo_proxy
+            .start(proxy_port, upstream, Some(soul))
+            .await
+        {
             Ok(st) => {
                 started_dsh_proxy_port = Some(st.listen_port);
             }
@@ -1592,10 +1667,24 @@ mod tests {
 
     #[test]
     fn loopback_origin_rules() {
-        for ok in ["http://127.0.0.1:7310", "http://localhost:7310", "http://LOCALHOST", "https://127.0.0.1", "http://[::1]:7310"] {
+        for ok in [
+            "http://127.0.0.1:7310",
+            "http://localhost:7310",
+            "http://LOCALHOST",
+            "https://127.0.0.1",
+            "http://[::1]:7310",
+        ] {
             assert!(is_loopback_origin(ok), "{ok}");
         }
-        for bad in ["null", "https://evil.example", "http://127.0.0.1.evil.example", "http://localhost.evil.example:80", "file://", "", "http://192.168.1.2:7310"] {
+        for bad in [
+            "null",
+            "https://evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example:80",
+            "file://",
+            "",
+            "http://192.168.1.2:7310",
+        ] {
             assert!(!is_loopback_origin(bad), "{bad}");
         }
     }
@@ -1614,11 +1703,44 @@ mod tests {
             b.body(axum::body::Body::empty()).unwrap()
         };
         let st = |r: axum::response::Response| r.status().as_u16();
-        assert_eq!(st(app.clone().oneshot(req("POST", Some("https://evil.example"))).await.unwrap()), 403);
-        assert_eq!(st(app.clone().oneshot(req("POST", Some("null"))).await.unwrap()), 403);
-        assert_eq!(st(app.clone().oneshot(req("POST", None)).await.unwrap()), 200, "Core / 桌面端不带 Origin");
-        assert_eq!(st(app.clone().oneshot(req("POST", Some("http://127.0.0.1:7310"))).await.unwrap()), 200);
-        assert_eq!(st(app.clone().oneshot(req("GET", Some("https://evil.example"))).await.unwrap()), 200, "只读请求不拦");
+        assert_eq!(
+            st(app
+                .clone()
+                .oneshot(req("POST", Some("https://evil.example")))
+                .await
+                .unwrap()),
+            403
+        );
+        assert_eq!(
+            st(app
+                .clone()
+                .oneshot(req("POST", Some("null")))
+                .await
+                .unwrap()),
+            403
+        );
+        assert_eq!(
+            st(app.clone().oneshot(req("POST", None)).await.unwrap()),
+            200,
+            "Core / 桌面端不带 Origin"
+        );
+        assert_eq!(
+            st(app
+                .clone()
+                .oneshot(req("POST", Some("http://127.0.0.1:7310")))
+                .await
+                .unwrap()),
+            200
+        );
+        assert_eq!(
+            st(app
+                .clone()
+                .oneshot(req("GET", Some("https://evil.example")))
+                .await
+                .unwrap()),
+            200,
+            "只读请求不拦"
+        );
     }
     use diagnose::DiagnoseStats;
 
@@ -1683,7 +1805,11 @@ mod tests {
         assert!(!a1.watch_stdin);
         assert_eq!(a1.port, 8080);
 
-        let a2 = parse_args_from(vec!["--watch-stdin".into(), "--soul-root".into(), "sr".into()]);
+        let a2 = parse_args_from(vec![
+            "--watch-stdin".into(),
+            "--soul-root".into(),
+            "sr".into(),
+        ]);
         assert!(a2.watch_stdin);
         assert_eq!(a2.soul_root, Some(PathBuf::from("sr")));
         assert_eq!(a2.dsh_proxy_port, None);
@@ -1830,7 +1956,12 @@ mod tests {
             .expect("build request");
         let resp = app.clone().oneshot(req).await.expect("oneshot");
         let status = resp.status();
-        let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
         let raw = String::from_utf8_lossy(&bytes).to_string();
         let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         (status, raw, parsed)
@@ -1889,7 +2020,10 @@ mod tests {
             assert_eq!(st, StatusCode::OK, "GET {uri} must return 200");
             assert_eq!(parsed.get("ok").and_then(Value::as_bool), Some(true));
             for sec in &secrets {
-                assert!(!raw.contains(sec.as_str()), "route {uri} leaked secret {sec}");
+                assert!(
+                    !raw.contains(sec.as_str()),
+                    "route {uri} leaked secret {sec}"
+                );
             }
         }
 
@@ -1903,19 +2037,34 @@ mod tests {
         assert_eq!(ks.get("enabled").and_then(Value::as_bool), Some(true));
         assert_eq!(ks.get("dryRun").and_then(Value::as_bool), Some(true));
         assert_eq!(ks.get("botQq").and_then(Value::as_str), Some("1000000001"));
-        assert_eq!(ks.get("ownerQq").and_then(Value::as_str), Some("1000000002"));
+        assert_eq!(
+            ks.get("ownerQq").and_then(Value::as_str),
+            Some("1000000002")
+        );
         assert!(ks.get("ownerName").and_then(Value::as_str).is_some());
         assert!(ks.get("persona").and_then(Value::as_str).is_some());
-        assert_eq!(ks.get("allowedGroupsCount").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            ks.get("allowedGroupsCount").and_then(Value::as_u64),
+            Some(1)
+        );
         assert_eq!(ks.get("activeSessions").and_then(Value::as_u64), Some(0));
         assert_eq!(ks.get("outboxDepth").and_then(Value::as_u64), Some(0));
         assert_eq!(ks.get("wsState").and_then(Value::as_str), Some("standby"));
         assert_eq!(ks.get("mode").and_then(Value::as_str), Some("standby"));
         assert_eq!(ks.get("online").and_then(Value::as_bool), Some(false));
-        assert_eq!(ks.pointer("/login/loggedIn").and_then(Value::as_bool), Some(false));
-        assert!(ks.pointer("/snowluma/webuiPort").and_then(Value::as_u64).is_some());
+        assert_eq!(
+            ks.pointer("/login/loggedIn").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(ks
+            .pointer("/snowluma/webuiPort")
+            .and_then(Value::as_u64)
+            .is_some());
         assert!(ks.get("snowlumaRunning").and_then(Value::as_bool).is_some());
-        assert!(ks.get("snowlumaAttached").and_then(Value::as_bool).is_some());
+        assert!(ks
+            .get("snowlumaAttached")
+            .and_then(Value::as_bool)
+            .is_some());
         assert!(ks.get("titleFilterStats").is_some());
         assert!(ks.get("recentErrorCount").is_some());
         assert!(ks.get("configPath").and_then(Value::as_str).is_some());
@@ -1973,7 +2122,10 @@ mod tests {
             Some(true)
         );
         for sec in &secrets {
-            assert!(!raw_upd.contains(sec.as_str()), "POST /aurabot/api/config leaked {sec}");
+            assert!(
+                !raw_upd.contains(sec.as_str()),
+                "POST /aurabot/api/config leaked {sec}"
+            );
         }
         let reloaded =
             agent_soul_aurabot::config::AurabotConfig::load_from_path(&ab_dir.join("config.json"))
@@ -2082,8 +2234,14 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(aurabot_rt.onebot.current().http_url(), "http://127.0.0.1:19991");
-        assert_eq!(aurabot_rt.onebot.current().ws_url(), "ws://127.0.0.1:19992/");
+        assert_eq!(
+            aurabot_rt.onebot.current().http_url(),
+            "http://127.0.0.1:19991"
+        );
+        assert_eq!(
+            aurabot_rt.onebot.current().ws_url(),
+            "ws://127.0.0.1:19992/"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2094,11 +2252,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "as-kernel-ab-e2e-{}-{}",
-            std::process::id(),
-            nanos
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("as-kernel-ab-e2e-{}-{}", std::process::id(), nanos));
         let ab_dir = dir.join("aurabot");
         fs::create_dir_all(&ab_dir).expect("mkdir aurabot");
         let expected_soul_token = "TEST_SOUL_TOKEN_E2E_987654";
@@ -2166,7 +2321,9 @@ mod tests {
                     }
                 }),
             );
-        let ob_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind mock onebot");
+        let ob_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock onebot");
         let ob_port = ob_listener.local_addr().unwrap().port();
         let ob_handle = tokio::spawn(async move {
             let _ = axum::serve(ob_listener, ob_app).await;
@@ -2178,31 +2335,35 @@ mod tests {
         let core_reqs_srv = core_reqs.clone();
         let core_app = Router::new().route(
             "/api/internal/aurabot/turn",
-            post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
-                let reqs = core_reqs_srv.clone();
-                async move {
-                    let tok = headers
-                        .get("x-soul-token")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToString::to_string);
-                    reqs.lock().push((tok, body));
-                    Json(json!({
-                        "ok": true,
-                        "reply": "<thinking>internal-chain</thinking>你好呀，收到群里召唤啦！",
-                        "model": "mock-e2e-model",
-                        "usage": {
-                            "promptTokens": 42,
-                            "completionTokens": 18,
-                            "cachedTokens": 5,
-                            "totalTokens": 60,
-                            "costUsd": 0.0012
-                        },
-                        "ms": 12
-                    }))
-                }
-            }),
+            post(
+                move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                    let reqs = core_reqs_srv.clone();
+                    async move {
+                        let tok = headers
+                            .get("x-soul-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        reqs.lock().push((tok, body));
+                        Json(json!({
+                            "ok": true,
+                            "reply": "<thinking>internal-chain</thinking>你好呀，收到群里召唤啦！",
+                            "model": "mock-e2e-model",
+                            "usage": {
+                                "promptTokens": 42,
+                                "completionTokens": 18,
+                                "cachedTokens": 5,
+                                "totalTokens": 60,
+                                "costUsd": 0.0012
+                            },
+                            "ms": 12
+                        }))
+                    }
+                },
+            ),
         );
-        let core_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind mock core");
+        let core_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock core");
         let core_port = core_listener.local_addr().unwrap().port();
         let core_handle = tokio::spawn(async move {
             let _ = axum::serve(core_listener, core_app).await;
@@ -2277,7 +2438,11 @@ mod tests {
                 .iter()
                 .filter(|(act, _)| act == "send_private_msg")
                 .collect();
-            assert_eq!(private_sends.len(), 1, "60s dedup must prevent duplicate /ping replies");
+            assert_eq!(
+                private_sends.len(),
+                1,
+                "60s dedup must prevent duplicate /ping replies"
+            );
             let txt = private_sends[0].1.to_string();
             assert!(txt.contains("pong"), "expected pong reply, got {txt}");
         }
@@ -2302,21 +2467,39 @@ mod tests {
         let mut got_group_send = false;
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if ob_sent.lock().iter().any(|(act, _)| act == "send_group_msg") {
+            if ob_sent
+                .lock()
+                .iter()
+                .any(|(act, _)| act == "send_group_msg")
+            {
                 got_group_send = true;
                 break;
             }
         }
-        assert!(got_group_send, "expected send_group_msg within 4s after turn flush");
+        assert!(
+            got_group_send,
+            "expected send_group_msg within 4s after turn flush"
+        );
 
         // 验证 Core 收到的请求与 x-soul-token
         {
             let reqs = core_reqs.lock();
             assert_eq!(reqs.len(), 1);
             assert_eq!(reqs[0].0.as_deref(), Some(expected_soul_token));
-            assert_eq!(reqs[0].1.get("chatKey").and_then(Value::as_str), Some("group:800000001"));
-            assert_eq!(reqs[0].1.get("isGroup").and_then(Value::as_bool), Some(true));
-            assert!(reqs[0].1.get("systemPrompt").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false));
+            assert_eq!(
+                reqs[0].1.get("chatKey").and_then(Value::as_str),
+                Some("group:800000001")
+            );
+            assert_eq!(
+                reqs[0].1.get("isGroup").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert!(reqs[0]
+                .1
+                .get("systemPrompt")
+                .and_then(Value::as_str)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false));
         }
 
         // 验证 OneBot 收到的群回复经过 reply_parser 清洗（不含 <thinking> 泄露）
@@ -2327,9 +2510,18 @@ mod tests {
                 .find(|(act, _)| act == "send_group_msg")
                 .expect("group send");
             let raw = grp.1.to_string();
-            assert!(raw.contains("你好呀，收到群里召唤啦！"), "unexpected outbound: {raw}");
-            assert!(!raw.contains("thinking"), "thinking leak not stripped: {raw}");
-            assert!(!raw.contains("internal-chain"), "thinking body not stripped: {raw}");
+            assert!(
+                raw.contains("你好呀，收到群里召唤啦！"),
+                "unexpected outbound: {raw}"
+            );
+            assert!(
+                !raw.contains("thinking"),
+                "thinking leak not stripped: {raw}"
+            );
+            assert!(
+                !raw.contains("internal-chain"),
+                "thinking body not stripped: {raw}"
+            );
         }
 
         // 验证 SQLite 用量与聊天流水均已持久化，且 0 错误
@@ -2347,9 +2539,21 @@ mod tests {
         assert!(logs.iter().any(|l| l.role == "assistant"));
 
         let st_summary = rt.status_summary();
-        assert_eq!(st_summary.get("engine").and_then(Value::as_str), Some("rust"));
-        assert_eq!(st_summary.get("recentErrorCount").and_then(Value::as_u64), Some(0));
-        assert!(st_summary.get("activeSessions").and_then(Value::as_u64).unwrap_or(0) >= 1);
+        assert_eq!(
+            st_summary.get("engine").and_then(Value::as_str),
+            Some("rust")
+        );
+        assert_eq!(
+            st_summary.get("recentErrorCount").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert!(
+            st_summary
+                .get("activeSessions")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                >= 1
+        );
 
         let _ = sd_tx.send(true);
         ob_handle.abort();
@@ -2480,7 +2684,8 @@ mod tests {
                 Some(false)
             );
             assert_eq!(
-                v_st.pointer("/config/persona/current").and_then(Value::as_str),
+                v_st.pointer("/config/persona/current")
+                    .and_then(Value::as_str),
                 Some("kernel-restarted-persona")
             );
             assert_eq!(
@@ -2489,7 +2694,8 @@ mod tests {
                 Some(66)
             );
             assert_eq!(
-                v_st.pointer("/config/titleFilter/title").and_then(Value::as_str),
+                v_st.pointer("/config/titleFilter/title")
+                    .and_then(Value::as_str),
                 Some("重启不丢头衔")
             );
             assert_eq!(
@@ -2499,8 +2705,13 @@ mod tests {
             );
 
             // 验证 /kernel/aurabot/api/reload 路由可用且返回逻辑相对 configPath（零绝对路径）
-            let (st_rel, raw_rel, v_rel) =
-                oneshot_json(&app2, http::Method::POST, "/kernel/aurabot/api/reload", None).await;
+            let (st_rel, raw_rel, v_rel) = oneshot_json(
+                &app2,
+                http::Method::POST,
+                "/kernel/aurabot/api/reload",
+                None,
+            )
+            .await;
             assert_eq!(st_rel, StatusCode::OK);
             assert_eq!(v_rel.get("reloaded").and_then(Value::as_bool), Some(true));
             assert_eq!(
@@ -2571,8 +2782,10 @@ mod tests {
                 for &x in &v {
                     blob.extend_from_slice(&x.to_le_bytes());
                 }
-                ins.execute(rusqlite::params![source_id, row_i, &model_key, dim as i64, blob])
-                    .unwrap();
+                ins.execute(rusqlite::params![
+                    source_id, row_i, &model_key, dim as i64, blob
+                ])
+                .unwrap();
             }
         }
 
@@ -2670,5 +2883,19 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         drop(app);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_validation_rejects_unknown_and_missing_values() {
+        assert_eq!(
+            validate_cli_args(&vec!["--mystery".into()]),
+            Err("unknown argument: --mystery".into())
+        );
+        assert_eq!(
+            validate_cli_args(&vec!["--data-dir".into()]),
+            Err("missing value for --data-dir".into())
+        );
+        assert!(validate_cli_args(&vec!["--help".into()]).is_ok());
+        assert!(validate_cli_args(&vec!["-V".into()]).is_ok());
     }
 }

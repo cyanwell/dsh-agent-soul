@@ -310,7 +310,12 @@ impl Default for RectSpring {
 impl RectSpring {
     pub fn from_rect(rect: egui::Rect, cfg: SpringConfig) -> Self {
         let (x, y, w, h) = if rect.is_finite() {
-            (rect.min.x, rect.min.y, rect.width().max(0.0), rect.height().max(0.0))
+            (
+                rect.min.x,
+                rect.min.y,
+                rect.width().max(0.0),
+                rect.height().max(0.0),
+            )
         } else {
             (0.0, 0.0, 0.0, 0.0)
         };
@@ -344,10 +349,16 @@ impl RectSpring {
             self.snap(target);
             return;
         }
-        self.x
-            .set_target_eps(target.min.x, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
-        self.y
-            .set_target_eps(target.min.y, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
+        self.x.set_target_eps(
+            target.min.x,
+            RECT_SPRING_EPSILON_POS,
+            RECT_SPRING_EPSILON_VEL,
+        );
+        self.y.set_target_eps(
+            target.min.y,
+            RECT_SPRING_EPSILON_POS,
+            RECT_SPRING_EPSILON_VEL,
+        );
         self.w.set_target_eps(
             target.width().max(0.0),
             RECT_SPRING_EPSILON_POS,
@@ -467,13 +478,7 @@ impl SpringPool {
         initial: f32,
         config: SpringConfig,
     ) {
-        self.set_target_channel(
-            key,
-            target,
-            initial,
-            config,
-            MotionChannel::SpatialGeometry,
-        );
+        self.set_target_channel(key, target, initial, config, MotionChannel::SpatialGeometry);
     }
 
     /// 更新或创建带明确动效通道的命名弹簧（自动遵循 `MotionMode`）。
@@ -527,13 +532,7 @@ impl SpringPool {
     }
 
     /// 一站式便捷接口：设置目标值并返回当前弹簧实时值（适合在 UI 渲染循环内直接调用）。
-    pub fn animate(
-        &mut self,
-        key: &str,
-        target: f32,
-        initial: f32,
-        config: SpringConfig,
-    ) -> f32 {
+    pub fn animate(&mut self, key: &str, target: f32, initial: f32, config: SpringConfig) -> f32 {
         self.animate_channel(key, target, initial, config, MotionChannel::SpatialGeometry)
     }
 
@@ -875,7 +874,9 @@ mod tests {
             delay2,
             std::time::Duration::MAX,
             "MotionMode::Off must not schedule continuous repaints (out1={:?}, out2={:?})",
-            out1.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay),
+            out1.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay),
             delay2
         );
 

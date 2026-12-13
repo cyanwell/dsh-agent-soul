@@ -82,6 +82,8 @@ import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
 import { isCodingApiPath, handleCodingApi, createCodingController, CODING_WRITE_ROUTES } from '../harness/coding-http.mjs';
 import { isDevAccountPath as isDevAccountApiPath, handleDevAccountApi, createDevAccountService, DEV_ACCOUNT_WRITE_ROUTES } from './dev-account-http.mjs';
+import { isDevHubPath, handleDevHubApi } from './dev-hub-http.mjs';
+import { isPluginMarketplacePath, handlePluginMarketplaceApi } from './plugin-marketplace-http.mjs';
 import { isPresenceApiPath, handlePresenceApi } from '../presence/http.mjs';
 import { createChannelLeaseManager, createPersistentPresenceEventStore } from '../presence/lease.mjs';
 import { createPresenceCoordinationBridge } from '../presence/coordination-bridge.mjs';
@@ -1485,6 +1487,58 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const devAccountSvc = devAccountService || createDevAccountService({
     cloudBaseUrl: (config && config.devAccount && config.devAccount.cloudBaseUrl) || undefined,
   });
+  const officialBaseUrl = String(
+    config?.pluginMarketplace?.cloudBaseUrl || config?.devAccount?.cloudBaseUrl || 'https://agentsoul.ink',
+  ).replace(/\/+$/, '');
+  const getDevProbeSnapshot = async () => {
+    // Only expose bounded counters and availability. Host snapshots can contain
+    // endpoint details, so they are deliberately not forwarded to the UI.
+    let hostCount = null;
+    try {
+      const snapshot = typeof control?.snapshot === 'function' ? control.snapshot() : null;
+      hostCount = Array.isArray(snapshot) ? snapshot.length : null;
+    } catch {}
+    let leaseCount = null;
+    try {
+      const leases = typeof presenceLeaseManager?.listLeases === 'function'
+        ? presenceLeaseManager.listLeases()
+        : null;
+      leaseCount = Array.isArray(leases) ? leases.length : null;
+    } catch {}
+    return {
+      eventBus: { available: Boolean(bus), subscribers: null, dropped: null },
+      leases: { available: Boolean(presenceLeaseManager), count: leaseCount },
+      hostControl: { available: Boolean(control), hosts: hostCount },
+      prefixCache: { available: false, hits: null, misses: null, ratio: null },
+      echo: { available: Boolean(echoStore), queryCount: null, candidates: null, elapsedMs: null },
+    };
+  };
+  const marketplaceDeps = {
+    cloudBaseUrl: officialBaseUrl,
+    isLoopbackReq,
+    auth,
+    checkAuth: isAuthorized,
+    requireAuth: isAuthorized,
+    isReadonly: () => readonlyEnabled(),
+    fetchImpl: globalThis.fetch,
+    getCatalogEntry: async (pluginId) => {
+      const response = await globalThis.fetch(`${officialBaseUrl}/api/plugins/catalog?q=${encodeURIComponent(pluginId)}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) return null;
+      const payload = await response.json();
+      const entries = Array.isArray(payload?.items) ? payload.items : [];
+      return entries.find((entry) => String(entry?.id || '') === pluginId) || null;
+    },
+    pluginHostActions: {
+      install: async ({ pluginId }) => pluginHost?.enable?.(pluginId)
+        || { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE' },
+      uninstall: async ({ pluginId }) => pluginHost?.disable?.(pluginId)
+        || { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE' },
+      reload: async ({ pluginId }) => pluginHost?.reload?.(pluginId, { reason: 'marketplace' })
+        || { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE' },
+    },
+  };
   // —— v4.0 Wave 7：原生 Ed25519 配对、跨宿主协调与闭环验收引擎薄挂载 ——
   const wave7CoreInstanceId = String(
     (control && control.coreInstanceId)
@@ -1857,6 +1911,43 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
           workspaceRoot: codingRepoRoot,
           writeRoutes: DEV_ACCOUNT_WRITE_ROUTES,
         });
+        if (handled) return;
+      }
+
+      // Developer hub and marketplace share the Core's loopback token verifier.
+      // Their own handlers enforce loopback, readonly mode, privacy, and contracts.
+      if (isDevHubPath(p)) {
+        const handled = await handleDevHubApi(req, res, url, {
+          auth,
+          checkAuth: isAuthorized,
+          requireAuth: isAuthorized,
+          isLoopbackReq,
+          isReadonly: () => readonlyEnabled(),
+          devAccountService: devAccountSvc,
+          postMessage: (message) => devAccountSvc.postHubMessage(message),
+          getDebugState: async () => {
+            const status = await devAccountSvc.getStatus().catch(() => null);
+            return {
+              enabled: Boolean(status?.highestDebugEnabled),
+              debugPermission: Boolean(status?.debugPermission),
+              developerModeEnabled: Boolean(status?.developerModeEnabled),
+            };
+          },
+          getProbeSnapshot: getDevProbeSnapshot,
+          getDiagnosticReport: async () => ({
+            version: config?.version || 'local',
+            generatedAt: new Date().toISOString(),
+            probes: await getDevProbeSnapshot(),
+          }),
+          ghStatus: () => ({ installed: false, authenticated: false, version: null, account: null, protocol: 'https', fork: 'unknown', devRemote: 'unknown' }),
+          cloudBaseUrl: officialBaseUrl,
+          fetchImpl: globalThis.fetch,
+        });
+        if (handled) return;
+      }
+
+      if (isPluginMarketplacePath(p)) {
+        const handled = await handlePluginMarketplaceApi(req, res, url, marketplaceDeps);
         if (handled) return;
       }
 

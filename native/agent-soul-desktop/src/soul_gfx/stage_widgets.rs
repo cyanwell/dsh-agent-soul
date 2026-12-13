@@ -11,12 +11,12 @@
 //! 8. `paint_card_theme_ornament`（卡片级克制签名微饰调度器，令八曜卡片一眼可辨）。
 
 use crate::theme::{
-    MotionMode, StageWidgetStyle, ThemePalette, active_motion_mode, active_palette, palette,
-    scaled_px,
+    active_motion_mode, active_palette, palette, scaled_px, MotionMode, StageWidgetStyle,
+    ThemePalette,
 };
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2,
-    vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke,
+    StrokeKind,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -98,9 +98,15 @@ pub fn paint_abyssal_sonar_and_depth_gauge(
     let gauge_w = (rect.width() * 0.34).clamp(52.0, 96.0);
     let wave_rect = Rect::from_min_max(
         rect.left_top(),
-        pos2((rect.right() - gauge_w - 8.0).max(rect.left() + 20.0), rect.bottom()),
+        pos2(
+            (rect.right() - gauge_w - 8.0).max(rect.left() + 20.0),
+            rect.bottom(),
+        ),
     );
-    let gauge_rect = Rect::from_min_max(pos2(rect.right() - gauge_w, rect.top()), rect.right_bottom());
+    let gauge_rect = Rect::from_min_max(
+        pos2(rect.right() - gauge_w, rect.top()),
+        rect.right_bottom(),
+    );
 
     // 1. 声呐双频流光波形
     let samples = 28usize;
@@ -136,7 +142,11 @@ pub fn paint_abyssal_sonar_and_depth_gauge(
         pos2(gauge_rect.left(), bar_y - 2.0),
         pos2(gauge_rect.right(), bar_y + 2.0),
     );
-    painter.rect_filled(track, CornerRadius::same(2), palette::with_alpha(tp.hairline, 165));
+    painter.rect_filled(
+        track,
+        CornerRadius::same(2),
+        palette::with_alpha(tp.hairline, 165),
+    );
     let level_col = if ratio >= 0.85 {
         tp.semantic_err
     } else if ratio >= 0.65 {
@@ -181,7 +191,15 @@ pub fn paint_swallowtail_bookmark(
     let bh = 18.0_f32.min(card_rect.height() * 0.42);
     let notch = 4.2_f32;
     let x_right = card_rect.right() - 16.0;
-    draw_single_ribbon(painter, x_right - bw, card_rect.top(), bw, bh, notch, primary_color);
+    draw_single_ribbon(
+        painter,
+        x_right - bw,
+        card_rect.top(),
+        bw,
+        bh,
+        notch,
+        primary_color,
+    );
 
     if let Some(sec) = secondary_color {
         if card_rect.width() > 96.0 {
@@ -235,7 +253,11 @@ pub fn paint_cinnabar_seal_stamp(painter: &Painter, center: Pos2, size: f32, sea
     let outer_c = palette::with_alpha(seal_color, 196);
     let inner_c = palette::with_alpha(seal_color, 118);
 
-    painter.rect_filled(outer, CornerRadius::same(2), palette::with_alpha(seal_color, 18));
+    painter.rect_filled(
+        outer,
+        CornerRadius::same(2),
+        palette::with_alpha(seal_color, 18),
+    );
     painter.rect_stroke(
         outer,
         CornerRadius::same(2),
@@ -290,8 +312,14 @@ pub fn paint_astrolabe_brass_arcs(
     // 浑天仪刻度短齿
     for step in 0..5 {
         let ang = PI * (0.58 + step as f32 * 0.085);
-        let p0 = pos2(pivot.x + ang.cos() * (r1 - 3.5), pivot.y + ang.sin() * (r1 - 3.5));
-        let p1 = pos2(pivot.x + ang.cos() * (r1 + 3.5), pivot.y + ang.sin() * (r1 + 3.5));
+        let p0 = pos2(
+            pivot.x + ang.cos() * (r1 - 3.5),
+            pivot.y + ang.sin() * (r1 - 3.5),
+        );
+        let p1 = pos2(
+            pivot.x + ang.cos() * (r1 + 3.5),
+            pivot.y + ang.sin() * (r1 + 3.5),
+        );
         clipped.line_segment(
             [p0, p1],
             Stroke::new(0.75_f32, palette::with_alpha(brass_color, 78)),
@@ -420,7 +448,11 @@ pub fn paint_starcat_constellation(
         pos2(star_c.x + arm, star_c.y),
         pos2(star_c.x, star_c.y + waist),
     ];
-    clipped.circle_filled(star_c, arm * 1.15, palette::with_alpha(lilac, (30.0 * shimmer) as u8));
+    clipped.circle_filled(
+        star_c,
+        arm * 1.15,
+        palette::with_alpha(lilac, (30.0 * shimmer) as u8),
+    );
     clipped.add(Shape::convex_polygon(vert_diamond, star_col, Stroke::NONE));
     clipped.add(Shape::convex_polygon(horiz_diamond, star_col, Stroke::NONE));
     clipped.circle_filled(
@@ -443,17 +475,20 @@ pub fn paint_starcat_constellation(
         anchor.x + (PI * 0.66 - drift).cos() * r_inner,
         anchor.y + (PI * 0.66 - drift).sin() * r_inner,
     );
-    clipped.circle_filled(p_gold, 1.8, palette::with_alpha(gold, (195.0 * shimmer) as u8));
-    clipped.circle_filled(p_rose, 1.8, palette::with_alpha(rose, (195.0 * shimmer) as u8));
+    clipped.circle_filled(
+        p_gold,
+        1.8,
+        palette::with_alpha(gold, (195.0 * shimmer) as u8),
+    );
+    clipped.circle_filled(
+        p_rose,
+        1.8,
+        palette::with_alpha(rose, (195.0 * shimmer) as u8),
+    );
 }
 
 /// 02 `SpatialAstralStudy`：绘制极克制右上 1px 液态折射微弧高光与柔光星点（响应 `MotionMode`）。
-pub fn paint_spatial_astral_halo(
-    painter: &Painter,
-    rect: Rect,
-    tp: &ThemePalette,
-    elapsed: f32,
-) {
+pub fn paint_spatial_astral_halo(painter: &Painter, rect: Rect, tp: &ThemePalette, elapsed: f32) {
     if rect.width() < 84.0 || rect.height() < 32.0 {
         return;
     }
@@ -498,12 +533,7 @@ pub fn paint_spatial_astral_halo(
 }
 
 /// 为重点卡片（如工作台页头 `workspace_header` 与皮肤预览卡）绘制克制雅致的当前皮肤签名微饰。
-pub fn paint_card_theme_ornament(
-    painter: &Painter,
-    rect: Rect,
-    tp: &ThemePalette,
-    elapsed: f32,
-) {
+pub fn paint_card_theme_ornament(painter: &Painter, rect: Rect, tp: &ThemePalette, elapsed: f32) {
     if rect.width() < 120.0 || rect.height() < 36.0 {
         return;
     }
@@ -656,10 +686,7 @@ pub fn paint_horizon_mini_singularity_ornament(
     if rect.width() < 48.0 || rect.height() < 18.0 {
         return;
     }
-    let inset = tp
-        .card_radius
-        .clamp(8.0, 20.0)
-        .min(rect.width() * 0.22);
+    let inset = tp.card_radius.clamp(8.0, 20.0).min(rect.width() * 0.22);
     let x0 = rect.left() + inset;
     let x1 = rect.right() - inset;
     if x1 - x0 < 16.0 {

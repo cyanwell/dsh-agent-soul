@@ -249,7 +249,7 @@ test('Themes 20-Pack: Horizon Void & Horizon Porcelain compile as artless minima
     for (const t of p3rChars) {
       const norm = normalizeTheme(t);
       const url = resolveThemeAssetUrl(norm);
-      assert.equal(url, `/api/themes/asset/${t.id}/backdrop.webp`, `${t.id} should resolve to HTTP backdrop.webp`);
+      assert.match(url, new RegExp(`^/api/themes/asset/${t.id}/backdrop\\.webp\\?v=[a-f0-9]{64}$`), `${t.id} should resolve to a content-addressed HTTP backdrop.webp`);
       const { cssText: css } = compileThemeCss(norm);
       assert.ok(css.includes(`/api/themes/asset/${t.id}/backdrop.webp`));
     }

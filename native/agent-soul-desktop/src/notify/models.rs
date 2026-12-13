@@ -49,11 +49,8 @@ pub const TTS_ENGINES: [(&str, &str); 4] = [
 ];
 
 /// 在线 API 音频格式选项（`tts.api.format`）。
-pub const API_FORMAT_OPTIONS: [(&str, &str); 3] = [
-    ("auto", "自动兼容"),
-    ("wav", "WAV"),
-    ("mp3", "MP3"),
-];
+pub const API_FORMAT_OPTIONS: [(&str, &str); 3] =
+    [("auto", "自动兼容"), ("wav", "WAV"), ("mp3", "MP3")];
 
 /// 内置高质量 Edge 中文神经音色预设（免费免 Key）。
 pub const EDGE_VOICE_PRESETS: [(&str, &str); 8] = [
@@ -238,7 +235,11 @@ fn normalize_epoch(f: f64) -> Option<i64> {
         return None;
     }
     // ★ 小于 1e11 的数字按「秒」理解（毫秒级时间戳早已超过 1e12）
-    Some(if f < 1e11 { (f * 1000.0) as i64 } else { f as i64 })
+    Some(if f < 1e11 {
+        (f * 1000.0) as i64
+    } else {
+        f as i64
+    })
 }
 
 /// 解析 `YYYY-MM-DD[THH:MM[:SS[.fff]]][Z|±HH:MM]`，返回 UNIX 毫秒；不带时区按 UTC 处理。
@@ -796,13 +797,21 @@ impl NotifyConfig {
                 }
                 extra.insert(
                     "stability".into(),
-                    serde_json::json!((self.tts.breezeblue.stability.clamp(0.0, 1.0) * 100.0).round() / 100.0),
+                    serde_json::json!(
+                        (self.tts.breezeblue.stability.clamp(0.0, 1.0) * 100.0).round() / 100.0
+                    ),
                 );
                 extra.insert(
                     "similarityBoost".into(),
-                    serde_json::json!((self.tts.breezeblue.similarity_boost.clamp(0.0, 1.0) * 100.0).round() / 100.0),
+                    serde_json::json!(
+                        (self.tts.breezeblue.similarity_boost.clamp(0.0, 1.0) * 100.0).round()
+                            / 100.0
+                    ),
                 );
-                extra.insert("cleanMarkdown".into(), Value::Bool(self.tts.breezeblue.clean_markdown));
+                extra.insert(
+                    "cleanMarkdown".into(),
+                    Value::Bool(self.tts.breezeblue.clean_markdown),
+                );
                 Ok(NotifySynthParams {
                     engine,
                     voice: vid.to_string(),
@@ -812,7 +821,11 @@ impl NotifyConfig {
             }
             "edge" => {
                 let voice = self.tts.edge.voice.trim();
-                let voice = if voice.is_empty() { DEFAULT_EDGE_VOICE } else { voice };
+                let voice = if voice.is_empty() {
+                    DEFAULT_EDGE_VOICE
+                } else {
+                    voice
+                };
                 extra.insert(
                     "pitch".into(),
                     Value::from(self.tts.edge.pitch.clamp(TTS_PITCH_MIN, TTS_PITCH_MAX)),
@@ -830,16 +843,28 @@ impl NotifyConfig {
                     return Err("使用在线 API 合成时请先填写音色".to_string());
                 }
                 if self.kernel_fields.api_provider && !self.tts.api.provider.trim().is_empty() {
-                    extra.insert("provider".into(), Value::String(self.tts.api.provider.trim().to_string()));
+                    extra.insert(
+                        "provider".into(),
+                        Value::String(self.tts.api.provider.trim().to_string()),
+                    );
                 }
                 if !self.tts.api.base_url.trim().is_empty() {
-                    extra.insert("baseUrl".into(), Value::String(self.tts.api.base_url.trim().to_string()));
+                    extra.insert(
+                        "baseUrl".into(),
+                        Value::String(self.tts.api.base_url.trim().to_string()),
+                    );
                 }
                 if !self.tts.api.model.trim().is_empty() {
-                    extra.insert("model".into(), Value::String(self.tts.api.model.trim().to_string()));
+                    extra.insert(
+                        "model".into(),
+                        Value::String(self.tts.api.model.trim().to_string()),
+                    );
                 }
                 if !self.tts.api.format.trim().is_empty() {
-                    extra.insert("format".into(), Value::String(self.tts.api.format.trim().to_string()));
+                    extra.insert(
+                        "format".into(),
+                        Value::String(self.tts.api.format.trim().to_string()),
+                    );
                 }
                 Ok(NotifySynthParams {
                     engine,
@@ -850,7 +875,10 @@ impl NotifyConfig {
             }
             _ => {
                 if self.kernel_fields.local_volume {
-                    extra.insert("localVolume".into(), Value::from(self.tts.local.volume.min(100)));
+                    extra.insert(
+                        "localVolume".into(),
+                        Value::from(self.tts.local.volume.min(100)),
+                    );
                 }
                 Ok(NotifySynthParams {
                     engine,
@@ -1248,7 +1276,10 @@ impl NotifyPhrase {
 
 /// `GET /api/notify/phrases` → 条目列表（也接受直接返回数组）。
 pub fn parse_phrase_list(v: &Value) -> Vec<NotifyPhrase> {
-    let arr = v.get("items").and_then(Value::as_array).or_else(|| v.as_array());
+    let arr = v
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array());
     arr.map(|a| a.iter().filter_map(NotifyPhrase::from_value).collect())
         .unwrap_or_default()
 }

@@ -1154,6 +1154,7 @@ const KNOWN_SYNTHETIC_CORPORA = new Set([
 const verifiedEmbedders = new WeakMap();
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value) && !/^0+$/u.test(value);
+const builtinIndexPath = new URL('./echo-synthetic-index.json', import.meta.url);
 
 function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -1177,34 +1178,23 @@ function textSetFingerprint(values) {
 let cachedBuiltinSyntheticSets = null;
 function loadBuiltinSyntheticSets() {
   if (cachedBuiltinSyntheticSets) return cachedBuiltinSyntheticSets;
-  const sets = [];
-  const candidates = [
-    new URL('../../test/fixtures/echo-golden-benchmark.json', import.meta.url),
-    new URL('../../test/fixtures/echo-golden-mini.json', import.meta.url),
-  ];
-  for (const url of candidates) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(url, 'utf8'));
-      const qSet = new Set((raw?.queries || [])
-        .map((q) => (typeof q?.query === 'string' ? normalizeCanonicalText(q.query) : ''))
-        .filter(Boolean));
-      const cSet = new Set([...(raw?.corpus?.words || []), ...(raw?.corpus?.moLedger || [])]
-        .map((r) => (typeof r?.text === 'string' ? normalizeCanonicalText(r.text) : ''))
-        .filter(Boolean));
-      if (qSet.size > 0 || cSet.size > 0) sets.push({ qSet, cSet });
-    } catch { /* optional fixture */ }
+  let index;
+  try { index = JSON.parse(fs.readFileSync(builtinIndexPath, 'utf8')); }
+  catch (err) { throw new Error('ECHO synthetic fingerprint index missing or unreadable', { cause: err }); }
+  if (index?.schema !== 'agentsoul.echo-synthetic-index/v1'
+    || !Array.isArray(index.queries) || !index.queries.length
+    || !Array.isArray(index.corpus) || !index.corpus.length
+    || [...index.queries, ...index.corpus].some((x) => !isDigest(x))) {
+    throw new Error('ECHO synthetic fingerprint index has invalid schema or hashes');
   }
-  cachedBuiltinSyntheticSets = sets;
-  return sets;
+  cachedBuiltinSyntheticSets = [{ qSet: new Set(index.queries), cSet: new Set(index.corpus) }];
+  return cachedBuiltinSyntheticSets;
 }
 
 function hasHighOverlapWithBuiltinSynthetic(fixture) {
-  const queries = (fixture?.queries || [])
-    .map((q) => (typeof q?.query === 'string' ? normalizeCanonicalText(q.query) : ''))
-    .filter(Boolean);
+  const queries = (fixture?.queries || []).map((q) => typeof q?.query === 'string' ? sha256(normalizeCanonicalText(q.query)) : '').filter(Boolean);
   const corpus = [...(fixture?.corpus?.words || []), ...(fixture?.corpus?.moLedger || [])]
-    .map((r) => (typeof r?.text === 'string' ? normalizeCanonicalText(r.text) : ''))
-    .filter(Boolean);
+    .map((r) => typeof r?.text === 'string' ? sha256(normalizeCanonicalText(r.text)) : '').filter(Boolean);
   for (const { qSet, cSet } of loadBuiltinSyntheticSets()) {
     if (queries.length > 0 && qSet.size > 0) {
       let qHits = 0;

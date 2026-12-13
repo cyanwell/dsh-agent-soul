@@ -208,11 +208,15 @@ impl AffectiveDirector {
                 self.state = AffectiveState::Idle;
                 self.state_entered_sec = self.now_sec;
             }
-            AffectiveState::Affection if elapsed_in_state >= 4.5 && !self.turn_active && !self.tts_speaking => {
+            AffectiveState::Affection
+                if elapsed_in_state >= 4.5 && !self.turn_active && !self.tts_speaking =>
+            {
                 self.state = AffectiveState::Idle;
                 self.state_entered_sec = self.now_sec;
             }
-            AffectiveState::Speaking if !self.turn_active && !self.tts_speaking && elapsed_in_state >= 1.4 => {
+            AffectiveState::Speaking
+                if !self.turn_active && !self.tts_speaking && elapsed_in_state >= 1.4 =>
+            {
                 self.state = AffectiveState::Idle;
                 self.state_entered_sec = self.now_sec;
             }
@@ -386,8 +390,7 @@ impl AffectiveDirector {
         }
 
         // 若当前已处于短时 Affection 展示期（< 3.2s），不立刻把红晕/笑眼抹掉
-        if self.state == AffectiveState::Affection
-            && (self.now_sec - self.state_entered_sec) < 3.2
+        if self.state == AffectiveState::Affection && (self.now_sec - self.state_entered_sec) < 3.2
         {
             return;
         }
@@ -411,7 +414,13 @@ impl AffectiveDirector {
         if self.zen_mode {
             return;
         }
-        if active && !prev && !matches!(self.state, AffectiveState::Affection | AffectiveState::NeedsApproval) {
+        if active
+            && !prev
+            && !matches!(
+                self.state,
+                AffectiveState::Affection | AffectiveState::NeedsApproval
+            )
+        {
             self.state = AffectiveState::Speaking;
             self.state_entered_sec = self.now_sec;
         }
@@ -443,8 +452,7 @@ impl AffectiveDirector {
             return;
         }
         // 若刚在本轮尾声展示过 Affection（< 3.5s），保持温柔收尾，不抢镜打断
-        if self.state == AffectiveState::Affection
-            && (self.now_sec - self.state_entered_sec) < 3.5
+        if self.state == AffectiveState::Affection && (self.now_sec - self.state_entered_sec) < 3.5
         {
             return;
         }
@@ -608,26 +616,39 @@ mod tests {
         dir.on_turn_start();
         dir.on_reasoning_delta("让我先梳理一下全局架构和调用链");
         assert_eq!(dir.current_state(), AffectiveState::Reasoning);
-        let d1 = dir.take_directive().expect("reasoning should emit directive");
+        let d1 = dir
+            .take_directive()
+            .expect("reasoning should emit directive");
         assert_eq!(d1.state, AffectiveState::Reasoning);
         assert_eq!(d1.action, Live2DAction::Think);
         assert_eq!(d1.motion_id, Some("think_chin"));
-        assert!(dir.current_modulation().gaze_bias[1] > 0.2, "Reasoning 应上抬视线");
+        assert!(
+            dir.current_modulation().gaze_bias[1] > 0.2,
+            "Reasoning 应上抬视线"
+        );
 
         // 持续收到思考增量绝不重复刷 think_chin
         advance_secs(&mut dir, 1.0);
         dir.on_reasoning_delta("再核对一下边界条件...");
-        assert!(dir.take_directive().is_none(), "同一轮持续思考不应重复触发动作");
+        assert!(
+            dir.take_directive().is_none(),
+            "同一轮持续思考不应重复触发动作"
+        );
 
         // 2. ToolWorking（执行工具 → 专注微倾 + 瞳孔微追视活跃区）
         advance_secs(&mut dir, 1.0);
         dir.on_tool_working("read_file");
         assert_eq!(dir.current_state(), AffectiveState::ToolWorking);
-        let d2 = dir.take_directive().expect("tool working should emit Focus");
+        let d2 = dir
+            .take_directive()
+            .expect("tool working should emit Focus");
         assert_eq!(d2.action, Live2DAction::Focus);
         assert!(d2.motion_id.is_none());
         let mod_tool = dir.current_modulation();
-        assert!(mod_tool.gaze_bias[0].abs() > 0.1, "ToolWorking 应微追视活跃区");
+        assert!(
+            mod_tool.gaze_bias[0].abs() > 0.1,
+            "ToolWorking 应微追视活跃区"
+        );
 
         // 3. Speaking（流式正文 → 自然微点头）
         advance_secs(&mut dir, 1.0);
@@ -635,17 +656,25 @@ mod tests {
         assert_eq!(dir.current_state(), AffectiveState::Speaking);
         let d3 = dir.take_directive().expect("speaking should emit Idle/nod");
         assert_eq!(d3.state, AffectiveState::Speaking);
-        assert!(dir.current_modulation().nod_intensity > 0.5, "Speaking 应驱动自然微点头");
+        assert!(
+            dir.current_modulation().nod_intensity > 0.5,
+            "Speaking 应驱动自然微点头"
+        );
 
         // 5. Affection（最新增量短句含温情信号 → heart_hands/wink_playful/shy_fidget + 红晕）
         advance_secs(&mut dir, 5.0);
         dir.on_speaking_delta("谢谢你一直以来的信任，我会陪着你稳稳推进！");
         assert_eq!(dir.current_state(), AffectiveState::Affection);
-        let d5 = dir.take_directive().expect("affection should emit directive");
+        let d5 = dir
+            .take_directive()
+            .expect("affection should emit directive");
         assert_eq!(d5.state, AffectiveState::Affection);
         assert_eq!(d5.action, Live2DAction::Happy);
         assert_eq!(d5.motion_id, Some("heart_hands"));
-        assert!(dir.current_modulation().blush_boost > 0.5, "Affection 应叠加红晕");
+        assert!(
+            dir.current_modulation().blush_boost > 0.5,
+            "Affection 应叠加红晕"
+        );
 
         // 4. Success（回合成功完成 → 轻柔 wave_hello / happy_cheer + 笑眼）
         advance_secs(&mut dir, 5.0);
@@ -655,13 +684,18 @@ mod tests {
         assert_eq!(d4.state, AffectiveState::Success);
         assert_eq!(d4.action, Live2DAction::Happy);
         assert!(matches!(d4.motion_id, Some("wave_hello" | "happy_cheer")));
-        assert!(dir.current_modulation().smile_boost > 0.5, "Success 应叠加笑眼");
+        assert!(
+            dir.current_modulation().smile_boost > 0.5,
+            "Success 应叠加笑眼"
+        );
 
         // 6. NeedsApproval（ask_user / Artifact 审阅等待拍板 → 轻微警觉提醒）
         advance_secs(&mut dir, 5.0);
         dir.on_needs_approval("产物实施计划等待你的 Proceed 审批");
         assert_eq!(dir.current_state(), AffectiveState::NeedsApproval);
-        let d6 = dir.take_directive().expect("approval should emit directive");
+        let d6 = dir
+            .take_directive()
+            .expect("approval should emit directive");
         assert_eq!(d6.state, AffectiveState::NeedsApproval);
         assert_eq!(d6.action, Live2DAction::Alert);
         assert!(d6.whisper.as_deref().is_some_and(|w| w.contains("Proceed")));
@@ -713,7 +747,9 @@ mod tests {
         advance_secs(&mut dir, 20.0);
         dir.on_turn_start();
         dir.on_speaking_delta("太棒了，非常温暖的体验！");
-        let second = dir.take_directive().expect("post-cooldown affection should fire");
+        let second = dir
+            .take_directive()
+            .expect("post-cooldown affection should fire");
         assert_eq!(second.state, AffectiveState::Affection);
         assert_eq!(second.motion_id, Some("wink_playful"));
     }
@@ -722,7 +758,9 @@ mod tests {
     fn test_03_zen_mode_suppresses_all_affective_animations() {
         let mut dir = AffectiveDirector::new();
         dir.set_zen_mode(true);
-        let zen_reset = dir.take_directive().expect("entering zen should reset to free_idle");
+        let zen_reset = dir
+            .take_directive()
+            .expect("entering zen should reset to free_idle");
         assert_eq!(zen_reset.state, AffectiveState::Idle);
         assert_eq!(zen_reset.motion_id, Some("free_idle"));
 
@@ -736,7 +774,10 @@ mod tests {
         advance_secs(&mut dir, 1.0);
 
         assert_eq!(dir.current_state(), AffectiveState::Idle);
-        assert!(dir.take_directive().is_none(), "Zen 模式下不应发出任何声画表演指令");
+        assert!(
+            dir.take_directive().is_none(),
+            "Zen 模式下不应发出任何声画表演指令"
+        );
         assert_eq!(dir.current_modulation(), AffectiveModulation::ZERO);
 
         // 退出 Zen 后立即恢复 6 态响应
@@ -744,7 +785,9 @@ mod tests {
         advance_secs(&mut dir, 6.0);
         dir.on_turn_start();
         dir.on_reasoning_delta("重新开始深度推演");
-        let after = dir.take_directive().expect("leaving zen should resume affective director");
+        let after = dir
+            .take_directive()
+            .expect("leaving zen should resume affective director");
         assert_eq!(after.state, AffectiveState::Reasoning);
         assert_eq!(after.motion_id, Some("think_chin"));
     }

@@ -1,19 +1,18 @@
+use super::echo_doctor_panel::{summarize_deprecated_vectors, summarize_fts_health};
 use super::echo_panel::{
     classify_star_node, compute_starmap_layout, hit_test_projected_stars, project_star_3d,
     ProjectedStar, StarNodeClass,
 };
-use super::echo_doctor_panel::{summarize_deprecated_vectors, summarize_fts_health};
 use super::*;
 use crate::api::ApiHub;
 use crate::models::{
     AvatarInfo, DiagnoseItem, DiaryEntry, DiaryState, EchoAuthoritySourceCounts,
     EchoAuthoritySourceRow, EchoAuthoritySources, EchoDoctorCheck, GraphEdgeKindStat,
-    GraphEnrichTotals, GraphTopologyEdge, GraphTopologyNode, GraphTopologyStats,
-    HmmCandidateItem, HmmPushedItem, HuanqiPanelSession, McpServerView, McpToolBrief,
-    OrganCard, StorageAnalyzeHealth, StorageArchiveShardInfo, StorageArchivesDomain,
-    StorageDomainsBreakdown, StorageGraphDomain, StorageHotMetaDomain,
-    StorageLegacyGraphHealth, StorageReclaimEstimate, StorageRecommendation,
-    StorageVectorsDomain, StorageVectorsHealth,
+    GraphEnrichTotals, GraphTopologyEdge, GraphTopologyNode, GraphTopologyStats, HmmCandidateItem,
+    HmmPushedItem, HuanqiPanelSession, McpServerView, McpToolBrief, OrganCard,
+    StorageAnalyzeHealth, StorageArchiveShardInfo, StorageArchivesDomain, StorageDomainsBreakdown,
+    StorageGraphDomain, StorageHotMetaDomain, StorageLegacyGraphHealth, StorageReclaimEstimate,
+    StorageRecommendation, StorageVectorsDomain, StorageVectorsHealth,
 };
 use crate::theme::{set_active_theme, ThemeId};
 use crate::ui_kit::check_text_no_tofu_symbols;
@@ -255,8 +254,14 @@ fn test_01_starmap_3d_layout_projection_and_hit_testing() {
     let topo = sample_topology_response();
     assert_eq!(classify_star_node(&topo.nodes[0]), StarNodeClass::MoAnchor);
     assert_eq!(classify_star_node(&topo.nodes[1]), StarNodeClass::Dsh);
-    assert_eq!(classify_star_node(&topo.nodes[2]), StarNodeClass::Antigravity);
-    assert_eq!(classify_star_node(&topo.nodes[3]), StarNodeClass::NativeOther);
+    assert_eq!(
+        classify_star_node(&topo.nodes[2]),
+        StarNodeClass::Antigravity
+    );
+    assert_eq!(
+        classify_star_node(&topo.nodes[3]),
+        StarNodeClass::NativeOther
+    );
 
     let positions = compute_starmap_layout(&topo.nodes, &topo.edges);
     assert_eq!(positions.len(), 4);
@@ -265,11 +270,13 @@ fn test_01_starmap_3d_layout_projection_and_hit_testing() {
     }
 
     // mo_anchor 恒星锚点应更靠近球心，平台星团节点位于外层球壳
-    let r_mo = (positions[0][0].powi(2) + positions[0][1].powi(2) + positions[0][2].powi(2))
-        .sqrt();
-    let r_dsh = (positions[1][0].powi(2) + positions[1][1].powi(2) + positions[1][2].powi(2))
-        .sqrt();
-    assert!(r_mo < r_dsh, "mo anchor radius {r_mo} should be inner to dsh {r_dsh}");
+    let r_mo = (positions[0][0].powi(2) + positions[0][1].powi(2) + positions[0][2].powi(2)).sqrt();
+    let r_dsh =
+        (positions[1][0].powi(2) + positions[1][1].powi(2) + positions[1][2].powi(2)).sqrt();
+    assert!(
+        r_mo < r_dsh,
+        "mo anchor radius {r_mo} should be inner to dsh {r_dsh}"
+    );
 
     // 验证 3D 透视投影与旋转 180° 深度翻转
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 500.0));
@@ -297,7 +304,10 @@ fn test_01_starmap_3d_layout_projection_and_hit_testing() {
             radius: 7.0,
         },
     ];
-    assert_eq!(hit_test_projected_stars(&stars, pos2(200.5, 200.0)), Some(1));
+    assert_eq!(
+        hit_test_projected_stars(&stars, pos2(200.5, 200.0)),
+        Some(1)
+    );
     assert_eq!(hit_test_projected_stars(&stars, pos2(450.0, 450.0)), None);
 }
 
@@ -430,14 +440,16 @@ fn test_03_storage_health_maintain_and_enrich_readonly_feedback() {
     assert!(state
         .apply_ext_event(&ApiExtEvent::StorageHealth(Ok(sh)))
         .is_none());
-    assert!(!state
-        .storage_health
-        .as_ref()
-        .unwrap()
-        .analyze_health
-        .as_ref()
-        .unwrap()
-        .analyzed);
+    assert!(
+        !state
+            .storage_health
+            .as_ref()
+            .unwrap()
+            .analyze_health
+            .as_ref()
+            .unwrap()
+            .analyzed
+    );
 
     let maint_ev = ApiExtEvent::StorageMaintain(Ok(StorageMaintainResponse {
         ok: true,
@@ -450,14 +462,16 @@ fn test_03_storage_health_maintain_and_enrich_readonly_feedback() {
     }));
     let toast = state.apply_ext_event(&maint_ev).unwrap();
     assert!(toast.1 && toast.0.contains("ANALYZE") && toast.0.contains("28"));
-    assert!(state
-        .storage_health
-        .as_ref()
-        .unwrap()
-        .analyze_health
-        .as_ref()
-        .unwrap()
-        .analyzed);
+    assert!(
+        state
+            .storage_health
+            .as_ref()
+            .unwrap()
+            .analyze_health
+            .as_ref()
+            .unwrap()
+            .analyzed
+    );
 
     // 织网只读拦截也必须诚实回显 false toast，绝不静默吞错
     let enrich_ro = ApiExtEvent::GraphEnrich(Ok(GraphEnrichResponse {
@@ -795,15 +809,33 @@ fn test_05_panels_source_zero_tofu_symbols() {
     let sources: &[(&str, &str)] = &[
         ("panels/mod.rs", include_str!("mod.rs")),
         ("panels/echo_panel.rs", include_str!("echo_panel.rs")),
-        ("panels/echo_v3_observatory.rs", include_str!("echo_v3_observatory.rs")),
-        ("panels/echo_hmm_panel.rs", include_str!("echo_hmm_panel.rs")),
-        ("panels/echo_doctor_panel.rs", include_str!("echo_doctor_panel.rs")),
+        (
+            "panels/echo_v3_observatory.rs",
+            include_str!("echo_v3_observatory.rs"),
+        ),
+        (
+            "panels/echo_hmm_panel.rs",
+            include_str!("echo_hmm_panel.rs"),
+        ),
+        (
+            "panels/echo_doctor_panel.rs",
+            include_str!("echo_doctor_panel.rs"),
+        ),
         ("panels/vital_panel.rs", include_str!("vital_panel.rs")),
         ("panels/plugins_panel.rs", include_str!("plugins_panel.rs")),
-        ("panels/federation_panel.rs", include_str!("federation_panel.rs")),
+        (
+            "panels/federation_panel.rs",
+            include_str!("federation_panel.rs"),
+        ),
         ("panels/dejavu_panel.rs", include_str!("dejavu_panel.rs")),
-        ("panels/committee_panel.rs", include_str!("committee_panel.rs")),
-        ("panels/cognitive_panel.rs", include_str!("cognitive_panel.rs")),
+        (
+            "panels/committee_panel.rs",
+            include_str!("committee_panel.rs"),
+        ),
+        (
+            "panels/cognitive_panel.rs",
+            include_str!("cognitive_panel.rs"),
+        ),
     ];
     for &(file_name, src) in sources {
         for (line_no, line) in src.lines().enumerate() {
@@ -862,12 +894,16 @@ fn test_06_dejavu_and_committee_models_layout_and_dual_theme_render() {
     assert_eq!(cm_g.state_machine.current_phase, "EXECUTING");
     assert_eq!(cm_g.rev, "2026-12-03T15:07:06.341Z|0|89|0|24");
     assert_eq!(cm_g.dag.as_ref().unwrap().waves.len(), 1);
-    assert_eq!(cm_g.dag.as_ref().unwrap().active_locks[0].display_scope(), "src/");
+    assert_eq!(
+        cm_g.dag.as_ref().unwrap().active_locks[0].display_scope(),
+        "src/"
+    );
     assert_eq!(cm_g.dag.as_ref().unwrap().waiting_lock.len(), 1);
     assert_eq!(cm_g.attentions[0].member.as_deref(), Some("eng-1"));
 
     // 2. 验证 14 态矢量状态机布局坐标有限且无负宽高
-    let rects = compute_state_machine_rects(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 162.0)));
+    let rects =
+        compute_state_machine_rects(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 162.0)));
     assert_eq!(rects.len(), COMMITTEE_MAIN_STATES.len());
     for (_, r) in &rects {
         assert!(r.width() > 20.0 && r.height() >= 36.0);
@@ -1134,11 +1170,20 @@ fn test_always_on_v25_emotion_live_state_and_timeline_parsing() {
     assert!(ao.emotion_enabled);
     assert_eq!(ao.dominant_emotion, "curious");
     assert_eq!(ao.preset_label, "lively");
-    assert!((ao.mood_valence - 0.48).abs() < 1e-4, "must use real backend valence");
-    assert!((ao.mood_arousal - 0.62).abs() < 1e-4, "must use real backend arousal");
+    assert!(
+        (ao.mood_valence - 0.48).abs() < 1e-4,
+        "must use real backend valence"
+    );
+    assert!(
+        (ao.mood_arousal - 0.62).abs() < 1e-4,
+        "must use real backend arousal"
+    );
     assert!((ao.mood_intensity - 0.77).abs() < 1e-4);
     assert_eq!(ao.live_last_source.as_deref(), Some("chat_turn"));
-    assert_eq!(ao.live_last_reason.as_deref(), Some("用户追问了架构设计细节"));
+    assert_eq!(
+        ao.live_last_reason.as_deref(),
+        Some("用户追问了架构设计细节")
+    );
     assert_eq!(ao.emotion_timeline.len(), 2);
     assert_eq!(ao.emotion_timeline[0].emotion, "warm");
     assert_eq!(ao.emotion_timeline[1].emotion_zh, "好奇倾听");

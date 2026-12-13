@@ -40,7 +40,10 @@ pub const STREAM_PATH: &str = "/api/notify/stream?client=native";
 ///   不带的话事件流断开期间 `playOn=auto` 的事件会路由给网页端（`sink=web`），本端轮询到了也不该响。
 /// ★ 事件流本身不带 `after=`：每次连上后都会补一次轮询（覆盖面比内核的 60 秒补发窗口更大），两条来源按 `(seq, ts)` 去重。
 pub(crate) fn recent_poll_path(after: Option<u64>) -> String {
-    format!("/api/notify/recent?client=native&after={}", after.unwrap_or(0))
+    format!(
+        "/api/notify/recent?client=native&after={}",
+        after.unwrap_or(0)
+    )
 }
 
 /// 事件的播放窗口：事件发出（`ts`）超过 30 秒还没放出来就不再放、不再弹提示（与网页端播放器一致）。
@@ -230,9 +233,14 @@ pub enum NotifyUiEvent {
 pub enum StreamStatus {
     Starting,
     Connecting,
-    Connected { since: Instant },
+    Connected {
+        since: Instant,
+    },
     /// 等待重连；`polling` 表示这段时间轮询兜底可用。
-    Waiting { retry_at: Instant, polling: bool },
+    Waiting {
+        retry_at: Instant,
+        polling: bool,
+    },
     /// 内核没有提供 `/api/notify/*`。
     Unsupported,
     /// 内核拒绝了令牌（401 / 403）；快速重试无济于事，按慢速间隔重试。
@@ -326,7 +334,9 @@ impl Inner {
 
     /// 等待指定时长；被「立即重连」或关闭唤醒时返回 `true`。
     async fn wait_wake(&self, dur: Duration) -> bool {
-        tokio::time::timeout(dur, self.wake.notified()).await.is_ok()
+        tokio::time::timeout(dur, self.wake.notified())
+            .await
+            .is_ok()
     }
 }
 
@@ -596,16 +606,9 @@ async fn run_api_command(
             } else {
                 "/api/notify/voices"
             };
-            let res = api_json(
-                inner,
-                Method::GET,
-                path,
-                None,
-                T_API,
-                "读取语音列表",
-            )
-            .await
-            .map(|v| NotifyVoices::from_value(&v));
+            let res = api_json(inner, Method::GET, path, None, T_API, "读取语音列表")
+                .await
+                .map(|v| NotifyVoices::from_value(&v));
             inner.emit_ui(NotifyUiEvent::Voices(res));
         }
         NotifyCommand::FetchPhrases => fetch_phrases(inner).await,
@@ -695,7 +698,17 @@ async fn run_api_command(
             rate,
             volume,
         } => {
-            run_preview_tts(inner, play_tx, text, engine, voice, rate, Map::new(), volume).await;
+            run_preview_tts(
+                inner,
+                play_tx,
+                text,
+                engine,
+                voice,
+                rate,
+                Map::new(),
+                volume,
+            )
+            .await;
         }
         NotifyCommand::PreviewTtsEx {
             text,
@@ -861,7 +874,9 @@ async fn api_json(
     what: &str,
 ) -> Result<Value, String> {
     let payload = match body {
-        Some(v) => Some(serde_json::to_vec(&v).map_err(|e| format!("{what}失败：请求序列化出错 {e}"))?),
+        Some(v) => {
+            Some(serde_json::to_vec(&v).map_err(|e| format!("{what}失败：请求序列化出错 {e}"))?)
+        }
         None => None,
     };
     let (status, bytes) = http_request(&inner.api, method, path, payload, timeout)
@@ -958,7 +973,8 @@ async fn open_request(
     timeout: Duration,
 ) -> Result<http::Response<Incoming>, OpenError> {
     let safe_base = validate_target_url(&cfg.base_url).map_err(OpenError::Other)?;
-    let parsed = Url::parse(&safe_base).map_err(|e| OpenError::Other(format!("基础地址非法: {e}")))?;
+    let parsed =
+        Url::parse(&safe_base).map_err(|e| OpenError::Other(format!("基础地址非法: {e}")))?;
     let host = parsed.host_str().unwrap_or("127.0.0.1").to_string();
     let port = parsed.port_or_known_default().unwrap_or(7310);
     let connect_addr = format!("{host}:{port}");
@@ -1218,7 +1234,8 @@ async fn stream_loop(inner: Arc<Inner>, play_tx: mpsc::UnboundedSender<PlayJob>)
                         _ => None,
                     };
                     let msg = if status.is_success() {
-                        "订阅提示音事件流失败：内核返回的不是事件流（text/event-stream）".to_string()
+                        "订阅提示音事件流失败：内核返回的不是事件流（text/event-stream）"
+                            .to_string()
                     } else {
                         describe_http_failure(status, &body, "订阅提示音事件流")
                     };
@@ -1334,7 +1351,15 @@ async fn poll_recent_once(
     play_tx: &mpsc::UnboundedSender<PlayJob>,
 ) -> PollOutcome {
     let path = recent_poll_path(tracker.last_seq());
-    match http_request(&inner.api, Method::GET, &path, None, inner.opts.connect_timeout).await {
+    match http_request(
+        &inner.api,
+        Method::GET,
+        &path,
+        None,
+        inner.opts.connect_timeout,
+    )
+    .await
+    {
         Ok((status, body)) if status.is_success() => {
             let Ok(v) = serde_json::from_slice::<Value>(&body) else {
                 return PollOutcome::Failed;
@@ -1450,7 +1475,11 @@ pub(crate) struct PlayJob {
 impl PlayJob {
     #[cfg(test)]
     pub(crate) fn event(url: String, volume: u32) -> Self {
-        Self::event_until(url, volume, Instant::now() + NotifyOptions::default().event_play_max_wait)
+        Self::event_until(
+            url,
+            volume,
+            Instant::now() + NotifyOptions::default().event_play_max_wait,
+        )
     }
 
     pub(crate) fn event_until(url: String, volume: u32, expires_at: Instant) -> Self {
@@ -1546,7 +1575,9 @@ async fn player_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<PlayJob>
         let job = match queue.preview.take() {
             Some(job) => job,
             None => {
-                if let Some(wait) = busy_until.and_then(|t| t.checked_duration_since(Instant::now())) {
+                if let Some(wait) =
+                    busy_until.and_then(|t| t.checked_duration_since(Instant::now()))
+                {
                     // ★ 等的同时继续收新任务：期间来了试听就先放试听，来了事件就进队合并
                     match tokio::time::timeout(wait, rx.recv()).await {
                         Ok(Some(job)) => {
@@ -1680,7 +1711,10 @@ async fn fetch_audio(inner: &Inner, path: &str) -> Result<Vec<u8>, String> {
             .parse::<u64>()
             .ok();
         if declared.is_some_and(|n| n > MAX_WAV_BYTES as u64) {
-            return Err(format!("下载提示音失败：音频超过 {} MB 上限", MAX_WAV_BYTES / 1024 / 1024));
+            return Err(format!(
+                "下载提示音失败：音频超过 {} MB 上限",
+                MAX_WAV_BYTES / 1024 / 1024
+            ));
         }
         let body = read_body_limited(resp.into_body(), MAX_WAV_BYTES)
             .await

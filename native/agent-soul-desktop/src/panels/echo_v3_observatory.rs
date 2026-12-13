@@ -6,8 +6,13 @@ use super::{render_chip_badge, render_section_title, themed_glass_card, PanelsSt
 use crate::api::ApiHub;
 use crate::models::{EchoEmbedderStatusResponse, EchoV31OverviewResponse};
 use crate::theme::{active_palette, palette, type_scale};
-use crate::ui_kit::{action_pill_button, bold_text, micro_pill_button, toggle_pill_switch, IconKind};
-use egui::{vec2, Align, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
+use crate::ui_kit::{
+    action_pill_button, bold_text, micro_pill_button, toggle_pill_switch, IconKind,
+};
+use egui::{
+    vec2, Align, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui,
+};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -573,7 +578,13 @@ fn render_echo_v31_governance_cards(
     // ── 卡片 5.1：脏库可逆自净 ────────────────────────────────────────────────
     themed_glass_card(ui, Some(tp.semantic_ok), |ui| {
         ui.horizontal_wrapped(|ui| {
-            render_section_title(ui, IconKind::ArkShield, "ECHO v3.1 脏库可逆自净", tp.semantic_ok, elapsed);
+            render_section_title(
+                ui,
+                IconKind::ArkShield,
+                "ECHO v3.1 脏库可逆自净",
+                tp.semantic_ok,
+                elapsed,
+            );
             render_chip_badge(ui, &ver_label, tp.accent_primary);
             render_chip_badge(ui, "原话永不删除，隔离随时可逆", tp.semantic_ok);
         });
@@ -601,10 +612,30 @@ fn render_echo_v31_governance_cards(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             let metrics = [
-                ("已隔离条目", hy.quarantined_count, "门牌原话永久保留", tp.accent_primary),
-                ("注入面 (injection)", hy.by_kind.injection, &format!("最近扫描检出 {}", last_f.injection), tp.semantic_err),
-                ("二手群聊转录", hy.by_kind.secondhand_transcript, &format!("最近扫描检出 {}", last_f.secondhand_transcript), tp.semantic_warn),
-                ("重复《墨》", hy.by_kind.duplicate_mo, &format!("最近扫描检出 {}", last_f.duplicate_mo), tp.accent_highlight),
+                (
+                    "已隔离条目",
+                    hy.quarantined_count,
+                    "门牌原话永久保留",
+                    tp.accent_primary,
+                ),
+                (
+                    "注入面 (injection)",
+                    hy.by_kind.injection,
+                    &format!("最近扫描检出 {}", last_f.injection),
+                    tp.semantic_err,
+                ),
+                (
+                    "二手群聊转录",
+                    hy.by_kind.secondhand_transcript,
+                    &format!("最近扫描检出 {}", last_f.secondhand_transcript),
+                    tp.semantic_warn,
+                ),
+                (
+                    "重复《墨》",
+                    hy.by_kind.duplicate_mo,
+                    &format!("最近扫描检出 {}", last_f.duplicate_mo),
+                    tp.accent_highlight,
+                ),
             ];
             for (title, val, sub, col) in metrics {
                 Frame::NONE
@@ -614,13 +645,21 @@ fn render_echo_v31_governance_cards(
                     .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.set_min_width(142.0);
-                        ui.label(RichText::new(title).size(type_scale::MICRO).color(tp.text_muted));
+                        ui.label(
+                            RichText::new(title)
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
                         ui.label(
                             RichText::new(format!("{val}"))
                                 .font(FontId::new(16.0, crate::theme::font_family_bold()))
                                 .color(col),
                         );
-                        ui.label(RichText::new(sub).size(type_scale::MICRO).color(tp.text_secondary));
+                        ui.label(
+                            RichText::new(sub)
+                                .size(type_scale::MICRO)
+                                .color(tp.text_secondary),
+                        );
                     });
             }
         });
@@ -646,7 +685,11 @@ fn render_echo_v31_governance_cards(
             if action_pill_button(
                 ui,
                 Some(IconKind::SearchEcho),
-                if state.echo_v3.v31_busy { "处理中..." } else { "扫描脏库" },
+                if state.echo_v3.v31_busy {
+                    "处理中..."
+                } else {
+                    "扫描脏库"
+                },
                 tp.accent_secondary,
                 false,
                 elapsed,
@@ -662,7 +705,11 @@ fn render_echo_v31_governance_cards(
             if action_pill_button(
                 ui,
                 Some(IconKind::ArkShield),
-                if state.echo_v3.v31_busy { "处理中..." } else { "一键可逆自净" },
+                if state.echo_v3.v31_busy {
+                    "处理中..."
+                } else {
+                    "一键可逆自净"
+                },
                 tp.semantic_ok,
                 true,
                 elapsed,
@@ -695,7 +742,10 @@ fn render_echo_v31_governance_cards(
         if !state.echo_v3.v31_scan_samples.is_empty() {
             ui.add_space(6.0);
             for sample in state.echo_v3.v31_scan_samples.iter().take(5) {
-                let kind = sample.get("kind").and_then(Value::as_str).unwrap_or("suspect");
+                let kind = sample
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("suspect");
                 let ptr = sample
                     .get("ptr")
                     .or_else(|| sample.get("id"))
@@ -736,7 +786,13 @@ fn render_echo_v31_governance_cards(
         // 左栏：条件级负路由 (notApplicableWhen)
         themed_glass_card(&mut cols[0], Some(tp.semantic_warn), |ui| {
             ui.horizontal_wrapped(|ui| {
-                render_section_title(ui, IconKind::Lock, "条件级负路由 (notApplicableWhen)", tp.semantic_warn, elapsed);
+                render_section_title(
+                    ui,
+                    IconKind::Lock,
+                    "条件级负路由 (notApplicableWhen)",
+                    tp.semantic_warn,
+                    elapsed,
+                );
                 render_chip_badge(ui, &format!("条件 {cond_count} 条"), tp.accent_primary);
                 render_chip_badge(ui, &format!("拦截 {cond_excluded} 次"), tp.semantic_warn);
             });
@@ -767,7 +823,11 @@ fn render_echo_v31_governance_cards(
                 if action_pill_button(
                     ui,
                     Some(IconKind::Check),
-                    if state.echo_v3.v31_busy { "提交中..." } else { "挂载负路由" },
+                    if state.echo_v3.v31_busy {
+                        "提交中..."
+                    } else {
+                        "挂载负路由"
+                    },
                     tp.semantic_warn,
                     true,
                     elapsed,
@@ -785,8 +845,9 @@ fn render_echo_v31_governance_cards(
                             api.echo_v31_set_condition(mo_id, terms, Vec::new(), note);
                         }
                         Some(mo_id) if mo_id > 0 => {
-                            state.echo_v3.v31_error =
-                                Some("请至少填写一个不适用条件（多个条件请用逗号分隔）".to_string());
+                            state.echo_v3.v31_error = Some(
+                                "请至少填写一个不适用条件（多个条件请用逗号分隔）".to_string(),
+                            );
                         }
                         _ => {
                             state.echo_v3.v31_error =
@@ -813,12 +874,19 @@ fn render_echo_v31_governance_cards(
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(format!("moId #{} · 规则 #{}", item.mo_id, item.id))
-                                        .size(type_scale::MICRO)
-                                        .color(tp.accent_secondary),
+                                    RichText::new(format!(
+                                        "moId #{} · 规则 #{}",
+                                        item.mo_id, item.id
+                                    ))
+                                    .size(type_scale::MICRO)
+                                    .color(tp.accent_secondary),
                                 );
                                 for cond in item.not_applicable_when.iter().take(4) {
-                                    render_chip_badge(ui, &format!("排除: {cond}"), tp.semantic_warn);
+                                    render_chip_badge(
+                                        ui,
+                                        &format!("排除: {cond}"),
+                                        tp.semantic_warn,
+                                    );
                                 }
                                 for cond in item.applicable_when.iter().take(3) {
                                     render_chip_badge(ui, &format!("适用: {cond}"), tp.semantic_ok);
@@ -840,7 +908,13 @@ fn render_echo_v31_governance_cards(
         // 右栏：元认知盲区地图 (self_check)
         themed_glass_card(&mut cols[1], Some(tp.semantic_info), |ui| {
             ui.horizontal_wrapped(|ui| {
-                render_section_title(ui, IconKind::EyeDejaVu, "元认知盲区地图 (self_check)", tp.semantic_info, elapsed);
+                render_section_title(
+                    ui,
+                    IconKind::EyeDejaVu,
+                    "元认知盲区地图 (self_check)",
+                    tp.semantic_info,
+                    elapsed,
+                );
                 render_chip_badge(ui, &format!("待补齐 {blind_open}"), tp.semantic_warn);
                 render_chip_badge(ui, &format!("已补齐 {blind_resolved}"), tp.semantic_ok);
             });
@@ -877,8 +951,16 @@ fn render_echo_v31_governance_cards(
                                         );
                                         render_chip_badge(
                                             ui,
-                                            if is_resolved { "已补齐" } else { "待补齐" },
-                                            if is_resolved { tp.semantic_ok } else { tp.semantic_warn },
+                                            if is_resolved {
+                                                "已补齐"
+                                            } else {
+                                                "待补齐"
+                                            },
+                                            if is_resolved {
+                                                tp.semantic_ok
+                                            } else {
+                                                tp.semantic_warn
+                                            },
                                         );
                                     });
                                     let last_q = if item.last_queried_at.is_empty() {
@@ -887,9 +969,12 @@ fn render_echo_v31_governance_cards(
                                         item.last_queried_at.as_str()
                                     };
                                     ui.label(
-                                        RichText::new(format!("弃权 {} 次 · 最近提问 {}", item.abstain_count, last_q))
-                                            .size(type_scale::MICRO)
-                                            .color(tp.text_muted),
+                                        RichText::new(format!(
+                                            "弃权 {} 次 · 最近提问 {}",
+                                            item.abstain_count, last_q
+                                        ))
+                                        .size(type_scale::MICRO)
+                                        .color(tp.text_muted),
                                     );
                                     if !item.sample_queries.is_empty() {
                                         let preview = item
@@ -900,15 +985,24 @@ fn render_echo_v31_governance_cards(
                                             .collect::<Vec<_>>()
                                             .join(" / ");
                                         ui.label(
-                                            RichText::new(format!("例问：{}", preview.chars().take(80).collect::<String>()))
-                                                .size(type_scale::MICRO)
-                                                .color(tp.text_secondary),
+                                            RichText::new(format!(
+                                                "例问：{}",
+                                                preview.chars().take(80).collect::<String>()
+                                            ))
+                                            .size(type_scale::MICRO)
+                                            .color(tp.text_secondary),
                                         );
                                     }
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if !is_resolved
-                                        && micro_pill_button(ui, "标记已补齐", tp.semantic_ok, false).clicked()
+                                        && micro_pill_button(
+                                            ui,
+                                            "标记已补齐",
+                                            tp.semantic_ok,
+                                            false,
+                                        )
+                                        .clicked()
                                         && !state.echo_v3.v31_busy
                                     {
                                         state.echo_v3.v31_busy = true;
@@ -1040,7 +1134,11 @@ fn render_echo_embedder_upgrade_card(
                 .gpu_name
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(if hw.has_discrete_gpu { "独立显卡" } else { "核显 / CPU" });
+                .unwrap_or(if hw.has_discrete_gpu {
+                    "独立显卡"
+                } else {
+                    "核显 / CPU"
+                });
             let ram = if hw.total_ram_gb > 0.0 {
                 format!("{:.1} GB 内存", hw.total_ram_gb)
             } else {
@@ -1091,14 +1189,20 @@ fn render_echo_embedder_upgrade_card(
 
         // 下载进度条
         let is_downloading = st.download.state.eq_ignore_ascii_case("downloading");
-        if is_downloading || (st.download.state.eq_ignore_ascii_case("error") && st.download.error.is_some()) {
+        if is_downloading
+            || (st.download.state.eq_ignore_ascii_case("error") && st.download.error.is_some())
+        {
             ui.add_space(8.0);
             Frame::NONE
                 .fill(palette::with_alpha(tp.surface_1, 215))
                 .stroke(Stroke::new(
                     1.0_f32,
                     palette::with_alpha(
-                        if is_downloading { tp.accent_primary } else { tp.semantic_err },
+                        if is_downloading {
+                            tp.accent_primary
+                        } else {
+                            tp.semantic_err
+                        },
                         115,
                     ),
                 ))
@@ -1166,9 +1270,18 @@ fn render_echo_embedder_upgrade_card(
             ui.label(
                 RichText::new(job_txt)
                     .size(type_scale::MICRO)
-                    .color(if is_building { tp.accent_primary } else { tp.text_secondary }),
+                    .color(if is_building {
+                        tp.accent_primary
+                    } else {
+                        tp.text_secondary
+                    }),
             );
-            if let Some(err) = st.build_job.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(err) = st
+                .build_job
+                .last_error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 ui.label(
                     RichText::new(format!("建窗告警：{err}"))
                         .size(type_scale::MICRO)
@@ -1181,7 +1294,10 @@ fn render_echo_embedder_upgrade_card(
         ui.add_space(10.0);
         let qwen_tier = st.tiers.iter().find(|t| t.tier == "qwen3-0.6b");
         let qwen_installed = qwen_tier.is_some_and(|t| t.installed);
-        let qwen_size = qwen_tier.map(|t| t.approx_size_mb).filter(|&v| v > 0).unwrap_or(596);
+        let qwen_size = qwen_tier
+            .map(|t| t.approx_size_mb)
+            .filter(|&v| v > 0)
+            .unwrap_or(596);
         let qwen_active = st.active_tier == "qwen3-0.6b";
         let busy = state.echo_v3.embedder_busy;
 
@@ -1228,7 +1344,11 @@ fn render_echo_embedder_upgrade_card(
                 if action_pill_button(
                     ui,
                     Some(IconKind::Check),
-                    if busy { "切换中..." } else { "切换激活 (双库共存零覆盖)" },
+                    if busy {
+                        "切换中..."
+                    } else {
+                        "切换激活 (双库共存零覆盖)"
+                    },
                     tp.semantic_ok,
                     true,
                     elapsed,
@@ -1377,7 +1497,11 @@ fn render_embedder_tier_tile(
             paint_embedder_progress_bar(
                 ui,
                 (cov / 100.0) as f32,
-                if is_qwen { tp.accent_highlight } else { tp.accent_primary },
+                if is_qwen {
+                    tp.accent_highlight
+                } else {
+                    tp.accent_primary
+                },
             );
         });
 }

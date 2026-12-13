@@ -252,11 +252,17 @@ where
         fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
             Ok(0)
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
             while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
             Ok(0)
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
             while map
                 .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
                 .is_some()
@@ -304,11 +310,17 @@ where
         fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
             Ok(v.to_string())
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
             while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
             Ok(String::new())
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
             while map
                 .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
                 .is_some()
@@ -700,8 +712,14 @@ pub fn build_or_refresh_index(
                     let mut parts = trimmed.splitn(5, '\u{0001}');
                     if let Some(sid) = parts.next() {
                         if same_set.contains(sid) {
-                            let seq = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-                            let ts = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                            let seq = parts
+                                .next()
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(0);
+                            let ts = parts
+                                .next()
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(0);
                             let kind = parts.next().unwrap_or("").to_string();
                             let text = parts.next().unwrap_or("").to_string();
                             let lower = text.to_lowercase();
@@ -990,10 +1008,7 @@ mod tests {
 
     #[test]
     fn test_tokenize_cjk_2gram_single_char_and_ascii() {
-        assert_eq!(
-            tokenize("传输层拆分"),
-            vec!["传输", "输层", "层拆", "拆分"]
-        );
+        assert_eq!(tokenize("传输层拆分"), vec!["传输", "输层", "层拆", "拆分"]);
         assert_eq!(tokenize("魂"), vec!["魂"]);
         assert_eq!(
             tokenize("Rust 内核 a v4_kernel"),
@@ -1158,7 +1173,10 @@ mod tests {
             "{\"seq\":0,\"t\":1700000200000,\"type\":\"session\",\"id\":\"s_5_lines\"}\n",
         );
         for i in 1..5 {
-            s5_content.push_str(&format!("{{\"seq\":{},\"t\":1,\"type\":\"u\",\"text\":\"x\"}}\n", i));
+            s5_content.push_str(&format!(
+                "{{\"seq\":{},\"t\":1,\"type\":\"u\",\"text\":\"x\"}}\n",
+                i
+            ));
         }
         fs::write(s5_dir.join("frames.jsonl"), &s5_content).expect("write s_5_lines");
 
@@ -1178,9 +1196,15 @@ mod tests {
                 ));
             } else if i == 136 {
                 // Final line deliberately omits trailing '\n'
-                s137_content.push_str(&format!("{{\"seq\":{},\"type\":\"u\",\"text\":\"end\"}}", i));
+                s137_content.push_str(&format!(
+                    "{{\"seq\":{},\"type\":\"u\",\"text\":\"end\"}}",
+                    i
+                ));
             } else {
-                s137_content.push_str(&format!("{{\"seq\":{},\"type\":\"u\",\"text\":\"{}\"}}\n", i, i));
+                s137_content.push_str(&format!(
+                    "{{\"seq\":{},\"type\":\"u\",\"text\":\"{}\"}}\n",
+                    i, i
+                ));
             }
         }
         let s137_path = s137_dir.join("frames.jsonl");
@@ -1197,11 +1221,17 @@ mod tests {
 
         let m137 = metas.iter().find(|m| m.id == "s_137_uneven").expect("m137");
         assert_eq!(m137.lines, 137);
-        assert!(m137.bytes > 140_000, "file should be large enough to expose naive byte estimation");
+        assert!(
+            m137.bytes > 140_000,
+            "file should be large enough to expose naive byte estimation"
+        );
 
         // Second scan hits cache and returns identical exact counts
         let metas_cached = scan_sessions(&dir, true);
-        let m137_cached = metas_cached.iter().find(|m| m.id == "s_137_uneven").expect("m137 cached");
+        let m137_cached = metas_cached
+            .iter()
+            .find(|m| m.id == "s_137_uneven")
+            .expect("m137 cached");
         assert_eq!(m137_cached.lines, 137);
 
         // Appending a new line changes size -> cache key invalidates and count increments to 138
@@ -1209,11 +1239,18 @@ mod tests {
             .append(true)
             .open(&s137_path)
             .expect("open append");
-        write!(f_app, "\n{{\"seq\":137,\"type\":\"u\",\"text\":\"extra\"}}\n").expect("append");
+        write!(
+            f_app,
+            "\n{{\"seq\":137,\"type\":\"u\",\"text\":\"extra\"}}\n"
+        )
+        .expect("append");
         drop(f_app);
 
         let metas_after = scan_sessions(&dir, true);
-        let m137_after = metas_after.iter().find(|m| m.id == "s_137_uneven").expect("m137 after");
+        let m137_after = metas_after
+            .iter()
+            .find(|m| m.id == "s_137_uneven")
+            .expect("m137 after");
         assert_eq!(m137_after.lines, 138);
 
         let _ = fs::remove_dir_all(&dir);

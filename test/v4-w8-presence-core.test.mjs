@@ -1495,13 +1495,24 @@ test('11. POST /api/presence/outbox/dispatch enforces channel lease epoch, actio
     assert.equal(outboxCalls.length, 0);
 
     // 申请租约获取 epoch=1 与 leaseHandle
-    const acq = leaseManager.acquire({
+    let acq = leaseManager.acquire({
       channelId: 'qq_onebot',
       runtime: 'rust_connector',
       instanceId: 'rust-ob-1',
       transportConnected: true,
     });
     assert.equal(acq.ok, true);
+
+    const recoveredLease = await httpRequest(baseUrl, '/api/presence/leases/acquire', {
+      method: 'POST', headers: authHeaders,
+      body: { channelId: 'qq_onebot', runtime: 'rust_connector', instanceId: 'rust-ob-1', leaseEpoch: acq.leaseEpoch, leaseHandle: '0'.repeat(48) },
+    });
+    assert.equal(recoveredLease.status, 200);
+    assert.equal(recoveredLease.json.recovered, true);
+    assert.equal(recoveredLease.json.leaseEpoch, acq.leaseEpoch);
+    assert.equal(recoveredLease.json.instanceId, 'rust-ob-1');
+    assert.notEqual(recoveredLease.json.leaseHandle, acq.leaseHandle);
+    acq = recoveredLease.json;
 
     // B) 动作不在 Core Outbox ACT_ACTIONS 白名单 -> 403 OUTBOX_ACTION_NOT_ALLOWED（0 次调用 coreOutbox）
     const badAct = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
@@ -1539,6 +1550,21 @@ test('11. POST /api/presence/outbox/dispatch enforces channel lease epoch, actio
     assert.equal(staleEpoch.status, 409);
     assert.equal(staleEpoch.json.code, 'LEASE_EPOCH_STALE');
     assert.equal(outboxCalls.length, 0);
+
+    const mismatch = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+      method: 'POST', headers: authHeaders,
+      body: { channelId: 'qq_onebot', chatId: 'private:10001', content: 'stale handle', runtime: 'rust_connector',
+        instanceId: 'rust-ob-1', leaseEpoch: acq.leaseEpoch, leaseHandle: '1'.repeat(48) },
+    });
+    assert.equal(mismatch.status, 403);
+    assert.equal(mismatch.json.code, 'LEASE_OWNERSHIP_MISMATCH');
+    assert.equal(mismatch.json.expectedEpoch, acq.leaseEpoch);
+    assert.equal(typeof mismatch.json.expectedInstancePrefix, 'string');
+    assert.equal(JSON.stringify(mismatch.json).includes(acq.leaseHandle), false);
+    const audit = await httpRequest(baseUrl, '/api/presence/outbox?includeRejected=1&limit=20', { headers: authHeaders });
+    assert.equal(audit.status, 200);
+    assert.ok(audit.json.rejected.some((row) => row.code === 'LEASE_OWNERSHIP_MISMATCH'));
+    assert.deepEqual(Object.keys(audit.json.counts).sort(), ['failed', 'queued', 'sent', 'unconfirmed']);
 
     // D) 合法租约 + 确认送达 -> 200 sent, delivered=true
     const sentRes = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {

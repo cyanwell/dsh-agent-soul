@@ -21,9 +21,70 @@ use egui::{
     Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_VISIBLE_LIMIT: usize = 10;
+pub const TEMP_WORKSPACE_SENTINEL: &str = "__temporary__";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_true")]
+    pub expanded: bool,
+    #[serde(default)]
+    pub show_all: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedWorkspaces {
+    #[serde(default)]
+    workspaces: Vec<WorkspaceFolder>,
+    #[serde(default)]
+    session_workspace: HashMap<String, String>,
+    #[serde(default)]
+    active_workspace_id: Option<String>,
+    #[serde(default)]
+    active_temp_workspace: bool,
+}
+
+fn workspaces_json_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("data").join("workspaces.json")))
+}
+
+pub fn open_native_folder_dialog() -> Option<String> {
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择工作区文件夹'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($d.SelectedPath) }";
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-STA",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
+    let chosen = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if chosen.is_empty() {
+        None
+    } else {
+        Some(chosen)
+    }
+}
 
 /// 左栏操作回传动作，由 `workspace/mod.rs` 统一调度状态与后端持久化。
 #[derive(Debug, Clone)]
@@ -32,9 +93,18 @@ pub enum LeftRailAction {
     SelectActiveSession(String),
     SelectArchivedSession(SessionMeta),
     SwitchArchiveMode(bool),
-    RenameSession { id: String, title: String },
-    TogglePinSession { id: String, pinned: bool },
-    SessionRowCmd { id: String, action: SessionRowAction },
+    RenameSession {
+        id: String,
+        title: String,
+    },
+    TogglePinSession {
+        id: String,
+        pinned: bool,
+    },
+    SessionRowCmd {
+        id: String,
+        action: SessionRowAction,
+    },
     #[allow(dead_code)]
     OpenHubTarget(String),
 }
@@ -51,6 +121,19 @@ pub struct LeftRailUiState {
     pub menu_pos: Option<Pos2>,
     /// ★ FIX2(sess-menu-close)：打开菜单的那一帧跳过「点在外面」关闭判定。
     pub menu_skip_close_frame: bool,
+    pub ws_loaded: bool,
+    pub workspaces: Vec<WorkspaceFolder>,
+    pub session_workspace: HashMap<String, String>,
+    pub temp_confirmed_sessions: HashSet<String>,
+    pub active_workspace_id: Option<String>,
+    pub active_temp_workspace: bool,
+    pub temp_expanded: bool,
+    pub show_search_bar: bool,
+    pub show_sort_bar: bool,
+    pub pending_assign_ws: Option<(String, HashSet<String>)>,
+    pub draft_workspace_choice: Option<Option<String>>,
+    pub pending_draft_ws: Option<Option<String>>,
+    pub ws_pick_rx: Option<Arc<Mutex<mpsc::Receiver<Option<String>>>>>,
     /// 原生会话超过 10 条时是否展开全部（默认 false 折叠）。
     pub native_expanded: bool,
     /// 外部平台会话抽屉展开态（默认 false 收起，单击展开）。
@@ -60,6 +143,98 @@ pub struct LeftRailUiState {
 }
 
 impl LeftRailUiState {
+    pub fn ensure_workspaces_loaded(&mut self) {
+        if self.ws_loaded {
+            return;
+        }
+        self.ws_loaded = true;
+        self.temp_expanded = true;
+        if let Some(path) = workspaces_json_path() {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(data) = serde_json::from_str::<PersistedWorkspaces>(&raw) {
+                    self.workspaces = data.workspaces;
+                    self.session_workspace = data.session_workspace;
+                    self.active_workspace_id = data.active_workspace_id;
+                    self.active_temp_workspace = data.active_temp_workspace;
+                }
+            }
+        }
+    }
+
+    pub fn save_workspaces(&self) {
+        if let Some(path) = workspaces_json_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let data = PersistedWorkspaces {
+                workspaces: self.workspaces.clone(),
+                session_workspace: self.session_workspace.clone(),
+                active_workspace_id: self.active_workspace_id.clone(),
+                active_temp_workspace: self.active_temp_workspace,
+            };
+            if let Ok(raw) = serde_json::to_string_pretty(&data) {
+                let _ = std::fs::write(path, raw);
+            }
+        }
+    }
+
+    pub fn trigger_folder_picker(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.ws_pick_rx = Some(Arc::new(Mutex::new(rx)));
+        let _ = std::thread::Builder::new()
+            .name("workspace-folder-picker".into())
+            .spawn(move || {
+                let _ = tx.send(open_native_folder_dialog());
+            });
+    }
+
+    pub fn add_workspace_from_path(&mut self, folder_path: String) -> Option<String> {
+        let trimmed = folder_path.trim().trim_end_matches(['\\', '/']).to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let name = std::path::Path::new(&trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&trimmed)
+            .to_string();
+        if let Some(existing) = self.workspaces.iter_mut().find(|w| {
+            w.path
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&trimmed))
+        }) {
+            existing.expanded = true;
+            let id = existing.id.clone();
+            self.active_workspace_id = Some(id.clone());
+            self.active_temp_workspace = false;
+            self.save_workspaces();
+            return Some(id);
+        }
+        let id = format!(
+            "ws-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        self.workspaces.push(WorkspaceFolder {
+            id: id.clone(),
+            name,
+            path: Some(trimmed),
+            expanded: true,
+            show_all: false,
+        });
+        self.active_workspace_id = Some(id.clone());
+        self.active_temp_workspace = false;
+        self.save_workspaces();
+        Some(id)
+    }
+
+    pub fn session_has_workspace_choice(&self, sid: &str) -> bool {
+        self.session_workspace.contains_key(sid) || self.temp_confirmed_sessions.contains(sid)
+    }
+
     pub fn is_pinned(&self, meta: &SessionMeta) -> bool {
         meta.pinned || self.pinned_ids.contains(&meta.id)
     }
@@ -71,7 +246,12 @@ impl LeftRailUiState {
                 return trimmed.to_string();
             }
         }
-        if let Some(t) = meta.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(t) = meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if !is_placeholder_title(t, &meta.id) {
                 return t.to_string();
             }
@@ -147,8 +327,25 @@ pub fn is_placeholder_title(title: &str, session_id: &str) -> bool {
 fn strip_external_prefix(id: &str) -> &str {
     let trimmed = id.trim();
     for p in [
-        "agy-", "agy_", "antigravity-", "ab-", "ab_", "aurabot-", "qq-", "qq_", "dsh-", "dsh_",
-        "wb-", "wb_", "workbuddy-", "claude-", "cc-", "codex-", "cursor-", "gemini-", "ext-",
+        "agy-",
+        "agy_",
+        "antigravity-",
+        "ab-",
+        "ab_",
+        "aurabot-",
+        "qq-",
+        "qq_",
+        "dsh-",
+        "dsh_",
+        "wb-",
+        "wb_",
+        "workbuddy-",
+        "claude-",
+        "cc-",
+        "codex-",
+        "cursor-",
+        "gemini-",
+        "ext-",
     ] {
         if trimmed.len() > p.len() && trimmed[..p.len()].eq_ignore_ascii_case(p) {
             return &trimmed[p.len()..];
@@ -183,12 +380,7 @@ pub fn format_relative_time(ts_ms: Option<f64>) -> String {
 }
 
 /// 按真实像素宽度精准截断单行文字并补省略号，杜绝溢出与右栏时间相撞。
-fn truncate_to_width(
-    painter: &egui::Painter,
-    text: &str,
-    font: &FontId,
-    max_width: f32,
-) -> String {
+fn truncate_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) -> String {
     if max_width <= 24.0 || text.is_empty() {
         return String::new();
     }
@@ -252,11 +444,52 @@ pub fn render_left_rail(
         ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
     );
     let mut actions = Vec::new();
+    rail_state.ensure_workspaces_loaded();
+    if let Some(receiver) = rail_state.ws_pick_rx.clone() {
+        if let Ok(lock) = receiver.lock() {
+            if let Ok(result) = lock.try_recv() {
+                drop(lock);
+                rail_state.ws_pick_rx = None;
+                if let Some(path) = result {
+                    if let Some(workspace_id) = rail_state.add_workspace_from_path(path) {
+                        if let Some(session_id) = selected_session_id {
+                            rail_state
+                                .session_workspace
+                                .insert(session_id.to_string(), workspace_id);
+                            rail_state.temp_confirmed_sessions.remove(session_id);
+                            rail_state.save_workspaces();
+                        } else {
+                            rail_state.draft_workspace_choice = Some(Some(workspace_id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((workspace_id, previous_ids)) = rail_state.pending_assign_ws.clone() {
+        let mut assigned = false;
+        for session in sessions {
+            if !previous_ids.contains(&session.id) {
+                rail_state
+                    .session_workspace
+                    .insert(session.id.clone(), workspace_id.clone());
+                assigned = true;
+            }
+        }
+        if assigned {
+            rail_state.pending_assign_ws = None;
+            rail_state.save_workspaces();
+        }
+    }
 
     // 1. 顶部新建会话 CTA + 归档切换 + 刷新
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        let new_lbl = if create_busy { "创建中..." } else { "+ 新会话" };
+        let new_lbl = if create_busy {
+            "创建中..."
+        } else {
+            "+ 新会话"
+        };
         let new_font = FontId::new(type_scale::CAPTION, crate::theme::font_family_bold());
         let new_fg = if cur_theme == ThemeId::ObsidianPrism || is_editorial {
             tp.accent_primary
@@ -289,6 +522,11 @@ pub fn render_left_rail(
             ui.painter().galley(tpos, galley, new_fg);
         }
         if btn_resp.clicked() && !create_busy {
+            rail_state.pending_draft_ws = rail_state
+                .active_workspace_id
+                .clone()
+                .map(Some)
+                .or_else(|| rail_state.active_temp_workspace.then_some(None));
             actions.push(LeftRailAction::CreateSession);
         }
 
@@ -325,55 +563,88 @@ pub fn render_left_rail(
     });
     ui.add_space(6.0);
 
-    // 2. 轻量搜索框
-    let search_slot = ui.painter().add(Shape::Noop);
-    let search_inner = Frame::NONE
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.add_sized(
-                vec2((ui.available_width() - 2.0).max(100.0), 20.0),
-                TextEdit::singleline(session_filter)
-                    .hint_text("搜索对话标题或 ID...")
-                    .frame(false),
-            );
+    // 2. 工作区控制条，搜索与排序按需展开
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("工作区")
+                .size(type_scale::CAPTION)
+                .color(tp.text_muted),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if action_pill_button(ui, None, "添加", tp.accent_primary, false, elapsed)
+                .on_hover_text("添加本地文件夹作为工作区")
+                .clicked()
+            {
+                rail_state.trigger_folder_picker();
+            }
+            if action_pill_button(ui, None, "排序", tp.text_secondary, rail_state.show_sort_bar, elapsed)
+                .on_hover_text("排序")
+                .clicked()
+            {
+                rail_state.show_sort_bar = !rail_state.show_sort_bar;
+            }
+            if action_pill_button(ui, Some(IconKind::SearchEcho), "搜索", tp.text_secondary, rail_state.show_search_bar, elapsed)
+                .on_hover_text("搜索")
+                .clicked()
+            {
+                rail_state.show_search_bar = !rail_state.show_search_bar;
+            }
         });
-    let mut search_st = SdfSurfaceStyle::from_theme(
-        &tp,
-        Some(if tp.use_chamfer {
-            0.0
-        } else if is_editorial {
-            4.0
-        } else {
-            9.0
-        }),
-        Some(palette::with_alpha(
-            tp.bg_input,
-            if tp.is_light { 236 } else { 196 },
-        )),
-        None,
-        None,
-        false,
-        None,
-    );
-    search_st.shadow_blur = 0.0;
-    search_st.shadow_color = Color32::TRANSPARENT;
-    search_st.blur_layer = BlurSourceLayer::None;
-    soul_gfx::paint_sdf_surface_into_slot(
-        ui.painter(),
-        search_slot,
-        search_inner.response.rect,
-        &search_st,
-    );
-    ui.add_space(6.0);
+    });
+    if rail_state.show_search_bar || !session_filter.is_empty() {
+        let search_slot = ui.painter().add(Shape::Noop);
+        let search_inner = Frame::NONE
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add_sized(
+                    vec2((ui.available_width() - 2.0).max(100.0), 20.0),
+                    TextEdit::singleline(session_filter)
+                        .hint_text("搜索对话标题或 ID...")
+                        .frame(false),
+                );
+            });
+        let mut search_st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer {
+                0.0
+            } else if is_editorial {
+                4.0
+            } else {
+                9.0
+            }),
+            Some(palette::with_alpha(
+                tp.bg_input,
+                if tp.is_light { 236 } else { 196 },
+            )),
+            None,
+            None,
+            false,
+            None,
+        );
+        search_st.shadow_blur = 0.0;
+        search_st.shadow_color = Color32::TRANSPARENT;
+        search_st.blur_layer = BlurSourceLayer::None;
+        soul_gfx::paint_sdf_surface_into_slot(
+            ui.painter(),
+            search_slot,
+            search_inner.response.rect,
+            &search_st,
+        );
+        ui.add_space(4.0);
+    }
 
     // 3. 精简排序条（默认原生视图无需冗余「仅 v4」按钮）
-    if !show_archived {
+    if !show_archived && rail_state.show_sort_bar {
         if *session_sort == SessionSortMode::V4Only {
             *session_sort = SessionSortMode::ByTime;
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (mode, lbl) in [(SessionSortMode::ByTime, "最近"), (SessionSortMode::ByTitle, "标题")] {
+            for (mode, lbl) in [
+                (SessionSortMode::ByTime, "最近"),
+                (SessionSortMode::ByTitle, "标题"),
+            ] {
                 let active = *session_sort == mode;
                 if interactive_chip(ui, &tp, lbl, active, tp.accent_secondary).clicked() {
                     *session_sort = mode;
@@ -389,7 +660,7 @@ pub fn render_left_rail(
             });
         });
         ui.add_space(5.0);
-    } else {
+    } else if show_archived {
         ui.horizontal(|ui| {
             semantic_badge(
                 ui,
@@ -418,7 +689,9 @@ pub fn render_left_rail(
         }
         let title = rail.effective_title(s).to_lowercase();
         let tag = s.resolved_source_tag().unwrap_or("").to_lowercase();
-        title.contains(&q) || s.id.to_lowercase().contains(&q) || (!tag.is_empty() && tag.contains(&q))
+        title.contains(&q)
+            || s.id.to_lowercase().contains(&q)
+            || (!tag.is_empty() && tag.contains(&q))
     };
 
     let sort_vec = |vec: &mut Vec<&SessionMeta>, rail: &LeftRailUiState| {
@@ -434,9 +707,7 @@ pub fn render_left_rail(
                 return sb.cmp(&sa);
             }
             match *session_sort {
-                SessionSortMode::ByTitle => rail
-                    .effective_title(a)
-                    .cmp(&rail.effective_title(b)),
+                SessionSortMode::ByTitle => rail.effective_title(a).cmp(&rail.effective_title(b)),
                 SessionSortMode::ByTime | SessionSortMode::V4Only => {
                     let ta = a.activity_ts_ms().unwrap_or(0.0);
                     let tb = b.activity_ts_ms().unwrap_or(0.0);
@@ -496,8 +767,10 @@ pub fn render_left_rail(
 
             let all_native: Vec<&SessionMeta> =
                 sessions.iter().filter(|s| s.resolved_is_native()).collect();
-            let all_external: Vec<&SessionMeta> =
-                sessions.iter().filter(|s| !s.resolved_is_native()).collect();
+            let all_external: Vec<&SessionMeta> = sessions
+                .iter()
+                .filter(|s| !s.resolved_is_native())
+                .collect();
 
             let mut native_vis: Vec<&SessionMeta> = all_native
                 .iter()
@@ -521,35 +794,86 @@ pub fn render_left_rail(
                 return;
             }
 
-            // ── A. 默认原生对话区 ──
-            if native_vis.is_empty() {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(if q.is_empty() {
-                        "暂无原生对话，点击「+ 新会话」开启"
-                    } else {
-                        "原生对话中无匹配项"
+            // ── A. 工作区会话树。外部平台区仍由下方原有抽屉管理。 ──
+            let live_workspace_ids: HashSet<String> =
+                rail_state.workspaces.iter().map(|w| w.id.clone()).collect();
+            let temp_sessions: Vec<&SessionMeta> = native_vis
+                .iter()
+                .copied()
+                .filter(|s| {
+                    rail_state
+                        .session_workspace
+                        .get(&s.id)
+                        .is_none_or(|id| !live_workspace_ids.contains(id))
+                })
+                .collect();
+            let mut remove_workspace: Option<usize> = None;
+            let mut workspace_state_dirty = false;
+            let workspaces_snapshot = rail_state.workspaces.clone();
+            for (index, workspace) in workspaces_snapshot.iter().enumerate() {
+                let workspace_id = workspace.id.clone();
+                let workspace_name = workspace.name.clone();
+                let is_active =
+                    rail_state.active_workspace_id.as_deref() == Some(workspace_id.as_str());
+                ui.horizontal(|ui| {
+                    let arrow = if workspace.expanded { "v" } else { ">" };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{arrow}  {}", workspace.name))
+                                    .size(type_scale::CAPTION)
+                                    .color(if is_active {
+                                        tp.accent_primary
+                                    } else {
+                                        tp.text_primary
+                                    }),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(workspace.path.as_deref().unwrap_or("工作区"))
+                        .clicked()
+                    {
+                        rail_state.workspaces[index].expanded = !workspace.expanded;
+                        rail_state.active_workspace_id = Some(workspace_id.clone());
+                        rail_state.active_temp_workspace = false;
+                        workspace_state_dirty = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_pill_button(ui, Some(IconKind::Close), "移除", tp.semantic_warn, false, elapsed)
+                            .on_hover_text("移除工作区，会话移回临时会话")
+                            .clicked()
+                        {
+                            remove_workspace = Some(index);
+                        }
+                        if action_pill_button(ui, None, "新建", tp.accent_primary, false, elapsed)
+                            .on_hover_text(format!("在「{workspace_name}」中新建会话"))
+                            .clicked()
+                            && !create_busy
+                        {
+                            rail_state.active_workspace_id = Some(workspace_id.clone());
+                            rail_state.active_temp_workspace = false;
+                            rail_state.workspaces[index].expanded = true;
+                            rail_state.pending_draft_ws = Some(Some(workspace_id.clone()));
+                            actions.push(LeftRailAction::CreateSession);
+                            workspace_state_dirty = true;
+                        }
+                    });
+                });
+                let workspace_sessions: Vec<&SessionMeta> = native_vis
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        rail_state.session_workspace.get(&s.id).map(String::as_str)
+                            == Some(workspace_id.as_str())
                     })
-                    .size(type_scale::CAPTION)
-                    .color(tp.text_muted),
-                );
-                ui.add_space(6.0);
-            } else {
-                let pinned_native: Vec<&SessionMeta> = native_vis
-                    .iter()
-                    .copied()
-                    .filter(|m| rail_state.is_pinned(m))
                     .collect();
-                let regular_native: Vec<&SessionMeta> = native_vis
-                    .iter()
-                    .copied()
-                    .filter(|m| !rail_state.is_pinned(m))
-                    .collect();
-
-                if !pinned_native.is_empty() {
-                    ui.label(mono_meta("置顶", type_scale::MICRO, tp.accent_highlight));
-                    ui.add_space(2.0);
-                    for meta in &pinned_native {
+                if workspace.expanded || !q.is_empty() {
+                    let limit = if workspace.show_all || !q.is_empty() {
+                        workspace_sessions.len()
+                    } else {
+                        5.min(workspace_sessions.len())
+                    };
+                    for meta in workspace_sessions.iter().take(limit) {
                         render_session_row(
                             ui,
                             meta,
@@ -565,19 +889,56 @@ pub fn render_left_rail(
                             &mut actions,
                         );
                     }
-                    if !regular_native.is_empty() {
-                        ui.add_space(5.0);
-                        ui.label(mono_meta("最近", type_scale::MICRO, tp.text_muted));
-                        ui.add_space(2.0);
+                    if q.is_empty() && workspace_sessions.len() > 5 {
+                        let label = if workspace.show_all {
+                            "收起会话列表".to_string()
+                        } else {
+                            format!("展开其余 {} 个会话", workspace_sessions.len() - 5)
+                        };
+                        if render_expand_more_button(ui, &tp, &label) {
+                            rail_state.workspaces[index].show_all = !workspace.show_all;
+                            workspace_state_dirty = true;
+                        }
                     }
                 }
+                ui.add_space(3.0);
+            }
 
-                let show_limit = if rail_state.native_expanded || !q.is_empty() {
-                    regular_native.len()
+            ui.horizontal(|ui| {
+                let arrow = if rail_state.temp_expanded {
+                    "v"
                 } else {
-                    DEFAULT_VISIBLE_LIMIT.min(regular_native.len())
+                    ">"
                 };
-                for meta in &regular_native[..show_limit] {
+                let active = rail_state.active_temp_workspace;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{arrow}  临时会话 ({})", temp_sessions.len()))
+                                .size(type_scale::CAPTION)
+                                .color(if active {
+                                    tp.accent_primary
+                                } else {
+                                    tp.text_secondary
+                                }),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    rail_state.temp_expanded = !rail_state.temp_expanded;
+                    rail_state.active_workspace_id = None;
+                    rail_state.active_temp_workspace = true;
+                    workspace_state_dirty = true;
+                }
+            });
+            if rail_state.temp_expanded || !q.is_empty() {
+                let limit = if rail_state.native_expanded || !q.is_empty() {
+                    temp_sessions.len()
+                } else {
+                    5.min(temp_sessions.len())
+                };
+                for meta in temp_sessions.iter().take(limit) {
                     render_session_row(
                         ui,
                         meta,
@@ -593,18 +954,31 @@ pub fn render_left_rail(
                         &mut actions,
                     );
                 }
-
-                if q.is_empty() && regular_native.len() > DEFAULT_VISIBLE_LIMIT {
-                    let hidden = regular_native.len() - DEFAULT_VISIBLE_LIMIT;
-                    let more_lbl = if rail_state.native_expanded {
-                        "收起更早对话".to_string()
+                if q.is_empty() && temp_sessions.len() > 5 {
+                    let label = if rail_state.native_expanded {
+                        "收起临时会话".to_string()
                     } else {
-                        format!("展开更多 ({hidden})")
+                        format!("展开其余 {} 个会话", temp_sessions.len() - 5)
                     };
-                    if render_expand_more_button(ui, &tp, &more_lbl) {
+                    if render_expand_more_button(ui, &tp, &label) {
                         rail_state.native_expanded = !rail_state.native_expanded;
+                        workspace_state_dirty = true;
                     }
                 }
+            }
+            if let Some(index) = remove_workspace {
+                let removed = rail_state.workspaces.remove(index);
+                rail_state
+                    .session_workspace
+                    .retain(|_, workspace_id| workspace_id != &removed.id);
+                if rail_state.active_workspace_id.as_deref() == Some(removed.id.as_str()) {
+                    rail_state.active_workspace_id = None;
+                    rail_state.active_temp_workspace = false;
+                }
+                workspace_state_dirty = true;
+            }
+            if workspace_state_dirty {
+                rail_state.save_workspaces();
             }
 
             // ── B. 外部平台会话单击折叠抽屉（默认收起） ──
@@ -717,7 +1091,8 @@ pub fn render_left_rail(
                     };
 
                     if !show_archived {
-                        if menu_btn(if is_p { "取消置顶" } else { "置顶会话" }, tp.text_primary) {
+                        if menu_btn(if is_p { "取消置顶" } else { "置顶会话" }, tp.text_primary)
+                        {
                             let next_pin = !is_p;
                             if next_pin {
                                 rail_state.pinned_ids.insert(mid.clone());
@@ -730,8 +1105,10 @@ pub fn render_left_rail(
                             });
                             close_menu = true;
                         }
-                        if menu_btn(if is_s { "取消星标" } else { "加入星标" }, tp.accent_highlight)
-                        {
+                        if menu_btn(
+                            if is_s { "取消星标" } else { "加入星标" },
+                            tp.accent_highlight,
+                        ) {
                             rail_state.toggle_star(&mid);
                             close_menu = true;
                         }
@@ -741,6 +1118,31 @@ pub fn render_left_rail(
                                 .unwrap_or_default();
                             rail_state.renaming_id = Some(mid.clone());
                             rail_state.rename_draft = cur;
+                            close_menu = true;
+                        }
+                        let workspace_choices: Vec<(String, String)> = rail_state
+                            .workspaces
+                            .iter()
+                            .map(|workspace| (workspace.id.clone(), workspace.name.clone()))
+                            .collect();
+                        for (workspace_id, workspace_name) in workspace_choices {
+                            if menu_btn(&format!("归入: {workspace_name}"), tp.accent_primary) {
+                                rail_state
+                                    .session_workspace
+                                    .insert(mid.clone(), workspace_id);
+                                rail_state.temp_confirmed_sessions.remove(&mid);
+                                rail_state.save_workspaces();
+                                close_menu = true;
+                            }
+                        }
+                        if rail_state.session_workspace.contains_key(&mid)
+                            && menu_btn("移回临时会话", tp.text_secondary)
+                        {
+                            rail_state
+                                .session_workspace
+                                .insert(mid.clone(), TEMP_WORKSPACE_SENTINEL.to_string());
+                            rail_state.temp_confirmed_sessions.insert(mid.clone());
+                            rail_state.save_workspaces();
                             close_menu = true;
                         }
                         if menu_btn("归档会话", tp.semantic_warn) {
@@ -881,8 +1283,13 @@ fn render_external_drawer_toggle(
         // 左侧纯矢量地球网格图标（零豆腐块）
         let ic = pos2(rect.left() + 14.0, rect.center().y);
         let ir = 5.0_f32;
-        let icon_col = if open { tp.accent_secondary } else { tp.text_muted };
-        ui.painter().circle_stroke(ic, ir, Stroke::new(1.05_f32, icon_col));
+        let icon_col = if open {
+            tp.accent_secondary
+        } else {
+            tp.text_muted
+        };
+        ui.painter()
+            .circle_stroke(ic, ir, Stroke::new(1.05_f32, icon_col));
         ui.painter().line_segment(
             [pos2(ic.x - ir, ic.y), pos2(ic.x + ir, ic.y)],
             Stroke::new(0.85_f32, icon_col),
@@ -957,7 +1364,9 @@ fn render_session_row(
                 if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     let clean = rail_state.rename_draft.trim().to_string();
                     if !clean.is_empty() {
-                        rail_state.custom_titles.insert(meta.id.clone(), clean.clone());
+                        rail_state
+                            .custom_titles
+                            .insert(meta.id.clone(), clean.clone());
                         actions.push(LeftRailAction::RenameSession {
                             id: meta.id.clone(),
                             title: clean,
@@ -1184,7 +1593,10 @@ fn render_session_row(
     let tip = if is_streaming_bg {
         format!("{title}\n来源: {src_desc} · 运行中\nID: {}", meta.id)
     } else if !rel_time.is_empty() {
-        format!("{title}\n来源: {src_desc} · 更新: {rel_time}\nID: {}", meta.id)
+        format!(
+            "{title}\n来源: {src_desc} · 更新: {rel_time}\nID: {}",
+            meta.id
+        )
     } else {
         format!("{title}\n来源: {src_desc}\nID: {}", meta.id)
     };

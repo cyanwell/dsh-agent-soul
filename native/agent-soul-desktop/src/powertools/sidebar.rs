@@ -873,12 +873,8 @@ impl OverviewSidebar {
                 self.peek_until = now + 0.35;
             }
             let want = now < self.peek_until;
-            let fade = crate::ui_motion::animate_bool(
-                ctx,
-                Id::new("pt_overview_peek_fade"),
-                want,
-                0.15,
-            );
+            let fade =
+                crate::ui_motion::animate_bool(ctx, Id::new("pt_overview_peek_fade"), want, 0.15);
             if want {
                 ctx.request_repaint_after(Duration::from_secs_f64(
                     (self.peek_until - now).clamp(0.02, 0.4),
@@ -1143,7 +1139,11 @@ impl OverviewSidebar {
         let pin_rect = more_rect.translate(vec2(-24.0, 0.0));
 
         let pin_rot = if crate::theme::active_motion_mode() == crate::theme::MotionMode::Off {
-            if self.pinned { 0.0 } else { 35.0 }
+            if self.pinned {
+                0.0
+            } else {
+                35.0
+            }
         } else {
             ui.ctx().animate_value_with_time(
                 Id::new("pt_overview_pin_rot"),
@@ -1283,12 +1283,8 @@ impl OverviewSidebar {
                 vec2(w - 8.0, 32.0),
             );
             let resp = ui.interact(r, Id::new(("pt_overview_nav", i)), Sense::click());
-            let hov = crate::ui_motion::animate_bool(
-                ui.ctx(),
-                resp.id.with("hov"),
-                resp.hovered(),
-                0.12,
-            );
+            let hov =
+                crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1348,12 +1344,7 @@ impl OverviewSidebar {
             resp.hovered() || resp.has_focus(),
             0.15,
         );
-        let rot = crate::ui_motion::animate_bool(
-            ui.ctx(),
-            resp.id.with("rot"),
-            expanded,
-            0.15,
-        );
+        let rot = crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("rot"), expanded, 0.15);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }

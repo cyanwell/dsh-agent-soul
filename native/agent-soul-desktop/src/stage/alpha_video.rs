@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use super::gl_common::{
     build_stage_ortho_mvp, compile_gl_program, estimate_yuv420p_vram_bytes, f32_slice_as_bytes,
-    glow, read_file_no_symlink, u32_slice_as_bytes, upload_r8_plane_texture, verify_path_no_symlink,
-    GlInitCleanupGuard, StageGlStateGuard, StageGlViewport,
+    glow, read_file_no_symlink, u32_slice_as_bytes, upload_r8_plane_texture,
+    verify_path_no_symlink, GlInitCleanupGuard, StageGlStateGuard, StageGlViewport,
 };
 use super::micro_motion::MicroMotionActor;
 use super::{
@@ -611,7 +611,10 @@ struct GlYuvSlot {
 }
 
 impl GlYuvSlot {
-    unsafe fn new(gl: &glow::Context, cleanup: &mut GlInitCleanupGuard<'_>) -> Result<Self, String> {
+    unsafe fn new(
+        gl: &glow::Context,
+        cleanup: &mut GlInitCleanupGuard<'_>,
+    ) -> Result<Self, String> {
         unsafe {
             let tex_y = gl
                 .create_texture()
@@ -852,7 +855,8 @@ impl AlphaVideoGlRenderer {
                 pan_px[0] + job.sway_offset_px[0],
                 pan_px[1] + job.sway_offset_px[1],
             ];
-            let mvp = build_stage_ortho_mvp(cw, ch, vp.width as f32, vp.height as f32, eff_pan, zoom);
+            let mvp =
+                build_stage_ortho_mvp(cw, ch, vp.width as f32, vp.height as f32, eff_pan, zoom);
 
             let quad_verts: [f32; 16] = [
                 0.0, 0.0, 0.0, 0.0, // top-left
@@ -867,14 +871,8 @@ impl AlphaVideoGlRenderer {
             gl.uniform_1_i32(self.uniforms.tex_u.as_ref(), 1);
             gl.uniform_1_i32(self.uniforms.tex_v.as_ref(), 2);
             gl.uniform_1_f32(self.uniforms.logical_width.as_ref(), cw);
-            gl.uniform_1_f32(
-                self.uniforms.guard_band.as_ref(),
-                job.guard_band_px as f32,
-            );
-            gl.uniform_1_i32(
-                self.uniforms.full_range.as_ref(),
-                i32::from(job.full_range),
-            );
+            gl.uniform_1_f32(self.uniforms.guard_band.as_ref(), job.guard_band_px as f32);
+            gl.uniform_1_i32(self.uniforms.full_range.as_ref(), i32::from(job.full_range));
             gl.uniform_3_f32_slice(
                 self.uniforms.ambient_multiply.as_ref(),
                 &job.ambient.multiply,
@@ -1047,10 +1045,7 @@ impl AlphaVideoActor {
         }
         if file_name == "avloop.json" || file_name == "stage_loop.json" {
             let dir = path.parent().unwrap_or_else(|| Path::new("."));
-            let fallback_id = dir
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("avloop");
+            let fallback_id = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("avloop");
             let raw = read_file_no_symlink(path, MAX_AVLOOP_MANIFEST_BYTES)?;
             let manifest = parse_avloop_manifest_compat(&raw, fallback_id)
                 .map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
@@ -1096,7 +1091,10 @@ impl AlphaVideoActor {
     }
 
     /// 从目录与清单构建演员（若无 `ffmpeg` 自动启用 `poster.png` 呼吸微动回退，绝不失败崩溃）。
-    pub fn from_manifest_in_dir(base_dir: &Path, mut manifest: AvLoopManifest) -> Result<Self, String> {
+    pub fn from_manifest_in_dir(
+        base_dir: &Path,
+        mut manifest: AvLoopManifest,
+    ) -> Result<Self, String> {
         let _ = verify_path_no_symlink(base_dir)?;
         let mut poster_actor = None;
         if let Some(poster_rel) = manifest.poster_image.clone() {
@@ -1180,7 +1178,11 @@ impl AlphaVideoActor {
     }
 
     /// 向待切换槽注入一个可控的 `Yuv420TripleRing`（供离线测试验证 First-Frame Barrier 250ms 交叉淡入）。
-    pub fn inject_mock_clip_ring(&mut self, clip_id: impl Into<String>, ring: Arc<Yuv420TripleRing>) {
+    pub fn inject_mock_clip_ring(
+        &mut self,
+        clip_id: impl Into<String>,
+        ring: Arc<Yuv420TripleRing>,
+    ) {
         let cid = clip_id.into();
         let (pw, ph) = ring.packed_dims();
         self.pending_stream = Some(ActiveStreamSlot {
@@ -1407,9 +1409,14 @@ impl StageActor for AlphaVideoActor {
         self.gaze_smooth[0] += (input.gaze_xy[0].clamp(-1.0, 1.0) - self.gaze_smooth[0]) * k;
         self.gaze_smooth[1] += (input.gaze_xy[1].clamp(-1.0, 1.0) - self.gaze_smooth[1]) * k;
 
-        if self.auto_state_switching && self.ffmpeg_bin.is_some() && self.crossfade_elapsed.is_none()
+        if self.auto_state_switching
+            && self.ffmpeg_bin.is_some()
+            && self.crossfade_elapsed.is_none()
         {
-            if let Some(desired) = self.select_desired_clip_for_input(input).map(str::to_string) {
+            if let Some(desired) = self
+                .select_desired_clip_for_input(input)
+                .map(str::to_string)
+            {
                 let _ = self.try_open_clip_into_pending(&desired);
             }
         }
@@ -1565,9 +1572,8 @@ impl StageActor for AlphaVideoActor {
                                     pan_logical[0] * info.pixels_per_point,
                                     pan_logical[1] * info.pixels_per_point,
                                 ];
-                                match unsafe {
-                                    renderer.render_job(gl, &job, gl_vp, pan_px, zoom)
-                                } {
+                                match unsafe { renderer.render_job(gl, &job, gl_vp, pan_px, zoom) }
+                                {
                                     Ok(vram) => vram_arc.store(vram, Ordering::Release),
                                     Err(err) => {
                                         if let Ok(mut slot) = err_arc.lock() {
@@ -1615,10 +1621,7 @@ impl StageActor for AlphaVideoActor {
     fn take_gl_cleanup(&mut self) -> Option<Box<dyn FnOnce(&glow::Context) + Send + 'static>> {
         self.primary_stream = None;
         self.pending_stream = None;
-        let poster_cleanup = self
-            .poster_actor
-            .as_mut()
-            .and_then(|p| p.take_gl_cleanup());
+        let poster_cleanup = self.poster_actor.as_mut().and_then(|p| p.take_gl_cleanup());
         let video_renderer = self.gl_renderer.lock().ok().and_then(|mut g| g.take());
         if poster_cleanup.is_none() && video_renderer.is_none() {
             return None;
@@ -1648,7 +1651,10 @@ impl StageActor for AlphaVideoActor {
 }
 
 /// 双向兼容解析 `avloop.json` (`snake_case`) 与 Creative Studio v4.3 `stage_loop.json` (`camelCase`)。
-pub fn parse_avloop_manifest_compat(raw: &[u8], fallback_id: &str) -> Result<AvLoopManifest, String> {
+pub fn parse_avloop_manifest_compat(
+    raw: &[u8],
+    fallback_id: &str,
+) -> Result<AvLoopManifest, String> {
     if let Ok(m) = serde_json::from_slice::<AvLoopManifest>(raw) {
         return Ok(m);
     }
@@ -1789,7 +1795,10 @@ mod tests {
         // 2. TV-Range 峰值白前景 (Y=235, Cb=128, Cr=128, Alpha_Y=235) -> 纯白不透明 [1.0, 1.0, 1.0, 1.0]
         let white = decode_bt709_packed_pixel_cpu(235, 128, 128, 235, false);
         for ch in white {
-            assert!((ch - 1.0).abs() < 1e-4, "expected pure opaque white, got {white:?}");
+            assert!(
+                (ch - 1.0).abs() < 1e-4,
+                "expected pure opaque white, got {white:?}"
+            );
         }
 
         // 3. 半透明发丝 (Alpha_Y = 126 -> ~0.502) 线性无损保留预乘过渡
@@ -1821,7 +1830,9 @@ mod tests {
             assert_eq!(indices, [0, 1, 2]);
             drop(st);
 
-            let read_val = ring.read_latest_frame_with(|slot| (slot.seq, slot.y[0])).unwrap();
+            let read_val = ring
+                .read_latest_frame_with(|slot| (slot.seq, slot.y[0]))
+                .unwrap();
             assert_eq!(read_val, (seq, (16 + (seq % 200)) as u8));
         }
     }
@@ -1893,7 +1904,10 @@ mod tests {
         }
         match actor.playback_phase() {
             AlphaVideoPlaybackPhase::Crossfading { progress } => {
-                assert!((progress - 0.5).abs() < 0.02, "expected ~0.5 progress, got {progress}");
+                assert!(
+                    (progress - 0.5).abs() < 0.02,
+                    "expected ~0.5 progress, got {progress}"
+                );
             }
             other => panic!("expected Crossfading, got {other:?}"),
         }
@@ -1906,7 +1920,10 @@ mod tests {
             input.frame_id = 15 + step_idx;
             actor.step(&input);
         }
-        assert_eq!(actor.playback_phase(), AlphaVideoPlaybackPhase::StreamingActive);
+        assert_eq!(
+            actor.playback_phase(),
+            AlphaVideoPlaybackPhase::StreamingActive
+        );
         assert_eq!(actor.layer_opacities(), (0.0, 1.0, 0.0));
         assert_eq!(actor.active_clip_id(), Some("idle"));
 
@@ -1935,7 +1952,10 @@ mod tests {
             let (_, w_old, w_new) = actor.layer_opacities();
             assert!((w_old + w_new - 1.0).abs() < 1e-5);
         }
-        assert_eq!(actor.playback_phase(), AlphaVideoPlaybackPhase::StreamingActive);
+        assert_eq!(
+            actor.playback_phase(),
+            AlphaVideoPlaybackPhase::StreamingActive
+        );
         assert_eq!(actor.active_clip_id(), Some("talking"));
     }
 
@@ -1960,7 +1980,8 @@ mod tests {
             "encoder": "libx264"
         }"#
         .as_bytes();
-        let m = parse_avloop_manifest_compat(studio_json, "abyssal").expect("parse studio stage_loop.json");
+        let m = parse_avloop_manifest_compat(studio_json, "abyssal")
+            .expect("parse studio stage_loop.json");
         assert_eq!(m.logical_width, 768);
         assert_eq!(m.logical_height, 1024);
         assert_eq!(m.poster_image.as_deref(), Some("poster.png"));

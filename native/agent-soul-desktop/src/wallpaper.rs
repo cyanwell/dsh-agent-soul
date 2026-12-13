@@ -87,28 +87,28 @@ fn is_desktop_shell_class(cls: &str) -> bool {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{WallpaperMountState, is_desktop_shell_class, rect_covers_monitor};
+    use super::{is_desktop_shell_class, rect_covers_monitor, WallpaperMountState};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-        RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ScreenToClient,
+        GetMonitorInfoW, MonitorFromPoint, RedrawWindow, ScreenToClient, HMONITOR, MONITORINFO,
+        MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows_sys::Win32::UI::Shell::{
-        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE,
-        GetClassNameW, GetForegroundWindow, GetParent, GetSystemMetrics, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, IsHungAppWindow, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SMTO_ABORTIFHUNG,
-        SW_HIDE, SW_MAXIMIZE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-        SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_SIZE,
-        WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED,
-        WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
+        EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetParent,
+        GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, IsHungAppWindow, IsIconic,
+        IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW,
+        SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+        GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, HWND_NOTOPMOST, SMTO_ABORTIFHUNG, SM_CXSCREEN,
+        SM_CYSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_SHOW, WM_SIZE, WS_BORDER,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED, WS_DLGFRAME,
+        WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
         WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
         WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
@@ -314,10 +314,9 @@ mod win_impl {
             let child_flags = (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize;
 
             let ex_strip = (WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE) as isize;
-            let ex_add = (WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE
-                | WS_EX_TRANSPARENT
-                | WS_EX_NOPARENTNOTIFY) as isize;
+            let ex_add =
+                (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY)
+                    as isize;
 
             let apply_wallpaper_styles = || {
                 let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -433,22 +432,19 @@ mod win_impl {
                 return Ok(());
             }
 
-            let restore_parent = if saved_state.orig_parent != 0
-                && IsWindow(saved_state.orig_parent as HWND) != 0
-            {
-                saved_state.orig_parent as HWND
-            } else {
-                std::ptr::null_mut()
-            };
+            let restore_parent =
+                if saved_state.orig_parent != 0 && IsWindow(saved_state.orig_parent as HWND) != 0 {
+                    saved_state.orig_parent as HWND
+                } else {
+                    std::ptr::null_mut()
+                };
             SetParent(hwnd, restore_parent);
 
             let restored_style = (saved_state.orig_style & !((WS_CHILD | WS_DISABLED) as isize))
                 | (WS_VISIBLE as isize);
             let restored_ex = (saved_state.orig_ex_style
-                & !((WS_EX_TOOLWINDOW
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_NOPARENTNOTIFY) as isize))
+                & !((WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY)
+                    as isize))
                 | (WS_EX_APPWINDOW as isize);
 
             SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style);

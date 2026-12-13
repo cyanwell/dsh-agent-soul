@@ -78,11 +78,7 @@ impl Default for ReplyParseOptions<'static> {
 /// 判定是否为沉默标记。
 pub fn is_silence(text: &str) -> bool {
     let t = text.trim();
-    t.is_empty()
-        || t == SILENCE_MARK
-        || t == "［沉默］"
-        || t == "(沉默)"
-        || t == "（沉默）"
+    t.is_empty() || t == SILENCE_MARK || t == "［沉默］" || t == "(沉默)" || t == "（沉默）"
 }
 
 /// 剥离模型泄漏的思维链、内部摘要与 checkpoint 块（保护围栏代码块）。
@@ -385,13 +381,7 @@ pub fn parse_reply(raw: &str, opts: &ReplyParseOptions<'_>) -> ParsedReply {
         if part.is_empty() {
             continue;
         }
-        parse_bubble_tokens(
-            part,
-            opts,
-            &mut actions,
-            &mut has_poke,
-            &mut has_reply_ref,
-        );
+        parse_bubble_tokens(part, opts, &mut actions, &mut has_poke, &mut has_reply_ref);
     }
 
     let max_bubbles = match opts.kind {
@@ -600,10 +590,7 @@ pub fn split_paragraphs(text: &str) -> Vec<String> {
     if lines.len() <= 1 {
         return lines;
     }
-    let listy = lines
-        .iter()
-        .filter(|l| is_list_like_line(l))
-        .count();
+    let listy = lines.iter().filter(|l| is_list_like_line(l)).count();
     if listy >= lines.len().div_ceil(2) {
         return vec![t.to_string()];
     }

@@ -11,6 +11,9 @@
 //   5. P1-07 陪伴评估全服务端派生策略、身份域与时钟；P1-14 诚实 running 判定。
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { clampInt } from '../util/clamp-int.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import {
   PRESENCE_BRAND,
@@ -62,6 +65,29 @@ const SAFE_PROPOSAL_ID_RE = /^[a-zA-Z0-9._-]{4,64}$/;
 const OUTBOX_ALLOWED_ONEBOT_ACTIONS = new Set(ACT_ACTIONS);
 const OUTBOX_ALLOWED_MESSAGE_ACTIONS = new Set(['', 'send_message', 'send_group_msg', 'send_private_msg']);
 const FORBIDDEN_QUERY_AUTH_KEYS = new Set(['token', 'access_token', 'auth_token', 'soul_token', 'api_key', 'apikey']);
+const REJECTED_OUTBOX_FILE = 'outbox-rejected.jsonl';
+
+function persistRejectedOutbox(dataDir, event) {
+  if (!dataDir) return false;
+  const dir = path.join(dataDir, 'presence');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, REJECTED_OUTBOX_FILE);
+  fs.appendFileSync(file, JSON.stringify(event) + '\n', { mode: 0o600 });
+  try { fs.chmodSync(file, 0o600); } catch {}
+  return true;
+}
+
+function readRejectedOutbox(dataDir, limit = 50) {
+  if (!dataDir) return [];
+  const file = path.join(dataDir, 'presence', REJECTED_OUTBOX_FILE);
+  try {
+    return fs.readFileSync(file, 'utf8').split(/\r?\n/u).filter(Boolean).slice(-limit).reverse()
+      .map((line) => JSON.parse(line));
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw new Error('拒收审计账本损坏');
+  }
+}
 
 function getHeaderValue(req, name) {
   const headers = (req && req.headers) || {};
@@ -737,6 +763,7 @@ export async function handlePresenceApi(
 
       let result;
       const leasePayload = { ...body };
+      if (p.endsWith('/acquire')) leasePayload.recoverMismatchedHandle = true;
       if (body.transportConnected === undefined && body.transport_connected !== undefined) {
         leasePayload.transportConnected = Boolean(body.transport_connected);
       } else if (body.transportConnected !== undefined) {
@@ -756,7 +783,7 @@ export async function handlePresenceApi(
         sendSafeJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
         return true;
       }
-      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
+      const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
       const channelId = String(url.searchParams.get('channelId') || '').trim();
       const domain = String(url.searchParams.get('domain') || '').trim();
       const reader = persistentStore || eventStore;
@@ -1049,12 +1076,13 @@ export async function handlePresenceApi(
         sendSafeJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
         return true;
       }
-      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
+      const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
       const state = String(url.searchParams.get('state') || '').trim();
+      const includeRejected = url.searchParams.get('includeRejected') === '1';
       const out = bridge && typeof bridge.listOutboxRecords === 'function'
         ? bridge.listOutboxRecords({ limit, state })
         : { total: 0, counts: { queued: 0, sent: 0, unconfirmed: 0, failed: 0 }, items: [] };
-      sendSafeJson(res, 200, { ok: true, ...out });
+      sendSafeJson(res, 200, { ok: true, ...out, ...(includeRejected ? { rejected: readRejectedOutbox(dataDir, limit) } : {}) });
       return true;
     }
 
@@ -1089,6 +1117,23 @@ export async function handlePresenceApi(
         sendSafeJson(res, 400, { ok: false, code: 'INVALID_CHANNEL_ID', error: '出站通道标识不合法' });
         return true;
       }
+      const auditReject = (code, statusCode, expected = {}) => {
+        const requestId = String(body.requestId || getHeaderValue(req, 'x-request-id') || '').slice(0, 96);
+        const current = leaseManager && typeof leaseManager.listLeases === 'function'
+          ? leaseManager.listLeases().find((lease) => lease.channelId === channelId) : null;
+        const instance = String(current?.instanceId || '').trim();
+        persistRejectedOutbox(dataDir, {
+          eventId: crypto.randomUUID(), at: new Date(now()).toISOString(), channelId,
+          runtime: String(body.runtime || '').slice(0, 64),
+          instanceIdPrefix: body.instanceId ? crypto.createHash('sha256').update(String(body.instanceId)).digest('hex').slice(0, 12) : null,
+          leaseEpoch: Number.isSafeInteger(Number(body.leaseEpoch)) ? Number(body.leaseEpoch) : null,
+          code, statusCode, requestId,
+          ...(code === 'LEASE_OWNERSHIP_MISMATCH' ? {
+            expectedEpoch: Number.isSafeInteger(Number(expected.expectedEpoch)) ? Number(expected.expectedEpoch) : null,
+            expectedInstancePrefix: instance ? crypto.createHash('sha256').update(instance).digest('hex').slice(0, 12) : null,
+          } : {}),
+        });
+      };
 
       // 校验规范配置总开关与目标通道已启用
       const loaded = loadPresenceConfig({ dataDir });
@@ -1097,11 +1142,13 @@ export async function handlePresenceApi(
         return true;
       }
       if (!loaded.config || loaded.config.enabled !== true) {
+        auditReject('PRESENCE_DISABLED', 403);
         sendSafeJson(res, 403, { ok: false, code: 'PRESENCE_DISABLED', error: '灵犀总开关未开启，禁止出站投递' });
         return true;
       }
       const chCfg = loaded.config.channels && loaded.config.channels[channelId];
       if (!chCfg || chCfg.enabled !== true) {
+        auditReject('CHANNEL_DISABLED', 403);
         sendSafeJson(res, 403, { ok: false, code: 'CHANNEL_DISABLED', error: '目标出站通道未配置或未启用' });
         return true;
       }
@@ -1111,10 +1158,12 @@ export async function handlePresenceApi(
       const action = String(body.action || '').trim();
       if (kind === 'onebot_action') {
         if (!OUTBOX_ALLOWED_ONEBOT_ACTIONS.has(action)) {
+          auditReject('OUTBOX_ACTION_NOT_ALLOWED', 403);
           sendSafeJson(res, 403, { ok: false, code: 'OUTBOX_ACTION_NOT_ALLOWED', error: '请求的 OneBot 动作不在 Core Outbox 白名单中' });
           return true;
         }
       } else if (!OUTBOX_ALLOWED_MESSAGE_ACTIONS.has(action)) {
+        auditReject('OUTBOX_ACTION_NOT_ALLOWED', 403);
         sendSafeJson(res, 403, { ok: false, code: 'OUTBOX_ACTION_NOT_ALLOWED', error: '消息出站动作不合法' });
         return true;
       }
@@ -1125,6 +1174,7 @@ export async function handlePresenceApi(
       const instanceId = String(body.instanceId || '').trim();
       const leaseHandle = String(body.leaseHandle || body.leaseToken || '').trim();
       if (!runtime || !instanceId || !Number.isInteger(leaseEpoch) || leaseEpoch <= 0 || !leaseHandle) {
+        auditReject('CHANNEL_LEASE_REQUIRED', 403);
         sendSafeJson(res, 403, {
           ok: false,
           code: 'CHANNEL_LEASE_REQUIRED',
@@ -1140,10 +1190,17 @@ export async function handlePresenceApi(
         leaseHandle,
       });
       if (!leaseCheck.ok) {
+        auditReject(leaseCheck.code || 'CHANNEL_LEASE_CONFLICT', leaseCheck.statusCode || 409, {
+          expectedEpoch: leaseCheck.expectedEpoch,
+        });
         sendSafeJson(res, leaseCheck.statusCode || 409, {
           ok: false,
           code: leaseCheck.code || 'CHANNEL_LEASE_CONFLICT',
           error: leaseCheck.error || '通道租约校验失败，拒绝出站投递',
+          ...(leaseCheck.code === 'LEASE_OWNERSHIP_MISMATCH' ? {
+            expectedEpoch: leaseCheck.expectedEpoch ?? leaseCheck.activeLease?.leaseEpoch ?? null,
+            expectedInstancePrefix: leaseCheck.expectedInstancePrefix || null,
+          } : {}),
         });
         return true;
       }

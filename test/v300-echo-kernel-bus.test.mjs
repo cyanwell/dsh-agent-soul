@@ -124,7 +124,8 @@ test('1. 四路融合：POSIX 错误码+端口精准区分、跨表级联废止�
     assert.equal(rStale.results[0].kind, 'mo_ledger');
     assert.equal(rStale.results[0].rowId, env.newMoId);
     assert.equal(rStale.results[0].superseded, false);
-    assert.ok((rStale.channels.cascade?.cascadedWords || 0) >= 1, '应级联压制含旧值 0.75 的 echo_words 原文帧');
+    assert.ok((rStale.channels.cascade?.lexicalDiagnostics || 0) >= 1, '无精确来源锚点时应仅记录词面废止诊断');
+    assert.equal(rStale.channels.cascade?.cascadedWords || 0, 0, '词面相似不能直接连坐压制原文帧');
 
     // 1c. 2-Hop 实体桥接：问“赤道缓存池”内存上限 → 借 TinyLfuPool 跳到 256 MB 规格帧
     const rHop = await echoHybridSearch(env.db, '“赤道缓存池”允许占用的最大内存上限是多少 MB？', { limit: 5 });

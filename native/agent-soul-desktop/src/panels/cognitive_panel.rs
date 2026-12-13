@@ -115,9 +115,21 @@ fn pool_source_label_zh(source: &str) -> &'static str {
 }
 
 const INIT_PROFILE_PRESETS: [(&str, &str, &str); 3] = [
-    ("companion_balanced", "均衡陪伴", "日常与工作平衡响应，默认游戏勿扰"),
-    ("observe_48h", "静观观察 48h", "先记录节奏与偏好再低打扰轻触达"),
-    ("troubleshoot_only", "仅排障助手", "仅在编码排障与明确卡壳时温和提示"),
+    (
+        "companion_balanced",
+        "均衡陪伴",
+        "日常与工作平衡响应，默认游戏勿扰",
+    ),
+    (
+        "observe_48h",
+        "静观观察 48h",
+        "先记录节奏与偏好再低打扰轻触达",
+    ),
+    (
+        "troubleshoot_only",
+        "仅排障助手",
+        "仅在编码排障与明确卡壳时温和提示",
+    ),
 ];
 
 const EMOTION_BIAS_PRESETS: [(&str, &str); 5] = [
@@ -270,7 +282,14 @@ fn render_cognitive_sentinel_subtab(
         block_card(ui, &tp, Some(tp.semantic_err), |ui| {
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                paint_icon(ui.painter(), ir.center(), 14.0, IconKind::Error, tp.semantic_err, elapsed);
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    14.0,
+                    IconKind::Error,
+                    tp.semantic_err,
+                    elapsed,
+                );
                 ui.label(
                     RichText::new(format!("认知哨兵接口异常: {err}"))
                         .size(type_scale::CAPTION)
@@ -348,7 +367,11 @@ fn render_cognitive_sentinel_subtab(
     // HMM 5 态归一化概率分布条 + 活跃主题词胶囊
     block_card(ui, &tp, Some(st_col), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("HMM 5 态归一化概率分布", type_scale::CAPTION, tp.text_primary));
+            ui.label(bold_text(
+                "HMM 5 态归一化概率分布",
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
             ui.add_space(8.0);
             status_beacon(
                 ui,
@@ -427,7 +450,11 @@ fn render_cognitive_sentinel_subtab(
         if !topic_terms.is_empty() {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(bold_text("活跃主题词:", type_scale::MICRO, tp.text_secondary));
+                ui.label(bold_text(
+                    "活跃主题词:",
+                    type_scale::MICRO,
+                    tp.text_secondary,
+                ));
                 for term in topic_terms.iter().take(12) {
                     semantic_badge(ui, &tp, term, tp.accent_primary);
                 }
@@ -1043,7 +1070,10 @@ fn render_always_on_intent_subtab(
     let preset_sub = preset_label_zh(&state.always_on_intent.preset_label);
     let total_rules = state.always_on_intent.rules.len();
     let rules_val = if total_rules > 0 {
-        format!("{} / {} 条启用", state.always_on_intent.rules_count, total_rules)
+        format!(
+            "{} / {} 条启用",
+            state.always_on_intent.rules_count, total_rules
+        )
     } else {
         format!("{} 条活跃", state.always_on_intent.rules_count)
     };
@@ -1073,7 +1103,10 @@ fn render_always_on_intent_subtab(
     } else if state.always_on_intent.recent_emotions.is_empty() {
         "支持随时基于历史重校".to_string()
     } else {
-        format!("近期触发 {} 次情绪", state.always_on_intent.recent_emotions.len())
+        format!(
+            "近期触发 {} 次情绪",
+            state.always_on_intent.recent_emotions.len()
+        )
     };
 
     ui.columns(4, |cols| {
@@ -1129,12 +1162,7 @@ fn render_always_on_intent_subtab(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             let mut next_emotion_on = state.always_on_intent.emotion_enabled;
-            let sw = toggle_pill_switch(
-                ui,
-                &mut next_emotion_on,
-                "情绪引擎开关",
-                tp.semantic_ok,
-            );
+            let sw = toggle_pill_switch(ui, &mut next_emotion_on, "情绪引擎开关", tp.semantic_ok);
             if sw.clicked() && !state.always_on_intent.busy {
                 state.always_on_intent.emotion_enabled = next_emotion_on;
                 state.always_on_intent.busy = true;
@@ -1142,12 +1170,8 @@ fn render_always_on_intent_subtab(
             }
 
             let mut next_sensor_on = state.always_on_intent.sensor_enabled;
-            let sw_sensor = toggle_pill_switch(
-                ui,
-                &mut next_sensor_on,
-                "桌面传感器",
-                tp.accent_secondary,
-            );
+            let sw_sensor =
+                toggle_pill_switch(ui, &mut next_sensor_on, "桌面传感器", tp.accent_secondary);
             if sw_sensor.clicked() && !state.always_on_intent.busy {
                 state.always_on_intent.sensor_enabled = next_sensor_on;
                 state.always_on_intent.busy = true;
@@ -1681,7 +1705,11 @@ fn render_emotion_pool_card(
             semantic_badge(
                 ui,
                 tp,
-                if row.locked { "已锁定" } else { "自动演化" },
+                if row.locked {
+                    "已锁定"
+                } else {
+                    "自动演化"
+                },
                 if row.locked {
                     tp.semantic_warn
                 } else {

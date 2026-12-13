@@ -1,7 +1,7 @@
 use super::{
-    extract_json_field_str, filter_chip, format_bytes_human, format_value_brief,
-    render_chip_badge, render_empty_glass_notice, render_inline_icon, render_mini_stat,
-    render_section_title, themed_glass_card, truncate_chars, PanelsState,
+    extract_json_field_str, filter_chip, format_bytes_human, format_value_brief, render_chip_badge,
+    render_empty_glass_notice, render_inline_icon, render_mini_stat, render_section_title,
+    themed_glass_card, truncate_chars, PanelsState,
 };
 use crate::api::ApiHub;
 use crate::models::{StorageDomainsBreakdown, TieredStorageHealthResponse};
@@ -781,7 +781,10 @@ fn render_tiered_storage_health_card(
                 format!("待刷新 ({} 行)", a.stat1_rows),
                 crate::theme::active_palette().semantic_warn,
             ),
-            Some(_) => ("未建立 stat1 · 建议维护".to_string(), crate::theme::active_palette().semantic_warn),
+            Some(_) => (
+                "未建立 stat1 · 建议维护".to_string(),
+                crate::theme::active_palette().semantic_warn,
+            ),
             None => ("无读数".to_string(), tp.text_muted),
         };
         let (reclaim_val, reclaim_col) = match &h.reclaim_estimate {
@@ -810,9 +813,11 @@ fn render_tiered_storage_health_card(
         // 3. 存储健康建议列表 (recommendations)
         if !h.recommendations.is_empty() {
             ui.add_space(10.0);
-            ui.label(
-                crate::ui_kit::bold_text(format!("存储健康优化建议 ({} 项)", h.recommendations.len()), 11.0, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                format!("存储健康优化建议 ({} 项)", h.recommendations.len()),
+                11.0,
+                tp.text_primary,
+            ));
             ui.add_space(5.0);
             for rec in &h.recommendations {
                 let sev_col = match rec.severity.to_ascii_lowercase().as_str() {
@@ -850,16 +855,25 @@ fn paint_four_domain_bar(ui: &mut Ui, dom: &StorageDomainsBreakdown) {
     let vecs = dom.vectors.total_bytes.max(dom.vectors.bytes);
     let graph = dom.graph.total_bytes.max(dom.graph.bytes);
     let arch = dom.archives.total_bytes;
-    let sum = (hot + vecs + graph + arch).max(dom.total_library_bytes).max(1) as f32;
+    let sum = (hot + vecs + graph + arch)
+        .max(dom.total_library_bytes)
+        .max(1) as f32;
 
     let segs: [(f32, Color32); 4] = [
         (hot as f32 / sum, tp.accent_secondary),
         (vecs as f32 / sum, tp.accent_primary),
-        (graph as f32 / sum, crate::theme::active_palette().semantic_ok),
-        (arch as f32 / sum, crate::theme::active_palette().semantic_warn),
+        (
+            graph as f32 / sum,
+            crate::theme::active_palette().semantic_ok,
+        ),
+        (
+            arch as f32 / sum,
+            crate::theme::active_palette().semantic_warn,
+        ),
     ];
 
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 12.0), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 12.0), Sense::hover());
     let p = ui.painter();
     let cr = CornerRadius::same(6);
     p.rect_filled(rect, cr, tp.bg_void);
@@ -873,7 +887,10 @@ fn paint_four_domain_bar(ui: &mut Ui, dom: &StorageDomainsBreakdown) {
         if seg_w <= 0.5 {
             break;
         }
-        let sr = egui::Rect::from_min_size(pos2(cur_x, rect.top() + 1.0), vec2(seg_w, rect.height() - 2.0));
+        let sr = egui::Rect::from_min_size(
+            pos2(cur_x, rect.top() + 1.0),
+            vec2(seg_w, rect.height() - 2.0),
+        );
         p.rect_filled(sr, CornerRadius::same(4), col);
         cur_x += seg_w;
     }
@@ -927,7 +944,10 @@ pub(crate) fn summarize_deprecated_vectors(h: &TieredStorageHealthResponse) -> (
         0.0
     };
     if vh.deprecated_models_count == 0 && vh.deprecated_rows_in_meta == 0 {
-        ("0% (无废弃向量)".to_string(), crate::theme::active_palette().semantic_ok)
+        (
+            "0% (无废弃向量)".to_string(),
+            crate::theme::active_palette().semantic_ok,
+        )
     } else {
         let col = if pct >= 30.0 || vh.deprecated_models_count >= 2 {
             crate::theme::active_palette().semantic_warn
@@ -962,10 +982,16 @@ pub(crate) fn summarize_fts_health(h: &TieredStorageHealthResponse) -> (String, 
         }
         if let Some(obj) = fts.as_object() {
             if obj.get("externalContent").and_then(|v| v.as_bool()) == Some(true) {
-                return ("外置内容 FTS5".to_string(), crate::theme::active_palette().semantic_ok);
+                return (
+                    "外置内容 FTS5".to_string(),
+                    crate::theme::active_palette().semantic_ok,
+                );
             }
             if obj.get("externalContent").and_then(|v| v.as_bool()) == Some(false) {
-                return ("常规双写 FTS5".to_string(), crate::theme::active_palette().semantic_warn);
+                return (
+                    "常规双写 FTS5".to_string(),
+                    crate::theme::active_palette().semantic_warn,
+                );
             }
         }
         return (format_value_brief(fts, 24), tp.accent_secondary);
@@ -981,7 +1007,10 @@ pub(crate) fn summarize_fts_health(h: &TieredStorageHealthResponse) -> (String, 
             );
         }
     }
-    ("FTS5 标准形态".to_string(), crate::theme::active_palette().semantic_ok)
+    (
+        "FTS5 标准形态".to_string(),
+        crate::theme::active_palette().semantic_ok,
+    )
 }
 
 fn classify_doctor_check(ok: Option<bool>, status: Option<&str>, level: Option<&str>) -> u8 {
@@ -989,7 +1018,10 @@ fn classify_doctor_check(ok: Option<bool>, status: Option<&str>, level: Option<&
     if tag.contains("err") || tag.contains("fail") || tag.contains("bad") || tag.contains("crit") {
         return 2;
     }
-    if tag.contains("warn") || tag.contains("degrad") || tag.contains("stale") || tag.contains("skip")
+    if tag.contains("warn")
+        || tag.contains("degrad")
+        || tag.contains("stale")
+        || tag.contains("skip")
     {
         return 1;
     }
@@ -1037,7 +1069,11 @@ pub(super) fn render_echo_diary_subtab(
                 crate::theme::active_palette().seal_red,
                 elapsed,
             );
-            render_chip_badge(ui, &format!("{entries_total} 篇归档"), crate::theme::active_palette().seal_red);
+            render_chip_badge(
+                ui,
+                &format!("{entries_total} 篇归档"),
+                crate::theme::active_palette().seal_red,
+            );
             if let Some(list) = &state.diary_list {
                 let code_col = if list.state.ok {
                     crate::theme::active_palette().semantic_ok
@@ -1090,18 +1126,30 @@ pub(super) fn render_echo_diary_subtab(
 
     if let Some(list) = &state.diary_list {
         if !dir_state_ok {
-            themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
-                ui.horizontal(|ui| {
-                    render_inline_icon(ui, IconKind::Warn, 15.0, crate::theme::active_palette().semantic_warn, elapsed);
-                    ui.label(
-                        crate::ui_kit::bold_text(format!("日记目录暂不可读 ({})", list.state.code), 12.5, crate::theme::active_palette().semantic_warn),
-                    );
-                });
-                if let Some(hint) = list.state.hint.as_deref() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(hint).size(12.5).color(tp.text_secondary));
-                }
-            });
+            themed_glass_card(
+                ui,
+                Some(crate::theme::active_palette().semantic_warn),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        render_inline_icon(
+                            ui,
+                            IconKind::Warn,
+                            15.0,
+                            crate::theme::active_palette().semantic_warn,
+                            elapsed,
+                        );
+                        ui.label(crate::ui_kit::bold_text(
+                            format!("日记目录暂不可读 ({})", list.state.code),
+                            12.5,
+                            crate::theme::active_palette().semantic_warn,
+                        ));
+                    });
+                    if let Some(hint) = list.state.hint.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(hint).size(12.5).color(tp.text_secondary));
+                    }
+                },
+            );
             return;
         }
     }
@@ -1113,238 +1161,238 @@ pub(super) fn render_echo_diary_subtab(
     let mut doc_to_load: Option<String> = None;
 
     ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            vec2(left_w, body_h),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                themed_glass_card(ui, Some(crate::theme::active_palette().seal_red), |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.diary_filter)
-                            .hint_text("按日期或标题过滤日记…")
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(10, 6)),
-                    );
-                    ui.add_space(8.0);
+        ui.allocate_ui_with_layout(vec2(left_w, body_h), Layout::top_down(Align::LEFT), |ui| {
+            themed_glass_card(ui, Some(crate::theme::active_palette().seal_red), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.diary_filter)
+                        .hint_text("按日期或标题过滤日记…")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 6)),
+                );
+                ui.add_space(8.0);
 
-                    ScrollArea::vertical()
-                        .id_salt("diary_timeline_scroll")
-                        .max_height((body_h - 74.0).max(160.0))
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| {
-                            let Some(list) = &state.diary_list else {
-                                ui.label(
-                                    RichText::new("点击「刷新日记」加载日记时间轴。")
-                                        .size(11.0)
-                                        .color(tp.text_muted),
-                                );
-                                return;
-                            };
-                            if list.entries.is_empty() {
-                                ui.label(
-                                    RichText::new("日记目录已连通，当前暂无 .md 日记归档。")
-                                        .size(11.0)
-                                        .color(tp.text_muted),
-                                );
-                                return;
+                ScrollArea::vertical()
+                    .id_salt("diary_timeline_scroll")
+                    .max_height((body_h - 74.0).max(160.0))
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        let Some(list) = &state.diary_list else {
+                            ui.label(
+                                RichText::new("点击「刷新日记」加载日记时间轴。")
+                                    .size(11.0)
+                                    .color(tp.text_muted),
+                            );
+                            return;
+                        };
+                        if list.entries.is_empty() {
+                            ui.label(
+                                RichText::new("日记目录已连通，当前暂无 .md 日记归档。")
+                                    .size(11.0)
+                                    .color(tp.text_muted),
+                            );
+                            return;
+                        }
+                        let needle = state.diary_filter.trim().to_lowercase();
+                        let mut matched = 0usize;
+                        for entry in &list.entries {
+                            if !needle.is_empty()
+                                && !entry.title.to_lowercase().contains(&needle)
+                                && !entry.name.to_lowercase().contains(&needle)
+                            {
+                                continue;
                             }
-                            let needle = state.diary_filter.trim().to_lowercase();
-                            let mut matched = 0usize;
-                            for entry in &list.entries {
-                                if !needle.is_empty()
-                                    && !entry.title.to_lowercase().contains(&needle)
-                                    && !entry.name.to_lowercase().contains(&needle)
-                                {
-                                    continue;
-                                }
-                                matched += 1;
-                                let is_sel = state.diary_selected_name.as_deref()
-                                    == Some(entry.name.as_str());
-                                let card_col = if is_sel {
-                                    crate::theme::active_palette().seal_red
+                            matched += 1;
+                            let is_sel =
+                                state.diary_selected_name.as_deref() == Some(entry.name.as_str());
+                            let card_col = if is_sel {
+                                crate::theme::active_palette().seal_red
+                            } else {
+                                tp.border_glass
+                            };
+                            let resp = Frame::NONE
+                                .fill(if is_sel {
+                                    palette::mix_color(
+                                        tp.bg_elevated,
+                                        crate::theme::active_palette().seal_red,
+                                        0.16,
+                                        232,
+                                    )
                                 } else {
-                                    tp.border_glass
-                                };
-                                let resp = Frame::NONE
-                                    .fill(if is_sel {
-                                        palette::mix_color(
-                                            tp.bg_elevated,
+                                    palette::with_alpha(tp.bg_input, 195)
+                                })
+                                .stroke(Stroke::new(
+                                    if is_sel { 1.2_f32 } else { 1.0_f32 },
+                                    if is_sel {
+                                        palette::with_alpha(
                                             crate::theme::active_palette().seal_red,
-                                            0.16,
-                                            232,
+                                            185,
                                         )
                                     } else {
-                                        palette::with_alpha(tp.bg_input, 195)
-                                    })
-                                    .stroke(Stroke::new(
-                                        if is_sel { 1.2_f32 } else { 1.0_f32 },
+                                        card_col
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
                                         if is_sel {
-                                            palette::with_alpha(crate::theme::active_palette().seal_red, 185)
-                                        } else {
-                                            card_col
-                                        },
-                                    ))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            if is_sel {
-                                                let (bar, _) = ui.allocate_exact_size(
-                                                    vec2(3.0, 26.0),
-                                                    Sense::hover(),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    bar,
-                                                    CornerRadius::same(2),
-                                                    crate::theme::active_palette().seal_red,
-                                                );
-                                            }
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 2.0;
-                                                let title = if entry.title.trim().is_empty() {
-                                                    entry.name.as_str()
+                                            let (bar, _) = ui.allocate_exact_size(
+                                                vec2(3.0, 26.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar,
+                                                CornerRadius::same(2),
+                                                crate::theme::active_palette().seal_red,
+                                            );
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            let title = if entry.title.trim().is_empty() {
+                                                entry.name.as_str()
+                                            } else {
+                                                entry.title.as_str()
+                                            };
+                                            ui.label(crate::ui_kit::bold_text(
+                                                truncate_chars(title, 26),
+                                                crate::theme::type_scale::CAPTION,
+                                                if is_sel {
+                                                    tp.accent_primary
                                                 } else {
-                                                    entry.title.as_str()
-                                                };
-                                                ui.label(
-                                                    crate::ui_kit::bold_text(
-                                                        truncate_chars(title, 26),
-                                                        crate::theme::type_scale::CAPTION,
-                                                        if is_sel {
-                                                            tp.accent_primary
-                                                        } else {
-                                                            tp.text_primary
-                                                        },
-                                                    ),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · {}",
-                                                        entry.name,
-                                                        format_bytes_human(entry.size)
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(tp.text_muted),
-                                                );
-                                            });
+                                                    tp.text_primary
+                                                },
+                                            ));
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {}",
+                                                    entry.name,
+                                                    format_bytes_human(entry.size)
+                                                ))
+                                                .size(11.0)
+                                                .color(tp.text_muted),
+                                            );
                                         });
-                                    })
-                                    .response
-                                    .interact(Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if resp.clicked() {
-                                    doc_to_load = Some(entry.name.clone());
-                                }
-                                ui.add_space(5.0);
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
-                            if matched == 0 {
-                                ui.label(
-                                    RichText::new("没有匹配过滤关键词的日记条目。")
-                                        .size(11.0)
-                                        .color(tp.text_muted),
-                                );
+                            if resp.clicked() {
+                                doc_to_load = Some(entry.name.clone());
                             }
-                        });
-                });
-            },
-        );
+                            ui.add_space(5.0);
+                        }
+                        if matched == 0 {
+                            ui.label(
+                                RichText::new("没有匹配过滤关键词的日记条目。")
+                                    .size(11.0)
+                                    .color(tp.text_muted),
+                            );
+                        }
+                    });
+            });
+        });
 
         ui.add_space(14.0);
 
-        ui.allocate_ui_with_layout(
-            vec2(right_w, body_h),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
-                    if state.diary_loading && state.diary_doc.is_none() {
-                        status_beacon(ui, "正在读取日记正文…", crate::theme::active_palette().seal_red, true, elapsed);
-                        return;
-                    }
-                    let Some(doc) = &state.diary_doc else {
-                        render_empty_glass_notice(
+        ui.allocate_ui_with_layout(vec2(right_w, body_h), Layout::top_down(Align::LEFT), |ui| {
+            themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
+                if state.diary_loading && state.diary_doc.is_none() {
+                    status_beacon(
+                        ui,
+                        "正在读取日记正文…",
+                        crate::theme::active_palette().seal_red,
+                        true,
+                        elapsed,
+                    );
+                    return;
+                }
+                let Some(doc) = &state.diary_doc else {
+                    render_empty_glass_notice(
+                        ui,
+                        IconKind::Layers,
+                        "在左侧时间轴选择一篇日记，即可在此沉浸阅读排版后的 Markdown 正文。",
+                        crate::theme::active_palette().seal_red,
+                        elapsed,
+                    );
+                    return;
+                };
+                if !doc.ok {
+                    ui.label(
+                        RichText::new(format!(
+                            "读取失败 ({}): {}",
+                            doc.code.as_deref().unwrap_or("ERR"),
+                            doc.hint.as_deref().unwrap_or("请确认该日记文件可读")
+                        ))
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_warn),
+                    );
+                    return;
+                }
+
+                let text = doc.text.as_deref().unwrap_or("");
+                let char_count = text.chars().filter(|c| !c.is_whitespace()).count();
+                let title = doc
+                    .title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(doc.name.as_deref())
+                    .unwrap_or("未命名日记");
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(crate::ui_kit::bold_text(title, 16.0, tp.text_primary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_chip_badge(
                             ui,
-                            IconKind::Layers,
-                            "在左侧时间轴选择一篇日记，即可在此沉浸阅读排版后的 Markdown 正文。",
-                            crate::theme::active_palette().seal_red,
-                            elapsed,
+                            &format!("{char_count} 字"),
+                            crate::theme::active_palette().semantic_ok,
                         );
-                        return;
-                    };
-                    if !doc.ok {
-                        ui.label(
-                            RichText::new(format!(
-                                "读取失败 ({}): {}",
-                                doc.code.as_deref().unwrap_or("ERR"),
-                                doc.hint.as_deref().unwrap_or("请确认该日记文件可读")
-                            ))
-                            .size(12.5)
-                            .color(crate::theme::active_palette().semantic_warn),
-                        );
-                        return;
-                    }
+                        if let Some(sz) = doc.size {
+                            render_chip_badge(ui, &format_bytes_human(sz), tp.accent_secondary);
+                        }
+                        if let Some(name) = doc.name.as_deref() {
+                            render_chip_badge(ui, name, crate::theme::active_palette().seal_red);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let (sep_r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [sep_r.left_center(), sep_r.right_center()],
+                    Stroke::new(
+                        1.0_f32,
+                        palette::with_alpha(crate::theme::active_palette().seal_red, 85),
+                    ),
+                );
+                ui.add_space(10.0);
 
-                    let text = doc.text.as_deref().unwrap_or("");
-                    let char_count = text.chars().filter(|c| !c.is_whitespace()).count();
-                    let title = doc
-                        .title
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .or(doc.name.as_deref())
-                        .unwrap_or("未命名日记");
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            crate::ui_kit::bold_text(title, 16.0, tp.text_primary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_chip_badge(ui, &format!("{char_count} 字"), crate::theme::active_palette().semantic_ok);
-                            if let Some(sz) = doc.size {
-                                render_chip_badge(
-                                    ui,
-                                    &format_bytes_human(sz),
-                                    tp.accent_secondary,
-                                );
-                            }
-                            if let Some(name) = doc.name.as_deref() {
-                                render_chip_badge(ui, name, crate::theme::active_palette().seal_red);
-                            }
+                ScrollArea::vertical()
+                    .id_salt("diary_reader_body_scroll")
+                    .max_height((body_h - 92.0).max(160.0))
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        let col_w = avail_w.min(720.0);
+                        let side_pad = ((avail_w - col_w) * 0.5).max(8.0);
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(side_pad);
+                            ui.allocate_ui_with_layout(
+                                vec2((col_w - 8.0).max(220.0), 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    render_markdown_reader_body(ui, text);
+                                    ui.add_space(16.0);
+                                },
+                            );
                         });
                     });
-                    ui.add_space(6.0);
-                    let (sep_r, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().line_segment(
-                        [sep_r.left_center(), sep_r.right_center()],
-                        Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().seal_red, 85)),
-                    );
-                    ui.add_space(10.0);
-
-                    ScrollArea::vertical()
-                        .id_salt("diary_reader_body_scroll")
-                        .max_height((body_h - 92.0).max(160.0))
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| {
-                            let avail_w = ui.available_width();
-                            let col_w = avail_w.min(720.0);
-                            let side_pad = ((avail_w - col_w) * 0.5).max(8.0);
-                            ui.horizontal_top(|ui| {
-                                ui.add_space(side_pad);
-                                ui.allocate_ui_with_layout(
-                                    vec2((col_w - 8.0).max(220.0), 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.add_space(4.0);
-                                        render_markdown_reader_body(ui, text);
-                                        ui.add_space(16.0);
-                                    },
-                                );
-                            });
-                        });
-                });
-            },
-        );
+            });
+        });
     });
 
     if let Some(name) = doc_to_load {
@@ -1370,7 +1418,12 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
             if in_code {
                 let code_txt = code_lines.join("\n");
                 Frame::NONE
-                    .fill(palette::mix_color(tp.bg_input, tp.accent_secondary, 0.04, 224))
+                    .fill(palette::mix_color(
+                        tp.bg_input,
+                        tp.accent_secondary,
+                        0.04,
+                        224,
+                    ))
                     .stroke(Stroke::new(
                         1.0_f32,
                         palette::with_alpha(tp.accent_secondary, 78),
@@ -1406,18 +1459,22 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let (bar, _) = ui.allocate_exact_size(vec2(3.5, 22.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(bar, CornerRadius::same(2), crate::theme::active_palette().seal_red);
-                ui.add_space(4.0);
-                ui.label(
-                    crate::ui_kit::bold_text(h1, 16.0, warm_heading),
+                ui.painter().rect_filled(
+                    bar,
+                    CornerRadius::same(2),
+                    crate::theme::active_palette().seal_red,
                 );
+                ui.add_space(4.0);
+                ui.label(crate::ui_kit::bold_text(h1, 16.0, warm_heading));
             });
             ui.add_space(4.0);
             let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
             ui.painter().line_segment(
                 [sep.left_center(), sep.right_center()],
-                Stroke::new(0.9_f32, palette::with_alpha(crate::theme::active_palette().seal_red, 64)),
+                Stroke::new(
+                    0.9_f32,
+                    palette::with_alpha(crate::theme::active_palette().seal_red, 64),
+                ),
             );
             ui.add_space(8.0);
         } else if let Some(h2) = trimmed.strip_prefix("## ") {
@@ -1427,16 +1484,16 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
                 ui.painter()
                     .rect_filled(bar, CornerRadius::same(2), tp.accent_secondary);
                 ui.add_space(3.0);
-                ui.label(
-                    crate::ui_kit::bold_text(h2, 16.0, tp.accent_secondary),
-                );
+                ui.label(crate::ui_kit::bold_text(h2, 16.0, tp.accent_secondary));
             });
             ui.add_space(6.0);
         } else if let Some(h3) = trimmed.strip_prefix("### ") {
             ui.add_space(8.0);
-            ui.label(
-                crate::ui_kit::bold_text(h3, 14.0, crate::theme::active_palette().accent_highlight),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                h3,
+                14.0,
+                crate::theme::active_palette().accent_highlight,
+            ));
             ui.add_space(4.0);
         } else if let Some(q) = trimmed.strip_prefix("> ") {
             let bg_slot = ui.painter().add(Shape::Noop);
@@ -1462,15 +1519,27 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
                     Shape::rect_filled(
                         qr,
                         CornerRadius::same(9),
-                        palette::mix_color(tp.bg_input, crate::theme::active_palette().seal_red, 0.08, 198),
+                        palette::mix_color(
+                            tp.bg_input,
+                            crate::theme::active_palette().seal_red,
+                            0.08,
+                            198,
+                        ),
                     ),
                     Shape::rect_stroke(
                         qr,
                         CornerRadius::same(9),
-                        Stroke::new(0.9_f32, palette::with_alpha(crate::theme::active_palette().seal_red, 82)),
+                        Stroke::new(
+                            0.9_f32,
+                            palette::with_alpha(crate::theme::active_palette().seal_red, 82),
+                        ),
                         StrokeKind::Inside,
                     ),
-                    Shape::rect_filled(bar_r, CornerRadius::same(2), crate::theme::active_palette().seal_red),
+                    Shape::rect_filled(
+                        bar_r,
+                        CornerRadius::same(2),
+                        crate::theme::active_palette().seal_red,
+                    ),
                 ]),
             );
             ui.add_space(7.0);
@@ -1482,9 +1551,13 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
                 ui.add_space(8.0);
                 let (dot_r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
                 let dc = pos2(dot_r.center().x, dot_r.top() + 9.5);
+                ui.painter().circle_filled(
+                    dc,
+                    4.2,
+                    palette::with_alpha(crate::theme::active_palette().seal_red, 42),
+                );
                 ui.painter()
-                    .circle_filled(dc, 4.2, palette::with_alpha(crate::theme::active_palette().seal_red, 42));
-                ui.painter().circle_filled(dc, 2.2, crate::theme::active_palette().seal_red);
+                    .circle_filled(dc, 2.2, crate::theme::active_palette().seal_red);
                 ui.label(RichText::new(item).size(14.0).color(warm_body));
             });
             ui.add_space(5.0);
@@ -1493,7 +1566,10 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
             ui.painter().line_segment(
                 [r.left_center(), r.right_center()],
-                Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().seal_red, 54)),
+                Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(crate::theme::active_palette().seal_red, 54),
+                ),
             );
             ui.add_space(10.0);
         } else {
@@ -1515,7 +1591,12 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
     if in_code && !code_lines.is_empty() {
         let code_txt = code_lines.join("\n");
         Frame::NONE
-            .fill(palette::mix_color(tp.bg_input, tp.accent_secondary, 0.04, 224))
+            .fill(palette::mix_color(
+                tp.bg_input,
+                tp.accent_secondary,
+                0.04,
+                224,
+            ))
             .stroke(Stroke::new(
                 1.0_f32,
                 palette::with_alpha(tp.accent_secondary, 78),

@@ -8,9 +8,7 @@
 //! 5. **引擎遥测 (Telemetry)**：优雅融合原 Powertools 128 粒子状态球/任务进度/子智能体/当前额度 + 99% 前缀缓存环 + 星枢 6 槽位 + 子任务树 + 实时工具轨迹。
 
 use crate::api::ApiHub;
-use crate::chat_panel::{
-    ChatCompanionContext, ChatPanelState, ToolTraceEntry,
-};
+use crate::chat_panel::{ChatCompanionContext, ChatPanelState, ToolTraceEntry};
 use crate::live2d::Live2DAction;
 use crate::models::{
     ArtifactItem, CacheTelemetrySnapshot, HarnessSubtaskItem, SessionEngineSnapshot,
@@ -218,9 +216,7 @@ pub fn render_right_inspector(
             ThemeId::ObsidianPrism | ThemeId::P3rReload => palette::with_alpha(tp.surface_0, 215),
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
-            | ThemeId::HorizonPorcelain => {
-                palette::with_alpha(tp.surface_0, 232)
-            }
+            | ThemeId::HorizonPorcelain => palette::with_alpha(tp.surface_0, 232),
         }
     } else {
         Color32::TRANSPARENT
@@ -300,8 +296,7 @@ pub fn render_right_inspector(
                         tp.text_muted,
                     );
                     let cw = (close_galley.size().x + 12.0).max(34.0).ceil();
-                    let (crect, cresp) =
-                        ui.allocate_exact_size(vec2(cw, 24.0), Sense::click());
+                    let (crect, cresp) = ui.allocate_exact_size(vec2(cw, 24.0), Sense::click());
                     let cresp = cresp.on_hover_text("收起右翼检查器 (Ctrl+\\)");
                     if cresp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -341,7 +336,10 @@ pub fn render_right_inspector(
     let sep_y = ui.cursor().top();
     if is_editorial {
         ui.painter().line_segment(
-            [pos2(ui.max_rect().left(), sep_y), pos2(ui.max_rect().right(), sep_y)],
+            [
+                pos2(ui.max_rect().left(), sep_y),
+                pos2(ui.max_rect().right(), sep_y),
+            ],
             Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 210)),
         );
     } else {
@@ -421,7 +419,11 @@ fn render_artifact_tab(
     let tp = active_palette();
 
     ui.horizontal(|ui| {
-        ui.label(bold_text("Artifact 产物审阅器", type_scale::CAPTION, tp.text_primary));
+        ui.label(bold_text(
+            "Artifact 产物审阅器",
+            type_scale::CAPTION,
+            tp.text_primary,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if action_pill_button(
                 ui,
@@ -481,7 +483,11 @@ fn render_artifact_tab(
         });
     ui.add_space(8.0);
 
-    let Some(art) = inspector.active_artifact.clone().or_else(|| inspector.artifacts.first().cloned()) else {
+    let Some(art) = inspector
+        .active_artifact
+        .clone()
+        .or_else(|| inspector.artifacts.first().cloned())
+    else {
         return;
     };
 
@@ -562,7 +568,11 @@ fn render_artifact_tab(
                         format!(
                             "L{} [{}]: {}",
                             c.line.unwrap_or(0),
-                            if c.author.is_empty() { "reviewer" } else { c.author.as_str() },
+                            if c.author.is_empty() {
+                                "reviewer"
+                            } else {
+                                c.author.as_str()
+                            },
                             c.text
                         ),
                         type_scale::MICRO,
@@ -595,7 +605,11 @@ fn render_artifact_tab(
                 if crate::ui_kit::micro_pill_button(ui, "+ 批注", tp.accent_primary, true).clicked()
                     && !inspector.comment_text_input.trim().is_empty()
                 {
-                    let line = inspector.comment_line_input.trim().parse::<u32>().unwrap_or(0);
+                    let line = inspector
+                        .comment_line_input
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or(0);
                     inspector.pending_comments.push(PendingInlineComment {
                         line,
                         quote: inspector.comment_quote_input.trim().to_string(),
@@ -718,12 +732,20 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
     let tp = active_palette();
 
     ui.horizontal(|ui| {
-        ui.label(bold_text("Code Diff 审阅视图", type_scale::CAPTION, tp.text_primary));
+        ui.label(bold_text(
+            "Code Diff 审阅视图",
+            type_scale::CAPTION,
+            tp.text_primary,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if interactive_chip(
                 ui,
                 &tp,
-                if inspector.diff_side_by_side { "双栏模式" } else { "统一模式" },
+                if inspector.diff_side_by_side {
+                    "双栏模式"
+                } else {
+                    "统一模式"
+                },
                 true,
                 tp.semantic_ok,
             )
@@ -779,8 +801,18 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
         return;
     }
 
-    let add_bg = palette::mix_color(tp.surface_1, tp.semantic_ok, if tp.is_light { 0.14 } else { 0.18 }, 235);
-    let del_bg = palette::mix_color(tp.surface_1, tp.semantic_err, if tp.is_light { 0.14 } else { 0.18 }, 235);
+    let add_bg = palette::mix_color(
+        tp.surface_1,
+        tp.semantic_ok,
+        if tp.is_light { 0.14 } else { 0.18 },
+        235,
+    );
+    let del_bg = palette::mix_color(
+        tp.surface_1,
+        tp.semantic_err,
+        if tp.is_light { 0.14 } else { 0.18 },
+        235,
+    );
     let hunk_bg = palette::mix_color(tp.surface_2, tp.accent_secondary, 0.14, 235);
 
     ScrollArea::both()
@@ -793,7 +825,8 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
                 let mut lno = 1u32;
                 let mut rno = 1u32;
                 for line in diff_source.lines() {
-                    if line.starts_with("@@") || line.starts_with("---") || line.starts_with("+++") {
+                    if line.starts_with("@@") || line.starts_with("---") || line.starts_with("+++")
+                    {
                         left_rows.push((None, line, hunk_bg, tp.accent_secondary));
                         right_rows.push((None, line, hunk_bg, tp.accent_secondary));
                     } else if let Some(body) = line.strip_prefix('-') {
@@ -814,24 +847,45 @@ fn render_diff_tab(ui: &mut Ui, inspector: &mut RightInspectorState, _elapsed: f
                 }
 
                 ui.columns(2, |cols| {
-                    cols[0].label(bold_text("改动前 (Removed)", type_scale::MICRO, tp.semantic_err));
-                    cols[1].label(bold_text("改动后 (Added)", type_scale::MICRO, tp.semantic_ok));
+                    cols[0].label(bold_text(
+                        "改动前 (Removed)",
+                        type_scale::MICRO,
+                        tp.semantic_err,
+                    ));
+                    cols[1].label(bold_text(
+                        "改动后 (Added)",
+                        type_scale::MICRO,
+                        tp.semantic_ok,
+                    ));
                     for idx in 0..left_rows.len() {
                         let (ln, lt, lbg, lfg) = left_rows[idx];
                         let (rn, rt, rbg, rfg) = right_rows[idx];
-                        Frame::NONE.fill(lbg).inner_margin(Margin::symmetric(4, 1)).show(&mut cols[0], |ui| {
-                            let pre = ln.map(|n| format!("{n:>3} ")).unwrap_or_else(|| "    ".to_string());
-                            ui.label(mono_meta(format!("{pre}{lt}"), type_scale::MICRO, lfg));
-                        });
-                        Frame::NONE.fill(rbg).inner_margin(Margin::symmetric(4, 1)).show(&mut cols[1], |ui| {
-                            let pre = rn.map(|n| format!("{n:>3} ")).unwrap_or_else(|| "    ".to_string());
-                            ui.label(mono_meta(format!("{pre}{rt}"), type_scale::MICRO, rfg));
-                        });
+                        Frame::NONE
+                            .fill(lbg)
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(&mut cols[0], |ui| {
+                                let pre = ln
+                                    .map(|n| format!("{n:>3} "))
+                                    .unwrap_or_else(|| "    ".to_string());
+                                ui.label(mono_meta(format!("{pre}{lt}"), type_scale::MICRO, lfg));
+                            });
+                        Frame::NONE
+                            .fill(rbg)
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(&mut cols[1], |ui| {
+                                let pre = rn
+                                    .map(|n| format!("{n:>3} "))
+                                    .unwrap_or_else(|| "    ".to_string());
+                                ui.label(mono_meta(format!("{pre}{rt}"), type_scale::MICRO, rfg));
+                            });
                     }
                 });
             } else {
                 for (idx, line) in diff_source.lines().enumerate() {
-                    let (bg, fg) = if line.starts_with("@@") || line.starts_with("---") || line.starts_with("+++") {
+                    let (bg, fg) = if line.starts_with("@@")
+                        || line.starts_with("---")
+                        || line.starts_with("+++")
+                    {
                         (hunk_bg, tp.accent_secondary)
                     } else if line.starts_with('+') {
                         (add_bg, tp.semantic_ok)
@@ -895,11 +949,13 @@ fn render_media_tab(
             &format!("{:.0}%", inspector.media_zoom * 100.0),
             tp.accent_highlight,
         );
-        if crate::ui_kit::micro_pill_button(ui, "1:1 复位", tp.accent_secondary, false).clicked() {
+        if crate::ui_kit::micro_pill_button(ui, "1:1 复位", tp.accent_secondary, false).clicked()
+        {
             inspector.media_zoom = 1.0;
             inspector.media_pan = Vec2::ZERO;
         }
-        if crate::ui_kit::micro_pill_button(ui, "复制信息", tp.text_secondary, false).clicked() {
+        if crate::ui_kit::micro_pill_button(ui, "复制信息", tp.text_secondary, false).clicked()
+        {
             ui.ctx().copy_text(active_item.copy_hint.clone());
             toast = Some(("已复制图像路径 / 元信息".to_string(), true));
         }
@@ -917,7 +973,8 @@ fn render_media_tab(
                 if inspector.media_ab_other_idx == inspector.media_selected_idx
                     || inspector.media_ab_other_idx >= gallery.len()
                 {
-                    inspector.media_ab_other_idx = (inspector.media_selected_idx + 1) % gallery.len();
+                    inspector.media_ab_other_idx =
+                        (inspector.media_selected_idx + 1) % gallery.len();
                 }
             }
         }
@@ -927,7 +984,8 @@ fn render_media_tab(
     // 主画布区（支持滚轮缩放与鼠标拖拽平移）
     let canvas_w = ui.available_width().max(220.0);
     let canvas_h = (ui.available_height() - 110.0).clamp(200.0, 460.0);
-    let (canvas_rect, resp) = ui.allocate_exact_size(vec2(canvas_w, canvas_h), Sense::click_and_drag());
+    let (canvas_rect, resp) =
+        ui.allocate_exact_size(vec2(canvas_w, canvas_h), Sense::click_and_drag());
 
     ui.painter().rect_filled(
         canvas_rect,
@@ -958,7 +1016,10 @@ fn render_media_tab(
     let fit_scale = ((canvas_rect.width() - 16.0) / img_w)
         .min((canvas_rect.height() - 16.0) / img_h)
         .max(0.05);
-    let draw_sz = vec2(img_w * fit_scale * inspector.media_zoom, img_h * fit_scale * inspector.media_zoom);
+    let draw_sz = vec2(
+        img_w * fit_scale * inspector.media_zoom,
+        img_h * fit_scale * inspector.media_zoom,
+    );
     let draw_rect = Rect::from_center_size(canvas_rect.center() + inspector.media_pan, draw_sz);
 
     let inner_canvas = canvas_rect.shrink(1.0);
@@ -1005,7 +1066,11 @@ fn render_media_tab(
             ],
             Stroke::new(2.0_f32, tp.accent_highlight),
         );
-        clip_p.circle_filled(pos2(split_x, inner_canvas.center().y), 10.0, tp.bg_glass_strong);
+        clip_p.circle_filled(
+            pos2(split_x, inner_canvas.center().y),
+            10.0,
+            tp.bg_glass_strong,
+        );
         clip_p.circle_stroke(
             pos2(split_x, inner_canvas.center().y),
             10.0,
@@ -1147,8 +1212,7 @@ fn render_soulrig_wide_stage_tab(
     // 100% 占满右翼剩余全高作为无框通透落地舞台
     let stage_w = ui.available_width().max(220.0);
     let stage_h = ui.available_height().max(260.0);
-    let (stage_rect, stage_resp) =
-        ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
+    let (stage_rect, stage_resp) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
     // 提案 A：每帧精确注册 Chat 右翼 SoulRig 锚点矩形，供共享坐标镜头推移实时跟踪纠偏
     comp.live2d.last_registered_chat_wing_rect = Some(stage_rect);
     let stage_painter = ui.painter().with_clip_rect(stage_rect);
@@ -1176,7 +1240,11 @@ fn render_soulrig_wide_stage_tab(
         // 极轻上下边缘保护渐隐 + 液态玻璃主题左侧柔化接缝
         let top_h = (stage_rect.height() * 0.14).min(76.0);
         let bot_h = (stage_rect.height() * 0.18).min(112.0);
-        let edge_base = if tp.is_light { tp.surface_0 } else { tp.bg_deep };
+        let edge_base = if tp.is_light {
+            tp.surface_0
+        } else {
+            tp.bg_deep
+        };
         let top_alpha = if tp.is_light { 52u8 } else { 118u8 };
         let bot_alpha = if tp.is_light { 44u8 } else { 132u8 };
         paint_vertical_gradient_strip(
@@ -1310,7 +1378,10 @@ fn render_soulrig_wide_stage_tab(
 
     // 3. 底部 88px 悬停微控浮条（平时 0 按钮遮挡立绘！）
     let hot_zone = Rect::from_min_max(
-        pos2(stage_rect.left(), (stage_rect.bottom() - 88.0).max(stage_rect.top())),
+        pos2(
+            stage_rect.left(),
+            (stage_rect.bottom() - 88.0).max(stage_rect.top()),
+        ),
         stage_rect.right_bottom(),
     );
     let in_hot_zone = global_hover.is_some_and(|p| hot_zone.contains(p));
@@ -1327,16 +1398,19 @@ fn render_soulrig_wide_stage_tab(
         let dock_h = 34.0_f32;
         let slide_y = (1.0 - dock_alpha) * 10.0;
         let dock_rect = Rect::from_center_size(
-            pos2(
-                stage_rect.center().x,
-                stage_rect.bottom() - 26.0 + slide_y,
-            ),
+            pos2(stage_rect.center().x, stage_rect.bottom() - 26.0 + slide_y),
             vec2(dock_w, dock_h),
         );
 
         let mut st = SdfSurfaceStyle::from_theme(
             &tp,
-            Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 6.0 } else { 17.0 }),
+            Some(if tp.use_chamfer {
+                0.0
+            } else if tp.is_light {
+                6.0
+            } else {
+                17.0
+            }),
             Some(palette::with_alpha(
                 tp.bg_glass_strong,
                 ((if tp.is_light { 232.0 } else { 206.0 }) * dock_alpha) as u8,
@@ -1368,7 +1442,11 @@ fn render_soulrig_wide_stage_tab(
                 comp.soulrig.is_voice_playing() || comp.soulrig.is_tts_busy(),
             ),
             (
-                if comp.floating_open { "已悬浮" } else { "悬浮" },
+                if comp.floating_open {
+                    "已悬浮"
+                } else {
+                    "悬浮"
+                },
                 tp.accent_highlight,
                 comp.floating_open,
             ),
@@ -1418,7 +1496,8 @@ fn render_soulrig_wide_stage_tab(
                 dock_consumed_click = true;
                 match idx {
                     0 => {
-                        let sample = latest_reply_text.unwrap_or("AgentSoul 灵境伴侣已就位，随时为你守候。");
+                        let sample =
+                            latest_reply_text.unwrap_or("AgentSoul 灵境伴侣已就位，随时为你守候。");
                         match comp.soulrig.start_voice_test(Some(sample)) {
                             Ok(()) => {
                                 toast_out = Some(("正在合成并播放回复语音".to_string(), true));
@@ -1457,10 +1536,10 @@ fn render_soulrig_wide_stage_tab(
     // 4. 立绘直接点击交互（精确基于 hit_draw_rect 归一化 [0.0, 1.0]，避开底部微控浮条点击）
     if stage_resp.clicked() && !dock_consumed_click {
         if let Some(pos) = stage_resp.interact_pointer_pos() {
-            let nx = ((pos.x - hit_draw_rect.left()) / hit_draw_rect.width().max(1.0))
-                .clamp(0.0, 1.0);
-            let ny = ((pos.y - hit_draw_rect.top()) / hit_draw_rect.height().max(1.0))
-                .clamp(0.0, 1.0);
+            let nx =
+                ((pos.x - hit_draw_rect.left()) / hit_draw_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let ny =
+                ((pos.y - hit_draw_rect.top()) / hit_draw_rect.height().max(1.0)).clamp(0.0, 1.0);
             let mut handled = false;
             if comp.soulrig.is_render_active() {
                 if let Some(outcome) = comp.soulrig.interact_manifest_at(nx, ny) {
@@ -1611,7 +1690,11 @@ fn render_telemetry_tab(
 
             // 2. 99% 前缀缓存遥测环
             ui.horizontal(|ui| {
-                ui.label(bold_text("99% 前缀缓存遥测", type_scale::CAPTION, tp.text_primary));
+                ui.label(bold_text(
+                    "99% 前缀缓存遥测",
+                    type_scale::CAPTION,
+                    tp.text_primary,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(sid) = session_id {
                         if crate::ui_kit::micro_pill_button(
@@ -1630,62 +1713,64 @@ fn render_telemetry_tab(
             ui.add_space(5.0);
 
             let cache_slot = ui.painter().add(Shape::Noop);
-            let cache_inner = Frame::NONE
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if let Some(snap) = cache_snap {
-                        let ratio = snap
-                            .cache_hit_ratio
-                            .unwrap_or(snap.prefix_match_ratio)
-                            .clamp(0.0, 1.0) as f32;
-                        let col = if snap.prefix_stable && ratio >= 0.85 {
-                            tp.semantic_ok
-                        } else if ratio >= 0.5 {
-                            tp.semantic_warn
-                        } else {
-                            tp.semantic_err
-                        };
-                        ui.horizontal(|ui| {
-                            let (rr, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                            paint_metric_ring(
-                                ui.painter(),
-                                rr.center(),
-                                28.0,
-                                ratio,
-                                col,
-                                4.5,
-                                "命中",
-                                &format!("{:.0}%", ratio * 100.0),
-                            );
-                            ui.vertical(|ui| {
-                                semantic_badge(
-                                    ui,
-                                    &tp,
-                                    if snap.prefix_stable { "前缀已锁定" } else { "前缀已重建" },
-                                    col,
-                                );
-                                ui.add_space(3.0);
-                                ui.label(mono_meta(
-                                    format!(
-                                        "读缓存 {} · 写缓存 {} · 匹配 {}",
-                                        snap.cache_read_tokens,
-                                        snap.cache_write_tokens,
-                                        snap.prefix_match_tokens
-                                    ),
-                                    type_scale::MICRO,
-                                    tp.text_secondary,
-                                ));
-                            });
-                        });
+            let cache_inner = Frame::NONE.inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if let Some(snap) = cache_snap {
+                    let ratio = snap
+                        .cache_hit_ratio
+                        .unwrap_or(snap.prefix_match_ratio)
+                        .clamp(0.0, 1.0) as f32;
+                    let col = if snap.prefix_stable && ratio >= 0.85 {
+                        tp.semantic_ok
+                    } else if ratio >= 0.5 {
+                        tp.semantic_warn
                     } else {
-                        ui.label(
-                            RichText::new("等待首轮对话完成缓存遥测采样...")
-                                .size(type_scale::CAPTION)
-                                .color(tp.text_muted),
+                        tp.semantic_err
+                    };
+                    ui.horizontal(|ui| {
+                        let (rr, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                        paint_metric_ring(
+                            ui.painter(),
+                            rr.center(),
+                            28.0,
+                            ratio,
+                            col,
+                            4.5,
+                            "命中",
+                            &format!("{:.0}%", ratio * 100.0),
                         );
-                    }
-                });
+                        ui.vertical(|ui| {
+                            semantic_badge(
+                                ui,
+                                &tp,
+                                if snap.prefix_stable {
+                                    "前缀已锁定"
+                                } else {
+                                    "前缀已重建"
+                                },
+                                col,
+                            );
+                            ui.add_space(3.0);
+                            ui.label(mono_meta(
+                                format!(
+                                    "读缓存 {} · 写缓存 {} · 匹配 {}",
+                                    snap.cache_read_tokens,
+                                    snap.cache_write_tokens,
+                                    snap.prefix_match_tokens
+                                ),
+                                type_scale::MICRO,
+                                tp.text_secondary,
+                            ));
+                        });
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("等待首轮对话完成缓存遥测采样...")
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_muted),
+                    );
+                }
+            });
             let cache_style = SdfSurfaceStyle::from_theme(
                 &tp,
                 None,
@@ -1705,53 +1790,56 @@ fn render_telemetry_tab(
             ui.add_space(10.0);
 
             // 3. 星枢 6 槽位分布
-            ui.label(bold_text("星枢 6 槽位令牌分布", type_scale::CAPTION, tp.text_primary));
+            ui.label(bold_text(
+                "星枢 6 槽位令牌分布",
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
             ui.add_space(5.0);
             let slots_bg_slot = ui.painter().add(Shape::Noop);
-            let slots_inner = Frame::NONE
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if let Some(slots) = six_slots {
-                        let total = slots.total_tokens().max(1);
-                        let items = [
-                            ("人格", slots.persona, tp.accent_primary),
-                            ("手册", slots.manual, tp.accent_secondary),
-                            ("索引", slots.index, tp.accent_highlight),
-                            ("历史", slots.history, tp.semantic_ok),
-                            ("材料", slots.material, tp.semantic_warn),
-                            ("输入", slots.input, tp.seal_red),
-                        ];
-                        let bw = ui.available_width().max(160.0);
-                        let (bar_r, _) = ui.allocate_exact_size(vec2(bw, 10.0), Sense::hover());
-                        ui.painter().rect_filled(bar_r, CornerRadius::same(5), tp.surface_3);
-                        let mut x = bar_r.left();
-                        for &(_, tok, col) in &items {
-                            let w = bw * (tok as f32 / total as f32);
-                            if w > 1.0 {
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(pos2(x, bar_r.top()), vec2(w, 10.0)),
-                                    CornerRadius::same(3),
-                                    col,
-                                );
-                                x += w;
-                            }
+            let slots_inner = Frame::NONE.inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if let Some(slots) = six_slots {
+                    let total = slots.total_tokens().max(1);
+                    let items = [
+                        ("人格", slots.persona, tp.accent_primary),
+                        ("手册", slots.manual, tp.accent_secondary),
+                        ("索引", slots.index, tp.accent_highlight),
+                        ("历史", slots.history, tp.semantic_ok),
+                        ("材料", slots.material, tp.semantic_warn),
+                        ("输入", slots.input, tp.seal_red),
+                    ];
+                    let bw = ui.available_width().max(160.0);
+                    let (bar_r, _) = ui.allocate_exact_size(vec2(bw, 10.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_r, CornerRadius::same(5), tp.surface_3);
+                    let mut x = bar_r.left();
+                    for &(_, tok, col) in &items {
+                        let w = bw * (tok as f32 / total as f32);
+                        if w > 1.0 {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(pos2(x, bar_r.top()), vec2(w, 10.0)),
+                                CornerRadius::same(3),
+                                col,
+                            );
+                            x += w;
                         }
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            for &(name, tok, col) in &items {
-                                ui.label(mono_meta(format!("{name}:{tok}"), type_scale::MICRO, col));
-                            }
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new("等待引擎快照...")
-                                .size(type_scale::CAPTION)
-                                .color(tp.text_muted),
-                        );
                     }
-                });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        for &(name, tok, col) in &items {
+                            ui.label(mono_meta(format!("{name}:{tok}"), type_scale::MICRO, col));
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("等待引擎快照...")
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_muted),
+                    );
+                }
+            });
             let slots_style = SdfSurfaceStyle::from_theme(
                 &tp,
                 None,

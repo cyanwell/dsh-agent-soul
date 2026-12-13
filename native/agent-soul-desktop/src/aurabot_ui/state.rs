@@ -203,7 +203,9 @@ impl AurabotSection {
             Self::ProactiveMood => "主动私聊出站治理档位、心情半衰期与 Waker 唤醒联动",
             Self::BiliSong => "B 站自动值守浏览配置（脱敏 Cookie 提示）与 AI 翻唱权限",
             Self::ModulesCenter => "内置与扩展功能模块启停、健康状态与一键热重载",
-            Self::OfflineSimulator => "本地沙盒推演：实时验证头衔过滤、群聊策略与 leak-guard 出站清洗",
+            Self::OfflineSimulator => {
+                "本地沙盒推演：实时验证头衔过滤、群聊策略与 leak-guard 出站清洗"
+            }
             Self::LocalSlots => "接管本机自托管 TTS / 生图 / 翻唱 / ASR 脚本槽位开关",
             Self::LogsTranscript => "按级别筛选脱敏运行日志与近期 QQ 聊天流水记录",
             Self::SecurityBackup => "编译期零密钥泄露校验、出站红线自检与配置快照一键导出",
@@ -417,17 +419,13 @@ pub fn resolve_aurabot_channel_status(
     ctx_info: &AurabotContextInfo<'_>,
     rust_direct_ws: bool,
 ) -> AurabotChannelStatusSummary {
-    let direct_ws_active = status.ws_worker_active
-        || status.mode.eq_ignore_ascii_case("direct-ws")
-        || rust_direct_ws;
+    let direct_ws_active =
+        status.ws_worker_active || status.mode.eq_ignore_ascii_case("direct-ws") || rust_direct_ws;
 
     let (control_plane_label, control_plane_ok) = if status.is_rust_engine() {
         if direct_ws_active {
             (
-                format!(
-                    "控制面: Rust 原生直连 {}（实验模式）",
-                    status.engine
-                ),
+                format!("控制面: Rust 原生直连 {}（实验模式）", status.engine),
                 status.ok,
             )
         } else {
@@ -459,7 +457,10 @@ pub fn resolve_aurabot_channel_status(
             && !ctx_info.core_aurabot_state.eq_ignore_ascii_case("unknown")
         {
             (
-                format!("QQ 通道: {}（Core 托管）", ctx_info.core_aurabot_state.trim()),
+                format!(
+                    "QQ 通道: {}（Core 托管）",
+                    ctx_info.core_aurabot_state.trim()
+                ),
                 false,
                 "info",
             )
@@ -1787,21 +1788,26 @@ impl Default for AurabotStudioState {
             AurabotModuleView {
                 id: "title-filter".to_string(),
                 name: "群头衔双冷却防护".to_string(),
-                description: "拦截受控头衔机器人日常刷屏，允许显式 @ 按单人+整群双锁放行并斩断乒乓链".to_string(),
+                description:
+                    "拦截受控头衔机器人日常刷屏，允许显式 @ 按单人+整群双锁放行并斩断乒乓链"
+                        .to_string(),
                 enabled: true,
                 builtin: true,
             },
             AurabotModuleView {
                 id: "imagegen".to_string(),
                 name: "生图与大图防断连管线".to_string(),
-                description: "群聊分权冷却（主人免冷却）+ >1MB 优先 file:/// 绕开网关 2MB 上限".to_string(),
+                description: "群聊分权冷却（主人免冷却）+ >1MB 优先 file:/// 绕开网关 2MB 上限"
+                    .to_string(),
                 enabled: true,
                 builtin: true,
             },
             AurabotModuleView {
                 id: "leak-guard".to_string(),
                 name: "出站防泄露清洗".to_string(),
-                description: "剥离 DSML/antml、内部备忘、system-reminder、空间日记头与孤立 HTML 碎片".to_string(),
+                description:
+                    "剥离 DSML/antml、内部备忘、system-reminder、空间日记头与孤立 HTML 碎片"
+                        .to_string(),
                 enabled: true,
                 builtin: true,
             },
@@ -1815,7 +1821,9 @@ impl Default for AurabotStudioState {
             AurabotModuleView {
                 id: "voice".to_string(),
                 name: "多引擎语音与 ASR".to_string(),
-                description: "Edge / Windows / CosyVoice / GPT-SoVITS / 火山豆包 / Breeze / Fish Audio".to_string(),
+                description:
+                    "Edge / Windows / CosyVoice / GPT-SoVITS / 火山豆包 / Breeze / Fish Audio"
+                        .to_string(),
                 enabled: true,
                 builtin: true,
             },
@@ -2226,9 +2234,7 @@ impl AurabotStudioState {
     pub fn is_quick_start_section(section: AurabotSection) -> bool {
         matches!(
             section,
-            AurabotSection::Overview
-                | AurabotSection::Gateway
-                | AurabotSection::Personas
+            AurabotSection::Overview | AurabotSection::Gateway | AurabotSection::Personas
         )
     }
 

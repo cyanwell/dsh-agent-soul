@@ -170,7 +170,10 @@ pub fn paint_obsidian_micro_brackets(painter: &Painter, rect: Rect, color: Color
     if rect.width() < 20.0 || rect.height() < 16.0 {
         return;
     }
-    let a = arm.clamp(4.0, 12.0).min(rect.width() * 0.25).min(rect.height() * 0.35);
+    let a = arm
+        .clamp(4.0, 12.0)
+        .min(rect.width() * 0.25)
+        .min(rect.height() * 0.35);
     let st = Stroke::new(1.2_f32, color);
     let inset = rect.shrink(1.5);
     // 左上微角 L 形角标（3px 微切对角）
@@ -355,7 +358,13 @@ fn build_themed_control_surface_shapes(
                 st.shape = soul_gfx::ClipShape::Chamfer45 {
                     corners: [2.0, cut, 2.0, cut],
                 };
-                st.left_bar_width = if is_cta { 4.0 } else if active { 2.5 } else { 0.0 };
+                st.left_bar_width = if is_cta {
+                    4.0
+                } else if active {
+                    2.5
+                } else {
+                    0.0
+                };
                 st.border_width = if is_cta { 1.15 } else { 1.0 };
                 st.border_color = if is_cta {
                     palette::with_alpha(cta_col, if hovered { 244 } else { 205 })
@@ -403,7 +412,11 @@ fn build_themed_control_surface_shapes(
                         pos2(rect.center().x, rect.bottom() - 1.2),
                         vec2(bar_w, 2.0),
                     );
-                    shapes.push(Shape::rect_filled(line_rect, CornerRadius::same(1), cta_col));
+                    shapes.push(Shape::rect_filled(
+                        line_rect,
+                        CornerRadius::same(1),
+                        cta_col,
+                    ));
                 } else if hovered {
                     shapes.push(Shape::rect_filled(
                         rect,
@@ -495,7 +508,12 @@ fn build_themed_control_surface_shapes(
                     palette::mix_color(tp.bg_glass_strong, cta_col, tint, 214)
                 };
                 let stroke_col = if is_cta || active {
-                    palette::mix_color(tp.accent_primary, cta_col, 0.45, if hovered { 232 } else { 196 })
+                    palette::mix_color(
+                        tp.accent_primary,
+                        cta_col,
+                        0.45,
+                        if hovered { 232 } else { 196 },
+                    )
                 } else if hovered {
                     palette::with_alpha(tp.accent_primary, 168)
                 } else {
@@ -546,9 +564,7 @@ fn build_themed_control_surface_shapes(
         | ThemeId::HorizonVoid => {
             let default_r = if matches!(
                 tp.id,
-                ThemeId::SpatialAstralStudy
-                    | ThemeId::HorizonPorcelain
-                    | ThemeId::HorizonVoid
+                ThemeId::SpatialAstralStudy | ThemeId::HorizonPorcelain | ThemeId::HorizonVoid
             ) {
                 (rect.height() * 0.5).min(14.0)
             } else {
@@ -613,7 +629,11 @@ fn build_themed_control_surface_shapes(
                 if rect.width() > 22.0 && (is_cta || active || hovered) {
                     let inset = (r * 0.65).clamp(5.0, rect.width() * 0.24);
                     let rim_a = if is_cta {
-                        if hovered { 82 } else { 58 }
+                        if hovered {
+                            82
+                        } else {
+                            58
+                        }
                     } else if active {
                         68
                     } else {
@@ -776,7 +796,12 @@ pub fn interactive_chip(
             if active { 210 } else { 150 },
         );
         p.rect_filled(rect, cr, fill);
-        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+        p.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, stroke_col),
+            StrokeKind::Inside,
+        );
 
         let text_col = if active {
             if tp.is_light {
@@ -815,11 +840,8 @@ pub fn workspace_header(
         ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
             let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 9 });
-            ui.painter().rect_filled(
-                ir,
-                cr,
-                palette::mix_color(tp.surface_2, accent, 0.14, 232),
-            );
+            ui.painter()
+                .rect_filled(ir, cr, palette::mix_color(tp.surface_2, accent, 0.14, 232));
             ui.painter().rect_stroke(
                 ir,
                 cr,
@@ -1014,7 +1036,11 @@ pub fn paint_sanitized_svg_icon(
         let close_pos = open_pos + close_rel;
         let tag_raw = svg_xml[open_pos + 1..close_pos].trim();
         idx = close_pos + 1;
-        if tag_raw.is_empty() || tag_raw.starts_with('/') || tag_raw.starts_with('!') || tag_raw.starts_with('?') {
+        if tag_raw.is_empty()
+            || tag_raw.starts_with('/')
+            || tag_raw.starts_with('!')
+            || tag_raw.starts_with('?')
+        {
             continue;
         }
         tags_processed += 1;
@@ -1070,27 +1096,31 @@ pub fn paint_sanitized_svg_icon(
             Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
         };
 
-        let fill_col: Option<Color32> = match svg_parse_attr(attrs, "fill").and_then(|v| svg_parse_color(v, color)) {
-            Some(c) => c.map(apply_alpha),
-            None => match root_fill {
+        let fill_col: Option<Color32> =
+            match svg_parse_attr(attrs, "fill").and_then(|v| svg_parse_color(v, color)) {
                 Some(c) => c.map(apply_alpha),
-                None => {
-                    // 若根元素与本元素均未声明 fill 但声明了 stroke，按线性图标默认不填充
-                    if svg_parse_attr(attrs, "stroke").is_some() || matches!(root_stroke, Some(Some(_))) {
-                        None
-                    } else {
-                        Some(apply_alpha(color))
+                None => match root_fill {
+                    Some(c) => c.map(apply_alpha),
+                    None => {
+                        // 若根元素与本元素均未声明 fill 但声明了 stroke，按线性图标默认不填充
+                        if svg_parse_attr(attrs, "stroke").is_some()
+                            || matches!(root_stroke, Some(Some(_)))
+                        {
+                            None
+                        } else {
+                            Some(apply_alpha(color))
+                        }
                     }
-                }
-            },
-        };
-        let stroke_col: Option<Color32> = match svg_parse_attr(attrs, "stroke").and_then(|v| svg_parse_color(v, color)) {
-            Some(c) => c.map(apply_alpha),
-            None => match root_stroke {
+                },
+            };
+        let stroke_col: Option<Color32> =
+            match svg_parse_attr(attrs, "stroke").and_then(|v| svg_parse_color(v, color)) {
                 Some(c) => c.map(apply_alpha),
-                None => None,
-            },
-        };
+                None => match root_stroke {
+                    Some(c) => c.map(apply_alpha),
+                    None => None,
+                },
+            };
         let stroke_w = svg_parse_attr(attrs, "stroke-width")
             .and_then(svg_parse_first_f32)
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -1100,9 +1130,15 @@ pub fn paint_sanitized_svg_icon(
 
         match tag_name.as_str() {
             "circle" => {
-                let cx = svg_parse_attr(attrs, "cx").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let cy = svg_parse_attr(attrs, "cy").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let r = svg_parse_attr(attrs, "r").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let cx = svg_parse_attr(attrs, "cx")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let cy = svg_parse_attr(attrs, "cy")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let r = svg_parse_attr(attrs, "r")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
                 if r > 0.0 {
                     let c = map_pt(cx, cy);
                     let rs = (r * scale).max(0.5);
@@ -1117,10 +1153,18 @@ pub fn paint_sanitized_svg_icon(
                 }
             }
             "ellipse" => {
-                let cx = svg_parse_attr(attrs, "cx").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let cy = svg_parse_attr(attrs, "cy").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let rx = svg_parse_attr(attrs, "rx").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let ry = svg_parse_attr(attrs, "ry").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let cx = svg_parse_attr(attrs, "cx")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let cy = svg_parse_attr(attrs, "cy")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let rx = svg_parse_attr(attrs, "rx")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let ry = svg_parse_attr(attrs, "ry")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
                 if rx > 0.0 && ry > 0.0 {
                     let pts = ellipse_points(map_pt(cx, cy), rx * scale, ry * scale, 0.0, 24);
                     if let Some(fc) = fill_col {
@@ -1134,10 +1178,18 @@ pub fn paint_sanitized_svg_icon(
                 }
             }
             "rect" => {
-                let x = svg_parse_attr(attrs, "x").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let y = svg_parse_attr(attrs, "y").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let w = svg_parse_attr(attrs, "width").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let h = svg_parse_attr(attrs, "height").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let x = svg_parse_attr(attrs, "x")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let y = svg_parse_attr(attrs, "y")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let w = svg_parse_attr(attrs, "width")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let h = svg_parse_attr(attrs, "height")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
                 let rx = svg_parse_attr(attrs, "rx")
                     .or_else(|| svg_parse_attr(attrs, "ry"))
                     .and_then(svg_parse_first_f32)
@@ -1157,10 +1209,18 @@ pub fn paint_sanitized_svg_icon(
                 }
             }
             "line" => {
-                let x1 = svg_parse_attr(attrs, "x1").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let y1 = svg_parse_attr(attrs, "y1").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let x2 = svg_parse_attr(attrs, "x2").and_then(svg_parse_first_f32).unwrap_or(0.0);
-                let y2 = svg_parse_attr(attrs, "y2").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let x1 = svg_parse_attr(attrs, "x1")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let y1 = svg_parse_attr(attrs, "y1")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let x2 = svg_parse_attr(attrs, "x2")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
+                let y2 = svg_parse_attr(attrs, "y2")
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0);
                 let line_st = stroke.unwrap_or_else(|| {
                     Stroke::new((stroke_w * scale).clamp(0.8, 4.5), apply_alpha(color))
                 });
@@ -1200,7 +1260,8 @@ pub fn paint_sanitized_svg_icon(
                         if raw_pts.len() < 2 {
                             continue;
                         }
-                        let pts: Vec<Pos2> = raw_pts.into_iter().map(|(x, y)| map_pt(x, y)).collect();
+                        let pts: Vec<Pos2> =
+                            raw_pts.into_iter().map(|(x, y)| map_pt(x, y)).collect();
                         if closed && pts.len() >= 3 {
                             if let Some(fc) = fill_col {
                                 painter.add(Shape::convex_polygon(pts.clone(), fc, Stroke::NONE));
@@ -1406,9 +1467,7 @@ fn svg_parse_path_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
     let mut cmd: Option<u8> = None;
 
     let next_num = |i: &mut usize| -> Option<f32> {
-        while *i < bytes.len()
-            && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',')
-        {
+        while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
             *i += 1;
         }
         if *i >= bytes.len() {
@@ -1473,7 +1532,11 @@ fn svg_parse_path_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                 if !cur_pts.is_empty() {
                     subpaths.push((std::mem::take(&mut cur_pts), false));
                 }
-                cur = if c == b'm' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                cur = if c == b'm' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
                 start_pt = cur;
                 cur_pts.push(cur);
                 total_pts += 1;
@@ -1483,7 +1546,11 @@ fn svg_parse_path_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                 let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) else {
                     break;
                 };
-                cur = if c == b'l' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                cur = if c == b'l' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
                 cur_pts.push(cur);
                 total_pts += 1;
             }
@@ -1509,8 +1576,16 @@ fn svg_parse_path_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                     break;
                 };
                 let p0 = cur;
-                let p1 = if c == b'q' { (cur.0 + cx, cur.1 + cy) } else { (cx, cy) };
-                let p2 = if c == b'q' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                let p1 = if c == b'q' {
+                    (cur.0 + cx, cur.1 + cy)
+                } else {
+                    (cx, cy)
+                };
+                let p2 = if c == b'q' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
                 for step in 1..=8 {
                     let t = step as f32 / 8.0;
                     let mt = 1.0 - t;
@@ -1533,9 +1608,21 @@ fn svg_parse_path_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                     break;
                 };
                 let p0 = cur;
-                let p1 = if c == b'c' { (cur.0 + x1, cur.1 + y1) } else { (x1, y1) };
-                let p2 = if c == b'c' { (cur.0 + x2, cur.1 + y2) } else { (x2, y2) };
-                let p3 = if c == b'c' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                let p1 = if c == b'c' {
+                    (cur.0 + x1, cur.1 + y1)
+                } else {
+                    (x1, y1)
+                };
+                let p2 = if c == b'c' {
+                    (cur.0 + x2, cur.1 + y2)
+                } else {
+                    (x2, y2)
+                };
+                let p3 = if c == b'c' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
                 for step in 1..=8 {
                     let t = step as f32 / 8.0;
                     let mt = 1.0 - t;
@@ -1615,7 +1702,10 @@ pub fn paint_icon(
             let ring_pts = ellipse_points(center, r * 0.92, r * 0.38, -0.46, 28);
             painter.add(Shape::closed_line(
                 ring_pts,
-                Stroke::new((sw * 0.85).max(1.1), palette::with_alpha(tp.semantic_info, 210)),
+                Stroke::new(
+                    (sw * 0.85).max(1.1),
+                    palette::with_alpha(tp.semantic_info, 210),
+                ),
             ));
             // 沿环微旋轨道粒子
             let theta = elapsed * 1.15;
@@ -1628,7 +1718,10 @@ pub fn paint_icon(
             // 双交叉倾斜椭圆星轨 + 核球 + 两颗卫星
             let ring_a = ellipse_points(center, r * 0.92, r * 0.42, -0.52, 24);
             let ring_b = ellipse_points(center, r * 0.82, r * 0.36, 0.72, 24);
-            painter.add(Shape::closed_line(ring_a, Stroke::new(sw * 0.85, palette::with_alpha(color, 200))));
+            painter.add(Shape::closed_line(
+                ring_a,
+                Stroke::new(sw * 0.85, palette::with_alpha(color, 200)),
+            ));
             painter.add(Shape::closed_line(ring_b, soft_stroke));
             painter.circle_filled(center, r * 0.25, color);
             let s1 = ellipse_point(center, r * 0.92, r * 0.42, -0.52, elapsed * 0.8 + 0.5);
@@ -1669,19 +1762,33 @@ pub fn paint_icon(
             ];
             painter.add(Shape::convex_polygon(lu, wing_fill, wing_stroke));
             painter.add(Shape::convex_polygon(ru, wing_fill, wing_stroke));
-            painter.add(Shape::convex_polygon(ll, palette::with_alpha(color, 46), soft_stroke));
-            painter.add(Shape::convex_polygon(rl, palette::with_alpha(color, 46), soft_stroke));
+            painter.add(Shape::convex_polygon(
+                ll,
+                palette::with_alpha(color, 46),
+                soft_stroke,
+            ));
+            painter.add(Shape::convex_polygon(
+                rl,
+                palette::with_alpha(color, 46),
+                soft_stroke,
+            ));
             // 蝶身与微触角
             painter.line_segment(
                 [center + vec2(0.0, -r * 0.42), center + vec2(0.0, r * 0.54)],
                 Stroke::new((sw * 1.05).max(1.4), glint),
             );
             painter.line_segment(
-                [center + vec2(0.0, -r * 0.42), center + vec2(-r * 0.26, -r * 0.78)],
+                [
+                    center + vec2(0.0, -r * 0.42),
+                    center + vec2(-r * 0.26, -r * 0.78),
+                ],
                 soft_stroke,
             );
             painter.line_segment(
-                [center + vec2(0.0, -r * 0.42), center + vec2(r * 0.26, -r * 0.78)],
+                [
+                    center + vec2(0.0, -r * 0.42),
+                    center + vec2(r * 0.26, -r * 0.78),
+                ],
                 soft_stroke,
             );
         }
@@ -1712,7 +1819,10 @@ pub fn paint_icon(
             painter.circle_stroke(lens_c, lens_r, stroke);
             // 内高光弧
             let arc = arc_points(lens_c, lens_r * 0.62, PI * 1.12, PI * 1.52, 8);
-            painter.add(Shape::line(arc, Stroke::new(1.0_f32, palette::with_alpha(glint, 150))));
+            painter.add(Shape::line(
+                arc,
+                Stroke::new(1.0_f32, palette::with_alpha(glint, 150)),
+            ));
             // 手柄
             let h0 = lens_c + vec2(lens_r * 0.72, lens_r * 0.72);
             let h1 = center + vec2(r * 0.84, r * 0.84);
@@ -1738,7 +1848,10 @@ pub fn paint_icon(
             painter.add(Shape::closed_line(drop_pts, stroke));
             // 内折微光弧
             let glint_arc = arc_points(center + vec2(0.0, r * 0.20), r * 0.34, 0.35, 1.35, 8);
-            painter.add(Shape::line(glint_arc, Stroke::new(1.0_f32, palette::with_alpha(glint, 170))));
+            painter.add(Shape::line(
+                glint_arc,
+                Stroke::new(1.0_f32, palette::with_alpha(glint, 170)),
+            ));
         }
 
         IconKind::PluginCube => {
@@ -1794,7 +1907,11 @@ pub fn paint_icon(
             painter.line_segment([n1, n2], soft_stroke);
             painter.line_segment([n2, n0], soft_stroke);
             // 中心汇聚虚影点
-            painter.circle_filled(center + vec2(0.0, r * 0.12), (r * 0.10).max(1.1), palette::with_alpha(color, 130));
+            painter.circle_filled(
+                center + vec2(0.0, r * 0.12),
+                (r * 0.10).max(1.1),
+                palette::with_alpha(color, 130),
+            );
             let node_fill = tp.surface_1;
             for (idx, p) in [n0, n1, n2].into_iter().enumerate() {
                 painter.circle_filled(p, r * 0.26, node_fill);
@@ -1901,10 +2018,8 @@ pub fn paint_icon(
         }
 
         IconKind::Lock => {
-            let body = Rect::from_center_size(
-                center + vec2(0.0, r * 0.26),
-                vec2(r * 1.32, r * 1.02),
-            );
+            let body =
+                Rect::from_center_size(center + vec2(0.0, r * 0.26), vec2(r * 1.32, r * 1.02));
             painter.rect_filled(body, CornerRadius::same(3), palette::with_alpha(color, 36));
             painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Inside);
             // U 形锁梁
@@ -1970,7 +2085,13 @@ pub fn paint_icon(
             ));
 
             // 浅海沫腹弧与灵动小眼眸 + 头顶双水花
-            let belly = arc_points(body_c + vec2(r * 0.08, r * 0.05), r * 0.36, 0.25, PI * 0.85, 8);
+            let belly = arc_points(
+                body_c + vec2(r * 0.08, r * 0.05),
+                r * 0.36,
+                0.25,
+                PI * 0.85,
+                8,
+            );
             painter.add(Shape::line(
                 belly,
                 Stroke::new(1.0_f32, palette::with_alpha(glint, 165)),
@@ -2015,9 +2136,15 @@ pub fn paint_icon(
 
             // 内部灵魂方舟船弧 + 护佑星芒
             let ark_hull = arc_points(center + vec2(0.0, r * 0.02), r * 0.46, 0.22, PI - 0.22, 10);
-            painter.add(Shape::line(ark_hull, Stroke::new((sw * 0.95).max(1.1), glint)));
+            painter.add(Shape::line(
+                ark_hull,
+                Stroke::new((sw * 0.95).max(1.1), glint),
+            ));
             painter.line_segment(
-                [center + vec2(-r * 0.40, r * 0.12), center + vec2(r * 0.40, r * 0.12)],
+                [
+                    center + vec2(-r * 0.40, r * 0.12),
+                    center + vec2(r * 0.40, r * 0.12),
+                ],
                 soft_stroke,
             );
             paint_four_point_star(
@@ -2069,18 +2196,36 @@ pub fn paint_icon(
             // 左右委员肩弧与头部
             painter.circle_filled(head_l, r * 0.21, palette::with_alpha(color, 46));
             painter.circle_stroke(head_l, r * 0.21, soft_stroke);
-            let sh_l = arc_points(center + vec2(-r * 0.56, r * 0.56), r * 0.34, PI * 1.12, PI * 1.88, 8);
+            let sh_l = arc_points(
+                center + vec2(-r * 0.56, r * 0.56),
+                r * 0.34,
+                PI * 1.12,
+                PI * 1.88,
+                8,
+            );
             painter.add(Shape::line(sh_l, soft_stroke));
 
             painter.circle_filled(head_r, r * 0.21, palette::with_alpha(color, 46));
             painter.circle_stroke(head_r, r * 0.21, soft_stroke);
-            let sh_r = arc_points(center + vec2(r * 0.56, r * 0.56), r * 0.34, PI * 1.12, PI * 1.88, 8);
+            let sh_r = arc_points(
+                center + vec2(r * 0.56, r * 0.56),
+                r * 0.34,
+                PI * 1.12,
+                PI * 1.88,
+                8,
+            );
             painter.add(Shape::line(sh_r, soft_stroke));
 
             // 中心主席头部与肩弧（前景突出）
             painter.circle_filled(head_c, r * 0.28, palette::with_alpha(color, 72));
             painter.circle_stroke(head_c, r * 0.28, stroke);
-            let sh_c = arc_points(center + vec2(0.0, r * 0.64), r * 0.44, PI * 1.14, PI * 1.86, 10);
+            let sh_c = arc_points(
+                center + vec2(0.0, r * 0.64),
+                r * 0.44,
+                PI * 1.14,
+                PI * 1.86,
+                10,
+            );
             painter.add(Shape::line(sh_c, stroke));
             painter.circle_filled(head_c + vec2(0.0, -r * 0.03), (r * 0.09).max(1.1), glint);
         }
@@ -2128,10 +2273,17 @@ pub fn paint_icon(
             ));
             let _ = leaf;
             painter.line_segment(
-                [center + vec2(-r * 0.62, r * 0.62), center + vec2(r * 0.54, -r * 0.54)],
+                [
+                    center + vec2(-r * 0.62, r * 0.62),
+                    center + vec2(r * 0.54, -r * 0.54),
+                ],
                 soft_stroke,
             );
-            painter.circle_filled(center + vec2(r * 0.18, -r * 0.18), (r * 0.14).max(1.2), color);
+            painter.circle_filled(
+                center + vec2(r * 0.18, -r * 0.18),
+                (r * 0.14).max(1.2),
+                color,
+            );
         }
 
         IconKind::VoiceWave => {
@@ -2257,7 +2409,10 @@ pub fn paint_pill_tray_into_slot(
     radius: f32,
     accent: Color32,
 ) {
-    painter.set(slot, Shape::Vec(build_pill_tray_shapes(rect, radius, accent)));
+    painter.set(
+        slot,
+        Shape::Vec(build_pill_tray_shapes(rect, radius, accent)),
+    );
 }
 
 /// 七曜主题智能底色映射：当外部面板仍传入经典 `palette::BG_*` 常量时，
@@ -2297,12 +2452,7 @@ fn resolve_themed_fill(fill: Color32) -> Color32 {
 }
 
 /// 全站统一氛围底光（实时响应七曜旗舰主题）。
-pub fn paint_ambient_panel_backdrop(
-    painter: &Painter,
-    rect: Rect,
-    accent: Color32,
-    elapsed: f32,
-) {
+pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color32, elapsed: f32) {
     if rect.width() < 24.0 || rect.height() < 24.0 {
         return;
     }
@@ -2339,9 +2489,7 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.36, 255)
         }
-        ThemeId::P3rReload => {
-            palette::mix_color(tp.accent_primary, tp.decor_seal, 0.24, 255)
-        }
+        ThemeId::P3rReload => palette::mix_color(tp.accent_primary, tp.decor_seal, 0.24, 255),
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.38, 255)
         }
@@ -2387,9 +2535,7 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.44, 255)
         }
-        ThemeId::P3rReload => {
-            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255)
-        }
+        ThemeId::P3rReload => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255),
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
             palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.40, 255)
         }
@@ -2416,7 +2562,9 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::AbyssalBiolume => {
             palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255)
         }
-        ThemeId::ObsidianPrism => palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.25, 255),
+        ThemeId::ObsidianPrism => {
+            palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.25, 255)
+        }
         ThemeId::SpatialAstralStudy => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
         ThemeId::NeoCeladonEditorial => {
             palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255)
@@ -2433,9 +2581,7 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.accent_highlight, tp.accent_primary, 0.38, 255)
         }
-        ThemeId::P3rReload => {
-            palette::mix_color(tp.accent_highlight, tp.decor_seal, 0.22, 255)
-        }
+        ThemeId::P3rReload => palette::mix_color(tp.accent_highlight, tp.decor_seal, 0.22, 255),
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
             palette::mix_color(tp.accent_primary, tp.accent_warm, 0.24, 255)
         }
@@ -2479,9 +2625,7 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.36, 255)
         }
-        ThemeId::P3rReload => {
-            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255)
-        }
+        ThemeId::P3rReload => palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255),
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
             palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.32, 255)
         }
@@ -2599,7 +2743,13 @@ pub fn paint_fading_hairline(
     if x1 - x0 < 4.0 || thickness <= 0.1 {
         return;
     }
-    painter.add(build_fading_hairline_shape(x0, x1, y, thickness, center_color));
+    painter.add(build_fading_hairline_shape(
+        x0,
+        x1,
+        y,
+        thickness,
+        center_color,
+    ));
 }
 
 /// 绘制上下两端渐隐至透明的竖向极光能量细丝（用于助手气泡与抽屉左沿高光）。
@@ -2619,12 +2769,36 @@ pub fn paint_vertical_fading_hairline(
     let ym = (y0 + y1) * 0.5;
     let edge = Color32::TRANSPARENT;
     let mut mesh = Mesh::default();
-    mesh.vertices.push(Vertex { pos: pos2(x - half, y0), uv: WHITE_UV, color: edge });
-    mesh.vertices.push(Vertex { pos: pos2(x + half, y0), uv: WHITE_UV, color: edge });
-    mesh.vertices.push(Vertex { pos: pos2(x - half, ym), uv: WHITE_UV, color: center_color });
-    mesh.vertices.push(Vertex { pos: pos2(x + half, ym), uv: WHITE_UV, color: center_color });
-    mesh.vertices.push(Vertex { pos: pos2(x - half, y1), uv: WHITE_UV, color: edge });
-    mesh.vertices.push(Vertex { pos: pos2(x + half, y1), uv: WHITE_UV, color: edge });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x - half, y0),
+        uv: WHITE_UV,
+        color: edge,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x + half, y0),
+        uv: WHITE_UV,
+        color: edge,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x - half, ym),
+        uv: WHITE_UV,
+        color: center_color,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x + half, ym),
+        uv: WHITE_UV,
+        color: center_color,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x - half, y1),
+        uv: WHITE_UV,
+        color: edge,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x + half, y1),
+        uv: WHITE_UV,
+        color: edge,
+    });
     mesh.add_triangle(0, 1, 3);
     mesh.add_triangle(0, 3, 2);
     mesh.add_triangle(2, 3, 5);
@@ -2643,12 +2817,36 @@ pub(crate) fn build_fading_hairline_shape(
     let xm = (x0 + x1) * 0.5;
     let edge = Color32::TRANSPARENT;
     let mut mesh = Mesh::default();
-    mesh.vertices.push(Vertex { pos: pos2(x0, y - half), uv: WHITE_UV, color: edge });
-    mesh.vertices.push(Vertex { pos: pos2(xm, y - half), uv: WHITE_UV, color: center_color });
-    mesh.vertices.push(Vertex { pos: pos2(x1, y - half), uv: WHITE_UV, color: edge });
-    mesh.vertices.push(Vertex { pos: pos2(x0, y + half), uv: WHITE_UV, color: edge });
-    mesh.vertices.push(Vertex { pos: pos2(xm, y + half), uv: WHITE_UV, color: center_color });
-    mesh.vertices.push(Vertex { pos: pos2(x1, y + half), uv: WHITE_UV, color: edge });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x0, y - half),
+        uv: WHITE_UV,
+        color: edge,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(xm, y - half),
+        uv: WHITE_UV,
+        color: center_color,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x1, y - half),
+        uv: WHITE_UV,
+        color: edge,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x0, y + half),
+        uv: WHITE_UV,
+        color: edge,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(xm, y + half),
+        uv: WHITE_UV,
+        color: center_color,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(x1, y + half),
+        uv: WHITE_UV,
+        color: edge,
+    });
     mesh.add_triangle(0, 1, 4);
     mesh.add_triangle(0, 4, 3);
     mesh.add_triangle(1, 2, 5);
@@ -2675,7 +2873,11 @@ fn build_rounded_vertical_gradient_shape(
 
     let corners = [
         (pos2(rect.right() - r, rect.top() + r), -FRAC_PI_2, 0.0_f32),
-        (pos2(rect.right() - r, rect.bottom() - r), 0.0_f32, FRAC_PI_2),
+        (
+            pos2(rect.right() - r, rect.bottom() - r),
+            0.0_f32,
+            FRAC_PI_2,
+        ),
         (pos2(rect.left() + r, rect.bottom() - r), FRAC_PI_2, PI),
         (pos2(rect.left() + r, rect.top() + r), PI, PI + FRAC_PI_2),
     ];
@@ -3169,7 +3371,11 @@ pub fn action_pill_button(
     } else {
         0.0
     };
-    let gap = if icon.is_some() && !label.is_empty() { 6.0_f32 } else { 0.0 };
+    let gap = if icon.is_some() && !label.is_empty() {
+        6.0_f32
+    } else {
+        0.0
+    };
     let pad_x = if label.is_empty() { 8.0_f32 } else { 11.5_f32 };
     let w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
     let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
@@ -3411,7 +3617,10 @@ pub fn paint_sparkline(painter: &Painter, rect: Rect, values: &[f32], color: Col
 
     if values.len() < 2 {
         painter.line_segment(
-            [pos2(rect.left() + 2.0, rect.bottom() - 4.0), pos2(rect.right() - 2.0, rect.bottom() - 4.0)],
+            [
+                pos2(rect.left() + 2.0, rect.bottom() - 4.0),
+                pos2(rect.right() - 2.0, rect.bottom() - 4.0),
+            ],
             Stroke::new(1.1_f32, palette::with_alpha(color, 72)),
         );
         return;
@@ -3447,8 +3656,16 @@ pub fn paint_sparkline(painter: &Painter, rect: Rect, values: &[f32], color: Col
     let bot_col = palette::with_alpha(color, 4);
     for (i, &pt) in pts.iter().enumerate() {
         let idx = (i * 2) as u32;
-        mesh.vertices.push(Vertex { pos: pt, uv: WHITE_UV, color: top_col });
-        mesh.vertices.push(Vertex { pos: pos2(pt.x, rect.bottom()), uv: WHITE_UV, color: bot_col });
+        mesh.vertices.push(Vertex {
+            pos: pt,
+            uv: WHITE_UV,
+            color: top_col,
+        });
+        mesh.vertices.push(Vertex {
+            pos: pos2(pt.x, rect.bottom()),
+            uv: WHITE_UV,
+            color: bot_col,
+        });
         if i + 1 < pts.len() {
             mesh.add_triangle(idx, idx + 1, idx + 2);
             mesh.add_triangle(idx + 2, idx + 1, idx + 3);
@@ -3515,7 +3732,11 @@ pub fn layer_dock_pill(
         let dot_c = pos2(rect.left() + 12.0, rect.center().y);
         if active {
             let pulse = ui_motion::motion_pulse(elapsed as f64, 3.0);
-            p.circle_filled(dot_c, 4.6 + pulse * 1.6, palette::with_alpha(status_color, 44));
+            p.circle_filled(
+                dot_c,
+                4.6 + pulse * 1.6,
+                palette::with_alpha(status_color, 44),
+            );
         } else {
             p.circle_filled(
                 dot_c,
@@ -3600,12 +3821,21 @@ pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color
         let track_fill = palette::mix_color(tp.bg_input, accent, 0.36 * anim, 240);
         let track_bd = palette::mix_color(tp.border_glass, accent, 0.72 * anim, 190);
         p.rect_filled(track_rect, CornerRadius::same(8), track_fill);
-        p.rect_stroke(track_rect, CornerRadius::same(8), Stroke::new(1.0_f32, track_bd), StrokeKind::Inside);
+        p.rect_stroke(
+            track_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, track_bd),
+            StrokeKind::Inside,
+        );
 
         let knob_x = track_rect.left() + 8.0 + anim * (track_w - 16.0);
         let knob_c = pos2(knob_x, track_rect.center().y);
         if anim > 0.1 {
-            p.circle_filled(knob_c, 6.4, palette::with_alpha(accent, (64.0 * anim) as u8));
+            p.circle_filled(
+                knob_c,
+                6.4,
+                palette::with_alpha(accent, (64.0 * anim) as u8),
+            );
         }
         p.circle_filled(
             knob_c,
@@ -3613,9 +3843,17 @@ pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color
             palette::mix_color(tp.text_secondary, tp.text_primary, anim, 255),
         );
 
-        let txt_col = palette::mix_color(tp.text_secondary, tp.text_primary, anim * 0.7 + hov * 0.3, 255);
+        let txt_col = palette::mix_color(
+            tp.text_secondary,
+            tp.text_primary,
+            anim * 0.7 + hov * 0.3,
+            255,
+        );
         p.galley(
-            pos2(track_rect.right() + 7.0, rect.center().y - galley.size().y * 0.5),
+            pos2(
+                track_rect.right() + 7.0,
+                rect.center().y - galley.size().y * 0.5,
+            ),
             galley,
             txt_col,
         );
@@ -3735,12 +3973,7 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("mpill_hov"),
-        resp.hovered(),
-        0.12,
-    );
+    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("mpill_hov"), resp.hovered(), 0.12);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let role = if primary {
@@ -3759,7 +3992,16 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
         } else {
             Some(7.0)
         };
-        paint_themed_control_surface(p, rect, &tp, role, accent, primary, resp.hovered(), radius_hint);
+        paint_themed_control_surface(
+            p,
+            rect,
+            &tp,
+            role,
+            accent,
+            primary,
+            resp.hovered(),
+            radius_hint,
+        );
         let text_col = if primary {
             if tp.is_light {
                 accent
@@ -3928,7 +4170,11 @@ pub fn styled_stepper<Num: egui::emath::Numeric>(
         }
     }
 
-    let clamped_num = Num::from_f64(if Num::INTEGRAL { next_v.round() } else { next_v });
+    let clamped_num = Num::from_f64(if Num::INTEGRAL {
+        next_v.round()
+    } else {
+        next_v
+    });
     if (clamped_num.to_f64() - cur_v).abs() > 1e-9 {
         *value = clamped_num;
         resp.mark_changed();
@@ -4056,7 +4302,10 @@ pub fn styled_dropdown(
 
         let text_clip = Rect::from_min_max(
             pos2(rect.left() + 10.0, rect.top() + 2.0),
-            pos2((rect.right() - 24.0).max(rect.left() + 16.0), rect.bottom() - 2.0),
+            pos2(
+                (rect.right() - 24.0).max(rect.left() + 16.0),
+                rect.bottom() - 2.0,
+            ),
         );
         let galley = p.layout_no_wrap(
             selected_label.to_string(),
@@ -4064,10 +4313,7 @@ pub fn styled_dropdown(
             tp.text_primary,
         );
         p.with_clip_rect(text_clip).galley(
-            pos2(
-                text_clip.left(),
-                rect.center().y - galley.size().y * 0.5,
-            ),
+            pos2(text_clip.left(), rect.center().y - galley.size().y * 0.5),
             galley,
             tp.text_primary,
         );
@@ -4088,7 +4334,10 @@ pub fn styled_dropdown(
         }
         let screen = ui.ctx().screen_rect();
         let pop_w = w.min((screen.width() - 24.0).max(140.0));
-        let pop_x = rect.left().clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(screen.left() + 8.0));
+        let pop_x = rect.left().clamp(
+            screen.left() + 8.0,
+            (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+        );
         let pop_y = (rect.bottom() + 4.0).min((screen.bottom() - 160.0).max(screen.top() + 8.0));
         let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
 
@@ -4099,18 +4348,16 @@ pub fn styled_dropdown(
                 ui.set_min_width(pop_w);
                 ui.set_max_width(pop_w);
                 let slot = ui.painter().add(Shape::Noop);
-                let inner = Frame::NONE
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(popup_id.with("scroll"))
-                            .max_height(260.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                add_options(ui, &mut close_now);
-                            });
-                    });
+                let inner = Frame::NONE.inner_margin(Margin::same(6)).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(popup_id.with("scroll"))
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            add_options(ui, &mut close_now);
+                        });
+                });
                 crate::liquid_glass::paint_liquid_glass_panel_into_slot(
                     ui.painter(),
                     slot,
@@ -4202,7 +4449,15 @@ pub fn styled_dropdown_option(
 pub fn modal_pop_anim_values(pop_t: f32) -> (f32, f32, f32) {
     let t = pop_t.clamp(0.0, 1.0);
     match active_motion_mode() {
-        MotionMode::Full => (t, 0.96 + 0.04 * t, (1.0 - t) * 10.0),
+        MotionMode::Full => {
+            // A lightly damped spring with a restrained 1.2% settle, avoiding
+            // the abrupt stop of a linear scale interpolation.
+            let decay = (-7.0 * t).exp();
+            let spring =
+                (1.0 - decay * ((10.0 * t).cos() + 0.7 * (10.0 * t).sin())).clamp(0.0, 1.012);
+            let opacity = t * t * (3.0 - 2.0 * t);
+            (opacity, 0.96 + 0.04 * spring, (1.0 - spring) * 8.0)
+        }
         MotionMode::Reduced => (t, 1.0, 0.0),
         MotionMode::Off => (if t > 0.01 { 1.0 } else { 0.0 }, 1.0, 0.0),
     }
@@ -4254,18 +4509,13 @@ pub fn show_themed_modal(
         .show(ctx, |ui| {
             ui.multiply_opacity(opacity);
             let bg_slot = ui.painter().add(Shape::Noop);
-            let inner = Frame::NONE
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_width(modal_w);
-                    ui.set_max_height(modal_h);
-                    add_contents(ui);
-                });
+            let inner = Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_width(modal_w);
+                ui.set_max_height(modal_h);
+                add_contents(ui);
+            });
             let rect = inner.response.rect;
-            let fill = palette::with_alpha(
-                tp.bg_glass_strong,
-                if tp.is_light { 248 } else { 236 },
-            );
+            let fill = palette::with_alpha(tp.bg_glass_strong, if tp.is_light { 248 } else { 236 });
             let style =
                 SdfSurfaceStyle::from_theme(tp, None, Some(fill), Some(accent), None, true, None);
             soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
@@ -4326,7 +4576,11 @@ mod tests {
                 );
             }
             let tray = build_pill_tray_shapes(rect, 12.0, tp.accent_primary);
-            assert!(!tray.is_empty(), "pill tray must emit shapes for {:?}", theme);
+            assert!(
+                !tray.is_empty(),
+                "pill tray must emit shapes for {:?}",
+                theme
+            );
         }
 
         // 无头测试全套升级控件（含 status_beacon_button 与 01 玄曜微角角标）
@@ -4341,7 +4595,14 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     block_card(ui, &tp, Some(tp.accent_primary), |ui| {
                         ui.horizontal(|ui| {
-                            let _ = nav_pill_button(ui, IconKind::Galaxy, "灵境", true, tp.accent_primary, 1.0);
+                            let _ = nav_pill_button(
+                                ui,
+                                IconKind::Galaxy,
+                                "灵境",
+                                true,
+                                tp.accent_primary,
+                                1.0,
+                            );
                             let _ = nav_pill_button_in_tray(
                                 ui,
                                 IconKind::Butterfly,
@@ -4359,14 +4620,8 @@ mod tests {
                                 true,
                                 1.0,
                             );
-                            let _ = action_pill_button(
-                                ui,
-                                None,
-                                "取消",
-                                tp.semantic_err,
-                                true,
-                                1.0,
-                            );
+                            let _ =
+                                action_pill_button(ui, None, "取消", tp.semantic_err, true, 1.0);
                             let beacon_resp = status_beacon_button(
                                 ui,
                                 "Core :7310 · 9ms",
@@ -4376,7 +4631,14 @@ mod tests {
                             );
                             assert!(beacon_resp.rect.width() > 40.0);
                             status_beacon(ui, "就绪", tp.semantic_info, false, 1.0);
-                            let _ = layer_dock_pill(ui, "记忆", tp.semantic_ok, true, tp.accent_primary, 1.0);
+                            let _ = layer_dock_pill(
+                                ui,
+                                "记忆",
+                                tp.semantic_ok,
+                                true,
+                                tp.accent_primary,
+                                1.0,
+                            );
                             let _ = micro_pill_button(ui, "刷新", tp.accent_primary, true);
                         });
                     });
@@ -4433,7 +4695,10 @@ mod tests {
                 );
             });
         });
-        assert!(svg_rendered_ok, "paint_sanitized_svg_icon 应成功绘制自定义 SVG");
+        assert!(
+            svg_rendered_ok,
+            "paint_sanitized_svg_icon 应成功绘制自定义 SVG"
+        );
 
         let count_matching_circles = |shapes: &[egui::epaint::ClippedShape]| -> usize {
             fn walk(shape: &Shape, target: Color32) -> usize {

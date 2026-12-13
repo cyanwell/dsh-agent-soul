@@ -21,26 +21,25 @@ pub mod stencil;
 
 #[allow(unused_imports)]
 pub use aesthetics::{
-    MoodBeamState, paint_horizon_event_horizon_backdrop, paint_mood_border_beam,
-    paint_p3r_diagonal_wipe, paint_rack_focus_scrim,
+    paint_horizon_event_horizon_backdrop, paint_mood_border_beam, paint_p3r_diagonal_wipe,
+    paint_rack_focus_scrim, MoodBeamState,
 };
 #[allow(unused_imports)]
 pub use blur_cache::{
-    L1BlurKey, bump_modal_rack_focus_epoch, ensure_l1_stage_backdrop_blur,
-    paint_rack_focus_backdrop, paint_rack_focus_backdrop_alpha,
-    purge_gl_blur_caches_on_next_frame,
+    bump_modal_rack_focus_epoch, ensure_l1_stage_backdrop_blur, paint_rack_focus_backdrop,
+    paint_rack_focus_backdrop_alpha, purge_gl_blur_caches_on_next_frame, L1BlurKey,
 };
 pub use stencil::with_sdf_clipped_surface;
 
-use crate::theme::{ThemePalette, palette};
+use crate::theme::{palette, ThemePalette};
 use batch::SharedQuadGeometry;
-use blur_cache::{BlurPyramid, reset_l1_submitted_hash};
+use blur_cache::{reset_l1_submitted_hash, BlurPyramid};
 use eframe::glow::{self, HasContext};
 use egui::layers::ShapeIdx;
-use egui::{Color32, PaintCallbackInfo, Painter, Pos2, Rect, Shape, Vec2, vec2};
+use egui::{vec2, Color32, PaintCallbackInfo, Painter, Pos2, Rect, Shape, Vec2};
 use gl_state::{
-    FastCallbackGuard, cached_has_8bit_stencil, is_gl_ready, mark_gl_pipeline_failed,
-    set_gl_backend_present,
+    cached_has_8bit_stencil, is_gl_ready, mark_gl_pipeline_failed, set_gl_backend_present,
+    FastCallbackGuard,
 };
 use shaders::SoulGfxPrograms;
 use std::sync::{Arc, Mutex};
@@ -351,9 +350,8 @@ where
 #[inline]
 pub(crate) fn shadow_pad_points(style: &SdfSurfaceStyle) -> f32 {
     let mut pad = if style.shadow_color.a() > 2 && style.shadow_blur > 0.5 {
-        (style.shadow_blur * 1.15
-            + style.shadow_offset.x.abs().max(style.shadow_offset.y.abs()))
-        .clamp(2.0, 28.0)
+        (style.shadow_blur * 1.15 + style.shadow_offset.x.abs().max(style.shadow_offset.y.abs()))
+            .clamp(2.0, 28.0)
     } else {
         2.0
     };
@@ -408,25 +406,27 @@ pub fn build_sdf_surface_shapes(rect: Rect, style: &SdfSurfaceStyle) -> Vec<Shap
 
     let cb = egui::PaintCallback {
         rect: outer_rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
-            let gl = gl_painter.gl();
-            let restore_fbo = gl_painter.intermediate_fbo();
-            unsafe {
-                let _guard = FastCallbackGuard::new(gl, restore_fbo);
-                with_global_gl_engine(gl, |eng| {
-                    emit_gl_sdf_draw(
-                        gl,
-                        eng,
-                        &info,
-                        inner_rect,
-                        pad_pt,
-                        &style_copy,
-                        SdfSurfacePassMode::AllInOne,
-                        false,
-                    );
-                });
-            }
-        })),
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+            move |info, gl_painter| {
+                let gl = gl_painter.gl();
+                let restore_fbo = gl_painter.intermediate_fbo();
+                unsafe {
+                    let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                    with_global_gl_engine(gl, |eng| {
+                        emit_gl_sdf_draw(
+                            gl,
+                            eng,
+                            &info,
+                            inner_rect,
+                            pad_pt,
+                            &style_copy,
+                            SdfSurfacePassMode::AllInOne,
+                            false,
+                        );
+                    });
+                }
+            },
+        )),
     };
     vec![Shape::Callback(cb)]
 }
@@ -510,9 +510,12 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
             ],
             0.0_f32,
         ),
-        ClipShape::Hexagon { pointy_top } => {
-            (2i32, 0.0_f32, [0.0_f32; 4], if pointy_top { 1.0 } else { 0.0 })
-        }
+        ClipShape::Hexagon { pointy_top } => (
+            2i32,
+            0.0_f32,
+            [0.0_f32; 4],
+            if pointy_top { 1.0 } else { 0.0 },
+        ),
     };
 
     let mode_int = match pass_mode {
@@ -615,7 +618,12 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     let local_mouse = style
         .mouse_pos
         .filter(|m| inner_rect.expand(56.0).contains(*m))
-        .map(|m| vec2((m.x - inner_rect.left()) * ppp, (m.y - inner_rect.top()) * ppp));
+        .map(|m| {
+            vec2(
+                (m.x - inner_rect.left()) * ppp,
+                (m.y - inner_rect.top()) * ppp,
+            )
+        });
     if let Some(loc) = &u.mouse_px {
         if let Some(lm) = local_mouse {
             gl.uniform_2_f32(Some(loc), lm.x, lm.y);
@@ -683,7 +691,7 @@ unsafe fn set_u4_color(gl: &glow::Context, loc: Option<&glow::UniformLocation>, 
 mod tests {
     use super::*;
     use crate::theme::ThemeId;
-    use egui::{Margin, pos2};
+    use egui::{pos2, Margin};
 
     #[test]
     fn sdf_surface_and_stencil_clipping_fallback_across_all_7_themes_and_3_shapes() {
@@ -764,7 +772,8 @@ mod tests {
     fn sdf_surface_dual_rail_builder_defaults_padding_and_cpu_fallback() {
         let tp = ThemeId::ObsidianPrism.palette();
         let rect = Rect::from_min_size(pos2(32.0, 32.0), vec2(320.0, 180.0));
-        let base = SdfSurfaceStyle::from_theme(&tp, None, None, Some(tp.accent_primary), None, true, None);
+        let base =
+            SdfSurfaceStyle::from_theme(&tp, None, None, Some(tp.accent_primary), None, true, None);
         assert_eq!(base.border_color_alt, Color32::TRANSPARENT);
         assert_eq!(base.dual_rail_glow, 0.0);
 

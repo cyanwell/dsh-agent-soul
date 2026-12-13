@@ -1,3 +1,12 @@
+## [4.1.0] — 2026-12-14
+
+AgentSoul v4.1.0 稳定性与集成版本：合入四项稳定修复与发布工程，装配开发者生态本地工作台，并统一基准和发行晋级口径。
+
+- 修复 AuraBot 出站租约错误诊断与恢复、超大上下文帧读取、Web 图片粘贴/拖放/文件选择、ECHO OOV 兼容和插件默认 effect 契约；同步校正 Golden 80 历史结果。
+- 增加 RSI 合成索引构建、覆盖全部 Node 测试文件的必跑门禁、CI 工作流和分轨发行工具。
+- 增加开发者账户、高级调试、共创交流及插件商店的本地 Core 路由与 Rust 设置页。保持 loopback、`X-Soul-Token`、`SOUL_READONLY`、账户权限、隐私扫描和 PluginHost 契约门禁。
+- 吸收前端设计包的主题交接和视觉验收方法；指定 AgentSoul 统一记忆基准 v3.0 为权威基准，发行轨为 `dev → v4main → ASstable`。
+
 # Changelog
 
 > 本文档完整承接原 `README.md` 的历史版本更新记录，保留 AgentSoul v4 的演进脉络、缺陷根因剖析与当时实测验证记录。
@@ -30,7 +39,7 @@ AgentSoul v4.0.0 正式大版本发布：完成 **Wave 0–10 全栈架构升级
 
 ### Wave 1 · 可证明换气、基准体系与 RSI M1/M2 防自反馈
 
-- **可复现公开基准与换气前缀复用实测**：三进制检索基准新增粗排/精排/总耗时 P50/P95/P99 与纯浮点扫描加速比；Golden 80 题支持真实本地 ONNX 与 ×1/×10/×30 干扰规模曲线（`Hybrid` 在 ×1/×10/×30 下 Recall@5 保持 `100.0%`）；真实 `AgentLoop` 10 轮 30 请求回放中，缓存感知模式跨轮前缀复用率 **`99.12%`**（旧模式 `55.71%`），双模式均 `20/20` 逐字节无损回查工具原文；新增公开基准统一入口与三套外部适配器契约校验。
+- **可复现公开基准与换气前缀复用实测**：三进制检索基准新增粗排/精排/总耗时 P50/P95/P99 与纯浮点扫描加速比；Golden 80 题支持真实本地 ONNX 与 ×1/×10/×30 干扰规模曲线（`Hybrid` 在 ×1/×10/×30 下 Recall@5 保持 `82.81%` (v4.0.0 measured value. The earlier 100.0% claim conflicted with the report because OOV abstention lacked a verified quote bridge. The v4.1 fix raised the same Golden 80 result to 98.4%.)）；真实 `AgentLoop` 10 轮 30 请求回放中，缓存感知模式跨轮前缀复用率 **`99.12%`**（旧模式 `55.71%`），双模式均 `20/20` 逐字节无损回查工具原文；新增公开基准统一入口与三套外部适配器契约校验。
 - **RSI M1/M2 防自反馈与审批发布门禁**：助手回复引用与忽略仅记诊断、不再隐式改写默认内核适应度或图边权（保留 `useLegacyImplicitFitness: true` 供显式 A/B）；人工治理写入口强制要求 `verifiedHumanAction: true`（1,000 轮回放验证 0 隐式权重/图写回、2,000/2,000 门牌回查成功）；Darwin 默认仅生成提案至 `echo-genome-proposals/`，正式发布与回滚要求真实非合成 ONNX 来源证明及 HMAC-SHA256 候选绑定票据（`echo-darwin-release/1`）。
 - **评测分区防泄漏审计（W1-C）**：新增 `tools/echo-rsi-audit-splits.mjs`，核查会话/文档谱系、NFKC 精确重复、5-gram MinHash + 精确 Jaccard、重叠窗与前向时间泄漏，225 组注入泄漏 100% 检出。
 

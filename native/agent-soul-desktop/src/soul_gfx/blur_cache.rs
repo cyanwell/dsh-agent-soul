@@ -6,15 +6,15 @@
 //!   `blit_framebuffer`（内置 MSAA 1:1 Resolve 兼容保护）抓取一次主屏并跑 Dual-Kawase，后续帧单 Quad 叠加电影暗角。
 
 use crate::soul_gfx::batch::SharedQuadGeometry;
-use crate::soul_gfx::gl_state::{FastCallbackGuard, is_gl_ready};
+use crate::soul_gfx::gl_state::{is_gl_ready, FastCallbackGuard};
 use crate::soul_gfx::shaders::SoulGfxPrograms;
 use crate::soul_gfx::with_global_gl_engine;
-use crate::theme::{ThemeId, ThemePalette, palette};
+use crate::theme::{palette, ThemeId, ThemePalette};
 use crate::ui_assets::compute_cover_uv;
 use eframe::glow::{self, HasContext};
-use egui::{Color32, CornerRadius, Painter, Rect, Shape, TextureId, pos2};
-use std::sync::Arc;
+use egui::{pos2, Color32, CornerRadius, Painter, Rect, Shape, TextureId};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// L1 静态舞台模糊脏区键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,7 +39,11 @@ impl L1BlurKey {
         mix(((self.screen_w as u64) << 32) | (self.screen_h as u64));
         mix(u32::from_le_bytes(self.veil_rgba) as u64);
         mix(self.blur_offset_milli as u64);
-        if h == 0 { 1 } else { h }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
     }
 }
 
@@ -187,7 +191,10 @@ impl BlurPyramid {
         screen_h: u32,
     ) -> Result<(), String> {
         let dims = [
-            ((screen_w / 2).clamp(16, 2048), (screen_h / 2).clamp(16, 2048)),
+            (
+                (screen_w / 2).clamp(16, 2048),
+                (screen_h / 2).clamp(16, 2048),
+            ),
             ((screen_w / 4).clamp(8, 1024), (screen_h / 4).clamp(8, 1024)),
             ((screen_w / 8).clamp(4, 512), (screen_h / 8).clamp(4, 512)),
         ];
@@ -257,7 +264,13 @@ impl BlurPyramid {
             gl.uniform_1_f32(Some(loc), if flip_y { 1.0 } else { 0.0 });
         }
         if let Some(loc) = &progs.down_u.cover_uv {
-            gl.uniform_4_f32(Some(loc), cover_uv[0], cover_uv[1], cover_uv[2], cover_uv[3]);
+            gl.uniform_4_f32(
+                Some(loc),
+                cover_uv[0],
+                cover_uv[1],
+                cover_uv[2],
+                cover_uv[3],
+            );
         }
         if let Some(loc) = &progs.down_u.veil {
             gl.uniform_4_f32(
@@ -493,7 +506,11 @@ impl BlurPyramid {
         Some(l0.tex)
     }
 
-    pub unsafe fn clear_to_color(&self, gl: &glow::Context, rgba: [f32; 4]) -> Option<glow::Texture> {
+    pub unsafe fn clear_to_color(
+        &self,
+        gl: &glow::Context,
+        rgba: [f32; 4],
+    ) -> Option<glow::Texture> {
         let l0 = self.levels[0].as_ref()?;
         gl.disable(glow::SCISSOR_TEST);
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(l0.fbo));
@@ -575,40 +592,44 @@ pub fn ensure_l1_stage_backdrop_blur(
 
     let cb = egui::PaintCallback {
         rect: screen_rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
-            let gl = gl_painter.gl();
-            let restore_fbo = gl_painter.intermediate_fbo();
-            let src_native = bg_tex_id.and_then(|id| gl_painter.texture(id));
-            let [px_w, px_h] = info.screen_size_px;
-            if px_w < 16 || px_h < 16 {
-                return;
-            }
-            unsafe {
-                let _guard = FastCallbackGuard::new(gl, restore_fbo);
-                with_global_gl_engine(gl, |eng| {
-                    if eng.l1_cached_key == Some(key) && eng.l1_pyramid.output_texture().is_some() {
-                        return;
-                    }
-                    if eng.l1_pyramid.ensure_allocated(gl, px_w, px_h).is_ok() {
-                        if let Some(src_tex) = src_native {
-                            let _ = eng.l1_pyramid.run_dual_kawase(
-                                gl,
-                                &eng.programs,
-                                &eng.quad,
-                                src_tex,
-                                cover_arr,
-                                veil_f,
-                                true,
-                                blur_offset,
-                            );
-                        } else {
-                            let _ = eng.l1_pyramid.clear_to_color(gl, fallback_f);
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+            move |info, gl_painter| {
+                let gl = gl_painter.gl();
+                let restore_fbo = gl_painter.intermediate_fbo();
+                let src_native = bg_tex_id.and_then(|id| gl_painter.texture(id));
+                let [px_w, px_h] = info.screen_size_px;
+                if px_w < 16 || px_h < 16 {
+                    return;
+                }
+                unsafe {
+                    let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                    with_global_gl_engine(gl, |eng| {
+                        if eng.l1_cached_key == Some(key)
+                            && eng.l1_pyramid.output_texture().is_some()
+                        {
+                            return;
                         }
-                        eng.l1_cached_key = Some(key);
-                    }
-                });
-            }
-        })),
+                        if eng.l1_pyramid.ensure_allocated(gl, px_w, px_h).is_ok() {
+                            if let Some(src_tex) = src_native {
+                                let _ = eng.l1_pyramid.run_dual_kawase(
+                                    gl,
+                                    &eng.programs,
+                                    &eng.quad,
+                                    src_tex,
+                                    cover_arr,
+                                    veil_f,
+                                    true,
+                                    blur_offset,
+                                );
+                            } else {
+                                let _ = eng.l1_pyramid.clear_to_color(gl, fallback_f);
+                            }
+                            eng.l1_cached_key = Some(key);
+                        }
+                    });
+                }
+            },
+        )),
     };
     painter.add(Shape::Callback(cb));
 }
@@ -622,20 +643,22 @@ pub fn purge_gl_blur_caches_on_next_frame(painter: &Painter, anchor: Rect) {
     let tiny_rect = Rect::from_min_size(anchor.min, egui::vec2(1.0, 1.0));
     let cb = egui::PaintCallback {
         rect: tiny_rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, gl_painter| {
-            let gl = gl_painter.gl();
-            let restore_fbo = gl_painter.intermediate_fbo();
-            unsafe {
-                let _guard = FastCallbackGuard::new(gl, restore_fbo);
-                with_global_gl_engine(gl, |eng| {
-                    eng.l1_pyramid.destroy(gl);
-                    eng.l1_cached_key = None;
-                    eng.l2_pyramid.destroy(gl);
-                    eng.l2_cached_epoch = 0;
-                    eng.l2_cached_size = [0, 0];
-                });
-            }
-        })),
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+            move |_info, gl_painter| {
+                let gl = gl_painter.gl();
+                let restore_fbo = gl_painter.intermediate_fbo();
+                unsafe {
+                    let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                    with_global_gl_engine(gl, |eng| {
+                        eng.l1_pyramid.destroy(gl);
+                        eng.l1_cached_key = None;
+                        eng.l2_pyramid.destroy(gl);
+                        eng.l2_cached_epoch = 0;
+                        eng.l2_cached_size = [0, 0];
+                    });
+                }
+            },
+        )),
     };
     painter.add(Shape::Callback(cb));
 }
@@ -674,7 +697,11 @@ pub fn paint_rack_focus_backdrop_alpha(
     }
 
     let epoch = current_modal_rack_focus_epoch();
-    let tint_base = if tp.is_light { tp.surface_0 } else { tp.bg_deep };
+    let tint_base = if tp.is_light {
+        tp.surface_0
+    } else {
+        tp.bg_deep
+    };
     let [tr, tg, tb, _] = tint_base.to_srgba_unmultiplied();
     let tint_alpha = (if tp.is_light { 0.42_f32 } else { 0.56_f32 }) * a;
     let tint_vec = [
@@ -687,84 +714,86 @@ pub fn paint_rack_focus_backdrop_alpha(
 
     let cb = egui::PaintCallback {
         rect: screen_rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
-            let gl = gl_painter.gl();
-            let restore_fbo = gl_painter.intermediate_fbo();
-            let [sw, sh] = info.screen_size_px;
-            if sw < 16 || sh < 16 {
-                return;
-            }
-            unsafe {
-                let _guard = FastCallbackGuard::new(gl, restore_fbo);
-                with_global_gl_engine(gl, |eng| {
-                    if eng.l2_cached_epoch != epoch || eng.l2_cached_size != [sw, sh] {
-                        if eng
-                            .l2_pyramid
-                            .capture_screen_and_blur(
-                                gl,
-                                restore_fbo,
-                                sw,
-                                sh,
-                                &eng.programs,
-                                &eng.quad,
-                                1.65,
-                            )
-                            .is_some()
-                        {
-                            eng.l2_cached_epoch = epoch;
-                            eng.l2_cached_size = [sw, sh];
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+            move |info, gl_painter| {
+                let gl = gl_painter.gl();
+                let restore_fbo = gl_painter.intermediate_fbo();
+                let [sw, sh] = info.screen_size_px;
+                if sw < 16 || sh < 16 {
+                    return;
+                }
+                unsafe {
+                    let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                    with_global_gl_engine(gl, |eng| {
+                        if eng.l2_cached_epoch != epoch || eng.l2_cached_size != [sw, sh] {
+                            if eng
+                                .l2_pyramid
+                                .capture_screen_and_blur(
+                                    gl,
+                                    restore_fbo,
+                                    sw,
+                                    sh,
+                                    &eng.programs,
+                                    &eng.quad,
+                                    1.65,
+                                )
+                                .is_some()
+                            {
+                                eng.l2_cached_epoch = epoch;
+                                eng.l2_cached_size = [sw, sh];
+                            }
                         }
-                    }
 
-                    let Some(blur_tex) = eng.l2_pyramid.output_texture() else {
-                        return;
-                    };
+                        let Some(blur_tex) = eng.l2_pyramid.output_texture() else {
+                            return;
+                        };
 
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, restore_fbo);
-                    let vp = info.viewport_in_pixels();
-                    let clip = info.clip_rect_in_pixels();
-                    gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
-                    gl.enable(glow::SCISSOR_TEST);
-                    gl.scissor(
-                        clip.left_px,
-                        clip.from_bottom_px,
-                        clip.width_px,
-                        clip.height_px,
-                    );
-                    if a < 0.995 {
-                        gl.enable(glow::BLEND);
-                        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                    } else {
-                        gl.disable(glow::BLEND);
-                    }
-                    gl.disable(glow::DEPTH_TEST);
-                    gl.disable(glow::CULL_FACE);
-
-                    gl.use_program(Some(eng.programs.rack_prog));
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(blur_tex));
-                    if let Some(loc) = &eng.programs.rack_u.blur_tex {
-                        gl.uniform_1_i32(Some(loc), 0);
-                    }
-                    if let Some(loc) = &eng.programs.rack_u.tint {
-                        gl.uniform_4_f32(
-                            Some(loc),
-                            tint_vec[0],
-                            tint_vec[1],
-                            tint_vec[2],
-                            tint_vec[3],
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, restore_fbo);
+                        let vp = info.viewport_in_pixels();
+                        let clip = info.clip_rect_in_pixels();
+                        gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+                        gl.enable(glow::SCISSOR_TEST);
+                        gl.scissor(
+                            clip.left_px,
+                            clip.from_bottom_px,
+                            clip.width_px,
+                            clip.height_px,
                         );
-                    }
-                    if let Some(loc) = &eng.programs.rack_u.vignette {
-                        gl.uniform_1_f32(Some(loc), vignette);
-                    }
-                    if let Some(loc) = &eng.programs.rack_u.alpha {
-                        gl.uniform_1_f32(Some(loc), a);
-                    }
-                    eng.quad.draw(gl);
-                });
-            }
-        })),
+                        if a < 0.995 {
+                            gl.enable(glow::BLEND);
+                            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                        } else {
+                            gl.disable(glow::BLEND);
+                        }
+                        gl.disable(glow::DEPTH_TEST);
+                        gl.disable(glow::CULL_FACE);
+
+                        gl.use_program(Some(eng.programs.rack_prog));
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(blur_tex));
+                        if let Some(loc) = &eng.programs.rack_u.blur_tex {
+                            gl.uniform_1_i32(Some(loc), 0);
+                        }
+                        if let Some(loc) = &eng.programs.rack_u.tint {
+                            gl.uniform_4_f32(
+                                Some(loc),
+                                tint_vec[0],
+                                tint_vec[1],
+                                tint_vec[2],
+                                tint_vec[3],
+                            );
+                        }
+                        if let Some(loc) = &eng.programs.rack_u.vignette {
+                            gl.uniform_1_f32(Some(loc), vignette);
+                        }
+                        if let Some(loc) = &eng.programs.rack_u.alpha {
+                            gl.uniform_1_f32(Some(loc), a);
+                        }
+                        eng.quad.draw(gl);
+                    });
+                }
+            },
+        )),
     };
     painter.add(Shape::Callback(cb));
 }

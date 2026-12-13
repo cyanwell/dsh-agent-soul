@@ -633,14 +633,16 @@ impl FloatingRigGlSlot {
         let cleanup_rect = Rect::from_min_size(anchor.min, vec2(1.0, 1.0));
         let callback = egui::PaintCallback {
             rect: cleanup_rect,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, gl_painter| {
-                let gl = gl_painter.gl();
-                if let Ok(mut pending) = pending_arc.lock() {
-                    for r in pending.drain(..) {
-                        r.destroy(gl);
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |_info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    if let Ok(mut pending) = pending_arc.lock() {
+                        for r in pending.drain(..) {
+                            r.destroy(gl);
+                        }
                     }
-                }
-            })),
+                },
+            )),
         };
         painter.add(callback);
     }
@@ -763,8 +765,7 @@ impl LipSyncSession {
         if self.audio_player.is_some() {
             !self.is_audio_active()
         } else {
-            self.mono_f32.is_empty()
-                || self.elapsed_ms() >= self.duration_ms.saturating_add(60)
+            self.mono_f32.is_empty() || self.elapsed_ms() >= self.duration_ms.saturating_add(60)
         }
     }
 
@@ -837,7 +838,8 @@ pub fn validate_loopback_http_origin(raw: &str) -> Result<String, String> {
         .host_str()
         .ok_or_else(|| "本机服务地址缺少主机名".to_string())?
         .to_ascii_lowercase();
-    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1";
+    let is_loopback =
+        host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1";
     if !is_loopback {
         return Err(format!(
             "安全限制：仅允许本机回环地址 (127.0.0.1 / localhost / ::1)，拒绝 {host}"
@@ -917,7 +919,13 @@ fn collect_soulrig_search_dirs(app_root: Option<&Path>, data_dir: Option<&Path>)
     }
     if let Some(root) = app_root {
         let code_dir = resolve_code_dir(root);
-        push_unique(code_dir.join("src").join("web").join("avatars").join("soulrig"));
+        push_unique(
+            code_dir
+                .join("src")
+                .join("web")
+                .join("avatars")
+                .join("soulrig"),
+        );
         if code_dir != root {
             push_unique(root.join("src").join("web").join("avatars").join("soulrig"));
         }
@@ -940,7 +948,13 @@ fn collect_soulrig_search_dirs(app_root: Option<&Path>, data_dir: Option<&Path>)
         for _ in 0..5 {
             if let Some(dir) = cur {
                 let code_dir = resolve_code_dir(dir);
-                push_unique(code_dir.join("src").join("web").join("avatars").join("soulrig"));
+                push_unique(
+                    code_dir
+                        .join("src")
+                        .join("web")
+                        .join("avatars")
+                        .join("soulrig"),
+                );
                 push_unique(dir.join("src").join("web").join("avatars").join("soulrig"));
                 push_unique(dir.join("avatars").join("soulrig"));
                 push_unique(dir.join("data").join("avatars").join("soulrig"));
@@ -1005,7 +1019,11 @@ fn is_preferred_rig_named_with_hint(id: &str, name: &str, extra_hint: Option<&st
         return true;
     }
     if let Some(raw) = extra_hint {
-        for kw in raw.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+        for kw in raw
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let kw_lower = kw.to_ascii_lowercase();
             if id.contains(kw)
                 || name.contains(kw)
@@ -1063,14 +1081,16 @@ fn peek_soulrig_meta_id_and_name(path: &Path) -> Option<(String, String)> {
             return None;
         }
         pos += name_len;
-        let offset = usize::try_from(u64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?)).ok()?;
+        let offset =
+            usize::try_from(u64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?)).ok()?;
         let stored_len =
             usize::try_from(u64::from_le_bytes(buf[pos + 8..pos + 16].try_into().ok()?)).ok()?;
         pos += 28;
         if &kind == b"META" && comp == 0 {
             let end = offset.checked_add(stored_len)?;
             if end <= buf.len() {
-                if let Ok(summary) = serde_json::from_slice::<ContainerSummaryMeta>(&buf[offset..end])
+                if let Ok(summary) =
+                    serde_json::from_slice::<ContainerSummaryMeta>(&buf[offset..end])
                 {
                     return Some((summary.id, summary.name));
                 }
@@ -1284,8 +1304,8 @@ pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<usize, String> {
             }
         }
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
-        let parent_meta = fs::symlink_metadata(parent)
-            .map_err(|e| format!("校验目标父目录状态失败: {e}"))?;
+        let parent_meta =
+            fs::symlink_metadata(parent).map_err(|e| format!("校验目标父目录状态失败: {e}"))?;
         if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
             return Err("安全限制：目标父目录必须是有效的非符号链接目录".to_string());
         }
@@ -1307,8 +1327,7 @@ pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<usize, String> {
             .map_err(|e| format!("创建临时文件失败: {e}"))?;
         f.write_all(bytes)
             .map_err(|e| format!("写入临时文件失败: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("刷盘临时文件失败: {e}"))?;
+        f.sync_all().map_err(|e| format!("刷盘临时文件失败: {e}"))?;
         Ok(())
     })();
 
@@ -1428,9 +1447,7 @@ async fn loopback_http_request(
             let frame = frame_res.map_err(|e| format!("读取响应流失败: {e}"))?;
             if let Some(chunk) = frame.data_ref() {
                 if collected.len().saturating_add(chunk.len()) > max_response_bytes {
-                    return Err(format!(
-                        "响应体积超过安全上限 ({max_response_bytes} 字节)"
-                    ));
+                    return Err(format!("响应体积超过安全上限 ({max_response_bytes} 字节)"));
                 }
                 collected.extend_from_slice(chunk);
             }
@@ -1504,7 +1521,10 @@ fn pick_best_studio_rig(list: &[StudioRigSummary]) -> Option<&StudioRigSummary> 
         let lower_name = item.name.to_ascii_lowercase();
         if is_yanqing_named(&item.id, &item.name) {
             2
-        } else if lower_id.contains("live") || lower_name.contains("live") || item.name.contains("活体") {
+        } else if lower_id.contains("live")
+            || lower_name.contains("live")
+            || item.name.contains("活体")
+        {
             1
         } else {
             0
@@ -1525,10 +1545,7 @@ fn encode_uri_segment(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw == "." || raw == ".." {
         return Err("安全限制：非法的工程路径标识符".to_string());
     }
-    if raw
-        .chars()
-        .any(|c| c == '/' || c == '\\' || c.is_control())
-    {
+    if raw.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
         return Err("安全限制：工程路径标识符包含非法分隔符或控制字符".to_string());
     }
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -2269,16 +2286,7 @@ mod winmm_player {
         };
 
         let mut handle: HWaveOut = ptr::null_mut();
-        let open_res = unsafe {
-            waveOutOpen(
-                &mut handle,
-                WAVE_MAPPER,
-                &fmt,
-                0,
-                0,
-                CALLBACK_NULL,
-            )
-        };
+        let open_res = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
         if open_res != MMSYSERR_NOERROR || handle.is_null() {
             return WinMmPlayOutcome::OpenFailed;
         }
@@ -2320,9 +2328,8 @@ mod winmm_player {
                 let flags = unsafe { ptr::read_volatile(addr_of!((*slot.hdr).dw_flags)) };
                 if (flags & WHDR_DONE) != 0 {
                     if slot.prepared {
-                        let ures = unsafe {
-                            waveOutUnprepareHeader(guard.handle, slot.hdr, hdr_size)
-                        };
+                        let ures =
+                            unsafe { waveOutUnprepareHeader(guard.handle, slot.hdr, hdr_size) };
                         if ures == MMSYSERR_NOERROR {
                             slot.prepared = false;
                             slot.in_flight = false;
@@ -2406,7 +2413,13 @@ mod winmm_player {
 /// 返回 7 态动作对应的目标参数配置：
 /// - `base_expr`: 写入 `behavior.update` 前的基础表情参数（眼开度 / 眉毛 / 嘴型）；
 /// - `pose_delta`: 在 `behavior.update` 之后叠加到追视姿态上的头/身/眼球姿态增量（不与追视冲突）。
-fn action_expression_targets(action: Live2DAction) -> (&'static [(&'static str, f32)], &'static [(&'static str, f32)], f32) {
+fn action_expression_targets(
+    action: Live2DAction,
+) -> (
+    &'static [(&'static str, f32)],
+    &'static [(&'static str, f32)],
+    f32,
+) {
     match action {
         Live2DAction::Idle => (
             &[
@@ -2827,8 +2840,8 @@ impl SoulRigStageController {
         path: &Path,
         allow_draft_or_legacy: bool,
     ) -> Result<(), String> {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("读取 .soulrig 文件元数据失败: {e}"))?;
+        let meta =
+            fs::symlink_metadata(path).map_err(|e| format!("读取 .soulrig 文件元数据失败: {e}"))?;
         if meta.file_type().is_symlink() {
             return Err("安全限制：拒绝加载符号链接形式的 .soulrig 模型".to_string());
         }
@@ -2908,7 +2921,11 @@ impl SoulRigStageController {
 
     /// 按需 CPU 光栅化当前活跃角色帧（仅在掩码指纹变更时调用，绝不每帧运行、零 GPU 读回），
     /// 返回 `(rgba, width, height)` 供桌宠 `AlphaHitMask` 构建真实角色像素轮廓。
-    pub fn sample_active_alpha_rgba(&mut self, max_w: u32, max_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    pub fn sample_active_alpha_rgba(
+        &mut self,
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<(Vec<u8>, u32, u32)> {
         let doc = self.active_doc.as_ref()?.clone();
         let w = max_w.clamp(64, 512);
         let h = max_h.clamp(64, 512);
@@ -3197,7 +3214,10 @@ impl SoulRigStageController {
 
     /// 在第 0 层 `BaseIdle` 启动自然呼吸待机循环（严格放行鼠标追视与基础呼吸，绝不覆盖用户注视）。
     pub fn ensure_base_idle(&mut self) {
-        if self.motion_player.is_layer_playing(MotionLayerSlot::BaseIdle) {
+        if self
+            .motion_player
+            .is_layer_playing(MotionLayerSlot::BaseIdle)
+        {
             return;
         }
         if let Some(clip) = find_builtin_motion("free_idle") {
@@ -3269,7 +3289,8 @@ impl SoulRigStageController {
 
     #[allow(dead_code)]
     pub fn is_base_idle_playing(&self) -> bool {
-        self.motion_player.is_layer_playing(MotionLayerSlot::BaseIdle)
+        self.motion_player
+            .is_layer_playing(MotionLayerSlot::BaseIdle)
     }
 
     /// 切换 SoulRig v4 6 套互斥手势槽（`0=自然 / 1=挥手 / 2=比心 / 3=握拳 / 4=指点 / 5=托腮`），
@@ -3332,13 +3353,17 @@ impl SoulRigStageController {
         let hit_count = *hit_n;
 
         // 对内置标准区域保留灵动交替动作，同时严格尊重外部 manifest 自定义的 motion_id
-        let effective_motion = if region.id == "head_pat" && region.motion_id == "shy_fidget" && hit_count % 2 == 0 {
-            "happy_cheer".to_string()
-        } else if region.id == "shoulder_tap" && region.motion_id == "wave_hello" && hit_count % 2 == 0 {
-            "bow_greet".to_string()
-        } else {
-            region.motion_id.clone()
-        };
+        let effective_motion =
+            if region.id == "head_pat" && region.motion_id == "shy_fidget" && hit_count % 2 == 0 {
+                "happy_cheer".to_string()
+            } else if region.id == "shoulder_tap"
+                && region.motion_id == "wave_hello"
+                && hit_count % 2 == 0
+            {
+                "bow_greet".to_string()
+            } else {
+                region.motion_id.clone()
+            };
 
         self.hotspot_toggle_sign = -self.hotspot_toggle_sign;
         match region.id.as_str() {
@@ -3408,7 +3433,8 @@ impl SoulRigStageController {
         if !self.is_render_active() {
             return false;
         }
-        let Some((doc_arc, eval_arc)) = self.evaluate_frame_shared(frame_id, live2d_state, dt) else {
+        let Some((doc_arc, eval_arc)) = self.evaluate_frame_shared(frame_id, live2d_state, dt)
+        else {
             return false;
         };
         let callback_rect = draw_rect.intersect(clip_rect);
@@ -3427,7 +3453,10 @@ impl SoulRigStageController {
             1.18
         };
         let offset = draw_rect.center() - callback_rect.center();
-        let pan_logical = [offset.x, offset.y + draw_rect.height() * 0.10 - live2d_state.bounce * 4.0];
+        let pan_logical = [
+            offset.x,
+            offset.y + draw_rect.height() * 0.10 - live2d_state.bounce * 4.0,
+        ];
         let ambient = ambient_light_for_palette(&active_palette(), true);
 
         let renderer_arc = Arc::clone(&self.gl_renderer);
@@ -3523,8 +3552,7 @@ impl SoulRigStageController {
     /// 响应摸头 / 碰晶蝶发饰 / 轻点身体热点，注入风力与头动瞬态物理脉冲，并联动 3D 编舞微动作。
     pub fn trigger_hotspot(&mut self, zone: HotspotZone) {
         self.hotspot_toggle_sign = -self.hotspot_toggle_sign;
-        self.hotspot_impulse
-            .trigger(zone, self.hotspot_toggle_sign);
+        self.hotspot_impulse.trigger(zone, self.hotspot_toggle_sign);
         match zone {
             HotspotZone::HeadPat => {
                 self.behavior.trigger_blink();
@@ -3545,8 +3573,7 @@ impl SoulRigStageController {
             return Ok(());
         }
         let origin = resolve_studio_origin()?;
-        let save_dir =
-            resolve_soulrig_save_dir(self.app_root.as_deref(), self.data_dir.as_deref());
+        let save_dir = resolve_soulrig_save_dir(self.app_root.as_deref(), self.data_dir.as_deref());
         let tx = self.bg_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.sync_busy = true;
@@ -3753,11 +3780,10 @@ impl SoulRigStageController {
             let mut max_diff = 0.0_f32;
             for (pid, &raw_target) in &self.expr_target {
                 let target = clamp_for_doc(&doc, pid, raw_target);
-                let cur = self
-                    .expr_cur
-                    .get(pid)
-                    .copied()
-                    .unwrap_or_else(|| doc.parameter_def(pid).map(|p| p.default).unwrap_or(0.0));
+                let cur =
+                    self.expr_cur.get(pid).copied().unwrap_or_else(|| {
+                        doc.parameter_def(pid).map(|p| p.default).unwrap_or(0.0)
+                    });
                 let next = clamp_for_doc(&doc, pid, cur + (target - cur) * k);
                 max_diff = max_diff.max((target - next).abs());
                 self.expr_cur.insert(pid.clone(), next);
@@ -3878,7 +3904,10 @@ impl SoulRigStageController {
             ] {
                 if doc.parameter_def(pid).is_some() {
                     let cur_v = frame_params.get(pid).copied().unwrap_or(0.0);
-                    frame_params.insert(pid.to_string(), clamp_for_doc(&doc, pid, cur_v.max(target_v)));
+                    frame_params.insert(
+                        pid.to_string(),
+                        clamp_for_doc(&doc, pid, cur_v.max(target_v)),
+                    );
                 }
             }
         }
@@ -3911,12 +3940,17 @@ impl SoulRigStageController {
         add_delta(&mut frame_params, PARAM_BODY_ANGLE_Z, imp_dbz);
 
         // 5a. 叠加 AffectiveDirector 的柔和红晕与笑眼（绝不覆盖硬表情，仅温和取最大值）
-        if self.affective_smooth.blush_boost > 0.01 && doc.parameter_def(PARAM_CHEEK_BLUSH).is_some()
+        if self.affective_smooth.blush_boost > 0.01
+            && doc.parameter_def(PARAM_CHEEK_BLUSH).is_some()
         {
             let cur_b = frame_params.get(PARAM_CHEEK_BLUSH).copied().unwrap_or(0.0);
             frame_params.insert(
                 PARAM_CHEEK_BLUSH.to_string(),
-                clamp_for_doc(&doc, PARAM_CHEEK_BLUSH, cur_b.max(self.affective_smooth.blush_boost)),
+                clamp_for_doc(
+                    &doc,
+                    PARAM_CHEEK_BLUSH,
+                    cur_b.max(self.affective_smooth.blush_boost),
+                ),
             );
         }
         if self.affective_smooth.smile_boost > 0.01 {
@@ -4026,9 +4060,7 @@ impl SoulRigStageController {
         // 为发丝与转头预留适度外扩视口并裁剪在舞台内，避免边缘裁切
         let pad_x = (draw_rect.width() * 0.24).clamp(18.0, 140.0);
         let pad_y = (draw_rect.height() * 0.08).clamp(10.0, 56.0);
-        let callback_rect = draw_rect
-            .expand2(vec2(pad_x, pad_y))
-            .intersect(stage_rect);
+        let callback_rect = draw_rect.expand2(vec2(pad_x, pad_y)).intersect(stage_rect);
         if callback_rect.width() < 4.0 || callback_rect.height() < 4.0 {
             return false;
         }
@@ -4255,7 +4287,8 @@ impl SoulRigStageController {
 
         let w = (max_h * aspect).min(max_w);
         let h = w / aspect;
-        let center_x = stage_center.x + live2d_state.body_sway.pos * 3.2 + live2d_state.look_x * 4.5;
+        let center_x =
+            stage_center.x + live2d_state.body_sway.pos * 3.2 + live2d_state.look_x * 4.5;
         let center_y = (stage_rect.bottom() - bottom_reserve - h * 0.5)
             .clamp(stage_rect.top() + h * 0.5, stage_rect.bottom() - h * 0.5);
         Rect::from_center_size(pos2(center_x, center_y), Vec2::new(w, h))
@@ -4390,7 +4423,12 @@ mod tests {
                 "动作 {:?} 应在窄参数边界模型下于有限帧内收敛",
                 action
             );
-            let angle_z = ctrl.runtime.params.get(PARAM_ANGLE_Z).copied().unwrap_or(0.0);
+            let angle_z = ctrl
+                .runtime
+                .params
+                .get(PARAM_ANGLE_Z)
+                .copied()
+                .unwrap_or(0.0);
             assert!(
                 (-4.001..=4.001).contains(&angle_z),
                 "ParamAngleZ 必须严守模型范围 [-4, 4]: {angle_z}"
@@ -4624,7 +4662,9 @@ mod tests {
                     );
                     sock.write_all(resp.as_bytes()).unwrap();
                 } else {
-                    assert!(req_text.starts_with("GET /api/v1/agent/rigs/yanqing-live/export/soulrig "));
+                    assert!(
+                        req_text.starts_with("GET /api/v1/agent/rigs/yanqing-live/export/soulrig ")
+                    );
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload_clone.len()
@@ -4847,10 +4887,7 @@ mod tests {
     #[test]
     fn test_11_m3_rfc3986_uri_segment_and_l3_explicit_port_80() {
         // M-3: 合法字符与百分号编码（空格编 %20 而非 +）
-        assert_eq!(
-            encode_uri_segment("rig_01-a.b~Z").unwrap(),
-            "rig_01-a.b~Z"
-        );
+        assert_eq!(encode_uri_segment("rig_01-a.b~Z").unwrap(), "rig_01-a.b~Z");
         assert_eq!(
             encode_uri_segment("my rig 2026").unwrap(),
             "my%20rig%202026"
@@ -4909,7 +4946,10 @@ mod tests {
 
         ctrl.install_document(doc_b.clone(), None, Some("model-b".to_string()));
         assert!(!ctrl.has_gl_error(), "安装新模型必须清除单模型渲染错误");
-        assert!(ctrl.is_render_active(), "切回完好模型应立刻恢复 60fps GL 渲染");
+        assert!(
+            ctrl.is_render_active(),
+            "切回完好模型应立刻恢复 60fps GL 渲染"
+        );
 
         // 模拟 GL 上下文/着色器致命错误 -> 换模型也不误恢复
         *ctrl.gl_context_fatal_error.lock().unwrap() = Some("GL 着色器编译失败".to_string());
@@ -4960,8 +5000,14 @@ mod tests {
         // 2. M-5: 音频播完后，即使不进入 step_and_evaluate，仅靠每帧必调的 poll() 也能回收会话并释放口型
         playing_flag.store(false, Ordering::Release);
         let _ = ctrl.poll(&mut l2d);
-        assert!(ctrl.lip_sync_session.is_none(), "poll() 应及时回收已播完的语音会话");
-        assert!(!ctrl.behavior.is_lip_sync_active(), "poll() 回收会话后应调用 stop_lip_sync()");
+        assert!(
+            ctrl.lip_sync_session.is_none(),
+            "poll() 应及时回收已播完的语音会话"
+        );
+        assert!(
+            !ctrl.behavior.is_lip_sync_active(),
+            "poll() 回收会话后应调用 stop_lip_sync()"
+        );
 
         // 3. M-5: 验证 lip_level_display 指数衰减系数为 (-12.0 * dt).exp()，而非 1.0 - exp(...)
         ctrl.lip_level_display = 0.80;
@@ -5062,7 +5108,9 @@ mod tests {
         assert_eq!(hit1.motion_id, "shy_fidget");
         assert_eq!(hit1.total_affinity, 2);
 
-        let hit2 = ctrl.interact_manifest_at(0.45, 0.10).expect("第二次命中头顶轻抚");
+        let hit2 = ctrl
+            .interact_manifest_at(0.45, 0.10)
+            .expect("第二次命中头顶轻抚");
         assert_eq!(hit2.motion_id, "happy_cheer");
         assert_eq!(hit2.total_affinity, 4);
 
@@ -5121,7 +5169,8 @@ mod tests {
         fs::write(&model_path, &raw_bytes).unwrap();
 
         let mut ctrl = SoulRigStageController::new(None, None, true);
-        ctrl.load_model_from_path(&model_path).expect("load model ok");
+        ctrl.load_model_from_path(&model_path)
+            .expect("load model ok");
         ctrl.set_enabled(true);
         assert!(
             ctrl.is_base_idle_playing(),
@@ -5144,7 +5193,12 @@ mod tests {
                 let frame = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
                 assert!(frame.is_some());
             }
-            let eye_x = ctrl.runtime.params.get(PARAM_EYE_BALL_X).copied().unwrap_or(0.0);
+            let eye_x = ctrl
+                .runtime
+                .params
+                .get(PARAM_EYE_BALL_X)
+                .copied()
+                .unwrap_or(0.0);
             assert!(
                 eye_x > 0.35,
                 "播放 v4 动作 {v4_id} 时绝不能吞噬鼠标追视 ParamEyeBallX，实测 {eye_x}"
@@ -5293,7 +5347,8 @@ mod tests {
 
         // 4. 显式加载指定模型路径后，重新扫描不得篡改用户显式选中的模型
         let mut ctrl = SoulRigStageController::new(None, None, false);
-        ctrl.load_model_from_path(&old_path).expect("explicit load old");
+        ctrl.load_model_from_path(&old_path)
+            .expect("explicit load old");
         assert_eq!(ctrl.active_model_path(), Some(old_path.as_path()));
         ctrl.rescan_and_autoload();
         assert_eq!(
@@ -5350,19 +5405,162 @@ mod tests {
             [u8; 4],
             Option<[f32; 2]>,
         )> = vec![
-            ("hair_back", SemanticPart::HairBack, BodySide::Center, 10, 50, 24, 156, 200, [38, 48, 82, 255], None),
-            ("body", SemanticPart::Body, BodySide::Center, 20, 74, 152, 108, 96, [56, 74, 128, 255], None),
-            ("neck", SemanticPart::Neck, BodySide::Center, 30, 114, 134, 28, 28, [242, 212, 194, 255], None),
-            ("face", SemanticPart::Face, BodySide::Center, 40, 78, 48, 100, 94, [248, 222, 204, 255], None),
-            ("mouth_interior", SemanticPart::MouthInterior, BodySide::Center, 46, 116, 116, 24, 10, [148, 56, 72, 255], Some([128.0, 121.0])),
-            ("mouth_lip", SemanticPart::MouthLip, BodySide::Center, 50, 116, 118, 24, 6, [188, 92, 104, 255], Some([128.0, 121.0])),
-            ("eye_white_left", SemanticPart::EyeWhiteLeft, BodySide::Left, 52, 140, 82, 24, 18, [245, 245, 250, 255], Some([152.0, 91.0])),
-            ("eye_white_right", SemanticPart::EyeWhiteRight, BodySide::Right, 53, 92, 82, 24, 18, [245, 245, 250, 255], Some([104.0, 91.0])),
-            ("eye_iris_left", SemanticPart::EyeIrisLeft, BodySide::Left, 56, 146, 85, 12, 12, [48, 72, 150, 255], Some([152.0, 91.0])),
-            ("eye_iris_right", SemanticPart::EyeIrisRight, BodySide::Right, 57, 98, 85, 12, 12, [48, 72, 150, 255], Some([104.0, 91.0])),
-            ("eye_lash_left", SemanticPart::EyeLashLeft, BodySide::Left, 62, 138, 80, 28, 6, [30, 34, 48, 255], None),
-            ("eye_lash_right", SemanticPart::EyeLashRight, BodySide::Right, 63, 90, 80, 28, 6, [30, 34, 48, 255], None),
-            ("hair_front", SemanticPart::HairFront, BodySide::Center, 76, 72, 34, 112, 38, [44, 56, 96, 255], None),
+            (
+                "hair_back",
+                SemanticPart::HairBack,
+                BodySide::Center,
+                10,
+                50,
+                24,
+                156,
+                200,
+                [38, 48, 82, 255],
+                None,
+            ),
+            (
+                "body",
+                SemanticPart::Body,
+                BodySide::Center,
+                20,
+                74,
+                152,
+                108,
+                96,
+                [56, 74, 128, 255],
+                None,
+            ),
+            (
+                "neck",
+                SemanticPart::Neck,
+                BodySide::Center,
+                30,
+                114,
+                134,
+                28,
+                28,
+                [242, 212, 194, 255],
+                None,
+            ),
+            (
+                "face",
+                SemanticPart::Face,
+                BodySide::Center,
+                40,
+                78,
+                48,
+                100,
+                94,
+                [248, 222, 204, 255],
+                None,
+            ),
+            (
+                "mouth_interior",
+                SemanticPart::MouthInterior,
+                BodySide::Center,
+                46,
+                116,
+                116,
+                24,
+                10,
+                [148, 56, 72, 255],
+                Some([128.0, 121.0]),
+            ),
+            (
+                "mouth_lip",
+                SemanticPart::MouthLip,
+                BodySide::Center,
+                50,
+                116,
+                118,
+                24,
+                6,
+                [188, 92, 104, 255],
+                Some([128.0, 121.0]),
+            ),
+            (
+                "eye_white_left",
+                SemanticPart::EyeWhiteLeft,
+                BodySide::Left,
+                52,
+                140,
+                82,
+                24,
+                18,
+                [245, 245, 250, 255],
+                Some([152.0, 91.0]),
+            ),
+            (
+                "eye_white_right",
+                SemanticPart::EyeWhiteRight,
+                BodySide::Right,
+                53,
+                92,
+                82,
+                24,
+                18,
+                [245, 245, 250, 255],
+                Some([104.0, 91.0]),
+            ),
+            (
+                "eye_iris_left",
+                SemanticPart::EyeIrisLeft,
+                BodySide::Left,
+                56,
+                146,
+                85,
+                12,
+                12,
+                [48, 72, 150, 255],
+                Some([152.0, 91.0]),
+            ),
+            (
+                "eye_iris_right",
+                SemanticPart::EyeIrisRight,
+                BodySide::Right,
+                57,
+                98,
+                85,
+                12,
+                12,
+                [48, 72, 150, 255],
+                Some([104.0, 91.0]),
+            ),
+            (
+                "eye_lash_left",
+                SemanticPart::EyeLashLeft,
+                BodySide::Left,
+                62,
+                138,
+                80,
+                28,
+                6,
+                [30, 34, 48, 255],
+                None,
+            ),
+            (
+                "eye_lash_right",
+                SemanticPart::EyeLashRight,
+                BodySide::Right,
+                63,
+                90,
+                80,
+                28,
+                6,
+                [30, 34, 48, 255],
+                None,
+            ),
+            (
+                "hair_front",
+                SemanticPart::HairFront,
+                BodySide::Center,
+                76,
+                72,
+                34,
+                112,
+                38,
+                [44, 56, 96, 255],
+                None,
+            ),
         ];
         let mut layers = Vec::new();
         let mut rgba_map = HashMap::new();
@@ -5467,8 +5665,17 @@ mod tests {
         .expect("auto_rig_from_layers for v5 test");
         v5_doc.id = "rig-v5-prod".to_string();
         v5_doc.name = "灵境五代测试模型".to_string();
-        let passing_qa = run_qa_gates(&manifest, &rgba_map, Some(&v5_doc), &QaGateBudget::default());
-        assert!(passing_qa.publishable, "qa tickets: {:?}", passing_qa.repair_tickets);
+        let passing_qa = run_qa_gates(
+            &manifest,
+            &rgba_map,
+            Some(&v5_doc),
+            &QaGateBudget::default(),
+        );
+        assert!(
+            passing_qa.publishable,
+            "qa tickets: {:?}",
+            passing_qa.repair_tickets
+        );
         let v5_pub_bytes = write_soulrig_v5_bytes(
             &v5_doc,
             &manifest,
@@ -5514,7 +5721,8 @@ mod tests {
         assert!(ctrl.active_format_version().starts_with("5."));
 
         assert!(
-            ctrl.load_publishable_model_from_path(&v5_draft_path).is_err(),
+            ctrl.load_publishable_model_from_path(&v5_draft_path)
+                .is_err(),
             "strict publishable loader must reject unverified SOULRIG5 draft"
         );
 

@@ -5,13 +5,13 @@
 //! 4. `paint_rack_focus_scrim`：HORIZON 电影级 Rack-Focus 景深柔焦遮罩（GL 自动联动 L2 Dual-Kawase，CPU 多层径向景深降级）。
 
 use crate::soul_gfx::blur_cache::paint_rack_focus_backdrop_alpha;
-use crate::soul_gfx::gl_state::{FastCallbackGuard, is_gl_ready};
-use crate::soul_gfx::{SoulGfxGlEngine, with_global_gl_engine};
-use crate::theme::{MotionMode, ThemeId, ThemePalette, palette};
+use crate::soul_gfx::gl_state::{is_gl_ready, FastCallbackGuard};
+use crate::soul_gfx::{with_global_gl_engine, SoulGfxGlEngine};
+use crate::theme::{palette, MotionMode, ThemeId, ThemePalette};
 use eframe::glow::{self, HasContext};
 use egui::{
-    Color32, CornerRadius, PaintCallbackInfo, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2,
-    vec2,
+    pos2, vec2, Color32, CornerRadius, PaintCallbackInfo, Painter, Pos2, Rect, Shape, Stroke,
+    StrokeKind,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
@@ -194,7 +194,12 @@ pub fn paint_mood_border_beam(
             0.35,
             (92.0 * base_gain).clamp(32.0, 128.0) as u8,
         );
-        painter.rect_stroke(rect, cr, Stroke::new(1.25_f32, static_col), StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.25_f32, static_col),
+            StrokeKind::Inside,
+        );
         return;
     }
 
@@ -389,24 +394,26 @@ pub fn paint_horizon_event_horizon_backdrop_scaled(
         let target_rect = rect;
         let cb = egui::PaintCallback {
             rect: target_rect,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
-                let gl = gl_painter.gl();
-                let restore_fbo = gl_painter.intermediate_fbo();
-                unsafe {
-                    let _guard = FastCallbackGuard::new(gl, restore_fbo);
-                    with_global_gl_engine(gl, |eng| {
-                        emit_gl_event_horizon_draw(
-                            gl,
-                            eng,
-                            &info,
-                            &pal_copy,
-                            safe_shift,
-                            eff_t,
-                            safe_intensity,
-                        );
-                    });
-                }
-            })),
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    let restore_fbo = gl_painter.intermediate_fbo();
+                    unsafe {
+                        let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                        with_global_gl_engine(gl, |eng| {
+                            emit_gl_event_horizon_draw(
+                                gl,
+                                eng,
+                                &info,
+                                &pal_copy,
+                                safe_shift,
+                                eff_t,
+                                safe_intensity,
+                            );
+                        });
+                    }
+                },
+            )),
         };
         clipped.add(Shape::Callback(cb));
     } else {
@@ -506,7 +513,11 @@ fn paint_event_horizon_cpu_core(
                 pts.push(pos2(px, py));
             }
             let base_a = if tp.is_light {
-                if front_half { 42.0 } else { 30.0 }
+                if front_half {
+                    42.0
+                } else {
+                    30.0
+                }
             } else if front_half {
                 138.0
             } else {
@@ -514,7 +525,10 @@ fn paint_event_horizon_cpu_core(
             };
             let alpha = (base_a * w_gain * intensity).clamp(0.0, 210.0) as u8;
             if alpha > 2 {
-                painter.add(Shape::line(pts, Stroke::new(sw, palette::with_alpha(col, alpha))));
+                painter.add(Shape::line(
+                    pts,
+                    Stroke::new(sw, palette::with_alpha(col, alpha)),
+                ));
             }
         }
     };
@@ -544,7 +558,10 @@ fn paint_event_horizon_cpu_core(
         let base_a = if tp.is_light { 58.0 } else { 142.0 };
         let alpha = (base_a * weight * intensity).clamp(0.0, 185.0) as u8;
         if alpha > 2 {
-            painter.add(Shape::line(pts, Stroke::new(sw, palette::with_alpha(col, alpha))));
+            painter.add(Shape::line(
+                pts,
+                Stroke::new(sw, palette::with_alpha(col, alpha)),
+            ));
         }
     }
 
@@ -560,7 +577,10 @@ fn paint_event_horizon_cpu_core(
         painter.circle_filled(
             center,
             r_horizon * 0.72,
-            palette::with_alpha(Color32::from_rgb(0x05, 0x11, 0x2F), (core_alpha as f32 * 0.52) as u8),
+            palette::with_alpha(
+                Color32::from_rgb(0x05, 0x11, 0x2F),
+                (core_alpha as f32 * 0.52) as u8,
+            ),
         );
         painter.circle_stroke(
             center,
@@ -582,7 +602,10 @@ fn paint_event_horizon_cpu_core(
         painter.circle_stroke(
             center,
             r_horizon - 0.4,
-            Stroke::new(1.5_f32, palette::with_alpha(c_ice_cyan, (224.0 * intensity).clamp(0.0, 240.0) as u8)),
+            Stroke::new(
+                1.5_f32,
+                palette::with_alpha(c_ice_cyan, (224.0 * intensity).clamp(0.0, 240.0) as u8),
+            ),
         );
     }
 
@@ -627,7 +650,12 @@ fn paint_dyson_six_orbital_arcs(
     let c_prim = if hue_shift >= 0.0 {
         palette::mix_color(tp.accent_primary, tp.accent_warm, hue_shift * 0.42, 255)
     } else {
-        palette::mix_color(tp.accent_primary, tp.accent_secondary, (-hue_shift) * 0.42, 255)
+        palette::mix_color(
+            tp.accent_primary,
+            tp.accent_secondary,
+            (-hue_shift) * 0.42,
+            255,
+        )
     };
     let c_sec = tp.accent_secondary;
 
@@ -655,7 +683,10 @@ fn paint_dyson_six_orbital_arcs(
             .collect();
         let col = if idx % 2 == 0 { c_prim } else { c_sec };
         let alpha = (max_alpha * weight).clamp(4.0, 62.0) as u8;
-        painter.add(Shape::line(pts, Stroke::new(0.7_f32, palette::with_alpha(col, alpha))));
+        painter.add(Shape::line(
+            pts,
+            Stroke::new(0.7_f32, palette::with_alpha(col, alpha)),
+        ));
 
         // 轨道首端极微光星点
         let node_pt = pos2(center.x + start.cos() * rad, center.y + start.sin() * rad);
@@ -726,7 +757,12 @@ unsafe fn emit_gl_event_horizon_draw(
         if let Some(l) = loc {
             let [r, g, b, _] = c.to_srgba_unmultiplied();
             unsafe {
-                gl.uniform_3_f32(Some(l), r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+                gl.uniform_3_f32(
+                    Some(l),
+                    r as f32 / 255.0,
+                    g as f32 / 255.0,
+                    b as f32 / 255.0,
+                );
             }
         }
     };
@@ -879,12 +915,8 @@ pub fn paint_p3r_prism_wipe(
 
     // 2. 棱镜光谱色散三层：源角色余韵 -> 虹光过渡带 -> 目标角色能量带
     let prism_mid = palette::mix_color(from_accent, to_accent, 0.5, 255);
-    let prism_violet = palette::mix_color(
-        prism_mid,
-        Color32::from_rgb(0xA8, 0x55, 0xF7),
-        0.38,
-        255,
-    );
+    let prism_violet =
+        palette::mix_color(prism_mid, Color32::from_rgb(0xA8, 0x55, 0xF7), 0.38, 255);
     push_band(
         lead_x - 52.0,
         (w * 0.055).clamp(20.0, 56.0),
@@ -1174,7 +1206,10 @@ pub fn paint_rack_focus_scrim(
             vc,
         );
         clipped.rect_filled(
-            Rect::from_min_size(pos2(screen_rect.left(), screen_rect.bottom() - strip_h), vec2(w, strip_h)),
+            Rect::from_min_size(
+                pos2(screen_rect.left(), screen_rect.bottom() - strip_h),
+                vec2(w, strip_h),
+            ),
             CornerRadius::ZERO,
             vc,
         );
@@ -1184,7 +1219,10 @@ pub fn paint_rack_focus_scrim(
             vc,
         );
         clipped.rect_filled(
-            Rect::from_min_size(pos2(screen_rect.right() - strip_w, screen_rect.top()), vec2(strip_w, h)),
+            Rect::from_min_size(
+                pos2(screen_rect.right() - strip_w, screen_rect.top()),
+                vec2(strip_w, h),
+            ),
             CornerRadius::ZERO,
             vc,
         );
@@ -1197,7 +1235,11 @@ pub fn paint_rack_focus_scrim(
     } else {
         Color32::from_rgba_unmultiplied(56, 189, 248, (22.0 * ease) as u8)
     };
-    clipped.circle_stroke(screen_rect.center(), focus_r, Stroke::new(1.0_f32, ring_col));
+    clipped.circle_stroke(
+        screen_rect.center(),
+        focus_r,
+        Stroke::new(1.0_f32, ring_col),
+    );
 }
 
 /// 沿圆角矩形顺时针采样近似均匀的周界顶点序列（供绕边情绪流光边框使用）。
@@ -1325,7 +1367,14 @@ mod tests {
                 // 2. Horizon Event Horizon backdrop (both void & porcelain)
                 let void_tp = ThemeId::HorizonVoid.palette();
                 let porcelain_tp = ThemeId::HorizonPorcelain.palette();
-                paint_horizon_event_horizon_backdrop(p, screen, &void_tp, 0.35, 3.2, MotionMode::Full);
+                paint_horizon_event_horizon_backdrop(
+                    p,
+                    screen,
+                    &void_tp,
+                    0.35,
+                    3.2,
+                    MotionMode::Full,
+                );
                 paint_horizon_event_horizon_backdrop(
                     p,
                     screen,

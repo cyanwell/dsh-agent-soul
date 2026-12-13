@@ -301,10 +301,7 @@ fn decode_inline_base64_image(raw_b64: &str, max_bytes: usize) -> Result<Vec<u8>
         .decode(cleaned.as_bytes())
         .map_err(|e| format!("base64 解码失败: {e}"))?;
     if bytes.len() > max_bytes {
-        return Err(format!(
-            "图片体积超限 ({} > {max_bytes} B)",
-            bytes.len()
-        ));
+        return Err(format!("图片体积超限 ({} > {max_bytes} B)", bytes.len()));
     }
     if detect_strict_image_format(&bytes).is_none() {
         return Err("base64 数据未通过严格图片魔数校验".to_string());
@@ -432,9 +429,7 @@ pub async fn read_local_image_strict(path: &Path, max_bytes: usize) -> Result<Ve
         .map_err(|e| format!("读取本地图片失败: {e}"))?;
 
     if bytes.len() > limit {
-        return Err(format!(
-            "本地图片超过单图大小上限 (>{limit} B)，已中止读取"
-        ));
+        return Err(format!("本地图片超过单图大小上限 (>{limit} B)，已中止读取"));
     }
     if detect_strict_image_format(&bytes).is_none() {
         return Err("本地文件未通过严格图片魔数校验，已拒绝读取".to_string());
@@ -618,8 +613,7 @@ pub async fn fetch_image_bytes_guarded(
 
     // 3. HTTP(S) 逐跳防 SSRF 下载（强制 no_proxy + 每跳地址绑定，绝不跳过代理或 fake-IP 校验）
     let fut = async move {
-        let mut current_url =
-            Url::parse(trimmed).map_err(|e| format!("无效的图片 URL: {e}"))?;
+        let mut current_url = Url::parse(trimmed).map_err(|e| format!("无效的图片 URL: {e}"))?;
 
         for hop in 0..=MAX_IMAGE_REDIRECT_HOPS {
             let resolved_domain = validate_http_url_ssrf(&current_url).await?;
@@ -661,7 +655,9 @@ pub async fn fetch_image_bytes_guarded(
                     .and_then(|v| v.to_str().ok())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("重定向响应 (HTTP {}) 缺少 Location 头", status.as_u16()))?;
+                    .ok_or_else(|| {
+                        format!("重定向响应 (HTTP {}) 缺少 Location 头", status.as_u16())
+                    })?;
                 current_url = current_url
                     .join(loc)
                     .map_err(|e| format!("解析重定向 Location 失败: {e}"))?;
@@ -691,15 +687,15 @@ pub async fn fetch_image_bytes_guarded(
                 .map_err(|e| format!("读取图片响应体失败: {e}"))?
             {
                 if buf.len().saturating_add(chunk.len()) > limit {
-                    return Err(format!(
-                        "图片体积超过单图上限 ({limit} B)，已中止下载"
-                    ));
+                    return Err(format!("图片体积超过单图上限 ({limit} B)，已中止下载"));
                 }
                 buf.extend_from_slice(&chunk);
             }
 
             if detect_strict_image_format(&buf).is_none() {
-                return Err("下载内容未通过严格图片魔数校验（可能是 HTML 错误页或防盗链）".to_string());
+                return Err(
+                    "下载内容未通过严格图片魔数校验（可能是 HTML 错误页或防盗链）".to_string(),
+                );
             }
             return Ok(buf);
         }
@@ -1119,7 +1115,8 @@ where
 
     if use_file_first {
         let file_url = path_to_file_url(saved_path.unwrap());
-        let sent_by_file = send_segments(chat_id, vec![OneBotSegment::image(file_url)], label).await;
+        let sent_by_file =
+            send_segments(chat_id, vec![OneBotSegment::image(file_url)], label).await;
         if sent_by_file {
             return true;
         }
@@ -1221,7 +1218,10 @@ impl StickerIndex {
                 (score > 0).then_some((score, e))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.use_count.cmp(&a.1.use_count)));
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.use_count.cmp(&a.1.use_count))
+        });
         scored
             .into_iter()
             .take(limit)
@@ -1292,7 +1292,9 @@ mod tests {
         );
 
         // 非法数据（HTML、JSON、空切片、截断魔数）严禁误认
-        assert!(detect_strict_image_format(b"<!DOCTYPE html><html><body>403</body></html>").is_none());
+        assert!(
+            detect_strict_image_format(b"<!DOCTYPE html><html><body>403</body></html>").is_none()
+        );
         assert!(detect_strict_image_format(b"{\"error\":\"forbidden\"}").is_none());
         assert!(detect_strict_image_format(b"").is_none());
         assert!(detect_strict_image_format(b"\x89PNG").is_none());
@@ -1658,10 +1660,15 @@ mod tests {
         std::fs::write(&esc_file, sample_png()).unwrap();
 
         assert!(validate_local_image_within_roots(&ok_file.to_string_lossy(), &[]).is_err());
-        assert!(validate_local_image_within_roots(&esc_file.to_string_lossy(), &[root.clone()]).is_err());
+        assert!(
+            validate_local_image_within_roots(&esc_file.to_string_lossy(), &[root.clone()])
+                .is_err()
+        );
         let trav = format!("{}\\..\\sibling\\esc.png", root.to_string_lossy());
         assert!(validate_local_image_within_roots(&trav, &[root.clone()]).is_err());
-        assert!(validate_local_image_within_roots(&ok_file.to_string_lossy(), &[root.clone()]).is_ok());
+        assert!(
+            validate_local_image_within_roots(&ok_file.to_string_lossy(), &[root.clone()]).is_ok()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

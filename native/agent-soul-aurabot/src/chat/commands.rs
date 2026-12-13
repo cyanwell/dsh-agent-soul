@@ -88,9 +88,13 @@ impl CommandKind {
             | Self::Mute
             | Self::Unmute => true,
             Self::Persona => !arg.trim().is_empty(),
-            Self::Help | Self::Status | Self::Reset | Self::Mood | Self::Draw | Self::Gif | Self::Ping => {
-                false
-            }
+            Self::Help
+            | Self::Status
+            | Self::Reset
+            | Self::Mood
+            | Self::Draw
+            | Self::Gif
+            | Self::Ping => false,
         }
     }
 }
@@ -213,7 +217,9 @@ pub fn parse_command(text: &str) -> Option<ParsedCommand> {
     // 2. 中文命令前缀紧跟参数（如「/记住我不吃香菜」「/画一只蓝色蝴蝶」「/静音30」）
     let mut best: Option<(&str, CommandKind)> = None;
     for &(alias, kind) in EXACT_ALIASES {
-        let is_cjk = alias.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        let is_cjk = alias
+            .chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
         if is_cjk && word.starts_with(alias) {
             if best.map(|(b, _)| alias.len() > b.len()).unwrap_or(true) {
                 best = Some((alias, kind));
@@ -277,7 +283,9 @@ impl MuteStore {
         let p = path.into();
         let loaded = fs::read_to_string(&p)
             .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, u64>>(s.trim_start_matches('\u{FEFF}')).ok())
+            .and_then(|s| {
+                serde_json::from_str::<HashMap<String, u64>>(s.trim_start_matches('\u{FEFF}')).ok()
+            })
             .unwrap_or_default();
         Self {
             file: Some(p),
@@ -343,15 +351,26 @@ impl MuteStore {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum CommandAction {
     None,
-    ResetSession { chat_id: String },
-    SwitchPersona { persona_id: String },
-    DrawImage { prompt: String, as_gif: bool },
-    ToggleEnabled { enabled: bool },
+    ResetSession {
+        chat_id: String,
+    },
+    SwitchPersona {
+        persona_id: String,
+    },
+    DrawImage {
+        prompt: String,
+        as_gif: bool,
+    },
+    ToggleEnabled {
+        enabled: bool,
+    },
     SetGroupOverride {
         group_id: String,
         override_policy: Option<GroupPolicyOverride>,
     },
-    Remember { text: String },
+    Remember {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -774,10 +793,17 @@ mod social_isolation_tests {
                 derive_command_identity_domain(&cfg, &grp_msg),
                 CommandIdentityDomain::SocialIsolated
             );
-            assert!(!can_execute_command(&cfg, &grp_msg, &cmd), "group must deny {raw}");
+            assert!(
+                !can_execute_command(&cfg, &grp_msg, &cmd),
+                "group must deny {raw}"
+            );
             let out = execute_command(&cmd, &grp_msg, &ctx);
             assert!(!out.allowed, "group execute must deny {raw}");
-            assert_eq!(out.action, CommandAction::None, "group action must be None for {raw}");
+            assert_eq!(
+                out.action,
+                CommandAction::None,
+                "group action must be None for {raw}"
+            );
         }
 
         // 无副作用只读命令在群聊仍允许主人查询
@@ -796,7 +822,10 @@ mod social_isolation_tests {
                 derive_command_identity_domain(&cfg, &dm_msg),
                 CommandIdentityDomain::OwnerPrivate
             );
-            assert!(can_execute_command(&cfg, &dm_msg, &cmd), "owner DM must allow {raw}");
+            assert!(
+                can_execute_command(&cfg, &dm_msg, &cmd),
+                "owner DM must allow {raw}"
+            );
             let out = execute_command(&cmd, &dm_msg, &ctx);
             assert!(out.allowed, "owner DM execute must allow {raw}");
             assert_ne!(out.action, CommandAction::None);

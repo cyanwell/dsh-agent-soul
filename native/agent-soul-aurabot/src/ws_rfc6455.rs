@@ -666,7 +666,9 @@ async fn read_handshake_response(
         })
         .unwrap_or(false);
     if !conn_ok {
-        return Err(WsError::HandshakeFailed("响应缺少 Connection: Upgrade".into()));
+        return Err(WsError::HandshakeFailed(
+            "响应缺少 Connection: Upgrade".into(),
+        ));
     }
 
     Ok((headers, leftover))

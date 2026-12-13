@@ -362,7 +362,11 @@ export function createChannelLeaseManager({
     }
     const presented = leaseHandle || leaseToken || '';
     if (!safeEqualHex(presented, rec.leaseHandle)) {
-      return { ok: false, statusCode: 403, code: 'LEASE_OWNERSHIP_MISMATCH', error: '租约句柄校验失败' };
+      return {
+        ok: false, statusCode: 403, code: 'LEASE_OWNERSHIP_MISMATCH', error: '租约句柄校验失败',
+        expectedEpoch: rec.leaseEpoch,
+        expectedInstancePrefix: crypto.createHash('sha256').update(String(rec.instanceId || '')).digest('hex').slice(0, 12),
+      };
     }
     return { ok: true };
   }
@@ -381,6 +385,7 @@ export function createChannelLeaseManager({
     ttlMs = defaultTtlMs,
     leaseHandle = '',
     leaseToken = '',
+    recoverMismatchedHandle = false,
     transportConnected,
     transport_connected,
   } = {}) {
@@ -418,6 +423,21 @@ export function createChannelLeaseManager({
         }
         // P1-01：活跃租约重入必须证明持有现役 leaseHandle，禁止凭公开元组重入拿原句柄
         const presented = leaseHandle || leaseToken || '';
+        if ((!presented || !safeEqualHex(presented, rec.leaseHandle)) && recoverMismatchedHandle === true) {
+          // The HTTP surface only enables this after local X-Soul-Token authentication.
+          // Keep the epoch and owner stable while replacing the lost/stale secret.
+          rec.leaseHandle = crypto.randomBytes(24).toString('hex');
+          rec.configVersion = cfgVer;
+          rec.ttlMs = ttl;
+          rec.transportConnected = effectiveConnected;
+          rec.lastHeartbeatAtMs = nowMs;
+          rec.expiresAtMs = nowMs + ttl;
+          return { commit: true, result: {
+            ok: true, statusCode: 200, reacquired: true, recovered: true,
+            leaseEpoch: rec.leaseEpoch, leaseHandle: rec.leaseHandle,
+            instanceId: rec.instanceId, lease: toPublicLeaseView(rec, nowMs),
+          } };
+        }
         if (!presented || !safeEqualHex(presented, rec.leaseHandle)) {
           return {
             commit: false,

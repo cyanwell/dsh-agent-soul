@@ -155,8 +155,13 @@ pub struct SoulStagePluginVTableV1 {
         input: *const PluginFrameInputV1,
         out_list: *mut PluginDrawListV1,
     ) -> i32,
-    pub trigger_motion:
-        Option<unsafe extern "C" fn(instance: *mut c_void, motion_utf8: *const u8, motion_len: usize) -> i32>,
+    pub trigger_motion: Option<
+        unsafe extern "C" fn(
+            instance: *mut c_void,
+            motion_utf8: *const u8,
+            motion_len: usize,
+        ) -> i32,
+    >,
     /// 命中时向 `out_region_utf8` 写入命中区域 ID 字节并返回写入长度（`0` 表示未命中）
     pub hit_test: Option<
         unsafe extern "C" fn(
@@ -317,9 +322,8 @@ unsafe fn sanitize_plugin_draw_list(
             "indices",
         )?
     };
-    let cmds = unsafe {
-        slice_from_plugin_ptr(raw.cmds_ptr, raw.cmds_len, MAX_PLUGIN_DRAW_CMDS, "cmds")?
-    };
+    let cmds =
+        unsafe { slice_from_plugin_ptr(raw.cmds_ptr, raw.cmds_len, MAX_PLUGIN_DRAW_CMDS, "cmds")? };
 
     let mut active_tex_ids = Vec::with_capacity(tex_descs.len());
     for td in tex_descs {
@@ -567,7 +571,14 @@ impl PluginGlowRenderer {
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 2 * size_of::<f32>() as i32);
+            gl.vertex_attrib_pointer_f32(
+                1,
+                2,
+                glow::FLOAT,
+                false,
+                stride,
+                2 * size_of::<f32>() as i32,
+            );
 
             let mask_fbo = gl
                 .create_framebuffer()
@@ -602,8 +613,16 @@ impl PluginGlowRenderer {
         unsafe {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_S,
@@ -845,10 +864,7 @@ impl PluginGlowRenderer {
                 );
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex.handle));
-                gl.uniform_1_i32(
-                    gl.get_uniform_location(self.main_prog, "u_tex").as_ref(),
-                    0,
-                );
+                gl.uniform_1_i32(gl.get_uniform_location(self.main_prog, "u_tex").as_ref(), 0);
                 gl.active_texture(glow::TEXTURE1);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
                 gl.uniform_1_i32(
@@ -857,7 +873,8 @@ impl PluginGlowRenderer {
                     1,
                 );
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.main_prog, "u_opacity").as_ref(),
+                    gl.get_uniform_location(self.main_prog, "u_opacity")
+                        .as_ref(),
                     (cmd.opacity * snap.ambient.opacity).clamp(0.0, 1.0),
                 );
                 gl.uniform_3_f32_slice(
@@ -1048,8 +1065,12 @@ impl ExternalSlotActor {
             return Self::from_dll_and_model(path, parent);
         }
 
-        let dll_cand = discover_companion_plugin_dll(path)
-            .ok_or_else(|| format!("未找到处理模型 {} 的外置 soul_stage_plugin_v1 .dll 插件", path.display()))?;
+        let dll_cand = discover_companion_plugin_dll(path).ok_or_else(|| {
+            format!(
+                "未找到处理模型 {} 的外置 soul_stage_plugin_v1 .dll 插件",
+                path.display()
+            )
+        })?;
         Self::from_dll_and_model(&dll_cand, path)
     }
 
@@ -1365,7 +1386,13 @@ impl StageActor for ExternalSlotActor {
         unsafe {
             let func = (*self.plugin_box.vtable).hit_test?;
             let mut buf = [0u8; 128];
-            let written = func(self.plugin_box.instance, nx, ny, buf.as_mut_ptr(), buf.len());
+            let written = func(
+                self.plugin_box.instance,
+                nx,
+                ny,
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
             if written == 0 || written > buf.len() {
                 return None;
             }
@@ -1435,17 +1462,28 @@ mod tests {
         last_motion: String,
     }
 
-    unsafe extern "C" fn mock_create(
-        _path_ptr: *const u8,
-        _path_len: usize,
-    ) -> *mut c_void {
+    unsafe extern "C" fn mock_create(_path_ptr: *const u8, _path_len: usize) -> *mut c_void {
         let mut boxed = Box::new(MockPluginInstance {
-            tex_rgba: [200, 120, 80, 128, 255, 255, 255, 255, 0, 0, 0, 0, 50, 150, 220, 255],
+            tex_rgba: [
+                200, 120, 80, 128, 255, 255, 255, 255, 0, 0, 0, 0, 50, 150, 220, 255,
+            ],
             verts: [
-                PluginVertexV1 { pos: [0.0, 0.0], uv: [0.0, 0.0] },
-                PluginVertexV1 { pos: [0.0, 100.0], uv: [0.0, 1.0] },
-                PluginVertexV1 { pos: [100.0, 0.0], uv: [1.0, 0.0] },
-                PluginVertexV1 { pos: [100.0, 100.0], uv: [1.0, 1.0] },
+                PluginVertexV1 {
+                    pos: [0.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+                PluginVertexV1 {
+                    pos: [0.0, 100.0],
+                    uv: [0.0, 1.0],
+                },
+                PluginVertexV1 {
+                    pos: [100.0, 0.0],
+                    uv: [1.0, 0.0],
+                },
+                PluginVertexV1 {
+                    pos: [100.0, 100.0],
+                    uv: [1.0, 1.0],
+                },
             ],
             indices: [0, 1, 2, 2, 1, 3, 0, 99, 1],
             cmds: [PluginDrawCmdV1 {
@@ -1511,11 +1549,7 @@ mod tests {
         0
     }
 
-    unsafe extern "C" fn mock_motion(
-        ptr: *mut c_void,
-        m_ptr: *const u8,
-        m_len: usize,
-    ) -> i32 {
+    unsafe extern "C" fn mock_motion(ptr: *mut c_void, m_ptr: *const u8, m_len: usize) -> i32 {
         let inst = unsafe { &mut *(ptr as *mut MockPluginInstance) };
         let s = unsafe { std::slice::from_raw_parts(m_ptr, m_len) };
         inst.last_motion = String::from_utf8_lossy(s).to_string();
@@ -1586,10 +1620,16 @@ mod tests {
             assert!((snap2.cmds[0].vertices_xyuv[0] - 5.0).abs() < 1e-4);
 
             assert!(actor.trigger_motion("wave_hello"));
-            let hit = actor.hit_test_and_interact(0.5, 0.15).expect("hit head_crown");
+            let hit = actor
+                .hit_test_and_interact(0.5, 0.15)
+                .expect("hit head_crown");
             assert_eq!(hit.region_id, "head_crown");
         }
         let after = MOCK_DESTROY_COUNT.load(Ordering::SeqCst);
-        assert_eq!(after, before + 1, "Drop must invoke destroy_instance exactly once");
+        assert_eq!(
+            after,
+            before + 1,
+            "Drop must invoke destroy_instance exactly once"
+        );
     }
 }

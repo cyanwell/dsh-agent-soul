@@ -769,7 +769,10 @@ pub fn render_command_palette(
     let base_w = (screen.width() - 40.0).clamp(360.0, 620.0);
     let modal_w = (base_w * modal_scale).max(320.0);
     let modal_x = screen.center().x - modal_w * 0.5;
-    let modal_y = (screen.top() + 72.0).min(screen.center().y - 160.0).max(24.0) + modal_dy;
+    let modal_y = (screen.top() + 72.0)
+        .min(screen.center().y - 160.0)
+        .max(24.0)
+        + modal_dy;
 
     // L2 Cinema Rack Focus 渐进景深暗角背景（点击背景关闭并无痕还原主题）
     let mut clicked_backdrop = false;
@@ -795,272 +798,280 @@ pub fn render_command_palette(
             ui.multiply_opacity(modal_opacity);
             ui.set_width(modal_w);
             let bg_slot = ui.painter().add(egui::Shape::Noop);
-            let inner = Frame::NONE
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(modal_w - 28.0);
-                    // 顶行：图标 + 搜索输入 + 键帽提示
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                        paint_icon(
-                            ui.painter(),
-                            ir.center(),
-                            16.0,
-                            IconKind::SearchEcho,
-                            tp.accent_primary,
-                            data.elapsed,
-                        );
-                        let input_w = (ui.available_width() - 96.0).max(160.0);
-                        let te_resp = ui.add_sized(
-                            vec2(input_w, (30.0 * crate::theme::font_scale()).ceil()),
-                            TextEdit::singleline(&mut state.query)
-                                .hint_text("输入关键词、/命令、会话名或主题名...")
-                                .font(FontId::proportional(crate::theme::scaled_px(type_scale::BODY)))
-                                .frame(false),
-                        );
-                        if state.focus_pending {
-                            te_resp.request_focus();
-                            state.focus_pending = false;
-                        }
-                        if te_resp.changed() {
-                            state.selected_idx = 0;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            kbd_chip(ui, &tp, "Esc");
-                            kbd_chip(ui, &tp, "Ctrl+K");
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    let sep_y = ui.cursor().top();
-                    paint_fading_hairline(
+            let inner = Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(modal_w - 28.0);
+                // 顶行：图标 + 搜索输入 + 键帽提示
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    paint_icon(
                         ui.painter(),
-                        ui.max_rect().left() + 2.0,
-                        ui.max_rect().right() - 2.0,
-                        sep_y,
-                        1.0,
-                        palette::with_alpha(tp.hairline, 195),
+                        ir.center(),
+                        16.0,
+                        IconKind::SearchEcho,
+                        tp.accent_primary,
+                        data.elapsed,
                     );
-                    ui.add_space(8.0);
-
-                    // 分类筛选胶囊栏
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                        for cat in PaletteCategory::ALL {
-                            let active = state.category == cat;
-                            if interactive_chip(ui, &tp, cat.label_zh(), active, tp.accent_primary)
-                                .clicked()
-                            {
-                                state.category = cat;
-                                state.selected_idx = 0;
-                            }
-                        }
-                        if state.previewing_theme.is_some() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                semantic_badge(
-                                    ui,
-                                    &tp,
-                                    "八曜实时预览中 · Enter 确认 / Esc 还原",
-                                    tp.accent_highlight,
-                                );
-                            });
-                        }
-                    });
-
-                    ui.add_space(8.0);
-
-                    // 候选项滚动列表
-                    ScrollArea::vertical()
-                        .id_salt("cmd_palette_list_scroll")
-                        .max_height((screen.height() * 0.48).clamp(220.0, 380.0))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if items.is_empty() {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    RichText::new("未匹配到对应指令，按 Enter 可直接检索 ECHO")
-                                        .size(type_scale::CAPTION)
-                                        .color(tp.text_muted),
-                                );
-                                ui.add_space(16.0);
-                                return;
-                            }
-
-                            let s = crate::theme::font_scale();
-                            let row_h = (46.0 * s).clamp(42.0, 62.0);
-                            for (idx, item) in items.iter().enumerate() {
-                                let is_sel = idx == state.selected_idx;
-                                let row_w = ui.available_width();
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    if let PaletteCommand::CommitTheme(t) = item.cmd {
-                                        hovered_theme = Some(t);
-                                    }
-                                }
-                                let cr = CornerRadius::same(tp.chip_radius());
-                                if is_sel {
-                                    let bg = palette::mix_color(
-                                        tp.surface_2,
-                                        item.accent,
-                                        if tp.is_light { 0.10 } else { 0.16 },
-                                        if tp.is_light { 244 } else { 236 },
-                                    );
-                                    ui.painter().rect_filled(rect, cr, bg);
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        cr,
-                                        Stroke::new(
-                                            1.0_f32,
-                                            palette::with_alpha(item.accent, 175),
-                                        ),
-                                        StrokeKind::Inside,
-                                    );
-                                    // 左侧 3px 主题色强调竖条
-                                    let bar = Rect::from_min_size(
-                                        pos2(rect.left() + 3.0, rect.top() + 9.0),
-                                        vec2(3.0, row_h - 18.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        bar,
-                                        CornerRadius::same(2),
-                                        item.accent,
-                                    );
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        cr,
-                                        palette::with_alpha(tp.surface_2, 165),
-                                    );
-                                }
-
-                                // 图标（优先展示 16 枚精灵图集高清徽章，无头环境回退纯矢量）
-                                let ic_c = pos2(rect.left() + 24.0, rect.center().y);
-                                let ic_rect = Rect::from_center_size(ic_c, vec2(18.0, 18.0));
-                                let badge_id = match &item.cmd {
-                                    PaletteCommand::CommitTheme(t) => Some(t.badge_id()),
-                                    _ => item.icon.canonical_badge_id(),
-                                };
-                                let drew_badge = badge_id.is_some_and(|bid| {
-                                    crate::ui_assets::paint_context_atlas_badge(
-                                        ui.ctx(),
-                                        ui.painter(),
-                                        ic_rect,
-                                        bid,
-                                        4.0,
-                                        Color32::WHITE,
-                                    )
-                                });
-                                if !drew_badge {
-                                    paint_icon(
-                                        ui.painter(),
-                                        ic_c,
-                                        15.0,
-                                        item.icon,
-                                        if is_sel { item.accent } else { tp.text_secondary },
-                                        data.elapsed,
-                                    );
-                                }
-
-                                // 标题与副标题
-                                let text_left = rect.left() + 42.0;
-                                let badge_est = (item.badge.chars().count() as f32 * 8.5 + 24.0)
-                                    .clamp(48.0, 118.0);
-                                let text_max_w = (rect.right() - text_left - badge_est).max(80.0);
-
-                                let title_galley = ui.painter().layout(
-                                    item.title.clone(),
-                                    FontId::proportional(crate::theme::scaled_px(type_scale::BODY - 0.5)),
-                                    tp.text_primary,
-                                    text_max_w,
-                                );
-                                ui.painter().galley(
-                                    pos2(text_left, rect.top() + (row_h * 0.14).max(5.0)),
-                                    title_galley,
-                                    tp.text_primary,
-                                );
-
-                                let sub_clip: String = item.subtitle.chars().take(58).collect();
-                                let sub_galley = ui.painter().layout_no_wrap(
-                                    sub_clip,
-                                    FontId::proportional(crate::theme::scaled_px(type_scale::MICRO)),
-                                    tp.text_muted,
-                                );
-                                ui.painter().galley(
-                                    pos2(text_left, rect.top() + row_h * 0.54),
-                                    sub_galley,
-                                    tp.text_muted,
-                                );
-
-                                // 右侧标签
-                                let b_galley = ui.painter().layout_no_wrap(
-                                    item.badge.clone(),
-                                    FontId::monospace(crate::theme::scaled_px(type_scale::MICRO)),
-                                    if is_sel { item.accent } else { tp.text_secondary },
-                                );
-                                let bw = (b_galley.size().x + 14.0).max(36.0);
-                                let b_rect = Rect::from_min_size(
-                                    pos2(rect.right() - bw - 10.0, rect.center().y - 10.0),
-                                    vec2(bw, 20.0),
-                                );
-                                ui.painter().rect_filled(
-                                    b_rect,
-                                    CornerRadius::same(6),
-                                    palette::mix_color(
-                                        tp.surface_3,
-                                        item.accent,
-                                        if is_sel { 0.16 } else { 0.04 },
-                                        215,
-                                    ),
-                                );
-                                ui.painter().galley(
-                                    pos2(
-                                        b_rect.center().x - b_galley.size().x * 0.5,
-                                        b_rect.center().y - b_galley.size().y * 0.5,
-                                    ),
-                                    b_galley,
-                                    if is_sel { item.accent } else { tp.text_secondary },
-                                );
-
-                                if resp.clicked() {
-                                    chosen_cmd = Some(item.cmd.clone());
-                                }
-                                ui.add_space(2.0);
-                            }
-                        });
-
-                    ui.add_space(6.0);
-                    let foot_y = ui.cursor().top();
-                    paint_fading_hairline(
-                        ui.painter(),
-                        ui.max_rect().left() + 2.0,
-                        ui.max_rect().right() - 2.0,
-                        foot_y,
-                        1.0,
-                        palette::with_alpha(tp.hairline, 165),
+                    let input_w = (ui.available_width() - 96.0).max(160.0);
+                    let te_resp = ui.add_sized(
+                        vec2(input_w, (30.0 * crate::theme::font_scale()).ceil()),
+                        TextEdit::singleline(&mut state.query)
+                            .hint_text("输入关键词、/命令、会话名或主题名...")
+                            .font(FontId::proportional(crate::theme::scaled_px(
+                                type_scale::BODY,
+                            )))
+                            .frame(false),
                     );
-                    ui.add_space(6.0);
-
-                    // 底栏快捷键引导
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        kbd_chip(ui, &tp, "Up/Down");
-                        ui.label(mono_meta("选择", type_scale::MICRO, tp.text_muted));
-                        kbd_chip(ui, &tp, "Enter");
-                        ui.label(mono_meta("执行", type_scale::MICRO, tp.text_muted));
-                        kbd_chip(ui, &tp, "Tab");
-                        ui.label(mono_meta("切分类", type_scale::MICRO, tp.text_muted));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(bold_text(
-                                format!("灵犀指令板 · {} 项", items.len()),
-                                type_scale::MICRO,
-                                tp.text_secondary,
-                            ));
-                        });
+                    if state.focus_pending {
+                        te_resp.request_focus();
+                        state.focus_pending = false;
+                    }
+                    if te_resp.changed() {
+                        state.selected_idx = 0;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        kbd_chip(ui, &tp, "Esc");
+                        kbd_chip(ui, &tp, "Ctrl+K");
                     });
                 });
+
+                ui.add_space(6.0);
+                let sep_y = ui.cursor().top();
+                paint_fading_hairline(
+                    ui.painter(),
+                    ui.max_rect().left() + 2.0,
+                    ui.max_rect().right() - 2.0,
+                    sep_y,
+                    1.0,
+                    palette::with_alpha(tp.hairline, 195),
+                );
+                ui.add_space(8.0);
+
+                // 分类筛选胶囊栏
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                    for cat in PaletteCategory::ALL {
+                        let active = state.category == cat;
+                        if interactive_chip(ui, &tp, cat.label_zh(), active, tp.accent_primary)
+                            .clicked()
+                        {
+                            state.category = cat;
+                            state.selected_idx = 0;
+                        }
+                    }
+                    if state.previewing_theme.is_some() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            semantic_badge(
+                                ui,
+                                &tp,
+                                "八曜实时预览中 · Enter 确认 / Esc 还原",
+                                tp.accent_highlight,
+                            );
+                        });
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // 候选项滚动列表
+                ScrollArea::vertical()
+                    .id_salt("cmd_palette_list_scroll")
+                    .max_height((screen.height() * 0.48).clamp(220.0, 380.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if items.is_empty() {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("未匹配到对应指令，按 Enter 可直接检索 ECHO")
+                                    .size(type_scale::CAPTION)
+                                    .color(tp.text_muted),
+                            );
+                            ui.add_space(16.0);
+                            return;
+                        }
+
+                        let s = crate::theme::font_scale();
+                        let row_h = (46.0 * s).clamp(42.0, 62.0);
+                        for (idx, item) in items.iter().enumerate() {
+                            let is_sel = idx == state.selected_idx;
+                            let row_w = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                if let PaletteCommand::CommitTheme(t) = item.cmd {
+                                    hovered_theme = Some(t);
+                                }
+                            }
+                            let cr = CornerRadius::same(tp.chip_radius());
+                            if is_sel {
+                                let bg = palette::mix_color(
+                                    tp.surface_2,
+                                    item.accent,
+                                    if tp.is_light { 0.10 } else { 0.16 },
+                                    if tp.is_light { 244 } else { 236 },
+                                );
+                                ui.painter().rect_filled(rect, cr, bg);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    cr,
+                                    Stroke::new(1.0_f32, palette::with_alpha(item.accent, 175)),
+                                    StrokeKind::Inside,
+                                );
+                                // 左侧 3px 主题色强调竖条
+                                let bar = Rect::from_min_size(
+                                    pos2(rect.left() + 3.0, rect.top() + 9.0),
+                                    vec2(3.0, row_h - 18.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar, CornerRadius::same(2), item.accent);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    cr,
+                                    palette::with_alpha(tp.surface_2, 165),
+                                );
+                            }
+
+                            // 图标（优先展示 16 枚精灵图集高清徽章，无头环境回退纯矢量）
+                            let ic_c = pos2(rect.left() + 24.0, rect.center().y);
+                            let ic_rect = Rect::from_center_size(ic_c, vec2(18.0, 18.0));
+                            let badge_id = match &item.cmd {
+                                PaletteCommand::CommitTheme(t) => Some(t.badge_id()),
+                                _ => item.icon.canonical_badge_id(),
+                            };
+                            let drew_badge = badge_id.is_some_and(|bid| {
+                                crate::ui_assets::paint_context_atlas_badge(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    ic_rect,
+                                    bid,
+                                    4.0,
+                                    Color32::WHITE,
+                                )
+                            });
+                            if !drew_badge {
+                                paint_icon(
+                                    ui.painter(),
+                                    ic_c,
+                                    15.0,
+                                    item.icon,
+                                    if is_sel {
+                                        item.accent
+                                    } else {
+                                        tp.text_secondary
+                                    },
+                                    data.elapsed,
+                                );
+                            }
+
+                            // 标题与副标题
+                            let text_left = rect.left() + 42.0;
+                            let badge_est =
+                                (item.badge.chars().count() as f32 * 8.5 + 24.0).clamp(48.0, 118.0);
+                            let text_max_w = (rect.right() - text_left - badge_est).max(80.0);
+
+                            let title_galley = ui.painter().layout(
+                                item.title.clone(),
+                                FontId::proportional(crate::theme::scaled_px(
+                                    type_scale::BODY - 0.5,
+                                )),
+                                tp.text_primary,
+                                text_max_w,
+                            );
+                            ui.painter().galley(
+                                pos2(text_left, rect.top() + (row_h * 0.14).max(5.0)),
+                                title_galley,
+                                tp.text_primary,
+                            );
+
+                            let sub_clip: String = item.subtitle.chars().take(58).collect();
+                            let sub_galley = ui.painter().layout_no_wrap(
+                                sub_clip,
+                                FontId::proportional(crate::theme::scaled_px(type_scale::MICRO)),
+                                tp.text_muted,
+                            );
+                            ui.painter().galley(
+                                pos2(text_left, rect.top() + row_h * 0.54),
+                                sub_galley,
+                                tp.text_muted,
+                            );
+
+                            // 右侧标签
+                            let b_galley = ui.painter().layout_no_wrap(
+                                item.badge.clone(),
+                                FontId::monospace(crate::theme::scaled_px(type_scale::MICRO)),
+                                if is_sel {
+                                    item.accent
+                                } else {
+                                    tp.text_secondary
+                                },
+                            );
+                            let bw = (b_galley.size().x + 14.0).max(36.0);
+                            let b_rect = Rect::from_min_size(
+                                pos2(rect.right() - bw - 10.0, rect.center().y - 10.0),
+                                vec2(bw, 20.0),
+                            );
+                            ui.painter().rect_filled(
+                                b_rect,
+                                CornerRadius::same(6),
+                                palette::mix_color(
+                                    tp.surface_3,
+                                    item.accent,
+                                    if is_sel { 0.16 } else { 0.04 },
+                                    215,
+                                ),
+                            );
+                            ui.painter().galley(
+                                pos2(
+                                    b_rect.center().x - b_galley.size().x * 0.5,
+                                    b_rect.center().y - b_galley.size().y * 0.5,
+                                ),
+                                b_galley,
+                                if is_sel {
+                                    item.accent
+                                } else {
+                                    tp.text_secondary
+                                },
+                            );
+
+                            if resp.clicked() {
+                                chosen_cmd = Some(item.cmd.clone());
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+
+                ui.add_space(6.0);
+                let foot_y = ui.cursor().top();
+                paint_fading_hairline(
+                    ui.painter(),
+                    ui.max_rect().left() + 2.0,
+                    ui.max_rect().right() - 2.0,
+                    foot_y,
+                    1.0,
+                    palette::with_alpha(tp.hairline, 165),
+                );
+                ui.add_space(6.0);
+
+                // 底栏快捷键引导
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    kbd_chip(ui, &tp, "Up/Down");
+                    ui.label(mono_meta("选择", type_scale::MICRO, tp.text_muted));
+                    kbd_chip(ui, &tp, "Enter");
+                    ui.label(mono_meta("执行", type_scale::MICRO, tp.text_muted));
+                    kbd_chip(ui, &tp, "Tab");
+                    ui.label(mono_meta("切分类", type_scale::MICRO, tp.text_muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(bold_text(
+                            format!("灵犀指令板 · {} 项", items.len()),
+                            type_scale::MICRO,
+                            tp.text_secondary,
+                        ));
+                    });
+                });
+            });
 
             // 使用 soul_gfx 万能 SDF 表面（叠加 L2 Rack Focus 景深折射）承托指令板主面板
             let panel_rect = inner.response.rect;
@@ -1209,7 +1220,12 @@ mod tests {
         assert_eq!(theme_items.len(), ThemeId::COUNT);
         let celadon_item = theme_items
             .iter()
-            .find(|it| matches!(it.cmd, PaletteCommand::CommitTheme(ThemeId::NeoCeladonEditorial)))
+            .find(|it| {
+                matches!(
+                    it.cmd,
+                    PaletteCommand::CommitTheme(ThemeId::NeoCeladonEditorial)
+                )
+            })
             .expect("should find NeoCeladonEditorial");
         let changed = st.sync_theme_preview(Some(celadon_item));
         assert_eq!(changed, Some(ThemeId::NeoCeladonEditorial));

@@ -120,7 +120,10 @@ pub fn validate_sqlite_file_path(raw: &str) -> Result<PathBuf, String> {
     let meta = fs::metadata(&p)
         .map_err(|e| format!("sqlite file '{}' is not accessible: {}", p.display(), e))?;
     if !meta.is_file() {
-        return Err(format!("sqlite path '{}' is not a regular file", p.display()));
+        return Err(format!(
+            "sqlite path '{}' is not a regular file",
+            p.display()
+        ));
     }
     Ok(p)
 }
@@ -182,8 +185,8 @@ const SHA256_K: [u32; 64] = [
 
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
@@ -362,7 +365,11 @@ pub fn decode_row_5trit(
         let pm = DECODE_5TRIT_POS[byte as usize] as u64;
         let nm = DECODE_5TRIT_NEG[byte as usize] as u64;
         let remain = dim.saturating_sub(bit_idx);
-        let mask = if remain >= 5 { 0x1Fu64 } else { (1u64 << remain) - 1 };
+        let mask = if remain >= 5 {
+            0x1Fu64
+        } else {
+            (1u64 << remain) - 1
+        };
         let pm = pm & mask;
         let nm = nm & mask;
 
@@ -694,7 +701,11 @@ struct ComputePool {
     threads: usize,
     workers: usize,
     dispatch_lock: SyncMutex<()>,
-    state: Arc<(parking_lot::Mutex<PoolInner>, parking_lot::Condvar, parking_lot::Condvar)>,
+    state: Arc<(
+        parking_lot::Mutex<PoolInner>,
+        parking_lot::Condvar,
+        parking_lot::Condvar,
+    )>,
 }
 
 /// Worker RAII 守卫：即使发生 unwind 也确保递增 `completed` 并唤醒主线程，杜绝永久死锁。
@@ -788,9 +799,10 @@ impl ComputePool {
                             panicked: false,
                         };
                         if let Some((trampoline, ctx)) = task {
-                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                trampoline(ctx as *const (), idx);
-                            }));
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    trampoline(ctx as *const (), idx);
+                                }));
                             if res.is_err() {
                                 complete_guard.panicked = true;
                             }
@@ -1228,10 +1240,7 @@ unsafe fn avx2_byte_popcnt_acc(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt,fma")]
-unsafe fn avx2_hsum_epu8(
-    cnt: std::arch::x86_64::__m256i,
-    zero: std::arch::x86_64::__m256i,
-) -> i32 {
+unsafe fn avx2_hsum_epu8(cnt: std::arch::x86_64::__m256i, zero: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
     let sad = _mm256_sad_epu8(cnt, zero);
     let lo128 = _mm256_castsi256_si128(sad);
@@ -1256,8 +1265,8 @@ unsafe fn score_2level_avx2_chunks<const CHUNKS: usize>(
 ) -> i32 {
     use std::arch::x86_64::*;
     let lut = _mm256_setr_epi8(
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
     );
     let low_mask = _mm256_set1_epi8(0x0F);
     let zero = _mm256_setzero_si256();
@@ -1329,7 +1338,9 @@ pub(crate) fn score_2level_row_with_tier(
                         q.lo_pos.as_ptr(),
                         q.lo_neg.as_ptr(),
                     ),
-                    _ => score_2level_popcnt_dyn(dp, dn, &q.hi_pos, &q.hi_neg, &q.lo_pos, &q.lo_neg),
+                    _ => {
+                        score_2level_popcnt_dyn(dp, dn, &q.hi_pos, &q.hi_neg, &q.lo_pos, &q.lo_neg)
+                    }
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
@@ -1355,13 +1366,17 @@ pub(crate) fn score_2level_row_with_tier(
                         q.lo_pos.as_ptr(),
                         q.lo_neg.as_ptr(),
                     ),
-                    _ => score_2level_popcnt_dyn(dp, dn, &q.hi_pos, &q.hi_neg, &q.lo_pos, &q.lo_neg),
+                    _ => {
+                        score_2level_popcnt_dyn(dp, dn, &q.hi_pos, &q.hi_neg, &q.lo_pos, &q.lo_neg)
+                    }
                 }
             }
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             score_2level_scalar_slice(dp, dn, &q.hi_pos, &q.hi_neg, &q.lo_pos, &q.lo_neg)
         }
-        SimdTier::Scalar => score_2level_scalar_slice(dp, dn, &q.hi_pos, &q.hi_neg, &q.lo_pos, &q.lo_neg),
+        SimdTier::Scalar => {
+            score_2level_scalar_slice(dp, dn, &q.hi_pos, &q.hi_neg, &q.lo_pos, &q.lo_neg)
+        }
     }
 }
 
@@ -1380,9 +1395,21 @@ unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f64 {
     let mut i = 0usize;
     while i + 32 <= n {
         s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
-        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)), s1);
-        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 16)), _mm256_loadu_ps(pb.add(i + 16)), s2);
-        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 24)), _mm256_loadu_ps(pb.add(i + 24)), s3);
+        s1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pa.add(i + 8)),
+            _mm256_loadu_ps(pb.add(i + 8)),
+            s1,
+        );
+        s2 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pa.add(i + 16)),
+            _mm256_loadu_ps(pb.add(i + 16)),
+            s2,
+        );
+        s3 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pa.add(i + 24)),
+            _mm256_loadu_ps(pb.add(i + 24)),
+            s3,
+        );
         i += 32;
     }
     let sum01 = _mm256_add_ps(s0, s1);
@@ -1471,7 +1498,12 @@ impl TopMHeap {
             self.indices.push(idx);
             while i > 0 {
                 let p = (i - 1) >> 1;
-                if Self::worse(self.scores[i], self.indices[i], self.scores[p], self.indices[p]) {
+                if Self::worse(
+                    self.scores[i],
+                    self.indices[i],
+                    self.scores[p],
+                    self.indices[p],
+                ) {
                     self.scores.swap(i, p);
                     self.indices.swap(i, p);
                     i = p;
@@ -1498,7 +1530,12 @@ impl TopMHeap {
             let r = l + 1;
             let mut worst = l;
             if r < len
-                && Self::worse(self.scores[r], self.indices[r], self.scores[l], self.indices[l])
+                && Self::worse(
+                    self.scores[r],
+                    self.indices[r],
+                    self.scores[l],
+                    self.indices[l],
+                )
             {
                 worst = r;
             }
@@ -1538,8 +1575,8 @@ unsafe fn scan_stage0_avx2_const<const CHUNKS: usize>(
     }
 
     let lut = _mm256_setr_epi8(
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
     );
     let low_mask = _mm256_set1_epi8(0x0F);
     let zero = _mm256_setzero_si256();
@@ -1577,37 +1614,61 @@ unsafe fn scan_stage0_avx2_const<const CHUNKS: usize>(
             let vd_p = _mm256_loadu_si256(dp.add(co) as *const __m256i);
             let vd_n = _mm256_loadu_si256(dn.add(co) as *const __m256i);
 
-            let h_pos = _mm256_or_si256(_mm256_and_si256(q_hp[c], vd_p), _mm256_and_si256(q_hn[c], vd_n));
-            let h_neg = _mm256_or_si256(_mm256_and_si256(q_hp[c], vd_n), _mm256_and_si256(q_hn[c], vd_p));
-            let l_pos = _mm256_or_si256(_mm256_and_si256(q_lp[c], vd_p), _mm256_and_si256(q_ln[c], vd_n));
-            let l_neg = _mm256_or_si256(_mm256_and_si256(q_lp[c], vd_n), _mm256_and_si256(q_ln[c], vd_p));
+            let h_pos = _mm256_or_si256(
+                _mm256_and_si256(q_hp[c], vd_p),
+                _mm256_and_si256(q_hn[c], vd_n),
+            );
+            let h_neg = _mm256_or_si256(
+                _mm256_and_si256(q_hp[c], vd_n),
+                _mm256_and_si256(q_hn[c], vd_p),
+            );
+            let l_pos = _mm256_or_si256(
+                _mm256_and_si256(q_lp[c], vd_p),
+                _mm256_and_si256(q_ln[c], vd_n),
+            );
+            let l_neg = _mm256_or_si256(
+                _mm256_and_si256(q_lp[c], vd_n),
+                _mm256_and_si256(q_ln[c], vd_p),
+            );
 
             let hp_lo = _mm256_and_si256(h_pos, low_mask);
             let hp_hi = _mm256_and_si256(_mm256_srli_epi16(h_pos, 4), low_mask);
             acc_hp = _mm256_add_epi8(
                 acc_hp,
-                _mm256_add_epi8(_mm256_shuffle_epi8(lut, hp_lo), _mm256_shuffle_epi8(lut, hp_hi)),
+                _mm256_add_epi8(
+                    _mm256_shuffle_epi8(lut, hp_lo),
+                    _mm256_shuffle_epi8(lut, hp_hi),
+                ),
             );
 
             let hn_lo = _mm256_and_si256(h_neg, low_mask);
             let hn_hi = _mm256_and_si256(_mm256_srli_epi16(h_neg, 4), low_mask);
             acc_hn = _mm256_add_epi8(
                 acc_hn,
-                _mm256_add_epi8(_mm256_shuffle_epi8(lut, hn_lo), _mm256_shuffle_epi8(lut, hn_hi)),
+                _mm256_add_epi8(
+                    _mm256_shuffle_epi8(lut, hn_lo),
+                    _mm256_shuffle_epi8(lut, hn_hi),
+                ),
             );
 
             let lp_lo = _mm256_and_si256(l_pos, low_mask);
             let lp_hi = _mm256_and_si256(_mm256_srli_epi16(l_pos, 4), low_mask);
             acc_lp = _mm256_add_epi8(
                 acc_lp,
-                _mm256_add_epi8(_mm256_shuffle_epi8(lut, lp_lo), _mm256_shuffle_epi8(lut, lp_hi)),
+                _mm256_add_epi8(
+                    _mm256_shuffle_epi8(lut, lp_lo),
+                    _mm256_shuffle_epi8(lut, lp_hi),
+                ),
             );
 
             let ln_lo = _mm256_and_si256(l_neg, low_mask);
             let ln_hi = _mm256_and_si256(_mm256_srli_epi16(l_neg, 4), low_mask);
             acc_ln = _mm256_add_epi8(
                 acc_ln,
-                _mm256_add_epi8(_mm256_shuffle_epi8(lut, ln_lo), _mm256_shuffle_epi8(lut, ln_hi)),
+                _mm256_add_epi8(
+                    _mm256_shuffle_epi8(lut, ln_lo),
+                    _mm256_shuffle_epi8(lut, ln_hi),
+                ),
             );
         }
 
@@ -1746,9 +1807,15 @@ fn scan_stage0_range(
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 match words {
-                    8 => scan_stage0_avx2_const::<2>(pos_planes, neg_planes, scales, q, start, end, m),
-                    16 => scan_stage0_avx2_const::<4>(pos_planes, neg_planes, scales, q, start, end, m),
-                    _ => scan_stage0_popcnt_dyn_loop(words, pos_planes, neg_planes, scales, q, start, end, m),
+                    8 => scan_stage0_avx2_const::<2>(
+                        pos_planes, neg_planes, scales, q, start, end, m,
+                    ),
+                    16 => scan_stage0_avx2_const::<4>(
+                        pos_planes, neg_planes, scales, q, start, end, m,
+                    ),
+                    _ => scan_stage0_popcnt_dyn_loop(
+                        words, pos_planes, neg_planes, scales, q, start, end, m,
+                    ),
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
@@ -1773,9 +1840,15 @@ fn scan_stage0_range(
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             unsafe {
                 match words {
-                    8 => scan_stage0_popcnt_loop::<8>(pos_planes, neg_planes, scales, q, start, end, m),
-                    16 => scan_stage0_popcnt_loop::<16>(pos_planes, neg_planes, scales, q, start, end, m),
-                    _ => scan_stage0_popcnt_dyn_loop(words, pos_planes, neg_planes, scales, q, start, end, m),
+                    8 => scan_stage0_popcnt_loop::<8>(
+                        pos_planes, neg_planes, scales, q, start, end, m,
+                    ),
+                    16 => scan_stage0_popcnt_loop::<16>(
+                        pos_planes, neg_planes, scales, q, start, end, m,
+                    ),
+                    _ => scan_stage0_popcnt_dyn_loop(
+                        words, pos_planes, neg_planes, scales, q, start, end, m,
+                    ),
                 }
             }
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -1836,7 +1909,11 @@ unsafe fn stage1_score_batch_avx2_fma(
 ) {
     use std::arch::x86_64::*;
     assert_eq!(query.len(), dim, "stage1 query dim mismatch");
-    assert_eq!(out_scores.len(), indices.len(), "stage1 out_scores len mismatch");
+    assert_eq!(
+        out_scores.len(),
+        indices.len(),
+        "stage1 out_scores len mismatch"
+    );
     let pb = query.as_ptr();
     let row_bytes = dim.checked_mul(4).expect("stage1 row_bytes overflow");
     let data_len = mmap_data.len();
@@ -1890,9 +1967,21 @@ unsafe fn stage1_score_batch_avx2_fma(
         let mut j = 0usize;
         while j + 32 <= dim {
             s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(j)), _mm256_loadu_ps(pb.add(j)), s0);
-            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(j + 8)), _mm256_loadu_ps(pb.add(j + 8)), s1);
-            s2 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(j + 16)), _mm256_loadu_ps(pb.add(j + 16)), s2);
-            s3 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(j + 24)), _mm256_loadu_ps(pb.add(j + 24)), s3);
+            s1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(pa.add(j + 8)),
+                _mm256_loadu_ps(pb.add(j + 8)),
+                s1,
+            );
+            s2 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(pa.add(j + 16)),
+                _mm256_loadu_ps(pb.add(j + 16)),
+                s2,
+            );
+            s3 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(pa.add(j + 24)),
+                _mm256_loadu_ps(pb.add(j + 24)),
+                s3,
+            );
             j += 32;
         }
         let sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
@@ -2007,7 +2096,12 @@ impl IndexGeneration {
 
     /// 按 `row_idx` 从 `.f32mmap` 读取精确 Float32 向量并与 `q` 计算点积（全 checked 算术防溢出）。
     #[inline]
-    fn exact_dot_from_mmap(&self, tier: SimdTier, row_idx: usize, q: &[f32]) -> Result<f64, String> {
+    fn exact_dot_from_mmap(
+        &self,
+        tier: SimdTier,
+        row_idx: usize,
+        q: &[f32],
+    ) -> Result<f64, String> {
         let mmap = self
             .f32_mmap
             .as_ref()
@@ -2224,10 +2318,8 @@ fn write_tvec_file(
     packed_trits: &[u8],
 ) -> Result<(), String> {
     let header_fixed = 4 + 4 + 4 + 8 + 4 + 4 + 8 * 4; // 60 bytes
-    let total_body = header_fixed
-        + dim * 4
-        + row_count * (4 + 4 + 4 + 4 + 4 + 4)
-        + packed_trits.len();
+    let total_body =
+        header_fixed + dim * 4 + row_count * (4 + 4 + 4 + 4 + 4 + 4) + packed_trits.len();
     let mut buf = Vec::with_capacity(total_body + 4);
 
     buf.extend_from_slice(&TVEC_MAGIC);
@@ -2271,8 +2363,7 @@ fn write_tvec_file(
     let mut w = BufWriter::with_capacity(1 << 20, f);
     w.write_all(&buf)
         .map_err(|e| format!("write tvec failed: {}", e))?;
-    w.flush()
-        .map_err(|e| format!("flush tvec failed: {}", e))?;
+    w.flush().map_err(|e| format!("flush tvec failed: {}", e))?;
     Ok(())
 }
 
@@ -2366,11 +2457,7 @@ pub fn load_generation_from_files(
         let bytes = &data[*off..*off + count * 4];
         #[cfg(target_endian = "little")]
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                out.as_mut_ptr() as *mut u8,
-                count * 4,
-            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, count * 4);
         }
         #[cfg(not(target_endian = "little"))]
         for i in 0..count {
@@ -2384,11 +2471,7 @@ pub fn load_generation_from_files(
         let bytes = &data[*off..*off + count * 4];
         #[cfg(target_endian = "little")]
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                out.as_mut_ptr() as *mut u8,
-                count * 4,
-            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, count * 4);
         }
         #[cfg(not(target_endian = "little"))]
         for i in 0..count {
@@ -2464,8 +2547,8 @@ pub fn load_generation_from_files(
     }
 
     let f32_file = File::open(&f32_path).map_err(|e| format!("open f32mmap failed: {}", e))?;
-    let f32_mmap = unsafe { Mmap::map(&f32_file) }
-        .map_err(|e| format!("mmap f32mmap failed: {}", e))?;
+    let f32_mmap =
+        unsafe { Mmap::map(&f32_file) }.map_err(|e| format!("mmap f32mmap failed: {}", e))?;
     validate_f32m_mmap(&f32_mmap, dim, row_count, watermark)?;
 
     let (last_word_ord, last_window_ord) = if row_count > 0 {
@@ -2521,8 +2604,8 @@ fn quantize_from_f32mmap_and_finalize(
     orphan_gc: Arc<SyncMutex<Vec<PathBuf>>>,
 ) -> Result<IndexGeneration, String> {
     let f32_file = File::open(&f32_path).map_err(|e| format!("open f32mmap failed: {}", e))?;
-    let f32_mmap = unsafe { Mmap::map(&f32_file) }
-        .map_err(|e| format!("mmap f32mmap failed: {}", e))?;
+    let f32_mmap =
+        unsafe { Mmap::map(&f32_file) }.map_err(|e| format!("mmap f32mmap failed: {}", e))?;
     validate_f32m_mmap(&f32_mmap, dim, row_count, watermark)?;
 
     let words = dim / 64;
@@ -2565,7 +2648,12 @@ fn quantize_from_f32mmap_and_finalize(
             let n_sl = &mut neg_chunk[local_i * words..(local_i + 1) * words];
             let (_nnz, c_i) = quantize_1trit_row(&tmp, gamma, p_sl, n_sl);
             scale_chunk[local_i] = c_i;
-            encode_row_5trit(p_sl, n_sl, dim, &mut pk_chunk[local_i * prb..(local_i + 1) * prb]);
+            encode_row_5trit(
+                p_sl,
+                n_sl,
+                dim,
+                &mut pk_chunk[local_i * prb..(local_i + 1) * prb],
+            );
         }
     };
 
@@ -2746,7 +2834,9 @@ fn unique_nonce() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    ts ^ (SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    ts ^ (SEQ
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 // ============================================================================
@@ -3337,7 +3427,11 @@ pub fn execute_search_on_snapshot(
             )
         };
 
-        let mut idxs: Vec<usize> = merged_heap.indices.into_iter().map(|v| v as usize).collect();
+        let mut idxs: Vec<usize> = merged_heap
+            .indices
+            .into_iter()
+            .map(|v| v as usize)
+            .collect();
         // 按行号升序排序以实现 .f32mmap 顺序页缓存访问
         idxs.sort_unstable();
         idxs
@@ -3388,7 +3482,10 @@ pub fn execute_search_on_snapshot(
                         }
                         let en = (st + chunk).min(cand_len);
                         let out_sl = unsafe {
-                            std::slice::from_raw_parts_mut((scores_ptr as *mut f64).add(st), en - st)
+                            std::slice::from_raw_parts_mut(
+                                (scores_ptr as *mut f64).add(st),
+                                en - st,
+                            )
                         };
                         unsafe {
                             stage1_score_batch_avx2_fma(
@@ -4009,8 +4106,12 @@ impl TernaryIndexManager {
             new_delta.vectors.extend_from_slice(&fetched_vecs);
             new_delta.norms.extend_from_slice(&fetched_norms);
             new_delta.word_ords.extend_from_slice(&fetched_word_ords);
-            new_delta.window_ords.extend_from_slice(&fetched_window_ords);
-            new_delta.char_starts.extend_from_slice(&fetched_char_starts);
+            new_delta
+                .window_ords
+                .extend_from_slice(&fetched_window_ords);
+            new_delta
+                .char_starts
+                .extend_from_slice(&fetched_char_starts);
             new_delta.char_ends.extend_from_slice(&fetched_char_ends);
         }
 
@@ -4148,7 +4249,8 @@ impl TernaryIndexManager {
                 force_rebuild,
             );
             if let Ok((gen, _src)) = res {
-                let entry = mgr.install_generation(key.clone(), cache_dir, db_path, vec_db_path, gen);
+                let entry =
+                    mgr.install_generation(key.clone(), cache_dir, db_path, vec_db_path, gen);
                 if let Some(ewm) = expected_wm {
                     if ewm.win_rev > entry.snapshot.read().delta.win_rev {
                         let _ = mgr.try_incremental_delta_sync(&entry, ewm.win_rev);
@@ -4178,7 +4280,8 @@ impl TernaryIndexManager {
             dim: meta.dim,
         };
         let gamma = meta.gamma.unwrap_or(DEFAULT_GAMMA);
-        let cache_dir = self.resolve_shard_cache_dir(meta.library_dir.as_deref(), &db_path, &key)?;
+        let cache_dir =
+            self.resolve_shard_cache_dir(meta.library_dir.as_deref(), &db_path, &key)?;
 
         let entry_opt = self.shards.read().get(&key).cloned();
         let Some(entry) = entry_opt else {
@@ -4188,7 +4291,15 @@ impl TernaryIndexManager {
                 rebuild_rev: meta.rebuild_revision,
                 max_word_ord: -1,
             };
-            self.spawn_background_warm(key, cache_dir, db_path, vec_db_path, Some(ewm), gamma, false);
+            self.spawn_background_warm(
+                key,
+                cache_dir,
+                db_path,
+                vec_db_path,
+                Some(ewm),
+                gamma,
+                false,
+            );
             return Ok(SearchOutcome::Warming {
                 reason: "shard_not_loaded".to_string(),
             });
@@ -4254,15 +4365,7 @@ impl TernaryIndexManager {
             rebuild_rev: meta.rebuild_revision,
             max_word_ord: -1,
         };
-        self.spawn_background_warm(
-            key,
-            cache_dir,
-            db_path,
-            vec_db_path,
-            Some(ewm),
-            gamma,
-            true,
-        );
+        self.spawn_background_warm(key, cache_dir, db_path, vec_db_path, Some(ewm), gamma, true);
         Ok(SearchOutcome::Warming {
             reason: "watermark_changed_rebuilding".to_string(),
         })
@@ -4383,7 +4486,10 @@ impl TernaryIndexManager {
         // 若从旧一点的 .tvec 加载且 revision 有少量新增，顺带增量补齐
         let cur_rev = entry.snapshot.read().delta.win_rev;
         if wm.win_rev > cur_rev {
-            if !matches!(self.try_incremental_delta_sync(&entry, wm.win_rev), Ok(true)) {
+            if !matches!(
+                self.try_incremental_delta_sync(&entry, wm.win_rev),
+                Ok(true)
+            ) {
                 let (rebuilt, _) = self.load_or_build_generation(
                     &entry.cache_dir,
                     &entry.db_path,
@@ -4545,7 +4651,9 @@ mod tests {
     }
 
     fn lcg_f32(seed: &mut u64) -> f32 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let bits = ((*seed >> 40) as f32) / ((1u32 << 24) as f32);
         bits * 2.0 - 1.0
     }
@@ -4636,8 +4744,17 @@ mod tests {
             for &x in vec {
                 blob.extend_from_slice(&x.to_le_bytes());
             }
-            ins.execute(params![echo_source_id, wo, wino, model_key, cs, ce, dim as i64, blob])
-                .expect("ins row");
+            ins.execute(params![
+                echo_source_id,
+                wo,
+                wino,
+                model_key,
+                cs,
+                ce,
+                dim as i64,
+                blob
+            ])
+            .expect("ins row");
         }
     }
 
@@ -4694,7 +4811,10 @@ mod tests {
         let mut data: Vec<u8> = (0..4096).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
         let ref_crc = gf3_crc16_ref(&data);
         let fast_crc = gf3_crc16(&data);
-        assert_eq!(ref_crc, fast_crc, "L1 table CRC must match polynomial reference bit-for-bit");
+        assert_eq!(
+            ref_crc, fast_crc,
+            "L1 table CRC must match polynomial reference bit-for-bit"
+        );
 
         // 任意单字节/单 bit 篡改 100% 检出
         for pos in [0usize, 1, 17, 511, 2048, 4095] {
@@ -4935,8 +5055,14 @@ mod tests {
         }
         // 全部旧读者退出后，Drop 已先释 Mmap 再删旧文件；再清一次 orphan_gc 确保 0 残留
         mgr.sweep_orphan_gc();
-        assert!(!old_f32.exists(), "old .f32mmap must be deleted cleanly after mmap Drop");
-        assert!(!old_tvec.exists(), "old .tvec must be deleted cleanly after mmap Drop");
+        assert!(
+            !old_f32.exists(),
+            "old .f32mmap must be deleted cleanly after mmap Drop"
+        );
+        assert!(
+            !old_tvec.exists(),
+            "old .tvec must be deleted cleanly after mmap Drop"
+        );
         assert_eq!(mgr.orphan_gc.lock().len(), 0);
 
         drop(entry);
@@ -4995,7 +5121,9 @@ mod tests {
 
         let out_delta = match mgr.search(&meta, &query).expect("search with delta") {
             SearchOutcome::Ready(o) => o,
-            SearchOutcome::Warming { reason } => panic!("expected Ready via DeltaTail, got Warming({})", reason),
+            SearchOutcome::Warming { reason } => {
+                panic!("expected Ready via DeltaTail, got Warming({})", reason)
+            }
         };
         assert_eq!(out_delta.delta_scanned, 100);
         assert_eq!(out_delta.scanned, 700);
@@ -5011,7 +5139,9 @@ mod tests {
         };
         let entry = mgr.shards.read().get(&key).cloned().unwrap();
         let _ = fs::remove_file(&db_path);
-        let compacted = mgr.run_compaction_sync(&entry).expect("SQL-free compaction must succeed");
+        let compacted = mgr
+            .run_compaction_sync(&entry)
+            .expect("SQL-free compaction must succeed");
         assert!(compacted);
 
         let snap_after = entry.snapshot.read().clone();
@@ -5060,7 +5190,13 @@ mod tests {
     #[test]
     fn test_adversarial_overflow_dim_frame_rejected() {
         // P0-1: dim = 0x4000_0000_0000_0000 (4 * dim 64-bit 溢出回绕成 0!) 以及超 MAX_VECTOR_DIM 必须立刻 Err 拒收
-        for bad_dim in [0x4000_0000_0000_0000u64, (MAX_VECTOR_DIM as u64) + 64, 0, 32, 100] {
+        for bad_dim in [
+            0x4000_0000_0000_0000u64,
+            (MAX_VECTOR_DIM as u64) + 64,
+            0,
+            32,
+            100,
+        ] {
             let meta = serde_json::json!({
                 "dbPath": "D:/tmp/meta.sqlite",
                 "echoSourceId": "src-overflow",
@@ -5115,7 +5251,11 @@ mod tests {
                 Some(512),
                 Arc::new(SyncMutex::new(Vec::new())),
             );
-            assert!(res.is_err(), "huge row_count {} must be rejected", huge_rows);
+            assert!(
+                res.is_err(),
+                "huge row_count {} must be rejected",
+                huge_rows
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -5204,7 +5344,8 @@ mod tests {
             assert!(
                 read_current_pointer(&dir).is_none(),
                 "CURRENT traversal ({}, {}) must be rejected",
-                tf, ff
+                tf,
+                ff
             );
         }
 
@@ -5294,7 +5435,10 @@ mod tests {
         let committed = mgr
             .run_compaction_on_snapshot(&entry, stale_snap)
             .expect("stale compaction finishes cleanly");
-        assert!(!committed, "stale compaction MUST NOT commit over newer base");
+        assert!(
+            !committed,
+            "stale compaction MUST NOT commit over newer base"
+        );
 
         // CURRENT 必须依然指向最新的 v2（150 行、rebuild_rev=1）且文件完好存在
         let cur_after = read_current_pointer(&entry.cache_dir).expect("CURRENT preserved");
@@ -5321,7 +5465,10 @@ mod tests {
                 }
             });
         }));
-        assert!(panic_res.is_err(), "worker panic must propagate cleanly after joining all workers");
+        assert!(
+            panic_res.is_err(),
+            "worker panic must propagate cleanly after joining all workers"
+        );
 
         // 随后提交正常任务，验证线程池完好无死锁、全部 4 个分片都被执行
         let hits = AtomicU64::new(0);
@@ -5347,7 +5494,10 @@ mod tests {
         fwht_in_place(&mut a_rot, &signs);
         fwht_in_place(&mut b_rot, &signs);
 
-        assert_ne!(a_rot, a, "768d FWHT must actually rotate vector instead of silently no-op");
+        assert_ne!(
+            a_rot, a,
+            "768d FWHT must actually rotate vector instead of silently no-op"
+        );
         let dot_after = dot_f32(SimdTier::Scalar, &a_rot, &b_rot);
         assert!(
             (dot_before - dot_after).abs() < 1e-5,

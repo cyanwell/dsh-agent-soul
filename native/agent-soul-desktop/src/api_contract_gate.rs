@@ -490,7 +490,10 @@ fn api_contract_gate_wave2_wave4_models_vitals_themes_and_microrig() {
         crate::settings_panel::parse_token_shorthand("1M"),
         Some(1_048_576)
     );
-    assert_eq!(crate::settings_panel::format_token_shorthand(131_072), "128K");
+    assert_eq!(
+        crate::settings_panel::format_token_shorthand(131_072),
+        "128K"
+    );
 
     let draft = crate::theme_center::ThemeWorkshopDraft::default();
     let mf = draft.build_manifest_value();
@@ -575,7 +578,9 @@ fn api_contract_gate_wave2_wave4_models_vitals_themes_and_microrig() {
     assert!(!crate::settings_panel::is_clean_model_id(""));
     assert!(!crate::settings_panel::is_clean_model_id("  "));
     assert!(!crate::settings_panel::is_clean_model_id("[object Object]"));
-    assert!(!crate::settings_panel::is_clean_model_id(" [OBJECT object] "));
+    assert!(!crate::settings_panel::is_clean_model_id(
+        " [OBJECT object] "
+    ));
     let friendly = crate::update_ui::friendly_update_check_error("HTTP 404: 没有这个路由");
     assert!(friendly.contains("当前后台 Core 版本偏旧"));
     assert!(friendly.contains("重启 Core"));

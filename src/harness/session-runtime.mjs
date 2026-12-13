@@ -10,6 +10,8 @@
 //      耗时、摘要与递归深度保护；
 //   5. view()：供控制面板与 /api/harness/status 实时观测。
 
+import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
 import {
@@ -141,8 +143,10 @@ export function createHarnessRuntime({
   maxSubtaskDepth = MAX_SUBTASK_DEPTH,
 } = {}) {
   const logger = typeof log === 'function' ? log : () => {};
+  const cfgDataDir = String((loop && loop.config && loop.config.dataDir) || '').trim();
+  const storeDir = String((store && (store.dir || store.baseDir)) || '').trim();
   const resolvedDataDir = String(
-    dataDir || (loop && loop.config && loop.config.dataDir) || ''
+    dataDir || ((cfgDataDir && cfgDataDir !== './data') ? cfgDataDir : (storeDir || cfgDataDir)) || ''
   ).trim();
   const presetStore = createPresetStore({ dataDir: resolvedDataDir, log: logger });
 
@@ -158,6 +162,45 @@ export function createHarnessRuntime({
   const childrenByParent = new Map();
   /** @type {Map<string, { provider: string, model: string, reasoningEffort: string, updatedAt: string }>} */
   const sessionModelConfigs = new Map();
+  const sessionModelConfigFile = resolvedDataDir
+    ? path.join(resolvedDataDir, 'session-model-configs.json')
+    : '';
+  if (sessionModelConfigFile) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(sessionModelConfigFile, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [sessionId, value] of Object.entries(parsed)) {
+          if (!sessionId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+          const restored = {
+            provider: String(value.provider || '').trim(),
+            model: String(value.model || '').trim(),
+            reasoningEffort: String(value.reasoningEffort || '').trim(),
+            updatedAt: value.updatedAt ? String(value.updatedAt) : null,
+          };
+          sessionModelConfigs.set(sessionId, restored);
+          if (loop && typeof loop.setSessionModelConfig === 'function') {
+            try { loop.setSessionModelConfig(sessionId, restored); } catch { /* ignore */ }
+          }
+        }
+      }
+    } catch { /* missing or invalid cache */ }
+  }
+
+  function persistSessionModelConfigs() {
+    if (!sessionModelConfigFile || readonlyEnabled()) return;
+    let tmp = '';
+    try {
+      fs.mkdirSync(path.dirname(sessionModelConfigFile), { recursive: true });
+      const snapshot = Object.fromEntries(sessionModelConfigs.entries());
+      tmp = `${sessionModelConfigFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf8');
+      fs.renameSync(tmp, sessionModelConfigFile);
+    } catch {
+      if (tmp) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* ignore cleanup failure */ }
+      }
+    }
+  }
   /** @type {Map<string, { presetId: string, ptcEnabled: boolean | null, updatedAt: string }>} */
   const sessionPresets = new Map();
   /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
@@ -310,6 +353,7 @@ export function createHarnessRuntime({
 
     next.updatedAt = new Date().toISOString();
     sessionModelConfigs.set(sid, next);
+    persistSessionModelConfigs();
     if (loop && typeof loop.setSessionModelConfig === 'function') {
       try { loop.setSessionModelConfig(sid, next); } catch { /* ignore */ }
     }

@@ -1,0 +1,23 @@
+﻿name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tools/release/test-gate.mjs
+      - run: node .githooks/privacy-guard.mjs --check-repo
+      - run: node tools/audit-themes.mjs --profile community --all
+      - run: node tools/echo-golden-benchmark.mjs --mode=compare --embedder=synthetic
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --manifest-path native/Cargo.toml
+      - run: cargo test --workspace --manifest-path native/Cargo.toml

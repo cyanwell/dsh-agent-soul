@@ -1,6 +1,6 @@
 //! `soul_gfx::batch` —— 常驻 GPU 共享 Quad 几何缓冲 (`VAO + VBO`) 与多表面批处理队列。
 
-use crate::soul_gfx::{SdfSurfaceStyle, build_sdf_surface_shapes};
+use crate::soul_gfx::{build_sdf_surface_shapes, SdfSurfaceStyle};
 use eframe::glow::{self, HasContext};
 use egui::{Painter, Rect, Shape};
 
@@ -26,10 +26,8 @@ impl SharedQuadGeometry {
         let quad: [f32; 12] = [
             -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
         ];
-        let bytes = std::slice::from_raw_parts(
-            quad.as_ptr() as *const u8,
-            std::mem::size_of_val(&quad),
-        );
+        let bytes =
+            std::slice::from_raw_parts(quad.as_ptr() as *const u8, std::mem::size_of_val(&quad));
 
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));

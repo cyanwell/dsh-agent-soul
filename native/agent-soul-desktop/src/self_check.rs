@@ -1,4 +1,5 @@
 use crate::api::ApiHub;
+use crate::aurabot_ui::AURABOT_STUDIO_UI_LABELS;
 use crate::chat_panel::{render_chat_panel, ChatPanelState, CHAT_PANEL_UI_LABELS};
 use crate::command_palette::COMMAND_PALETTE_UI_LABELS;
 #[cfg(test)]
@@ -7,18 +8,18 @@ use crate::config::{
     discover_assets, discover_cjk_font_paths, load_embedded_app_icon, validate_target_url,
     LaunchConfig, APP_VERSION,
 };
-use crate::aurabot_ui::AURABOT_STUDIO_UI_LABELS;
 use crate::events_panel::{render_events_panel, EventsPanelState, EVENTS_PANEL_UI_LABELS};
 use crate::galaxy::GalaxyDimension;
+use crate::github_feedback_ui::GITHUB_FEEDBACK_UI_LABELS;
 use crate::lifecycle::TRAY_MENU_ITEMS;
 use crate::live2d::{discover_theme_assets, HotspotZone, Live2DAction, Live2DState};
 use crate::models::{
     DualCoreStatusResponse, FederationPeersResponse, HarnessesResponse, HealthResponse,
     HostLinkState, PluginsViewResponse, SearchResponse, StatusResponse,
 };
-use crate::panels::{render_vital_panel, PANEL_UI_LABELS};
 #[cfg(test)]
 use crate::panels::{render_cognitive_panel, render_team_panel, PanelsState};
+use crate::panels::{render_vital_panel, PANEL_UI_LABELS};
 use crate::settings_panel::{
     render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
     SETTINGS_PANEL_UI_LABELS,
@@ -26,15 +27,14 @@ use crate::settings_panel::{
 use crate::soulrig_stage::{
     SkinInteractionManifest, BUILTIN_MOTION_SPECS, SOULRIG_STAGE_UI_LABELS,
 };
+#[cfg(test)]
+use crate::theme::palette;
 use crate::theme::{
     active_theme, apply_theme_for, build_cjk_font_definitions, build_dark_visuals,
     build_visuals_for, glass_card_frame, metric_tile, set_active_theme, status_pill,
     verify_all_themes_wcag_compliance, wcag_contrast_ratio, ThemeId,
 };
-use crate::github_feedback_ui::GITHUB_FEEDBACK_UI_LABELS;
 use crate::theme_center::THEME_CENTER_UI_LABELS;
-#[cfg(test)]
-use crate::theme::palette;
 use crate::ui_kit::{
     action_pill_button, block_card, bold_text, check_text_no_tofu_symbols, glass_card,
     interactive_chip, kbd_chip, layer_dock_pill, mono_meta, nav_pill_button, paint_glass_panel,
@@ -158,7 +158,8 @@ pub fn verify_headless_ui_kit_render() -> usize {
                         tp.accent_highlight,
                         1.0,
                     );
-                    let _ = toggle_pill_switch(ui, &mut toggle_val, "关窗停 Core", tp.accent_highlight);
+                    let _ =
+                        toggle_pill_switch(ui, &mut toggle_val, "关窗停 Core", tp.accent_highlight);
                 });
                 glass_card_frame(Some(tp.accent_secondary)).show(ui, |ui| {
                     status_pill(ui, HostLinkState::Connected.label_zh(), tp.accent_highlight);
@@ -401,7 +402,8 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         .get(&egui::FontFamily::Monospace)
         .map(|v| v.iter().any(|k| k == "system_cjk"))
         .unwrap_or(false);
-    let font_ok = !discover_cjk_font_paths().is_empty() && font_report.loaded && prop_has_cjk && mono_has_cjk;
+    let font_ok =
+        !discover_cjk_font_paths().is_empty() && font_report.loaded && prop_has_cjk && mono_has_cjk;
     checks.push(CheckEntry {
         name: "font_discovery",
         ok: font_ok,
@@ -509,9 +511,9 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && GalaxyDimension::ALL
             .iter()
             .all(|d| check_text_no_tofu_symbols(d.short_zh()))
-        && ThemeId::ALL
-            .iter()
-            .all(|t| check_text_no_tofu_symbols(t.display_name()) && check_text_no_tofu_symbols(t.subtitle()))
+        && ThemeId::ALL.iter().all(|t| {
+            check_text_no_tofu_symbols(t.display_name()) && check_text_no_tofu_symbols(t.subtitle())
+        })
         && SettingsSubTab::ALL
             .iter()
             .all(|s| check_text_no_tofu_symbols(s.label_zh()))
@@ -611,11 +613,15 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let mut l2d_dual = Live2DState::default();
     l2d_dual.sync_theme(ThemeId::DeepSeekWhale);
     l2d_dual.drive_streaming_lip_sync(true, 0.85, 0.016);
-    l2d_dual.trigger_proactive_memory("自检记忆线索", "深海鲸歌主动回忆", Some("log:s1#seq=1".to_string()));
+    l2d_dual.trigger_proactive_memory(
+        "自检记忆线索",
+        "深海鲸歌主动回忆",
+        Some("log:s1#seq=1".to_string()),
+    );
     l2d_dual.tick(0.016);
     l2d_dual.sync_theme(ThemeId::AstralLiquidGlass);
-    let dual_sm_ok = l2d_dual.active_theme == ThemeId::AstralLiquidGlass
-        && l2d_dual.proactive_cue.is_some();
+    let dual_sm_ok =
+        l2d_dual.active_theme == ThemeId::AstralLiquidGlass && l2d_dual.proactive_cue.is_some();
     checks.push(CheckEntry {
         name: "dual_theme_assets",
         ok: dual_sm_ok,
@@ -786,10 +792,19 @@ mod tests {
         assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x04, 0x0D, 0x16));
         assert_eq!(v.window_fill, egui::Color32::from_rgb(0x08, 0x17, 0x26));
         let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
-        assert_eq!(v_astral.panel_fill, egui::Color32::from_rgb(0x07, 0x0B, 0x14));
-        assert_eq!(v_astral.window_fill, egui::Color32::from_rgb(0x0C, 0x12, 0x20));
+        assert_eq!(
+            v_astral.panel_fill,
+            egui::Color32::from_rgb(0x07, 0x0B, 0x14)
+        );
+        assert_eq!(
+            v_astral.window_fill,
+            egui::Color32::from_rgb(0x0C, 0x12, 0x20)
+        );
         assert!(verify_all_themes_wcag_compliance().is_ok());
-        assert_eq!(palette::NEON_CYAN, egui::Color32::from_rgb(0x3D, 0xD9, 0xB3));
+        assert_eq!(
+            palette::NEON_CYAN,
+            egui::Color32::from_rgb(0x3D, 0xD9, 0xB3)
+        );
         assert_eq!(palette::ICE_BLUE, egui::Color32::from_rgb(0x76, 0xA9, 0xFA));
         assert_eq!(palette::VIOLET, egui::Color32::from_rgb(0xA7, 0x8B, 0xFA));
         let ctx = egui::Context::default();
@@ -834,12 +849,18 @@ mod tests {
 
     #[test]
     fn test_07_live2d_hotspots_pat_and_hairpin_butterfly() {
-        assert_eq!(Live2DState::hit_test_hotspot(0.50, 0.14), Some(HotspotZone::HeadPat));
+        assert_eq!(
+            Live2DState::hit_test_hotspot(0.50, 0.14),
+            Some(HotspotZone::HeadPat)
+        );
         assert_eq!(
             Live2DState::hit_test_hotspot(0.28, 0.24),
             Some(HotspotZone::HairpinButterfly)
         );
-        assert_eq!(Live2DState::hit_test_hotspot(0.50, 0.60), Some(HotspotZone::Body));
+        assert_eq!(
+            Live2DState::hit_test_hotspot(0.50, 0.60),
+            Some(HotspotZone::Body)
+        );
         assert_eq!(Live2DState::hit_test_hotspot(0.02, 0.50), None);
 
         let mut st = Live2DState::default();
@@ -999,7 +1020,11 @@ mod tests {
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
             if theme.is_light() {
-                assert!(!v.dark_mode, "浅色主题 {:?} 必须启用 Visuals::light()", theme);
+                assert!(
+                    !v.dark_mode,
+                    "浅色主题 {:?} 必须启用 Visuals::light()",
+                    theme
+                );
                 let light_surfaces: [(&str, Color32); 5] = [
                     ("panel_fill", v.panel_fill),
                     ("window_fill", v.window_fill),
@@ -1039,7 +1064,10 @@ mod tests {
                     ("code_bg_color", v.code_bg_color),
                     ("selection.bg_fill", v.selection.bg_fill),
                     ("noninteractive.bg_fill", v.widgets.noninteractive.bg_fill),
-                    ("noninteractive.weak_bg_fill", v.widgets.noninteractive.weak_bg_fill),
+                    (
+                        "noninteractive.weak_bg_fill",
+                        v.widgets.noninteractive.weak_bg_fill,
+                    ),
                     ("inactive.bg_fill", v.widgets.inactive.bg_fill),
                     ("inactive.weak_bg_fill", v.widgets.inactive.weak_bg_fill),
                     ("hovered.bg_fill", v.widgets.hovered.bg_fill),
@@ -1152,7 +1180,8 @@ mod tests {
         let ar1: LedgerAppendResponse = serde_json::from_str(reject_ref).unwrap();
         assert!(!ar1.ok && ar1.code.as_deref() == Some("INVALID_REF"));
 
-        let reject_promise = r#"{"ok":false,"code":"PROMISE_HUMAN_REQUIRED","message":"写入 promise 必须人工确认"}"#;
+        let reject_promise =
+            r#"{"ok":false,"code":"PROMISE_HUMAN_REQUIRED","message":"写入 promise 必须人工确认"}"#;
         let ar2: LedgerAppendResponse = serde_json::from_str(reject_promise).unwrap();
         assert!(!ar2.ok && ar2.code.as_deref() == Some("PROMISE_HUMAN_REQUIRED"));
 
@@ -1191,7 +1220,9 @@ mod tests {
             "topCandidates": [{"nodeId": "w:101", "ptr": "log:demo-s1#seq=12", "ephemeralWeight": 0.84, "turnsAccumulated": 2}]
         }"#;
         let ho: HmmObserveResponse = serde_json::from_str(hmm_obs_json).unwrap();
-        assert!(ho.ok && !ho.topic_shifted && (ho.continuity - 0.68).abs() < 1e-6 && ho.reclaimed == 1);
+        assert!(
+            ho.ok && !ho.topic_shifted && (ho.continuity - 0.68).abs() < 1e-6 && ho.reclaimed == 1
+        );
         let pushed = ho.pushed.as_ref().unwrap();
         assert_eq!(pushed.reasoning_trace.len(), 2);
 
@@ -1255,7 +1286,10 @@ mod tests {
                 }
             }
         }
-        assert!(!panel_files.is_empty(), "应定位到 panels.rs 或 panels/*.rs 源文件");
+        assert!(
+            !panel_files.is_empty(),
+            "应定位到 panels.rs 或 panels/*.rs 源文件"
+        );
         for path in panel_files {
             if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
                 continue;
@@ -1299,7 +1333,17 @@ mod tests {
 
         let out_vital = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_vital_panel(ui, &api, true, Some(15), &latency_hist, None, None, None, 1.2);
+                render_vital_panel(
+                    ui,
+                    &api,
+                    true,
+                    Some(15),
+                    &latency_hist,
+                    None,
+                    None,
+                    None,
+                    1.2,
+                );
             });
         });
         assert!(!out_vital.shapes.is_empty());
@@ -1443,7 +1487,10 @@ mod tests {
                 render_chat_panel(ui, &api, &mut chat_state, None, None, 1.2);
             });
         });
-        assert!(!out_chat.shapes.is_empty(), "无头渲染 chat_panel 应产出有效图元");
+        assert!(
+            !out_chat.shapes.is_empty(),
+            "无头渲染 chat_panel 应产出有效图元"
+        );
 
         let mut events_state = EventsPanelState::default();
         events_state.initialized = true;
@@ -1543,7 +1590,11 @@ mod tests {
             ..Default::default()
         }));
         let _ = settings.apply_ext_event(&setup_ev);
-        assert!(settings.setup_status.as_ref().map(|s| !s.completed).unwrap_or(false));
+        assert!(settings
+            .setup_status
+            .as_ref()
+            .map(|s| !s.completed)
+            .unwrap_or(false));
 
         // 2. 验证 Avatars 事件同步到 Live2DState 与 PanelsState
         let av_ev = ApiExtEvent::Avatars(Ok(AvatarsListResponse {
@@ -1575,7 +1626,10 @@ mod tests {
         });
         let _ = chat.apply_ext_event(&tool_ev);
         let _ = events.apply_ext_event(&tool_ev);
-        assert!(chat.tool_trace.iter().any(|t| t.name == "soul_echo_search" && t.parallel));
+        assert!(chat
+            .tool_trace
+            .iter()
+            .any(|t| t.name == "soul_echo_search" && t.parallel));
     }
 
     #[test]
@@ -1656,7 +1710,10 @@ mod tests {
             session_id: "s-demo".to_string(),
             result: Ok(engine_snap),
         });
-        assert_eq!(chat.active_six_slots().map(|s| s.total_tokens()), Some(11980));
+        assert_eq!(
+            chat.active_six_slots().map(|s| s.total_tokens()),
+            Some(11980)
+        );
         assert_eq!(
             chat.engine_snapshot.as_ref().map(|e| e.subtasks.len()),
             Some(1)
@@ -1761,26 +1818,42 @@ mod tests {
                     render_team_panel(ui, &api_v22, &mut v22_panels, 1.0);
                 });
             });
-            assert!(!out_team.shapes.is_empty(), "team_panel headless failed on {:?}", theme);
+            assert!(
+                !out_team.shapes.is_empty(),
+                "team_panel headless failed on {:?}",
+                theme
+            );
 
             let out_cog = tctx.run(raw.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     render_cognitive_panel(ui, &api_v22, &mut v22_panels, 1.0);
                 });
             });
-            assert!(!out_cog.shapes.is_empty(), "cognitive_panel headless failed on {:?}", theme);
+            assert!(
+                !out_cog.shapes.is_empty(),
+                "cognitive_panel headless failed on {:?}",
+                theme
+            );
 
             let out_ws = tctx.run(raw.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     render_chat_panel(ui, &api_v22, &mut v22_chat, None, None, 1.0);
                 });
             });
-            assert!(!out_ws.shapes.is_empty(), "workspace headless failed on {:?}", theme);
+            assert!(
+                !out_ws.shapes.is_empty(),
+                "workspace headless failed on {:?}",
+                theme
+            );
 
             let out_pal = tctx.run(raw, |ctx| {
                 let _ = render_command_palette(ctx, &mut v22_pal, &pal_ctx);
             });
-            assert!(!out_pal.shapes.is_empty(), "command_palette headless failed on {:?}", theme);
+            assert!(
+                !out_pal.shapes.is_empty(),
+                "command_palette headless failed on {:?}",
+                theme
+            );
         }
         set_active_theme(ThemeId::AstralLiquidGlass);
     }
@@ -1842,12 +1915,24 @@ mod tests {
         // 2. OnyxTokens 与 ThemePalette 实时联动（彻底废除写死 ONYX_DARK）
         let prev = active_theme();
         set_active_theme(ThemeId::NeoCeladonEditorial);
-        assert!(!onyx().dark, "NeoCeladonEditorial must switch onyx() into light celadon mode");
-        assert_eq!(onyx().background, ThemeId::NeoCeladonEditorial.palette().surface_0);
+        assert!(
+            !onyx().dark,
+            "NeoCeladonEditorial must switch onyx() into light celadon mode"
+        );
+        assert_eq!(
+            onyx().background,
+            ThemeId::NeoCeladonEditorial.palette().surface_0
+        );
         set_active_theme(ThemeId::KineticMonolith);
         assert!(onyx().dark);
-        assert_eq!(onyx().primary, ThemeId::KineticMonolith.palette().accent_primary);
-        assert_eq!(onyx_for(ThemeId::AstralLiquidGlass).card, ThemeId::AstralLiquidGlass.palette().surface_1);
+        assert_eq!(
+            onyx().primary,
+            ThemeId::KineticMonolith.palette().accent_primary
+        );
+        assert_eq!(
+            onyx_for(ThemeId::AstralLiquidGlass).card,
+            ThemeId::AstralLiquidGlass.palette().surface_1
+        );
         set_active_theme(prev);
 
         // 3. 历史 tool_result 帧真实读取 ok=false（不再硬编码 Some(true)）
@@ -2108,27 +2193,37 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // 行为校验 4 (v4.0.1): 版本号与 Cargo.toml 同步及悬浮桌宠自适应帧率门禁
+        // 行为校验 4 (v4.1.0): 版本号与 Cargo.toml 同步及悬浮桌宠自适应帧率门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.0.1");
+        assert_eq!(APP_VERSION, "4.1.0");
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(false, false, false, false, false, 0.0, false, false),
+            crate::compute_floating_repaint_interval_ms(
+                false, false, false, false, false, 0.0, false, false
+            ),
             66
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(false, false, false, false, false, 0.0, false, true),
+            crate::compute_floating_repaint_interval_ms(
+                false, false, false, false, false, 0.0, false, true
+            ),
             100
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(true, false, false, false, false, 0.0, false, false),
+            crate::compute_floating_repaint_interval_ms(
+                true, false, false, false, false, 0.0, false, false
+            ),
             16
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(false, false, true, false, false, 0.0, false, false),
+            crate::compute_floating_repaint_interval_ms(
+                false, false, true, false, false, 0.0, false, false
+            ),
             16
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(false, false, false, false, true, 0.0, false, false),
+            crate::compute_floating_repaint_interval_ms(
+                false, false, false, false, true, 0.0, false, false
+            ),
             16
         );
     }

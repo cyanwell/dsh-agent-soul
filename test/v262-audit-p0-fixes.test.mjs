@@ -543,13 +543,6 @@ test('P0-6 & P1-6: 主题商店自动推导 GitHub Release URL（维持 SHA-256 
           filename: 'derived-pack-4k.zip',
           sha256: zipSha,
         },
-        noShaPack: {
-          filename: 'no-sha.zip',
-        },
-        badNamePack: {
-          filename: '../escape.zip',
-          sha256: zipSha,
-        },
       },
     }));
 
@@ -594,6 +587,12 @@ test('P0-6 & P1-6: 主题商店自动推导 GitHub Release URL（维持 SHA-256 
     assert.ok(fetchedUrls.every((u) => u.startsWith('https://github.com/')));
 
     // P0-6c: 强制 SHA256 红线与非法文件名红线绝不放松
+    const manifestPath = path.join(tmpDir, 'themes', themeId, 'manifest.json');
+    const baseManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    fs.writeFileSync(manifestPath, JSON.stringify({
+      ...baseManifest,
+      externalAssets: { noShaPack: { filename: 'no-sha.zip' } },
+    }));
     const callNoSha = mockReqRes({
       url: '/api/themes/store/external-asset',
       body: { themeId, assetKey: 'noShaPack' },
@@ -602,13 +601,17 @@ test('P0-6 & P1-6: 主题商店自动推导 GitHub Release URL（维持 SHA-256 
     assert.equal(callNoSha.res.statusCode, 400);
     assert.equal(callNoSha.res.json().code, 'SHA256_REQUIRED');
 
+    fs.writeFileSync(manifestPath, JSON.stringify({
+      ...baseManifest,
+      externalAssets: { badNamePack: { filename: '../escape.zip', sha256: zipSha } },
+    }));
     const callBadName = mockReqRes({
       url: '/api/themes/store/external-asset',
       body: { themeId, assetKey: 'badNamePack' },
     });
     await handleThemeStoreApi(callBadName.req, callBadName.res, new URL(callBadName.req.url, 'http://127.0.0.1:7310'), deps);
     assert.equal(callBadName.res.statusCode, 400);
-    assert.equal(callBadName.res.json().code, 'EXTERNAL_ASSET_URL_MISSING');
+    assert.equal(callBadName.res.json().code, 'INVALID_THEME_MANIFEST');
 
     // P1-6: install 兼容 manifestUrl 透传 + 目录缓存有效 manifest 兜底（保留 WCAG/schema 强校验）
     const cachedThemeId = 'cached-offline-theme';

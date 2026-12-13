@@ -699,7 +699,11 @@ impl Default for Live2DState {
             speech_shown_at: 0.0,
             last_focused_dim: None,
             focus_shift: 0.0,
-            aura_rgb: [base_aura.r() as f32, base_aura.g() as f32, base_aura.b() as f32],
+            aura_rgb: [
+                base_aura.r() as f32,
+                base_aura.g() as f32,
+                base_aura.b() as f32,
+            ],
             pulse_rings: Vec::new(),
             particles: Vec::new(),
             orbiters,
@@ -765,11 +769,24 @@ impl Live2DState {
         // 换场物理轻弹与脉冲环
         let accent = self.action.themed_aura_color(theme);
         self.bounce_vel += 1.05;
-        self.head_roll.impulse(if theme == ThemeId::DeepSeekWhale { 0.85 } else { -0.65 });
+        self.head_roll.impulse(if theme == ThemeId::DeepSeekWhale {
+            0.85
+        } else {
+            -0.65
+        });
         self.hair_lag.impulse(1.1);
         self.skirt_lag.impulse(0.95);
-        self.tail_sway.impulse(if theme == ThemeId::DeepSeekWhale { 2.2 } else { 0.0 });
-        self.ahoge_bounce.impulse(if theme == ThemeId::DeepSeekWhale { 2.6 } else { 0.0 });
+        self.tail_sway.impulse(if theme == ThemeId::DeepSeekWhale {
+            2.2
+        } else {
+            0.0
+        });
+        self.ahoge_bounce
+            .impulse(if theme == ThemeId::DeepSeekWhale {
+                2.6
+            } else {
+                0.0
+            });
         self.particles.clear();
         self.pulse_rings.clear();
         self.pulse_rings.push(StagePulseRing {
@@ -823,7 +840,11 @@ impl Live2DState {
                         max_age: 1.35,
                         size: 3.3 + i as f32 * 0.7,
                         phase: i as f32 * 2.1,
-                        color: if i % 2 == 0 { tp.accent_primary } else { tp.accent_secondary },
+                        color: if i % 2 == 0 {
+                            tp.accent_primary
+                        } else {
+                            tp.accent_secondary
+                        },
                     });
                     self.particles.push(StageParticle {
                         kind: ParticleKind::Stardust,
@@ -845,8 +866,12 @@ impl Live2DState {
                     ThemeId::SunlitConservatory => "白昼温室已迎光展开——鼠尾草手账已就位。",
                     ThemeId::AstrolabeLattice => "星象仪轨已校准——黄铜天球星轨实时守望中。",
                     ThemeId::GoldenDuskStudy => "暖暮书斋已点亮——落日琥珀微光陪你温润夜读。",
-                    ThemeId::GeminiStarcat => "Gemini 星语猫娘已就位——午夜星穹与异色瞳双星轨已点亮。",
-                    ThemeId::P3rReload => "午夜电青 · P3R Reload 已部署——深钴战术斜切与电青光刃就绪。",
+                    ThemeId::GeminiStarcat => {
+                        "Gemini 星语猫娘已就位——午夜星穹与异色瞳双星轨已点亮。"
+                    }
+                    ThemeId::P3rReload => {
+                        "午夜电青 · P3R Reload 已部署——深钴战术斜切与电青光刃就绪。"
+                    }
                     ThemeId::HorizonPorcelain => "视界瓷白已澄明展开——光学液璃与悬浮灵动岛已就位。",
                     ThemeId::HorizonVoid => "事件视界已校准——深空黑洞引力环与极光星环已点亮。",
                     ThemeId::AbyssalBiolume => "深海鲸歌已响起。",
@@ -905,8 +930,9 @@ impl Live2DState {
             let syllable = (p * 8.2).sin() * 0.5 + 0.5;
             let overtone = (p * 13.7 + 0.9).sin() * 0.5 + 0.5;
             let cadence = 0.35 + 0.65 * ((p * 2.55 + 0.4).sin() * 0.5 + 0.5).powf(0.65);
-            let target = (self.streaming_energy * cadence * (0.28 + 0.52 * syllable + 0.20 * overtone))
-                .clamp(0.06, 0.96);
+            let target =
+                (self.streaming_energy * cadence * (0.28 + 0.52 * syllable + 0.20 * overtone))
+                    .clamp(0.06, 0.96);
 
             let follow = 1.0 - (-step_dt * 16.5).exp();
             self.mouth_val += (target - self.mouth_val) * follow;
@@ -958,7 +984,13 @@ impl Live2DState {
                     max_age: 1.35,
                     color: Color32::from_rgb(0xEA, 0xB3, 0x64),
                 });
-                self.speak(format!("小蓝鲸托起了一枚记忆贝壳：「{}」", truncate_l2d_label(&title_str, 18)), 4.2);
+                self.speak(
+                    format!(
+                        "小蓝鲸托起了一枚记忆贝壳：「{}」",
+                        truncate_l2d_label(&title_str, 18)
+                    ),
+                    4.2,
+                );
             }
             _ => {
                 self.butterfly_storm_until = self.elapsed + 4.6;
@@ -970,7 +1002,13 @@ impl Live2DState {
                     max_age: 1.35,
                     color: self.active_theme.palette().accent_primary,
                 });
-                self.speak(format!("晶蝶衔来了一条记忆线索：「{}」", truncate_l2d_label(&title_str, 18)), 4.2);
+                self.speak(
+                    format!(
+                        "晶蝶衔来了一条记忆线索：「{}」",
+                        truncate_l2d_label(&title_str, 18)
+                    ),
+                    4.2,
+                );
             }
         }
     }
@@ -1020,21 +1058,28 @@ impl Live2DState {
         self.set_action(next);
     }
 
-    fn apply_action_internal(
-        &mut self,
-        next: Live2DAction,
-        speech: Option<&str>,
-        speech_dur: f32,
-    ) {
+    fn apply_action_internal(&mut self, next: Live2DAction, speech: Option<&str>, speech_dur: f32) {
         if self.action != next {
             self.prev_action = self.action;
             self.action = next;
             self.action_blend = 0.0;
             // 切换姿态瞬间给予柔和的物理微冲量与光波环
             self.bounce_vel += 0.55;
-            self.head_roll.impulse(if next == Live2DAction::Think { -0.65 } else { 0.45 });
-            self.ahoge_bounce.impulse(if next == Live2DAction::Happy { 2.2 } else { 1.1 });
-            self.tail_sway.impulse(if next == Live2DAction::Happy { 1.8 } else { 0.9 });
+            self.head_roll.impulse(if next == Live2DAction::Think {
+                -0.65
+            } else {
+                0.45
+            });
+            self.ahoge_bounce.impulse(if next == Live2DAction::Happy {
+                2.2
+            } else {
+                1.1
+            });
+            self.tail_sway.impulse(if next == Live2DAction::Happy {
+                1.8
+            } else {
+                0.9
+            });
             self.pulse_rings.push(StagePulseRing {
                 age: 0.0,
                 max_age: 1.05,
@@ -1157,17 +1202,25 @@ impl Live2DState {
             }
             HotspotZone::Body => {
                 self.bounce_vel += 0.72;
-                self.body_sway.impulse(if self.look_x >= 0.0 { 0.85 } else { -0.85 });
+                self.body_sway
+                    .impulse(if self.look_x >= 0.0 { 0.85 } else { -0.85 });
                 self.skirt_lag.impulse(1.1);
-                self.tail_sway.impulse(if self.look_x >= 0.0 { 1.6 } else { -1.6 });
+                self.tail_sway
+                    .impulse(if self.look_x >= 0.0 { 1.6 } else { -1.6 });
                 match self.active_theme {
                     ThemeId::AbyssalBiolume => {
                         self.spawn_bubble_burst(origin, 12);
-                        self.speak("鲸尾正在悠闲摇晃呢，点击底部姿态条或左下剧情连招即可互动！", 3.2);
+                        self.speak(
+                            "鲸尾正在悠闲摇晃呢，点击底部姿态条或左下剧情连招即可互动！",
+                            3.2,
+                        );
                     }
                     _ => {
                         self.spawn_stardust(origin, 10);
-                        self.speak("我在认真值守呢，点击底部姿态条或左下剧情连招即可编舞。", 3.2);
+                        self.speak(
+                            "我在认真值守呢，点击底部姿态条或左下剧情连招即可编舞。",
+                            3.2,
+                        );
                     }
                 }
             }
@@ -1531,10 +1584,8 @@ impl Live2DState {
             + self.look_x * 0.42;
         let target_yaw = self.look_x * 0.95 + (t * 0.62).sin() * 0.14;
         let target_pitch = self.look_y * 0.85 + pose_pitch + target_breath * 0.08;
-        let target_roll = pose_roll
-            + self.pat_tilt * 1.15
-            + self.look_x * 0.18
-            + (t * 0.74 + 0.4).sin() * 0.12;
+        let target_roll =
+            pose_roll + self.pat_tilt * 1.15 + self.look_x * 0.18 + (t * 0.74 + 0.4).sin() * 0.12;
 
         // 一级躯干与头部弹簧
         self.breath_depth.step(target_breath, dt);
@@ -1544,19 +1595,16 @@ impl Live2DState {
         self.head_roll.step(target_roll, dt);
 
         // 二级耦合惯性滞后（发梢垂坠 + 黑裙柔摆 + 大肥鱼鲸尾二次谐波 + 顶部呆毛回弹）
-        let target_hair = self.head_yaw.pos * 0.62
-            + self.head_roll.pos * 0.85
-            + self.body_sway.pos * 0.45
-            - self.head_yaw.vel * 0.045;
-        let target_skirt = self.body_sway.pos * 0.95
-            - self.body_sway.vel * 0.06
-            + self.bounce * 0.42;
+        let target_hair =
+            self.head_yaw.pos * 0.62 + self.head_roll.pos * 0.85 + self.body_sway.pos * 0.45
+                - self.head_yaw.vel * 0.045;
+        let target_skirt =
+            self.body_sway.pos * 0.95 - self.body_sway.vel * 0.06 + self.bounce * 0.42;
         let target_tail = self.body_sway.pos * 0.85
             + (t * 2.15).sin() * 0.68
             + (t * 4.30 + 0.75).sin() * 0.28
             + self.bounce * 0.55;
-        let target_ahoge = self.head_roll.pos * 0.95
-            - self.head_yaw.vel * 0.08
+        let target_ahoge = self.head_roll.pos * 0.95 - self.head_yaw.vel * 0.08
             + self.bounce * 1.15
             + (t * 3.1).sin() * 0.18;
         self.hair_lag.step(target_hair, dt);
@@ -1625,13 +1673,16 @@ impl Live2DState {
             let syllable = (p * 8.2).sin() * 0.5 + 0.5;
             let overtone = (p * 13.7 + 0.9).sin() * 0.5 + 0.5;
             let cadence = 0.38 + 0.62 * ((p * 2.55 + 0.4).sin() * 0.5 + 0.5).powf(0.65);
-            let target = (e * cadence * (0.28 + 0.52 * syllable + 0.20 * overtone)).clamp(0.05, 0.94);
+            let target =
+                (e * cadence * (0.28 + 0.52 * syllable + 0.20 * overtone)).clamp(0.05, 0.94);
             let k = 1.0 - (-dt * 15.0).exp();
             self.mouth_val += (target - self.mouth_val) * k;
         } else if self.elapsed < self.talk_until {
             let p = self.elapsed;
             let env = (0.35 + 0.65 * ((p * 3.1).sin() * 0.5 + 0.5))
-                * (0.34 + 0.46 * ((p * 9.8).sin() * 0.5 + 0.5) + 0.20 * ((p * 15.2).cos() * 0.5 + 0.5));
+                * (0.34
+                    + 0.46 * ((p * 9.8).sin() * 0.5 + 0.5)
+                    + 0.20 * ((p * 15.2).cos() * 0.5 + 0.5));
             let target = env.clamp(0.08, 0.88);
             let k = 1.0 - (-dt * 14.5).exp();
             self.mouth_val += (target - self.mouth_val) * k;
@@ -1967,7 +2018,9 @@ impl Live2DTextureBank {
             ];
             for (key, opt_path) in entries {
                 if let Some(p) = opt_path {
-                    if let Some(tex) = load_texture_from_file(ctx, &format!("live2d_{key}"), p, 1280) {
+                    if let Some(tex) =
+                        load_texture_from_file(ctx, &format!("live2d_{key}"), p, 1280)
+                    {
                         self.textures.insert(key, tex);
                     }
                 }
@@ -2068,7 +2121,9 @@ impl Live2DTextureBank {
     /// 返回指定主题的专属舞台背景纹理（未就绪时优雅回退通用星云底图）。
     pub fn backdrop_for_theme(&self, theme: ThemeId) -> Option<&TextureHandle> {
         let idx = theme_slot(theme);
-        self.theme_backdrops[idx].as_ref().or(self.nebula_bg.as_ref())
+        self.theme_backdrops[idx]
+            .as_ref()
+            .or(self.nebula_bg.as_ref())
     }
 
     /// 兼容旧接口：按本地形象 ID 加载 5/9 态透明立绘（官方双主题走专属缓存，自定义形象直接从 `avatars/<id>/` 加载，缺失优雅回退 `default`）。
@@ -2143,7 +2198,8 @@ impl Live2DTextureBank {
         if self.textures.contains_key(key) {
             return;
         }
-        if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_http_{key}"), bytes, 1280) {
+        if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_http_{key}"), bytes, 1280)
+        {
             self.textures.insert(key, tex);
         }
     }
@@ -2161,7 +2217,9 @@ impl Live2DTextureBank {
         if crate::theme::is_low_power_lite_mode() {
             return;
         }
-        if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_avatar_{key}"), bytes, 1280) {
+        if let Some(tex) =
+            load_texture_from_bytes(ctx, &format!("live2d_avatar_{key}"), bytes, 1280)
+        {
             self.textures.insert(key, tex);
             self.custom_avatar_override = true;
         }
@@ -2182,7 +2240,11 @@ impl Live2DTextureBank {
     }
 
     /// 查询指定主题槽位上的动作立绘（用于 300ms 主题切换交叉淡出前主题角色）。
-    fn texture_for_theme_action(&self, theme: ThemeId, action: Live2DAction) -> Option<&TextureHandle> {
+    fn texture_for_theme_action(
+        &self,
+        theme: ThemeId,
+        action: Live2DAction,
+    ) -> Option<&TextureHandle> {
         let map = &self.theme_textures[theme_slot(theme)];
         if map.is_empty() {
             return self.texture_for_action(action);
@@ -2370,7 +2432,11 @@ pub fn render_live2d_stage_v24(
     .clamp(0.001, 0.05);
     state.tick(step_dt);
     let aura = state.sync_focus_and_aura(step_dt, focused_dim);
-    let raw_anim_t = if elapsed > 0.0 { elapsed } else { state.elapsed };
+    let raw_anim_t = if elapsed > 0.0 {
+        elapsed
+    } else {
+        state.elapsed
+    };
     let motion_mode = crate::theme::active_motion_mode();
     let anim_t = match motion_mode {
         crate::theme::MotionMode::Full => raw_anim_t,
@@ -2434,9 +2500,7 @@ pub fn render_live2d_stage_v24(
                     theme_ease,
                 );
                 let lum = crate::ui_assets::relative_luminance_srgb(edge_col);
-                let veil_a = ((18.0 + lum * 70.0) * theme_ease)
-                    .round()
-                    .clamp(0.0, 96.0) as u8;
+                let veil_a = ((18.0 + lum * 70.0) * theme_ease).round().clamp(0.0, 96.0) as u8;
                 if veil_a > 0 {
                     painter.rect_filled(rect, CornerRadius::ZERO, with_alpha(tp.bg_void, veil_a));
                 }
@@ -2472,9 +2536,7 @@ pub fn render_live2d_stage_v24(
                 draw_abyss_tyndall_beams(&painter, rect, anim_t, aura);
                 draw_rising_abyss_bubbles(&painter, rect, anim_t);
             }
-            ThemeId::SpatialAstralStudy
-            | ThemeId::AstrolabeLattice
-            | ThemeId::GeminiStarcat => {
+            ThemeId::SpatialAstralStudy | ThemeId::AstrolabeLattice | ThemeId::GeminiStarcat => {
                 draw_ambient_starfield(&painter, rect, anim_t, state.focus_shift, cur_theme);
             }
             _ => {}
@@ -2484,7 +2546,8 @@ pub fn render_live2d_stage_v24(
     // 45:55 黄金分割空间计算：宽屏主窗下左侧 44% 留给八曜签名态势甲板，右侧 56% 为零遮挡角色落地舞台
     let golden_wide = rect.width() >= 860.0;
     let char_stage_rect = if golden_wide {
-        let right_left = rect.left() + rect.width() * 0.43 - rect.width() * 0.12 * state.focus_shift;
+        let right_left =
+            rect.left() + rect.width() * 0.43 - rect.width() * 0.12 * state.focus_shift;
         Rect::from_min_max(pos2(right_left, rect.top()), rect.right_bottom())
     } else {
         rect
@@ -2498,8 +2561,10 @@ pub fn render_live2d_stage_v24(
     let ptr = ui.ctx().pointer_latest_pos();
     if let Some(p) = ptr {
         if rect.contains(p) {
-            let nx = ((p.x - stage_center.x) / (char_stage_rect.width() * 0.5).max(1.0)).clamp(-1.0, 1.0);
-            let ny = ((p.y - stage_center.y) / (char_stage_rect.height() * 0.5).max(1.0)).clamp(-1.0, 1.0);
+            let nx = ((p.x - stage_center.x) / (char_stage_rect.width() * 0.5).max(1.0))
+                .clamp(-1.0, 1.0);
+            let ny = ((p.y - stage_center.y) / (char_stage_rect.height() * 0.5).max(1.0))
+                .clamp(-1.0, 1.0);
             state.set_pointer_normalized(nx, ny);
         } else {
             state.pointer_in_stage = false;
@@ -2570,7 +2635,11 @@ pub fn render_live2d_stage_v24(
             let eff_mod = crate::affective::AffectiveModulation {
                 gaze_bias: [
                     0.0,
-                    if state.action == Live2DAction::Think { 0.18 } else { 0.0 },
+                    if state.action == Live2DAction::Think {
+                        0.18
+                    } else {
+                        0.0
+                    },
                 ],
                 nod_intensity: if state.streaming_speaking || state.mouth_val > 0.04 {
                     0.45
@@ -2626,7 +2695,9 @@ pub fn render_live2d_stage_v24(
 
         // 若正处于 300ms 双主题切场中，先淡出前主题角色
         if theme_ease < 0.995 {
-            if let Some(prev_theme_tex) = bank.texture_for_theme_action(state.prev_theme, state.action) {
+            if let Some(prev_theme_tex) =
+                bank.texture_for_theme_action(state.prev_theme, state.action)
+            {
                 let pt_a = ((1.0 - theme_ease) * 255.0).round() as u8;
                 if pt_a > 1 {
                     draw_deformed_grid_texture(&painter, prev_theme_tex.id(), &grid, pt_a);
@@ -2688,15 +2759,25 @@ pub fn render_live2d_stage_v24(
 
         // 摸头害羞脸颊绯红微光（精准贴合角色面部坐标）
         let (cheek_v, cheek_lx, cheek_rx, eye_v, eye_lx, eye_rx) = match cur_theme {
-            ThemeId::AbyssalBiolume => (0.245_f32, 0.415_f32, 0.585_f32, 0.212_f32, 0.445_f32, 0.548_f32),
-            _ => (0.175_f32, 0.432_f32, 0.568_f32, 0.145_f32, 0.455_f32, 0.542_f32),
+            ThemeId::AbyssalBiolume => (
+                0.245_f32, 0.415_f32, 0.585_f32, 0.212_f32, 0.445_f32, 0.548_f32,
+            ),
+            _ => (
+                0.175_f32, 0.432_f32, 0.568_f32, 0.145_f32, 0.455_f32, 0.542_f32,
+            ),
         };
         if state.blush_alpha > 0.02 {
             let head_shift = grid.sample_center_offset(cheek_v);
             let ba = (state.blush_alpha * theme_ease * 96.0) as u8;
             let blush_col = Color32::from_rgba_unmultiplied(251, 113, 133, ba);
-            let lc = pos2(r.left() + r.width() * cheek_lx, r.top() + r.height() * cheek_v) + head_shift;
-            let rc = pos2(r.left() + r.width() * cheek_rx, r.top() + r.height() * cheek_v) + head_shift;
+            let lc = pos2(
+                r.left() + r.width() * cheek_lx,
+                r.top() + r.height() * cheek_v,
+            ) + head_shift;
+            let rc = pos2(
+                r.left() + r.width() * cheek_rx,
+                r.top() + r.height() * cheek_v,
+            ) + head_shift;
             painter.circle_filled(lc, r.width() * 0.036, blush_col);
             painter.circle_filled(rc, r.width() * 0.036, blush_col);
         }
@@ -2707,16 +2788,21 @@ pub fn render_live2d_stage_v24(
             let eye_shift = grid.sample_center_offset(eye_v);
             let eye_dx = state.head_yaw.pos * r.width() * 0.0055;
             let eye_dy = state.head_pitch.pos * r.height() * 0.0038;
-            let eye_glint = Color32::from_rgba_unmultiplied(244, 250, 255, (86.0 * eye_open_vis) as u8);
+            let eye_glint =
+                Color32::from_rgba_unmultiplied(244, 250, 255, (86.0 * eye_open_vis) as u8);
             painter.circle_filled(
-                pos2(r.left() + r.width() * eye_lx + eye_dx, r.top() + r.height() * eye_v + eye_dy)
-                    + eye_shift,
+                pos2(
+                    r.left() + r.width() * eye_lx + eye_dx,
+                    r.top() + r.height() * eye_v + eye_dy,
+                ) + eye_shift,
                 2.0,
                 eye_glint,
             );
             painter.circle_filled(
-                pos2(r.left() + r.width() * eye_rx + eye_dx, r.top() + r.height() * eye_v + eye_dy)
-                    + eye_shift,
+                pos2(
+                    r.left() + r.width() * eye_rx + eye_dx,
+                    r.top() + r.height() * eye_v + eye_dy,
+                ) + eye_shift,
                 2.0,
                 eye_glint,
             );
@@ -2731,7 +2817,10 @@ pub fn render_live2d_stage_v24(
     } else {
         // 无本地 PNG 时的优雅高定矢量守护形态
         let r = Rect::from_center_size(
-            pos2(stage_center.x + state.body_sway.pos * 8.0, stage_center.y - state.bounce * 10.0),
+            pos2(
+                stage_center.x + state.body_sway.pos * 8.0,
+                stage_center.y - state.bounce * 10.0,
+            ),
             vec2(260.0, 340.0),
         );
         for k in (0..12).rev() {
@@ -2742,19 +2831,45 @@ pub fn render_live2d_stage_v24(
                 with_alpha(aura, ((1.0 - kt).powf(2.2) * 26.0) as u8),
             );
         }
-        painter.circle_stroke(pos2(r.center().x, r.top() + 92.0), 54.0, mk_stroke(1.4, aura));
+        painter.circle_stroke(
+            pos2(r.center().x, r.top() + 92.0),
+            54.0,
+            mk_stroke(1.4, aura),
+        );
         let fallback_title = match cur_theme {
-            ThemeId::SpatialAstralStudy => "AgentSoul 灵境 · 墨曜蝶影\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::AbyssalBiolume => "AgentSoul 灵境 · 深海鲸歌\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::ObsidianPrism => "AgentSoul 灵境 · 玄曜棱镜\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::NeoCeladonEditorial => "AgentSoul 灵境 · 月白青釉\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::SunlitConservatory => "AgentSoul 灵境 · 白昼温室\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::AstrolabeLattice => "AgentSoul 灵境 · 星象仪轨\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::GoldenDuskStudy => "AgentSoul 灵境 · 暖暮书斋\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::GeminiStarcat => "AgentSoul 灵境 · 星语猫娘\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::P3rReload => "AgentSoul 灵境 · P3R Reload\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::HorizonPorcelain => "AgentSoul 灵境 · 视界瓷白\n（未发现本地立绘 PNG，已启用矢量守护形态）",
-            ThemeId::HorizonVoid => "AgentSoul 灵境 · 事件视界\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+            ThemeId::SpatialAstralStudy => {
+                "AgentSoul 灵境 · 墨曜蝶影\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::AbyssalBiolume => {
+                "AgentSoul 灵境 · 深海鲸歌\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::ObsidianPrism => {
+                "AgentSoul 灵境 · 玄曜棱镜\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::NeoCeladonEditorial => {
+                "AgentSoul 灵境 · 月白青釉\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::SunlitConservatory => {
+                "AgentSoul 灵境 · 白昼温室\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::AstrolabeLattice => {
+                "AgentSoul 灵境 · 星象仪轨\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::GoldenDuskStudy => {
+                "AgentSoul 灵境 · 暖暮书斋\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::GeminiStarcat => {
+                "AgentSoul 灵境 · 星语猫娘\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::P3rReload => {
+                "AgentSoul 灵境 · P3R Reload\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::HorizonPorcelain => {
+                "AgentSoul 灵境 · 视界瓷白\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::HorizonVoid => {
+                "AgentSoul 灵境 · 事件视界\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
         };
         painter.text(
             r.center(),
@@ -2854,17 +2969,14 @@ pub fn render_live2d_stage_v24(
             None
         };
         let hotspot_r = Rect::from_min_size(pos2(cursor_x, dock_y), vec2(each_w, btn_h));
-        let full_dock_r = Rect::from_min_max(pos2(dock_left, dock_y), pos2(hotspot_r.right(), dock_y + btn_h));
+        let full_dock_r = Rect::from_min_max(
+            pos2(dock_left, dock_y),
+            pos2(hotspot_r.right(), dock_y + btn_h),
+        );
 
         // 8a-wide. 紧凑「姿态」切换钮 + 上浮 7 态微面板（全部在左侧安全区，零压盖右侧人物！）
-        let (act_clicked, chosen_act) = render_compact_action_popover_dock(
-            ui,
-            &painter,
-            rect,
-            act_toggle_r,
-            state,
-            aura,
-        );
+        let (act_clicked, chosen_act) =
+            render_compact_action_popover_dock(ui, &painter, rect, act_toggle_r, state, aura);
         if act_clicked {
             ui_consumed_click = true;
         }
@@ -3151,20 +3263,19 @@ pub fn render_live2d_stage_v24(
 
                 let hint: Option<(String, Color32)> = manifest_hint.or_else(|| {
                     Live2DState::hit_test_hotspot(nx, ny).and_then(|zone| match (cur_theme, zone) {
-                        (ThemeId::AbyssalBiolume, HotspotZone::HeadPat) => Some((
-                            "点击摸头 · 弹起呆毛冒泡泡".to_string(),
-                            tp.accent_primary,
-                        )),
-                        (ThemeId::AbyssalBiolume, HotspotZone::HairpinButterfly) => Some((
-                            "点击鲸鳍发饰 · 跃出小蓝鲸群".to_string(),
-                            tp.accent_warm,
-                        )),
+                        (ThemeId::AbyssalBiolume, HotspotZone::HeadPat) => {
+                            Some(("点击摸头 · 弹起呆毛冒泡泡".to_string(), tp.accent_primary))
+                        }
+                        (ThemeId::AbyssalBiolume, HotspotZone::HairpinButterfly) => {
+                            Some(("点击鲸鳍发饰 · 跃出小蓝鲸群".to_string(), tp.accent_warm))
+                        }
                         (_, HotspotZone::HeadPat) => {
                             Some(("点击摸头 · 触发害羞星尘".to_string(), tp.accent_highlight))
                         }
-                        (_, HotspotZone::HairpinButterfly) => {
-                            Some(("点击晶蝶发饰 · 唤醒双螺旋晶蝶".to_string(), tp.accent_primary))
-                        }
+                        (_, HotspotZone::HairpinButterfly) => Some((
+                            "点击晶蝶发饰 · 唤醒双螺旋晶蝶".to_string(),
+                            tp.accent_primary,
+                        )),
                         (_, HotspotZone::Body) => None,
                     })
                 });
@@ -3226,7 +3337,11 @@ pub fn render_live2d_stage_v24(
         }
         crate::theme::MotionMode::Full => {
             if focused {
-                if has_active_fx { 16 } else { 33 }
+                if has_active_fx {
+                    16
+                } else {
+                    33
+                }
             } else if speaking_now {
                 66
             } else {
@@ -3251,8 +3366,7 @@ struct DeformGrid {
 
 impl DeformGrid {
     fn sample_center_offset(&self, v_norm: f32) -> Vec2 {
-        let idx = ((v_norm.clamp(0.0, 1.0) * MESH_SLICES as f32).round() as usize)
-            .min(MESH_SLICES);
+        let idx = ((v_norm.clamp(0.0, 1.0) * MESH_SLICES as f32).round() as usize).min(MESH_SLICES);
         let p = self.rows[idx][1];
         let base = pos2(
             self.base_rect.center().x,
@@ -3337,23 +3451,21 @@ fn build_36_slice_deform_grid(r: Rect, state: &Live2DState, elapsed: f32) -> Def
             + ahoge_dx;
 
         // 垂直呼吸与弹跳偏移
-        let dy = -breath * 4.2 * smoothstep(0.76, 0.18, v)
-            + pitch * 4.2 * head_w
+        let dy = -breath * 4.2 * smoothstep(0.76, 0.18, v) + pitch * 4.2 * head_w
             - bounce * 10.5 * smoothstep(1.0, 0.12, v)
             + ahoge_dy;
 
         // 胸腔呼吸微扩 & 裙摆微风轻展
         let half_w = (w * 0.5)
-            * (1.0
-                + breath * 0.015 * chest_w
-                - bounce * 0.011 * chest_w
+            * (1.0 + breath * 0.015 * chest_w - bounce * 0.011 * chest_w
                 + (elapsed * 1.7 + v * 3.1).sin() * if is_whale { 0.008 } else { 0.010 } * skirt_w);
 
         // 头部侧倾带来的左右轻微高低差
         let roll_dy = half_w * (roll * 0.052) * smoothstep(0.44, 0.08, v);
 
         // 2.5D 中轴微转向（让眼鼻随视线真正有立体微转感而非整张纸片平移）
-        let mid_dx = (yaw * 4.8 * face_w + sway * 2.0 * chest_w).clamp(-half_w * 0.38, half_w * 0.38);
+        let mid_dx =
+            (yaw * 4.8 * face_w + sway * 2.0 * chest_w).clamp(-half_w * 0.38, half_w * 0.38);
         let mid_dy = pitch * 3.4 * face_w;
 
         // Theme B 底部右侧鲸尾专属二次谐波灵动摇曳（只驱动右半侧鲸尾区域，不扭曲小腿！）
@@ -3469,7 +3581,9 @@ fn draw_volumetric_aurora_beams(
     let span_y = (y1 - y0).max(120.0);
     let rows = 5usize;
 
-    for (idx, (x_off_frac, slant, half_w_frac, speed, peak_alpha, col)) in specs.into_iter().enumerate() {
+    for (idx, (x_off_frac, slant, half_w_frac, speed, peak_alpha, col)) in
+        specs.into_iter().enumerate()
+    {
         let fi = idx as f32;
         let sway = (t * speed + fi * 1.9).sin() * (w * 0.024);
         let breathe = 0.72 + 0.28 * ((t * (0.55 + fi * 0.16) + fi * 1.3).sin() * 0.5 + 0.5);
@@ -3492,9 +3606,21 @@ fn draw_volumetric_aurora_beams(
             let c_mid = with_alpha(col, row_a);
             let c_edge = Color32::TRANSPARENT;
 
-            mesh.vertices.push(Vertex { pos: pos2(cx - hw, py), uv: WHITE_UV, color: c_edge });
-            mesh.vertices.push(Vertex { pos: pos2(cx, py), uv: WHITE_UV, color: c_mid });
-            mesh.vertices.push(Vertex { pos: pos2(cx + hw, py), uv: WHITE_UV, color: c_edge });
+            mesh.vertices.push(Vertex {
+                pos: pos2(cx - hw, py),
+                uv: WHITE_UV,
+                color: c_edge,
+            });
+            mesh.vertices.push(Vertex {
+                pos: pos2(cx, py),
+                uv: WHITE_UV,
+                color: c_mid,
+            });
+            mesh.vertices.push(Vertex {
+                pos: pos2(cx + hw, py),
+                uv: WHITE_UV,
+                color: c_edge,
+            });
         }
         for r in 0..rows {
             let r0 = (r * 3) as u32;
@@ -3526,12 +3652,14 @@ fn draw_rising_starfireflies(
         let speed = 0.036 + (i % 6) as f32 * 0.0085;
         let phase_u = (fi * 0.618_034 + t * speed).fract();
         let lane = ((fi * 0.754_877_6).fract() * 2.0 - 1.0) * spread_x;
-        let sway = (t * (0.75 + (i % 5) as f32 * 0.18) + fi * 1.9).sin() * (14.0 + (i % 4) as f32 * 6.0);
+        let sway =
+            (t * (0.75 + (i % 5) as f32 * 0.18) + fi * 1.9).sin() * (14.0 + (i % 4) as f32 * 6.0);
         let px = (stage_center.x + lane + sway).clamp(rect.left() + 18.0, rect.right() - 18.0);
         let py = start_y - phase_u * rise_h;
 
         let life_env = (phase_u * PI).sin().powf(0.85);
-        let shimmer = 0.52 + 0.48 * ((t * (2.2 + (i % 5) as f32 * 0.45) + fi * 2.3).sin() * 0.5 + 0.5);
+        let shimmer =
+            0.52 + 0.48 * ((t * (2.2 + (i % 5) as f32 * 0.45) + fi * 2.3).sin() * 0.5 + 0.5);
         let intensity = life_env * shimmer;
         if intensity < 0.04 {
             continue;
@@ -3557,7 +3685,11 @@ fn draw_rising_starfireflies(
         }
         painter.circle_filled(p, halo_r, with_alpha(base_col, halo_a));
         painter.circle_filled(p, core_r * 1.65, with_alpha(base_col, mid_a));
-        painter.circle_filled(p, core_r, Color32::from_rgba_unmultiplied(244, 250, 255, core_a));
+        painter.circle_filled(
+            p,
+            core_r,
+            Color32::from_rgba_unmultiplied(244, 250, 255, core_a),
+        );
     }
 }
 
@@ -3603,7 +3735,10 @@ fn draw_volumetric_lunar_backdrop(
             a0,
             a0 + 0.30,
             8,
-            mk_stroke(1.1, with_alpha(crate::theme::active_palette().accent_secondary, 68)),
+            mk_stroke(
+                1.1,
+                with_alpha(crate::theme::active_palette().accent_secondary, 68),
+            ),
         );
     }
     for i in 0..6 {
@@ -3617,7 +3752,11 @@ fn draw_volumetric_lunar_backdrop(
         let p = (ring.age / ring.max_age).clamp(0.0, 1.0);
         let rr = radius * (0.35 + p * 0.95);
         let a = ((1.0 - p).powf(2.0) * 110.0) as u8;
-        painter.circle_stroke(c, rr, mk_stroke(1.8 * (1.0 - p * 0.5), with_alpha(ring.color, a)));
+        painter.circle_stroke(
+            c,
+            rr,
+            mk_stroke(1.8 * (1.0 - p * 0.5), with_alpha(ring.color, a)),
+        );
     }
 
     // 4. 立体月辉星盘法阵（柔和边缘辉光 + 双层逆向刻线 + 内接星纹 + 透视深度星轨节点）
@@ -3632,7 +3771,11 @@ fn draw_volumetric_lunar_backdrop(
         let col = if kt < 0.45 {
             lerp_color(moon_white, aura, kt / 0.45)
         } else {
-            lerp_color(aura, crate::theme::active_palette().accent_secondary, (kt - 0.45) / 0.55)
+            lerp_color(
+                aura,
+                crate::theme::active_palette().accent_secondary,
+                (kt - 0.45) / 0.55,
+            )
         };
         let a = ((1.0 - kt).powf(2.1) * 26.0) as u8;
         if a > 0 {
@@ -3670,7 +3813,10 @@ fn draw_volumetric_lunar_backdrop(
         foot_c,
         disk_rx * 0.68,
         disk_ry * 0.68,
-        mk_stroke(1.0, with_alpha(crate::theme::active_palette().accent_secondary, 108)),
+        mk_stroke(
+            1.0,
+            with_alpha(crate::theme::active_palette().accent_secondary, 108),
+        ),
         48,
     );
     draw_ellipse_stroke(
@@ -3709,10 +3855,19 @@ fn draw_volumetric_lunar_backdrop(
         let major = i % 3 == 0;
         let depth_vis = 0.58 + 0.42 * (a.sin() * 0.5 + 0.5);
         let inner_k = if major { 0.86 } else { 0.92 };
-        let p0 = pos2(foot_c.x + a.cos() * disk_rx * inner_k, foot_c.y + a.sin() * disk_ry * inner_k);
-        let p1 = pos2(foot_c.x + a.cos() * disk_rx * 1.00, foot_c.y + a.sin() * disk_ry * 1.00);
+        let p0 = pos2(
+            foot_c.x + a.cos() * disk_rx * inner_k,
+            foot_c.y + a.sin() * disk_ry * inner_k,
+        );
+        let p1 = pos2(
+            foot_c.x + a.cos() * disk_rx * 1.00,
+            foot_c.y + a.sin() * disk_ry * 1.00,
+        );
         let col = if major {
-            with_alpha(lerp_color(aura, moon_white, 0.35), (145.0 * depth_vis) as u8)
+            with_alpha(
+                lerp_color(aura, moon_white, 0.35),
+                (145.0 * depth_vis) as u8,
+            )
         } else {
             with_alpha(aura, (72.0 * depth_vis) as u8)
         };
@@ -3740,8 +3895,14 @@ fn draw_volumetric_lunar_backdrop(
         painter.add(Shape::line(arc, mk_stroke(1.15, col)));
 
         // 内核 12 道逆向微刻度
-        let p0 = pos2(foot_c.x + a0.cos() * disk_rx * 0.44, foot_c.y + a0.sin() * disk_ry * 0.44);
-        let p1 = pos2(foot_c.x + a0.cos() * disk_rx * 0.54, foot_c.y + a0.sin() * disk_ry * 0.54);
+        let p0 = pos2(
+            foot_c.x + a0.cos() * disk_rx * 0.44,
+            foot_c.y + a0.sin() * disk_ry * 0.44,
+        );
+        let p1 = pos2(
+            foot_c.x + a0.cos() * disk_rx * 0.54,
+            foot_c.y + a0.sin() * disk_ry * 0.54,
+        );
         painter.line_segment([p0, p1], mk_stroke(0.85, with_alpha(moon_white, 78)));
     }
 
@@ -3749,23 +3910,48 @@ fn draw_volumetric_lunar_backdrop(
     for i in 0..6 {
         let a = (i as f32 / 6.0) * TAU + cw * 1.15;
         let persp = 0.72 + 0.44 * (a.sin() * 0.5 + 0.5);
-        let p = pos2(foot_c.x + a.cos() * disk_rx * 1.00, foot_c.y + a.sin() * disk_ry * 1.00);
+        let p = pos2(
+            foot_c.x + a.cos() * disk_rx * 1.00,
+            foot_c.y + a.sin() * disk_ry * 1.00,
+        );
         painter.circle_filled(p, 6.2 * persp, with_alpha(aura, (54.0 * persp) as u8));
-        draw_vector_four_star(painter, p, 3.8 * persp, with_alpha(moon_white, (215.0 * persp).min(245.0) as u8));
+        draw_vector_four_star(
+            painter,
+            p,
+            3.8 * persp,
+            with_alpha(moon_white, (215.0 * persp).min(245.0) as u8),
+        );
     }
     for i in 0..4 {
         let a = (i as f32 / 4.0) * TAU + ccw * 1.45 + 0.4;
         let persp = 0.70 + 0.45 * (a.sin() * 0.5 + 0.5);
-        let p = pos2(foot_c.x + a.cos() * disk_rx * 0.68, foot_c.y + a.sin() * disk_ry * 0.68);
-        painter.circle_filled(p, 5.2 * persp, with_alpha(crate::theme::active_palette().accent_secondary, (66.0 * persp) as u8));
-        painter.circle_filled(p, 2.0 * persp, with_alpha(moon_white, (220.0 * persp).min(245.0) as u8));
+        let p = pos2(
+            foot_c.x + a.cos() * disk_rx * 0.68,
+            foot_c.y + a.sin() * disk_ry * 0.68,
+        );
+        painter.circle_filled(
+            p,
+            5.2 * persp,
+            with_alpha(
+                crate::theme::active_palette().accent_secondary,
+                (66.0 * persp) as u8,
+            ),
+        );
+        painter.circle_filled(
+            p,
+            2.0 * persp,
+            with_alpha(moon_white, (220.0 * persp).min(245.0) as u8),
+        );
     }
 }
 
 /// Theme A 专属：呼应 `bg-yanqing-sanctum.jpg` 左下角暖黄台灯的柔和呼吸琥珀光韵与微尘。
 #[allow(dead_code)]
 fn draw_sanctum_warm_lamp_glow(painter: &Painter, rect: Rect, t: f32) {
-    let lamp = pos2(rect.left() + rect.width() * 0.055, rect.bottom() - rect.height() * 0.30);
+    let lamp = pos2(
+        rect.left() + rect.width() * 0.055,
+        rect.bottom() - rect.height() * 0.30,
+    );
     let breathe = 0.84 + 0.16 * (t * 1.15).sin();
     let tp = crate::theme::active_palette();
     let warm_core = tp.accent_highlight;
@@ -3807,10 +3993,38 @@ fn draw_abyss_tyndall_beams(painter: &Painter, rect: Rect, t: f32, aura: Color32
     let gold_mist = tp.accent_warm;
 
     let specs: [(f32, f32, f32, f32, f32, Color32); 4] = [
-        (0.24, -0.34, 0.085, 0.30, 22.0, lerp_color(cobalt, seafoam, 0.45)),
-        (0.45, -0.31, 0.110, -0.24, 24.0, lerp_color(seafoam, aqua, 0.38)),
-        (0.67, -0.29, 0.092, 0.21, 20.0, lerp_color(cobalt, aura, 0.35)),
-        (0.84, -0.26, 0.070, -0.19, 15.0, lerp_color(seafoam, gold_mist, 0.22)),
+        (
+            0.24,
+            -0.34,
+            0.085,
+            0.30,
+            22.0,
+            lerp_color(cobalt, seafoam, 0.45),
+        ),
+        (
+            0.45,
+            -0.31,
+            0.110,
+            -0.24,
+            24.0,
+            lerp_color(seafoam, aqua, 0.38),
+        ),
+        (
+            0.67,
+            -0.29,
+            0.092,
+            0.21,
+            20.0,
+            lerp_color(cobalt, aura, 0.35),
+        ),
+        (
+            0.84,
+            -0.26,
+            0.070,
+            -0.19,
+            15.0,
+            lerp_color(seafoam, gold_mist, 0.22),
+        ),
     ];
 
     let w = rect.width().max(320.0);
@@ -3837,9 +4051,21 @@ fn draw_abyss_tyndall_beams(painter: &Painter, rect: Rect, t: f32, aura: Color32
             let v_env = smoothstep(0.0, 0.18, v) * (1.0 - smoothstep(0.55, 1.0, v));
             let row_a = (alpha_peak * v_env).round().clamp(0.0, 26.0) as u8;
             let c_mid = with_alpha(col, row_a);
-            mesh.vertices.push(Vertex { pos: pos2(cx - hw, py), uv: WHITE_UV, color: Color32::TRANSPARENT });
-            mesh.vertices.push(Vertex { pos: pos2(cx, py), uv: WHITE_UV, color: c_mid });
-            mesh.vertices.push(Vertex { pos: pos2(cx + hw, py), uv: WHITE_UV, color: Color32::TRANSPARENT });
+            mesh.vertices.push(Vertex {
+                pos: pos2(cx - hw, py),
+                uv: WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
+            mesh.vertices.push(Vertex {
+                pos: pos2(cx, py),
+                uv: WHITE_UV,
+                color: c_mid,
+            });
+            mesh.vertices.push(Vertex {
+                pos: pos2(cx + hw, py),
+                uv: WHITE_UV,
+                color: Color32::TRANSPARENT,
+            });
         }
         for r in 0..rows {
             let r0 = (r * 3) as u32;
@@ -3866,7 +4092,8 @@ fn draw_rising_abyss_bubbles(painter: &Painter, rect: Rect, t: f32) {
         let lane = (fi * 0.754_877_6).fract();
         // 左右两侧分布偏密，中央适度稀疏不遮脸
         let x_base = rect.left() + 28.0 + lane * usable_w;
-        let wobble = (t * (1.1 + (i % 5) as f32 * 0.24) + fi * 2.1).sin() * (8.0 + (i % 4) as f32 * 4.5);
+        let wobble =
+            (t * (1.1 + (i % 5) as f32 * 0.24) + fi * 2.1).sin() * (8.0 + (i % 4) as f32 * 4.5);
         let px = (x_base + wobble).clamp(rect.left() + 18.0, rect.right() - 18.0);
         let py = start_y - phase_u * rise_h;
 
@@ -3944,7 +4171,11 @@ fn draw_volumetric_tidal_backdrop(
         let p = (ring.age / ring.max_age).clamp(0.0, 1.0);
         let rr = radius * (0.35 + p * 0.95);
         let a = ((1.0 - p).powf(2.0) * 116.0) as u8;
-        painter.circle_stroke(c, rr, mk_stroke(1.8 * (1.0 - p * 0.45), with_alpha(ring.color, a)));
+        painter.circle_stroke(
+            c,
+            rr,
+            mk_stroke(1.8 * (1.0 - p * 0.45), with_alpha(ring.color, a)),
+        );
     }
 
     // 4. 脚下鎏金海浪潮汐环法阵（柔和椭圆底晕 + 鎏金波浪外圈 + 扇贝刻线 + 水波扩散涟漪）
@@ -3995,8 +4226,14 @@ fn draw_volumetric_tidal_backdrop(
             foot_c.y + a.sin() * disk_ry * wave_amp,
         ));
     }
-    painter.add(Shape::line(wave_pts.clone(), mk_stroke(4.2, with_alpha(shell_gold, 34))));
-    painter.add(Shape::line(wave_pts, mk_stroke(1.45, with_alpha(shell_gold, 178))));
+    painter.add(Shape::line(
+        wave_pts.clone(),
+        mk_stroke(4.2, with_alpha(shell_gold, 34)),
+    ));
+    painter.add(Shape::line(
+        wave_pts,
+        mk_stroke(1.45, with_alpha(shell_gold, 178)),
+    ));
 
     // 内层海沫潮汐双椭圆 + 贝壳放射刻度
     draw_ellipse_stroke(
@@ -4022,8 +4259,14 @@ fn draw_volumetric_tidal_backdrop(
         let is_shell = i % 3 == 0;
         let depth_vis = 0.58 + 0.42 * (a.sin() * 0.5 + 0.5);
         let in_k = if is_shell { 0.72 } else { 0.84 };
-        let p0 = pos2(foot_c.x + a.cos() * disk_rx * in_k, foot_c.y + a.sin() * disk_ry * in_k);
-        let p1 = pos2(foot_c.x + a.cos() * disk_rx * 0.96, foot_c.y + a.sin() * disk_ry * 0.96);
+        let p0 = pos2(
+            foot_c.x + a.cos() * disk_rx * in_k,
+            foot_c.y + a.sin() * disk_ry * in_k,
+        );
+        let p1 = pos2(
+            foot_c.x + a.cos() * disk_rx * 0.96,
+            foot_c.y + a.sin() * disk_ry * 0.96,
+        );
         let col = if is_shell {
             with_alpha(shell_gold, (165.0 * depth_vis) as u8)
         } else {
@@ -4037,13 +4280,7 @@ fn draw_volumetric_tidal_backdrop(
 }
 
 /// Theme B 专属：双螺旋海潮气泡流带 + 沿轨跃动的矢量小蓝鲸。
-fn draw_double_helix_whales(
-    painter: &Painter,
-    center: Pos2,
-    halo_r: f32,
-    t: f32,
-    front: bool,
-) {
+fn draw_double_helix_whales(painter: &Painter, center: Pos2, halo_r: f32, t: f32, front: bool) {
     let height = halo_r * 1.90;
     let base_y = center.y + halo_r * 0.92;
     let rad = halo_r * 0.80;
@@ -4085,7 +4322,11 @@ fn draw_double_helix_whales(
             let bell = (f * PI).sin();
             let a = (bell * if front { 238.0 } else { 150.0 }) as u8;
             if b % 2 == 0 {
-                let facing = if th.sin().abs() < 0.01 { 1.0 } else { -th.sin().signum() };
+                let facing = if th.sin().abs() < 0.01 {
+                    1.0
+                } else {
+                    -th.sin().signum()
+                };
                 draw_vector_little_whale(
                     painter,
                     p,
@@ -4215,7 +4456,10 @@ fn draw_hotspot_guides(painter: &Painter, r: Rect, t: f32, head_shift: Vec2, the
     );
 
     // 发饰热点指示圈
-    let pin_c = pos2(r.left() + r.width() * pin_uv.0, r.top() + r.height() * pin_uv.1) + head_shift;
+    let pin_c = pos2(
+        r.left() + r.width() * pin_uv.0,
+        r.top() + r.height() * pin_uv.1,
+    ) + head_shift;
     let pr = (r.width() * 0.08).clamp(18.0, 32.0);
     for seg in 0..6 {
         let a0 = -t * 1.1 + seg as f32 * (TAU / 6.0);
@@ -4234,7 +4478,13 @@ fn draw_hotspot_guides(painter: &Painter, r: Rect, t: f32, head_shift: Vec2, the
     } else {
         (pin_c + vec2(-pr - 6.0, 0.0), Align2::RIGHT_CENTER)
     };
-    painter.text(label_pos, align, pin_lbl, FontId::proportional(11.0), pin_col);
+    painter.text(
+        label_pos,
+        align,
+        pin_lbl,
+        FontId::proportional(11.0),
+        pin_col,
+    );
 }
 
 // ── 高定暗玻璃舞台 HUD 与交互控件（双世界自适应、零默认灰白按钮、零豆腐块） ──────────
@@ -4258,7 +4508,8 @@ fn render_golden_stage_left_deck(
     let deck_left = stage_rect.left() + 28.0;
     let deck_right = (stage_rect.left() + stage_rect.width() * 0.425).min(deck_left + 498.0);
     let deck_w = (deck_right - deck_left).max(296.0);
-    let ribbon_rect = Rect::from_min_size(pos2(deck_left, stage_rect.top() + 44.0), vec2(deck_w, 22.0));
+    let ribbon_rect =
+        Rect::from_min_size(pos2(deck_left, stage_rect.top() + 44.0), vec2(deck_w, 22.0));
     draw_stage_telemetry_ribbon(painter, ribbon_rect, tp, telem, elapsed);
 
     let top_y = stage_rect.top() + 72.0;
@@ -4279,7 +4530,9 @@ fn render_golden_stage_left_deck(
             .values()
             .filter(|l| l.level.as_deref().unwrap_or("ok") == "ok")
             .count();
-        ((ok_cnt as f32 / total as f32) * 100.0).round().clamp(10.0, 100.0) as u32
+        ((ok_cnt as f32 / total as f32) * 100.0)
+            .round()
+            .clamp(10.0, 100.0) as u32
     } else {
         100
     };
@@ -4326,7 +4579,11 @@ fn render_golden_stage_left_deck(
                 pos2(c3.left(), c3.center().y),
             ];
             let hex_hit = Rect::from_center_size(hex_center, vec2(hex_r * 2.15, hex_r * 2.15));
-            let hex_resp = ui.interact(hex_hit, ui.id().with("stage_deck_01_core_prism"), Sense::click());
+            let hex_resp = ui.interact(
+                hex_hit,
+                ui.id().with("stage_deck_01_core_prism"),
+                Sense::click(),
+            );
             if hex_resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -4374,7 +4631,11 @@ fn render_golden_stage_left_deck(
                     "OFFLINE".to_string()
                 },
                 FontId::monospace(11.0),
-                if telem.core_online { tp.semantic_ok } else { tp.semantic_err },
+                if telem.core_online {
+                    tp.semantic_ok
+                } else {
+                    tp.semantic_err
+                },
             );
             if hex_resp
                 .on_hover_text("点击打开 L2 双光轨内核诊断总览")
@@ -4422,7 +4683,10 @@ fn render_golden_stage_left_deck(
                     c2,
                     tp.accent_warm,
                     "MOD-02 // SWARM OPS",
-                    format!("{} 个活跃协作轨", telem.active_swarms.max(telem.session_count)),
+                    format!(
+                        "{} 个活跃协作轨",
+                        telem.active_swarms.max(telem.session_count)
+                    ),
                     format!("在轨会话 {} · 多智能体指挥台", telem.session_count),
                     StageDeckAction::GoTab(StageDeckTabTarget::Team),
                 ),
@@ -4438,11 +4702,16 @@ fn render_golden_stage_left_deck(
             ];
 
             for (salt, rect_c, bar_col, eyebrow, headline, sub, click_act) in mod_cards {
-                let resp = ui.interact(rect_c, ui.id().with(("stage_deck_01", salt)), Sense::click());
+                let resp = ui.interact(
+                    rect_c,
+                    ui.id().with(("stage_deck_01", salt)),
+                    Sense::click(),
+                );
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                let hov = crate::ui_motion::animate_bool(&ctx, resp.id.with("hov"), resp.hovered(), 0.14);
+                let hov =
+                    crate::ui_motion::animate_bool(&ctx, resp.id.with("hov"), resp.hovered(), 0.14);
                 let card_mouse = if resp.hovered() { mouse_pos } else { None };
                 let mut style = crate::soul_gfx::SdfSurfaceStyle::from_theme(
                     tp,
@@ -4494,12 +4763,14 @@ fn render_golden_stage_left_deck(
             }
 
             // 底部战术摘要条（可点击打开内核诊断）
-            let strip_r = Rect::from_min_size(
-                pos2(deck_left, c3.bottom() + 14.0),
-                vec2(deck_w, 36.0),
-            );
+            let strip_r =
+                Rect::from_min_size(pos2(deck_left, c3.bottom() + 14.0), vec2(deck_w, 36.0));
             if strip_r.bottom() <= bottom_limit {
-                let sresp = ui.interact(strip_r, ui.id().with("stage_deck_01_diag_strip"), Sense::click());
+                let sresp = ui.interact(
+                    strip_r,
+                    ui.id().with("stage_deck_01_diag_strip"),
+                    Sense::click(),
+                );
                 if sresp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -4578,7 +4849,11 @@ fn render_golden_stage_left_deck(
                     pos2(deck_left + idx as f32 * (kpi_w + kpi_gap), top_y + 8.0),
                     vec2(kpi_w, kpi_h),
                 );
-                let resp = ui.interact(kr, ui.id().with(("stage_deck_02_kpi", salt)), Sense::click());
+                let resp = ui.interact(
+                    kr,
+                    ui.id().with(("stage_deck_02_kpi", salt)),
+                    Sense::click(),
+                );
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -4651,7 +4926,11 @@ fn render_golden_stage_left_deck(
                 FontId::proportional(12.0),
                 tp.text_secondary,
             );
-            let online_col = if telem.core_online { tp.semantic_ok } else { tp.semantic_err };
+            let online_col = if telem.core_online {
+                tp.semantic_ok
+            } else {
+                tp.semantic_err
+            };
             let badge_r = Rect::from_min_size(
                 pos2(main_r.right() - 78.0, main_r.top() + 12.0),
                 vec2(64.0, 20.0),
@@ -4663,11 +4942,19 @@ fn render_golden_stage_left_deck(
                 mk_stroke(0.9, with_alpha(online_col, 140)),
                 StrokeKind::Inside,
             );
-            painter.circle_filled(pos2(badge_r.left() + 10.0, badge_r.center().y), 3.0, online_col);
+            painter.circle_filled(
+                pos2(badge_r.left() + 10.0, badge_r.center().y),
+                3.0,
+                online_col,
+            );
             painter.text(
                 pos2(badge_r.left() + 18.0, badge_r.center().y),
                 Align2::LEFT_CENTER,
-                if telem.core_online { "Online" } else { "Offline" },
+                if telem.core_online {
+                    "Online"
+                } else {
+                    "Offline"
+                },
                 FontId::monospace(11.0),
                 online_col,
             );
@@ -4730,7 +5017,8 @@ fn render_golden_stage_left_deck(
 
             // 底部行动按钮：「进入对话」 + 「翻阅记忆」
             let cta_y = main_r.bottom() - 46.0;
-            let chat_btn_r = Rect::from_min_size(pos2(bar_x, cta_y), vec2((bar_w - 10.0) * 0.62, 32.0));
+            let chat_btn_r =
+                Rect::from_min_size(pos2(bar_x, cta_y), vec2((bar_w - 10.0) * 0.62, 32.0));
             let mem_btn_r = Rect::from_min_size(
                 pos2(chat_btn_r.right() + 10.0, cta_y),
                 vec2((bar_w - 10.0) * 0.38, 32.0),
@@ -4810,7 +5098,11 @@ fn render_golden_stage_left_deck(
                     } else {
                         "离线".to_string()
                     },
-                    if telem.core_online { tp.semantic_ok } else { tp.semantic_err },
+                    if telem.core_online {
+                        tp.semantic_ok
+                    } else {
+                        tp.semantic_err
+                    },
                 ),
                 ("LATENCY", lat_txt.clone(), tp.accent_primary),
                 (
@@ -4842,7 +5134,11 @@ fn render_golden_stage_left_deck(
             let chron_y = prof_r.bottom() + 14.0;
             let chron_h = (bottom_limit - chron_y - 54.0).clamp(132.0, 210.0);
             let chron_r = Rect::from_min_size(pos2(deck_left, chron_y), vec2(deck_w, chron_h));
-            let chron_resp = ui.interact(chron_r, ui.id().with("stage_deck_03_chronicle"), Sense::click());
+            let chron_resp = ui.interact(
+                chron_r,
+                ui.id().with("stage_deck_03_chronicle"),
+                Sense::click(),
+            );
             if chron_resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -4876,11 +5172,19 @@ fn render_golden_stage_left_deck(
                 tp.text_secondary,
                 chron_r.width() - 36.0,
             );
-            painter.galley(chron_r.left_top() + vec2(18.0, 50.0), note_galley, tp.text_secondary);
+            painter.galley(
+                chron_r.left_top() + vec2(18.0, 50.0),
+                note_galley,
+                tp.text_secondary,
+            );
             painter.text(
                 chron_r.left_bottom() + vec2(18.0, -14.0),
                 Align2::LEFT_BOTTOM,
-                format!("{} · 会话 {} 卷", truncate_l2d_label(model_name, 18), telem.session_count),
+                format!(
+                    "{} · 会话 {} 卷",
+                    truncate_l2d_label(model_name, 18),
+                    telem.session_count
+                ),
                 FontId::monospace(11.0),
                 tp.text_muted,
             );
@@ -4944,7 +5248,8 @@ fn render_golden_stage_left_deck(
             // 上卡：ACOUSTIC SONAR（使用真实 watermark_pct，彻底消灭假正弦波 watermark_demo！）
             let sonar_h = (deck_h * 0.42).clamp(138.0, 178.0);
             let sonar_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, sonar_h));
-            let sonar_resp = ui.interact(sonar_r, ui.id().with("stage_deck_04_sonar"), Sense::click());
+            let sonar_resp =
+                ui.interact(sonar_r, ui.id().with("stage_deck_04_sonar"), Sense::click());
             if sonar_resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -4955,7 +5260,11 @@ fn render_golden_stage_left_deck(
                 Some(tp.accent_primary),
                 Some(tp.accent_primary),
                 true,
-                if sonar_resp.hovered() { mouse_pos } else { None },
+                if sonar_resp.hovered() {
+                    mouse_pos
+                } else {
+                    None
+                },
             );
             crate::soul_gfx::paint_sdf_surface(painter, sonar_r, &sonar_st);
             painter.text(
@@ -4985,11 +5294,7 @@ fn render_golden_stage_left_deck(
                 sonar_r.right_bottom() - vec2(16.0, 28.0),
             );
             crate::soul_gfx::stage_widgets::paint_abyssal_sonar_and_depth_gauge(
-                painter,
-                gauge_r,
-                wm_ratio,
-                tp,
-                elapsed,
+                painter, gauge_r, wm_ratio, tp, elapsed,
             );
             painter.text(
                 sonar_r.left_bottom() + vec2(16.0, -10.0),
@@ -5026,7 +5331,11 @@ fn render_golden_stage_left_deck(
                 Align2::LEFT_TOP,
                 format!(
                     "ECHO SONAR // {} · {} 条记忆",
-                    if telem.core_online { "ACTIVE" } else { "STANDBY" },
+                    if telem.core_online {
+                        "ACTIVE"
+                    } else {
+                        "STANDBY"
+                    },
                     telem.memory_entries
                 ),
                 FontId::monospace(11.0),
@@ -5039,7 +5348,8 @@ fn render_golden_stage_left_deck(
             );
             let bar_cnt = 26usize;
             let bgap = 3.0_f32;
-            let bw = ((bars_rect.width() - bgap * (bar_cnt as f32 - 1.0)) / bar_cnt as f32).max(2.5);
+            let bw =
+                ((bars_rect.width() - bgap * (bar_cnt as f32 - 1.0)) / bar_cnt as f32).max(2.5);
             let energy = if telem.core_online {
                 (0.35 + state.mouth_val * 0.55).clamp(0.25, 1.0)
             } else {
@@ -5182,16 +5492,27 @@ fn render_golden_stage_left_deck(
             let row_step = ((focus_r.height() - 56.0) / 4.0).clamp(26.0, 36.0);
             for (idx, (salt, done, label, click_act)) in checklist.into_iter().enumerate() {
                 let rr = Rect::from_min_size(
-                    pos2(focus_r.left() + 14.0, focus_r.top() + 50.0 + idx as f32 * row_step),
+                    pos2(
+                        focus_r.left() + 14.0,
+                        focus_r.top() + 50.0 + idx as f32 * row_step,
+                    ),
                     vec2(focus_r.width() - 28.0, row_step - 2.0),
                 );
                 let resp = ui.interact(rr, ui.id().with(("stage_deck_08", salt)), Sense::click());
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    painter.rect_filled(rr, CornerRadius::same(4), with_alpha(tp.accent_primary, 18));
+                    painter.rect_filled(
+                        rr,
+                        CornerRadius::same(4),
+                        with_alpha(tp.accent_primary, 18),
+                    );
                 }
                 let cc = pos2(rr.left() + 12.0, rr.center().y);
-                let dot_col = if done { tp.accent_primary } else { tp.text_muted };
+                let dot_col = if done {
+                    tp.accent_primary
+                } else {
+                    tp.text_muted
+                };
                 if done {
                     painter.circle_filled(cc, 7.0, with_alpha(dot_col, 220));
                     paint_check_mark_vec(painter, cc, 4.0, tp.surface_0);
@@ -5282,7 +5603,8 @@ fn render_golden_stage_left_deck(
         ThemeId::AstrolabeLattice => {
             let const_h = (deck_h * 0.50).clamp(166.0, 214.0);
             let const_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, const_h));
-            let const_resp = ui.interact(const_r, ui.id().with("stage_deck_09_const"), Sense::click());
+            let const_resp =
+                ui.interact(const_r, ui.id().with("stage_deck_09_const"), Sense::click());
             if const_resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -5293,7 +5615,11 @@ fn render_golden_stage_left_deck(
                 Some(tp.accent_primary),
                 None,
                 true,
-                if const_resp.hovered() { mouse_pos } else { None },
+                if const_resp.hovered() {
+                    mouse_pos
+                } else {
+                    None
+                },
             );
             crate::soul_gfx::paint_sdf_surface(painter, const_r, &const_st);
             crate::soul_gfx::stage_widgets::paint_astrolabe_brass_arcs(
@@ -5354,7 +5680,11 @@ fn render_golden_stage_left_deck(
             }
             for (i, &p) in pts.iter().enumerate() {
                 let tw = 0.65 + 0.35 * (elapsed * 2.1 + i as f32 * 0.9).sin().abs();
-                let col = if i % 3 == 0 { tp.accent_primary } else { tp.accent_secondary };
+                let col = if i % 3 == 0 {
+                    tp.accent_primary
+                } else {
+                    tp.accent_secondary
+                };
                 crate::ui_kit::paint_radial_glow(painter, p, 9.0, col, (58.0 * tw) as u8);
                 painter.circle_filled(p, if i == 3 || i == 4 { 3.2 } else { 2.2 }, col);
                 painter.circle_filled(p, 1.1, tp.text_primary);
@@ -5375,7 +5705,8 @@ fn render_golden_stage_left_deck(
             let orb_y = const_r.bottom() + 14.0;
             let orb_h = (bottom_limit - orb_y).clamp(146.0, 200.0);
             let orb_r = Rect::from_min_size(pos2(deck_left, orb_y), vec2(deck_w, orb_h));
-            let orb_resp = ui.interact(orb_r, ui.id().with("stage_deck_09_orbital"), Sense::click());
+            let orb_resp =
+                ui.interact(orb_r, ui.id().with("stage_deck_09_orbital"), Sense::click());
             if orb_resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -5405,7 +5736,10 @@ fn render_golden_stage_left_deck(
                     oc,
                     rx_base * scale,
                     ry_base * scale,
-                    mk_stroke(0.75, with_alpha(tp.accent_primary, if k == 0 { 115 } else { 78 })),
+                    mk_stroke(
+                        0.75,
+                        with_alpha(tp.accent_primary, if k == 0 { 115 } else { 78 }),
+                    ),
                     48,
                 );
             }
@@ -5415,8 +5749,15 @@ fn render_golden_stage_left_deck(
             for p_idx in 0..5 {
                 let ang = elapsed * (0.28 + p_idx as f32 * 0.09) + p_idx as f32 * 1.25;
                 let sc = if p_idx % 2 == 0 { 1.0 } else { 0.72 };
-                let pp = pos2(oc.x + ang.cos() * rx_base * sc, oc.y + ang.sin() * ry_base * sc);
-                let col = if telem.core_online { tp.accent_secondary } else { tp.semantic_warn };
+                let pp = pos2(
+                    oc.x + ang.cos() * rx_base * sc,
+                    oc.y + ang.sin() * ry_base * sc,
+                );
+                let col = if telem.core_online {
+                    tp.accent_secondary
+                } else {
+                    tp.semantic_warn
+                };
                 painter.circle_filled(pp, 3.0, col);
             }
             painter.text(
@@ -5488,7 +5829,8 @@ fn render_golden_stage_left_deck(
                 let osc = 0.5 + 0.5 * (elapsed * 3.4 + fi * 0.65).sin();
                 let h = (wave_r.height() * (0.14 + 0.82 * e_amp * osc * bell)).max(4.0);
                 let x = sx + fi * (bw + gap);
-                let bar = Rect::from_center_size(pos2(x + bw * 0.5, wave_r.center().y), vec2(bw, h));
+                let bar =
+                    Rect::from_center_size(pos2(x + bw * 0.5, wave_r.center().y), vec2(bw, h));
                 let col = lerp_color(tp.accent_primary, tp.accent_secondary, fi / cols as f32);
                 painter.rect_filled(bar, CornerRadius::same(2), with_alpha(col, 220));
             }
@@ -5503,7 +5845,11 @@ fn render_golden_stage_left_deck(
                 painter,
                 play_btn_r,
                 "stage_deck_10_voice_test",
-                if speaking_now { "正在聆听…" } else { "试声 · 聆听" },
+                if speaking_now {
+                    "正在聆听…"
+                } else {
+                    "试声 · 聆听"
+                },
                 crate::ui_kit::ControlRole::PrimaryCta,
                 tp.accent_primary,
                 tp,
@@ -5571,7 +5917,11 @@ fn render_golden_stage_left_deck(
         | ThemeId::HorizonVoid => {
             let star_h = (deck_h * 0.52).clamp(168.0, 218.0);
             let star_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, star_h));
-            let star_resp = ui.interact(star_r, ui.id().with("stage_deck_11_starcat"), Sense::click());
+            let star_resp = ui.interact(
+                star_r,
+                ui.id().with("stage_deck_11_starcat"),
+                Sense::click(),
+            );
             if star_resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -5603,7 +5953,10 @@ fn render_golden_stage_left_deck(
             painter.text(
                 star_r.left_top() + vec2(18.0, 40.0),
                 Align2::LEFT_TOP,
-                format!("会话 {} · 记忆 {} · {}", telem.session_count, telem.memory_entries, lat_txt),
+                format!(
+                    "会话 {} · 记忆 {} · {}",
+                    telem.session_count, telem.memory_entries, lat_txt
+                ),
                 FontId::new(13.0, bold_fam.clone()),
                 tp.text_primary,
             );
@@ -5674,7 +6027,11 @@ fn render_golden_stage_left_deck(
 }
 
 fn regular_hex_pts(center: Pos2, radius: f32, pointy_top: bool) -> Vec<Pos2> {
-    let offset = if pointy_top { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+    let offset = if pointy_top {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    };
     (0..6)
         .map(|i| {
             let a = offset + i as f32 * (TAU / 6.0);
@@ -5734,10 +6091,26 @@ fn paint_astral_progress_row(
         let fw = (track.width() * k).max(6.0);
         let fill_r = Rect::from_min_size(track.left_top(), vec2(fw, track.height()));
         let mut mesh = Mesh::default();
-        mesh.vertices.push(Vertex { pos: fill_r.left_top(), uv: WHITE_UV, color: c0 });
-        mesh.vertices.push(Vertex { pos: fill_r.right_top(), uv: WHITE_UV, color: c1 });
-        mesh.vertices.push(Vertex { pos: fill_r.left_bottom(), uv: WHITE_UV, color: c0 });
-        mesh.vertices.push(Vertex { pos: fill_r.right_bottom(), uv: WHITE_UV, color: c1 });
+        mesh.vertices.push(Vertex {
+            pos: fill_r.left_top(),
+            uv: WHITE_UV,
+            color: c0,
+        });
+        mesh.vertices.push(Vertex {
+            pos: fill_r.right_top(),
+            uv: WHITE_UV,
+            color: c1,
+        });
+        mesh.vertices.push(Vertex {
+            pos: fill_r.left_bottom(),
+            uv: WHITE_UV,
+            color: c0,
+        });
+        mesh.vertices.push(Vertex {
+            pos: fill_r.right_bottom(),
+            uv: WHITE_UV,
+            color: c1,
+        });
         mesh.add_triangle(0, 1, 3);
         mesh.add_triangle(0, 3, 2);
         painter.add(Shape::mesh(mesh));
@@ -5804,7 +6177,11 @@ fn render_compact_action_popover_dock(
     let mut consumed = false;
     let mut chosen: Option<Live2DAction> = None;
 
-    let resp = ui.interact(toggle_r, ui.id().with("l2d_compact_act_toggle"), Sense::click());
+    let resp = ui.interact(
+        toggle_r,
+        ui.id().with("l2d_compact_act_toggle"),
+        Sense::click(),
+    );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -5823,7 +6200,10 @@ fn render_compact_action_popover_dock(
     let lbl = if tight {
         truncate_l2d_label(state.action.label_for_theme(state.active_theme), 3)
     } else {
-        format!("姿态·{}", truncate_l2d_label(state.action.label_for_theme(state.active_theme), 2))
+        format!(
+            "姿态·{}",
+            truncate_l2d_label(state.action.label_for_theme(state.active_theme), 2)
+        )
     };
     painter.text(
         pos2(toggle_r.left() + 20.0, toggle_r.center().y),
@@ -5859,7 +6239,11 @@ fn render_compact_action_popover_dock(
             ),
             vec2(item_w + 16.0, panel_h),
         );
-        let bg_resp = ui.interact(panel_r, ui.id().with("l2d_compact_act_pop_bg"), Sense::click());
+        let bg_resp = ui.interact(
+            panel_r,
+            ui.id().with("l2d_compact_act_pop_bg"),
+            Sense::click(),
+        );
         if bg_resp.clicked() {
             consumed = true;
         }
@@ -5867,10 +6251,17 @@ fn render_compact_action_popover_dock(
 
         for (i, act) in Live2DAction::ALL.iter().enumerate() {
             let ir = Rect::from_min_size(
-                pos2(panel_r.left() + 8.0, panel_r.top() + 8.0 + i as f32 * (item_h + gap)),
+                pos2(
+                    panel_r.left() + 8.0,
+                    panel_r.top() + 8.0 + i as f32 * (item_h + gap),
+                ),
                 vec2(item_w, item_h),
             );
-            let iresp = ui.interact(ir, ui.id().with(("l2d_compact_act_item", i)), Sense::click());
+            let iresp = ui.interact(
+                ir,
+                ui.id().with(("l2d_compact_act_item", i)),
+                Sense::click(),
+            );
             if iresp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -6129,7 +6520,10 @@ fn draw_stage_status_card(
     painter.text(
         card.left_top() + vec2(26.0, 12.0),
         Align2::LEFT_TOP,
-        format!("{world_tag} · 姿态「{}」", state.action.label_for_theme(state.active_theme)),
+        format!(
+            "{world_tag} · 姿态「{}」",
+            state.action.label_for_theme(state.active_theme)
+        ),
         FontId::proportional(12.5),
         tp.text_primary,
     );
@@ -6147,7 +6541,10 @@ fn draw_stage_status_card(
     } else {
         62.0
     };
-    let badge = Rect::from_min_size(pos2(card.right() - badge_w - 12.0, card.top() + 10.0), vec2(badge_w, 19.0));
+    let badge = Rect::from_min_size(
+        pos2(card.right() - badge_w - 12.0, card.top() + 10.0),
+        vec2(badge_w, 19.0),
+    );
     painter.rect_filled(badge, CornerRadius::same(9), with_alpha(badge_col, 34));
     painter.rect_stroke(
         badge,
@@ -6183,7 +6580,10 @@ fn draw_stage_status_card(
             )
         }
     } else if let Some((cid, step, total, _)) = state.active_choreography() {
-        format!("剧情连招: {} ({step}/{total}) · 36 切片柔变", cid.label_zh())
+        format!(
+            "剧情连招: {} ({step}/{total}) · 36 切片柔变",
+            cid.label_zh()
+        )
     } else if state.streaming_speaking {
         format!(
             "流式口型同步中 · 纹理 {} 态 · 粒子 {}",
@@ -6288,19 +6688,23 @@ fn render_proactive_cue_bubble(
     let max_cx = (right_limit - bubble_w * 0.5).max(min_cx);
     let target_x = (draw_rect.right() + 28.0).clamp(min_cx, max_cx);
     let float_y = (t * 2.1).sin() * 2.6 + (1.0 - enter) * 10.0;
-    let base_y = (draw_rect.top() + 132.0).clamp(rect.top() + 148.0, (rect.bottom() - 154.0).max(rect.top() + 148.0));
-    let bubble_r = Rect::from_center_size(pos2(target_x, base_y + float_y), vec2(bubble_w, bubble_h));
+    let base_y = (draw_rect.top() + 132.0).clamp(
+        rect.top() + 148.0,
+        (rect.bottom() - 154.0).max(rect.top() + 148.0),
+    );
+    let bubble_r =
+        Rect::from_center_size(pos2(target_x, base_y + float_y), vec2(bubble_w, bubble_h));
 
-    let resp = ui.interact(bubble_r, ui.id().with("l2d_hmm_proactive_cue"), Sense::click());
+    let resp = ui.interact(
+        bubble_r,
+        ui.id().with("l2d_hmm_proactive_cue"),
+        Sense::click(),
+    );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let hov = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("l2d_cue_hov"),
-        resp.hovered(),
-        0.14,
-    );
+    let hov =
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("l2d_cue_hov"), resp.hovered(), 0.14);
 
     let accent = match state.active_theme {
         ThemeId::AbyssalBiolume => lerp_color(Color32::from_rgb(0xEA, 0xB3, 0x64), aura, 0.22),
@@ -6313,12 +6717,21 @@ fn render_proactive_cue_bubble(
             with_alpha(accent, (36.0 * hov * vis) as u8),
         );
     }
-    draw_aurora_glass_card(painter, bubble_r, accent, ((222.0 + 22.0 * hov) * vis).round() as u8);
+    draw_aurora_glass_card(
+        painter,
+        bubble_r,
+        accent,
+        ((222.0 + 22.0 * hov) * vis).round() as u8,
+    );
 
     // 左侧主题矢量信使徽标（晶蝶 / 小蓝鲸）
     let badge_c = pos2(bubble_r.left() + 23.0, bubble_r.center().y);
     painter.circle_filled(badge_c, 13.5, with_alpha(accent, (42.0 * vis) as u8));
-    painter.circle_stroke(badge_c, 13.5, mk_stroke(1.0, with_alpha(accent, (150.0 * vis) as u8)));
+    painter.circle_stroke(
+        badge_c,
+        13.5,
+        mk_stroke(1.0, with_alpha(accent, (150.0 * vis) as u8)),
+    );
     match state.active_theme {
         ThemeId::AbyssalBiolume => {
             draw_vector_little_whale(
@@ -6332,7 +6745,14 @@ fn render_proactive_cue_bubble(
             );
         }
         _ => {
-            draw_butterfly(painter, badge_c, 6.2, t * 9.0, tp.accent_secondary, (235.0 * vis) as u8);
+            draw_butterfly(
+                painter,
+                badge_c,
+                6.2,
+                t * 9.0,
+                tp.accent_secondary,
+                (235.0 * vis) as u8,
+            );
         }
     }
 
@@ -6345,9 +6765,20 @@ fn render_proactive_cue_bubble(
         FontId::proportional(12.5),
         with_alpha(tp.text_primary, (245.0 * vis) as u8),
     );
-    let tag_txt = if hov > 0.3 { "轻点查看" } else { "记忆线索" };
-    let tag_r = Rect::from_min_size(pos2(bubble_r.right() - 62.0, bubble_r.top() + 8.0), vec2(52.0, 17.0));
-    painter.rect_filled(tag_r, CornerRadius::same(8), with_alpha(accent, (38.0 * vis) as u8));
+    let tag_txt = if hov > 0.3 {
+        "轻点查看"
+    } else {
+        "记忆线索"
+    };
+    let tag_r = Rect::from_min_size(
+        pos2(bubble_r.right() - 62.0, bubble_r.top() + 8.0),
+        vec2(52.0, 17.0),
+    );
+    painter.rect_filled(
+        tag_r,
+        CornerRadius::same(8),
+        with_alpha(accent, (38.0 * vis) as u8),
+    );
     painter.text(
         tag_r.center(),
         Align2::CENTER_CENTER,
@@ -6381,7 +6812,13 @@ fn render_proactive_cue_bubble(
         } else {
             state.spawn_butterfly_burst(origin, 12);
         }
-        state.speak(format!("已为你展开记忆线索「{}」", truncate_l2d_label(&cue.title, 18)), 3.2);
+        state.speak(
+            format!(
+                "已为你展开记忆线索「{}」",
+                truncate_l2d_label(&cue.title, 18)
+            ),
+            3.2,
+        );
         return true;
     }
     false
@@ -6431,7 +6868,9 @@ fn draw_speech_bubble(
     let target_y = (draw_rect.top() + 56.0).max(rect.top() + 86.0) + lift_y;
     let bubble_rect = Rect::from_center_size(pos2(target_x, target_y), vec2(bubble_w, 42.0));
 
-    let bg_a = ((tp.bg_glass_strong.a() as f32) * vis).round().clamp(16.0, 245.0) as u8;
+    let bg_a = ((tp.bg_glass_strong.a() as f32) * vis)
+        .round()
+        .clamp(16.0, 245.0) as u8;
     let left_bar = if tp.is_light {
         Some(with_alpha(tp.accent_primary, (220.0 * vis) as u8))
     } else {
@@ -6446,8 +6885,14 @@ fn draw_speech_bubble(
         !tp.is_light,
         None,
     );
-    style.shadow_color = with_alpha(style.shadow_color, ((style.shadow_color.a() as f32) * vis) as u8);
-    style.border_color = with_alpha(style.border_color, ((style.border_color.a() as f32) * vis) as u8);
+    style.shadow_color = with_alpha(
+        style.shadow_color,
+        ((style.shadow_color.a() as f32) * vis) as u8,
+    );
+    style.border_color = with_alpha(
+        style.border_color,
+        ((style.border_color.a() as f32) * vis) as u8,
+    );
     crate::soul_gfx::paint_sdf_surface(painter, bubble_rect, &style);
 
     painter.text(
@@ -6549,7 +6994,11 @@ pub(crate) fn compute_bottom_action_bar_metrics(
 ) -> (Rect, f32, f32, f32) {
     let count = Live2DAction::ALL.len();
     let ultra_narrow = rect.width() < 380.0;
-    let max_bar_w = if rect.width() >= 1600.0 { 596.0_f32 } else { 548.0_f32 };
+    let max_bar_w = if rect.width() >= 1600.0 {
+        596.0_f32
+    } else {
+        548.0_f32
+    };
     let bar_w = if ultra_narrow {
         max_bar_w.min((rect.width() - 16.0).max(296.0))
     } else {
@@ -6606,12 +7055,8 @@ fn render_bottom_action_bar(
             resp.hovered(),
             0.14,
         );
-        let sel = crate::ui_motion::animate_bool(
-            ui.ctx(),
-            resp.id.with("l2d_act_sel"),
-            selected,
-            0.18,
-        );
+        let sel =
+            crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("l2d_act_sel"), selected, 0.18);
         let emphasis = sel.max(hov * 0.72);
 
         // 悬停/选中柔和外微光
@@ -6623,11 +7068,7 @@ fn render_bottom_action_bar(
             );
         }
 
-        let fill_col = lerp_color(
-            tp.bg_card,
-            col,
-            0.05 + 0.14 * hov + 0.18 * sel,
-        );
+        let fill_col = lerp_color(tp.bg_card, col, 0.05 + 0.14 * hov + 0.18 * sel);
         let fill_a = (128.0 + 70.0 * hov + 96.0 * sel).clamp(128.0, 236.0) as u8;
         let border_col = lerp_color(
             tp.border_glass,
@@ -6648,23 +7089,38 @@ fn render_bottom_action_bar(
         // 顶部柔和极光微折射丝 & 底部选中短流光条
         if emphasis > 0.05 {
             painter.line_segment(
-                [pos2(br.left() + 11.0, br.top() + 1.0), pos2(br.right() - 11.0, br.top() + 1.0)],
-                mk_stroke(1.15, with_alpha(lerp_color(tp.text_primary, col, 0.4), (150.0 * emphasis) as u8)),
+                [
+                    pos2(br.left() + 11.0, br.top() + 1.0),
+                    pos2(br.right() - 11.0, br.top() + 1.0),
+                ],
+                mk_stroke(
+                    1.15,
+                    with_alpha(
+                        lerp_color(tp.text_primary, col, 0.4),
+                        (150.0 * emphasis) as u8,
+                    ),
+                ),
             );
         }
         if sel > 0.04 {
             let glow_w = (br.width() * 0.44 * sel).max(10.0 * sel);
-            let glow_bar = Rect::from_center_size(
-                pos2(br.center().x, br.bottom() - 2.0),
-                vec2(glow_w, 2.0),
+            let glow_bar =
+                Rect::from_center_size(pos2(br.center().x, br.bottom() - 2.0), vec2(glow_w, 2.0));
+            painter.rect_filled(
+                glow_bar,
+                CornerRadius::same(2),
+                with_alpha(col, (225.0 * sel) as u8),
             );
-            painter.rect_filled(glow_bar, CornerRadius::same(2), with_alpha(col, (225.0 * sel) as u8));
         }
 
         let txt_col = if sel > 0.5 {
             tp.text_primary
         } else {
-            lerp_color(tp.text_secondary, lerp_color(col, tp.text_primary, 0.45), hov)
+            lerp_color(
+                tp.text_secondary,
+                lerp_color(col, tp.text_primary, 0.45),
+                hov,
+            )
         };
         painter.text(
             br.center(),
@@ -6739,16 +7195,26 @@ fn render_choreography_dock(
     let tight = toggle_r.width() < 102.0;
     draw_vector_play_icon(
         painter,
-        pos2(toggle_r.left() + if tight { 13.0 } else { 18.0 }, toggle_r.center().y),
+        pos2(
+            toggle_r.left() + if tight { 13.0 } else { 18.0 },
+            toggle_r.center().y,
+        ),
         if tight { 4.4 } else { 5.0 },
         lerp_color(accent, tp.text_primary, 0.25 * toggle_hov),
     );
     painter.text(
-        pos2(toggle_r.left() + if tight { 23.0 } else { 30.0 }, toggle_r.center().y),
+        pos2(
+            toggle_r.left() + if tight { 23.0 } else { 30.0 },
+            toggle_r.center().y,
+        ),
         Align2::LEFT_CENTER,
         "剧情连招",
         FontId::proportional(if tight { 11.0 } else { 11.5 }),
-        lerp_color(tp.text_secondary, tp.text_primary, 0.65 + 0.35 * toggle_glow),
+        lerp_color(
+            tp.text_secondary,
+            tp.text_primary,
+            0.65 + 0.35 * toggle_glow,
+        ),
     );
     if toggle_resp.clicked() {
         state.show_choreo_bar = !state.show_choreo_bar;
@@ -6770,7 +7236,9 @@ fn render_choreography_dock(
             }
             let ir = Rect::from_min_size(pos2(rect.left() + 16.0, y), vec2(item_w, item_h));
             let resp = ui.interact(ir, ui.id().with(("l2d_choreo_item", *cid)), Sense::click());
-            let is_playing = active_choreo.map(|(id, _, _, _)| id == *cid).unwrap_or(false);
+            let is_playing = active_choreo
+                .map(|(id, _, _, _)| id == *cid)
+                .unwrap_or(false);
             let col = cid.accent_color();
 
             if resp.hovered() {
@@ -6798,11 +7266,7 @@ fn render_choreography_dock(
                     with_alpha(col, (28.0 * glow) as u8),
                 );
             }
-            let fill_c = lerp_color(
-                tp.bg_card,
-                col,
-                0.05 + 0.11 * hov + 0.16 * play_anim,
-            );
+            let fill_c = lerp_color(tp.bg_card, col, 0.05 + 0.11 * hov + 0.16 * play_anim);
             let fill_a = if tp.id.is_light() {
                 (230.0 + 14.0 * hov + 10.0 * play_anim).min(252.0) as u8
             } else {
@@ -6819,8 +7283,14 @@ fn render_choreography_dock(
             );
             if glow > 0.05 {
                 painter.line_segment(
-                    [pos2(ir.left() + 12.0, ir.top() + 1.0), pos2(ir.right() - 12.0, ir.top() + 1.0)],
-                    mk_stroke(1.0, with_alpha(lerp_color(tp.text_primary, col, 0.45), (120.0 * glow) as u8)),
+                    [
+                        pos2(ir.left() + 12.0, ir.top() + 1.0),
+                        pos2(ir.right() - 12.0, ir.top() + 1.0),
+                    ],
+                    mk_stroke(
+                        1.0,
+                        with_alpha(lerp_color(tp.text_primary, col, 0.45), (120.0 * glow) as u8),
+                    ),
                 );
             }
 
@@ -6828,7 +7298,10 @@ fn render_choreography_dock(
             if let Some((_, _, _, prog)) = active_choreo.filter(|(id, _, _, _)| id == cid) {
                 let pw = (ir.width() - 20.0) * prog;
                 painter.line_segment(
-                    [pos2(ir.left() + 10.0, ir.bottom() - 2.0), pos2(ir.left() + 10.0 + pw, ir.bottom() - 2.0)],
+                    [
+                        pos2(ir.left() + 10.0, ir.bottom() - 2.0),
+                        pos2(ir.left() + 10.0 + pw, ir.bottom() - 2.0),
+                    ],
                     mk_stroke(2.0, col),
                 );
             }
@@ -6840,7 +7313,11 @@ fn render_choreography_dock(
                 draw_vector_four_star(painter, dot_p, 4.4 * pulse, col);
             } else {
                 painter.circle_filled(dot_p, 4.2, with_alpha(col, (48.0 * hov) as u8));
-                painter.circle_filled(dot_p, 2.4 + 0.5 * hov, with_alpha(col, (195.0 + 50.0 * hov) as u8));
+                painter.circle_filled(
+                    dot_p,
+                    2.4 + 0.5 * hov,
+                    with_alpha(col, (195.0 + 50.0 * hov) as u8),
+                );
             }
 
             painter.text(
@@ -6879,9 +7356,15 @@ fn render_choreography_dock(
                 + gesture_row_h
                 + 14.0;
             let panel_y = (toggle_r.top() - 8.0 - panel_h).max(rect.top() + 92.0);
-            if col_left + panel_w <= rect.right() - 16.0 && panel_y + panel_h <= toggle_r.top() - 4.0 {
+            if col_left + panel_w <= rect.right() - 16.0
+                && panel_y + panel_h <= toggle_r.top() - 4.0
+            {
                 let panel_r = Rect::from_min_size(pos2(col_left, panel_y), vec2(panel_w, panel_h));
-                let bg_resp = ui.interact(panel_r, ui.id().with("l2d_3d_motion_panel_bg"), Sense::click());
+                let bg_resp = ui.interact(
+                    panel_r,
+                    ui.id().with("l2d_3d_motion_panel_bg"),
+                    Sense::click(),
+                );
                 if bg_resp.clicked() {
                     consumed = true;
                 }
@@ -6898,15 +7381,23 @@ fn render_choreography_dock(
                         pos2(panel_r.right() - 56.0, panel_r.top() + 5.0),
                         vec2(48.0, 16.0),
                     );
-                    let stop_resp = ui.interact(stop_r, ui.id().with("l2d_3d_motion_stop"), Sense::click());
+                    let stop_resp =
+                        ui.interact(stop_r, ui.id().with("l2d_3d_motion_stop"), Sense::click());
                     if stop_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    painter.rect_filled(stop_r, CornerRadius::same(7), with_alpha(crate::theme::active_palette().semantic_err, 42));
+                    painter.rect_filled(
+                        stop_r,
+                        CornerRadius::same(7),
+                        with_alpha(crate::theme::active_palette().semantic_err, 42),
+                    );
                     painter.rect_stroke(
                         stop_r,
                         CornerRadius::same(7),
-                        mk_stroke(0.8, with_alpha(crate::theme::active_palette().semantic_err, 165)),
+                        mk_stroke(
+                            0.8,
+                            with_alpha(crate::theme::active_palette().semantic_err, 165),
+                        ),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -6931,7 +7422,8 @@ fn render_choreography_dock(
                     let cx = panel_r.left() + 8.0 + col_i as f32 * (chip_w + chip_gap);
                     let cy = panel_r.top() + 26.0 + row_i as f32 * (chip_h + chip_gap);
                     let cr = Rect::from_min_size(pos2(cx, cy), vec2(chip_w, chip_h));
-                    let cresp = ui.interact(cr, ui.id().with(("l2d_3d_m", spec.id)), Sense::click());
+                    let cresp =
+                        ui.interact(cr, ui.id().with(("l2d_3d_m", spec.id)), Sense::click());
                     if cresp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -6952,7 +7444,11 @@ fn render_choreography_dock(
                         mcol,
                         if is_cur { 0.24 } else { 0.06 + 0.12 * hov },
                     );
-                    let bd_a = if is_cur { 220 } else { (88.0 + 110.0 * hov) as u8 };
+                    let bd_a = if is_cur {
+                        220
+                    } else {
+                        (88.0 + 110.0 * hov) as u8
+                    };
                     painter.rect_filled(cr, CornerRadius::same(9), with_alpha(fill, 224));
                     painter.rect_stroke(
                         cr,
@@ -6965,7 +7461,11 @@ fn render_choreography_dock(
                         Align2::CENTER_CENTER,
                         spec.full_zh,
                         FontId::proportional(11.0),
-                        if is_cur || hov > 0.4 { tp.text_primary } else { tp.text_secondary },
+                        if is_cur || hov > 0.4 {
+                            tp.text_primary
+                        } else {
+                            tp.text_secondary
+                        },
                     );
                     if cresp.clicked() {
                         consumed = true;
@@ -6989,29 +7489,51 @@ fn render_choreography_dock(
                 // 面板底部内置 6 套互斥手势快速切换行
                 let g_top = panel_r.bottom() - gesture_row_h - 4.0;
                 painter.line_segment(
-                    [pos2(panel_r.left() + 8.0, g_top), pos2(panel_r.right() - 8.0, g_top)],
+                    [
+                        pos2(panel_r.left() + 8.0, g_top),
+                        pos2(panel_r.right() - 8.0, g_top),
+                    ],
                     mk_stroke(1.0, with_alpha(tp.hairline, 145)),
                 );
                 let g_y = g_top + 6.0;
                 let g_count = HAND_GESTURE_SPECS.len();
                 let g_gap = 3.0_f32;
-                let g_w = ((panel_r.width() - 16.0 - g_gap * (g_count - 1) as f32) / g_count as f32).max(24.0);
+                let g_w = ((panel_r.width() - 16.0 - g_gap * (g_count - 1) as f32)
+                    / g_count as f32)
+                    .max(24.0);
                 let cur_g = sr.current_hand_gesture();
                 for (gi, gspec) in HAND_GESTURE_SPECS.iter().enumerate() {
                     let gx = panel_r.left() + 8.0 + gi as f32 * (g_w + g_gap);
                     let gr = Rect::from_min_size(pos2(gx, g_y), vec2(g_w, 22.0));
-                    let gresp = ui.interact(gr, ui.id().with(("l2d_panel_gest", gspec.slot)), Sense::click());
+                    let gresp = ui.interact(
+                        gr,
+                        ui.id().with(("l2d_panel_gest", gspec.slot)),
+                        Sense::click(),
+                    );
                     if gresp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let sel = cur_g == gspec.slot;
                     let col = tp.accent_highlight;
-                    let fill = lerp_color(tp.bg_card, col, if sel { 0.24 } else if gresp.hovered() { 0.14 } else { 0.04 });
+                    let fill = lerp_color(
+                        tp.bg_card,
+                        col,
+                        if sel {
+                            0.24
+                        } else if gresp.hovered() {
+                            0.14
+                        } else {
+                            0.04
+                        },
+                    );
                     painter.rect_filled(gr, CornerRadius::same(7), with_alpha(fill, 224));
                     painter.rect_stroke(
                         gr,
                         CornerRadius::same(7),
-                        mk_stroke(if sel { 1.1 } else { 0.8 }, with_alpha(col, if sel { 215 } else { 95 })),
+                        mk_stroke(
+                            if sel { 1.1 } else { 0.8 },
+                            with_alpha(col, if sel { 215 } else { 95 }),
+                        ),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -7019,7 +7541,11 @@ fn render_choreography_dock(
                         Align2::CENTER_CENTER,
                         gspec.label_zh,
                         FontId::proportional(11.0),
-                        if sel || gresp.hovered() { tp.text_primary } else { tp.text_secondary },
+                        if sel || gresp.hovered() {
+                            tp.text_primary
+                        } else {
+                            tp.text_secondary
+                        },
                     );
                     if gresp.clicked() {
                         sr.set_hand_gesture(gspec.slot);
@@ -7048,7 +7574,10 @@ fn render_hand_gesture_capsule_bar(
     let chip_w = 34.0_f32;
     let chip_gap = 4.0_f32;
     let label_w = 30.0_f32;
-    let bar_w = label_w + HAND_GESTURE_SPECS.len() as f32 * chip_w + (HAND_GESTURE_SPECS.len() - 1) as f32 * chip_gap + 18.0;
+    let bar_w = label_w
+        + HAND_GESTURE_SPECS.len() as f32 * chip_w
+        + (HAND_GESTURE_SPECS.len() - 1) as f32 * chip_gap
+        + 18.0;
     let bar_x = (voice_rect.right() - bar_w).max(rect.left() + 16.0);
     let bar_y = (voice_rect.top() - bar_h - 8.0).max(rect.top() + 88.0);
     let bar_r = Rect::from_min_size(pos2(bar_x, bar_y), vec2(bar_w, bar_h));
@@ -7070,7 +7599,11 @@ fn render_hand_gesture_capsule_bar(
     for (idx, gspec) in HAND_GESTURE_SPECS.iter().enumerate() {
         let cx = start_x + idx as f32 * (chip_w + chip_gap);
         let cr = Rect::from_min_size(pos2(cx, bar_r.center().y - 10.5), vec2(chip_w, 21.0));
-        let resp = ui.interact(cr, ui.id().with(("l2d_stage_gest", gspec.slot)), Sense::click());
+        let resp = ui.interact(
+            cr,
+            ui.id().with(("l2d_stage_gest", gspec.slot)),
+            Sense::click(),
+        );
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -7086,13 +7619,24 @@ fn render_hand_gesture_capsule_bar(
             tp.accent_highlight,
             if active { 0.26 } else { 0.04 + 0.14 * hov },
         );
-        painter.rect_filled(cr, CornerRadius::same(10), with_alpha(fill, if active { 234 } else { 192 }));
+        painter.rect_filled(
+            cr,
+            CornerRadius::same(10),
+            with_alpha(fill, if active { 234 } else { 192 }),
+        );
         painter.rect_stroke(
             cr,
             CornerRadius::same(10),
             mk_stroke(
                 if active { 1.1 } else { 0.75 },
-                with_alpha(tp.accent_highlight, if active { 215 } else { (68.0 + 100.0 * hov) as u8 }),
+                with_alpha(
+                    tp.accent_highlight,
+                    if active {
+                        215
+                    } else {
+                        (68.0 + 100.0 * hov) as u8
+                    },
+                ),
             ),
             StrokeKind::Inside,
         );
@@ -7101,7 +7645,11 @@ fn render_hand_gesture_capsule_bar(
             Align2::CENTER_CENTER,
             gspec.label_zh,
             FontId::proportional(11.0),
-            if active || hov > 0.45 { tp.text_primary } else { tp.text_secondary },
+            if active || hov > 0.45 {
+                tp.text_primary
+            } else {
+                tp.text_secondary
+            },
         );
         if resp.clicked() {
             sr.set_hand_gesture(gspec.slot);
@@ -7130,7 +7678,11 @@ fn render_avatar_picker_dock(
         return false;
     }
     let tp = active_palette();
-    let toggle_resp = ui.interact(toggle_r, ui.id().with("l2d_avatar_picker_toggle"), Sense::click());
+    let toggle_resp = ui.interact(
+        toggle_r,
+        ui.id().with("l2d_avatar_picker_toggle"),
+        Sense::click(),
+    );
     let rig_active = soulrig
         .as_deref()
         .is_some_and(SoulRigStageController::is_render_active);
@@ -7165,21 +7717,22 @@ fn render_avatar_picker_dock(
             with_alpha(accent, (32.0 * tog_glow) as u8),
         );
     }
-    draw_aurora_glass_pill(
-        painter,
-        toggle_r,
-        accent,
-        (208.0 + 30.0 * tog_glow) as u8,
-    );
+    draw_aurora_glass_pill(painter, toggle_r, accent, (208.0 + 30.0 * tog_glow) as u8);
     let tight = toggle_r.width() < 102.0;
     draw_vector_avatar_icon(
         painter,
-        pos2(toggle_r.left() + if tight { 14.0 } else { 18.0 }, toggle_r.center().y),
+        pos2(
+            toggle_r.left() + if tight { 14.0 } else { 18.0 },
+            toggle_r.center().y,
+        ),
         if tight { 5.2 } else { 6.0 },
         lerp_color(accent, tp.text_primary, 0.25 * tog_hov),
     );
     painter.text(
-        pos2(toggle_r.left() + if tight { 24.0 } else { 31.0 }, toggle_r.center().y),
+        pos2(
+            toggle_r.left() + if tight { 24.0 } else { 31.0 },
+            toggle_r.center().y,
+        ),
         Align2::LEFT_CENTER,
         if tight { "形象" } else { "切换形象" },
         FontId::proportional(if tight { 11.0 } else { 11.5 }),
@@ -7234,7 +7787,9 @@ fn render_avatar_picker_dock(
         0.0
     };
 
-    let visible_count = fallback_list.len().min(if soulrig.is_some() { 4 } else { 6 });
+    let visible_count = fallback_list
+        .len()
+        .min(if soulrig.is_some() { 4 } else { 6 });
     let card_h = 48.0_f32;
     let card_gap = 6.0_f32;
     let header_h = 38.0_f32;
@@ -7249,7 +7804,11 @@ fn render_avatar_picker_dock(
     let popup_r = compute_avatar_picker_popup_rect(rect, toggle_r, raw_h);
 
     // 拦截浮窗区域点击，避免点穿触发背景立绘热点
-    let bg_resp = ui.interact(popup_r, ui.id().with("l2d_avatar_picker_bg"), Sense::click());
+    let bg_resp = ui.interact(
+        popup_r,
+        ui.id().with("l2d_avatar_picker_bg"),
+        Sense::click(),
+    );
     if bg_resp.clicked() {
         consumed = true;
     }
@@ -7281,8 +7840,15 @@ fn render_avatar_picker_dock(
             .as_deref()
             .map(|sr| sr.discovered_models().len())
             .unwrap_or(0);
-    let cnt_badge = Rect::from_min_size(pos2(popup_r.left() + 114.0, title_y - 9.0), vec2(52.0, 18.0));
-    painter.rect_filled(cnt_badge, CornerRadius::same(9), with_alpha(tp.accent_secondary, 30));
+    let cnt_badge = Rect::from_min_size(
+        pos2(popup_r.left() + 114.0, title_y - 9.0),
+        vec2(52.0, 18.0),
+    );
+    painter.rect_filled(
+        cnt_badge,
+        CornerRadius::same(9),
+        with_alpha(tp.accent_secondary, 30),
+    );
     painter.rect_stroke(
         cnt_badge,
         CornerRadius::same(9),
@@ -7298,7 +7864,11 @@ fn render_avatar_picker_dock(
     );
 
     let close_r = Rect::from_center_size(pos2(popup_r.right() - 20.0, title_y), vec2(20.0, 20.0));
-    let close_resp = ui.interact(close_r, ui.id().with("l2d_avatar_picker_close"), Sense::click());
+    let close_resp = ui.interact(
+        close_r,
+        ui.id().with("l2d_avatar_picker_close"),
+        Sense::click(),
+    );
     if close_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -7308,16 +7878,30 @@ fn render_avatar_picker_dock(
         close_resp.hovered(),
         0.14,
     );
-    let close_bg = lerp_color(tp.bg_elevated, crate::theme::active_palette().semantic_err, 0.34 * close_hov);
-    painter.circle_filled(close_r.center(), 9.5, with_alpha(close_bg, (196.0 + 42.0 * close_hov) as u8));
+    let close_bg = lerp_color(
+        tp.bg_elevated,
+        crate::theme::active_palette().semantic_err,
+        0.34 * close_hov,
+    );
+    painter.circle_filled(
+        close_r.center(),
+        9.5,
+        with_alpha(close_bg, (196.0 + 42.0 * close_hov) as u8),
+    );
     let cd = 3.8;
     let c_col = lerp_color(tp.text_secondary, tp.text_primary, close_hov);
     painter.line_segment(
-        [close_r.center() + vec2(-cd, -cd), close_r.center() + vec2(cd, cd)],
+        [
+            close_r.center() + vec2(-cd, -cd),
+            close_r.center() + vec2(cd, cd),
+        ],
         mk_stroke(1.3, c_col),
     );
     painter.line_segment(
-        [close_r.center() + vec2(cd, -cd), close_r.center() + vec2(-cd, cd)],
+        [
+            close_r.center() + vec2(cd, -cd),
+            close_r.center() + vec2(-cd, cd),
+        ],
         mk_stroke(1.3, c_col),
     );
     if close_resp.clicked() {
@@ -7355,8 +7939,15 @@ fn render_avatar_picker_dock(
             tp.accent_primary,
         );
         let sync_w = 104.0_f32.min((sec_w * 0.44).max(76.0));
-        let sync_r = Rect::from_min_size(pos2(sec_left + sec_w - sync_w, y_cursor), vec2(sync_w, 20.0));
-        let sync_resp = ui.interact(sync_r, ui.id().with("l2d_soulrig_studio_sync"), Sense::click());
+        let sync_r = Rect::from_min_size(
+            pos2(sec_left + sec_w - sync_w, y_cursor),
+            vec2(sync_w, 20.0),
+        );
+        let sync_resp = ui.interact(
+            sync_r,
+            ui.id().with("l2d_soulrig_studio_sync"),
+            Sense::click(),
+        );
         if sync_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -7367,7 +7958,11 @@ fn render_avatar_picker_dock(
             0.14,
         );
         let sync_busy = sr.is_sync_busy();
-        let sync_col = if sync_busy { crate::theme::active_palette().semantic_warn } else { tp.accent_secondary };
+        let sync_col = if sync_busy {
+            crate::theme::active_palette().semantic_warn
+        } else {
+            tp.accent_secondary
+        };
         painter.rect_filled(
             sync_r,
             CornerRadius::same(10),
@@ -7385,7 +7980,11 @@ fn render_avatar_picker_dock(
         painter.text(
             sync_r.center(),
             Align2::CENTER_CENTER,
-            if sync_busy { "同步中…" } else { "从工坊同步活体" },
+            if sync_busy {
+                "同步中…"
+            } else {
+                "从工坊同步活体"
+            },
             FontId::proportional(11.0),
             lerp_color(sync_col, tp.text_primary, sync_hov * 0.55),
         );
@@ -7400,7 +7999,8 @@ fn render_avatar_picker_dock(
         // 双态模式切换胶囊：「60fps 活体」 / 「切片立绘」
         let half_w = (sec_w - 6.0) * 0.5;
         let live_btn_r = Rect::from_min_size(pos2(sec_left, y_cursor), vec2(half_w, 24.0));
-        let slice_btn_r = Rect::from_min_size(pos2(sec_left + half_w + 6.0, y_cursor), vec2(half_w, 24.0));
+        let slice_btn_r =
+            Rect::from_min_size(pos2(sec_left + half_w + 6.0, y_cursor), vec2(half_w, 24.0));
         let live_resp = ui.interact(live_btn_r, ui.id().with("l2d_mode_soulrig"), Sense::click());
         let slice_resp = ui.interact(slice_btn_r, ui.id().with("l2d_mode_slice"), Sense::click());
         if live_resp.hovered() || slice_resp.hovered() {
@@ -7431,7 +8031,11 @@ fn render_avatar_picker_dock(
                 Align2::CENTER_CENTER,
                 lbl,
                 FontId::proportional(11.0),
-                if active { tp.text_primary } else { tp.text_secondary },
+                if active {
+                    tp.text_primary
+                } else {
+                    tp.text_secondary
+                },
             );
         }
         if live_resp.clicked() {
@@ -7481,17 +8085,19 @@ fn render_avatar_picker_dock(
                 if mresp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                let m_active = is_live_on
-                    && active_path_snap
-                        .as_ref()
-                        .is_some_and(|p| p == &entry.path);
+                let m_active =
+                    is_live_on && active_path_snap.as_ref().is_some_and(|p| p == &entry.path);
                 let m_hov = crate::ui_motion::animate_bool(
                     ui.ctx(),
                     mresp.id.with("l2d_srm_hov"),
                     mresp.hovered(),
                     0.14,
                 );
-                let mcol = if m_active { tp.accent_primary } else { tp.accent_secondary };
+                let mcol = if m_active {
+                    tp.accent_primary
+                } else {
+                    tp.accent_secondary
+                };
                 painter.rect_filled(
                     mr,
                     CornerRadius::same(9),
@@ -7503,7 +8109,17 @@ fn render_avatar_picker_dock(
                 painter.rect_stroke(
                     mr,
                     CornerRadius::same(9),
-                    mk_stroke(if m_active { 1.05 } else { 0.85 }, with_alpha(mcol, if m_active { 195 } else { (82.0 + 96.0 * m_hov) as u8 })),
+                    mk_stroke(
+                        if m_active { 1.05 } else { 0.85 },
+                        with_alpha(
+                            mcol,
+                            if m_active {
+                                195
+                            } else {
+                                (82.0 + 96.0 * m_hov) as u8
+                            },
+                        ),
+                    ),
                     StrokeKind::Inside,
                 );
                 let kb = (entry.size_bytes as f64) / 1024.0;
@@ -7512,9 +8128,16 @@ fn render_avatar_picker_dock(
                     Align2::LEFT_CENTER,
                     format!("{} ({kb:.0} KB)", truncate_l2d_label(&entry.name, 14)),
                     FontId::proportional(11.0),
-                    if m_active { tp.text_primary } else { tp.text_secondary },
+                    if m_active {
+                        tp.text_primary
+                    } else {
+                        tp.text_secondary
+                    },
                 );
-                let badge_r = Rect::from_min_size(pos2(mr.right() - 44.0, mr.center().y - 8.0), vec2(36.0, 16.0));
+                let badge_r = Rect::from_min_size(
+                    pos2(mr.right() - 44.0, mr.center().y - 8.0),
+                    vec2(36.0, 16.0),
+                );
                 painter.rect_filled(badge_r, CornerRadius::same(7), with_alpha(mcol, 32));
                 painter.text(
                     badge_r.center(),
@@ -7606,7 +8229,10 @@ fn render_avatar_picker_dock(
             painter.rect_filled(
                 item_r.expand(1.4),
                 CornerRadius::same(12),
-                with_alpha(if is_active { active_accent } else { item_col }, (26.0 * hi) as u8),
+                with_alpha(
+                    if is_active { active_accent } else { item_col },
+                    (26.0 * hi) as u8,
+                ),
             );
         }
 
@@ -7642,7 +8268,11 @@ fn render_avatar_picker_dock(
         } else if hov > 0.05 {
             painter.circle_filled(disc_c, 12.6, with_alpha(item_col, (38.0 * hov) as u8));
         }
-        painter.circle_filled(disc_c, 10.5, with_alpha(item_col, (48.0 + 28.0 * hov) as u8));
+        painter.circle_filled(
+            disc_c,
+            10.5,
+            with_alpha(item_col, (48.0 + 28.0 * hov) as u8),
+        );
         painter.circle_stroke(disc_c, 10.5, mk_stroke(1.2, item_col));
         draw_vector_avatar_icon(painter, disc_c, 5.2, tp.text_primary);
 
@@ -7681,12 +8311,11 @@ fn render_avatar_picker_dock(
 
         // 右侧状态徽章（「当前」或类型胶囊）
         let tag_txt = if is_active { "当前" } else { kind_lbl };
-        let tag_col = if is_active {
-            active_accent
-        } else {
-            item_col
-        };
-        let tag_r = Rect::from_min_size(pos2(item_r.right() - 52.0, item_r.top() + 8.0), vec2(44.0, 17.0));
+        let tag_col = if is_active { active_accent } else { item_col };
+        let tag_r = Rect::from_min_size(
+            pos2(item_r.right() - 52.0, item_r.top() + 8.0),
+            vec2(44.0, 17.0),
+        );
         painter.rect_filled(tag_r, CornerRadius::same(8), with_alpha(tag_col, 32));
         painter.rect_stroke(
             tag_r,
@@ -7775,18 +8404,10 @@ fn render_voice_test_dock(
         tp.accent_highlight
     };
 
-    let hov = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("l2d_vt_hov"),
-        resp.hovered(),
-        0.14,
-    );
-    let act = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("l2d_vt_act"),
-        playing || busy,
-        0.16,
-    );
+    let hov =
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("l2d_vt_hov"), resp.hovered(), 0.14);
+    let act =
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("l2d_vt_act"), playing || busy, 0.16);
     let glow = act.max(hov * 0.85);
 
     if glow > 0.04 {
@@ -7814,7 +8435,11 @@ fn render_voice_test_dock(
         lerp_color(accent, tp.text_primary, 0.3 * glow),
     );
     let label = if playing {
-        if tight { "停声" } else { "停止试声" }
+        if tight {
+            "停声"
+        } else {
+            "停止试声"
+        }
     } else if busy {
         "合成中…"
     } else if tight {
@@ -7942,12 +8567,8 @@ fn render_hotspot_toggle(
     }
 
     let tp = active_palette();
-    let hov = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("l2d_hs_hov"),
-        resp.hovered(),
-        0.14,
-    );
+    let hov =
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("l2d_hs_hov"), resp.hovered(), 0.14);
     let act = crate::ui_motion::animate_bool(
         ui.ctx(),
         resp.id.with("l2d_hs_act"),
@@ -7964,12 +8585,7 @@ fn render_hotspot_toggle(
             with_alpha(col, (32.0 * glow) as u8),
         );
     }
-    draw_aurora_glass_pill(
-        painter,
-        r,
-        col,
-        (200.0 + 36.0 * glow) as u8,
-    );
+    draw_aurora_glass_pill(painter, r, col, (200.0 + 36.0 * glow) as u8);
 
     // 手绘矢量准星图标（开启或悬停时带柔和脉冲光环）
     let ic = pos2(r.left() + 17.0, r.center().y);
@@ -7996,13 +8612,7 @@ fn render_hotspot_toggle(
 
 // ── 矢量图形辅助工具 ─────────────────────────────────────────────────────────────
 
-fn draw_ambient_starfield(
-    painter: &Painter,
-    rect: Rect,
-    t: f32,
-    focus_shift: f32,
-    theme: ThemeId,
-) {
+fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f32, theme: ThemeId) {
     let para_x = -focus_shift * 26.0;
     for i in 0..84 {
         let fi = i as f32;
@@ -8014,20 +8624,27 @@ fn draw_ambient_starfield(
         };
         let sx = rect.left() + (u * rect.width() + para_x * depth).rem_euclid(rect.width());
         let sy = rect.top() + v * rect.height();
-        let twinkle = 0.30 + 0.70 * ((t * (1.1 + (i % 5) as f32 * 0.35) + fi * 1.7).sin() * 0.5 + 0.5);
+        let twinkle =
+            0.30 + 0.70 * ((t * (1.1 + (i % 5) as f32 * 0.35) + fi * 1.7).sin() * 0.5 + 0.5);
         let alpha = (twinkle * if theme.is_light() { 96.0 } else { 155.0 }) as u8;
         let col = match theme {
             ThemeId::SpatialAstralStudy => match i % 4 {
                 0 => Color32::from_rgba_unmultiplied(238, 243, 255, alpha),
                 1 => with_alpha(crate::theme::active_palette().semantic_info, alpha),
                 2 => with_alpha(crate::theme::active_palette().accent_secondary, alpha),
-                _ => with_alpha(crate::theme::active_palette().semantic_ok, (alpha as f32 * 0.85) as u8),
+                _ => with_alpha(
+                    crate::theme::active_palette().semantic_ok,
+                    (alpha as f32 * 0.85) as u8,
+                ),
             },
             ThemeId::AbyssalBiolume => match i % 4 {
                 0 => Color32::from_rgba_unmultiplied(240, 246, 255, alpha),
                 1 => with_alpha(Color32::from_rgb(0x38, 0xBD, 0xF8), alpha),
                 2 => with_alpha(Color32::from_rgb(0x3B, 0x82, 0xF6), alpha),
-                _ => with_alpha(Color32::from_rgb(0xEA, 0xB3, 0x64), (alpha as f32 * 0.82) as u8),
+                _ => with_alpha(
+                    Color32::from_rgb(0xEA, 0xB3, 0x64),
+                    (alpha as f32 * 0.82) as u8,
+                ),
             },
             ThemeId::ObsidianPrism => match i % 4 {
                 0 => Color32::from_rgba_unmultiplied(245, 248, 255, alpha),
@@ -8162,7 +8779,10 @@ fn draw_arc_polyline(
     let mut pts = Vec::with_capacity(n + 1);
     for i in 0..=n {
         let a = start_a + (end_a - start_a) * (i as f32 / n as f32);
-        pts.push(pos2(center.x + a.cos() * radius, center.y + a.sin() * radius));
+        pts.push(pos2(
+            center.x + a.cos() * radius,
+            center.y + a.sin() * radius,
+        ));
     }
     painter.add(Shape::line(pts, stroke));
 }
@@ -8193,7 +8813,14 @@ fn draw_ellipse_filled_approx(painter: &Painter, center: Pos2, rx: f32, ry: f32,
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-fn draw_butterfly(painter: &Painter, center: Pos2, size: f32, flap: f32, color: Color32, alpha: u8) {
+fn draw_butterfly(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    flap: f32,
+    color: Color32,
+    alpha: u8,
+) {
     if size < 1.5 || alpha < 6 {
         return;
     }
@@ -8210,8 +8837,14 @@ fn draw_butterfly(painter: &Painter, center: Pos2, size: f32, flap: f32, color: 
     );
 
     let upper_fill = with_alpha(themed, ((alpha as f32) * 0.72) as u8);
-    let lower_fill = with_alpha(lerp_color(themed, tp.accent_secondary, 0.45), ((alpha as f32) * 0.56) as u8);
-    let rim = mk_stroke(0.65, with_alpha(tp.text_primary, ((alpha as f32) * 0.42) as u8));
+    let lower_fill = with_alpha(
+        lerp_color(themed, tp.accent_secondary, 0.45),
+        ((alpha as f32) * 0.56) as u8,
+    );
+    let rim = mk_stroke(
+        0.65,
+        with_alpha(tp.text_primary, ((alpha as f32) * 0.42) as u8),
+    );
 
     let left_upper = vec![
         center,
@@ -8243,8 +8876,14 @@ fn draw_butterfly(painter: &Painter, center: Pos2, size: f32, flap: f32, color: 
     painter.add(Shape::convex_polygon(left_upper, upper_fill, rim));
     painter.add(Shape::convex_polygon(right_upper, upper_fill, rim));
     painter.line_segment(
-        [center + vec2(0.0, -size * 0.36), center + vec2(0.0, size * 0.42)],
-        mk_stroke(0.9, with_alpha(tp.text_primary, ((alpha as f32) * 0.78) as u8)),
+        [
+            center + vec2(0.0, -size * 0.36),
+            center + vec2(0.0, size * 0.42),
+        ],
+        mk_stroke(
+            0.9,
+            with_alpha(tp.text_primary, ((alpha as f32) * 0.78) as u8),
+        ),
     );
 }
 
@@ -8262,13 +8901,22 @@ fn draw_crystal_bubble(painter: &Painter, center: Pos2, radius: f32, tint: Color
     painter.circle_filled(
         center + vec2(radius * 0.24, radius * 0.26),
         radius * 0.56,
-        with_alpha(lerp_color(tint, Color32::from_rgb(0x3B, 0x82, 0xF6), 0.5), (28.0 * a_f) as u8),
+        with_alpha(
+            lerp_color(tint, Color32::from_rgb(0x3B, 0x82, 0xF6), 0.5),
+            (28.0 * a_f) as u8,
+        ),
     );
     // 晶莹泡壁描边
     painter.circle_stroke(
         center,
         radius,
-        mk_stroke(0.95, with_alpha(lerp_color(tint, Color32::from_rgb(0xE0, 0xF2, 0xFE), 0.55), (178.0 * a_f) as u8)),
+        mk_stroke(
+            0.95,
+            with_alpha(
+                lerp_color(tint, Color32::from_rgb(0xE0, 0xF2, 0xFE), 0.55),
+                (178.0 * a_f) as u8,
+            ),
+        ),
     );
     // 左上内弯月高光弧
     draw_arc_polyline(
@@ -8278,7 +8926,10 @@ fn draw_crystal_bubble(painter: &Painter, center: Pos2, radius: f32, tint: Color
         PI * 1.08,
         PI * 1.46,
         8,
-        mk_stroke((radius * 0.16).clamp(0.8, 1.8), Color32::from_rgba_unmultiplied(244, 251, 255, (205.0 * a_f) as u8)),
+        mk_stroke(
+            (radius * 0.16).clamp(0.8, 1.8),
+            Color32::from_rgba_unmultiplied(244, 251, 255, (205.0 * a_f) as u8),
+        ),
     );
     // 左上月白晶莹高光点
     painter.circle_filled(
@@ -8316,7 +8967,11 @@ fn draw_vector_little_whale(
         let ry = size * 0.50;
         body.push(pos2(center.x + th.cos() * rx, center.y + th.sin() * ry));
     }
-    painter.add(Shape::convex_polygon(body, with_alpha(color, alpha), Stroke::NONE));
+    painter.add(Shape::convex_polygon(
+        body,
+        with_alpha(color, alpha),
+        Stroke::NONE,
+    ));
 
     // 浅海沫圆肚腹纹
     let belly_c = center + vec2(dir * size * 0.12, size * 0.22);
@@ -8333,7 +8988,10 @@ fn draw_vector_little_whale(
     let fluke_dn = tail_mid + vec2(-dir * size * 0.34, size * 0.14);
     painter.add(Shape::convex_polygon(
         vec![tail_root, tail_mid, fluke_up],
-        with_alpha(lerp_color(color, Color32::from_rgb(0x38, 0xBD, 0xF8), 0.35), alpha),
+        with_alpha(
+            lerp_color(color, Color32::from_rgb(0x38, 0xBD, 0xF8), 0.35),
+            alpha,
+        ),
         Stroke::NONE,
     ));
     painter.add(Shape::convex_polygon(
@@ -8364,7 +9022,10 @@ fn draw_vector_little_whale(
         mk_stroke(1.0, spout_col),
     );
     painter.line_segment(
-        [spout_base, spout_base + vec2(dir * size * 0.20, -s_lift * 0.92)],
+        [
+            spout_base,
+            spout_base + vec2(dir * size * 0.20, -s_lift * 0.92),
+        ],
         mk_stroke(1.0, spout_col),
     );
     painter.circle_filled(
@@ -8385,7 +9046,9 @@ fn draw_stage_particles(painter: &Painter, particles: &[StageParticle]) {
         let alpha = (life * 238.0) as u8;
         let pos = pos2(p.x, p.y);
         match p.kind {
-            ParticleKind::Butterfly => draw_butterfly(painter, pos, p.size, p.phase, p.color, alpha),
+            ParticleKind::Butterfly => {
+                draw_butterfly(painter, pos, p.size, p.phase, p.color, alpha)
+            }
             ParticleKind::Heart => {
                 let c = with_alpha(p.color, alpha);
                 let s = p.size * 0.55;
@@ -8484,8 +9147,14 @@ mod tests {
         }
         assert!(st.head_yaw.pos > 0.3, "head_yaw 弹簧应跟随鼠标正偏航");
         assert!(st.head_pitch.pos < -0.1, "head_pitch 弹簧应跟随鼠标俯仰");
-        assert!(st.hair_lag.pos.abs() > 0.05, "hair_lag 二级弹簧应产生耦合跟随");
-        assert!(st.skirt_lag.pos.abs() > 0.02, "skirt_lag 二级弹簧应产生耦合摆动");
+        assert!(
+            st.hair_lag.pos.abs() > 0.05,
+            "hair_lag 二级弹簧应产生耦合跟随"
+        );
+        assert!(
+            st.skirt_lag.pos.abs() > 0.02,
+            "skirt_lag 二级弹簧应产生耦合摆动"
+        );
     }
 
     #[test]
@@ -8608,8 +9277,7 @@ mod tests {
         assert!(
             a_assets.backdrop.as_ref().is_some_and(|p| {
                 p.is_file()
-                    && (p.ends_with("backdrop-2k.webp")
-                        || p.ends_with("bg-astral-study-v22.webp"))
+                    && (p.ends_with("backdrop-2k.webp") || p.ends_with("bg-astral-study-v22.webp"))
             }),
             "应探测到星穹液璃书房舞台背景: {:?}",
             a_assets.backdrop
@@ -8635,8 +9303,7 @@ mod tests {
         assert!(
             b_assets.backdrop.as_ref().is_some_and(|p| {
                 p.is_file()
-                    && (p.ends_with("backdrop-2k.webp")
-                        || p.ends_with("bg-deep-whale-v22.webp"))
+                    && (p.ends_with("backdrop-2k.webp") || p.ends_with("bg-deep-whale-v22.webp"))
             }),
             "应探测到深海鲸歌舞台背景: {:?}",
             b_assets.backdrop
@@ -8645,7 +9312,10 @@ mod tests {
             a_assets.poses.contains_key("open"),
             "Theme A 应探测到七曜高定主立绘 open"
         );
-        assert!(b_assets.pose_count() >= 5, "Theme B 至少应探测到 5 态官方透明立绘");
+        assert!(
+            b_assets.pose_count() >= 5,
+            "Theme B 至少应探测到 5 态官方透明立绘"
+        );
         for slot in ["open", "blink", "talk", "think", "happy"] {
             assert!(
                 b_assets.poses.contains_key(slot),
@@ -8694,7 +9364,9 @@ mod tests {
         assert_eq!(st.active_theme, ThemeId::AstralLiquidGlass);
         assert_eq!(st.active_avatar_id, "yanqing-obsidian");
         assert!(
-            st.particles.iter().any(|p| p.kind == ParticleKind::Butterfly),
+            st.particles
+                .iter()
+                .any(|p| p.kind == ParticleKind::Butterfly),
             "切回墨曜蝶影应触发蓝紫晶蝶换场粒子"
         );
 
@@ -8723,7 +9395,10 @@ mod tests {
             was_blinking = now_blinking;
         }
         assert!(max_blink > 0.85, "自然眨眼峰值应平滑接近闭眼: {max_blink}");
-        assert!(blink_cycles >= 2, "12 秒内应至少自然眨眼 2 次: {blink_cycles}");
+        assert!(
+            blink_cycles >= 2,
+            "12 秒内应至少自然眨眼 2 次: {blink_cycles}"
+        );
 
         // 2. 验证流式说话实时口型驱动：开启时多频柔和开合，关闭后丝滑回零
         let mut talk_st = Live2DState::default();
@@ -8738,7 +9413,10 @@ mod tests {
                 min_active_mouth = min_active_mouth.min(talk_st.mouth_val);
             }
         }
-        assert!(max_mouth > 0.35, "流式说话时口型开合度应有明显表达: {max_mouth}");
+        assert!(
+            max_mouth > 0.35,
+            "流式说话时口型开合度应有明显表达: {max_mouth}"
+        );
         assert!(
             max_mouth - min_active_mouth > 0.08,
             "流式口型应有自然语调起伏而非死板定值"
@@ -8807,7 +9485,10 @@ mod tests {
                     assert!(st.particles.iter().any(|p| p.kind == ParticleKind::Bubble));
                 }
                 _ => {
-                    assert!(st.particles.iter().any(|p| p.kind == ParticleKind::Butterfly));
+                    assert!(st
+                        .particles
+                        .iter()
+                        .any(|p| p.kind == ParticleKind::Butterfly));
                 }
             }
 
@@ -8859,7 +9540,10 @@ mod tests {
 
         st.show_bubble_silent("已停止试声对口型。", 2.2);
         assert!(st.speech.is_some(), "静默气泡应正常展示文本");
-        assert_eq!(st.talk_until, 0.0, "show_bubble_silent 绝不得推高 talk_until");
+        assert_eq!(
+            st.talk_until, 0.0,
+            "show_bubble_silent 绝不得推高 talk_until"
+        );
 
         for _ in 0..30 {
             st.tick(0.016);

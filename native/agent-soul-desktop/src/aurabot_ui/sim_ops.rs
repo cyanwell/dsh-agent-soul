@@ -24,7 +24,11 @@ pub fn render_modules_center(
 
     studio_card(ui, &tp, Some(tp.semantic_info), false, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("筛选模块", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "筛选模块",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.module_query)
                     .desired_width(220.0)
@@ -74,7 +78,11 @@ pub fn render_modules_center(
                     ui,
                     &tp,
                     if m.builtin { "内置" } else { "扩展" },
-                    if m.builtin { tp.accent_primary } else { tp.accent_secondary },
+                    if m.builtin {
+                        tp.accent_primary
+                    } else {
+                        tp.accent_secondary
+                    },
                     false,
                 );
                 let lbl = if m.enabled { "已启用" } else { "已停用" };
@@ -160,15 +168,22 @@ pub fn render_offline_simulator(
             .spacing(vec2(14.0, 8.0))
             .show(ui, |ui| {
                 if state.sim_is_group {
-                    ui.label(bold_text("目标群号", type_scale::CAPTION, tp.text_secondary));
+                    ui.label(bold_text(
+                        "目标群号",
+                        type_scale::CAPTION,
+                        tp.text_secondary,
+                    ));
                     ui.add(
-                        egui::TextEdit::singleline(&mut state.sim_group_id)
-                            .desired_width(180.0),
+                        egui::TextEdit::singleline(&mut state.sim_group_id).desired_width(180.0),
                     );
                     ui.end_row();
                 }
 
-                ui.label(bold_text("模拟发送者 QQ / 昵称 / 头衔", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "模拟发送者 QQ / 昵称 / 头衔",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.sim_user_id)
@@ -188,7 +203,11 @@ pub fn render_offline_simulator(
                 });
                 ui.end_row();
 
-                ui.label(bold_text("模拟时刻 (0..23 点)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "模拟时刻 (0..23 点)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut h = state.sim_hour as f32;
                 let h_txt = format!("{:.0} 点", h);
                 if themed_range_slider(ui, &tp, &mut h, 0.0, 23.0, 1.0, &h_txt, tp.semantic_info) {
@@ -199,13 +218,32 @@ pub fn render_offline_simulator(
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            toggle_pill_switch(ui, &mut state.sim_mentioned, "显式 @ 本人", tp.accent_primary);
-            toggle_pill_switch(ui, &mut state.sim_replied, "引用了机器人", tp.accent_secondary);
-            toggle_pill_switch(ui, &mut state.sim_from_owner, "发送者为主人", tp.semantic_ok);
+            toggle_pill_switch(
+                ui,
+                &mut state.sim_mentioned,
+                "显式 @ 本人",
+                tp.accent_primary,
+            );
+            toggle_pill_switch(
+                ui,
+                &mut state.sim_replied,
+                "引用了机器人",
+                tp.accent_secondary,
+            );
+            toggle_pill_switch(
+                ui,
+                &mut state.sim_from_owner,
+                "发送者为主人",
+                tp.semantic_ok,
+            );
         });
 
         ui.add_space(8.0);
-        ui.label(bold_text("模拟入站消息正文", type_scale::CAPTION, tp.text_secondary));
+        ui.label(bold_text(
+            "模拟入站消息正文",
+            type_scale::CAPTION,
+            tp.text_secondary,
+        ));
         ui.add(
             egui::TextEdit::singleline(&mut state.sim_text)
                 .desired_width(f32::INFINITY)
@@ -229,7 +267,11 @@ pub fn render_offline_simulator(
             if action_pill_button(
                 ui,
                 Some(IconKind::Play),
-                if state.sim_busy { "推演中..." } else { "运行离线推演 (/simulate)" },
+                if state.sim_busy {
+                    "推演中..."
+                } else {
+                    "运行离线推演 (/simulate)"
+                },
                 tp.semantic_info,
                 true,
                 ctx_info.elapsed,
@@ -291,18 +333,37 @@ pub fn render_offline_simulator(
 
     // 推演结果与气泡预览卡
     studio_card(ui, &tp, Some(tp.accent_primary), false, |ui| {
-        card_heading(ui, &tp, "推演判定与 QQ 气泡预览", "实时呈现头衔过滤结果、策略模式与清洗后最终出站正文");
+        card_heading(
+            ui,
+            &tp,
+            "推演判定与 QQ 气泡预览",
+            "实时呈现头衔过滤结果、策略模式与清洗后最终出站正文",
+        );
 
         if let Some(ref res) = state.sim_result {
             ui.horizontal_wrapped(|ui| {
                 semantic_chip(
                     ui,
                     &tp,
-                    if res.reply { "判定：允许回复" } else { "判定：保持沉默" },
-                    if res.reply { tp.semantic_ok } else { tp.semantic_warn },
+                    if res.reply {
+                        "判定：允许回复"
+                    } else {
+                        "判定：保持沉默"
+                    },
+                    if res.reply {
+                        tp.semantic_ok
+                    } else {
+                        tp.semantic_warn
+                    },
                     true,
                 );
-                semantic_chip(ui, &tp, &format!("模式: {}", res.mode), tp.accent_primary, false);
+                semantic_chip(
+                    ui,
+                    &tp,
+                    &format!("模式: {}", res.mode),
+                    tp.accent_primary,
+                    false,
+                );
                 semantic_chip(
                     ui,
                     &tp,
@@ -311,7 +372,13 @@ pub fn render_offline_simulator(
                     false,
                 );
                 if !res.title_filter_verdict.is_empty() {
-                    semantic_chip(ui, &tp, &res.title_filter_verdict, tp.accent_highlight, false);
+                    semantic_chip(
+                        ui,
+                        &tp,
+                        &res.title_filter_verdict,
+                        tp.accent_highlight,
+                        false,
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -323,11 +390,23 @@ pub fn render_offline_simulator(
             ui.add_space(10.0);
 
             if let Some(ref cleaned) = res.cleaned_reply_preview {
-                ui.label(bold_text("出站清洗后 QQ 气泡预览", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "出站清洗后 QQ 气泡预览",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.add_space(4.0);
                 Frame::NONE
-                    .fill(palette::mix_color(tp.surface_3, tp.accent_primary, 0.14, 235))
-                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 130)))
+                    .fill(palette::mix_color(
+                        tp.surface_3,
+                        tp.accent_primary,
+                        0.14,
+                        235,
+                    ))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        palette::with_alpha(tp.accent_primary, 130),
+                    ))
                     .corner_radius(CornerRadius::same(tp.chip_radius().max(6)))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
@@ -457,7 +536,13 @@ pub fn render_logs_transcript(
         let info_cnt = state.runtime_log_counts.info;
 
         ui.horizontal_wrapped(|ui| {
-            semantic_chip(ui, &tp, &format!("全部 {total_cnt}"), tp.accent_primary, false);
+            semantic_chip(
+                ui,
+                &tp,
+                &format!("全部 {total_cnt}"),
+                tp.accent_primary,
+                false,
+            );
             semantic_chip(
                 ui,
                 &tp,
@@ -472,7 +557,13 @@ pub fn render_logs_transcript(
                 tp.semantic_warn,
                 warn_cnt > 0,
             );
-            semantic_chip(ui, &tp, &format!("信息 {info_cnt}"), tp.semantic_info, false);
+            semantic_chip(
+                ui,
+                &tp,
+                &format!("信息 {info_cnt}"),
+                tp.semantic_info,
+                false,
+            );
 
             if action_pill_button(
                 ui,
@@ -484,13 +575,22 @@ pub fn render_logs_transcript(
             )
             .clicked()
             {
-                let mut report = String::from("=== AuraBot Runtime Diagnostic Report (Redacted) ===\n");
-                if let Some(ref lf) = state.runtime_log_file.as_ref().or(state.status.log_file.as_ref()) {
+                let mut report =
+                    String::from("=== AuraBot Runtime Diagnostic Report (Redacted) ===\n");
+                if let Some(ref lf) = state
+                    .runtime_log_file
+                    .as_ref()
+                    .or(state.status.log_file.as_ref())
+                {
                     report.push_str(&format!("LogFile: {lf}\n"));
                 }
                 report.push_str(&format!(
                     "Engine: {} | Gateway: {} | Online: {} | Errors: {} | Warns: {}\n\n",
-                    state.status.engine, state.status.gateway, state.status.online, err_cnt, warn_cnt
+                    state.status.engine,
+                    state.status.gateway,
+                    state.status.online,
+                    err_cnt,
+                    warn_cnt
                 ));
                 let mut written = 0usize;
                 for item in &state.runtime_log_entries {
@@ -543,7 +643,11 @@ pub fn render_logs_transcript(
         {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(bold_text("持久化日志文件:", type_scale::MICRO, tp.text_muted));
+                ui.label(bold_text(
+                    "持久化日志文件:",
+                    type_scale::MICRO,
+                    tp.text_muted,
+                ));
                 ui.label(mono_meta(&log_path, type_scale::MICRO, tp.text_secondary));
                 if action_pill_button(
                     ui,
@@ -680,10 +784,7 @@ pub fn render_logs_transcript(
                                         if entry.level == "error" { 0.11 } else { 0.04 },
                                         200,
                                     ))
-                                    .stroke(Stroke::new(
-                                        0.7_f32,
-                                        palette::with_alpha(lvl_col, 95),
-                                    ))
+                                    .stroke(Stroke::new(0.7_f32, palette::with_alpha(lvl_col, 95)))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
@@ -720,7 +821,11 @@ pub fn render_logs_transcript(
                                                 && action_pill_button(
                                                     ui,
                                                     None,
-                                                    if expanded { "收起详情" } else { "溯源详情" },
+                                                    if expanded {
+                                                        "收起详情"
+                                                    } else {
+                                                        "溯源详情"
+                                                    },
                                                     lvl_col,
                                                     expanded,
                                                     ctx_info.elapsed,
@@ -799,7 +904,12 @@ pub fn render_logs_transcript(
 
     // 近期 SQLite 聊天流水
     studio_card(ui, &tp, None, false, |ui| {
-        card_heading(ui, &tp, "近期 QQ 聊天流水 (SQLite 账本)", "仅展示最近记录，凭据已脱敏");
+        card_heading(
+            ui,
+            &tp,
+            "近期 QQ 聊天流水 (SQLite 账本)",
+            "仅展示最近记录，凭据已脱敏",
+        );
         if state.chat_logs.is_empty() {
             ui.label(
                 RichText::new("暂无聊天流水记录")
@@ -810,7 +920,11 @@ pub fn render_logs_transcript(
             for row in state.chat_logs.iter().take(20) {
                 ui.horizontal_wrapped(|ui| {
                     semantic_chip(ui, &tp, &row.chat_id, tp.accent_primary, false);
-                    ui.label(bold_text(&row.sender_name, type_scale::CAPTION, tp.text_primary));
+                    ui.label(bold_text(
+                        &row.sender_name,
+                        type_scale::CAPTION,
+                        tp.text_primary,
+                    ));
                     ui.label(
                         RichText::new(&row.content)
                             .size(scaled_px(type_scale::CAPTION))
@@ -846,11 +960,26 @@ pub fn render_security_backup(
         );
 
         let checks = [
-            ("PublicAurabotConfig 编译期脱敏", "所有 Token / ApiKey / Cookie 字段已从对外结构体物理移除"),
-            ("Core Outbox 闸门防旁路", "EgressMode::Off 时严禁任何直连发送，仅允许白名单 3 发送 + 19 act"),
-            ("社交零本机执行隔离", "群聊与非主人私聊强制走社交只读隔离通道，ECHO 召回强制 track=false 且返回脱敏"),
-            ("受控头衔乒乓链斩断", "单人 + 整群双冷却锁，出站剥除 <at:QQ> / At / Reply 段并清追聊窗口"),
-            ("默认安全待命启动", "微内核默认 standby 不抢占 Core WS，严格尊重 AURABOT_NO_CONNECT=1"),
+            (
+                "PublicAurabotConfig 编译期脱敏",
+                "所有 Token / ApiKey / Cookie 字段已从对外结构体物理移除",
+            ),
+            (
+                "Core Outbox 闸门防旁路",
+                "EgressMode::Off 时严禁任何直连发送，仅允许白名单 3 发送 + 19 act",
+            ),
+            (
+                "社交零本机执行隔离",
+                "群聊与非主人私聊强制走社交只读隔离通道，ECHO 召回强制 track=false 且返回脱敏",
+            ),
+            (
+                "受控头衔乒乓链斩断",
+                "单人 + 整群双冷却锁，出站剥除 <at:QQ> / At / Reply 段并清追聊窗口",
+            ),
+            (
+                "默认安全待命启动",
+                "微内核默认 standby 不抢占 Core WS，严格尊重 AURABOT_NO_CONNECT=1",
+            ),
         ];
 
         for (title, desc) in checks {
@@ -903,10 +1032,18 @@ pub fn render_security_backup(
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("SSRF 外网请求校验模式", type_scale::CAPTION, tp.text_secondary));
-            for (id, lbl) in [("strict", "严格模式 (阻止内网地址)"), ("balanced", "平衡模式")] {
+            ui.label(bold_text(
+                "SSRF 外网请求校验模式",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
+            for (id, lbl) in [
+                ("strict", "严格模式 (阻止内网地址)"),
+                ("balanced", "平衡模式"),
+            ] {
                 let sel = state.draft_config.security.ssrf_mode == id;
-                if action_pill_button(ui, None, lbl, tp.semantic_ok, sel, ctx_info.elapsed).clicked()
+                if action_pill_button(ui, None, lbl, tp.semantic_ok, sel, ctx_info.elapsed)
+                    .clicked()
                     && !sel
                 {
                     state.draft_config.security.ssrf_mode = id.to_string();
@@ -930,7 +1067,11 @@ pub fn render_security_backup(
         if action_pill_button(
             ui,
             Some(IconKind::InkLedger),
-            if state.backup_busy { "正在导出快照..." } else { "导出脱敏配置备份" },
+            if state.backup_busy {
+                "正在导出快照..."
+            } else {
+                "导出脱敏配置备份"
+            },
             tp.accent_primary,
             true,
             ctx_info.elapsed,

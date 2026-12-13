@@ -102,7 +102,11 @@ pub fn build_rounded_image_mesh(
     let mut perimeter = Vec::with_capacity(4 * (segs + 1));
     let corners = [
         (pos2(rect.right() - r, rect.top() + r), -FRAC_PI_2, 0.0_f32),
-        (pos2(rect.right() - r, rect.bottom() - r), 0.0_f32, FRAC_PI_2),
+        (
+            pos2(rect.right() - r, rect.bottom() - r),
+            0.0_f32,
+            FRAC_PI_2,
+        ),
         (pos2(rect.left() + r, rect.bottom() - r), FRAC_PI_2, PI),
         (pos2(rect.left() + r, rect.top() + r), PI, PI + FRAC_PI_2),
     ];
@@ -426,9 +430,7 @@ pub fn compute_negative_space_portrait_rect(
     let (height_frac, center_x_frac) = match scene {
         NegativeSpaceScene::ZenWallpaper => (0.97_f32, 0.50_f32),
         NegativeSpaceScene::Workspace => (0.96_f32, 0.52_f32),
-        NegativeSpaceScene::StageWithActor => {
-            (0.91_f32, compute_negative_space_stage_center_x(vw))
-        }
+        NegativeSpaceScene::StageWithActor => (0.91_f32, compute_negative_space_stage_center_x(vw)),
     };
 
     let mut target_h = (vh * height_frac).clamp(1.0, vh);
@@ -439,7 +441,10 @@ pub fn compute_negative_space_portrait_rect(
     }
 
     let raw_x0 = viewport.left() + vw * center_x_frac - target_w * 0.5;
-    let x0 = raw_x0.clamp(viewport.left(), (viewport.right() - target_w).max(viewport.left()));
+    let x0 = raw_x0.clamp(
+        viewport.left(),
+        (viewport.right() - target_w).max(viewport.left()),
+    );
     let y0 = (viewport.bottom() - target_h).max(viewport.top());
     Rect::from_min_max(pos2(x0, y0), pos2(x0 + target_w, y0 + target_h))
 }
@@ -1248,8 +1253,14 @@ impl TextureLruCache {
         }
 
         let mut uploaded = 0usize;
-        let mut ready_batch: Vec<(String, ColorImage, TextureOptions, bool, u64, Option<Color32>)> =
-            Vec::new();
+        let mut ready_batch: Vec<(
+            String,
+            ColorImage,
+            TextureOptions,
+            bool,
+            u64,
+            Option<Color32>,
+        )> = Vec::new();
         let mut failed_batch: Vec<(String, bool, u64)> = Vec::new();
         let mut skipped_batch: Vec<(String, bool, u64)> = Vec::new();
         let mut hit_frame_cap = false;
@@ -1443,7 +1454,8 @@ impl TextureLruCache {
         }
         if let Some((path, is_private)) = locator.resolve_app_icon(64) {
             if is_private {
-                if let Some(id) = self.load_or_get_file(ctx, KEY_PRIV, &path, TextureOptions::LINEAR)
+                if let Some(id) =
+                    self.load_or_get_file(ctx, KEY_PRIV, &path, TextureOptions::LINEAR)
                 {
                     return Some(id);
                 }
@@ -1911,7 +1923,8 @@ impl V22AssetLocator {
                     if let Ok(entries) = fs::read_dir(workspace_parent) {
                         for ent in entries.flatten() {
                             let cand = ent.path();
-                            if cand.is_dir() && cand.join("51-形象").join("皮肤资产").is_dir() {
+                            if cand.is_dir() && cand.join("51-形象").join("皮肤资产").is_dir()
+                            {
                                 discovered_soul_root = Some(cand);
                                 break;
                             }
@@ -2335,11 +2348,7 @@ fn replace_v22_with_v23_segment(name: &str) -> Option<String> {
 /// 且同父目录下存在对应 `*-v23-*`（含 `skin-assets-manifest.json`）时，自动优先升级探测 v23 目录，
 /// 并将原 v22 目录挂载为 `fallback_base_dir`，彻底杜绝旧配置回退！
 fn load_skin_manifest_with_v23_upgrade(path: &Path) -> Option<DiscoveredSkinOverride> {
-    let dir_path = if path.is_file() {
-        path.parent()?
-    } else {
-        path
-    };
+    let dir_path = if path.is_file() { path.parent()? } else { path };
     if let (Some(parent), Some(fname)) = (
         dir_path.parent(),
         dir_path.file_name().and_then(|s| s.to_str()),
@@ -3005,7 +3014,9 @@ mod tests {
         let bg_astral = loc_priv
             .resolve_theme_backdrop(ThemeId::SpatialAstralStudy)
             .unwrap();
-        assert!(bg_astral.to_string_lossy().contains("agentsoul-v23-yanqing"));
+        assert!(bg_astral
+            .to_string_lossy()
+            .contains("agentsoul-v23-yanqing"));
         let (m_astral, m_priv) = loc_priv
             .resolve_theme_stage_mascot(ThemeId::SpatialAstralStudy)
             .unwrap();
@@ -3034,8 +3045,10 @@ mod tests {
                 .uv_for_strict(badge_id)
                 .unwrap_or_else(|| panic!("canonical badge {badge_id} must resolve strictly"));
             assert!(
-                !seen_uvs.iter().any(|u: &Rect| (u.left() - uv.left()).abs() < 1e-4
-                    && (u.top() - uv.top()).abs() < 1e-4),
+                !seen_uvs
+                    .iter()
+                    .any(|u: &Rect| (u.left() - uv.left()).abs() < 1e-4
+                        && (u.top() - uv.top()).abs() < 1e-4),
                 "duplicate UV cell for badge {badge_id}"
             );
             seen_uvs.push(uv);
@@ -3126,20 +3139,23 @@ mod tests {
             .resolve_theme_backdrop(ThemeId::SpatialAstralStudy)
             .expect("must resolve upgraded v23 backdrop");
         assert!(bg.to_string_lossy().contains("agentsoul-v23-yanqing"));
-        let (icon64, is_priv) = loc.resolve_app_icon(64).expect("must fallback to legacy v22 icon");
+        let (icon64, is_priv) = loc
+            .resolve_app_icon(64)
+            .expect("must fallback to legacy v22 icon");
         assert!(is_priv);
         assert!(icon64.to_string_lossy().contains("agentsoul-v22-yanqing"));
 
         // collect_stage_roots_for_theme 首项必须是包含 microrig/ 子目录的 v23 根目录，且包含公版目录
         let roots = loc.collect_stage_roots_for_theme(ThemeId::SpatialAstralStudy);
-        assert_eq!(roots.first().map(|p| p.as_path()), Some(sibling_v23.as_path()));
-        assert!(roots.iter().any(|p| p == &pub_v22));
-        assert!(
-            roots[0]
-                .join("microrig")
-                .join("spatial-astral-study.microrig")
-                .is_file()
+        assert_eq!(
+            roots.first().map(|p| p.as_path()),
+            Some(sibling_v23.as_path())
         );
+        assert!(roots.iter().any(|p| p == &pub_v22));
+        assert!(roots[0]
+            .join("microrig")
+            .join("spatial-astral-study.microrig")
+            .is_file());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3169,24 +3185,54 @@ mod tests {
             "09_青鸾_GLM",
         ];
         for stem in files {
-            fs::write(dir_s1.join(format!("{stem}_初始立绘_2160x3240.png")), b"stub").unwrap();
-            fs::write(dir_s2.join(format!("{stem}_总攻击4K_3840x2160.png")), b"stub").unwrap();
+            fs::write(
+                dir_s1.join(format!("{stem}_初始立绘_2160x3240.png")),
+                b"stub",
+            )
+            .unwrap();
+            fs::write(
+                dir_s2.join(format!("{stem}_总攻击4K_3840x2160.png")),
+                b"stub",
+            )
+            .unwrap();
         }
 
         let catalog = P3rWallpaperCatalog::discover_in_dirs(&[root.clone()]);
-        assert_eq!(catalog.len(), 18, "must discover all 9x2 = 18 P3R wallpapers");
-        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::Portrait).len(), 9);
-        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::AllOut).len(), 9);
+        assert_eq!(
+            catalog.len(),
+            18,
+            "must discover all 9x2 = 18 P3R wallpapers"
+        );
+        assert_eq!(
+            catalog.entries_for_style(P3rWallpaperStyle::Portrait).len(),
+            9
+        );
+        assert_eq!(
+            catalog.entries_for_style(P3rWallpaperStyle::AllOut).len(),
+            9
+        );
 
-        let ds = catalog.find_by_slug("deepseek_s2").expect("deepseek_s2 must exist");
+        let ds = catalog
+            .find_by_slug("deepseek_s2")
+            .expect("deepseek_s2 must exist");
         assert_eq!(ds.character_name_zh, "DeepSeek 鲸禾");
         assert_eq!(ds.style, P3rWallpaperStyle::AllOut);
-        assert_eq!(catalog.default_allout_or_first().map(|e| e.slug.as_str()), Some("deepseek_s2"));
-        assert_eq!(catalog.find_by_slug("glm_s1").map(|e| e.character_name_zh), Some("GLM 青鸾"));
-        assert_eq!(catalog.find_by_slug("grok_s2").map(|e| e.character_name_zh), Some("Grok Ani"));
+        assert_eq!(
+            catalog.default_allout_or_first().map(|e| e.slug.as_str()),
+            Some("deepseek_s2")
+        );
+        assert_eq!(
+            catalog.find_by_slug("glm_s1").map(|e| e.character_name_zh),
+            Some("GLM 青鸾")
+        );
+        assert_eq!(
+            catalog.find_by_slug("grok_s2").map(|e| e.character_name_zh),
+            Some("Grok Ani")
+        );
 
         // 缺失目录必须安全返回空列表且不 panic
-        let empty = P3rWallpaperCatalog::discover_in_dirs(&[PathBuf::from("Z:/missing_p3r_dir_xyz")]);
+        let empty =
+            P3rWallpaperCatalog::discover_in_dirs(&[PathBuf::from("Z:/missing_p3r_dir_xyz")]);
         assert!(empty.is_empty());
 
         let _ = fs::remove_dir_all(&root);
@@ -3270,9 +3316,13 @@ mod tests {
         let mut cache = TextureLruCache::new();
 
         // 1. 缩略图异步入队 + 防重复提交
-        assert!(cache.load_p3r_wallpaper_thumbnail(&ctx, &entry_a, 360).is_none());
+        assert!(cache
+            .load_p3r_wallpaper_thumbnail(&ctx, &entry_a, 360)
+            .is_none());
         assert_eq!(cache.async_inflight_count(), 1);
-        assert!(cache.load_p3r_wallpaper_thumbnail(&ctx, &entry_a, 360).is_none());
+        assert!(cache
+            .load_p3r_wallpaper_thumbnail(&ctx, &entry_a, 360)
+            .is_none());
         assert_eq!(cache.async_inflight_count(), 1, "重复提交不得增加 inflight");
 
         let mut uploaded = 0usize;
@@ -3372,7 +3422,11 @@ mod tests {
         assert_eq!(img.get_pixel(0, 225)[3], 0, "左边缘首列必须完全羽化到 0");
         assert_eq!(img.get_pixel(299, 225)[3], 0, "右边缘末列必须完全羽化到 0");
         assert_eq!(img.get_pixel(150, 0)[3], 0, "顶边缘首行必须完全羽化到 0");
-        assert_eq!(img.get_pixel(150, 225)[3], 255, "画面中心必须保持 100% 不透明");
+        assert_eq!(
+            img.get_pixel(150, 225)[3],
+            255,
+            "画面中心必须保持 100% 不透明"
+        );
         assert_eq!(
             img.get_pixel(150, 449)[3],
             255,

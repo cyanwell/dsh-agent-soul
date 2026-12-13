@@ -603,22 +603,12 @@ pub fn sanitize_triangle_indices(indices: &[u32], vertex_count: usize, out: &mut
 
 #[inline]
 pub fn f32_slice_as_bytes(slice: &[f32]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(
-            slice.as_ptr() as *const u8,
-            std::mem::size_of_val(slice),
-        )
-    }
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }
 
 #[inline]
 pub fn u32_slice_as_bytes(slice: &[u32]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(
-            slice.as_ptr() as *const u8,
-            std::mem::size_of_val(slice),
-        )
-    }
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }
 
 /// 纯 Rust 标准 IEEE 802.3 CRC32 计算器（零外部依赖）。
@@ -639,10 +629,13 @@ pub fn verify_path_no_symlink(path: &Path) -> Result<fs::Metadata, String> {
     if path.as_os_str().is_empty() {
         return Err("路径不能为空".to_string());
     }
-    let meta =
-        fs::symlink_metadata(path).map_err(|e| format!("读取路径元数据失败 ({}): {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("读取路径元数据失败 ({}): {e}", path.display()))?;
     if meta.file_type().is_symlink() {
-        return Err(format!("安全限制：拒绝访问符号链接路径 ({})", path.display()));
+        return Err(format!(
+            "安全限制：拒绝访问符号链接路径 ({})",
+            path.display()
+        ));
     }
     let mut cur = path.parent();
     while let Some(anc) = cur {

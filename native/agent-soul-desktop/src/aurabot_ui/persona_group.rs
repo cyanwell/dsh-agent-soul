@@ -58,7 +58,13 @@ pub fn render_personas(
     studio_card(ui, &tp, Some(tp.accent_highlight), false, |ui| {
         ui.horizontal_wrapped(|ui| {
             semantic_chip(ui, &tp, "ECHO 只读召回已联动", tp.semantic_ok, false);
-            semantic_chip(ui, &tp, "禁止 Markdown 规则自动注入", tp.accent_primary, false);
+            semantic_chip(
+                ui,
+                &tp,
+                "禁止 Markdown 规则自动注入",
+                tp.accent_primary,
+                false,
+            );
             semantic_chip(ui, &tp, "自画前先查外貌档案", tp.accent_secondary, false);
         });
         ui.add_space(6.0);
@@ -75,7 +81,12 @@ pub fn render_personas(
 
     // 人设切换条
     studio_card(ui, &tp, None, false, |ui| {
-        card_heading(ui, &tp, "人格卡列表", "点击切换编辑，绿色胶囊为当前线上激活人格");
+        card_heading(
+            ui,
+            &tp,
+            "人格卡列表",
+            "点击切换编辑，绿色胶囊为当前线上激活人格",
+        );
         let current_id = state.draft_config.persona.current.clone();
         let ids: Vec<(String, String, usize)> = state
             .personas
@@ -144,7 +155,11 @@ pub fn render_personas(
     // 多节人设编辑器
     studio_card(ui, &tp, Some(tp.accent_primary), true, |ui| {
         ui.horizontal(|ui| {
-            ui.label(bold_text("人格卡正文编辑器", type_scale::SUBTITLE, tp.text_primary));
+            ui.label(bold_text(
+                "人格卡正文编辑器",
+                type_scale::SUBTITLE,
+                tp.text_primary,
+            ));
             if state.persona_dirty {
                 ui.add_space(8.0);
                 semantic_chip(ui, &tp, "草稿未保存", tp.semantic_warn, false);
@@ -169,7 +184,11 @@ pub fn render_personas(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("展示名称", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "展示名称",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.persona_draft_name)
@@ -181,7 +200,11 @@ pub fn render_personas(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("标签 (逗号分隔)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "标签 (逗号分隔)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.persona_draft_tags)
@@ -307,10 +330,15 @@ pub fn render_personas(
             .num_columns(2)
             .spacing(vec2(14.0, 8.0))
             .show(ui, |ui| {
-                ui.label(bold_text("单轮召回条数", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "单轮召回条数",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut rc = state.draft_config.memory.recall_count as f32;
                 let rc_txt = format!("{:.0} 条", rc);
-                if themed_range_slider(ui, &tp, &mut rc, 0.0, 20.0, 1.0, &rc_txt, tp.semantic_info) {
+                if themed_range_slider(ui, &tp, &mut rc, 0.0, 20.0, 1.0, &rc_txt, tp.semantic_info)
+                {
                     state.draft_config.memory.recall_count = rc.round() as u32;
                     state.mark_dirty();
                 }
@@ -380,7 +408,11 @@ pub fn render_group_title_filter(
             .num_columns(2)
             .spacing(vec2(16.0, 8.0))
             .show(ui, |ui| {
-                ui.label(bold_text("受控头衔词", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "受控头衔词",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.title_filter.title)
@@ -393,29 +425,59 @@ pub fn render_group_title_filter(
                 }
                 ui.end_row();
 
-                ui.label(bold_text("单人冷却 (atCooldownSec)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "单人冷却 (atCooldownSec)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal(|ui| {
                     let mut v = state.draft_config.title_filter.at_cooldown_sec as f32;
                     let txt = format!("{:.0} 秒", v);
-                    if themed_range_slider(ui, &tp, &mut v, 10.0, 3600.0, 10.0, &txt, tp.accent_highlight) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut v,
+                        10.0,
+                        3600.0,
+                        10.0,
+                        &txt,
+                        tp.accent_highlight,
+                    ) {
                         state.draft_config.title_filter.at_cooldown_sec = v.round() as u64;
                         state.mark_dirty();
                     }
                 });
                 ui.end_row();
 
-                ui.label(bold_text("整群冷却 (groupAtCooldownSec)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "整群冷却 (groupAtCooldownSec)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal(|ui| {
                     let mut v = state.draft_config.title_filter.group_at_cooldown_sec as f32;
                     let txt = format!("{:.0} 秒", v);
-                    if themed_range_slider(ui, &tp, &mut v, 10.0, 3600.0, 10.0, &txt, tp.accent_highlight) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut v,
+                        10.0,
+                        3600.0,
+                        10.0,
+                        &txt,
+                        tp.accent_highlight,
+                    ) {
                         state.draft_config.title_filter.group_at_cooldown_sec = v.round() as u64;
                         state.mark_dirty();
                     }
                 });
                 ui.end_row();
 
-                ui.label(bold_text("生效监控统计", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "生效监控统计",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     semantic_chip(
                         ui,
@@ -434,7 +496,10 @@ pub fn render_group_title_filter(
                     semantic_chip(
                         ui,
                         &tp,
-                        &format!("缓存命中池 {}", state.status.title_filter_stats.cached_entries),
+                        &format!(
+                            "缓存命中池 {}",
+                            state.status.title_filter_stats.cached_entries
+                        ),
                         tp.semantic_info,
                         false,
                     );
@@ -444,14 +509,25 @@ pub fn render_group_title_filter(
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("附加指定生效群", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "附加指定生效群",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_title_group)
                     .desired_width(150.0)
                     .hint_text("输入群号"),
             );
-            if action_pill_button(ui, None, "添加群", tp.accent_highlight, false, ctx_info.elapsed)
-                .clicked()
+            if action_pill_button(
+                ui,
+                None,
+                "添加群",
+                tp.accent_highlight,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
             {
                 let gid: String = state
                     .new_title_group
@@ -521,11 +597,24 @@ pub fn render_group_title_filter(
             .num_columns(2)
             .spacing(vec2(16.0, 8.0))
             .show(ui, |ui| {
-                ui.label(bold_text("追聊保持 (engageSec)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "追聊保持 (engageSec)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal(|ui| {
                     let mut v = state.draft_config.group.engage_sec as f32;
                     let txt = format!("{:.0} 秒", v);
-                    if themed_range_slider(ui, &tp, &mut v, 0.0, 600.0, 10.0, &txt, tp.accent_primary) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut v,
+                        0.0,
+                        600.0,
+                        10.0,
+                        &txt,
+                        tp.accent_primary,
+                    ) {
                         state.draft_config.group.engage_sec = v.round() as u64;
                         state.mark_dirty();
                     }
@@ -535,89 +624,197 @@ pub fn render_group_title_filter(
                 });
                 ui.end_row();
 
-                ui.label(bold_text("基础插话概率", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "基础插话概率",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut ch = state.draft_config.group.interject_chance as f32;
                 let ch_txt = format!("{ch:.2}");
-                if themed_range_slider(ui, &tp, &mut ch, 0.0, 1.0, 0.02, &ch_txt, tp.accent_primary) {
+                if themed_range_slider(ui, &tp, &mut ch, 0.0, 1.0, 0.02, &ch_txt, tp.accent_primary)
+                {
                     state.draft_config.group.interject_chance = ch as f64;
                     state.mark_dirty();
                 }
                 ui.end_row();
 
-                ui.label(bold_text("最低话题相关度", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "最低话题相关度",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut rel = state.draft_config.group.min_relevance as f32;
                 let rel_txt = format!("{rel:.2}");
-                if themed_range_slider(ui, &tp, &mut rel, 0.0, 1.0, 0.02, &rel_txt, tp.accent_primary) {
+                if themed_range_slider(
+                    ui,
+                    &tp,
+                    &mut rel,
+                    0.0,
+                    1.0,
+                    0.02,
+                    &rel_txt,
+                    tp.accent_primary,
+                ) {
                     state.draft_config.group.min_relevance = rel as f64;
                     state.mark_dirty();
                 }
                 ui.end_row();
 
-                ui.label(bold_text("插话冷却 / 小时上限", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "插话冷却 / 小时上限",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     let mut cd = state.draft_config.group.cooldown_sec as f32;
                     let cd_txt = format!("{:.0} 秒", cd);
-                    if themed_range_slider(ui, &tp, &mut cd, 0.0, 3600.0, 10.0, &cd_txt, tp.accent_primary) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut cd,
+                        0.0,
+                        3600.0,
+                        10.0,
+                        &cd_txt,
+                        tp.accent_primary,
+                    ) {
                         state.draft_config.group.cooldown_sec = cd.round() as u64;
                         state.mark_dirty();
                     }
                     let mut mph = state.draft_config.group.max_per_hour as f32;
                     let mph_txt = format!("{:.0} 次/时", mph);
-                    if themed_range_slider(ui, &tp, &mut mph, 0.0, 60.0, 1.0, &mph_txt, tp.accent_secondary) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut mph,
+                        0.0,
+                        60.0,
+                        1.0,
+                        &mph_txt,
+                        tp.accent_secondary,
+                    ) {
                         state.draft_config.group.max_per_hour = mph.round() as u32;
                         state.mark_dirty();
                     }
                 });
                 ui.end_row();
 
-                ui.label(bold_text("静默时段 [起, 止) 小时", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "静默时段 [起, 止) 小时",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     let mut h0 = state.draft_config.group.quiet_hours[0] as f32;
                     let h0_txt = format!("起 {:.0}点", h0);
-                    if themed_range_slider(ui, &tp, &mut h0, 0.0, 23.0, 1.0, &h0_txt, tp.semantic_info) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut h0,
+                        0.0,
+                        23.0,
+                        1.0,
+                        &h0_txt,
+                        tp.semantic_info,
+                    ) {
                         state.draft_config.group.quiet_hours[0] = h0.round().clamp(0.0, 23.0) as u8;
                         state.mark_dirty();
                     }
                     let mut h1 = state.draft_config.group.quiet_hours[1] as f32;
                     let h1_txt = format!("止 {:.0}点", h1);
-                    if themed_range_slider(ui, &tp, &mut h1, 0.0, 23.0, 1.0, &h1_txt, tp.semantic_info) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut h1,
+                        0.0,
+                        23.0,
+                        1.0,
+                        &h1_txt,
+                        tp.semantic_info,
+                    ) {
                         state.draft_config.group.quiet_hours[1] = h1.round().clamp(0.0, 23.0) as u8;
                         state.mark_dirty();
                     }
-                    if state.draft_config.group.quiet_hours[0] > state.draft_config.group.quiet_hours[1] {
+                    if state.draft_config.group.quiet_hours[0]
+                        > state.draft_config.group.quiet_hours[1]
+                    {
                         semantic_chip(ui, &tp, "跨天静默窗口", tp.semantic_info, false);
                     }
                 });
                 ui.end_row();
 
-                ui.label(bold_text("防刷屏刹车 (次 / 窗口)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "防刷屏刹车 (次 / 窗口)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     let mut bmax = state.draft_config.group.burst_max as f32;
                     let bmax_txt = format!("{:.0} 次", bmax);
-                    if themed_range_slider(ui, &tp, &mut bmax, 1.0, 50.0, 1.0, &bmax_txt, tp.semantic_warn) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut bmax,
+                        1.0,
+                        50.0,
+                        1.0,
+                        &bmax_txt,
+                        tp.semantic_warn,
+                    ) {
                         state.draft_config.group.burst_max = bmax.round() as usize;
                         state.mark_dirty();
                     }
                     let mut bwin = state.draft_config.group.burst_window_sec as f32;
                     let bwin_txt = format!("{:.0} 秒", bwin);
-                    if themed_range_slider(ui, &tp, &mut bwin, 10.0, 600.0, 10.0, &bwin_txt, tp.semantic_warn) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut bwin,
+                        10.0,
+                        600.0,
+                        10.0,
+                        &bwin_txt,
+                        tp.semantic_warn,
+                    ) {
                         state.draft_config.group.burst_window_sec = bwin.round() as u64;
                         state.mark_dirty();
                     }
                 });
                 ui.end_row();
 
-                ui.label(bold_text("活跃判定 (条数 / 窗口)", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "活跃判定 (条数 / 窗口)",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     let mut mrm = state.draft_config.group.min_recent_messages as f32;
                     let mrm_txt = format!("至少 {:.0} 条", mrm);
-                    if themed_range_slider(ui, &tp, &mut mrm, 0.0, 30.0, 1.0, &mrm_txt, tp.accent_primary) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut mrm,
+                        0.0,
+                        30.0,
+                        1.0,
+                        &mrm_txt,
+                        tp.accent_primary,
+                    ) {
                         state.draft_config.group.min_recent_messages = mrm.round() as usize;
                         state.mark_dirty();
                     }
                     let mut awin = state.draft_config.group.active_window_sec as f32;
                     let awin_txt = format!("{:.0} 秒内", awin);
-                    if themed_range_slider(ui, &tp, &mut awin, 30.0, 1800.0, 30.0, &awin_txt, tp.accent_secondary) {
+                    if themed_range_slider(
+                        ui,
+                        &tp,
+                        &mut awin,
+                        30.0,
+                        1800.0,
+                        30.0,
+                        &awin_txt,
+                        tp.accent_secondary,
+                    ) {
                         state.draft_config.group.active_window_sec = awin.round() as u64;
                         state.mark_dirty();
                     }
@@ -628,7 +825,11 @@ pub fn render_group_title_filter(
         ui.add_space(10.0);
         // 唤醒词管理
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("群聊唤醒词", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "群聊唤醒词",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_wake_word)
                     .desired_width(140.0)
@@ -649,8 +850,15 @@ pub fn render_group_title_filter(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (i, w) in state.draft_config.group.wake_words.iter().enumerate() {
-                if action_pill_button(ui, Some(IconKind::Close), w, tp.accent_primary, false, ctx_info.elapsed)
-                    .clicked()
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Close),
+                    w,
+                    tp.accent_primary,
+                    false,
+                    ctx_info.elapsed,
+                )
+                .clicked()
                 {
                     rm_wake = Some(i);
                 }
@@ -664,14 +872,25 @@ pub fn render_group_title_filter(
         ui.add_space(8.0);
         // 兴趣话题词管理
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("兴趣话题词", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "兴趣话题词",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_interest_word)
                     .desired_width(140.0)
                     .hint_text("添加兴趣词"),
             );
-            if action_pill_button(ui, None, "添加", tp.accent_secondary, false, ctx_info.elapsed)
-                .clicked()
+            if action_pill_button(
+                ui,
+                None,
+                "添加",
+                tp.accent_secondary,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
             {
                 let w = state.new_interest_word.trim().to_string();
                 if !w.is_empty() && !state.draft_config.group.interests.contains(&w) {
@@ -685,8 +904,15 @@ pub fn render_group_title_filter(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (i, w) in state.draft_config.group.interests.iter().enumerate() {
-                if action_pill_button(ui, Some(IconKind::Close), w, tp.accent_secondary, false, ctx_info.elapsed)
-                    .clicked()
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Close),
+                    w,
+                    tp.accent_secondary,
+                    false,
+                    ctx_info.elapsed,
+                )
+                .clicked()
                 {
                     rm_interest = Some(i);
                 }
@@ -709,7 +935,9 @@ pub fn render_group_title_filter(
         .clicked()
         {
             if let Ok(pol) = serde_json::to_value(&state.draft_config.group) {
-                action = Some(AurabotStudioAction::SaveGroupPolicy(json!({ "policy": pol })));
+                action = Some(AurabotStudioAction::SaveGroupPolicy(
+                    json!({ "policy": pol }),
+                ));
             }
         }
     });
@@ -791,29 +1019,40 @@ pub fn render_access_commands(
 
     // 主人 QQ 与白名单群管理
     studio_card(ui, &tp, None, false, |ui| {
-        card_heading(ui, &tp, "主人账号与白名单会话", "主人永远可私聊；群聊仅对白名单内群号生效");
-
-        if let Some(a) = render_qq_identity_editor(
+        card_heading(
             ui,
             &tp,
-            state,
-            ctx_info,
-            "ab_access_owner_grid",
-            true,
-        ) {
+            "主人账号与白名单会话",
+            "主人永远可私聊；群聊仅对白名单内群号生效",
+        );
+
+        if let Some(a) =
+            render_qq_identity_editor(ui, &tp, state, ctx_info, "ab_access_owner_grid", true)
+        {
             action = Some(a);
         }
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("白名单群号", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "白名单群号",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_allowed_group)
                     .desired_width(160.0)
                     .hint_text("输入群号"),
             );
-            if action_pill_button(ui, None, "加入群白名单", tp.accent_primary, false, ctx_info.elapsed)
-                .clicked()
+            if action_pill_button(
+                ui,
+                None,
+                "加入群白名单",
+                tp.accent_primary,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
             {
                 let gid: String = state
                     .new_allowed_group
@@ -861,14 +1100,25 @@ pub fn render_access_commands(
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("白名单私聊", type_scale::CAPTION, tp.text_secondary));
+            ui.label(bold_text(
+                "白名单私聊",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_allowed_private)
                     .desired_width(160.0)
                     .hint_text("输入好友 QQ"),
             );
-            if action_pill_button(ui, None, "加入私聊白名单", tp.accent_secondary, false, ctx_info.elapsed)
-                .clicked()
+            if action_pill_button(
+                ui,
+                None,
+                "加入私聊白名单",
+                tp.accent_secondary,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
             {
                 let uid: String = state
                     .new_allowed_private
@@ -1010,21 +1260,46 @@ pub fn render_access_commands(
             .num_columns(2)
             .spacing(vec2(14.0, 8.0))
             .show(ui, |ui| {
-                ui.label(bold_text("审批等待超时", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "审批等待超时",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 let mut at = state.draft_config.approval_timeout_sec as f32;
                 let at_txt = format!("{:.0} 秒", at);
-                if themed_range_slider(ui, &tp, &mut at, 30.0, 1800.0, 30.0, &at_txt, tp.semantic_info) {
+                if themed_range_slider(
+                    ui,
+                    &tp,
+                    &mut at,
+                    30.0,
+                    1800.0,
+                    30.0,
+                    &at_txt,
+                    tp.semantic_info,
+                ) {
                     state.draft_config.approval_timeout_sec = at.round() as u64;
                     state.mark_dirty();
                 }
                 ui.end_row();
 
-                ui.label(bold_text("外部桥接发送范围", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text(
+                    "外部桥接发送范围",
+                    type_scale::CAPTION,
+                    tp.text_secondary,
+                ));
                 ui.horizontal_wrapped(|ui| {
-                    for (id, lbl) in [("whitelist", "白名单人和群"), ("owner", "仅限主人")] {
+                    for (id, lbl) in [("whitelist", "白名单人和群"), ("owner", "仅限主人")]
+                    {
                         let sel = state.draft_config.bridge.allow_targets == id;
-                        if action_pill_button(ui, None, lbl, tp.accent_secondary, sel, ctx_info.elapsed)
-                            .clicked()
+                        if action_pill_button(
+                            ui,
+                            None,
+                            lbl,
+                            tp.accent_secondary,
+                            sel,
+                            ctx_info.elapsed,
+                        )
+                        .clicked()
                             && !sel
                         {
                             state.draft_config.bridge.allow_targets = id.to_string();

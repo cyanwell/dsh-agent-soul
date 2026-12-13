@@ -1052,6 +1052,12 @@
     flex-direction: column;
     gap: 8px;
   }
+  .img-bar { display:none; gap:8px; overflow-x:auto; padding:4px 0; }
+  .img-bar.has-images { display:flex; }
+  .img-item { position:relative; width:64px; height:64px; flex:none; border:1px solid var(--border-subtle, #667); border-radius:8px; overflow:hidden; }
+  .img-item img { width:100%; height:100%; object-fit:cover; }
+  .img-remove { position:absolute; top:1px; right:1px; border:0; border-radius:50%; cursor:pointer; background:rgba(0,0,0,.72); color:white; width:20px; height:20px; }
+  .composer-box.drag-over { outline:2px dashed var(--accent, #7aa); outline-offset:3px; }
   .composer-row {
     display: flex;
     align-items: flex-end;
@@ -1384,7 +1390,10 @@
           </div>
           <button class="as-btn as-btn-ghost lung-huanqi-btn" id="btnHuanqi" type="button" title="对当前会话执行一键换气整理（POST /api/context/huanqi），折叠早期历史并释放上下文空间">一键换气整理</button>
         </div>
+        <div class="img-bar" id="imgBar" aria-live="polite"></div>
+        <input id="imgFile" type="file" accept="image/*" multiple hidden>
         <div class="composer-row">
+          <button class="as-btn as-btn-ghost" id="btnPickImg" type="button" aria-label="Choose images" title="Choose images">Images</button>
           <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
           <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:88px">发送</button>
           <button class="as-btn as-btn-danger" id="btnAbort" type="button" style="height:46px;display:none;min-width:86px">⏹ 停止</button>
@@ -3035,6 +3044,7 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
       sessionId: S.sid,
       maxSteps: effectiveMaxSteps,
       ...(cleanText ? { text: cleanText } : {}),
+      ...(pendingImages.length ? { images: pendingImages.map(({ mimeType, data }) => ({ mimeType, data })) } : {}),
       ...(continueTurn ? { continueTurn: true } : {}),
     };
     const resp = await fetch('/api/turn', {
@@ -3137,6 +3147,8 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
         }
       }
     }
+    pendingImages = [];
+    renderImgBar();
     ai.finish(abortedByServer ? '⏹ 回合已按指令优雅停止。' : '');
     if (abortedByServer) toast('回合已优雅停止', 'warn');
   } catch (e) {
@@ -3163,7 +3175,7 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
 
 async function sendMessage() {
   const text = $('inp').value.trim();
-  if (!text) return;
+  if (!text && !pendingImages.length) return;
   if (S.busy) {
     await sendSteer(text);
     return;
@@ -3545,6 +3557,52 @@ async function boot() {
 }
 
 boot();
+
+let pendingImages = [];
+const IMG_MAX = 6;
+const IMG_MAX_BYTES = 4 * 1024 * 1024;
+const imgFile = document.getElementById('imgFile');
+const imgBar = document.getElementById('imgBar');
+const imgComposer = document.querySelector('.composer-box');
+function renderImgBar() {
+  imgBar.replaceChildren(); imgBar.classList.toggle('has-images', pendingImages.length > 0);
+  pendingImages.forEach((image, index) => {
+    const item = document.createElement('div'); item.className = 'img-item';
+    const preview = document.createElement('img'); preview.src = image.data; preview.alt = image.name || '?????';
+    const remove = document.createElement('button'); remove.className = 'img-remove'; remove.type = 'button'; remove.textContent = '?'; remove.setAttribute('aria-label', 'Remove image');
+    remove.addEventListener('click', () => { pendingImages.splice(index, 1); renderImgBar(); });
+    item.append(preview, remove); imgBar.append(item);
+  });
+}
+async function fileKey(file) { const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer()); return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(''); }
+async function addImageFiles(files) {
+  const seen = new Set(pendingImages.map((image) => image.key));
+  for (const file of files) {
+    if (!file.type?.startsWith('image/')) { alert(`Rejected non-image file: ${file.name || 'unknown file'}`); continue; }
+    const key = await fileKey(file); if (seen.has(key)) continue;
+    if (file.size > IMG_MAX_BYTES) { alert(`Image exceeds the 4 MiB limit: ${file.name}`); continue; }
+    if (pendingImages.length >= IMG_MAX) { alert('You can attach up to 6 images'); break; }
+    try {
+      const data = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file); });
+      pendingImages.push({ key, name: file.name, mimeType: file.type, data }); seen.add(key);
+    } catch { alert(`Could not read image: ${file.name}`); }
+  }
+  renderImgBar();
+}
+document.getElementById('btnPickImg').addEventListener('click', () => imgFile.click());
+imgFile.addEventListener('change', async () => { await addImageFiles(imgFile.files); imgFile.value = ''; });
+document.getElementById('inp').addEventListener('paste', (event) => {
+  const data = event.clipboardData; if (!data) return;
+  const clipboardItems = Array.from(data.items || []);
+  const clipboardFiles = Array.from(data.files || []);
+  const candidates = [...clipboardItems.filter((item) => item.kind === 'file' && item.type.startsWith('image/')).map((item) => item.getAsFile()).filter(Boolean), ...clipboardFiles];
+  const images = candidates.filter((file) => file && file.type?.startsWith('image/'));
+  if (!images.length) return;
+  event.preventDefault(); void addImageFiles(images);
+});
+imgComposer.addEventListener('dragover', (event) => { if ([...(event.dataTransfer?.files || [])].some((f) => f.type.startsWith('image/')) || event.dataTransfer?.types?.includes('Files')) { event.preventDefault(); imgComposer.classList.add('drag-over'); } });
+imgComposer.addEventListener('dragleave', (event) => { if (!imgComposer.contains(event.relatedTarget)) imgComposer.classList.remove('drag-over'); });
+imgComposer.addEventListener('drop', (event) => { imgComposer.classList.remove('drag-over'); const files = [...(event.dataTransfer?.files || [])]; const images = files.filter((f) => f.type.startsWith('image/')); if (images.length) { event.preventDefault(); void addImageFiles(files); } });
 </script>
 </body>
 </html>

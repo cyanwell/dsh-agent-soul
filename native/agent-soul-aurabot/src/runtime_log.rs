@@ -208,18 +208,18 @@ impl RuntimeLogStore {
         } else {
             "info"
         };
-        let module = if lower.contains("ws") || lower.contains("onebot") || lower.contains("snowluma")
-        {
-            "gateway"
-        } else if lower.contains("config") || lower.contains("配置") {
-            "config"
-        } else if lower.contains("persona") || lower.contains("人格") {
-            "persona"
-        } else if lower.contains("simulate") || lower.contains("chat") {
-            "chat"
-        } else {
-            "boot"
-        };
+        let module =
+            if lower.contains("ws") || lower.contains("onebot") || lower.contains("snowluma") {
+                "gateway"
+            } else if lower.contains("config") || lower.contains("配置") {
+                "config"
+            } else if lower.contains("persona") || lower.contains("人格") {
+                "persona"
+            } else if lower.contains("simulate") || lower.contains("chat") {
+                "chat"
+            } else {
+                "boot"
+            };
         self.record(level, module, "", line, None, known_secrets)
     }
 
@@ -566,11 +566,8 @@ mod tests {
     use super::*;
 
     fn temp_log_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "as-aurabot-log-test-{}-{}",
-            name,
-            now_millis()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("as-aurabot-log-test-{}-{}", name, now_millis()));
         let _ = fs::create_dir_all(&dir);
         dir.join("aurabot-runtime.jsonl")
     }
@@ -585,7 +582,10 @@ mod tests {
         assert!(!out.contains("my-secret-jwt-999"), "Bearer leaked: {out}");
         assert!(!out.contains("tok123456"), "access_token leaked: {out}");
         assert!(!out.contains(&fake_sk), "sk- key leaked: {out}");
-        assert!(!out.contains("MY_PRIVATE_VAL"), "known secret leaked: {out}");
+        assert!(
+            !out.contains("MY_PRIVATE_VAL"),
+            "known secret leaked: {out}"
+        );
         assert!(out.contains("[REDACTED]"));
     }
 
@@ -602,7 +602,14 @@ mod tests {
             Some("ws://127.0.0.1:3003/ access_token=secret999"),
             &[],
         );
-        store.record("warn", "config", "GATEWAY_URL_FALLBACK", "fallback to onebot", None, &[]);
+        store.record(
+            "warn",
+            "config",
+            "GATEWAY_URL_FALLBACK",
+            "fallback to onebot",
+            None,
+            &[],
+        );
 
         // 重启重载
         let reloaded = RuntimeLogStore::with_log_file(p.clone());
@@ -652,13 +659,25 @@ mod tests {
     #[test]
     fn test_concurrent_writes_stay_line_atomic_and_clear_removes_rotated() {
         let p = temp_log_path("concurrent");
-        let store = std::sync::Arc::new(RuntimeLogStore::with_options(Some(p.clone()), 5000, 64 * 1024, 3));
+        let store = std::sync::Arc::new(RuntimeLogStore::with_options(
+            Some(p.clone()),
+            5000,
+            64 * 1024,
+            3,
+        ));
         let handles: Vec<_> = (0..8)
             .map(|t| {
                 let s = store.clone();
                 std::thread::spawn(move || {
                     for i in 0..200 {
-                        s.record("info", "gateway", "TICK", &format!("t{t}-i{i}-{}", "y".repeat(60)), None, &[]);
+                        s.record(
+                            "info",
+                            "gateway",
+                            "TICK",
+                            &format!("t{t}-i{i}-{}", "y".repeat(60)),
+                            None,
+                            &[],
+                        );
                     }
                 })
             })
@@ -675,16 +694,25 @@ mod tests {
         for f in &files {
             if let Ok(text) = fs::read_to_string(f) {
                 for line in text.lines() {
-                    assert!(serde_json::from_str::<serde_json::Value>(line).is_ok(), "日志行被并发写坏了：{line}");
+                    assert!(
+                        serde_json::from_str::<serde_json::Value>(line).is_ok(),
+                        "日志行被并发写坏了：{line}"
+                    );
                     lines += 1;
                 }
             }
         }
         assert!(lines > 0);
-        assert!(PathBuf::from(format!("{base}.1")).exists(), "这么多条应该已经轮转过");
+        assert!(
+            PathBuf::from(format!("{base}.1")).exists(),
+            "这么多条应该已经轮转过"
+        );
         store.clear().unwrap();
         for idx in 1..=3 {
-            assert!(!PathBuf::from(format!("{base}.{idx}")).exists(), "清空后不该还留着 .{idx}");
+            assert!(
+                !PathBuf::from(format!("{base}.{idx}")).exists(),
+                "清空后不该还留着 .{idx}"
+            );
         }
         assert_eq!(fs::read_to_string(&p).unwrap_or_default(), "");
         let _ = fs::remove_dir_all(p.parent().unwrap());

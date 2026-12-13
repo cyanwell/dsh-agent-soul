@@ -129,7 +129,10 @@ impl OneBotSegment {
 
     /// 补发队列仅允许轻量文本控制段（`text` / `at` / `reply`），禁止图片/语音等媒体入队。
     pub fn is_queueable_text_segment(&self) -> bool {
-        matches!(self, Self::Text { .. } | Self::At { .. } | Self::Reply { .. })
+        matches!(
+            self,
+            Self::Text { .. } | Self::At { .. } | Self::Reply { .. }
+        )
     }
 }
 
@@ -420,15 +423,12 @@ impl OneBotClient {
         };
 
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| {
-                OneBotError::Uncertain(redact_secrets(
-                    &e.to_string(),
-                    &[&self.http_token, &self.ws_token],
-                ))
-            })?;
+        let text = resp.text().await.map_err(|e| {
+            OneBotError::Uncertain(redact_secrets(
+                &e.to_string(),
+                &[&self.http_token, &self.ws_token],
+            ))
+        })?;
 
         if status == 401 || status == 403 {
             return Err(OneBotError::AuthFailed {
@@ -452,17 +452,17 @@ impl OneBotClient {
         let body: Value =
             serde_json::from_str(&text).map_err(|e| OneBotError::Decode(e.to_string()))?;
         let retcode = body.get("retcode").and_then(Value::as_i64).unwrap_or(0);
-        let status_str = body
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("ok");
+        let status_str = body.get("status").and_then(Value::as_str).unwrap_or("ok");
         if retcode == 1403 {
             return Err(OneBotError::AuthFailed {
                 status: 403,
                 message: "OneBot retcode=1403".into(),
             });
         }
-        if retcode != 0 && !status_str.eq_ignore_ascii_case("ok") && !status_str.eq_ignore_ascii_case("async") {
+        if retcode != 0
+            && !status_str.eq_ignore_ascii_case("ok")
+            && !status_str.eq_ignore_ascii_case("async")
+        {
             let wording = body
                 .get("wording")
                 .or_else(|| body.get("message"))
@@ -693,7 +693,9 @@ impl LocalOutboxQueue {
         if segments.iter().any(|s| !s.is_queueable_text_segment()) {
             return Err("媒体消息不放进补发队列".to_string());
         }
-        let serialized_len = serde_json::to_string(&params).map(|s| s.len()).unwrap_or(usize::MAX);
+        let serialized_len = serde_json::to_string(&params)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX);
         if serialized_len > self.max_bytes {
             return Err("消息太大，不放进补发队列".to_string());
         }
@@ -981,14 +983,16 @@ pub async fn probe_qq_gateway(
             (
                 GatewayProbeStatus::GatewayOffline,
                 Some("snowluma_hook_pending".to_string()),
-                "检测到 SnowLuma WebUI 在线，但 OneBot HTTP/WS 端口尚未就绪，请检查 QQ Hook 注入。".to_string(),
+                "检测到 SnowLuma WebUI 在线，但 OneBot HTTP/WS 端口尚未就绪，请检查 QQ Hook 注入。"
+                    .to_string(),
                 "check_snowluma_hook".to_string(),
             )
         } else {
             (
                 GatewayProbeStatus::GatewayOffline,
                 Some("http_offline".to_string()),
-                "未检测到运行中的 OneBot / SnowLuma HTTP 网关，请先启动网关并开启 HTTP 与正向 WS。".to_string(),
+                "未检测到运行中的 OneBot / SnowLuma HTTP 网关，请先启动网关并开启 HTTP 与正向 WS。"
+                    .to_string(),
                 "start_gateway".to_string(),
             )
         }
@@ -1019,7 +1023,11 @@ pub async fn probe_qq_gateway(
             None,
             format!(
                 "QQ 网关已完全就绪（账号 {}，HTTP 与正向 WS 双通）。",
-                if nickname.is_empty() { &user_id } else { &nickname }
+                if nickname.is_empty() {
+                    &user_id
+                } else {
+                    &nickname
+                }
             ),
             "ready".to_string(),
         )
@@ -1057,16 +1065,26 @@ pub fn inspect_onebot_config_file(path: &Path) -> Option<OneBotConfigSummary> {
     let http_first = nets
         .get("httpServers")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find(|x| x.get("enable").and_then(Value::as_bool) != Some(false)).or_else(|| arr.first()));
+        .and_then(|arr| {
+            arr.iter()
+                .find(|x| x.get("enable").and_then(Value::as_bool) != Some(false))
+                .or_else(|| arr.first())
+        });
     let ws_first = nets
         .get("wsServers")
         .or_else(|| nets.get("websocketServers"))
         .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find(|x| x.get("enable").and_then(Value::as_bool) != Some(false)).or_else(|| arr.first()));
+        .and_then(|arr| {
+            arr.iter()
+                .find(|x| x.get("enable").and_then(Value::as_bool) != Some(false))
+                .or_else(|| arr.first())
+        });
 
     let norm_host = |h: Option<&str>| -> String {
         match h.map(str::trim) {
-            None | Some("") | Some("0.0.0.0") | Some("::") | Some("[::]") => "127.0.0.1".to_string(),
+            None | Some("") | Some("0.0.0.0") | Some("::") | Some("[::]") => {
+                "127.0.0.1".to_string()
+            }
             Some(v) => v.to_string(),
         }
     };
@@ -1092,9 +1110,12 @@ pub fn inspect_onebot_config_file(path: &Path) -> Option<OneBotConfigSummary> {
         .into_iter()
         .flatten()
         .any(|obj| {
-            ["accessToken", "token", "access_token"]
-                .iter()
-                .any(|k| obj.get(*k).and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false))
+            ["accessToken", "token", "access_token"].iter().any(|k| {
+                obj.get(*k)
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            })
         });
 
     Some(OneBotConfigSummary {

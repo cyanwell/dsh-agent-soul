@@ -3165,9 +3165,16 @@ export function evaluateCragGate({
 
   // Only a Cross-Encoder probability can release the OOV lock.
   const strongSymbol = intent.hasExactSymbols && exactSymbolCoverage >= 0.99
-    && (intent.strongSymbols ?? intent.exactSymbols ?? []).some(sym => !isBareNumericTerm(sym));
+    && (intent.strongSymbols ?? intent.exactSymbols ?? []).some((sym) =>
+      !isBareNumericTerm(sym) && (/[0-9._:/\\-]/u.test(sym) || /^[A-Z]{3,}$/u.test(sym)
+        || ((String(sym).match(/[A-Z]/gu) || []).length >= 3 && /[a-z]/u.test(sym)))
+      && String(top1.text || top1.snippet || '').toLowerCase().includes(String(sym).toLowerCase()));
+  // Only the retrieved, verified bridge evidence can release this lock. A quote
+  // in user text alone is insufficient.
+  const verifiedQuotedBridge = top1BridgeHit && /["“”‘’「」『』]/u.test(String(query || ''));
   locks.oovLock = domainTerms.length >= 2 && top3DomainBestCov < 0.35 && top3DomainMinMissing >= 2
-    && !(rerankProb >= 0.85 && !isHopfieldWithoutVector(top1));
+    && !(rerankProb >= 0.85 && !isHopfieldWithoutVector(top1))
+    && !strongSymbol && !verifiedQuotedBridge;
   locks.rerankLock = !strongSymbol && verifiedRerank && Number.isFinite(rerankScore) && rerankScore < 0.10;
   locks.geometryZLock = soft && !strongSymbol && (locks.topZScore ?? -Infinity) < th.abstainZMin
     && (onlyGenericHits || weightedLexicalCoverage < th.minLexicalForKeep)

@@ -121,7 +121,7 @@ export async function runPublicBenchmark({ suite, datasetPath, writeTier, runner
 }
 
 const HELP = `Usage: node tools/bench-public-runner.mjs --suite=hive-memory-bench|LoCoMo|LongMemEval_S
-  --dataset=<downloaded dataset file> --runner=<published runner adapter.mjs>
+  --dataset=<dataset file> [--runner=<published runner adapter.mjs>]
   --write-tier=local_zero_llm|cloud_light_extract [--seed=42] [--json-out=<file>]
 
 The public suites and their scoring code are distributed separately. Select an adapter
@@ -149,6 +149,7 @@ export async function publicRunnerCli(args, { stdout = process.stdout } = {}) {
     if (!value || value.startsWith('--')) throw new Error(`Missing value for --${match[1]}`);
     options[key] = key === 'seed' ? Number(value) : value;
   }
+  if (options.suite === 'hive-memory-bench' && !options.runnerPath) options.runnerPath = path.resolve('tools/runners/hive-memory-bench.local.mjs');
   const report = await runPublicBenchmark(options);
   const json = JSON.stringify(report, null, 2) + '\n';
   if (options.jsonOut) fs.writeFileSync(options.jsonOut, json, 'utf8');

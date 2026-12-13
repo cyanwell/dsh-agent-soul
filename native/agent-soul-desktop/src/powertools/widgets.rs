@@ -104,29 +104,14 @@ pub fn card_frame(_t: &OnyxTokens) -> Frame {
 }
 
 /// 七曜 `soul_gfx` SDF 卡片容器（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
-pub fn pt_sdf_card(
-    ui: &mut Ui,
-    accent: Option<Color32>,
-    add_contents: impl FnOnce(&mut Ui),
-) {
+pub fn pt_sdf_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE.inner_margin(Margin::ZERO).show(ui, |ui| {
         add_contents(ui);
     });
-    let fill = palette::with_alpha(
-        tp.surface_1,
-        if tp.is_light { 246 } else { 216 },
-    );
-    let mut st = SdfSurfaceStyle::from_theme(
-        &tp,
-        None,
-        Some(fill),
-        accent,
-        None,
-        false,
-        None,
-    );
+    let fill = palette::with_alpha(tp.surface_1, if tp.is_light { 246 } else { 216 });
+    let mut st = SdfSurfaceStyle::from_theme(&tp, None, Some(fill), accent, None, false, None);
     st.shadow_blur = if tp.is_light { 5.0 } else { 9.0 };
     st.blur_layer = BlurSourceLayer::None;
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
@@ -211,12 +196,8 @@ pub fn icon_button_at(
     tooltip: &str,
 ) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
-    let hov = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("pt_icon_hov"),
-        resp.hovered(),
-        0.14,
-    );
+    let hov =
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("pt_icon_hov"), resp.hovered(), 0.14);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -266,12 +247,8 @@ pub fn tool_button(
     tooltip: &str,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-    let hov = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        resp.id.with("pt_tool_hov"),
-        resp.hovered(),
-        0.12,
-    );
+    let hov =
+        crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("pt_tool_hov"), resp.hovered(), 0.12);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -355,7 +332,13 @@ pub fn primary_button(ui: &mut Ui, _t: &OnyxTokens, label: &str, enabled: bool) 
     };
     let mut st = SdfSurfaceStyle::from_theme(
         &tp,
-        Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 5.0 } else { 8.0 }),
+        Some(if tp.use_chamfer {
+            0.0
+        } else if tp.is_light {
+            5.0
+        } else {
+            8.0
+        }),
         Some(opacity(fill, op)),
         Some(tp.accent_primary),
         None,
@@ -427,7 +410,11 @@ pub fn paint_tag(
         TagStyle::Danger => (
             alpha(tp.semantic_err, if tp.is_light { 0.12 } else { 0.16 }),
             None,
-            if tp.is_light { tp.semantic_err } else { t.error_text() },
+            if tp.is_light {
+                tp.semantic_err
+            } else {
+                t.error_text()
+            },
         ),
     };
     painter.rect_filled(rect, cr, fill);
@@ -456,8 +443,20 @@ pub fn pill_tabs(
     let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total.ceil(), 30.0), Sense::hover());
     let p = ui.painter().clone();
-    let outer_r = if tp.use_chamfer { 3u8 } else if tp.is_light { 5u8 } else { 15u8 };
-    let inner_r = if tp.use_chamfer { 2u8 } else if tp.is_light { 4u8 } else { 12u8 };
+    let outer_r = if tp.use_chamfer {
+        3u8
+    } else if tp.is_light {
+        5u8
+    } else {
+        15u8
+    };
+    let inner_r = if tp.use_chamfer {
+        2u8
+    } else if tp.is_light {
+        4u8
+    } else {
+        12u8
+    };
     p.rect_filled(
         rect,
         CornerRadius::same(outer_r),
@@ -485,7 +484,11 @@ pub fn pill_tabs(
             p.rect_filled(
                 r,
                 CornerRadius::same(inner_r),
-                if tp.is_light { tp.surface_1 } else { tp.surface_3 },
+                if tp.is_light {
+                    tp.surface_1
+                } else {
+                    tp.surface_3
+                },
             );
             if tp.is_light {
                 p.rect_stroke(
@@ -502,7 +505,11 @@ pub fn pill_tabs(
         let col = if off {
             opacity(tp.text_muted, 0.5)
         } else if active {
-            if tp.is_light { tp.accent_primary } else { tp.text_primary }
+            if tp.is_light {
+                tp.accent_primary
+            } else {
+                tp.text_primary
+            }
         } else {
             tp.text_secondary
         };
@@ -531,8 +538,20 @@ pub fn segmented(
     let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total.ceil(), 30.0), Sense::hover());
     let p = ui.painter().clone();
-    let outer_r = if tp.use_chamfer { 3u8 } else if tp.is_light { 5u8 } else { 8u8 };
-    let inner_r = if tp.use_chamfer { 2u8 } else if tp.is_light { 4u8 } else { 6u8 };
+    let outer_r = if tp.use_chamfer {
+        3u8
+    } else if tp.is_light {
+        5u8
+    } else {
+        8u8
+    };
+    let inner_r = if tp.use_chamfer {
+        2u8
+    } else if tp.is_light {
+        4u8
+    } else {
+        6u8
+    };
     p.rect_filled(rect, CornerRadius::same(outer_r), t.segmented_track());
     p.rect_stroke(
         rect,
@@ -570,7 +589,11 @@ pub fn segmented(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let col = if active {
-            if tp.is_light { tp.accent_primary } else { tp.text_primary }
+            if tp.is_light {
+                tp.accent_primary
+            } else {
+                tp.text_primary
+            }
         } else if resp.hovered() {
             tp.text_primary
         } else {
@@ -606,12 +629,8 @@ pub fn onyx_select(
         .clamp(min_w, max_w.max(min_w));
     let (rect, resp) = ui.allocate_exact_size(vec2(w.ceil(), 34.0), Sense::click());
     let open = ui.memory(|m| m.is_popup_open(popup_id));
-    let hov = crate::ui_motion::animate_bool(
-        ui.ctx(),
-        id.with("hov"),
-        resp.hovered() || open,
-        0.12,
-    );
+    let hov =
+        crate::ui_motion::animate_bool(ui.ctx(), id.with("hov"), resp.hovered() || open, 0.12);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }

@@ -61,6 +61,8 @@ export const DEV_ACCOUNT_WRITE_ROUTES = Object.freeze({
   'POST /api/dev-account/device/start': '发起 RFC 8628 设备码授权流程',
   'POST /api/dev-account/device/poll': '轮询设备码授权状态并原子换取会话',
   'POST /api/dev-account/device/cancel': '取消当前设备码授权流程',
+  'POST /api/dev-account/email/activate': '请求邮箱发送官网激活链接，不接收密码',
+  'POST /api/dev-account/highest-debug-mode': '受开发者权限门控切换最高级调试模式',
   'POST /api/dev-account/logout': '登出开发者账号并清理本地 SecretStore',
   'POST /api/dev-account/developer-mode': '切换本机开发者模式状态',
   'POST /api/dev-account/submissions/preflight': '执行本地隐私预检并生成规范化 Manifest',
@@ -73,8 +75,10 @@ const DEV_ACCOUNT_PATH_SET = new Set([
   '/api/dev-account/device/start',
   '/api/dev-account/device/poll',
   '/api/dev-account/device/cancel',
+  '/api/dev-account/email/activate',
   '/api/dev-account/logout',
   '/api/dev-account/developer-mode',
+  '/api/dev-account/highest-debug-mode',
   '/api/dev-account/submissions/preflight',
   '/api/dev-account/submissions',
 ]);
@@ -318,6 +322,9 @@ function buildDefaultCloudClient({ cloudBaseUrl, fetchImpl }) {
         body: { ...payload, idempotencyKey },
       });
     },
+    async createHubPost({ accessToken, payload }) {
+      return requestJson('POST', '/api/hub/posts', { accessToken, body: payload });
+    },
     async uploadArtifact({ uploadUrl, contentBuffer, contentType = 'application/octet-stream' }) {
       if (typeof doFetch !== 'function') {
         const err = new Error('当前运行环境未提供 fetch 实现');
@@ -354,6 +361,7 @@ export function createDevAccountService(opts = {}) {
   const localPrivacyRules = opts.localPrivacyRules || loadLocalPrivacyRules();
 
   let developerModeEnabled = Boolean(opts.initialDeveloperMode);
+  let highestDebugEnabled = false;
   let flowState = DEVICE_FLOW_STATES.IDLE;
   let lastErrorCode = null;
   let lastErrorMessage = null;
@@ -794,6 +802,8 @@ export function createDevAccountService(opts = {}) {
       state: DEVICE_FLOW_STATES.AUTHORIZED,
       user,
       developerModeEnabled,
+      highestDebugEnabled,
+      debugPermission: SUBMITTABLE_ROLES.has(String(user?.role || '').toLowerCase()),
     };
   }
 
@@ -815,6 +825,8 @@ export function createDevAccountService(opts = {}) {
       authenticated: hasSession && flowState !== DEVICE_FLOW_STATES.REVOKED,
       state: flowState,
       developerModeEnabled,
+      highestDebugEnabled,
+      debugPermission: hasSession && SUBMITTABLE_ROLES.has(String(session.user?.role || '').toLowerCase()),
       secretStoreBackend: secretStore.backend || 'injected-vault',
       cloudBaseUrl,
       user: hasSession ? sanitizeUserView(session.user) : null,
@@ -907,6 +919,26 @@ export function createDevAccountService(opts = {}) {
     }
   }
 
+  async function postHubMessage(input = {}) {
+    const body = String(input.body || '').trim();
+    if (!body || body.length > 8192) return { ok: false, status: 400, code: 'INVALID_MESSAGE' };
+    const ensured = await ensureFreshAccessToken();
+    if (!ensured.ok) return { ok: false, status: ensured.status, code: ensured.code || 'AUTH_REQUIRED' };
+    if (!SUBMITTABLE_ROLES.has(String(ensured.session?.user?.role || '').toLowerCase())) {
+      return { ok: false, status: 403, code: 'DEVELOPER_PERMISSION_REQUIRED' };
+    }
+    try {
+      const response = await cloud.createHubPost({
+        accessToken: ensured.session.accessToken,
+        payload: { body, topic: 'general' },
+      });
+      if (!response.ok) return { ok: false, status: response.status || 503, code: response.data?.code || 'HUB_POST_FAILED' };
+      return { ok: true, ...response.data };
+    } catch {
+      return { ok: false, status: 503, code: 'OFFLINE' };
+    }
+  }
+
   async function logout() {
     const session = await readSessionRecord();
     if (session && (session.refreshToken || session.accessToken)) {
@@ -921,6 +953,7 @@ export function createDevAccountService(opts = {}) {
     }
     await clearSessionRecord();
     clearActiveFlow(DEVICE_FLOW_STATES.IDLE);
+    highestDebugEnabled = false;
     preflightCache.clear();
     lastErrorCode = null;
     lastErrorMessage = null;
@@ -931,12 +964,37 @@ export function createDevAccountService(opts = {}) {
     };
   }
 
-  function setDeveloperMode(enabled) {
+  async function setDeveloperMode(enabled) {
     if (typeof enabled !== 'boolean') {
       return { ok: false, status: 400, error: 'enabled 必须是布尔值' };
     }
+    const session = await readSessionRecord();
+    if (enabled && (!session?.accessToken || !SUBMITTABLE_ROLES.has(String(session.user?.role || '').toLowerCase()))) {
+      return { ok: false, status: 403, code: 'DEVELOPER_PERMISSION_REQUIRED', error: '需要已认证的开发者账户才能启用本机开发者模式' };
+    }
     developerModeEnabled = enabled;
-    return { ok: true, developerModeEnabled };
+    if (!enabled) highestDebugEnabled = false;
+    return { ok: true, developerModeEnabled, highestDebugEnabled };
+  }
+
+  async function setHighestDebugMode(enabled) {
+    if (typeof enabled !== 'boolean') return { ok: false, status: 400, error: 'enabled 必须是布尔值' };
+    const session = await readSessionRecord();
+    if (enabled && (!developerModeEnabled || !session?.accessToken || !SUBMITTABLE_ROLES.has(String(session.user?.role || '').toLowerCase()))) {
+      return { ok: false, status: 403, code: 'DEBUG_PERMISSION_REQUIRED', error: '需要开发者登录并启用本机开发者模式' };
+    }
+    highestDebugEnabled = enabled;
+    return { ok: true, highestDebugEnabled };
+  }
+
+  async function startEmailActivation(body = {}) {
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!/^[^\s@]{1,100}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,}$/.test(email)) return { ok: false, status: 400, code: 'INVALID_EMAIL', error: '请输入有效邮箱地址' };
+    if (typeof opts.startEmailActivation !== 'function') return { ok: false, status: 503, code: 'EMAIL_ACTIVATION_UNAVAILABLE', error: '官网邮箱激活服务尚不可用' };
+    try {
+      await opts.startEmailActivation({ email });
+      return { ok: true, state: 'activation_pending', message: '请通过邮箱中的官网激活链接继续登录' };
+    } catch { return { ok: false, status: 503, code: 'OFFLINE', error: '无法连接官网，请稍后重试' }; }
   }
 
   function preflightSubmission(body = {}) {
@@ -1355,11 +1413,14 @@ export function createDevAccountService(opts = {}) {
   return {
     getStatus,
     getMe,
+    postHubMessage,
     startDeviceFlow,
     pollDeviceFlow,
     cancelDeviceFlow,
     logout,
     setDeveloperMode,
+    setHighestDebugMode,
+    startEmailActivation,
     preflightSubmission,
     submitArtifact,
     listSubmissions,
@@ -1376,6 +1437,7 @@ function resolveService(deps) {
       cloudClient: deps && deps.cloudClient,
       cloudBaseUrl: deps && deps.cloudBaseUrl,
       fetchImpl: deps && deps.fetchImpl,
+      startEmailActivation: deps && deps.startEmailActivation,
       nowFn: deps && deps.nowFn,
     });
   }
@@ -1450,6 +1512,13 @@ export async function handleDevAccountApi(req, res, urlOrPathname, deps = {}) {
       return true;
     }
 
+    if (pathname === '/api/dev-account/email/activate') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
+      const out = await svc.startEmailActivation(body);
+      sendJson(res, out.ok ? 200 : (out.status || 400), out);
+      return true;
+    }
+
     if (pathname === '/api/dev-account/device/poll') {
       if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
       const out = await svc.pollDeviceFlow(body);
@@ -1473,7 +1542,14 @@ export async function handleDevAccountApi(req, res, urlOrPathname, deps = {}) {
 
     if (pathname === '/api/dev-account/developer-mode') {
       if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
-      const out = svc.setDeveloperMode(body.enabled);
+      const out = await svc.setDeveloperMode(body.enabled);
+      sendJson(res, out.ok ? 200 : (out.status || 400), out);
+      return true;
+    }
+
+    if (pathname === '/api/dev-account/highest-debug-mode') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
+      const out = await svc.setHighestDebugMode(body.enabled);
       sendJson(res, out.ok ? 200 : (out.status || 400), out);
       return true;
     }

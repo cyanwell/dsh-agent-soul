@@ -419,33 +419,33 @@ pub fn diagnose_session_file(frames_path: &Path) -> Result<DiagnoseReport, Strin
         }
     }
 
-    let door = |f: &LightFrame| -> Option<String> {
-        f.meta_seq.map(|n| format!("log:{}#seq={}", sid, n))
-    };
+    let door =
+        |f: &LightFrame| -> Option<String> { f.meta_seq.map(|n| format!("log:{}#seq={}", sid, n)) };
     let mut candidates: Vec<Candidate> = Vec::new();
 
     // ① 绕圈
     {
         let mut run: Vec<&LightFrame> = Vec::new();
         let mut last_fp: Option<&str> = None;
-        let flush = |run: &mut Vec<&LightFrame>, last_fp: Option<&str>, out: &mut Vec<Candidate>| {
-            if run.len() >= 3 {
-                if let (Some(&first), Some(&last)) = (run.first(), run.last()) {
-                    let doors = [door(first), door(last)].into_iter().flatten().collect();
-                    out.push(Candidate {
-                        kind: "spin".to_string(),
-                        from: first.seq,
-                        to: last.seq,
-                        door: doors,
-                        count: run.len(),
-                        why: format!("同一调用连续失败 {} 次，中间没换办法", run.len()),
-                        sample: last_fp.map(|s| s.chars().take(100).collect()),
-                        alive: None,
-                    });
+        let flush =
+            |run: &mut Vec<&LightFrame>, last_fp: Option<&str>, out: &mut Vec<Candidate>| {
+                if run.len() >= 3 {
+                    if let (Some(&first), Some(&last)) = (run.first(), run.last()) {
+                        let doors = [door(first), door(last)].into_iter().flatten().collect();
+                        out.push(Candidate {
+                            kind: "spin".to_string(),
+                            from: first.seq,
+                            to: last.seq,
+                            door: doors,
+                            count: run.len(),
+                            why: format!("同一调用连续失败 {} 次，中间没换办法", run.len()),
+                            sample: last_fp.map(|s| s.chars().take(100).collect()),
+                            alive: None,
+                        });
+                    }
                 }
-            }
-            run.clear();
-        };
+                run.clear();
+            };
         for f in &frames {
             if f.kind != "tool_call" {
                 continue;
@@ -544,7 +544,11 @@ pub fn diagnose_session_file(frames_path: &Path) -> Result<DiagnoseReport, Strin
                         to: last.seq,
                         door: doors,
                         count: arr.len(),
-                        why: format!("同一段文字出现 {} 次（各 {} 字）", arr.len(), first.repeat_len),
+                        why: format!(
+                            "同一段文字出现 {} 次（各 {} 字）",
+                            arr.len(),
+                            first.repeat_len
+                        ),
                         sample: Some(fp.chars().take(90).collect()),
                         alive: None,
                     });
@@ -605,7 +609,9 @@ pub fn diagnose_session_file(frames_path: &Path) -> Result<DiagnoseReport, Strin
                 gap_min.unwrap_or(0)
             )
         } else {
-            let hrs = gap_min.map(|g| (g as f64 / 60.0).round() as i64).unwrap_or(0);
+            let hrs = gap_min
+                .map(|g| (g as f64 / 60.0).round() as i64)
+                .unwrap_or(0);
             format!(
                 "{} 帧被重复写入，但**已经止血**（最后一条重复在 {} 小时前；最大重复 seq {} / 全局 {}）—— 历史，本库只追加，清不掉也不该清",
                 dup_count, hrs, max_dup, max_seq
@@ -657,7 +663,10 @@ mod tests {
 
     #[test]
     fn test_text_fingerprint_streaming_matches_normalized_semantics() {
-        assert_eq!(text_fingerprint("  hello   world\n\tfoo "), "hello world foo#15");
+        assert_eq!(
+            text_fingerprint("  hello   world\n\tfoo "),
+            "hello world foo#15"
+        );
         assert_eq!(text_fingerprint("   "), "#0");
         let long = "a ".repeat(300);
         let fp = text_fingerprint(&long);

@@ -63,11 +63,7 @@ impl SoulRigStageActor {
     }
 
     /// 从内存 `SoulRigDocument` 直接创建 `SoulRigStageActor`（供工坊热同步与离线单元测试使用）。
-    pub fn from_document(
-        doc: SoulRigDocument,
-        model_id: impl Into<String>,
-        has_gl: bool,
-    ) -> Self {
+    pub fn from_document(doc: SoulRigDocument, model_id: impl Into<String>, has_gl: bool) -> Self {
         let id_str = model_id.into();
         let name = if doc.name.trim().is_empty() {
             id_str.clone()

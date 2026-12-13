@@ -7,9 +7,7 @@
 //! - `POST /api/team/instances/:kind/:id/steer`：卡内行内 Steer 纠偏（支持单成员或全员广播）；
 //! - `POST /api/team/instances/:kind/:id/kill`：二次确认安全终止团队或指定分身。
 
-use super::{
-    render_empty_glass_notice, render_kpi_glass_tile, truncate_chars, PanelsState,
-};
+use super::{render_empty_glass_notice, render_kpi_glass_tile, truncate_chars, PanelsState};
 use crate::api::ApiHub;
 use crate::models::{TeamInstanceItem, TeamWorkerInfo};
 use crate::theme::{active_palette, palette, type_scale};
@@ -171,7 +169,14 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         block_card(ui, &tp, Some(tp.semantic_err), |ui| {
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                paint_icon(ui.painter(), ir.center(), 14.0, IconKind::Error, tp.semantic_err, elapsed);
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    14.0,
+                    IconKind::Error,
+                    tp.semantic_err,
+                    elapsed,
+                );
                 ui.label(
                     RichText::new(format!("团队总控接口反馈: {err}"))
                         .size(type_scale::CAPTION)
@@ -183,19 +188,26 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
     }
 
     // 2. 顶部 KPI 矩阵
-    let (total_teams, active_teams, working_workers, total_workers, open_attentions, swarm_cnt, comm_cnt) =
-        match &state.team_overview {
-            Some(ov) => (
-                ov.summary.total_instances,
-                ov.summary.active_instances,
-                ov.summary.working_members,
-                ov.summary.online_members.max(ov.summary.working_members),
-                ov.summary.open_attentions.max(ov.open_attentions.len()),
-                ov.summary.swarm_count,
-                ov.summary.committee_count,
-            ),
-            None => (state.team_instances.len(), 0, 0, 0, 0, 0, 0),
-        };
+    let (
+        total_teams,
+        active_teams,
+        working_workers,
+        total_workers,
+        open_attentions,
+        swarm_cnt,
+        comm_cnt,
+    ) = match &state.team_overview {
+        Some(ov) => (
+            ov.summary.total_instances,
+            ov.summary.active_instances,
+            ov.summary.working_members,
+            ov.summary.online_members.max(ov.summary.working_members),
+            ov.summary.open_attentions.max(ov.open_attentions.len()),
+            ov.summary.swarm_count,
+            ov.summary.committee_count,
+        ),
+        None => (state.team_instances.len(), 0, 0, 0, 0, 0, 0),
+    };
 
     ui.columns(4, |cols| {
         render_kpi_glass_tile(
@@ -261,7 +273,11 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         if !ov.active_dag_waves.is_empty() {
             block_card(ui, &tp, Some(tp.accent_secondary), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(bold_text("DAG 活跃波次总览", type_scale::CAPTION, tp.text_primary));
+                    ui.label(bold_text(
+                        "DAG 活跃波次总览",
+                        type_scale::CAPTION,
+                        tp.text_primary,
+                    ));
                     ui.add_space(8.0);
                     for wave in &ov.active_dag_waves {
                         let col = if wave.blocked > 0 {
@@ -622,8 +638,11 @@ fn render_worker_bento_card(
                 let (dr, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
                 if is_running {
                     let p = 0.5 + 0.5 * (elapsed * 4.2).sin();
-                    ui.painter()
-                        .circle_filled(dr.center(), 4.8 + p * 1.6, palette::with_alpha(col, 68));
+                    ui.painter().circle_filled(
+                        dr.center(),
+                        4.8 + p * 1.6,
+                        palette::with_alpha(col, 68),
+                    );
                 }
                 ui.painter().circle_filled(dr.center(), 3.0, col);
                 let title = if w.role.trim().is_empty() {
@@ -631,7 +650,11 @@ fn render_worker_bento_card(
                 } else {
                     w.role.as_str()
                 };
-                ui.label(bold_text(truncate_chars(title, 18), type_scale::CAPTION, tp.text_primary));
+                ui.label(bold_text(
+                    truncate_chars(title, 18),
+                    type_scale::CAPTION,
+                    tp.text_primary,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     semantic_badge(ui, &tp, status_label_zh(&w.status), col);
                 });
@@ -690,12 +713,7 @@ fn render_worker_bento_card(
     }
 }
 
-fn render_team_detail_column(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut PanelsState,
-    elapsed: f32,
-) {
+fn render_team_detail_column(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
     let Some((sel_kind, sel_id)) = state.team_selected.clone() else {
         render_empty_glass_notice(
@@ -764,15 +782,8 @@ fn render_team_detail_column(
                         api.kill_team_instance(sel_kind.clone(), sel_id.clone(), target, kill_all);
                         state.team_kill_confirm = None;
                     }
-                    if action_pill_button(
-                        ui,
-                        None,
-                        "取消",
-                        tp.text_secondary,
-                        false,
-                        elapsed,
-                    )
-                    .clicked()
+                    if action_pill_button(ui, None, "取消", tp.text_secondary, false, elapsed)
+                        .clicked()
                     {
                         state.team_kill_confirm = None;
                     }
@@ -825,7 +836,11 @@ fn render_team_detail_column(
             if action_pill_button(
                 ui,
                 Some(IconKind::Sparkles),
-                if state.team_action_busy { "发送中..." } else { "发送 Steer" },
+                if state.team_action_busy {
+                    "发送中..."
+                } else {
+                    "发送 Steer"
+                },
                 tp.accent_primary,
                 true,
                 elapsed,
@@ -863,7 +878,11 @@ fn render_team_detail_column(
                 // DAG 阶段与状态机节点条
                 if let Some(phase) = detail.phase.as_deref().filter(|s| !s.trim().is_empty()) {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(bold_text("当前状态机阶段:", type_scale::MICRO, tp.text_secondary));
+                        ui.label(bold_text(
+                            "当前状态机阶段:",
+                            type_scale::MICRO,
+                            tp.text_secondary,
+                        ));
                         semantic_badge(ui, &tp, phase, status_accent(phase));
                     });
                     ui.add_space(6.0);
@@ -897,7 +916,11 @@ fn render_team_detail_column(
                             ));
                             semantic_badge(ui, &tp, status_label_zh(&node.status), nc);
                             if !node.owner_member.is_empty() {
-                                ui.label(mono_meta(&node.owner_member, type_scale::MICRO, tp.text_muted));
+                                ui.label(mono_meta(
+                                    &node.owner_member,
+                                    type_scale::MICRO,
+                                    tp.text_muted,
+                                ));
                             }
                         });
                     }
@@ -905,11 +928,12 @@ fn render_team_detail_column(
                 }
 
                 // 实时公告板与日志流
-                let combined_logs: Vec<&crate::models::TeamLogEntry> = if !detail.recent_logs.is_empty() {
-                    detail.recent_logs.iter().collect()
-                } else {
-                    detail.board.iter().collect()
-                };
+                let combined_logs: Vec<&crate::models::TeamLogEntry> =
+                    if !detail.recent_logs.is_empty() {
+                        detail.recent_logs.iter().collect()
+                    } else {
+                        detail.board.iter().collect()
+                    };
                 ui.label(bold_text(
                     format!("实时消息板与日志流 ({})", combined_logs.len()),
                     type_scale::CAPTION,
@@ -946,11 +970,7 @@ fn render_team_detail_column(
                             } else {
                                 entry.source.as_str()
                             });
-                        let ts_str = entry
-                            .at
-                            .as_deref()
-                            .or(entry.time.as_deref())
-                            .unwrap_or("");
+                        let ts_str = entry.at.as_deref().or(entry.time.as_deref()).unwrap_or("");
                         Frame::NONE
                             .fill(palette::with_alpha(tp.surface_2, 185))
                             .corner_radius(CornerRadius::same(7))

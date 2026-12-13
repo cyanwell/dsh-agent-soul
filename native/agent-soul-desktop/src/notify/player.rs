@@ -105,9 +105,7 @@ impl PlaybackBackend {
     pub fn play(&self, wav: Vec<u8>) -> Result<(), String> {
         match self {
             Self::System => system_play(wav),
-            Self::Capture(tx) => tx
-                .send(wav)
-                .map_err(|_| "测试播放通道已关闭".to_string()),
+            Self::Capture(tx) => tx.send(wav).map_err(|_| "测试播放通道已关闭".to_string()),
         }
     }
 

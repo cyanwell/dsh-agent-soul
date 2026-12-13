@@ -55,8 +55,12 @@ pub(crate) fn phase_label_zh(phase: &str) -> &'static str {
 pub(crate) fn phase_accent(phase: &str) -> Color32 {
     match phase {
         "DONE" | "CLOSED" | "DECIDED" => crate::theme::active_palette().semantic_ok,
-        "EXECUTING" | "DELIBERATING" | "DISCUSSING" | "FINAL_VOTING" => crate::theme::active_palette().semantic_info,
-        "AWAITING_USER" | "AUDITING" | "ACCEPTANCE" | "DAG_READY" => crate::theme::active_palette().semantic_warn,
+        "EXECUTING" | "DELIBERATING" | "DISCUSSING" | "FINAL_VOTING" => {
+            crate::theme::active_palette().semantic_info
+        }
+        "AWAITING_USER" | "AUDITING" | "ACCEPTANCE" | "DAG_READY" => {
+            crate::theme::active_palette().semantic_warn
+        }
         "ESCALATED" => crate::theme::active_palette().semantic_err,
         _ => crate::theme::active_palette().accent_secondary,
     }
@@ -89,7 +93,11 @@ pub(crate) fn compute_state_machine_rects(canvas: Rect) -> Vec<(&'static str, Re
     let mut out = Vec::with_capacity(14);
     for (idx, st) in COMMITTEE_MAIN_STATES.iter().enumerate() {
         let row = idx / cols;
-        let col = if row == 0 { idx % cols } else { cols - 1 - (idx % cols) };
+        let col = if row == 0 {
+            idx % cols
+        } else {
+            cols - 1 - (idx % cols)
+        };
         let x = canvas.left() + pad_x + col as f32 * (cell_w + gap_x);
         let y = canvas.top() + pad_y + row as f32 * (cell_h + gap_y);
         out.push((*st, Rect::from_min_size(pos2(x, y), vec2(cell_w, cell_h))));
@@ -163,16 +171,26 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
     ui.add_space(10.0);
 
     if let Some(err) = state.committee_error.as_deref() {
-        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
-            ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
-                ui.label(
-                    RichText::new(format!("委员会接口异常: {err}"))
-                        .size(12.5)
-                        .color(crate::theme::active_palette().semantic_err),
-                );
-            });
-        });
+        themed_glass_card(
+            ui,
+            Some(crate::theme::active_palette().semantic_err),
+            |ui| {
+                ui.horizontal(|ui| {
+                    render_inline_icon(
+                        ui,
+                        IconKind::Error,
+                        14.0,
+                        crate::theme::active_palette().semantic_err,
+                        elapsed,
+                    );
+                    ui.label(
+                        RichText::new(format!("委员会接口异常: {err}"))
+                            .size(12.5)
+                            .color(crate::theme::active_palette().semantic_err),
+                    );
+                });
+            },
+        );
         ui.add_space(8.0);
     }
 
@@ -591,11 +609,7 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
     }
 }
 
-fn render_committee_state_machine_view(
-    ui: &mut Ui,
-    graph: &CommitteeGraphResponse,
-    elapsed: f32,
-) {
+fn render_committee_state_machine_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapsed: f32) {
     let tp = active_palette();
     ScrollArea::vertical()
         .id_salt("committee_sm_scroll")
@@ -624,15 +638,21 @@ fn render_committee_state_machine_view(
                                 crate::theme::active_palette().semantic_ok
                             },
                         );
-                        render_chip_badge(ui, &graph.committee.deliberation_mode, tp.accent_primary);
+                        render_chip_badge(
+                            ui,
+                            &graph.committee.deliberation_mode,
+                            tp.accent_primary,
+                        );
                     });
                 });
                 ui.add_space(8.0);
                 paint_state_machine_canvas(ui, graph, elapsed);
                 ui.add_space(8.0);
-                ui.label(
-                    crate::ui_kit::bold_text(&graph.committee.topic, 14.0, tp.text_primary),
-                );
+                ui.label(crate::ui_kit::bold_text(
+                    &graph.committee.topic,
+                    14.0,
+                    tp.text_primary,
+                ));
                 if !graph.committee.question.is_empty() {
                     ui.add_space(4.0);
                     ui.label(
@@ -650,10 +670,7 @@ fn render_committee_state_machine_view(
                     render_section_title(
                         ui,
                         IconKind::Layers,
-                        &format!(
-                            "状态流转轨迹 ({})",
-                            graph.state_machine.phase_history.len()
-                        ),
+                        &format!("状态流转轨迹 ({})", graph.state_machine.phase_history.len()),
                         tp.accent_secondary,
                         elapsed,
                     );
@@ -680,66 +697,68 @@ fn render_committee_state_machine_view(
                     }
                 });
 
-                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().accent_highlight), |ui| {
-                    render_section_title(
-                        ui,
-                        IconKind::Sparkles,
-                        "有限讨论与 Claim 注册表",
-                        crate::theme::active_palette().accent_highlight,
-                        elapsed,
-                    );
-                    ui.add_space(6.0);
-                    if let Some(disc) = &graph.discussion {
-                        ui.horizontal_wrapped(|ui| {
-                            render_chip_badge(
-                                ui,
-                                &format!("轮次 {}/{}", disc.active_round, disc.max_rounds),
-                                crate::theme::active_palette().semantic_info,
-                            );
-                            render_chip_badge(
-                                ui,
-                                &format!("Claims {}", disc.claims.len()),
-                                crate::theme::active_palette().accent_highlight,
-                            );
-                            if !disc.warnings.is_empty() {
+                themed_glass_card(
+                    &mut cols[1],
+                    Some(crate::theme::active_palette().accent_highlight),
+                    |ui| {
+                        render_section_title(
+                            ui,
+                            IconKind::Sparkles,
+                            "有限讨论与 Claim 注册表",
+                            crate::theme::active_palette().accent_highlight,
+                            elapsed,
+                        );
+                        ui.add_space(6.0);
+                        if let Some(disc) = &graph.discussion {
+                            ui.horizontal_wrapped(|ui| {
                                 render_chip_badge(
                                     ui,
-                                    &format!("告警 {}", disc.warnings.len()),
-                                    crate::theme::active_palette().semantic_warn,
+                                    &format!("轮次 {}/{}", disc.active_round, disc.max_rounds),
+                                    crate::theme::active_palette().semantic_info,
+                                );
+                                render_chip_badge(
+                                    ui,
+                                    &format!("Claims {}", disc.claims.len()),
+                                    crate::theme::active_palette().accent_highlight,
+                                );
+                                if !disc.warnings.is_empty() {
+                                    render_chip_badge(
+                                        ui,
+                                        &format!("告警 {}", disc.warnings.len()),
+                                        crate::theme::active_palette().semantic_warn,
+                                    );
+                                }
+                            });
+                            ui.add_space(6.0);
+                            for (idx, c) in disc.claims.iter().take(8).enumerate() {
+                                let status =
+                                    c.get("status").and_then(|v| v.as_str()).unwrap_or("open");
+                                let text = c
+                                    .get("text")
+                                    .or_else(|| c.get("statement"))
+                                    .or_else(|| c.get("claim"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("(claim)");
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}. [{}] {}",
+                                        idx + 1,
+                                        status,
+                                        truncate_chars(text, 78)
+                                    ))
+                                    .size(11.0)
+                                    .color(tp.text_primary),
                                 );
                             }
-                        });
-                        ui.add_space(6.0);
-                        for (idx, c) in disc.claims.iter().take(8).enumerate() {
-                            let status = c
-                                .get("status")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("open");
-                            let text = c
-                                .get("text")
-                                .or_else(|| c.get("statement"))
-                                .or_else(|| c.get("claim"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("(claim)");
+                        } else {
                             ui.label(
-                                RichText::new(format!(
-                                    "{}. [{}] {}",
-                                    idx + 1,
-                                    status,
-                                    truncate_chars(text, 78)
-                                ))
-                                .size(11.0)
-                                .color(tp.text_primary),
+                                RichText::new("本次审议未进入有限讨论阶段（或纯盲审直达定案）")
+                                    .size(11.0)
+                                    .color(tp.text_muted),
                             );
                         }
-                    } else {
-                        ui.label(
-                            RichText::new("本次审议未进入有限讨论阶段（或纯盲审直达定案）")
-                                .size(11.0)
-                                .color(tp.text_muted),
-                        );
-                    }
-                });
+                    },
+                );
             });
         });
 }
@@ -914,11 +933,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
         });
 }
 
-fn render_committee_swarm_audit_view(
-    ui: &mut Ui,
-    graph: &CommitteeGraphResponse,
-    elapsed: f32,
-) {
+fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapsed: f32) {
     let tp = active_palette();
     ScrollArea::vertical()
         .id_salt("committee_swarm_scroll")
@@ -926,117 +941,135 @@ fn render_committee_swarm_audit_view(
         .show(ui, |ui| {
             // 1. 0-Token 程序取证门与看门狗告警
             ui.columns(2, |cols| {
-                themed_glass_card(&mut cols[0], Some(crate::theme::active_palette().semantic_ok), |ui| {
-                    render_section_title(
-                        ui,
-                        IconKind::DualCoreShield,
-                        "0-Token 程序取证门",
-                        crate::theme::active_palette().semantic_ok,
-                        elapsed,
-                    );
-                    ui.add_space(6.0);
-                    if let Some(f) = &graph.forensic {
-                        let f_col = if f.passed {
-                            crate::theme::active_palette().semantic_ok
-                        } else {
-                            crate::theme::active_palette().semantic_err
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            status_beacon(
-                                ui,
-                                if f.passed { "取证通过" } else { "取证未过" },
-                                f_col,
-                                false,
-                                elapsed,
-                            );
-                            render_chip_badge(
-                                ui,
-                                &format!("改动 {} 文件", f.changed_files.len()),
-                                tp.accent_secondary,
-                            );
-                            render_chip_badge(
-                                ui,
-                                &format!("越界 {}", f.scope_violations.len()),
-                                if f.scope_violations.is_empty() {
-                                    crate::theme::active_palette().semantic_ok
-                                } else {
-                                    crate::theme::active_palette().semantic_err
-                                },
-                            );
-                            render_chip_badge(
-                                ui,
-                                &format!("作弊信号 {}", f.cheat_signals.len()),
-                                if f.cheat_signals.is_empty() {
-                                    crate::theme::active_palette().semantic_ok
-                                } else {
-                                    crate::theme::active_palette().semantic_err
-                                },
-                            );
-                        });
-                        for cmd in f.command_results.iter().take(4) {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}] exit={} ({}ms) {}",
-                                    if cmd.ok { "PASS" } else { "FAIL" },
-                                    cmd.exit_code,
-                                    cmd.duration_ms,
-                                    truncate_chars(&cmd.command, 66)
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(if cmd.ok {
-                                    crate::theme::active_palette().semantic_ok
-                                } else {
-                                    crate::theme::active_palette().semantic_err
-                                }),
-                            );
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new("尚未执行程序取证门（DAG 节点全部核验通过后自动触发）")
-                                .size(11.0)
-                                .color(tp.text_muted),
+                themed_glass_card(
+                    &mut cols[0],
+                    Some(crate::theme::active_palette().semantic_ok),
+                    |ui| {
+                        render_section_title(
+                            ui,
+                            IconKind::DualCoreShield,
+                            "0-Token 程序取证门",
+                            crate::theme::active_palette().semantic_ok,
+                            elapsed,
                         );
-                    }
-                });
-
-                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().semantic_warn), |ui| {
-                    render_section_title(
-                        ui,
-                        IconKind::Warn,
-                        &format!("看门狗行为监督告警 ({})", graph.attentions.len()),
-                        crate::theme::active_palette().semantic_warn,
-                        elapsed,
-                    );
-                    ui.add_space(6.0);
-                    if graph.attentions.is_empty() {
-                        ui.label(
-                            RichText::new("零未处理告警：推理循环与工具空转看门狗均正常。")
-                                .size(11.0)
-                                .color(crate::theme::active_palette().semantic_ok),
-                        );
-                    } else {
-                        for a in graph.attentions.iter().take(8) {
+                        ui.add_space(6.0);
+                        if let Some(f) = &graph.forensic {
+                            let f_col = if f.passed {
+                                crate::theme::active_palette().semantic_ok
+                            } else {
+                                crate::theme::active_palette().semantic_err
+                            };
                             ui.horizontal_wrapped(|ui| {
+                                status_beacon(
+                                    ui,
+                                    if f.passed {
+                                        "取证通过"
+                                    } else {
+                                        "取证未过"
+                                    },
+                                    f_col,
+                                    false,
+                                    elapsed,
+                                );
                                 render_chip_badge(
                                     ui,
-                                    &a.kind,
-                                    if a.acked { tp.text_muted } else { crate::theme::active_palette().semantic_warn },
+                                    &format!("改动 {} 文件", f.changed_files.len()),
+                                    tp.accent_secondary,
                                 );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}: {}",
-                                        a.member.as_deref().unwrap_or("-"),
-                                        truncate_chars(&a.summary, 68)
-                                    ))
-                                    .size(11.0)
-                                    .color(tp.text_primary),
+                                render_chip_badge(
+                                    ui,
+                                    &format!("越界 {}", f.scope_violations.len()),
+                                    if f.scope_violations.is_empty() {
+                                        crate::theme::active_palette().semantic_ok
+                                    } else {
+                                        crate::theme::active_palette().semantic_err
+                                    },
+                                );
+                                render_chip_badge(
+                                    ui,
+                                    &format!("作弊信号 {}", f.cheat_signals.len()),
+                                    if f.cheat_signals.is_empty() {
+                                        crate::theme::active_palette().semantic_ok
+                                    } else {
+                                        crate::theme::active_palette().semantic_err
+                                    },
                                 );
                             });
+                            for cmd in f.command_results.iter().take(4) {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "[{}] exit={} ({}ms) {}",
+                                        if cmd.ok { "PASS" } else { "FAIL" },
+                                        cmd.exit_code,
+                                        cmd.duration_ms,
+                                        truncate_chars(&cmd.command, 66)
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(if cmd.ok {
+                                        crate::theme::active_palette().semantic_ok
+                                    } else {
+                                        crate::theme::active_palette().semantic_err
+                                    }),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "尚未执行程序取证门（DAG 节点全部核验通过后自动触发）",
+                                )
+                                .size(11.0)
+                                .color(tp.text_muted),
+                            );
                         }
-                    }
-                });
+                    },
+                );
+
+                themed_glass_card(
+                    &mut cols[1],
+                    Some(crate::theme::active_palette().semantic_warn),
+                    |ui| {
+                        render_section_title(
+                            ui,
+                            IconKind::Warn,
+                            &format!("看门狗行为监督告警 ({})", graph.attentions.len()),
+                            crate::theme::active_palette().semantic_warn,
+                            elapsed,
+                        );
+                        ui.add_space(6.0);
+                        if graph.attentions.is_empty() {
+                            ui.label(
+                                RichText::new("零未处理告警：推理循环与工具空转看门狗均正常。")
+                                    .size(11.0)
+                                    .color(crate::theme::active_palette().semantic_ok),
+                            );
+                        } else {
+                            for a in graph.attentions.iter().take(8) {
+                                ui.horizontal_wrapped(|ui| {
+                                    render_chip_badge(
+                                        ui,
+                                        &a.kind,
+                                        if a.acked {
+                                            tp.text_muted
+                                        } else {
+                                            crate::theme::active_palette().semantic_warn
+                                        },
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {}",
+                                            a.member.as_deref().unwrap_or("-"),
+                                            truncate_chars(&a.summary, 68)
+                                        ))
+                                        .size(11.0)
+                                        .color(tp.text_primary),
+                                    );
+                                });
+                            }
+                        }
+                    },
+                );
             });
 
             ui.add_space(10.0);
@@ -1059,11 +1092,7 @@ fn render_committee_swarm_audit_view(
                         "killed" | "failed" => crate::theme::active_palette().semantic_err,
                         _ => tp.text_muted,
                     };
-                    let display_name = s
-                        .name
-                        .as_deref()
-                        .or(s.alias.as_deref())
-                        .unwrap_or(&s.key);
+                    let display_name = s.name.as_deref().or(s.alias.as_deref()).unwrap_or(&s.key);
                     let budget = s
                         .budget
                         .as_ref()
@@ -1072,15 +1101,25 @@ fn render_committee_swarm_audit_view(
                     ui.horizontal_wrapped(|ui| {
                         render_chip_badge(ui, &format!("T{}", s.tier), tp.accent_primary);
                         status_beacon(ui, &s.status, st_col, s.status == "working", elapsed);
-                        ui.label(
-                            crate::ui_kit::bold_text(display_name, 12.5, tp.text_primary),
-                        );
+                        ui.label(crate::ui_kit::bold_text(
+                            display_name,
+                            12.5,
+                            tp.text_primary,
+                        ));
                         render_chip_badge(ui, &s.role, tp.text_muted);
                         if let Some(h) = s.host.as_deref() {
-                            render_chip_badge(ui, h, crate::theme::active_palette().accent_highlight);
+                            render_chip_badge(
+                                ui,
+                                h,
+                                crate::theme::active_palette().accent_highlight,
+                            );
                         }
                         if let Some(m) = s.model.as_deref() {
-                            render_chip_badge(ui, &truncate_chars(m, 24), crate::theme::active_palette().semantic_info);
+                            render_chip_badge(
+                                ui,
+                                &truncate_chars(m, 24),
+                                crate::theme::active_palette().semantic_info,
+                            );
                         }
                         ui.label(
                             RichText::new(format!("预算 {budget}"))
@@ -1115,9 +1154,11 @@ fn render_committee_swarm_audit_view(
                         ui.horizontal_wrapped(|ui| {
                             render_chip_badge(ui, &format!("#{}", b.seq), tp.text_muted);
                             render_chip_badge(ui, &b.channel, tp.accent_secondary);
-                            ui.label(
-                                crate::ui_kit::bold_text(b.agent.as_deref().unwrap_or("system"), 11.0, crate::theme::active_palette().semantic_info),
-                            );
+                            ui.label(crate::ui_kit::bold_text(
+                                b.agent.as_deref().unwrap_or("system"),
+                                11.0,
+                                crate::theme::active_palette().semantic_info,
+                            ));
                             ui.label(
                                 RichText::new(truncate_chars(&b.text.replace('\n', " "), 92))
                                     .size(11.0)

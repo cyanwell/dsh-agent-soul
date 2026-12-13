@@ -37,10 +37,10 @@ pub use alpha_video::{
     AlphaVideoPlaybackPhase, AvLoopManifest, Yuv420TripleRing, DEFAULT_GUARD_BAND_PX,
 };
 pub use external_slot::{
-    ExternalSlotActor, PluginDrawCmdV1, PluginDrawListV1, PluginFrameInputV1,
-    PluginTextureDescV1, PluginVertexV1, SoulStagePluginEntryFn, SoulStagePluginVTableV1,
-    PLUGIN_BLEND_ADD, PLUGIN_BLEND_MULTIPLY, PLUGIN_BLEND_NORMAL, PLUGIN_BLEND_SCREEN,
-    SOUL_STAGE_ABI_VERSION_V1, SOUL_STAGE_ENTRY_SYMBOL,
+    ExternalSlotActor, PluginDrawCmdV1, PluginDrawListV1, PluginFrameInputV1, PluginTextureDescV1,
+    PluginVertexV1, SoulStagePluginEntryFn, SoulStagePluginVTableV1, PLUGIN_BLEND_ADD,
+    PLUGIN_BLEND_MULTIPLY, PLUGIN_BLEND_NORMAL, PLUGIN_BLEND_SCREEN, SOUL_STAGE_ABI_VERSION_V1,
+    SOUL_STAGE_ENTRY_SYMBOL,
 };
 pub use gl_common::{compute_grounded_contain_rect, glow, StageGlStateGuard, StageGlViewport};
 pub use micro_motion::{
@@ -757,14 +757,16 @@ impl StageController {
         let tiny_rect = Rect::from_min_size(anchor.min, vec2(1.0, 1.0));
         let callback = egui::PaintCallback {
             rect: tiny_rect,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, gl_painter| {
-                let gl = gl_painter.gl();
-                if let Ok(mut queue) = queue_arc.lock() {
-                    for job in queue.drain(..) {
-                        job(gl);
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |_info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    if let Ok(mut queue) = queue_arc.lock() {
+                        for job in queue.drain(..) {
+                            job(gl);
+                        }
                     }
-                }
-            })),
+                },
+            )),
         };
         painter.add(callback);
     }
@@ -990,7 +992,8 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let stage_rect = Rect::from_min_size(pos2(480.0, 40.0), vec2(300.0, 520.0));
                 let _ = ctrl.paint_companion_stage(ui.painter(), stage_rect, BottomFeather::NONE);
-                let _ = ctrl.paint_companion_stage(ui.painter(), stage_rect, BottomFeather::STAGE_SOFT);
+                let _ =
+                    ctrl.paint_companion_stage(ui.painter(), stage_rect, BottomFeather::STAGE_SOFT);
                 assert_eq!(ctrl.step_execution_count(), 2);
             });
         });
@@ -1061,8 +1064,14 @@ mod tests {
         // 4. 显式按路径热切 .soulrig
         let (doc, _, _) = studio_rig::create_demo_rig("深海测试模型", None).unwrap();
         let sr_path = soulrig_dir.join("demo.soulrig");
-        fs::write(&sr_path, studio_rig::container::write_soulrig_bytes(&doc).unwrap()).unwrap();
-        let k4 = ctrl.load_from_path(&sr_path).expect("explicit load soulrig");
+        fs::write(
+            &sr_path,
+            studio_rig::container::write_soulrig_bytes(&doc).unwrap(),
+        )
+        .unwrap();
+        let k4 = ctrl
+            .load_from_path(&sr_path)
+            .expect("explicit load soulrig");
         assert_eq!(k4, ActorKind::SoulRig);
 
         let _ = fs::remove_dir_all(&tmp);
@@ -1132,7 +1141,11 @@ mod tests {
                     dt: 0.08,
                     action,
                     gaze_xy: [((sub as f32) - 1.5) * 0.4, 0.15],
-                    lip_energy: if action == Live2DAction::Idle { 0.45 } else { 0.0 },
+                    lip_energy: if action == Live2DAction::Idle {
+                        0.45
+                    } else {
+                        0.0
+                    },
                     speaking: action == Live2DAction::Idle && sub % 2 == 0,
                     ..Default::default()
                 };

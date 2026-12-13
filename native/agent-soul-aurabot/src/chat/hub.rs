@@ -405,8 +405,7 @@ impl ChatHub {
         bucket.messages.push(msg);
         // 仅当桶内全部消息均为受控头衔触发时，回合级 from_filtered_title 才置 Some；
         // 混合回合（含普通群友）置 None，由 filtered_senders / filtered_message_ids 做精准逐人隔离。
-        if !bucket.messages.is_empty()
-            && bucket.messages.iter().all(|m| m.filtered_title.is_some())
+        if !bucket.messages.is_empty() && bucket.messages.iter().all(|m| m.filtered_title.is_some())
         {
             bucket.from_filtered_title = bucket
                 .messages

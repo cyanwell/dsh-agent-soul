@@ -596,7 +596,8 @@ impl ThemeCenterState {
     pub fn new(theme: ThemeId, overrides: ThemeOverrides) -> Self {
         let clean = overrides.sanitized();
         let initial_p3r_idx = p3r_cast_index_from_overrides(&clean).unwrap_or(0);
-        let initial_p3r_style = p3r_style_from_overrides(&clean).unwrap_or(P3rWallpaperStyle::AllOut);
+        let initial_p3r_style =
+            p3r_style_from_overrides(&clean).unwrap_or(P3rWallpaperStyle::AllOut);
         Self {
             active_tab: ThemeCenterTab::Flagship11,
             filter: ThemeFilterTab::All,
@@ -725,11 +726,16 @@ impl ThemeCenterState {
         self.store_themes = parsed;
     }
 
-    /// 从 Core `GET /api/themes` 或导入/删除响应中的 `themes` 列表更新社区主题画廊。
+    /// 从 Core 主题列表更新社区画廊，并保留本地 Tide R2 桌面主题入口。
     pub fn update_remote_themes_from_values(&mut self, themes: &[Value], active_id: Option<&str>) {
         self.remote_themes_loaded = true;
         if let Some(aid) = active_id {
-            self.active_remote_theme_id = Some(aid.to_string());
+            if matches!(&self.draft_theme_key, ThemeKey::Custom(id) if id.eq_ignore_ascii_case("tide-r2"))
+            {
+                self.active_remote_theme_id = Some("tide-r2".to_string());
+            } else {
+                self.active_remote_theme_id = Some(aid.to_string());
+            }
         }
         let mut parsed = Vec::new();
         for item in themes {
@@ -799,6 +805,32 @@ impl ThemeCenterState {
                 builtin: false,
                 swatches,
                 raw_manifest: item.clone(),
+            });
+        }
+        parsed.retain(|entry| !entry.id.eq_ignore_ascii_case("tide-r2"));
+        {
+            let tide = crate::theme::tide_r2_palette();
+            parsed.push(CommunityThemeEntry {
+                id: "tide-r2".to_string(),
+                name: "潮汐来信 · Tide R2".to_string(),
+                author: "AgentSoul 本地桌面主题".to_string(),
+                color_scheme: "light".to_string(),
+                surface_style: "liquid-glass".to_string(),
+                builtin: true,
+                swatches: [
+                    tide.surface_0,
+                    tide.surface_1,
+                    tide.accent_primary,
+                    tide.accent_secondary,
+                    tide.text_primary,
+                ],
+                raw_manifest: serde_json::json!({
+                    "id": "tide-r2",
+                    "name": "潮汐来信 · Tide R2",
+                    "author": "AgentSoul 本地桌面主题",
+                    "colorScheme": "light",
+                    "surface": { "style": "liquid-glass", "radiusPx": 16.0 },
+                }),
             });
         }
         self.remote_themes = parsed;
@@ -3058,33 +3090,34 @@ fn render_store_theme_card(
             .on_hover_text("立即实时试穿 10 秒，到期自动还原或随时按 Esc 还原")
             .clicked()
             {
-                let (preview_key, preview_theme, preview_ov) = if let Some(cast_id) = matched_p3r_cast {
-                    let mut ov = state.draft_overrides.clone();
-                    ov.p3r_cast_id = Some(cast_id.to_string());
-                    ov.backdrop_mode = BackdropMode::Image;
-                    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-                    (
-                        ThemeKey::Builtin(ThemeId::P3rReload),
-                        ThemeId::P3rReload,
-                        ov.sanitized(),
-                    )
-                } else if let Some(tid) = matched_native {
-                    // P1-18: Store builtin match MUST explicitly switch draft_theme_key to Builtin(tid)
-                    (ThemeKey::Builtin(tid), tid, state.draft_overrides.clone())
-                } else {
-                    let base = if entry.color_scheme.eq_ignore_ascii_case("light") {
-                        ThemeId::NeoCeladonEditorial
+                let (preview_key, preview_theme, preview_ov) =
+                    if let Some(cast_id) = matched_p3r_cast {
+                        let mut ov = state.draft_overrides.clone();
+                        ov.p3r_cast_id = Some(cast_id.to_string());
+                        ov.backdrop_mode = BackdropMode::Image;
+                        state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                        (
+                            ThemeKey::Builtin(ThemeId::P3rReload),
+                            ThemeId::P3rReload,
+                            ov.sanitized(),
+                        )
+                    } else if let Some(tid) = matched_native {
+                        // P1-18: Store builtin match MUST explicitly switch draft_theme_key to Builtin(tid)
+                        (ThemeKey::Builtin(tid), tid, state.draft_overrides.clone())
                     } else {
-                        ThemeId::AbyssalBiolume
+                        let base = if entry.color_scheme.eq_ignore_ascii_case("light") {
+                            ThemeId::NeoCeladonEditorial
+                        } else {
+                            ThemeId::AbyssalBiolume
+                        };
+                        let mut ov = state.draft_overrides.clone();
+                        if let Some(ss) = parse_surface_style_override_str(&entry.surface_style) {
+                            ov.surface_style = Some(ss);
+                        }
+                        let custom_key =
+                            ThemeKey::parse(&entry.id).unwrap_or_else(|_| ThemeKey::Builtin(base));
+                        (custom_key, base, ov)
                     };
-                    let mut ov = state.draft_overrides.clone();
-                    if let Some(ss) = parse_surface_style_override_str(&entry.surface_style) {
-                        ov.surface_style = Some(ss);
-                    }
-                    let custom_key = ThemeKey::parse(&entry.id)
-                        .unwrap_or_else(|_| ThemeKey::Builtin(base));
-                    (custom_key, base, ov)
-                };
                 state.enter_preview_key(preview_key, preview_theme, preview_ov.clone());
                 state.store_preview_until = Some(elapsed + 10.0);
                 state.set_feedback(
@@ -3247,9 +3280,11 @@ fn render_five_axis_workshop_tab(
             ));
             semantic_badge(ui, tp, "黄金双栏舞台 · 9 角色 x 双画风", p3r_accent);
             ui.label(
-                RichText::new("已在「旗舰十一曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。")
-                    .size(scaled_px(type_scale::MICRO))
-                    .color(tp.text_secondary),
+                RichText::new(
+                    "已在「旗舰十一曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
+                )
+                .size(scaled_px(type_scale::MICRO))
+                .color(tp.text_secondary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
@@ -4061,7 +4096,11 @@ fn p3r_cast_index_from_overrides(ov: &ThemeOverrides) -> Option<usize> {
 
 /// 从 `p3r_wallpaper_slug` 后缀（`_s1` / `_s2`）推断画风。
 fn p3r_style_from_overrides(ov: &ThemeOverrides) -> Option<P3rWallpaperStyle> {
-    let slug = ov.p3r_wallpaper_slug.as_deref()?.trim().to_ascii_lowercase();
+    let slug = ov
+        .p3r_wallpaper_slug
+        .as_deref()?
+        .trim()
+        .to_ascii_lowercase();
     if slug.ends_with("_s1") {
         Some(P3rWallpaperStyle::Portrait)
     } else if slug.ends_with("_s2") {
@@ -4221,10 +4260,7 @@ fn paint_p3r_stage_fallback_poster(
             pos2(rect.right(), rect.bottom()),
             pos2(rect.left() + w * 0.54 - slant, rect.bottom()),
         ],
-        palette::with_alpha(
-            spec.accent_primary,
-            if cast_pal.is_light { 36 } else { 44 },
-        ),
+        palette::with_alpha(spec.accent_primary, if cast_pal.is_light { 36 } else { 44 }),
         Stroke::NONE,
     ));
 
@@ -4478,8 +4514,7 @@ fn render_p3r_stage_top_bar(
                 .on_hover_text("随机抽取另一位 P3R 角色并秒切主题色板与 4K 壁纸")
                 .clicked()
             {
-                let seed = ((elapsed * 1000.0) as usize)
-                    .wrapping_mul(2654435761)
+                let seed = ((elapsed * 1000.0) as usize).wrapping_mul(2654435761)
                     ^ (state.p3r_selected_idx.wrapping_mul(17) + 5);
                 let mut next_idx = seed % P3R_CAST_THEMES.len();
                 if next_idx == state.p3r_selected_idx {
@@ -4513,7 +4548,10 @@ fn render_p3r_stage_top_bar(
 
             // 一体化双风分段胶囊：`16:9 总攻击风 (N)` | `2:3 负空间立绘 (N)`
             Frame::NONE
-                .fill(palette::with_alpha(tp.surface_0, if tp.is_light { 235 } else { 220 }))
+                .fill(palette::with_alpha(
+                    tp.surface_0,
+                    if tp.is_light { 235 } else { 220 },
+                ))
                 .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 210)))
                 .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 9 }))
                 .inner_margin(Margin::symmetric(3, 3))
@@ -4762,9 +4800,10 @@ fn render_p3r_cast_list_row(
         clipped.rect_filled(thumb_rect, thumb_cr, spec.surface_0);
 
         let thumb_tex = matched_wp.as_ref().and_then(|entry| {
-            assets
-                .as_mut()
-                .and_then(|a| a.tex_cache.load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 128))
+            assets.as_mut().and_then(|a| {
+                a.tex_cache
+                    .load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 128)
+            })
         });
         if let Some((tex_id, sz)) = thumb_tex {
             let uv = compute_cover_uv(thumb_rect, sz, 0.5, 0.25);
@@ -4841,7 +4880,10 @@ fn render_p3r_cast_list_row(
         } else if let Some(ref wp) = matched_wp {
             if wp.file_size_bytes > 0 {
                 clipped.text(
-                    pos2(right_anchor_x, row_rect.center().y + if spec.is_light { 6.0 } else { 0.0 }),
+                    pos2(
+                        right_anchor_x,
+                        row_rect.center().y + if spec.is_light { 6.0 } else { 0.0 },
+                    ),
                     egui::Align2::RIGHT_CENTER,
                     format_wallpaper_size(wp.file_size_bytes, true),
                     FontId::monospace(11.0),
@@ -4861,11 +4903,7 @@ fn render_p3r_cast_list_row(
                 },
             );
             clipped.circle_filled(dot_pos, 3.2, Color32::from_rgb(0xF5, 0xF8, 0xFF));
-            clipped.circle_stroke(
-                dot_pos,
-                3.2,
-                Stroke::new(1.0_f32, spec.accent_primary),
-            );
+            clipped.circle_stroke(dot_pos, 3.2, Stroke::new(1.0_f32, spec.accent_primary));
         }
 
         // 5. 中间角色中文名 + 英文副标（严格裁切于左右留白之间，绝不重叠）
@@ -6690,11 +6728,9 @@ fn render_theme_workshop_drawer(
                 });
                 ui.add_space(3.0);
                 ui.label(
-                    RichText::new(
-                        "支持本地字体环境变量 AGENT_SOUL_DISPLAY_FONT（不打包受限字体）",
-                    )
-                    .size(scaled_px(type_scale::MICRO))
-                    .color(tp.text_secondary),
+                    RichText::new("支持本地字体环境变量 AGENT_SOUL_DISPLAY_FONT（不打包受限字体）")
+                        .size(scaled_px(type_scale::MICRO))
+                        .color(tp.text_secondary),
                 );
             });
         ui.add_space(6.0);
@@ -7183,11 +7219,11 @@ fn render_community_themes_gallery(
     themed_sdf_section(ui, tp, tp.accent_secondary, 14, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(bold_text(
-                format!("社区与自制主题画廊 ({})", state.remote_themes.len()),
+                format!("社区与本地主题画廊 ({})", state.remote_themes.len()),
                 type_scale::BODY,
                 tp.text_primary,
             ));
-            semantic_badge(ui, tp, "支持切换 · 二次编辑 · 删除", tp.accent_secondary);
+            semantic_badge(ui, tp, "支持切换 · 二次编辑", tp.accent_secondary);
         });
         ui.add_space(8.0);
 
@@ -7242,11 +7278,15 @@ fn render_community_themes_gallery(
                         if is_active {
                             semantic_badge(ui, tp, "当前生效", tp.semantic_ok);
                         }
+                        if entry.builtin {
+                            semantic_badge(ui, tp, "本地主题", tp.accent_secondary);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if interactive_chip(ui, tp, "删除", false, tp.semantic_err)
-                                .on_hover_text("从用户主题目录删除此社区主题")
-                                .clicked()
+                            if !entry.builtin
+                                && interactive_chip(ui, tp, "删除", false, tp.semantic_err)
+                                    .on_hover_text("从用户主题目录删除此社区主题")
+                                    .clicked()
                             {
                                 out.action =
                                     Some(ThemeCenterAction::DeleteRemoteTheme(entry.id.clone()));
@@ -7295,6 +7335,23 @@ mod tests {
     use egui::{Event, RawInput};
 
     #[test]
+    fn remote_gallery_keeps_local_tide_r2_entry_available() {
+        let mut state = ThemeCenterState::new(ThemeId::default(), ThemeOverrides::default());
+        state.update_remote_themes_from_values(&[], None);
+        let tide = state
+            .remote_themes
+            .iter()
+            .find(|entry| entry.id == "tide-r2")
+            .expect("local Tide R2 entry should be present without Core data");
+        assert!(tide.builtin);
+        assert_eq!(tide.name, "潮汐来信 · Tide R2");
+        assert_eq!(
+            tide.swatches[2],
+            crate::theme::tide_r2_palette().accent_primary
+        );
+    }
+
+    #[test]
     fn theme_center_all_static_labels_zero_tofu() {
         for label in THEME_CENTER_UI_LABELS {
             assert!(
@@ -7323,7 +7380,9 @@ mod tests {
 
     #[test]
     fn theme_center_headless_renders_all_eleven_themes_and_four_tabs_without_panic() {
-        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
         let ctx = egui::Context::default();
@@ -7357,7 +7416,9 @@ mod tests {
 
     #[test]
     fn theme_center_preview_and_esc_revert_restores_exact_snapshot() {
-        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
 
@@ -7518,7 +7579,9 @@ mod tests {
 
     #[test]
     fn theme_center_store_catalog_parsing_and_10s_preview_auto_revert() {
-        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
         let mut st = ThemeCenterState::new(ThemeId::AbyssalBiolume, ThemeOverrides::default());
@@ -7638,7 +7701,9 @@ mod tests {
 
     #[test]
     fn onyx_tokens_reflect_palette_theme_override_live() {
-        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
 
@@ -7716,7 +7781,9 @@ mod tests {
 
     #[test]
     fn p3r_stage_keyboard_arrows_tab_enter_headless() {
-        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
         let ctx = egui::Context::default();
@@ -7789,23 +7856,21 @@ mod tests {
 
     #[test]
     fn p3r_stage_headless_renders_wide_1440_and_narrow_1024_without_panic() {
-        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
         let ctx = egui::Context::default();
 
         // 覆盖宽屏 1440px（黄金双栏）、常规 1024px（黄金双栏）、极窄 760px（上下退让堆叠）
-        let viewports = [
-            vec2(1440.0, 900.0),
-            vec2(1024.0, 768.0),
-            vec2(760.0, 768.0),
-        ];
+        let viewports = [vec2(1440.0, 900.0), vec2(1024.0, 768.0), vec2(760.0, 768.0)];
 
         for &vp in &viewports {
             for (cast_idx, style) in [
-                (1usize, P3rWallpaperStyle::AllOut),  // 深色：DeepSeek 鲸禾
+                (1usize, P3rWallpaperStyle::AllOut),   // 深色：DeepSeek 鲸禾
                 (2usize, P3rWallpaperStyle::Portrait), // 高调浅色：ChatGPT 白龙前辈
-                (5usize, P3rWallpaperStyle::AllOut),  // 高调浅色：Qwen 千问
+                (5usize, P3rWallpaperStyle::AllOut),   // 高调浅色：Qwen 千问
             ] {
                 let ov = ThemeOverrides {
                     p3r_cast_id: Some(P3R_CAST_THEMES[cast_idx].id.to_string()),
@@ -7867,7 +7932,9 @@ mod tests {
             &ThemeKey::Builtin(ThemeId::HorizonPorcelain)
         );
 
-        let reverted = st.revert_preview_key().expect("revert should restore custom key");
+        let reverted = st
+            .revert_preview_key()
+            .expect("revert should restore custom key");
         assert_eq!(reverted.0, custom_key);
         assert_eq!(st.persisted_theme_key, custom_key);
         assert_eq!(st.draft_theme_key, custom_key);
@@ -7926,7 +7993,9 @@ mod tests {
             ThemeKey::Builtin(ThemeId::AbyssalBiolume)
         );
         assert_eq!(st.active_remote_theme_id, None);
-        let restored = st.revert_preview_key().expect("revert restores custom_abyssal");
+        let restored = st
+            .revert_preview_key()
+            .expect("revert restores custom_abyssal");
         assert_eq!(restored.0, custom_abyssal);
         assert_eq!(st.draft_theme_key, custom_abyssal);
     }

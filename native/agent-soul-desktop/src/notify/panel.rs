@@ -4,8 +4,8 @@
 //! 「保存设置」时只提交与内核当前值不同的字段；API 密钥只写不读，提交后立刻从界面状态清除。
 
 use super::models::{
-    json_set_path, relative_time_zh, NotifyConfig, NotifyEventRule, NotifyKernelFields,
-    NotifyKind, NotifyPhrase, NotifyVoices, API_FORMAT_OPTIONS, API_PROVIDER_PRESETS,
+    json_set_path, relative_time_zh, NotifyConfig, NotifyEventRule, NotifyKernelFields, NotifyKind,
+    NotifyPhrase, NotifyVoices, API_FORMAT_OPTIONS, API_PROVIDER_PRESETS,
     DEFAULT_ATTENTION_MIN_TURN_SEC, DEFAULT_DONE_INCLUDE_FEDERATION, DEFAULT_DONE_MIN_TURN_SEC,
     DEFAULT_PREVIEW_TEXT, EDGE_VOICE_PRESETS, MAX_TTS_TEXT_CHARS, PLAY_ON_OPTIONS, SOUND_MODES,
     TTS_ENGINES, TTS_PITCH_MAX, TTS_PITCH_MIN, TTS_RATE_MAX, TTS_RATE_MIN,
@@ -143,10 +143,12 @@ pub(crate) const API_URL_NOTE: &str = "兼容 OpenAI (/v1/audio/speech)、Fish A
 pub(crate) const ATTENTION_MIN_TURN_LEGACY_NOTE: &str = "当前内核还不支持单独设置：停下待处理的提醒沿用下面「任务完成时」的回合最短时长；智能体提问总是立即提醒。";
 
 /// 旧内核没有 `events.done.includeFederation`：联邦投递的回合完成时照样提示。
-pub(crate) const FEDERATION_LEGACY_NOTE: &str = "当前内核还不支持这一项：联邦投递（别的智能体投进来的消息）触发的回合，完成时照样会提示。";
+pub(crate) const FEDERATION_LEGACY_NOTE: &str =
+    "当前内核还不支持这一项：联邦投递（别的智能体投进来的消息）触发的回合，完成时照样会提示。";
 
 /// 接口引擎的试听由内核按已保存的接口地址、模型与密钥合成（请求里只带文字、引擎和音色）。
-pub(crate) const API_PREVIEW_USES_SAVED_NOTE: &str = "试听和新增常用语音用的是已保存的接口地址与模型；这两项改了要先点「保存设置」才会生效。";
+pub(crate) const API_PREVIEW_USES_SAVED_NOTE: &str =
+    "试听和新增常用语音用的是已保存的接口地址与模型；这两项改了要先点「保存设置」才会生效。";
 
 /// 内核优先用环境变量里的密钥（`keySource = env`）。
 pub(crate) const KEY_FROM_ENV_NOTE: &str = "当前使用的是环境变量 AGENT_SOUL_TTS_KEY 里的密钥，它优先于这里保存的密钥；要换密钥请改环境变量。";
@@ -453,10 +455,7 @@ impl NotifySettingsState {
                 }
                 "phrase" => {
                     if rule.sound.phrase_id.is_none() {
-                        return Err(format!(
-                            "「{}」选择了常用语音，请先选一条",
-                            kind.label_zh()
-                        ));
+                        return Err(format!("「{}」选择了常用语音，请先选一条", kind.label_zh()));
                     }
                 }
                 _ => {}
@@ -491,7 +490,12 @@ impl NotifySettingsState {
     }
 
     /// 提交保存；`area` 是点了哪一节的「保存设置」，结果提示就显示在那一节。
-    pub(crate) fn submit_save(&mut self, svc: Option<&NotifyService>, area: FlashArea, elapsed: f32) {
+    pub(crate) fn submit_save(
+        &mut self,
+        svc: Option<&NotifyService>,
+        area: FlashArea,
+        elapsed: f32,
+    ) {
         self.save_area = area;
         let Some(svc) = svc else {
             self.flash(area, "提示音服务未启动，无法保存", false, elapsed);
@@ -519,7 +523,12 @@ impl NotifySettingsState {
     fn clear_saved_key(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
         self.save_area = FlashArea::Save;
         let Some(svc) = svc else {
-            self.flash(FlashArea::Save, "提示音服务未启动，无法清除密钥", false, elapsed);
+            self.flash(
+                FlashArea::Save,
+                "提示音服务未启动，无法清除密钥",
+                false,
+                elapsed,
+            );
             return;
         };
         self.save_kind = SaveKind::ClearKey;
@@ -531,7 +540,12 @@ impl NotifySettingsState {
     fn clear_saved_breezeblue_key(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
         self.save_area = FlashArea::Save;
         let Some(svc) = svc else {
-            self.flash(FlashArea::Save, "提示音服务未启动，无法清除密钥", false, elapsed);
+            self.flash(
+                FlashArea::Save,
+                "提示音服务未启动，无法清除密钥",
+                false,
+                elapsed,
+            );
             return;
         };
         self.save_kind = SaveKind::ClearBreezeBlueKey;
@@ -567,7 +581,12 @@ impl NotifySettingsState {
             return;
         }
         let Some(svc) = svc else {
-            self.flash(FlashArea::Save, "提示音服务未启动，无法试听", false, elapsed);
+            self.flash(
+                FlashArea::Save,
+                "提示音服务未启动，无法试听",
+                false,
+                elapsed,
+            );
             return;
         };
         let p = match self.draft.synth_params() {
@@ -626,7 +645,12 @@ impl NotifySettingsState {
     }
 
     /// 按草稿里该事件的提示内容试听（音量、引擎、音色都用草稿值）。
-    pub(crate) fn preview_rule(&mut self, svc: Option<&NotifyService>, kind: NotifyKind, elapsed: f32) {
+    pub(crate) fn preview_rule(
+        &mut self,
+        svc: Option<&NotifyService>,
+        kind: NotifyKind,
+        elapsed: f32,
+    ) {
         let rule = self.draft.rule(kind).clone();
         match rule.sound.mode.as_str() {
             "tts" => {
@@ -645,7 +669,12 @@ impl NotifySettingsState {
                     return;
                 }
                 let Some(svc) = svc else {
-                    self.flash(FlashArea::Events, "提示音服务未启动，无法试听", false, elapsed);
+                    self.flash(
+                        FlashArea::Events,
+                        "提示音服务未启动，无法试听",
+                        false,
+                        elapsed,
+                    );
                     return;
                 };
                 // ★ 引擎、语音、语速都按草稿：语音为空（系统默认）也明确发空串，不让内核换成已保存的
@@ -672,7 +701,12 @@ impl NotifySettingsState {
                     return;
                 };
                 let Some(svc) = svc else {
-                    self.flash(FlashArea::Events, "提示音服务未启动，无法试听", false, elapsed);
+                    self.flash(
+                        FlashArea::Events,
+                        "提示音服务未启动，无法试听",
+                        false,
+                        elapsed,
+                    );
                     return;
                 };
                 let found = self.phrases.iter().find(|p| p.id == id);
@@ -694,12 +728,22 @@ impl NotifySettingsState {
 
     fn send_test(&mut self, svc: Option<&NotifyService>, kind: NotifyKind, elapsed: f32) {
         let Some(svc) = svc else {
-            self.flash(FlashArea::Events, "提示音服务未启动，无法发送测试提示", false, elapsed);
+            self.flash(
+                FlashArea::Events,
+                "提示音服务未启动，无法发送测试提示",
+                false,
+                elapsed,
+            );
             return;
         };
         self.testing = svc.send(NotifyCommand::SendTest { kind }).then_some(kind);
         if self.testing.is_none() {
-            self.flash(FlashArea::Events, "提示音服务已停止，无法发送测试提示", false, elapsed);
+            self.flash(
+                FlashArea::Events,
+                "提示音服务已停止，无法发送测试提示",
+                false,
+                elapsed,
+            );
         } else if self.is_dirty() {
             self.flash(
                 FlashArea::Events,
@@ -726,7 +770,12 @@ impl NotifySettingsState {
             return;
         }
         let Some(svc) = svc else {
-            self.flash(FlashArea::Library, "提示音服务未启动，无法新增", false, elapsed);
+            self.flash(
+                FlashArea::Library,
+                "提示音服务未启动，无法新增",
+                false,
+                elapsed,
+            );
             return;
         };
         let p = match self.draft.synth_params() {
@@ -746,7 +795,12 @@ impl NotifySettingsState {
             extra: p.extra,
         });
         if !self.adding_phrase {
-            self.flash(FlashArea::Library, "提示音服务已停止，无法新增", false, elapsed);
+            self.flash(
+                FlashArea::Library,
+                "提示音服务已停止，无法新增",
+                false,
+                elapsed,
+            );
         }
     }
 
@@ -754,7 +808,12 @@ impl NotifySettingsState {
         match a {
             PhraseAction::Play { id, url, label } => {
                 let Some(svc) = svc else {
-                    self.flash(FlashArea::Library, "提示音服务未启动，无法播放", false, elapsed);
+                    self.flash(
+                        FlashArea::Library,
+                        "提示音服务未启动，无法播放",
+                        false,
+                        elapsed,
+                    );
                     return;
                 };
                 let cmd = NotifyCommand::PlayPhrase {
@@ -810,7 +869,10 @@ impl NotifySettingsState {
                 rule.sound.phrase_id = Some(id);
                 self.flash(
                     FlashArea::Library,
-                    format!("已设为「{}」的提示内容，记得点「保存设置」", kind.label_zh()),
+                    format!(
+                        "已设为「{}」的提示内容，记得点「保存设置」",
+                        kind.label_zh()
+                    ),
                     true,
                     elapsed,
                 );
@@ -872,8 +934,14 @@ enum PhraseAction {
         url: Option<String>,
         label: String,
     },
-    TogglePin { id: String, pinned: bool },
-    StartRename { id: String, name: String },
+    TogglePin {
+        id: String,
+        pinned: bool,
+    },
+    StartRename {
+        id: String,
+        name: String,
+    },
     CommitRename,
     CancelRename,
     AskDelete(String),
@@ -919,11 +987,21 @@ fn render_overview_section(
     let mut save = false;
     glass_section_box(ui, crate::theme::active_palette().semantic_warn, |ui| {
         ui.horizontal_wrapped(|ui| {
-            section_title(ui, IconKind::Play, crate::theme::active_palette().semantic_warn, "提示音与语音播报", elapsed);
+            section_title(
+                ui,
+                IconKind::Play,
+                crate::theme::active_palette().semantic_warn,
+                "提示音与语音播报",
+                elapsed,
+            );
             let (label, color, pulsing) = stream_status_view(snap);
             status_beacon(ui, &label, color, pulsing, elapsed);
             if state.has_pending_changes() {
-                mini_badge(ui, "有未保存的修改", crate::theme::active_palette().semantic_warn);
+                mini_badge(
+                    ui,
+                    "有未保存的修改",
+                    crate::theme::active_palette().semantic_warn,
+                );
             }
         });
         ui.add_space(4.0);
@@ -940,7 +1018,11 @@ fn render_overview_section(
                     s.events_seen, s.events_handled, s.plays, s.cache_hits
                 );
                 if let (Some(t), Some(at)) = (&s.last_event_title, s.last_event_at) {
-                    line.push_str(&format!("；最近一条「{}」，{}", truncate_chars(t, 24), ago_zh(at)));
+                    line.push_str(&format!(
+                        "；最近一条「{}」，{}",
+                        truncate_chars(t, 24),
+                        ago_zh(at)
+                    ));
                 }
                 if s.events_stale > 0 {
                     line.push_str(&format!(
@@ -978,29 +1060,63 @@ fn render_overview_section(
             }
         }
         if let Some(e) = &state.config_error {
-            ui.label(RichText::new(e.as_str()).size(11.0).color(crate::theme::active_palette().semantic_err));
+            ui.label(
+                RichText::new(e.as_str())
+                    .size(11.0)
+                    .color(crate::theme::active_palette().semantic_err),
+            );
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            let reload_label = if state.loading_config { "读取中..." } else { "刷新设置" };
-            if action_pill_button(ui, Some(IconKind::RefreshSync), reload_label, crate::theme::active_palette().semantic_info, false, elapsed)
-                .clicked()
+            let reload_label = if state.loading_config {
+                "读取中..."
+            } else {
+                "刷新设置"
+            };
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                reload_label,
+                crate::theme::active_palette().semantic_info,
+                false,
+                elapsed,
+            )
+            .clicked()
             {
                 reload = true;
             }
-            let connected = snap.is_some_and(|s| matches!(s.status, StreamStatus::Connected { .. }));
+            let connected =
+                snap.is_some_and(|s| matches!(s.status, StreamStatus::Connected { .. }));
             if svc.is_some()
                 && !connected
-                && action_pill_button(ui, Some(IconKind::FederationMesh), "立即重连", crate::theme::active_palette().semantic_warn, false, elapsed)
-                    .clicked()
+                && action_pill_button(
+                    ui,
+                    Some(IconKind::FederationMesh),
+                    "立即重连",
+                    crate::theme::active_palette().semantic_warn,
+                    false,
+                    elapsed,
+                )
+                .clicked()
             {
                 reconnect = true;
             }
             // ★ 开关、音量、播放端都在这一节，「保存设置」却在第三节底部：有改动时这里也给一个，免得改完忘了存
             if state.has_pending_changes() && state.server.is_some() {
-                let label = if state.saving { "保存中..." } else { "保存设置" };
-                if action_pill_button(ui, Some(IconKind::Check), label, crate::theme::active_palette().semantic_ok, true, elapsed)
-                    .clicked()
+                let label = if state.saving {
+                    "保存中..."
+                } else {
+                    "保存设置"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Check),
+                    label,
+                    crate::theme::active_palette().semantic_ok,
+                    true,
+                    elapsed,
+                )
+                .clicked()
                     && !state.saving
                 {
                     save = true;
@@ -1010,7 +1126,12 @@ fn render_overview_section(
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            toggle_pill_switch(ui, &mut state.draft.enabled, "启用智能体提示音", crate::theme::active_palette().semantic_warn);
+            toggle_pill_switch(
+                ui,
+                &mut state.draft.enabled,
+                "启用智能体提示音",
+                crate::theme::active_palette().semantic_warn,
+            );
             if !state.draft.enabled {
                 ui.label(
                     RichText::new("关闭后内核不会发出任何提示事件")
@@ -1031,9 +1152,11 @@ fn render_overview_section(
                 tp.semantic_warn,
             )
             .on_hover_text("松开鼠标即按该音量试听默认提示音");
-            ui.label(
-                crate::ui_kit::bold_text(format!("{}%", state.draft.volume), 12.5, tp.text_primary),
-            );
+            ui.label(crate::ui_kit::bold_text(
+                format!("{}%", state.draft.volume),
+                12.5,
+                tp.text_primary,
+            ));
             let (due, now) = volume_preview_step(
                 VolumeSliderInput {
                     drag_stopped: resp.drag_stopped(),
@@ -1046,7 +1169,14 @@ fn render_overview_section(
             );
             state.volume_preview_due = due;
             preview_volume |= now;
-            if mini_chip(ui, "试听", false, crate::theme::active_palette().semantic_warn).clicked() {
+            if mini_chip(
+                ui,
+                "试听",
+                false,
+                crate::theme::active_palette().semantic_warn,
+            )
+            .clicked()
+            {
                 state.volume_preview_due = None;
                 preview_volume = true;
             }
@@ -1057,9 +1187,20 @@ fn render_overview_section(
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("播放端：").size(12.5).color(tp.text_secondary));
+            ui.label(
+                RichText::new("播放端：")
+                    .size(12.5)
+                    .color(tp.text_secondary),
+            );
             for (val, label) in PLAY_ON_OPTIONS {
-                if mini_chip(ui, label, state.draft.play_on == val, crate::theme::active_palette().semantic_warn).clicked() {
+                if mini_chip(
+                    ui,
+                    label,
+                    state.draft.play_on == val,
+                    crate::theme::active_palette().semantic_warn,
+                )
+                .clicked()
+                {
                     state.draft.play_on = val.to_string();
                 }
             }
@@ -1071,7 +1212,11 @@ fn render_overview_section(
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("同类提示冷却").size(12.5).color(tp.text_secondary));
+            ui.label(
+                RichText::new("同类提示冷却")
+                    .size(12.5)
+                    .color(tp.text_secondary),
+            );
             crate::ui_kit::styled_stepper(
                 ui,
                 &mut state.draft.cooldown_sec,
@@ -1115,7 +1260,13 @@ fn render_events_section(
     let mut actions: Vec<(NotifyKind, RuleAction)> = Vec::new();
     glass_section_box(ui, crate::theme::active_palette().semantic_info, |ui| {
         ui.horizontal_wrapped(|ui| {
-            section_title(ui, IconKind::Sparkles, crate::theme::active_palette().semantic_info, "什么时候提示、提示什么", elapsed);
+            section_title(
+                ui,
+                IconKind::Sparkles,
+                crate::theme::active_palette().semantic_info,
+                "什么时候提示、提示什么",
+                elapsed,
+            );
         });
         ui.add_space(4.0);
         ui.label(
@@ -1165,14 +1316,25 @@ fn render_event_rule_card(
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                paint_icon(ui.painter(), ir.center(), 15.0, kind_icon(kind), accent, elapsed);
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    15.0,
+                    kind_icon(kind),
+                    accent,
+                    elapsed,
+                );
                 let toggle_label = match kind {
                     NotifyKind::Attention => "需要你处理时提示",
                     NotifyKind::Done => "任务完成时提示",
                 };
                 toggle_pill_switch(ui, &mut rule.enabled, toggle_label, accent);
                 if kind == NotifyKind::Done {
-                    ui.label(RichText::new("回合至少持续").size(11.0).color(tp.text_secondary));
+                    ui.label(
+                        RichText::new("回合至少持续")
+                            .size(11.0)
+                            .color(tp.text_secondary),
+                    );
                     let mut secs = rule.min_turn_sec.unwrap_or(DEFAULT_DONE_MIN_TURN_SEC);
                     if crate::ui_kit::styled_stepper(
                         ui,
@@ -1192,7 +1354,11 @@ fn render_event_rule_card(
             render_rule_extra_fields(ui, kind, rule, fields);
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("提示内容：").size(11.0).color(tp.text_secondary));
+                ui.label(
+                    RichText::new("提示内容：")
+                        .size(11.0)
+                        .color(tp.text_secondary),
+                );
                 for (mode, label) in SOUND_MODES {
                     if mini_chip(ui, label, rule.sound.mode == mode, accent).clicked() {
                         rule.sound.mode = mode.to_string();
@@ -1203,7 +1369,11 @@ fn render_event_rule_card(
             let mode = rule.sound.mode.clone();
             match mode.as_str() {
                 "tts" => {
-                    ui.label(RichText::new("播报文字").size(11.0).color(tp.text_secondary));
+                    ui.label(
+                        RichText::new("播报文字")
+                            .size(11.0)
+                            .color(tp.text_secondary),
+                    );
                     ui.add_space(3.0);
                     input_frame(ui, |ui| {
                         ui.add(
@@ -1256,9 +1426,12 @@ fn render_event_rule_card(
                                     } else {
                                         p.display_name()
                                     };
-                                    let is_sel = rule.sound.phrase_id.as_deref() == Some(p.id.as_str());
-                                    if crate::ui_kit::styled_dropdown_option(ui, &label, is_sel, accent)
-                                        .clicked()
+                                    let is_sel =
+                                        rule.sound.phrase_id.as_deref() == Some(p.id.as_str());
+                                    if crate::ui_kit::styled_dropdown_option(
+                                        ui, &label, is_sel, accent,
+                                    )
+                                    .clicked()
                                     {
                                         rule.sound.phrase_id = Some(p.id.clone());
                                         *close = true;
@@ -1296,7 +1469,9 @@ fn render_event_rule_card(
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if action_pill_button(ui, Some(IconKind::Play), "试听", accent, true, elapsed).clicked() {
+                if action_pill_button(ui, Some(IconKind::Play), "试听", accent, true, elapsed)
+                    .clicked()
+                {
                     action = Some(RuleAction::Preview);
                 }
                 if action_pill_button(
@@ -1307,7 +1482,9 @@ fn render_event_rule_card(
                     false,
                     elapsed,
                 )
-                .on_hover_text("让内核按已保存的设置发一条「测试提示音」事件，走完整的事件流与播放链路")
+                .on_hover_text(
+                    "让内核按已保存的设置发一条「测试提示音」事件，走完整的事件流与播放链路",
+                )
                 .clicked()
                 {
                     action = Some(RuleAction::SendTest);
@@ -1387,9 +1564,11 @@ fn render_rule_extra_fields(
                 rule.include_federation = Some(on);
             }
             ui.label(
-                RichText::new("别的智能体投进来的消息触发的回合；这类回合里智能体向你提问时照样提醒")
-                    .size(11.0)
-                    .color(tp.text_muted),
+                RichText::new(
+                    "别的智能体投进来的消息触发的回合；这类回合里智能体向你提问时照样提醒",
+                )
+                .size(11.0)
+                .color(tp.text_muted),
             );
         }
     }
@@ -1410,8 +1589,18 @@ fn render_engine_section(
     let mut preview_now_clicked = false;
     glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.horizontal_wrapped(|ui| {
-            section_title(ui, IconKind::Layers, tp.accent_secondary, "语音合成引擎", elapsed);
-            mini_badge(ui, engine_label_zh(&state.draft.tts.engine), tp.accent_secondary);
+            section_title(
+                ui,
+                IconKind::Layers,
+                tp.accent_secondary,
+                "语音合成引擎",
+                elapsed,
+            );
+            mini_badge(
+                ui,
+                engine_label_zh(&state.draft.tts.engine),
+                tp.accent_secondary,
+            );
         });
         ui.add_space(4.0);
         ui.label(
@@ -1423,7 +1612,14 @@ fn render_engine_section(
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("引擎：").size(12.5).color(tp.text_secondary));
             for (val, label) in TTS_ENGINES {
-                if mini_chip(ui, label, state.draft.tts.engine == val, tp.accent_secondary).clicked() {
+                if mini_chip(
+                    ui,
+                    label,
+                    state.draft.tts.engine == val,
+                    tp.accent_secondary,
+                )
+                .clicked()
+                {
                     state.draft.tts.engine = val.to_string();
                 }
             }
@@ -1476,19 +1672,55 @@ fn render_engine_section(
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("稳定性：").size(12.0).color(tp.text_secondary));
-                    let mut stab_pct = (state.draft.tts.breezeblue.stability.clamp(0.0, 1.0) * 100.0).round() as u32;
-                    if crate::ui_kit::styled_slider(ui, &mut stab_pct, 0..=100, 130.0, tp.accent_primary).changed() {
+                    ui.label(
+                        RichText::new("稳定性：")
+                            .size(12.0)
+                            .color(tp.text_secondary),
+                    );
+                    let mut stab_pct = (state.draft.tts.breezeblue.stability.clamp(0.0, 1.0)
+                        * 100.0)
+                        .round() as u32;
+                    if crate::ui_kit::styled_slider(
+                        ui,
+                        &mut stab_pct,
+                        0..=100,
+                        130.0,
+                        tp.accent_primary,
+                    )
+                    .changed()
+                    {
                         state.draft.tts.breezeblue.stability = stab_pct as f32 / 100.0;
                     }
-                    ui.label(crate::ui_kit::bold_text(format!("{:.2}", state.draft.tts.breezeblue.stability), 12.0, tp.text_primary));
+                    ui.label(crate::ui_kit::bold_text(
+                        format!("{:.2}", state.draft.tts.breezeblue.stability),
+                        12.0,
+                        tp.text_primary,
+                    ));
                     ui.add_space(10.0);
-                    ui.label(RichText::new("相似度：").size(12.0).color(tp.text_secondary));
-                    let mut sim_pct = (state.draft.tts.breezeblue.similarity_boost.clamp(0.0, 1.0) * 100.0).round() as u32;
-                    if crate::ui_kit::styled_slider(ui, &mut sim_pct, 0..=100, 130.0, tp.accent_secondary).changed() {
+                    ui.label(
+                        RichText::new("相似度：")
+                            .size(12.0)
+                            .color(tp.text_secondary),
+                    );
+                    let mut sim_pct = (state.draft.tts.breezeblue.similarity_boost.clamp(0.0, 1.0)
+                        * 100.0)
+                        .round() as u32;
+                    if crate::ui_kit::styled_slider(
+                        ui,
+                        &mut sim_pct,
+                        0..=100,
+                        130.0,
+                        tp.accent_secondary,
+                    )
+                    .changed()
+                    {
                         state.draft.tts.breezeblue.similarity_boost = sim_pct as f32 / 100.0;
                     }
-                    ui.label(crate::ui_kit::bold_text(format!("{:.2}", state.draft.tts.breezeblue.similarity_boost), 12.0, tp.text_primary));
+                    ui.label(crate::ui_kit::bold_text(
+                        format!("{:.2}", state.draft.tts.breezeblue.similarity_boost),
+                        12.0,
+                        tp.text_primary,
+                    ));
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1510,8 +1742,14 @@ fn render_engine_section(
                 ui.horizontal_wrapped(|ui| {
                     if state.draft.tts.breezeblue.has_key {
                         mini_badge(ui, "已保存密钥", tp.semantic_ok);
-                        let confirming = state.confirm_clear_bb_key_until.is_some_and(|t| elapsed < t);
-                        let label = if confirming { "再点一次确认清除" } else { "清除已存密钥" };
+                        let confirming = state
+                            .confirm_clear_bb_key_until
+                            .is_some_and(|t| elapsed < t);
+                        let label = if confirming {
+                            "再点一次确认清除"
+                        } else {
+                            "清除已存密钥"
+                        };
                         if mini_chip(ui, label, confirming, tp.semantic_err).clicked() {
                             if confirming {
                                 state.confirm_clear_bb_key_until = None;
@@ -1541,9 +1779,11 @@ fn render_engine_section(
                 ui.horizontal_wrapped(|ui| {
                     mini_badge(ui, "免费免 Key", tp.semantic_ok);
                     ui.label(
-                        RichText::new("零 Python 依赖直连微软 Edge 神经语音，自动解码为高质量 WAV 播放。")
-                            .size(11.0)
-                            .color(tp.text_muted),
+                        RichText::new(
+                            "零 Python 依赖直连微软 Edge 神经语音，自动解码为高质量 WAV 播放。",
+                        )
+                        .size(11.0)
+                        .color(tp.text_muted),
                     );
                 });
                 ui.add_space(6.0);
@@ -1585,7 +1825,10 @@ fn render_engine_section(
                             }
                             if let Some(v) = &state.voices {
                                 for voice in &v.edge {
-                                    if EDGE_VOICE_PRESETS.iter().any(|(id, _)| *id == voice.name.as_str()) {
+                                    if EDGE_VOICE_PRESETS
+                                        .iter()
+                                        .any(|(id, _)| *id == voice.name.as_str())
+                                    {
                                         continue;
                                     }
                                     let is_sel = state.draft.tts.edge.voice == voice.name;
@@ -1615,7 +1858,11 @@ fn render_engine_section(
                         180.0,
                         tp.accent_secondary,
                     );
-                    ui.label(crate::ui_kit::bold_text(rate_label_zh(state.draft.tts.edge.rate), 12.0, tp.text_primary));
+                    ui.label(crate::ui_kit::bold_text(
+                        rate_label_zh(state.draft.tts.edge.rate),
+                        12.0,
+                        tp.text_primary,
+                    ));
                     ui.add_space(10.0);
                     ui.label(RichText::new("音调：").size(12.5).color(tp.text_secondary));
                     crate::ui_kit::styled_slider(
@@ -1625,12 +1872,20 @@ fn render_engine_section(
                         160.0,
                         tp.accent_primary,
                     );
-                    ui.label(crate::ui_kit::bold_text(pitch_label_zh(state.draft.tts.edge.pitch), 12.0, tp.text_primary));
+                    ui.label(crate::ui_kit::bold_text(
+                        pitch_label_zh(state.draft.tts.edge.pitch),
+                        12.0,
+                        tp.text_primary,
+                    ));
                 });
             }
             "api" => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("快捷模板：").size(11.5).color(tp.text_secondary));
+                    ui.label(
+                        RichText::new("快捷模板：")
+                            .size(11.5)
+                            .color(tp.text_secondary),
+                    );
                     for preset in API_PROVIDER_PRESETS {
                         let active = state.draft.tts.api.provider == preset.id;
                         if mini_chip(ui, preset.label, active, tp.accent_primary).clicked() {
@@ -1659,11 +1914,7 @@ fn render_engine_section(
                         false,
                     );
                 });
-                ui.label(
-                    RichText::new(API_URL_NOTE)
-                        .size(11.0)
-                        .color(tp.text_muted),
-                );
+                ui.label(RichText::new(API_URL_NOTE).size(11.0).color(tp.text_muted));
                 if api_endpoint_unsaved(state) {
                     ui.label(
                         RichText::new(API_PREVIEW_USES_SAVED_NOTE)
@@ -1689,9 +1940,20 @@ fn render_engine_section(
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("音频格式：").size(12.0).color(tp.text_secondary));
+                    ui.label(
+                        RichText::new("音频格式：")
+                            .size(12.0)
+                            .color(tp.text_secondary),
+                    );
                     for (val, label) in API_FORMAT_OPTIONS {
-                        if mini_chip(ui, label, state.draft.tts.api.format == val, tp.accent_secondary).clicked() {
+                        if mini_chip(
+                            ui,
+                            label,
+                            state.draft.tts.api.format == val,
+                            tp.accent_secondary,
+                        )
+                        .clicked()
+                        {
                             state.draft.tts.api.format = val.to_string();
                         }
                     }
@@ -1701,7 +1963,11 @@ fn render_engine_section(
                     if state.draft.tts.api.has_key {
                         mini_badge(ui, "已保存密钥", tp.semantic_ok);
                         let confirming = state.confirm_clear_key_until.is_some_and(|t| elapsed < t);
-                        let label = if confirming { "再点一次确认清除" } else { "清除已存密钥" };
+                        let label = if confirming {
+                            "再点一次确认清除"
+                        } else {
+                            "清除已存密钥"
+                        };
                         if mini_chip(ui, label, confirming, tp.semantic_err).clicked() {
                             if confirming {
                                 state.confirm_clear_key_until = None;
@@ -1714,9 +1980,11 @@ fn render_engine_section(
                         mini_badge(ui, "尚未保存密钥", tp.semantic_warn);
                     }
                     ui.label(
-                        RichText::new("密钥只写不读：保存后由内核加密存放，界面和接口都不会回显明文。")
-                            .size(11.0)
-                            .color(tp.text_muted),
+                        RichText::new(
+                            "密钥只写不读：保存后由内核加密存放，界面和接口都不会回显明文。",
+                        )
+                        .size(11.0)
+                        .color(tp.text_muted),
                     );
                 });
                 if state.draft.tts.api.key_source == "env" {
@@ -1815,11 +2083,17 @@ fn render_engine_section(
                         180.0,
                         tp.accent_primary,
                     );
-                    ui.label(
-                        crate::ui_kit::bold_text(rate_label_zh(state.draft.tts.local.rate), 12.0, tp.text_primary),
-                    );
+                    ui.label(crate::ui_kit::bold_text(
+                        rate_label_zh(state.draft.tts.local.rate),
+                        12.0,
+                        tp.text_primary,
+                    ));
                     ui.add_space(10.0);
-                    ui.label(RichText::new("合成音量：").size(12.5).color(tp.text_secondary));
+                    ui.label(
+                        RichText::new("合成音量：")
+                            .size(12.5)
+                            .color(tp.text_secondary),
+                    );
                     crate::ui_kit::styled_slider(
                         ui,
                         &mut state.draft.tts.local.volume,
@@ -1827,9 +2101,11 @@ fn render_engine_section(
                         140.0,
                         tp.semantic_warn,
                     );
-                    ui.label(
-                        crate::ui_kit::bold_text(format!("{}%", state.draft.tts.local.volume), 12.0, tp.text_primary),
-                    );
+                    ui.label(crate::ui_kit::bold_text(
+                        format!("{}%", state.draft.tts.local.volume),
+                        12.0,
+                        tp.text_primary,
+                    ));
                 });
             }
         }
@@ -1837,13 +2113,25 @@ fn render_engine_section(
         // ── 一键立即试听区（直接试听当前所选引擎与草稿参数） ──
         ui.add_space(10.0);
         Frame::NONE
-            .fill(palette::mix_color(tp.bg_input, tp.accent_primary, 0.06, 226))
-            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 100)))
+            .fill(palette::mix_color(
+                tp.bg_input,
+                tp.accent_primary,
+                0.06,
+                226,
+            ))
+            .stroke(Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.accent_primary, 100),
+            ))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("试听文本").size(11.0).color(tp.text_secondary));
+                ui.label(
+                    RichText::new("试听文本")
+                        .size(11.0)
+                        .color(tp.text_secondary),
+                );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let input_w = (ui.available_width() - 122.0).max(160.0);
@@ -1905,15 +2193,33 @@ fn render_engine_section(
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             let pending = state.has_pending_changes();
-            let save_label = if state.saving { "保存中..." } else { "保存设置" };
-            if action_pill_button(ui, Some(IconKind::Check), save_label, tp.semantic_ok, pending, elapsed)
-                .clicked()
+            let save_label = if state.saving {
+                "保存中..."
+            } else {
+                "保存设置"
+            };
+            if action_pill_button(
+                ui,
+                Some(IconKind::Check),
+                save_label,
+                tp.semantic_ok,
+                pending,
+                elapsed,
+            )
+            .clicked()
                 && !state.saving
             {
                 save_clicked = true;
             }
-            if action_pill_button(ui, Some(IconKind::Close), "放弃修改", tp.seal_red, false, elapsed)
-                .clicked()
+            if action_pill_button(
+                ui,
+                Some(IconKind::Close),
+                "放弃修改",
+                tp.seal_red,
+                false,
+                elapsed,
+            )
+            .clicked()
             {
                 revert_clicked = true;
             }
@@ -1962,9 +2268,20 @@ fn render_key_input(ui: &mut Ui, key_input: &mut String, show_key: &mut bool, ha
     let tp = active_palette();
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("密钥（只写不读）").size(11.0).color(tp.text_secondary));
+            ui.label(
+                RichText::new("密钥（只写不读）")
+                    .size(11.0)
+                    .color(tp.text_secondary),
+            );
             let label = if *show_key { "隐藏" } else { "显示" };
-            if mini_chip(ui, label, *show_key, crate::theme::active_palette().semantic_warn).clicked() {
+            if mini_chip(
+                ui,
+                label,
+                *show_key,
+                crate::theme::active_palette().semantic_warn,
+            )
+            .clicked()
+            {
                 *show_key = !*show_key;
             }
         });
@@ -1998,13 +2315,34 @@ fn render_library_section(
     let now = now_ms();
     glass_section_box(ui, crate::theme::active_palette().accent_highlight, |ui| {
         ui.horizontal_wrapped(|ui| {
-            section_title(ui, IconKind::InkLedger, crate::theme::active_palette().accent_highlight, "常用语音库", elapsed);
-            mini_badge(ui, &format!("{} 条", state.phrases.len()), crate::theme::active_palette().accent_highlight);
+            section_title(
+                ui,
+                IconKind::InkLedger,
+                crate::theme::active_palette().accent_highlight,
+                "常用语音库",
+                elapsed,
+            );
+            mini_badge(
+                ui,
+                &format!("{} 条", state.phrases.len()),
+                crate::theme::active_palette().accent_highlight,
+            );
             let pinned = state.phrases.iter().filter(|p| p.pinned).count();
             if pinned > 0 {
-                mini_badge(ui, &format!("已固定 {pinned} 条"), crate::theme::active_palette().semantic_ok);
+                mini_badge(
+                    ui,
+                    &format!("已固定 {pinned} 条"),
+                    crate::theme::active_palette().semantic_ok,
+                );
             }
-            if mini_chip(ui, "刷新列表", false, crate::theme::active_palette().accent_highlight).clicked() {
+            if mini_chip(
+                ui,
+                "刷新列表",
+                false,
+                crate::theme::active_palette().accent_highlight,
+            )
+            .clicked()
+            {
                 refresh_clicked = true;
             }
         });
@@ -2015,7 +2353,11 @@ fn render_library_section(
                 .color(tp.text_secondary),
         );
         ui.add_space(8.0);
-        ui.label(RichText::new("新增常用语音").size(11.0).color(tp.text_secondary));
+        ui.label(
+            RichText::new("新增常用语音")
+                .size(11.0)
+                .color(tp.text_secondary),
+        );
         ui.add_space(3.0);
         input_frame(ui, |ui| {
             ui.add(
@@ -2029,20 +2371,34 @@ fn render_library_section(
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.allocate_ui(vec2((ui.available_width() - 160.0).clamp(160.0, 360.0), 46.0), |ui| {
-                labeled_input_box(
-                    ui,
-                    "名称（可选）",
-                    &mut state.new_phrase_name,
-                    "例如：确认提醒",
-                    false,
-                );
-            });
+            ui.allocate_ui(
+                vec2((ui.available_width() - 160.0).clamp(160.0, 360.0), 46.0),
+                |ui| {
+                    labeled_input_box(
+                        ui,
+                        "名称（可选）",
+                        &mut state.new_phrase_name,
+                        "例如：确认提醒",
+                        false,
+                    );
+                },
+            );
             ui.vertical(|ui| {
                 ui.add_space(17.0);
-                let label = if state.adding_phrase { "合成中..." } else { "合成并加入" };
-                if action_pill_button(ui, Some(IconKind::Sparkles), label, crate::theme::active_palette().accent_highlight, true, elapsed)
-                    .clicked()
+                let label = if state.adding_phrase {
+                    "合成中..."
+                } else {
+                    "合成并加入"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    label,
+                    crate::theme::active_palette().accent_highlight,
+                    true,
+                    elapsed,
+                )
+                .clicked()
                     && !state.adding_phrase
                 {
                     add_clicked = true;
@@ -2051,7 +2407,11 @@ fn render_library_section(
         });
         ui.add_space(10.0);
         if let Some(e) = &state.phrases_error {
-            ui.label(RichText::new(e.as_str()).size(11.0).color(crate::theme::active_palette().semantic_err));
+            ui.label(
+                RichText::new(e.as_str())
+                    .size(11.0)
+                    .color(crate::theme::active_palette().semantic_err),
+            );
         }
         if state.phrases.is_empty() {
             let hint = if state.phrases_loaded {
@@ -2141,9 +2501,11 @@ fn render_phrase_row(
                         actions.push(PhraseAction::CancelRename);
                     }
                 } else {
-                    ui.label(
-                        crate::ui_kit::bold_text(p.display_name(), 12.5, tp.text_primary),
-                    );
+                    ui.label(crate::ui_kit::bold_text(
+                        p.display_name(),
+                        12.5,
+                        tp.text_primary,
+                    ));
                     if p.pinned {
                         mini_badge(ui, "已固定", crate::theme::active_palette().semantic_ok);
                     }
@@ -2155,7 +2517,11 @@ fn render_phrase_row(
                         mini_badge(ui, &meta, crate::theme::active_palette().accent_secondary);
                     }
                     if p.duration_ms > 0 {
-                        mini_badge(ui, &format!("{:.1} 秒", p.duration_ms as f64 / 1000.0), crate::theme::active_palette().semantic_info);
+                        mini_badge(
+                            ui,
+                            &format!("{:.1} 秒", p.duration_ms as f64 / 1000.0),
+                            crate::theme::active_palette().semantic_info,
+                        );
                     }
                     let mut usage = format!("使用 {} 次", p.uses);
                     if let Some(t) = p.last_used_at_ms {
@@ -2181,28 +2547,71 @@ fn render_phrase_row(
                     });
                 }
                 let pin_label = if p.pinned { "取消固定" } else { "固定" };
-                if mini_chip(ui, pin_label, p.pinned, crate::theme::active_palette().semantic_ok).clicked() && !busy {
+                if mini_chip(
+                    ui,
+                    pin_label,
+                    p.pinned,
+                    crate::theme::active_palette().semantic_ok,
+                )
+                .clicked()
+                    && !busy
+                {
                     actions.push(PhraseAction::TogglePin {
                         id: p.id.clone(),
                         pinned: !p.pinned,
                     });
                 }
-                if !renaming && mini_chip(ui, "改名", false, crate::theme::active_palette().semantic_info).clicked() && !busy {
+                if !renaming
+                    && mini_chip(
+                        ui,
+                        "改名",
+                        false,
+                        crate::theme::active_palette().semantic_info,
+                    )
+                    .clicked()
+                    && !busy
+                {
                     actions.push(PhraseAction::StartRename {
                         id: p.id.clone(),
                         name: p.name.clone(),
                     });
                 }
-                if mini_chip(ui, "用于需要处理时", false, crate::theme::active_palette().semantic_warn).clicked() {
+                if mini_chip(
+                    ui,
+                    "用于需要处理时",
+                    false,
+                    crate::theme::active_palette().semantic_warn,
+                )
+                .clicked()
+                {
                     actions.push(PhraseAction::UseFor(NotifyKind::Attention, p.id.clone()));
                 }
-                if mini_chip(ui, "用于任务完成时", false, crate::theme::active_palette().semantic_ok).clicked() {
+                if mini_chip(
+                    ui,
+                    "用于任务完成时",
+                    false,
+                    crate::theme::active_palette().semantic_ok,
+                )
+                .clicked()
+                {
                     actions.push(PhraseAction::UseFor(NotifyKind::Done, p.id.clone()));
                 }
                 let confirming =
                     confirm_delete.is_some_and(|(id, until)| *id == p.id && elapsed < *until);
-                let del_label = if confirming { "再点一次确认删除" } else { "删除" };
-                if mini_chip(ui, del_label, confirming, crate::theme::active_palette().semantic_err).clicked() && !busy {
+                let del_label = if confirming {
+                    "再点一次确认删除"
+                } else {
+                    "删除"
+                };
+                if mini_chip(
+                    ui,
+                    del_label,
+                    confirming,
+                    crate::theme::active_palette().semantic_err,
+                )
+                .clicked()
+                    && !busy
+                {
                     actions.push(if confirming {
                         PhraseAction::ConfirmDelete(p.id.clone())
                     } else {
@@ -2257,7 +2666,11 @@ pub(crate) fn toasts_yield_now(ctx: &egui::Context) -> bool {
         .and_then(|p| ctx.layer_id_at(p))
         .filter(|l| l.order != Order::Background && l.id != area_id)
         .and_then(|l| ctx.memory(|m| m.area_rect(l.id)));
-    toasts_should_yield(pointer, ctx.memory(|m| m.area_rect(area_id)), hovered_overlay)
+    toasts_should_yield(
+        pointer,
+        ctx.memory(|m| m.area_rect(area_id)),
+        hovered_overlay,
+    )
 }
 
 /// 提示该不该淡出让路：鼠标在提示上，或鼠标所在的别的浮层与提示有重叠。
@@ -2327,9 +2740,14 @@ pub(crate) fn render_toasts_with(ctx: &egui::Context, svc: Option<&NotifyService
 fn paint_toast_card(ui: &mut Ui, t: &NotifyToast, width: f32, progress: f32, anim_time: f32) {
     let tp = active_palette();
     let (accent, icon) = match t.kind {
-        Some(NotifyKind::Attention) => (crate::theme::active_palette().semantic_warn, IconKind::Warn),
+        Some(NotifyKind::Attention) => {
+            (crate::theme::active_palette().semantic_warn, IconKind::Warn)
+        }
         Some(NotifyKind::Done) => (crate::theme::active_palette().semantic_ok, IconKind::Check),
-        None => (crate::theme::active_palette().semantic_info, IconKind::Sparkles),
+        None => (
+            crate::theme::active_palette().semantic_info,
+            IconKind::Sparkles,
+        ),
     };
     let resp = Frame::NONE
         .fill(palette::mix_color(tp.bg_card, accent, 0.10, 242))
@@ -2341,9 +2759,11 @@ fn paint_toast_card(ui: &mut Ui, t: &NotifyToast, width: f32, progress: f32, ani
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                 paint_icon(ui.painter(), ir.center(), 15.0, icon, accent, anim_time);
-                ui.label(
-                    crate::ui_kit::bold_text(truncate_chars(&t.title, 40), 12.5, tp.text_primary),
-                );
+                ui.label(crate::ui_kit::bold_text(
+                    truncate_chars(&t.title, 40),
+                    12.5,
+                    tp.text_primary,
+                ));
             });
             if !t.text.is_empty() {
                 ui.label(
@@ -2405,12 +2825,19 @@ fn input_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 
 /// 这一节有没有在等后台结果（试听要现场合成时可能要几秒）；返回要显示的说明。
 pub(crate) fn busy_note(state: &NotifySettingsState, area: FlashArea) -> Option<String> {
-    if let Some(label) = state.previewing.as_deref().filter(|_| state.preview_area == area) {
+    if let Some(label) = state
+        .previewing
+        .as_deref()
+        .filter(|_| state.preview_area == area)
+    {
         return Some(format!("正在准备试听：{}...", truncate_chars(label, 40)));
     }
     if area == FlashArea::Events {
         if let Some(kind) = state.testing {
-            return Some(format!("正在请求内核发送「{}」测试提示...", kind.label_zh()));
+            return Some(format!(
+                "正在请求内核发送「{}」测试提示...",
+                kind.label_zh()
+            ));
         }
     }
     None
@@ -2446,7 +2873,11 @@ fn render_flash(ui: &mut Ui, state: &NotifySettingsState, area: FlashArea, elaps
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                let icon = if f.ok { IconKind::Check } else { IconKind::Error };
+                let icon = if f.ok {
+                    IconKind::Check
+                } else {
+                    IconKind::Error
+                };
                 paint_icon(ui.painter(), ir.center(), 12.5, icon, col, elapsed);
                 ui.label(
                     RichText::new(f.text.as_str())
@@ -2464,30 +2895,41 @@ fn stream_status_view(snap: Option<&NotifyStatusSnapshot>) -> (String, Color32, 
         Some(StreamStatus::Starting) | Some(StreamStatus::Connecting) => {
             ("正在连接事件流".to_string(), tp.semantic_info, true)
         }
-        Some(StreamStatus::Connected { .. }) => {
-            ("事件流已连接".to_string(), tp.semantic_ok, true)
-        }
+        Some(StreamStatus::Connected { .. }) => ("事件流已连接".to_string(), tp.semantic_ok, true),
         Some(StreamStatus::Waiting { retry_at, polling }) => {
             let secs = retry_at.saturating_duration_since(Instant::now()).as_secs();
             if *polling {
-                (format!("轮询兜底中，{secs} 秒后重连事件流"), tp.semantic_warn, false)
+                (
+                    format!("轮询兜底中，{secs} 秒后重连事件流"),
+                    tp.semantic_warn,
+                    false,
+                )
             } else {
-                (format!("事件流已断开，{secs} 秒后重连"), tp.semantic_warn, false)
+                (
+                    format!("事件流已断开，{secs} 秒后重连"),
+                    tp.semantic_warn,
+                    false,
+                )
             }
         }
         Some(StreamStatus::Unsupported) => {
             ("内核未提供提示音接口".to_string(), tp.semantic_err, false)
         }
-        Some(StreamStatus::AuthFailed) => {
-            ("内核鉴权未通过，请检查令牌".to_string(), tp.semantic_err, false)
-        }
+        Some(StreamStatus::AuthFailed) => (
+            "内核鉴权未通过，请检查令牌".to_string(),
+            tp.semantic_err,
+            false,
+        ),
         Some(StreamStatus::Stopped) => ("提示音服务已停止".to_string(), tp.text_muted, false),
     }
 }
 
 fn play_on_hint(play_on: &str) -> String {
     match play_on {
-        "auto" => "自动：原生桌面端在线（连着事件流，或正在轮询兜底）时只由原生端播放，否则由网页端播放".to_string(),
+        "auto" => {
+            "自动：原生桌面端在线（连着事件流，或正在轮询兜底）时只由原生端播放，否则由网页端播放"
+                .to_string()
+        }
         "native" => "只在原生桌面端播放".to_string(),
         "web" => "只在网页端播放，原生桌面端不提示".to_string(),
         "both" => "原生桌面端和网页端都播放".to_string(),

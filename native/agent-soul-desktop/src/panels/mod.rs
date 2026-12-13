@@ -1,9 +1,9 @@
 mod cognitive_panel;
 mod committee_panel;
 mod dejavu_panel;
-mod echo_panel;
 mod echo_doctor_panel;
 mod echo_hmm_panel;
+mod echo_panel;
 mod echo_v3_observatory;
 mod federation_panel;
 mod plugins_panel;
@@ -45,8 +45,8 @@ use crate::theme::{active_palette, active_theme, palette, ThemeId};
 use crate::ui_kit::{paint_icon, paint_obsidian_micro_brackets, IconKind};
 use egui::text::LayoutJob;
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin,
-    Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin, Painter, Pos2, Rect,
+    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -535,7 +535,9 @@ pub struct EmotionTimelinePoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlwaysOnIntentAction {
     Refresh,
-    InitProfile { preset: String },
+    InitProfile {
+        preset: String,
+    },
     ToggleSensor(bool),
     ToggleEmotion(bool),
     SetEmotionPreset(String),
@@ -543,9 +545,15 @@ pub enum AlwaysOnIntentAction {
     #[allow(dead_code)]
     TriggerDesktopSample,
     ProbeDesktopNow,
-    ToggleRule { id: String, enabled: bool },
+    ToggleRule {
+        id: String,
+        enabled: bool,
+    },
     DeleteRule(String),
-    ToggleRuleLock { rule_id: String, locked: bool },
+    ToggleRuleLock {
+        rule_id: String,
+        locked: bool,
+    },
     ResetRulePool(String),
 }
 
@@ -697,14 +705,11 @@ impl AlwaysOnIntentState {
         self.enabled = self.initialized || self.sensor_enabled;
 
         // 解析顶层 rules[]（兼容旧版 rulebook.rules[] 兜底）
-        let raw_rules = val
-            .get("rules")
-            .and_then(Value::as_array)
-            .or_else(|| {
-                val.get("rulebook")
-                    .and_then(|rb| rb.get("rules"))
-                    .and_then(Value::as_array)
-            });
+        let raw_rules = val.get("rules").and_then(Value::as_array).or_else(|| {
+            val.get("rulebook")
+                .and_then(|rb| rb.get("rules"))
+                .and_then(Value::as_array)
+        });
         if let Some(arr) = raw_rules {
             let mut parsed_rules = Vec::with_capacity(arr.len());
             for r in arr {
@@ -1322,19 +1327,19 @@ impl StarRelationKind {
         let tp = active_palette();
         if tp.is_light {
             match self {
-                Self::MoAnchor => Color32::from_rgb(0xB4, 0x62, 0x0A),       // 深琥珀金
+                Self::MoAnchor => Color32::from_rgb(0xB4, 0x62, 0x0A), // 深琥珀金
                 Self::SemanticBridge => Color32::from_rgb(0x0B, 0x7A, 0x72), // 深海碧青
-                Self::CoEntity => Color32::from_rgb(0x6D, 0x3F, 0xCF),       // 深星靛紫
-                Self::BlockChain => Color32::from_rgb(0xC9, 0x45, 0x24),     // 深朱珊瑚
-                Self::Adjacent => Color32::from_rgb(0x24, 0x56, 0x9C),       // 深钴银蓝
+                Self::CoEntity => Color32::from_rgb(0x6D, 0x3F, 0xCF), // 深星靛紫
+                Self::BlockChain => Color32::from_rgb(0xC9, 0x45, 0x24), // 深朱珊瑚
+                Self::Adjacent => Color32::from_rgb(0x24, 0x56, 0x9C), // 深钴银蓝
             }
         } else {
             match self {
-                Self::MoAnchor => Color32::from_rgb(0xF6, 0xC8, 0x6E),       // 暖星金 #F6C86E
+                Self::MoAnchor => Color32::from_rgb(0xF6, 0xC8, 0x6E), // 暖星金 #F6C86E
                 Self::SemanticBridge => Color32::from_rgb(0x4C, 0xE0, 0xD2), // 极光青 #4CE0D2
-                Self::CoEntity => Color32::from_rgb(0xB6, 0x8C, 0xFF),       // 星云紫 #B68CFF
-                Self::BlockChain => Color32::from_rgb(0xFF, 0x8B, 0x6A),     // 珊瑚橙 #FF8B6A
-                Self::Adjacent => Color32::from_rgb(0x7E, 0xA8, 0xD8),       // 苍穹银蓝 #7EA8D8
+                Self::CoEntity => Color32::from_rgb(0xB6, 0x8C, 0xFF), // 星云紫 #B68CFF
+                Self::BlockChain => Color32::from_rgb(0xFF, 0x8B, 0x6A), // 珊瑚橙 #FF8B6A
+                Self::Adjacent => Color32::from_rgb(0x7E, 0xA8, 0xD8), // 苍穹银蓝 #7EA8D8
             }
         }
     }
@@ -1493,7 +1498,10 @@ impl StarMapState {
             dy += TAU;
         }
         let dp = tp - self.pitch;
-        let dz = self.focus_target_zoom.map(|tz| tz - self.zoom).unwrap_or(0.0);
+        let dz = self
+            .focus_target_zoom
+            .map(|tz| tz - self.zoom)
+            .unwrap_or(0.0);
 
         if dy.abs() < 0.004 && dp.abs() < 0.004 && dz.abs() < 0.006 {
             self.yaw = ty.rem_euclid(TAU);
@@ -2145,11 +2153,10 @@ impl PanelsState {
                                         "accepted".to_string()
                                     }
                                 });
-                            let new_row_id = resp
-                                .ledger_row
-                                .as_ref()
-                                .map(|r| r.row_id)
-                                .or_else(|| resp.candidate.as_ref().and_then(|c| c.ledger_row_id));
+                            let new_row_id =
+                                resp.ledger_row.as_ref().map(|r| r.row_id).or_else(|| {
+                                    resp.candidate.as_ref().and_then(|c| c.ledger_row_id)
+                                });
 
                             if let Some(cands) = self.hmm_candidates.as_mut() {
                                 for item in &mut cands.candidates {
@@ -2237,17 +2244,17 @@ impl PanelsState {
                                 true,
                             ))
                         } else {
-                            let msg = v
-                                .error
-                                .clone()
-                                .or_else(|| v.reason.clone())
-                                .unwrap_or_else(|| {
-                                    if v.readonly {
-                                        "数据库处于只读模式，已跳过无损维护".to_string()
-                                    } else {
-                                        "无损库维护未执行".to_string()
-                                    }
-                                });
+                            let msg =
+                                v.error
+                                    .clone()
+                                    .or_else(|| v.reason.clone())
+                                    .unwrap_or_else(|| {
+                                        if v.readonly {
+                                            "数据库处于只读模式，已跳过无损维护".to_string()
+                                        } else {
+                                            "无损库维护未执行".to_string()
+                                        }
+                                    });
                             Some((msg, false))
                         }
                     }
@@ -3090,7 +3097,11 @@ pub(super) fn render_semantic_accent_card(
         });
     let rect = inner.response.rect;
     let tint = if highlighted {
-        if tp.is_light { 0.055 } else { 0.095 }
+        if tp.is_light {
+            0.055
+        } else {
+            0.095
+        }
     } else if tp.is_light {
         0.02
     } else {
@@ -3101,7 +3112,11 @@ pub(super) fn render_semantic_accent_card(
         accent,
         tint,
         if tp.is_light {
-            if highlighted { 248 } else { 242 }
+            if highlighted {
+                248
+            } else {
+                242
+            }
         } else if highlighted {
             228
         } else {
@@ -3172,7 +3187,14 @@ pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, el
         p.rect_filled(
             rect.expand(1.6),
             CornerRadius::same(14),
-            palette::with_alpha(col, if active_pulse { (42.0 * pulse) as u8 } else { 22 }),
+            palette::with_alpha(
+                col,
+                if active_pulse {
+                    (42.0 * pulse) as u8
+                } else {
+                    22
+                },
+            ),
         );
         p.rect_filled(rect, cr, palette::mix_color(tp.bg_card, col, 0.24, 240));
         p.rect_stroke(
@@ -3192,7 +3214,11 @@ pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, el
             p.circle_filled(dc, 5.0, palette::with_alpha(col, 42));
         }
         p.circle_filled(dc, 3.1, col);
-        p.circle_filled(dc + vec2(-0.8, -0.8), 1.1, crate::theme::active_palette().specular_rim);
+        p.circle_filled(
+            dc + vec2(-0.8, -0.8),
+            1.1,
+            crate::theme::active_palette().specular_rim,
+        );
 
         p.galley(
             pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5),
@@ -3279,7 +3305,11 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
             );
         } else if i < cur_idx {
             p.circle_filled(c, 3.6, palette::with_alpha(scol, 185));
-            p.circle_filled(c, 1.4, palette::with_alpha(crate::theme::active_palette().specular_rim, 175));
+            p.circle_filled(
+                c,
+                1.4,
+                palette::with_alpha(crate::theme::active_palette().specular_rim, 175),
+            );
             p.text(
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
@@ -3372,7 +3402,10 @@ pub(super) fn paint_bezier_comet(
     painter.circle_filled(
         head,
         head_radius,
-        palette::with_alpha(crate::theme::active_palette().specular_rim, (240.0 * env) as u8),
+        palette::with_alpha(
+            crate::theme::active_palette().specular_rim,
+            (240.0 * env) as u8,
+        ),
     );
 }
 
@@ -3411,7 +3444,11 @@ pub(super) fn paint_canvas_latency_badge(
         palette::with_alpha(accent, (64.0 * pulse) as u8),
     );
     painter.circle_filled(dot_c, 2.5, accent);
-    painter.circle_filled(dot_c + vec2(-0.6, -0.6), 0.9, crate::theme::active_palette().specular_rim);
+    painter.circle_filled(
+        dot_c + vec2(-0.6, -0.6),
+        0.9,
+        crate::theme::active_palette().specular_rim,
+    );
     painter.galley(
         pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -3432,7 +3469,10 @@ pub(super) fn paint_arc_line(
     let mut pts = Vec::with_capacity(n + 1);
     for i in 0..=n {
         let a = start_a + (end_a - start_a) * (i as f32 / n as f32);
-        pts.push(pos2(center.x + a.cos() * radius, center.y + a.sin() * radius));
+        pts.push(pos2(
+            center.x + a.cos() * radius,
+            center.y + a.sin() * radius,
+        ));
     }
     painter.add(Shape::line(pts, stroke));
 }
@@ -3460,9 +3500,7 @@ pub(super) fn render_section_title(
     let tp = active_palette();
     ui.horizontal(|ui| {
         render_inline_icon(ui, icon, 14.5, accent, elapsed);
-        ui.label(
-            crate::ui_kit::bold_text(title, 14.0, tp.text_primary),
-        );
+        ui.label(crate::ui_kit::bold_text(title, 14.0, tp.text_primary));
     });
 }
 
@@ -3597,15 +3635,26 @@ pub(super) fn render_kpi_glass_tile(
 pub(super) fn render_mini_stat(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE.inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(RichText::new(label).size(11.0).color(tp.text_muted));
-        ui.label(crate::ui_kit::bold_text(value, 14.0, color));
-    });
+    let inner = Frame::NONE
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(label).size(11.0).color(tp.text_muted));
+            ui.label(crate::ui_kit::bold_text(value, 14.0, color));
+        });
     let mut st = SdfSurfaceStyle::from_theme(
         &tp,
-        Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 4.0 } else { 9.0 }),
-        Some(palette::with_alpha(tp.bg_input, if tp.is_light { 232 } else { 196 })),
+        Some(if tp.use_chamfer {
+            0.0
+        } else if tp.is_light {
+            4.0
+        } else {
+            9.0
+        }),
+        Some(palette::with_alpha(
+            tp.bg_input,
+            if tp.is_light { 232 } else { 196 },
+        )),
         Some(color),
         None,
         false,
@@ -3703,7 +3752,10 @@ pub(super) fn paint_glow_core_orb(
     );
     painter.add(Shape::closed_line(
         ring,
-        Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().specular_rim, 95)),
+        Stroke::new(
+            1.0_f32,
+            palette::with_alpha(crate::theme::active_palette().specular_rim, 95),
+        ),
     ));
 }
 

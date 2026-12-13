@@ -335,7 +335,10 @@ pub fn parse_onebot_event(raw: &Value, self_id: &str) -> InboundEvent {
                     .map(value_to_string)
                     .filter(|s| !s.is_empty() && s != "0");
                 let user_id = raw.get("user_id").map(value_to_string).unwrap_or_default();
-                let target_id = raw.get("target_id").map(value_to_string).unwrap_or_default();
+                let target_id = raw
+                    .get("target_id")
+                    .map(value_to_string)
+                    .unwrap_or_default();
                 let (kind, chat_id) = match &group_id {
                     Some(gid) => (ChatKind::Group, format!("group:{gid}")),
                     None => (ChatKind::Private, format!("private:{user_id}")),

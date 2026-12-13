@@ -244,10 +244,7 @@ pub async fn connect_loopback(url: &LoopbackUrl, timeout: Duration) -> Result<Tc
 
 /// Parses an HTTP/1.x response status line (e.g. `HTTP/1.1 200 OK\r\n`) into its status code.
 pub fn parse_http_status_code(buf: &[u8]) -> Option<u16> {
-    let line_end = buf
-        .iter()
-        .position(|&b| b == b'\n')
-        .unwrap_or(buf.len());
+    let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
     let mut line = &buf[..line_end];
     if line.ends_with(b"\r") {
         line = &line[..line.len() - 1];
@@ -304,8 +301,7 @@ pub async fn probe_http_once(url: &LoopbackUrl, timeout: Duration) -> ProbeOutco
         if filled == 0 {
             return Err("empty response".to_string());
         }
-        parse_http_status_code(&buf[..filled])
-            .ok_or_else(|| "invalid http status line".to_string())
+        parse_http_status_code(&buf[..filled]).ok_or_else(|| "invalid http status line".to_string())
     };
 
     match tokio::time::timeout(timeout, fut).await {
@@ -540,7 +536,9 @@ mod tests {
                 let mut req_buf = [0u8; 512];
                 let _ = sock.read(&mut req_buf).await;
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             }
         });

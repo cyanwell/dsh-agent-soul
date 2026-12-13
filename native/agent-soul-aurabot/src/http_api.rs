@@ -18,7 +18,9 @@
 //! - `POST /aurabot/api/tts/test`
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
@@ -38,9 +40,7 @@ use crate::chat::hub::ChatHub;
 use crate::chat::outbound_guard::clean_outbound_text;
 use crate::chat::title_filter::TitleFilter;
 use crate::companion::{DiaryStore, MoodStore, StickerLibrary};
-use crate::config::{
-    pre_normalize_config_json, redact_secrets, AurabotConfig, TitleFilterConfig,
-};
+use crate::config::{pre_normalize_config_json, redact_secrets, AurabotConfig, TitleFilterConfig};
 use crate::onebot::{now_millis, OneBotClient, OneBotEvent, OneBotSegment, OneBotSender};
 use crate::persona::{safe_persona_id, PersonaDoc, PersonaStore};
 use crate::runtime_log::RuntimeLogStore;
@@ -58,6 +58,15 @@ pub struct AurabotApiState {
     pub personas: Arc<PersonaStore>,
     pub runtime_log: Arc<RuntimeLogStore>,
     pub snowluma: Arc<SnowLumaManager>,
+    pub test_send_gateway: RwLock<Option<Arc<dyn TestSendGateway>>>,
+}
+
+pub trait TestSendGateway: Send + Sync {
+    fn send_test<'a>(
+        &'a self,
+        chat_id: &'a str,
+        text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
 }
 
 impl AurabotApiState {
@@ -94,6 +103,7 @@ impl AurabotApiState {
             personas,
             runtime_log: log_store,
             snowluma: Arc::new(SnowLumaManager::new()),
+            test_send_gateway: RwLock::new(None),
         })
     }
 
@@ -1342,6 +1352,57 @@ async fn post_test_send(
         );
     }
 
+    let test_gateway = { state.test_send_gateway.read().clone() };
+    if let Some(gateway) = test_gateway {
+        let chat_id = if is_group {
+            format!("group:{target_num}")
+        } else {
+            format!("private:{target_num}")
+        };
+        let result = gateway.send_test(&chat_id, &cleaned).await;
+        let delivery = result
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unconfirmed");
+        let external_id = result
+            .get("externalMessageId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let core_outbox = result.get("coreOutbox").and_then(Value::as_bool) == Some(true);
+        let has_delivery_id = if core_outbox {
+            external_id.is_some()
+        } else {
+            result.get("messageId").and_then(Value::as_i64).is_some()
+        };
+        let sent = delivery == "sent" && has_delivery_id;
+        let public_state = if sent {
+            "sent"
+        } else if delivery == "queued" {
+            "queued"
+        } else {
+            "unconfirmed"
+        };
+        let mut body = json!({
+            "ok": true, "dryRun": false, "sent": sent, "state": public_state,
+            "target": target_label, "cleanedText": cleaned,
+        });
+        if let Some(id) = external_id {
+            body["externalMessageId"] = json!(id);
+        }
+        if !core_outbox {
+            if let Some(id) = result.get("messageId") {
+                body["messageId"] = id.clone();
+            }
+        }
+        if !sent {
+            body["reason"] = result
+                .get("reason")
+                .cloned()
+                .unwrap_or_else(|| json!("delivery_not_confirmed"));
+        }
+        return (StatusCode::OK, Json(body));
+    }
+
     let client = OneBotClient::new(
         cfg.effective_http_url(),
         cfg.effective_ws_url(),
@@ -1414,26 +1475,48 @@ async fn get_stickers(State(state): State<Arc<AurabotApiState>>) -> Json<Value> 
 
 fn build_native_modules_list(cfg: &AurabotConfig) -> Vec<Value> {
     let module_enabled = |id: &str, default_on: bool| -> bool {
-        cfg.modules
-            .get(id)
-            .map(|m| m.enabled)
-            .unwrap_or(default_on)
+        cfg.modules.get(id).map(|m| m.enabled).unwrap_or(default_on)
     };
     let defs: &[(&str, &str, &str, bool)] = &[
         ("inbound", "入站事件解析器", "chat", true),
         ("access", "白名单与四档权限控制", "chat", true),
         ("commands", "QQ 斜杠命令引擎", "chat", true),
-        ("title-filter", "鱼头衔双冷却防互刷", "chat", cfg.title_filter.enabled),
+        (
+            "title-filter",
+            "鱼头衔双冷却防互刷",
+            "chat",
+            cfg.title_filter.enabled,
+        ),
         ("group-policy", "群聊策略与单群覆盖", "chat", true),
         ("reply-parser", "回复气泡与多媒体拆分", "chat", true),
         ("outbound-guard", "出站防泄露与乒乓链斩断", "chat", true),
-        ("voice", "语音合成与转写（BreezeBlue/HTTP/ASR）", "media", cfg.voice.enabled),
-        ("imagegen", "生图与大图防 ECONNRESET 管线", "media", cfg.image_gen.enabled || cfg.local.image),
-        ("stickers", "本地表情库（stickers/index.json）", "companion", cfg.stickers.enabled),
+        (
+            "voice",
+            "语音合成与转写（BreezeBlue/HTTP/ASR）",
+            "media",
+            cfg.voice.enabled,
+        ),
+        (
+            "imagegen",
+            "生图与大图防 ECONNRESET 管线",
+            "media",
+            cfg.image_gen.enabled || cfg.local.image,
+        ),
+        (
+            "stickers",
+            "本地表情库（stickers/index.json）",
+            "companion",
+            cfg.stickers.enabled,
+        ),
         ("mood", "心情半衰期衰减引擎", "companion", cfg.mood.enabled),
         ("diary", "QQ 空间日记账本", "companion", cfg.diary.enabled),
         ("memory", "轻量索引记忆库", "companion", cfg.memory.enabled),
-        ("snowluma", "SnowLuma 进程与 QQ 注入管理", "gateway", cfg.gateway == "snowluma"),
+        (
+            "snowluma",
+            "SnowLuma 进程与 QQ 注入管理",
+            "gateway",
+            cfg.gateway == "snowluma",
+        ),
         ("persona", "多节人设卡与社交隔离", "core", true),
         ("storage", "SQLite 流水与用量账本", "core", true),
     ];
