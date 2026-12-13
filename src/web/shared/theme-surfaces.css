@@ -6,7 +6,7 @@
    + data-motion="reduced" | "zen" Tranquil Degradation
    ============================================================================ */
 
-/* ── 1. GLASS — 墨曜冰棱玻璃（默认高定通透材质） ───────────────────────────── */
+/* ── 1. GLASS — 墨曜冰棱玻璃（单一外层折射 + 高可读磨砂浮雕内层） ─────────── */
 [data-surface-style="glass"] .as-card,
 [data-surface-style="glass"] .as-drawer,
 [data-surface-style="glass"] .as-modal,
@@ -14,32 +14,74 @@
   backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
   -webkit-backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
   border-width: var(--surface-border-width, 1px);
+  box-shadow: var(--inner-specular-top, inset 0 1px 0 rgba(232, 242, 255, 0.18)), var(--shadow-glass);
 }
 
-/* ── 1b. LIQUID-GLASS — 光学液态折射玻璃（Horizon 瓷白/深空双极性内棱镜高光） ─ */
+/* ── 1b. LIQUID-GLASS — 光学液态折射玻璃（单一外层轻折射 + 1px 发丝边 + 顶部镜面高光） ─ */
 [data-surface-style="liquid-glass"] .as-card,
 [data-surface-style="liquid-glass"] .as-drawer,
 [data-surface-style="liquid-glass"] .as-modal,
 [data-surface-style="liquid-glass"] .as-theme-popover {
-  backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(162%);
-  -webkit-backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(162%);
-  border: var(--surface-border-width, 1px) solid var(--border-default);
+  backdrop-filter: blur(min(var(--glass-blur-px, 16px), 18px)) saturate(152%);
+  -webkit-backdrop-filter: blur(min(var(--glass-blur-px, 16px), 18px)) saturate(152%);
+  border: var(--surface-border-width, 1px) solid var(--inner-hairline, var(--border-default));
   box-shadow:
-    inset 0 1px 0 rgba(196, 236, 255, 0.42),
-    inset 1px 0 0 rgba(148, 212, 255, 0.20),
-    inset 0 -1px 0 rgba(56, 189, 248, 0.22),
-    0 20px 54px rgba(0, 4, 18, 0.56);
+    inset 0 1px 0 rgba(226, 242, 255, 0.34),
+    inset 0 0 0 0.5px rgba(var(--accent-rgb, 118, 169, 250), 0.16),
+    0 18px 48px rgba(0, 4, 18, 0.48);
 }
 
 [data-surface-style="liquid-glass"][data-color-scheme="light"] .as-card,
 [data-surface-style="liquid-glass"][data-color-scheme="light"] .as-drawer,
 [data-surface-style="liquid-glass"][data-color-scheme="light"] .as-modal,
 [data-surface-style="liquid-glass"][data-color-scheme="light"] .as-theme-popover {
-  border-color: rgba(255, 255, 255, 0.84);
+  border-color: rgba(255, 255, 255, 0.88);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.94),
-    inset 0 -1px 0 rgba(29, 91, 255, 0.14),
-    0 18px 48px rgba(8, 28, 84, 0.14);
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 0 0 0.5px rgba(var(--accent-rgb, 29, 78, 216), 0.12),
+    0 16px 42px rgba(8, 28, 84, 0.11);
+}
+
+/* ── 1c. 单一外层折射铁律：严禁内层卡片/面板叠加二次模糊糊字，统一高可读磨砂浮雕面 ── */
+.as-card .as-card,
+.as-drawer .as-card,
+.as-modal .as-card,
+.chat-pane .as-card,
+.chat-pane .mini-card,
+.chat-pane .msg-bubble,
+.chat-pane .tool-card,
+.chat-pane .lung-strip,
+.tc-hero .tc-companion-box,
+.p3r-showcase .p3r-live-pane,
+.as-card .tc-mini-ui,
+.as-card .tc-mini-code,
+.as-card .tc-mini-tag,
+.p3r-showcase .p3r-live-chip,
+.as-theme-popover .as-tp-swatch {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.as-card .as-card,
+.as-drawer .as-card,
+.as-modal .as-card,
+.chat-pane .as-card,
+.chat-pane .mini-card,
+.tc-hero .tc-companion-box,
+.p3r-showcase .p3r-live-pane {
+  background: var(--bg-surface-inner, var(--bg-surface-strong));
+  border: 1px solid var(--inner-hairline, var(--border-subtle));
+  box-shadow: var(--inner-specular-top, inset 0 1px 0 rgba(232, 242, 255, 0.16)), 0 4px 14px rgba(3, 6, 16, 0.18);
+}
+
+[data-color-scheme="light"] .as-card .as-card,
+[data-color-scheme="light"] .as-drawer .as-card,
+[data-color-scheme="light"] .as-modal .as-card,
+[data-color-scheme="light"] .chat-pane .as-card,
+[data-color-scheme="light"] .chat-pane .mini-card,
+[data-color-scheme="light"] .tc-hero .tc-companion-box,
+[data-color-scheme="light"] .p3r-showcase .p3r-live-pane {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 3px 12px rgba(22, 32, 51, 0.06);
 }
 
 /* ── 2. DOUBLE-RIM — 典藏双檐镶边（器物级内外双框 + 四角精刻星铆） ─────────── */
@@ -224,19 +266,17 @@
 
 [data-theme="gemini-starcat"] .as-nav-item.active,
 [data-theme-iridescent="1"] .as-nav-item.active {
-  background: linear-gradient(135deg, rgba(122, 215, 255, 0.24), rgba(244, 143, 212, 0.24));
-  box-shadow:
-    inset 0 0 0 1px rgba(192, 168, 255, 0.44),
-    0 2px 14px rgba(244, 143, 212, 0.20);
+  background: linear-gradient(135deg, rgba(122, 215, 255, 0.16), rgba(244, 143, 212, 0.16));
+  box-shadow: none;
 }
 
-/* ── 6b. P3R-RELOAD 与 9 位 P3R AI 娘独立主题切角高能边（静息零空转，严格对齐桌面端右上+左下斜切） ── */
-[data-theme="p3r-reload"] .as-card,
-[data-theme="p3r-reload"] .as-modal,
-[data-theme="p3r-reload"] .as-theme-popover,
-[data-theme^="p3r-"] .as-card,
-[data-theme^="p3r-"] .as-modal,
-[data-theme^="p3r-"] .as-theme-popover {
+/* ── 6b. P3R-RELOAD 与 9 位 P3R AI 娘主题（形状严格受 data-surface-style 统一开关控制，绝不按 ThemeId 硬编码切角） ── */
+[data-surface-style="chamfer"][data-theme="p3r-reload"] .as-card,
+[data-surface-style="chamfer"][data-theme="p3r-reload"] .as-modal,
+[data-surface-style="chamfer"][data-theme="p3r-reload"] .as-theme-popover,
+[data-surface-style="chamfer"][data-theme^="p3r-"] .as-card,
+[data-surface-style="chamfer"][data-theme^="p3r-"] .as-modal,
+[data-surface-style="chamfer"][data-theme^="p3r-"] .as-theme-popover {
   border-radius: 2px;
   clip-path: polygon(
     0% 0%,
@@ -255,39 +295,34 @@
   left: 0;
   right: 0;
   border-radius: 999px;
-  border-bottom: 1.5px solid color-mix(in srgb, var(--accent-ice, #49E6FF) 78%, transparent);
+  border-bottom: 1.5px solid color-mix(in srgb, var(--accent-ice, #49E6FF) 68%, transparent);
   box-shadow:
-    0 10px 30px rgba(2, 6, 20, 0.52),
-    0 2px 14px color-mix(in srgb, var(--accent-ice, #49E6FF) 28%, transparent);
+    0 10px 30px rgba(2, 6, 20, 0.46),
+    0 2px 14px color-mix(in srgb, var(--accent-ice, #49E6FF) 22%, transparent);
 }
 
-[data-theme="p3r-reload"] .as-card::after,
-[data-theme^="p3r-"] .as-card::after {
+[data-surface-style="chamfer"][data-theme="p3r-reload"] .as-card::after,
+[data-surface-style="chamfer"][data-theme^="p3r-"] .as-card::after {
   left: 0;
   right: 12px;
-  background: var(--accent-gradient, linear-gradient(90deg, #49E6FF 0%, #38A8FF 62%, #E11D48 100%));
+  background: var(--accent-gradient, linear-gradient(90deg, var(--accent-ice) 0%, var(--accent-violet) 100%));
   opacity: 0.95;
 }
 
+/* 顶栏选中态保持无框轻底雾 + 底部 2px 发光光刃（全主题统一，强调色 100% 来自当前角色） */
 [data-theme="p3r-reload"] .as-nav-item.active,
 [data-theme^="p3r-"] .as-nav-item.active {
-  background: var(--accent-ice, #49E6FF);
-  color: #06102B;
-  font-weight: 700;
-  transform: skewX(-10deg);
-  box-shadow: inset 3px 0 0 #E11D48, 3px 3px 0 rgba(var(--accent-rgb, 73, 230, 255), 0.36);
+  background: var(--nav-mist-bg, color-mix(in srgb, var(--accent-ice) 15%, transparent));
+  color: var(--text-primary);
+  font-weight: 620;
+  box-shadow: none;
+  transform: none;
 }
 
-[data-theme="p3r-reload"] .as-nav-item.active > *,
-[data-theme^="p3r-"] .as-nav-item.active > * {
-  transform: skewX(10deg);
-}
-
-[data-theme="p3r-gpt"] .as-nav-item.active,
-[data-theme="p3r-qwen"] .as-nav-item.active {
-  background: #101935;
-  color: #FFFFFF;
-  box-shadow: inset 3px 0 0 var(--accent-ice, #5A6CE0), 3px 3px 0 rgba(16, 25, 53, 0.22);
+[data-theme="p3r-reload"] .as-nav-item.active::after,
+[data-theme^="p3r-"] .as-nav-item.active::after {
+  background: var(--accent-gradient);
+  box-shadow: var(--nav-blade-glow);
 }
 
 /* ── 6c. HORIZON VOID / PORCELAIN 纯深空黑洞与瓷白晴空事件视界（零位图底图，纯 CSS 多层光子环） ── */
@@ -399,4 +434,74 @@
 [data-theater="full"] .as-page,
 [data-theater="full"] .chat-root {
   max-width: none !important;
+}
+
+/* ── 9. 主题切换 0ms 瞬启棱镜虹光斜扫过渡（仅 GPU transform/opacity，降级模式下严格零动画零重绘） ── */
+.as-prism-sweep {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-toast, 90) + 5);
+  pointer-events: none;
+  overflow: hidden;
+  contain: strict;
+  opacity: 0;
+}
+
+.as-prism-sweep::before {
+  content: '';
+  position: absolute;
+  top: -35%;
+  bottom: -35%;
+  left: -60%;
+  width: 58%;
+  background: linear-gradient(
+    108deg,
+    transparent 0%,
+    rgba(var(--accent-rgb, 118, 169, 250), 0.06) 24%,
+    rgba(var(--accent-rgb, 118, 169, 250), 0.26) 44%,
+    rgba(255, 255, 255, 0.34) 50%,
+    rgba(var(--accent-secondary-rgb, 167, 139, 250), 0.24) 58%,
+    rgba(var(--accent-secondary-rgb, 167, 139, 250), 0.05) 78%,
+    transparent 100%
+  );
+  transform: translate3d(-120%, 0, 0) skewX(-18deg);
+  will-change: transform, opacity;
+}
+
+.as-prism-sweep.sweeping {
+  opacity: 1;
+}
+
+.as-prism-sweep.sweeping::before {
+  animation: as-prism-sweep-run 420ms cubic-bezier(0.16, 1, 0.3, 1) 0ms 1 forwards;
+}
+
+@keyframes as-prism-sweep-run {
+  0% {
+    opacity: 0.92;
+    transform: translate3d(-20%, 0, 0) skewX(-18deg);
+  }
+  58% {
+    opacity: 0.78;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(340%, 0, 0) skewX(-18deg);
+  }
+}
+
+[data-motion="reduced"] .as-prism-sweep,
+[data-motion="zen"] .as-prism-sweep,
+[data-motion="off"] .as-prism-sweep {
+  display: none !important;
+  animation: none !important;
+  opacity: 0 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .as-prism-sweep {
+    display: none !important;
+    animation: none !important;
+    opacity: 0 !important;
+  }
 }

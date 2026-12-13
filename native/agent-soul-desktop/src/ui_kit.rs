@@ -206,8 +206,9 @@ pub enum ControlRole {
     DangerCta,
 }
 
-/// 七曜主题控件变形统一绘制原语：按 `tp.id` 与 `role` 真实重塑按钮/页签轮廓骨相
-/// （01 玄曜 45° 斜切与锐利光条 / 03&08 宣纸手账去胖圆药丸方钮与底线 / 09 星象 6px 菱形香槟描边 / 02&04&10 克制液态玻璃）。
+/// 统一主题控件绘制原语：
+/// - 导航/子页签（`NavItem` / `SubtleTab`）全主题统一采用 HORIZON「无框轻底雾 + 底部 2px 内嵌光刃 + 柔和外溢光晕」，彻底消除“框中框”；
+/// - 按钮与交互表面严格读取单一开关 `tp.use_chamfer` 决定 45° 切角或圆角/液璃轮廓，圆角/液璃模式下零切角。
 #[allow(clippy::too_many_arguments)]
 pub fn paint_themed_control_surface(
     painter: &Painter,
@@ -254,417 +255,393 @@ fn build_themed_control_surface_shapes(
     let is_nav = matches!(role, ControlRole::NavItem | ControlRole::SubtleTab);
     let is_cta = matches!(role, ControlRole::PrimaryCta | ControlRole::DangerCta);
 
-    match tp.id {
-        // ── 01 · 玄曜棱镜 / 12 · P3R Reload：45° 非对称斜切 + 左侧斜切高亮块 + 无圆框锐利电光条 ──
-        ThemeId::ObsidianPrism | ThemeId::P3rReload => {
-            if is_nav {
-                if active || hovered {
-                    let cut = (rect.height() * 0.24).clamp(3.0, 6.0);
-                    let fill = if active {
-                        palette::mix_color(tp.surface_2, cta_col, 0.14, 178)
-                    } else {
-                        palette::mix_color(tp.surface_1, cta_col, 0.06, 112)
-                    };
-                    let mut st = SdfSurfaceStyle::from_theme(
-                        tp,
-                        None,
-                        Some(fill),
-                        Some(cta_col),
-                        None,
-                        false,
-                        None,
-                    );
-                    st.shape = soul_gfx::ClipShape::Chamfer45 {
-                        corners: [1.5, cut, 1.5, cut],
-                    };
-                    st.border_width = if active { 0.8 } else { 0.0 };
-                    st.border_color = palette::with_alpha(cta_col, if active { 118 } else { 0 });
-                    st.shadow_blur = 0.0;
-                    st.shadow_color = Color32::TRANSPARENT;
-                    st.shimmer_strength = 0.0;
-                    st.refraction_strength = 0.0;
-                    st.blur_layer = soul_gfx::BlurSourceLayer::None;
-                    shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
-
-                    if active {
-                        let bar_w = if role == ControlRole::NavItem {
-                            (rect.width() - 8.0).max(12.0)
-                        } else {
-                            (rect.width() * 0.64).max(10.0)
-                        };
-                        let bot_bar = Rect::from_center_size(
-                            pos2(rect.center().x, rect.bottom() - 1.2),
-                            vec2(bar_w, 2.0),
-                        );
-                        shapes.push(Shape::rect_filled(bot_bar, CornerRadius::ZERO, cta_col));
-                        if role == ControlRole::NavItem {
-                            let top_bar = Rect::from_center_size(
-                                pos2(rect.center().x, rect.top() + 0.8),
-                                vec2((bar_w * 0.45).max(8.0), 1.0),
-                            );
-                            shapes.push(Shape::rect_filled(
-                                top_bar,
-                                CornerRadius::ZERO,
-                                palette::with_alpha(cta_col, 130),
-                            ));
-                        }
-                    } else {
-                        let hov_bar = Rect::from_center_size(
-                            pos2(rect.center().x, rect.bottom() - 1.0),
-                            vec2((rect.width() * 0.42).max(8.0), 1.2),
-                        );
-                        shapes.push(Shape::rect_filled(
-                            hov_bar,
-                            CornerRadius::ZERO,
-                            palette::with_alpha(cta_col, 145),
-                        ));
-                    }
-                }
-            } else {
-                let cut = if is_cta {
-                    (rect.height() * 0.30).clamp(4.5, 9.0)
-                } else {
-                    (rect.height() * 0.24).clamp(3.5, 7.0)
-                };
-                let fill = if is_cta {
-                    let tint = if hovered { 0.30 } else { 0.22 };
-                    palette::mix_color(tp.bg_elevated, cta_col, tint, 238)
-                } else {
-                    let tint = if active {
-                        0.15
-                    } else if hovered {
-                        0.09
-                    } else {
-                        0.0
-                    };
-                    palette::mix_color(tp.bg_glass_strong, cta_col, tint, 224)
-                };
-                let left_bar = if is_cta {
-                    Some(cta_col)
-                } else if active {
-                    Some(palette::with_alpha(cta_col, 210))
-                } else {
-                    None
-                };
-                let mut st = SdfSurfaceStyle::from_theme(
-                    tp,
-                    None,
-                    Some(fill),
-                    Some(cta_col),
-                    left_bar,
-                    is_cta || hovered,
-                    None,
-                );
-                st.shape = soul_gfx::ClipShape::Chamfer45 {
-                    corners: [2.0, cut, 2.0, cut],
-                };
-                st.left_bar_width = if is_cta {
-                    4.0
-                } else if active {
-                    2.5
-                } else {
-                    0.0
-                };
-                st.border_width = if is_cta { 1.15 } else { 1.0 };
-                st.border_color = if is_cta {
-                    palette::with_alpha(cta_col, if hovered { 244 } else { 205 })
-                } else if active || hovered {
-                    palette::with_alpha(cta_col, if active { 196 } else { 165 })
-                } else {
-                    tp.hairline
-                };
-                st.shadow_blur = 0.0;
-                st.shadow_color = Color32::TRANSPARENT;
-                st.refraction_strength = 0.0;
-                st.blur_layer = soul_gfx::BlurSourceLayer::None;
-                if is_cta && hovered {
-                    st.dual_rail_glow = 0.28;
-                }
-                shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
-            }
+    // ── A. 导航 / 子页签统一 HORIZON 光学语言：无框轻底雾 + 底部 2px 内嵌光刃 + 柔和外溢光晕（ST-LG-3 / LG-002） ──
+    if is_nav {
+        if !active && !hovered {
+            return shapes;
         }
-
-        // ── 03 天青宋韵 & 08 白昼温室：彻底去胖圆药丸！无框纯字底线 + 4px/6px 宣纸细墨方钮 ──
-        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
-            let max_r = if tp.id == ThemeId::NeoCeladonEditorial {
-                4.0_f32
+        let fog_fill = if active {
+            if tp.is_light {
+                palette::mix_color(tp.surface_1, cta_col, 0.09, 150)
             } else {
-                6.0_f32
+                palette::mix_color(tp.bg_elevated, cta_col, 0.14, 148)
+            }
+        } else if tp.is_light {
+            palette::mix_color(tp.surface_2, cta_col, 0.05, 112)
+        } else {
+            palette::mix_color(tp.surface_2, cta_col, 0.07, 96)
+        };
+
+        // 形状严格服从单一开关 tp.use_chamfer，且零外描边（杜绝“框中框”）
+        if tp.use_chamfer {
+            let cut = (rect.height() * 0.24).clamp(3.0, 6.0);
+            let corners = if tp.id == ThemeId::AstrolabeLattice {
+                [cut, cut, cut, cut]
+            } else {
+                [1.5, cut, 1.5, cut]
             };
-            let r = radius_override
-                .map(|v| v.clamp(0.0, max_r))
-                .unwrap_or(max_r);
-            let cr = CornerRadius::same(r.round() as u8);
-
-            if is_nav {
-                if active {
-                    shapes.push(Shape::rect_filled(
-                        rect,
-                        cr,
-                        palette::mix_color(tp.surface_1, cta_col, 0.06, 152),
-                    ));
-                    let bar_w = if role == ControlRole::NavItem {
-                        (rect.width() - 10.0).max(14.0)
-                    } else {
-                        (rect.width() * 0.66).max(12.0)
-                    };
-                    let line_rect = Rect::from_center_size(
-                        pos2(rect.center().x, rect.bottom() - 1.2),
-                        vec2(bar_w, 2.0),
-                    );
-                    shapes.push(Shape::rect_filled(
-                        line_rect,
-                        CornerRadius::same(1),
-                        cta_col,
-                    ));
-                } else if hovered {
-                    shapes.push(Shape::rect_filled(
-                        rect,
-                        cr,
-                        palette::with_alpha(tp.surface_2, 148),
-                    ));
-                    let bar_w = (rect.width() * 0.45).max(10.0);
-                    let line_rect = Rect::from_center_size(
-                        pos2(rect.center().x, rect.bottom() - 1.0),
-                        vec2(bar_w, 1.2),
-                    );
-                    shapes.push(Shape::rect_filled(
-                        line_rect,
-                        CornerRadius::same(1),
-                        palette::with_alpha(cta_col, 136),
-                    ));
-                }
-            } else {
-                let fill = if is_cta {
-                    let tint = if hovered { 0.17 } else { 0.12 };
-                    palette::mix_color(tp.surface_1, cta_col, tint, 248)
-                } else if active {
-                    palette::mix_color(tp.surface_1, cta_col, 0.10, 246)
-                } else if hovered {
-                    palette::mix_color(tp.surface_2, cta_col, 0.06, 244)
-                } else {
-                    palette::with_alpha(tp.surface_1, 242)
-                };
-                let border_w = if is_cta {
-                    0.9_f32
-                } else if hovered || active {
-                    0.8_f32
-                } else {
-                    0.7_f32
-                };
-                let border_col = if is_cta {
-                    palette::with_alpha(cta_col, if hovered { 220 } else { 176 })
-                } else if active || hovered {
-                    palette::mix_color(tp.hairline, cta_col, if active { 0.72 } else { 0.48 }, 210)
-                } else {
-                    tp.hairline
-                };
-                shapes.push(Shape::rect_filled(rect, cr, fill));
-                shapes.push(Shape::rect_stroke(
-                    rect,
-                    cr,
-                    Stroke::new(border_w, border_col),
-                    StrokeKind::Inside,
-                ));
-                if is_cta && rect.height() >= 14.0 {
-                    let bar_r = Rect::from_min_max(
-                        pos2(rect.left() + 1.0, rect.top() + 3.5),
-                        pos2(rect.left() + 3.4, rect.bottom() - 3.5),
-                    );
-                    shapes.push(Shape::rect_filled(bar_r, CornerRadius::same(1), cta_col));
-                }
-            }
-        }
-
-        // ── 09 · 星象仪轨：6px 对称菱形切角 + 0.8px 香槟金细描边 ──
-        ThemeId::AstrolabeLattice => {
-            let cut = radius_override
-                .filter(|&v| v > 0.5 && v <= 6.5)
-                .unwrap_or(6.0)
-                .min(rect.height() * 0.34);
-            let show_surface = !is_nav || active || hovered;
-            if show_surface {
-                let fill = if is_cta {
-                    palette::mix_color(
-                        tp.bg_elevated,
-                        cta_col,
-                        if hovered { 0.24 } else { 0.17 },
-                        232,
-                    )
-                } else if is_nav {
-                    if active {
-                        palette::mix_color(tp.bg_elevated, cta_col, 0.16, 214)
-                    } else {
-                        palette::mix_color(tp.surface_2, cta_col, 0.06, 132)
-                    }
-                } else {
-                    let tint = if active {
-                        0.14
-                    } else if hovered {
-                        0.08
-                    } else {
-                        0.02
-                    };
-                    palette::mix_color(tp.bg_glass_strong, cta_col, tint, 214)
-                };
-                let stroke_col = if is_cta || active {
-                    palette::mix_color(
-                        tp.accent_primary,
-                        cta_col,
-                        0.45,
-                        if hovered { 232 } else { 196 },
-                    )
-                } else if hovered {
-                    palette::with_alpha(tp.accent_primary, 168)
-                } else {
-                    palette::with_alpha(tp.accent_primary, 112)
-                };
-                let mut st = SdfSurfaceStyle::from_theme(
-                    tp,
-                    None,
-                    Some(fill),
-                    Some(cta_col),
-                    if is_cta { Some(cta_col) } else { None },
-                    is_cta || active,
-                    None,
-                );
-                st.shape = soul_gfx::ClipShape::Chamfer45 {
-                    corners: [cut, cut, cut, cut],
-                };
-                st.border_width = 0.8;
-                st.border_color = stroke_col;
-                st.double_border_inset = 0.0;
-                st.shadow_blur = 0.0;
-                st.shadow_color = Color32::TRANSPARENT;
-                st.refraction_strength = 0.0;
-                st.blur_layer = soul_gfx::BlurSourceLayer::None;
-                shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
-
-                if is_nav && active {
-                    let bar_w = (rect.width() * 0.48).max(10.0);
-                    let bar = Rect::from_center_size(
-                        pos2(rect.center().x, rect.bottom() - 1.5),
-                        vec2(bar_w, 1.6),
-                    );
-                    shapes.push(Shape::rect_filled(
-                        bar,
-                        CornerRadius::ZERO,
-                        palette::mix_color(tp.accent_primary, cta_col, 0.35, 232),
-                    ));
-                }
-            }
-        }
-
-        // ── 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘 / 13-14 HORIZON：通透精致圆角玻璃 ──
-        ThemeId::SpatialAstralStudy
-        | ThemeId::AbyssalBiolume
-        | ThemeId::GoldenDuskStudy
-        | ThemeId::GeminiStarcat
-        | ThemeId::HorizonPorcelain
-        | ThemeId::HorizonVoid => {
-            let default_r = if matches!(
+            let mut st = SdfSurfaceStyle::from_theme(
+                tp,
+                None,
+                Some(fog_fill),
+                Some(cta_col),
+                None,
+                false,
+                None,
+            );
+            st.shape = soul_gfx::ClipShape::Chamfer45 { corners };
+            st.fill_top = fog_fill;
+            st.fill_bottom = fog_fill;
+            st.border_width = 0.0;
+            st.border_color = Color32::TRANSPARENT;
+            st.border_color_alt = Color32::TRANSPARENT;
+            st.double_border_inset = 0.0;
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            st.shimmer_strength = 0.0;
+            st.refraction_strength = 0.0;
+            st.blur_layer = soul_gfx::BlurSourceLayer::None;
+            shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+        } else {
+            let is_editorial = matches!(
                 tp.id,
-                ThemeId::SpatialAstralStudy | ThemeId::HorizonPorcelain | ThemeId::HorizonVoid
-            ) {
-                (rect.height() * 0.5).min(14.0)
+                ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+            );
+            let default_r = if is_editorial {
+                if tp.id == ThemeId::NeoCeladonEditorial {
+                    4.0_f32
+                } else {
+                    6.0_f32
+                }
             } else {
-                (rect.height() * 0.40).min(10.0)
+                (rect.height() * 0.36).clamp(6.0, 11.0)
             };
             let r = radius_override
                 .unwrap_or(default_r)
                 .clamp(0.0, rect.height() * 0.5);
-            let cr = CornerRadius::same(r.round() as u8);
-            let show_surface = !is_nav || active || hovered;
+            shapes.push(Shape::rect_filled(
+                rect,
+                CornerRadius::same(r.round() as u8),
+                fog_fill,
+            ));
+        }
 
-            if show_surface {
-                if is_cta && hovered {
-                    shapes.push(Shape::rect_filled(
-                        rect.expand(1.2),
-                        CornerRadius::same((r.round() as u8).saturating_add(1)),
-                        palette::with_alpha(cta_col, 24),
-                    ));
-                }
+        let blade_cr = if tp.use_chamfer {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(1)
+        };
 
-                let fill = if is_cta {
-                    let tint = if hovered { 0.26 } else { 0.18 };
-                    palette::mix_color(tp.bg_elevated, cta_col, tint, 224)
-                } else if is_nav {
-                    if active {
-                        palette::mix_color(tp.bg_elevated, cta_col, 0.17, 210)
-                    } else {
-                        palette::mix_color(tp.bg_glass_strong, cta_col, 0.06, 138)
-                    }
+        if active {
+            let max_w = (rect.width() - 10.0).max(12.0);
+            let bar_w = if role == ControlRole::NavItem {
+                (rect.width() * 0.58).clamp(16.0, max_w)
+            } else {
+                (rect.width() * 0.50).clamp(14.0, max_w)
+            };
+            // 1) 柔和外溢光晕（内收在 rect 底部安全带内，绝不撑破外轨）
+            let halo_w = (bar_w + 10.0).min((rect.width() - 4.0).max(bar_w));
+            let halo_rect = Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 2.6),
+                vec2(halo_w, 5.0),
+            );
+            shapes.push(Shape::rect_filled(
+                halo_rect,
+                if tp.use_chamfer {
+                    CornerRadius::ZERO
                 } else {
-                    let tint = if active {
-                        0.14
-                    } else if hovered {
-                        0.09
-                    } else {
-                        0.02
-                    };
-                    palette::mix_color(tp.bg_glass_strong, cta_col, tint, 198)
-                };
-
-                let [_, _, _, fa] = fill.to_srgba_unmultiplied();
-                let top_c = palette::shift_rgb(fill, 5, 6, 9, fa);
-                let bot_c = palette::shift_rgb(fill, -2, -2, -1, fa);
-                shapes.push(build_rounded_vertical_gradient_shape(rect, r, top_c, bot_c));
-
-                let border_col = if is_cta {
-                    palette::with_alpha(cta_col, if hovered { 222 } else { 172 })
-                } else if active {
-                    palette::with_alpha(cta_col, if hovered { 205 } else { 176 })
-                } else if hovered {
-                    palette::mix_color(tp.border_glass, cta_col, 0.52, 168)
-                } else {
-                    palette::with_alpha(tp.border_glass, 148)
-                };
-                shapes.push(Shape::rect_stroke(
-                    rect,
-                    cr,
-                    Stroke::new(1.0_f32, border_col),
-                    StrokeKind::Inside,
+                    CornerRadius::same(3)
+                },
+                palette::with_alpha(cta_col, if tp.is_light { 36 } else { 54 }),
+            ));
+            // 2) 底部 2px 内嵌主光刃
+            let blade_rect = Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 1.9),
+                vec2(bar_w, 2.0),
+            );
+            shapes.push(Shape::rect_filled(
+                blade_rect,
+                blade_cr,
+                palette::with_alpha(cta_col, 242),
+            ));
+            // 3) 居中极细镜面高光芯
+            if bar_w >= 18.0 {
+                let core_rect = Rect::from_center_size(
+                    pos2(rect.center().x, rect.bottom() - 2.1),
+                    vec2((bar_w * 0.48).max(8.0), 0.9),
+                );
+                shapes.push(Shape::rect_filled(
+                    core_rect,
+                    blade_cr,
+                    palette::mix_color(cta_col, tp.specular_rim, 0.55, if tp.is_light { 160 } else { 210 }),
                 ));
-
-                if rect.width() > 22.0 && (is_cta || active || hovered) {
-                    let inset = (r * 0.65).clamp(5.0, rect.width() * 0.24);
-                    let rim_a = if is_cta {
-                        if hovered {
-                            82
-                        } else {
-                            58
-                        }
-                    } else if active {
-                        68
-                    } else {
-                        36
-                    };
-                    shapes.push(build_fading_hairline_shape(
-                        rect.left() + inset,
-                        rect.right() - inset,
-                        rect.top() + 1.0,
-                        1.0,
-                        palette::mix_color(tp.specular_rim, cta_col, 0.28, rim_a),
-                    ));
-                }
-
-                if is_nav && active {
-                    let bar_w = if role == ControlRole::NavItem {
-                        (rect.width() * 0.46).max(12.0)
-                    } else {
-                        (rect.width() * 0.40).max(10.0)
-                    };
-                    let bar = Rect::from_center_size(
-                        pos2(rect.center().x, rect.bottom() - 1.8),
-                        vec2(bar_w, 2.0),
-                    );
-                    shapes.push(Shape::rect_filled(
-                        bar,
-                        CornerRadius::same(1),
-                        palette::with_alpha(cta_col, 232),
-                    ));
-                }
             }
+        } else {
+            // 悬停预热微光刃
+            let hov_w = (rect.width() * 0.36).clamp(10.0, (rect.width() - 12.0).max(10.0));
+            let hov_bar = Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 1.5),
+                vec2(hov_w, 1.2),
+            );
+            shapes.push(Shape::rect_filled(
+                hov_bar,
+                blade_cr,
+                palette::with_alpha(cta_col, 138),
+            ));
+        }
+        return shapes;
+    }
+
+    // ── B. 按钮与常规交互表面：严格以 `tp.use_chamfer` 为唯一几何真相源（ST-LG-2 / LG-001） ──
+    if tp.use_chamfer {
+        if tp.id == ThemeId::AstrolabeLattice {
+            let cut = radius_override
+                .filter(|&v| v > 0.5 && v <= 6.5)
+                .unwrap_or(6.0)
+                .min(rect.height() * 0.34);
+            let fill = if is_cta {
+                palette::mix_color(
+                    tp.bg_elevated,
+                    cta_col,
+                    if hovered { 0.24 } else { 0.17 },
+                    232,
+                )
+            } else {
+                let tint = if active {
+                    0.14
+                } else if hovered {
+                    0.08
+                } else {
+                    0.02
+                };
+                palette::mix_color(tp.bg_glass_strong, cta_col, tint, 214)
+            };
+            let stroke_col = if is_cta || active {
+                palette::mix_color(
+                    tp.accent_primary,
+                    cta_col,
+                    0.45,
+                    if hovered { 232 } else { 196 },
+                )
+            } else if hovered {
+                palette::with_alpha(tp.accent_primary, 168)
+            } else {
+                palette::with_alpha(tp.accent_primary, 112)
+            };
+            let mut st = SdfSurfaceStyle::from_theme(
+                tp,
+                None,
+                Some(fill),
+                Some(cta_col),
+                if is_cta { Some(cta_col) } else { None },
+                is_cta || active,
+                None,
+            );
+            st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: [cut, cut, cut, cut],
+            };
+            st.border_width = 0.8;
+            st.border_color = stroke_col;
+            st.double_border_inset = 0.0;
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            st.refraction_strength = 0.0;
+            st.blur_layer = soul_gfx::BlurSourceLayer::None;
+            shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+        } else {
+            let cut = if is_cta {
+                (rect.height() * 0.30).clamp(4.5, 9.0)
+            } else {
+                (rect.height() * 0.24).clamp(3.5, 7.0)
+            };
+            let fill = if is_cta {
+                let tint = if hovered { 0.30 } else { 0.22 };
+                palette::mix_color(tp.bg_elevated, cta_col, tint, 238)
+            } else {
+                let tint = if active {
+                    0.15
+                } else if hovered {
+                    0.09
+                } else {
+                    0.0
+                };
+                palette::mix_color(tp.bg_glass_strong, cta_col, tint, 224)
+            };
+            let left_bar = if is_cta {
+                Some(cta_col)
+            } else if active {
+                Some(palette::with_alpha(cta_col, 210))
+            } else {
+                None
+            };
+            let mut st = SdfSurfaceStyle::from_theme(
+                tp,
+                None,
+                Some(fill),
+                Some(cta_col),
+                left_bar,
+                is_cta || hovered,
+                None,
+            );
+            st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: [2.0, cut, 2.0, cut],
+            };
+            st.left_bar_width = if is_cta {
+                4.0
+            } else if active {
+                2.5
+            } else {
+                0.0
+            };
+            st.border_width = if is_cta { 1.15 } else { 1.0 };
+            st.border_color = if is_cta {
+                palette::with_alpha(cta_col, if hovered { 244 } else { 205 })
+            } else if active || hovered {
+                palette::with_alpha(cta_col, if active { 196 } else { 165 })
+            } else {
+                tp.hairline
+            };
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            st.refraction_strength = 0.0;
+            st.blur_layer = soul_gfx::BlurSourceLayer::None;
+            if is_cta && hovered {
+                st.dual_rail_glow = 0.28;
+            }
+            shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+        }
+    } else if matches!(
+        tp.id,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    ) {
+        // 03 天青宋韵 & 08 白昼温室：4px/6px 宣纸细墨方钮
+        let max_r = if tp.id == ThemeId::NeoCeladonEditorial {
+            4.0_f32
+        } else {
+            6.0_f32
+        };
+        let r = radius_override
+            .map(|v| v.clamp(0.0, max_r))
+            .unwrap_or(max_r);
+        let cr = CornerRadius::same(r.round() as u8);
+        let fill = if is_cta {
+            let tint = if hovered { 0.17 } else { 0.12 };
+            palette::mix_color(tp.surface_1, cta_col, tint, 248)
+        } else if active {
+            palette::mix_color(tp.surface_1, cta_col, 0.10, 246)
+        } else if hovered {
+            palette::mix_color(tp.surface_2, cta_col, 0.06, 244)
+        } else {
+            palette::with_alpha(tp.surface_1, 242)
+        };
+        let border_w = if is_cta {
+            0.9_f32
+        } else if hovered || active {
+            0.8_f32
+        } else {
+            0.7_f32
+        };
+        let border_col = if is_cta {
+            palette::with_alpha(cta_col, if hovered { 220 } else { 176 })
+        } else if active || hovered {
+            palette::mix_color(tp.hairline, cta_col, if active { 0.72 } else { 0.48 }, 210)
+        } else {
+            tp.hairline
+        };
+        shapes.push(Shape::rect_filled(rect, cr, fill));
+        shapes.push(Shape::rect_stroke(
+            rect,
+            cr,
+            Stroke::new(border_w, border_col),
+            StrokeKind::Inside,
+        ));
+        if is_cta && rect.height() >= 14.0 {
+            let bar_r = Rect::from_min_max(
+                pos2(rect.left() + 1.0, rect.top() + 3.5),
+                pos2(rect.left() + 3.4, rect.bottom() - 3.5),
+            );
+            shapes.push(Shape::rect_filled(bar_r, CornerRadius::same(1), cta_col));
+        }
+    } else {
+        // 全部圆角 / 液璃模式（零切角）：精致圆角渐变磨砂按钮 + 1px 发丝边 + 顶棱微高光
+        let default_r = if tp.floating_island_chrome {
+            (rect.height() * 0.5).min(14.0)
+        } else {
+            (rect.height() * 0.40).min(10.0)
+        };
+        let r = radius_override
+            .unwrap_or(default_r)
+            .clamp(0.0, rect.height() * 0.5);
+        let cr = CornerRadius::same(r.round() as u8);
+
+        if is_cta && hovered {
+            shapes.push(Shape::rect_filled(
+                rect.expand(1.2),
+                CornerRadius::same((r.round() as u8).saturating_add(1)),
+                palette::with_alpha(cta_col, 24),
+            ));
+        }
+
+        let fill = if is_cta {
+            let tint = if hovered { 0.26 } else { 0.18 };
+            palette::mix_color(tp.bg_elevated, cta_col, tint, if tp.is_light { 244 } else { 224 })
+        } else {
+            let tint = if active {
+                0.14
+            } else if hovered {
+                0.09
+            } else {
+                0.02
+            };
+            palette::mix_color(
+                tp.bg_glass_strong,
+                cta_col,
+                tint,
+                if tp.is_light { 236 } else { 202 },
+            )
+        };
+
+        let [_, _, _, fa] = fill.to_srgba_unmultiplied();
+        let top_c = palette::shift_rgb(fill, 5, 6, 9, fa);
+        let bot_c = palette::shift_rgb(fill, -2, -2, -1, fa);
+        shapes.push(build_rounded_vertical_gradient_shape(rect, r, top_c, bot_c));
+
+        let border_col = if is_cta {
+            palette::with_alpha(cta_col, if hovered { 222 } else { 172 })
+        } else if active {
+            palette::with_alpha(cta_col, if hovered { 205 } else { 176 })
+        } else if hovered {
+            palette::mix_color(tp.border_glass, cta_col, 0.52, 168)
+        } else {
+            palette::with_alpha(tp.border_glass, 148)
+        };
+        shapes.push(Shape::rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, border_col),
+            StrokeKind::Inside,
+        ));
+
+        if rect.width() > 22.0 && (is_cta || active || hovered) {
+            let inset = (r * 0.65).clamp(5.0, rect.width() * 0.24);
+            let rim_a = if is_cta {
+                if hovered {
+                    82
+                } else {
+                    58
+                }
+            } else if active {
+                68
+            } else {
+                36
+            };
+            shapes.push(build_fading_hairline_shape(
+                rect.left() + inset,
+                rect.right() - inset,
+                rect.top() + 1.0,
+                1.0,
+                palette::mix_color(tp.specular_rim, cta_col, 0.28, rim_a),
+            ));
         }
     }
 
@@ -693,16 +670,24 @@ pub fn block_card(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
-    let style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
+    let mut style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
+    // LG-002 / ST-LG-5: 内层卡片关闭二次模糊折射，统一高可读磨砂浮雕面
+    style.blur_layer = soul_gfx::BlurSourceLayer::None;
+    style.refraction_strength = 0.0;
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
-    if tp.id == ThemeId::ObsidianPrism {
+    // ST-LG-2 / LG-001: 卡片角标/斜切装饰严格读取 tp.use_chamfer，圆角/液璃模式下零切角、零 `- //` 装饰
+    if tp.use_chamfer && tp.id == ThemeId::ObsidianPrism {
         paint_obsidian_micro_brackets(
             ui.painter(),
             rect,
             palette::with_alpha(accent_col, 172),
             7.0,
         );
-    } else if accent.is_some() && rect.width() >= 180.0 && rect.height() >= 46.0 {
+    } else if accent.is_some()
+        && rect.width() >= 180.0
+        && rect.height() >= 46.0
+        && (tp.use_chamfer || !matches!(tp.id, ThemeId::P3rReload | ThemeId::ObsidianPrism))
+    {
         let elapsed = ui.ctx().input(|i| i.time as f32);
         soul_gfx::stage_widgets::paint_card_theme_ornament(ui.painter(), rect, tp, elapsed);
     }
@@ -722,7 +707,9 @@ pub fn clipped_block_card<R>(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
-    let style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
+    let mut style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
+    style.blur_layer = soul_gfx::BlurSourceLayer::None;
+    style.refraction_strength = 0.0;
     soul_gfx::with_sdf_clipped_surface(ui, rect, &style, Margin::same(14), add_contents)
 }
 
@@ -2938,53 +2925,9 @@ fn build_pill_tray_shapes(rect: Rect, radius: f32, accent: Color32) -> Vec<Shape
     let tp = active_palette();
     let mut shapes = Vec::with_capacity(6);
 
-    match tp.id {
-        // 01 玄曜棱镜 / 12 P3R Reload：非对称 45° 斜切战术暗轨，零圆胶囊
-        ThemeId::ObsidianPrism | ThemeId::P3rReload => {
-            let cut = (rect.height() * 0.24).clamp(4.0, 8.0);
-            let mut st = SdfSurfaceStyle::from_theme(
-                &tp,
-                None,
-                Some(tp.bg_tray),
-                Some(accent),
-                None,
-                false,
-                None,
-            );
-            st.shape = soul_gfx::ClipShape::Chamfer45 {
-                corners: [2.0, cut, 2.0, cut],
-            };
-            st.border_width = 0.9;
-            st.border_color = palette::mix_color(tp.hairline, accent, 0.22, 168);
-            st.shadow_blur = 0.0;
-            st.shadow_color = Color32::TRANSPARENT;
-            st.refraction_strength = 0.0;
-            st.blur_layer = soul_gfx::BlurSourceLayer::None;
-            shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
-        }
-        // 03 天青宋韵 & 08 白昼温室：极清雅宣纸/手账页签基条 + 0.7px 乌丝栏底线（去胖药丸深槽）
-        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
-            let max_r = if tp.id == ThemeId::NeoCeladonEditorial {
-                4.0_f32
-            } else {
-                6.0_f32
-            };
-            let cr = CornerRadius::same(radius.clamp(0.0, max_r).round() as u8);
-            shapes.push(Shape::rect_filled(
-                rect,
-                cr,
-                palette::with_alpha(tp.surface_2, 148),
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    pos2(rect.left() + 2.0, rect.bottom() - 0.5),
-                    pos2(rect.right() - 2.0, rect.bottom() - 0.5),
-                ],
-                Stroke::new(0.7_f32, palette::with_alpha(tp.hairline, 195)),
-            ));
-        }
-        // 09 星象仪轨：6px 对称菱形切角深靛轨 + 0.8px 香槟细框
-        ThemeId::AstrolabeLattice => {
+    // ST-LG-2 / LG-001: 页签托盘严格以 tp.use_chamfer 为单一形状开关，圆角/液璃模式下零切角
+    if tp.use_chamfer {
+        if tp.id == ThemeId::AstrolabeLattice {
             let cut = (rect.height() * 0.24).clamp(4.0, 6.0);
             let mut st = SdfSurfaceStyle::from_theme(
                 &tp,
@@ -3006,42 +2949,80 @@ fn build_pill_tray_shapes(rect: Rect, radius: f32, accent: Color32) -> Vec<Shape
             st.refraction_strength = 0.0;
             st.blur_layer = soul_gfx::BlurSourceLayer::None;
             shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+        } else {
+            let cut = (rect.height() * 0.24).clamp(4.0, 8.0);
+            let mut st = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.bg_tray),
+                Some(accent),
+                None,
+                false,
+                None,
+            );
+            st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: [2.0, cut, 2.0, cut],
+            };
+            st.border_width = 0.9;
+            st.border_color = palette::mix_color(tp.hairline, accent, 0.22, 168);
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            st.refraction_strength = 0.0;
+            st.blur_layer = soul_gfx::BlurSourceLayer::None;
+            shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
         }
-        // 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘 / 13-14 HORIZON：通透圆角玻璃托盘
-        ThemeId::SpatialAstralStudy
-        | ThemeId::AbyssalBiolume
-        | ThemeId::GoldenDuskStudy
-        | ThemeId::GeminiStarcat
-        | ThemeId::HorizonPorcelain
-        | ThemeId::HorizonVoid => {
-            let eff_r = radius.clamp(0.0, rect.height() * 0.5);
-            let r_u8 = eff_r.round() as u8;
-            let cr = CornerRadius::same(r_u8);
-            let [_, _, _, alpha] = tp.bg_tray.to_srgba_unmultiplied();
-            let top_col = palette::shift_rgb(tp.bg_tray, -2, -2, -1, alpha);
-            let bot_col = palette::shift_rgb(tp.bg_tray, 3, 4, 7, alpha);
-            shapes.push(build_rounded_vertical_gradient_shape(
-                rect, eff_r, top_col, bot_col,
-            ));
+    } else if matches!(
+        tp.id,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    ) {
+        // 03 天青宋韵 & 08 白昼温室：极清雅宣纸/手账页签基条 + 0.7px 乌丝栏底线
+        let max_r = if tp.id == ThemeId::NeoCeladonEditorial {
+            4.0_f32
+        } else {
+            6.0_f32
+        };
+        let cr = CornerRadius::same(radius.clamp(0.0, max_r).round() as u8);
+        shapes.push(Shape::rect_filled(
+            rect,
+            cr,
+            palette::with_alpha(tp.surface_2, 148),
+        ));
+        shapes.push(Shape::line_segment(
+            [
+                pos2(rect.left() + 2.0, rect.bottom() - 0.5),
+                pos2(rect.right() - 2.0, rect.bottom() - 0.5),
+            ],
+            Stroke::new(0.7_f32, palette::with_alpha(tp.hairline, 195)),
+        ));
+    } else {
+        // 全部圆角 / 液璃模式：通透圆角磨砂托盘（零切角）
+        let eff_r = radius.clamp(0.0, rect.height() * 0.5);
+        let r_u8 = eff_r.round() as u8;
+        let cr = CornerRadius::same(r_u8);
+        let [_, _, _, alpha] = tp.bg_tray.to_srgba_unmultiplied();
+        let top_col = palette::shift_rgb(tp.bg_tray, -2, -2, -1, alpha);
+        let bot_col = palette::shift_rgb(tp.bg_tray, 3, 4, 7, alpha);
+        shapes.push(build_rounded_vertical_gradient_shape(
+            rect, eff_r, top_col, bot_col,
+        ));
 
-            let border = palette::mix_color(tp.border_glass, accent, 0.22, 142);
-            shapes.push(Shape::rect_stroke(
-                rect,
-                cr,
-                Stroke::new(1.0_f32, border),
-                StrokeKind::Inside,
-            ));
+        let border = palette::mix_color(tp.border_glass, accent, 0.22, 142);
+        shapes.push(Shape::rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        ));
 
-            if rect.width() > 28.0 && rect.height() > 10.0 {
-                let inset = (eff_r * 0.72).min(rect.width() * 0.2);
-                shapes.push(build_fading_hairline_shape(
-                    rect.left() + inset,
-                    rect.right() - inset,
-                    rect.bottom() - 0.8,
-                    1.0,
-                    palette::mix_color(tp.specular_rim, accent, 0.28, 46),
-                ));
-            }
+        if rect.width() > 28.0 && rect.height() > 10.0 {
+            let inset = (eff_r * 0.72).min(rect.width() * 0.2);
+            shapes.push(build_fading_hairline_shape(
+                rect.left() + inset,
+                rect.right() - inset,
+                rect.bottom() - 0.8,
+                1.0,
+                palette::mix_color(tp.specular_rim, accent, 0.28, 46),
+            ));
         }
     }
 
@@ -3066,7 +3047,7 @@ fn build_glass_panel_shapes(
         Some(radius)
     };
     let acc = if top_shimmer { Some(accent) } else { None };
-    let style = SdfSurfaceStyle::from_theme(
+    let mut style = SdfSurfaceStyle::from_theme(
         &tp,
         radius_override,
         Some(eff_fill),
@@ -3075,10 +3056,12 @@ fn build_glass_panel_shapes(
         top_shimmer,
         None,
     );
+    style.blur_layer = soul_gfx::BlurSourceLayer::None;
+    style.refraction_strength = 0.0;
     soul_gfx::build_sdf_surface_shapes(rect, &style)
 }
 
-/// 暗玻璃容器卡片（底层统一走 `soul_gfx::paint_sdf_surface_into_slot`，实时同步七曜专属几何与材质）
+/// 内层高可读磨砂浮雕容器卡片（关闭二次折射，暗色 alpha >= 196、亮色 >= 228）
 #[allow(dead_code)]
 pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
@@ -3088,13 +3071,25 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
         .show(ui, add_contents);
     let rect = inner.response.rect;
     let fill = accent
-        .map(|c| palette::mix_color(tp.bg_card, c, 0.05, 226))
-        .unwrap_or(tp.bg_glass);
+        .map(|c| {
+            palette::mix_color(
+                tp.bg_card,
+                c,
+                0.05,
+                if tp.is_light { 236 } else { 220 },
+            )
+        })
+        .unwrap_or_else(|| {
+            palette::with_alpha(tp.bg_glass_strong, if tp.is_light { 234 } else { 208 })
+        });
     let hover_pos = ui
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
-    let style = SdfSurfaceStyle::from_theme(&tp, None, Some(fill), accent, None, false, hover_pos);
+    let mut style =
+        SdfSurfaceStyle::from_theme(&tp, None, Some(fill), accent, None, false, hover_pos);
+    style.blur_layer = soul_gfx::BlurSourceLayer::None;
+    style.refraction_strength = 0.0;
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
 }
 
@@ -4581,6 +4576,27 @@ mod tests {
                 "pill tray must emit shapes for {:?}",
                 theme
             );
+            // 验证 HORIZON 导航选中态彻底无外描边（消除框中框）
+            if !tp.use_chamfer {
+                let nav_shapes = build_themed_control_surface_shapes(
+                    rect,
+                    &tp,
+                    ControlRole::NavItem,
+                    tp.accent_primary,
+                    true,
+                    false,
+                    None,
+                );
+                let has_outer_stroke = nav_shapes.iter().any(|sh| match sh {
+                    Shape::Rect(r) => r.stroke.width > 0.05,
+                    _ => false,
+                });
+                assert!(
+                    !has_outer_stroke,
+                    "HORIZON nav tab must not draw outer box border (no box-in-box) for {:?}",
+                    theme
+                );
+            }
         }
 
         // 无头测试全套升级控件（含 status_beacon_button 与 01 玄曜微角角标）

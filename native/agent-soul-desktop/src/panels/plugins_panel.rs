@@ -1,21 +1,20 @@
 use super::{
-    draw_aurora_progress, ellipse_pts, paint_bezier_comet, paint_canvas_latency_badge,
-    paint_canvas_pill, paint_canvas_tech_grid, paint_glow_core_orb, paint_starfield_dots,
-    quad_bezier_points, render_chip_badge, render_empty_glass_notice, render_icon_disc,
-    render_inline_icon, render_kpi_glass_tile, render_mini_stat, render_panel_header,
-    render_section_title, themed_glass_card, truncate_chars, PanelsState,
+    draw_aurora_progress, paint_canvas_latency_badge, paint_canvas_pill, paint_canvas_tech_grid,
+    render_chip_badge, render_icon_disc, render_inline_icon, render_kpi_glass_tile,
+    render_mini_stat, render_panel_header, render_section_title, themed_glass_card, truncate_chars,
+    PanelsState,
 };
 use crate::api::ApiHub;
 use crate::models::{
     DshTurboStatusResponse, DualCoreStatusResponse, HarnessStatusResponse, PluginItem,
 };
-use crate::theme::{active_palette, palette};
+use crate::theme::{active_motion_mode, active_palette, palette, MotionMode};
 use crate::ui_kit::{
     action_pill_button, paint_glass_panel, paint_icon, paint_metric_ring, status_beacon, IconKind,
 };
 use egui::{
-    pos2, vec2, Align, Align2, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea,
-    Sense, Shape, Stroke, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -188,6 +187,8 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
             &mut cols[0],
             Some(crate::theme::active_palette().semantic_ok),
             |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(64.0);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
                     paint_metric_ring(
@@ -203,7 +204,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("已装微内核插件")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(tp.text_muted),
                         );
                         ui.label(crate::ui_kit::bold_text(
@@ -213,7 +214,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                         ));
                         ui.label(
                             RichText::new(format!("停用 {disabled_cnt} · 故障 {faulted_cnt}"))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(if faulted_cnt > 0 {
                                     crate::theme::active_palette().semantic_err
                                 } else {
@@ -255,8 +256,57 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
 
     ui.add_space(12.0);
 
-    // 主区域：左 62% 插件网格卡片流，右 38% 灵魂时光机快照时间轴
+    // 主区域：当灵魂时光机快照为空时，插件网格自动全宽展开，快照空态收成紧凑底部横带，彻底消除右侧 38% 空白黑洞；
+    // 当快照非空时呈现左 62% 插件网格 + 右 38% 快照时间轴。
     let total_w = ui.available_width();
+    let has_snapshots = !state.snapshots.is_empty();
+
+    if !has_snapshots {
+        let grid_cols = if total_w >= 1080.0 { 3 } else { 2 };
+        ScrollArea::vertical()
+            .id_salt("plugins_full_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                render_section_title(
+                    ui,
+                    IconKind::PluginCube,
+                    "微内核插件网格",
+                    tp.accent_primary,
+                    elapsed,
+                );
+                ui.add_space(8.0);
+                render_plugins_card_grid(ui, api, state, grid_cols, elapsed);
+
+                ui.add_space(10.0);
+                // 紧凑底部空态横带：收拢时光机空态，消除大面积空白黑洞
+                render_compact_empty_strip(
+                    ui,
+                    IconKind::Layers,
+                    "灵魂时光机快照",
+                    "当前尚无检查点，点击右侧即可定格当前插件拓扑并随时秒级回滚。",
+                    tp.semantic_warn,
+                    elapsed,
+                    |ui| {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Sparkles),
+                            "拍摄快照",
+                            tp.semantic_warn,
+                            !state.plugin_busy,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.plugin_busy
+                        {
+                            state.plugin_busy = true;
+                            api.create_plugin_snapshot("native-desktop-manual".to_string());
+                        }
+                    },
+                );
+            });
+        return;
+    }
+
     let left_w = (total_w * 0.62).max(360.0);
     let right_w = (total_w - left_w - 14.0).max(240.0);
 
@@ -277,356 +327,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                     .id_salt("plugins_grid_scroll")
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        let Some(pv) = state.plugins.clone() else {
-                            render_empty_glass_notice(
-                                ui,
-                                IconKind::PluginCube,
-                                "正在从 GET /api/plugins 加载微内核插件清单…",
-                                tp.accent_primary,
-                                elapsed,
-                            );
-                            return;
-                        };
-                        if pv.plugins.is_empty() {
-                            render_empty_glass_notice(
-                                ui,
-                                IconKind::PluginCube,
-                                "当前尚未装载微内核插件。",
-                                tp.accent_primary,
-                                elapsed,
-                            );
-                            return;
-                        }
-                        for pair in pv.plugins.chunks(2) {
-                            ui.columns(pair.len(), |cols| {
-                                for (i, p) in pair.iter().enumerate() {
-                                    let st_col = match p.status.as_str() {
-                                        "active" => crate::theme::active_palette().semantic_ok,
-                                        "faulted" => crate::theme::active_palette().semantic_err,
-                                        "disabled" => tp.text_muted,
-                                        _ => crate::theme::active_palette().semantic_warn,
-                                    };
-                                    themed_glass_card(&mut cols[i], Some(st_col), |ui| {
-                                        ui.set_min_height(148.0);
-                                        ui.horizontal(|ui| {
-                                            render_icon_disc(
-                                                ui,
-                                                IconKind::PluginCube,
-                                                st_col,
-                                                26.0,
-                                                elapsed,
-                                            );
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                ui.label(
-                                                    crate::ui_kit::bold_text(&p.name, 14.0, tp.text_primary),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · v{} · {}",
-                                                        p.id, p.version, p.source
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(tp.text_muted),
-                                                );
-                                            });
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    status_beacon(
-                                                        ui,
-                                                        &p.status,
-                                                        st_col,
-                                                        p.status == "active",
-                                                        elapsed,
-                                                    );
-                                                },
-                                            );
-                                        });
-
-                                        ui.add_space(6.0);
-                                        if !p.description.is_empty() {
-                                            ui.label(
-                                                RichText::new(truncate_chars(&p.description, 88))
-                                                    .size(11.0)
-                                                    .color(tp.text_secondary),
-                                            );
-                                            ui.add_space(5.0);
-                                        }
-
-                                        ui.horizontal_wrapped(|ui| {
-                                            render_chip_badge(
-                                                ui,
-                                                &format!("rev {}", p.rev),
-                                                tp.accent_primary,
-                                            );
-                                            render_chip_badge(
-                                                ui,
-                                                &format!("工具 {}", p.counts.tools),
-                                                tp.accent_secondary,
-                                            );
-                                            render_chip_badge(
-                                                ui,
-                                                &format!("路由 {}", p.counts.routes),
-                                                crate::theme::active_palette().accent_highlight,
-                                            );
-                                            render_chip_badge(
-                                                ui,
-                                                &format!("重载 {} 次", p.reload_count),
-                                                tp.text_muted,
-                                            );
-                                        });
-
-                                        if let Some(err) = p.last_error.as_deref() {
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                RichText::new(format!("最近错误: {err}"))
-                                                    .size(11.0)
-                                                    .color(crate::theme::active_palette().semantic_err),
-                                            );
-                                        }
-
-                                        ui.add_space(8.0);
-                                        let native_panel = resolve_plugin_native_panel(p);
-                                        let web_url = resolve_plugin_web_url(p);
-                                        let has_ui_panel =
-                                            native_panel.is_some() || web_url.is_some();
-                                        let details_open =
-                                            state.expanded_plugin_details.contains(&p.id);
-                                        let mut toggle_details = false;
-
-                                        ui.horizontal_wrapped(|ui| {
-                                            if p.status == "active" {
-                                                if let Some(np) = native_panel {
-                                                    if action_pill_button(
-                                                        ui,
-                                                        Some(native_panel_icon(np)),
-                                                        "打开面板",
-                                                        crate::theme::active_palette().semantic_ok,
-                                                        true,
-                                                        elapsed,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        state.pending_open_tab =
-                                                            Some(np.to_string());
-                                                    }
-                                                    if let Some(ref wurl) = web_url {
-                                                        if action_pill_button(
-                                                            ui,
-                                                            Some(IconKind::Galaxy),
-                                                            "Web 面板",
-                                                            tp.accent_primary,
-                                                            false,
-                                                            elapsed,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            state.pending_open_url =
-                                                                Some(wurl.clone());
-                                                        }
-                                                    }
-                                                } else if let Some(ref wurl) = web_url {
-                                                    if action_pill_button(
-                                                        ui,
-                                                        Some(IconKind::Galaxy),
-                                                        "打开面板",
-                                                        crate::theme::active_palette().semantic_ok,
-                                                        true,
-                                                        elapsed,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        state.pending_open_url =
-                                                            Some(wurl.clone());
-                                                    }
-                                                }
-                                            }
-                                            if !has_ui_panel || p.status != "active" {
-                                                if action_pill_button(
-                                                    ui,
-                                                    Some(IconKind::Layers),
-                                                    if details_open {
-                                                        "收起详情"
-                                                    } else {
-                                                        "查看路由/工具"
-                                                    },
-                                                    tp.accent_primary,
-                                                    details_open,
-                                                    elapsed,
-                                                )
-                                                .clicked()
-                                                {
-                                                    toggle_details = true;
-                                                }
-                                            }
-                                            if action_pill_button(
-                                                ui,
-                                                Some(IconKind::RefreshSync),
-                                                "热重载",
-                                                tp.accent_secondary,
-                                                false,
-                                                elapsed,
-                                            )
-                                            .clicked()
-                                                && !state.plugin_busy
-                                            {
-                                                state.plugin_busy = true;
-                                                api.plugin_action(
-                                                    p.id.clone(),
-                                                    "reload".to_string(),
-                                                );
-                                            }
-                                            if p.enabled {
-                                                if action_pill_button(
-                                                    ui,
-                                                    Some(IconKind::Close),
-                                                    "停用",
-                                                    crate::theme::active_palette().semantic_warn,
-                                                    false,
-                                                    elapsed,
-                                                )
-                                                .clicked()
-                                                    && !state.plugin_busy
-                                                {
-                                                    state.plugin_busy = true;
-                                                    api.plugin_action(
-                                                        p.id.clone(),
-                                                        "disable".to_string(),
-                                                    );
-                                                }
-                                            } else if action_pill_button(
-                                                ui,
-                                                Some(IconKind::Play),
-                                                "启用",
-                                                crate::theme::active_palette().semantic_ok,
-                                                true,
-                                                elapsed,
-                                            )
-                                            .clicked()
-                                                && !state.plugin_busy
-                                            {
-                                                state.plugin_busy = true;
-                                                api.plugin_action(
-                                                    p.id.clone(),
-                                                    "enable".to_string(),
-                                                );
-                                            }
-                                        });
-
-                                        if toggle_details {
-                                            if details_open {
-                                                state.expanded_plugin_details.remove(&p.id);
-                                            } else {
-                                                state.expanded_plugin_details.insert(p.id.clone());
-                                            }
-                                        }
-
-                                        if state.expanded_plugin_details.contains(&p.id) {
-                                            ui.add_space(6.0);
-                                            Frame::NONE
-                                                .fill(palette::with_alpha(
-                                                    tp.bg_input,
-                                                    if tp.is_light { 220 } else { 168 },
-                                                ))
-                                                .stroke(Stroke::new(
-                                                    0.8_f32,
-                                                    palette::with_alpha(tp.border_glass, 145),
-                                                ))
-                                                .corner_radius(CornerRadius::same(8))
-                                                .inner_margin(Margin::symmetric(10, 8))
-                                                .show(ui, |ui| {
-                                                    let has_any = !p.tools.is_empty()
-                                                        || !p.mcp_tools.is_empty()
-                                                        || !p.routes.is_empty();
-                                                    if !has_any {
-                                                        ui.label(
-                                                            RichText::new(
-                                                                "当前为后台服务插件，未注册工具、MCP 工具或 HTTP 路由。",
-                                                            )
-                                                            .size(11.0)
-                                                            .color(tp.text_muted),
-                                                        );
-                                                        return;
-                                                    }
-                                                    if !p.tools.is_empty() {
-                                                        ui.label(
-                                                            crate::ui_kit::bold_text(
-                                                                format!("动态工具 ({})", p.tools.len()),
-                                                                11.0,
-                                                                tp.accent_secondary,
-                                                            ),
-                                                        );
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            for tool in &p.tools {
-                                                                render_chip_badge(
-                                                                    ui,
-                                                                    tool,
-                                                                    tp.accent_secondary,
-                                                                );
-                                                            }
-                                                        });
-                                                        ui.add_space(4.0);
-                                                    }
-                                                    if !p.mcp_tools.is_empty() {
-                                                        ui.label(
-                                                            crate::ui_kit::bold_text(
-                                                                format!(
-                                                                    "MCP 工具 ({})",
-                                                                    p.mcp_tools.len()
-                                                                ),
-                                                                11.0,
-                                                                tp.accent_primary,
-                                                            ),
-                                                        );
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            for mtool in &p.mcp_tools {
-                                                                render_chip_badge(
-                                                                    ui,
-                                                                    mtool,
-                                                                    tp.accent_primary,
-                                                                );
-                                                            }
-                                                        });
-                                                        ui.add_space(4.0);
-                                                    }
-                                                    if !p.routes.is_empty() {
-                                                        ui.label(
-                                                            crate::ui_kit::bold_text(
-                                                                format!(
-                                                                    "HTTP 路由 ({})",
-                                                                    p.routes.len()
-                                                                ),
-                                                                11.0,
-                                                                tp.accent_highlight,
-                                                            ),
-                                                        );
-                                                        for r in &p.routes {
-                                                            let method = if r.method.trim().is_empty() {
-                                                                "GET"
-                                                            } else {
-                                                                r.method.trim()
-                                                            };
-                                                            ui.label(
-                                                                crate::ui_kit::mono_meta(
-                                                                    format!(
-                                                                        "{}  {}",
-                                                                        method,
-                                                                        r.pattern.trim()
-                                                                    ),
-                                                                    11.0,
-                                                                    tp.text_secondary,
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                });
-                                        }
-                                    });
-                                }
-                            });
-                            ui.add_space(8.0);
-                        }
+                        render_plugins_card_grid(ui, api, state, 2, elapsed);
                     });
             },
         );
@@ -649,16 +350,6 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                     .id_salt("snapshots_timeline_scroll")
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        if state.snapshots.is_empty() {
-                            render_empty_glass_notice(
-                                ui,
-                                IconKind::Sparkles,
-                                "当前尚无时光机快照，点击右上角「拍摄时光机快照」即可建立即时可回滚检查点。",
-                                crate::theme::active_palette().semantic_warn,
-                                elapsed,
-                            );
-                            return;
-                        }
                         let snaps = state.snapshots.clone();
                         for (idx, snap) in snaps.iter().enumerate() {
                             let is_last = idx + 1 == snaps.len();
@@ -672,7 +363,10 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                         [pos2(c.x, ax_r.top()), pos2(c.x, c.y - 6.0)],
                                         Stroke::new(
                                             1.5_f32,
-                                            palette::with_alpha(crate::theme::active_palette().semantic_warn, 130),
+                                            palette::with_alpha(
+                                                crate::theme::active_palette().semantic_warn,
+                                                130,
+                                            ),
                                         ),
                                     );
                                 }
@@ -681,62 +375,88 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                         [pos2(c.x, c.y + 6.0), pos2(c.x, ax_r.bottom() + 10.0)],
                                         Stroke::new(
                                             1.5_f32,
-                                            palette::with_alpha(crate::theme::active_palette().semantic_warn, 90),
+                                            palette::with_alpha(
+                                                crate::theme::active_palette().semantic_warn,
+                                                90,
+                                            ),
                                         ),
                                     );
                                 }
-                                p.circle_filled(c, 7.5, palette::with_alpha(crate::theme::active_palette().semantic_warn, 44));
-                                p.circle_filled(c, 3.8, crate::theme::active_palette().semantic_warn);
-                                p.circle_filled(c, 1.5, crate::theme::active_palette().specular_rim);
+                                p.circle_filled(
+                                    c,
+                                    7.5,
+                                    palette::with_alpha(
+                                        crate::theme::active_palette().semantic_warn,
+                                        44,
+                                    ),
+                                );
+                                p.circle_filled(
+                                    c,
+                                    3.8,
+                                    crate::theme::active_palette().semantic_warn,
+                                );
+                                p.circle_filled(
+                                    c,
+                                    1.5,
+                                    crate::theme::active_palette().specular_rim,
+                                );
 
                                 ui.vertical(|ui| {
-                                    themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
-                                        ui.horizontal(|ui| {
+                                    themed_glass_card(
+                                        ui,
+                                        Some(crate::theme::active_palette().semantic_warn),
+                                        |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(crate::ui_kit::mono_meta(
+                                                    &snap.id,
+                                                    12.5,
+                                                    crate::theme::active_palette().semantic_warn,
+                                                ));
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if action_pill_button(
+                                                            ui,
+                                                            Some(IconKind::RefreshSync),
+                                                            "一键回滚",
+                                                            crate::theme::active_palette()
+                                                                .semantic_warn,
+                                                            false,
+                                                            elapsed,
+                                                        )
+                                                        .clicked()
+                                                            && !state.plugin_busy
+                                                        {
+                                                            state.plugin_busy = true;
+                                                            api.rollback_plugin_snapshot(
+                                                                snap.id.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
                                             ui.label(
-                                                crate::ui_kit::mono_meta(&snap.id, 12.5, crate::theme::active_palette().semantic_warn),
+                                                RichText::new(format!(
+                                                    "原因: {}",
+                                                    snap.reason.as_deref().unwrap_or("—")
+                                                ))
+                                                .size(12.0)
+                                                .color(tp.text_secondary),
                                             );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if action_pill_button(
-                                                        ui,
-                                                        Some(IconKind::RefreshSync),
-                                                        "一键回滚",
-                                                        crate::theme::active_palette().semantic_warn,
-                                                        false,
-                                                        elapsed,
-                                                    )
-                                                    .clicked()
-                                                        && !state.plugin_busy
-                                                    {
-                                                        state.plugin_busy = true;
-                                                        api.rollback_plugin_snapshot(
-                                                            snap.id.clone(),
-                                                        );
-                                                    }
-                                                },
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "时间: {} · 插件 {}",
+                                                    snap.at.as_deref().unwrap_or("—"),
+                                                    snap.plugin_count
+                                                        .map(|n| n.to_string())
+                                                        .unwrap_or_else(|| "—".into())
+                                                ))
+                                                .size(12.0)
+                                                .color(tp.text_muted),
                                             );
-                                        });
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "原因: {}",
-                                                snap.reason.as_deref().unwrap_or("—")
-                                            ))
-                                            .size(11.0)
-                                            .color(tp.text_secondary),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "时间: {} · 插件 {}",
-                                                snap.at.as_deref().unwrap_or("—"),
-                                                snap.plugin_count
-                                                    .map(|n| n.to_string())
-                                                    .unwrap_or_else(|| "—".into())
-                                            ))
-                                            .size(11.0)
-                                            .color(tp.text_muted),
-                                        );
-                                    });
+                                        },
+                                    );
                                 });
                             });
                             ui.add_space(6.0);
@@ -745,6 +465,340 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
             },
         );
     });
+}
+
+/// 紧凑单行空态底部横带（消除空态模块造成的大面积空白黑洞）。
+fn render_compact_empty_strip(
+    ui: &mut Ui,
+    icon: IconKind,
+    title: &str,
+    hint: &str,
+    accent: Color32,
+    elapsed: f32,
+    trailing: impl FnOnce(&mut Ui),
+) {
+    let tp = active_palette();
+    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 11 });
+    Frame::NONE
+        .fill(palette::mix_color(
+            tp.bg_glass_strong,
+            accent,
+            if tp.is_light { 0.03 } else { 0.05 },
+            if tp.is_light { 234 } else { 206 },
+        ))
+        .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 96)))
+        .corner_radius(cr)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                render_icon_disc(ui, icon, accent, 24.0, elapsed);
+                ui.label(crate::ui_kit::bold_text(title, 12.5, tp.text_primary));
+                ui.label(RichText::new("·").size(12.0).color(tp.text_muted));
+                ui.label(RichText::new(hint).size(12.0).color(tp.text_secondary));
+                ui.with_layout(Layout::right_to_left(Align::Center), trailing);
+            });
+        });
+}
+
+/// 固定列数微内核插件卡片网格（LG-004：严格使用固定列数 `grid_cols`，末行留空槽绝不拉宽 2 倍）。
+fn render_plugins_card_grid(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    grid_cols: usize,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let cols_n = grid_cols.max(1);
+    let Some(pv) = state.plugins.clone() else {
+        render_compact_empty_strip(
+            ui,
+            IconKind::PluginCube,
+            "微内核插件清单",
+            "正在从 GET /api/plugins 同步装载状态…",
+            tp.accent_primary,
+            elapsed,
+            |_| {},
+        );
+        return;
+    };
+    if pv.plugins.is_empty() {
+        render_compact_empty_strip(
+            ui,
+            IconKind::PluginCube,
+            "微内核插件清单",
+            "当前尚未装载微内核插件，可前往「插件市场」或刷新同步。",
+            tp.accent_primary,
+            elapsed,
+            |_| {},
+        );
+        return;
+    }
+
+    for row in pv.plugins.chunks(cols_n) {
+        ui.columns(cols_n, |cols| {
+            for (i, p) in row.iter().enumerate() {
+                let st_col = match p.status.as_str() {
+                    "active" => crate::theme::active_palette().semantic_ok,
+                    "faulted" => crate::theme::active_palette().semantic_err,
+                    "disabled" => tp.text_muted,
+                    _ => crate::theme::active_palette().semantic_warn,
+                };
+                themed_glass_card(&mut cols[i], Some(st_col), |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.set_min_height(148.0);
+                    ui.horizontal(|ui| {
+                        render_icon_disc(ui, IconKind::PluginCube, st_col, 26.0, elapsed);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(crate::ui_kit::bold_text(&p.name, 14.0, tp.text_primary));
+                            ui.label(
+                                RichText::new(format!("{} · v{} · {}", p.id, p.version, p.source))
+                                    .size(12.0)
+                                    .color(tp.text_muted),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            status_beacon(ui, &p.status, st_col, p.status == "active", elapsed);
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    if !p.description.is_empty() {
+                        ui.label(
+                            RichText::new(truncate_chars(&p.description, 88))
+                                .size(12.0)
+                                .color(tp.text_secondary),
+                        );
+                        ui.add_space(5.0);
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        render_chip_badge(ui, &format!("rev {}", p.rev), tp.accent_primary);
+                        render_chip_badge(
+                            ui,
+                            &format!("工具 {}", p.counts.tools),
+                            tp.accent_secondary,
+                        );
+                        render_chip_badge(
+                            ui,
+                            &format!("路由 {}", p.counts.routes),
+                            crate::theme::active_palette().accent_highlight,
+                        );
+                        render_chip_badge(ui, &format!("重载 {} 次", p.reload_count), tp.text_muted);
+                    });
+
+                    if let Some(err) = p.last_error.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("最近错误: {err}"))
+                                .size(12.0)
+                                .color(crate::theme::active_palette().semantic_err),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    let native_panel = resolve_plugin_native_panel(p);
+                    let web_url = resolve_plugin_web_url(p);
+                    let has_ui_panel = native_panel.is_some() || web_url.is_some();
+                    let details_open = state.expanded_plugin_details.contains(&p.id);
+                    let mut toggle_details = false;
+
+                    ui.horizontal_wrapped(|ui| {
+                        if p.status == "active" {
+                            if let Some(np) = native_panel {
+                                if action_pill_button(
+                                    ui,
+                                    Some(native_panel_icon(np)),
+                                    "打开面板",
+                                    crate::theme::active_palette().semantic_ok,
+                                    true,
+                                    elapsed,
+                                )
+                                .clicked()
+                                {
+                                    state.pending_open_tab = Some(np.to_string());
+                                }
+                                if let Some(ref wurl) = web_url {
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::Galaxy),
+                                        "Web 面板",
+                                        tp.accent_primary,
+                                        false,
+                                        elapsed,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.pending_open_url = Some(wurl.clone());
+                                    }
+                                }
+                            } else if let Some(ref wurl) = web_url {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Galaxy),
+                                    "打开面板",
+                                    crate::theme::active_palette().semantic_ok,
+                                    true,
+                                    elapsed,
+                                )
+                                .clicked()
+                                {
+                                    state.pending_open_url = Some(wurl.clone());
+                                }
+                            }
+                        }
+                        if !has_ui_panel || p.status != "active" {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Layers),
+                                if details_open {
+                                    "收起详情"
+                                } else {
+                                    "查看路由/工具"
+                                },
+                                tp.accent_primary,
+                                details_open,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                toggle_details = true;
+                            }
+                        }
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::RefreshSync),
+                            "热重载",
+                            tp.accent_secondary,
+                            false,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.plugin_busy
+                        {
+                            state.plugin_busy = true;
+                            api.plugin_action(p.id.clone(), "reload".to_string());
+                        }
+                        if p.enabled {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Close),
+                                "停用",
+                                crate::theme::active_palette().semantic_warn,
+                                false,
+                                elapsed,
+                            )
+                            .clicked()
+                                && !state.plugin_busy
+                            {
+                                state.plugin_busy = true;
+                                api.plugin_action(p.id.clone(), "disable".to_string());
+                            }
+                        } else if action_pill_button(
+                            ui,
+                            Some(IconKind::Play),
+                            "启用",
+                            crate::theme::active_palette().semantic_ok,
+                            true,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.plugin_busy
+                        {
+                            state.plugin_busy = true;
+                            api.plugin_action(p.id.clone(), "enable".to_string());
+                        }
+                    });
+
+                    if toggle_details {
+                        if details_open {
+                            state.expanded_plugin_details.remove(&p.id);
+                        } else {
+                            state.expanded_plugin_details.insert(p.id.clone());
+                        }
+                    }
+
+                    if state.expanded_plugin_details.contains(&p.id) {
+                        ui.add_space(6.0);
+                        Frame::NONE
+                            .fill(palette::with_alpha(
+                                tp.bg_input,
+                                if tp.is_light { 220 } else { 168 },
+                            ))
+                            .stroke(Stroke::new(
+                                0.8_f32,
+                                palette::with_alpha(tp.border_glass, 145),
+                            ))
+                            .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 8 }))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                let has_any = !p.tools.is_empty()
+                                    || !p.mcp_tools.is_empty()
+                                    || !p.routes.is_empty();
+                                if !has_any {
+                                    ui.label(
+                                        RichText::new(
+                                            "当前为后台服务插件，未注册工具、MCP 工具或 HTTP 路由。",
+                                        )
+                                        .size(12.0)
+                                        .color(tp.text_muted),
+                                    );
+                                    return;
+                                }
+                                if !p.tools.is_empty() {
+                                    ui.label(crate::ui_kit::bold_text(
+                                        format!("动态工具 ({})", p.tools.len()),
+                                        12.0,
+                                        tp.accent_secondary,
+                                    ));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for tool in &p.tools {
+                                            render_chip_badge(ui, tool, tp.accent_secondary);
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                if !p.mcp_tools.is_empty() {
+                                    ui.label(crate::ui_kit::bold_text(
+                                        format!("MCP 工具 ({})", p.mcp_tools.len()),
+                                        12.0,
+                                        tp.accent_primary,
+                                    ));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for mtool in &p.mcp_tools {
+                                            render_chip_badge(ui, mtool, tp.accent_primary);
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                if !p.routes.is_empty() {
+                                    ui.label(crate::ui_kit::bold_text(
+                                        format!("HTTP 路由 ({})", p.routes.len()),
+                                        12.0,
+                                        tp.accent_highlight,
+                                    ));
+                                    for r in &p.routes {
+                                        let method = if r.method.trim().is_empty() {
+                                            "GET"
+                                        } else {
+                                            r.method.trim()
+                                        };
+                                        ui.label(crate::ui_kit::mono_meta(
+                                            format!("{}  {}", method, r.pattern.trim()),
+                                            11.5,
+                                            tp.text_secondary,
+                                        ));
+                                    }
+                                }
+                            });
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1288,6 +1342,63 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
     let mut remove_id: Option<String> = None;
     let mut add_spec: Option<serde_json::Value> = None;
 
+    let has_servers = state
+        .mcp_hub
+        .as_ref()
+        .map(|h| !h.servers.is_empty())
+        .unwrap_or(false);
+    // 空态且未展开新增表单时，收成紧凑单行底部横带，彻底消除底部空态大框黑洞
+    if !has_servers && !state.mcp_add_open && state.mcp_hub_error.is_none() {
+        let hint = if state.mcp_hub.is_some() {
+            "当前尚未挂载外部 MCP Server，接入后可在此实时查看连接态与工具清单。"
+        } else {
+            "尚未拉取外部 MCP Client Hub 清单，可点击右侧刷新或直接接入新服务器。"
+        };
+        render_compact_empty_strip(
+            ui,
+            IconKind::PluginCube,
+            "MCP Client Hub",
+            hint,
+            tp.accent_highlight,
+            elapsed,
+            |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    if state.mcp_hub_busy {
+                        "同步中…"
+                    } else {
+                        "刷新 MCP Hub"
+                    },
+                    tp.accent_highlight,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.mcp_hub_busy
+                {
+                    state.mcp_hub_busy = true;
+                    state.mcp_hub_error = None;
+                    api.fetch_mcp_hub_status();
+                }
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    "新增 MCP Server",
+                    tp.accent_primary,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.mcp_add_open = true;
+                    state.mcp_add_error = None;
+                }
+            },
+        );
+        return;
+    }
+
     themed_glass_card(ui, Some(tp.accent_highlight), |ui| {
         ui.horizontal_wrapped(|ui| {
             render_section_title(
@@ -1597,17 +1708,15 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
 
         if let Some(hub) = &state.mcp_hub {
             if hub.servers.is_empty() {
-                render_empty_glass_notice(
-                    ui,
-                    IconKind::PluginCube,
-                    "当前尚未挂载外部 MCP 服务器；接入外部 MCP Server 后可在此实时查看连接态、工具清单并一键重连或断开。",
-                    crate::theme::active_palette().accent_highlight,
-                    elapsed,
+                ui.label(
+                    RichText::new("当前尚未挂载外部 MCP 服务器，填好上方表单即可添加并连接。")
+                        .size(12.0)
+                        .color(tp.text_muted),
                 );
             } else {
-                for row in hub.servers.chunks(2) {
-                    let n = row.len().max(1);
-                    ui.columns(n, |cols| {
+                const MCP_COLS: usize = 2;
+                for row in hub.servers.chunks(MCP_COLS) {
+                    ui.columns(MCP_COLS, |cols| {
                         for (idx, srv) in row.iter().enumerate() {
                             let st_col = match srv.status.as_str() {
                                 "connected" | "online" | "ready" => {
@@ -1619,9 +1728,18 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                             };
                             let is_connected = srv.status == "connected" || srv.status == "online";
                             Frame::NONE
-                                .fill(palette::mix_color(tp.bg_input, st_col, 0.05, 215))
+                                .fill(palette::mix_color(
+                                    tp.bg_input,
+                                    st_col,
+                                    0.05,
+                                    if tp.is_light { 234 } else { 215 },
+                                ))
                                 .stroke(Stroke::new(1.0_f32, palette::with_alpha(st_col, 118)))
-                                .corner_radius(CornerRadius::same(11))
+                                .corner_radius(CornerRadius::same(if tp.use_chamfer {
+                                    4
+                                } else {
+                                    11
+                                }))
                                 .inner_margin(Margin::same(11))
                                 .show(&mut cols[idx], |ui| {
                                     ui.set_min_width(ui.available_width());
@@ -1777,12 +1895,10 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                 }
             }
         } else {
-            render_empty_glass_notice(
-                ui,
-                IconKind::PluginCube,
-                "点击「刷新 MCP Hub」拉取外部 MCP Client Hub 服务器清单与工具注册状态。",
-                crate::theme::active_palette().accent_highlight,
-                elapsed,
+            ui.label(
+                RichText::new("点击「刷新 MCP Hub」拉取外部 MCP Client Hub 服务器清单与工具注册状态。")
+                    .size(12.0)
+                    .color(tp.text_muted),
             );
         }
     });
@@ -1810,7 +1926,156 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
     }
 }
 
-/// 原生 GPU 矢量「AgentSoul Core 双轨 DSH Turbo 拓扑星轨图」
+/// 绘制单条水平平行光纤轨道与流动脉冲光束。
+#[allow(clippy::too_many_arguments)]
+fn paint_fiber_rail(
+    p: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    color: Color32,
+    specular: Color32,
+    forward: bool,
+    phase_base: f32,
+    animate: bool,
+) {
+    let span = (x_end - x_start).abs();
+    if span < 16.0 {
+        return;
+    }
+    let a = pos2(x_start, y);
+    let b = pos2(x_end, y);
+
+    // 1. 外层柔光护套与光纤主芯线
+    p.line_segment([a, b], Stroke::new(4.5_f32, palette::with_alpha(color, 26)));
+    p.line_segment([a, b], Stroke::new(1.5_f32, palette::with_alpha(color, 168)));
+
+    // 2. 左右端口光纤焊盘
+    for end_pt in [a, b] {
+        p.circle_filled(end_pt, 5.5, palette::with_alpha(color, 44));
+        p.circle_filled(end_pt, 2.7, color);
+    }
+
+    // 3. 2 束平稳光纤脉冲（拖尾渐隐 + 高光核心点）
+    let trail_len = (span * 0.16).clamp(18.0, 44.0);
+    let pulse_count = if animate { 2usize } else { 1usize };
+    for i in 0..pulse_count {
+        let t = if animate {
+            (phase_base + i as f32 * 0.5).fract()
+        } else {
+            0.5
+        };
+        let head_x = if forward {
+            x_start + span * t
+        } else {
+            x_end - span * t
+        };
+        let tail_x = if forward {
+            (head_x - trail_len).max(x_start)
+        } else {
+            (head_x + trail_len).min(x_end)
+        };
+        let segs = 6usize;
+        for s in 0..segs {
+            let f0 = s as f32 / segs as f32;
+            let f1 = (s + 1) as f32 / segs as f32;
+            let sx0 = tail_x + (head_x - tail_x) * f0;
+            let sx1 = tail_x + (head_x - tail_x) * f1;
+            let alpha = (24.0 + 190.0 * f1 * f1).round() as u8;
+            p.line_segment(
+                [pos2(sx0, y), pos2(sx1, y)],
+                Stroke::new(2.6_f32, palette::with_alpha(color, alpha)),
+            );
+        }
+        let head = pos2(head_x, y);
+        p.circle_filled(head, 5.2, palette::with_alpha(color, 76));
+        p.circle_filled(head, 2.4, specular);
+    }
+}
+
+/// 绘制圆角磨砂拓扑节点卡片（替代旧版简笔画圆圈）。
+#[allow(clippy::too_many_arguments)]
+fn paint_topology_node_card(
+    p: &egui::Painter,
+    card_rect: Rect,
+    icon: IconKind,
+    title: &str,
+    subtitle: &str,
+    badge: &str,
+    accent: Color32,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 12 });
+    let fill = palette::mix_color(
+        tp.bg_glass_strong,
+        accent,
+        if tp.is_light { 0.04 } else { 0.07 },
+        if tp.is_light { 240 } else { 216 },
+    );
+    p.rect_filled(card_rect, cr, fill);
+    p.rect_stroke(
+        card_rect,
+        cr,
+        Stroke::new(1.0_f32, palette::with_alpha(accent, if tp.is_light { 138 } else { 148 })),
+        StrokeKind::Inside,
+    );
+    // 顶部微妙镜面高光棱线
+    p.line_segment(
+        [
+            pos2(card_rect.left() + 12.0, card_rect.top() + 1.0),
+            pos2(card_rect.right() - 12.0, card_rect.top() + 1.0),
+        ],
+        Stroke::new(1.0_f32, palette::with_alpha(tp.specular_rim, if tp.is_light { 160 } else { 72 })),
+    );
+    // 左侧 3px 状态色柱
+    let bar = Rect::from_min_max(
+        pos2(card_rect.left() + 1.5, card_rect.top() + 14.0),
+        pos2(card_rect.left() + 4.5, card_rect.bottom() - 14.0),
+    );
+    p.rect_filled(bar, CornerRadius::same(2), accent);
+
+    // 图标底座 + 矢量图标
+    let icon_center = pos2(card_rect.left() + 26.0, card_rect.top() + 28.0);
+    p.circle_filled(icon_center, 14.0, palette::with_alpha(accent, 34));
+    p.circle_stroke(
+        icon_center,
+        14.0,
+        Stroke::new(1.0_f32, palette::with_alpha(accent, 132)),
+    );
+    paint_icon(p, icon_center, 15.0, icon, accent, elapsed);
+
+    // 节点标题与实时遥测副文
+    let text_x = card_rect.left() + 48.0;
+    p.text(
+        pos2(text_x, card_rect.top() + 17.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(13.0),
+        tp.text_primary,
+    );
+    p.text(
+        pos2(text_x, card_rect.top() + 36.0),
+        Align2::LEFT_TOP,
+        subtitle,
+        FontId::proportional(12.0),
+        tp.text_secondary,
+    );
+
+    // 底部状态行（状态灯 + 精简标签）
+    let dot_c = pos2(card_rect.left() + 18.0, card_rect.bottom() - 18.0);
+    p.circle_filled(dot_c, 4.6, palette::with_alpha(accent, 48));
+    p.circle_filled(dot_c, 2.4, accent);
+    p.text(
+        pos2(card_rect.left() + 28.0, card_rect.bottom() - 18.0),
+        Align2::LEFT_CENTER,
+        badge,
+        FontId::proportional(11.5),
+        accent,
+    );
+}
+
+/// 原生 GPU 矢量「双核光纤拓扑图」：左右圆角磨砂节点卡 + 平行双轨光纤脉冲 + 居中状态徽章（LG-004）。
 fn paint_dualcore_topology_canvas(
     ui: &mut Ui,
     harness: Option<&HarnessStatusResponse>,
@@ -1819,53 +2084,21 @@ fn paint_dualcore_topology_canvas(
     elapsed: f32,
 ) {
     let tp = active_palette();
-    let desired = vec2(ui.available_width().max(460.0), 206.0);
+    let desired = vec2(ui.available_width().max(460.0), 172.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let p = ui.painter_at(rect);
 
-    paint_glass_panel(&p, rect, 14.0, tp.bg_deep, tp.accent_secondary, true);
-    paint_canvas_tech_grid(&p, rect, tp.accent_secondary, 28.0);
-    paint_starfield_dots(&p, rect, 34, elapsed);
-
-    let center = rect.center();
-    let left_c = pos2(rect.left() + rect.width() * 0.20, center.y - 4.0);
-    let right_c = pos2(rect.right() - rect.width() * 0.20, center.y - 4.0);
-
-    for (k, mult) in [0.46_f32, 0.74, 1.0].into_iter().enumerate() {
-        let rx = (rect.width() * 0.32 * mult).clamp(44.0, 260.0);
-        let ry = (rect.height() * 0.42 * mult).clamp(26.0, 86.0);
-        let a = match k {
-            0 => 26_u8,
-            1 => 20_u8,
-            _ => 15_u8,
-        };
-        let pts = ellipse_pts(center + vec2(0.0, -4.0), rx, ry, 0.0, 56);
-        p.add(Shape::closed_line(
-            pts,
-            Stroke::new(0.85_f32, palette::with_alpha(tp.accent_secondary, a)),
-        ));
-    }
-    p.circle_stroke(
-        left_c,
-        48.0,
-        Stroke::new(
-            0.8_f32,
-            palette::with_alpha(crate::theme::active_palette().semantic_ok, 26),
-        ),
-    );
-    p.circle_stroke(
-        right_c,
-        48.0,
-        Stroke::new(0.8_f32, palette::with_alpha(tp.accent_primary, 26)),
-    );
+    let bg_r = if tp.use_chamfer { 4.0 } else { 14.0 };
+    paint_glass_panel(&p, rect, bg_r, tp.bg_deep, tp.accent_secondary, false);
+    paint_canvas_tech_grid(&p, rect, tp.accent_secondary, 32.0);
 
     let peers = dualcore.map(|d| d.peer_list()).unwrap_or_default();
     let dsh_peer = peers.first();
     let dsh_state = dsh_peer.map(|x| x.state.as_str()).unwrap_or("standby");
     let right_col = match dsh_state {
-        "healthy" => crate::theme::active_palette().semantic_ok,
-        "degraded" => crate::theme::active_palette().semantic_warn,
-        "circuit-open" => crate::theme::active_palette().semantic_err,
+        "healthy" => tp.semantic_ok,
+        "degraded" => tp.semantic_warn,
+        "circuit-open" => tp.semantic_err,
         _ => {
             if turbo.map(|t| t.running).unwrap_or(false) {
                 tp.accent_secondary
@@ -1874,139 +2107,116 @@ fn paint_dualcore_topology_canvas(
             }
         }
     };
-    let left_col = crate::theme::active_palette().semantic_ok;
+    let left_col = tp.semantic_ok;
 
-    let top_ctrl = pos2(center.x, center.y - 54.0);
-    let bot_ctrl = pos2(center.x, center.y + 46.0);
-    let start_top = left_c + vec2(36.0, -11.0);
-    let end_top = right_c + vec2(-36.0, -11.0);
-    let start_bot = right_c + vec2(-36.0, 11.0);
-    let end_bot = left_c + vec2(36.0, 11.0);
+    // 1. 左右对称圆角磨砂节点卡
+    let pad_x = 20.0_f32;
+    let node_w = (rect.width() * 0.27).clamp(164.0, 228.0);
+    let node_h = 104.0_f32;
+    let center = rect.center();
+    let left_card = Rect::from_center_size(
+        Pos2::new(rect.left() + pad_x + node_w * 0.5, center.y),
+        vec2(node_w, node_h),
+    );
+    let right_card = Rect::from_center_size(
+        Pos2::new(rect.right() - pad_x - node_w * 0.5, center.y),
+        vec2(node_w, node_h),
+    );
 
-    let top_pts = quad_bezier_points(start_top, top_ctrl, end_top, 36);
-    let bot_pts = quad_bezier_points(start_bot, bot_ctrl, end_bot, 36);
+    // 2. 中央平行双轨光纤脉冲（上行 Core -> DSH，下行 Watchdog <- Host）
+    let rail_x0 = left_card.right() + 8.0;
+    let rail_x1 = right_card.left() - 8.0;
+    let y_top = center.y - 26.0;
+    let y_bot = center.y + 26.0;
+    let animate = active_motion_mode() != MotionMode::Off;
+    paint_fiber_rail(
+        &p,
+        rail_x0,
+        rail_x1,
+        y_top,
+        tp.accent_primary,
+        tp.specular_rim,
+        true,
+        elapsed * 0.42,
+        animate,
+    );
+    paint_fiber_rail(
+        &p,
+        rail_x0,
+        rail_x1,
+        y_bot,
+        right_col,
+        tp.specular_rim,
+        false,
+        elapsed * 0.42 + 0.24,
+        animate,
+    );
 
-    p.add(Shape::line(
-        top_pts.clone(),
-        Stroke::new(6.0_f32, palette::with_alpha(tp.accent_secondary, 20)),
-    ));
-    p.add(Shape::line(
-        top_pts.clone(),
-        Stroke::new(3.0_f32, palette::with_alpha(tp.accent_secondary, 46)),
-    ));
-    p.add(Shape::line(
-        top_pts,
-        Stroke::new(1.4_f32, palette::with_alpha(tp.accent_secondary, 185)),
-    ));
-
-    p.add(Shape::line(
-        bot_pts.clone(),
-        Stroke::new(6.0_f32, palette::with_alpha(right_col, 20)),
-    ));
-    p.add(Shape::line(
-        bot_pts.clone(),
-        Stroke::new(3.0_f32, palette::with_alpha(right_col, 46)),
-    ));
-    p.add(Shape::line(
-        bot_pts,
-        Stroke::new(1.4_f32, palette::with_alpha(right_col, 185)),
-    ));
-
-    for i in 0..3 {
-        let phase_top = (elapsed * 0.40 + i as f32 / 3.0).fract();
-        paint_bezier_comet(
-            &p,
-            start_top,
-            top_ctrl,
-            end_top,
-            phase_top,
-            8,
-            tp.accent_secondary,
-            2.9,
+    if rail_x1 - rail_x0 >= 150.0 {
+        p.text(
+            pos2(center.x, y_top - 12.0),
+            Align2::CENTER_CENTER,
+            "CORE  ->  DSH",
+            FontId::monospace(11.5),
+            tp.text_muted,
         );
-        let phase_bot = (elapsed * 0.40 + i as f32 / 3.0 + 0.16).fract();
-        paint_bezier_comet(
-            &p, start_bot, bot_ctrl, end_bot, phase_bot, 8, right_col, 2.9,
+        p.text(
+            pos2(center.x, y_bot + 13.0),
+            Align2::CENTER_CENTER,
+            "WATCHDOG  <-  HOST",
+            FontId::monospace(11.5),
+            tp.text_muted,
         );
     }
 
+    // 3. 居中状态徽章（悬浮在双轨正中，不压光纤与文字）
     let lat_ms = dsh_peer.and_then(|x| x.last_latency_ms);
     let (lat_txt, lat_col) = match lat_ms {
-        Some(m) if m <= 50 => (
-            format!("实时延迟 {m} ms · 双轨畅通"),
-            crate::theme::active_palette().semantic_ok,
-        ),
+        Some(m) if m <= 50 => (format!("实时延迟 {m} ms · 双轨畅通"), tp.semantic_ok),
         Some(m) if m <= 160 => (format!("实时延迟 {m} ms · 链路平稳"), tp.accent_secondary),
-        Some(m) => (
-            format!("实时延迟 {m} ms · 波动关注"),
-            crate::theme::active_palette().semantic_warn,
-        ),
+        Some(m) => (format!("实时延迟 {m} ms · 波动关注"), tp.semantic_warn),
         None => ("探活心跳 · 实时监听中".to_string(), tp.accent_secondary),
     };
     let policy_txt = dualcore
         .and_then(|d| d.host_mutation_policy.as_deref())
         .unwrap_or("PeerWatchdog 自愈通道");
-    paint_canvas_latency_badge(
-        &p,
-        pos2(center.x, center.y - 42.0),
-        &lat_txt,
-        lat_col,
-        elapsed,
-    );
-    paint_canvas_pill(&p, pos2(center.x, center.y + 38.0), policy_txt, right_col);
+    paint_canvas_latency_badge(&p, pos2(center.x, center.y), &lat_txt, lat_col, elapsed);
+    paint_canvas_pill(&p, pos2(center.x, rect.bottom() - 18.0), policy_txt, right_col);
 
-    let orb_icon_col = if tp.is_light {
-        tp.text_primary
-    } else {
-        tp.specular_rim
-    };
-    paint_glow_core_orb(&p, left_c, 32.0, left_col, elapsed, 0.0);
-    paint_icon(&p, left_c, 22.0, IconKind::BrandOrb, orb_icon_col, elapsed);
-    p.text(
-        left_c + vec2(0.0, 46.0),
-        Align2::CENTER_TOP,
-        "AgentSoul Core",
-        FontId::proportional(12.5),
-        tp.text_primary,
-    );
+    // 4. 渲染左右节点卡
     let left_sub = match harness {
         Some(h) => format!("活跃 {} · 工具 {}", h.active_count, h.tool_count),
         None => "主核运行中".to_string(),
     };
-    p.text(
-        left_c + vec2(0.0, 63.0),
-        Align2::CENTER_TOP,
-        left_sub,
-        FontId::proportional(11.0),
-        tp.text_secondary,
-    );
-
-    paint_glow_core_orb(&p, right_c, 32.0, right_col, elapsed, 1.8);
-    paint_icon(
+    paint_topology_node_card(
         &p,
-        right_c,
-        21.0,
-        IconKind::DualCoreShield,
-        orb_icon_col,
+        left_card,
+        IconKind::BrandOrb,
+        "AgentSoul Core",
+        &left_sub,
+        "主核在线",
+        left_col,
         elapsed,
     );
-    p.text(
-        right_c + vec2(0.0, 46.0),
-        Align2::CENTER_TOP,
-        "DSH Turbo & Host",
-        FontId::proportional(12.5),
-        tp.text_primary,
-    );
+
     let right_sub = match turbo {
         Some(t) if t.running => format!("端口 :{} · 命中 {}", t.listen_port, t.cache_hits),
         _ => format!("看护态: {dsh_state}"),
     };
-    p.text(
-        right_c + vec2(0.0, 63.0),
-        Align2::CENTER_TOP,
-        right_sub,
-        FontId::proportional(11.0),
-        tp.text_secondary,
+    let right_badge = if turbo.map(|t| t.running).unwrap_or(false) {
+        "Turbo 加速"
+    } else {
+        dsh_state
+    };
+    paint_topology_node_card(
+        &p,
+        right_card,
+        IconKind::DualCoreShield,
+        "DSH Turbo & Host",
+        &right_sub,
+        right_badge,
+        right_col,
+        elapsed,
     );
 
     let focused = ui.ctx().input(|i| i.focused);

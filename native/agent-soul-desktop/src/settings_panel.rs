@@ -10,8 +10,7 @@ use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{
     action_pill_button, paint_glass_panel, paint_glass_panel_into_slot, paint_icon,
-    paint_obsidian_micro_brackets, paint_pill_tray, paint_radial_glow,
-    paint_themed_control_surface, status_beacon, toggle_pill_switch, ControlRole, IconKind,
+    paint_pill_tray, paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
@@ -175,13 +174,13 @@ impl SettingsSubTab {
     pub fn accent(self) -> Color32 {
         let tp = active_palette();
         match self {
-            Self::ModelAndCore => tp.semantic_info,
+            Self::ModelAndCore => tp.accent_primary,
             Self::ThemeCenter => tp.accent_primary,
             Self::HostsAndWorkspaces => tp.semantic_ok,
             Self::MobilePairing => tp.accent_secondary,
             Self::SoulArk => tp.accent_highlight,
             Self::Notify => tp.semantic_warn,
-            Self::DeveloperEcosystem => tp.semantic_info,
+            Self::DeveloperEcosystem => tp.accent_secondary,
         }
     }
 }
@@ -965,10 +964,12 @@ pub struct SettingsPanelState {
     pub initialized: bool,
     pub sub_tab: SettingsSubTab,
     pub dev_hub_email: String,
+    pub developer_mode_enabled: bool,
     pub highest_debug_enabled: bool,
     pub marketplace_query: String,
     pub dev_hub_post: String,
     pub dev_ecosystem_responses: BTreeMap<String, Value>,
+    pub pending_dev_ecosystem_fetches: Vec<(String, String)>,
     pub wizard_open: bool,
     pub wizard_step: u8, // 0, 1, 2
 
@@ -1116,10 +1117,12 @@ impl Default for SettingsPanelState {
             initialized: false,
             sub_tab: SettingsSubTab::ModelAndCore,
             dev_hub_email: String::new(),
+            developer_mode_enabled: false,
             highest_debug_enabled: false,
             marketplace_query: String::new(),
             dev_hub_post: String::new(),
             dev_ecosystem_responses: BTreeMap::new(),
+            pending_dev_ecosystem_fetches: Vec::new(),
             wizard_open: false,
             wizard_step: 0,
             config_view: None,
@@ -1263,7 +1266,7 @@ impl SettingsPanelState {
         api.fetch_federation_workspaces();
     }
 
-    /// 冲刷由异步回包（如 `LlmProviders` 命中预选供应商、`CustomProviderSaved` 保存后立即激活）挂起的后续请求。
+    /// 冲刷由异步回包（如 `LlmProviders` 命中预选供应商、`CustomProviderSaved` 保存后立即激活、开发者生态写操作后刷新）挂起的后续请求。
     pub fn flush_pending_requests(&mut self, api: &ApiHub) {
         if let Some(pid) = self.pending_fetch_models_for_provider.take() {
             api.fetch_llm_models(Some(pid));
@@ -1272,28 +1275,348 @@ impl SettingsPanelState {
             self.saving_config = true;
             api.save_config(Value::Object(patch));
         }
+        for (key, path) in std::mem::take(&mut self.pending_dev_ecosystem_fetches) {
+            api.fetch_dev_ecosystem(&key, &path);
+        }
     }
 
     /// 消费 `ApiExtEvent` 更新设置与向导状态，返回可选 Toast `(消息, ok)`。
     pub fn apply_ext_event(&mut self, ev: &ApiExtEvent) -> Option<(String, bool)> {
         match ev {
             ApiExtEvent::DevEcosystem { key, result } => {
-                match result {
-                    Ok(value) => {
-                        if key == "dev-probe" || key == "dev-highest-debug" {
-                            if let Some(enabled) = value.get("highestDebugEnabled").and_then(Value::as_bool) {
+                let stored = match result {
+                    Ok(value) => value.clone(),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                };
+                let is_ok = result.is_ok()
+                    && stored.get("ok").and_then(Value::as_bool) != Some(false)
+                    && stored
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                let err_detail = || -> String {
+                    let code = stored
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    let msg = stored
+                        .get("error")
+                        .or_else(|| stored.get("message"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("请求失败或权限不足");
+                    match code {
+                        Some(c) if !msg.contains(c) => format!("[{c}] {msg}"),
+                        _ => msg.to_string(),
+                    }
+                };
+
+                self.dev_ecosystem_responses
+                    .insert(key.clone(), stored.clone());
+
+                match key.as_str() {
+                    "dev-account-status" => {
+                        if is_ok {
+                            if let Some(dm) = stored
+                                .get("developerModeEnabled")
+                                .and_then(Value::as_bool)
+                            {
+                                self.developer_mode_enabled = dm;
+                            }
+                            if let Some(hd) = stored
+                                .get("highestDebugEnabled")
+                                .and_then(Value::as_bool)
+                            {
+                                self.highest_debug_enabled = hd;
+                            }
+                            None
+                        } else {
+                            Some((format!("刷新开发者账户状态失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-debug-status" => {
+                        if is_ok {
+                            if let Some(hd) = stored
+                                .get("highestDebugEnabled")
+                                .and_then(Value::as_bool)
+                            {
+                                self.highest_debug_enabled = hd;
+                            }
+                            None
+                        } else {
+                            Some((format!("刷新调试授权状态失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-developer-mode" => {
+                        if is_ok {
+                            let enabled = stored
+                                .get("developerModeEnabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(self.developer_mode_enabled);
+                            self.developer_mode_enabled = enabled;
+                            if let Some(hd) = stored
+                                .get("highestDebugEnabled")
+                                .and_then(Value::as_bool)
+                            {
+                                self.highest_debug_enabled = hd;
+                            } else if !enabled {
+                                self.highest_debug_enabled = false;
+                            }
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-account-status".to_string(),
+                                "/api/dev-account/status".to_string(),
+                            ));
+                            Some((
+                                if enabled {
+                                    "本机开发者模式已开启".to_string()
+                                } else {
+                                    "本机开发者模式已关闭".to_string()
+                                },
+                                true,
+                            ))
+                        } else {
+                            if let Some(dm) = stored
+                                .get("developerModeEnabled")
+                                .and_then(Value::as_bool)
+                            {
+                                self.developer_mode_enabled = dm;
+                            } else {
+                                self.developer_mode_enabled = false;
+                            }
+                            if !self.developer_mode_enabled {
+                                self.highest_debug_enabled = false;
+                            }
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-account-status".to_string(),
+                                "/api/dev-account/status".to_string(),
+                            ));
+                            Some((format!("切换本机开发者模式失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-highest-debug" => {
+                        if is_ok {
+                            let enabled = stored
+                                .get("highestDebugEnabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            self.highest_debug_enabled = enabled;
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-account-status".to_string(),
+                                "/api/dev-account/status".to_string(),
+                            ));
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-debug-status".to_string(),
+                                "/api/dev/debug/status".to_string(),
+                            ));
+                            Some((
+                                if enabled {
+                                    "最高级调试模式已开启".to_string()
+                                } else {
+                                    "最高级调试模式已关闭".to_string()
+                                },
+                                true,
+                            ))
+                        } else {
+                            self.highest_debug_enabled = stored
+                                .get("highestDebugEnabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-account-status".to_string(),
+                                "/api/dev-account/status".to_string(),
+                            ));
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-debug-status".to_string(),
+                                "/api/dev/debug/status".to_string(),
+                            ));
+                            Some((format!("切换最高级调试模式失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-email-activation" => {
+                        if is_ok {
+                            let msg = stored
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("已提交官网邮箱激活请求，请查收邮件");
+                            Some((msg.to_string(), true))
+                        } else {
+                            Some((format!("请求邮箱激活链接失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-device-start" => {
+                        if is_ok {
+                            let code = stored
+                                .get("userCode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            Some((
+                                if code.is_empty() {
+                                    "已启动设备码授权流程".to_string()
+                                } else {
+                                    format!("已生成设备码 {code}，请在官网完成授权")
+                                },
+                                true,
+                            ))
+                        } else {
+                            Some((format!("启动设备码登录失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-device-poll" => {
+                        if is_ok {
+                            if stored.get("authenticated").and_then(Value::as_bool) == Some(true) {
+                                if let Some(dm) = stored
+                                    .get("developerModeEnabled")
+                                    .and_then(Value::as_bool)
+                                {
+                                    self.developer_mode_enabled = dm;
+                                }
+                                if let Some(hd) = stored
+                                    .get("highestDebugEnabled")
+                                    .and_then(Value::as_bool)
+                                {
+                                    self.highest_debug_enabled = hd;
+                                }
+                                self.pending_dev_ecosystem_fetches.push((
+                                    "dev-account-status".to_string(),
+                                    "/api/dev-account/status".to_string(),
+                                ));
+                                Some(("开发者设备授权已通过".to_string(), true))
+                            } else {
+                                let msg = stored
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("正在等待官网端确认设备授权…");
+                                Some((msg.to_string(), true))
+                            }
+                        } else {
+                            Some((format!("检查设备授权失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-device-cancel" => {
+                        if is_ok {
+                            self.dev_ecosystem_responses.remove("dev-device-start");
+                            self.dev_ecosystem_responses.remove("dev-device-poll");
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-account-status".to_string(),
+                                "/api/dev-account/status".to_string(),
+                            ));
+                            Some(("已取消当前设备码授权流程".to_string(), true))
+                        } else {
+                            Some((format!("取消设备授权失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-logout" => {
+                        if is_ok {
+                            self.developer_mode_enabled = false;
+                            self.highest_debug_enabled = false;
+                            self.dev_ecosystem_responses.remove("dev-device-start");
+                            self.dev_ecosystem_responses.remove("dev-device-poll");
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-account-status".to_string(),
+                                "/api/dev-account/status".to_string(),
+                            ));
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-debug-status".to_string(),
+                                "/api/dev/debug/status".to_string(),
+                            ));
+                            Some(("已退出开发者账户并清理本机凭据".to_string(), true))
+                        } else {
+                            Some((format!("退出开发者账户失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-probe" => {
+                        if is_ok {
+                            if let Some(enabled) = stored
+                                .get("highestDebugEnabled")
+                                .and_then(Value::as_bool)
+                            {
                                 self.highest_debug_enabled = enabled;
                             }
+                            let probe_name = stored
+                                .get("probe")
+                                .and_then(Value::as_str)
+                                .unwrap_or("snapshot");
+                            Some((format!("只读探针快照已更新（{probe_name}）"), true))
+                        } else {
+                            Some((format!("只读探针采集失败：{}", err_detail()), false))
                         }
-                        self.dev_ecosystem_responses
-                            .insert(key.clone(), value.clone());
                     }
-                    Err(error) => {
-                        self.dev_ecosystem_responses
-                            .insert(key.clone(), json!({"ok":false,"error":error}));
+                    "dev-diagnostics-export" => {
+                        if is_ok {
+                            Some(("脱敏诊断包预览已生成（未上传云端）".to_string(), true))
+                        } else {
+                            Some((format!("生成诊断包预览失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-gh-guide" => {
+                        if is_ok {
+                            let st = stored.get("status").unwrap_or(&stored);
+                            let installed = st
+                                .get("installed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let auth = st
+                                .get("authenticated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let ver = st
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("未知版本");
+                            let msg = if installed {
+                                format!(
+                                    "gh CLI 已就绪（{ver}，{}）",
+                                    if auth { "已登录" } else { "未登录" }
+                                )
+                            } else {
+                                "未检测到 gh CLI，已生成建议配置命令".to_string()
+                            };
+                            Some((msg, true))
+                        } else {
+                            Some((format!("gh CLI 探测失败：{}", err_detail()), false))
+                        }
+                    }
+                    "dev-message-post" => {
+                        if is_ok {
+                            self.dev_hub_post.clear();
+                            self.pending_dev_ecosystem_fetches.push((
+                                "dev-messages".to_string(),
+                                "/api/dev/messages".to_string(),
+                            ));
+                            Some(("隐私扫描通过，消息已发布到交流室".to_string(), true))
+                        } else {
+                            Some((format!("发帖失败：{}", err_detail()), false))
+                        }
+                    }
+                    "plugin-install" | "plugin-reload" | "plugin-uninstall" => {
+                        let act_zh = match key.as_str() {
+                            "plugin-install" => "安装",
+                            "plugin-reload" => "热重载",
+                            _ => "卸载",
+                        };
+                        if is_ok {
+                            let pid = stored
+                                .get("pluginId")
+                                .or_else(|| stored.get("result").and_then(|r| r.get("pluginId")))
+                                .and_then(Value::as_str)
+                                .map(|id| format!(" ({id})"))
+                                .unwrap_or_default();
+                            Some((format!("插件{act_zh}成功{pid}"), true))
+                        } else {
+                            Some((format!("插件{act_zh}失败：{}", err_detail()), false))
+                        }
+                    }
+                    _ => {
+                        if is_ok {
+                            None
+                        } else {
+                            Some((format!("开发者生态请求失败（{key}）：{}", err_detail()), false))
+                        }
                     }
                 }
-                None
             }
             ApiExtEvent::Config(res) => {
                 match res {
@@ -2537,6 +2860,7 @@ pub fn render_settings_panel_with_theme_center(
                         ui,
                         api,
                         &mut state.dev_hub_email,
+                        &mut state.developer_mode_enabled,
                         &mut state.highest_debug_enabled,
                         &mut state.dev_hub_post,
                         &state.dev_ecosystem_responses,
@@ -3479,7 +3803,7 @@ fn render_settings_header(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSt
                 ui,
                 Some(IconKind::RefreshSync),
                 "刷新配置",
-                tp.semantic_info,
+                tp.accent_secondary,
                 false,
                 elapsed,
             )
@@ -3544,16 +3868,31 @@ fn render_settings_subtabs(
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     if ui.is_rect_visible(rect) {
-                        paint_themed_control_surface(
-                            ui.painter(),
-                            rect,
-                            &tp,
-                            ControlRole::SubtleTab,
-                            accent,
-                            active,
-                            resp.hovered(),
-                            None,
-                        );
+                        // LG-002：无框轻底雾 + 底部 2px 细光刃，彻底拆除“外轨套描边胶囊”框中框
+                        let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 8 });
+                        if active {
+                            ui.painter().rect_filled(
+                                rect,
+                                cr,
+                                palette::with_alpha(accent, if tp.is_light { 24 } else { 30 }),
+                            );
+                            let blade_w = (rect.width() * 0.68).clamp(24.0, rect.width() - 12.0);
+                            let blade_rect = Rect::from_min_size(
+                                pos2(rect.center().x - blade_w * 0.5, rect.bottom() - 2.0),
+                                vec2(blade_w, 2.0),
+                            );
+                            ui.painter()
+                                .rect_filled(blade_rect, CornerRadius::same(1), accent);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                cr,
+                                palette::with_alpha(
+                                    tp.text_primary,
+                                    if tp.is_light { 14 } else { 18 },
+                                ),
+                            );
+                        }
                         let icon_col = if active || resp.hovered() {
                             accent
                         } else {
@@ -3603,7 +3942,7 @@ fn render_settings_subtabs(
                                     "/api/dev-account/status",
                                 );
                                 api.fetch_dev_ecosystem("plugin-catalog", "/api/plugins/catalog");
-                                api.fetch_dev_ecosystem("dev-probe", "/api/dev/debug/status");
+                                api.fetch_dev_ecosystem("dev-debug-status", "/api/dev/debug/status");
                             }
                         }
                     }
@@ -3625,16 +3964,27 @@ fn render_settings_subtabs(
         let mut st = SdfSurfaceStyle::from_theme(
             &tp,
             Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
-            Some(tp.bg_glass_strong),
+            Some(palette::with_alpha(tp.surface_1, if tp.is_light { 228 } else { 196 })),
             Some(state.sub_tab.accent()),
             None,
-            true,
+            false,
             None,
         );
-        if tp.glass_refraction > 0.02 {
-            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
-        }
+        st.refraction_strength = 0.0;
+        st.blur_layer = BlurSourceLayer::None;
+        st.shadow_blur = 0.0;
+        st.double_border_inset = 0.0;
+        st.border_width = 0.0;
+        st.dual_rail_glow = 0.0;
         soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, bar_rect, &st);
+        crate::ui_kit::paint_fading_hairline(
+            ui.painter(),
+            bar_rect.left() + 10.0,
+            bar_rect.right() - 10.0,
+            bar_rect.bottom() - 1.0,
+            2.0,
+            palette::with_alpha(state.sub_tab.accent(), if tp.is_light { 180 } else { 150 }),
+        );
     }
 }
 
@@ -3740,152 +4090,112 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
                 }
                 std::cmp::Ordering::Equal
             });
-            let avail_w = ui.available_width().max(300.0);
-            let cols = ((avail_w / 188.0).floor() as usize).clamp(2, 5);
-            let gap = 7.0_f32;
-            let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
-
-            for chunk in providers_snapshot.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for p in chunk {
-                        let selected = state.selected_provider == p.id;
-                        let card_resp = render_provider_card(ui, p, selected, card_w);
-                        let is_custom = p.is_custom_provider();
-                        let mut del_clicked = false;
-                        if is_custom {
-                            let del_rect = Rect::from_center_size(
-                                pos2(card_resp.rect.right() - 13.0, card_resp.rect.top() + 13.0),
-                                vec2(20.0, 18.0),
-                            );
-                            let del = ui.interact(
-                                del_rect,
-                                card_resp.id.with("prov_del"),
-                                Sense::click(),
-                            );
-                            let dc = del_rect.center();
-                            ui.painter().circle_filled(
-                                dc,
-                                7.2,
-                                if del.hovered() {
-                                    crate::theme::active_palette().semantic_warn
-                                } else {
-                                    palette::with_alpha(tp.bg_elevated, 224)
-                                },
-                            );
-                            ui.painter().circle_stroke(
-                                dc,
-                                7.2,
-                                Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 160)),
-                            );
-                            ui.painter().text(
-                                dc,
-                                Align2::CENTER_CENTER,
-                                "x",
-                                FontId::proportional(11.0),
-                                if del.hovered() {
-                                    tp.bg_void
-                                } else {
-                                    tp.text_primary
-                                },
-                            );
-                            if del.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            if del.on_hover_text("删除该自定义供应商").clicked() {
-                                del_clicked = true;
-                                state.pending_remove_provider = Some(p.id.clone());
-                            }
-                        }
-                        if !del_clicked {
-                            if card_resp.double_clicked() && is_custom {
-                                state.editing_custom_id = Some(p.id.clone());
-                                state.custom_form_id = p.id.clone();
-                                state.custom_form_name = p.name.clone();
-                                state.custom_form_base_url = p.base_url.clone();
-                                state.custom_form_protocol = p.protocol.clone();
-                                state.custom_form_api_key.clear();
-                                state.custom_form_models = p.models.clone();
-                                state.custom_form_model.clear();
-                                state.probed_models.clear();
-                                state.probe_state = 0;
-                                state.probe_error = None;
-                                state.custom_form_error = None;
-                                state.custom_form_open = true;
-                            } else if card_resp.clicked() {
-                                state.select_provider(p, api);
-                            }
-                        }
+            // LG-004：将 72px 供应商大框墙收敛为 32px 高密度紧凑流式胶囊带 + 同高「+ 自定义」按钮
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for p in &providers_snapshot {
+                    let selected = state.selected_provider == p.id;
+                    let is_custom = p.is_custom_provider();
+                    let (card_resp, del_clicked) = render_provider_pill(ui, p, selected, is_custom);
+                    if del_clicked {
+                        state.pending_remove_provider = Some(p.id.clone());
+                    } else if card_resp.double_clicked() && is_custom {
+                        state.editing_custom_id = Some(p.id.clone());
+                        state.custom_form_id = p.id.clone();
+                        state.custom_form_name = p.name.clone();
+                        state.custom_form_base_url = p.base_url.clone();
+                        state.custom_form_protocol = p.protocol.clone();
+                        state.custom_form_api_key.clear();
+                        state.custom_form_models = p.models.clone();
+                        state.custom_form_model.clear();
+                        state.probed_models.clear();
+                        state.probe_state = 0;
+                        state.probe_error = None;
+                        state.custom_form_error = None;
+                        state.custom_form_open = true;
+                    } else if card_resp.clicked() {
+                        state.select_provider(p, api);
                     }
-                });
-                ui.add_space(7.0);
-            }
+                }
 
-            // 列表末尾：「+ 新增自定义供应商」卡片（全主题自适应）
-            ui.add_space(2.0);
-            let add_w = card_w.min(avail_w);
-            let (add_rect, add_resp) = ui.allocate_exact_size(vec2(add_w, 44.0), Sense::click());
-            let ah = crate::ui_motion::animate_bool(
-                ui.ctx(),
-                add_resp.id.with("prov_add_hov"),
-                add_resp.hovered(),
-                0.14,
-            );
-            if ui.is_rect_visible(add_rect) {
-                let p = ui.painter();
-                p.rect_filled(
-                    add_rect,
-                    CornerRadius::same(12),
-                    palette::mix_color(tp.bg_card, tp.bg_elevated, ah, (182.0 + 44.0 * ah) as u8),
-                );
-                p.rect_stroke(
-                    add_rect,
-                    CornerRadius::same(12),
-                    Stroke::new(
-                        1.0_f32,
-                        palette::mix_color(
-                            tp.border_glass,
-                            tp.accent_highlight,
-                            0.25 + 0.60 * ah,
-                            (140.0 + 75.0 * ah) as u8,
-                        ),
-                    ),
-                    StrokeKind::Inside,
-                );
-                p.text(
-                    add_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "+ 新增自定义供应商",
+                // 紧随胶囊带末尾：同高 32px「+ 自定义」紧凑胶囊按钮
+                let add_galley = ui.painter().layout_no_wrap(
+                    "+ 自定义".to_string(),
                     FontId::proportional(12.5),
-                    if add_resp.hovered() {
-                        tp.text_primary
-                    } else {
-                        tp.text_secondary
-                    },
+                    tp.text_primary,
                 );
-            }
-            if add_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if add_resp
-                .on_hover_text(
-                    "新增自定义 OpenAI / Anthropic / Gemini 兼容端点（双击已有自定义卡片可编辑）",
-                )
-                .clicked()
-            {
-                state.custom_form_open = true;
-                state.custom_form_error = None;
-                state.editing_custom_id = None;
-                state.custom_form_id.clear();
-                state.custom_form_name.clear();
-                state.custom_form_base_url.clear();
-                state.custom_form_api_key.clear();
-                state.custom_form_models.clear();
-                state.custom_form_model.clear();
-                state.probed_models.clear();
-                state.probe_state = 0;
-                state.probe_error = None;
-            }
+                let add_w = (add_galley.size().x + 22.0).max(86.0).ceil();
+                let (add_rect, add_resp) =
+                    ui.allocate_exact_size(vec2(add_w, 32.0), Sense::click());
+                let ah = crate::ui_motion::animate_bool(
+                    ui.ctx(),
+                    add_resp.id.with("prov_add_hov"),
+                    add_resp.hovered(),
+                    0.14,
+                );
+                if ui.is_rect_visible(add_rect) {
+                    let p = ui.painter();
+                    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 16 });
+                    p.rect_filled(
+                        add_rect,
+                        cr,
+                        palette::mix_color(
+                            tp.bg_card,
+                            tp.accent_primary,
+                            0.04 + 0.10 * ah,
+                            if tp.is_light { 234 } else { (196.0 + 32.0 * ah) as u8 },
+                        ),
+                    );
+                    p.rect_stroke(
+                        add_rect,
+                        cr,
+                        Stroke::new(
+                            1.0_f32,
+                            palette::mix_color(
+                                tp.border_glass,
+                                tp.accent_primary,
+                                0.30 + 0.55 * ah,
+                                (145.0 + 75.0 * ah) as u8,
+                            ),
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    p.galley(
+                        pos2(
+                            add_rect.center().x - add_galley.size().x * 0.5,
+                            add_rect.center().y - add_galley.size().y * 0.5,
+                        ),
+                        add_galley,
+                        if add_resp.hovered() {
+                            tp.text_primary
+                        } else {
+                            tp.accent_primary
+                        },
+                    );
+                }
+                if add_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if add_resp
+                    .on_hover_text(
+                        "新增自定义 OpenAI / Anthropic / Gemini 兼容端点（双击已有自定义胶囊可编辑）",
+                    )
+                    .clicked()
+                {
+                    state.custom_form_open = true;
+                    state.custom_form_error = None;
+                    state.editing_custom_id = None;
+                    state.custom_form_id.clear();
+                    state.custom_form_name.clear();
+                    state.custom_form_base_url.clear();
+                    state.custom_form_api_key.clear();
+                    state.custom_form_models.clear();
+                    state.custom_form_model.clear();
+                    state.probed_models.clear();
+                    state.probe_state = 0;
+                    state.probe_error = None;
+                }
+            });
         }
     });
 
@@ -4411,15 +4721,57 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
     });
 }
 
-fn render_provider_card(
+/// LG-004：32px 高密度紧凑供应商胶囊（替代旧 72px 大框墙，无二次折射，内置自定义删除热区与完整悬停提示）。
+fn render_provider_pill(
     ui: &mut Ui,
     p: &LlmProviderInfo,
     selected: bool,
-    width: f32,
-) -> egui::Response {
+    is_custom: bool,
+) -> (egui::Response, bool) {
     let tp = active_palette();
-    let h = 72.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+    let h = 32.0_f32;
+    let name = if p.name.is_empty() {
+        p.id.as_str()
+    } else {
+        p.name.as_str()
+    };
+    let display_name = truncate_chars(name, 16);
+    let badge_opt: Option<(&str, Color32)> = if p.active {
+        Some(("使用中", tp.semantic_ok))
+    } else if p.keyless {
+        Some(("免Key", tp.accent_highlight))
+    } else if p.configured {
+        Some(("已配", tp.accent_secondary))
+    } else {
+        None
+    };
+
+    let name_font = if selected {
+        FontId::new(12.5, crate::theme::font_family_bold())
+    } else {
+        FontId::proportional(12.5)
+    };
+    let name_galley = ui
+        .painter()
+        .layout_no_wrap(display_name, name_font, tp.text_primary);
+    let badge_galley = badge_opt.map(|(txt, col)| {
+        (
+            ui.painter()
+                .layout_no_wrap(txt.to_string(), FontId::proportional(11.0), col),
+            col,
+        )
+    });
+    let dot_w = 14.0_f32;
+    let badge_w = badge_galley
+        .as_ref()
+        .map(|(g, _)| g.size().x + 14.0)
+        .unwrap_or(0.0);
+    let del_w = if is_custom { 22.0 } else { 0.0 };
+    let total_w = (10.0 + dot_w + name_galley.size().x + badge_w + del_w + 10.0)
+        .max(88.0)
+        .ceil();
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -4428,137 +4780,164 @@ fn render_provider_card(
         crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("prov_hov"), resp.hovered(), 0.14);
     let sel = crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("prov_sel"), selected, 0.18);
 
+    let accent = if selected {
+        tp.accent_primary
+    } else if p.active {
+        tp.semantic_ok
+    } else if p.keyless {
+        tp.accent_highlight
+    } else {
+        tp.accent_secondary
+    };
+
+    let mut del_clicked = false;
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let cur_theme = active_theme();
-        let accent = if p.keyless {
-            tp.accent_highlight
-        } else if p.active || selected {
-            tp.semantic_ok
-        } else {
-            tp.accent_secondary
-        };
-
-        let active_base = palette::mix_color(tp.bg_elevated, tp.accent_primary, 0.10, 236);
-        let hover_base = palette::mix_color(tp.bg_elevated, tp.accent_secondary, 0.06, 224);
+        let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 16 });
         let fill = if sel > 0.04 {
             palette::mix_color(
-                active_base,
+                tp.bg_elevated,
                 accent,
-                if tp.is_light {
-                    0.09
-                } else {
-                    0.16 * sel + 0.04 * hov
-                },
-                if tp.is_light { 246 } else { 228 },
+                if tp.is_light { 0.12 } else { 0.20 * sel + 0.04 * hov },
+                if tp.is_light { 244 } else { 226 },
             )
         } else {
             palette::mix_color(
                 tp.bg_card,
-                hover_base,
+                tp.bg_elevated,
                 hov,
                 if tp.is_light {
-                    240
+                    236
                 } else {
                     (198.0 + 28.0 * hov) as u8
                 },
             )
         };
-        let mut st = SdfSurfaceStyle::from_theme(
-            &tp,
-            None,
-            Some(fill),
-            Some(accent),
-            if sel > 0.04 { Some(accent) } else { None },
-            sel > 0.04 || hov > 0.1,
-            ui.ctx().input(|i| i.pointer.hover_pos()),
+        let border = if sel > 0.04 {
+            palette::with_alpha(accent, (160.0 + 70.0 * sel) as u8)
+        } else {
+            palette::mix_color(
+                tp.border_glass,
+                accent,
+                0.35 * hov,
+                if tp.is_light { 140 } else { 128 },
+            )
+        };
+        painter.rect_filled(rect, cr, fill);
+        painter.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(if sel > 0.04 { 1.25_f32 } else { 0.9_f32 }, border),
+            StrokeKind::Inside,
         );
         if sel > 0.04 {
-            st.left_bar_width = 3.0;
-            st.border_color = palette::with_alpha(accent, (150.0 + 75.0 * sel) as u8);
-        }
-        if tp.glass_refraction > 0.02 {
-            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
-        }
-        soul_gfx::paint_sdf_surface(painter, rect, &st);
-        if cur_theme == ThemeId::ObsidianPrism && (sel > 0.04 || hov > 0.15) {
-            paint_obsidian_micro_brackets(
-                painter,
-                rect,
-                palette::with_alpha(accent, (130.0 + 90.0 * sel.max(hov)) as u8),
-                6.0,
+            let blade_w = (rect.width() * 0.56).clamp(18.0, rect.width() - 20.0);
+            painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(rect.center().x - blade_w * 0.5, rect.bottom() - 2.0),
+                    vec2(blade_w, 2.0),
+                ),
+                CornerRadius::same(1),
+                accent,
             );
         }
 
-        let name = if p.name.is_empty() {
-            p.id.as_str()
-        } else {
-            p.name.as_str()
-        };
-        painter.text(
-            pos2(rect.left() + 13.0, rect.top() + 13.0),
-            Align2::LEFT_TOP,
-            truncate_chars(name, 16),
-            FontId::proportional(12.5),
-            palette::mix_color(
-                tp.text_secondary,
-                tp.text_primary,
-                (0.45 + 0.55 * (sel + hov * 0.6).clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                255,
-            ),
-        );
-
-        let tag = if p.active {
-            ("使用中", crate::theme::active_palette().semantic_ok)
+        let dot_col = if p.active {
+            tp.semantic_ok
         } else if p.keyless {
-            ("免 Key", crate::theme::active_palette().accent_highlight)
+            tp.accent_highlight
         } else if p.configured {
-            ("已配", tp.accent_secondary)
+            tp.accent_secondary
         } else {
-            (p.protocol.as_str(), tp.text_muted)
+            tp.text_muted
         };
-        let tag_galley =
-            painter.layout_no_wrap(tag.0.to_string(), FontId::proportional(11.0), tag.1);
-        let tw = tag_galley.size().x + 10.0;
-        let th = 16.5_f32;
-        let trect = Rect::from_min_size(
-            pos2(rect.right() - tw - 10.0, rect.top() + 11.0),
-            vec2(tw, th),
-        );
-        painter.rect_filled(
-            trect,
-            CornerRadius::same(8),
-            palette::mix_color(tp.bg_input, tag.1, 0.16, 215),
-        );
-        painter.rect_stroke(
-            trect,
-            CornerRadius::same(8),
-            Stroke::new(0.8_f32, palette::with_alpha(tag.1, 118)),
-            StrokeKind::Inside,
-        );
-        painter.galley(
-            pos2(
-                trect.center().x - tag_galley.size().x * 0.5,
-                trect.center().y - tag_galley.size().y * 0.5,
-            ),
-            tag_galley,
-            tag.1,
-        );
+        let mut cursor_x = rect.left() + 10.0;
+        painter.circle_filled(pos2(cursor_x + 3.5, rect.center().y), 3.3, dot_col);
+        cursor_x += dot_w;
 
-        let sub = if p.default_model.is_empty() {
-            p.protocol.as_str()
+        let text_col = if selected || resp.hovered() {
+            tp.text_primary
         } else {
-            p.default_model.as_str()
+            tp.text_secondary
         };
-        painter.text(
-            pos2(rect.left() + 13.0, rect.bottom() - 12.0),
-            Align2::LEFT_BOTTOM,
-            truncate_chars(sub, 20),
-            FontId::monospace(11.0),
-            tp.text_muted,
+        painter.galley(
+            pos2(cursor_x, rect.center().y - name_galley.size().y * 0.5),
+            name_galley.clone(),
+            text_col,
         );
+        cursor_x += name_galley.size().x + 6.0;
+
+        if let Some((bg, col)) = badge_galley {
+            let bw = bg.size().x + 8.0;
+            let bh = 16.0_f32;
+            let brect =
+                Rect::from_min_size(pos2(cursor_x, rect.center().y - bh * 0.5), vec2(bw, bh));
+            painter.rect_filled(
+                brect,
+                CornerRadius::same(8),
+                palette::mix_color(tp.bg_input, col, 0.16, 212),
+            );
+            painter.galley(
+                pos2(
+                    brect.center().x - bg.size().x * 0.5,
+                    brect.center().y - bg.size().y * 0.5,
+                ),
+                bg,
+                col,
+            );
+        }
+
+        if is_custom {
+            let del_rect = Rect::from_center_size(
+                pos2(rect.right() - 12.0, rect.center().y),
+                vec2(16.0, 16.0),
+            );
+            let del = ui.interact(del_rect, resp.id.with("prov_del"), Sense::click());
+            let dc = del_rect.center();
+            painter.circle_filled(
+                dc,
+                6.5,
+                if del.hovered() {
+                    tp.semantic_warn
+                } else {
+                    palette::with_alpha(tp.bg_input, 200)
+                },
+            );
+            painter.text(
+                dc,
+                Align2::CENTER_CENTER,
+                "×",
+                FontId::proportional(11.0),
+                if del.hovered() {
+                    tp.bg_void
+                } else {
+                    tp.text_secondary
+                },
+            );
+            if del.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if del.on_hover_text("删除该自定义供应商").clicked() {
+                del_clicked = true;
+            }
+        }
     }
-    resp
+
+    let model_hint = if p.default_model.is_empty() {
+        p.protocol.as_str()
+    } else {
+        p.default_model.as_str()
+    };
+    let hover_tip = if is_custom {
+        format!(
+            "{} · {} · 默认模型：{}（单击选用 / 双击编辑）",
+            name, p.protocol, model_hint
+        )
+    } else {
+        format!("{} · {} · 默认模型：{}", name, p.protocol, model_hint)
+    };
+    let resp = resp.on_hover_text(hover_tip);
+    (resp, del_clicked)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -5481,7 +5860,7 @@ fn render_live2d_pet_section(ui: &mut Ui, state: &mut SettingsPanelState, elapse
                 ui,
                 Some(IconKind::Sparkles),
                 "发送测试气泡",
-                tp.semantic_info,
+                tp.accent_secondary,
                 false,
                 elapsed,
             )
@@ -8033,9 +8412,8 @@ fn render_compact_theme_summary_bar(ui: &mut Ui, state: &mut SettingsPanelState,
         false,
         None,
     );
-    if tp.glass_refraction > 0.02 {
-        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
-    }
+    st.blur_layer = BlurSourceLayer::None;
+    st.refraction_strength = 0.0;
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
 }
 
@@ -8132,7 +8510,7 @@ fn render_soul_ark_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState
     ui.add_space(12.0);
 
     // ── 2. SHA-256 完整性校验 & 安全恢复/预演区 ──────────────────────────────
-    glass_section_box(ui, crate::theme::active_palette().semantic_info, |ui| {
+    glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
             paint_icon(
@@ -8140,7 +8518,7 @@ fn render_soul_ark_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState
                 ir.center(),
                 16.0,
                 IconKind::DualCoreShield,
-                crate::theme::active_palette().semantic_info,
+                tp.accent_secondary,
                 elapsed,
             );
             ui.label(crate::ui_kit::bold_text(
@@ -8185,7 +8563,7 @@ fn render_soul_ark_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState
                 } else {
                     "SHA-256 校验"
                 },
-                crate::theme::active_palette().semantic_info,
+                tp.accent_primary,
                 has_path && !state.ark_verify_busy,
                 elapsed,
             )
@@ -8354,7 +8732,7 @@ fn render_ark_result_card(
                         ui,
                         "复制路径",
                         false,
-                        crate::theme::active_palette().semantic_info,
+                        tp.accent_secondary,
                     )
                     .clicked()
                     {

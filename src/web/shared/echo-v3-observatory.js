@@ -311,7 +311,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       btn.disabled = true;
       btn.textContent = '自净中…';
       try {
-        const r = await apiPost('/api/echo/v31/hygiene/purify', { dryRun: false, limit: 500 });
+        const r = await apiPost('/api/echo/v31/hygiene/purify', { dryRun: false, limit: 500, verifiedHumanAction: true });
         const d = (r && r.data) || r || {};
         if (d.ok) {
           notify(`可逆自净完成：新增隔离 ${Number(d.quarantinedAdded || 0)} 条，降权 ${Number(d.demotedCount || 0)} 条（总隔离 ${Number(d.totalQuarantined || 0)} 条）`, 'ok');

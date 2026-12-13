@@ -7,15 +7,20 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* ── 核心背景层次 ──────────────────────────────────────────────────────── */
+  /* ── 核心背景层次（单层折射 + 高可读磨砂浮雕面，暗色 α≥0.82） ────────────── */
   --bg-void: #070A12;
   --bg-canvas: #0B101D;
-  --bg-surface: rgba(15, 22, 38, 0.72);
-  --bg-surface-strong: rgba(18, 26, 46, 0.88);
-  --bg-elevated: rgba(24, 34, 58, 0.82);
-  --bg-input: rgba(10, 15, 28, 0.78);
+  --bg-surface: rgba(15, 22, 38, 0.84);
+  --bg-surface-strong: rgba(18, 26, 46, 0.92);
+  --bg-surface-inner: rgba(16, 24, 42, 0.86);
+  --bg-elevated: rgba(24, 34, 58, 0.88);
+  --bg-input: rgba(10, 15, 28, 0.84);
   --bg-hover: rgba(118, 169, 250, 0.09);
   --bg-active: rgba(118, 169, 250, 0.16);
+  --inner-hairline: rgba(206, 224, 255, 0.14);
+  --inner-specular-top: inset 0 1px 0 rgba(232, 242, 255, 0.18);
+  --nav-mist-bg: rgba(118, 169, 250, 0.13);
+  --nav-blade-glow: 0 0 12px rgba(118, 169, 250, 0.56);
 
   /* ── 边线与辉光 ────────────────────────────────────────────────────────── */
   --border-subtle: rgba(148, 179, 255, 0.12);
@@ -188,12 +193,17 @@
 
   --bg-void: #F3EFE6;
   --bg-canvas: #FAF7F0;
-  --bg-surface: rgba(255, 253, 248, 0.88);
-  --bg-surface-strong: rgba(255, 253, 248, 0.96);
+  --bg-surface: rgba(255, 253, 248, 0.93);
+  --bg-surface-strong: rgba(255, 253, 248, 0.97);
+  --bg-surface-inner: rgba(255, 253, 248, 0.94);
   --bg-elevated: rgba(246, 241, 232, 0.96);
-  --bg-input: rgba(255, 255, 255, 0.95);
+  --bg-input: rgba(255, 255, 255, 0.96);
   --bg-hover: rgba(37, 99, 235, 0.075);
   --bg-active: rgba(37, 99, 235, 0.14);
+  --inner-hairline: rgba(22, 32, 51, 0.13);
+  --inner-specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --nav-mist-bg: rgba(29, 78, 216, 0.085);
+  --nav-blade-glow: 0 0 10px rgba(29, 78, 216, 0.34);
 
   --border-subtle: rgba(22, 32, 51, 0.12);
   --border-default: rgba(22, 32, 51, 0.18);

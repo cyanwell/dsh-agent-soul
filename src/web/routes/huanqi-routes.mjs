@@ -49,7 +49,15 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
     const compactTh = Number.isFinite(Number(ctxCfg.compactWatermarkRatio)) ? Number(ctxCfg.compactWatermarkRatio) : 0.72;
     const maxFrames = Number(ctxCfg.maxFrames) || 60;
 
-    const winInfo = resolveEffectiveContextWindow({ config, llm });
+    const sessionModelCfg = (loop && typeof loop.getSessionModelConfig === 'function' && targetSid)
+      ? loop.getSessionModelConfig(targetSid)
+      : null;
+    const winInfo = resolveEffectiveContextWindow({
+      config,
+      llm,
+      providerId: (sessionModelCfg && sessionModelCfg.provider) || undefined,
+      modelId: (sessionModelCfg && sessionModelCfg.model) || undefined,
+    });
     const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
     const budgetCalc = computeEffectiveContextBudget({
       contextWindow: winInfo.contextWindow,
@@ -86,8 +94,11 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
       } catch { /* ignore */ }
     }
 
-    const liveBudget = (loop && loop.__lastBudget && targetSid && loop.__budgetSession === targetSid)
-      ? loop.__lastBudget
+    const liveBudget = targetSid && loop
+      ? (typeof loop.getSessionBudget === 'function'
+        ? loop.getSessionBudget(targetSid)
+        : ((loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.get(targetSid))
+          || (loop.__lastBudget && loop.__budgetSession === targetSid ? loop.__lastBudget : null)))
       : null;
     if (liveBudget && Number.isFinite(Number(liveBudget.budgetTokens)) && Number(liveBudget.budgetTokens) > 0) {
       source = 'live-budget';
@@ -183,9 +194,40 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
     const keepTailFrames = Number.isFinite(Number(body && body.keepTailFrames))
       ? Math.max(2, Math.floor(Number(body.keepTailFrames)))
       : (Number(ctxCfg.keepTailFrames) || 12);
-    const compactRatio = Number.isFinite(Number(body && body.compactRatio))
-      ? Math.max(0.2, Math.min(0.85, Number(body.compactRatio)))
+    const rawRatio = body && body.compactRatio !== undefined ? body.compactRatio : (body && body.ratio);
+    const compactRatio = Number.isFinite(Number(rawRatio))
+      ? Math.max(0.2, Math.min(0.85, Number(rawRatio)))
       : (Number(ctxCfg.compactRatio) || 0.50);
+
+    const sessionModelCfg = (loop && typeof loop.getSessionModelConfig === 'function')
+      ? loop.getSessionModelConfig(sessionId)
+      : null;
+    const winInfo = resolveEffectiveContextWindow({
+      config,
+      llm,
+      providerId: (sessionModelCfg && sessionModelCfg.provider) || undefined,
+      modelId: (sessionModelCfg && sessionModelCfg.model) || undefined,
+    });
+    const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
+    const calcBudget = computeEffectiveContextBudget({
+      contextWindow: winInfo.contextWindow,
+      maxOutputTokens: Number(config && config.llm && config.llm.maxTokens) || 4096,
+      userMaxTokens: explicitCfgBudget,
+      budgetRatio: ctxCfg.budgetRatio,
+      safetyMargin: ctxCfg.safetyMargin,
+    });
+    const liveBudgetForCompact = loop
+      ? (typeof loop.getSessionBudget === 'function'
+        ? loop.getSessionBudget(sessionId)
+        : ((loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.get(sessionId))
+          || (loop.__lastBudget && loop.__budgetSession === sessionId ? loop.__lastBudget : null)))
+      : null;
+    const requestedBudgetTokens = Number(body && body.budgetTokens);
+    const effectiveBudgetTokens = Number.isFinite(requestedBudgetTokens) && requestedBudgetTokens > 0
+      ? Math.floor(requestedBudgetTokens)
+      : (liveBudgetForCompact && Number(liveBudgetForCompact.budgetTokens) > 0
+        ? Math.floor(Number(liveBudgetForCompact.budgetTokens))
+        : calcBudget.budgetTokens);
 
     let preCompactFrames = [];
     try {
@@ -202,7 +244,9 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
       sessionId,
       reason: String((body && body.reason) || 'manual-lung-huanqi').slice(0, 64),
       keepTailFrames,
+      ratio: compactRatio,
       compactRatio,
+      budgetTokens: effectiveBudgetTokens,
       force: body && body.force !== undefined ? Boolean(body.force) : true,
     });
 

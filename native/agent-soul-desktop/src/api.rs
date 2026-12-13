@@ -5874,6 +5874,7 @@ impl ApiHub {
             let body = serde_json::to_vec(&json!({
                 "dryRun": dry_run,
                 "limit": 500,
+                "verifiedHumanAction": true,
             }))
             .unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<EchoV31HygienePurifyResponse>(

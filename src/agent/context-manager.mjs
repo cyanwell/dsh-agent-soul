@@ -1771,7 +1771,8 @@ export function compactNativeSession({
   sessionId,
   reason = 'manual',
   keepTailFrames = DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames,
-  ratio = DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio,
+  ratio = undefined,
+  compactRatio = undefined,
   maxFrames = 400,
   force = false,
   dryRun = false,
@@ -1780,7 +1781,10 @@ export function compactNativeSession({
   minSavedTokens = undefined,
   checkpointOpts = {},
 } = {}) {
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
+  const effectiveRatio = ratio !== undefined
+    ? ratio
+    : (compactRatio !== undefined ? compactRatio : DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio);
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio: effectiveRatio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
   if (plan.done) return plan.result;
 
   const now = new Date();
@@ -1820,7 +1824,8 @@ export async function compactNativeSessionAsync({
   sessionId,
   reason = 'manual',
   keepTailFrames = DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames,
-  ratio = DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio,
+  ratio = undefined,
+  compactRatio = undefined,
   maxFrames = 400,
   force = false,
   dryRun = false,
@@ -1832,7 +1837,10 @@ export async function compactNativeSessionAsync({
   callOpts = {},
   checkpointOpts = {},
 } = {}) {
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
+  const effectiveRatio = ratio !== undefined
+    ? ratio
+    : (compactRatio !== undefined ? compactRatio : DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio);
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio: effectiveRatio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
   if (plan.done) return plan.result;
 
   const now = new Date();

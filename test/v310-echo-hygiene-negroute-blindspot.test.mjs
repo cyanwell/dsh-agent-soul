@@ -449,8 +449,10 @@ test('5. HTTP /api/echo/v31/* 契约、write-manifest 只读门禁与鉴权端�
     });
     assert.equal(unauth.status, 401);
 
-    // 5c. GET /api/echo/v31/overview
-    const ov1 = await fetch(`${base}/api/echo/v31/overview`).then((r) => r.json());
+    // 5c. GET /api/echo/v31/overview（无 token 返回 401，带 token 返回 200）
+    const ovUnauth = await fetch(`${base}/api/echo/v31/overview`);
+    assert.equal(ovUnauth.status, 401);
+    const ov1 = await fetch(`${base}/api/echo/v31/overview`, { headers: { 'x-soul-token': token } }).then((r) => r.json());
     assert.equal(ov1.ok, true);
     assert.equal(ov1.version, 'echo/3.1');
     assert.equal(typeof ov1.hygiene.quarantinedCount, 'number');
@@ -498,12 +500,12 @@ test('5. HTTP /api/echo/v31/* 契约、write-manifest 只读门禁与鉴权端�
     assert.equal(condPost.ok, true);
     assert.equal(condPost.condition.moId, env.moWin);
 
-    const condGet = await fetch(`${base}/api/echo/v31/conditions`).then((r) => r.json());
+    const condGet = await fetch(`${base}/api/echo/v31/conditions`, { headers: { 'x-soul-token': token } }).then((r) => r.json());
     assert.equal(condGet.ok, true);
     assert.equal(condGet.count, 1);
 
     // 5f. GET /api/echo/v31/blindspots & POST /api/echo/v31/blindspots/resolve
-    const bsGet = await fetch(`${base}/api/echo/v31/blindspots`).then((r) => r.json());
+    const bsGet = await fetch(`${base}/api/echo/v31/blindspots`, { headers: { 'x-soul-token': token } }).then((r) => r.json());
     assert.equal(bsGet.ok, true);
     assert.equal(bsGet.openCount, 1);
     const topicToResolve = bsGet.items[0].topic;
@@ -534,7 +536,7 @@ test('5. HTTP /api/echo/v31/* 契约、write-manifest 只读门禁与鉴权端�
       assert.equal(data.code, 'SOUL_READONLY');
     }
 
-    const ovRo = await fetch(`${base}/api/echo/v31/overview`);
+    const ovRo = await fetch(`${base}/api/echo/v31/overview`, { headers: { 'x-soul-token': token } });
     assert.equal(ovRo.status, 200);
   } finally {
     await new Promise((resolve) => server.close(resolve));

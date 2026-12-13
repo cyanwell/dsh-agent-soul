@@ -71,16 +71,16 @@ const BRAND_SVG = `
 <svg class="as-brand-logo" viewBox="0 0 32 32" fill="none" aria-hidden="true">
   <defs>
     <linearGradient id="asBrandGrad" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#76A9FA"/>
-      <stop offset="55%" stop-color="#A78BFA"/>
-      <stop offset="100%" stop-color="#3DD9B3"/>
+      <stop offset="0%" stop-color="var(--accent-ice, #76A9FA)"/>
+      <stop offset="55%" stop-color="var(--accent-violet, #A78BFA)"/>
+      <stop offset="100%" stop-color="var(--status-ok, #3DD9B3)"/>
     </linearGradient>
   </defs>
   <path d="M16 4.5C9.6 4.5 4.5 9.6 4.5 16c0 6.4 5.1 11.5 11.5 11.5 3.6 0 6.8-1.6 8.9-4.2-1.5.5-3.2.6-4.9.1-4.8-1.4-7.6-6.4-6.2-11.2.7-2.4 2.4-4.4 4.5-5.5-.8-.2-1.5-.2-2.3-.2Z" fill="url(#asBrandGrad)" opacity="0.24"/>
   <path d="M16.2 15.8c-2.6-4.7-6.8-7.4-9.8-6.1-2.5 1.1-2.2 5.4.6 7.8 2.2 1.8 5.6 1.7 9.2-1.7Z" fill="url(#asBrandGrad)" opacity="0.92"/>
   <path d="M16.2 15.8c2.6-4.7 6.8-7.4 9.8-6.1 2.5 1.1 2.2 5.4-.6 7.8-2.2 1.8-5.6 1.7-9.2-1.7Z" fill="url(#asBrandGrad)" opacity="0.72"/>
-  <path d="M16.2 16.4c-3.1 2.2-5.4 5.5-4.3 7.7 1 1.9 4.3 1.4 5.7-1.4.8-1.6.5-4.1-1.4-6.3Z" fill="#76A9FA" opacity="0.82"/>
-  <path d="M16.2 16.4c3.1 2.2 5.4 5.5 4.3 7.7-1 1.9-4.3 1.4-5.7-1.4-.8-1.6-.5-4.1 1.4-6.3Z" fill="#A78BFA" opacity="0.82"/>
+  <path d="M16.2 16.4c-3.1 2.2-5.4 5.5-4.3 7.7 1 1.9 4.3 1.4 5.7-1.4.8-1.6.5-4.1-1.4-6.3Z" fill="var(--accent-ice, #76A9FA)" opacity="0.82"/>
+  <path d="M16.2 16.4c3.1 2.2 5.4 5.5 4.3 7.7-1 1.9-4.3 1.4-5.7-1.4-.8-1.6-.5-4.1 1.4-6.3Z" fill="var(--accent-violet, #A78BFA)" opacity="0.82"/>
   <circle cx="16.2" cy="15.8" r="2.1" fill="#EEF3FF"/>
 </svg>`;
 
@@ -107,7 +107,7 @@ function ensureToastStack() {
 export function toast(msg, level = 'info', durationMs = 3400) {
   if (typeof document === 'undefined' || !document.body) return;
   const stack = ensureToastStack();
-  const lv = level === 'error' ? 'bad' : (['ok', 'warn', 'bad', 'info'].includes(level) ? level : 'info');
+  const lv = (level === 'error' || level === 'err') ? 'bad' : (['ok', 'warn', 'bad', 'info'].includes(level) ? level : 'info');
   const item = document.createElement('div');
   item.className = `as-toast ${lv}`;
   item.innerHTML = `<span class="as-dot ${lv}"></span><span>${escapeHtml(msg)}</span>`;
@@ -357,8 +357,9 @@ export function initShell({
       const txtC = (t.palette && t.palette.text && t.palette.text.primary) || '#EEF3FF';
       const surfLabel = SURFACE_SHORT[(t.surface && t.surface.style) || 'glass'] || '玻璃';
       const code = (t.meta && t.meta.codeNum) ? `№${t.meta.codeNum}` : '';
+      const blocked = t.auditOk === false;
       return `
-        <button type="button" class="as-tp-swatch${isAct ? ' active' : ''}" data-tp-theme="${escapeHtml(t.id)}" title="${escapeHtml((t.meta && t.meta.subtitle) || t.id)}">
+        <button type="button" class="as-tp-swatch${isAct ? ' active' : ''}" data-tp-theme="${escapeHtml(t.id)}"${blocked ? ' disabled style="opacity:0.48;cursor:not-allowed"' : ''} title="${escapeHtml(blocked ? '该主题未通过三红线审核门禁，已禁止应用' : ((t.meta && t.meta.subtitle) || t.id))}">
           <div class="as-tp-preview" style="background:radial-gradient(circle at 18% 20%, ${escapeHtml(acc1)}44, transparent 62%),radial-gradient(circle at 86% 24%, ${escapeHtml(acc2)}3d, transparent 58%),linear-gradient(135deg, ${escapeHtml(bgVoid)}, ${escapeHtml(bgCanv)});color:${escapeHtml(txtC)}">
             <span class="as-tp-dots">
               <i style="background:${escapeHtml(acc1)}"></i>
@@ -423,17 +424,27 @@ export function initShell({
     }
     const swatch = ev.target.closest('button[data-tp-theme]');
     if (swatch) {
+      if (swatch.disabled) return;
       const id = swatch.dataset.tpTheme;
       const found = themeEngine.findTheme(id);
-      themeEngine.applyTheme(id, {}, { persist: true }).then((res) => {
+      themeEngine.applyTheme(id, {}, { persist: true }).then(async (res) => {
         const name = (found && found.meta && found.meta.name) || id;
-        toast(
-          res && res.persisted ? `已切换并同步至「${name}」` : `已在本地切换至「${name}」`,
-          res && res.persisted ? 'ok' : 'warn',
-          2200
-        );
+        if (res && res.conflict) {
+          toast(res.remoteError || '主题版本冲突（409），正在同步最新状态…', 'warn', 2800);
+          await themeEngine.refresh();
+        } else if (!res || res.ok === false) {
+          toast((res && res.remoteError) || '该主题未通过审核门禁，已拒绝切换', 'bad', 3000);
+        } else {
+          toast(
+            res.persisted ? `已切换并同步至「${name}」` : `已在本地切换至「${name}」`,
+            res.persisted ? 'ok' : 'warn',
+            2200
+          );
+        }
         updateThemePillLabel();
         renderPopover();
+      }).catch((err) => {
+        toast('切换主题失败：' + ((err && err.message) || err), 'bad', 2800);
       });
       return;
     }

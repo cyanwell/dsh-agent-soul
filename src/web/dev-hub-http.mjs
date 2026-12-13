@@ -94,19 +94,36 @@ export async function handleDevHubApi(req, res, urlOrPath, deps = {}) {
       const account = await deps.devAccountService?.getStatus?.().catch(() => null);
       const grant = await deps.getDebugState?.() || {};
       if (!account?.authenticated || !account.debugPermission || !grant.enabled) { json(res, 403, { ok: false, code: 'DEBUG_PERMISSION_REQUIRED' }, head); return true; }
-      const state = await deps.getProbeSnapshot?.();
-      json(res, 200, { ok: true, readonly: true, snapshot: state || { eventBus: { subscribers: 0, dropped: 0 }, leases: [], prefixCache: { hits: 0, misses: 0, ratio: 0 }, echo: { queryCount: 0, candidates: 0, elapsedMs: 0 } }, updatedAt: new Date().toISOString() }, head); return true;
+      const rawProbe = String(url.searchParams.get('probe') || '').trim().toLowerCase();
+      const probe = ['leases-events', 'prefix-cache', 'echo'].includes(rawProbe) ? rawProbe : 'all';
+      const state = await deps.getProbeSnapshot?.(probe === 'all' ? undefined : probe)
+        || { eventBus: { available: false, subscribers: 0, dropped: 0 }, leases: { available: false, count: 0, items: [] }, prefixCache: { available: false, hits: 0, misses: 0, ratio: null }, echo: { available: false, queryCount: 0, candidates: 0, elapsedMs: null } };
+      let selected = state;
+      if (probe === 'leases-events') {
+        selected = { leases: state.leases ?? null, eventBus: state.eventBus ?? null, hostControl: state.hostControl ?? null };
+      } else if (probe === 'prefix-cache') {
+        selected = { prefixCache: state.prefixCache ?? null };
+      } else if (probe === 'echo') {
+        selected = { echo: state.echo ?? null };
+      }
+      json(res, 200, { ok: true, readonly: true, probe, selected, snapshot: state, updatedAt: new Date().toISOString() }, head); return true;
     }
     if (path === '/api/dev/debug/export') {
       if (method !== 'POST') { json(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
+      const body = await readBody(req).catch(() => ({}));
       const account = await deps.devAccountService?.getStatus?.().catch(() => null);
       const grant = await deps.getDebugState?.() || {};
-      if (!account?.authenticated || account.user?.role === 'applicant' || !grant.enabled) { json(res, 403, { ok: false, code: 'DEBUG_PERMISSION_REQUIRED' }); return true; }
+      const hasDebugPerm = typeof account?.debugPermission === 'boolean'
+        ? account.debugPermission
+        : ['developer', 'maintainer', 'admin'].includes(String(account?.user?.role || '').toLowerCase());
+      if (!account?.authenticated || !hasDebugPerm || !grant.enabled) { json(res, 403, { ok: false, code: 'DEBUG_PERMISSION_REQUIRED' }); return true; }
       const report = sanitizeDiagnostic(await deps.getDiagnosticReport?.() || { version: 'local', generatedAt: new Date().toISOString(), probes: await deps.getProbeSnapshot?.() });
-      json(res, 200, { ok: true, report, uploaded: false }); return true;
+      json(res, 200, { ok: true, preview: Boolean(body && body.preview), report, uploaded: false }); return true;
     }
     if (path === '/api/dev/gh/status' || path === '/api/dev/gh/guide') {
-      const status = await deps.ghStatus?.() || { installed: false, authenticated: false, version: null, account: null, protocol: 'https', fork: 'unknown', devRemote: 'unknown' };
+      const fresh = url.searchParams.get('fresh') === '1' || url.searchParams.get('fresh') === 'true'
+        || url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+      const status = await deps.ghStatus?.({ fresh }) || { installed: false, authenticated: false, version: null, account: null, protocol: 'https', fork: 'unknown', devRemote: 'unknown' };
       json(res, 200, { ok: true, status, commands: ['gh auth login --web', 'git remote -v', 'git switch -c dev'], shellExecuted: false }, head); return true;
     }
   } catch (error) {

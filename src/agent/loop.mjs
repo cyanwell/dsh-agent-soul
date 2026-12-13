@@ -371,6 +371,12 @@ export class AgentLoop {
     this.__sessionModelConfigs = new Map();
     this.__sessionPrefixFingerprints = new Map();
     this.__sessionEngineSnapshots = new Map();
+    // ★ v4.1：按 sessionId 隔离的有界预算快照 Map（上限 64 条 LRU），根治多会话并发覆写 /api/context/vitals；
+    //   同时保留 __lastBudget / __budgetSession 字段用于向后兼容旧调用方。
+    this.__sessionBudgets = new Map();
+    this.__maxSessionBudgets = 64;
+    this.__lastBudget = null;
+    this.__budgetSession = null;
     // ★ 包尾排障回显：每个会话最近一次实际随请求发出的包尾（只在内存、不落盘，按会话数封顶）
     this.__lastRuntimeTails = new Map();
     // ★ v2.2 / Wave 6：最近 200 条且总计 ≤16 MiB 的完整工具输出内存 LRU
@@ -598,6 +604,37 @@ export class AgentLoop {
       reasoningEffort: (saved && saved.reasoningEffort) || baseProf.reasoningEffort || 'off',
       updatedAt: (saved && saved.updatedAt) || null,
     };
+  }
+
+  /** 写入指定会话的最新上下文预算快照（有界 64 条 LRU + 向后兼容 __lastBudget）。 */
+  recordSessionBudget(sessionId, budgetSnap) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || !budgetSnap || typeof budgetSnap !== 'object') return null;
+    if (!(this.__sessionBudgets instanceof Map)) this.__sessionBudgets = new Map();
+    if (this.__sessionBudgets.has(sid)) this.__sessionBudgets.delete(sid);
+    this.__sessionBudgets.set(sid, budgetSnap);
+    const maxEntries = Number(this.__maxSessionBudgets) > 0 ? Number(this.__maxSessionBudgets) : 64;
+    while (this.__sessionBudgets.size > maxEntries) {
+      const oldestKey = this.__sessionBudgets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.__sessionBudgets.delete(oldestKey);
+    }
+    this.__lastBudget = budgetSnap;
+    this.__budgetSession = sid;
+    return budgetSnap;
+  }
+
+  /** 按 sessionId 读取最近一次上下文预算快照（优先查有界 Map，回退兼容旧字段 __lastBudget）。 */
+  getSessionBudget(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    if (this.__sessionBudgets instanceof Map && this.__sessionBudgets.has(sid)) {
+      return this.__sessionBudgets.get(sid);
+    }
+    if (this.__lastBudget && this.__budgetSession === sid) {
+      return this.__lastBudget;
+    }
+    return null;
   }
 
   /** 读取指定会话的实时引擎快照（六槽位 token、缓存命中率、模型与思考强度）；未采样过返回 null，不捏造全 0 遥测。 */
@@ -840,8 +877,8 @@ export class AgentLoop {
             at: selfEnv.at,
             idleMs: this.__idleMs,
             usedTokens: (() => {
-              const b = this.__lastBudget;
-              if (b && this.__budgetSession === sessionId) {
+              const b = this.getSessionBudget(sessionId);
+              if (b) {
                 return estimateTokens(p) + b.keptTokens + estimateTokens((b.frames && b.frames[0] && b.frames[0].type === 'summary') ? b.frames[0].text : '');
               }
               return usedTokens ? usedTokens(this.store, sessionId, p) : undefined;
@@ -2469,7 +2506,7 @@ export class AgentLoop {
         }
       }
 
-      this.__lastBudget = {
+      this.recordSessionBudget(sessionId, {
         frames: prepared.frames,
         kept: prepared.frames.length,
         keptTokens: prepared.keptTokens,
@@ -2481,8 +2518,7 @@ export class AgentLoop {
         watermarkRatio: calibratedWatermark,
         foldedTools: prepared.foldedTools,
         sixSlotBreakdown: prepared.sixSlotBreakdown,
-      };
-      this.__budgetSession = sessionId;
+      });
 
       const compactedInfo = asyncCompacted || prepared.compacted;
       if (compactedInfo && compactedInfo.compacted) {

@@ -298,6 +298,14 @@ function buildDefaultCloudClient({ cloudBaseUrl, fetchImpl }) {
   }
 
   return {
+    async startEmailActivation({ email, endpointPath = '/api/dev/apply' } = {}) {
+      const targetPath = String(endpointPath || '/api/dev/apply').startsWith('/')
+        ? String(endpointPath || '/api/dev/apply')
+        : '/' + String(endpointPath || 'api/dev/apply');
+      return requestJson('POST', targetPath, {
+        body: { email, mode: 'activation', source: 'agentsoul-core' },
+      });
+    },
     async startDeviceAuth({ client = 'webui' } = {}) {
       return requestJson('POST', '/api/auth/device/start', { body: { client } });
     },
@@ -990,11 +998,78 @@ export function createDevAccountService(opts = {}) {
   async function startEmailActivation(body = {}) {
     const email = String(body.email || '').trim().toLowerCase();
     if (!/^[^\s@]{1,100}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,}$/.test(email)) return { ok: false, status: 400, code: 'INVALID_EMAIL', error: '请输入有效邮箱地址' };
-    if (typeof opts.startEmailActivation !== 'function') return { ok: false, status: 503, code: 'EMAIL_ACTIVATION_UNAVAILABLE', error: '官网邮箱激活服务尚不可用' };
-    try {
-      await opts.startEmailActivation({ email });
-      return { ok: true, state: 'activation_pending', message: '请通过邮箱中的官网激活链接继续登录' };
-    } catch { return { ok: false, status: 503, code: 'OFFLINE', error: '无法连接官网，请稍后重试' }; }
+    const portalUrl = `${cloudBaseUrl}/dev`;
+    if (typeof opts.startEmailActivation === 'function') {
+      try {
+        const res = await opts.startEmailActivation({ email, cloudBaseUrl, portalUrl });
+        if (res && typeof res === 'object' && res.ok === false) {
+          return {
+            ok: false,
+            status: Number(res.status) || 400,
+            code: String(res.code || 'EMAIL_ACTIVATION_FAILED'),
+            error: String(res.error || '邮箱激活请求失败'),
+            portalUrl: res.portalUrl || portalUrl,
+          };
+        }
+        return {
+          ok: true,
+          state: (res && res.state) || 'activation_pending',
+          message: (res && res.message) || '请通过邮箱中的官网激活链接继续登录',
+          portalUrl: (res && res.portalUrl) || portalUrl,
+          ...(res && res.requestId ? { requestId: res.requestId } : {}),
+        };
+      } catch (err) {
+        const isOffline = err && (err.code === 'OFFLINE' || /fetch|network|ECONN|ENOTFOUND|ETIMEDOUT/i.test(String(err.message || '')));
+        return {
+          ok: false,
+          status: 503,
+          code: isOffline ? 'OFFLINE' : 'EMAIL_ACTIVATION_FAILED',
+          error: isOffline ? '无法连接官网，请稍后重试' : String((err && err.message) || '官网邮箱激活请求失败').slice(0, 160),
+          portalUrl,
+        };
+      }
+    }
+    if (cloud && typeof cloud.startEmailActivation === 'function') {
+      try {
+        const res = await cloud.startEmailActivation({
+          email,
+          endpointPath: opts.emailActivationPath || '/api/dev/apply',
+        });
+        if (res && res.ok) {
+          return {
+            ok: true,
+            state: (res.data && res.data.state) || 'activation_pending',
+            message: (res.data && res.data.message) || '已提交官网邮箱激活请求，请查收邮箱中的激活链接继续登录',
+            portalUrl: (res.data && res.data.portalUrl) || portalUrl,
+            ...(res.data && res.data.requestId ? { requestId: res.data.requestId } : {}),
+          };
+        }
+        const status = Number(res && res.status) || 502;
+        const data = (res && res.data) || {};
+        return {
+          ok: false,
+          status: status >= 400 && status < 600 ? status : 502,
+          code: String(data.code || (status === 404 ? 'EMAIL_ACTIVATION_ENDPOINT_NOT_FOUND' : 'EMAIL_ACTIVATION_REJECTED')),
+          error: String(data.error || data.message || `官网邮箱激活返回 HTTP ${status}，可前往官网开发者页面完成激活`),
+          portalUrl,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'OFFLINE',
+          error: '无法连接官网，请稍后重试或直接访问官网开发者页面',
+          portalUrl,
+        };
+      }
+    }
+    return {
+      ok: false,
+      status: 503,
+      code: 'EMAIL_ACTIVATION_UNAVAILABLE',
+      error: '官网邮箱激活服务尚不可用，请直接前往官网开发者页面申请',
+      portalUrl,
+    };
   }
 
   function preflightSubmission(body = {}) {

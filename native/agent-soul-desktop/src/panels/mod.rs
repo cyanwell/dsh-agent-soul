@@ -3136,11 +3136,11 @@ pub(super) fn render_semantic_accent_card(
     if highlighted {
         st.border_color = palette::mix_color(tp.border_glass, accent, 0.62, 215);
     }
-    if tp.glass_refraction > 0.02 {
-        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
-    }
+    // LG-002: 内层语义卡禁止二次 L1 模糊折射，改高可读磨砂浮雕面
+    st.blur_layer = BlurSourceLayer::None;
+    st.refraction_strength = 0.0;
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &st);
-    if cur_theme == ThemeId::ObsidianPrism {
+    if tp.use_chamfer && cur_theme == ThemeId::ObsidianPrism {
         paint_obsidian_micro_brackets(
             ui.painter(),
             rect,
@@ -3580,9 +3580,8 @@ pub(super) fn render_segmented_glass_bar_wrapped(
             None,
         );
         st.shadow_blur = 6.0;
-        if tp.glass_refraction > 0.02 {
-            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
-        }
+        st.blur_layer = BlurSourceLayer::None;
+        st.refraction_strength = 0.0;
         soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &st);
     }
 }
@@ -3619,14 +3618,15 @@ pub(super) fn render_kpi_glass_tile(
 ) {
     let tp = active_palette();
     themed_glass_card(ui, Some(accent), |ui| {
+        ui.set_min_width(ui.available_width());
         ui.set_min_height(64.0);
         ui.horizontal(|ui| {
             render_icon_disc(ui, icon, accent, 28.0, elapsed);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
+                ui.label(RichText::new(title).size(12.0).color(tp.text_muted));
                 ui.label(crate::ui_kit::bold_text(value, 20.0, accent));
-                ui.label(RichText::new(subtitle).size(11.0).color(tp.text_secondary));
+                ui.label(RichText::new(subtitle).size(12.0).color(tp.text_secondary));
             });
         });
     });

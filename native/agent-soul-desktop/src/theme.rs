@@ -28,6 +28,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+
+/// 左侧换魂色环安全净空（LG-003：`>= 64px`）
+pub const LEFT_SAFE_PX: f32 = 68.0;
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// 严格收口的 6 档排印字号阶梯（全局小字下限 11.0px，舒适默认正文 14.0px，消灭 8.5–10.5px 蚂蚁字）。
@@ -837,7 +840,7 @@ impl ThemeId {
                 card_radius: 16.0,
                 border_width: 1.0,
                 double_border_inset: 0.0,
-                glass_refraction: 0.45,
+                glass_refraction: 0.05,
                 noise_amount: 0.03,
                 floating_island_chrome: false,
                 ambient_mult: [0.88, 0.97, 1.08],
@@ -893,7 +896,7 @@ impl ThemeId {
                 card_radius: 0.0,
                 border_width: 1.0,
                 double_border_inset: 0.0,
-                glass_refraction: 0.24,
+                glass_refraction: 0.03,
                 noise_amount: 0.03,
                 floating_island_chrome: false,
                 ambient_mult: [0.96, 0.99, 0.98],
@@ -948,7 +951,7 @@ impl ThemeId {
                 card_radius: 20.0,
                 border_width: 1.0,
                 double_border_inset: 0.0,
-                glass_refraction: 0.56,
+                glass_refraction: 0.06,
                 noise_amount: 0.032,
                 floating_island_chrome: true,
                 ambient_mult: [0.92, 0.95, 1.05],
@@ -1003,7 +1006,7 @@ impl ThemeId {
                 card_radius: 6.0,
                 border_width: 0.65,
                 double_border_inset: 0.0,
-                glass_refraction: 0.06,
+                glass_refraction: 0.03,
                 noise_amount: 0.035,
                 floating_island_chrome: false,
                 ambient_mult: [1.02, 1.01, 0.98],
@@ -1059,7 +1062,7 @@ impl ThemeId {
                 card_radius: 12.0,
                 border_width: 1.0,
                 double_border_inset: 0.0,
-                glass_refraction: 0.06,
+                glass_refraction: 0.03,
                 noise_amount: 0.034,
                 floating_island_chrome: false,
                 ambient_mult: [1.03, 1.01, 0.96],
@@ -1114,7 +1117,7 @@ impl ThemeId {
                 card_radius: 0.0,
                 border_width: 1.0,
                 double_border_inset: 3.5,
-                glass_refraction: 0.36,
+                glass_refraction: 0.04,
                 noise_amount: 0.03,
                 floating_island_chrome: false,
                 ambient_mult: [0.96, 0.95, 1.06],
@@ -1169,7 +1172,7 @@ impl ThemeId {
                 card_radius: 16.0,
                 border_width: 1.0,
                 double_border_inset: 0.0,
-                glass_refraction: 0.45,
+                glass_refraction: 0.05,
                 noise_amount: 0.032,
                 floating_island_chrome: false,
                 ambient_mult: [1.06, 0.96, 0.94],
@@ -1223,7 +1226,7 @@ impl ThemeId {
                 card_radius: 16.0,
                 border_width: 1.0,
                 double_border_inset: 3.0,
-                glass_refraction: 0.48,
+                glass_refraction: 0.05,
                 noise_amount: 0.03,
                 floating_island_chrome: false,
                 ambient_mult: [0.95, 0.94, 1.04],
@@ -1277,7 +1280,7 @@ impl ThemeId {
                 card_radius: 0.0,
                 border_width: 1.2,
                 double_border_inset: 0.0,
-                glass_refraction: 0.30,
+                glass_refraction: 0.05,
                 noise_amount: 0.025,
                 floating_island_chrome: false,
                 ambient_mult: [0.88, 0.96, 1.12],
@@ -1331,7 +1334,7 @@ impl ThemeId {
                 card_radius: 18.0,
                 border_width: 1.0,
                 double_border_inset: 1.5,
-                glass_refraction: 0.56,
+                glass_refraction: 0.06,
                 noise_amount: 0.015,
                 floating_island_chrome: true,
                 ambient_mult: [0.99, 1.01, 1.04],
@@ -1385,7 +1388,7 @@ impl ThemeId {
                 card_radius: 18.0,
                 border_width: 1.0,
                 double_border_inset: 1.5,
-                glass_refraction: 0.58,
+                glass_refraction: 0.06,
                 noise_amount: 0.02,
                 floating_island_chrome: true,
                 ambient_mult: [0.89, 0.95, 1.10],
@@ -1408,7 +1411,7 @@ pub fn tide_r2_palette() -> ThemePalette {
     p.specular_rim = Color32::from_rgb(0xE5, 0xF8, 0xFA);
     p.border_glow = Color32::from_rgba_unmultiplied(83, 155, 168, 68);
     p.double_border_inset = 1.25;
-    p.glass_refraction = 0.42;
+    p.glass_refraction = 0.05;
     p.noise_amount = 0.008;
     p.card_radius = 16.0;
     p.floating_island_chrome = true;
@@ -1858,8 +1861,8 @@ pub fn set_active_theme_overrides(overrides: ThemeOverrides) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// P3R Reload 九姐妹独立原生主题色板引擎（取自 AgentSoul-P3R-Reload 原版 CAST 设定，
-// 100% 满足 WCAG 2.1 AA/AAA 对比度，含白龙前辈 & 千问高调浅色模式自动切换）
+// P3R Reload 九大旗舰角色独立原生主题色板引擎（100% 满足 WCAG 2.1 AA/AAA 对比度，
+// 含 ChatGPT & Qwen 高调浅色模式自动切换）
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// P3R Reload 九位 AI 娘独立原生主题规格。
@@ -1884,11 +1887,11 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "gemini",
         num: "01",
-        name_zh: "哈基米",
+        name_zh: "Gemini",
         en: "GEMINI",
         title_zh: "P3R 星海紫玫",
         arcana: "ARCANA XVII // THE STAR",
-        tagline: "午夜星海紫底 · 玫粉星芒 · 百万大胃袋",
+        tagline: "午夜星海紫底 · 玫粉星芒 · 多模态长上下文旗舰",
         is_light: false,
         surface_0: Color32::from_rgb(0x13, 0x09, 0x33),
         surface_1: Color32::from_rgb(0x1D, 0x10, 0x4D),
@@ -1899,11 +1902,11 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "deepseek",
         num: "02",
-        name_zh: "鲸禾",
+        name_zh: "DeepSeek",
         en: "DEEPSEEK",
         title_zh: "P3R 深海钴青",
         arcana: "ARCANA IX // THE HERMIT",
-        tagline: "深海钴蓝主调 · 冰电青高光 · 开源大肥鱼",
+        tagline: "深海钴蓝主调 · 冰电青高光 · 开源深度推理旗舰",
         is_light: false,
         surface_0: Color32::from_rgb(0x05, 0x0C, 0x1F),
         surface_1: Color32::from_rgb(0x09, 0x17, 0x38),
@@ -1914,11 +1917,11 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "gpt",
         num: "03",
-        name_zh: "白龙前辈",
-        en: "GPT",
+        name_zh: "ChatGPT",
+        en: "CHATGPT",
         title_zh: "P3R 冰银秩序",
         arcana: "ARCANA XI // JUSTICE",
-        tagline: "高调冰银雪白 · 深墨蓝正文 · 六边形秩序护航",
+        tagline: "高调冰银雪白 · 深墨蓝正文 · 全能秩序护航",
         is_light: true,
         surface_0: Color32::from_rgb(0xE8, 0xEE, 0xF8),
         surface_1: Color32::from_rgb(0xF4, 0xF7, 0xFD),
@@ -1929,7 +1932,7 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "claude",
         num: "04",
-        name_zh: "小C",
+        name_zh: "Claude",
         en: "CLAUDE",
         title_zh: "P3R 赤陶暖橘",
         arcana: "ARCANA I // THE MAGICIAN",
@@ -1944,7 +1947,7 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "kimi",
         num: "05",
-        name_zh: "月之暗面",
+        name_zh: "Kimi",
         en: "KIMI",
         title_zh: "P3R 暗月银虹",
         arcana: "ARCANA XVIII // THE MOON",
@@ -1959,7 +1962,7 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "qwen",
         num: "06",
-        name_zh: "千问",
+        name_zh: "Qwen",
         en: "QWEN",
         title_zh: "P3R 青花瓷白",
         arcana: "ARCANA II // THE PRIESTESS",
@@ -1974,11 +1977,11 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "minimax",
         num: "07",
-        name_zh: "海螺娘",
+        name_zh: "MiniMax",
         en: "MINIMAX",
         title_zh: "P3R 珊瑚暖绯",
         arcana: "ARCANA III // THE EMPRESS",
-        tagline: "深绯酒红底色 · 珊瑚暖粉与蜜金 · 音画双修元气",
+        tagline: "深绯酒红底色 · 珊瑚暖粉与蜜金 · 音画多模态旗舰",
         is_light: false,
         surface_0: Color32::from_rgb(0x27, 0x0B, 0x10),
         surface_1: Color32::from_rgb(0x3A, 0x12, 0x19),
@@ -1989,7 +1992,7 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "grok",
         num: "08",
-        name_zh: "Ani",
+        name_zh: "Grok",
         en: "GROK",
         title_zh: "P3R 绯红熔金",
         arcana: "ARCANA 0 // THE FOOL",
@@ -2004,17 +2007,17 @@ pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
     P3rCastThemeSpec {
         id: "glm",
         num: "09",
-        name_zh: "Z狐娘",
+        name_zh: "GLM",
         en: "GLM",
-        title_zh: "P3R 午夜炭青",
+        title_zh: "P3R 墨炭翠玉",
         arcana: "ARCANA VII // THE CHARIOT",
-        tagline: "冷冽深炭灰黑 · 青蓝菱钻与冷银灰 · 深夜补觉卷王",
+        tagline: "冷冽深墨翠底 · 电玉翠光与冷银灰 · 全栈智谱旗舰",
         is_light: false,
-        surface_0: Color32::from_rgb(0x12, 0x16, 0x1D),
-        surface_1: Color32::from_rgb(0x1B, 0x20, 0x29),
-        accent_primary: Color32::from_rgb(0x49, 0xE6, 0xFF),
-        accent_secondary: Color32::from_rgb(0xAC, 0xB5, 0xC4),
-        seal: Color32::from_rgb(0x38, 0xBD, 0xF8),
+        surface_0: Color32::from_rgb(0x0D, 0x14, 0x13),
+        surface_1: Color32::from_rgb(0x14, 0x1E, 0x1C),
+        accent_primary: Color32::from_rgb(0x34, 0xE8, 0x9E),
+        accent_secondary: Color32::from_rgb(0xA3, 0xD9, 0xC9),
+        seal: Color32::from_rgb(0x10, 0xB9, 0x81),
     },
 ];
 
@@ -2051,7 +2054,7 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
     let norm = normalize_p3r_cast_id(cast_id)?;
     let spec = P3R_CAST_THEMES.iter().find(|s| s.id == norm)?;
     let pal = match norm {
-        // 01 哈基米 · P3R 星海紫玫（深色）
+        // 01 Gemini · P3R 星海紫玫（深色）
         "gemini" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0x13, 0x09, 0x33),
@@ -2098,13 +2101,13 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.30,
+            glass_refraction: 0.05,
             noise_amount: 0.025,
             floating_island_chrome: false,
             ambient_mult: [1.02, 0.92, 1.12],
             ambient_screen: [0.10, 0.04, 0.18],
         },
-        // 02 鲸禾 · P3R 深海钴青（深色）
+        // 02 DeepSeek · P3R 深海钴青（深色）
         "deepseek" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0x05, 0x0C, 0x1F),
@@ -2151,13 +2154,13 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.30,
+            glass_refraction: 0.05,
             noise_amount: 0.025,
             floating_island_chrome: false,
             ambient_mult: [0.88, 0.96, 1.12],
             ambient_screen: [0.03, 0.08, 0.20],
         },
-        // 03 白龙前辈 · P3R 冰银秩序（浅色高调模式 is_light = true）
+        // 03 ChatGPT · P3R 冰银秩序（浅色高调模式 is_light = true）
         "gpt" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0xE8, 0xEE, 0xF8),
@@ -2204,13 +2207,13 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.22,
+            glass_refraction: 0.04,
             noise_amount: 0.018,
             floating_island_chrome: false,
             ambient_mult: [0.98, 0.99, 1.04],
             ambient_screen: [0.03, 0.04, 0.09],
         },
-        // 04 小C · P3R 赤陶暖橘（深色）
+        // 04 Claude · P3R 赤陶暖橘（深色）
         "claude" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0x1D, 0x0B, 0x05),
@@ -2257,13 +2260,13 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.28,
+            glass_refraction: 0.05,
             noise_amount: 0.025,
             floating_island_chrome: false,
             ambient_mult: [1.08, 0.95, 0.88],
             ambient_screen: [0.14, 0.06, 0.02],
         },
-        // 05 月之暗面 · P3R 暗月银虹（深色）
+        // 05 Kimi · P3R 暗月银虹（深色）
         "kimi" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0x0B, 0x0C, 0x16),
@@ -2310,13 +2313,13 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.30,
+            glass_refraction: 0.05,
             noise_amount: 0.025,
             floating_island_chrome: false,
             ambient_mult: [0.94, 0.95, 1.08],
             ambient_screen: [0.04, 0.05, 0.14],
         },
-        // 06 千问 · P3R 青花瓷白（浅色高调模式 is_light = true）
+        // 06 Qwen · P3R 青花瓷白（浅色高调模式 is_light = true）
         "qwen" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0xEB, 0xF0, 0xFA),
@@ -2363,13 +2366,13 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.22,
+            glass_refraction: 0.04,
             noise_amount: 0.018,
             floating_island_chrome: false,
             ambient_mult: [0.97, 0.99, 1.05],
             ambient_screen: [0.02, 0.04, 0.10],
         },
-        // 07 海螺娘 · P3R 珊瑚暖绯（深色）
+        // 07 MiniMax · P3R 珊瑚暖绯（深色）
         "minimax" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0x27, 0x0B, 0x10),
@@ -2416,13 +2419,13 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.28,
+            glass_refraction: 0.05,
             noise_amount: 0.025,
             floating_island_chrome: false,
             ambient_mult: [1.09, 0.94, 0.92],
             ambient_screen: [0.16, 0.04, 0.05],
         },
-        // 08 Ani · P3R 绯红熔金（深色）
+        // 08 Grok · P3R 绯红熔金（深色）
         "grok" => ThemePalette {
             id: ThemeId::P3rReload,
             surface_0: Color32::from_rgb(0x16, 0x09, 0x0D),
@@ -2469,52 +2472,52 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.28,
+            glass_refraction: 0.05,
             noise_amount: 0.025,
             floating_island_chrome: false,
             ambient_mult: [1.08, 0.92, 0.94],
             ambient_screen: [0.14, 0.03, 0.05],
         },
-        // 09 Z狐娘 · P3R 午夜炭青（深色）
+        // 09 GLM · P3R 墨炭翠玉（深色，独立电玉翠色相，彻底区分于 02 DeepSeek 深海钴青）
         "glm" => ThemePalette {
             id: ThemeId::P3rReload,
-            surface_0: Color32::from_rgb(0x12, 0x16, 0x1D),
-            surface_1: Color32::from_rgb(0x1B, 0x20, 0x29),
-            surface_2: Color32::from_rgb(0x23, 0x2A, 0x36),
-            surface_3: Color32::from_rgb(0x2B, 0x33, 0x42),
-            surface_4: Color32::from_rgb(0x33, 0x3D, 0x4E),
-            bg_void: Color32::from_rgb(0x0D, 0x10, 0x16),
-            bg_deep: Color32::from_rgb(0x08, 0x0A, 0x0F),
-            bg_card: Color32::from_rgb(0x1B, 0x20, 0x29),
-            bg_elevated: Color32::from_rgb(0x24, 0x2B, 0x38),
-            bg_input: Color32::from_rgb(0x15, 0x19, 0x22),
-            bg_chrome: Color32::from_rgba_unmultiplied(18, 22, 29, 242),
-            bg_glass: Color32::from_rgba_unmultiplied(27, 32, 41, 204),
-            bg_glass_strong: Color32::from_rgba_unmultiplied(27, 32, 41, 232),
-            bg_tray: Color32::from_rgba_unmultiplied(21, 25, 33, 236),
-            hairline: Color32::from_rgb(0x47, 0x54, 0x69),
-            specular_rim: Color32::from_rgb(0xE6, 0xF7, 0xFF),
-            border_glass: Color32::from_rgb(0x3E, 0x4A, 0x5E),
-            border_glow: Color32::from_rgba_unmultiplied(73, 230, 255, 148),
+            surface_0: Color32::from_rgb(0x0D, 0x14, 0x13),
+            surface_1: Color32::from_rgb(0x14, 0x1E, 0x1C),
+            surface_2: Color32::from_rgb(0x1B, 0x28, 0x25),
+            surface_3: Color32::from_rgb(0x22, 0x32, 0x2E),
+            surface_4: Color32::from_rgb(0x29, 0x3C, 0x38),
+            bg_void: Color32::from_rgb(0x08, 0x0E, 0x0D),
+            bg_deep: Color32::from_rgb(0x05, 0x09, 0x08),
+            bg_card: Color32::from_rgb(0x14, 0x1E, 0x1C),
+            bg_elevated: Color32::from_rgb(0x1C, 0x2A, 0x27),
+            bg_input: Color32::from_rgb(0x0F, 0x17, 0x16),
+            bg_chrome: Color32::from_rgba_unmultiplied(13, 20, 19, 242),
+            bg_glass: Color32::from_rgba_unmultiplied(20, 30, 28, 204),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(20, 30, 28, 232),
+            bg_tray: Color32::from_rgba_unmultiplied(16, 24, 22, 236),
+            hairline: Color32::from_rgb(0x42, 0x5E, 0x56),
+            specular_rim: Color32::from_rgb(0xE2, 0xFC, 0xF2),
+            border_glass: Color32::from_rgb(0x36, 0x52, 0x4B),
+            border_glow: Color32::from_rgba_unmultiplied(52, 232, 158, 152),
             accent_primary: spec.accent_primary,
             accent_secondary: spec.accent_secondary,
-            accent_highlight: Color32::from_rgb(0x7D, 0xF0, 0xFF),
+            accent_highlight: Color32::from_rgb(0x6E, 0xF5, 0xBE),
             accent_warm: Color32::from_rgb(0xF5, 0xC6, 0x6E),
-            semantic_ok: Color32::from_rgb(0x52, 0xE6, 0xC0),
+            semantic_ok: Color32::from_rgb(0x4E, 0xEB, 0xC0),
             semantic_warn: Color32::from_rgb(0xF5, 0xC6, 0x6E),
             semantic_err: Color32::from_rgb(0xFF, 0x8C, 0x9C),
-            semantic_info: Color32::from_rgb(0x49, 0xE6, 0xFF),
-            semantic_accent_soft: Color32::from_rgba_unmultiplied(73, 230, 255, 36),
+            semantic_info: Color32::from_rgb(0x7D, 0xD3, 0xFC),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(52, 232, 158, 36),
             seal_red: Color32::from_rgb(0xFF, 0x8C, 0x9C),
             decor_seal: spec.seal,
-            decor_bookmark_primary: Color32::from_rgb(0x49, 0xE6, 0xFF),
-            decor_bookmark_secondary: Color32::from_rgb(0x9D, 0xA6, 0xB4),
+            decor_bookmark_primary: Color32::from_rgb(0x34, 0xE8, 0x9E),
+            decor_bookmark_secondary: Color32::from_rgb(0xA3, 0xD9, 0xC9),
             decor_double_rim: Color32::TRANSPARENT,
-            code_bg: Color32::from_rgb(0x0E, 0x11, 0x17),
-            code_text: Color32::from_rgb(0xEC, 0xF2, 0xFA),
-            text_primary: Color32::from_rgb(0xF4, 0xF7, 0xFC),
-            text_secondary: Color32::from_rgb(0xC2, 0xCA, 0xD8),
-            text_muted: Color32::from_rgb(0xAC, 0xB5, 0xC4),
+            code_bg: Color32::from_rgb(0x0A, 0x10, 0x0F),
+            code_text: Color32::from_rgb(0xEB, 0xF7, 0xF3),
+            text_primary: Color32::from_rgb(0xF2, 0xFA, 0xF7),
+            text_secondary: Color32::from_rgb(0xBD, 0xD4, 0xCC),
+            text_muted: Color32::from_rgb(0xA2, 0xBC, 0xB4),
             is_light: false,
             use_chamfer: true,
             chamfer_px: 10.0,
@@ -2522,11 +2525,11 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
             card_radius: 0.0,
             border_width: 1.2,
             double_border_inset: 0.0,
-            glass_refraction: 0.28,
+            glass_refraction: 0.05,
             noise_amount: 0.025,
             floating_island_chrome: false,
-            ambient_mult: [0.95, 0.98, 1.02],
-            ambient_screen: [0.03, 0.05, 0.07],
+            ambient_mult: [0.92, 1.03, 0.98],
+            ambient_screen: [0.02, 0.08, 0.06],
         },
         _ => return None,
     };
@@ -2594,7 +2597,7 @@ pub fn minimal_white_lite_palette() -> ThemePalette {
 /// 1. 若当前为 `ThemeId::P3rReload` 且指定了合法 `p3r_cast_id`，直接以该 P3R 角色完整色板为基底（含浅/深自动切）；
 /// 2. 若指定 `palette_theme_id`，套用其色板槽位同时保留基础主题的几何工艺；
 /// 3. 若指定 `surface_style`，覆写切角/圆角/双细线/折射工艺参数；
-/// 4. 若指定 `glass_blur_px`，将其线性映射至 `glass_refraction` (`0.0..=0.65`)。
+/// 4. 若指定 `glass_blur_px`，将其线性映射至 `glass_refraction` (`0.0..=0.06`，严守 ST-LG-1 上限)。
 pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> ThemePalette {
     if is_low_power_lite_mode() {
         return minimal_white_lite_palette();
@@ -2637,7 +2640,7 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.card_radius = 16.0;
                 p.border_width = 1.0;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.44;
+                p.glass_refraction = 0.05;
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::LiquidGlass => {
@@ -2647,7 +2650,7 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.card_radius = 20.0;
                 p.border_width = 1.0;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.58;
+                p.glass_refraction = 0.06;
                 p.floating_island_chrome = true;
             }
             SurfaceStyleOverride::Paper => {
@@ -2657,7 +2660,7 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.card_radius = 6.0;
                 p.border_width = 0.65;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.06;
+                p.glass_refraction = 0.03;
                 p.noise_amount = 0.036;
                 p.floating_island_chrome = false;
             }
@@ -2668,7 +2671,7 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.card_radius = 0.0;
                 p.border_width = 1.0;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.24;
+                p.glass_refraction = 0.04;
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::Bookmark => {
@@ -2678,7 +2681,7 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.card_radius = 12.0;
                 p.border_width = 1.0;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.08;
+                p.glass_refraction = 0.03;
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::DoubleRim => {
@@ -2691,7 +2694,7 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 if p.decor_double_rim.a() == 0 {
                     p.decor_double_rim = palette::with_alpha(p.accent_primary, 140);
                 }
-                p.glass_refraction = 0.46;
+                p.glass_refraction = 0.05;
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::Solid => {
@@ -2715,7 +2718,7 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
         p.glass_refraction = if clamped <= 0.5 {
             0.0
         } else {
-            (clamped / 48.0 * 0.65).clamp(0.0, 0.65)
+            (clamped / 48.0 * 0.06).clamp(0.0, 0.06)
         };
     }
 
@@ -2764,14 +2767,14 @@ pub fn effective_palette_for_runtime_theme(
                         p.chamfer_px = 0.0;
                         p.chamfer_corners = [0.0; 4];
                         p.card_radius = resolved.surface.radius_px.clamp(8.0, 24.0);
-                        p.glass_refraction = 0.44;
+                        p.glass_refraction = 0.05;
                     }
                     SurfaceStyleOverride::LiquidGlass => {
                         p.use_chamfer = false;
                         p.chamfer_px = 0.0;
                         p.chamfer_corners = [0.0; 4];
                         p.card_radius = resolved.surface.radius_px.max(18.0).min(28.0);
-                        p.glass_refraction = 0.58;
+                        p.glass_refraction = 0.06;
                         p.floating_island_chrome = true;
                     }
                     SurfaceStyleOverride::Paper => {
@@ -2780,7 +2783,7 @@ pub fn effective_palette_for_runtime_theme(
                         p.chamfer_corners = [0.0; 4];
                         p.card_radius = 6.0;
                         p.border_width = 0.65;
-                        p.glass_refraction = 0.06;
+                        p.glass_refraction = 0.03;
                     }
                     SurfaceStyleOverride::Chamfer => {
                         p.use_chamfer = true;
@@ -2789,11 +2792,12 @@ pub fn effective_palette_for_runtime_theme(
                             p.chamfer_corners = [3.0, 10.0, 3.0, 10.0];
                         }
                         p.card_radius = 0.0;
+                        p.glass_refraction = p.glass_refraction.min(0.04);
                     }
                     SurfaceStyleOverride::Bookmark => {
                         p.use_chamfer = false;
                         p.card_radius = 12.0;
-                        p.glass_refraction = 0.08;
+                        p.glass_refraction = 0.03;
                     }
                     SurfaceStyleOverride::DoubleRim => {
                         p.use_chamfer = false;
@@ -2801,6 +2805,7 @@ pub fn effective_palette_for_runtime_theme(
                         if p.decor_double_rim.a() == 0 {
                             p.decor_double_rim = palette::with_alpha(p.accent_primary, 140);
                         }
+                        p.glass_refraction = p.glass_refraction.min(0.05);
                     }
                     SurfaceStyleOverride::Solid => {
                         p.use_chamfer = false;
@@ -2817,9 +2822,10 @@ pub fn effective_palette_for_runtime_theme(
                 p.glass_refraction = if clamped <= 0.5 {
                     0.0
                 } else {
-                    (clamped / 48.0 * 0.65).clamp(0.0, 0.65)
+                    (clamped / 48.0 * 0.06).clamp(0.0, 0.06)
                 };
             }
+            p.glass_refraction = p.glass_refraction.clamp(0.0, 0.06);
             p
         }
     }
@@ -3795,7 +3801,11 @@ mod tests {
             ThemeId::GeminiStarcat.palette().accent_primary
         );
         assert!(eff.use_chamfer);
-        assert!(eff.glass_refraction > 0.6);
+        assert!(
+            eff.glass_refraction > 0.02 && eff.glass_refraction <= 0.06,
+            "ST-LG-1 glass_refraction must be clamped <= 0.06, got {}",
+            eff.glass_refraction
+        );
 
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
@@ -4013,7 +4023,41 @@ mod tests {
             violations.join("\n")
         );
 
-        // 验证白龙前辈 & 千问为高调浅色，其余 7 位为深色
+        // 校验全部 11 套内置主题与 Tide R2 均严守 ST-LG-1 折射上限 <= 0.06
+        for t in ThemeId::ALL {
+            assert!(
+                t.palette().glass_refraction <= 0.06,
+                "{:?} glass_refraction exceeded 0.06: {}",
+                t,
+                t.palette().glass_refraction
+            );
+        }
+        assert!(tide_r2_palette().glass_refraction <= 0.06);
+
+        // 校验 9 位旗舰角色展示名正式规范化（零旧昵称），且 02 DeepSeek 与 09 GLM 色相不撞青
+        let expected_names = [
+            "Gemini", "DeepSeek", "ChatGPT", "Claude", "Kimi", "Qwen", "MiniMax", "Grok", "GLM",
+        ];
+        let actual_names: Vec<&str> = P3R_CAST_THEMES.iter().map(|s| s.name_zh).collect();
+        assert_eq!(actual_names, expected_names);
+        assert_eq!(p3r_cast_spec("gpt").unwrap().en, "CHATGPT");
+        let ds_acc = p3r_cast_palette("deepseek").unwrap().accent_primary;
+        let glm_acc = p3r_cast_palette("glm").unwrap().accent_primary;
+        assert!(
+            (ds_acc.b() as i16 - glm_acc.b() as i16).abs() >= 60,
+            "02 DeepSeek ({ds_acc:?}) and 09 GLM ({glm_acc:?}) must not collide in cyan"
+        );
+        for spec in &P3R_CAST_THEMES {
+            let pal = p3r_cast_palette(spec.id).unwrap();
+            assert!(
+                pal.glass_refraction <= 0.06,
+                "P3R({}) glass_refraction exceeded 0.06: {}",
+                spec.id,
+                pal.glass_refraction
+            );
+        }
+
+        // 验证 ChatGPT & Qwen 为高调浅色，其余 7 位为深色
         assert!(p3r_cast_palette("gpt").unwrap().is_light);
         assert!(p3r_cast_palette("chatgpt").unwrap().is_light);
         assert!(p3r_cast_palette("qwen").unwrap().is_light);

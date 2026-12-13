@@ -195,7 +195,8 @@ export function createHarnessRuntime({
       tmp = `${sessionModelConfigFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf8');
       fs.renameSync(tmp, sessionModelConfigFile);
-    } catch {
+    } catch (e) {
+      logger('[session-runtime] 持久化 session-model-configs.json 失败：' + String((e && e.message) || e));
       if (tmp) {
         try { fs.rmSync(tmp, { force: true }); } catch { /* ignore cleanup failure */ }
       }
@@ -203,6 +204,43 @@ export function createHarnessRuntime({
   }
   /** @type {Map<string, { presetId: string, ptcEnabled: boolean | null, updatedAt: string }>} */
   const sessionPresets = new Map();
+  const sessionPresetFile = resolvedDataDir
+    ? path.join(resolvedDataDir, 'session-presets.json')
+    : '';
+  if (sessionPresetFile) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(sessionPresetFile, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [sessionId, value] of Object.entries(parsed)) {
+          if (!sessionId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+          const pid = String(value.presetId || DEFAULT_PRESET_ID).trim().toLowerCase() || DEFAULT_PRESET_ID;
+          const known = presetStore.get(pid);
+          sessionPresets.set(sessionId, {
+            presetId: known ? known.id : DEFAULT_PRESET_ID,
+            ptcEnabled: typeof value.ptcEnabled === 'boolean' ? value.ptcEnabled : null,
+            updatedAt: value.updatedAt ? String(value.updatedAt) : null,
+          });
+        }
+      }
+    } catch { /* missing or invalid cache */ }
+  }
+
+  function persistSessionPresets() {
+    if (!sessionPresetFile || readonlyEnabled()) return;
+    let tmp = '';
+    try {
+      fs.mkdirSync(path.dirname(sessionPresetFile), { recursive: true });
+      const snapshot = Object.fromEntries(sessionPresets.entries());
+      tmp = `${sessionPresetFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf8');
+      fs.renameSync(tmp, sessionPresetFile);
+    } catch (e) {
+      logger('[session-runtime] 持久化 session-presets.json 失败：' + String((e && e.message) || e));
+      if (tmp) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* ignore cleanup failure */ }
+      }
+    }
+  }
   /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
   const sessionTelemetry = new Map();
 
@@ -268,6 +306,7 @@ export function createHarnessRuntime({
       updatedAt: new Date().toISOString(),
     };
     sessionPresets.set(sid, next);
+    persistSessionPresets();
     return getSessionPreset(sid);
   }
 
@@ -588,6 +627,46 @@ export function createHarnessRuntime({
       };
     }
 
+    // ★ v2.0.0：解析并校验会话级模型 / 供应商 / 思考强度配置（未配置供应商先于落帧/建回合直接拒绝）
+    const rawTurnProvider = (opts && opts.provider !== undefined)
+      ? opts.provider
+      : ((opts && opts.llmCall && opts.llmCall.provider !== undefined) ? opts.llmCall.provider : undefined);
+    const rawTurnModel = (opts && opts.model !== undefined)
+      ? opts.model
+      : ((opts && opts.llmCall && opts.llmCall.model !== undefined) ? opts.llmCall.model : undefined);
+    const rawTurnEffort = (opts && opts.reasoningEffort !== undefined)
+      ? opts.reasoningEffort
+      : ((opts && opts.llmCall && opts.llmCall.reasoningEffort !== undefined) ? opts.llmCall.reasoningEffort : undefined);
+
+    if (
+      opts?.persistModelConfig !== false
+      && (rawTurnProvider !== undefined || rawTurnModel !== undefined || rawTurnEffort !== undefined)
+    ) {
+      const cfgRes = setSessionModelConfig(sid, {
+        ...(rawTurnProvider !== undefined ? { provider: rawTurnProvider } : {}),
+        ...(rawTurnModel !== undefined ? { model: rawTurnModel } : {}),
+        ...(rawTurnEffort !== undefined ? { reasoningEffort: rawTurnEffort } : {}),
+      });
+      if (!cfgRes || cfgRes.ok === false) {
+        return {
+          ok: false,
+          code: (cfgRes && cfgRes.code) || 'PROVIDER_UNCONFIGURED',
+          sessionId: sid,
+          error: (cfgRes && cfgRes.error) || '目标供应商未配置有效凭据，已拒绝执行回合',
+        };
+      }
+    } else if (rawTurnProvider !== undefined && String(rawTurnProvider || '').trim()) {
+      const targetPid = String(rawTurnProvider).trim();
+      if (!isTargetProviderConfigured(targetPid)) {
+        return {
+          ok: false,
+          code: 'PROVIDER_UNCONFIGURED',
+          sessionId: sid,
+          error: `目标供应商 "${targetPid}" 尚未配置有效 API Key 或端点，无法切换到未就绪供应商`,
+        };
+      }
+    }
+
     if (typeof input === 'string' && input.trim()) {
       safeAppendFrame(store, sid, FRAME.USER, { text: input });
     }
@@ -614,27 +693,6 @@ export function createHarnessRuntime({
       return 120;
     })();
 
-    // ★ v2.0.0：解析并保存会话级模型 / 供应商 / 思考强度配置并透传至 AgentLoop 与 LlmClient
-    const rawTurnProvider = (opts && opts.provider !== undefined)
-      ? opts.provider
-      : ((opts && opts.llmCall && opts.llmCall.provider !== undefined) ? opts.llmCall.provider : undefined);
-    const rawTurnModel = (opts && opts.model !== undefined)
-      ? opts.model
-      : ((opts && opts.llmCall && opts.llmCall.model !== undefined) ? opts.llmCall.model : undefined);
-    const rawTurnEffort = (opts && opts.reasoningEffort !== undefined)
-      ? opts.reasoningEffort
-      : ((opts && opts.llmCall && opts.llmCall.reasoningEffort !== undefined) ? opts.llmCall.reasoningEffort : undefined);
-
-    if (
-      opts?.persistModelConfig !== false
-      && (rawTurnProvider !== undefined || rawTurnModel !== undefined || rawTurnEffort !== undefined)
-    ) {
-      setSessionModelConfig(sid, {
-        ...(rawTurnProvider !== undefined ? { provider: rawTurnProvider } : {}),
-        ...(rawTurnModel !== undefined ? { model: rawTurnModel } : {}),
-        ...(rawTurnEffort !== undefined ? { reasoningEffort: rawTurnEffort } : {}),
-      });
-    }
     const savedPref = sessionModelConfigs.get(sid) || {};
     const effectiveProvider = rawTurnProvider !== undefined ? String(rawTurnProvider || '').trim() : (savedPref.provider || '');
     const effectiveModel = rawTurnModel !== undefined ? String(rawTurnModel || '').trim() : (savedPref.model || '');

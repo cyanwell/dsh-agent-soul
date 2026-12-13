@@ -258,6 +258,11 @@ export const DEFAULTS = {
     allowedHosts: [],
   },
 
+  // 双轨自更新频道配置（stable = ASstable 正式版 | preview = v4main 预览版）
+  update: {
+    channel: 'stable',
+  },
+
   // 会话日志持续同步（可选，按需指向宿主会话目录）
   sync: {
     enabled: true,

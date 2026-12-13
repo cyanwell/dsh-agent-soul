@@ -1205,7 +1205,9 @@ function parseGhAuthStatus(output) {
   if (mAcc && SAFE_LOGIN_RE.test(mAcc[1])) {
     account = mAcc[1];
   }
-  return { authenticated: loggedIn && Boolean(account), account };
+  const mProto = /git\s+operations\s+protocol:\s*(https|ssh)\b/i.exec(text);
+  const protocol = mProto ? mProto[1].toLowerCase() : 'https';
+  return { authenticated: loggedIn && Boolean(account), account, protocol };
 }
 
 // ★ 2026-12-09（审计修复）：探测流程写成生成器 —— 只描述「跑哪条命令、拿到输出后怎么判」。
@@ -1284,6 +1286,7 @@ function* ghDetectFlow(deps = {}) {
     ghPath: sanitizePathDisplay(resolvedExe),
     authenticated: parsedAuth.authenticated,
     account: parsedAuth.account,
+    protocol: parsedAuth.protocol || 'https',
     repo,
     installGuide: buildInstallGuide(),
   };
@@ -1443,6 +1446,104 @@ export async function getGhStatusCached(deps = {}, { fresh = false } = {}) {
   } finally {
     if (_ghStatusCache.inflight === slot) _ghStatusCache.inflight = null;
   }
+}
+
+function candidateGitPaths(deps = {}) {
+  const list = [];
+  if (deps && typeof deps.gitExe === 'string' && deps.gitExe.trim()) {
+    list.push(deps.gitExe.trim());
+  }
+  list.push('git');
+  if (process.platform === 'win32') {
+    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    list.push(path.join(progFiles, 'Git', 'cmd', 'git.exe'));
+    list.push('C:\\Program Files\\Git\\cmd\\git.exe');
+    if (process.env.LOCALAPPDATA) {
+      list.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'cmd', 'git.exe'));
+    }
+  } else {
+    list.push('/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git');
+  }
+  return Array.from(new Set(list));
+}
+
+function parseGitRemotesSummary(rawOutput, officialRepo = DEFAULT_GITHUB_REPO) {
+  const lines = String(rawOutput || '').split(/\r?\n/);
+  const remotes = new Map();
+  for (const line of lines) {
+    const m = /^([^\s]+)\s+([^\s]+)\s+\((fetch|push)\)\s*$/i.exec(line.trim());
+    if (!m) continue;
+    const name = m[1];
+    // 仅提取 host/owner/repo 语义，绝不保留 URL 中任何凭据段
+    const rawUrl = m[2].replace(/https?:\/\/[^@\s/]+@/i, 'https://');
+    if (!remotes.has(name)) remotes.set(name, rawUrl);
+  }
+  if (remotes.size === 0) {
+    return { fork: 'unknown', devRemote: 'unknown' };
+  }
+  const repoLower = String(officialRepo || DEFAULT_GITHUB_REPO).toLowerCase();
+  const originUrl = String(remotes.get('origin') || '').toLowerCase();
+  const hasUpstream = remotes.has('upstream');
+  const hasDevRemote = remotes.has('dev') || remotes.has('origin') || hasUpstream;
+  let fork = 'unknown';
+  if (originUrl) {
+    if (originUrl.includes(repoLower)) {
+      fork = hasUpstream ? 'configured' : 'direct';
+    } else if (/github\.com[:/][^/]+\/[^/\s]+/i.test(originUrl)) {
+      fork = 'configured';
+    }
+  }
+  return {
+    fork,
+    devRemote: hasDevRemote ? (remotes.has('dev') ? 'dev' : (remotes.has('origin') ? 'origin' : 'upstream')) : 'missing',
+  };
+}
+
+async function probeGitRemotesAsync(repoRoot, deps = {}) {
+  const dir = String(repoRoot || '').trim();
+  if (!dir) return { fork: 'unknown', devRemote: 'unknown' };
+  const existsFn = (deps && typeof deps.existsSyncFn === 'function') ? deps.existsSyncFn : fs.existsSync;
+  const execAsync = resolveExecAsync(deps);
+  const officialRepo = resolveRepo(deps);
+  for (const cand of candidateGitPaths(deps)) {
+    if (cand !== 'git' && !existsFn(cand)) continue;
+    try {
+      const out = await execAsync(cand, ['-C', dir, 'remote', '-v'], {
+        encoding: 'utf8',
+        timeout: 4000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return parseGitRemotesSummary(out, officialRepo);
+    } catch {
+      // 探测下一个候选路径或无 git 仓库
+    }
+  }
+  return { fork: 'unknown', devRemote: 'unknown' };
+}
+
+/**
+ * 供 Dev Hub（/api/dev/gh/status & /api/dev/gh/guide）使用的真实 gh CLI + 远端只读探测。
+ * - 复用 60 秒缓存（支持 fresh=true 手动刷新）；
+ * - 严格只执行 `gh --version`、`gh auth status` 与只读 `git remote -v`，绝不接触或输出任何 token。
+ */
+export async function probeDevGhStatus(deps = {}, { fresh = false } = {}) {
+  const base = await getGhStatusCached(deps, { fresh });
+  const repoRoot = (deps && (deps.repoRoot || deps.workspaceRoot)) || '';
+  const gitSummary = repoRoot
+    ? await probeGitRemotesAsync(repoRoot, deps).catch(() => ({ fork: 'unknown', devRemote: 'unknown' }))
+    : { fork: 'unknown', devRemote: 'unknown' };
+  return {
+    installed: Boolean(base && base.installed),
+    authenticated: Boolean(base && base.authenticated),
+    version: (base && base.version) || null,
+    account: (base && base.account) || null,
+    protocol: (base && base.protocol) || 'https',
+    fork: gitSummary.fork,
+    devRemote: gitSummary.devRemote,
+    ghPath: (base && base.ghPath) || null,
+    cached: Boolean(base && base.cached),
+  };
 }
 
 // ── 诊断包收集器（强制脱敏） ────────────────────────────────────────────────

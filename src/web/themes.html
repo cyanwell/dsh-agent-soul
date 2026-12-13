@@ -342,11 +342,11 @@
     padding: 16px 18px 18px;
     border-radius: var(--radius-lg);
     background:
-      radial-gradient(520px 220px at 8% 0%, rgba(73, 230, 255, 0.12), transparent 68%),
-      radial-gradient(460px 220px at 94% 100%, rgba(154, 133, 255, 0.10), transparent 68%),
+      radial-gradient(520px 220px at 8% 0%, color-mix(in srgb, var(--accent-ice, #76A9FA) 12%, transparent), transparent 68%),
+      radial-gradient(460px 220px at 94% 100%, color-mix(in srgb, var(--accent-violet, #A78BFA) 10%, transparent), transparent 68%),
       var(--bg-surface-strong);
     border: 1px solid var(--border-glow);
-    box-shadow: var(--shadow-elevated);
+    box-shadow: var(--inner-specular-top, inset 0 1px 0 rgba(232, 242, 255, 0.16)), var(--shadow-elevated);
     overflow: hidden;
   }
   .p3r-showcase:focus-within {
@@ -389,22 +389,37 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 3px;
+    padding: 3px 5px;
     border-radius: var(--radius-pill);
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
   }
   .p3r-style-btn {
+    position: relative;
     border: 0;
     background: transparent;
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 550;
-    padding: 5px 12px;
+    padding: 5px 12px 6px;
     border-radius: var(--radius-pill);
     cursor: pointer;
     white-space: nowrap;
-    transition: background 160ms var(--ease-out), color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
+    transition: background 160ms var(--ease-out), color 160ms var(--ease-out);
+  }
+  .p3r-style-btn::after {
+    content: '';
+    position: absolute;
+    left: 20%;
+    right: 20%;
+    bottom: 1px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--accent-gradient);
+    box-shadow: var(--nav-blade-glow);
+    opacity: 0;
+    transform: scaleX(0.3);
+    transition: transform 220ms var(--ease-spring), opacity 160ms var(--ease-out);
   }
   .p3r-style-btn:hover {
     color: var(--text-primary);
@@ -412,15 +427,20 @@
   }
   .p3r-style-btn.active {
     color: var(--text-primary);
-    background: linear-gradient(135deg, rgba(73, 230, 255, 0.24), rgba(154, 133, 255, 0.24));
-    box-shadow: inset 0 0 0 1px var(--border-glow);
+    font-weight: 600;
+    background: var(--nav-mist-bg, color-mix(in srgb, var(--accent-ice) 14%, transparent));
+    box-shadow: none;
+  }
+  .p3r-style-btn.active::after {
+    opacity: 1;
+    transform: scaleX(1);
   }
   [data-color-scheme="light"] .p3r-style-btn.active,
   [data-theme="paper"] .p3r-style-btn.active,
   [data-theme="light"] .p3r-style-btn.active {
-    background: #FFFFFF;
+    background: var(--nav-mist-bg, color-mix(in srgb, var(--accent-ice) 9%, transparent));
     color: var(--accent-ice);
-    box-shadow: 0 2px 8px rgba(22, 32, 51, 0.10), inset 0 0 0 1px rgba(37, 99, 235, 0.28);
+    box-shadow: none;
   }
 
   .p3r-golden-split {
@@ -576,14 +596,15 @@
     justify-content: center;
     transition: background-color 240ms var(--ease-out), border-color 220ms var(--ease-out);
   }
-  .p3r-live-viewport::after {
+  /* 仅在切角模式显式开启时展示右上角切角徽记，圆角液璃主题下绝不残留切角装饰 */
+  [data-surface-style="chamfer"] .p3r-live-viewport::after {
     content: '';
     position: absolute;
     top: 0;
     right: 0;
     width: 28px;
     height: 28px;
-    background: linear-gradient(225deg, var(--p3r-accent, #49E6FF) 0%, var(--p3r-accent, #49E6FF) 42%, transparent 45%);
+    background: linear-gradient(225deg, var(--p3r-accent, var(--accent-ice)) 0%, var(--p3r-accent, var(--accent-ice)) 42%, transparent 45%);
     opacity: 0.85;
     pointer-events: none;
     z-index: 4;
@@ -653,11 +674,9 @@
     font-family: var(--font-mono);
     font-size: 11px;
     font-weight: 600;
-    background: rgba(6, 10, 22, 0.72);
+    background: rgba(6, 10, 22, 0.86);
     color: #F4F8FF;
     border: 1px solid rgba(255, 255, 255, 0.18);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
   }
   .p3r-live-overlay-bot {
     position: absolute;
@@ -802,8 +821,6 @@
     font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
   }
 
   .tc-mini-right-tags {
@@ -817,8 +834,6 @@
     font-size: 11px;
     padding: 2px 7px;
     border-radius: 999px;
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
   }
 
   .tc-mini-ui {
@@ -828,8 +843,6 @@
     flex-direction: column;
     gap: 7px;
     padding: 9px 10px;
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
   }
 
   .tc-mini-ui.craft-chamfer {
@@ -1090,7 +1103,7 @@
 
   .tc-craft-grid {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 6px;
   }
 
@@ -1124,6 +1137,7 @@
   .tc-craft-glyph.g-chamfer { border-radius: 0; clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px); }
   .tc-craft-glyph.g-paper { border-style: dashed; }
   .tc-craft-glyph.g-bookmark { border-left-width: 4px; border-top-left-radius: 1px; border-bottom-left-radius: 1px; }
+  .tc-craft-glyph.g-solid { background: color-mix(in srgb, currentColor 24%, transparent); }
 
   .tc-range { width: 100%; accent-color: var(--accent-ice); cursor: pointer; }
 
@@ -1642,11 +1656,11 @@ const PRESET_ACCENTS = [
 
 const MAIN_TABS = new Set(['gallery', 'store', 'studio', 'iopr']);
 
-// P3R 九姐妹官方序列表（与桌面端 100% 同序同色同构）
+// P3R 九姐妹官方序列表（与桌面端 100% 同序同色同构，旗舰模型正式名对齐）
 const P3R_ROSTER_SPECS = Object.freeze([
   { id: 'p3r-gemini',   cast: 'gemini',   num: '01', name: '哈基米',   en: 'GEMINI',   arcana: 'ARCANA XVII · THE STAR',      accent: '#FF6BB5', negBg: '#27126B', scheme: 'dark' },
   { id: 'p3r-deepseek', cast: 'deepseek', num: '02', name: '鲸禾',     en: 'DEEPSEEK', arcana: 'ARCANA IX · THE HERMIT',      accent: '#38DCFF', negBg: '#0A3EB8', scheme: 'dark' },
-  { id: 'p3r-gpt',      cast: 'gpt',      num: '03', name: '白龙前辈', en: 'GPT',      arcana: 'ARCANA XI · JUSTICE',         accent: '#384AD4', negBg: '#C2D1ED', scheme: 'light' },
+  { id: 'p3r-gpt',      cast: 'gpt',      num: '03', name: '白龙前辈', en: 'CHATGPT',  arcana: 'ARCANA XI · JUSTICE',         accent: '#384AD4', negBg: '#C2D1ED', scheme: 'light' },
   { id: 'p3r-claude',   cast: 'claude',   num: '04', name: '小C',      en: 'CLAUDE',   arcana: 'ARCANA I · THE MAGICIAN',     accent: '#FF9B42', negBg: '#D94D17', scheme: 'dark' },
   { id: 'p3r-kimi',     cast: 'kimi',     num: '05', name: '月之暗面', en: 'KIMI',     arcana: 'ARCANA XVIII · THE MOON',     accent: '#A8C4FF', negBg: '#17192B', scheme: 'dark' },
   { id: 'p3r-qwen',     cast: 'qwen',     num: '06', name: '千问',     en: 'QWEN',     arcana: 'ARCANA II · THE PRIESTESS',   accent: '#2B45C7', negBg: '#E5EAFB', scheme: 'light' },
@@ -1859,8 +1873,8 @@ function buildMiniStageHtml(t, isAct, isPrev, overrideAccent = null, overrideCra
 
   const bgVoid = ps.void || (isLight ? '#F3EFE6' : '#070A12');
   const bgCanvas = ps.canvas || (isLight ? '#FAF7F0' : '#0B101D');
-  const bgCard = ps.surface || (isLight ? 'rgba(255,253,248,0.92)' : 'rgba(15,22,38,0.78)');
-  const bgElev = ps.elevated || (isLight ? 'rgba(246,241,232,0.96)' : 'rgba(24,34,58,0.85)');
+  const bgCard = ps.surface || (isLight ? 'rgba(255,253,248,0.94)' : 'rgba(15,22,38,0.86)');
+  const bgElev = ps.elevated || (isLight ? 'rgba(246,241,232,0.96)' : 'rgba(24,34,58,0.88)');
   const txt1 = pt.primary || (isLight ? '#131C2E' : '#EEF3FF');
   const txt2 = pt.secondary || (isLight ? '#3B4960' : '#A6B4D0');
   const acc1 = overrideAccent || pa.primary || (isLight ? '#1D4ED8' : '#76A9FA');
@@ -1882,7 +1896,7 @@ function buildMiniStageHtml(t, isAct, isPrev, overrideAccent = null, overrideCra
   const code = (t.meta && t.meta.codeNum) || '—';
   const craftShort = (SURFACE_META[craft] && SURFACE_META[craft].short) || craft;
 
-  const badgeBg = isLight ? 'rgba(255,253,248,0.86)' : 'rgba(7,10,18,0.68)';
+  const badgeBg = isLight ? 'rgba(255,253,248,0.94)' : 'rgba(7,10,18,0.86)';
   const uiBorderLeft = craft === 'bookmark' ? `border-left:3.5px solid ${acc1};` : '';
   const layerCols = [
     overrideAccent || pl.echo || acc1,
@@ -2605,6 +2619,10 @@ async function submitThemePr(dryRun) {
       ${prUrl ? `<div style="margin-top:8px"><a class="as-btn as-btn-sm as-btn-primary" href="${escapeHtml(prUrl)}" target="_blank" rel="noopener">打开 GitHub PR 页面 ↗</a></div>` : ''}
     `;
     toast(dryRun ? '门禁预检通过' : '主题 PR 流程完成', 'ok');
+  } catch (err) {
+    const msg = (err && err.message) || String(err || '网络请求异常');
+    box.innerHTML = `<strong style="color:var(--status-bad)">✗ 请求异常：</strong><div style="margin-top:4px;color:var(--text-secondary)">${escapeHtml(msg)}</div>`;
+    toast('主题 PR 请求失败：' + msg, 'bad');
   } finally {
     btn.disabled = false;
   }
@@ -2621,6 +2639,29 @@ function renderPreviewDock() {
   const ovCount = Object.keys(act.overrides || {}).length;
   $('dockTitle').textContent = `正在全站实时试穿「${(act.theme.meta && act.theme.meta.name) || act.activeThemeId}」${ovCount ? ` · 含 ${ovCount} 项五维微调` : ''}`;
   $('dockSub').innerHTML = `仅当前窗口热预览，尚未写入持久化配置 · 按 <span class="tc-dock-kbd">Esc</span> 无损还原为「${escapeHtml((themeEngine.findTheme(act.savedState.activeThemeId).meta || {}).name || act.savedState.activeThemeId)}」`;
+}
+
+async function applyThemeWithFeedback(id, overrides = {}, okLabel = '') {
+  const res = await themeEngine.applyTheme(id, overrides, { persist: true });
+  if (res && res.conflict) {
+    toast(res.remoteError || '主题版本冲突（409），正在同步最新状态…', 'warn', 3200);
+    await themeEngine.refresh();
+    renderAll();
+    return res;
+  }
+  if (!res || res.ok === false) {
+    toast((res && res.remoteError) || '该主题未通过审核门禁，已拒绝应用', 'bad', 3400);
+    renderAll();
+    return res;
+  }
+  const target = themeEngine.findTheme(id);
+  const disp = okLabel || `「${(target && target.meta && target.meta.name) || id}」`;
+  toast(
+    res.persisted ? `已应用并双端同步${disp}` : `已在本地应用${disp}`,
+    res.persisted ? 'ok' : 'warn',
+    2600
+  );
+  return res;
 }
 
 function renderAll() {
@@ -2718,14 +2759,7 @@ $('p3rDualShowcase').addEventListener('click', async (e) => {
       toast(`正在试穿「${(target.meta && target.meta.name) || id}」(${UI.p3rStyle === 'portrait' ? '2:3 负空间立绘' : '16:9 总攻击风'})，按 Esc 还原`, 'info', 2400);
     }
   } else if (action === 'apply') {
-    const res = await themeEngine.applyTheme(id, ov, { persist: true });
-    toast(
-      res.persisted
-        ? `已应用并双端同步「${(target.meta && target.meta.name) || id}」(${ov.p3rWallpaperSlug})`
-        : `已在本地应用「${(target.meta && target.meta.name) || id}」`,
-      res.persisted ? 'ok' : 'warn',
-      2600
-    );
+    await applyThemeWithFeedback(id, ov, `「${(target.meta && target.meta.name) || id}」(${ov.p3rWallpaperSlug})`);
   } else if (action === 'remix') {
     UI.remixBaseId = id;
     UI.remixDraft = { ...ov };
@@ -2887,7 +2921,11 @@ $('storeGrid').addEventListener('click', async (e) => {
         await loadStore(false);
       } else {
         toast((res && res.error) || '安装失败', 'bad', 3600);
+        ins.textContent = '一键安装';
       }
+    } catch (err) {
+      toast('安装请求异常：' + ((err && err.message) || err), 'bad', 3600);
+      ins.textContent = '一键安装';
     } finally {
       ins.disabled = false;
     }
@@ -2896,8 +2934,7 @@ $('storeGrid').addEventListener('click', async (e) => {
   const app = e.target.closest('button[data-store-apply]');
   if (app) {
     const id = app.dataset.storeApply;
-    const res = await themeEngine.applyTheme(id, {}, { persist: true });
-    toast(res.persisted ? `已应用并同步主题「${id}」` : `已在本地应用「${id}」`, res.persisted ? 'ok' : 'warn');
+    await applyThemeWithFeedback(id, {}, `主题「${id}」`);
     return;
   }
   const uni = e.target.closest('button[data-store-uninstall]');
@@ -2905,14 +2942,19 @@ $('storeGrid').addEventListener('click', async (e) => {
     const id = uni.dataset.storeUninstall;
     if (!window.confirm(`确定卸载社区主题「${id}」吗？`)) return;
     uni.disabled = true;
-    const res = await apiPost('/api/themes/store/uninstall', { id }, { timeoutMs: 12000 });
-    if (res && res.ok !== false) {
-      toast(`已卸载主题「${id}」`, 'ok');
-      await themeEngine.refresh();
-      renderAll();
-      await loadStore(false);
-    } else {
-      toast((res && res.error) || '卸载失败', 'bad');
+    try {
+      const res = await apiPost('/api/themes/store/uninstall', { id }, { timeoutMs: 12000 });
+      if (res && res.ok !== false) {
+        toast(`已卸载主题「${id}」`, 'ok');
+        await themeEngine.refresh();
+        renderAll();
+        await loadStore(false);
+      } else {
+        toast((res && res.error) || '卸载失败', 'bad');
+        uni.disabled = false;
+      }
+    } catch (err) {
+      toast('卸载请求异常：' + ((err && err.message) || err), 'bad');
       uni.disabled = false;
     }
   }
@@ -2954,8 +2996,7 @@ $('btnResetRemix').addEventListener('click', () => {
 });
 $('btnApplyRemix').addEventListener('click', async () => {
   const baseId = UI.remixBaseId || themeEngine.getActive().activeThemeId;
-  const res = await themeEngine.applyTheme(baseId, UI.remixDraft, { persist: true });
-  toast(res.persisted ? '主题与五维微调已永久落盘并同步双端' : '已在本地应用五维微调', res.persisted ? 'ok' : 'warn', 2400);
+  await applyThemeWithFeedback(baseId, UI.remixDraft, '主题与五维微调');
 });
 $('btnSaveAsCustom').addEventListener('click', async () => {
   const name = $('inpCustomName').value.trim();
@@ -2986,11 +3027,19 @@ $('importDropzone').addEventListener('drop', (e) => {
   e.preventDefault();
   $('importDropzone').classList.remove('over');
   const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (file) file.text().then((txt) => { $('importJsonText').value = txt; inspectImportText(txt); });
+  if (file) {
+    file.text()
+      .then((txt) => { $('importJsonText').value = txt; inspectImportText(txt); })
+      .catch((err) => toast('读取主题文件失败：' + ((err && err.message) || err), 'bad'));
+  }
 });
 $('importFileInput').addEventListener('change', (e) => {
   const file = e.target.files && e.target.files[0];
-  if (file) file.text().then((txt) => { $('importJsonText').value = txt; inspectImportText(txt); });
+  if (file) {
+    file.text()
+      .then((txt) => { $('importJsonText').value = txt; inspectImportText(txt); })
+      .catch((err) => toast('读取主题文件失败：' + ((err && err.message) || err), 'bad'));
+  }
   e.target.value = '';
 });
 $('importJsonText').addEventListener('input', (e) => inspectImportText(e.target.value));
@@ -3044,8 +3093,7 @@ $('btnDockRemix').addEventListener('click', () => {
 });
 $('btnDockApply').addEventListener('click', async () => {
   const cur = themeEngine.getActive();
-  const res = await themeEngine.applyTheme(cur.activeThemeId, cur.overrides, { persist: true });
-  toast(res.persisted ? `已正式应用并同步「${cur.theme.meta.name}」` : `已在本地应用「${cur.theme.meta.name}」`, res.persisted ? 'ok' : 'warn', 2400);
+  await applyThemeWithFeedback(cur.activeThemeId, cur.overrides, `「${(cur.theme && cur.theme.meta && cur.theme.meta.name) || cur.activeThemeId}」`);
 });
 
 window.addEventListener('as-theme-change', () => renderAll());

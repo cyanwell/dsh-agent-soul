@@ -525,20 +525,43 @@ export function createUpdateChecker(opts = {}) {
     return String(value || '').trim().toLowerCase() === 'preview' ? 'preview' : 'stable';
   }
 
+  function resolveChannel(explicitChannel) {
+    const raw = explicitChannel !== undefined && explicitChannel !== null && String(explicitChannel).trim() !== ''
+      ? explicitChannel
+      : (typeof opts.getUpdateChannel === 'function' ? opts.getUpdateChannel() : undefined);
+    const fallback = raw !== undefined && raw !== null && String(raw).trim() !== ''
+      ? raw
+      : (opts.updateChannel || process.env.AGENT_SOUL_UPDATE_CHANNEL || 'stable');
+    return normalizeUpdateChannel(fallback);
+  }
+
   function getReleaseUrl(channel) {
     let url;
-    if (opts.releaseUrl) url = String(opts.releaseUrl);
+    let isExplicitUrl = false;
+    if (opts.releaseUrl) {
+      url = String(opts.releaseUrl);
+      isExplicitUrl = true;
+    }
     if (process.env.AGENT_SOUL_UPDATE_URL && process.env.AGENT_SOUL_UPDATE_URL.trim()) {
       url = process.env.AGENT_SOUL_UPDATE_URL.trim();
+      isExplicitUrl = true;
     }
     if (!url) url = DEFAULT_UPDATE_RELEASE_URL;
-    if (channel === 'preview' && /\/releases\/latest(?:\?.*)?$/i.test(url)) {
+    // 官方默认端点对 stable 与 preview 统一拉 releases 列表过滤，彻底避免单条 /releases/latest 误判漏版本；
+    // 自定义测试 URL 仅在 preview 轨改写，stable 轨若单条未命中会在 checkUpdate 中自动回退拉列表。
+    if ((!isExplicitUrl || channel === 'preview') && /\/releases\/latest(?:\?.*)?$/i.test(url)) {
       return url.replace(/\/releases\/latest(?:\?.*)?$/i, '/releases?per_page=100');
     }
     return url;
   }
 
-  function releaseMatchesChannel(release, channel) {
+  function isStableFormalRelease(release) {
+    if (!release || release.draft === true) return false;
+    if (release.prerelease === true) return false;
+    return release.prerelease === false || typeof release.prerelease !== 'boolean';
+  }
+
+  function releaseMatchesChannel(release, channel, { strictTarget = true } = {}) {
     if (!release || release.draft === true) return false;
     const target = String(release.target_commitish || '').trim().toLowerCase();
     if (opts.allowLocalhostForTest && channel === 'stable'
@@ -546,22 +569,44 @@ export function createUpdateChecker(opts = {}) {
     if (channel === 'preview') {
       return release.prerelease === true && target === 'v4main';
     }
-    return release.prerelease === false && target === 'asstable';
+    if (!isStableFormalRelease(release)) return false;
+    if (strictTarget) return target === 'asstable' || (!target && release.prerelease === false);
+    return true;
   }
 
-  function selectChannelRelease(payload, channel, releaseUrl) {
+  function sortReleasesBySemverDesc(list) {
+    return list.slice().sort((a, b) => compareSemver(
+      stripVersionPrefix(b.tag_name || b.name || ''),
+      stripVersionPrefix(a.tag_name || a.name || ''),
+    ));
+  }
+
+  function selectChannelRelease(payload, channel, releaseUrl, { allowFallbackTarget = true } = {}) {
     const isOfficialStableLatest = channel === 'stable'
       && /\/repos\/cyanwell\/dsh-agent-soul\/releases\/latest(?:\?.*)?$/i.test(releaseUrl);
-    const matches = (release) => releaseMatchesChannel(release, channel)
+    const strictMatches = (release) => releaseMatchesChannel(release, channel, { strictTarget: true })
       || (isOfficialStableLatest && release && release.draft !== true
         && typeof release.prerelease !== 'boolean' && !String(release.target_commitish || '').trim());
-    if (!Array.isArray(payload)) return matches(payload) ? payload : null;
-    return payload
-      .filter(matches)
-      .sort((a, b) => compareSemver(
-        stripVersionPrefix(b.tag_name || b.name || ''),
-        stripVersionPrefix(a.tag_name || a.name || ''),
-      ))[0] || null;
+    if (!Array.isArray(payload)) {
+      if (strictMatches(payload)) return payload;
+      if (allowFallbackTarget && channel === 'stable' && isStableFormalRelease(payload)) {
+        return payload;
+      }
+      return null;
+    }
+    // stable 轨优先匹配 target_commitish === 'ASstable' 的正式版；若列表中无 ASstable 命中，
+    // 回退匹配 draft===false && prerelease===false 的最高 SemVer 正式版，不因单条或分支标签漏版本。
+    const strictHits = payload.filter(strictMatches);
+    if (strictHits.length > 0) {
+      return sortReleasesBySemverDesc(strictHits)[0] || null;
+    }
+    if (allowFallbackTarget && channel === 'stable') {
+      const formalHits = payload.filter((release) => releaseMatchesChannel(release, 'stable', { strictTarget: false }));
+      if (formalHits.length > 0) {
+        return sortReleasesBySemverDesc(formalHits)[0] || null;
+      }
+    }
+    return null;
   }
 
   function getCurrentVersion() {
@@ -626,8 +671,8 @@ export function createUpdateChecker(opts = {}) {
     };
   }
 
-  async function checkUpdate({ force = false, updateChannel = opts.updateChannel || process.env.AGENT_SOUL_UPDATE_CHANNEL || 'stable' } = {}) {
-    const channel = normalizeUpdateChannel(updateChannel);
+  async function checkUpdate({ force = false, updateChannel, channel: channelAlias } = {}) {
+    const channel = resolveChannel(updateChannel ?? channelAlias);
     const cached = checkCache.get(channel);
     const now = Date.now();
     if (!force && cached && (now - cached.at) < cacheTtlMs) {
@@ -683,7 +728,21 @@ export function createUpdateChecker(opts = {}) {
         }
 
         const responseData = await res.json();
-        const releaseData = selectChannelRelease(responseData, channel, releaseUrl);
+        let releaseData = selectChannelRelease(responseData, channel, releaseUrl, { allowFallbackTarget: false });
+        // 当 stable 轨请求的是单条 /releases/latest 且未严格命中 ASstable 时，自动回退拉取 /releases?per_page=100 列表过滤
+        if (!releaseData && channel === 'stable' && !Array.isArray(responseData) && /\/releases\/latest(?:\?.*)?$/i.test(releaseUrl)) {
+          try {
+            const listUrl = releaseUrl.replace(/\/releases\/latest(?:\?.*)?$/i, '/releases?per_page=100');
+            const listRes = await fetchImpl(listUrl, { method: 'GET', headers: { Accept: headers.Accept, 'User-Agent': headers['User-Agent'] }, signal: controller.signal });
+            if (listRes && listRes.ok) {
+              const listData = await listRes.json();
+              releaseData = selectChannelRelease(listData, channel, listUrl, { allowFallbackTarget: true });
+            }
+          } catch { /* fallback below */ }
+        }
+        if (!releaseData) {
+          releaseData = selectChannelRelease(responseData, channel, releaseUrl, { allowFallbackTarget: true });
+        }
         const etag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('etag') : null;
         checkCache.set(channel, { at: Date.now(), etag: etag || (cached && cached.etag) || null, releaseData });
         if (!releaseData) {
@@ -720,7 +779,7 @@ export function createUpdateChecker(opts = {}) {
     return Object.assign({ ok: downloadState.state !== 'error' }, downloadState);
   }
 
-  async function startDownload({ version, assetKind = 'auto' } = {}) {
+  async function startDownload({ version, assetKind = 'auto', updateChannel, channel: channelAlias } = {}) {
     if (downloadState.state === 'downloading' || downloadState.state === 'verifying') {
       return { httpStatus: 200, body: getDownloadStatus() };
     }
@@ -733,7 +792,8 @@ export function createUpdateChecker(opts = {}) {
       };
     }
 
-    const channel = normalizeUpdateChannel(opts.updateChannel || process.env.AGENT_SOUL_UPDATE_CHANNEL || 'stable');
+    const channel = resolveChannel(updateChannel ?? channelAlias);
+    downloadState.updateChannel = channel;
     const cachedForChannel = checkCache.get(channel);
     let checkRes = cachedForChannel && cachedForChannel.releaseData
       ? { ...buildCheckResponse(cachedForChannel.releaseData, { fromCache: true, ok: true }), updateChannel: channel }
@@ -782,6 +842,7 @@ export function createUpdateChecker(opts = {}) {
 
     downloadState = {
       state: 'downloading',
+      updateChannel: channel,
       version: targetVersion,
       assetName: safeAssetName,
       downloadedBytes: 0,

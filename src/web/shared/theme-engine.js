@@ -192,6 +192,25 @@ export function rgbaStr(color, alpha) {
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${Number(a.toFixed(3))})`;
 }
 
+function parseColorAlpha(input) {
+  if (typeof input !== 'string') return 1;
+  const s = input.trim();
+  const rgba = s.match(/^rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)$/i);
+  if (rgba) return clamp(Number(rgba[1]), 0, 1);
+  const hex8 = s.match(/^#[0-9a-f]{6}([0-9a-f]{2})$/i);
+  if (hex8) return clamp(parseInt(hex8[1], 16) / 255, 0, 1);
+  return 1;
+}
+
+function ensureMinSurfaceAlpha(color, minAlpha, fallbackRgb) {
+  const rgb = parseColorToRgb(color) || fallbackRgb;
+  const curA = parseColorAlpha(color);
+  if (curA >= minAlpha) {
+    return typeof color === 'string' && color.trim() ? color.trim() : rgbaStr(rgb, curA);
+  }
+  return rgbaStr(rgb, minAlpha);
+}
+
 export function mixRgb(rgbA, rgbB, t) {
   const a = parseColorToRgb(rgbA) || [118, 169, 250];
   const b = parseColorToRgb(rgbB) || [167, 139, 250];
@@ -1162,10 +1181,16 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
 
   const voidColor = ps.void || ps.bgVoid || (isLight ? '#F3EFE6' : '#070A12');
   const canvasColor = ps.canvas || ps.bgCanvas || (isLight ? '#FAF7F0' : '#0B101D');
-  const surfaceColor = ps.card || ps.surface || ps.bgSurface || (isLight ? 'rgba(255,253,248,0.88)' : 'rgba(15,22,38,0.72)');
-  const surfaceStrong = ps.cardStrong || ps.surfaceStrong || ps.bgSurfaceStrong || (isLight ? 'rgba(255,253,248,0.96)' : 'rgba(18,26,46,0.88)');
-  const elevatedColor = ps.elevated || ps.bgElevated || (isLight ? 'rgba(246,241,232,0.96)' : 'rgba(24,34,58,0.82)');
-  const inputColor = ps.input || ps.bgInput || (isLight ? 'rgba(255,255,255,0.96)' : 'rgba(10,15,28,0.78)');
+  const rawSurfaceColor = ps.card || ps.surface || ps.bgSurface || (isLight ? 'rgba(255,253,248,0.93)' : 'rgba(15,22,38,0.84)');
+  const rawSurfaceStrong = ps.cardStrong || ps.surfaceStrong || ps.bgSurfaceStrong || (isLight ? 'rgba(255,253,248,0.97)' : 'rgba(18,26,46,0.92)');
+  const rawElevatedColor = ps.elevated || ps.bgElevated || (isLight ? 'rgba(246,241,232,0.96)' : 'rgba(24,34,58,0.88)');
+  const rawInputColor = ps.input || ps.bgInput || (isLight ? 'rgba(255,255,255,0.96)' : 'rgba(10,15,28,0.84)');
+  const fallbackSurfRgb = isLight ? [255, 253, 248] : [15, 22, 38];
+  const surfaceColor = ensureMinSurfaceAlpha(rawSurfaceColor, isLight ? 0.92 : 0.82, fallbackSurfRgb);
+  const surfaceStrong = ensureMinSurfaceAlpha(rawSurfaceStrong, isLight ? 0.95 : 0.90, fallbackSurfRgb);
+  const surfaceInner = ensureMinSurfaceAlpha(rawSurfaceColor, isLight ? 0.94 : 0.86, fallbackSurfRgb);
+  const elevatedColor = ensureMinSurfaceAlpha(rawElevatedColor, isLight ? 0.94 : 0.86, fallbackSurfRgb);
+  const inputColor = ensureMinSurfaceAlpha(rawInputColor, isLight ? 0.94 : 0.82, fallbackSurfRgb);
   const hoverColor = ov.accentColor ? rgbaStr(accentPrimaryRgb, isLight ? 0.08 : 0.11) : (ps.hover || rgbaStr(accentPrimaryRgb, isLight ? 0.08 : 0.10));
   const activeColor = ov.accentColor ? rgbaStr(accentPrimaryRgb, isLight ? 0.15 : 0.18) : (ps.active || rgbaStr(accentPrimaryRgb, isLight ? 0.14 : 0.17));
 
@@ -1177,6 +1202,15 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
   const borderDefault = pb.default || (isLight ? 'rgba(22,32,51,0.18)' : 'rgba(148,179,255,0.18)');
   const borderGlow = ov.accentColor ? rgbaStr(accentPrimaryRgb, isLight ? 0.40 : 0.38) : (pb.glow || rgbaStr(accentPrimaryRgb, 0.34));
   const borderViolet = pb.violet || rgbaStr(accentSecondaryRgb, 0.34);
+
+  const innerHairline = isLight
+    ? rgbaStr(parseColorToRgb(borderDefault) || [22, 32, 51], 0.14)
+    : rgbaStr(mixRgb(accentPrimaryRgb, [255, 255, 255], 0.55), 0.16);
+  const innerSpecularTop = isLight
+    ? 'inset 0 1px 0 rgba(255, 255, 255, 0.96)'
+    : `inset 0 1px 0 ${rgbaStr(mixRgb(accentPrimaryRgb, [255, 255, 255], 0.72), 0.22)}`;
+  const navMistBg = rgbaStr(accentPrimaryRgb, isLight ? 0.095 : 0.145);
+  const navBladeGlow = `0 0 12px ${rgbaStr(accentPrimaryRgb, isLight ? 0.36 : 0.58)}`;
 
   const okCol = psem.ok || (isLight ? '#0B876F' : '#3DD9B3');
   const warnCol = psem.warn || (isLight ? '#B46906' : '#F5B841');
@@ -1303,10 +1337,15 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
     `--bg-canvas: ${canvasColor};`,
     `--bg-surface: ${surfaceColor};`,
     `--bg-surface-strong: ${surfaceStrong};`,
+    `--bg-surface-inner: ${surfaceInner};`,
     `--bg-elevated: ${elevatedColor};`,
     `--bg-input: ${inputColor};`,
     `--bg-hover: ${hoverColor};`,
     `--bg-active: ${activeColor};`,
+    `--inner-hairline: ${innerHairline};`,
+    `--inner-specular-top: ${innerSpecularTop};`,
+    `--nav-mist-bg: ${navMistBg};`,
+    `--nav-blade-glow: ${navBladeGlow};`,
 
     `--border-subtle: ${borderSubtle};`,
     `--border-default: ${borderDefault};`,
@@ -1742,6 +1781,47 @@ export function createThemeEngine() {
   let _draggingRange = false;
   let _draggingResetTimer = null;
   let _syncSmoothTimer = null;
+  let _prismSweepTimer = null;
+
+  function shouldSuppressMotion(motionMode) {
+    const mode = String(motionMode || (typeof document !== 'undefined' && document.documentElement && document.documentElement.getAttribute('data-motion')) || 'normal').toLowerCase();
+    if (mode === 'reduced' || mode === 'zen' || mode === 'off') return true;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return true;
+      } catch {}
+    }
+    if (typeof navigator !== 'undefined' && navigator.connection && navigator.connection.saveData === true) {
+      return true;
+    }
+    return false;
+  }
+
+  function triggerPrismSweep(motionMode) {
+    if (typeof document === 'undefined' || !document.body) return;
+    // 在 reduced-motion / zen / off / 低功耗省流模式下严格零动画、零 DOM 写入、零重绘
+    if (shouldSuppressMotion(motionMode)) return;
+    let overlay = document.getElementById('as-prism-sweep-overlay');
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'as-prism-sweep-overlay';
+      overlay.className = 'as-prism-sweep';
+      overlay.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(overlay);
+    }
+    if (_prismSweepTimer) {
+      clearTimeout(_prismSweepTimer);
+      _prismSweepTimer = null;
+    }
+    overlay.classList.remove('sweeping');
+    // 同步单帧重置，确保 0ms 瞬启触发棱镜虹光斜扫
+    void overlay.offsetWidth;
+    overlay.classList.add('sweeping');
+    _prismSweepTimer = setTimeout(() => {
+      overlay.classList.remove('sweeping');
+      _prismSweepTimer = null;
+    }, 460);
+  }
 
   function overridesEqual(a, b) {
     const oa = sanitizeOverrides(a || {});
@@ -1772,6 +1852,7 @@ export function createThemeEngine() {
 
   function applySmoothSyncTransition() {
     if (typeof document === 'undefined' || !document.documentElement) return;
+    if (shouldSuppressMotion()) return;
     const root = document.documentElement;
     if (!document.getElementById('as-theme-sync-transition')) {
       const stEl = document.createElement('style');
@@ -1850,7 +1931,8 @@ export function createThemeEngine() {
     );
   }
 
-  function renderToDom(themeId, overrides, { persistCache = false, isPrev = false } = {}) {
+  function renderToDom(themeId, overrides, { persistCache = false, isPrev = false, sweep = false } = {}) {
+    const prevThemeId = currentState && currentState.activeThemeId ? currentState.activeThemeId : '';
     const theme = findTheme(themeId);
     const compiled = compileThemeCss(theme, overrides, {
       assetDigest: _lastKnownAssetDigest,
@@ -1865,6 +1947,9 @@ export function createThemeEngine() {
       iridescent: compiled.iridescent,
       backdropFit: compiled.backdropFit,
     });
+    if (sweep && prevThemeId && prevThemeId !== compiled.theme.id) {
+      triggerPrismSweep(compiled.motionMode);
+    }
     probeBackdropPortraitAndEdgeColor(
       compiled.assetUrl,
       compiled.negativeSpaceFill && compiled.negativeSpaceFill !== 'transparent'
@@ -2204,7 +2289,7 @@ export function createThemeEngine() {
     previewing = false;
     const target = findTheme(id);
     const cleanOv = sanitizeOverrides(overrides);
-    const compiled = renderToDom(target.id, cleanOv, { persistCache: !persist, isPrev: false });
+    const compiled = renderToDom(target.id, cleanOv, { persistCache: !persist, isPrev: false, sweep: true });
 
     let remoteResult = { ok: true, localOnly: !persist };
     if (persist) {
@@ -2333,7 +2418,7 @@ export function createThemeEngine() {
     previewing = true;
     const target = findTheme(id);
     const cleanOv = sanitizeOverrides(overrides);
-    renderToDom(target.id, cleanOv, { persistCache: false, isPrev: true });
+    renderToDom(target.id, cleanOv, { persistCache: false, isPrev: true, sweep: true });
     return getActive();
   }
 

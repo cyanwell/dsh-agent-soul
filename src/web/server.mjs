@@ -52,7 +52,7 @@ import { shouldRedirectToSetup } from './setup.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
 import { isThemesPath, handleThemesApi } from './themes.mjs';
 import { isThemeStorePath, handleThemeStoreApi } from './theme-store-http.mjs';
-import { isGithubCollabPath, handleGithubCollabApi } from './github-collab-http.mjs';
+import { isGithubCollabPath, handleGithubCollabApi, probeDevGhStatus } from './github-collab-http.mjs';
 import { handleToolOutputsHttp, normalizeFramesForUi } from './tool-outputs-http.mjs';
 import { getHarnessesOverview } from '../adapters/harnesses.mjs';
 import { generateOnboardingPrompt } from '../adapters/onboarding-prompts.mjs';
@@ -303,7 +303,7 @@ export function parseImages(raw) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       return { ok: false, error: tag + '格式无效（必须是对象）' };
     }
-    let mt = String(item.mediaType || item.media_type || '').trim().toLowerCase();
+    let mt = String(item.mediaType || item.media_type || item.mimeType || '').trim().toLowerCase();
     let data = String(item.data || '').trim();
     if (!data) return { ok: false, error: tag + '缺少 base64 data' };
     if (data.startsWith('data:')) {
@@ -599,7 +599,7 @@ const CFG_RESTART_WHY = {
 };
 
 /** 支持原地热生效的配置组（GET /api/config 据此标注 restart: false，POST /api/config 落盘后同步热更新内存 config / llm）。 */
-const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'organs', 'huanqi', 'harness', 'hmm', 'autonomy']);
+const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'organs', 'huanqi', 'harness', 'hmm', 'autonomy', 'update']);
 
 /**
  * 字段表 —— 参数页和设置页都由它渲染。
@@ -834,6 +834,15 @@ const CFG_GROUPS = [
         note: '同轮多个纯只读工具调用并行执行并严格按原顺序落帧，含写工具时自动保持串行。' },
       { key: 'harness.bridgeSoulTools', label: '桥接全部灵魂工具', type: 'bool', restart: true,
         note: '自动将全部 42 个 AgentSoul v4 MCP 工具、多会话编排工具与热重载插件工具接入内置 Harness。' },
+    ],
+  },
+  {
+    id: 'update', name: '双轨自更新',
+    note: '控制版本更新通道（稳定版 ASstable / 预览版 v4main），修改后即时生效。',
+    fields: [
+      { key: 'update.channel', label: '更新通道', type: 'string', restart: false,
+        pattern: /^(stable|preview)$/i, patternMessage: '只能是 stable 或 preview',
+        note: 'stable = ASstable 稳定正式版；preview = v4main 预览版。' },
     ],
   },
   {
@@ -1385,9 +1394,13 @@ export function resolveRustAurabotProxyTimeoutMs(routePath) {
   return 8000;
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
-  const updateChecker = updateCheckerIn || createUpdateChecker({ dataDir: (config && config.dataDir) || undefined });
+  const updateChecker = updateCheckerIn || createUpdateChecker({
+    dataDir: (config && config.dataDir) || undefined,
+    updateChannel: (config && config.update && config.update.channel) || undefined,
+    getUpdateChannel: () => (config && config.update && config.update.channel) || undefined,
+  });
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
   const ownedTeamHub = !teamHubIn ? createTeamHub({
     dataDir: (config && config.dataDir) || null,
@@ -1484,34 +1497,53 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const codingCtrl = codingController || createCodingController({
     gitProvider: createDefaultGitStatusProvider(codingRepoRoot),
   });
+  const createDpapiDevAccountSecretStore = () => {
+    const hasNativeSecretStore = typeof secretStoreRunner === 'function' || fs.existsSync(secretStorePath(appRoot()));
+    if (!hasNativeSecretStore) return undefined;
+    const toSlot = (key) => {
+      const slug = normalizeDpapiProviderId(String(key || 'session'));
+      return ('dev-' + (slug || 'session')).slice(0, 64);
+    };
+    return {
+      backend: 'dpapi-secret-store',
+      async get(key) {
+        const res = await execSecretStore(['get', '--provider', toSlot(key)]);
+        if (!res || !res.ok) return null;
+        const val = String(res.out || '').trim();
+        return val || null;
+      },
+      async set(key, value) {
+        const res = await execSecretStore(['set', '--provider', toSlot(key)], String(value ?? ''));
+        if (!res || !res.ok) {
+          throw new Error((res && res.error) || 'DPAPI SecretStore 写入失败');
+        }
+      },
+      async delete(key) {
+        await execSecretStore(['delete', '--provider', toSlot(key)]).catch(() => null);
+      },
+    };
+  };
+  const resolvedDevAccountSecretStore = devAccountSecretStoreIn || createDpapiDevAccountSecretStore();
   const devAccountSvc = devAccountService || createDevAccountService({
     cloudBaseUrl: (config && config.devAccount && config.devAccount.cloudBaseUrl) || undefined,
+    emailActivationPath: (config && config.devAccount && config.devAccount.emailActivationPath) || '/api/dev/apply',
+    ...(resolvedDevAccountSecretStore ? { secretStore: resolvedDevAccountSecretStore } : {}),
+    ...(typeof devAccountEmailActivator === 'function' ? { startEmailActivation: devAccountEmailActivator } : {}),
   });
   const officialBaseUrl = String(
     config?.pluginMarketplace?.cloudBaseUrl || config?.devAccount?.cloudBaseUrl || 'https://agentsoul.ink',
   ).replace(/\/+$/, '');
-  const getDevProbeSnapshot = async () => {
-    // Only expose bounded counters and availability. Host snapshots can contain
-    // endpoint details, so they are deliberately not forwarded to the UI.
-    let hostCount = null;
+  const hasLocalPlugin = (pluginId) => {
+    if (!pluginHost) return false;
     try {
-      const snapshot = typeof control?.snapshot === 'function' ? control.snapshot() : null;
-      hostCount = Array.isArray(snapshot) ? snapshot.length : null;
-    } catch {}
-    let leaseCount = null;
-    try {
-      const leases = typeof presenceLeaseManager?.listLeases === 'function'
-        ? presenceLeaseManager.listLeases()
-        : null;
-      leaseCount = Array.isArray(leases) ? leases.length : null;
-    } catch {}
-    return {
-      eventBus: { available: Boolean(bus), subscribers: null, dropped: null },
-      leases: { available: Boolean(presenceLeaseManager), count: leaseCount },
-      hostControl: { available: Boolean(control), hosts: hostCount },
-      prefixCache: { available: false, hits: null, misses: null, ratio: null },
-      echo: { available: Boolean(echoStore), queryCount: null, candidates: null, elapsedMs: null },
-    };
+      if (typeof pluginHost.get === 'function') return Boolean(pluginHost.get(pluginId));
+      if (pluginHost._plugins instanceof Map) return pluginHost._plugins.has(pluginId);
+      if (typeof pluginHost.list === 'function') {
+        const items = pluginHost.list();
+        return Array.isArray(items) && items.some((p) => String((p && p.id) || '') === pluginId);
+      }
+    } catch { /* ignore */ }
+    return false;
   };
   const marketplaceDeps = {
     cloudBaseUrl: officialBaseUrl,
@@ -1531,12 +1563,45 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
       return entries.find((entry) => String(entry?.id || '') === pluginId) || null;
     },
     pluginHostActions: {
-      install: async ({ pluginId }) => pluginHost?.enable?.(pluginId)
-        || { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE' },
-      uninstall: async ({ pluginId }) => pluginHost?.disable?.(pluginId)
-        || { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE' },
-      reload: async ({ pluginId }) => pluginHost?.reload?.(pluginId, { reason: 'marketplace' })
-        || { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE' },
+      install: async ({ pluginId }) => {
+        if (!pluginHost || typeof pluginHost.enable !== 'function') {
+          return { ok: false, status: 501, code: 'PLUGIN_ACTION_UNAVAILABLE', error: '插件宿主未启用，无法执行安装' };
+        }
+        if (!hasLocalPlugin(pluginId)) {
+          return { ok: false, status: 501, code: 'PLUGIN_DOWNLOAD_NOT_IMPLEMENTED', error: '本机未找到该插件包，远程受控下载解包暂未启用' };
+        }
+        const r = await pluginHost.enable(pluginId);
+        if (!r || r.ok === false) {
+          return { ok: false, status: 422, code: (r && r.code) || 'PLUGIN_ENABLE_FAILED', error: (r && r.error) || '插件启用失败', detail: r || null };
+        }
+        return r;
+      },
+      uninstall: async ({ pluginId }) => {
+        if (!pluginHost || typeof pluginHost.disable !== 'function') {
+          return { ok: false, status: 501, code: 'PLUGIN_ACTION_UNAVAILABLE', error: '插件宿主未启用，无法执行卸载' };
+        }
+        if (!hasLocalPlugin(pluginId)) {
+          return { ok: false, status: 404, code: 'PLUGIN_NOT_FOUND', error: '本机未安装该插件：' + pluginId };
+        }
+        const r = await pluginHost.disable(pluginId);
+        if (!r || r.ok === false) {
+          return { ok: false, status: 422, code: (r && r.code) || 'PLUGIN_DISABLE_FAILED', error: (r && r.error) || '插件卸载失败', detail: r || null };
+        }
+        return r;
+      },
+      reload: async ({ pluginId }) => {
+        if (!pluginHost || typeof pluginHost.reload !== 'function') {
+          return { ok: false, status: 501, code: 'PLUGIN_ACTION_UNAVAILABLE', error: '插件宿主未启用，无法执行热重载' };
+        }
+        if (!hasLocalPlugin(pluginId)) {
+          return { ok: false, status: 404, code: 'PLUGIN_NOT_FOUND', error: '本机未安装该插件：' + pluginId };
+        }
+        const r = await pluginHost.reload(pluginId, { reason: 'marketplace' });
+        if (!r || r.ok === false) {
+          return { ok: false, status: 422, code: (r && r.code) || 'PLUGIN_RELOAD_FAILED', error: (r && r.error) || '插件热重载失败', detail: r || null };
+        }
+        return r;
+      },
     },
   };
   // —— v4.0 Wave 7：原生 Ed25519 配对、跨宿主协调与闭环验收引擎薄挂载 ——
@@ -1666,6 +1731,109 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
     dataDir: (config && config.dataDir) || null,
     persist: Boolean(config && config.dataDir),
   });
+  // —— v4.1 最高级调试台实时只读探针（在 presenceLeaseMgr 初始化之后绑定真实引用） ——
+  const getDevProbeSnapshot = async () => {
+    let hostCount = null;
+    try {
+      const snapshot = typeof control?.snapshot === 'function' ? control.snapshot() : null;
+      hostCount = Array.isArray(snapshot) ? snapshot.length : null;
+    } catch {}
+    let leaseItems = [];
+    let leaseCount = 0;
+    try {
+      const rawLeases = typeof presenceLeaseMgr?.listLeases === 'function'
+        ? presenceLeaseMgr.listLeases()
+        : (typeof presenceLeaseMgr?.list === 'function' ? presenceLeaseMgr.list() : null);
+      if (Array.isArray(rawLeases)) {
+        leaseCount = rawLeases.length;
+        leaseItems = rawLeases.slice(0, 32).map((l) => ({
+          channelId: String((l && (l.channelId || l.channel)) || ''),
+          state: String((l && l.state) || 'unknown'),
+          leaseEpoch: Number((l && l.leaseEpoch) || 0),
+          transportConnected: Boolean(l && l.transportConnected),
+          lastHeartbeatAtMs: Number.isFinite(Number(l && l.lastHeartbeatAtMs)) ? Number(l.lastHeartbeatAtMs) : null,
+        }));
+      }
+    } catch {}
+    let busSubscribers = null;
+    let busDropped = null;
+    if (bus) {
+      try {
+        if (typeof bus.stats === 'function') {
+          const st = bus.stats() || {};
+          busSubscribers = Number.isFinite(Number(st.subscribers)) ? Number(st.subscribers) : 0;
+          busDropped = Number.isFinite(Number(st.dropped)) ? Number(st.dropped) : 0;
+        } else if (typeof bus.eventNames === 'function' && typeof bus.listenerCount === 'function') {
+          busSubscribers = bus.eventNames().reduce((acc, ev) => acc + Number(bus.listenerCount(ev) || 0), 0);
+          busDropped = Number.isFinite(Number(bus.dropped)) ? Number(bus.dropped) : 0;
+        } else if (bus._listeners instanceof Map) {
+          let sum = 0;
+          for (const set of bus._listeners.values()) sum += (set && typeof set.size === 'number') ? set.size : (Array.isArray(set) ? set.length : 0);
+          busSubscribers = sum;
+          busDropped = 0;
+        } else {
+          busSubscribers = 0;
+          busDropped = 0;
+        }
+      } catch {}
+    }
+    let prefixAvailable = false;
+    let prefixHits = 0;
+    let prefixMisses = 0;
+    let prefixRatio = null;
+    let prefixSessions = 0;
+    try {
+      const snaps = loop && loop.__sessionEngineSnapshots instanceof Map ? loop.__sessionEngineSnapshots : null;
+      if (snaps) {
+        prefixAvailable = true;
+        prefixSessions = snaps.size;
+        let ratioSum = 0;
+        let ratioCount = 0;
+        for (const snap of snaps.values()) {
+          const u = snap && snap.usage;
+          if (!u) continue;
+          const r = Number(u.cacheHitRatio);
+          if (Number.isFinite(r)) {
+            ratioSum += r;
+            ratioCount += 1;
+            if (r > 0) prefixHits += 1;
+            else prefixMisses += 1;
+          }
+        }
+        prefixRatio = ratioCount > 0 ? Number((ratioSum / ratioCount).toFixed(4)) : null;
+      }
+    } catch {}
+    let echoAvailable = Boolean(echoStore || globalThis.__echoKernel);
+    let echoQueryCount = null;
+    let echoCandidates = null;
+    let echoElapsedMs = null;
+    try {
+      const ek = globalThis.__echoKernel || null;
+      if (ek && typeof ek.getStatus === 'function') {
+        const st = ek.getStatus() || {};
+        echoAvailable = true;
+        echoQueryCount = Number.isFinite(Number(st.recentTracesCount))
+          ? Number(st.recentTracesCount)
+          : (Number.isFinite(Number(st.queryCount)) ? Number(st.queryCount) : 0);
+        const latest = st.latestTrace || null;
+        if (latest) {
+          echoCandidates = Number.isFinite(Number(latest.candidateCount ?? latest.candidates ?? latest.hitCount))
+            ? Number(latest.candidateCount ?? latest.candidates ?? latest.hitCount)
+            : (Array.isArray(latest.hits) ? latest.hits.length : null);
+          echoElapsedMs = Number.isFinite(Number(latest.elapsedMs ?? latest.ms))
+            ? Number(latest.elapsedMs ?? latest.ms)
+            : null;
+        }
+      }
+    } catch {}
+    return {
+      eventBus: { available: Boolean(bus), subscribers: busSubscribers, dropped: busDropped },
+      leases: { available: Boolean(presenceLeaseMgr), count: leaseCount, items: leaseItems },
+      hostControl: { available: Boolean(control), hosts: hostCount },
+      prefixCache: { available: prefixAvailable, sessions: prefixSessions, hits: prefixHits, misses: prefixMisses, ratio: prefixRatio },
+      echo: { available: echoAvailable, queryCount: echoQueryCount, candidates: echoCandidates, elapsedMs: echoElapsedMs },
+    };
+  };
   const resolvedPresenceEventStore = presenceEventStore
     || ((config && config.dataDir)
       ? createPersistentPresenceEventStore({ dataDir: config.dataDir })
@@ -1939,7 +2107,10 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
             generatedAt: new Date().toISOString(),
             probes: await getDevProbeSnapshot(),
           }),
-          ghStatus: () => ({ installed: false, authenticated: false, version: null, account: null, protocol: 'https', fork: 'unknown', devRemote: 'unknown' }),
+          ghStatus: ({ fresh = false } = {}) => probeDevGhStatus(
+            { repoRoot: codingRepoRoot, ...(ghProbeDeps && typeof ghProbeDeps === 'object' ? ghProbeDeps : {}) },
+            { fresh },
+          ),
           cloudBaseUrl: officialBaseUrl,
           fetchImpl: globalThis.fetch,
         });
@@ -2661,7 +2832,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       // —— v2.5：无痛版本更新检测 / 下载 / 状态 / 应用 (/api/update/*) ——
       if (p === '/api/update/check' && isGetOrHead) {
         const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
-        const result = await updateChecker.checkUpdate({ force });
+        const rawChannel = url.searchParams.get('channel') || url.searchParams.get('updateChannel') || undefined;
+        const result = await updateChecker.checkUpdate({
+          force,
+          ...(rawChannel ? { updateChannel: rawChannel } : {}),
+        });
         return json(res, 200, result, { 'Cache-Control': 'no-store' });
       }
       if (p === '/api/update/download-status' && isGetOrHead) {
@@ -2670,9 +2845,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       if (p === '/api/update/download' && req.method === 'POST') {
         if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
         const body = await readBody(req);
+        const rawChannel = (body && (body.channel || body.updateChannel))
+          || url.searchParams.get('channel')
+          || url.searchParams.get('updateChannel')
+          || undefined;
         const result = await updateChecker.startDownload({
           version: body && body.version ? String(body.version) : undefined,
           assetKind: body && body.assetKind ? String(body.assetKind) : 'auto',
+          ...(rawChannel ? { updateChannel: String(rawChannel) } : {}),
         });
         return json(res, result.httpStatus || 200, result.body, { 'Cache-Control': 'no-store' });
       }

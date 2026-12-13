@@ -442,13 +442,19 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
     throw new Error('registerCoderTools 需要有效的 toolRegistry');
   }
   const logger = typeof log === 'function' ? log : () => {};
-  const { wsAbs, roots } = normalizeAllowedRoots(workspace, extraAllowedRoots);
+  const defaultScope = normalizeAllowedRoots(workspace, extraAllowedRoots);
   const disposers = [];
 
-  const safePath = (p) => assertSafeWorkspacePath(p, wsAbs, extraAllowedRoots);
-  const toRel = (absPath) => {
-    const rel = path.relative(wsAbs, absPath).replace(/\\/g, '/');
-    return rel || '.';
+  const resolveScope = (ctx) => {
+    const dynamicWs = ctx && typeof ctx.workspace === 'string' ? ctx.workspace.trim() : '';
+    const scope = dynamicWs ? normalizeAllowedRoots(dynamicWs, extraAllowedRoots) : defaultScope;
+    const { wsAbs, roots } = scope;
+    const safePath = (p) => assertSafeWorkspacePath(p, wsAbs, extraAllowedRoots);
+    const toRel = (absPath) => {
+      const rel = path.relative(wsAbs, absPath).replace(/\\/g, '/');
+      return rel || '.';
+    };
+    return { wsAbs, roots, safePath, toRel };
   };
 
   // 1. patch_file
@@ -471,7 +477,8 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       foldPolicy: 'turn-end',
       summarizeArg: summarizeEditDeltaArg('target', 'replacement'),
     },
-    handler: ({ path: filePath, target, replacement, replaceAll = false }) => {
+    handler: ({ path: filePath, target, replacement, replaceAll = false }, ctx) => {
+      const { safePath, toRel } = resolveScope(ctx);
       const abs = safePath(filePath);
       let st;
       try { st = fs.statSync(abs); } catch { throw new Error('文件不存在: ' + filePath); }
@@ -536,7 +543,8 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       targetArgs: ['pattern', 'dir'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, dir = '.', include, ignoreCase = false, literal = false, maxMatches = 50 }) => {
+    handler: ({ pattern, dir = '.', include, ignoreCase = false, literal = false, maxMatches = 50 }, ctx) => {
+      const { roots, safePath, toRel } = resolveScope(ctx);
       const pat = String(pattern ?? '');
       if (!pat) throw new Error('pattern 不能为空');
       const targetAbs = safePath(dir || '.');
@@ -633,7 +641,8 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       targetArgs: ['pattern', 'dir'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, dir = '.', maxResults = 200 }) => {
+    handler: ({ pattern, dir = '.', maxResults = 200 }, ctx) => {
+      const { roots, safePath, toRel } = resolveScope(ctx);
       const pat = String(pattern || '').trim();
       if (!pat) throw new Error('pattern 不能为空');
       const rootAbs = safePath(dir || '.');
@@ -695,7 +704,8 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       targetArgs: ['path', 'startLine', 'endLine'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ path: filePath, startLine = 1, endLine, maxBytes = MAX_READ_BYTES_DEFAULT }) => {
+    handler: ({ path: filePath, startLine = 1, endLine, maxBytes = MAX_READ_BYTES_DEFAULT }, ctx) => {
+      const { safePath, toRel } = resolveScope(ctx);
       const abs = safePath(filePath);
       let st;
       try { st = fs.statSync(abs); } catch { throw new Error('文件不存在: ' + filePath); }
@@ -789,7 +799,8 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       foldPolicy: 'turn-end',
       supersedeKey: (args) => `workspace_status:${(args && args.dir) || '.'}`,
     },
-    handler: ({ dir = '.', maxDepth = 2, maxEntries = 80 } = {}) => {
+    handler: ({ dir = '.', maxDepth = 2, maxEntries = 80 } = {}, ctx) => {
+      const { roots, safePath, toRel } = resolveScope(ctx);
       const rootAbs = safePath(dir || '.');
       let st0;
       try { st0 = fs.statSync(rootAbs); } catch { throw new Error('目录不存在: ' + (dir || '.')); }

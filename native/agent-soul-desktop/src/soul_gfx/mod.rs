@@ -147,27 +147,25 @@ impl SdfSurfaceStyle {
                 tp.bg_glass_strong
             }
         });
-        let [_, _, _, fa] = raw_fill.to_srgba_unmultiplied();
+        let [_, _, _, raw_a] = raw_fill.to_srgba_unmultiplied();
+        let min_frosted_a = if tp.is_light { 228_u8 } else { 196_u8 };
+        let fa = raw_a.max(min_frosted_a);
         let fill_top = if tp.is_light {
             palette::mix_color(
-                palette::shift_rgb(raw_fill, 3, 3, 2, fa),
+                palette::shift_rgb(raw_fill, 4, 4, 3, fa),
                 accent_col,
-                0.022,
+                0.020,
                 fa,
             )
         } else {
             palette::mix_color(
-                palette::shift_rgb(raw_fill, 5, 6, 9, fa),
+                palette::shift_rgb(raw_fill, 6, 7, 10, fa),
                 accent_col,
-                0.045,
+                0.042,
                 fa,
             )
         };
-        let fill_bottom = if tp.is_light {
-            palette::shift_rgb(raw_fill, -3, -3, -2, fa)
-        } else {
-            palette::shift_rgb(raw_fill, -3, -3, -2, fa)
-        };
+        let fill_bottom = palette::shift_rgb(raw_fill, -3, -3, -2, fa);
 
         let near_mouse = mouse_pos.is_some();
         let border_base = if top_shimmer {
@@ -229,17 +227,30 @@ impl SdfSurfaceStyle {
             shadow_offset: vec2(0.0, if tp.is_light { 3.0 } else { 4.5 }),
             specular_rim: tp.specular_rim,
             accent_color: accent_col,
-            shimmer_strength: if top_shimmer { 1.0 } else { 0.45 },
+            shimmer_strength: if top_shimmer { 0.85 } else { 0.40 },
             mouse_pos,
-            refraction_strength: tp.glass_refraction,
-            blur_layer: if tp.glass_refraction > 0.02 {
-                BlurSourceLayer::L1StageBackdrop
-            } else {
-                BlurSourceLayer::None
-            },
+            // LG-002 / ST-LG-5: 内层卡片默认关闭二次 L1 模糊与折射，改用高可读磨砂浮雕面
+            // （暗色 alpha >= 196、亮色 >= 228 + 1px 发丝边 + 微妙顶棱高光）；
+            // 仅最外层主舱 / 灵动岛显式调用 `with_outer_l1_glass` 开启单层 L1 模糊与 <= 0.06 轻折射。
+            refraction_strength: 0.0,
+            blur_layer: BlurSourceLayer::None,
             noise_amount: tp.noise_amount,
             is_light: tp.is_light,
         }
+    }
+
+    /// 仅供最外层主舱 / 悬浮灵动岛显式启用单层 L1 舞台背景模糊与 `<= 0.06` 轻折射（ST-LG-1 / LG-002）。
+    #[allow(dead_code)]
+    #[inline]
+    pub fn with_outer_l1_glass(mut self, tp: &ThemePalette) -> Self {
+        let clamped = tp.glass_refraction.clamp(0.0, 0.06);
+        self.refraction_strength = clamped;
+        self.blur_layer = if clamped > 0.02 {
+            BlurSourceLayer::L1StageBackdrop
+        } else {
+            BlurSourceLayer::None
+        };
+        self
     }
 
     /// 链式启用双色对角光轨渐变描边与霓虹外辉光（左上 `alt` -> 右下 `border_color`）。
@@ -706,6 +717,24 @@ mod tests {
                 Some(tp.semantic_ok),
                 true,
                 Some(pos2(100.0, 60.0)),
+            );
+            assert_eq!(
+                style.blur_layer,
+                BlurSourceLayer::None,
+                "inner card surface must default to no secondary L1 blur for {:?}",
+                theme
+            );
+            assert_eq!(
+                style.refraction_strength, 0.0,
+                "inner card surface must default to 0.0 refraction for {:?}",
+                theme
+            );
+            let min_a = if tp.is_light { 228 } else { 196 };
+            assert!(
+                style.fill_top.a() >= min_a,
+                "frosted card alpha must be >= {min_a} for {:?}, got {}",
+                theme,
+                style.fill_top.a()
             );
             let shapes = build_sdf_surface_shapes(rect, &style);
             assert!(

@@ -138,8 +138,16 @@ export function getHygieneSummary(dbOrStore) {
   }
 }
 
-function collectDirtyCandidates(db, { sampleLimit = 5000, maxCandidates = Infinity } = {}) {
+function normalizeBeforeRowId(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  return n;
+}
+
+function collectDirtyCandidates(db, { sampleLimit = 5000, maxCandidates = Infinity, beforeRowId = null } = {}) {
   const safeSampleLimit = Math.max(1, Math.min(20000, Number.isFinite(Number(sampleLimit)) ? Math.trunc(Number(sampleLimit)) : 5000));
+  const cursorBefore = normalizeBeforeRowId(beforeRowId);
   const nsMap = loadSourceNamespaceMap(db);
   const findings = {
     injection: 0,
@@ -150,12 +158,30 @@ function collectDirtyCandidates(db, { sampleLimit = 5000, maxCandidates = Infini
   const samples = [];
   const sampleCountByKind = { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 };
   let scannedRows = 0;
+  let scannedWordRows = 0;
+  let totalWords = 0;
+  let hasMore = false;
+  let nextCursorRowId = null;
 
-  // 1. 扫描 echo_words 最近 sampleLimit 行
+  // 1. 扫描 echo_words（支持 beforeRowId 增量游标分页，突破单批 20,000 行上限，可遍历全库）
   if (tableExists(db, 'echo_words')) {
-    const rows = db
-      .prepare('SELECT echo_source_id, word_ord, session, seq, text FROM echo_words ORDER BY rowid DESC LIMIT ?')
-      .all(safeSampleLimit);
+    try {
+      const cnt = db.prepare('SELECT COUNT(*) AS n FROM echo_words').get();
+      totalWords = Number(cnt && cnt.n) || 0;
+    } catch { /* ignore */ }
+    const rawRows = cursorBefore !== null
+      ? db
+          .prepare('SELECT rowid, echo_source_id, word_ord, session, seq, text FROM echo_words WHERE rowid < ? ORDER BY rowid DESC LIMIT ?')
+          .all(cursorBefore, safeSampleLimit + 1)
+      : db
+          .prepare('SELECT rowid, echo_source_id, word_ord, session, seq, text FROM echo_words ORDER BY rowid DESC LIMIT ?')
+          .all(safeSampleLimit + 1);
+    hasMore = rawRows.length > safeSampleLimit;
+    const rows = hasMore ? rawRows.slice(0, safeSampleLimit) : rawRows;
+    if (hasMore && rows.length > 0) {
+      nextCursorRowId = Number(rows[rows.length - 1].rowid);
+    }
+    scannedWordRows = rows.length;
     scannedRows += rows.length;
     for (const r of rows) {
       const cls = classifyEchoText(r.text);
@@ -187,8 +213,8 @@ function collectDirtyCandidates(db, { sampleLimit = 5000, maxCandidates = Infini
     }
   }
 
-  // 2. 扫描 mo_ledger 归一化正文重复（保留最新行，仅标记旧重复副本，零修改原表）
-  if (tableExists(db, 'mo_ledger')) {
+  // 2. 扫描 mo_ledger 归一化正文重复（仅首页扫描一次，保留最新行，仅标记旧重复副本，零修改原表）
+  if (cursorBefore === null && tableExists(db, 'mo_ledger')) {
     try {
       const moRows = db
         .prepare('SELECT row_id, type, text, t FROM mo_ledger ORDER BY row_id DESC LIMIT 5000')
@@ -229,17 +255,32 @@ function collectDirtyCandidates(db, { sampleLimit = 5000, maxCandidates = Infini
     } catch { /* ignore */ }
   }
 
-  return { scannedRows, findings, candidates, samples };
+  return {
+    scannedRows,
+    findings,
+    candidates,
+    samples,
+    nextCursorRowId,
+    hasMore,
+    cursor: {
+      beforeRowId: cursorBefore,
+      nextCursorRowId,
+      hasMore,
+      totalWords,
+      scannedWordRows,
+    },
+  };
 }
 
 /**
- * 扫描历史脏库污染（只读安全，零写盘）。
+ * 扫描历史脏库污染（只读安全，零写盘，支持 beforeRowId 游标分页）。
  */
-export function scanEchoHygiene(dbOrStore, { sampleLimit = 5000 } = {}) {
+export function scanEchoHygiene(dbOrStore, { sampleLimit = 5000, beforeRowId = null } = {}) {
   const db = unwrapDb(dbOrStore);
-  const { scannedRows, findings, samples } = collectDirtyCandidates(db, {
+  const { scannedRows, findings, samples, nextCursorRowId, hasMore, cursor } = collectDirtyCandidates(db, {
     sampleLimit,
     maxCandidates: 0,
+    beforeRowId,
   });
   const summary = getHygieneSummary(db);
   return {
@@ -249,6 +290,9 @@ export function scanEchoHygiene(dbOrStore, { sampleLimit = 5000 } = {}) {
     quarantinedCount: summary.quarantinedCount,
     byKind: summary.byKind,
     samples,
+    nextCursorRowId,
+    hasMore,
+    cursor,
   };
 }
 
@@ -279,14 +323,15 @@ function demotePtrInFitnessStore(fitnessStore, ptr, kind, verifiedHumanAction) {
  */
 export function purifyEchoHygiene(
   dbOrStore,
-  { dryRun = false, limit = 500, sampleLimit = 5000, fitnessStore = null, verifiedHumanAction = false } = {},
+  { dryRun = false, limit = 500, sampleLimit = 5000, beforeRowId = null, fitnessStore = null, verifiedHumanAction = false } = {},
 ) {
   const db = unwrapDb(dbOrStore);
   const safeLimit = Math.max(1, Math.min(5000, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 500));
   const activeSet = loadActiveQuarantinedSet(db);
-  const { scannedRows, findings, candidates } = collectDirtyCandidates(db, {
+  const { scannedRows, findings, candidates, nextCursorRowId, hasMore, cursor } = collectDirtyCandidates(db, {
     sampleLimit: Math.max(sampleLimit, safeLimit * 2),
     maxCandidates: safeLimit * 3,
+    beforeRowId,
   });
 
   const distinctCandidates = [...new Map(candidates.filter((item) => item.ptr).map((item) => [item.ptr, item])).values()];
@@ -304,6 +349,9 @@ export function purifyEchoHygiene(
       totalQuarantined: activeSet.size,
       demotedCount: 0,
       demotionCandidates,
+      nextCursorRowId,
+      hasMore,
+      cursor,
     };
   }
 
@@ -362,6 +410,9 @@ export function purifyEchoHygiene(
     byKind: summary.byKind,
     demotedCount,
     demotionCandidates,
+    nextCursorRowId,
+    hasMore,
+    cursor,
   };
 }
 

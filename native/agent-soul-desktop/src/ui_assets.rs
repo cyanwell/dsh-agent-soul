@@ -3,7 +3,7 @@
 //! 职责：
 //! - `build_rounded_image_mesh` / `paint_rounded_image`：使用纯 CPU ~32 顶点凸扇形 UV `epaint::Mesh`
 //!   绘制抗锯齿真圆角图片，100% 解决 egui 默认 `painter.image()` 直角刺穿圆角边框的问题；
-//! - `TextureLruCache`：默认 128 MB 显存预算，按帧号淘汰最久未使用的 GPU 纹理句柄，防止长会话内存/显存无限上涨；
+//! - `TextureLruCache`：默认 384 MiB 显存预算，确保 18 张壁纸热切零淘汰零卡顿，按帧号淘汰最久未使用的 GPU 纹理句柄；
 //! - `V22AssetLocator`：支持新目录规范 `assets/v22/themes/<slug>/{backdrop-2k.webp,stage-mascot.png}`
 //!   及本机私享目录 `<soulRoot>/51-形象/皮肤资产/agentsoul-v23-yanqing/`（无缝兼容 `v22-yanqing` 与公开大肥鱼回退，
 //!   源码零硬编码任何个人用户名或私密路径）；
@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-/// 默认显存预算上限：128 MiB
-pub const DEFAULT_TEXTURE_LRU_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// 默认显存预算上限：384 MiB（确保 18 张壁纸热切零淘汰零卡顿，LG-005）
+pub const DEFAULT_TEXTURE_LRU_BUDGET_BYTES: usize = 384 * 1024 * 1024;
 /// P3R 全图壁纸后台解码最长边上限（肉眼 2K/4K 无损清晰，显存骤降约一半、GPU 上传快 3 倍）
 pub const P3R_FULL_WALLPAPER_MAX_EDGE_PX: u32 = 2560;
 /// 每帧最多从后台解码通道上传至 GPU 的纹理数，杜绝单帧 GPU 上传卡顿
@@ -847,7 +847,7 @@ fn load_global_badge_atlas_once(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 有界显存 LRU 追踪器与纹理池（默认 128 MiB 预算，按帧号淘汰）
+// 有界显存 LRU 追踪器与纹理池（默认 384 MiB 预算，按帧号淘汰）
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone)]
@@ -1181,7 +1181,7 @@ impl AsyncImageDecoder {
     }
 }
 
-/// 面向 `egui::TextureHandle` 的有界显存 LRU 纹理池（默认 128 MB），内置双线程零卡顿异步解码管线。
+/// 面向 `egui::TextureHandle` 的有界显存 LRU 纹理池（默认 384 MiB），内置双线程零卡顿异步解码管线。
 pub struct TextureLruCache {
     inner: LruBudgetCache<TextureHandle>,
     failed_keys: HashMap<String, u64>,
@@ -2892,6 +2892,7 @@ mod tests {
         assert!(cache.contains("tex_a"));
         assert!(cache.contains("tex_c"));
         assert!(cache.total_bytes() <= cache.max_bytes());
+        assert_eq!(DEFAULT_TEXTURE_LRU_BUDGET_BYTES, 384 * 1024 * 1024);
     }
 
     #[test]

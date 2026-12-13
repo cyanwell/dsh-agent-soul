@@ -1901,6 +1901,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   // ── 13. ECHO v3.1 记忆卫生自净 / 条件级负路由 / 元认知盲区地图路由 ──────────
   if (p === '/api/echo/v31/overview') {
     if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkAuth(req, res, url, deps)) return true;
     if (echoKernel && typeof echoKernel.getV31Overview === 'function') {
       sendJson(res, 200, Object.assign({}, echoKernel.getV31Overview(), { ms: Date.now() - t0 }), isHead);
       return true;
@@ -1934,12 +1935,15 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const body = await guardPost(req, res, url, deps, { method });
     if (!body) return true;
     const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
+    const beforeRowId = Number.isSafeInteger(Number(body.beforeRowId)) && Number(body.beforeRowId) > 0
+      ? Number(body.beforeRowId)
+      : null;
     if (echoKernel && typeof echoKernel.scanHygiene === 'function') {
-      sendJson(res, 200, Object.assign({}, echoKernel.scanHygiene({ sampleLimit }), { ms: Date.now() - t0 }));
+      sendJson(res, 200, Object.assign({}, echoKernel.scanHygiene({ sampleLimit, beforeRowId }), { ms: Date.now() - t0 }));
       return true;
     }
     return withMetaFallback(deps, metaDbPath, 'readonly', res, t0, 'HYGIENE_SCAN_FAILED', (db) => {
-      const resScan = scanEchoHygiene(db, { sampleLimit });
+      const resScan = scanEchoHygiene(db, { sampleLimit, beforeRowId });
       _fallbackLastHygieneScan = {
         at: new Date().toISOString(),
         scannedRows: resScan.scannedRows,
@@ -1957,17 +1961,20 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const dryRun = body.dryRun === true;
     const limit = clampInt(body.limit, 500, 1, 5000);
     const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
+    const beforeRowId = Number.isSafeInteger(Number(body.beforeRowId)) && Number(body.beforeRowId) > 0
+      ? Number(body.beforeRowId)
+      : null;
 
     if (echoKernel && typeof echoKernel.purifyHygiene === 'function') {
       try {
-        sendJson(res, 200, Object.assign({}, echoKernel.purifyHygiene({ dryRun, limit, sampleLimit, verifiedHumanAction }), { ms: Date.now() - t0 }));
+        sendJson(res, 200, Object.assign({}, echoKernel.purifyHygiene({ dryRun, limit, sampleLimit, beforeRowId, verifiedHumanAction }), { ms: Date.now() - t0 }));
       } catch (e) {
         sendJson(res, e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500, { ok: false, code: (e && e.code) || 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
       }
       return true;
     }
     return withMetaFallback(deps, metaDbPath, dryRun ? 'readonly' : 'readwrite', res, t0, 'HYGIENE_PURIFY_FAILED', (db) =>
-      purifyEchoHygiene(db, { dryRun, limit, sampleLimit, verifiedHumanAction, fitnessStore: (deps && deps.fitnessStore) || null }),
+      purifyEchoHygiene(db, { dryRun, limit, sampleLimit, beforeRowId, verifiedHumanAction, fitnessStore: (deps && deps.fitnessStore) || null }),
     );
   }
 
@@ -1992,6 +1999,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   if (p === '/api/echo/v31/conditions') {
     if (isGetOrHead) {
+      if (!checkAuth(req, res, url, deps)) return true;
       if (echoKernel && typeof echoKernel.listConditions === 'function') {
         const items = echoKernel.listConditions();
         sendJson(res, 200, { ok: true, count: items.length, items, ms: Date.now() - t0 }, isHead);
@@ -2029,6 +2037,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   if (p === '/api/echo/v31/blindspots') {
     if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkAuth(req, res, url, deps)) return true;
     const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
     const overview = echoKernel && typeof echoKernel.listBlindspots === 'function'
       ? echoKernel.listBlindspots(limit)
@@ -2057,6 +2066,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   if (p === '/api/echo/embedder/status') {
     if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkAuth(req, res, url, deps)) return true;
     const mgr = resolveEmbedderManager();
     const forceRefreshHardware = parseBoolParam(url.searchParams.get('refreshHardware'));
     const opened = openReadonlyMeta(deps, metaDbPath);

@@ -281,13 +281,9 @@ impl UpdateUiState {
                             "更新程序已就绪，正在优雅切换版本…".to_string()
                         }
                     });
-                actions.push(UpdateUiAction::Toast {
-                    text: msg,
-                    ok: true,
-                });
                 if resp.should_exit_desktop {
-                    self.modal_open = false;
-                    // 启动已校验的安装器时不经 PowerShell，避免把文件路径拼进命令脚本。
+                    // 启动已校验的安装器时不经 PowerShell，避免把文件路径拼进命令脚本；
+                    // 若直接 spawn 返回 os error 740 (ERROR_ELEVATION_REQUIRED)，自动回退 Win32 ShellExecuteW("runas") 发起 UAC 提权。
                     #[cfg(target_os = "windows")]
                     {
                         let exe_cand = resp.file_path.as_deref().or(resp.target_path.as_deref());
@@ -295,13 +291,28 @@ impl UpdateUiState {
                             if path.to_ascii_lowercase().ends_with(".exe")
                                 && std::path::Path::new(path).is_file()
                             {
-                                let _ = std::process::Command::new(path)
-                                    .args(["/SILENT", "/CLOSEAPPLICATIONS"])
-                                    .spawn();
+                                if let Err(err) = spawn_windows_installer(path) {
+                                    self.apply_error = Some(err.clone());
+                                    actions.push(UpdateUiAction::Toast {
+                                        text: format!("启动更新安装程序失败：{err}"),
+                                        ok: false,
+                                    });
+                                    return actions;
+                                }
                             }
                         }
                     }
+                    actions.push(UpdateUiAction::Toast {
+                        text: msg,
+                        ok: true,
+                    });
+                    self.modal_open = false;
                     actions.push(UpdateUiAction::ExitDesktopForUpdate);
+                } else {
+                    actions.push(UpdateUiAction::Toast {
+                        text: msg,
+                        ok: true,
+                    });
                 }
             }
             Err(err) => {
@@ -898,7 +909,7 @@ pub fn render_update_modal(
                 hover_pos,
             );
             style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
-            style.refraction_strength = style.refraction_strength.max(0.24);
+            style.refraction_strength = style.refraction_strength.min(0.06);
             soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, modal_rect, &style);
         });
 
@@ -984,6 +995,65 @@ fn resolve_sha256_badge_text(
         Some(true) => Some(("SHA256 校验通过", ok_col)),
         Some(false) => Some(("SHA256 校验未通过（已拦截）", err_col)),
         None => None,
+    }
+}
+
+/// Windows 下安全拉起已校验的 `.exe` 更新安装器：
+/// 1. 优先直接 `Command::new(path).args(["/SILENT", "/CLOSEAPPLICATIONS"]).spawn()`；
+/// 2. 若返回 `os error 740`（`ERROR_ELEVATION_REQUIRED`），回退 Win32 `ShellExecuteW` (`runas`) 发起 UAC 提权，
+///    直接传递规范路径与参数，零 PowerShell/cmd 字符串拼接；
+/// 3. 任何失败都向上返回可读错误，禁止静默吞错导致窗口白关。
+#[cfg(target_os = "windows")]
+fn spawn_windows_installer(path: &str) -> Result<(), String> {
+    const ERROR_ELEVATION_REQUIRED: i32 = 740;
+    let args = ["/SILENT", "/CLOSEAPPLICATIONS"];
+    match std::process::Command::new(path).args(args).spawn() {
+        Ok(_) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) => {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            fn to_wide_nul(s: &OsStr) -> Vec<u16> {
+                s.encode_wide().chain(std::iter::once(0)).collect()
+            }
+
+            let op_w = to_wide_nul(OsStr::new("runas"));
+            let file_w = to_wide_nul(OsStr::new(path));
+            let params_w = to_wide_nul(OsStr::new("/SILENT /CLOSEAPPLICATIONS"));
+            let dir_w = std::path::Path::new(path)
+                .parent()
+                .map(|p| to_wide_nul(p.as_os_str()));
+            let dir_ptr = dir_w
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null());
+
+            let hinst = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    op_w.as_ptr(),
+                    file_w.as_ptr(),
+                    params_w.as_ptr(),
+                    dir_ptr,
+                    SW_SHOWNORMAL,
+                )
+            };
+            let code = hinst as isize;
+            if code > 32 {
+                Ok(())
+            } else if code == 5 {
+                Err("UAC 管理员授权未通过或已取消，已保留当前窗口；可重试或改用「下载后打开目录手点」".to_string())
+            } else {
+                Err(format!(
+                    "UAC 提权启动安装器失败（ShellExecuteW 返回码 {code}），请改用「下载后打开目录手点」手动运行"
+                ))
+            }
+        }
+        Err(err) => Err(format!(
+            "无法启动更新安装器（{err}），请改用「下载后打开目录手点」手动安装"
+        )),
     }
 }
 

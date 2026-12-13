@@ -31,12 +31,12 @@
     flex-direction: column;
     min-height: 0;
     min-width: 0;
-    background: var(--bg-surface, rgba(16, 20, 32, 0.72));
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    background: var(--bg-surface, rgba(16, 20, 32, 0.84));
+    border: 1px solid var(--inner-hairline, var(--border-subtle, rgba(168, 198, 255, 0.14)));
     border-radius: var(--radius-lg, 16px);
-    box-shadow: var(--shadow-glass, 0 12px 40px rgba(0, 0, 0, 0.36));
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
+    box-shadow: var(--inner-specular-top, inset 0 1px 0 rgba(232, 242, 255, 0.16)), var(--shadow-glass, 0 12px 40px rgba(0, 0, 0, 0.36));
+    backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
+    -webkit-backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
     overflow: hidden;
     animation: paneRise .38s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
   }
@@ -326,9 +326,7 @@
     color: var(--text-primary, #eef3ff);
     font-size: 12px;
     font-weight: 500;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    box-shadow: var(--inner-specular-top, inset 0 1px 0 rgba(255, 255, 255, 0.16)), 0 8px 24px rgba(0, 0, 0, 0.34);
     cursor: pointer;
     transition: opacity .18s ease, transform .18s ease, background .14s ease;
   }
@@ -419,15 +417,15 @@
     max-width: 172px;
     padding: 0 10px;
     border-radius: 999px;
-    border: 1px solid var(--border-glass, rgba(148,163,184,.28));
-    background: var(--bg-glass-subtle, rgba(255,255,255,.06));
+    border: 1px solid var(--border-default, rgba(148, 179, 255, 0.22));
+    background: var(--bg-elevated, rgba(24, 34, 58, 0.88));
     color: var(--text-primary, #eef2ff);
     font-size: 12px;
     outline: none;
     cursor: pointer;
   }
   .preset-select:focus {
-    border-color: var(--accent-primary, #7c8cff);
+    border-color: var(--accent-ice, #76A9FA);
   }
   .ptc-toggle {
     height: 30px;
@@ -436,8 +434,8 @@
     border-radius: 999px;
   }
   .ptc-toggle.is-on {
-    border-color: var(--semantic-ok, #34d399);
-    color: var(--semantic-ok, #34d399);
+    border-color: var(--status-ok, #3DD9B3);
+    color: var(--status-ok, #3DD9B3);
   }
   .ptc-toggle:disabled {
     opacity: .48;
@@ -576,7 +574,7 @@
   }
   .notice-card.huanqi {
     border-color: var(--border-glow, rgba(110, 231, 183, 0.34));
-    background: color-mix(in srgb, var(--accent-mint, #6ee7b7) 8%, var(--bg-surface-strong));
+    background: color-mix(in srgb, var(--status-ok, #3DD9B3) 8%, var(--bg-surface-strong));
     color: var(--text-primary, #e2fdf4);
     padding: 8px 13px;
     font-size: 12px;
@@ -782,18 +780,18 @@
     padding: 1px 7px;
     border-radius: 999px;
     font-size: 11px;
-    border: 1px solid rgba(138, 196, 255, 0.34);
-    background: rgba(138, 196, 255, 0.12);
-    color: var(--accent-cyan, #93c5fd);
+    border: 1px solid var(--status-info-border, rgba(138, 196, 255, 0.34));
+    background: var(--status-info-bg, rgba(138, 196, 255, 0.12));
+    color: var(--accent-ice, #76A9FA);
     white-space: nowrap;
   }
   .tool-ptr-btn {
     margin-left: auto;
     padding: 2px 9px;
     border-radius: 6px;
-    border: 1px solid rgba(110, 231, 183, 0.36);
-    background: rgba(110, 231, 183, 0.12);
-    color: var(--accent-mint, #6ee7b7);
+    border: 1px solid var(--status-ok-border, rgba(61, 217, 179, 0.36));
+    background: var(--status-ok-bg, rgba(61, 217, 179, 0.12));
+    color: var(--status-ok, #3DD9B3);
     font-size: 11px;
     cursor: pointer;
     flex: none;
@@ -1054,10 +1052,14 @@
   }
   .img-bar { display:none; gap:8px; overflow-x:auto; padding:4px 0; }
   .img-bar.has-images { display:flex; }
-  .img-item { position:relative; width:64px; height:64px; flex:none; border:1px solid var(--border-subtle, #667); border-radius:8px; overflow:hidden; }
+  .img-item { position:relative; width:64px; height:64px; flex:none; border:1px solid var(--border-default, rgba(148, 179, 255, 0.22)); border-radius:8px; overflow:hidden; background: var(--bg-input); }
   .img-item img { width:100%; height:100%; object-fit:cover; }
-  .img-remove { position:absolute; top:1px; right:1px; border:0; border-radius:50%; cursor:pointer; background:rgba(0,0,0,.72); color:white; width:20px; height:20px; }
-  .composer-box.drag-over { outline:2px dashed var(--accent, #7aa); outline-offset:3px; }
+  .img-remove { position:absolute; top:2px; right:2px; border:0; border-radius:50%; cursor:pointer; background:rgba(8, 12, 22, 0.78); color:#FFFFFF; width:20px; height:20px; display:inline-flex; align-items:center; justify-content:center; font-size:13px; line-height:1; }
+  .img-remove:hover { background: var(--status-bad, #F87171); }
+  .msg-imgs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
+  .msg-imgs:last-child { margin-bottom:0; }
+  .msg-imgs img { max-width:160px; max-height:160px; border-radius:8px; border:1px solid var(--border-subtle); object-fit:cover; }
+  .composer-box.drag-over { outline:2px dashed var(--accent-ice, #76A9FA); outline-offset:4px; border-radius:12px; background: var(--nav-mist-bg, rgba(118, 169, 250, 0.08)); }
   .composer-row {
     display: flex;
     align-items: flex-end;
@@ -1391,9 +1393,9 @@
           <button class="as-btn as-btn-ghost lung-huanqi-btn" id="btnHuanqi" type="button" title="对当前会话执行一键换气整理（POST /api/context/huanqi），折叠早期历史并释放上下文空间">一键换气整理</button>
         </div>
         <div class="img-bar" id="imgBar" aria-live="polite"></div>
-        <input id="imgFile" type="file" accept="image/*" multiple hidden>
+        <input id="imgFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
         <div class="composer-row">
-          <button class="as-btn as-btn-ghost" id="btnPickImg" type="button" aria-label="Choose images" title="Choose images">Images</button>
+          <button class="as-btn as-btn-ghost" id="btnPickImg" type="button" aria-label="选择图片" title="选择图片（支持 PNG/JPEG/GIF/WebP，单张 ≤ 4MB，总计 ≤ 12MB）">图片</button>
           <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
           <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:88px">发送</button>
           <button class="as-btn as-btn-danger" id="btnAbort" type="button" style="height:46px;display:none;min-width:86px">⏹ 停止</button>
@@ -2533,7 +2535,7 @@ function createMsgActionsBar(getText, copyToastText) {
   return bar;
 }
 
-function appendUserMsg(text, ts) {
+function appendUserMsg(text, ts, images = []) {
   const row = document.createElement('div');
   row.className = 'msg-row user';
   const who = document.createElement('div');
@@ -2541,11 +2543,36 @@ function appendUserMsg(text, ts) {
   who.textContent = '你' + (ts ? ' · ' + ts : '');
   const bub = document.createElement('div');
   bub.className = 'msg-bubble';
-  bub.textContent = text;
+  const imgList = Array.isArray(images) ? images.filter((im) => im && typeof im.data === 'string' && im.data) : [];
+  if (imgList.length) {
+    const gallery = document.createElement('div');
+    gallery.className = 'msg-imgs';
+    for (const im of imgList) {
+      const el = document.createElement('img');
+      const rawData = String(im.data || '').trim();
+      const mt = String(im.mediaType || im.mimeType || 'image/png').trim().toLowerCase() || 'image/png';
+      el.src = rawData.startsWith('data:') ? rawData : (`data:${mt};base64,${rawData}`);
+      el.alt = im.name || '已发送图片';
+      el.loading = 'lazy';
+      gallery.appendChild(el);
+    }
+    bub.appendChild(gallery);
+  }
+  const cleanTxt = String(text || '');
+  if (cleanTxt) {
+    const txtNode = document.createElement('div');
+    txtNode.textContent = cleanTxt;
+    bub.appendChild(txtNode);
+  } else if (imgList.length) {
+    const cap = document.createElement('div');
+    cap.style.cssText = 'font-size:11.5px;color:var(--text-secondary)';
+    cap.textContent = `已附加 ${imgList.length} 张图片`;
+    bub.appendChild(cap);
+  }
   row.appendChild(who);
   row.appendChild(bub);
-  if (String(text || '').trim()) {
-    row.appendChild(createMsgActionsBar(() => text, '已复制用户消息'));
+  if (cleanTxt.trim()) {
+    row.appendChild(createMsgActionsBar(() => cleanTxt, '已复制用户消息'));
   }
   $('msgsView').appendChild(row);
   scrollMsgsBottom();
@@ -2773,8 +2800,9 @@ function appendToolCard(kind, title, payload, meta = {}) {
           cpBtn.className = 'tool-ptr-btn';
           cpBtn.style.marginLeft = '0';
           cpBtn.textContent = '复制全文';
-          cpBtn.addEventListener('click', () => {
-            navigator.clipboard?.writeText(fullText).then(() => toast('已复制完整工具输出', 'ok')).catch(() => {});
+          cpBtn.addEventListener('click', async () => {
+            const ok = await copyText(fullText);
+            if (ok) toast('已复制完整工具输出', 'ok');
           });
           metaBar.appendChild(info);
           metaBar.appendChild(cpBtn);
@@ -2923,7 +2951,7 @@ async function openSession(id) {
     };
     for (const f of frames) {
       if (f.type === 'user') {
-        appendUserMsg(f.text || '', stamp(f));
+        appendUserMsg(f.text || '', stamp(f), Array.isArray(f.images) ? f.images : []);
       } else if (f.type === 'assistant' && (f.text || f.reasoning)) {
         appendAiMsg({ text: f.text || '', reasoning: f.reasoning || '', streaming: false, ts: stamp(f) });
       } else if (f.type === 'tool_call') {
@@ -3007,7 +3035,8 @@ async function stopActiveTurn() {
 async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps = null } = {}) {
   if (S.busy) return;
   const cleanText = String(text || '').trim();
-  if (!continueTurn && !cleanText) return;
+  const sendingImages = pendingImages.slice();
+  if (!continueTurn && !cleanText && !sendingImages.length) return;
 
   if (!S.sid) {
     const created = await createNewSession();
@@ -3027,8 +3056,10 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
 
   const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   S.stickToBottom = true;
-  if (cleanText) {
-    appendUserMsg(cleanText, nowStr);
+  let userMsgRow = null;
+  let requestAccepted = false;
+  if (cleanText || sendingImages.length) {
+    userMsgRow = appendUserMsg(cleanText, nowStr, sendingImages);
   } else if (continueTurn) {
     appendNoticeCard('▶ 正在无缝续跑当前任务（预算 ' + (effectiveMaxSteps === 0 ? '∞ 无限' : (effectiveMaxSteps + ' 步')) + '）…', 'steer');
   }
@@ -3044,7 +3075,7 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
       sessionId: S.sid,
       maxSteps: effectiveMaxSteps,
       ...(cleanText ? { text: cleanText } : {}),
-      ...(pendingImages.length ? { images: pendingImages.map(({ mimeType, data }) => ({ mimeType, data })) } : {}),
+      ...(sendingImages.length ? { images: sendingImages.map(({ mimeType, data }) => ({ mediaType: mimeType, mimeType, data })) } : {}),
       ...(continueTurn ? { continueTurn: true } : {}),
     };
     const resp = await fetch('/api/turn', {
@@ -3057,6 +3088,14 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
       let errMsg = 'HTTP ' + resp.status;
       try { const ej = await resp.json(); errMsg = ej.error || ej.hint || errMsg; } catch {}
       throw new Error(errMsg);
+    }
+    requestAccepted = true;
+    if (sendingImages.length) {
+      pendingImages = [];
+      renderImgBar();
+    }
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+      throw new Error('响应流不可读');
     }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -3147,8 +3186,6 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
         }
       }
     }
-    pendingImages = [];
-    renderImgBar();
     ai.finish(abortedByServer ? '⏹ 回合已按指令优雅停止。' : '');
     if (abortedByServer) toast('回合已优雅停止', 'warn');
   } catch (e) {
@@ -3156,7 +3193,16 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
       ai.finish('⏹ 已中断本次流式接收（后端已落盘帧将在刷新后同步）。');
       toast('已停止当前回合', 'warn');
     } else {
-      ai.finish();
+      if (!requestAccepted) {
+        if (userMsgRow && userMsgRow.parentNode) userMsgRow.remove();
+        if (ai && ai.row && ai.row.parentNode) ai.row.remove();
+        if (cleanText && $('inp') && !$('inp').value.trim()) {
+          $('inp').value = cleanText;
+          growInput();
+        }
+      } else {
+        ai.finish();
+      }
       appendErrMsg((e && e.message) || String(e));
       toast('发送失败：' + ((e && e.message) || e), 'bad');
     }
@@ -3496,11 +3542,11 @@ async function updateSessionPreset(patch) {
       const name = (r.preset && r.preset.name) || r.presetId || '预设';
       toast('已切换：' + name + (r.readonly ? '（只读安全，PTC 禁用）' : (r.ptcEnabled ? '（PTC 开）' : '（PTC 关）')), 'ok');
     } else {
-      toast('切换预设失败：' + ((r && r.error) || '未知错误'), 'err');
+      toast('切换预设失败：' + ((r && r.error) || '未知错误'), 'bad');
       loadSessionPreset(S.sid);
     }
   } catch (e) {
-    toast('切换预设失败：' + ((e && e.message) || e), 'err');
+    toast('切换预设失败：' + ((e && e.message) || e), 'bad');
     loadSessionPreset(S.sid);
   }
 }
@@ -3556,53 +3602,171 @@ async function boot() {
   createPoller(loadHealth, 30000, { immediate: false }).start();
 }
 
-boot();
-
+/* ── 图片附件（选图 / 剪贴板粘贴 / 拖拽，兼容非 HTTPS 局域网无 crypto.subtle 环境） ── */
 let pendingImages = [];
 const IMG_MAX = 6;
 const IMG_MAX_BYTES = 4 * 1024 * 1024;
+const IMG_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const IMG_ALLOWED_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const imgFile = document.getElementById('imgFile');
 const imgBar = document.getElementById('imgBar');
 const imgComposer = document.querySelector('.composer-box');
+
 function renderImgBar() {
-  imgBar.replaceChildren(); imgBar.classList.toggle('has-images', pendingImages.length > 0);
+  if (!imgBar) return;
+  imgBar.replaceChildren();
+  imgBar.classList.toggle('has-images', pendingImages.length > 0);
   pendingImages.forEach((image, index) => {
-    const item = document.createElement('div'); item.className = 'img-item';
-    const preview = document.createElement('img'); preview.src = image.data; preview.alt = image.name || '?????';
-    const remove = document.createElement('button'); remove.className = 'img-remove'; remove.type = 'button'; remove.textContent = '?'; remove.setAttribute('aria-label', 'Remove image');
-    remove.addEventListener('click', () => { pendingImages.splice(index, 1); renderImgBar(); });
-    item.append(preview, remove); imgBar.append(item);
+    const item = document.createElement('div');
+    item.className = 'img-item';
+    const preview = document.createElement('img');
+    preview.src = image.data;
+    preview.alt = image.name || '待发送图片';
+    const remove = document.createElement('button');
+    remove.className = 'img-remove';
+    remove.type = 'button';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', 'Remove image');
+    remove.title = '移除图片';
+    remove.addEventListener('click', () => {
+      pendingImages.splice(index, 1);
+      renderImgBar();
+    });
+    item.append(preview, remove);
+    imgBar.append(item);
   });
 }
-async function fileKey(file) { const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer()); return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(''); }
+
+async function fileKey(file) {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {}
+  // 局域网非 HTTPS 环境下安全降级指纹：元信息 + 头尾采样
+  try {
+    const buf = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+    let h = 2166136261;
+    for (let i = 0; i < buf.length; i += 1) {
+      h ^= buf[i];
+      h = Math.imul(h, 16777619);
+    }
+    return `fallback:${file.name || ''}:${file.size}:${file.type}:${file.lastModified}:${(h >>> 0).toString(16)}`;
+  } catch {
+    return `fallback:${file.name || ''}:${file.size}:${file.type}:${file.lastModified}`;
+  }
+}
+
 async function addImageFiles(files) {
+  const list = Array.from(files || []).filter(Boolean);
+  if (!list.length) return;
   const seen = new Set(pendingImages.map((image) => image.key));
-  for (const file of files) {
-    if (!file.type?.startsWith('image/')) { alert(`Rejected non-image file: ${file.name || 'unknown file'}`); continue; }
-    const key = await fileKey(file); if (seen.has(key)) continue;
-    if (file.size > IMG_MAX_BYTES) { alert(`Image exceeds the 4 MiB limit: ${file.name}`); continue; }
-    if (pendingImages.length >= IMG_MAX) { alert('You can attach up to 6 images'); break; }
+  let totalBytes = pendingImages.reduce((sum, img) => sum + (Number(img.size) || 0), 0);
+  for (const file of list) {
+    const rawMime = String(file.type || '').trim().toLowerCase();
+    const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    if (!mime.startsWith('image/')) {
+      toast(`已忽略非图片文件：${file.name || '未知文件'}`, 'warn', 2600);
+      continue;
+    }
+    if (!IMG_ALLOWED_MIMES.has(mime)) {
+      toast(`不支持的图片格式 ${mime}（仅支持 PNG/JPEG/GIF/WebP）：${file.name || '图片'}`, 'warn', 3000);
+      continue;
+    }
+    const key = await fileKey(file);
+    if (seen.has(key)) {
+      toast('该图片已在待发送列表中', 'warn', 2000);
+      continue;
+    }
+    if (file.size > IMG_MAX_BYTES) {
+      toast(`图片超过 4 MiB 上限：${file.name || '图片'}`, 'warn', 2800);
+      continue;
+    }
+    if (totalBytes + (Number(file.size) || 0) > IMG_MAX_TOTAL_BYTES) {
+      toast(`附带图片总大小超过 12 MiB 上限：${file.name || '图片'}`, 'warn', 3000);
+      continue;
+    }
+    if (pendingImages.length >= IMG_MAX) {
+      toast('最多一次附加 6 张图片', 'warn', 2600);
+      break;
+    }
     try {
-      const data = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file); });
-      pendingImages.push({ key, name: file.name, mimeType: file.type, data }); seen.add(key);
-    } catch { alert(`Could not read image: ${file.name}`); }
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || new Error('read failed'));
+        reader.readAsDataURL(file);
+      });
+      pendingImages.push({ key, name: file.name, mediaType: mime, mimeType: mime, size: Number(file.size) || 0, data });
+      totalBytes += Number(file.size) || 0;
+      seen.add(key);
+    } catch {
+      toast(`读取图片失败：${file.name || '未知图片'}`, 'bad', 2800);
+    }
   }
   renderImgBar();
 }
-document.getElementById('btnPickImg').addEventListener('click', () => imgFile.click());
-imgFile.addEventListener('change', async () => { await addImageFiles(imgFile.files); imgFile.value = ''; });
-document.getElementById('inp').addEventListener('paste', (event) => {
-  const data = event.clipboardData; if (!data) return;
-  const clipboardItems = Array.from(data.items || []);
-  const clipboardFiles = Array.from(data.files || []);
-  const candidates = [...clipboardItems.filter((item) => item.kind === 'file' && item.type.startsWith('image/')).map((item) => item.getAsFile()).filter(Boolean), ...clipboardFiles];
-  const images = candidates.filter((file) => file && file.type?.startsWith('image/'));
-  if (!images.length) return;
-  event.preventDefault(); void addImageFiles(images);
-});
-imgComposer.addEventListener('dragover', (event) => { if ([...(event.dataTransfer?.files || [])].some((f) => f.type.startsWith('image/')) || event.dataTransfer?.types?.includes('Files')) { event.preventDefault(); imgComposer.classList.add('drag-over'); } });
-imgComposer.addEventListener('dragleave', (event) => { if (!imgComposer.contains(event.relatedTarget)) imgComposer.classList.remove('drag-over'); });
-imgComposer.addEventListener('drop', (event) => { imgComposer.classList.remove('drag-over'); const files = [...(event.dataTransfer?.files || [])]; const images = files.filter((f) => f.type.startsWith('image/')); if (images.length) { event.preventDefault(); void addImageFiles(files); } });
+
+const btnPickImgEl = document.getElementById('btnPickImg');
+if (btnPickImgEl && imgFile) {
+  btnPickImgEl.addEventListener('click', () => imgFile.click());
+  imgFile.addEventListener('change', async () => {
+    await addImageFiles(imgFile.files);
+    imgFile.value = '';
+  });
+}
+const inpEl = document.getElementById('inp');
+if (inpEl) {
+  inpEl.addEventListener('paste', (event) => {
+    const data = event.clipboardData;
+    if (!data) return;
+    const clipboardItems = Array.from(data.items || []);
+    const clipboardFiles = Array.from(data.files || []);
+    const candidates = [
+      ...clipboardItems
+        .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+        .map((item) => item.getAsFile())
+        .filter(Boolean),
+      ...clipboardFiles,
+    ];
+    const images = candidates.filter((file) => file && file.type?.startsWith('image/'));
+    if (!images.length) return;
+    const plainText = data.getData('text/plain');
+    event.preventDefault();
+    if (plainText) {
+      const start = inpEl.selectionStart ?? inpEl.value.length;
+      const end = inpEl.selectionEnd ?? inpEl.value.length;
+      inpEl.value = inpEl.value.slice(0, start) + plainText + inpEl.value.slice(end);
+      const nextPos = start + plainText.length;
+      inpEl.selectionStart = inpEl.selectionEnd = nextPos;
+      growInput();
+    }
+    void addImageFiles(images);
+  });
+}
+if (imgComposer) {
+  imgComposer.addEventListener('dragover', (event) => {
+    const hasImage = [...(event.dataTransfer?.files || [])].some((f) => f.type?.startsWith('image/'))
+      || Boolean(event.dataTransfer?.types?.includes('Files'));
+    if (hasImage) {
+      event.preventDefault();
+      imgComposer.classList.add('drag-over');
+    }
+  });
+  imgComposer.addEventListener('dragleave', (event) => {
+    if (!imgComposer.contains(event.relatedTarget)) imgComposer.classList.remove('drag-over');
+  });
+  imgComposer.addEventListener('drop', (event) => {
+    imgComposer.classList.remove('drag-over');
+    const files = [...(event.dataTransfer?.files || [])];
+    if (!files.length) return;
+    event.preventDefault();
+    void addImageFiles(files);
+  });
+}
+
+boot();
 </script>
 </body>
 </html>

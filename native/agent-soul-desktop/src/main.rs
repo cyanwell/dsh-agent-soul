@@ -109,7 +109,7 @@ use theme_center::{ThemeCenterAction, ThemeCenterAssets, ThemeCenterState, Theme
 use ui_assets::P3rWallpaperCatalog;
 use ui_kit::{
     action_pill_button, layer_dock_pill, measure_action_pill_width, measure_nav_pill_in_tray_width,
-    measure_status_beacon_width, nav_pill_button, nav_pill_button_in_tray, paint_fading_hairline,
+    measure_status_beacon_width, nav_pill_button_in_tray, paint_fading_hairline,
     paint_glass_panel_into_slot, paint_icon, paint_metric_ring, paint_pill_tray_into_slot,
     paint_radial_glow, paint_sparkline, paint_spring_nav_capsule_into_slot,
     paint_themed_control_surface, status_beacon, status_beacon_button, toggle_pill_switch,
@@ -292,18 +292,19 @@ impl WorkspaceTab {
     }
 
     pub(crate) fn accent(self) -> Color32 {
+        let tp = active_palette();
         match self {
-            Self::Stage => crate::theme::active_palette().semantic_ok,
-            Self::Chat => crate::theme::active_palette().semantic_info,
-            Self::Team => crate::theme::active_palette().seal_red,
-            Self::Cognitive => crate::theme::active_palette().semantic_ok,
-            Self::Vital => crate::theme::active_palette().accent_highlight,
-            Self::Echo => crate::theme::active_palette().accent_secondary,
-            Self::DejaVu => crate::theme::active_palette().semantic_ok,
-            Self::Events => crate::theme::active_palette().semantic_warn,
-            Self::Committee => crate::theme::active_palette().seal_red,
-            Self::PluginsHub => crate::theme::active_palette().seal_red,
-            Self::Settings => crate::theme::active_palette().semantic_info,
+            Self::Stage => tp.semantic_ok,
+            Self::Chat => tp.accent_primary,
+            Self::Team => tp.seal_red,
+            Self::Cognitive => tp.semantic_ok,
+            Self::Vital => tp.accent_highlight,
+            Self::Echo => tp.accent_secondary,
+            Self::DejaVu => tp.semantic_ok,
+            Self::Events => tp.semantic_warn,
+            Self::Committee => tp.seal_red,
+            Self::PluginsHub => tp.seal_red,
+            Self::Settings => tp.accent_secondary,
         }
     }
 
@@ -1021,6 +1022,8 @@ struct AgentSoulApp {
     was_sleeping_in_tray: bool,
     /// 放行标志：确认彻底退出 / 托盘退出 / 自动更新退出时置 true，避免再次被 CancelClose 拦截
     allow_close: bool,
+    /// F-16：因自动更新退出时的临时强制停 Core 标记（不覆盖用户的 `stop_core_on_exit` 持久化偏好）
+    force_stop_core_for_update: bool,
     /// 点击 X 时的持久化行为偏好（默认 Ask 每次询问，可选记住隐藏到托盘或彻底退出）
     close_behavior: CloseWindowBehavior,
     /// 关窗确认框内的「记住此选择」勾选框临时态
@@ -1408,6 +1411,7 @@ impl AgentSoulApp {
             hidden_to_tray: false,
             was_sleeping_in_tray: false,
             allow_close: false,
+            force_stop_core_for_update: false,
             close_behavior,
             close_prompt_remember: false,
             restart_after_exit,
@@ -4186,6 +4190,8 @@ impl AgentSoulApp {
                     if self.wallpaper_mount.is_some() {
                         self.toggle_wallpaper_mount(false);
                     }
+                    // F-16：更新退出时必须强制停止托管 Core，防止便携版更新脚本等待旧 Core 占锁超时 30s
+                    self.force_stop_core_for_update = true;
                     self.floating_companion_open = false;
                     self.hidden_to_tray = false;
                     self.close_prompt_open = false;
@@ -5342,6 +5348,9 @@ impl AgentSoulApp {
                     }
                 }
                 ApiExtEvent::LlmProviders(Ok(_)) => {
+                    self.settings.flush_pending_requests(&self.api);
+                }
+                ApiExtEvent::DevEcosystem { .. } => {
                     self.settings.flush_pending_requests(&self.api);
                 }
                 ApiExtEvent::QqConnect(Ok(ref r)) if r.ok => {
@@ -6712,7 +6721,7 @@ impl AgentSoulApp {
                                 radius: (island_rect.height() * 0.5).clamp(14.0, 18.0),
                             };
                             island_style.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
-                            island_style.refraction_strength = 0.56;
+                            island_style.refraction_strength = tp.glass_refraction.min(0.06);
                             island_style.shadow_blur = 14.0;
                             soul_gfx::paint_sdf_surface_into_slot(
                                 ui.painter(),
@@ -7896,7 +7905,7 @@ impl AgentSoulApp {
                 );
                 dst.shape = soul_gfx::ClipShape::RoundedRect { radius: 16.0 };
                 dst.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
-                dst.refraction_strength = 0.52;
+                dst.refraction_strength = tp.glass_refraction.min(0.06);
                 dst.shadow_blur = 12.0;
                 soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, dock_rect, &dst);
             });
@@ -10484,21 +10493,27 @@ impl AgentSoulApp {
                     !tp.is_light,
                     hover_pos,
                 );
-                modal_style.blur_layer = soul_gfx::BlurSourceLayer::L2ModalRackFocus;
-                modal_style.refraction_strength = if tp.is_light { 0.22 } else { 0.36 };
+                modal_style.refraction_strength = 0.0;
+                modal_style.blur_layer = soul_gfx::BlurSourceLayer::None;
                 modal_style.border_width = if cur_theme == ThemeId::ObsidianPrism && !tp.is_light {
                     1.65
                 } else {
                     tp.border_width.max(1.0)
                 };
 
-                // 按八曜主题与当前色板极性配置双光轨（浅色宣纸/温室保持克制细框零霓虹外晕）
+                // 按八曜主题与当前色板极性配置双光轨（形状语法唯一来源：仅当 tp.use_chamfer 为真时切角，严禁按 ThemeId 硬编码）
                 if !tp.is_light {
+                    if tp.use_chamfer {
+                        modal_style.shape = soul_gfx::ClipShape::Chamfer45 {
+                            corners: if cur_theme == ThemeId::ObsidianPrism {
+                                [14.0, 14.0, 14.0, 14.0]
+                            } else {
+                                [0.0, 14.0, 0.0, 14.0]
+                            },
+                        };
+                    }
                     match cur_theme {
                         ThemeId::ObsidianPrism => {
-                            modal_style.shape = soul_gfx::ClipShape::Chamfer45 {
-                                corners: [14.0, 14.0, 14.0, 14.0],
-                            };
                             modal_style.border_color = tp.accent_primary;
                             modal_style = modal_style.with_dual_rail(tp.seal_red, 0.85);
                         }
@@ -10518,9 +10533,6 @@ impl AgentSoulApp {
                             modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.52);
                         }
                         ThemeId::P3rReload => {
-                            modal_style.shape = soul_gfx::ClipShape::Chamfer45 {
-                                corners: [0.0, 14.0, 0.0, 14.0],
-                            };
                             modal_style.border_color = tp.accent_primary;
                             modal_style = modal_style.with_dual_rail(tp.seal_red, 0.72);
                         }
@@ -10873,8 +10885,8 @@ impl AgentSoulApp {
                     true,
                     hover_pos,
                 );
-                modal_style.blur_layer = soul_gfx::BlurSourceLayer::L2ModalRackFocus;
-                modal_style.refraction_strength = modal_style.refraction_strength.max(0.28);
+                modal_style.refraction_strength = 0.0;
+                modal_style.blur_layer = soul_gfx::BlurSourceLayer::None;
                 soul_gfx::paint_sdf_surface_into_slot(
                     ui.painter(),
                     bg_slot,
@@ -11059,33 +11071,19 @@ impl AgentSoulApp {
             }
         }
 
-        // 顶部 3 态暗玻璃深空凹槽托盘分段器
-        let accent = self.plugins_hub_tab.accent();
-        let bg_slot = ui.painter().add(Shape::Noop);
-        let seg_inner = Frame::NONE
-            .inner_margin(Margin::symmetric(6, 5))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                    for sub in PluginsHubSubTab::ALL {
-                        let active = self.plugins_hub_tab == sub;
-                        if nav_pill_button(
-                            ui,
-                            sub.icon(),
-                            sub.label_zh(),
-                            active,
-                            sub.accent(),
-                            self.elapsed,
-                        )
-                        .clicked()
-                        {
-                            self.plugins_hub_tab = sub;
-                            self.fetch_plugins_hub_subtab(sub);
-                        }
-                    }
-                });
-            });
-        paint_pill_tray_into_slot(ui.painter(), bg_slot, seg_inner.response.rect, 13.0, accent);
+        // LG-002：无框轻底雾 + 底部 2px 细光刃子页签条（彻底拆除“外轨套描边胶囊”框中框）
+        if let Some(sub) = render_frameless_subtab_bar(
+            ui,
+            &PluginsHubSubTab::ALL,
+            self.plugins_hub_tab,
+            PluginsHubSubTab::icon,
+            PluginsHubSubTab::label_zh,
+            PluginsHubSubTab::accent,
+            self.elapsed,
+        ) {
+            self.plugins_hub_tab = sub;
+            self.fetch_plugins_hub_subtab(sub);
+        }
 
         ui.add_space(10.0);
 
@@ -11557,6 +11555,14 @@ impl eframe::App for AgentSoulApp {
             match self.tab {
                 WorkspaceTab::Stage if self.stage_sub_tab == StageSubTab::Live2D => Margin::same(0),
                 WorkspaceTab::Chat => Margin::same(12),
+                WorkspaceTab::Settings | WorkspaceTab::PluginsHub | WorkspaceTab::Events => {
+                    Margin {
+                        left: crate::theme::LEFT_SAFE_PX as i8,
+                        right: 16,
+                        top: 16,
+                        bottom: 16,
+                    }
+                }
                 _ => Margin::same(16),
             }
         };
@@ -12117,18 +12123,18 @@ impl eframe::App for AgentSoulApp {
                         && self.stage_sub_tab == StageSubTab::Live2D)
                     && base_content_rect.width() > 640.0
                 {
-                    // 为左侧 01-09 换魂色环竖岛留出清爽槽位，杜绝与对话/设置左栏重叠
-                    base_content_rect.min.x += 38.0;
+                    // LG-003：为左侧 01-09 换魂色环竖岛留出 >= 64px 安全净空，杜绝与对话/设置左栏重叠
+                    base_content_rect.min.x += 68.0;
                 }
                 let theater_rect =
                     compute_theater_content_rect(base_content_rect, use_theater_centered);
                 let content_rect = theater_rect.translate(vec2(slide_dx, 0.0));
                 if use_theater_centered && theater_rect.width() + 8.0 < base_content_rect.width() {
-                    // 全站统一对称悬空液璃剧场轻轮廓（两侧透视壁纸，中间柔和浮影）
+                    // 全站统一对称悬空液璃剧场轻轮廓（圆角严格跟随 tp.use_chamfer，不与内部切角冲突）
                     let frame_rect = content_rect.expand(4.0);
                     ui.painter().rect_stroke(
                         frame_rect,
-                        CornerRadius::same(14),
+                        CornerRadius::same(if tp.use_chamfer { 4 } else { 14 }),
                         Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 115)),
                         StrokeKind::Outside,
                     );
@@ -12152,38 +12158,18 @@ impl eframe::App for AgentSoulApp {
 
                 match self.tab {
                     WorkspaceTab::Stage if self.stage_sub_tab == StageSubTab::Vital => {
-                        let accent = self.stage_sub_tab.accent();
-                        let bg_slot = ui.painter().add(Shape::Noop);
-                        let seg_inner = Frame::NONE
-                            .inner_margin(Margin::symmetric(6, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                                    for sub in StageSubTab::ALL {
-                                        let active = self.stage_sub_tab == sub;
-                                        if nav_pill_button(
-                                            ui,
-                                            sub.icon(),
-                                            sub.label_zh(),
-                                            active,
-                                            sub.accent(),
-                                            self.elapsed,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.stage_sub_tab = sub;
-                                            self.fetch_stage_subtab(sub);
-                                        }
-                                    }
-                                });
-                            });
-                        paint_pill_tray_into_slot(
-                            ui.painter(),
-                            bg_slot,
-                            seg_inner.response.rect,
-                            13.0,
-                            accent,
-                        );
+                        if let Some(sub) = render_frameless_subtab_bar(
+                            ui,
+                            &StageSubTab::ALL,
+                            self.stage_sub_tab,
+                            StageSubTab::icon,
+                            StageSubTab::label_zh,
+                            StageSubTab::accent,
+                            self.elapsed,
+                        ) {
+                            self.stage_sub_tab = sub;
+                            self.fetch_stage_subtab(sub);
+                        }
                         ui.add_space(10.0);
                         render_vital_panel_with_state(
                             ui,
@@ -12452,38 +12438,18 @@ impl eframe::App for AgentSoulApp {
                         }
                     }
                     WorkspaceTab::Team => {
-                        let accent = self.team_view_tab.accent();
-                        let bg_slot = ui.painter().add(Shape::Noop);
-                        let seg_inner = Frame::NONE
-                            .inner_margin(Margin::symmetric(6, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                                    for sub in TeamViewTab::ALL {
-                                        let active = self.team_view_tab == sub;
-                                        if nav_pill_button(
-                                            ui,
-                                            sub.icon(),
-                                            sub.label_zh(),
-                                            active,
-                                            sub.accent(),
-                                            self.elapsed,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.team_view_tab = sub;
-                                            self.fetch_team_view_subtab(sub);
-                                        }
-                                    }
-                                });
-                            });
-                        paint_pill_tray_into_slot(
-                            ui.painter(),
-                            bg_slot,
-                            seg_inner.response.rect,
-                            13.0,
-                            accent,
-                        );
+                        if let Some(sub) = render_frameless_subtab_bar(
+                            ui,
+                            &TeamViewTab::ALL,
+                            self.team_view_tab,
+                            TeamViewTab::icon,
+                            TeamViewTab::label_zh,
+                            TeamViewTab::accent,
+                            self.elapsed,
+                        ) {
+                            self.team_view_tab = sub;
+                            self.fetch_team_view_subtab(sub);
+                        }
                         ui.add_space(10.0);
                         match self.team_view_tab {
                             TeamViewTab::Unified => {
@@ -12495,38 +12461,18 @@ impl eframe::App for AgentSoulApp {
                         }
                     }
                     WorkspaceTab::Echo => {
-                        let accent = self.memory_view_tab.accent();
-                        let bg_slot = ui.painter().add(Shape::Noop);
-                        let seg_inner = Frame::NONE
-                            .inner_margin(Margin::symmetric(6, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                                    for sub in MemoryViewTab::ALL {
-                                        let active = self.memory_view_tab == sub;
-                                        if nav_pill_button(
-                                            ui,
-                                            sub.icon(),
-                                            sub.label_zh(),
-                                            active,
-                                            sub.accent(),
-                                            self.elapsed,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.memory_view_tab = sub;
-                                            self.fetch_memory_view_subtab(sub);
-                                        }
-                                    }
-                                });
-                            });
-                        paint_pill_tray_into_slot(
-                            ui.painter(),
-                            bg_slot,
-                            seg_inner.response.rect,
-                            13.0,
-                            accent,
-                        );
+                        if let Some(sub) = render_frameless_subtab_bar(
+                            ui,
+                            &MemoryViewTab::ALL,
+                            self.memory_view_tab,
+                            MemoryViewTab::icon,
+                            MemoryViewTab::label_zh,
+                            MemoryViewTab::accent,
+                            self.elapsed,
+                        ) {
+                            self.memory_view_tab = sub;
+                            self.fetch_memory_view_subtab(sub);
+                        }
                         ui.add_space(10.0);
                         match self.memory_view_tab {
                             MemoryViewTab::Echo => {
@@ -12809,39 +12755,17 @@ impl eframe::App for AgentSoulApp {
                     .order(Order::Foreground)
                     .fixed_pos(pos2(pill_x, pill_y))
                     .show(ctx, |ui| {
-                        let accent = self.stage_sub_tab.accent();
-                        let bg_slot = ui.painter().add(Shape::Noop);
-                        let seg_inner =
-                            Frame::NONE
-                                .inner_margin(Margin::symmetric(5, 4))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        for sub in StageSubTab::ALL {
-                                            let active = self.stage_sub_tab == sub;
-                                            if nav_pill_button(
-                                                ui,
-                                                sub.icon(),
-                                                sub.label_zh(),
-                                                active,
-                                                sub.accent(),
-                                                self.elapsed,
-                                            )
-                                            .clicked()
-                                                && !active
-                                            {
-                                                switch_stage_sub = Some(sub);
-                                            }
-                                        }
-                                    });
-                                });
-                        paint_pill_tray_into_slot(
-                            ui.painter(),
-                            bg_slot,
-                            seg_inner.response.rect,
-                            13.0,
-                            accent,
-                        );
+                        if let Some(sub) = render_frameless_subtab_bar(
+                            ui,
+                            &StageSubTab::ALL,
+                            self.stage_sub_tab,
+                            StageSubTab::icon,
+                            StageSubTab::label_zh,
+                            StageSubTab::accent,
+                            self.elapsed,
+                        ) {
+                            switch_stage_sub = Some(sub);
+                        }
                     });
                 if let Some(sub) = switch_stage_sub {
                     self.stage_sub_tab = sub;
@@ -13025,7 +12949,7 @@ impl eframe::App for AgentSoulApp {
             self.floating_gl.schedule_release();
         }
         if self.lifecycle.is_spawned_by_self() {
-            if self.lifecycle.stop_on_exit {
+            if self.lifecycle.stop_on_exit || self.force_stop_core_for_update {
                 self.api.request_graceful_shutdown_blocking();
                 self.lifecycle.shutdown_if_managed();
             } else {
@@ -13033,6 +12957,133 @@ impl eframe::App for AgentSoulApp {
             }
         }
     }
+}
+
+/// LG-002：无框轻底雾 + 底部 2px 细光刃子页签条（彻底替代“外轨套描边胶囊”框中框）。
+fn render_frameless_subtab_bar<T: Copy + Eq>(
+    ui: &mut Ui,
+    items: &[T],
+    current: T,
+    icon_of: impl Fn(T) -> IconKind,
+    label_of: impl Fn(T) -> &'static str,
+    accent_of: impl Fn(T) -> Color32,
+    elapsed: f32,
+) -> Option<T> {
+    let tp = active_palette();
+    let active_accent = accent_of(current);
+    let bg_slot = ui.painter().add(Shape::Noop);
+    let mut clicked: Option<T> = None;
+    let inner = Frame::NONE
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                let fsize = theme::scaled_px(12.0);
+                for &item in items {
+                    let active = item == current;
+                    let accent = accent_of(item);
+                    let font = if active {
+                        FontId::new(fsize, theme::font_family_bold())
+                    } else {
+                        FontId::proportional(fsize)
+                    };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(label_of(item).to_string(), font, tp.text_primary);
+                    let bw = (galley.size().x + 34.0).max(76.0).ceil();
+                    let bh = (galley.size().y + 12.0).max(28.0).ceil();
+                    let (rect, resp) = ui.allocate_exact_size(vec2(bw, bh), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 8 });
+                        if active {
+                            ui.painter().rect_filled(
+                                rect,
+                                cr,
+                                palette::with_alpha(accent, if tp.is_light { 24 } else { 30 }),
+                            );
+                            let blade_w = (rect.width() * 0.68).clamp(22.0, rect.width() - 12.0);
+                            let blade_rect = Rect::from_min_size(
+                                pos2(rect.center().x - blade_w * 0.5, rect.bottom() - 2.0),
+                                vec2(blade_w, 2.0),
+                            );
+                            ui.painter()
+                                .rect_filled(blade_rect, CornerRadius::same(1), accent);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                cr,
+                                palette::with_alpha(
+                                    tp.text_primary,
+                                    if tp.is_light { 14 } else { 18 },
+                                ),
+                            );
+                        }
+                        let icon_col = if active || resp.hovered() {
+                            accent
+                        } else {
+                            tp.text_muted
+                        };
+                        paint_icon(
+                            ui.painter(),
+                            pos2(rect.left() + 14.0, rect.center().y),
+                            13.0,
+                            icon_of(item),
+                            icon_col,
+                            elapsed,
+                        );
+                        let text_col = if active {
+                            if tp.is_light {
+                                accent
+                            } else {
+                                tp.text_primary
+                            }
+                        } else if resp.hovered() {
+                            tp.text_primary
+                        } else {
+                            tp.text_secondary
+                        };
+                        ui.painter().galley(
+                            pos2(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            text_col,
+                        );
+                    }
+                    if resp.clicked() && !active {
+                        clicked = Some(item);
+                    }
+                }
+            });
+        });
+
+    let bar_rect = inner.response.rect;
+    let bar_cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 10 });
+    ui.painter().set(
+        bg_slot,
+        Shape::rect_filled(
+            bar_rect,
+            bar_cr,
+            palette::with_alpha(
+                if tp.is_light {
+                    tp.surface_1
+                } else {
+                    tp.bg_glass_strong
+                },
+                if tp.is_light { 216 } else { 148 },
+            ),
+        ),
+    );
+    paint_fading_hairline(
+        ui.painter(),
+        bar_rect.left() + 8.0,
+        bar_rect.right() - 8.0,
+        bar_rect.bottom() - 0.5,
+        1.2,
+        palette::with_alpha(active_accent, if tp.is_light { 120 } else { 100 }),
+    );
+    clicked
 }
 
 /// 独立无边框透明悬浮桌宠的自动淡隐玻璃小胶囊按钮。

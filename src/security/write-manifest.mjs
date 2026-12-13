@@ -468,6 +468,12 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/dev-account/developer-mode': '切换本机开发者模式状态',
   'POST /api/dev-account/submissions/preflight': '执行本地隐私预检并生成规范化 Manifest',
   'POST /api/dev-account/submissions': '通过 agentsoul.ink 代理提交产物并创建审核 PR',
+  // ★ v4.1：开发者生态 Hub 与插件商店写面（与 dev-hub-http / plugin-marketplace-http 逐条对齐）
+  'POST /api/dev/messages': '经隐私拦截后通过已认证开发者账号向交流室发布消息',
+  'POST /api/dev/debug/export': '经最高级调试权限门控生成本地脱敏诊断包预览（只读快照，禁止在只读模式外越权调用）',
+  'POST /api/plugins/install': '经官网目录与安全审计门禁校验后安装/启用插件',
+  'POST /api/plugins/uninstall': '经用户显式确认后安全卸载/停用本机插件（支持离线与吊销插件清理）',
+  'POST /api/plugins/reload': '经用户显式确认后热重载本机已安装插件',
   // ★ v4.0 Wave 7：多宿主配对与跨宿主协调作业写面（精确路径）
   'POST /api/federation/jobs': '创建 Wave 7 跨宿主隔离草稿与受控执行协调作业',
   'POST /api/federation/coordination/pause': '切换 Wave 7 跨宿主协调紧急暂停 / 恢复状态（落盘 drafts.paused，恢复不自动重放）',
@@ -756,6 +762,14 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/dev-account/status',
   '/api/dev-account/me',
   '/api/dev-account/submissions',
+  // ★ v4.1：开发者生态 Hub 与插件商店只读视图（0 写盘）
+  '/api/dev/feed',
+  '/api/dev/messages',
+  '/api/dev/debug/status',
+  '/api/dev/debug/probe',
+  '/api/dev/gh/status',
+  '/api/dev/gh/guide',
+  '/api/plugins/catalog',
   // ★ v4.0 Wave 7：多宿主自接入提示词、闭环验收状态查询与跨宿主协调作业只读视图（0 写盘）
   '/api/harnesses/:id/onboarding-prompt',
   '/api/harnesses/:id/verify-loop/:vid',

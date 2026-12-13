@@ -197,6 +197,9 @@ export function needsAuth(pathname, method, req) {
   // ★ v2.6 双层鉴权补强：/api/github/*（社区提交/PR/OAuth 唤起）与 /api/tts/*（语音合成与配置写操作）一律要求写鉴权
   if ((p === '/api/github' || p.indexOf('/api/github/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/tts' || p.indexOf('/api/tts/') === 0) && isWriteMethod(m)) return true;
+  // ★ v4.1 双层鉴权补强：/api/dev/* 与 /api/dev-account/* 全部写操作纳入外层全局鉴权兜底
+  if ((p === '/api/dev' || p.indexOf('/api/dev/') === 0) && isWriteMethod(m)) return true;
+  if ((p === '/api/dev-account' || p.indexOf('/api/dev-account/') === 0) && isWriteMethod(m)) return true;
   // /api/ark/*（含 GET /api/ark/verify）统一纳入鉴权，防止无 token 探测本机目录
   if (p === '/api/ark' || p.indexOf('/api/ark/') === 0) return true;
   return false;

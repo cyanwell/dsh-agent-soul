@@ -69,15 +69,67 @@ export async function handlePluginMarketplaceApi(req, res, urlOrPath, deps = {})
     if (method !== 'POST') { json(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
     const input = await body(req); const pluginId = String(input.pluginId || '');
     if (!ID_RE.test(pluginId)) { json(res, 400, { ok: false, code: 'INVALID_PLUGIN_ID' }); return true; }
-    const catalog = await deps.getCatalogEntry?.(pluginId);
-    if (!catalog || catalog.revoked || !catalog.installable || !catalog.manifest) { json(res, 403, { ok: false, code: 'PLUGIN_NOT_APPROVED', error: '插件没有可验证的已发布审核记录' }); return true; }
-    const checked = validateManifest(catalog.manifest, pluginId);
-    if (!checked.ok || catalog.audit?.scanPassed !== true || !catalog.audit?.reportId || !catalog.audit?.commit) { json(res, 400, { ok: false, code: 'CONTRACT_REJECTED', error: checked.reason || '安全审核记录不完整' }); return true; }
     const action = path.endsWith('/install') ? 'install' : path.endsWith('/uninstall') ? 'uninstall' : 'reload';
-    if (input.confirmation !== true) { json(res, 400, { ok: false, code: 'CONFIRMATION_REQUIRED', error: '请确认插件动作及其能力影响' }); return true; }
     const handler = deps.pluginHostActions?.[action];
-    if (typeof handler !== 'function') { json(res, 501, { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE', error: 'Core 尚未提供该受控插件动作' }); return true; }
-    const result = await handler({ pluginId, version: catalog.version, manifest: checked.manifest, audit: catalog.audit, confirmation: input.confirmation === true });
+    let actionPayload;
+
+    if (action === 'install') {
+      // 安装新插件必须通过在线目录与安全审计强校验（拒绝吊销/未审核/非法 Manifest）
+      const catalog = await deps.getCatalogEntry?.(pluginId);
+      if (!catalog || catalog.revoked || !catalog.installable || !catalog.manifest) {
+        json(res, 403, { ok: false, code: 'PLUGIN_NOT_APPROVED', error: '插件没有可验证的已发布审核记录' });
+        return true;
+      }
+      const checked = validateManifest(catalog.manifest, pluginId);
+      if (!checked.ok || catalog.audit?.scanPassed !== true || !catalog.audit?.reportId || !catalog.audit?.commit) {
+        json(res, 400, { ok: false, code: 'CONTRACT_REJECTED', error: checked.reason || '安全审核记录不完整' });
+        return true;
+      }
+      if (input.confirmation !== true) {
+        json(res, 400, { ok: false, code: 'CONFIRMATION_REQUIRED', error: '请确认插件动作及其能力影响' });
+        return true;
+      }
+      actionPayload = {
+        pluginId,
+        version: catalog.version,
+        manifest: checked.manifest,
+        audit: catalog.audit,
+        confirmation: true,
+      };
+    } else {
+      // uninstall / reload 作用于本机已安装插件：严禁阻塞于在线目录强校验，确保已下架/已吊销/离线时也能立即安全卸载或重载
+      if (input.confirmation !== true) {
+        json(res, 400, { ok: false, code: 'CONFIRMATION_REQUIRED', error: '请确认插件动作及其能力影响' });
+        return true;
+      }
+      actionPayload = { pluginId, confirmation: true };
+    }
+
+    if (typeof handler !== 'function') {
+      json(res, 501, { ok: false, code: 'PLUGIN_ACTION_UNAVAILABLE', error: 'Core 尚未提供该受控插件动作' });
+      return true;
+    }
+    const result = await handler(actionPayload);
+    if (!result || result.ok === false) {
+      const code = String((result && result.code) || 'PLUGIN_ACTION_FAILED');
+      let status = Number(result && result.status);
+      if (!Number.isInteger(status) || status < 400 || status >= 600) {
+        if (code === 'PLUGIN_ACTION_UNAVAILABLE' || code === 'PLUGIN_DOWNLOAD_NOT_IMPLEMENTED') status = 501;
+        else if (code === 'PLUGIN_NOT_FOUND' || code === 'NOT_FOUND') status = 404;
+        else if (code === 'INVALID_PLUGIN_ID' || code === 'CONFIRMATION_REQUIRED' || code === 'INVALID_INPUT') status = 400;
+        else if (code === 'CONTRACT_REJECTED' || code === 'VALIDATION_FAILED') status = 422;
+        else status = 422;
+      }
+      json(res, status, {
+        ok: false,
+        action,
+        code,
+        error: String((result && result.error) || '插件动作执行失败'),
+        result: result || null,
+        executedExternalScript: false,
+      });
+      return true;
+    }
     json(res, 200, { ok: true, action, result, executedExternalScript: false }); return true;
   } catch (error) {
     json(res, Number(error?.statusCode) || 500, { ok: false, code: 'MARKETPLACE_ERROR', error: String(error?.message || error).slice(0, 160) }); return true;
