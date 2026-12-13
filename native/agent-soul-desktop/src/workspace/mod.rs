@@ -1375,6 +1375,22 @@ impl ChatPanelState {
         self.ensure_loaded(api);
         self.save_current_to_stream_cache();
         self.viewing_archived_session = None;
+        // 新建会话时先清空旧会话的临时模型选择，再回落到最新全局默认供应商与模型
+        self.selected_provider = None;
+        self.selected_model = None;
+        if let Some(act) = self.selectable_models.as_ref().and_then(|r| r.active.as_ref()) {
+            if !act.provider.is_empty() {
+                self.selected_provider = Some(act.provider.clone());
+            }
+            if !act.model.is_empty() {
+                self.selected_model = Some(act.model.clone());
+            }
+            if !act.reasoning_effort.is_empty() {
+                self.reasoning_effort = act.reasoning_effort.clone();
+            }
+            self.enforce_reasoning_capability();
+        }
+        api.fetch_models();
         if !self.create_session_busy {
             self.create_session_busy = true;
             api.create_session(None);
@@ -2338,13 +2354,15 @@ impl ChatPanelState {
                     Ok(resp) => {
                         self.models_error = resp.error.clone();
                         if let Some(act) = &resp.active {
-                            if self.selected_provider.is_none() && !act.provider.is_empty() {
+                            // 首次加载或当前为空白新会话时，同步最新全局默认供应商与模型（修复设置页改默认模型后不生效）
+                            let sync_default = self.selected_model.is_none() || self.messages.is_empty();
+                            if (sync_default || self.selected_provider.is_none()) && !act.provider.is_empty() {
                                 self.selected_provider = Some(act.provider.clone());
                             }
-                            if self.selected_model.is_none() && !act.model.is_empty() {
+                            if (sync_default || self.selected_model.is_none()) && !act.model.is_empty() {
                                 self.selected_model = Some(act.model.clone());
                             }
-                            if !act.reasoning_effort.is_empty() {
+                            if sync_default && !act.reasoning_effort.is_empty() {
                                 self.reasoning_effort = act.reasoning_effort.clone();
                             }
                         }

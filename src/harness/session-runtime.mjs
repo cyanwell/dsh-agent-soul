@@ -10,6 +10,8 @@
 //      耗时、摘要与递归深度保护；
 //   5. view()：供控制面板与 /api/harness/status 实时观测。
 
+import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
 import {
@@ -158,6 +160,46 @@ export function createHarnessRuntime({
   const childrenByParent = new Map();
   /** @type {Map<string, { provider: string, model: string, reasoningEffort: string, updatedAt: string }>} */
   const sessionModelConfigs = new Map();
+  const sessionModelConfigFile = resolvedDataDir
+    ? path.join(resolvedDataDir, 'session-model-configs.json')
+    : '';
+  if (sessionModelConfigFile) {
+    try {
+      if (fs.existsSync(sessionModelConfigFile)) {
+        const parsed = JSON.parse(fs.readFileSync(sessionModelConfigFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (k && v && typeof v === 'object') {
+              const restored = {
+                provider: String(v.provider || '').trim(),
+                model: String(v.model || '').trim(),
+                reasoningEffort: String(v.reasoningEffort || '').trim(),
+                updatedAt: v.updatedAt ? String(v.updatedAt) : null,
+              };
+              sessionModelConfigs.set(k, restored);
+              if (loop && typeof loop.setSessionModelConfig === 'function') {
+                try { loop.setSessionModelConfig(k, restored); } catch { /* ignore */ }
+              }
+            }
+          }
+        }
+      }
+    } catch { /* ignore corrupted file */ }
+  }
+
+  function persistSessionModelConfigs() {
+    if (!sessionModelConfigFile || readonlyEnabled()) return;
+    try {
+      fs.mkdirSync(path.dirname(sessionModelConfigFile), { recursive: true });
+      const obj = {};
+      for (const [k, v] of sessionModelConfigs.entries()) {
+        obj[k] = v;
+      }
+      const tmp = `${sessionModelConfigFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+      fs.renameSync(tmp, sessionModelConfigFile);
+    } catch { /* ignore io errors */ }
+  }
   /** @type {Map<string, { presetId: string, ptcEnabled: boolean | null, updatedAt: string }>} */
   const sessionPresets = new Map();
   /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
@@ -310,6 +352,7 @@ export function createHarnessRuntime({
 
     next.updatedAt = new Date().toISOString();
     sessionModelConfigs.set(sid, next);
+    persistSessionModelConfigs();
     if (loop && typeof loop.setSessionModelConfig === 'function') {
       try { loop.setSessionModelConfig(sid, next); } catch { /* ignore */ }
     }
