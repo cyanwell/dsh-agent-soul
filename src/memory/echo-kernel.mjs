@@ -32,7 +32,21 @@ import {
   inspectDarwinEmbedder,
   createOpenAiCompatibleLlmJudge,
   getGenomeFilePath,
+  diffGenomes,
 } from '../db/echo-evolution.mjs';
+import { needsFrameRebuild, loadActiveIsotropyFrame } from '../db/echo-isotropy.mjs';
+import {
+  openGeneVault,
+  toRecallSnapshotData,
+  computeGenomeSha256,
+  defaultFrameContentHash,
+  sha256Hex,
+  canonicalJson,
+  GENE_VAULT_SCHEMA_VERSION,
+  DEFAULT_GRAPH_POLICY_VERSION,
+  DEFAULT_FITNESS_POLICY_VERSION,
+  MIN_VERIFIED_COMPATIBLE_VERSIONS,
+} from './echo-gene-vault.mjs';
 import { getDefaultRerankerManager, createOnnxReranker } from '../db/echo-reranker.mjs';
 import {
   classifyEchoText,
@@ -409,13 +423,23 @@ export function createEchoMemoryKernel(options = {}) {
   let lastHygieneScan = null;
   let recentNegativeConditionExcluded = 0;
 
-  // 2. 加载并热注入活跃 Darwin 基因组（若有历史优胜基因则立刻生效）
+  // 2. 加载并热注入活跃 Darwin 基因组与 GeneVault 只追加版本仓（A5 不可变 RecallSnapshot 版本束）
   let activeGenomeState = {
     genome: { ...DEFAULT_ECHO_GENOME },
     generation: 0,
     history: [],
     source: 'default',
   };
+  let geneVault = options.geneVault || null;
+  if (!geneVault && genomeDir && !isReadonly) {
+    try {
+      geneVault = openGeneVault({
+        dataDir: genomeDir,
+        corpusCompatEpoch: options.corpusCompatEpoch ?? 1,
+        indexEpoch: options.indexEpoch ?? 1,
+      });
+    } catch { /* 若目录不可写则回退至传统/默认基因 */ }
+  }
   if (genomeDir) {
     try {
       const loaded = loadActiveGenome(genomeDir);
@@ -424,6 +448,151 @@ export function createEchoMemoryKernel(options = {}) {
         setDefaultEchoGenome(loaded.genome);
       }
     } catch { /* 保持默认基因 */ }
+  }
+  if (geneVault && !activeGenomeState.exists) {
+    try {
+      const snap = geneVault.getActiveSnapshot();
+      if (snap && snap.genomeParams) {
+        activeGenomeState = {
+          ...activeGenomeState,
+          genome: snap.genomeParams,
+          source: 'vault',
+          versionId: snap.versionId,
+          activationEpoch: snap.activationEpoch,
+        };
+        setDefaultEchoGenome(snap.genomeParams);
+      }
+    } catch { /* 保持默认基因 */ }
+  }
+
+  // ── P0-08 真实几何帧不可变深拷贝与内容哈希 + P1-02 响应脱敏工具 ────────────
+  function cloneAndHashIsotropyFrame(frame) {
+    if (!frame || typeof frame !== 'object') return null;
+    const muCopy = frame.mu instanceof Float32Array
+      ? new Float32Array(frame.mu)
+      : (Array.isArray(frame.mu) ? Float32Array.from(frame.mu) : null);
+    const eigvalsCopy = Array.isArray(frame.eigvals) ? Object.freeze([...frame.eigvals]) : null;
+    const eigvecsCopy = Array.isArray(frame.eigvecs)
+      ? Object.freeze(frame.eigvecs.map((u) => (u instanceof Float32Array ? new Float32Array(u) : Float32Array.from(u || []))))
+      : null;
+    const alphaCopy = frame.alpha instanceof Float32Array
+      ? new Float32Array(frame.alpha)
+      : (Array.isArray(frame.alpha) ? Float32Array.from(frame.alpha) : null);
+    const frameId = String(frame.frameId || 'frame-inline-v1');
+    const contentHash = sha256Hex(canonicalJson({
+      frameId,
+      modelKey: frame.modelKey ?? null,
+      source: frame.source ?? null,
+      dim: frame.dim ?? (muCopy ? muCopy.length : null),
+      whitenK: frame.whitenK ?? null,
+      whitenEps: frame.whitenEps ?? null,
+      eps: frame.eps ?? frame.whitenEps ?? null,
+      noiseMean: frame.noiseMean ?? null,
+      noiseStd: frame.noiseStd ?? null,
+      corpusFingerprint: frame.corpusFingerprint ?? null,
+      mu: muCopy ? Array.from(muCopy, (v) => Number(v.toFixed(6))) : null,
+      eigvals: eigvalsCopy ? eigvalsCopy.map((v) => Number(Number(v).toFixed(6))) : null,
+      eigvecs: eigvecsCopy ? eigvecsCopy.map((u) => Array.from(u, (v) => Number(v.toFixed(6)))) : null,
+      alpha: alphaCopy ? Array.from(alphaCopy, (v) => Number(v.toFixed(6))) : null,
+    }));
+    const frozenFrame = Object.freeze({
+      ...frame,
+      frameId,
+      ...(muCopy ? { mu: muCopy } : {}),
+      ...(eigvalsCopy ? { eigvals: eigvalsCopy } : {}),
+      ...(eigvecsCopy ? { eigvecs: eigvecsCopy } : {}),
+      ...(alphaCopy ? { alpha: alphaCopy } : {}),
+      frameContentHash: contentHash,
+    });
+    return { frameSnapshot: frozenFrame, frameId, frameContentHash: contentHash, modelKey: frame.modelKey ?? null };
+  }
+
+  function sanitizePublicToken(val, maxLen = 96) {
+    if (val === null || val === undefined) return null;
+    let s = String(val)
+      .replace(/[A-Za-z]:[\\/][^\s"'`<>|)\]},;]+/g, '<REDACTED_PATH>')
+      .replace(/(?:^|[\s"'`(=:])\/(?:Users|home|var|tmp|etc|opt|mnt)\/[^\s"'`<>|)\]},;]+/g, ' <REDACTED_PATH>')
+      .replace(/\[\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?){3,}\s*\]/g, '[REDACTED_VECTOR]')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim();
+    if (s.length > maxLen) s = s.slice(0, maxLen) + '…';
+    return s || null;
+  }
+
+  function sanitizeSplitFingerprints(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const out = {};
+    let count = 0;
+    for (const key of ['dev', 'holdout', 'forward', 'adversarial']) {
+      const val = obj[key];
+      if (typeof val === 'string' && /^[a-f0-9]{64}$/u.test(val)) {
+        out[key] = val;
+        count += 1;
+      }
+    }
+    return count > 0 ? out : null;
+  }
+
+  function acquireRecallSnapshot(sessionId = 'default', { isotropyFrame = null } = {}) {
+    const pinnedGeo = isotropyFrame ? cloneAndHashIsotropyFrame(isotropyFrame) : null;
+
+    if (geneVault && typeof geneVault.acquireReadSnapshot === 'function') {
+      const vaultSnap = geneVault.acquireReadSnapshot(sessionId);
+      if (!pinnedGeo) return vaultSnap;
+      const mergedFrameId = pinnedGeo.frameId;
+      const mergedFrameHash = pinnedGeo.frameContentHash;
+      const mergedModelKey = pinnedGeo.modelKey ?? vaultSnap.modelKey ?? null;
+      return Object.freeze({
+        ...vaultSnap,
+        geometryFrameId: mergedFrameId,
+        frameId: mergedFrameId,
+        frameContentHash: mergedFrameHash,
+        frameSnapshot: pinnedGeo.frameSnapshot,
+        modelKey: mergedModelKey,
+        toWorkerData: () => toRecallSnapshotData({
+          ...vaultSnap,
+          geometryFrameId: mergedFrameId,
+          frameId: mergedFrameId,
+          frameContentHash: mergedFrameHash,
+          modelKey: mergedModelKey,
+        }),
+      });
+    }
+
+    const baseGenome = activeGenomeState.genome || getDefaultEchoGenome() || DEFAULT_ECHO_GENOME;
+    const genomeSha256 = computeGenomeSha256(baseGenome);
+    const frameId = pinnedGeo ? pinnedGeo.frameId : String(options.geometryFrameId || 'frame-default-v1');
+    const frameHash = pinnedGeo ? pinnedGeo.frameContentHash : defaultFrameContentHash(frameId);
+    const snapData = Object.freeze({
+      schemaVersion: GENE_VAULT_SCHEMA_VERSION,
+      versionId: activeGenomeState.versionId || `gen-${activeGenomeState.generation || 0}`,
+      activationEpoch: activeGenomeState.activationEpoch || 1,
+      activeEpoch: activeGenomeState.activationEpoch || 1,
+      genomeParams: Object.freeze(structuredClone(baseGenome)),
+      genomeDigest: genomeSha256,
+      genomeSha256,
+      geometryFrameId: frameId,
+      frameId,
+      frameContentHash: frameHash,
+      frameSnapshot: pinnedGeo ? pinnedGeo.frameSnapshot : null,
+      modelKey: pinnedGeo?.modelKey ?? null,
+      corpusCompatEpoch: options.corpusCompatEpoch ?? 1,
+      indexEpoch: options.indexEpoch ?? 1,
+      graphPolicyVersion: DEFAULT_GRAPH_POLICY_VERSION,
+      fitnessPolicyVersion: DEFAULT_FITNESS_POLICY_VERSION,
+      contentSha256: genomeSha256,
+      sha256: genomeSha256,
+    });
+    let released = false;
+    return Object.freeze({
+      ...snapData,
+      snapshotId: `mem-snap-${safeId('rs')}`,
+      sessionId: String(sessionId || 'default'),
+      acquiredAt: nowIso(),
+      toWorkerData: () => toRecallSnapshotData(snapData),
+      isReleased: () => released,
+      release: () => { released = true; },
+    });
   }
 
   // 3. 初始化 L0/L1/L2 反射弧引擎（不持久化短暂打开随后关闭的 readonly db 句柄）
@@ -874,7 +1043,24 @@ export function createEchoMemoryKernel(options = {}) {
     counters.totalRecalls += 1;
     const activeSet = new Set((Array.isArray(activePtrs) ? activePtrs : []).map(canonicalPtrKey).filter(Boolean));
     const pagedOutSet = new Set((Array.isArray(pagedOutPtrs) ? pagedOutPtrs : []).map(canonicalPtrKey).filter(Boolean));
-    const genome = activeGenomeState.genome || getDefaultEchoGenome() || DEFAULT_ECHO_GENOME;
+    // A5 & P0-08 不变量：在首个异步操作前同步获取不可变 RecallSnapshot 版本束（含深拷贝冻结的真实几何帧），确保整轮召回零混读
+    let initialPinnedFrame = isotropyFrame || null;
+    if (!initialPinnedFrame && useIsotropy === true && options.db) {
+      try {
+        const dbHandle = options.db.db ?? options.db;
+        const tbl = dbHandle?.prepare?.("SELECT name FROM sqlite_master WHERE type='table' AND name='echo_isotropy_frames'")?.get?.();
+        if (tbl) {
+          const activeRow = dbHandle.prepare('SELECT source, model_key, dim FROM echo_isotropy_frames WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
+          if (activeRow) {
+            initialPinnedFrame = loadActiveIsotropyFrame(dbHandle, activeRow.source, activeRow.model_key, activeRow.dim);
+          }
+        }
+      } catch { /* 回退默认帧 */ }
+    }
+    const recallSnapshot = acquireRecallSnapshot(sessionId, { isotropyFrame: initialPinnedFrame });
+    const recallSnapshotMeta = recallSnapshot.toWorkerData();
+    const pinnedIsotropyFrame = recallSnapshot.frameSnapshot || null;
+    const genome = recallSnapshot.genomeParams;
 
     const degradedRecall = (reason) => ({
       ok: true, traceId, stage: 'DEGRADED', verdict: 'abstain', abstained: true,
@@ -894,8 +1080,13 @@ export function createEchoMemoryKernel(options = {}) {
       const { embedder: resolvedEmbedder } = reflexOnly ? {} :
         await awaitEchoAbortable(resolveActiveEmbedder(db, embedder, selectedVectorDb, selection), signal);
       signal?.throwIfAborted();
-      const vectorOptions = { useIsotropy, isotropyFrame,
-        ...(selectedVectorDb ? { vectorDb: selectedVectorDb } : { preferMetaOnly: true }) };
+      const vectorOptions = {
+        useIsotropy,
+        isotropyFrame: pinnedIsotropyFrame || isotropyFrame,
+        recallSnapshot: recallSnapshotMeta,
+        indexEpoch: recallSnapshotMeta.indexEpoch,
+        ...(selectedVectorDb ? { vectorDb: selectedVectorDb } : { preferMetaOnly: true }),
+      };
 
       let res;
       if (typeof engine.evokeMemory === 'function') {
@@ -1126,6 +1317,19 @@ export function createEchoMemoryKernel(options = {}) {
         } : null,
         returnedPtrs: abstained ? [] : filtered.map((x) => x.ptr || x.key),
         supersededWarnings,
+        recallSnapshot: {
+          versionId: recallSnapshotMeta.versionId,
+          activationEpoch: recallSnapshotMeta.activationEpoch,
+          activeEpoch: recallSnapshotMeta.activationEpoch,
+          genomeDigest: recallSnapshotMeta.genomeDigest,
+          geometryFrameId: recallSnapshotMeta.geometryFrameId,
+          frameId: recallSnapshotMeta.frameId,
+          frameContentHash: recallSnapshotMeta.frameContentHash,
+          modelKey: recallSnapshotMeta.modelKey,
+          corpusCompatEpoch: recallSnapshotMeta.corpusCompatEpoch,
+          indexEpoch: recallSnapshotMeta.indexEpoch,
+          contentSha256: recallSnapshotMeta.contentSha256,
+        },
         ms,
       };
       recordTrace(trace);
@@ -1164,6 +1368,7 @@ export function createEchoMemoryKernel(options = {}) {
         l0BoostApplied: trace.l0BoostApplied,
         channels: resolvedChannels,
         reranker: resolvedReranker,
+        recallSnapshot: trace.recallSnapshot,
         results: abstained ? [] : filtered,
         trace,
         ms,
@@ -1227,6 +1432,7 @@ export function createEchoMemoryKernel(options = {}) {
         ms: Date.now() - t0,
       };
     } finally {
+      try { recallSnapshot.release(); } catch {}
       try { ownedVectorDb?.close(); } catch {}
       try { ownedDb?.close(); } catch {}
       if (borrowedReader) releaseRecallReader(borrowedReader, signal?.aborted);
@@ -1784,6 +1990,385 @@ export function createEchoMemoryKernel(options = {}) {
     return out ? out.embedder : null;
   }
 
+  // ── ECHO v4 GeneVault 观测/签认/回滚与 Isotropy 几何状态查询 ────────────────
+  function formatPublicSnapshot(snap) {
+    if (!snap) return null;
+    return {
+      schemaVersion: snap.schemaVersion ?? GENE_VAULT_SCHEMA_VERSION,
+      versionId: snap.versionId,
+      activationEpoch: snap.activationEpoch ?? 1,
+      geometryFrameId: snap.geometryFrameId,
+      frameContentHash: snap.frameContentHash,
+      corpusCompatEpoch: snap.corpusCompatEpoch,
+      indexEpoch: snap.indexEpoch ?? 1,
+      graphPolicyVersion: snap.graphPolicyVersion ?? DEFAULT_GRAPH_POLICY_VERSION,
+      fitnessPolicyVersion: snap.fitnessPolicyVersion ?? DEFAULT_FITNESS_POLICY_VERSION,
+      genomeSha256: snap.genomeSha256,
+      contentSha256: snap.contentSha256 || snap.sha256,
+      genomeParams: snap.genomeParams,
+      createdAt: snap.createdAt || null,
+    };
+  }
+
+  function getVaultStatus() {
+    const ro = effectiveReadonly();
+    if (!geneVault) {
+      const memSnap = acquireRecallSnapshot('status-probe');
+      const pub = formatPublicSnapshot(memSnap);
+      memSnap.release();
+      return {
+        ok: true,
+        available: false,
+        mode: 'fallback_memory',
+        snapshot: pub,
+        audit: {
+          ok: true,
+          transitionChainValid: true,
+          totalVersions: 1,
+          verifiedCompatibleCount: 1,
+          minRetentionTarget: MIN_VERIFIED_COMPATIBLE_VERSIONS,
+          hasAtLeastTwoVerified: false,
+        },
+        compatibleFallbacks: [],
+        permissions: { readonly: ro, canApprove: false, canRollback: false },
+      };
+    }
+    const snap = geneVault.getActiveSnapshot();
+    const audit = geneVault.auditVault();
+    const fallbacks = geneVault.listVerifiedCompatibleVersions()
+      .filter((v) => v.versionId !== snap.versionId)
+      .slice(0, 5)
+      .map((v) => ({
+        versionId: v.versionId,
+        status: v.status,
+        corpusCompatEpoch: v.corpusCompatEpoch,
+        geometryFrameId: v.geometryFrameId,
+        contentSha256: v.contentSha256 || v.sha256,
+        createdAt: v.createdAt,
+        integrityOk: v.integrityOk,
+        compatible: v.compatible,
+      }));
+    return {
+      ok: true,
+      available: true,
+      mode: 'gene_vault',
+      snapshot: formatPublicSnapshot(snap),
+      audit: {
+        ok: audit.ok,
+        pointerOk: audit.pointerOk,
+        activeVersionId: audit.activeVersionId,
+        activationEpoch: audit.activationEpoch,
+        transitionCount: audit.transitionCount,
+        transitionChainValid: audit.transitionChainValid,
+        totalVersions: audit.totalVersions,
+        verifiedCompatibleCount: audit.verifiedCompatibleCount,
+        minRetentionTarget: MIN_VERIFIED_COMPATIBLE_VERSIONS,
+        meetsMinRetention: audit.meetsMinRetention,
+        hasAtLeastTwoVerified: audit.hasAtLeastTwoVerified,
+        activeReaders: audit.activeReaders,
+      },
+      compatibleFallbacks: fallbacks,
+      permissions: {
+        readonly: ro,
+        canApprove: !ro,
+        canRollback: !ro && fallbacks.length > 0,
+      },
+    };
+  }
+
+  function getVaultHistory({ limit = 20, offset = 0 } = {}) {
+    const cap = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 20)));
+    const skip = Math.max(0, Math.trunc(Number(offset) || 0));
+    if (!geneVault) {
+      return {
+        ok: true,
+        available: false,
+        totalVersions: 0,
+        totalTransitions: 0,
+        versions: [],
+        transitions: [],
+      };
+    }
+    const allVersions = geneVault.listVersions({ includeCorrupted: false })
+      .slice()
+      .reverse()
+      .map((v) => ({
+        versionId: v.versionId,
+        parentId: v.parentId,
+        status: v.status,
+        wasLegitimatelyPromoted: Boolean(v.wasLegitimatelyPromoted),
+        corpusCompatEpoch: v.corpusCompatEpoch,
+        indexEpoch: v.indexEpoch ?? 1,
+        geometryFrameId: v.geometryFrameId,
+        frameContentHash: v.frameContentHash,
+        modelKey: sanitizePublicToken(v.modelKey, 80),
+        contentSha256: v.contentSha256 || v.sha256,
+        releaseTicketId: sanitizePublicToken(v.releaseTicketId, 80),
+        approver: sanitizePublicToken(v.approvalRecord?.approver, 64),
+        integrityOk: v.integrityOk,
+        compatible: v.compatible,
+        createdAt: v.createdAt,
+      }));
+    const allTransitions = geneVault.getTransitions().slice().reverse().map((ev) => ({
+      eventSeq: ev.eventSeq,
+      timestamp: ev.timestamp,
+      eventType: ev.eventType,
+      txId: sanitizePublicToken(ev.txId, 64),
+      txPhase: ev.txPhase ?? null,
+      activationEpoch: ev.activationEpoch ?? null,
+      versionId: ev.versionId ?? null,
+      fromStatus: ev.fromStatus ?? null,
+      toStatus: ev.toStatus ?? null,
+      previousActiveVersionId: ev.previousActiveVersionId ?? null,
+      nextActiveVersionId: ev.nextActiveVersionId ?? null,
+      revokeVersionId: ev.revokeVersionId ?? null,
+      releaseTicketId: sanitizePublicToken(ev.releaseTicketId, 80),
+      actor: sanitizePublicToken(ev.actor, 64),
+      reason: sanitizePublicToken(ev.reason, 96),
+      entryHash: ev.entryHash,
+    }));
+    return {
+      ok: true,
+      available: true,
+      limit: cap,
+      offset: skip,
+      totalVersions: allVersions.length,
+      totalTransitions: allTransitions.length,
+      versions: allVersions.slice(skip, skip + cap),
+      transitions: allTransitions.slice(skip, skip + cap),
+    };
+  }
+
+  function getVaultProposals({ limit = 20 } = {}) {
+    const cap = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 20)));
+    if (!geneVault) {
+      return { ok: true, available: false, activeVersionId: null, proposals: [] };
+    }
+    const activeSnap = geneVault.getActiveSnapshot();
+    const proposals = geneVault.listVersions({ includeCorrupted: false })
+      .filter((v) => v.status === 'candidate' || v.status === 'shadow' || v.status === 'failed' || v.status === 'revoked')
+      .slice()
+      .reverse()
+      .slice(0, cap)
+      .map((v) => ({
+        versionId: v.versionId,
+        parentId: v.parentId,
+        status: v.status,
+        corpusCompatEpoch: v.corpusCompatEpoch,
+        geometryFrameId: v.geometryFrameId,
+        frameContentHash: v.frameContentHash,
+        contentSha256: v.contentSha256 || v.sha256,
+        compatible: v.compatible,
+        integrityOk: v.integrityOk,
+        seed: v.seed ?? null,
+        judgeFingerprint: sanitizePublicToken(v.judgeFingerprint, 80),
+        splitFingerprints: sanitizeSplitFingerprints(v.splitFingerprints),
+        approver: sanitizePublicToken(v.approvalRecord?.approver, 64),
+        createdAt: v.createdAt,
+        diffsVsActive: diffGenomes(activeSnap.genomeParams, v.genomeParams),
+      }));
+    return {
+      ok: true,
+      available: true,
+      activeVersionId: activeSnap.versionId,
+      activationEpoch: activeSnap.activationEpoch,
+      total: proposals.length,
+      proposals,
+    };
+  }
+
+  function approveVaultVersion({
+    versionId,
+    releaseTicket,
+    approvalRecord,
+    expectedActiveEpoch,
+    actor = null,
+    reason = 'local_subject_approved_promotion',
+    verifyTicketFn = null,
+    ticketSecret = null,
+  } = {}) {
+    if (effectiveReadonly()) return { ok: false, code: 'SOUL_READONLY', reason: 'SOUL_READONLY' };
+    if (!geneVault) return { ok: false, code: 'VAULT_UNAVAILABLE', reason: 'VAULT_UNAVAILABLE' };
+    const safeReason = sanitizePublicToken(reason, 96) || 'local_subject_approved_promotion';
+    const out = geneVault.promote({
+      versionId,
+      releaseTicket,
+      approvalRecord,
+      expectedActiveEpoch,
+      actor: sanitizePublicToken(actor, 64),
+      reason: safeReason,
+      verifyTicketFn,
+      ticketSecret,
+    });
+    if (out.ok && out.snapshot) {
+      activeGenomeState = {
+        ...activeGenomeState,
+        genome: out.snapshot.genomeParams,
+        source: 'vault',
+        versionId: out.snapshot.versionId,
+        activationEpoch: out.snapshot.activationEpoch,
+      };
+      setDefaultEchoGenome(out.snapshot.genomeParams);
+      return {
+        ok: true,
+        txId: out.txId,
+        activationEpoch: out.activationEpoch,
+        activeVersionId: out.activeVersionId,
+        previousActiveVersionId: out.previousActiveVersionId,
+        releaseTicketId: sanitizePublicToken(out.releaseTicketId, 80),
+        snapshot: formatPublicSnapshot(out.snapshot),
+      };
+    }
+    return {
+      ok: false,
+      reason: out.reason,
+      ...(out.expectedActiveEpoch !== undefined ? { expectedActiveEpoch: out.expectedActiveEpoch } : {}),
+      ...(out.actualActiveEpoch !== undefined ? { actualActiveEpoch: out.actualActiveEpoch } : {}),
+      ...(out.detail && typeof out.detail === 'string' ? { detail: sanitizePublicToken(out.detail, 96) } : {}),
+    };
+  }
+
+  function rollbackVaultVersion({
+    targetVersionId = null,
+    expectedActiveEpoch,
+    revokeCurrent = true,
+    actor = 'operator',
+    reason = 'local_authorized_rollback',
+  } = {}) {
+    if (effectiveReadonly()) return { ok: false, code: 'SOUL_READONLY', reason: 'SOUL_READONLY' };
+    if (!geneVault) return { ok: false, code: 'VAULT_UNAVAILABLE', reason: 'VAULT_UNAVAILABLE' };
+    const safeReason = sanitizePublicToken(reason, 96) || 'local_authorized_rollback';
+    const out = geneVault.rollback({
+      targetVersionId,
+      expectedActiveEpoch,
+      revokeCurrent,
+      actor: sanitizePublicToken(actor, 64) || 'operator',
+      reason: safeReason,
+    });
+    if (out.ok && out.snapshot) {
+      activeGenomeState = {
+        ...activeGenomeState,
+        genome: out.snapshot.genomeParams,
+        source: 'vault',
+        versionId: out.snapshot.versionId,
+        activationEpoch: out.snapshot.activationEpoch,
+      };
+      setDefaultEchoGenome(out.snapshot.genomeParams);
+      return {
+        ok: true,
+        txId: out.txId,
+        activationEpoch: out.activationEpoch,
+        rolledBackFrom: out.rolledBackFrom,
+        revokedVersionId: out.revokedVersionId,
+        activeVersionId: out.activeVersionId,
+        durationMs: out.durationMs,
+        snapshot: formatPublicSnapshot(out.snapshot),
+      };
+    }
+    return {
+      ok: false,
+      reason: out.reason,
+      ...(out.targetVersionId ? { targetVersionId: out.targetVersionId } : {}),
+      ...(out.targetStatus ? { targetStatus: out.targetStatus } : {}),
+      ...(out.expectedActiveEpoch !== undefined ? { expectedActiveEpoch: out.expectedActiveEpoch } : {}),
+      ...(out.actualActiveEpoch !== undefined ? { actualActiveEpoch: out.actualActiveEpoch } : {}),
+    };
+  }
+
+  function getIsotropyStatus({ source = null, modelKey = null, dim = null } = {}) {
+    const inspectDb = (db) => {
+      if (!db) return [];
+      const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='echo_isotropy_frames'").get();
+      if (!tbl) return [];
+      const clauses = [];
+      const params = [];
+      if (source) { clauses.push('source = ?'); params.push(String(source)); }
+      if (modelKey) { clauses.push('model_key = ?'); params.push(String(modelKey)); }
+      if (Number.isInteger(Number(dim)) && Number(dim) > 0) { clauses.push('dim = ?'); params.push(Number(dim)); }
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = db.prepare(`
+        SELECT frame_id, model_key, source, dim, whiten_k, whiten_eps,
+               noise_mean, noise_std, sample_count, corpus_count,
+               corpus_fingerprint, is_active, created_at
+        FROM echo_isotropy_frames
+        ${where}
+        ORDER BY is_active DESC, created_at DESC
+        LIMIT 32
+      `).all(...params);
+      return rows.map((r) => {
+        const frameMeta = {
+          frameId: r.frame_id,
+          modelKey: r.model_key,
+          source: r.source,
+          dim: Number(r.dim),
+          whitenK: Number(r.whiten_k),
+          whitenEps: Number(r.whiten_eps),
+          noiseMean: Number(r.noise_mean),
+          noiseStd: Number(r.noise_std),
+          sampleCount: Number(r.sample_count),
+          corpusCount: Number(r.corpus_count),
+          corpusFingerprint: r.corpus_fingerprint,
+          isActive: Boolean(r.is_active),
+          createdAt: r.created_at,
+        };
+        let currentCorpusCount = frameMeta.corpusCount;
+        try {
+          const vecTbl = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='echo_source_vectors'").get();
+          if (vecTbl) {
+            const cnt = db.prepare('SELECT COUNT(*) AS c FROM echo_source_vectors WHERE source_id = ? AND model_key = ?')
+              .get(frameMeta.source, frameMeta.modelKey);
+            if (cnt && Number.isFinite(Number(cnt.c)) && Number(cnt.c) > 0) {
+              currentCorpusCount = Number(cnt.c);
+            }
+          }
+        } catch { /* ignore */ }
+        const rebuildNeeded = needsFrameRebuild(frameMeta, currentCorpusCount, null);
+        const state = !frameMeta.isActive
+          ? 'raw'
+          : (rebuildNeeded ? 'rebuild_pending' : 'softwhite');
+        return {
+          ...frameMeta,
+          currentCorpusCount,
+          rebuildNeeded,
+          state,
+          computed: true,
+          projectable: frameMeta.whitenK > 0 && frameMeta.noiseStd >= 1e-4,
+          approvedForDeploy: frameMeta.isActive,
+        };
+      });
+    };
+
+    let frames = [];
+    try {
+      const fromMeta = withReadonlyDb((db) => {
+        const list = inspectDb(db);
+        if (list.length > 0) return list;
+        const splitPath = resolveVectorsDbForMetaDb(db);
+        if (splitPath && fs.existsSync(splitPath)) {
+          let vdb = null;
+          try {
+            vdb = openRecallReader(splitPath);
+            return inspectDb(vdb);
+          } finally {
+            try { vdb?.close(); } catch {}
+          }
+        }
+        return [];
+      });
+      if (Array.isArray(fromMeta)) frames = fromMeta;
+    } catch { /* 返回 unavailable */ }
+
+    const activeFrame = frames.find((f) => f.isActive) || null;
+    const overallState = activeFrame ? activeFrame.state : (frames.length > 0 ? 'raw' : 'unavailable');
+    return {
+      ok: true,
+      state: overallState,
+      activeFrame,
+      frameCount: frames.length,
+      frames,
+    };
+  }
+
   return {
     recall,
     observeOutcome,
@@ -1798,6 +2383,14 @@ export function createEchoMemoryKernel(options = {}) {
     getObservabilitySnapshot,
     getRecentTraces,
     getV31Overview,
+    getGeneVault: () => geneVault,
+    acquireRecallSnapshot,
+    getVaultStatus,
+    getVaultHistory,
+    getVaultProposals,
+    approveVaultVersion,
+    rollbackVaultVersion,
+    getIsotropyStatus,
     scanHygiene,
     purifyHygiene,
     restoreHygiene,

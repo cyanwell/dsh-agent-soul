@@ -127,6 +127,10 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
+  '/api/echo/vault/status',
+  '/api/echo/vault/history',
+  '/api/echo/vault/proposals',
+  '/api/echo/isotropy/status',
   '/api/echo/v31/overview',
   '/api/echo/v31/conditions',
   '/api/echo/v31/blindspots',
@@ -144,6 +148,8 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化（可选双序 LLM 判官盲评，强制脱敏且单轮 ≤ 20 题）',
   'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
   'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限（默认关闭）',
+  'POST /api/echo/vault/approve': '受发布票与主体签认保护的 GeneVault 事务化激活（支持 expectedActiveEpoch CAS）',
+  'POST /api/echo/vault/rollback': '携带目标兼容版本与预期活跃代的 GeneVault 只追加原子回滚',
   'POST /api/echo/v31/hygiene/scan': '只读扫描 ECHO 历史脏库污染（injection / secondhand_transcript / duplicate_mo）',
   'POST /api/echo/v31/hygiene/purify': '零删除可逆记忆自净：写入 echo_hygiene_quarantine 旁路表并沉降噪声生态位',
   'POST /api/echo/v31/hygiene/restore': '一键可逆恢复 echo_hygiene_quarantine 已隔离条目（按 ptrs 或全量）',
@@ -1722,6 +1728,173 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const out = echoKernel.rollbackEvolution(Number.isFinite(targetGen) ? targetGen : null,
       typeof verifier === 'function' ? { verifyApprovalTicket: (ticket, binding) => verifier({ req, ticket, binding }) } : undefined);
     sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
+  }
+
+  // ── 12b. ECHO v4 GeneVault 只追加版本仓与 Isotropy 几何校准观测接口（P1-01/P1-02 Fail-Closed 鉴权与脱敏）──
+  const checkVaultAuth = ({ isWrite = false } = {}) => {
+    const hasAuth = Boolean(deps && deps.auth && typeof deps.auth.ok === 'function');
+    if (!hasAuth) {
+      if (!isWrite && deps && deps.allowLocalUnauthenticatedReadOnly === true) return true;
+      sendJson(res, 401, {
+        ok: false,
+        code: 'AUTH_VERIFIER_REQUIRED',
+        error: isWrite
+          ? 'GeneVault 写操作接口强制要求配置本地鉴权校验器（fail-closed）'
+          : 'GeneVault 观测接口默认要求配置本地鉴权校验器（fail-closed）',
+      });
+      return false;
+    }
+    if (deps.auth.ok(req, url) === true) return true;
+    sendJson(res, 401, {
+      ok: false,
+      code: 'AUTH_REQUIRED',
+      error: '该接口需要鉴权 token（请通过 x-soul-token 或 Authorization: Bearer 提供）',
+    });
+    return false;
+  };
+
+  if (p === '/api/echo/vault/status') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkVaultAuth({ isWrite: false })) return true;
+    if (!echoKernel || typeof echoKernel.getVaultStatus !== 'function') {
+      sendJson(res, 200, {
+        ok: true,
+        available: false,
+        mode: 'unavailable',
+        snapshot: null,
+        compatibleFallbacks: [],
+        permissions: { readonly: isReadonlyMode(deps), canApprove: false, canRollback: false },
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+    const status = echoKernel.getVaultStatus();
+    sendJson(res, 200, Object.assign({}, status, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/vault/history') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkVaultAuth({ isWrite: false })) return true;
+    const limit = clampInt(url.searchParams.get('limit'), 20, 1, 100);
+    const offset = clampInt(url.searchParams.get('offset'), 0, 0, 100000);
+    if (!echoKernel || typeof echoKernel.getVaultHistory !== 'function') {
+      sendJson(res, 200, { ok: true, available: false, totalVersions: 0, totalTransitions: 0, versions: [], transitions: [], ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    const history = echoKernel.getVaultHistory({ limit, offset });
+    sendJson(res, 200, Object.assign({}, history, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/vault/proposals') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkVaultAuth({ isWrite: false })) return true;
+    const limit = clampInt(url.searchParams.get('limit'), 20, 1, 100);
+    if (!echoKernel || typeof echoKernel.getVaultProposals !== 'function') {
+      sendJson(res, 200, { ok: true, available: false, activeVersionId: null, total: 0, proposals: [], ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    const proposals = echoKernel.getVaultProposals({ limit });
+    sendJson(res, 200, Object.assign({}, proposals, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/isotropy/status') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!checkVaultAuth({ isWrite: false })) return true;
+    const source = String(url.searchParams.get('source') || '').trim() || null;
+    const modelKey = String(url.searchParams.get('modelKey') || '').trim() || null;
+    const rawDim = url.searchParams.get('dim');
+    const dim = rawDim !== null && rawDim !== '' ? clampInt(rawDim, 0, 1, 8192) : null;
+    if (echoKernel && typeof echoKernel.getIsotropyStatus === 'function') {
+      const status = echoKernel.getIsotropyStatus({ source, modelKey, dim });
+      sendJson(res, 200, Object.assign({}, status, { ms: Date.now() - t0 }), isHead);
+      return true;
+    }
+    sendJson(res, 200, { ok: true, state: 'unavailable', activeFrame: null, frameCount: 0, frames: [], ms: Date.now() - t0 }, isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/vault/approve') {
+    if (method !== 'POST') return rejectMethod(res, 'POST');
+    if (!checkVaultAuth({ isWrite: true })) return true;
+    if (isReadonlyMode(deps)) return rejectReadonly(res, '只读模式下禁止签认并切换 GeneVault 活跃版本');
+    if (!echoKernel || typeof echoKernel.approveVaultVersion !== 'function') {
+      sendJson(res, 503, { ok: false, code: 'VAULT_UNAVAILABLE', error: 'GeneVault 未挂载', ms: Date.now() - t0 });
+      return true;
+    }
+    const parsed = await readBodyOr400(req, res);
+    if (!parsed.ok) return true;
+    const body = parsed.body;
+    if (body.verifiedHumanAction !== true) {
+      sendJson(res, 403, { ok: false, code: 'HUMAN_CONFIRMATION_REQUIRED', error: '签认激活必须携带本地主体明确确认 verifiedHumanAction=true', ms: Date.now() - t0 });
+      return true;
+    }
+    const expectedEpoch = body.expectedActiveEpoch;
+    if (!Number.isInteger(expectedEpoch) || expectedEpoch < 1) {
+      sendJson(res, 400, { ok: false, code: 'EXPECTED_ACTIVE_EPOCH_REQUIRED', reason: 'EXPECTED_ACTIVE_EPOCH_REQUIRED', error: '必须提供合法正整数 expectedActiveEpoch 执行 CAS 激活', ms: Date.now() - t0 });
+      return true;
+    }
+    const verifier = typeof deps?.verifyVaultApproval === 'function'
+      ? (ticket, digest) => deps.verifyVaultApproval({ req, ticket, digest, body })
+      : null;
+    const out = echoKernel.approveVaultVersion({
+      versionId: body.versionId,
+      releaseTicket: body.releaseTicket,
+      approvalRecord: body.approvalRecord,
+      expectedActiveEpoch: expectedEpoch,
+      actor: body.actor || body.approvalRecord?.approver || null,
+      reason: body.reason || 'http_local_approved_promotion',
+      verifyTicketFn: verifier,
+      ticketSecret: deps?.vaultTicketSecret || null,
+    });
+    let statusCode = 200;
+    if (!out.ok) {
+      if (out.reason === 'ACTIVE_EPOCH_CONFLICT' || out.reason === 'RELEASE_TICKET_ALREADY_CONSUMED' || out.reason === 'WRITER_LOCK_LOST') statusCode = 409;
+      else if (out.reason === 'SYNTHETIC_NOT_ELIGIBLE' || out.reason === 'APPROVAL_REQUIRED' || out.reason === 'SOUL_READONLY' || out.reason === 'TICKET_VERIFIER_REQUIRED' || out.reason === 'UNVERIFIED_PROVENANCE') statusCode = 403;
+      else statusCode = 400;
+    }
+    sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
+  }
+
+  if (p === '/api/echo/vault/rollback') {
+    if (method !== 'POST') return rejectMethod(res, 'POST');
+    if (!checkVaultAuth({ isWrite: true })) return true;
+    if (isReadonlyMode(deps)) return rejectReadonly(res, '只读模式下禁止执行 GeneVault 回滚');
+    if (!echoKernel || typeof echoKernel.rollbackVaultVersion !== 'function') {
+      sendJson(res, 503, { ok: false, code: 'VAULT_UNAVAILABLE', error: 'GeneVault 未挂载', ms: Date.now() - t0 });
+      return true;
+    }
+    const parsed = await readBodyOr400(req, res);
+    if (!parsed.ok) return true;
+    const body = parsed.body;
+    if (body.confirmed !== true && body.verifiedHumanAction !== true) {
+      sendJson(res, 403, { ok: false, code: 'HUMAN_CONFIRMATION_REQUIRED', error: 'GeneVault 回滚必须提供本地授权确认 confirmed=true', ms: Date.now() - t0 });
+      return true;
+    }
+    const expectedEpoch = body.expectedActiveEpoch;
+    if (!Number.isInteger(expectedEpoch) || expectedEpoch < 1) {
+      sendJson(res, 400, { ok: false, code: 'EXPECTED_ACTIVE_EPOCH_REQUIRED', reason: 'EXPECTED_ACTIVE_EPOCH_REQUIRED', error: '必须提供合法正整数 expectedActiveEpoch 执行 CAS 回滚', ms: Date.now() - t0 });
+      return true;
+    }
+    const out = echoKernel.rollbackVaultVersion({
+      targetVersionId: body.targetVersionId || null,
+      expectedActiveEpoch: expectedEpoch,
+      revokeCurrent: body.revokeCurrent !== false,
+      actor: body.actor || 'local-operator',
+      reason: body.reason || 'http_local_authorized_rollback',
+    });
+    let statusCode = 200;
+    if (!out.ok) {
+      if (out.reason === 'ACTIVE_EPOCH_CONFLICT' || out.reason === 'WRITER_LOCK_LOST') statusCode = 409;
+      else if (out.reason === 'ROLLBACK_TARGET_UNAPPROVED' || out.reason === 'ROLLBACK_TARGET_REVOKED') statusCode = 422;
+      else if (out.reason === 'SOUL_READONLY') statusCode = 403;
+      else statusCode = 400;
+    }
+    sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
     return true;
   }
 

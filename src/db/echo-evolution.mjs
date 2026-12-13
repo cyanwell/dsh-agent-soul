@@ -1220,6 +1220,75 @@ function hasHighOverlapWithBuiltinSynthetic(fixture) {
   return false;
 }
 
+/**
+ * Shared Wave 1 + Wave 4 synthetic fixture / fingerprint detector (NFKC + zero-width strip).
+ */
+export function detectKnownSyntheticData({ provenance = null, splitData = null, splitFingerprints = null } = {}) {
+  const prov = (provenance && typeof provenance === 'object') ? provenance : {};
+  if (prov.isSyntheticFixture === true || prov.isSyntheticEmbedder === true || prov.synthetic === true) {
+    return 'provenance_marked_synthetic';
+  }
+  if (prov.querySetSha256 && KNOWN_SYNTHETIC_QUERIES.has(prov.querySetSha256)) {
+    return 'known_synthetic_query_set_sha256';
+  }
+  if (prov.corpusTextSha256 && KNOWN_SYNTHETIC_CORPORA.has(prov.corpusTextSha256)) {
+    return 'known_synthetic_corpus_sha256';
+  }
+  if (splitFingerprints && typeof splitFingerprints === 'object') {
+    for (const [k, v] of Object.entries(splitFingerprints)) {
+      if (typeof v === 'string' && (KNOWN_SYNTHETIC_QUERIES.has(v) || KNOWN_SYNTHETIC_CORPORA.has(v))) {
+        return `known_synthetic_split_fingerprint:${k}`;
+      }
+    }
+  }
+  if (splitData && typeof splitData === 'object') {
+    if (splitData.isSyntheticFixture === true || splitData.synthetic === true) {
+      return 'split_data_marked_synthetic';
+    }
+    if (splitData.benchmarkMode && isSyntheticEvolutionSource(splitData.benchmarkMode)) {
+      return `synthetic_benchmark_mode:${splitData.benchmarkMode}`;
+    }
+    const dataset = splitData.splits || splitData;
+    const allQueries = [];
+    const allTexts = [];
+    for (const splitName of ['dev', 'holdout', 'forward', 'adversarial']) {
+      const rows = Array.isArray(dataset?.[splitName]) ? dataset[splitName] : [];
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        if (row.synthetic === true || row.isSynthetic === true) return `synthetic_row:${splitName}`;
+        const qText = typeof row.query === 'string' ? normalizeCanonicalText(row.query) : '';
+        if (qText) {
+          if (/^Offline ablation probe /i.test(qText)) return 'offline_ablation_simulation_probe';
+          allQueries.push(qText);
+        }
+        const bodyText = typeof row.text === 'string' ? normalizeCanonicalText(row.text) : '';
+        if (bodyText) allTexts.push(bodyText);
+        if (Array.isArray(row.evidence)) {
+          for (const ev of row.evidence) {
+            const evText = typeof ev?.text === 'string' ? normalizeCanonicalText(ev.text) : '';
+            if (evText) allTexts.push(evText);
+          }
+        }
+      }
+    }
+    if (allQueries.length > 0) {
+      const qDigest = textSetFingerprint(allQueries);
+      if (KNOWN_SYNTHETIC_QUERIES.has(qDigest)) return 'known_synthetic_queries_match';
+      if (hasHighOverlapWithBuiltinSynthetic({ queries: allQueries.map((q) => ({ query: q })), corpus: { words: [], moLedger: [] } })) {
+        return 'builtin_synthetic_query_overlap';
+      }
+    }
+    if (allTexts.length > 0) {
+      const cDigest = textSetFingerprint(allTexts);
+      if (KNOWN_SYNTHETIC_CORPORA.has(cDigest)) return 'known_synthetic_corpus_match';
+      if (hasHighOverlapWithBuiltinSynthetic({ queries: [], corpus: { words: allTexts.map((t) => ({ text: t })), moLedger: [] } })) {
+        return 'builtin_synthetic_corpus_overlap';
+      }
+    }
+  }
+  return null;
+}
+
 export function fingerprintDarwinDataset(fixture) {
   const { corpus, queries } = fixture || {};
   if (!corpus || !Array.isArray(queries) || queries.length === 0
@@ -1833,3 +1902,102 @@ export async function runEvolutionCycle({
     trace,
   };
 }
+
+// ============================================================================
+// 7. Wave 4 GeneVault 事务化版本仓对接（只追加不可变版本 + 单次发布票 + CAS 回滚）
+// ============================================================================
+
+/**
+ * 延迟加载 GeneVault（避免与 echo-gene-vault.mjs 产生 ESM 循环依赖 TDZ）。
+ */
+export async function openEvolutionGeneVault(dataDir, options = {}) {
+  const { openGeneVault } = await import('../memory/echo-gene-vault.mjs');
+  return openGeneVault({ dataDir, ...options });
+}
+
+/**
+ * 通过 GeneVault 以事务化 PREPARE -> fsync -> 原子指针替换 -> COMMIT 方式晋级候选基因：
+ *   - 严禁合成 Embedder / 合成夹具；
+ *   - 强制单次消费 SHA-256 绑定 releaseTicket + 主体 approvalRecord；
+ *   - 支持 expectedActiveEpoch CAS 防并发重放。
+ */
+export async function promoteGenomeWithVault(dataDir, {
+  vault = null,
+  versionId = null,
+  genome = null,
+  releaseTicket,
+  approvalRecord,
+  expectedActiveEpoch,
+  provenance = null,
+  geometryFrameId = null,
+  frameContentHash = null,
+  modelKey = null,
+  corpusCompatEpoch = 1,
+  indexEpoch = 1,
+  verifyTicketFn = null,
+  ticketSecret = null,
+  actor = null,
+  reason = 'evolution_vault_promotion',
+} = {}) {
+  const activeVault = vault || await openEvolutionGeneVault(dataDir, { corpusCompatEpoch, indexEpoch, ticketSecret, verifyTicketFn });
+  let targetVersionId = versionId;
+
+  if (!targetVersionId || !activeVault.getVersion(targetVersionId)) {
+    if (!genome || typeof genome !== 'object') {
+      return { ok: false, reason: 'GENOME_OR_EXISTING_VERSION_REQUIRED' };
+    }
+    const reg = activeVault.registerCandidate({
+      versionId: targetVersionId || null,
+      genomeParams: validateAndClampGenome(genome),
+      geometryFrameId,
+      frameContentHash,
+      modelKey: modelKey || releaseTicket?.modelKey || provenance?.embedderModelId || null,
+      corpusCompatEpoch: activeVault.corpusCompatEpoch,
+      indexEpoch: activeVault.indexEpoch,
+      provenance: provenance || {
+        embedderMode: releaseTicket?.embedderMode,
+        fixtureType: releaseTicket?.fixtureType,
+        embedderModelId: releaseTicket?.embedderModelId || releaseTicket?.modelKey,
+      },
+      approvalRecord,
+      actor: actor || approvalRecord?.approver || 'offline-evolution',
+      reason: 'evolution_candidate_registered',
+    });
+    if (!reg.ok) return reg;
+    targetVersionId = reg.version.versionId;
+  }
+
+  return activeVault.promote({
+    versionId: targetVersionId,
+    releaseTicket,
+    approvalRecord,
+    expectedActiveEpoch,
+    actor,
+    reason,
+    verifyTicketFn,
+    ticketSecret,
+  });
+}
+
+/**
+ * 通过 GeneVault 执行只追加回滚（永不截断历史、强制 expectedActiveEpoch CAS）。
+ */
+export async function rollbackGenomeWithVault(dataDir, {
+  vault = null,
+  targetVersionId = null,
+  expectedActiveEpoch,
+  revokeCurrent = true,
+  corpusCompatEpoch = 1,
+  actor = 'operator',
+  reason = 'evolution_vault_rollback',
+} = {}) {
+  const activeVault = vault || await openEvolutionGeneVault(dataDir, { corpusCompatEpoch });
+  return activeVault.rollback({
+    targetVersionId,
+    expectedActiveEpoch,
+    revokeCurrent,
+    actor,
+    reason,
+  });
+}
+
