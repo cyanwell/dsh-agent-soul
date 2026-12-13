@@ -416,7 +416,8 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/github/install-hint': '返回 GitHub CLI (gh) 一键安装与 OAuth 登录指引',
   'POST /api/github/auth-login': '安全唤起本机 gh auth login --web 浏览器授权登录',
   'POST /api/github/diagnostics': '收集强制经 privacy-guard 脱敏的系统诊断快照供提交 Issue 前预览',
-  'POST /api/github/issue': '双重脱敏后通过本机 gh CLI 创建 GitHub Issue（或降级生成预填 URL）',
+  'POST /api/github/issue': '双重脱敏后通过本机 gh CLI 创建 GitHub Issue（支持拖放附件脱敏/去 EXIF 或降级生成预填 URL）',
+  'POST /api/github/pr': '双重脱敏与白名单路径校验后通过本机 gh CLI 创建社区 PR（支持拖放图片/补丁/文档附件）',
   'POST /api/github/theme-pr': '校验 WCAG/体积/隐私三门禁后通过 gh CLI 提交社区主题 PR 至 v4main',
   // ★ v3.1：ECHO v3.1 可逆记忆自净 / 条件级负路由 / 元认知盲区地图写面
   'POST /api/echo/v31/hygiene/scan': '触发 ECHO v3.1 历史脏库污染扫描（POST 操作入口，记录扫描遥测）',

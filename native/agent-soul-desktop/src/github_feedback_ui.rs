@@ -12,8 +12,15 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::api::{
+    stage_github_feedback_request_extras, GithubFeedbackAttachmentPayload,
+    GithubFeedbackRequestExtras,
+};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, palette, scaled_px, type_scale};
 use crate::ui_kit::{
@@ -21,11 +28,17 @@ use crate::ui_kit::{
     paint_icon, semantic_badge, status_beacon, toggle_pill_switch, IconKind,
 };
 use crate::ui_motion;
+use base64::Engine as _;
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Order,
     RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
 };
 use serde_json::Value;
+
+/// 社区反馈弹窗附件安全上限（与后端严格一致）。
+pub const MAX_FEEDBACK_ATTACHMENTS: usize = 6;
+pub const MAX_FEEDBACK_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FEEDBACK_ATTACHMENTS_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// 供 `--self-check` 零豆腐块审计的社区反馈弹窗静态中文文案清单。
 #[allow(dead_code)]
@@ -39,6 +52,11 @@ pub const GITHUB_FEEDBACK_UI_LABELS: &[&str] = &[
     "刷新状态",
     "一键复制安装命令",
     "一键浏览器 OAuth 授权",
+    "提交方式",
+    "提交 Issue",
+    "一键提 PR",
+    "PR 目标目录（可选）",
+    "仅允许安全贡献目录 · 禁止改动工作流与钩子",
     "反馈分类",
     "Bug 反馈",
     "功能许愿",
@@ -46,6 +64,21 @@ pub const GITHUB_FEEDBACK_UI_LABELS: &[&str] = &[
     "使用疑问",
     "反馈标题",
     "问题描述与复现步骤",
+    "附件与截图（拖拽或选取）",
+    "将截图、日志、补丁或压缩包拖拽至此",
+    "松开鼠标即可添加附件（提交前自动剥离 EXIF 并脱敏）",
+    "选择本地文件",
+    "添加路径",
+    "清空附件",
+    "图片",
+    "文本",
+    "补丁",
+    "压缩包",
+    "EXIF 已剥离",
+    "已脱敏",
+    "待脱敏核验",
+    "提交前自动剥离 EXIF",
+    "移除",
     "附带脱敏系统诊断快照",
     "刷新诊断快照",
     "复制诊断快照",
@@ -54,7 +87,9 @@ pub const GITHUB_FEEDBACK_UI_LABELS: &[&str] = &[
     "展开脱敏诊断预览",
     "收起脱敏诊断预览",
     "通过 gh CLI 一键创建 Issue",
+    "通过 gh CLI 一键创建 PR",
     "生成脱敏预填 Issue 链接",
+    "生成脱敏 PR 引导链接",
     "预览最终内容",
     "生成预览中...",
     "确认提交（与预览一致）",
@@ -62,12 +97,128 @@ pub const GITHUB_FEEDBACK_UI_LABELS: &[&str] = &[
     "最终提交内容预览",
     "内容已修改，需重新预览",
     "提交中...",
+    "Issue 已创建",
+    "PR 已创建",
     "打开已创建 Issue",
+    "打开已创建 PR",
     "打开脱敏预填提交页",
+    "打开脱敏 PR 引导页",
     "复制链接",
     "取消 (Esc)",
     "关闭",
 ];
+
+/// 社区协作提交模式：提交 Issue 或 一键提 PR。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeedbackSubmitMode {
+    #[default]
+    Issue,
+    PullRequest,
+}
+
+impl FeedbackSubmitMode {
+    pub const ALL: [Self; 2] = [Self::Issue, Self::PullRequest];
+
+    pub fn api_key(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::PullRequest => "pr",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Issue => "提交 Issue",
+            Self::PullRequest => "一键提 PR",
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Issue => tp.accent_primary,
+            Self::PullRequest => tp.accent_highlight,
+        }
+    }
+}
+
+/// 附件类型分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Text,
+    Patch,
+    Archive,
+}
+
+impl AttachmentKind {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Image => "图片",
+            Self::Text => "文本",
+            Self::Patch => "补丁",
+            Self::Archive => "压缩包",
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Image => tp.accent_highlight,
+            Self::Text => tp.accent_secondary,
+            Self::Patch => tp.accent_primary,
+            Self::Archive => tp.semantic_warn,
+        }
+    }
+}
+
+/// 单个待上传的社区反馈 / PR 附件（已在本地做体积与扩展名预检，服务端再执行魔数/EXIF/脱敏门禁）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackAttachment {
+    pub name: String,
+    pub mime: String,
+    pub kind: AttachmentKind,
+    pub size_bytes: usize,
+    pub content_base64: String,
+    pub local_hash: u64,
+    pub exif_stripped: Option<bool>,
+    pub blocked_secrets: usize,
+    pub audited: bool,
+}
+
+fn classify_attachment_ext(ext: &str) -> Option<(AttachmentKind, &'static str)> {
+    match ext {
+        "png" => Some((AttachmentKind::Image, "image/png")),
+        "jpg" | "jpeg" => Some((AttachmentKind::Image, "image/jpeg")),
+        "webp" => Some((AttachmentKind::Image, "image/webp")),
+        "txt" => Some((AttachmentKind::Text, "text/plain")),
+        "log" => Some((AttachmentKind::Text, "text/plain")),
+        "md" => Some((AttachmentKind::Text, "text/markdown")),
+        "json" => Some((AttachmentKind::Text, "application/json")),
+        "svg" => Some((AttachmentKind::Text, "image/svg+xml")),
+        "patch" => Some((AttachmentKind::Patch, "text/x-patch")),
+        "diff" => Some((AttachmentKind::Patch, "text/x-diff")),
+        "zip" => Some((AttachmentKind::Archive, "application/zip")),
+        _ => None,
+    }
+}
+
+fn format_bytes_human(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn hash_bytes_fast(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    bytes.hash(&mut h);
+    h.finish()
+}
 
 /// 反馈 Issue 分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -143,9 +294,13 @@ pub struct GithubFeedbackState {
     pub gh_version: String,
     pub gh_account: String,
     pub install_cmd: String,
+    pub submit_mode: FeedbackSubmitMode,
+    pub pr_target_path: String,
     pub category: IssueCategory,
     pub title: String,
     pub body: String,
+    pub attachments: Vec<FeedbackAttachment>,
+    pub attachment_path_input: String,
     pub include_diagnostics: bool,
     pub diagnostics_preview: String,
     pub diagnostics_clean: bool,
@@ -154,6 +309,7 @@ pub struct GithubFeedbackState {
     pub submitting: bool,
     pub notice: Option<(String, bool)>,
     pub last_issue_url: Option<String>,
+    pub last_pr_url: Option<String>,
     pub last_prefill_url: Option<String>,
     // 扩展辅助展示字段
     pub diagnostics_expanded: bool,
@@ -165,6 +321,9 @@ pub struct GithubFeedbackState {
     pub previewing: bool,
     /// 预览请求发出时的输入指纹，响应回来时记进 `IssuePreview`。
     pub preview_request_fp: Option<u64>,
+    /// 后台本地文件选择器结果缓冲（不阻塞 60FPS UI 线程）。
+    picker_result: Arc<Mutex<Option<Result<Vec<PathBuf>, String>>>>,
+    picker_running: Arc<AtomicBool>,
 }
 
 impl Default for GithubFeedbackState {
@@ -176,9 +335,13 @@ impl Default for GithubFeedbackState {
             gh_version: String::new(),
             gh_account: String::new(),
             install_cmd: "winget install --id GitHub.cli -e".to_string(),
+            submit_mode: FeedbackSubmitMode::Issue,
+            pr_target_path: String::new(),
             category: IssueCategory::Bug,
             title: String::new(),
             body: String::new(),
+            attachments: Vec::new(),
+            attachment_path_input: String::new(),
             include_diagnostics: true,
             diagnostics_preview: String::new(),
             diagnostics_clean: true,
@@ -187,6 +350,7 @@ impl Default for GithubFeedbackState {
             submitting: false,
             notice: None,
             last_issue_url: None,
+            last_pr_url: None,
             last_prefill_url: None,
             diagnostics_expanded: false,
             diagnostics_redacted_privacy: 0,
@@ -194,6 +358,8 @@ impl Default for GithubFeedbackState {
             preview: None,
             previewing: false,
             preview_request_fp: None,
+            picker_result: Arc::new(Mutex::new(None)),
+            picker_running: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -317,13 +483,288 @@ impl GithubFeedbackState {
         }
     }
 
-    /// 当前输入（分类、标题、正文、是否附诊断）的指纹，用来判断预览是否还对得上。
+    /// 当前所有附件的解码字节总数。
+    pub fn total_attachments_bytes(&self) -> usize {
+        self.attachments.iter().map(|a| a.size_bytes).sum()
+    }
+
+    /// 从内存字节安全添加一个附件（先校验数量、扩展名与体积上限）。
+    pub fn add_attachment_from_bytes(&mut self, raw_name: &str, bytes: &[u8]) -> Result<(), String> {
+        if self.attachments.len() >= MAX_FEEDBACK_ATTACHMENTS {
+            return Err(format!(
+                "最多只能附带 {} 个附件，请先移除不需要的文件。",
+                MAX_FEEDBACK_ATTACHMENTS
+            ));
+        }
+        let base_name = Path::new(raw_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "附件文件名为空或非法。".to_string())?;
+        if base_name.contains("..") || base_name.contains('/') || base_name.contains('\\') {
+            return Err("附件文件名包含非法路径字符，已拦截。".to_string());
+        }
+        let ext = Path::new(base_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let (kind, mime) = classify_attachment_ext(&ext).ok_or_else(|| {
+            format!(
+                "不支持的附件格式 .{ext}（允许 png/jpg/webp/txt/log/md/json/patch/diff/zip/svg）。"
+            )
+        })?;
+        if bytes.is_empty() {
+            return Err(format!("附件 {base_name} 为空文件，无法添加。"));
+        }
+        if bytes.len() > MAX_FEEDBACK_ATTACHMENT_BYTES {
+            return Err(format!(
+                "附件 {base_name} 超过单文件 4 MB 上限（当前 {}）。",
+                format_bytes_human(bytes.len())
+            ));
+        }
+        if self.total_attachments_bytes().saturating_add(bytes.len())
+            > MAX_FEEDBACK_ATTACHMENTS_TOTAL_BYTES
+        {
+            return Err("全部附件总大小超过 8 MB 上限，请精简后再添加。".to_string());
+        }
+
+        // 同名文件去重
+        let mut final_name = base_name.to_string();
+        if self
+            .attachments
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(&final_name))
+        {
+            let stem = Path::new(base_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file");
+            let mut n = 2usize;
+            while self
+                .attachments
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(&format!("{stem}-{n}.{ext}")))
+            {
+                n += 1;
+            }
+            final_name = format!("{stem}-{n}.{ext}");
+        }
+
+        let local_hash = hash_bytes_fast(bytes);
+        let content_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        self.attachments.push(FeedbackAttachment {
+            name: final_name,
+            mime: mime.to_string(),
+            kind,
+            size_bytes: bytes.len(),
+            content_base64,
+            local_hash,
+            exif_stripped: None,
+            blocked_secrets: 0,
+            audited: false,
+        });
+        Ok(())
+    }
+
+    /// 从本地文件路径安全读取并添加附件（读盘前先查元数据体积，避免大文件撑爆内存）。
+    pub fn add_attachment_from_path(&mut self, path: &Path) -> Result<(), String> {
+        if self.attachments.len() >= MAX_FEEDBACK_ATTACHMENTS {
+            return Err(format!(
+                "最多只能附带 {} 个附件，请先移除不需要的文件。",
+                MAX_FEEDBACK_ATTACHMENTS
+            ));
+        }
+        let meta = std::fs::metadata(path).map_err(|_| "无法读取指定文件，请确认路径存在且可读。".to_string())?;
+        if !meta.is_file() {
+            return Err("仅支持添加普通文件，暂不支持直接拖入整个文件夹。".to_string());
+        }
+        let file_len = meta.len() as usize;
+        if file_len == 0 {
+            return Err("所选文件为空，无法作为附件上传。".to_string());
+        }
+        if file_len > MAX_FEEDBACK_ATTACHMENT_BYTES {
+            return Err(format!(
+                "文件体积 {} 超过单文件 4 MB 上限，已拦截读取。",
+                format_bytes_human(file_len)
+            ));
+        }
+        if self.total_attachments_bytes().saturating_add(file_len)
+            > MAX_FEEDBACK_ATTACHMENTS_TOTAL_BYTES
+        {
+            return Err("全部附件总大小将超过 8 MB 上限，请移除部分附件后再试。".to_string());
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "无法解析文件名。".to_string())?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if classify_attachment_ext(&ext).is_none() {
+            return Err(format!(
+                "不支持的附件格式 .{ext}（允许 png/jpg/webp/txt/log/md/json/patch/diff/zip/svg）。"
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|_| "读取本地附件内容失败。".to_string())?;
+        self.add_attachment_from_bytes(name, &bytes)
+    }
+
+    /// 移除指定索引的附件（会通过 `input_fingerprint` 自动令旧预览失效）。
+    pub fn remove_attachment(&mut self, idx: usize) {
+        if idx < self.attachments.len() {
+            self.attachments.remove(idx);
+        }
+    }
+
+    /// 构造将要随 `/api/github/issue` 提交的扩展字段（`mode` + `attachments` + `prTargetPath`）。
+    pub fn build_request_extras(&self) -> GithubFeedbackRequestExtras {
+        let pr_target_path = if self.submit_mode == FeedbackSubmitMode::PullRequest {
+            let trimmed = self.pr_target_path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+        GithubFeedbackRequestExtras {
+            mode: self.submit_mode.api_key().to_string(),
+            attachments: self
+                .attachments
+                .iter()
+                .map(|a| GithubFeedbackAttachmentPayload {
+                    name: a.name.clone(),
+                    mime: a.mime.clone(),
+                    content_base64: a.content_base64.clone(),
+                })
+                .collect(),
+            pr_target_path,
+            base_branch: None,
+        }
+    }
+
+    /// 后台唤起系统文件选择框（Windows 下走后台线程 STA OpenFileDialog，不阻塞 60FPS 渲染）。
+    pub fn launch_local_file_picker(&mut self, ctx: &egui::Context) {
+        if self.picker_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let slot = Arc::clone(&self.picker_result);
+            let running = Arc::clone(&self.picker_running);
+            let repaint_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let script = concat!(
+                    "Add-Type -AssemblyName System.Windows.Forms; ",
+                    "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+                    "$d.Multiselect = $true; ",
+                    "$d.Filter = 'Supported Files|*.png;*.jpg;*.jpeg;*.webp;*.txt;*.log;*.md;*.json;*.patch;*.diff;*.zip;*.svg'; ",
+                    "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+                    "  $d.FileNames | ForEach-Object { [Console]::Out.WriteLine($_) } ",
+                    "}"
+                );
+                let res = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-STA",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        script,
+                    ])
+                    .output()
+                    .map(|out| {
+                        String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(PathBuf::from)
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|_| "打开本地文件选择框失败，可直接将文件拖拽至弹窗或粘贴路径。".to_string());
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(res);
+                }
+                running.store(false, Ordering::SeqCst);
+                repaint_ctx.request_repaint();
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ctx;
+            self.picker_running.store(false, Ordering::SeqCst);
+            self.notice = Some((
+                "当前平台请直接将文件拖拽进弹窗，或在下方粘贴文件路径添加。".to_string(),
+                true,
+            ));
+        }
+    }
+
+    /// 消费后台文件选择框返回的路径并安全入列。
+    fn drain_picker_results(&mut self) {
+        let taken = self
+            .picker_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(res) = taken else {
+            return;
+        };
+        match res {
+            Ok(paths) => {
+                if paths.is_empty() {
+                    return;
+                }
+                let mut added = 0usize;
+                let mut first_err: Option<String> = None;
+                for p in paths {
+                    match self.add_attachment_from_path(&p) {
+                        Ok(()) => added += 1,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    self.notice = Some((err, false));
+                } else if added > 0 {
+                    self.notice = Some((
+                        format!("已添加 {added} 个附件，点击「预览最终内容」将执行 EXIF 剥离与隐私脱敏核验。"),
+                        true,
+                    ));
+                }
+            }
+            Err(err) => {
+                self.notice = Some((err, false));
+            }
+        }
+    }
+
+    /// 当前输入（提交方式、PR 目标目录、分类、标题、正文、附件列表与哈希、是否附诊断）的指纹，用来判断预览是否还对得上。
     pub fn input_fingerprint(&self) -> u64 {
         let mut h = DefaultHasher::new();
+        self.submit_mode.api_key().hash(&mut h);
+        if self.submit_mode == FeedbackSubmitMode::PullRequest {
+            self.pr_target_path.trim().hash(&mut h);
+        }
         self.category.api_key().hash(&mut h);
         self.title.trim().hash(&mut h);
         self.body.trim().hash(&mut h);
         self.include_diagnostics.hash(&mut h);
+        self.attachments.len().hash(&mut h);
+        for att in &self.attachments {
+            att.name.hash(&mut h);
+            att.size_bytes.hash(&mut h);
+            att.local_hash.hash(&mut h);
+        }
         h.finish()
     }
 
@@ -335,7 +776,7 @@ impl GithubFeedbackState {
             .filter(|p| p.input_fingerprint == fp && Instant::now() < p.expires_at)
     }
 
-    /// 消化 `dryRun` 预览返回的 JSON：记下服务端给的最终全文和 `contentHash`。
+    /// 消化 `dryRun` 预览返回的 JSON：记下服务端给的最终全文、`contentHash` 与附件脱敏审计。
     fn apply_issue_preview_json(&mut self, v: &Value) {
         let text = |key: &str| {
             v.get(key)
@@ -359,6 +800,30 @@ impl GithubFeedbackState {
             .get("blockedSecretsCount")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
+
+        // 回填服务端附件审计结果（EXIF 剥离与隐私拦截数）
+        if let Some(arr) = v.get("attachmentsAudit").and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                let target_idx = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|n| {
+                        self.attachments
+                            .iter()
+                            .position(|a| a.name.eq_ignore_ascii_case(n))
+                    })
+                    .unwrap_or(idx);
+                if let Some(att) = self.attachments.get_mut(target_idx) {
+                    att.exif_stripped = item.get("exifStripped").and_then(Value::as_bool);
+                    att.blocked_secrets = item
+                        .get("blockedSecrets")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    att.audited = true;
+                }
+            }
+        }
+
         let input_fingerprint = self
             .preview_request_fp
             .take()
@@ -371,15 +836,20 @@ impl GithubFeedbackState {
             input_fingerprint,
             expires_at: Instant::now() + Duration::from_secs(ttl_secs),
         });
+        let att_summary = if self.attachments.is_empty() {
+            String::new()
+        } else {
+            format!(" · 已核验附件 {} 个", self.attachments.len())
+        };
         self.notice = Some((
             format!(
-                "已生成最终提交内容预览（拦截凭据 {blocked_secrets} 处）。核对无误后点「确认提交」，提交的就是下面这一份。"
+                "已生成最终提交内容预览（拦截凭据 {blocked_secrets} 处{att_summary}）。核对无误后点「确认提交」，提交的就是下面这一份。"
             ),
             true,
         ));
     }
 
-    /// 消化 `POST /api/github/issue` 返回的 JSON（预览和确认提交共用这个路由）。
+    /// 消化 `POST /api/github/issue`（含 Issue 与 PR 模式）返回的 JSON（预览和确认提交共用这个路由）。
     pub fn apply_issue_submit_json(&mut self, v: &Value) {
         self.submitting = false;
         self.previewing = false;
@@ -408,15 +878,31 @@ impl GithubFeedbackState {
         // 真提交成功：这份预览用完了，再提交要重新预览
         self.preview = None;
         let idempotent = v.get("idempotent").and_then(Value::as_bool).unwrap_or(false);
-        let issue_url = v
-            .get("issueUrl")
-            .or_else(|| v.get("url"))
+        let is_pr_mode = v
+            .get("submissionMode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("pr"))
+            || v.get("prUrl").and_then(Value::as_str).is_some()
+            || v.get("webPrUrl").and_then(Value::as_str).is_some();
+        let pr_url = v
+            .get("prUrl")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let issue_url = pr_url
+            .clone()
+            .or_else(|| {
+                v.get("issueUrl")
+                    .or_else(|| v.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
         let prefill_url = v
             .get("prefillUrl")
+            .or_else(|| v.get("webPrUrl"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -424,21 +910,34 @@ impl GithubFeedbackState {
         if let Some(n) = v.get("blockedSecretsCount").and_then(Value::as_u64) {
             self.diagnostics_blocked_secrets = n as usize;
         }
+        self.last_pr_url = pr_url;
         self.last_issue_url = issue_url.clone();
         self.last_prefill_url = prefill_url.clone();
 
         if let Some(url) = issue_url {
+            let kind_lbl = if is_pr_mode { "PR" } else { "Issue" };
+            let partial = v
+                .get("attachmentsPartialFallback")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let msg = if idempotent {
-                format!("这份内容 10 分钟内已经提交过，没有重复创建，上次的 Issue: {url}")
+                format!("这份内容 10 分钟内已经提交过，没有重复创建，上次的 {kind_lbl}: {url}")
+            } else if partial {
+                format!("{kind_lbl} 已创建: {url}（部分附件需在网页端手动拖入）")
             } else {
-                format!("Issue 已通过 gh CLI 成功创建: {url}")
+                format!("{kind_lbl} 已通过 gh CLI 成功创建: {url}")
             };
             self.notice = Some((msg, true));
         } else if prefill_url.is_some() {
+            let fallback_default = if is_pr_mode {
+                "已生成脱敏 PR 引导链接，点击下方按钮即可在浏览器继续创建 PR。"
+            } else {
+                "已生成脱敏预填 Issue 链接，点击下方按钮即可在浏览器一键提交。"
+            };
             let hint = v
                 .get("hint")
                 .and_then(Value::as_str)
-                .unwrap_or("已生成脱敏预填 Issue 链接，点击下方按钮即可在浏览器一键提交。");
+                .unwrap_or(fallback_default);
             self.notice = Some((hint.to_string(), true));
         } else {
             self.notice = Some(("反馈已提交完成。".to_string(), true));
@@ -492,9 +991,57 @@ pub fn render_github_feedback_modal(
         return None;
     }
 
+    if state.open {
+        state.drain_picker_results();
+    }
+
     if state.open && !state.submitting && ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.open = false;
         return None;
+    }
+
+    // 捕获拖拽进入弹窗的本地文件（支持系统路径与内存字节两种来源）
+    let mut files_hovering = false;
+    if state.open && !state.submitting {
+        let (hovering, dropped) =
+            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+        files_hovering = hovering;
+        if !dropped.is_empty() {
+            let mut added = 0usize;
+            let mut first_err: Option<String> = None;
+            for f in dropped {
+                let res = if let Some(path) = f.path.as_deref() {
+                    state.add_attachment_from_path(path)
+                } else if let Some(bytes) = f.bytes.as_deref() {
+                    let name = if f.name.trim().is_empty() {
+                        "dropped.txt"
+                    } else {
+                        f.name.as_str()
+                    };
+                    state.add_attachment_from_bytes(name, bytes)
+                } else {
+                    Err("未能读取拖拽文件内容，请改用「选择本地文件」或粘贴路径。".to_string())
+                };
+                match res {
+                    Ok(()) => added += 1,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                state.notice = Some((err, false));
+            } else if added > 0 {
+                state.notice = Some((
+                    format!(
+                        "已接收 {added} 个拖拽附件，预览时将执行魔数核验、EXIF 剥离与隐私脱敏。"
+                    ),
+                    true,
+                ));
+            }
+        }
     }
 
     let (modal_opacity, modal_scale, modal_dy) = modal_pop_anim_values(pop_t);
@@ -617,8 +1164,71 @@ pub fn render_github_feedback_modal(
                             render_gh_connection_card(ui, &tp, state, elapsed, &mut action);
                             ui.add_space(10.0);
 
-                            // ── 区块 B：分类胶囊 + 标题 + 问题描述 ──────────────
-                            block_card(ui, &tp, Some(state.category.accent()), |ui| {
+                            // ── 区块 B：提交方式（Issue / PR） + 分类胶囊 + 标题 + 问题描述 ──
+                            let mode_accent = if state.submit_mode == FeedbackSubmitMode::PullRequest
+                            {
+                                state.submit_mode.accent()
+                            } else {
+                                state.category.accent()
+                            };
+                            block_card(ui, &tp, Some(mode_accent), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(bold_text(
+                                        "提交方式",
+                                        type_scale::CAPTION,
+                                        tp.text_primary,
+                                    ));
+                                    ui.add_space(6.0);
+                                    for mode in FeedbackSubmitMode::ALL {
+                                        let active = state.submit_mode == mode;
+                                        if interactive_chip(
+                                            ui,
+                                            &tp,
+                                            mode.label_zh(),
+                                            active,
+                                            mode.accent(),
+                                        )
+                                        .clicked()
+                                        {
+                                            state.submit_mode = mode;
+                                        }
+                                    }
+                                    if state.submit_mode == FeedbackSubmitMode::PullRequest {
+                                        semantic_badge(
+                                            ui,
+                                            &tp,
+                                            "仅允许安全贡献目录 · 禁止改动工作流与钩子",
+                                            tp.accent_highlight,
+                                        );
+                                    }
+                                });
+
+                                if state.submit_mode == FeedbackSubmitMode::PullRequest {
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(bold_text(
+                                            "PR 目标目录（可选）",
+                                            type_scale::CAPTION,
+                                            tp.text_primary,
+                                        ));
+                                        ui.label(mono_meta(
+                                            "community/submissions/ | themes/ | plugins/ | docs/community/",
+                                            type_scale::MICRO,
+                                            tp.text_muted,
+                                        ));
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.add_sized(
+                                        vec2(ui.available_width(), 28.0),
+                                        TextEdit::singleline(&mut state.pr_target_path)
+                                            .font(FontId::monospace(scaled_px(type_scale::MICRO)))
+                                            .hint_text(
+                                                "留空默认自动分配 community/submissions/<slug>；也可上传 .patch/.diff 补丁",
+                                            ),
+                                    );
+                                }
+
+                                ui.add_space(8.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(bold_text(
                                         "反馈分类",
@@ -649,12 +1259,21 @@ pub fn render_github_feedback_modal(
                                         type_scale::CAPTION,
                                         tp.text_primary,
                                     ));
-                                    semantic_badge(
-                                        ui,
-                                        &tp,
-                                        state.category.title_prefix(),
-                                        state.category.accent(),
-                                    );
+                                    if state.submit_mode == FeedbackSubmitMode::Issue {
+                                        semantic_badge(
+                                            ui,
+                                            &tp,
+                                            state.category.title_prefix(),
+                                            state.category.accent(),
+                                        );
+                                    } else {
+                                        semantic_badge(
+                                            ui,
+                                            &tp,
+                                            "PR",
+                                            FeedbackSubmitMode::PullRequest.accent(),
+                                        );
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let cnt = state.title.chars().count();
                                         let col = if cnt > 160 {
@@ -694,6 +1313,11 @@ pub fn render_github_feedback_modal(
                                         ),
                                 );
                             });
+
+                            ui.add_space(10.0);
+
+                            // ── 区块 B2：拖拽附件区（截图 EXIF 自动剥离 + 日志/补丁自动脱敏） ──
+                            render_attachments_card(ui, ctx, &tp, state, files_hovering, elapsed);
 
                             ui.add_space(10.0);
 
@@ -739,6 +1363,8 @@ pub fn render_github_feedback_modal(
                                     });
                             }
 
+                            let is_pr_result = state.last_pr_url.is_some()
+                                || state.submit_mode == FeedbackSubmitMode::PullRequest;
                             let result_url = state
                                 .last_issue_url
                                 .as_ref()
@@ -762,7 +1388,11 @@ pub fn render_github_feedback_modal(
                                             ui,
                                             &tp,
                                             if is_direct {
-                                                "Issue 已创建"
+                                                if is_pr_result {
+                                                    "PR 已创建"
+                                                } else {
+                                                    "Issue 已创建"
+                                                }
                                             } else {
                                                 "脱敏预填链接就绪"
                                             },
@@ -780,7 +1410,13 @@ pub fn render_github_feedback_modal(
                                             ui,
                                             Some(IconKind::Galaxy),
                                             if is_direct {
-                                                "打开已创建 Issue"
+                                                if is_pr_result {
+                                                    "打开已创建 PR"
+                                                } else {
+                                                    "打开已创建 Issue"
+                                                }
+                                            } else if is_pr_result {
+                                                "打开脱敏 PR 引导页"
                                             } else {
                                                 "打开脱敏预填提交页"
                                             },
@@ -805,7 +1441,7 @@ pub fn render_github_feedback_modal(
                                         {
                                             ui.ctx().copy_text(url_owned);
                                             state.notice = Some((
-                                                "已复制 Issue 链接到剪贴板。".to_string(),
+                                                "已复制链接到剪贴板。".to_string(),
                                                 true,
                                             ));
                                         }
@@ -875,6 +1511,9 @@ pub fn render_github_feedback_modal(
                                 } else if let Some(content_hash) = confirm_hash {
                                     state.submitting = true;
                                     state.notice = None;
+                                    stage_github_feedback_request_extras(
+                                        state.build_request_extras(),
+                                    );
                                     action = Some(GithubFeedbackAction::SubmitIssue {
                                         title: clean_title,
                                         body: state.body.trim().to_string(),
@@ -886,6 +1525,9 @@ pub fn render_github_feedback_modal(
                                     state.previewing = true;
                                     state.preview_request_fp = Some(state.input_fingerprint());
                                     state.notice = None;
+                                    stage_github_feedback_request_extras(
+                                        state.build_request_extras(),
+                                    );
                                     action = Some(GithubFeedbackAction::PreviewIssue {
                                         title: clean_title,
                                         body: state.body.trim().to_string(),
@@ -932,6 +1574,235 @@ pub fn render_github_feedback_modal(
     action
 }
 
+/// 拖拽附件卡片：支持系统拖拽（带实时悬停高亮）、本地文件选取、路径粘贴与附件脱敏状态胶囊。
+fn render_attachments_card(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    tp: &crate::theme::ThemePalette,
+    state: &mut GithubFeedbackState,
+    files_hovering: bool,
+    elapsed: f32,
+) {
+    let total_bytes = state.total_attachments_bytes();
+    let accent = if files_hovering {
+        tp.accent_primary
+    } else if !state.attachments.is_empty() {
+        tp.accent_secondary
+    } else {
+        tp.hairline
+    };
+
+    block_card(ui, tp, Some(accent), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "附件与截图（拖拽或选取）",
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
+            ui.add_space(6.0);
+            ui.label(mono_meta(
+                format!(
+                    "{} / {} 个 · {} / 8 MB",
+                    state.attachments.len(),
+                    MAX_FEEDBACK_ATTACHMENTS,
+                    format_bytes_human(total_bytes)
+                ),
+                type_scale::MICRO,
+                tp.text_muted,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !state.attachments.is_empty()
+                    && action_pill_button(
+                        ui,
+                        Some(IconKind::Close),
+                        "清空附件",
+                        tp.text_secondary,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    && !state.submitting
+                {
+                    state.attachments.clear();
+                }
+                let picker_busy = state.picker_running.load(Ordering::SeqCst);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Layers),
+                    if picker_busy {
+                        "选取中..."
+                    } else {
+                        "选择本地文件"
+                    },
+                    tp.accent_primary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.submitting
+                    && !picker_busy
+                {
+                    state.launch_local_file_picker(ctx);
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 拖拽目标区（悬停时高亮边框与底色，全部使用 active_palette token）
+        let zone_fill = if files_hovering {
+            palette::mix_color(tp.surface_2, tp.accent_primary, 0.22, 238)
+        } else {
+            palette::with_alpha(tp.code_bg, 196)
+        };
+        let zone_stroke = if files_hovering {
+            Stroke::new(1.5_f32, tp.accent_primary)
+        } else {
+            Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 190))
+        };
+        Frame::NONE
+            .fill(zone_fill)
+            .stroke(zone_stroke)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 4.0).max(160.0));
+                let drop_msg = if files_hovering {
+                    "松开鼠标即可添加附件（提交前自动剥离 EXIF 并脱敏）"
+                } else {
+                    "将截图、日志、补丁或压缩包拖拽至此"
+                };
+                ui.label(
+                    RichText::new(drop_msg)
+                        .size(type_scale::CAPTION)
+                        .color(if files_hovering {
+                            tp.accent_primary
+                        } else {
+                            tp.text_primary
+                        }),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "支持 png / jpg / webp / txt / log / md / json / patch / diff / zip / svg · 单文件 <= 4 MB · 最多 6 个",
+                    )
+                    .size(type_scale::MICRO)
+                    .color(tp.text_muted),
+                );
+            });
+
+        // 粘贴路径快捷添加行
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 92.0).max(140.0);
+            let resp = ui.add_sized(
+                vec2(input_w, 26.0),
+                TextEdit::singleline(&mut state.attachment_path_input)
+                    .font(FontId::monospace(scaled_px(type_scale::MICRO)))
+                    .hint_text("或粘贴本地文件路径后点击「添加路径」..."),
+            );
+            let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let clicked = action_pill_button(
+                ui,
+                Some(IconKind::Check),
+                "添加路径",
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .clicked();
+            if (clicked || enter_pressed) && !state.submitting {
+                let raw = state
+                    .attachment_path_input
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
+                if !raw.is_empty() {
+                    match state.add_attachment_from_path(Path::new(&raw)) {
+                        Ok(()) => {
+                            state.attachment_path_input.clear();
+                            state.notice = Some((
+                                "已添加本地附件，预览时将自动执行 EXIF 剥离与隐私脱敏。".to_string(),
+                                true,
+                            ));
+                        }
+                        Err(err) => {
+                            state.notice = Some((err, false));
+                        }
+                    }
+                }
+            }
+        });
+
+        // 已添加附件芯片列表
+        if !state.attachments.is_empty() {
+            ui.add_space(8.0);
+            let mut remove_idx: Option<usize> = None;
+            for (idx, att) in state.attachments.iter().enumerate() {
+                Frame::NONE
+                    .fill(palette::mix_color(tp.surface_2, att.kind.accent(), 0.08, 224))
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            semantic_badge(ui, tp, att.kind.label_zh(), att.kind.accent());
+                            ui.label(bold_text(
+                                truncate_display(&att.name, 34).as_str(),
+                                type_scale::CAPTION,
+                                tp.text_primary,
+                            ));
+                            ui.label(mono_meta(
+                                format_bytes_human(att.size_bytes),
+                                type_scale::MICRO,
+                                tp.text_muted,
+                            ));
+                            if att.audited {
+                                if att.exif_stripped == Some(true) {
+                                    semantic_badge(ui, tp, "EXIF 已剥离", tp.semantic_ok);
+                                } else {
+                                    semantic_badge(ui, tp, "已脱敏", tp.semantic_ok);
+                                }
+                                if att.blocked_secrets > 0 {
+                                    semantic_badge(
+                                        ui,
+                                        tp,
+                                        &format!("拦截凭据 {} 处", att.blocked_secrets),
+                                        tp.semantic_warn,
+                                    );
+                                }
+                            } else if att.kind == AttachmentKind::Image {
+                                semantic_badge(ui, tp, "提交前自动剥离 EXIF", tp.accent_secondary);
+                            } else {
+                                semantic_badge(ui, tp, "待脱敏核验", tp.accent_secondary);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Close),
+                                    "移除",
+                                    tp.semantic_err,
+                                    false,
+                                    elapsed,
+                                )
+                                .clicked()
+                                    && !state.submitting
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+            if let Some(idx) = remove_idx {
+                state.remove_attachment(idx);
+            }
+        }
+    });
+}
+
 /// 预览卡片：展示服务端 `dryRun` 返回的最终标题与正文（确认后提交的就是这一份）。
 fn render_issue_preview_card(
     ui: &mut Ui,
@@ -948,6 +1819,7 @@ fn render_issue_preview_card(
     }
     let current_fp = state.input_fingerprint();
     let direct_ready = state.gh_installed && state.gh_authenticated;
+    let is_pr = state.submit_mode == FeedbackSubmitMode::PullRequest;
     let Some(preview) = state.preview.as_ref() else {
         return;
     };
@@ -973,7 +1845,13 @@ fn render_issue_preview_card(
                 semantic_badge(
                     ui,
                     tp,
-                    if direct_ready {
+                    if is_pr {
+                        if direct_ready {
+                            "通过 gh CLI 一键创建 PR"
+                        } else {
+                            "生成脱敏 PR 引导链接"
+                        }
+                    } else if direct_ready {
                         "通过 gh CLI 一键创建 Issue"
                     } else {
                         "生成脱敏预填 Issue 链接"
@@ -1527,5 +2405,111 @@ mod tests {
             );
         }
         set_active_theme(ThemeId::AbyssalBiolume);
+    }
+
+    #[test]
+    fn test_attachments_caps_fingerprint_audit_and_pr_mode_bridge() {
+        let mut st = GithubFeedbackState::default();
+        st.title = "新增社区附件支持".to_string();
+        st.body = "附带截图与日志".to_string();
+
+        // 非法扩展名与空文件拒绝
+        assert!(st.add_attachment_from_bytes("evil.exe", b"MZ1234").is_err());
+        assert!(st.add_attachment_from_bytes("empty.txt", b"").is_err());
+        // 超过 4 MB 单文件拒绝
+        let huge = vec![b'a'; MAX_FEEDBACK_ATTACHMENT_BYTES + 1];
+        assert!(st.add_attachment_from_bytes("big.log", &huge).is_err());
+
+        // 添加合法文本与图片附件并验证 fingerprint 绑定
+        let fp0 = st.input_fingerprint();
+        st.add_attachment_from_bytes("shot.png", b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let fp1 = st.input_fingerprint();
+        assert_ne!(fp0, fp1, "添加附件必须使输入指纹变化");
+
+        st.add_attachment_from_bytes("run.log", b"line 1\nline 2").unwrap();
+        let fp2 = st.input_fingerprint();
+        assert_ne!(fp1, fp2);
+
+        // 切换 Issue / PR 模式也必须令指纹变化
+        st.submit_mode = FeedbackSubmitMode::PullRequest;
+        let fp_pr = st.input_fingerprint();
+        assert_ne!(fp2, fp_pr);
+        st.pr_target_path = "community/submissions/demo".to_string();
+        let fp_pr_path = st.input_fingerprint();
+        assert_ne!(fp_pr, fp_pr_path);
+
+        // 预览回填 attachmentsAudit（EXIF 剥离 + 拦截凭据数）
+        st.preview_request_fp = Some(st.input_fingerprint());
+        st.apply_issue_submit_json(&json!({
+            "ok": true,
+            "dryRun": true,
+            "submissionMode": "pr",
+            "title": "新增社区附件支持",
+            "body": "附带截图与日志",
+            "contentHash": "12".repeat(32),
+            "previewExpiresInSec": 600,
+            "blockedSecretsCount": 1,
+            "attachmentsAudit": [
+                { "name": "shot.png", "kind": "image", "sizeBytes": 12, "exifStripped": true, "blockedSecrets": 0 },
+                { "name": "run.log", "kind": "text", "sizeBytes": 13, "exifStripped": false, "blockedSecrets": 1 }
+            ]
+        }));
+        assert!(st.valid_preview().is_some());
+        assert_eq!(st.attachments[0].exif_stripped, Some(true));
+        assert!(st.attachments[0].audited);
+        assert_eq!(st.attachments[1].blocked_secrets, 1);
+
+        // 移除附件立刻使预览作废
+        st.remove_attachment(1);
+        assert!(st.valid_preview().is_none(), "移除附件后旧预览必须失效");
+
+        // 校验 api.rs 暂存扩展字段合并桥接
+        let extras = st.build_request_extras();
+        let mut payload = json!({ "title": st.title, "body": st.body });
+        crate::api::merge_github_feedback_extras(&mut payload, extras);
+        assert_eq!(payload["mode"], "pr");
+        assert_eq!(payload["prTargetPath"], "community/submissions/demo");
+        assert_eq!(payload["attachments"].as_array().map(Vec::len), Some(1));
+
+        // 校验最多 6 个附件上限
+        for i in 0..5 {
+            st.add_attachment_from_bytes(&format!("extra-{i}.txt"), b"ok")
+                .unwrap();
+        }
+        assert_eq!(st.attachments.len(), MAX_FEEDBACK_ATTACHMENTS);
+        assert!(st.add_attachment_from_bytes("seventh.txt", b"no").is_err());
+
+        // 校验 PR 成功提交响应回填
+        st.apply_issue_submit_json(&json!({
+            "ok": true,
+            "mode": "gh-cli",
+            "submissionMode": "pr",
+            "prUrl": "https://github.com/cyanwell/dsh-agent-soul/pull/42"
+        }));
+        assert_eq!(
+            st.last_pr_url.as_deref(),
+            Some("https://github.com/cyanwell/dsh-agent-soul/pull/42")
+        );
+        assert!(st
+            .notice
+            .as_ref()
+            .is_some_and(|(m, ok)| *ok && m.contains("PR")));
+    }
+
+    #[test]
+    fn test_pr_mode_and_attachments_headless_render() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
+        let mut st = GithubFeedbackState::default();
+        st.open = true;
+        st.submit_mode = FeedbackSubmitMode::PullRequest;
+        st.pr_target_path = "community/submissions/test-pack".to_string();
+        st.add_attachment_from_bytes("preview.png", b"\x89PNG\r\n\x1a\n1234").unwrap();
+        st.add_attachment_from_bytes("fix.patch", b"diff --git a/a b/b").unwrap();
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = render_github_feedback_modal(ctx, &mut st, 1.0);
+        });
+        assert!(!out.shapes.is_empty());
     }
 }

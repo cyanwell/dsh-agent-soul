@@ -620,6 +620,88 @@ pub enum ApiExtEvent {
     },
 }
 
+/// 社区反馈 / 一键 PR 拖拽附件载荷（传给 `POST /api/github/issue` 或 `POST /api/github/pr`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubFeedbackAttachmentPayload {
+    pub name: String,
+    pub mime: String,
+    pub content_base64: String,
+}
+
+/// 社区反馈弹窗扩展字段暂存（用于在不改动旧调用方签名的前提下透传 `mode`、`attachments` 与 `prTargetPath`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GithubFeedbackRequestExtras {
+    pub mode: String,
+    pub attachments: Vec<GithubFeedbackAttachmentPayload>,
+    pub pr_target_path: Option<String>,
+    pub base_branch: Option<String>,
+}
+
+static PENDING_GITHUB_FEEDBACK_EXTRAS: OnceLock<Mutex<Option<GithubFeedbackRequestExtras>>> =
+    OnceLock::new();
+
+fn pending_feedback_extras_slot() -> &'static Mutex<Option<GithubFeedbackRequestExtras>> {
+    PENDING_GITHUB_FEEDBACK_EXTRAS.get_or_init(|| Mutex::new(None))
+}
+
+/// 由反馈弹窗在触发预览/提交动作前暂存扩展参数，`ApiHub::create_github_issue` 会即时消费合并。
+pub fn stage_github_feedback_request_extras(extras: GithubFeedbackRequestExtras) {
+    if let Ok(mut guard) = pending_feedback_extras_slot().lock() {
+        *guard = Some(extras);
+    }
+}
+
+/// 消费一次已暂存的反馈扩展参数。
+pub fn take_github_feedback_request_extras() -> Option<GithubFeedbackRequestExtras> {
+    pending_feedback_extras_slot()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+/// 将 `mode` / `attachments` / `prTargetPath` / `baseBranch` 安全并入 `/api/github/issue` 请求 JSON。
+pub fn merge_github_feedback_extras(payload: &mut Value, extras: GithubFeedbackRequestExtras) {
+    let Some(map) = payload.as_object_mut() else {
+        return;
+    };
+    let mode = extras.mode.trim();
+    if !mode.is_empty() && !map.contains_key("mode") {
+        map.insert("mode".to_string(), Value::String(mode.to_string()));
+    }
+    if !extras.attachments.is_empty() && !map.contains_key("attachments") {
+        let arr: Vec<Value> = extras
+            .attachments
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "name": a.name,
+                    "mime": a.mime,
+                    "contentBase64": a.content_base64,
+                })
+            })
+            .collect();
+        map.insert("attachments".to_string(), Value::Array(arr));
+    }
+    if let Some(target) = extras
+        .pr_target_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if !map.contains_key("prTargetPath") {
+            map.insert("prTargetPath".to_string(), Value::String(target));
+        }
+    }
+    if let Some(branch) = extras
+        .base_branch
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if !map.contains_key("baseBranch") {
+            map.insert("baseBranch".to_string(), Value::String(branch));
+        }
+    }
+}
+
 /// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
 #[allow(dead_code)]
 pub type ApiClient = ApiHub;
@@ -2643,12 +2725,28 @@ impl ApiHub {
         });
     }
 
-    /// 提交脱敏社区反馈 Issue（`POST /api/github/issue`，支持 gh CLI 或 Web 降级）。
+    /// 提交脱敏社区反馈 Issue / 一键 PR（`POST /api/github/issue`，支持 `mode: "issue" | "pr"` 与脱敏附件）。
     ///
-    /// 预览（`dryRun`）和确认提交（带 `contentHash`）都走这里。服务端最坏要：重新探测 gh（约 9 秒）
-    /// + `gh issue create`（20 秒）+ 缺 label 时无 label 重试（20 秒），所以超时给 90 秒，
-    /// 免得客户端先放弃、服务端却已经建好 Issue。
-    pub fn create_github_issue(&self, payload: Value) {
+    /// 预览（`dryRun`）和确认提交（带 `contentHash`）都走这里。若调用前由反馈弹窗暂存了
+    /// `mode` / `attachments` / `prTargetPath`，此处自动合并，保持旧调用方签名 100% 兼容。
+    /// Issue 模式给 90 秒超时；PR 模式（含 fork / clone / push / gh pr create）给 300 秒超时。
+    pub fn create_github_issue(&self, mut payload: Value) {
+        if let Some(extras) = take_github_feedback_request_extras() {
+            merge_github_feedback_extras(&mut payload, extras);
+        }
+        let is_pr_submit = payload
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("pr"))
+            && !payload
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let timeout = if is_pr_submit {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(90)
+        };
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -2659,7 +2757,40 @@ impl ApiHub {
                 Method::POST,
                 "/api/github/issue",
                 Some(body),
-                Duration::from_secs(90),
+                timeout,
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubIssueCreated(res));
+        });
+    }
+
+    /// 专用社区贡献 PR 提交通道（`POST /api/github/pr`，支持安全白名单目录与脱敏补丁附件）。
+    #[allow(dead_code)]
+    pub fn create_github_pr(&self, mut payload: Value) {
+        if let Some(map) = payload.as_object_mut() {
+            map.entry("mode".to_string())
+                .or_insert_with(|| Value::String("pr".to_string()));
+        }
+        let is_dry_run = payload
+            .get("dryRun")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let timeout = if is_dry_run {
+            Duration::from_secs(90)
+        } else {
+            Duration::from_secs(300)
+        };
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/pr",
+                Some(body),
+                timeout,
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::GithubIssueCreated(res));

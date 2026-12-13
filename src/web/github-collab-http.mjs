@@ -47,6 +47,11 @@ export const DEFAULT_GITHUB_BASE_BRANCH = 'v4main';
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_BODY_BYTES = 256 * 1024;
+export const MAX_ATTACHMENT_BODY_BYTES = 12 * 1024 * 1024;
+export const MAX_ATTACHMENTS_COUNT = 6;
+export const MAX_SINGLE_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENTS_BYTES = 8 * 1024 * 1024;
+export const MAX_INLINE_TEXT_ATTACHMENT_BYTES = 16 * 1024;
 const ALLOWED_ISSUE_CATEGORIES = Object.freeze({
   bug: { prefix: '[Bug]', labels: ['bug', 'community-report'] },
   feature: { prefix: '[Feature]', labels: ['enhancement', 'community-report'] },
@@ -56,6 +61,42 @@ const ALLOWED_ISSUE_CATEGORIES = Object.freeze({
 const ALLOWED_THEME_PR_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg']);
 const SAFE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]{1,64}$/;
+const SAFE_BRANCH_PREFIX_RE = /^[a-z][a-z0-9-]{0,23}$/;
+const ALLOWED_PR_BRANCH_PREFIXES = new Set(['contrib', 'community', 'feat', 'fix', 'docs', 'theme', 'plugin']);
+const ALLOWED_PR_PATH_PREFIXES = Object.freeze([
+  'community/submissions/',
+  'themes/',
+  'plugins/',
+  'docs/community/',
+]);
+const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const FORBIDDEN_PR_PATH_PATTERNS = [
+  /(^|\/)\.git(\/|$)/i,
+  /(^|\/)\.githooks(\/|$)/i,
+  /(^|\/)\.github(\/|$)/i,
+  /(^|\/)\.env(\.|$)/i,
+  /(^|\/)src\/security(\/|$)/i,
+  /(^|\/)(?:secrets?|credentials?)(\/|\.|$)/i,
+  /\.(?:pem|key|p12|pfx|keystore|jks|kdbx)$/i,
+];
+const FORBIDDEN_ARCHIVE_ENTRY_EXTS = new Set([
+  '.exe', '.dll', '.bat', '.cmd', '.ps1', '.vbs', '.msi', '.scr', '.com', '.pif', '.sh', '.jar', '.app',
+]);
+const ATTACHMENT_EXT_SPECS = Object.freeze({
+  '.png': { kind: 'image', canonicalMime: 'image/png', mimes: new Set(['image/png']) },
+  '.jpg': { kind: 'image', canonicalMime: 'image/jpeg', mimes: new Set(['image/jpeg', 'image/jpg']) },
+  '.jpeg': { kind: 'image', canonicalMime: 'image/jpeg', mimes: new Set(['image/jpeg', 'image/jpg']) },
+  '.webp': { kind: 'image', canonicalMime: 'image/webp', mimes: new Set(['image/webp']) },
+  '.zip': { kind: 'archive', canonicalMime: 'application/zip', mimes: new Set(['application/zip', 'application/x-zip-compressed', 'application/octet-stream']) },
+  '.txt': { kind: 'text', canonicalMime: 'text/plain', mimes: new Set(['text/plain']) },
+  '.log': { kind: 'text', canonicalMime: 'text/plain', mimes: new Set(['text/plain', 'text/x-log', 'application/octet-stream']) },
+  '.md': { kind: 'text', canonicalMime: 'text/markdown', mimes: new Set(['text/markdown', 'text/plain', 'text/x-markdown']) },
+  '.json': { kind: 'text', canonicalMime: 'application/json', mimes: new Set(['application/json', 'text/plain']) },
+  '.patch': { kind: 'patch', canonicalMime: 'text/x-patch', mimes: new Set(['text/x-patch', 'text/x-diff', 'text/plain', 'application/octet-stream']) },
+  '.diff': { kind: 'patch', canonicalMime: 'text/x-diff', mimes: new Set(['text/x-diff', 'text/x-patch', 'text/plain', 'application/octet-stream']) },
+  '.svg': { kind: 'text', canonicalMime: 'image/svg+xml', mimes: new Set(['image/svg+xml', 'text/plain', 'application/xml', 'text/xml']) },
+});
 
 // GET /api/github/status 免鉴权、可被跨站页面反复触发：探测结果缓存 60 秒
 export const GH_STATUS_CACHE_TTL_MS = 60 * 1000;
@@ -76,7 +117,8 @@ export const GITHUB_COLLAB_WRITE_ROUTES = Object.freeze({
   'POST /api/github/install-hint': '获取 GitHub CLI 一键安装命令与浏览器 OAuth 登录指引',
   'POST /api/github/auth-login': '受控唤起 gh auth login --web（无明文凭据接触）',
   'POST /api/github/diagnostics': '收集并强制脱敏系统诊断报告，供提交前弹窗预览确认',
-  'POST /api/github/issue': '通过 gh CLI 或 Web 预填链接创建脱敏社区反馈 Issue',
+  'POST /api/github/issue': '通过 gh CLI 或 Web 预填链接创建脱敏社区反馈 Issue / PR（支持安全脱敏附件）',
+  'POST /api/github/pr': '通过 gh CLI 一键提交脱敏社区贡献 PR（严格白名单目录与补丁门禁）',
   'POST /api/github/theme-pr': '校验 WCAG/体积/隐私门禁后提交社区主题 PR 到 v4main',
 });
 
@@ -86,6 +128,7 @@ const GITHUB_COLLAB_PATH_SET = new Set([
   '/api/github/auth-login',
   '/api/github/diagnostics',
   '/api/github/issue',
+  '/api/github/pr',
   '/api/github/theme-pr',
 ]);
 
@@ -142,7 +185,7 @@ function sendJson(res, code, obj, isHead = false) {
   else res.end(body);
 }
 
-function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES, { nonAttachmentMaxBytes = null } = {}) {
   return new Promise((resolve, reject) => {
     if (req && req._parsedBody && isPlainObject(req._parsedBody)) {
       return resolve(req._parsedBody);
@@ -150,13 +193,16 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
     const chunks = [];
     let total = 0;
     let settled = false;
+    const formatCap = (bytes) => (bytes >= 1024 * 1024
+      ? `${Math.round(bytes / (1024 * 1024))}MB`
+      : `${Math.round(bytes / 1024)}KB`);
     req.on('data', (c) => {
       if (settled) return;
       const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
       total += buf.length;
       if (total > maxBytes) {
         settled = true;
-        const err = new Error('请求体超过上限（256KB）');
+        const err = new Error(`请求体超过上限（${formatCap(maxBytes)}）`);
         err.statusCode = 413;
         reject(err);
         try { req.destroy(); } catch {}
@@ -173,6 +219,12 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
         if (!isPlainObject(parsed)) {
           const err = new Error('请求体必须是 JSON 对象');
           err.statusCode = 400;
+          return reject(err);
+        }
+        const hasAttachments = Array.isArray(parsed.attachments) && parsed.attachments.length > 0;
+        if (nonAttachmentMaxBytes && !hasAttachments && total > nonAttachmentMaxBytes) {
+          const err = new Error(`无附件请求体超过上限（${formatCap(nonAttachmentMaxBytes)}）`);
+          err.statusCode = 413;
           return reject(err);
         }
         resolve(parsed);
@@ -486,6 +538,621 @@ export function sanitizeCollaboratorText(rawText, relPath = 'github-collab.md', 
       unknownIds: firstPass.unknownIdHits.length,
     },
   };
+}
+
+// ── 附件安全门禁（魔数校验 + 纯 Node.js EXIF/元数据剥离 + 文本脱敏 + PR 路径守卫） ──
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const STRIP_PNG_CHUNKS = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME']);
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function makeAttachmentError(code, message, status = 400, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  err.statusCode = status;
+  Object.assign(err, extra);
+  return err;
+}
+
+function isPngMagic(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG);
+}
+
+function isJpegMagic(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+}
+
+function isWebpMagic(buf) {
+  return Buffer.isBuffer(buf)
+    && buf.length >= 12
+    && buf.toString('ascii', 0, 4) === 'RIFF'
+    && buf.toString('ascii', 8, 12) === 'WEBP';
+}
+
+function isZipMagic(buf) {
+  return Buffer.isBuffer(buf)
+    && buf.length >= 4
+    && buf[0] === 0x50
+    && buf[1] === 0x4b
+    && ((buf[2] === 0x03 && buf[3] === 0x04) || (buf[2] === 0x05 && buf[3] === 0x06));
+}
+
+function hasForbiddenBinaryMagic(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 2) return false;
+  // PE/MZ executable, ELF, Mach-O, PDF, PNG, JPEG, WebP, ZIP, GIF, GZIP, 7z, RAR
+  if (buf[0] === 0x4d && buf[1] === 0x5a) return true; // MZ (EXE/DLL)
+  if (buf.length >= 4) {
+    if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return true; // ELF
+    const u32 = buf.readUInt32BE(0);
+    if (u32 === 0xfeedface || u32 === 0xfeedfacf || u32 === 0xcefaedfe || u32 === 0xcffaedfe || u32 === 0xcafebabe) {
+      return true; // Mach-O / Java class
+    }
+    if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return true; // %PDF
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return true; // GIF8
+    if (buf[0] === 0x1f && buf[1] === 0x8b) return true; // GZIP
+    if (buf[0] === 0x52 && buf[1] === 0x61 && buf[2] === 0x72 && buf[3] === 0x21) return true; // Rar!
+    if (buf[0] === 0x37 && buf[1] === 0x7a && buf[2] === 0xbc && buf[3] === 0xaf) return true; // 7z
+  }
+  return isPngMagic(buf) || isJpegMagic(buf) || isWebpMagic(buf) || isZipMagic(buf);
+}
+
+/**
+ * 纯 Node.js 剥离 PNG 文本与 EXIF 元数据块（tEXt / zTXt / iTXt / eXIf / tIME），零第三方依赖。
+ */
+export function stripPngMetadata(buf) {
+  if (!isPngMagic(buf)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'PNG 魔数校验失败，文件头不是合法 PNG');
+  }
+  const kept = [PNG_SIG];
+  const removedChunks = [];
+  let off = 8;
+  let sawIhdr = false;
+  let sawIend = false;
+  while (off + 12 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    if (!/^[A-Za-z]{4}$/.test(type)) {
+      throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'PNG 块结构损坏或含非法 chunk 类型');
+    }
+    const chunkTotal = 12 + len;
+    if (off + chunkTotal > buf.length) {
+      throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'PNG 块长度越界，文件不完整或被篡改');
+    }
+    if (type === 'IHDR') sawIhdr = true;
+    if (type === 'IEND') sawIend = true;
+    if (STRIP_PNG_CHUNKS.has(type)) {
+      removedChunks.push(type);
+    } else {
+      kept.push(buf.subarray(off, off + chunkTotal));
+    }
+    off += chunkTotal;
+    if (type === 'IEND') break;
+  }
+  if (!sawIhdr || !sawIend) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'PNG 缺少必要块（IHDR / IEND）');
+  }
+  return {
+    buffer: Buffer.concat(kept),
+    exifStripped: removedChunks.length > 0,
+    removedChunks,
+  };
+}
+
+/**
+ * 纯 Node.js 剥离 JPEG EXIF / XMP / IPTC / 注释段（APP1–APP15 与 COM），保留 JFIF(APP0) 与图像扫描流。
+ */
+export function stripJpegMetadata(buf) {
+  if (!isJpegMagic(buf)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'JPEG 魔数校验失败，文件头不是合法 JPEG');
+  }
+  const out = [buf.subarray(0, 2)];
+  const removedMarkers = [];
+  let off = 2;
+  let sawSosOrEoi = false;
+
+  while (off < buf.length) {
+    if (buf[off] !== 0xff) {
+      throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'JPEG 标记流异常，疑似被伪造或损坏');
+    }
+    while (off < buf.length && buf[off] === 0xff) off += 1;
+    if (off >= buf.length) break;
+    const marker = buf[off];
+    off += 1;
+
+    if (marker === 0xd9) {
+      // EOI
+      out.push(Buffer.from([0xff, 0xd9]));
+      sawSosOrEoi = true;
+      break;
+    }
+    if (marker === 0xda) {
+      // SOS：保留从 0xFF 0xDA 到结尾的完整压缩扫描流
+      out.push(Buffer.from([0xff, 0xda]));
+      out.push(buf.subarray(off));
+      sawSosOrEoi = true;
+      break;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      out.push(Buffer.from([0xff, marker]));
+      continue;
+    }
+    if (off + 2 > buf.length) {
+      throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'JPEG 段长度头截断');
+    }
+    const segLen = buf.readUInt16BE(off);
+    if (segLen < 2 || off + segLen > buf.length) {
+      throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'JPEG 段长度非法或越界');
+    }
+    if ((marker >= 0xe1 && marker <= 0xef) || marker === 0xfe) {
+      removedMarkers.push(marker === 0xfe ? 'COM' : `APP${marker - 0xe0}`);
+      off += segLen;
+    } else {
+      out.push(Buffer.from([0xff, marker]));
+      out.push(buf.subarray(off, off + segLen));
+      off += segLen;
+    }
+  }
+  if (!sawSosOrEoi) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'JPEG 缺少图像扫描段或结束标记');
+  }
+  return {
+    buffer: Buffer.concat(out),
+    exifStripped: removedMarkers.length > 0,
+    removedMarkers,
+  };
+}
+
+/**
+ * 纯 Node.js 剥离 WebP EXIF / XMP 块并同步修正 RIFF 总长与 VP8X 标记位。
+ */
+export function stripWebpMetadata(buf) {
+  if (!isWebpMagic(buf)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'WebP 魔数校验失败，文件头不是合法 RIFF/WEBP');
+  }
+  const kept = [];
+  const removedChunks = [];
+  let off = 12;
+  let vp8xIdx = -1;
+
+  while (off + 8 <= buf.length) {
+    const fourcc = buf.toString('ascii', off, off + 4);
+    const size = buf.readUInt32LE(off + 4);
+    const padded = size + (size & 1);
+    if (off + 8 + size > buf.length) {
+      throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'WebP 块长度越界，文件损坏');
+    }
+    const end = Math.min(buf.length, off + 8 + padded);
+    if (fourcc === 'EXIF' || fourcc === 'XMP ') {
+      removedChunks.push(fourcc.trim());
+    } else {
+      const chunk = Buffer.from(buf.subarray(off, end));
+      if (fourcc === 'VP8X' && chunk.length >= 18) {
+        vp8xIdx = kept.length;
+      }
+      kept.push(chunk);
+    }
+    off += 8 + padded;
+  }
+
+  if (removedChunks.length > 0 && vp8xIdx >= 0) {
+    // 清除 VP8X flags 中的 EXIF (0x08) 与 XMP (0x04) 位
+    kept[vp8xIdx][8] &= ~(0x08 | 0x04);
+  }
+  const payload = Buffer.concat(kept);
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(4 + payload.length, 4);
+  header.write('WEBP', 8, 'ascii');
+  return {
+    buffer: Buffer.concat([header, payload]),
+    exifStripped: removedChunks.length > 0,
+    removedChunks,
+  };
+}
+
+/** 按扩展名/MIME 剥离图片 EXIF 与元数据（PNG / JPEG / WebP）。 */
+export function stripImageMetadata(buf, extOrMime = '.png') {
+  const key = String(extOrMime || '').trim().toLowerCase();
+  if (key === '.png' || key === 'png' || key === 'image/png') return stripPngMetadata(buf);
+  if (key === '.jpg' || key === '.jpeg' || key === 'jpg' || key === 'jpeg' || key === 'image/jpeg' || key === 'image/jpg') {
+    return stripJpegMetadata(buf);
+  }
+  if (key === '.webp' || key === 'webp' || key === 'image/webp') return stripWebpMetadata(buf);
+  throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `不支持的图片元数据剥离类型：${extOrMime}`);
+}
+
+/** 扫描 ZIP 局部文件头，拦截 Zip Slip 路径穿越与可执行文件夹带。 */
+function inspectZipSafety(buf) {
+  if (!isZipMagic(buf)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'ZIP 魔数校验失败（需 PK\\x03\\x04）');
+  }
+  let off = 0;
+  let entryCount = 0;
+  while (off + 30 <= buf.length) {
+    // Local file header signature: 0x04034b50
+    if (buf[off] === 0x50 && buf[off + 1] === 0x4b && buf[off + 2] === 0x03 && buf[off + 3] === 0x04) {
+      entryCount += 1;
+      if (entryCount > 256) {
+        throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'ZIP 附件内条目数超过 256 安全上限');
+      }
+      const compSize = buf.readUInt32LE(off + 18);
+      const nameLen = buf.readUInt16LE(off + 26);
+      const extraLen = buf.readUInt16LE(off + 28);
+      if (off + 30 + nameLen > buf.length) {
+        throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'ZIP 条目文件名头损坏');
+      }
+      const entryName = buf.toString('utf8', off + 30, off + 30 + nameLen);
+      const norm = entryName.replace(/\\/g, '/');
+      if (norm.startsWith('/') || norm.includes('..') || /^[A-Za-z]:/.test(norm) || entryName.includes('\0')) {
+        throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `ZIP 包含非法路径穿越条目：${entryName}`);
+      }
+      const ext = path.extname(norm).toLowerCase();
+      if (FORBIDDEN_ARCHIVE_ENTRY_EXTS.has(ext)) {
+        throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `ZIP 禁止夹带可执行文件：${entryName}`);
+      }
+      const next = off + 30 + nameLen + extraLen + compSize;
+      off = next > off ? next : off + 30 + nameLen + extraLen;
+    } else {
+      // 到达中央目录（PK\x01\x02）或 EOCD（PK\x05\x06）即结束扫描
+      break;
+    }
+  }
+}
+
+function sanitizeAttachmentFileName(rawName, localRules, opts = {}) {
+  const trimmed = String(rawName == null ? '' : rawName).trim();
+  if (!trimmed || trimmed.length > 160) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', '附件文件名必须为 1–160 字符的非空字符串');
+  }
+  if (trimmed.includes('..') || /[\\/]/.test(trimmed) || /^[A-Za-z]:/.test(trimmed) || /[\x00-\x1f]/.test(trimmed)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `附件文件名包含非法路径或穿越字符：${trimmed.slice(0, 64)}`);
+  }
+  const ext = path.extname(trimmed).toLowerCase();
+  if (!ext || !Object.prototype.hasOwnProperty.call(ATTACHMENT_EXT_SPECS, ext)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `不支持的附件扩展名：${ext || '(无扩展名)'}`);
+  }
+  const rawStem = trimmed.slice(0, trimmed.length - ext.length);
+  const scrubbedStem = sanitizeCollaboratorText(rawStem, 'attachment-name.txt', localRules, opts);
+  let safeStem = scrubbedStem.text
+    .replace(/\[REDACTED_[A-Z]+\]|<USER>|<HOME>/gi, 'redacted')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+  if (!safeStem || safeStem === '.' || safeStem === '..') safeStem = 'attachment';
+  return {
+    safeName: safeStem + ext,
+    ext,
+    nameBlockedSecrets: scrubbedStem.blockedSecretsCount,
+    nameRedactedPrivacy: scrubbedStem.redactedPrivacyCount,
+  };
+}
+
+function decodeBase64Strict(raw) {
+  if (typeof raw !== 'string') {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', '附件 contentBase64 必须为字符串');
+  }
+  let s = raw.trim();
+  const dataPrefix = /^data:[^;]+;base64,/i;
+  if (dataPrefix.test(s)) s = s.replace(dataPrefix, '');
+  s = s.replace(/\s+/g, '');
+  if (!s || s.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', '附件 contentBase64 编码格式非法');
+  }
+  // 粗算解码上限，防止超大 base64 先占满内存
+  const approxBytes = Math.floor((s.length * 3) / 4);
+  if (approxBytes > MAX_SINGLE_ATTACHMENT_BYTES + 4) {
+    throw makeAttachmentError(
+      'ATTACHMENT_TOO_LARGE',
+      `单个附件超过 ${Math.round(MAX_SINGLE_ATTACHMENT_BYTES / (1024 * 1024))} MiB 上限`,
+    );
+  }
+  const buf = Buffer.from(s, 'base64');
+  if (!buf.length) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', '附件内容为空');
+  }
+  if (buf.length > MAX_SINGLE_ATTACHMENT_BYTES) {
+    throw makeAttachmentError(
+      'ATTACHMENT_TOO_LARGE',
+      `单个附件 ${buf.length} 字节超过 ${Math.round(MAX_SINGLE_ATTACHMENT_BYTES / (1024 * 1024))} MiB 上限`,
+    );
+  }
+  return buf;
+}
+
+/**
+ * 校验并强制脱敏附件数组：
+ * - 数量 <= 6、单文件 <= 4 MiB、总解码体积 <= 8 MiB；
+ * - 严格扩展名 + 魔数校验（拦截伪装可执行文件 / 魔数错配）；
+ * - PNG / JPEG / WebP 纯 Node.js 剥离 EXIF 与文本元数据块；
+ * - 文本 / 日志 / 补丁 / SVG / JSON / MD 强制过 `sanitizeCollaboratorText` + `loadLocalPrivacyRules`；
+ * - 返回 `{ items, audit, totalBlockedSecrets, totalRedactedPrivacy }`。
+ */
+export function validateAndSanitizeAttachments(rawAttachments, opts = {}) {
+  if (rawAttachments === undefined || rawAttachments === null) {
+    return { items: [], audit: [], totalBlockedSecrets: 0, totalRedactedPrivacy: 0 };
+  }
+  if (!Array.isArray(rawAttachments)) {
+    throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', 'attachments 必须为数组');
+  }
+  if (rawAttachments.length > MAX_ATTACHMENTS_COUNT) {
+    throw makeAttachmentError('TOO_MANY_ATTACHMENTS', `附件数量不能超过 ${MAX_ATTACHMENTS_COUNT} 个`);
+  }
+  const localRules = opts.localRules || getLocalPrivacyRulesSafe();
+  const seenNames = new Set();
+  const items = [];
+  const audit = [];
+  let totalDecodedBytes = 0;
+  let totalBlockedSecrets = 0;
+  let totalRedactedPrivacy = 0;
+
+  for (let idx = 0; idx < rawAttachments.length; idx += 1) {
+    const entry = rawAttachments[idx];
+    if (!isPlainObject(entry)) {
+      throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `第 ${idx + 1} 个附件格式非法`);
+    }
+    const { safeName: baseSafeName, ext, nameBlockedSecrets, nameRedactedPrivacy } = sanitizeAttachmentFileName(
+      entry.name,
+      localRules,
+      opts,
+    );
+    const spec = ATTACHMENT_EXT_SPECS[ext];
+    // 校验声明的 MIME 与扩展名是否矛盾
+    if (entry.mime !== undefined && entry.mime !== null && String(entry.mime).trim() !== '') {
+      const declaredMime = String(entry.mime).trim().toLowerCase().split(';')[0].trim();
+      if (!spec.mimes.has(declaredMime)) {
+        throw makeAttachmentError(
+          'INVALID_ATTACHMENT_TYPE',
+          `附件 "${baseSafeName}" 的 MIME (${declaredMime}) 与扩展名 (${ext}) 不匹配`,
+        );
+      }
+    }
+
+    const decoded = decodeBase64Strict(entry.contentBase64);
+    totalDecodedBytes += decoded.length;
+    if (totalDecodedBytes > MAX_TOTAL_ATTACHMENTS_BYTES) {
+      throw makeAttachmentError(
+        'ATTACHMENTS_TOTAL_TOO_LARGE',
+        `全部附件总大小超过 ${Math.round(MAX_TOTAL_ATTACHMENTS_BYTES / (1024 * 1024))} MiB 上限`,
+      );
+    }
+
+    // 去重安全文件名
+    let safeName = baseSafeName;
+    if (seenNames.has(safeName.toLowerCase())) {
+      const stem = baseSafeName.slice(0, baseSafeName.length - ext.length);
+      let n = 2;
+      while (seenNames.has(`${stem}-${n}${ext}`.toLowerCase())) n += 1;
+      safeName = `${stem}-${n}${ext}`;
+    }
+    seenNames.add(safeName.toLowerCase());
+
+    let cleanedBuf = decoded;
+    let textContent = null;
+    let exifStripped = false;
+    let blockedSecrets = nameBlockedSecrets;
+    let redactedPrivacy = nameRedactedPrivacy;
+
+    if (spec.kind === 'image') {
+      const stripped = stripImageMetadata(decoded, ext);
+      cleanedBuf = stripped.buffer;
+      exifStripped = Boolean(stripped.exifStripped);
+    } else if (spec.kind === 'archive') {
+      inspectZipSafety(decoded);
+      cleanedBuf = decoded;
+    } else {
+      // UTF-8 文本 / 日志 / 补丁 / JSON / Markdown / SVG
+      if (decoded.includes(0x00) || hasForbiddenBinaryMagic(decoded)) {
+        throw makeAttachmentError(
+          'INVALID_ATTACHMENT_TYPE',
+          `文本附件 "${safeName}" 检出二进制或可执行魔数，已拦截`,
+        );
+      }
+      let rawText;
+      try {
+        rawText = UTF8_FATAL_DECODER.decode(decoded);
+      } catch {
+        throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `文本附件 "${safeName}" 不是合法 UTF-8 文本`);
+      }
+      if (ext === '.svg') {
+        if (!/<svg[\s>]/i.test(rawText)) {
+          throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `SVG 附件 "${safeName}" 缺少 <svg> 根节点`);
+        }
+        if (/<script\b|javascript:|(?:\s|\/)on[a-z]{2,20}\s*=/i.test(rawText)) {
+          throw makeAttachmentError('INVALID_ATTACHMENT_TYPE', `SVG 附件 "${safeName}" 包含脚本或事件处理器，已拦截`);
+        }
+      }
+      const scrub = sanitizeCollaboratorText(rawText, safeName, localRules, opts);
+      blockedSecrets += scrub.blockedSecretsCount;
+      redactedPrivacy += scrub.redactedPrivacyCount;
+      if (!scrub.verifiedClean) {
+        throw makeAttachmentError(
+          'PRIVACY_GATE_BLOCKED',
+          `附件 "${safeName}" 存在未能自动清除的敏感凭据或隐私信息，已拦截`,
+          400,
+          { blockedSecretsCount: blockedSecrets },
+        );
+      }
+      textContent = scrub.text;
+      cleanedBuf = Buffer.from(scrub.text, 'utf8');
+    }
+
+    const sha256 = crypto.createHash('sha256').update(cleanedBuf).digest('hex');
+    totalBlockedSecrets += blockedSecrets;
+    totalRedactedPrivacy += redactedPrivacy;
+
+    const inlineEligible = (spec.kind === 'text' || spec.kind === 'patch')
+      && cleanedBuf.length <= MAX_INLINE_TEXT_ATTACHMENT_BYTES;
+    const deliveryPlan = inlineEligible
+      ? 'inline'
+      : ((spec.kind === 'text' || spec.kind === 'patch') ? 'gh-gist' : 'gh-fork-asset');
+
+    items.push({
+      name: safeName,
+      ext,
+      kind: spec.kind,
+      mime: spec.canonicalMime,
+      buffer: cleanedBuf,
+      textContent,
+      sizeBytes: cleanedBuf.length,
+      originalSizeBytes: decoded.length,
+      exifStripped,
+      blockedSecrets,
+      redactedPrivacy,
+      sanitized: true,
+      sha256,
+      inlineEligible,
+      deliveryPlan,
+    });
+    audit.push({
+      name: safeName,
+      kind: spec.kind,
+      mime: spec.canonicalMime,
+      sizeBytes: cleanedBuf.length,
+      exifStripped,
+      blockedSecrets,
+      redactedPrivacy,
+      sanitized: true,
+      sha256,
+      deliveryPlan,
+    });
+  }
+
+  return { items, audit, totalBlockedSecrets, totalRedactedPrivacy };
+}
+
+function isForbiddenRepoRelPath(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').trim();
+  if (!norm || norm.startsWith('/') || norm.startsWith('~') || /^[A-Za-z]:/.test(norm)) return true;
+  if (/[\x00-\x1f`$;&|<>]/.test(norm)) return true;
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length === 0) return true;
+  for (const seg of parts) {
+    if (seg === '.' || seg === '..') return true;
+  }
+  return FORBIDDEN_PR_PATH_PATTERNS.some((re) => re.test(norm));
+}
+
+function derivePrSlug(title, seedHex = '') {
+  const ascii = String(title || '')
+    .toLowerCase()
+    .replace(/^\[[a-z]+\]\s*/i, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const tail = String(seedHex || crypto.createHash('sha256').update(String(title || 'pr')).digest('hex')).slice(0, 8);
+  return ascii ? `${ascii}-${tail}` : `contrib-${tail}`;
+}
+
+/** 校验 PR 目标相对目录：强制命中安全贡献白名单，严禁穿越或触碰 .github/.githooks/secrets。 */
+export function validatePrTargetPath(rawTargetPath, fallbackTitle = '') {
+  const raw = typeof rawTargetPath === 'string' ? rawTargetPath.trim() : '';
+  if (!raw) {
+    return `community/submissions/${derivePrSlug(fallbackTitle)}`;
+  }
+  const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (isForbiddenRepoRelPath(norm)) {
+    throw makeAttachmentError(
+      'FORBIDDEN_PR_PATH',
+      `禁止向受保护或非法路径提交 PR：${norm.slice(0, 80)}`,
+    );
+  }
+  const allowedPrefix = ALLOWED_PR_PATH_PREFIXES.find((p) => norm.startsWith(p) && norm.length > p.length);
+  if (!allowedPrefix) {
+    throw makeAttachmentError(
+      'FORBIDDEN_PR_PATH',
+      `PR 目标目录必须位于安全贡献白名单下（${ALLOWED_PR_PATH_PREFIXES.join(', ')}）`,
+    );
+  }
+  const segments = norm.split('/');
+  if (segments.length > 6 || segments.some((s) => !SAFE_PATH_SEGMENT_RE.test(s))) {
+    throw makeAttachmentError(
+      'FORBIDDEN_PR_PATH',
+      `PR 目标目录包含非法路径段：${norm.slice(0, 80)}`,
+    );
+  }
+  return norm;
+}
+
+/** 校验 .patch / .diff 附件里触碰到的每一个文件路径，拦截路径穿越及受保护目录。 */
+export function validatePatchTargets(patchText, fileName = 'changes.patch') {
+  const touched = new Set();
+  const lines = String(patchText || '').split(/\r?\n/);
+  for (const line of lines) {
+    let candidates = [];
+    const mGit = /^diff --git\s+a\/(.+?)\s+b\/(.+)$/.exec(line);
+    if (mGit) {
+      candidates = [mGit[1].trim(), mGit[2].trim()];
+    } else if (/^(?:---|\+\+\+)\s+/.test(line)) {
+      const target = line.slice(4).trim().split('\t')[0].trim().replace(/^"|"$/g, '');
+      if (target && target !== '/dev/null') {
+        candidates = [target.replace(/^[ab]\//, '')];
+      }
+    } else if (/^rename (?:from|to)\s+(.+)$/.test(line)) {
+      candidates = [line.replace(/^rename (?:from|to)\s+/, '').trim()];
+    }
+    for (const rawPath of candidates) {
+      const cleaned = rawPath.replace(/^"|"$/g, '').trim();
+      if (isForbiddenRepoRelPath(cleaned)) {
+        throw makeAttachmentError(
+          'FORBIDDEN_PR_PATH',
+          `补丁附件 "${fileName}" 试图修改受保护或越界路径：${cleaned.slice(0, 80)}`,
+        );
+      }
+      touched.add(cleaned.replace(/\\/g, '/'));
+    }
+  }
+  if (touched.size === 0) {
+    throw makeAttachmentError(
+      'INVALID_ATTACHMENT_TYPE',
+      `补丁附件 "${fileName}" 未包含合法的 diff / patch 文件头`,
+    );
+  }
+  return Array.from(touched);
+}
+
+function safeMarkdownFence(text, lang = 'text') {
+  let maxTicks = 2;
+  const matches = String(text || '').match(/`+/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxTicks) maxTicks = m.length;
+    }
+  }
+  const fence = '`'.repeat(maxTicks + 1);
+  return `${fence}${lang}\n${text}\n${fence}`;
+}
+
+function attachmentFenceLang(ext) {
+  if (ext === '.diff' || ext === '.patch') return 'diff';
+  if (ext === '.json') return 'json';
+  if (ext === '.md') return 'markdown';
+  if (ext === '.svg') return 'xml';
+  return 'text';
+}
+
+function buildInlineAttachmentsMarkdown(items) {
+  const blocks = [];
+  for (const item of items) {
+    if (!item.inlineEligible || item.textContent === null) continue;
+    const kb = (item.sizeBytes / 1024).toFixed(1);
+    blocks.push([
+      '<details>',
+      `<summary>Attachment: ${item.name} (${kb} KB, sanitized)</summary>`,
+      '',
+      safeMarkdownFence(item.textContent, attachmentFenceLang(item.ext)),
+      '',
+      '</details>',
+    ].join('\n'));
+  }
+  return blocks.join('\n\n');
+}
+
+function buildWebPrUrl({ repo = DEFAULT_GITHUB_REPO, baseBranch = DEFAULT_GITHUB_BASE_BRANCH, title = '', body = '' } = {}) {
+  const safeRepo = SAFE_REPO_RE.test(repo) ? repo : DEFAULT_GITHUB_REPO;
+  const safeBase = SAFE_BRANCH_RE.test(baseBranch) ? baseBranch : DEFAULT_GITHUB_BASE_BRANCH;
+  return `https://github.com/${safeRepo}/compare/${encodeURIComponent(safeBase)}...${encodeURIComponent(safeBase)}?expand=1&title=`
+    + encodeURIComponent(String(title || ''))
+    + '&body=' + encodeURIComponent(String(body || '').slice(0, 4500));
 }
 
 // ── GitHub CLI 安全探测（绝不接触 token / 凭据文件） ─────────────────────────
@@ -1231,9 +1898,25 @@ const _issuePreviewCache = new Map();
 const _recentSubmissions = new Map();
 let _submissionLock = null;
 
-/** Issue 最终内容的指纹：sha256(JSON.stringify([title, body]))，十六进制小写。 */
-export function computeIssueContentHash(title, body) {
-  return crypto.createHash('sha256').update(JSON.stringify([String(title), String(body)]), 'utf8').digest('hex');
+/**
+ * Issue / PR 最终内容的指纹，十六进制小写。
+ * - 无附件的纯 Issue（默认兼容形态）：`sha256(JSON.stringify([title, body]))`；
+ * - 含附件或 PR 模式：额外绑定 `mode + attachments(name, sha256) + prTargetPath + baseBranch`，
+ *   增删改任意附件或切换模式都会立刻使旧预览失效。
+ */
+export function computeIssueContentHash(title, body, opts = null) {
+  const mode = (opts && typeof opts.mode === 'string' && opts.mode.trim()) ? opts.mode.trim().toLowerCase() : 'issue';
+  const atts = (opts && Array.isArray(opts.attachments)) ? opts.attachments : [];
+  const prTargetPath = (opts && typeof opts.prTargetPath === 'string') ? opts.prTargetPath.trim() : '';
+  const baseBranch = (opts && typeof opts.baseBranch === 'string') ? opts.baseBranch.trim() : '';
+  if (mode === 'issue' && atts.length === 0 && !prTargetPath) {
+    return crypto.createHash('sha256').update(JSON.stringify([String(title), String(body)]), 'utf8').digest('hex');
+  }
+  const attTuple = atts.map((a) => [String(a.name || ''), String(a.sha256 || '')]);
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([mode, String(title), String(body), attTuple, prTargetPath, baseBranch]), 'utf8')
+    .digest('hex');
 }
 
 function pruneExpired(map, now) {
@@ -1311,15 +1994,223 @@ export function __resetGithubCollabStateForTests() {
 }
 
 /**
- * 真提交 Issue（调用方已完成脱敏 / 门禁 / 幂等检查）：持单飞锁 → 新鲜探测 gh → `gh issue create --body-file -`。
+ * 通过 `gh` CLI 上传 Issue 附件（严格参数数组 + stdin 传输，零 shell 注入）：
+ * - 已内联小文本（<=16 KiB）：直接记 `embedded-inline`；
+ * - 大文本/日志/补丁（>16 KiB）：走 `gh gist create --public=false`（stdin）；
+ * - 图片/压缩包：上传到用户 fork 的独立 `feedback-assets` 分支（`gh api` Contents API，stdin JSON）；
+ * - 任何单项上传失败绝不静默丢弃或谎报成功，如实记为 `manual-upload-required` 并附人工拖拽指引。
+ */
+async function uploadIssueAttachmentsWithGh({ attachments, status, repo, baseBranch, execAsync }) {
+  const uploads = [];
+  const markdownLines = [];
+  let hasManualFallback = false;
+
+  const needForkAsset = attachments.some((a) => !a.inlineEligible && a.deliveryPlan === 'gh-fork-asset');
+  let forkRepo = null;
+  let forkAssetsReady = false;
+  let forkPrepError = null;
+  const assetBranch = 'feedback-assets';
+
+  if (needForkAsset && status.account) {
+    const repoNameOnly = repo.split('/')[1] || 'dsh-agent-soul';
+    forkRepo = `${status.account}/${repoNameOnly}`;
+    const apiOpts = (timeout, extra = {}) => ({
+      encoding: 'utf8',
+      timeout,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...extra,
+    });
+    try {
+      try {
+        await execAsync(status.ghExeInternal, ['repo', 'fork', repo, '--clone=false'], apiOpts(30000));
+      } catch {
+        // 已存在 fork 时继续检查分支引用
+      }
+      let branchExists = false;
+      try {
+        await execAsync(status.ghExeInternal, ['api', `repos/${forkRepo}/git/ref/heads/${assetBranch}`], apiOpts(15000));
+        branchExists = true;
+      } catch {
+        branchExists = false;
+      }
+      if (!branchExists) {
+        let baseSha = null;
+        for (const cand of [baseBranch, 'main', 'master']) {
+          try {
+            const refOut = String((await execAsync(
+              status.ghExeInternal,
+              ['api', `repos/${forkRepo}/git/ref/heads/${cand}`],
+              apiOpts(15000),
+            )) || '');
+            const parsed = JSON.parse(refOut);
+            if (parsed && parsed.object && typeof parsed.object.sha === 'string' && parsed.object.sha) {
+              baseSha = parsed.object.sha;
+              break;
+            }
+          } catch {
+            // 尝试下一个候选基线分支
+          }
+        }
+        if (baseSha) {
+          await execAsync(
+            status.ghExeInternal,
+            ['api', '--method', 'POST', `repos/${forkRepo}/git/refs`, '--input', '-'],
+            apiOpts(15000, { input: JSON.stringify({ ref: `refs/heads/${assetBranch}`, sha: baseSha }) }),
+          );
+          branchExists = true;
+        }
+      }
+      forkAssetsReady = branchExists;
+      if (!forkAssetsReady) {
+        forkPrepError = '未能准备 fork 附件分支 feedback-assets';
+      }
+    } catch (err) {
+      forkPrepError = sanitizePathDisplay(String((err && err.stderr) || (err && err.message) || err));
+    }
+  } else if (needForkAsset) {
+    forkPrepError = '无法解析当前 GitHub 登录账号，无法定位 fork 附件分支';
+  }
+
+  const dateTag = new Date().toISOString().slice(0, 10);
+
+  for (const att of attachments) {
+    if (att.inlineEligible) {
+      uploads.push({ name: att.name, kind: att.kind, status: 'embedded-inline', sha256: att.sha256 });
+      continue;
+    }
+
+    if (att.deliveryPlan === 'gh-gist') {
+      try {
+        const gistOut = String((await execAsync(
+          status.ghExeInternal,
+          ['gist', 'create', '--public=false', '--filename', att.name, '--desc', 'AgentSoul sanitized feedback attachment', '-'],
+          {
+            encoding: 'utf8',
+            timeout: 25000,
+            windowsHide: true,
+            input: att.textContent || '',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          },
+        )) || '');
+        const mUrl = /https:\/\/gist\.github\.com\/[^\s]+/i.exec(gistOut);
+        if (mUrl) {
+          const url = mUrl[0].trim();
+          uploads.push({ name: att.name, kind: att.kind, status: 'uploaded-gist', url, sha256: att.sha256 });
+          markdownLines.push(`- **Attachment (Secret Gist)**: [\`${att.name}\`](${url}) (\`${att.sha256.slice(0, 12)}\`)`);
+        } else {
+          hasManualFallback = true;
+          uploads.push({
+            name: att.name,
+            kind: att.kind,
+            status: 'manual-upload-required',
+            reason: 'gh gist create 未返回可识别的 Gist 链接',
+            sha256: att.sha256,
+          });
+        }
+      } catch (err) {
+        hasManualFallback = true;
+        uploads.push({
+          name: att.name,
+          kind: att.kind,
+          status: 'manual-upload-required',
+          reason: sanitizePathDisplay(String((err && err.stderr) || (err && err.message) || err)),
+          sha256: att.sha256,
+        });
+      }
+      continue;
+    }
+
+    // Binary image / archive via fork Contents API
+    if (!forkAssetsReady || !forkRepo) {
+      hasManualFallback = true;
+      uploads.push({
+        name: att.name,
+        kind: att.kind,
+        status: 'manual-upload-required',
+        reason: forkPrepError || 'fork 附件分支不可用',
+        sha256: att.sha256,
+      });
+      continue;
+    }
+
+    const assetRelPath = `feedback-assets/${dateTag}-${att.sha256.slice(0, 10)}/${att.name}`;
+    try {
+      const apiPayload = JSON.stringify({
+        message: `chore(feedback): upload sanitized asset ${att.name}`,
+        content: att.buffer.toString('base64'),
+        branch: assetBranch,
+      });
+      const putOut = String((await execAsync(
+        status.ghExeInternal,
+        ['api', '--method', 'PUT', `repos/${forkRepo}/contents/${assetRelPath}`, '--input', '-'],
+        {
+          encoding: 'utf8',
+          timeout: 30000,
+          windowsHide: true,
+          input: apiPayload,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      )) || '');
+      let assetUrl = `https://raw.githubusercontent.com/${forkRepo}/${assetBranch}/${assetRelPath}`;
+      try {
+        const parsed = JSON.parse(putOut);
+        const dl = parsed && parsed.content && typeof parsed.content.download_url === 'string'
+          ? parsed.content.download_url.trim()
+          : '';
+        if (/^https:\/\/(?:raw\.githubusercontent\.com|github\.com)\//i.test(dl)) {
+          assetUrl = dl;
+        }
+      } catch {
+        // 使用确定性的 raw.githubusercontent.com 链接
+      }
+      uploads.push({
+        name: att.name,
+        kind: att.kind,
+        status: 'uploaded-asset',
+        url: assetUrl,
+        sha256: att.sha256,
+      });
+      if (att.kind === 'image') {
+        markdownLines.push(`![${att.name}](${assetUrl})`);
+      } else {
+        markdownLines.push(`- **Archive Attachment**: [\`${att.name}\`](${assetUrl}) (\`${att.sha256.slice(0, 12)}\`)`);
+      }
+    } catch (err) {
+      hasManualFallback = true;
+      uploads.push({
+        name: att.name,
+        kind: att.kind,
+        status: 'manual-upload-required',
+        reason: sanitizePathDisplay(String((err && err.stderr) || (err && err.message) || err)),
+        sha256: att.sha256,
+      });
+    }
+  }
+
+  return { uploads, markdownLines, hasManualFallback };
+}
+
+/**
+ * 真提交 Issue（调用方已完成脱敏 / 门禁 / 幂等检查）：持单飞锁 → 新鲜探测 gh → 附件上传（如有）→ `gh issue create --body-file -`。
  * 正文经 stdin 传入，不再受 Windows 命令行长度上限（约 32K 字符）影响。
  */
 async function submitIssueContent(res, content, deps) {
   const {
     repo, category, title, body, labels, prefillUrl, blockedSecretsCount, contentHash, previewed,
+    attachments = [], attachmentsAudit = [], baseBranch = DEFAULT_GITHUB_BASE_BRANCH,
   } = content;
   const base = {
-    repo, category, title, labels, sanitized: true, blockedSecretsCount, contentHash, previewed,
+    repo,
+    submissionMode: 'issue',
+    category,
+    title,
+    labels,
+    sanitized: true,
+    blockedSecretsCount,
+    contentHash,
+    previewed,
+    ...(attachmentsAudit.length ? { attachmentsAudit } : {}),
   };
   const lockToken = tryAcquireSubmissionLock('issue');
   if (!lockToken) {
@@ -1329,26 +2220,69 @@ async function submitIssueContent(res, content, deps) {
   try {
     const status = await getGhStatusCached(deps, { fresh: true });
     if (!status.installed || !status.authenticated || !status.ghExeInternal) {
+      const fallbackUploads = attachments.map((a) => ({
+        name: a.name,
+        kind: a.kind,
+        status: a.inlineEligible ? 'embedded-inline' : 'manual-upload-required',
+        sha256: a.sha256,
+        ...(a.inlineEligible ? {} : { reason: '未通过 gh CLI 登录，请在浏览器 Issue 编辑框手动拖入该脱敏附件' }),
+      }));
+      const needManual = fallbackUploads.filter((u) => u.status === 'manual-upload-required');
+      const extraHint = needManual.length
+        ? `；另有 ${needManual.length} 个二进制/大附件（${needManual.map((u) => u.name).join(', ')}）需在打开的 GitHub 网页编辑框中手动拖入。`
+        : '';
       sendJson(res, 200, {
         ok: true,
         mode: 'web-fallback',
         ...base,
         markdown: body,
         prefillUrl,
-        hint: !status.installed
-          ? '本机未安装 GitHub CLI，已为您生成脱敏后的 Web 预填链接，点击即可在浏览器提交 Issue。'
-          : 'GitHub CLI 尚未登录，已降级为浏览器预填链接；也可先完成 gh auth login 后一键直提。',
+        ...(fallbackUploads.length ? { attachmentUploads: fallbackUploads, attachmentsPartialFallback: needManual.length > 0 } : {}),
+        hint: (!status.installed
+          ? '本机未安装 GitHub CLI，已为您生成脱敏后的 Web 预填链接，点击即可在浏览器提交 Issue'
+          : 'GitHub CLI 尚未登录，已降级为浏览器预填链接；也可先完成 gh auth login 后一键直提') + extraHint,
       });
       return;
     }
 
-    // 真实提交：严格使用参数数组，零 shell 注入；正文走 stdin
     const execAsync = resolveExecAsync(deps);
+    let submitBody = body;
+    let attachmentUploads = [];
+    let hasManualFallback = false;
+
+    if (attachments.length > 0) {
+      const uploaded = await uploadIssueAttachmentsWithGh({
+        attachments,
+        status,
+        repo,
+        baseBranch,
+        execAsync,
+      });
+      attachmentUploads = uploaded.uploads;
+      hasManualFallback = uploaded.hasManualFallback;
+      if (uploaded.markdownLines.length > 0) {
+        const section = '\n\n### Attached Media & Files (Sanitized)\n\n' + uploaded.markdownLines.join('\n\n') + '\n';
+        if ((submitBody + section).length <= MAX_FINAL_ISSUE_BODY_CHARS) {
+          submitBody += section;
+        }
+      }
+      if (hasManualFallback) {
+        const failedNames = attachmentUploads
+          .filter((u) => u.status === 'manual-upload-required')
+          .map((u) => u.name);
+        const note = `\n\n> Note: The following sanitized attachment(s) could not be uploaded automatically and should be attached manually on GitHub: ${failedNames.map((n) => `\`${n}\``).join(', ')}\n`;
+        if ((submitBody + note).length <= MAX_FINAL_ISSUE_BODY_CHARS) {
+          submitBody += note;
+        }
+      }
+    }
+
+    // 真实提交：严格使用参数数组，零 shell 注入；正文走 stdin
     const ghOpts = {
       encoding: 'utf8',
       timeout: 20000,
       windowsHide: true,
-      input: body,
+      input: submitBody,
       stdio: ['pipe', 'pipe', 'pipe'],
     };
     const baseArgs = ['issue', 'create', '--repo', repo, '--title', title, '--body-file', '-'];
@@ -1366,8 +2300,9 @@ async function submitIssueContent(res, content, deps) {
             ok: true,
             mode: 'web-fallback',
             ...base,
-            markdown: body,
+            markdown: submitBody,
             prefillUrl,
+            ...(attachmentUploads.length ? { attachmentUploads, attachmentsPartialFallback: hasManualFallback } : {}),
             hint: 'gh CLI 提交失败，已自动降级为 Web 预填链接：' + sanitizePathDisplay(String((err2 && err2.message) || err2)),
           });
           return;
@@ -1377,8 +2312,9 @@ async function submitIssueContent(res, content, deps) {
           ok: true,
           mode: 'web-fallback',
           ...base,
-          markdown: body,
+          markdown: submitBody,
           prefillUrl,
+          ...(attachmentUploads.length ? { attachmentUploads, attachmentsPartialFallback: hasManualFallback } : {}),
           hint: 'gh CLI 提交失败，已自动降级为 Web 预填链接：' + sanitizePathDisplay(errMsg || 'network/auth error'),
         });
         return;
@@ -1391,12 +2327,486 @@ async function submitIssueContent(res, content, deps) {
       mode: 'gh-cli',
       ...base,
       issueUrl: urlMatch ? urlMatch[0].trim() : null,
+      ...(attachmentUploads.length ? { attachmentUploads, attachmentsPartialFallback: hasManualFallback } : {}),
+      ...(hasManualFallback
+        ? { hint: 'Issue 已创建，但部分附件未能自动上传（请查看 attachmentUploads 并在 Issue 网页手动拖入对应文件）。' }
+        : {}),
     };
     rememberSubmission('issue:' + contentHash, result, nowMs(deps));
     sendJson(res, 200, result);
   } finally {
     releaseSubmissionLock(lockToken);
   }
+}
+
+/**
+ * 真提交社区贡献 PR（`mode: 'pr'` 或 `POST /api/github/pr`）：
+ * - 持单飞锁（409 BUSY）+ 10 分钟幂等；
+ * - 严格在隔离临时目录执行 fork -> shallow clone -> checkout -b -> 校验写入安全白名单目录 / `git apply` 脱敏补丁 -> commit -> push -> `gh pr create --body-file -`；
+ * - 全部子进程异步无 shell；不可用或遇阻时优雅降级为 Web PR 预填引导。
+ */
+async function submitCommunityPrContent(res, content, deps, routeLabel = 'POST /api/github/pr') {
+  const {
+    repo, baseBranch, branchPrefix, prTargetPath, title, body, webPrUrl,
+    blockedSecretsCount, contentHash, previewed,
+    attachments = [], attachmentsAudit = [],
+  } = content;
+
+  const base = {
+    repo,
+    submissionMode: 'pr',
+    baseBranch,
+    prTargetPath,
+    title,
+    prTitle: title,
+    sanitized: true,
+    blockedSecretsCount,
+    contentHash,
+    previewed,
+    attachmentsAudit,
+  };
+
+  const lockToken = tryAcquireSubmissionLock('pr');
+  if (!lockToken) {
+    sendBusy(res, routeLabel);
+    return;
+  }
+
+  try {
+    const status = await getGhStatusCached(deps, { fresh: true });
+    if (!status.installed || !status.authenticated || !status.ghExeInternal || !status.account) {
+      sendJson(res, 200, {
+        ok: true,
+        mode: 'web-fallback',
+        ...base,
+        prBody: body,
+        markdown: body,
+        webPrUrl,
+        prefillUrl: webPrUrl,
+        hint: !status.installed
+          ? '本机未安装 GitHub CLI，已生成脱敏 PR 引导链接，请在 GitHub 网页端 Fork 后提交 PR。'
+          : 'GitHub CLI 尚未登录，已降级为 Web PR 引导；也可先完成 gh auth login 后一键提交 PR。',
+      });
+      return;
+    }
+
+    const execAsync = resolveExecAsync(deps);
+    const gitExe = (deps && typeof deps.gitExe === 'string' && deps.gitExe) || 'git';
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsoul-contrib-pr-'));
+    const cloneDir = path.join(tmpRoot, 'repo');
+    const slug = derivePrSlug(title, contentHash);
+    const branchName = `${branchPrefix || 'contrib'}/${slug}-${Date.now().toString(36)}`;
+    const repoNameOnly = repo.split('/')[1] || 'dsh-agent-soul';
+    const forkRepo = `${status.account}/${repoNameOnly}`;
+    const cmdOpts = (timeout, extra = {}) => ({
+      encoding: 'utf8',
+      timeout,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...extra,
+    });
+
+    try {
+      // 1) 确保用户账号下已有 fork
+      try {
+        await execAsync(status.ghExeInternal, ['repo', 'fork', repo, '--clone=false'], cmdOpts(30000));
+      } catch {
+        // 已存在 fork 时继续 clone
+      }
+
+      // 2) 浅克隆 fork 仓库的 baseBranch 到隔离临时目录
+      await execAsync(
+        status.ghExeInternal,
+        ['repo', 'clone', forkRepo, cloneDir, '--', '--depth', '1', '--branch', baseBranch],
+        cmdOpts(60000),
+      );
+      // 某些 mock 测试中 clone 桩不真正创建目录，确保隔离目录存在
+      fs.mkdirSync(cloneDir, { recursive: true });
+
+      // 3) 切出贡献分支
+      await execAsync(gitExe, ['checkout', '-b', branchName], cmdOpts(15000, { cwd: cloneDir }));
+
+      // 4) 应用已验证的 .patch/.diff 补丁，或向安全白名单目录写入脱敏/去 EXIF 附件
+      const stagePaths = new Set();
+      const patchItems = attachments.filter((a) => a.kind === 'patch');
+      const fileItems = attachments.filter((a) => a.kind !== 'patch');
+
+      for (let i = 0; i < patchItems.length; i += 1) {
+        const patch = patchItems[i];
+        const touched = validatePatchTargets(patch.textContent || '', patch.name);
+        const patchFile = path.join(tmpRoot, `contrib-${i}.patch`);
+        fs.writeFileSync(patchFile, patch.textContent || '', 'utf8');
+        await execAsync(gitExe, ['apply', '--check', patchFile], cmdOpts(15000, { cwd: cloneDir }));
+        await execAsync(gitExe, ['apply', patchFile], cmdOpts(15000, { cwd: cloneDir }));
+        for (const tp of touched) stagePaths.add(tp);
+      }
+
+      const resolvedCloneRoot = path.resolve(cloneDir);
+      if (fileItems.length > 0 || patchItems.length === 0) {
+        const safeTargetDir = validatePrTargetPath(prTargetPath, title);
+        const dstDir = path.resolve(cloneDir, safeTargetDir);
+        if (!dstDir.startsWith(resolvedCloneRoot + path.sep)) {
+          throw makeAttachmentError('FORBIDDEN_PR_PATH', '目标目录越界，已中断 PR 写入');
+        }
+        fs.mkdirSync(dstDir, { recursive: true });
+        for (const item of fileItems) {
+          const dstFile = path.resolve(dstDir, item.name);
+          if (!dstFile.startsWith(dstDir + path.sep)) {
+            throw makeAttachmentError('FORBIDDEN_PR_PATH', `附件写入路径越界：${item.name}`);
+          }
+          fs.writeFileSync(dstFile, item.buffer);
+        }
+        if (fileItems.length === 0) {
+          const summaryMd = `# ${title}\n\n${body.trim()}\n`;
+          fs.writeFileSync(path.join(dstDir, 'SUBMISSION.md'), summaryMd, 'utf8');
+        }
+        stagePaths.add(safeTargetDir);
+      }
+
+      // 5) git add / commit / push（仅添加显式通过校验的路径）
+      await execAsync(gitExe, ['add', '--', ...Array.from(stagePaths)], cmdOpts(15000, { cwd: cloneDir }));
+      const safeCommitSubject = title.replace(/[\r\n]+/g, ' ').trim().slice(0, 100) || 'community contribution';
+      await execAsync(gitExe, ['commit', '-m', `contrib: ${safeCommitSubject}`], cmdOpts(15000, { cwd: cloneDir }));
+      await execAsync(gitExe, ['push', '-u', 'origin', branchName], cmdOpts(60000, { cwd: cloneDir }));
+
+      // 6) gh pr create（正文走 stdin：--body-file -）
+      const prOut = String((await execAsync(status.ghExeInternal, [
+        'pr', 'create',
+        '--repo', repo,
+        '--base', baseBranch,
+        '--head', `${status.account}:${branchName}`,
+        '--title', title,
+        '--body-file', '-',
+      ], cmdOpts(30000, { cwd: cloneDir, input: body, stdio: ['pipe', 'pipe', 'pipe'] }))) || '');
+
+      const prUrlMatch = /https:\/\/github\.com\/[^\s]+/i.exec(prOut);
+      const prUrl = prUrlMatch ? prUrlMatch[0].trim() : null;
+      const result = {
+        ok: true,
+        mode: 'gh-cli',
+        ...base,
+        branch: branchName,
+        prUrl,
+        issueUrl: prUrl,
+        url: prUrl,
+      };
+      rememberSubmission('pr:' + contentHash, result, nowMs(deps));
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (err && err.code === 'FORBIDDEN_PR_PATH') {
+        sendJson(res, 400, { ok: false, code: err.code, error: err.message });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        mode: 'web-fallback',
+        ...base,
+        prBody: body,
+        markdown: body,
+        webPrUrl,
+        prefillUrl: webPrUrl,
+        hint: '自动创建 PR 失败，已安全降级为 Web PR 引导：' + sanitizePathDisplay(String((err && err.stderr) || (err && err.message) || err)),
+      });
+    } finally {
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    }
+  } finally {
+    releaseSubmissionLock(lockToken);
+  }
+}
+
+/**
+ * 处理社区反馈 Issue 与社区贡献 PR（`POST /api/github/issue` 与 `POST /api/github/pr` 共用内核）。
+ */
+async function processFeedbackOrPrRequest({ res, body, deps, repo, defaultBaseBranch, forcedMode = null, routeLabel = 'POST /api/github/issue' }) {
+  const requestedModeRaw = forcedMode || (typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : 'issue');
+  if (requestedModeRaw !== 'issue' && requestedModeRaw !== 'pr') {
+    sendJson(res, 400, { ok: false, code: 'INVALID_MODE', error: 'mode 仅支持 issue 或 pr' });
+    return true;
+  }
+  const submissionMode = requestedModeRaw;
+  const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+  const rawBody = typeof body.body === 'string' ? body.body.trim() : '';
+  const categoryKey = typeof body.category === 'string'
+    ? body.category.trim().toLowerCase()
+    : (submissionMode === 'pr' ? 'feature' : 'bug');
+  const includeDiagnostics = body.includeDiagnostics !== undefined
+    ? body.includeDiagnostics !== false
+    : (submissionMode === 'issue');
+  const dryRun = body.dryRun === true;
+  const rawContentHash = body.contentHash;
+  const hasContentHash = !dryRun
+    && rawContentHash !== undefined && rawContentHash !== null && rawContentHash !== '';
+
+  // a) 带 contentHash 的真提交：只认 dryRun 时缓存的那份最终内容与脱敏附件，原样提交
+  if (hasContentHash) {
+    const contentHash = typeof rawContentHash === 'string' ? rawContentHash.trim().toLowerCase() : '';
+    if (!CONTENT_HASH_RE.test(contentHash)) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'INVALID_CONTENT_HASH',
+        error: 'contentHash 必须是 dryRun 预览返回的 64 位十六进制 SHA-256',
+      });
+      return true;
+    }
+    if (isReadonlyMode(deps)) {
+      sendReadonlyRejection(res, routeLabel);
+      return true;
+    }
+    const now = nowMs(deps);
+    // 幂等检查与加锁之间不能有 await
+    const prior = lookupSubmission('issue:' + contentHash, now) || lookupSubmission('pr:' + contentHash, now);
+    if (prior) {
+      sendJson(res, 200, { ...prior, idempotent: true });
+      return true;
+    }
+    const preview = lookupIssuePreview(contentHash, now);
+    if (!preview) {
+      sendJson(res, 410, {
+        ok: false,
+        code: 'PREVIEW_EXPIRED',
+        contentHash,
+        error: '预览已过期或不存在（有效期 10 分钟），请重新预览并确认后再提交',
+      });
+      return true;
+    }
+    if (preview.submissionMode === 'pr') {
+      await submitCommunityPrContent(res, { ...preview, contentHash, previewed: true }, deps, routeLabel);
+    } else {
+      await submitIssueContent(res, { ...preview, contentHash, previewed: true }, deps);
+    }
+    return true;
+  }
+
+  if (!rawTitle || rawTitle.length > 160) {
+    sendJson(res, 400, { ok: false, error: 'title 必须为 1–160 字符的非空字符串' });
+    return true;
+  }
+  if (rawBody.length > 30000) {
+    sendJson(res, 400, { ok: false, error: 'body 长度超过 30000 字符上限' });
+    return true;
+  }
+  const catCfg = ALLOWED_ISSUE_CATEGORIES[categoryKey];
+  if (!catCfg) {
+    sendJson(res, 400, { ok: false, error: 'category 仅支持 bug / feature / theme / question' });
+    return true;
+  }
+
+  const effectiveBaseBranch = (typeof body.baseBranch === 'string' && body.baseBranch.trim())
+    ? body.baseBranch.trim()
+    : defaultBaseBranch;
+  if (!SAFE_BRANCH_RE.test(effectiveBaseBranch) || effectiveBaseBranch.includes('..') || effectiveBaseBranch.startsWith('-')) {
+    sendJson(res, 400, { ok: false, code: 'INVALID_BASE_BRANCH', error: 'baseBranch 分支名格式非法' });
+    return true;
+  }
+
+  let branchPrefix = 'contrib';
+  if (typeof body.branchPrefix === 'string' && body.branchPrefix.trim()) {
+    const bp = body.branchPrefix.trim().toLowerCase();
+    if (!SAFE_BRANCH_PREFIX_RE.test(bp) || !ALLOWED_PR_BRANCH_PREFIXES.has(bp)) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'INVALID_BRANCH_PREFIX',
+        error: `branchPrefix 仅支持：${Array.from(ALLOWED_PR_BRANCH_PREFIXES).join(', ')}`,
+      });
+      return true;
+    }
+    branchPrefix = bp;
+  }
+
+  if (!dryRun && isReadonlyMode(deps)) {
+    sendReadonlyRejection(res, routeLabel);
+    return true;
+  }
+
+  // 附件强制校验 + EXIF 剥离 + 文本脱敏
+  let attBundle;
+  try {
+    attBundle = validateAndSanitizeAttachments(body.attachments, {
+      identity: deps && deps.identity,
+    });
+  } catch (err) {
+    sendJson(res, err.statusCode || 400, {
+      ok: false,
+      code: err.code || 'INVALID_ATTACHMENT_TYPE',
+      error: String((err && err.message) || err),
+      ...(err && typeof err.blockedSecretsCount === 'number' ? { blockedSecretsCount: err.blockedSecretsCount } : {}),
+    });
+    return true;
+  }
+
+  // PR 模式下：严格校验目标目录白名单与每个 .patch/.diff 触及的仓库路径
+  let prTargetPath = '';
+  let patchTouchedPaths = [];
+  if (submissionMode === 'pr') {
+    try {
+      prTargetPath = validatePrTargetPath(body.prTargetPath, rawTitle);
+      for (const att of attBundle.items) {
+        if (att.kind === 'patch') {
+          patchTouchedPaths.push(...validatePatchTargets(att.textContent || '', att.name));
+        }
+      }
+      patchTouchedPaths = Array.from(new Set(patchTouchedPaths));
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, {
+        ok: false,
+        code: err.code || 'FORBIDDEN_PR_PATH',
+        error: String((err && err.message) || err),
+      });
+      return true;
+    }
+  }
+
+  // 第一道脱敏：标题与正文各自清洗
+  const cleanTitleRes = sanitizeCollaboratorText(rawTitle, 'issue-title.txt', undefined, { identity: deps && deps.identity });
+  const cleanBodyRes = sanitizeCollaboratorText(rawBody, 'issue-body.md', undefined, { identity: deps && deps.identity });
+
+  let combinedBody = cleanBodyRes.text;
+
+  // Issue 模式下内联 <=16 KiB 的安全脱敏文本/补丁附件
+  if (submissionMode === 'issue' && attBundle.items.length > 0) {
+    const inlineBlock = buildInlineAttachmentsMarkdown(attBundle.items);
+    if (inlineBlock) {
+      combinedBody = (combinedBody ? combinedBody + '\n\n' : '') + inlineBlock;
+    }
+  }
+
+  // PR 模式下附带文件与安全门禁摘要
+  if (submissionMode === 'pr') {
+    const prMetaLines = [
+      '',
+      '### Community PR Checklist (Sanitized)',
+      `- **Target Path**: \`${prTargetPath}\``,
+      `- **Base Branch**: \`${effectiveBaseBranch}\``,
+      `- **Attachments**: ${attBundle.audit.length ? attBundle.audit.map((a) => `\`${a.name}\` (${(a.sizeBytes / 1024).toFixed(1)} KB${a.exifStripped ? ', EXIF stripped' : ''})`).join(', ') : 'summary only'}`,
+      ...(patchTouchedPaths.length ? [`- **Patched Files**: ${patchTouchedPaths.map((p) => `\`${p}\``).join(', ')}`] : []),
+      '- [x] Privacy & secret sanitizer gate passed (`privacy-guard`)',
+      '- [x] Safe contribution allowlist verified (no `.github/workflows` or `.githooks` changes)',
+    ];
+    combinedBody = (combinedBody ? combinedBody + '\n' : '') + prMetaLines.join('\n') + '\n';
+  }
+
+  let diagBlockedSecrets = 0;
+  if (includeDiagnostics) {
+    const ghInfo = await getGhStatusCached(deps);
+    const diag = collectSanitizedDiagnostics(deps, { ghInfo });
+    diagBlockedSecrets = diag.blockedSecretsCount;
+    combinedBody = (combinedBody ? combinedBody + '\n\n' : '')
+      + '<details>\n<summary>System Diagnostics (Sanitized)</summary>\n\n'
+      + diag.markdown.trim()
+      + '\n\n</details>\n';
+  }
+
+  // 第二道脱敏：合并后整体再次强制过 privacy-guard 复检
+  const prefixedTitle = submissionMode === 'pr'
+    ? cleanTitleRes.text
+    : (cleanTitleRes.text.startsWith('[') ? cleanTitleRes.text : `${catCfg.prefix} ${cleanTitleRes.text}`);
+  const finalTitlePass = sanitizeCollaboratorText(prefixedTitle, 'issue-title-final.txt', undefined, { identity: deps && deps.identity });
+  const finalBodyPass = sanitizeCollaboratorText(combinedBody, 'issue-body-final.md', undefined, { identity: deps && deps.identity });
+
+  const totalBlockedSecrets = cleanTitleRes.blockedSecretsCount
+    + cleanBodyRes.blockedSecretsCount
+    + diagBlockedSecrets
+    + attBundle.totalBlockedSecrets
+    + finalTitlePass.blockedSecretsCount
+    + finalBodyPass.blockedSecretsCount;
+
+  if (!finalTitlePass.verifiedClean || !finalBodyPass.verifiedClean) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'PRIVACY_GATE_BLOCKED',
+      error: '检测到未能自动清除的敏感凭据或隐私信息，已拦截提交。请移除敏感内容后重试。',
+      blockedSecretsCount: totalBlockedSecrets,
+    });
+    return true;
+  }
+
+  const finalTitle = finalTitlePass.text;
+  const finalBody = finalBodyPass.text;
+  if (finalBody.length > MAX_FINAL_ISSUE_BODY_CHARS) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'BODY_TOO_LONG',
+      error: `脱敏并附加诊断/附件后的最终正文 ${finalBody.length} 字符，超过 GitHub 上限 ${MAX_FINAL_ISSUE_BODY_CHARS} 字符；请精简正文或将大文本作为独立附件`,
+      finalBodyChars: finalBody.length,
+      maxChars: MAX_FINAL_ISSUE_BODY_CHARS,
+    });
+    return true;
+  }
+
+  const prefillUrl = submissionMode === 'pr'
+    ? buildWebPrUrl({ repo, baseBranch: effectiveBaseBranch, title: finalTitle, body: finalBody })
+    : buildIssuePrefillUrl({ repo, title: finalTitle, body: finalBody, labels: catCfg.labels });
+
+  const contentHash = computeIssueContentHash(finalTitle, finalBody, {
+    mode: submissionMode,
+    attachments: attBundle.audit,
+    prTargetPath,
+    baseBranch: submissionMode === 'pr' ? effectiveBaseBranch : '',
+  });
+
+  const content = {
+    repo,
+    submissionMode,
+    baseBranch: effectiveBaseBranch,
+    branchPrefix,
+    prTargetPath,
+    category: categoryKey,
+    title: finalTitle,
+    body: finalBody,
+    labels: catCfg.labels,
+    prefillUrl,
+    webPrUrl: submissionMode === 'pr' ? prefillUrl : undefined,
+    blockedSecretsCount: totalBlockedSecrets,
+    attachments: attBundle.items,
+    attachmentsAudit: attBundle.audit,
+  };
+
+  if (dryRun) {
+    rememberIssuePreview(contentHash, content, nowMs(deps));
+    sendJson(res, 200, {
+      ok: true,
+      dryRun: true,
+      mode: 'dry-run',
+      submissionMode,
+      repo,
+      ...(submissionMode === 'pr' ? { baseBranch: effectiveBaseBranch, prTargetPath, webPrUrl: prefillUrl } : {}),
+      category: categoryKey,
+      title: finalTitle,
+      body: finalBody,
+      labels: catCfg.labels,
+      prefillUrl,
+      attachmentsAudit: attBundle.audit,
+      sanitized: true,
+      blockedSecretsCount: totalBlockedSecrets,
+      verifiedClean: true,
+      contentHash,
+      previewExpiresInSec: Math.round(ISSUE_PREVIEW_TTL_MS / 1000),
+    });
+    return true;
+  }
+
+  // b) 未带 contentHash 的直提（向后兼容旧客户端）
+  const idempPrefix = submissionMode === 'pr' ? 'pr:' : 'issue:';
+  const prior = lookupSubmission(idempPrefix + contentHash, nowMs(deps));
+  if (prior) {
+    sendJson(res, 200, { ...prior, idempotent: true, previewed: false });
+    return true;
+  }
+  if (submissionMode === 'pr') {
+    await submitCommunityPrContent(res, { ...content, contentHash, previewed: false }, deps, routeLabel);
+  } else {
+    await submitIssueContent(res, { ...content, contentHash, previewed: false }, deps);
+  }
+  return true;
+}
+
+/** 独立导出：`POST /api/github/pr` 路由入口（供 server.mjs 集成或单测直接调用）。 */
+export async function handleGithubPr(req, res, url, deps = {}) {
+  const effectiveUrl = url || new URL('/api/github/pr', 'http://127.0.0.1:7310');
+  const clonedUrl = new URL(effectiveUrl.href);
+  clonedUrl.pathname = '/api/github/pr';
+  return handleGithubCollabApi(req, res, clonedUrl, deps);
 }
 
 // ── 主 HTTP 分派器 ──────────────────────────────────────────────────────────
@@ -1469,9 +2879,12 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
     return true;
   }
 
+  const allowAttachmentsCap = pathname === '/api/github/issue' || pathname === '/api/github/pr';
   let body = {};
   try {
-    body = await readJsonBody(req);
+    body = allowAttachmentsCap
+      ? await readJsonBody(req, MAX_ATTACHMENT_BODY_BYTES, { nonAttachmentMaxBytes: MAX_BODY_BYTES })
+      : await readJsonBody(req, MAX_BODY_BYTES);
   } catch (e) {
     sendJson(res, e.statusCode || 400, { ok: false, error: String((e && e.message) || e) });
     return true;
@@ -1589,172 +3002,30 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
     return true;
   }
 
-  // 4) POST /api/github/issue（双重脱敏 + 预览即提交 + gh CLI 或 Web 降级）
+  // 4) POST /api/github/issue（支持 mode: 'issue' | 'pr'、拖拽附件脱敏与 EXIF 剥离、预览即提交）
   if (pathname === '/api/github/issue') {
-    const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
-    const rawBody = typeof body.body === 'string' ? body.body.trim() : '';
-    const categoryKey = typeof body.category === 'string' ? body.category.trim().toLowerCase() : 'bug';
-    const includeDiagnostics = body.includeDiagnostics !== false;
-    const dryRun = body.dryRun === true;
-    const rawContentHash = body.contentHash;
-    const hasContentHash = !dryRun
-      && rawContentHash !== undefined && rawContentHash !== null && rawContentHash !== '';
-
-    // 4a) 带 contentHash 的真提交：只认 dryRun 时缓存的那份最终内容，原样提交，不再重新收集诊断包
-    if (hasContentHash) {
-      const contentHash = typeof rawContentHash === 'string' ? rawContentHash.trim().toLowerCase() : '';
-      if (!CONTENT_HASH_RE.test(contentHash)) {
-        sendJson(res, 400, {
-          ok: false,
-          code: 'INVALID_CONTENT_HASH',
-          error: 'contentHash 必须是 dryRun 预览返回的 64 位十六进制 SHA-256',
-        });
-        return true;
-      }
-      if (isReadonlyMode(deps)) {
-        sendReadonlyRejection(res, 'POST /api/github/issue');
-        return true;
-      }
-      const now = nowMs(deps);
-      // 幂等检查与加锁（submitIssueContent 开头）之间不能有 await
-      const prior = lookupSubmission('issue:' + contentHash, now);
-      if (prior) {
-        sendJson(res, 200, { ...prior, idempotent: true });
-        return true;
-      }
-      const preview = lookupIssuePreview(contentHash, now);
-      if (!preview) {
-        sendJson(res, 410, {
-          ok: false,
-          code: 'PREVIEW_EXPIRED',
-          contentHash,
-          error: '预览已过期或不存在（有效期 10 分钟），请重新预览并确认后再提交',
-        });
-        return true;
-      }
-      await submitIssueContent(res, { ...preview, contentHash, previewed: true }, deps);
-      return true;
-    }
-
-    if (!rawTitle || rawTitle.length > 160) {
-      sendJson(res, 400, { ok: false, error: 'title 必须为 1–160 字符的非空字符串' });
-      return true;
-    }
-    if (rawBody.length > 30000) {
-      sendJson(res, 400, { ok: false, error: 'body 长度超过 30000 字符上限' });
-      return true;
-    }
-    const catCfg = ALLOWED_ISSUE_CATEGORIES[categoryKey];
-    if (!catCfg) {
-      sendJson(res, 400, { ok: false, error: 'category 仅支持 bug / feature / theme / question' });
-      return true;
-    }
-
-    if (!dryRun && isReadonlyMode(deps)) {
-      sendReadonlyRejection(res, 'POST /api/github/issue');
-      return true;
-    }
-
-    // 第一道脱敏：标题与正文各自清洗
-    const cleanTitleRes = sanitizeCollaboratorText(rawTitle, 'issue-title.txt');
-    const cleanBodyRes = sanitizeCollaboratorText(rawBody, 'issue-body.md');
-
-    let combinedBody = cleanBodyRes.text;
-    let diagBlockedSecrets = 0;
-    if (includeDiagnostics) {
-      const ghInfo = await getGhStatusCached(deps);
-      const diag = collectSanitizedDiagnostics(deps, { ghInfo });
-      diagBlockedSecrets = diag.blockedSecretsCount;
-      combinedBody = (combinedBody ? combinedBody + '\n\n' : '')
-        + '<details>\n<summary>System Diagnostics (Sanitized)</summary>\n\n'
-        + diag.markdown.trim()
-        + '\n\n</details>\n';
-    }
-
-    // 第二道脱敏：合并后整体再次强制过 privacy-guard 复检
-    const finalTitlePass = sanitizeCollaboratorText(
-      cleanTitleRes.text.startsWith('[') ? cleanTitleRes.text : `${catCfg.prefix} ${cleanTitleRes.text}`,
-      'issue-title-final.txt',
-    );
-    const finalBodyPass = sanitizeCollaboratorText(combinedBody, 'issue-body-final.md');
-
-    const totalBlockedSecrets = cleanTitleRes.blockedSecretsCount
-      + cleanBodyRes.blockedSecretsCount
-      + diagBlockedSecrets
-      + finalTitlePass.blockedSecretsCount
-      + finalBodyPass.blockedSecretsCount;
-
-    if (!finalTitlePass.verifiedClean || !finalBodyPass.verifiedClean) {
-      sendJson(res, 400, {
-        ok: false,
-        code: 'PRIVACY_GATE_BLOCKED',
-        error: '检测到未能自动清除的敏感凭据或隐私信息，已拦截提交。请移除敏感内容后重试。',
-        blockedSecretsCount: totalBlockedSecrets,
-      });
-      return true;
-    }
-
-    // 长度以「脱敏 + 附诊断」之后的最终正文为准（脱敏占位符可能让正文变长）
-    const finalTitle = finalTitlePass.text;
-    const finalBody = finalBodyPass.text;
-    if (finalBody.length > MAX_FINAL_ISSUE_BODY_CHARS) {
-      sendJson(res, 400, {
-        ok: false,
-        code: 'BODY_TOO_LONG',
-        error: `脱敏并附加诊断后的最终正文 ${finalBody.length} 字符，超过 GitHub 上限 ${MAX_FINAL_ISSUE_BODY_CHARS} 字符；请精简正文或取消附带诊断`,
-        finalBodyChars: finalBody.length,
-        maxChars: MAX_FINAL_ISSUE_BODY_CHARS,
-      });
-      return true;
-    }
-
-    const prefillUrl = buildIssuePrefillUrl({
+    return processFeedbackOrPrRequest({
+      res,
+      body,
+      deps,
       repo,
-      title: finalTitle,
-      body: finalBody,
-      labels: catCfg.labels,
+      defaultBaseBranch: baseBranch,
+      forcedMode: null,
+      routeLabel: 'POST /api/github/issue',
     });
-    const contentHash = computeIssueContentHash(finalTitle, finalBody);
-    const content = {
+  }
+
+  // 4b) POST /api/github/pr（专用一键社区贡献 PR 路由）
+  if (pathname === '/api/github/pr') {
+    return processFeedbackOrPrRequest({
+      res,
+      body,
+      deps,
       repo,
-      category: categoryKey,
-      title: finalTitle,
-      body: finalBody,
-      labels: catCfg.labels,
-      prefillUrl,
-      blockedSecretsCount: totalBlockedSecrets,
-    };
-
-    if (dryRun) {
-      // 预览里的 title / body 就是最终提交内容；真提交带回 contentHash 即原样提交这一份
-      rememberIssuePreview(contentHash, content, nowMs(deps));
-      sendJson(res, 200, {
-        ok: true,
-        dryRun: true,
-        mode: 'dry-run',
-        repo,
-        category: categoryKey,
-        title: finalTitle,
-        body: finalBody,
-        labels: catCfg.labels,
-        prefillUrl,
-        sanitized: true,
-        blockedSecretsCount: totalBlockedSecrets,
-        verifiedClean: true,
-        contentHash,
-        previewExpiresInSec: Math.round(ISSUE_PREVIEW_TTL_MS / 1000),
-      });
-      return true;
-    }
-
-    // 4b) 旧客户端（未带 contentHash）：保持兼容（服务端此刻重新组装的内容），但标注 previewed:false
-    const prior = lookupSubmission('issue:' + contentHash, nowMs(deps));
-    if (prior) {
-      sendJson(res, 200, { ...prior, idempotent: true, previewed: false });
-      return true;
-    }
-    await submitIssueContent(res, { ...content, contentHash, previewed: false }, deps);
-    return true;
+      defaultBaseBranch: baseBranch,
+      forcedMode: 'pr',
+      routeLabel: 'POST /api/github/pr',
+    });
   }
 
   // 5) POST /api/github/theme-pr（自定义主题严格门禁 + gh CLI PR / Web 降级；支持直接附带 manifest 免先落盘）
