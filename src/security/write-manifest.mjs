@@ -435,6 +435,9 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化并按双闸门落盘 echo-genome.json',
   'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
   'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限',
+  // ★ v4.0 Wave 4：GeneVault 只追加版本仓受控激活与回滚写面
+  'POST /api/echo/vault/approve': '受发布票与主体签认保护的 GeneVault 事务化激活（支持 expectedActiveEpoch CAS）',
+  'POST /api/echo/vault/rollback': '携带目标兼容版本与预期活跃代的 GeneVault 只追加原子回滚',
   'POST /api/echo/reranker/install': '从受控白名单按需流式下载本机 Cross-Encoder 精排模型至 <dataDir>/models/reranker/',
   'POST /api/echo/reranker/cancel': '取消进行中的精排模型按需下载并清理临时文件',
   'POST /api/echo/reranker/uninstall': '安全卸载指定档位精排模型目录',
@@ -444,6 +447,9 @@ export const HTTP_WRITE_ROUTES = {
   // ★ v3.3.0：T-Harness CCP 聚焦态（FocusState）持久化与置顶写面
   'POST /api/harness/focus': '更新指定会话 FocusState 并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
   'POST /api/harness/focus/pin': '置顶指定会话 FocusState 项并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
+  // ★ v4.0 Wave 4：ECHO GeneVault 受控批准与 CAS 回滚写面（与 echo-query-http.mjs 100% 对齐）
+  'POST /api/echo/vault/approve': '受发布票与主体签认保护的 GeneVault 事务化激活（支持 expectedActiveEpoch CAS）',
+  'POST /api/echo/vault/rollback': '携带目标兼容版本与预期活跃代的 GeneVault 只追加原子回滚',
   // ★ v4.0 Wave 6.5：Codex 风格 Coding 控制面与统一开发者账号代理写面（与 coding-http / dev-account-http 逐条对齐）
   'PUT /api/coding/config': '更新 Codex 风格编码与自动审查配置',
   'POST /api/coding/config': '更新 Codex 风格编码与自动审查配置',
@@ -463,6 +469,21 @@ export const HTTP_WRITE_ROUTES = {
   // ★ v4.0 Wave 7：多宿主配对与跨宿主协调作业写面（精确路径）
   'POST /api/federation/jobs': '创建 Wave 7 跨宿主隔离草稿与受控执行协调作业',
   'POST /api/federation/coordination/pause': '切换 Wave 7 跨宿主协调紧急暂停 / 恢复状态（落盘 drafts.paused，恢复不自动重放）',
+  // ★ v4.0 Wave 8：灵犀（Presence）原生事件与外联写面（与 src/presence/http.mjs PRESENCE_WRITE_ROUTES 逐条对齐）
+  'PUT /api/presence/config': '原子更新灵犀（Presence）规范配置并返回零凭据 Public DTO',
+  'POST /api/presence/migrate': '一次性无损迁移旧 AuraBot 配置至灵犀配置目录或安全回滚',
+  'POST /api/presence/leases/acquire': '申请通道单一所有权租约（单调递增 leaseEpoch，冲突返回 409）',
+  'POST /api/presence/leases/renew': '续约通道租约心跳（过期/旧纪元 fail-closed 拒绝）',
+  'POST /api/presence/leases/release': '释放通道单一所有权租约',
+  'POST /api/presence/companion/evaluate': '评估 Layer 2 认知陪伴候选意图并按滑动窗口扣减打扰预算',
+  'POST /api/presence/outbox/dispatch': '经唯一 Core Outbox 网关校验动作白名单与有效通道租约 epoch 后投递外部消息/动作',
+  // ★ v4.0 Wave 9：.soultheme v1.1 与三红线自动审核写/审核入口（POST 传包体需鉴权与只读门禁）
+  'POST /api/themes/audit': '对主题清单或 .soultheme v1/v1.1 主题包执行三红线（安全/对比度/资产规范）自动审核',
+  // ★ v4.0 Wave 10：Live2D 与桌宠浮窗统一 HTTP 控制面写面（与 src/web/live2d-pet-http.mjs LIVE2D_PET_WRITE_ROUTES 逐条对齐）
+  'PUT /api/live2d/config': '更新 Live2D 与桌宠统一设置（支持 expectedRevision 乐观锁与原子落盘）',
+  'POST /api/live2d/config': '更新 Live2D 与桌宠统一设置（同 PUT，兼容客户端）',
+  'POST /api/live2d/active': '切换当前活动 Live2D / 桌宠模型（任一校验或落盘失败自动原子回滚）',
+  'POST /api/live2d/import': '从 Creative Studio 启动异步角色模型导入与 QA Gate 任务（202 Accepted）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -601,6 +622,26 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/federation\/jobs\/[^/]+\/cancel$/,
     why: '对指定跨宿主协调作业执行定点取消（绝不触碰活跃桌面聊天）',
   },
+  // ★ v4.0 Wave 8：灵犀入站 Webhook 写入路由（默认关闭，强制 HMAC-SHA256 + 时间窗 + 防重放）
+  {
+    method: 'POST',
+    route: 'POST /api/presence/webhook/:channelId',
+    pattern: /^\/api\/presence\/webhook\/[^/]+$/,
+    why: 'Wave 8 灵犀入站 Webhook 事件写入（默认关闭，强制 HMAC-SHA256 + 时间窗 + 防重放校验）',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/presence/proposals/:id/approve',
+    pattern: /^\/api\/presence\/proposals\/[^/]+\/approve$/,
+    why: 'Wave 8 灵犀紧急唤醒提案经 Waker 决策核验与 Wave 7 签名验签双闸审批派发',
+  },
+  // ★ v4.0 Wave 10：Live2D 与桌宠异步导入任务取消写面
+  {
+    method: 'POST',
+    route: 'POST /api/live2d/import/:jobId/cancel',
+    pattern: /^\/api\/live2d\/import\/[^/]+\/cancel$/,
+    why: '取消进行中的 Live2D / 桌宠 Creative Studio 异步模型导入任务',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -687,6 +728,10 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
+  '/api/echo/vault/status',
+  '/api/echo/vault/history',
+  '/api/echo/vault/proposals',
+  '/api/echo/isotropy/status',
   '/api/echo/reranker/status',
   // ★ v3.2.0：Harness 原生 Preset 列表与会话级预设只读视图
   '/api/harness/presets',
@@ -694,6 +739,11 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v3.3.0：T-Harness CCP 聚焦态与编译清单只读视图（0 写盘）
   '/api/harness/focus',
   '/api/harness/manifests',
+  // ★ v4.0 Wave 4：ECHO GeneVault 与 Isotropy 几何校准只读观测视图（0 写盘，与 echo-query-http.mjs 100% 对齐）
+  '/api/echo/vault/status',
+  '/api/echo/vault/history',
+  '/api/echo/vault/proposals',
+  '/api/echo/isotropy/status',
   // ★ v4.0 Wave 6.5：Coding 控制面与统一开发者账号只读视图（0 写盘）
   '/api/coding/config',
   '/api/coding/hooks',
@@ -709,6 +759,22 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/harnesses/:id/verify-loop/:vid',
   '/api/federation/jobs',
   '/api/federation/jobs/:jobId',
+  // ★ v4.0 Wave 8：灵犀（Presence）状态、零凭据配置、租约、事件投影与出站审计只读视图（0 写盘）
+  '/api/presence/status',
+  '/api/presence/config',
+  '/api/presence/leases',
+  '/api/presence/events',
+  '/api/presence/outbox',
+  '/api/presence/proposals',
+  // ★ v4.0 Wave 9：确定性 ThemeSnapshot 运行期投影与 .soultheme v1/v1.1 导出/受控产物下载只读视图（0 写盘）
+  '/api/themes/runtime/:id',
+  '/api/themes/export/:id',
+  '/api/themes/package/:packageId',
+  // ★ v4.0 Wave 10：Live2D 与桌宠统一配置、模型清单、异步导入进度与运行时遥测只读视图（0 写盘）
+  '/api/live2d/config',
+  '/api/live2d/models',
+  '/api/live2d/import/:jobId',
+  '/api/live2d/runtime-status',
 ];
 
 /**

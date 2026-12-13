@@ -36,7 +36,7 @@ use crate::models::{
     EchoV31HygienePurifyResponse, EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse,
     EchoV31OverviewResponse, EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse,
     EchoEmbedderActionResponse, EchoEmbedderStatusResponse,
-    HarnessPresetsResponse, SessionPresetResponse,
+    HarnessPresetsResponse, Live2dPetConfigResponse, PresenceStatusResponse, SessionPresetResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -50,6 +50,29 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use url::Url;
+
+/// Wave 8 P1-13：灵犀 `/api/presence/status` 强类型错误分类，
+/// 仅 HTTP 404 允许降级为「旧版兼容视图」，401/403/500/超时/解码失败必须诚实报错。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresenceFetchError {
+    NotFound,
+    Unauthorized(u16, String),
+    HttpError(u16, String),
+    TransportOrTimeout(String),
+    DecodeError(String),
+}
+
+impl PresenceFetchError {
+    pub fn display_zh(&self) -> String {
+        match self {
+            Self::NotFound => "HTTP 404 · 当前 Core 未启用 /api/presence/status".to_string(),
+            Self::Unauthorized(code, msg) => format!("HTTP {code} 鉴权拒绝: {msg}"),
+            Self::HttpError(code, msg) => format!("HTTP {code} 服务端异常: {msg}"),
+            Self::TransportOrTimeout(msg) => format!("连接/超时异常: {msg}"),
+            Self::DecodeError(msg) => format!("Presence 响应反序列化失败: {msg}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
@@ -618,6 +641,11 @@ pub enum ApiExtEvent {
         session_id: String,
         result: Result<SessionPresetResponse, String>,
     },
+    /// v4.0.0 Wave 8-B 灵犀单通道租约与外联状态（`GET /api/presence/status`，强类型错误分类）
+    PresenceStatus(Result<PresenceStatusResponse, PresenceFetchError>),
+    /// v4.0.0 Wave 10 P1 #18 Live2D 与桌宠统一配置双向同步（`GET / PUT /api/live2d/config`）
+    Live2dConfigLoaded(Result<Live2dPetConfigResponse, String>),
+    Live2dConfigSaved(Result<Live2dPetConfigResponse, String>),
 }
 
 /// 社区反馈 / 一键 PR 拖拽附件载荷（传给 `POST /api/github/issue` 或 `POST /api/github/pr`）。
@@ -2254,6 +2282,85 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotStatus(res));
+        });
+    }
+
+    /// 读取 Wave 8-B 灵犀（Presence）单通道租约与外联诚实状态（`GET /api/presence/status`），
+    /// 严格按 HTTP 状态码分类：仅 404 返回 `PresenceFetchError::NotFound`。
+    #[allow(dead_code)]
+    pub fn fetch_presence_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = match http_request(
+                &cfg,
+                Method::GET,
+                "/api/presence/status",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok((status, body)) => {
+                    let code = status.as_u16();
+                    if status.is_success() {
+                        serde_json::from_slice::<PresenceStatusResponse>(&body)
+                            .map_err(|e| PresenceFetchError::DecodeError(e.to_string()))
+                    } else if code == 404 {
+                        Err(PresenceFetchError::NotFound)
+                    } else if code == 401 || code == 403 {
+                        Err(PresenceFetchError::Unauthorized(
+                            code,
+                            extract_error_text(status, &body),
+                        ))
+                    } else {
+                        Err(PresenceFetchError::HttpError(
+                            code,
+                            extract_error_text(status, &body),
+                        ))
+                    }
+                }
+                Err(err) => Err(PresenceFetchError::TransportOrTimeout(err)),
+            };
+            send_ext(&tx_ext, &repaint, ApiExtEvent::PresenceStatus(res));
+        });
+    }
+
+    /// 读取 Wave 10 Live2D 与桌宠统一配置（`GET /api/live2d/config`，自动附带鉴权头）。
+    #[allow(dead_code)]
+    pub fn fetch_live2d_config(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = get_json::<Live2dPetConfigResponse>(
+                &cfg,
+                "/api/live2d/config",
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::Live2dConfigLoaded(res));
+        });
+    }
+
+    /// 更新 Wave 10 Live2D 与桌宠统一配置（`PUT /api/live2d/config`，自动附带鉴权头）。
+    #[allow(dead_code)]
+    pub fn save_live2d_config(&self, patch: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&patch).unwrap_or_default();
+            let res = request_json_lenient::<Live2dPetConfigResponse>(
+                &cfg,
+                Method::PUT,
+                "/api/live2d/config",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::Live2dConfigSaved(res));
         });
     }
 
@@ -5162,33 +5269,78 @@ impl ApiHub {
         });
     }
 
-    /// 将当前激活主题与 5 轴覆写异步同步至 Core `POST /api/themes/active`（离线时静默失败，本地 `desktop-prefs.json` 仍为权威）。
-    pub fn set_active_theme_remote(
+    /// 将当前激活主题与稀疏覆写异步同步至 Core `POST /api/themes/active`（携带 `expectedRevision` 并识别 HTTP 409 乐观锁冲突）。
+    pub fn set_active_theme_remote_with_options(
         &self,
-        theme_id: crate::theme::ThemeId,
-        overrides: &crate::theme::ThemeOverrides,
+        active_theme_id: String,
+        overrides: ThemeOverridesRemoteDto,
+        expected_revision: Option<u64>,
     ) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         let req_payload = ThemeActiveSyncRequest {
-            active_theme_id: theme_id.as_str().to_string(),
-            overrides: ThemeOverridesRemoteDto::from_local(overrides),
+            active_theme_id,
+            overrides,
+            expected_revision,
             reset_overrides: None,
             sync_stage_mode: None,
         };
         self.rt.spawn(async move {
             let body = serde_json::to_vec(&req_payload).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<ThemeActiveSyncResponse>(
+            let res = match http_request(
                 &cfg,
                 Method::POST,
                 "/api/themes/active",
                 Some(body),
-                Duration::from_secs(4),
+                Duration::from_secs(5),
             )
-            .await;
+            .await
+            {
+                Ok((status, resp_body)) => {
+                    let code = status.as_u16();
+                    let mut parsed = serde_json::from_slice::<ThemeActiveSyncResponse>(&resp_body)
+                        .unwrap_or_else(|_| ThemeActiveSyncResponse {
+                            ok: status.is_success(),
+                            error: if status.is_success() {
+                                None
+                            } else {
+                                Some(extract_error_text(status, &resp_body))
+                            },
+                            ..Default::default()
+                        });
+                    parsed.status_code = code;
+                    if code == 409 {
+                        parsed.ok = false;
+                        parsed.conflict = true;
+                        if parsed.error.is_none() {
+                            parsed.error = Some(extract_error_text(status, &resp_body));
+                        }
+                    } else if !status.is_success() {
+                        parsed.ok = false;
+                        if parsed.error.is_none() {
+                            parsed.error = Some(extract_error_text(status, &resp_body));
+                        }
+                    }
+                    Ok(parsed)
+                }
+                Err(err) => Err(err),
+            };
             send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
         });
+    }
+
+    /// 将当前激活主题与 5 轴稀疏覆写异步同步至 Core `POST /api/themes/active`（离线时静默失败，本地 `desktop-prefs.json` 仍为权威）。
+    pub fn set_active_theme_remote(
+        &self,
+        theme_id: crate::theme::ThemeId,
+        overrides: &crate::theme::ThemeOverrides,
+    ) {
+        self.set_active_theme_remote_with_options(
+            theme_id.as_str().to_string(),
+            ThemeOverridesRemoteDto::from_local_sparse(overrides),
+            None,
+        );
     }
 
     // ── 12. v2.5 无痛检测更新 (/api/update/*，全部走本机 Core HTTP，零新增 TLS crate) ──
@@ -5339,33 +5491,18 @@ impl ApiHub {
 
     // ── 14. Wave 4 · 主题工坊打包 / 导入 / 社区 PR 投稿 / 活体 MicroRig 校验 ──
 
-    /// 按任意主题 ID（含社区自制主题）激活远端主题（`POST /api/themes/active`）。
+    /// 按任意主题 ID（含社区自制主题）激活远端主题（`POST /api/themes/active`，使用稀疏覆盖避免把默认值显式化）。
+    #[allow(dead_code)]
     pub fn set_active_theme_remote_by_id(
         &self,
         theme_id: String,
         overrides: &crate::theme::ThemeOverrides,
     ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        let req_payload = ThemeActiveSyncRequest {
-            active_theme_id: theme_id,
-            overrides: ThemeOverridesRemoteDto::from_local(overrides),
-            reset_overrides: None,
-            sync_stage_mode: None,
-        };
-        self.rt.spawn(async move {
-            let body = serde_json::to_vec(&req_payload).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<ThemeActiveSyncResponse>(
-                &cfg,
-                Method::POST,
-                "/api/themes/active",
-                Some(body),
-                Duration::from_secs(5),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
-        });
+        self.set_active_theme_remote_with_options(
+            theme_id,
+            ThemeOverridesRemoteDto::from_local_sparse(overrides),
+            None,
+        );
     }
 
     /// 一键打包 `.soultheme` 单文件（`POST /api/themes/package`）。

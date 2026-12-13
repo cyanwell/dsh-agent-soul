@@ -1,4 +1,4 @@
-use crate::api::{ApiExtEvent, ApiHub};
+use crate::api::{ApiExtEvent, ApiHub, PresenceFetchError};
 use crate::aurabot_ui::{
     render_aurabot_studio, AurabotContextInfo, AurabotLogEntry, AurabotModuleView,
     AurabotPersonaView, AurabotPublicConfigView, AurabotRustStatus, AurabotSimulateResult,
@@ -6,8 +6,9 @@ use crate::aurabot_ui::{
     AurabotUsageView, TitleFilterStatsView,
 };
 use crate::models::{
-    AurabotStatusResponse, EventsResponse, OutboxResponse, QqConnectResponse, QqProbeResponse,
-    QuestionItem, QuestionsResponse, WakerDecideRequest, WakerItem, WakerResponse,
+    AurabotStatusResponse, EventsResponse, OutboxResponse, PresenceLeaseItem,
+    PresenceStatusResponse, QqConnectResponse, QqProbeResponse, QuestionItem, QuestionsResponse,
+    WakerDecideRequest, WakerItem, WakerResponse,
 };
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, ThemeId};
@@ -25,27 +26,31 @@ use egui::Rect;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-/// 供零豆腐块自检审计的事件与 Aurabot 中心固定文案（严禁任何易乱码 Unicode / Emoji）
+/// 供零豆腐块自检审计的灵犀事件与外联中心固定文案（严禁任何易乱码 Unicode / Emoji）
 #[allow(dead_code)]
 pub(crate) const EVENTS_PANEL_UI_LABELS: &[&str] = &[
-    "事件、唤醒、拍板与 Aurabot QQ 中心",
+    "灵犀 · 原生事件与外联中心",
+    "旧版兼容视图",
     "刷新全部",
     "待决唤醒",
     "待答问题",
-    "Aurabot 状态",
+    "灵犀状态",
     "QQ 网关状态",
     "事件总数",
     "出站记录数",
-    "Aurabot 控制面板",
+    "单通道入站租约",
+    "已排队未送达",
+    "回执确认",
+    "未确认",
+    "失败",
+    "灵犀原生工坊",
     "QQ / OneBot 打通",
-    "内置 Aurabot & QQ 一键打通",
     "唤醒台账 (Waker)",
     "向你提问 (Ask)",
     "事件总线与出站",
-    "总开关 (启用 Aurabot)",
+    "总开关 (启用灵犀外联)",
     "试运行模式 (不实发 QQ)",
-    "刷新 Aurabot 面板",
-    "AuraBot 原生工坊",
+    "刷新灵犀面板",
     "发送自测消息",
     "启动 SnowLuma",
     "停止 SnowLuma",
@@ -90,7 +95,7 @@ impl EventsSubTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::AurabotPanel => "AuraBot 原生工坊",
+            Self::AurabotPanel => "灵犀原生工坊",
             Self::AurabotQq => "QQ / OneBot 打通",
             Self::Waker => "唤醒台账 (Waker)",
             Self::Questions => "向你提问 (Ask)",
@@ -155,6 +160,9 @@ pub struct EventsPanelState {
 
     // 后端遥测数据
     pub aurabot: Option<AurabotStatusResponse>,
+    pub presence_status: Option<PresenceStatusResponse>,
+    pub presence_legacy_fallback: bool,
+    pub presence_error: Option<PresenceFetchError>,
     pub qq_probe: Option<QqProbeResponse>,
     pub qq_connect: Option<QqConnectResponse>,
     pub waker: Option<WakerResponse>,
@@ -202,6 +210,9 @@ impl Default for EventsPanelState {
             initialized: false,
             sub_tab: EventsSubTab::AurabotPanel,
             aurabot: None,
+            presence_status: None,
+            presence_legacy_fallback: false,
+            presence_error: None,
             qq_probe: None,
             qq_connect: None,
             waker: None,
@@ -255,6 +266,7 @@ impl EventsPanelState {
         api.fetch_aurabot_modules();
         api.probe_qq_gateway();
         api.fetch_aurabot_status();
+        api.fetch_presence_status();
     }
 
     pub fn refresh_all(&mut self, api: &ApiHub) {
@@ -279,6 +291,7 @@ impl EventsPanelState {
             api.fetch_events();
             api.fetch_outbox();
             api.fetch_aurabot_status();
+            api.fetch_presence_status();
             api.fetch_aurabot_rust_status();
             api.fetch_aurabot_rust_config();
             api.fetch_aurabot_stickers();
@@ -931,6 +944,27 @@ impl EventsPanelState {
                 None
             }
 
+            ApiExtEvent::PresenceStatus(res) => {
+                self.refreshing = false;
+                match res {
+                    Ok(st) => {
+                        self.presence_status = Some(st.clone());
+                        self.presence_legacy_fallback = false;
+                        self.presence_error = None;
+                    }
+                    Err(PresenceFetchError::NotFound) => {
+                        self.presence_status = None;
+                        self.presence_legacy_fallback = true;
+                        self.presence_error = None;
+                    }
+                    Err(err) => {
+                        self.presence_legacy_fallback = false;
+                        self.presence_error = Some(err.clone());
+                    }
+                }
+                None
+            }
+
             _ => None,
         }
     }
@@ -977,6 +1011,144 @@ pub fn render_events_panel(
         });
 }
 
+/// 统一提取当前活跃的灵犀单通道入站租约条目（优先 `GET /api/presence/status`，
+/// 回退检查 `aurabot/events/outbox.presenceLease`；均无则返回 `None`）。
+fn resolve_active_presence_lease(state: &EventsPanelState, now_ms: i64) -> Option<PresenceLeaseItem> {
+    if let Some(ref ps) = state.presence_status {
+        if let Some(ref leases) = ps.leases {
+            if let Some(active) = leases.items.iter().find(|l| l.is_active_at(now_ms)) {
+                return Some(active.clone());
+            }
+            if let Some(first) = leases.items.first() {
+                return Some(first.clone());
+            }
+        }
+        if let Some(ref direct) = ps.presence_lease {
+            return Some(direct.clone());
+        }
+    }
+    let fallback_val = state
+        .events
+        .as_ref()
+        .and_then(|e| e.presence_lease.as_ref())
+        .or_else(|| state.outbox.as_ref().and_then(|o| o.presence_lease.as_ref()))
+        .or_else(|| state.aurabot.as_ref().and_then(|a| a.presence_lease.as_ref()));
+    fallback_val.and_then(|v| serde_json::from_value::<PresenceLeaseItem>(v.clone()).ok())
+}
+
+/// 渲染单通道入站租约状态徽章（实时按 `expiresAt`/`checkedAt` 降级过期态）或诚实错误/404 旧版兼容横幅。
+fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
+    let tp = active_palette();
+    let now_ms = crate::models::unix_now_ms();
+    let has_new_presence = state.presence_status.is_some();
+    let snapshot_stale = state
+        .presence_status
+        .as_ref()
+        .is_some_and(|ps| ps.is_stale_snapshot_at(now_ms, 60_000));
+    let lease_opt = resolve_active_presence_lease(state, now_ms);
+
+    if let Some(ref err) = state.presence_error {
+        Frame::NONE
+            .fill(palette::mix_color(tp.bg_card, tp.semantic_err, 0.14, 232))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_err, 175)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    mini_badge(ui, "Presence 异常", tp.semantic_err);
+                    ui.label(
+                        RichText::new(err.display_zh())
+                            .size(11.5)
+                            .color(tp.text_primary),
+                    );
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+        if let Some(lease) = lease_opt {
+            let expired_or_stale = lease.is_stale_at(now_ms) || snapshot_stale;
+            let (st_label, st_col, pulsing) = if expired_or_stale {
+                if lease.is_expired_at(now_ms) {
+                    ("stale 已过期 (已实时降级)", tp.semantic_err, false)
+                } else if snapshot_stale {
+                    ("stale 快照已陈旧", tp.semantic_warn, false)
+                } else {
+                    ("stale 过期", tp.semantic_err, false)
+                }
+            } else if lease.is_active_at(now_ms) {
+                ("active 持有中", tp.semantic_ok, true)
+            } else if lease.state.eq_ignore_ascii_case("released") {
+                ("released 已释放", tp.text_muted, false)
+            } else {
+                ("unleased 未租约", tp.semantic_warn, false)
+            };
+            status_beacon(
+                ui,
+                &format!("单通道入站租约: {st_label}"),
+                st_col,
+                pulsing,
+                elapsed,
+            );
+            mini_badge(
+                ui,
+                &format!("owner: {}", lease.effective_owner()),
+                tp.accent_secondary,
+            );
+            mini_badge(
+                ui,
+                &format!("epoch: #{}", lease.effective_epoch()),
+                tp.accent_primary,
+            );
+            if !lease.channel_id.trim().is_empty() {
+                mini_badge(ui, &format!("ch: {}", lease.channel_id), tp.semantic_info);
+            }
+        } else if has_new_presence {
+            let ps = state.presence_status.as_ref().unwrap();
+            let (active_cnt, stale_cnt) = if let Some(ref ls) = ps.leases {
+                if !ls.items.is_empty() {
+                    let a = ls.items.iter().filter(|l| l.is_active_at(now_ms) && !snapshot_stale).count();
+                    let s = ls.items.iter().filter(|l| l.is_stale_at(now_ms) || snapshot_stale).count();
+                    (a, s)
+                } else if snapshot_stale {
+                    (0, ls.active.saturating_add(ls.stale))
+                } else {
+                    (ls.active, ls.stale)
+                }
+            } else {
+                (0, 0)
+            };
+            let col = if stale_cnt > 0 || snapshot_stale {
+                tp.semantic_warn
+            } else if active_cnt > 0 {
+                tp.semantic_ok
+            } else {
+                tp.text_muted
+            };
+            let badge_txt = format!(
+                "单通道入站租约: active={active_cnt} stale={stale_cnt} (state={}{})",
+                if ps.state.trim().is_empty() {
+                    "unconfigured"
+                } else {
+                    ps.state.as_str()
+                },
+                if snapshot_stale { " · 快照已陈旧" } else { "" }
+            );
+            mini_badge(ui, &badge_txt, col);
+        } else if state.presence_legacy_fallback {
+            mini_badge(
+                ui,
+                "旧版兼容视图 · HTTP 404 (Core 未启用 /api/presence/status)",
+                tp.semantic_warn,
+            );
+        } else if state.presence_error.is_none() {
+            mini_badge(ui, "正在拉取 Presence 单租约状态...", tp.text_muted);
+        }
+    });
+}
+
 fn render_panel_banner(
     ui: &mut Ui,
     api: &ApiHub,
@@ -984,12 +1156,21 @@ fn render_panel_banner(
     elapsed: f32,
 ) {
     let tp = active_palette();
+    let subtitle = if let Some(ref err) = state.presence_error {
+        format!("Presence 状态拉取失败（{}），请检查鉴权或 Core 健康状态", err.display_zh())
+    } else if state.presence_status.is_some() {
+        "灵犀单通道入站租约、原生外联工坊、QQ 一键打通、唤醒审批、ask_user 拍板与诚实出站总线".to_string()
+    } else if state.presence_legacy_fallback {
+        "旧版兼容视图 · Core 返回 HTTP 404 未启用新版 Presence，当前沿用原生外联工坊与事件入出站总线".to_string()
+    } else {
+        "灵犀原生事件与外联中心 · 正在同步单通道租约与出站状态".to_string()
+    };
     crate::ui_kit::workspace_header(
         ui,
         &tp,
         IconKind::Butterfly,
-        "事件、唤醒、拍板与 Aurabot QQ 中心",
-        "统一掌控 AuraBot 原生工坊、QQ 一键打通、唤醒审批、ask_user 拍板与事件入出站总线",
+        "灵犀 · 原生事件与外联中心",
+        &subtitle,
         tp.accent_highlight,
         elapsed,
         |ui| {
@@ -1007,6 +1188,8 @@ fn render_panel_banner(
             }
         },
     );
+    ui.add_space(6.0);
+    render_presence_lease_badge_strip(ui, state, elapsed);
 }
 
 fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
@@ -1120,7 +1303,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
             },
             IconKind::Warn,
         ),
-        ("Aurabot 状态", ab_val, ab_sub, ab_col, IconKind::Butterfly),
+        ("灵犀状态", ab_val, ab_sub, ab_col, IconKind::Butterfly),
         (
             "QQ 网关状态",
             qq_val.to_string(),
@@ -3047,22 +3230,43 @@ fn render_bus_outbox_tab(
             ui.add_space(6.0);
 
             if let Some(ob) = &state.outbox {
-                if let Some(st) = &ob.stats {
-                    ui.label(
-                        RichText::new(format!(
-                            "已发送: {}  |  去重拦截: {}  |  失败: {}  |  模式: {}",
-                            st.sent,
-                            st.deduped,
-                            st.failed,
-                            ob.egress_mode
-                                .as_deref()
-                                .or(ob.mode.as_deref())
-                                .unwrap_or("off")
-                        ))
-                        .size(11.0)
-                        .color(tp.text_secondary),
-                    );
-                }
+                // 单一权威数据源（Wave 8 P1-15）：计数与列表严格同源自 `/api/outbox`，绝不跨源混拼
+                let (queued_cnt, sent_cnt, unconfirmed_cnt, failed_cnt, deduped_cnt) =
+                    if let Some(st) = &ob.stats {
+                        (st.queued, st.sent, st.unconfirmed, st.failed, st.deduped)
+                    } else {
+                        let mut q = 0_u64;
+                        let mut s = 0_u64;
+                        let mut u = 0_u64;
+                        let mut f = 0_u64;
+                        let mut d = 0_u64;
+                        for rec in &ob.recent {
+                            match rec.honest_delivery_state() {
+                                "queued" => q += 1,
+                                "sent" => s += 1,
+                                "unconfirmed" => u += 1,
+                                "deduped" => d += 1,
+                                _ => f += 1,
+                            }
+                        }
+                        (q, s, u, f, d)
+                    };
+                ui.label(
+                    RichText::new(format!(
+                        "排队: {}  |  回执确认: {}  |  未确认: {}  |  失败: {}  |  去重: {}  |  模式: {}",
+                        queued_cnt,
+                        sent_cnt,
+                        unconfirmed_cnt,
+                        failed_cnt,
+                        deduped_cnt,
+                        ob.egress_mode
+                            .as_deref()
+                            .or(ob.mode.as_deref())
+                            .unwrap_or("off")
+                    ))
+                    .size(11.0)
+                    .color(tp.text_secondary),
+                );
                 ui.add_space(8.0);
                 if ob.recent.is_empty() {
                     ui.label(
@@ -3072,23 +3276,18 @@ fn render_bus_outbox_tab(
                     );
                 } else {
                     for rec in ob.recent.iter().rev().take(24) {
-                        let col = if rec.deduped {
-                            crate::theme::active_palette().semantic_warn
-                        } else if rec.ok {
-                            crate::theme::active_palette().semantic_ok
-                        } else {
-                            crate::theme::active_palette().semantic_err
-                        };
-                        let st_txt = if rec.deduped {
-                            "已去重"
-                        } else if rec.ok {
-                            "发送成功"
-                        } else {
-                            "发送失败"
+                        let honest_state = rec.honest_delivery_state();
+                        let (st_txt, col) = match honest_state {
+                            "queued" => ("已排队未送达", tp.semantic_info),
+                            "sent" => ("回执确认", tp.semantic_ok),
+                            "unconfirmed" => ("未确认", tp.semantic_warn),
+                            "deduped" => ("已去重", tp.semantic_warn),
+                            _ => ("失败", tp.semantic_err),
                         };
                         accent_item_card(ui, col, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 mini_badge(ui, st_txt, col);
+                                mini_badge(ui, honest_state, tp.text_muted);
                                 if let Some(act) = rec.action.as_deref() {
                                     ui.label(
                                         RichText::new(act)
@@ -3105,6 +3304,16 @@ fn render_bus_outbox_tab(
                                     );
                                 }
                             });
+                            if honest_state == "unconfirmed" {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(
+                                        "请求已发出但未收到网关回执（已锁定禁止自动重发，请人工核对）",
+                                    )
+                                    .size(10.5)
+                                    .color(tp.semantic_warn),
+                                );
+                            }
                             if let Some(prev) = rec.preview.as_deref().filter(|s| !s.is_empty()) {
                                 ui.add_space(4.0);
                                 ui.label(
@@ -3882,5 +4091,75 @@ mod events_p0_tests {
             }
         }
         set_active_theme(ThemeId::AstralLiquidGlass);
+    }
+
+    #[test]
+    fn test_wave8_presence_error_taxonomy_lease_expiry_and_outbox_honesty() {
+        use crate::models::{OutboxRecentItem, PresenceLeaseItem};
+
+        let mut st = EventsPanelState::default();
+
+        // 1) HTTP 401/500 绝不能伪装为旧版兼容视图，必须记录 presence_error
+        let _ = st.apply_ext_event(&ApiExtEvent::PresenceStatus(Err(
+            PresenceFetchError::Unauthorized(401, "missing token".to_string()),
+        )));
+        assert!(!st.presence_legacy_fallback);
+        assert!(matches!(
+            st.presence_error,
+            Some(PresenceFetchError::Unauthorized(401, _))
+        ));
+
+        let _ = st.apply_ext_event(&ApiExtEvent::PresenceStatus(Err(
+            PresenceFetchError::HttpError(500, "internal error".to_string()),
+        )));
+        assert!(!st.presence_legacy_fallback);
+        assert!(matches!(
+            st.presence_error,
+            Some(PresenceFetchError::HttpError(500, _))
+        ));
+
+        // 2) 仅 HTTP 404 允许进入旧版兼容视图
+        let _ = st.apply_ext_event(&ApiExtEvent::PresenceStatus(Err(
+            PresenceFetchError::NotFound,
+        )));
+        assert!(st.presence_legacy_fallback);
+        assert!(st.presence_error.is_none());
+
+        // 3) 过期租约必须实时降级，绝不保留过期绿灯
+        let expired_lease = PresenceLeaseItem {
+            channel_id: "qq:onebot".to_string(),
+            state: "active".to_string(),
+            runtime: Some("rust_connector".to_string()),
+            lease_epoch: 4,
+            expires_at_ms: Some(1_000),
+            ..Default::default()
+        };
+        assert!(expired_lease.is_expired_at(2_000));
+        assert!(expired_lease.is_stale_at(2_000));
+        assert!(!expired_lease.is_active_at(2_000));
+        assert!(expired_lease.is_active_at(500));
+
+        // 4) Outbox 未识别的显式状态即使 ok=true 也绝不能误判为 "sent"
+        let unknown_explicit = OutboxRecentItem {
+            ok: true,
+            state: Some("mystery_state".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(unknown_explicit.honest_delivery_state(), "unconfirmed");
+
+        let ok_without_receipt = OutboxRecentItem {
+            ok: true,
+            retcode: None,
+            message_id: None,
+            ..Default::default()
+        };
+        assert_eq!(ok_without_receipt.honest_delivery_state(), "unconfirmed");
+
+        let ok_with_receipt = OutboxRecentItem {
+            ok: true,
+            retcode: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(ok_with_receipt.honest_delivery_state(), "sent");
     }
 }

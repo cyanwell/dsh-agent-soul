@@ -25,7 +25,7 @@ import { readonlyEnabled, classifyHttp, rejection } from '../security/write-mani
 // ★ 2026-11-10：事件接入的只读口（不新开路由，并进现有的 GET /api/events）。
 import { eventsIngressPayload } from '../adapters/events-http.mjs';
 // ★ 2026-11-11：出站的只读视图（发了几条 / 最近发了什么）。与 events 同一个形状：只读、脱敏。
-import { outboxView } from '../adapters/outbox.mjs';
+import { outboxView, currentOutbox } from '../adapters/outbox.mjs';
 // ★ 2026-11-11：QQ 只读面的接线视图（/api/qq）。只读工具自己定义在 adapters/qq/ 里，
 //   这里只取它的 view() —— 面板不该自己再算一遍「接线了没有」。
 import { qqView } from '../adapters/qq/tools.mjs';
@@ -82,6 +82,11 @@ import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
 import { isCodingApiPath, handleCodingApi, createCodingController, CODING_WRITE_ROUTES } from '../harness/coding-http.mjs';
 import { isDevAccountPath as isDevAccountApiPath, handleDevAccountApi, createDevAccountService, DEV_ACCOUNT_WRITE_ROUTES } from './dev-account-http.mjs';
+import { isPresenceApiPath, handlePresenceApi } from '../presence/http.mjs';
+import { createChannelLeaseManager, createPersistentPresenceEventStore } from '../presence/lease.mjs';
+import { createPresenceCoordinationBridge } from '../presence/coordination-bridge.mjs';
+import { createWebhookVerifier } from '../presence/envelope.mjs';
+import { isLive2dPetApiPath, handleLive2dPetApi, createLive2dPetController } from './live2d-pet-http.mjs';
 import { createTeamHub } from '../team/team-hub.mjs';
 import { isTeamPath, handleTeamHttp, disposeTeamSse } from '../team/team-http.mjs';
 import { createCognitiveHub } from '../cognitive/cognitive-hub.mjs';
@@ -1360,7 +1365,7 @@ function createDefaultGitStatusProvider(repoRoot) {
   });
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({ dataDir: (config && config.dataDir) || undefined });
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
@@ -1584,6 +1589,35 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   if (control && !control.pairingStore) {
     control.pairingStore = pairingOverviewStore;
   }
+  // —— v4.0 Wave 8：灵犀（Presence）原生事件与外联中心薄挂载 ——
+  const presenceLeaseMgr = presenceLeaseManager || createChannelLeaseManager({
+    dataDir: (config && config.dataDir) || null,
+    persist: Boolean(config && config.dataDir),
+  });
+  const resolvedPresenceEventStore = presenceEventStore
+    || ((config && config.dataDir)
+      ? createPersistentPresenceEventStore({ dataDir: config.dataDir })
+      : null);
+  const resolvedPresenceBridge = presenceBridge || createPresenceCoordinationBridge({
+    dataDir: (config && config.dataDir) || null,
+    coreOutbox: coreOutbox || null,
+    getCoreOutbox: () => coreOutbox || currentOutbox() || null,
+    waker: ledger || null,
+    federation: coordinationEngine || federationMesh || null,
+    cognitive: cognitiveHub || null,
+    persist: Boolean(config && config.dataDir),
+  });
+  const resolvedPresenceWebhookVerifier = presenceWebhookVerifier || createWebhookVerifier({
+    dataDir: (config && config.dataDir) || null,
+  });
+
+  // —— v4.0 Wave 10：Live2D 与桌宠浮窗统一 HTTP 控制器薄挂载 ——
+  const ownedLive2dPetController = !live2dPetController
+    ? createLive2dPetController({
+        configPath: (config && config.dataDir) ? path.join(config.dataDir, 'live2d-pet-config.json') : null,
+      })
+    : null;
+  const live2dPetCtrl = live2dPetController || ownedLive2dPetController;
   const HARNESS_ONBOARDING_PROMPT_RE = /^\/api\/harnesses\/([^/]+)\/onboarding-prompt$/;
   const invalidateSessionListCache = () => {
     globalThis.__sessCache = null;
@@ -1656,10 +1690,34 @@ const PAGE_INJECT = (() => {
     + ';window.__SOUL_VERSION=' + JSON.stringify(ver) + ';</script>';
 })();
 
+// P0-06 / P1 #3：严禁向任何非回环 LAN 页面响应注入 window.__SOUL_TOKEN，与插件页面分支共享同一回环硬门禁
+const injectPageForReq = (html, reqObj) => {
+  if (!reqObj || !isLoopbackReq(reqObj)) return html;
+  return injectPage(html, PAGE_INJECT);
+};
+
+// Wave 8 / Wave 10：严格请求头鉴权器，彻底拒绝 URL query ?token= 传递凭据
+const FORBIDDEN_QUERY_AUTH_KEYS = new Set(['token', 'access_token', 'auth_token', 'soul_token', 'api_key', 'apikey']);
+const hasForbiddenQueryToken = (urlObj) => {
+  if (!urlObj || !urlObj.searchParams) return false;
+  for (const key of urlObj.searchParams.keys()) {
+    if (FORBIDDEN_QUERY_AUTH_KEYS.has(String(key || '').trim().toLowerCase())) return true;
+  }
+  return false;
+};
+const isHeaderAuthorized = (reqObj) => {
+  const h = (reqObj && reqObj.headers) || {};
+  if (!h['x-soul-token'] && !h['authorization']) return false;
+  return auth.ok(reqObj, new URL('http://127.0.0.1/')) === true;
+};
+const headerOnlyAuth = Object.freeze({
+  ok: (reqObj) => isHeaderAuthorized(reqObj),
+});
+
 if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
   pluginHost.setHtmlInjector((html, ctx) => {
     if (!ctx || !ctx.req || !isLoopbackReq(ctx.req)) return html;
-    return injectPage(html, PAGE_INJECT);
+    return injectPageForReq(html, ctx.req);
   });
 }
 
@@ -1688,6 +1746,32 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
     //   「拒绝」只是没写进响应，副作用已经发生（这个道理 readOnly 闸那一段已经写过了）。
     //   ★ 只读的 /api/health、/api/vitals、/api/questions 不设卡：界面要靠它们活着。
     const wave7WriteNeedsAuth = isWave7HarnessPath(p) && req.method !== 'GET' && req.method !== 'HEAD';
+    const isPresenceMountPath = p.startsWith('/api/presence/') && isPresenceApiPath(p);
+    const isLive2dMountPath = isLive2dPetApiPath(p);
+    // Wave 8 / Wave 10：server 侧先显式拒绝 URL query ?token= 认证凭据（防凭据落日志/历史）
+    if (isPresenceMountPath && hasForbiddenQueryToken(url)) {
+      return json(res, 400, {
+        ok: false,
+        code: 'QUERY_TOKEN_FORBIDDEN',
+        error: '禁止在 URL 查询参数中传递认证凭据，请使用请求头',
+      }, { 'Cache-Control': 'no-store' });
+    }
+    if (isLive2dMountPath && hasForbiddenQueryToken(url)) {
+      return json(res, 401, {
+        ok: false,
+        code: 'QUERY_TOKEN_FORBIDDEN',
+        error: '禁止通过 URL 查询参数传递认证凭据，请使用认证请求头',
+      }, { 'Cache-Control': 'no-store' });
+    }
+    const live2dWriteNeedsAuth = isLive2dMountPath && req.method !== 'GET' && req.method !== 'HEAD';
+    if (live2dWriteNeedsAuth && !isHeaderAuthorized(req)) {
+      return json(res, 401, {
+        ok: false,
+        code: 'AUTH_REQUIRED',
+        error: 'missing-or-bad-token',
+        hint: '该写接口需要通过请求头提供有效宿主鉴权 token（禁止 URL query token）',
+      }, { 'Cache-Control': 'no-store' });
+    }
     if ((needsAuth(p, req.method, req) || wave7WriteNeedsAuth) && !auth.ok(req, url)) {
       return json(res, 401, {
         ok: false, error: 'missing-or-bad-token',
@@ -1862,6 +1946,51 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         }
       }
 
+      // —— v4.0 Wave 8：灵犀（Presence）原生事件与外联中心（仅挂载 /api/presence/*，保留既有 /api/aurabot* 契约） ——
+      if (isPresenceMountPath) {
+        if (!isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, code: 'FORBIDDEN_NON_LOOPBACK', error: '灵犀 Presence 接口仅允许本机 loopback 访问' }, { 'Cache-Control': 'no-store' });
+        }
+        if (req.headers && req.headers.origin && !isStrictWave7Origin(req, actualPort, { requireOrigin: false })) {
+          return json(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN', error: 'Origin 未通过完整本机回环同源校验' }, { 'Cache-Control': 'no-store' });
+        }
+        const exactHostOrigin = resolveExactLoopbackHostOrigin(req, actualPort);
+        const handled = await handlePresenceApi(req, res, p, {
+          dataDir: (config && config.dataDir) || null,
+          leaseManager: presenceLeaseMgr,
+          bridge: resolvedPresenceBridge,
+          webhookVerifier: resolvedPresenceWebhookVerifier,
+          eventStore: resolvedPresenceEventStore,
+          auth: headerOnlyAuth,
+          requireAuth: true,
+          readonly: readonlyEnabled(),
+          allowedOrigins: exactHostOrigin ? [exactHostOrigin.origin] : null,
+        });
+        if (handled) return;
+      }
+
+      // —— v4.0 Wave 10：Live2D 与桌宠浮窗统一 HTTP 控制面 (/api/live2d/*) ——
+      if (isLive2dMountPath) {
+        if (!isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: 'Live2D 与桌宠接口仅允许本机回环请求' }, { 'Cache-Control': 'no-store' });
+        }
+        if (req.headers && req.headers.origin && !isStrictWave7Origin(req, actualPort, { requireOrigin: false })) {
+          return json(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN', error: 'Live2D 接口 Origin 未通过完整本机回环同源校验' }, { 'Cache-Control': 'no-store' });
+        }
+        const exactHostOrigin = resolveExactLoopbackHostOrigin(req, actualPort);
+        const handled = await handleLive2dPetApi(req, res, url, {
+          controller: live2dPetCtrl,
+          dataDir: (config && config.dataDir) || null,
+          auth: headerOnlyAuth,
+          checkAuth: (r) => isHeaderAuthorized(r),
+          isLoopbackReq,
+          allowedOrigins: exactHostOrigin ? [exactHostOrigin.origin] : [],
+          isReadonly: () => readonlyEnabled(),
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
       // —— 静态壳 ——
       // ★★ 2026-11-11（开发者拍板）：**首页是对话页，不是监控台**。
       //   起因：打开旧首页（dashboard）时它要装配 81 个会话的索引 + 读会话元数据，
@@ -1888,7 +2017,7 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
             html = html.replace('</title>', '</title>' + "<meta name='agentsoul-build' content='" + pkgVer + "'>");
           }
         } catch { /* 换不动就原样发 */ }
-        html = injectPage(html, PAGE_INJECT);
+        html = injectPageForReq(html, req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
       // ★ v2.5：保留 /dashboard 完整诊断兼容路由（不再跳回废弃星系）。
@@ -1908,11 +2037,11 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
           const real = ver || pkgVer;
           if (real) html = html.replace(/(<meta name='agentsoul-build' content=')[^']*(')/, '$1' + real + '$2');
         } catch { /* ignore */ }
-        html = injectPage(html, PAGE_INJECT);
+        html = injectPageForReq(html, req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
       if (isGetOrHead && p === '/chat') {
-        const html = injectPage(fs.readFileSync(path.join(HERE, 'shell.html'), 'utf8'), PAGE_INJECT);
+        const html = injectPageForReq(fs.readFileSync(path.join(HERE, 'shell.html'), 'utf8'), req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
       // ★ 参数 / 设置 / 器官三页：同一个壳，三块面板。
@@ -2006,16 +2135,16 @@ const PAGE_OF = {
         const name = PAGE_OF[p];
         const f = path.join(HERE, name);
         if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/' + name });
-        const html = injectPage(fs.readFileSync(f, 'utf8'), PAGE_INJECT);
+        const html = injectPageForReq(fs.readFileSync(f, 'utf8'), req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
 
       // ★ 2026-12（设计稿融合）：Powertools 仪表盘 /powertools、共享样式 /onyx.css、概览侧栏组件
       //   /overview-sidebar.* 与 /api/powertools/* 都交给独立模块 —— 路由表只在这里挂一处。
-      //   页面照其他页面走 injectPage(PAGE_INJECT) 注入 token；鉴权已在上面的 needsAuth 统一判过。
+      //   页面照其他页面走 injectPageForReq（严格回环）注入 token；鉴权已在上面的 needsAuth 统一判过。
       if (p === '/powertools' || p === '/powertools.html' || p === '/onyx.css' || p.startsWith('/overview-sidebar.') || p === '/api/powertools' || p.startsWith('/api/powertools/')) {
         const { handlePowertoolsHttp } = await import('../powertools/http.mjs');
-        if (await handlePowertoolsHttp(req, res, url, { config, loop, harnessRuntime, store, injectHtml: (h) => injectPage(h, PAGE_INJECT), tokenOk: () => auth.ok(req, url) })) return;
+        if (await handlePowertoolsHttp(req, res, url, { config, loop, harnessRuntime, store, injectHtml: (h) => injectPageForReq(h, req), tokenOk: () => auth.ok(req, url) })) return;
       }
 
       // ★ 2026-11-11：three.js 走本地 vendor。
@@ -3201,6 +3330,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (handled) return;
       }
       if (isThemesPath(p)) {
+        if (!isGetOrHead) {
+          if (!isLoopbackReq(req)) {
+            return json(res, 403, { ok: false, code: 'FORBIDDEN_NON_LOOPBACK', error: '主题写与审核接口仅允许本机 loopback 访问' }, { 'Cache-Control': 'no-store' });
+          }
+          if (req.headers && req.headers.origin && !originAllowed(req.headers.origin, { port: actualPort, includeLan: config.host === '0.0.0.0', extra: allowedHosts })) {
+            return json(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN', error: '主题写与审核接口 Origin 未通过同源校验' }, { 'Cache-Control': 'no-store' });
+          }
+        }
         await handleThemesApi(req, res, p, { dataDir: config.dataDir });
         return;
       }
@@ -5293,6 +5430,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     try { disposeTeamSse(); } catch {}
     if (ownedTeamHub) { try { ownedTeamHub.dispose()?.catch?.(() => {}); } catch {} }
     if (ownedCognitiveHub) { try { ownedCognitiveHub.dispose(); } catch {} }
+    if (ownedLive2dPetController) { try { ownedLive2dPetController.dispose(); } catch {} }
   });
 
   if (!config?.quiet && llm && typeof llm.probeUpstreamContextWindow === 'function' && llm.ready()) {

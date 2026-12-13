@@ -444,7 +444,77 @@ pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), St
             "theme".to_string(),
             serde_json::Value::String(theme.as_str().to_string()),
         );
+        obj.insert(
+            "themeKey".to_string(),
+            serde_json::Value::String(theme.as_str().to_string()),
+        );
+        obj.remove("customThemeSnapshot");
     })
+}
+
+/// Wave 9 P1-18：读取用户持久化动态主题身份 `ThemeKey`（支持 `Builtin` 与 `Custom(slug)`），
+/// 防止社区自定义主题在重启后被退回默认内置枚举。
+pub fn load_desktop_theme_key_pref(data_dir: &Path) -> crate::theme_runtime_v11::ThemeKey {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return crate::theme_runtime_v11::ThemeKey::Builtin(ThemeId::default());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return crate::theme_runtime_v11::ThemeKey::Builtin(ThemeId::default());
+    };
+    if let Some(raw_key) = val.get("themeKey").and_then(|v| v.as_str()) {
+        if let Ok(parsed) = crate::theme_runtime_v11::ThemeKey::parse(raw_key) {
+            return parsed;
+        }
+    }
+    if let Some(raw_theme) = val.get("theme").and_then(|v| v.as_str()) {
+        if let Ok(parsed) = crate::theme_runtime_v11::ThemeKey::parse(raw_theme) {
+            return parsed;
+        }
+        return crate::theme_runtime_v11::ThemeKey::Builtin(ThemeId::from_str_id(raw_theme));
+    }
+    crate::theme_runtime_v11::ThemeKey::Builtin(ThemeId::default())
+}
+
+/// Wave 9 P1-18：原子保存动态主题身份 `ThemeKey` 及其可选社区主题快照（供重启后离线即刻还原）。
+pub fn save_desktop_theme_key_pref(
+    data_dir: &Path,
+    key: &crate::theme_runtime_v11::ThemeKey,
+    fallback_builtin: ThemeId,
+    custom_snapshot: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "themeKey".to_string(),
+            serde_json::Value::String(key.as_str().to_string()),
+        );
+        match key {
+            crate::theme_runtime_v11::ThemeKey::Builtin(id) => {
+                obj.insert(
+                    "theme".to_string(),
+                    serde_json::Value::String(id.as_str().to_string()),
+                );
+                obj.remove("customThemeSnapshot");
+            }
+            crate::theme_runtime_v11::ThemeKey::Custom(_) => {
+                obj.insert(
+                    "theme".to_string(),
+                    serde_json::Value::String(fallback_builtin.as_str().to_string()),
+                );
+                if let Some(snap) = custom_snapshot {
+                    obj.insert("customThemeSnapshot".to_string(), snap.clone());
+                }
+            }
+        }
+    })
+}
+
+/// 读取持久化保存的社区自定义主题快照 JSON（离线重启后可直接交 `DynamicThemeRuntime::apply_remote_snapshot` 还原）。
+pub fn load_desktop_custom_theme_snapshot(data_dir: &Path) -> Option<serde_json::Value> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get("customThemeSnapshot").cloned().filter(|v| v.is_object())
 }
 
 /// 读取指定数据目录 `desktop-prefs.json` 中的 5 轴主题定制覆写（缺失或损坏时回退默认值并清洗边界）。
@@ -471,6 +541,36 @@ pub fn save_desktop_theme_overrides_in_dir(
     let v = serde_json::to_value(&clean).map_err(|e| format!("序列化主题定制失败: {e}"))?;
     mutate_desktop_prefs(data_dir, |obj| {
         obj.insert("themeOverrides".to_string(), v);
+    })
+}
+
+/// Wave 9 P1-19：读取用户显式修改过的稀疏主题覆盖记录（与 manifest 默认值严格隔离）。
+pub fn load_desktop_explicit_theme_overrides_in_dir(
+    data_dir: &Path,
+) -> crate::models::ExplicitUserThemeOverrides {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return crate::models::ExplicitUserThemeOverrides::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return crate::models::ExplicitUserThemeOverrides::default();
+    };
+    val.get("explicitThemeOverrides")
+        .and_then(|v| {
+            serde_json::from_value::<crate::models::ExplicitUserThemeOverrides>(v.clone()).ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Wave 9 P1-19：独立持久化用户显式修改过的稀疏主题覆盖记录，确保重启不丢失「用户显式选择 vs manifest 默认」来源信息。
+pub fn save_desktop_explicit_theme_overrides_in_dir(
+    data_dir: &Path,
+    explicit: &crate::models::ExplicitUserThemeOverrides,
+) -> Result<(), String> {
+    let v = serde_json::to_value(explicit)
+        .map_err(|e| format!("序列化显式主题覆盖失败: {e}"))?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("explicitThemeOverrides".to_string(), v);
     })
 }
 
@@ -794,6 +894,9 @@ pub struct LowPowerLitePrefs {
     pub user_explicit: bool,
     /// 切入低功耗模式前用户所用的华丽主题（退出极简模式时无损恢复）。
     pub restore_theme: Option<ThemeId>,
+    /// Wave 9 P1-18：切入低功耗模式前的完整 `ThemeKey` 字符串（支持社区 `Custom(id)` 主题无损恢复）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_theme_key: Option<String>,
     /// 切入低功耗模式前的动效模式（退出极简模式时无损恢复）。
     pub restore_motion_mode: Option<crate::theme::MotionMode>,
     /// 切入低功耗模式前的背景呈现模式（退出极简模式时无损恢复）。
@@ -1066,6 +1169,7 @@ pub enum TrayAction {
     FocusMainWindow,
     HideToTray,
     ToggleFloatingCompanion,
+    RecoverFloatingPet,
     ToggleWallpaperMode,
     OpenChat,
     OpenStage,
@@ -1092,6 +1196,7 @@ pub const IDM_TRAY_OPEN_THEME_CENTER: u32 = 1014;
 pub const IDM_TRAY_CHECK_UPDATE: u32 = 1015;
 pub const IDM_TRAY_RESTART_CORE: u32 = 1016;
 pub const IDM_TRAY_WALLPAPER: u32 = 1017;
+pub const IDM_TRAY_RECOVER_PET: u32 = 1018;
 
 pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
     (IDM_TRAY_FOCUS, "显示主窗口", TrayAction::FocusMainWindow),
@@ -1100,6 +1205,11 @@ pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
         IDM_TRAY_FLOATING,
         "呼出 / 收起悬浮桌宠",
         TrayAction::ToggleFloatingCompanion,
+    ),
+    (
+        IDM_TRAY_RECOVER_PET,
+        "恢复悬浮桌宠交互与位置",
+        TrayAction::RecoverFloatingPet,
     ),
     (
         IDM_TRAY_WALLPAPER,
@@ -2247,7 +2357,11 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
 
         // 3. 验证生产级托盘右键菜单 13 项命令 ID 映射、UTF-16 NUL 结尾、零豆腐块与动态 Tooltip 去重
-        assert_eq!(TRAY_MENU_ITEMS.len(), 13);
+        assert_eq!(TRAY_MENU_ITEMS.len(), 14);
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_RECOVER_PET),
+            Some(TrayAction::RecoverFloatingPet)
+        );
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FOCUS),
             Some(TrayAction::FocusMainWindow)
@@ -2452,6 +2566,7 @@ mod tests {
             enabled: true,
             user_explicit: true,
             restore_theme: Some(ThemeId::P3rReload),
+            restore_theme_key: None,
             restore_motion_mode: Some(MotionMode::Full),
             restore_backdrop_mode: Some(BackdropMode::Image),
         };
@@ -2469,6 +2584,7 @@ mod tests {
             enabled: false,
             user_explicit: true,
             restore_theme: Some(ThemeId::P3rReload),
+            restore_theme_key: None,
             restore_motion_mode: Some(MotionMode::Full),
             restore_backdrop_mode: Some(BackdropMode::Image),
         };

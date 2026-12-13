@@ -2768,6 +2768,8 @@ pub struct EventsResponse {
     pub recent: Vec<Value>,
     #[serde(default)]
     pub ingress: Option<EventsIngressView>,
+    #[serde(default)]
+    pub presence_lease: Option<Value>,
 }
 
 #[allow(dead_code)]
@@ -2775,9 +2777,15 @@ pub struct EventsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct OutboxStats {
     #[serde(default)]
+    pub queued: u64,
+    #[serde(default)]
     pub sent: u64,
     #[serde(default)]
     pub deduped: u64,
+    #[serde(default)]
+    pub unconfirmed: u64,
+    #[serde(default)]
+    pub unconfirmed_blocked: u64,
     #[serde(default)]
     pub failed: u64,
     #[serde(default)]
@@ -2815,11 +2823,62 @@ pub struct OutboxRecentItem {
     #[serde(default)]
     pub deduped: bool,
     #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub delivery_state: Option<String>,
+    #[serde(default)]
+    pub delivery_status: Option<String>,
+    #[serde(default)]
+    pub unconfirmed: bool,
+    #[serde(default)]
+    pub unconfirmed_id: Option<String>,
+    #[serde(default)]
     pub len: Option<usize>,
     #[serde(default)]
     pub preview: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl OutboxRecentItem {
+    /// 诚实解析出站投递终态（Wave 8 P1-15）：
+    /// - 显式状态严格映射 `queued` / `sent` / `unconfirmed` / `failed` / `deduped`；
+    /// - 任何未识别的显式状态一律返回 `"unconfirmed"`，绝不靠 `ok: true` 推断为 `"sent"`；
+    /// - 无显式状态时，仅当 `ok == true` 且存在网关回执证据（`retcode == Some(0)` 或 `message_id.is_some()`）才标记 `"sent"`，
+    ///   否则无法证实送达时一律诚实返回 `"unconfirmed"`。
+    pub fn honest_delivery_state(&self) -> &'static str {
+        let explicit = self
+            .delivery_state
+            .as_deref()
+            .or(self.delivery_status.as_deref())
+            .or(self.state.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if self.unconfirmed
+            || self.unconfirmed_id.is_some()
+            || matches!(explicit.as_deref(), Some("unconfirmed"))
+        {
+            return "unconfirmed";
+        }
+        if let Some(ref st) = explicit {
+            return match st.as_str() {
+                "queued" | "pending" | "enqueued" => "queued",
+                "sent" | "delivered" | "confirmed" => "sent",
+                "failed" | "error" | "rejected" | "discarded" => "failed",
+                "deduped" | "deduplicated" => "deduped",
+                _ => "unconfirmed",
+            };
+        }
+        if self.deduped {
+            "deduped"
+        } else if !self.ok {
+            "failed"
+        } else if self.retcode == Some(0) || self.message_id.is_some() {
+            "sent"
+        } else {
+            "unconfirmed"
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -2852,6 +2911,8 @@ pub struct OutboxResponse {
     pub recent: Vec<OutboxRecentItem>,
     #[serde(default)]
     pub correlation: Option<Value>,
+    #[serde(default)]
+    pub presence_lease: Option<Value>,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
@@ -3061,6 +3122,314 @@ pub struct AurabotStatusResponse {
     pub mood: Option<Value>,
     #[serde(default)]
     pub chats: Option<Value>,
+    #[serde(default)]
+    pub presence_lease: Option<Value>,
+}
+
+/// Wave 8-B 灵犀（Lingxi）单通道入站租约公开条目（对齐 `GET /api/presence/status`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceLeaseItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channel_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub lease_epoch: u64,
+    #[serde(default)]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub stale: Option<bool>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_heartbeat_at: Option<String>,
+}
+
+/// 当前 UTC Unix 毫秒时间戳（零外部依赖）。
+pub fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 零依赖纯 Rust RFC3339 时间戳解析（支持 `YYYY-MM-DDTHH:MM:SS(.sss)?(Z|+HH:MM|-HH:MM)`），
+/// 返回 UTC 毫秒时间戳，格式非法时安全返回 `None`。
+pub fn parse_rfc3339_utc_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let min: u32 = s.get(14..16)?.parse().ok()?;
+    let sec: u32 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut idx = 19usize;
+    let mut millis: i64 = 0;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac = s.get(start..idx)?;
+        if frac.is_empty() {
+            return None;
+        }
+        let mut mul = 100_i64;
+        for ch in frac.bytes().take(3) {
+            millis += i64::from(ch - b'0') * mul;
+            mul /= 10;
+        }
+    }
+    let tz = s.get(idx..)?;
+    let offset_sec: i64 = if tz == "Z" || tz == "z" {
+        0
+    } else if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' {
+        let sign = if tz.starts_with('+') { 1_i64 } else { -1_i64 };
+        let th: i64 = tz.get(1..3)?.parse().ok()?;
+        let tm: i64 = tz.get(4..6)?.parse().ok()?;
+        if th > 23 || tm > 59 {
+            return None;
+        }
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant civil-from-days 逆变换：精确计算自 1970-01-01 起的天数
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::from(doe) - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec.min(59)))?
+        .checked_sub(offset_sec)?;
+    secs.checked_mul(1000)?.checked_add(millis)
+}
+
+impl PresenceLeaseItem {
+    pub fn effective_owner(&self) -> &str {
+        self.owner
+            .as_deref()
+            .or(self.runtime.as_deref())
+            .or(self.instance_id.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unassigned")
+    }
+
+    pub fn effective_epoch(&self) -> u64 {
+        self.epoch.unwrap_or(self.lease_epoch)
+    }
+
+    /// 按当前 UTC 毫秒时间戳检查租约是否已经超过 `expiresAt` / `expiresAtMs`（实时降级，绝不保留过期绿灯）。
+    pub fn is_expired_at(&self, now_ms: i64) -> bool {
+        if let Some(exp_ms) = self.expires_at_ms {
+            if exp_ms > 0 && now_ms >= exp_ms {
+                return true;
+            }
+        }
+        if let Some(ref raw) = self.expires_at {
+            if let Some(ts_ms) = parse_rfc3339_utc_ms(raw) {
+                if now_ms >= ts_ms {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_stale_at(&self, now_ms: i64) -> bool {
+        self.stale == Some(true)
+            || self.state.eq_ignore_ascii_case("stale")
+            || self.is_expired_at(now_ms)
+    }
+
+    pub fn is_active_at(&self, now_ms: i64) -> bool {
+        if self.is_stale_at(now_ms) {
+            return false;
+        }
+        self.active == Some(true) || self.state.eq_ignore_ascii_case("active")
+    }
+
+    #[allow(dead_code)]
+    pub fn is_stale(&self) -> bool {
+        self.is_stale_at(unix_now_ms())
+    }
+
+    #[allow(dead_code)]
+    pub fn is_active(&self) -> bool {
+        self.is_active_at(unix_now_ms())
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceLeasesSummary {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub stale: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub items: Vec<PresenceLeaseItem>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceOutboxCounts {
+    #[serde(default)]
+    pub queued: u64,
+    #[serde(default)]
+    pub sent: u64,
+    #[serde(default)]
+    pub unconfirmed: u64,
+    #[serde(default)]
+    pub failed: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceOutboxSummary {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub counts: PresenceOutboxCounts,
+}
+
+/// Wave 8-B 灵犀单租约状态快照（`GET /api/presence/status`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceStatusResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub brand: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub config_exists: bool,
+    #[serde(default)]
+    pub config_version: Option<u64>,
+    #[serde(default)]
+    pub leases: Option<PresenceLeasesSummary>,
+    #[serde(default)]
+    pub presence_lease: Option<PresenceLeaseItem>,
+    #[serde(default)]
+    pub outbox: Option<PresenceOutboxSummary>,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl PresenceStatusResponse {
+    /// 检查 `checkedAt` 是否已超过容忍陈旧阈值（毫秒），用于 UI 实时提示快照过期并降级绿灯。
+    pub fn is_stale_snapshot_at(&self, now_ms: i64, max_age_ms: i64) -> bool {
+        let Some(ref raw) = self.checked_at else {
+            return false;
+        };
+        if let Some(ts_ms) = parse_rfc3339_utc_ms(raw) {
+            return now_ms.saturating_sub(ts_ms) > max_age_ms;
+        }
+        false
+    }
+}
+
+/// Wave 10 P1 #18：Live2D 与桌宠统一配置 DTO（对齐 `GET / PUT /api/live2d/config`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Live2dPetInteractionConfig {
+    #[serde(default)]
+    pub gaze_follow: Option<bool>,
+    #[serde(default)]
+    pub mouse_interact: Option<bool>,
+    #[serde(default)]
+    pub pixel_click_through: Option<bool>,
+    #[serde(default)]
+    pub fullscreen_auto_hide: Option<bool>,
+    #[serde(default)]
+    pub fullscreen_policy: Option<String>,
+    #[serde(default)]
+    pub boss_key: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Live2dPetPowerConfig {
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub idle_sleep_sec: Option<u64>,
+    #[serde(default)]
+    pub vram_budget_mb: Option<u32>,
+    #[serde(default)]
+    pub texture_quality: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Live2dPetConfigDto {
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub active_model_id: Option<String>,
+    #[serde(default)]
+    pub carrier: Option<String>,
+    #[serde(default)]
+    pub interaction: Live2dPetInteractionConfig,
+    #[serde(default)]
+    pub power: Live2dPetPowerConfig,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Live2dPetConfigResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub config: Option<Live2dPetConfigDto>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// 兼容 `/aurabot/api/state` 与 `/aurabot/api/save` 的 `sessions` 字段：
@@ -8525,19 +8894,23 @@ pub struct CognitiveFeedbackResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeOverridesRemoteDto {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palette_theme_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backdrop_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backdrop_opacity: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_style: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_u8_lossy")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_u8_lossy"
+    )]
     pub glass_blur_px: Option<u8>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_scale: Option<f32>,
     #[serde(default = "default_true_theme_sync")]
     pub sync_avatar_on_theme_change: bool,
@@ -8626,6 +8999,7 @@ impl ThemeOverridesRemoteDto {
         out.sanitized()
     }
 
+    #[allow(dead_code)]
     pub fn from_local(ov: &crate::theme::ThemeOverrides) -> Self {
         let clean = ov.clone().sanitized();
         let backdrop_mode = match clean.backdrop_mode {
@@ -8661,11 +9035,163 @@ impl ThemeOverridesRemoteDto {
     }
 }
 
+/// Wave 9 P1-19：独立记录用户显式修改过的可空主题覆盖项，
+/// 彻底与「上一主题的有效渲染值 `active_theme_overrides()`」解耦：
+/// 未由用户显式修改的字段始终保持 `None`，切主题时绝不跨主题污染新主题 manifest 的 `fontScale`/`motion`，
+/// 回写 Core `POST /api/themes/active` 时也不会把默认 `1.0`/`Full` 显式写死。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExplicitUserThemeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette_theme_id: Option<crate::theme::ThemeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_mode: Option<crate::theme::BackdropMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_opacity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_style: Option<crate::theme::SurfaceStyleOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass_blur_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_mode: Option<crate::theme::MotionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_avatar_on_theme_change: Option<bool>,
+}
+
+impl ExplicitUserThemeOverrides {
+    /// 对比基线与编辑后覆写，仅提取用户显式改动的字段（未改动项严格保持 `None`）。
+    pub fn record_diff_from(
+        &mut self,
+        prev_effective: &crate::theme::ThemeOverrides,
+        next_edited: &crate::theme::ThemeOverrides,
+    ) {
+        let a = prev_effective.clone().sanitized();
+        let b = next_edited.clone().sanitized();
+        if a.palette_theme_id != b.palette_theme_id {
+            self.palette_theme_id = b.palette_theme_id;
+        }
+        if a.backdrop_mode != b.backdrop_mode {
+            self.backdrop_mode = Some(b.backdrop_mode);
+        }
+        if (a.backdrop_opacity - b.backdrop_opacity).abs() > 1e-3 {
+            self.backdrop_opacity = Some(b.backdrop_opacity);
+        }
+        if a.surface_style != b.surface_style {
+            self.surface_style = b.surface_style;
+        }
+        if a.glass_blur_px != b.glass_blur_px {
+            self.glass_blur_px = b.glass_blur_px;
+        }
+        if a.motion_mode != b.motion_mode {
+            self.motion_mode = Some(b.motion_mode);
+        }
+        if (a.font_scale - b.font_scale).abs() > 1e-3 {
+            self.font_scale = Some(b.font_scale);
+        }
+        if a.sync_avatar_on_theme_change != b.sync_avatar_on_theme_change {
+            self.sync_avatar_on_theme_change = Some(b.sync_avatar_on_theme_change);
+        }
+    }
+
+    /// 构造严格稀疏的远端同步 DTO：仅包含用户明确指定过的字段，未显式修改的字段严格为 `None`。
+    pub fn to_remote_dto(&self, default_sync_avatar: bool) -> ThemeOverridesRemoteDto {
+        ThemeOverridesRemoteDto::from_explicit(self, default_sync_avatar)
+    }
+
+    /// 将显式用户覆盖与目标主题 manifest 默认值合成最终本地 `ThemeOverrides`，
+    /// 绝不读取上一主题的有效渲染值作为基底。
+    pub fn resolve_for_manifest(
+        &self,
+        manifest_font_scale: f32,
+        manifest_motion: crate::theme::MotionMode,
+    ) -> crate::theme::ThemeOverrides {
+        let mut out = crate::theme::ThemeOverrides::default();
+        out.font_scale = self
+            .font_scale
+            .unwrap_or_else(|| crate::theme_runtime_v11::clamp_font_scale(manifest_font_scale));
+        out.motion_mode = self.motion_mode.unwrap_or(manifest_motion);
+        if let Some(p) = self.palette_theme_id {
+            out.palette_theme_id = Some(p);
+        }
+        if let Some(bm) = self.backdrop_mode {
+            out.backdrop_mode = bm;
+        }
+        if let Some(op) = self.backdrop_opacity {
+            out.backdrop_opacity = op;
+        }
+        if let Some(ss) = self.surface_style {
+            out.surface_style = Some(ss);
+        }
+        if let Some(gb) = self.glass_blur_px {
+            out.glass_blur_px = Some(gb);
+        }
+        if let Some(sa) = self.sync_avatar_on_theme_change {
+            out.sync_avatar_on_theme_change = sa;
+        }
+        out.sanitized()
+    }
+}
+
+impl ThemeOverridesRemoteDto {
+    /// 仅发送用户显式设置过的字段（Wave 9 P1-19：未修改字段严格为 `None`，不将默认 1.0/Full 显式化）。
+    pub fn from_explicit(
+        explicit: &ExplicitUserThemeOverrides,
+        default_sync_avatar: bool,
+    ) -> Self {
+        let backdrop_mode = explicit.backdrop_mode.map(|m| match m {
+            crate::theme::BackdropMode::Image => "image".to_string(),
+            crate::theme::BackdropMode::Ambient => "ambient".to_string(),
+            crate::theme::BackdropMode::Minimal => "minimal".to_string(),
+            crate::theme::BackdropMode::None => "none".to_string(),
+        });
+        let surface_style = explicit.surface_style.map(|s| match s {
+            crate::theme::SurfaceStyleOverride::Glass => "glass".to_string(),
+            crate::theme::SurfaceStyleOverride::LiquidGlass => "liquid-glass".to_string(),
+            crate::theme::SurfaceStyleOverride::Paper => "paper".to_string(),
+            crate::theme::SurfaceStyleOverride::Chamfer => "chamfer".to_string(),
+            crate::theme::SurfaceStyleOverride::Bookmark => "bookmark".to_string(),
+            crate::theme::SurfaceStyleOverride::DoubleRim => "double-rim".to_string(),
+            crate::theme::SurfaceStyleOverride::Solid => "solid".to_string(),
+        });
+        let motion_mode = explicit.motion_mode.map(|m| match m {
+            crate::theme::MotionMode::Full => "full".to_string(),
+            crate::theme::MotionMode::Reduced => "reduced".to_string(),
+            crate::theme::MotionMode::Off => "off".to_string(),
+        });
+        Self {
+            palette_theme_id: explicit.palette_theme_id.map(|t| t.as_str().to_string()),
+            backdrop_mode,
+            backdrop_opacity: explicit.backdrop_opacity,
+            surface_style,
+            glass_blur_px: explicit.glass_blur_px,
+            motion_mode,
+            font_scale: explicit.font_scale.map(crate::theme_runtime_v11::clamp_font_scale),
+            sync_avatar_on_theme_change: explicit
+                .sync_avatar_on_theme_change
+                .unwrap_or(default_sync_avatar),
+        }
+    }
+
+    /// 稀疏转换本地 `ThemeOverrides`：与默认值一致的 `fontScale(1.0)`、`motionMode(Full)`、`backdropMode(Image)`、
+    /// `backdropOpacity(1.0)` 一律置为 `None`，防止覆盖目标主题 manifest 自身声明。
+    pub fn from_local_sparse(ov: &crate::theme::ThemeOverrides) -> Self {
+        let clean = ov.clone().sanitized();
+        let def = crate::theme::ThemeOverrides::default();
+        let mut explicit = ExplicitUserThemeOverrides::default();
+        explicit.record_diff_from(&def, &clean);
+        Self::from_explicit(&explicit, clean.sync_avatar_on_theme_change)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeActiveSyncRequest {
     pub active_theme_id: String,
     pub overrides: ThemeOverridesRemoteDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_overrides: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8682,6 +9208,10 @@ pub struct ThemeRemoteState {
     pub overrides: ThemeOverridesRemoteDto,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -8703,11 +9233,19 @@ pub struct ThemeActiveSyncResponse {
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
+    pub status_code: u16,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
     pub state: Option<ThemeRemoteState>,
     #[serde(default)]
     pub synced_avatar: Option<ThemeSyncedAvatarInfo>,
     #[serde(default)]
     pub active_theme: Option<Value>,
+    #[serde(default)]
+    pub snapshot: Option<Value>,
     #[serde(default)]
     pub themes: Vec<Value>,
     #[serde(default, alias = "message")]
@@ -8722,6 +9260,14 @@ pub struct ThemesCatalogResponse {
     pub ok: bool,
     #[serde(default)]
     pub state: Option<ThemeRemoteState>,
+    #[serde(default)]
+    pub active_theme: Option<Value>,
+    #[serde(default)]
+    pub snapshot: Option<Value>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub digest: Option<String>,
     #[serde(default)]
     pub themes: Vec<Value>,
     #[serde(default, alias = "message")]
