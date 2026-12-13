@@ -455,6 +455,7 @@
       <a href="#sec-update-github">版本更新与 GitHub 协作</a>
       <a href="#sec-coding">编码与自动化审查</a>
       <a href="#sec-developer">开发者工作台</a>
+      <a href="#sec-live2d-pet">Live2D 与桌宠浮窗</a>
       <div class="set-nav-sep"></div>
       <div class="set-nav-title">参数分组</div>
       <div id="groupNavLinks"></div>
@@ -783,6 +784,17 @@
           </div>
         </div>
         <div id="developerWorkbenchMount"><div class="as-empty">加载开发者工作台中…</div></div>
+      </section>
+
+      <!-- 3e. Wave 10：Live2D 与桌宠浮窗统一设置（7 大功能区） -->
+      <section class="as-card sec-anchor" id="sec-live2d-pet">
+        <div class="sec-head">
+          <div>
+            <h2>Live2D 与桌宠浮窗</h2>
+            <div class="sec-note">统一管理 SoulRig v5 / MicroRig v4 模型与 Creative Studio 导入、双引擎语义拆层、桌宠交互穿透、四引擎 TTS 口型联动、情绪映射表、性能功耗档位与运行时遥测。</div>
+          </div>
+        </div>
+        <div id="live2dPetPanelMount"><div class="as-empty">加载 Live2D 与桌宠设置面板中…</div></div>
       </section>
 
       <!-- 4. 完整 config.json 分组表单 -->
@@ -2194,8 +2206,29 @@ async function mountWave7HostPanels() {
   }
 }
 
+async function mountWave10Live2dPetPanel() {
+  const mountEl = $('live2dPetPanelMount');
+  if (!mountEl) return;
+  try {
+    const { mountLive2dPetPanel } = await import('/shared/live2d-pet-panel.js');
+    mountLive2dPetPanel(mountEl, {
+      apiGet: authedApiGet,
+      apiPost: authedApiPost,
+      apiPut: authedApiPut,
+      apiFetch,
+    });
+  } catch (err) {
+    const fallback = document.createElement('div');
+    fallback.className = 'as-empty';
+    fallback.style.color = 'var(--status-bad)';
+    fallback.textContent = 'Live2D 与桌宠设置面板加载失败：' + String((err && err.message) || err);
+    mountEl.replaceChildren(fallback);
+  }
+}
+
 mountWave65SettingsPanels();
 mountWave7HostPanels();
+mountWave10Live2dPetPanel();
 </script>
 <script src="/notify-client.js" defer></script>
 <script type="module" src="/notify-settings.js"></script>

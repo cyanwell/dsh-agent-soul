@@ -12,7 +12,10 @@
 //! - [`physics`]：Cubism 语义多段链式摆锤定长子步物理求解器；
 //! - [`behavior`]：自然眨眼、呼吸、追视与 PCM RMS 口型驱动引擎；
 //! - [`container`]：`*.soulrig` 紧凑自校验二进制开放容器与松散目录格式；
+//! - [`container_v5`]：Wave 10-A 显式 `.soulrig` v5 (`SOULRIG5`) 自校验容器与 v1 向后兼容加载器；
 //! - [`decompose`]：Phase 2 单图自动拆层与端云协同亚像素配准引擎；
+//! - [`decomposer_v5`]：Wave 10-A 双引擎语义拆层器（Nano Banana 3 + 本地 See-Through 兜底）与版本化清单；
+//! - [`qa_gate`]：Wave 10-A 工业级自动化视觉与几何 QA 门禁引擎及单层返修工单；
 //! - [`raster`]：纯 Rust CPU 软光栅渲染器（Alpha Coverage 柔边遮罩）与循环动画 GIF 导出器；
 //! - [`plugins`]：零重启热加载插件适配平台（`semantic_pack` / `rig_preset` / `exporter` / `decomposer`）；
 //! - [`dynamics`]：SoulRig v4 二阶弹簧阻尼器（t3ssel8r `SecondOrderDynamics`）、1D Simplex fBm 生命噪声与手势过渡器；
@@ -23,7 +26,9 @@
 pub mod autorig;
 pub mod behavior;
 pub mod container;
+pub mod container_v5;
 pub mod decompose;
+pub mod decomposer_v5;
 pub mod dynamics;
 pub mod eval;
 #[cfg(feature = "gl-renderer")]
@@ -36,6 +41,7 @@ pub mod multiview;
 pub mod physics;
 pub mod plugins;
 pub mod psd;
+pub mod qa_gate;
 pub mod raster;
 pub mod semantic;
 pub mod skinning;

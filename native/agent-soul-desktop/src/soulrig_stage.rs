@@ -29,7 +29,9 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use studio_rig::behavior::BehaviorEngine;
-use studio_rig::container::read_soulrig_bytes;
+use studio_rig::container_v5::{
+    load_any_soulrig, load_publishable_soulrig, LoadedSoulRig, SOULRIG5_MAGIC,
+};
 use studio_rig::dynamics::GestureCrossfader;
 use studio_rig::eval::{EvaluatedFrame, RigRuntime};
 use studio_rig::gl_renderer::{
@@ -709,6 +711,37 @@ struct StudioSyncPayload {
     saved_path: PathBuf,
     doc: SoulRigDocument,
     byte_len: usize,
+    format_version: String,
+    legacy_v1: bool,
+    draft_unverified: bool,
+}
+
+/// 统一双格式容器加载（Wave 10 P1 #15）：
+/// - `SOULRIG5` 优先经 `load_publishable_soulrig` 做生产级发布验真；
+/// - 仅在 `allow_draft_or_legacy == true` 时，才允许回退 `load_any_soulrig` 加载未验收草稿或传统 `SOULRIG1` v1，
+///   并在返回值中诚实保留 `draft_unverified` / `legacy_v1` 标记供 UI 与日志显式标注。
+fn decode_soulrig_bytes_dual(
+    bytes: &[u8],
+    allow_draft_or_legacy: bool,
+) -> Result<LoadedSoulRig, String> {
+    if bytes.len() >= 8 && &bytes[0..8] == SOULRIG5_MAGIC {
+        match load_publishable_soulrig(bytes) {
+            Ok(loaded) => Ok(loaded),
+            Err(pub_err) => {
+                if !allow_draft_or_legacy {
+                    return Err(format!("发布级 SOULRIG5 验真未通过: {pub_err}"));
+                }
+                load_any_soulrig(bytes).map_err(|any_err| {
+                    format!("解析 SOULRIG5 模型失败 (发布验真: {pub_err}; 草稿回退: {any_err})")
+                })
+            }
+        }
+    } else if allow_draft_or_legacy {
+        load_any_soulrig(bytes).map_err(|e| format!("解析 .soulrig 模型失败: {e}"))
+    } else {
+        load_publishable_soulrig(bytes)
+            .map_err(|e| format!("严格发布模式仅接受已验收 SOULRIG5 模型: {e}"))
+    }
 }
 
 struct LipSyncSession {
@@ -986,15 +1019,27 @@ fn is_preferred_rig_named_with_hint(id: &str, name: &str, extra_hint: Option<&st
     false
 }
 
-/// 极速安全窥探 `.soulrig` 容器头部的明文 `META` 摘要块（最多读取前 64 KB，零纹理解压），
+/// 极速安全窥探 `.soulrig` 容器头部的明文 `META` 摘要块（支持 `SOULRIG1` 与 `SOULRIG5` 双格式），
 /// 提取真实的 `(doc.id, doc.name)`，以便中文命名新模型即便文件名为 `rig_xxx.soulrig` 也能被准确识别。
 fn peek_soulrig_meta_id_and_name(path: &Path) -> Option<(String, String)> {
     use std::io::Read;
     use studio_rig::container::{ContainerSummaryMeta, SOULRIG_MAGIC};
 
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let file = fs::File::open(path).ok()?;
     let mut buf = Vec::with_capacity(8192);
     file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    if buf.len() >= 8 && &buf[0..8] == SOULRIG5_MAGIC {
+        if meta.len() > MAX_SOULRIG_DOWNLOAD_BYTES as u64 {
+            return None;
+        }
+        let raw = fs::read(path).ok()?;
+        let loaded = load_any_soulrig(&raw).ok()?;
+        return Some((loaded.document.id, loaded.document.name));
+    }
     if buf.len() < 32 || &buf[0..8] != SOULRIG_MAGIC {
         return None;
     }
@@ -1550,9 +1595,10 @@ fn sync_latest_from_studio_blocking(
             return Err("Creative Studio 返回了空的 .soulrig 字节流".to_string());
         }
 
-        // 先在内存中做完整 CRC32 与拓扑校验，确认有效后再原子落盘
-        let doc = read_soulrig_bytes(&soulrig_bytes)
+        // 先在内存中做完整 v5 发布验真 / v1 兼容与 CRC32 拓扑校验，确认有效后再原子落盘
+        let loaded = decode_soulrig_bytes_dual(&soulrig_bytes, true)
             .map_err(|e| format!("校验 .soulrig 模型失败: {e}"))?;
+        let doc = loaded.document;
 
         let file_name = if is_yanqing_named(&target.id, &target.name)
             || is_yanqing_named(&target.id, &doc.name)
@@ -1568,6 +1614,9 @@ fn sync_latest_from_studio_blocking(
             saved_path: dest_path,
             doc,
             byte_len,
+            format_version: loaded.format_version,
+            legacy_v1: loaded.legacy_v1,
+            draft_unverified: loaded.draft_unverified,
         })
     })
 }
@@ -2610,6 +2659,9 @@ pub struct SoulRigStageController {
     active_model_path: Option<PathBuf>,
     active_model_id: Option<String>,
     active_doc: Option<Arc<SoulRigDocument>>,
+    active_format_version: String,
+    active_draft_unverified: bool,
+    active_legacy_v1: bool,
 
     runtime: RigRuntime,
     physics: PhysicsSolver,
@@ -2690,6 +2742,9 @@ impl SoulRigStageController {
             active_model_path: None,
             active_model_id: None,
             active_doc: None,
+            active_format_version: String::new(),
+            active_draft_unverified: false,
+            active_legacy_v1: false,
             runtime: RigRuntime::default(),
             physics: PhysicsSolver::default(),
             behavior: BehaviorEngine::default(),
@@ -2755,8 +2810,23 @@ impl SoulRigStageController {
         }
     }
 
-    /// 加载指定磁盘路径的 `.soulrig` 文件并安装到实时引擎（先经 `symlink_metadata` 拒绝符号链接并校验体积上限）。
+    /// 严格发布级加载入口：仅接受通过独立 QA 与摘要校验的 `SOULRIG5` 容器，拒绝未验收草稿与无 QA 证据的旧 v1。
+    #[allow(dead_code)]
+    pub fn load_publishable_model_from_path(&mut self, path: &Path) -> Result<(), String> {
+        self.load_model_from_path_with_policy(path, false)
+    }
+
+    /// 加载指定磁盘路径的 `.soulrig` 文件并安装到实时引擎（支持 `SOULRIG5` v5 发布/草稿与传统 `SOULRIG1` v1 双格式；
+    /// 先经 `symlink_metadata` 拒绝符号链接并校验体积上限；若为未验收草稿则在状态提示明确标注）。
     pub fn load_model_from_path(&mut self, path: &Path) -> Result<(), String> {
+        self.load_model_from_path_with_policy(path, true)
+    }
+
+    fn load_model_from_path_with_policy(
+        &mut self,
+        path: &Path,
+        allow_draft_or_legacy: bool,
+    ) -> Result<(), String> {
         let meta = fs::symlink_metadata(path)
             .map_err(|e| format!("读取 .soulrig 文件元数据失败: {e}"))?;
         if meta.file_type().is_symlink() {
@@ -2781,14 +2851,35 @@ impl SoulRigStageController {
                 raw.len()
             ));
         }
-        let doc = read_soulrig_bytes(&raw).map_err(|e| format!("读取 .soulrig 模型失败: {e}"))?;
+        let loaded = decode_soulrig_bytes_dual(&raw, allow_draft_or_legacy)
+            .map_err(|e| format!("读取 .soulrig 模型失败: {e}"))?;
+        let doc = loaded.document;
         let model_id = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(doc.id.as_str())
             .to_string();
         let display_name = doc.name.clone();
+        self.active_format_version = loaded.format_version.clone();
+        self.active_draft_unverified = loaded.draft_unverified;
+        self.active_legacy_v1 = loaded.legacy_v1;
         self.install_document(doc, Some(path.to_path_buf()), Some(model_id));
+        if loaded.draft_unverified {
+            self.last_status_note = Some(format!(
+                "已加载「{}」({} · 未验收草稿，仅供预览)",
+                display_name, loaded.format_version
+            ));
+        } else if loaded.legacy_v1 {
+            self.last_status_note = Some(format!(
+                "已加载「{}」({} · 传统 v1 兼容)",
+                display_name, loaded.format_version
+            ));
+        } else {
+            self.last_status_note = Some(format!(
+                "已加载发布级模型「{}」({})",
+                display_name, loaded.format_version
+            ));
+        }
         self.interaction_manifest = SkinInteractionManifest::load_for_model(path);
         // SoulRig v4：加载模型后默认启动 BaseIdle 自然待机循环（严格保追视），不再跳过 free_idle！
         self.ensure_base_idle();
@@ -2803,6 +2894,43 @@ impl SoulRigStageController {
             }
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn active_format_version(&self) -> &str {
+        &self.active_format_version
+    }
+
+    #[allow(dead_code)]
+    pub fn is_active_draft_unverified(&self) -> bool {
+        self.active_draft_unverified
+    }
+
+    /// 按需 CPU 光栅化当前活跃角色帧（仅在掩码指纹变更时调用，绝不每帧运行、零 GPU 读回），
+    /// 返回 `(rgba, width, height)` 供桌宠 `AlphaHitMask` 构建真实角色像素轮廓。
+    pub fn sample_active_alpha_rgba(&mut self, max_w: u32, max_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+        let doc = self.active_doc.as_ref()?.clone();
+        let w = max_w.clamp(64, 512);
+        let h = max_h.clamp(64, 512);
+        let eval = self
+            .last_eval_frame
+            .as_ref()
+            .map(|a| a.as_ref().clone())
+            .unwrap_or_else(|| {
+                let chains = self.physics.debug_chains(&doc);
+                self.runtime.evaluate(&doc, chains)
+            });
+        if self.cpu_rasterizer.is_none() {
+            let raster = CpuRasterizer::from_document(&doc).ok()?;
+            self.cpu_rasterizer = Some(raster);
+        }
+        let raster = self.cpu_rasterizer.as_mut()?;
+        let rgba = raster.render_rgba(&doc, &eval, w, h, None).ok()?;
+        if rgba.len() == (w as usize) * (h as usize) * 4 {
+            Some((rgba, w, h))
+        } else {
+            None
+        }
     }
 
     /// 直接安装内存中的 `SoulRigDocument`（供工坊同步热重载与纯离线单元测试使用）。
@@ -3496,6 +3624,9 @@ impl SoulRigStageController {
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("soulrig")
                                 .to_string();
+                            self.active_format_version = payload.format_version.clone();
+                            self.active_draft_unverified = payload.draft_unverified;
+                            self.active_legacy_v1 = payload.legacy_v1;
                             self.install_document(
                                 payload.doc,
                                 Some(payload.saved_path.clone()),
@@ -3514,8 +3645,15 @@ impl SoulRigStageController {
                                 slot.name = name.clone();
                             }
                             self.enabled = true;
+                            let tag = if payload.draft_unverified {
+                                " [未验收草稿]"
+                            } else if payload.legacy_v1 {
+                                " [v1 兼容]"
+                            } else {
+                                " [v5 发布级]"
+                            };
                             let msg = format!(
-                                "已同步活体「{name}」({meshes} 网格 / {phys} 物理组, {kb:.0} KB)"
+                                "已同步活体「{name}」{tag} ({meshes} 网格 / {phys} 物理组, {kb:.0} KB)"
                             );
                             self.last_status_note = Some(msg.clone());
                             live2d_state.speak("最新骨骼活体已热重载就位！", 3.4);
@@ -5174,6 +5312,230 @@ mod tests {
             stage_rect.bottom(),
             draw_rect.bottom()
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_18_soulrig_v5_and_v1_dual_format_loading_and_draft_marking() {
+        use studio_rig::autorig::{auto_rig_from_layers, AutoRigOptions};
+        use studio_rig::container_v5::{write_soulrig_v5_bytes, PackV5Options};
+        use studio_rig::decomposer_v5::{
+            compute_alpha_coverage, sha256_hex, BackendProvenance, FaceAnchorSetV5,
+            LayerSemanticManifestV5, LayerSpecV5, MANIFEST_V5_SCHEMA,
+        };
+        use studio_rig::ir::{BlendMode, BodySide, SemanticPart};
+        use studio_rig::psd::{psd_key_from_blend_mode, PsdLayer};
+        use studio_rig::qa_gate::{run_qa_gates, QaGateBudget, RgbaLayerData};
+
+        let tmp = make_temp_test_dir("dual_v5_v1_load");
+
+        // 1) 构造通过 5 项 QA 门禁的真实发布级 SOULRIG5 模型
+        let solid = |w: u32, h: u32, col: [u8; 4]| -> Vec<u8> {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                out.extend_from_slice(&col);
+            }
+            out
+        };
+        let defs: Vec<(
+            &str,
+            SemanticPart,
+            BodySide,
+            i32,
+            i32,
+            i32,
+            u32,
+            u32,
+            [u8; 4],
+            Option<[f32; 2]>,
+        )> = vec![
+            ("hair_back", SemanticPart::HairBack, BodySide::Center, 10, 50, 24, 156, 200, [38, 48, 82, 255], None),
+            ("body", SemanticPart::Body, BodySide::Center, 20, 74, 152, 108, 96, [56, 74, 128, 255], None),
+            ("neck", SemanticPart::Neck, BodySide::Center, 30, 114, 134, 28, 28, [242, 212, 194, 255], None),
+            ("face", SemanticPart::Face, BodySide::Center, 40, 78, 48, 100, 94, [248, 222, 204, 255], None),
+            ("mouth_interior", SemanticPart::MouthInterior, BodySide::Center, 46, 116, 116, 24, 10, [148, 56, 72, 255], Some([128.0, 121.0])),
+            ("mouth_lip", SemanticPart::MouthLip, BodySide::Center, 50, 116, 118, 24, 6, [188, 92, 104, 255], Some([128.0, 121.0])),
+            ("eye_white_left", SemanticPart::EyeWhiteLeft, BodySide::Left, 52, 140, 82, 24, 18, [245, 245, 250, 255], Some([152.0, 91.0])),
+            ("eye_white_right", SemanticPart::EyeWhiteRight, BodySide::Right, 53, 92, 82, 24, 18, [245, 245, 250, 255], Some([104.0, 91.0])),
+            ("eye_iris_left", SemanticPart::EyeIrisLeft, BodySide::Left, 56, 146, 85, 12, 12, [48, 72, 150, 255], Some([152.0, 91.0])),
+            ("eye_iris_right", SemanticPart::EyeIrisRight, BodySide::Right, 57, 98, 85, 12, 12, [48, 72, 150, 255], Some([104.0, 91.0])),
+            ("eye_lash_left", SemanticPart::EyeLashLeft, BodySide::Left, 62, 138, 80, 28, 6, [30, 34, 48, 255], None),
+            ("eye_lash_right", SemanticPart::EyeLashRight, BodySide::Right, 63, 90, 80, 28, 6, [30, 34, 48, 255], None),
+            ("hair_front", SemanticPart::HairFront, BodySide::Center, 76, 72, 34, 112, 38, [44, 56, 96, 255], None),
+        ];
+        let mut layers = Vec::new();
+        let mut rgba_map = HashMap::new();
+        for (id, sem, side, z, l, t, w, h, col, anchor) in defs {
+            let rgba = solid(w, h, col);
+            let bbox = [l, t, l + w as i32, t + h as i32];
+            layers.push(LayerSpecV5 {
+                id: id.to_string(),
+                name: id.to_string(),
+                semantic: sem,
+                side,
+                z_order: z,
+                bbox,
+                pixel_sha256: sha256_hex(&rgba),
+                alpha_coverage: compute_alpha_coverage(&rgba, w, h),
+                mask_target: None,
+                required_anchor: anchor,
+                occlusion_inpainted: true,
+                inpaint_region_bbox: Some(bbox),
+                confidence: 0.96,
+                batch_group: "unit_fixture".to_string(),
+                alignment_ncc: 0.99,
+                alignment_offset: [0.0, 0.0],
+                fringe_cleaned_ratio: 0.0,
+                revision: 1,
+                occlusion_behind: Vec::new(),
+            });
+            rgba_map.insert(
+                id.to_string(),
+                RgbaLayerData {
+                    left: l,
+                    top: t,
+                    width: w,
+                    height: h,
+                    rgba,
+                },
+            );
+        }
+        let manifest = LayerSemanticManifestV5 {
+            schema: MANIFEST_V5_SCHEMA.to_string(),
+            canvas_width: 256,
+            canvas_height: 256,
+            color_space: "sRGB".to_string(),
+            source_sha256: sha256_hex(b"desktop_dual_v5_v1"),
+            source_transform: None,
+            backend: BackendProvenance {
+                backend_id: "see_through_local".to_string(),
+                model_version: "local-v2.1".to_string(),
+                device: "cpu".to_string(),
+                mode: "local".to_string(),
+                batch_count: 1,
+                limitations: Vec::new(),
+            },
+            face_anchors: Some(FaceAnchorSetV5 {
+                left_eye_center: [152.0, 91.0],
+                right_eye_center: [104.0, 91.0],
+                left_eye_box: [140.0, 82.0, 164.0, 100.0],
+                right_eye_box: [92.0, 82.0, 116.0, 100.0],
+                mouth_center: [128.0, 121.0],
+                mouth_width: 24.0,
+            }),
+            layers,
+            repair_history: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut sorted_layers = manifest.layers.clone();
+        sorted_layers.sort_by_key(|l| l.z_order);
+        let psd_layers: Vec<PsdLayer> = sorted_layers
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| {
+                let img = &rgba_map[&l.id];
+                PsdLayer {
+                    name: l.name.clone(),
+                    folder_path: Vec::new(),
+                    left: img.left,
+                    top: img.top,
+                    width: img.width,
+                    height: img.height,
+                    opacity: 255,
+                    visible: true,
+                    clipping: false,
+                    blend_mode: BlendMode::Normal,
+                    raw_blend_key: psd_key_from_blend_mode(BlendMode::Normal),
+                    layer_id: Some((idx + 1) as u32),
+                    rgba: img.rgba.clone(),
+                }
+            })
+            .collect();
+        let auto_opts = AutoRigOptions {
+            project_name: "灵境五代测试模型".to_string(),
+            hide_mouth_interior_when_closed: true,
+            ..Default::default()
+        };
+        let mut v5_doc = auto_rig_from_layers(
+            &psd_layers,
+            manifest.canvas_width,
+            manifest.canvas_height,
+            &auto_opts,
+            None,
+        )
+        .expect("auto_rig_from_layers for v5 test");
+        v5_doc.id = "rig-v5-prod".to_string();
+        v5_doc.name = "灵境五代测试模型".to_string();
+        let passing_qa = run_qa_gates(&manifest, &rgba_map, Some(&v5_doc), &QaGateBudget::default());
+        assert!(passing_qa.publishable, "qa tickets: {:?}", passing_qa.repair_tickets);
+        let v5_pub_bytes = write_soulrig_v5_bytes(
+            &v5_doc,
+            &manifest,
+            &passing_qa,
+            &rgba_map,
+            &PackV5Options::default(),
+        )
+        .expect("pack publishable SOULRIG5");
+        assert_eq!(&v5_pub_bytes[0..8], SOULRIG5_MAGIC);
+
+        let v5_pub_path = tmp.join("rig-v5-prod.soulrig");
+        fs::write(&v5_pub_path, &v5_pub_bytes).unwrap();
+
+        // 2) 构造未验收草稿 SOULRIG5（强制打草稿标记）
+        let mut failing_qa = passing_qa.clone();
+        failing_qa.publishable = false;
+        let v5_draft_bytes = write_soulrig_v5_bytes(
+            &v5_doc,
+            &manifest,
+            &failing_qa,
+            &rgba_map,
+            &PackV5Options {
+                allow_draft_unverified: true,
+                ..PackV5Options::default()
+            },
+        )
+        .expect("pack draft SOULRIG5");
+        let v5_draft_path = tmp.join("rig-v5-draft.soulrig");
+        fs::write(&v5_draft_path, &v5_draft_bytes).unwrap();
+
+        // 3) 构造传统 SOULRIG1 v1 模型
+        let (mut v1_doc, _, _) = studio_rig::create_demo_rig("传统一代模型", None).unwrap();
+        v1_doc.id = "rig-v1-legacy".to_string();
+        let v1_bytes = write_soulrig_bytes(&v1_doc).unwrap();
+        let v1_path = tmp.join("rig-v1-legacy.soulrig");
+        fs::write(&v1_path, &v1_bytes).unwrap();
+
+        // 验证严格发布入口接受发布级 v5、拒绝草稿 v5
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.load_publishable_model_from_path(&v5_pub_path)
+            .expect("publishable SOULRIG5 must load");
+        assert!(!ctrl.is_active_draft_unverified());
+        assert!(ctrl.active_format_version().starts_with("5."));
+
+        assert!(
+            ctrl.load_publishable_model_from_path(&v5_draft_path).is_err(),
+            "strict publishable loader must reject unverified SOULRIG5 draft"
+        );
+
+        // 验证兼容入口加载草稿 v5 时诚实标注「未验收草稿」
+        ctrl.load_model_from_path(&v5_draft_path)
+            .expect("draft SOULRIG5 should load in compat mode");
+        assert!(ctrl.is_active_draft_unverified());
+        assert!(ctrl
+            .last_status_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("未验收草稿"));
+
+        // 验证传统 v1 兼容加载正常，且目录扫描可同时发现 v5 与 v1 并提取真实 META 名称
+        ctrl.load_model_from_path(&v1_path)
+            .expect("legacy SOULRIG1 must continue to load");
+        assert!(!ctrl.is_active_draft_unverified());
+        let discovered = discover_soulrig_models_in_dirs(&[tmp.clone()]);
+        assert_eq!(discovered.len(), 3);
+        assert!(discovered.iter().any(|m| m.name == "灵境五代测试模型"));
+        assert!(discovered.iter().any(|m| m.name == "传统一代模型"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
