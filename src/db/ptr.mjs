@@ -14,10 +14,36 @@
 //      写入侧（makePtr）与校验侧（assertSeq）共用 MAX_PTR_SEQ，不存在"能入库却拼不出 ptr"的区间。
 
 import { fail, CODES } from './errors.mjs';
+import {
+  CORPUS_NAMESPACE,
+  MAX_CORPUS_PAGE,
+  formatCorpusPtr,
+  makeCorpusPtr,
+  makeCorpusPagePtr,
+  makeCorpusResultPtr,
+  parseCorpusPtr,
+  tryParseCorpusPtr,
+  isCorpusPtr,
+  isCorpusPagePtr,
+  isCorpusResultPtr,
+} from '../vctx/corpus-ptr.mjs';
 
 export const DSH_NAMESPACE = 'log';
 export const V4_NAMESPACE = 'v4log';
 export const TOOL_NAMESPACE = 'tool';
+export {
+  CORPUS_NAMESPACE,
+  MAX_CORPUS_PAGE,
+  formatCorpusPtr,
+  makeCorpusPtr,
+  makeCorpusPagePtr,
+  makeCorpusResultPtr,
+  parseCorpusPtr,
+  tryParseCorpusPtr,
+  isCorpusPtr,
+  isCorpusPagePtr,
+  isCorpusResultPtr,
+};
 
 // ptr 的 seq 段是 1..15 位十进制；上界与 PTR_RE 的 \d{1,15} 严丝合缝。
 export const MAX_PTR_SEQ = 999999999999999;
@@ -93,6 +119,10 @@ export function parsePtr(ptr) {
   if (typeof ptr !== 'string') {
     fail(CODES.PTR_MALFORMED, 'ptr must be a string', { ptr });
   }
+  // VCTX-100M 语料门牌：corpus:<id>#p=00001 或 corpus:<id>#result=<hex>（语料 ID 仅查注册表，绝不解释为路径）
+  if (ptr.startsWith(`${CORPUS_NAMESPACE}:`)) {
+    return parseCorpusPtr(ptr);
+  }
   const m = PTR_RE.exec(ptr);
   if (!m) {
     fail(CODES.PTR_MALFORMED, 'ptr must look like <namespace>:<sessionId>#seq=<n>', { ptr });
@@ -107,6 +137,7 @@ export function parsePtr(ptr) {
 
 export function isPtr(value) {
   if (typeof value !== 'string') return false;
+  if (value.startsWith(`${CORPUS_NAMESPACE}:`)) return isCorpusPtr(value);
   const m = PTR_RE.exec(value);
   return m !== null && /^(0|[1-9][0-9]*)$/.test(m[3]);
 }

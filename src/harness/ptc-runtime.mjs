@@ -20,6 +20,14 @@ import { fileURLToPath } from 'node:url';
 import * as nodeModule from 'node:module';
 import { classifyMcpCall, readonlyEnabled } from '../security/write-manifest.mjs';
 import { classifyInput, redactBody } from '../organs/guard.mjs';
+import {
+  redactCorpusText,
+  redactCorpusValue,
+  applyTieredOutputContract,
+  INLINE_MAX_TOKENS as VCTX_INLINE_MAX_TOKENS,
+  HARD_MAX_OUTPUT_BYTES as VCTX_HARD_MAX_OUTPUT_BYTES,
+  SPILL_MAX_BYTES as VCTX_SPILL_MAX_BYTES,
+} from '../vctx/corpus-pager.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.join(HERE, 'ptc-worker.cjs');
@@ -306,6 +314,10 @@ export async function runPtcScript({
   readonly = null,
   signal = null,
   onCheckpoint = null,
+  corpusPager = null,
+  corpusStrictOutput = false,
+  corpusInlineMaxTokens = VCTX_INLINE_MAX_TOKENS,
+  corpusMaxOutputBytes = VCTX_SPILL_MAX_BYTES,
 } = {}) {
   const startedAt = Date.now();
   const rawCode = String(code == null ? '' : code);
@@ -345,12 +357,18 @@ export async function runPtcScript({
   const effMaxParallel = Math.max(1, Math.min(16, Math.floor(Number(maxParallel) || DEFAULT_MAX_PARALLEL)));
   const effMaxOutputBytes = Math.max(1024, Math.min(512 * 1024, Math.floor(Number(maxOutputBytes) || DEFAULT_MAX_OUTPUT_BYTES)));
   const effSignal = signal || (ctx && ctx.signal) || null;
+  const effCorpusPager = corpusPager || (ctx && ctx.corpusPager) || null;
+  const strictRedaction = Boolean(effCorpusPager || corpusStrictOutput);
+  const vctxCorporaSnapshot = (effCorpusPager && typeof effCorpusPager.getWorkerCorporaSnapshot === 'function')
+    ? effCorpusPager.getWorkerCorporaSnapshot()
+    : [];
 
   if (effSignal && effSignal.aborted) {
+    const rawMsg = `PTC 执行前已收到中止信号：${String(effSignal.reason || 'aborted')}`;
     return {
       ok: false,
       status: 'aborted_by_signal',
-      error: `PTC 执行前已收到中止信号：${String(effSignal.reason || 'aborted')}`,
+      error: strictRedaction ? redactCorpusText(redactPtcText(rawMsg)).text : redactPtcText(rawMsg),
       result: null,
       checkpoints: [],
       logs: [],
@@ -362,10 +380,11 @@ export async function runPtcScript({
   // 1. Strip TypeScript types preserving line numbers
   const stripped = stripPtcTypeScript(rawCode);
   if (!stripped.ok) {
+    const errText = redactPtcText(stripped.error);
     return {
       ok: false,
       status: 'compile_error',
-      error: redactPtcText(stripped.error),
+      error: strictRedaction ? redactCorpusText(errText).text : errText,
       result: null,
       checkpoints: [],
       logs: [],
@@ -428,15 +447,112 @@ export async function runPtcScript({
       }
     };
 
-    const finalize = ({ ok, status, result = null, checkpoints = null, logs = [], error = null, reason = null, workerTruncated = false }) => {
+    const finalize = ({ ok, status, code = null, result = null, checkpoints = null, logs = [], error = null, reason = null, workerTruncated = false, vctxUsedCorpusId = null }) => {
       if (settled) return;
       settled = true;
       cleanup();
       const elapsedMs = Math.max(0, Date.now() - startedAt);
-      const safeResult = redactPtcValue(result);
-      const safeCheckpoints = redactPtcValue(Array.isArray(checkpoints) && checkpoints.length ? checkpoints : hostCheckpoints);
-      const safeLogs = redactPtcValue(Array.isArray(logs) ? logs : []);
-      const safeError = error ? redactPtcText(typeof error === 'string' ? error : (error.message || JSON.stringify(error))) : null;
+      let safeResult = redactPtcValue(result);
+      let safeCheckpoints = redactPtcValue(Array.isArray(checkpoints) && checkpoints.length ? checkpoints : hostCheckpoints);
+      let safeLogs = redactPtcValue(Array.isArray(logs) ? logs : []);
+      let safeError = error ? redactPtcText(typeof error === 'string' ? error : (error.message || JSON.stringify(error))) : null;
+
+      // 接入 VCTX 语料或开启 corpusStrictOutput 时，全通道（result / checkpoints / logs / error）统一叠加 VCTX 脱敏守卫（P0-4）
+      if (strictRedaction) {
+        safeResult = redactCorpusValue(safeResult);
+        safeCheckpoints = redactCorpusValue(safeCheckpoints);
+        safeLogs = redactCorpusValue(safeLogs);
+        if (safeError) safeError = redactCorpusText(safeError).text;
+      }
+
+      // 若本脚本调用了 corpus.scanLines 或显式启用 corpusStrictOutput，强制走 VCTX 三级输出契约：
+      // 先判不可突破的 64 KiB 硬熔断（P0-6），再判 500 tok 内联 vs 门牌落盘。
+      const activeVctxCorpusId = vctxUsedCorpusId
+        || (corpusStrictOutput ? (vctxCorporaSnapshot[0]?.corpusId || 'ptc_strict') : null);
+      if (ok && activeVctxCorpusId && !(effSignal && effSignal.aborted)) {
+        const clampedMaxBytes = Math.min(
+          VCTX_HARD_MAX_OUTPUT_BYTES,
+          effMaxOutputBytes,
+          Math.max(256, Number(corpusMaxOutputBytes) || VCTX_HARD_MAX_OUTPUT_BYTES)
+        );
+        const tiered = (effCorpusPager && typeof effCorpusPager.getCorpus === 'function' && effCorpusPager.getCorpus(activeVctxCorpusId))
+          ? effCorpusPager.applyOutputContract(activeVctxCorpusId, safeResult, {
+              inlineMaxTokens: corpusInlineMaxTokens,
+              maxOutputBytes: clampedMaxBytes,
+              resultDir: effCorpusPager.resultDir,
+            })
+          : applyTieredOutputContract(activeVctxCorpusId, safeResult, {
+              inlineMaxTokens: corpusInlineMaxTokens,
+              maxOutputBytes: clampedMaxBytes,
+              resultDir: effCorpusPager?.resultDir,
+            });
+        if (!tiered.ok) {
+          resolve({
+            ok: false,
+            status: tiered.tier === 'fuse_overflow' ? 'max_output_bytes' : 'error',
+            code: tiered.code,
+            vctxTier: tiered.tier,
+            error: tiered.error,
+            result: null,
+            checkpoints: safeCheckpoints,
+            logs: safeLogs,
+            stats: {
+              toolCalls: toolCallsCount,
+              elapsedMs,
+              computeMs: Math.round(lastComputeMs),
+              outputBytes: tiered.bytes,
+              truncated: false,
+              savedTokensEstimate: 0,
+            },
+            _ptcChildren: ptcChildren,
+          });
+          return;
+        }
+        if (tiered.tier === 'spill_ptr') {
+          resolve({
+            ok: true,
+            status: 'ok',
+            vctxTier: 'spill_ptr',
+            vctxPtr: tiered.ptr,
+            result: {
+              ptr: tiered.ptr,
+              preview: tiered.preview,
+              bytes: tiered.bytes,
+              tokens: tiered.tokens,
+            },
+            checkpoints: safeCheckpoints,
+            logs: safeLogs,
+            stats: {
+              toolCalls: toolCallsCount,
+              elapsedMs,
+              computeMs: Math.round(lastComputeMs),
+              outputBytes: tiered.bytes,
+              truncated: false,
+              savedTokensEstimate: Math.max(0, Math.round((totalRawSubBytes - tiered.bytes) / 3.5)),
+            },
+            _ptcChildren: ptcChildren,
+          });
+          return;
+        }
+        resolve({
+          ok: true,
+          status: String(status || 'ok'),
+          vctxTier: 'inline',
+          result: tiered.result,
+          checkpoints: safeCheckpoints,
+          logs: safeLogs,
+          stats: {
+            toolCalls: toolCallsCount,
+            elapsedMs,
+            computeMs: Math.round(lastComputeMs),
+            outputBytes: tiered.bytes,
+            truncated: Boolean(workerTruncated),
+            savedTokensEstimate: Math.max(0, Math.round((totalRawSubBytes - tiered.bytes) / 3.5)),
+          },
+          _ptcChildren: ptcChildren,
+        });
+        return;
+      }
 
       const budgeted = enforceOutputBudget({
         result: safeResult,
@@ -451,6 +567,7 @@ export async function runPtcScript({
       resolve({
         ok: Boolean(ok),
         status: String(status || (ok ? 'ok' : 'error')),
+        ...(code ? { code: String(code) } : {}),
         ...(reason ? { reason: redactPtcText(reason) } : {}),
         ...(safeError ? { error: safeError } : {}),
         result: budgeted.result,
@@ -488,6 +605,12 @@ export async function runPtcScript({
           maxCheckpoints: DEFAULT_MAX_CHECKPOINTS,
           maxCheckpointBytes: DEFAULT_MAX_CHECKPOINT_BYTES,
           maxLogBytes: Math.min(32 * 1024, effMaxOutputBytes),
+          vctxStrictOutput: Boolean(corpusStrictOutput),
+          ...(vctxCorporaSnapshot.length > 0 ? {
+            vctxCorpora: vctxCorporaSnapshot,
+            vctxChunkBytes: effCorpusPager.chunkBytes,
+            vctxMaxLineChars: effCorpusPager.maxLineChars,
+          } : {}),
         },
       });
     } catch (spawnErr) {
@@ -548,7 +671,7 @@ export async function runPtcScript({
       if (settled || !msg || typeof msg !== 'object') return;
 
       if (msg.type === 'checkpoint') {
-        const cp = redactPtcValue(msg.checkpoint);
+        const cp = strictRedaction ? redactCorpusValue(redactPtcValue(msg.checkpoint)) : redactPtcValue(msg.checkpoint);
         hostCheckpoints.push(cp);
         if (typeof onCheckpoint === 'function') {
           try { onCheckpoint(cp); } catch {}
@@ -565,12 +688,14 @@ export async function runPtcScript({
         finalize({
           ok: msg.status === 'ok' || msg.status === 'aborted',
           status: msg.status || 'ok',
+          code: msg.error && msg.error.code ? String(msg.error.code) : null,
           result: msg.result,
           checkpoints: msg.checkpoints,
           logs: msg.logs,
           error: msg.error || null,
           reason: msg.reason || null,
           workerTruncated: Boolean(msg.logsTruncated || msg.checkpointsTruncated),
+          vctxUsedCorpusId: msg.vctxUsedCorpusId || null,
         });
         if (w) {
           try { w.terminate().catch(() => {}); } catch {}
