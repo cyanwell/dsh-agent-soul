@@ -1350,6 +1350,7 @@
           <option value="chamfer">切角工业 (chamfer)</option>
           <option value="paper">宣纸手作 (paper)</option>
           <option value="bookmark">藏书票签 (bookmark)</option>
+          <option value="solid">纯色素面 (solid)</option>
         </select>
         <input type="search" class="as-input tc-search" id="tcSearch" placeholder="搜索名称、编号、标签、角色…" autocomplete="off">
       </div>
@@ -1443,7 +1444,7 @@
             <span>4 · 玻璃磨砂模糊度 (Glass Blur)</span>
             <span class="tc-remix-val" id="valBlur">16px</span>
           </div>
-          <input type="range" class="tc-range" id="rngBlur" min="0" max="28" step="1" value="16">
+          <input type="range" class="tc-range" id="rngBlur" min="0" max="48" step="1" value="16">
         </div>
 
         <div class="tc-remix-sec">
@@ -1459,7 +1460,7 @@
             <span>附加 · 字号缩放比例 (Typography Scale)</span>
             <span class="tc-remix-val" id="valFontScale">100%</span>
           </div>
-          <input type="range" class="tc-range" id="rngFontScale" min="88" max="116" step="2" value="100">
+          <input type="range" class="tc-range" id="rngFontScale" min="85" max="135" step="1" value="100">
         </div>
 
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:4px">
@@ -1496,6 +1497,9 @@
         </div>
       </div>
     </div>
+
+    <!-- Wave 9 Theme Creation Studio (.soultheme v1.1) 完整四槽位创作与三红线工作台 -->
+    <div id="themeStudioV11Mount" style="margin-top:18px" aria-label="Wave 9 Theme Creation Studio v1.1"></div>
   </section>
 
   <!-- ═══ Tab 4: 导入导出与 PR 投稿 ═══ -->
@@ -1604,6 +1608,7 @@
 import { initShell, toast, themeEngine } from '/shared/shell.js';
 import { classifyThemeGroup, P3R_NEGATIVE_SPACE_BG_MAP, isNegativeSpacePortraitBackdrop } from '/shared/theme-engine.js';
 import { apiGet, apiPost, escapeHtml, copyText, formatBytes } from '/shared/api.js';
+import { mountThemeStudio, parseJsonRejectDuplicateKeys } from '/shared/theme-studio.js';
 
 initShell({
   active: 'themes',
@@ -1620,6 +1625,7 @@ const SURFACE_META = {
   chamfer:        { label: '切角工业', short: '切角' },
   paper:          { label: '宣纸手作', short: '宣纸' },
   bookmark:       { label: '藏书票签', short: '书签' },
+  solid:          { label: '纯色素面', short: '纯色' },
 };
 
 const MOTION_META = {
@@ -1683,7 +1689,10 @@ function switchMainTab(tab, updateHash = true) {
     history.replaceState(null, '', `#${next}`);
   }
   if (next === 'store' && !UI.storeLoaded) loadStore(false);
-  if (next === 'studio') renderStudioControls();
+  if (next === 'studio') {
+    renderStudioControls();
+    ensureStudioV11Mounted();
+  }
   if (next === 'iopr') {
     populateIoPrSelects();
     loadGhStatus();
@@ -1899,8 +1908,9 @@ function buildMiniStageHtml(t, isAct, isPrev, overrideAccent = null, overrideCra
   );
   const bgPosInline = bd.position ? `;object-position:${escapeHtml(String(bd.position))}` : '';
 
+  const isAuditBlocked = t.auditOk === false;
   return `
-    <div class="tc-mini-stage" data-card-preview="${escapeHtml(t.id)}" style="background:${escapeHtml(ambientBg)}" title="点击立即全站试穿「${escapeHtml((t.meta && t.meta.name) || t.id)}」">
+    <div class="tc-mini-stage" ${isAuditBlocked ? 'data-audit-blocked="1"' : `data-card-preview="${escapeHtml(t.id)}"`} style="background:${escapeHtml(ambientBg)}" title="${isAuditBlocked ? '该主题未通过三红线审核门禁，已禁止试穿' : `点击立即全站试穿「${escapeHtml((t.meta && t.meta.name) || t.id)}」`}">
       ${assetUrl ? `<div class="tc-mini-bg"><img class="tc-mini-bg-img${isPortraitWallpaper ? ' is-portrait' : ''}" src="${escapeHtml(assetUrl)}" alt="" loading="lazy" decoding="async" style="opacity:${isLight ? 0.14 : 0.42}${bgPosInline}"></div>` : ''}
       <div class="tc-mini-scrim" style="background:${isLight ? 'linear-gradient(180deg, rgba(255,253,248,0.12), rgba(250,247,240,0.45))' : 'linear-gradient(180deg, rgba(6,9,18,0.20), rgba(6,9,18,0.58))'}"></div>
 
@@ -2171,8 +2181,9 @@ function renderGrid() {
   }
 
   grid.innerHTML = list.map((t) => {
-    const isSavedActive = t.id === savedId;
-    const isPreviewingThis = act.previewing && t.id === act.activeThemeId;
+    const isAuditBlocked = t.auditOk === false;
+    const isSavedActive = !isAuditBlocked && t.id === savedId;
+    const isPreviewingThis = !isAuditBlocked && act.previewing && t.id === act.activeThemeId;
     const pa = (t.palette && t.palette.accent) || {};
     const ps = (t.palette && t.palette.surface) || {};
     const psem = (t.palette && t.palette.semantic) || {};
@@ -2186,14 +2197,16 @@ function renderGrid() {
     const tags = (Array.isArray(t.meta && t.meta.tags) ? t.meta.tags : []).slice(0, 3);
     const isLight = (t.meta && t.meta.colorScheme) === 'light';
     const grp = classifyThemeGroup(t);
-    const grpBadge = grp === 'p3r-character'
-      ? '<span class="as-pill violet" style="font-size:11px;padding:1px 6px">P3R 角色</span>'
-      : grp === 'community'
-        ? '<span class="as-pill info" style="font-size:11px;padding:1px 6px">社区导入</span>'
-        : '';
+    const grpBadge = isAuditBlocked
+      ? '<span class="as-pill bad" style="font-size:11px;padding:1px 6px">审核未通过 · 已禁用</span>'
+      : grp === 'p3r-character'
+        ? '<span class="as-pill violet" style="font-size:11px;padding:1px 6px">P3R 角色</span>'
+        : grp === 'community'
+          ? '<span class="as-pill info" style="font-size:11px;padding:1px 6px">社区导入</span>'
+          : '';
 
     return `
-      <article class="as-card tc-card${isSavedActive ? ' is-active' : ''}${isPreviewingThis ? ' is-previewing' : ''}" data-theme-card="${escapeHtml(t.id)}">
+      <article class="as-card tc-card${isSavedActive ? ' is-active' : ''}${isPreviewingThis ? ' is-previewing' : ''}" data-theme-card="${escapeHtml(t.id)}"${isAuditBlocked ? ' data-audit-blocked="1"' : ''}>
         ${buildMiniStageHtml(t, isSavedActive, isPreviewingThis)}
         <div class="tc-card-body">
           <div class="tc-card-head">
@@ -2213,15 +2226,15 @@ function renderGrid() {
             </div>
           </div>
           <div class="tc-card-actions">
-            <button type="button" class="as-btn as-btn-sm ${isPreviewingThis ? 'as-btn-ghost' : ''}" data-act="preview" data-id="${escapeHtml(t.id)}">
-              ${isPreviewingThis ? '退出试穿' : '实时试穿'}
+            <button type="button" class="as-btn as-btn-sm ${isPreviewingThis ? 'as-btn-ghost' : ''}" data-act="preview" data-id="${escapeHtml(t.id)}" ${isAuditBlocked ? 'disabled title="审核未通过，禁止试穿"' : ''}>
+              ${isAuditBlocked ? '已禁用' : (isPreviewingThis ? '退出试穿' : '实时试穿')}
             </button>
-            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-act="apply" data-id="${escapeHtml(t.id)}" ${isSavedActive && !act.previewing ? 'disabled' : ''}>
-              ${isSavedActive && !act.previewing ? '已生效' : '立即应用'}
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-act="apply" data-id="${escapeHtml(t.id)}" ${(isAuditBlocked || (isSavedActive && !act.previewing)) ? 'disabled' : ''}>
+              ${isAuditBlocked ? '禁止应用' : (isSavedActive && !act.previewing ? '已生效' : '立即应用')}
             </button>
             <span class="spacer"></span>
-            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="remix" data-id="${escapeHtml(t.id)}" title="进入五维调色工坊">调色</button>
-            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="export" data-id="${escapeHtml(t.id)}" title="导出 .soultheme">导出</button>
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="remix" data-id="${escapeHtml(t.id)}" title="${isAuditBlocked ? '审核未通过，禁止调色' : '进入五维调色工坊'}" ${isAuditBlocked ? 'disabled' : ''}>调色</button>
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="export" data-id="${escapeHtml(t.id)}" title="${isAuditBlocked ? '审核未通过，禁止导出' : '导出 .soultheme'}" ${isAuditBlocked ? 'disabled' : ''}>导出</button>
             ${!t.builtin ? `<button type="button" class="as-btn as-btn-sm as-btn-danger" data-act="delete" data-id="${escapeHtml(t.id)}" title="删除自定义主题">删</button>` : ''}
           </div>
         </div>
@@ -2412,6 +2425,15 @@ function buildCustomManifestFromRemix(name, subtitle) {
   const base = themeEngine.findTheme(UI.remixBaseId || themeEngine.getActive().activeThemeId);
   const ov = UI.remixDraft;
   const clone = JSON.parse(JSON.stringify(base));
+  // 清理服务端只读派生运行时字段（避免 assets.resolvedBackdropUrl 等触发 Core 导入键名校验失败）
+  delete clone.assets;
+  delete clone.wcag;
+  delete clone.source;
+  delete clone.installedAt;
+  delete clone.updatedAt;
+  delete clone.digest;
+  delete clone.manifestDigest;
+  delete clone.assetDigest;
   const slug = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -2442,14 +2464,37 @@ function buildCustomManifestFromRemix(name, subtitle) {
     clone.backdrop.stageOpacity = Math.round(ov.wallpaperOpacity * 0.56 * 100) / 100;
   }
   if (ov.glassBlurPx !== undefined) clone.surface.glassBlurPx = ov.glassBlurPx;
-  if (ov.motionMode) clone.motion.defaultMode = ov.motionMode;
+  const rawMotionMode = ov.motionMode || (clone.motion && clone.motion.defaultMode) || 'full';
+  const coreMotionMode =
+    rawMotionMode === 'reduced'
+      ? 'reduced'
+      : (rawMotionMode === 'off' || rawMotionMode === 'zen' ? 'off' : 'full');
+  clone.motion = { ...(clone.motion || {}), defaultMode: coreMotionMode };
   if (ov.fontScale !== undefined) clone.typography.scale = ov.fontScale;
   return clone;
 }
 
+let studioV11Handle = null;
+
+function ensureStudioV11Mounted() {
+  const host = $('themeStudioV11Mount');
+  if (!host || studioV11Handle) return;
+  const act = themeEngine.getActive();
+  studioV11Handle = mountThemeStudio(host, {
+    baseTheme: act && act.theme ? act.theme : null,
+    apiPost,
+    onToast: (msg, kind) => toast(msg, kind || 'info', 2600),
+    onThemeImported: async () => {
+      await themeEngine.refresh();
+      renderAll();
+      populateIoPrSelects();
+    },
+  });
+}
+
 // ── Tab 4: 导入导出与 PR 投稿逻辑 ─────────────────────────────────────────────
 function populateIoPrSelects() {
-  const all = themeEngine.list();
+  const all = themeEngine.list().filter((t) => t.auditOk !== false);
   const actId = themeEngine.getActive().activeThemeId;
   const expSel = $('exportSelectTheme');
   if (expSel) {
@@ -2472,12 +2517,14 @@ function inspectImportText(rawText) {
     return;
   }
   try {
-    const parsed = JSON.parse(txt);
+    // P1-05: Reject duplicate JSON keys at first parse boundary before uploading to Core
+    const parsed = parseJsonRejectDuplicateKeys(txt);
     const manifest = parsed && parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : parsed;
     if (!manifest || typeof manifest !== 'object' || !manifest.id || !(manifest.meta && manifest.meta.name || manifest.name)) {
       throw new Error('缺少必需字段 id 或 name');
     }
-    UI.parsedImportBundle = parsed && parsed.manifest ? parsed : { manifest };
+    // P1-24: Keep top-level protocol object intact (do NOT wrap direct v1/v1.1 manifests in `{ manifest }`)
+    UI.parsedImportBundle = parsed;
     const wcag = themeEngine.getWcag(manifest);
     const assetCount = parsed && parsed.assets && typeof parsed.assets === 'object' ? Object.keys(parsed.assets).length : 0;
     const dispName = (manifest.meta && manifest.meta.name) || manifest.name;
@@ -2748,37 +2795,57 @@ $('tcGrid').addEventListener('click', async (e) => {
   if (btn) {
     const act = btn.dataset.act;
     const id = btn.dataset.id;
+    const rawEntry = themeEngine.list().find((t) => t.id === id);
     const target = themeEngine.findTheme(id);
+    if (act !== 'delete' && rawEntry && rawEntry.auditOk === false) {
+      toast('该主题未通过三红线审核门禁，已禁止试穿、应用、调色与导出', 'bad', 3200);
+      return;
+    }
     if (act === 'preview') {
       const cur = themeEngine.getActive();
       if (cur.previewing && cur.activeThemeId === id) {
         themeEngine.cancelPreview();
         toast('已还原为生效主题', 'info', 1800);
       } else {
-        themeEngine.previewTheme(id, {});
-        toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 可还原`, 'info', 2400);
+        const pr = themeEngine.previewTheme(id, {});
+        if (pr && pr.ok === false) toast(pr.error || '禁止试穿该主题', 'bad', 2800);
+        else toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 可还原`, 'info', 2400);
       }
     } else if (act === 'apply') {
       const cur = themeEngine.getActive();
       const ov = cur.previewing && cur.activeThemeId === id ? cur.overrides : {};
       const res = await themeEngine.applyTheme(id, ov, { persist: true });
-      toast(
-        res.persisted
-          ? `已应用并双端同步主题「${(target.meta && target.meta.name) || id}」`
-          : `已在本地应用「${(target.meta && target.meta.name) || id}」`,
-        res.persisted ? 'ok' : 'warn',
-        2600
-      );
+      if (res && res.conflict) {
+        toast(res.remoteError || '主题版本冲突（409），正在同步最新状态…', 'warn', 3200);
+        await themeEngine.refresh();
+        renderAll();
+      } else if (!res || res.ok === false) {
+        toast((res && res.remoteError) || '该主题未通过审核门禁，已拒绝应用', 'bad', 3400);
+        renderAll();
+      } else {
+        toast(
+          res.persisted
+            ? `已应用并双端同步主题「${(target.meta && target.meta.name) || id}」`
+            : `已在本地应用「${(target.meta && target.meta.name) || id}」`,
+          res.persisted ? 'ok' : 'warn',
+          2600
+        );
+      }
     } else if (act === 'remix') {
       UI.remixBaseId = id;
       UI.remixDraft = id === themeEngine.getActive().activeThemeId ? { ...themeEngine.getActive().overrides } : {};
-      themeEngine.previewTheme(id, UI.remixDraft);
+      const pr = themeEngine.previewTheme(id, UI.remixDraft);
+      if (pr && pr.ok === false) {
+        toast(pr.error || '该主题未通过审核门禁，禁止进入调色', 'bad', 3000);
+        return;
+      }
       switchMainTab('studio', true);
     } else if (act === 'export') {
       const res = await themeEngine.exportTheme(id, true, '.soultheme');
-      toast(`已导出主题包 ${res.filename}`, 'ok', 2200);
+      if (res && res.ok) toast(`已导出主题包 ${res.filename}`, 'ok', 2200);
+      else toast((res && res.error) || '导出 .soultheme 主题包失败', 'bad', 3400);
     } else if (act === 'delete') {
-      if (!window.confirm(`确定删除自定义主题「${(target.meta && target.meta.name) || id}」吗？此操作不可撤销。`)) return;
+      if (!window.confirm(`确定删除自定义主题「${(rawEntry && rawEntry.meta && rawEntry.meta.name) || (target.meta && target.meta.name) || id}」吗？此操作不可撤销。`)) return;
       const res = await themeEngine.deleteTheme(id);
       if (res.ok) { toast('已删除自定义主题', 'ok', 2200); renderAll(); }
       else toast(res.error || '删除失败', 'bad', 3000);
@@ -2788,9 +2855,15 @@ $('tcGrid').addEventListener('click', async (e) => {
   const stage = e.target.closest('[data-card-preview]');
   if (stage) {
     const id = stage.dataset.cardPreview;
+    const rawEntry = themeEngine.list().find((t) => t.id === id);
+    if (rawEntry && rawEntry.auditOk === false) {
+      toast('该主题未通过三红线审核门禁，已禁止试穿', 'bad', 3000);
+      return;
+    }
     const target = themeEngine.findTheme(id);
-    themeEngine.previewTheme(id, {});
-    toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 还原`, 'info', 2200);
+    const pr = themeEngine.previewTheme(id, {});
+    if (pr && pr.ok === false) toast(pr.error || '禁止试穿该主题', 'bad', 2800);
+    else toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 还原`, 'info', 2200);
   }
 });
 
@@ -2892,7 +2965,8 @@ $('btnSaveAsCustom').addEventListener('click', async () => {
     return;
   }
   const manifest = buildCustomManifestFromRemix(name, $('inpCustomSub').value);
-  const res = await themeEngine.importBundle({ manifest });
+  // P1-24: Submit direct schema-bearing manifest without legacy `{ manifest }` wrapper
+  const res = await themeEngine.importBundle(manifest);
   if (res.ok || res.offlineLoaded) {
     $('inpCustomName').value = '';
     $('inpCustomSub').value = '';
@@ -2943,12 +3017,14 @@ $('btnConfirmImport').addEventListener('click', async () => {
 $('btnExportSoultheme').addEventListener('click', async () => {
   const id = $('exportSelectTheme').value || themeEngine.getActive().activeThemeId;
   const res = await themeEngine.exportTheme(id, $('chkExportInlineAssets').checked, '.soultheme');
-  toast(`已下载 ${res.filename}`, 'ok', 2200);
+  if (res && res.ok) toast(`已下载 ${res.filename}`, 'ok', 2200);
+  else toast((res && res.error) || '导出 .soultheme 主题包失败', 'bad', 3400);
 });
 $('btnExportJson').addEventListener('click', async () => {
   const id = $('exportSelectTheme').value || themeEngine.getActive().activeThemeId;
   const res = await themeEngine.exportTheme(id, $('chkExportInlineAssets').checked, '.agentsoul-theme.json');
-  toast(`已下载 ${res.filename}`, 'ok', 2200);
+  if (res && res.ok) toast(`已下载 ${res.filename}`, 'ok', 2200);
+  else toast((res && res.error) || '导出主题 JSON 失败', 'bad', 3400);
 });
 
 $('btnPrDryRun').addEventListener('click', () => submitThemePr(true));

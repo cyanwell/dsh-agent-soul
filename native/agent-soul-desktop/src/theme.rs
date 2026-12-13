@@ -102,7 +102,23 @@ pub fn scaled_px(base_px: f32) -> f32 {
 pub fn font_id(ctx: &egui::Context, role: FontRole) -> FontId {
     let tp = active_palette();
     match role {
-        FontRole::Display => FontId::new(scaled_px(type_scale::HERO), bold_family_for(ctx)),
+        FontRole::Display => {
+            let ready = ctx.data(|d| {
+                d.get_temp::<bool>(egui::Id::new(FONT_FAMILIES_READY_KEY))
+                    .unwrap_or(false)
+            });
+            let fam = if ready {
+                let disp = crate::theme_runtime_v11::display_font_family(ctx);
+                if matches!(disp, FontFamily::Proportional) {
+                    bold_family_for(ctx)
+                } else {
+                    disp
+                }
+            } else {
+                bold_family_for(ctx)
+            };
+            FontId::new(scaled_px(type_scale::HERO), fam)
+        }
         FontRole::Title => FontId::new(
             scaled_px(type_scale::TITLE),
             if tp.is_light {
@@ -1676,6 +1692,10 @@ impl ThemePalette {
 
 static ACTIVE_THEME_OVERRIDES: OnceLock<RwLock<ThemeOverrides>> = OnceLock::new();
 static ACTIVE_RENDER_PALETTE: OnceLock<RwLock<Option<ThemePalette>>> = OnceLock::new();
+static ACTIVE_CUSTOM_THEME_PALETTE: OnceLock<RwLock<Option<ThemePalette>>> = OnceLock::new();
+static ACTIVE_CUSTOM_THEME_ID: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static ACTIVE_THEME_ICON_SVGS: OnceLock<RwLock<std::collections::HashMap<crate::ui_kit::IconKind, String>>> =
+    OnceLock::new();
 
 fn overrides_lock() -> &'static RwLock<ThemeOverrides> {
     ACTIVE_THEME_OVERRIDES.get_or_init(|| RwLock::new(ThemeOverrides::default()))
@@ -1683,6 +1703,57 @@ fn overrides_lock() -> &'static RwLock<ThemeOverrides> {
 
 fn render_palette_lock() -> &'static RwLock<Option<ThemePalette>> {
     ACTIVE_RENDER_PALETTE.get_or_init(|| RwLock::new(None))
+}
+
+fn custom_theme_palette_lock() -> &'static RwLock<Option<ThemePalette>> {
+    ACTIVE_CUSTOM_THEME_PALETTE.get_or_init(|| RwLock::new(None))
+}
+
+fn custom_theme_id_lock() -> &'static RwLock<Option<String>> {
+    ACTIVE_CUSTOM_THEME_ID.get_or_init(|| RwLock::new(None))
+}
+
+fn theme_icon_svgs_lock(
+) -> &'static RwLock<std::collections::HashMap<crate::ui_kit::IconKind, String>> {
+    ACTIVE_THEME_ICON_SVGS.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Wave 9 P1-21：更新当前激活主题经 `resolve_icon_svg_from_dir` 校验通过的合法 SVG 图标缓存。
+pub fn set_active_theme_icon_svgs(
+    svgs: std::collections::HashMap<crate::ui_kit::IconKind, String>,
+) {
+    if let Ok(mut g) = theme_icon_svgs_lock().write() {
+        *g = svgs;
+    }
+}
+
+/// Wave 9 P1-21：查询当前主题是否为指定 `IconKind` 提供了校验通过的自定义 SVG；无则返回 `None` 回退原生 `paint_icon`。
+#[allow(dead_code)]
+pub fn active_theme_icon_svg(kind: crate::ui_kit::IconKind) -> Option<String> {
+    theme_icon_svgs_lock()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&kind).cloned())
+}
+
+/// 写入或清除当前激活的动态社区主题（`ThemeKey::Custom`）运行时色板；
+/// 传入 `(None, None)` 后完全还原为内置 11 主题渲染管线。
+pub fn set_custom_theme_runtime(id: Option<String>, palette: Option<ThemePalette>) {
+    if let Ok(mut g) = custom_theme_id_lock().write() {
+        *g = id;
+    }
+    if let Ok(mut g) = custom_theme_palette_lock().write() {
+        *g = palette;
+    }
+}
+
+/// 若当前生效的是非内置社区动态主题，返回其 slug（如 `"sunset-custom"`）；内置主题返回 `None`。
+#[allow(dead_code)]
+pub fn active_custom_theme_id() -> Option<String> {
+    custom_theme_id_lock()
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
 }
 
 #[inline]
@@ -2645,7 +2716,121 @@ pub fn active_palette() -> ThemePalette {
             return blended;
         }
     }
+    if is_low_power_lite_mode() {
+        return minimal_white_lite_palette();
+    }
+    if let Ok(g) = custom_theme_palette_lock().read() {
+        if let Some(custom_pal) = *g {
+            return custom_pal;
+        }
+    }
     effective_palette_for(active_theme(), &active_theme_overrides())
+}
+
+/// 基于 `theme_runtime_v11::ResolvedRuntimeTheme` 计算最终生效色板：
+/// - `ThemeKey::Builtin(id)` 100% 沿用既有 `effective_palette_for`，确保内置 11 主题零回归；
+/// - `ThemeKey::Custom(_)` 完整保留 `.soultheme` v1.1 的语义调色板与 `surface` 几何参数，不再强制回落默认内置配色。
+pub fn effective_palette_for_runtime_theme(
+    resolved: &crate::theme_runtime_v11::ResolvedRuntimeTheme,
+    overrides: &ThemeOverrides,
+) -> ThemePalette {
+    if is_low_power_lite_mode() {
+        return minimal_white_lite_palette();
+    }
+    match resolved.key {
+        crate::theme_runtime_v11::ThemeKey::Builtin(id) => effective_palette_for(id, overrides),
+        crate::theme_runtime_v11::ThemeKey::Custom(_) => {
+            let mut p = resolved.palette;
+            if let Some(surface) = overrides.surface_style {
+                match surface {
+                    SurfaceStyleOverride::Glass => {
+                        p.use_chamfer = false;
+                        p.chamfer_px = 0.0;
+                        p.chamfer_corners = [0.0; 4];
+                        p.card_radius = resolved.surface.radius_px.clamp(8.0, 24.0);
+                        p.glass_refraction = 0.44;
+                    }
+                    SurfaceStyleOverride::LiquidGlass => {
+                        p.use_chamfer = false;
+                        p.chamfer_px = 0.0;
+                        p.chamfer_corners = [0.0; 4];
+                        p.card_radius = resolved.surface.radius_px.max(18.0).min(28.0);
+                        p.glass_refraction = 0.58;
+                        p.floating_island_chrome = true;
+                    }
+                    SurfaceStyleOverride::Paper => {
+                        p.use_chamfer = false;
+                        p.chamfer_px = 0.0;
+                        p.chamfer_corners = [0.0; 4];
+                        p.card_radius = 6.0;
+                        p.border_width = 0.65;
+                        p.glass_refraction = 0.06;
+                    }
+                    SurfaceStyleOverride::Chamfer => {
+                        p.use_chamfer = true;
+                        p.chamfer_px = resolved.surface.chamfer_px.max(6.0);
+                        if p.chamfer_corners.iter().all(|&c| c <= 0.0) {
+                            p.chamfer_corners = [3.0, 10.0, 3.0, 10.0];
+                        }
+                        p.card_radius = 0.0;
+                    }
+                    SurfaceStyleOverride::Bookmark => {
+                        p.use_chamfer = false;
+                        p.card_radius = 12.0;
+                        p.glass_refraction = 0.08;
+                    }
+                    SurfaceStyleOverride::DoubleRim => {
+                        p.use_chamfer = false;
+                        p.double_border_inset = resolved.surface.double_rim_inset_px.max(3.0);
+                        if p.decor_double_rim.a() == 0 {
+                            p.decor_double_rim = palette::with_alpha(p.accent_primary, 140);
+                        }
+                    }
+                    SurfaceStyleOverride::Solid => {
+                        p.use_chamfer = false;
+                        p.glass_refraction = 0.0;
+                        p.noise_amount = 0.0;
+                        p.floating_island_chrome = false;
+                        p.bg_glass = p.surface_1;
+                        p.bg_glass_strong = p.surface_2;
+                    }
+                }
+            }
+            if let Some(blur_px) = overrides.glass_blur_px {
+                let clamped = blur_px.min(48) as f32;
+                p.glass_refraction = if clamped <= 0.5 {
+                    0.0
+                } else {
+                    (clamped / 48.0 * 0.65).clamp(0.0, 0.65)
+                };
+            }
+            p
+        }
+    }
+}
+
+/// 竖图负空间构图薄桥接：调用 `theme_runtime_v11::compute_scene_slot_rect_for_spec` /
+/// `compute_scene_slot_rect` 保护角色头部不被宽屏裁切，并完整尊重 `anchor` 与 `negativeSpaceFill`。
+#[allow(dead_code)]
+pub fn compute_portrait_scene_framing(
+    viewport: egui::Rect,
+    image_size: [u32; 2],
+    slot: Option<&crate::theme_runtime_v11::SceneSlotSpec>,
+    fallback_fill: Color32,
+) -> crate::theme_runtime_v11::SceneFramingResult {
+    if let Some(spec) = slot {
+        return crate::theme_runtime_v11::compute_scene_slot_rect_for_spec(
+            viewport, image_size, spec,
+        );
+    }
+    crate::theme_runtime_v11::compute_scene_slot_rect(
+        viewport,
+        image_size,
+        crate::theme_runtime_v11::NormalizedPoint::default(),
+        crate::theme_runtime_v11::SceneFitMode::SafeCover,
+        None,
+        fallback_fill,
+    )
 }
 
 #[allow(dead_code)]
@@ -3089,18 +3274,7 @@ pub fn serif_family_for(ctx: &egui::Context) -> FontFamily {
     FontFamily::Proportional
 }
 
-pub fn apply_theme_with_overrides(
-    ctx: &egui::Context,
-    theme: ThemeId,
-    overrides: &ThemeOverrides,
-) {
-    ensure_custom_font_families(ctx);
-    let clean = overrides.clone().sanitized();
-    set_active_theme(theme);
-    set_active_theme_overrides(clean.clone());
-    let tp = effective_palette_for(theme, &clean);
-    let scale = clean.font_scale.clamp(0.85, 1.35);
-
+fn build_style_for_palette_and_scale(tp: ThemePalette, scale: f32) -> Style {
     let mut style = Style::default();
     style.visuals = build_visuals_for_palette(tp);
 
@@ -3133,8 +3307,64 @@ pub fn apply_theme_with_overrides(
     style.spacing.scroll.bar_outer_margin = 2.0;
     style.spacing.scroll.handle_min_length = 28.0;
     style.spacing.scroll.floating = true;
+    style
+}
 
-    ctx.set_style(style);
+pub fn apply_theme_with_overrides(
+    ctx: &egui::Context,
+    theme: ThemeId,
+    overrides: &ThemeOverrides,
+) {
+    ensure_custom_font_families(ctx);
+    set_custom_theme_runtime(None, None);
+    let clean = overrides.clone().sanitized();
+    set_active_theme(theme);
+    set_active_theme_overrides(clean.clone());
+    let tp = effective_palette_for(theme, &clean);
+    let scale = clean.font_scale.clamp(0.85, 1.35);
+    ctx.set_style(build_style_for_palette_and_scale(tp, scale));
+}
+
+/// 将 `theme_runtime_v11::ResolvedRuntimeTheme`（含社区自定义 `.soultheme` v1.1 与内置主题）
+/// 统一应用到 `egui::Context` 与全局主题色板槽，收敛旧双回退路径。
+pub fn apply_resolved_runtime_theme(
+    ctx: &egui::Context,
+    resolved: &crate::theme_runtime_v11::ResolvedRuntimeTheme,
+    overrides: &ThemeOverrides,
+) {
+    match &resolved.key {
+        crate::theme_runtime_v11::ThemeKey::Builtin(id) => {
+            apply_theme_with_overrides(ctx, *id, overrides);
+        }
+        crate::theme_runtime_v11::ThemeKey::Custom(slug) => {
+            ensure_custom_font_families(ctx);
+            let mut clean = overrides.clone().sanitized();
+            let user_scale_override =
+                ((clean.font_scale - 1.0).abs() > 1e-4).then_some(clean.font_scale);
+            let eff_scale = crate::theme_runtime_v11::clamp_font_scale(
+                user_scale_override.unwrap_or(resolved.typography.scale),
+            );
+            clean.font_scale = eff_scale;
+            if clean.motion_mode == MotionMode::Full && resolved.motion != MotionMode::Full {
+                clean.motion_mode = resolved.motion;
+            }
+            set_active_theme(resolved.base_theme);
+            set_active_theme_overrides(clean.clone());
+            let tp = effective_palette_for_runtime_theme(resolved, &clean);
+            set_custom_theme_runtime(Some(slug.clone()), Some(tp));
+            ctx.set_style(build_style_for_palette_and_scale(tp, eff_scale));
+        }
+    }
+}
+
+/// 将 `DynamicThemeRuntime` 当前激活快照（预览态优先，否则已提交态）应用到桌面上下文。
+#[allow(dead_code)]
+pub fn apply_dynamic_theme_runtime(
+    ctx: &egui::Context,
+    runtime: &crate::theme_runtime_v11::DynamicThemeRuntime,
+    overrides: &ThemeOverrides,
+) {
+    apply_resolved_runtime_theme(ctx, runtime.active(), overrides);
 }
 
 pub fn apply_theme_for(ctx: &egui::Context, theme: ThemeId) {
@@ -3264,6 +3494,7 @@ pub fn build_cjk_font_definitions() -> (FontDefinitions, FontLoadReport) {
     (fonts, report)
 }
 
+#[allow(dead_code)]
 pub fn install_cjk_fonts(ctx: &egui::Context) -> FontLoadReport {
     let (fonts, report) = build_cjk_font_definitions();
     ctx.set_fonts(fonts);
@@ -3740,5 +3971,64 @@ mod tests {
             assert_eq!(eff.surface_0, Color32::from_rgb(0xFF, 0xFF, 0xFF));
             assert_eq!(eff.glass_refraction, 0.0);
         });
+    }
+
+    #[test]
+    fn custom_v11_runtime_theme_preserves_tokens_and_reverts_cleanly_to_builtin() {
+        let _guard = TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_theme = active_theme();
+        let prev_ov = active_theme_overrides();
+        let ctx = egui::Context::default();
+
+        let snap = crate::theme_runtime_v11::ThemeSnapshot {
+            revision: 7,
+            digest: "sha256:custom-violet-v11".to_string(),
+            active_theme_id: "aurora-violet-community".to_string(),
+            manifest: serde_json::json!({
+                "name": "极光紫域",
+                "colorScheme": "dark",
+                "tokens": {
+                    "surface": { "canvas": "#140B24", "card": "#1F1236" },
+                    "text": { "primary": "#F4EEFF" },
+                    "accent": { "primary": "#D966FF" }
+                },
+                "surface": { "style": "chamfer", "chamferPx": 10.0, "radiusPx": 0.0 },
+                "typography": { "scale": 1.15 }
+            }),
+            overrides: None,
+        };
+        let mut rt = crate::theme_runtime_v11::DynamicThemeRuntime::default();
+        let resolved = rt.apply_snapshot(&snap).expect("custom v1.1 snapshot");
+        apply_dynamic_theme_runtime(&ctx, &rt, &ThemeOverrides::default());
+
+        assert_eq!(
+            active_custom_theme_id().as_deref(),
+            Some("aurora-violet-community")
+        );
+        let custom_pal = active_palette();
+        assert_eq!(custom_pal.surface_0, Color32::from_rgb(0x14, 0x0B, 0x24));
+        assert_eq!(custom_pal.accent_primary, Color32::from_rgb(0xD9, 0x66, 0xFF));
+        assert!(custom_pal.use_chamfer);
+        assert!((font_scale() - 1.15).abs() < 1e-4);
+
+        // 竖图负空间构图薄桥接保护角色头部
+        let framing = compute_portrait_scene_framing(
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0)),
+            [1080, 1920],
+            resolved.scenes.get(&crate::theme_runtime_v11::SceneSlotKind::Home),
+            custom_pal.surface_0,
+        );
+        assert!(framing.head_protected);
+        assert!(framing.has_negative_space);
+
+        // 切回内置主题后必须 100% 清除自定义覆盖并恢复内置配色
+        apply_theme_with_overrides(&ctx, prev_theme, &prev_ov);
+        assert!(active_custom_theme_id().is_none());
+        assert_eq!(
+            active_palette().surface_0,
+            effective_palette_for(prev_theme, &prev_ov).surface_0
+        );
     }
 }

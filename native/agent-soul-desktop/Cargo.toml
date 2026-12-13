@@ -9,9 +9,11 @@ name = "AgentSoulNative"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 bytes = "1.12.2"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.31.1"
+ttf-parser = "0.25"
 http = "1.5.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "http1"] }

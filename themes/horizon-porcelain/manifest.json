@@ -56,7 +56,7 @@
     },
     "border": {
       "subtle": "rgba(20, 62, 168, 0.16)",
-      "default": "#BBD0F0",
+      "default": "#A7C2EC",
       "glow": "rgba(29, 91, 255, 0.48)",
       "specular": "#FFFFFF"
     },

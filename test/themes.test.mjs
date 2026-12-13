@@ -36,8 +36,8 @@ import {
 } from '../src/web/themes.mjs';
 
 const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-const WEBP_MIN = Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ', 'binary').toString('base64');
-const SVG_WITH_SCRIPT = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>/*TEST*/</script><rect width="2" height="2"/></svg>', 'utf8').toString('base64');
+const WEBP_MIN = 'UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQwEY0vP+BiOh/AAA=';
+const SVG_WITH_SCRIPT = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 2"><script>/*TEST*/</script><rect width="2" height="2"/></svg>', 'utf8').toString('base64');
 const FAKE_TXT = Buffer.from('plain text masquerading as png image', 'utf8').toString('base64');
 
 function makeTmpDir(prefix) {
@@ -492,8 +492,8 @@ test('4. 导入/导出/删除/资产安全头与魔数校验全链路', async ()
       { dataDir },
     );
     assert.equal(rExp2.status, 200);
-    assert.match(rExp2.json().assets.backdrop, /^data:image\/webp;base64,/);
-    assert.match(rExp2.json().assets.preview, /^data:image\/svg\+xml;base64,/);
+    assert.match(rExp2.json().assets['backdrop.webp'], /^data:image\/webp;base64,/);
+    assert.match(rExp2.json().assets['preview.svg'], /^data:image\/svg\+xml;base64,/);
 
     // 4h. DELETE 内置主题必须 403
     const rDelBuiltin = makeMockRes();

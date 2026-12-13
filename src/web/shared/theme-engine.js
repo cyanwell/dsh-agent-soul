@@ -16,8 +16,8 @@ const LEGACY_THEME_KEY = 'as-theme';
 const RECENT_KEY = 'as-theme-recent-v1';
 const STYLE_EL_ID = 'as-theme-vars';
 
-const SURFACE_STYLES = new Set(['glass', 'liquid-glass', 'chamfer', 'double-rim', 'paper', 'bookmark']);
-const MOTION_MODES = new Set(['rich', 'normal', 'reduced', 'zen']);
+const SURFACE_STYLES = new Set(['glass', 'liquid-glass', 'chamfer', 'double-rim', 'paper', 'bookmark', 'solid']);
+const MOTION_MODES = new Set(['full', 'rich', 'normal', 'reduced', 'off', 'zen']);
 
 export const P3R_CHARACTER_IDS = Object.freeze([
   'p3r-claude',
@@ -894,7 +894,17 @@ export const FALLBACK_THEMES = Object.freeze([
 
 // ── Manifest Normalization & CSS Variable Compiler ──────────────────────────
 
-export function resolveThemeAssetUrl(theme) {
+function appendAssetCacheBust(url, versionTag) {
+  const cleanUrl = typeof url === 'string' ? url.trim() : '';
+  if (!cleanUrl) return '';
+  if (!cleanUrl.startsWith('/api/themes/asset/')) return cleanUrl;
+  const tag = typeof versionTag === 'string' ? versionTag.trim() : '';
+  if (!tag || /[?&]v=/.test(cleanUrl)) return cleanUrl;
+  const sep = cleanUrl.includes('?') ? '&' : '?';
+  return `${cleanUrl}${sep}v=${encodeURIComponent(tag)}`;
+}
+
+export function resolveThemeAssetUrl(theme, cacheBustTag = '') {
   if (!theme || typeof theme !== 'object') return '';
   const bd = theme.backdrop || {};
   const mode = typeof bd.mode === 'string' ? bd.mode.trim().toLowerCase() : '';
@@ -904,24 +914,35 @@ export function resolveThemeAssetUrl(theme) {
     return '';
   }
   const as = theme.assets || {};
+  const versionTag = String(
+    cacheBustTag ||
+    theme.assetDigest ||
+    as.assetDigest ||
+    as.digest ||
+    theme.digest ||
+    ''
+  ).trim();
   if (typeof as.resolvedBackdropUrl === 'string' && as.resolvedBackdropUrl.trim()) {
-    return as.resolvedBackdropUrl.trim();
+    return appendAssetCacheBust(as.resolvedBackdropUrl.trim(), versionTag);
   }
   if (typeof as.backdropUrl === 'string' && as.backdropUrl.trim()) {
-    return as.backdropUrl.trim();
+    return appendAssetCacheBust(as.backdropUrl.trim(), versionTag);
   }
   if (typeof bd.assetUrl === 'string' && bd.assetUrl.trim()) {
-    return bd.assetUrl.trim();
+    return appendAssetCacheBust(bd.assetUrl.trim(), versionTag);
   }
   if (hasExplicitImg) {
     const img = bd.image.trim();
-    if (/^(https?:|data:|\/)/i.test(img)) return img;
+    if (/^(https?:|data:|\/)/i.test(img)) return appendAssetCacheBust(img, versionTag);
     if (theme.id) {
-      return `/api/themes/asset/${encodeURIComponent(theme.id)}/${encodeURIComponent(img)}`;
+      return appendAssetCacheBust(
+        `/api/themes/asset/${encodeURIComponent(theme.id)}/${encodeURIComponent(img)}`,
+        versionTag
+      );
     }
   }
   if (typeof bd.fallbackAsset === 'string' && bd.fallbackAsset.trim()) {
-    return bd.fallbackAsset.trim();
+    return appendAssetCacheBust(bd.fallbackAsset.trim(), versionTag);
   }
   return '';
 }
@@ -958,14 +979,14 @@ function sanitizeOverrides(raw) {
   }
   if (raw.glassBlurPx !== undefined && raw.glassBlurPx !== null && raw.glassBlurPx !== '') {
     const num = Number(raw.glassBlurPx);
-    if (Number.isFinite(num)) out.glassBlurPx = Math.round(clamp(num, 0, 32));
+    if (Number.isFinite(num)) out.glassBlurPx = Math.round(clamp(num, 0, 48));
   }
   if (typeof raw.motionMode === 'string' && MOTION_MODES.has(raw.motionMode)) {
-    out.motionMode = raw.motionMode;
+    out.motionMode = raw.motionMode === 'full' ? 'normal' : raw.motionMode;
   }
   if (raw.fontScale !== undefined && raw.fontScale !== null && raw.fontScale !== '') {
     const num = Number(raw.fontScale);
-    if (Number.isFinite(num)) out.fontScale = Math.round(clamp(num, 0.85, 1.2) * 100) / 100;
+    if (Number.isFinite(num)) out.fontScale = Math.round(clamp(num, 0.85, 1.35) * 100) / 100;
   }
   if (typeof raw.p3rWallpaperSlug === 'string' && raw.p3rWallpaperSlug.trim()) {
     out.p3rWallpaperSlug = raw.p3rWallpaperSlug.trim().slice(0, 64);
@@ -1078,18 +1099,30 @@ export function normalizeTheme(raw) {
     defaultMode: MOTION_MODES.has(mappedMode) ? mappedMode : 'normal',
     ...(rawMo.sheen === true || rawMo.aurora === true ? { iridescentSweep: true } : {}),
   };
-  const typography = { ...base.typography, ...(raw.typography || {}) };
+  const rawTy = (raw.typography && typeof raw.typography === 'object') ? raw.typography : {};
+  const typography = {
+    ...base.typography,
+    ...rawTy,
+    ...(typeof rawTy.bodyFont === 'string' && rawTy.bodyFont.trim() ? { sans: rawTy.bodyFont.trim() } : {}),
+    ...(typeof rawTy.displayFont === 'string' && rawTy.displayFont.trim() ? { display: rawTy.displayFont.trim() } : {}),
+    ...(typeof rawTy.monoFont === 'string' && rawTy.monoFont.trim() ? { mono: rawTy.monoFont.trim() } : {}),
+  };
   const rawCp = (raw.companion && typeof raw.companion === 'object') ? raw.companion : {};
   const companion = {
     ...base.companion,
     ...rawCp,
     ...(rawCp.stageMode && !rawCp.defaultStageMode ? { defaultStageMode: rawCp.stageMode } : {}),
   };
+  const auditOk = raw.auditOk === false || (raw.audit && (raw.audit.ok === false || raw.audit.status === 'fail'))
+    ? false
+    : true;
+
   return {
     ...raw,
     schema: raw.schema || 'agentsoul.theme/v1',
     id: String(raw.id || base.id),
     builtin: Boolean(raw.builtin),
+    auditOk,
     meta,
     palette,
     surface,
@@ -1100,7 +1133,7 @@ export function normalizeTheme(raw) {
   };
 }
 
-export function compileThemeCss(rawTheme, rawOverrides = {}) {
+export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
   const theme = normalizeTheme(rawTheme);
   const ov = sanitizeOverrides(rawOverrides);
   const isLight = theme.meta.colorScheme === 'light';
@@ -1159,17 +1192,22 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
 
   const surfaceStyle = ov.surfaceStyle || sf.style || (isLight ? 'paper' : 'glass');
   const motionMode = ov.motionMode || mo.defaultMode || 'normal';
-  const glassBlurPx = ov.glassBlurPx !== undefined ? ov.glassBlurPx : clamp(sf.glassBlurPx ?? 16, 0, 32);
+  const glassBlurPx = surfaceStyle === 'solid'
+    ? 0
+    : (ov.glassBlurPx !== undefined ? ov.glassBlurPx : clamp(sf.glassBlurPx ?? 16, 0, 48));
   const glassSaturatePct = clamp(sf.glassSaturatePct ?? 148, 80, 220);
   const radiusSm = clamp(sf.radiusSm ?? 10, 0, 24);
-  const radiusMd = clamp(sf.radiusMd ?? 14, 0, 30);
+  const radiusMd = clamp(sf.radiusMd ?? 14, 0, 36);
   const radiusLg = clamp(sf.radiusLg ?? 20, 0, 36);
-  const borderWidth = clamp(sf.borderWidth ?? 1, 1, 3);
-  const doubleBorderInset = clamp(sf.doubleBorderInset ?? 5, 2, 12);
-  const noiseOpacity = clamp(sf.noiseOpacity ?? 0.03, 0, 0.14);
-  const fontScale = ov.fontScale !== undefined ? ov.fontScale : clamp(ty.scale ?? 1, 0.85, 1.2);
+  const borderWidth = clamp(sf.borderWidth ?? 1, 0.5, 4);
+  const doubleBorderInset = clamp(sf.doubleBorderInset ?? 5, 0, 12);
+  const noiseOpacity = clamp(sf.noiseOpacity ?? 0.03, 0, 0.2);
+  const fontScale = ov.fontScale !== undefined ? ov.fontScale : clamp(ty.scale ?? 1, 0.85, 1.35);
 
-  const assetUrl = resolveThemeAssetUrl(theme);
+  const cacheBustTag = runtimeMeta && typeof runtimeMeta === 'object'
+    ? String(runtimeMeta.assetDigest || runtimeMeta.digest || '').trim()
+    : '';
+  const assetUrl = resolveThemeAssetUrl(theme, cacheBustTag);
   const isNegativeSpacePortrait = isNegativeSpacePortraitBackdrop(theme, assetUrl, ov);
   const negativeSpaceFill = isNegativeSpacePortrait
     ? (resolveP3rNegativeSpaceColor(theme, assetUrl, ov) || voidColor)
@@ -1327,10 +1365,15 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
     `--ease-spring: ${mo.spring || 'cubic-bezier(0.34, 1.36, 0.64, 1)'};`,
     `--ambient-pulse-sec: ${clamp(mo.ambientPulseSec ?? 8, 2, 30)}s;`,
 
-    `--font-sans: ${ty.sans || FALLBACK_THEMES[0].typography.sans};`,
-    `--font-display: ${ty.display || ty.sans || FALLBACK_THEMES[0].typography.display};`,
-    `--font-mono: ${ty.mono || FALLBACK_THEMES[0].typography.mono};`,
+    `--font-sans: ${ty.bodyFont || ty.sans || FALLBACK_THEMES[0].typography.sans};`,
+    `--font-display: ${ty.displayFont || ty.display || ty.bodyFont || ty.sans || FALLBACK_THEMES[0].typography.display};`,
+    `--font-mono: ${ty.monoFont || ty.mono || FALLBACK_THEMES[0].typography.mono};`,
     `--font-scale: ${fontScale};`,
+    `--theme-radius: ${radiusMd}px;`,
+    `--theme-border-width: ${borderWidth}px;`,
+    `--theme-glass-blur: ${glassBlurPx}px;`,
+    `--theme-double-rim: ${doubleBorderInset}px;`,
+    `--theme-noise-opacity: ${noiseOpacity};`,
 
     `--bg-art-global: ${cssUrlValue(assetUrl)};`,
     `--bg-art-stage: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg'))};`,
@@ -1663,7 +1706,7 @@ const _bootCache = (function hydrateSyncOnLoad() {
 
 // ── Engine Singleton State & Public API ─────────────────────────────────────
 
-function createThemeEngine() {
+export function createThemeEngine() {
   let themes = FALLBACK_THEMES.map((t) => normalizeTheme(t));
   let savedState = {
     activeThemeId: (_bootCache && _bootCache.activeThemeId) || 'obsidian-starlight',
@@ -1682,6 +1725,15 @@ function createThemeEngine() {
   // Cross-end real-time theme hot-sync state (Desktop <-> Web)
   let _lastKnownUpdatedAt = (_bootCache && typeof _bootCache.remoteUpdatedAt === 'string')
     ? _bootCache.remoteUpdatedAt
+    : '';
+  let _lastKnownRevision = (_bootCache && Number.isFinite(Number(_bootCache.remoteRevision)))
+    ? Number(_bootCache.remoteRevision)
+    : 0;
+  let _lastKnownDigest = (_bootCache && typeof _bootCache.remoteDigest === 'string')
+    ? _bootCache.remoteDigest
+    : '';
+  let _lastKnownAssetDigest = (_bootCache && typeof _bootCache.remoteAssetDigest === 'string')
+    ? _bootCache.remoteAssetDigest
     : '';
   let _writeProtectUntil = 0;
   let _syncTimer = null;
@@ -1741,23 +1793,41 @@ function createThemeEngine() {
     themes.push(normalizeTheme(_bootCache.theme));
   }
 
-  function findTheme(idOrAlias) {
-    if (!idOrAlias) return themes[0] || FALLBACK_THEMES[0];
+  function isThemeAuditBlocked(theme) {
+    if (!theme || typeof theme !== 'object') return false;
+    return (
+      theme.auditOk === false ||
+      Boolean(theme.audit && (theme.audit.ok === false || theme.audit.status === 'fail'))
+    );
+  }
+
+  function findRawTheme(idOrAlias) {
+    if (!idOrAlias) return null;
     const key = String(idOrAlias).trim().toLowerCase();
     const exact = themes.find((t) => t.id.toLowerCase() === key);
     if (exact) return exact;
-    const byAlias = themes.find((t) =>
+    return themes.find((t) =>
       Array.isArray(t.meta && t.meta.aliases) &&
       t.meta.aliases.some((a) => String(a).toLowerCase() === key)
-    );
-    if (byAlias) return byAlias;
+    ) || null;
+  }
+
+  function firstConsumableTheme() {
+    return themes.find((t) => !isThemeAuditBlocked(t)) || FALLBACK_THEMES[0];
+  }
+
+  function findTheme(idOrAlias) {
+    if (!idOrAlias) return firstConsumableTheme();
+    const key = String(idOrAlias).trim().toLowerCase();
+    const matched = findRawTheme(key);
+    if (matched && !isThemeAuditBlocked(matched)) return matched;
     if (key === 'paper' || key === 'light') {
-      return themes.find((t) => t.meta.colorScheme === 'light') || themes[0];
+      return themes.find((t) => !isThemeAuditBlocked(t) && t.meta.colorScheme === 'light') || firstConsumableTheme();
     }
     if (key === 'dark') {
-      return themes.find((t) => t.meta.colorScheme === 'dark') || themes[0];
+      return themes.find((t) => !isThemeAuditBlocked(t) && t.meta.colorScheme === 'dark') || firstConsumableTheme();
     }
-    return themes[0] || FALLBACK_THEMES[0];
+    return firstConsumableTheme();
   }
 
   function dispatchChange(compiled, isPrev) {
@@ -1782,7 +1852,10 @@ function createThemeEngine() {
 
   function renderToDom(themeId, overrides, { persistCache = false, isPrev = false } = {}) {
     const theme = findTheme(themeId);
-    const compiled = compileThemeCss(theme, overrides);
+    const compiled = compileThemeCss(theme, overrides, {
+      assetDigest: _lastKnownAssetDigest,
+      digest: _lastKnownDigest,
+    });
     injectStyleCss(compiled.cssText);
     setDocumentAttributes({
       themeId: compiled.theme.id,
@@ -1822,6 +1895,9 @@ function createThemeEngine() {
         cssText: compiled.cssText,
         updatedAt: Date.now(),
         remoteUpdatedAt: _lastKnownUpdatedAt || undefined,
+        remoteRevision: _lastKnownRevision,
+        remoteDigest: _lastKnownDigest || undefined,
+        remoteAssetDigest: _lastKnownAssetDigest || undefined,
       });
       pushRecentTheme(compiled.theme.id);
     }
@@ -1882,9 +1958,16 @@ function createThemeEngine() {
     themes = res.themes.map((t) => normalizeTheme(t));
 
     const st = res.state && typeof res.state === 'object' ? res.state : {};
+    const snap = res.snapshot && typeof res.snapshot === 'object' ? res.snapshot : {};
     if (typeof st.updatedAt === 'string' && st.updatedAt.trim()) {
       _lastKnownUpdatedAt = st.updatedAt.trim();
     }
+    const rev = Number(snap.revision ?? st.revision);
+    if (Number.isFinite(rev) && rev >= 0) _lastKnownRevision = rev;
+    const dig = String(snap.digest || st.manifestDigest || '').trim();
+    if (dig) _lastKnownDigest = dig;
+    const assetDig = String(snap.assetDigest || st.assetDigest || '').trim();
+    if (assetDig) _lastKnownAssetDigest = assetDig;
     const serverId = st.activeThemeId || savedState.activeThemeId || themes[0].id;
     const serverOv = sanitizeOverrides(st.overrides || {});
 
@@ -1896,7 +1979,16 @@ function createThemeEngine() {
     if (!previewing) {
       renderToDom(savedState.activeThemeId, savedState.overrides, { persistCache: true, isPrev: false });
     }
-    return { ok: true, themes, state: { ...savedState, updatedAt: _lastKnownUpdatedAt || null } };
+    return {
+      ok: true,
+      themes,
+      state: {
+        ...savedState,
+        revision: _lastKnownRevision,
+        digest: _lastKnownDigest || null,
+        updatedAt: _lastKnownUpdatedAt || null,
+      },
+    };
   }
 
   async function pollRemoteTheme() {
@@ -1917,16 +2009,32 @@ function createThemeEngine() {
 
       themes = res.themes.map((t) => normalizeTheme(t));
       const remoteState = res.state && typeof res.state === 'object' ? res.state : {};
+      const remoteSnap = res.snapshot && typeof res.snapshot === 'object' ? res.snapshot : {};
       const remoteUpdatedAt = typeof remoteState.updatedAt === 'string' ? remoteState.updatedAt.trim() : '';
-      if (!remoteUpdatedAt || !isRemoteNewer(remoteUpdatedAt, _lastKnownUpdatedAt)) {
+      const remoteRev = Number(remoteSnap.revision ?? remoteState.revision);
+      const remoteDigest = String(remoteSnap.digest || remoteState.manifestDigest || '').trim();
+      const remoteAssetDigest = String(remoteSnap.assetDigest || remoteState.assetDigest || '').trim();
+
+      const revAdvanced = Number.isFinite(remoteRev) && remoteRev > _lastKnownRevision;
+      const digestChanged =
+        (Boolean(remoteDigest) && remoteDigest !== _lastKnownDigest) ||
+        (Boolean(remoteAssetDigest) && remoteAssetDigest !== _lastKnownAssetDigest);
+      const tsNewer = Boolean(remoteUpdatedAt) && isRemoteNewer(remoteUpdatedAt, _lastKnownUpdatedAt);
+
+      if (!revAdvanced && !digestChanged && !tsNewer) {
         return false;
       }
 
       const nextId = findTheme(remoteState.activeThemeId || savedState.activeThemeId || themes[0].id).id;
       const nextOv = sanitizeOverrides(remoteState.overrides || {});
-      _lastKnownUpdatedAt = remoteUpdatedAt;
+      if (remoteUpdatedAt) _lastKnownUpdatedAt = remoteUpdatedAt;
+      if (Number.isFinite(remoteRev) && remoteRev >= 0) _lastKnownRevision = remoteRev;
+      if (remoteDigest) _lastKnownDigest = remoteDigest;
+      if (remoteAssetDigest) _lastKnownAssetDigest = remoteAssetDigest;
 
       const changed =
+        revAdvanced ||
+        digestChanged ||
         nextId !== currentState.activeThemeId ||
         !overridesEqual(nextOv, currentState.overrides);
 
@@ -1940,6 +2048,8 @@ function createThemeEngine() {
             detail: {
               activeThemeId: nextId,
               overrides: nextOv,
+              revision: _lastKnownRevision,
+              digest: _lastKnownDigest || null,
               updatedAt: remoteUpdatedAt,
               source: 'remote-poll',
             },
@@ -2073,27 +2183,97 @@ function createThemeEngine() {
   }
 
   async function applyTheme(id, overrides = {}, opts = {}) {
+    const rawTarget = findRawTheme(id);
+    if (isThemeAuditBlocked(rawTarget)) {
+      return {
+        ok: false,
+        persisted: false,
+        blocked: true,
+        code: 'THEME_AUDIT_BLOCKED',
+        remoteError: '该主题未通过三红线审核门禁（auditOk=false），已禁止应用',
+        active: getActive(),
+      };
+    }
+
     const persist = opts.persist !== false;
+    const prevSaved = {
+      activeThemeId: savedState.activeThemeId,
+      overrides: { ...savedState.overrides },
+    };
+    const prevPreviewing = previewing;
     previewing = false;
     const target = findTheme(id);
     const cleanOv = sanitizeOverrides(overrides);
-    const compiled = renderToDom(target.id, cleanOv, { persistCache: true, isPrev: false });
+    const compiled = renderToDom(target.id, cleanOv, { persistCache: !persist, isPrev: false });
 
     let remoteResult = { ok: true, localOnly: !persist };
     if (persist) {
       _writeProtectUntil = Date.now() + 1500;
       try {
-        const res = await apiPost('/api/themes/active', {
+        const body = {
           activeThemeId: compiled.theme.id,
           overrides: cleanOv,
-        });
+        };
+        const expectedRev = Number.isFinite(Number(opts.expectedRevision))
+          ? Number(opts.expectedRevision)
+          : (_lastKnownRevision > 0 ? _lastKnownRevision : null);
+        if (expectedRev !== null && expectedRev > 0) {
+          body.expectedRevision = expectedRev;
+        }
+        const res = await apiPost('/api/themes/active', body);
         remoteResult = res || { ok: false, error: '无响应' };
+        const resCode = String((res && res.data && res.data.code) || (res && res.code) || '');
+        const isAuditRejected = Boolean(
+          res && (res.status === 422 || resCode.includes('AUDIT_FAILED') || resCode === 'THEME_AUDIT_BLOCKED')
+        );
+        if (isAuditRejected) {
+          // P1-08: Roll back DOM, memory state, and local cache to previously verified theme immediately!
+          previewing = prevPreviewing;
+          renderToDom(prevSaved.activeThemeId, prevSaved.overrides, { persistCache: true, isPrev: false });
+          return {
+            ok: false,
+            persisted: false,
+            status: res.status || 422,
+            code: resCode || 'THEME_AUDIT_FAILED',
+            remoteError: res.error || (res.data && res.data.error) || '服务端三红线审核拒绝应用该主题',
+            audit: (res.data && res.data.audit) || res.audit || null,
+            active: getActive(),
+          };
+        }
+        if (res && res.status === 409) {
+          const latestState = (res.data && res.data.state) || res.state || null;
+          const remoteActive = (res.data && res.data.active) || res.active || null;
+          renderToDom(prevSaved.activeThemeId, prevSaved.overrides, { persistCache: false, isPrev: false });
+          return {
+            ok: false,
+            persisted: false,
+            conflict: true,
+            status: 409,
+            code: 'THEME_REVISION_CONFLICT',
+            remoteError: res.error || (res.data && res.data.error) || '主题已被其他终端更新（版本冲突 409），请刷新后重试',
+            latestState,
+            remoteActive,
+            active: remoteActive || getActive(),
+          };
+        }
         if (res && res.ok !== false) {
           serverAvailable = true;
-          const remoteTs = res.state && typeof res.state.updatedAt === 'string' && res.state.updatedAt.trim()
-            ? res.state.updatedAt.trim()
+          savedState = {
+            activeThemeId: compiled.theme.id,
+            overrides: { ...compiled.overrides },
+          };
+          const resState = res.state && typeof res.state === 'object' ? res.state : {};
+          const resSnap = res.snapshot && typeof res.snapshot === 'object' ? res.snapshot : {};
+          const remoteTs = typeof resState.updatedAt === 'string' && resState.updatedAt.trim()
+            ? resState.updatedAt.trim()
             : new Date().toISOString();
           _lastKnownUpdatedAt = remoteTs;
+          const nextRev = Number(resSnap.revision ?? resState.revision);
+          if (Number.isFinite(nextRev) && nextRev >= 0) _lastKnownRevision = nextRev;
+          const nextDig = String(resSnap.digest || resState.manifestDigest || '').trim();
+          if (nextDig) _lastKnownDigest = nextDig;
+          const nextAssetDig = String(resSnap.assetDigest || resState.assetDigest || '').trim();
+          if (nextAssetDig) _lastKnownAssetDigest = nextAssetDig;
           _writeProtectUntil = Date.now() + 1500;
           writeCache({
             activeThemeId: compiled.theme.id,
@@ -2107,7 +2287,16 @@ function createThemeEngine() {
             cssText: compiled.cssText,
             updatedAt: Date.now(),
             remoteUpdatedAt: _lastKnownUpdatedAt,
+            remoteRevision: _lastKnownRevision,
+            remoteDigest: _lastKnownDigest || undefined,
+            remoteAssetDigest: _lastKnownAssetDigest || undefined,
           });
+          pushRecentTheme(compiled.theme.id);
+        } else if (res && res.status === 0) {
+          savedState = {
+            activeThemeId: compiled.theme.id,
+            overrides: { ...compiled.overrides },
+          };
         }
       } catch (err) {
         remoteResult = { ok: false, error: String(err && err.message ? err.message : err) };
@@ -2116,12 +2305,25 @@ function createThemeEngine() {
     return {
       ok: true,
       persisted: Boolean(remoteResult && remoteResult.ok !== false),
+      conflict: false,
       remoteError: remoteResult && remoteResult.ok === false ? remoteResult.error : null,
+      revision: _lastKnownRevision,
       active: getActive(),
     };
   }
 
   function previewTheme(id, overrides = {}) {
+    const rawTarget = findRawTheme(id);
+    if (isThemeAuditBlocked(rawTarget)) {
+      return {
+        ok: false,
+        persisted: false,
+        blocked: true,
+        code: 'THEME_AUDIT_BLOCKED',
+        error: '该主题未通过三红线审核门禁（auditOk=false），已禁止试穿',
+        active: getActive(),
+      };
+    }
     if (!previewing) {
       savedState = {
         activeThemeId: currentState.activeThemeId,
@@ -2150,9 +2352,13 @@ function createThemeEngine() {
     if (!bundle || typeof bundle !== 'object') {
       return { ok: false, error: '主题包必须是有效 JSON 对象' };
     }
-    const payload = bundle.manifest && typeof bundle.manifest === 'object'
+    // P1-24: Preserve canonical top-level protocol objects directly (NEVER wrap a schema-bearing manifest in `{ manifest }`)
+    const hasTopSchema = typeof bundle.schema === 'string' && bundle.schema.trim().length > 0;
+    const hasWrappedManifest = Boolean(bundle.manifest && typeof bundle.manifest === 'object');
+    const payload = hasTopSchema || hasWrappedManifest
       ? bundle
-      : { manifest: bundle };
+      : { ...bundle, schema: 'agentsoul.theme/v1.1' };
+    const manifestObj = hasWrappedManifest ? bundle.manifest : payload;
 
     const res = await apiPost('/api/themes/import', payload, { timeoutMs: 12000 });
     if (res && res.ok !== false) {
@@ -2160,14 +2366,14 @@ function createThemeEngine() {
       await refreshFromServer();
       return {
         ok: true,
-        theme: res.theme ? normalizeTheme(res.theme) : findTheme(payload.manifest.id),
+        theme: res.theme ? normalizeTheme(res.theme) : findTheme(manifestObj && manifestObj.id),
         raw: res,
       };
     }
 
     // Offline graceful fallback: register locally in memory so user can still preview
     if (res && (res.status === 0 || res.status === 404)) {
-      const norm = normalizeTheme({ ...payload.manifest, builtin: false });
+      const norm = normalizeTheme({ ...(manifestObj || {}), builtin: false });
       const idx = themes.findIndex((t) => t.id === norm.id);
       if (idx >= 0) themes[idx] = norm;
       else themes.push(norm);
@@ -2183,23 +2389,92 @@ function createThemeEngine() {
   }
 
   async function exportTheme(id, inlineAssets = true, ext = '.soultheme') {
-    const target = findTheme(id || currentState.activeThemeId);
+    const rawTarget = findRawTheme(id || currentState.activeThemeId);
     const suffix = ext === '.agentsoul-theme.json' ? '.agentsoul-theme.json' : '.soultheme';
+    if (isThemeAuditBlocked(rawTarget)) {
+      return {
+        ok: false,
+        filename: `${rawTarget.id}${suffix}`,
+        code: 'THEME_AUDIT_BLOCKED',
+        error: '该主题未通过三红线审核门禁（auditOk=false），已禁止导出',
+      };
+    }
+    const target = findTheme(id || currentState.activeThemeId);
     const filename = `${target.id}${suffix}`;
-    const url = `/api/themes/export/${encodeURIComponent(target.id)}?inlineAssets=${inlineAssets ? '1' : '0'}`;
+    const url = suffix === '.soultheme'
+      ? `/api/themes/export/${encodeURIComponent(target.id)}?format=soultheme&protocol=1.1&inlineAssets=${inlineAssets ? '1' : '0'}`
+      : `/api/themes/export/${encodeURIComponent(target.id)}?inlineAssets=${inlineAssets ? '1' : '0'}`;
 
+    let failDetail = '';
+    let auditRejected = false;
     try {
       const headers = new Headers({ Accept: 'application/json' });
       const tok = getToken();
       if (tok) headers.set('X-Soul-Token', tok);
       const res = await fetch(url, { method: 'GET', headers, cache: 'no-store' });
       if (res && res.ok) {
-        const blob = await res.blob();
+        const rawText = await res.text();
+        if (suffix === '.soultheme') {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            return {
+              ok: false,
+              filename,
+              code: 'SOULTHEME_EXPORT_FAILED',
+              error: '服务端返回的 .soultheme 内容不是合法 JSON，已终止下载',
+            };
+          }
+          const digest = parsed && typeof parsed.sha256 === 'string' ? parsed.sha256.trim() : '';
+          if (!/^[a-f0-9]{64}$/i.test(digest)) {
+            return {
+              ok: false,
+              filename,
+              code: 'SOULTHEME_EXPORT_FAILED',
+              error: '服务端返回的 .soultheme 缺少有效 64 位 SHA-256 校验和，已终止下载',
+            };
+          }
+        }
+        const blob = new Blob([rawText], { type: 'application/json;charset=utf-8' });
         triggerDownload(blob, filename);
         return { ok: true, filename, source: 'server' };
       }
-    } catch {
-      // Fallback to client-side manifest bundle download below
+      failDetail = res ? `HTTP ${res.status}` : '服务端无响应';
+      if (res && res.status === 422) auditRejected = true;
+      if (res) {
+        try {
+          const errBody = await res.json();
+          if (errBody && errBody.error) failDetail = String(errBody.error);
+          if (errBody && String(errBody.code || '').includes('AUDIT_FAILED')) auditRejected = true;
+        } catch {
+          // ignore non-json error body
+        }
+      }
+    } catch (err) {
+      failDetail = String(err && err.message ? err.message : err || '网络异常');
+    }
+
+    // P1-08: Any server 422 / AUDIT_FAILED rejection MUST stop download immediately (including plain JSON!)
+    if (auditRejected) {
+      return {
+        ok: false,
+        status: 422,
+        filename,
+        code: 'THEME_EXPORT_AUDIT_FAILED',
+        error: `服务端三红线审核拒绝导出（${failDetail || 'HTTP 422'}），已禁止客户端回退下载`,
+      };
+    }
+
+    // P1-23: Formal `.soultheme` export MUST fail loudly instead of silently downloading
+    // an unsigned, asset-less `agentsoul.theme-bundle/v1` masquerading as `.soultheme`.
+    if (suffix === '.soultheme') {
+      return {
+        ok: false,
+        filename,
+        code: 'SOULTHEME_EXPORT_FAILED',
+        error: `正式 .soultheme 主题包导出失败（${failDetail || '服务端不可用'}），未下载无签名伪包`,
+      };
     }
 
     const bundle = {
@@ -2211,6 +2486,29 @@ function createThemeEngine() {
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
     triggerDownload(blob, filename);
     return { ok: true, filename, source: 'client-fallback' };
+  }
+
+  /** Explicit offline draft export (always `.draft.json`, never masquerades as signed `.soultheme`). */
+  function exportOfflineDraft(id) {
+    const rawTarget = findRawTheme(id || currentState.activeThemeId);
+    if (isThemeAuditBlocked(rawTarget)) {
+      return {
+        ok: false,
+        filename: `${rawTarget.id}.draft.json`,
+        code: 'THEME_AUDIT_BLOCKED',
+        error: '该主题未通过三红线审核门禁（auditOk=false），已禁止导出',
+      };
+    }
+    const target = findTheme(id || currentState.activeThemeId);
+    const filename = `${target.id}.draft.json`;
+    const draft = {
+      format: 'agentsoul.theme-draft/v1',
+      exportedAt: new Date().toISOString(),
+      manifest: target,
+    };
+    const blob = new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json;charset=utf-8' });
+    triggerDownload(blob, filename);
+    return { ok: true, filename, source: 'offline-draft' };
   }
 
   function triggerDownload(blob, filename) {
@@ -2228,7 +2526,7 @@ function createThemeEngine() {
   }
 
   async function deleteTheme(id) {
-    const target = findTheme(id);
+    const target = findRawTheme(id);
     if (!target || target.builtin) {
       return { ok: false, error: '内置主题不可删除' };
     }
@@ -2281,6 +2579,7 @@ function createThemeEngine() {
     isPreviewing,
     importBundle,
     exportTheme,
+    exportOfflineDraft,
     deleteTheme,
     toggleColorScheme,
     setMotionMode,

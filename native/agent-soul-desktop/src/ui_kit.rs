@@ -965,7 +965,616 @@ impl IconKind {
     }
 }
 
-/// 纯矢量绘制抗锯齿图标（全部使用 `egui::Painter` 几何原语，尺寸与基线精确对齐）
+/// Wave 9 P1-21：零依赖纯 Rust 静态净化 SVG 图标矢量绘制器。
+/// 支持 `<svg viewBox>` 坐标映射与 `<circle>` / `<ellipse>` / `<rect>` / `<line>` / `<polyline>` / `<polygon>` / `<path>`
+/// (`M/m/L/l/H/h/V/v/C/c/Q/q/Z/z`) 原语，严格尊重 `currentColor` 与显式颜色，返回是否成功绘制至少一个图元。
+pub fn paint_sanitized_svg_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    svg_xml: &str,
+    color: Color32,
+) -> bool {
+    if !size.is_finite() || size <= 1.0 || svg_xml.trim().is_empty() {
+        return false;
+    }
+
+    let mut vb = (0.0_f32, 0.0_f32, 24.0_f32, 24.0_f32);
+    let mut root_fill: Option<Option<Color32>> = None;
+    let mut root_stroke: Option<Option<Color32>> = None;
+    let mut root_stroke_w: f32 = 2.0;
+
+    let mut drawn_shapes = 0usize;
+    let mut tags_processed = 0usize;
+    let bytes = svg_xml.as_bytes();
+    let mut idx = 0usize;
+
+    let mut scale = size / 24.0;
+    let mut origin = pos2(center.x - size * 0.5, center.y - size * 0.5);
+
+    let recompute_transform = |vb_in: (f32, f32, f32, f32)| -> (f32, Pos2) {
+        let vw = vb_in.2.abs().max(1e-3);
+        let vh = vb_in.3.abs().max(1e-3);
+        let s = (size / vw).min(size / vh);
+        let draw_w = vw * s;
+        let draw_h = vh * s;
+        let ox = center.x - draw_w * 0.5 - vb_in.0 * s;
+        let oy = center.y - draw_h * 0.5 - vb_in.1 * s;
+        (s, pos2(ox, oy))
+    };
+
+    while idx < bytes.len() && tags_processed < 256 {
+        let Some(open_rel) = svg_xml[idx..].find('<') else {
+            break;
+        };
+        let open_pos = idx + open_rel;
+        let Some(close_rel) = svg_xml[open_pos..].find('>') else {
+            break;
+        };
+        let close_pos = open_pos + close_rel;
+        let tag_raw = svg_xml[open_pos + 1..close_pos].trim();
+        idx = close_pos + 1;
+        if tag_raw.is_empty() || tag_raw.starts_with('/') || tag_raw.starts_with('!') || tag_raw.starts_with('?') {
+            continue;
+        }
+        tags_processed += 1;
+
+        let tag_body = tag_raw.trim_end_matches('/').trim();
+        let tag_name_end = tag_body
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(tag_body.len());
+        let tag_name = tag_body[..tag_name_end].to_ascii_lowercase();
+        let attrs = &tag_body[tag_name_end..];
+
+        if tag_name == "svg" {
+            if let Some(vb_str) = svg_parse_attr(attrs, "viewBox") {
+                let nums = svg_parse_numbers(vb_str);
+                if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                    vb = (nums[0], nums[1], nums[2], nums[3]);
+                }
+            } else {
+                let w = svg_parse_attr(attrs, "width").and_then(svg_parse_first_f32);
+                let h = svg_parse_attr(attrs, "height").and_then(svg_parse_first_f32);
+                if let (Some(wv), Some(hv)) = (w, h) {
+                    if wv > 0.0 && hv > 0.0 {
+                        vb = (0.0, 0.0, wv, hv);
+                    }
+                }
+            }
+            let (s, o) = recompute_transform(vb);
+            scale = s;
+            origin = o;
+            if let Some(f) = svg_parse_attr(attrs, "fill") {
+                root_fill = svg_parse_color(f, color);
+            }
+            if let Some(st) = svg_parse_attr(attrs, "stroke") {
+                root_stroke = svg_parse_color(st, color);
+            }
+            if let Some(sw) = svg_parse_attr(attrs, "stroke-width").and_then(svg_parse_first_f32) {
+                if sw.is_finite() && sw > 0.0 {
+                    root_stroke_w = sw;
+                }
+            }
+            continue;
+        }
+
+        let elem_opacity = svg_parse_attr(attrs, "opacity")
+            .and_then(svg_parse_first_f32)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if elem_opacity <= 0.01 {
+            continue;
+        }
+        let apply_alpha = |c: Color32| -> Color32 {
+            let a = ((c.a() as f32) * elem_opacity).round().clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+        };
+
+        let fill_col: Option<Color32> = match svg_parse_attr(attrs, "fill").and_then(|v| svg_parse_color(v, color)) {
+            Some(c) => c.map(apply_alpha),
+            None => match root_fill {
+                Some(c) => c.map(apply_alpha),
+                None => {
+                    // 若根元素与本元素均未声明 fill 但声明了 stroke，按线性图标默认不填充
+                    if svg_parse_attr(attrs, "stroke").is_some() || matches!(root_stroke, Some(Some(_))) {
+                        None
+                    } else {
+                        Some(apply_alpha(color))
+                    }
+                }
+            },
+        };
+        let stroke_col: Option<Color32> = match svg_parse_attr(attrs, "stroke").and_then(|v| svg_parse_color(v, color)) {
+            Some(c) => c.map(apply_alpha),
+            None => match root_stroke {
+                Some(c) => c.map(apply_alpha),
+                None => None,
+            },
+        };
+        let stroke_w = svg_parse_attr(attrs, "stroke-width")
+            .and_then(svg_parse_first_f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(root_stroke_w);
+        let stroke = stroke_col.map(|sc| Stroke::new((stroke_w * scale).clamp(0.8, 4.5), sc));
+        let map_pt = |x: f32, y: f32| -> Pos2 { pos2(origin.x + x * scale, origin.y + y * scale) };
+
+        match tag_name.as_str() {
+            "circle" => {
+                let cx = svg_parse_attr(attrs, "cx").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let cy = svg_parse_attr(attrs, "cy").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let r = svg_parse_attr(attrs, "r").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                if r > 0.0 {
+                    let c = map_pt(cx, cy);
+                    let rs = (r * scale).max(0.5);
+                    if let Some(fc) = fill_col {
+                        painter.circle_filled(c, rs, fc);
+                        drawn_shapes += 1;
+                    }
+                    if let Some(st) = stroke {
+                        painter.circle_stroke(c, rs, st);
+                        drawn_shapes += 1;
+                    }
+                }
+            }
+            "ellipse" => {
+                let cx = svg_parse_attr(attrs, "cx").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let cy = svg_parse_attr(attrs, "cy").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let rx = svg_parse_attr(attrs, "rx").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let ry = svg_parse_attr(attrs, "ry").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                if rx > 0.0 && ry > 0.0 {
+                    let pts = ellipse_points(map_pt(cx, cy), rx * scale, ry * scale, 0.0, 24);
+                    if let Some(fc) = fill_col {
+                        painter.add(Shape::convex_polygon(pts.clone(), fc, Stroke::NONE));
+                        drawn_shapes += 1;
+                    }
+                    if let Some(st) = stroke {
+                        painter.add(Shape::closed_line(pts, st));
+                        drawn_shapes += 1;
+                    }
+                }
+            }
+            "rect" => {
+                let x = svg_parse_attr(attrs, "x").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let y = svg_parse_attr(attrs, "y").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let w = svg_parse_attr(attrs, "width").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let h = svg_parse_attr(attrs, "height").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let rx = svg_parse_attr(attrs, "rx")
+                    .or_else(|| svg_parse_attr(attrs, "ry"))
+                    .and_then(svg_parse_first_f32)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                if w > 0.0 && h > 0.0 {
+                    let rect = Rect::from_min_max(map_pt(x, y), map_pt(x + w, y + h));
+                    let cr = CornerRadius::same((rx * scale).round().clamp(0.0, 255.0) as u8);
+                    if let Some(fc) = fill_col {
+                        painter.rect_filled(rect, cr, fc);
+                        drawn_shapes += 1;
+                    }
+                    if let Some(st) = stroke {
+                        painter.rect_stroke(rect, cr, st, StrokeKind::Middle);
+                        drawn_shapes += 1;
+                    }
+                }
+            }
+            "line" => {
+                let x1 = svg_parse_attr(attrs, "x1").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let y1 = svg_parse_attr(attrs, "y1").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let x2 = svg_parse_attr(attrs, "x2").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let y2 = svg_parse_attr(attrs, "y2").and_then(svg_parse_first_f32).unwrap_or(0.0);
+                let line_st = stroke.unwrap_or_else(|| {
+                    Stroke::new((stroke_w * scale).clamp(0.8, 4.5), apply_alpha(color))
+                });
+                painter.line_segment([map_pt(x1, y1), map_pt(x2, y2)], line_st);
+                drawn_shapes += 1;
+            }
+            "polyline" | "polygon" => {
+                if let Some(pts_str) = svg_parse_attr(attrs, "points") {
+                    let nums = svg_parse_numbers(pts_str);
+                    let mut pts = Vec::with_capacity(nums.len() / 2);
+                    for pair in nums.chunks_exact(2).take(256) {
+                        pts.push(map_pt(pair[0], pair[1]));
+                    }
+                    if pts.len() >= 2 {
+                        let closed = tag_name == "polygon";
+                        if closed && pts.len() >= 3 {
+                            if let Some(fc) = fill_col {
+                                painter.add(Shape::convex_polygon(pts.clone(), fc, Stroke::NONE));
+                                drawn_shapes += 1;
+                            }
+                        }
+                        if let Some(st) = stroke {
+                            if closed {
+                                painter.add(Shape::closed_line(pts, st));
+                            } else {
+                                painter.add(Shape::line(pts, st));
+                            }
+                            drawn_shapes += 1;
+                        }
+                    }
+                }
+            }
+            "path" => {
+                if let Some(d_str) = svg_parse_attr(attrs, "d") {
+                    let subpaths = svg_parse_path_subpaths(d_str);
+                    for (raw_pts, closed) in subpaths {
+                        if raw_pts.len() < 2 {
+                            continue;
+                        }
+                        let pts: Vec<Pos2> = raw_pts.into_iter().map(|(x, y)| map_pt(x, y)).collect();
+                        if closed && pts.len() >= 3 {
+                            if let Some(fc) = fill_col {
+                                painter.add(Shape::convex_polygon(pts.clone(), fc, Stroke::NONE));
+                                drawn_shapes += 1;
+                            }
+                        }
+                        if let Some(st) = stroke {
+                            if closed {
+                                painter.add(Shape::closed_line(pts, st));
+                            } else {
+                                painter.add(Shape::line(pts, st));
+                            }
+                            drawn_shapes += 1;
+                        } else if !closed && fill_col.is_some() {
+                            if let Some(fc) = fill_col {
+                                painter.add(Shape::line(
+                                    pts,
+                                    Stroke::new((stroke_w * scale).clamp(0.8, 4.5), fc),
+                                ));
+                                drawn_shapes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    drawn_shapes > 0
+}
+
+fn svg_parse_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let key_end = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let val_end = i;
+        if i < bytes.len() {
+            i += 1;
+        }
+        if key_end - key_start == name_bytes.len()
+            && attrs[key_start..key_end].eq_ignore_ascii_case(name)
+        {
+            return Some(attrs[val_start..val_end].trim());
+        }
+    }
+    None
+}
+
+fn svg_parse_first_f32(s: &str) -> Option<f32> {
+    svg_parse_numbers(s).into_iter().next()
+}
+
+fn svg_parse_numbers(s: &str) -> Vec<f32> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < 512 {
+        while i < bytes.len()
+            && !(bytes[i].is_ascii_digit()
+                || bytes[i] == b'-'
+                || bytes[i] == b'+'
+                || bytes[i] == b'.')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'-' || bytes[i] == b'+' {
+            i += 1;
+        }
+        let mut seen_dot = false;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                i += 1;
+            } else if bytes[i] == b'.' && !seen_dot {
+                seen_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+            let exp_mark = i;
+            i += 1;
+            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                i += 1;
+            }
+            let dig_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if dig_start == i {
+                i = exp_mark;
+            }
+        }
+        if let Ok(v) = s[start..i].parse::<f32>() {
+            if v.is_finite() {
+                out.push(v);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn svg_parse_color(raw: &str, current: Color32) -> Option<Option<Color32>> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("transparent") {
+        return Some(None);
+    }
+    if s.eq_ignore_ascii_case("currentcolor") {
+        return Some(Some(current));
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 3 {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some(Some(Color32::from_rgb(r, g, b)));
+        }
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(Some(Color32::from_rgb(r, g, b)));
+        }
+        if hex.len() == 8 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            return Some(Some(Color32::from_rgba_unmultiplied(r, g, b, a)));
+        }
+    }
+    if let Some(inner) = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("RGB("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let nums = svg_parse_numbers(inner);
+        if nums.len() >= 3 {
+            return Some(Some(Color32::from_rgb(
+                nums[0].round().clamp(0.0, 255.0) as u8,
+                nums[1].round().clamp(0.0, 255.0) as u8,
+                nums[2].round().clamp(0.0, 255.0) as u8,
+            )));
+        }
+    }
+    None
+}
+
+fn svg_parse_path_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
+    let mut subpaths: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
+    let mut cur_pts: Vec<(f32, f32)> = Vec::new();
+    let mut cur = (0.0_f32, 0.0_f32);
+    let mut start_pt = (0.0_f32, 0.0_f32);
+    let mut total_pts = 0usize;
+
+    let bytes = d.as_bytes();
+    let mut i = 0usize;
+    let mut cmd: Option<u8> = None;
+
+    let next_num = |i: &mut usize| -> Option<f32> {
+        while *i < bytes.len()
+            && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',')
+        {
+            *i += 1;
+        }
+        if *i >= bytes.len() {
+            return None;
+        }
+        let b = bytes[*i];
+        if !(b.is_ascii_digit() || b == b'-' || b == b'+' || b == b'.') {
+            return None;
+        }
+        let st = *i;
+        if b == b'-' || b == b'+' {
+            *i += 1;
+        }
+        let mut dot = false;
+        while *i < bytes.len() {
+            if bytes[*i].is_ascii_digit() {
+                *i += 1;
+            } else if bytes[*i] == b'.' && !dot {
+                dot = true;
+                *i += 1;
+            } else {
+                break;
+            }
+        }
+        if *i < bytes.len() && (bytes[*i] == b'e' || bytes[*i] == b'E') {
+            let em = *i;
+            *i += 1;
+            if *i < bytes.len() && (bytes[*i] == b'+' || bytes[*i] == b'-') {
+                *i += 1;
+            }
+            let ds = *i;
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            if ds == *i {
+                *i = em;
+            }
+        }
+        d[st..*i].parse::<f32>().ok().filter(|v| v.is_finite())
+    };
+
+    while i < bytes.len() && total_pts < 2048 {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = Some(bytes[i]);
+            i += 1;
+        }
+        let Some(c) = cmd else {
+            i += 1;
+            continue;
+        };
+        match c {
+            b'M' | b'm' => {
+                let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) else {
+                    break;
+                };
+                if !cur_pts.is_empty() {
+                    subpaths.push((std::mem::take(&mut cur_pts), false));
+                }
+                cur = if c == b'm' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                start_pt = cur;
+                cur_pts.push(cur);
+                total_pts += 1;
+                cmd = Some(if c == b'm' { b'l' } else { b'L' });
+            }
+            b'L' | b'l' => {
+                let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) else {
+                    break;
+                };
+                cur = if c == b'l' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                cur_pts.push(cur);
+                total_pts += 1;
+            }
+            b'H' | b'h' => {
+                let Some(x) = next_num(&mut i) else { break };
+                cur.0 = if c == b'h' { cur.0 + x } else { x };
+                cur_pts.push(cur);
+                total_pts += 1;
+            }
+            b'V' | b'v' => {
+                let Some(y) = next_num(&mut i) else { break };
+                cur.1 = if c == b'v' { cur.1 + y } else { y };
+                cur_pts.push(cur);
+                total_pts += 1;
+            }
+            b'Q' | b'q' => {
+                let (Some(cx), Some(cy), Some(x), Some(y)) = (
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                ) else {
+                    break;
+                };
+                let p0 = cur;
+                let p1 = if c == b'q' { (cur.0 + cx, cur.1 + cy) } else { (cx, cy) };
+                let p2 = if c == b'q' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                for step in 1..=8 {
+                    let t = step as f32 / 8.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * p0.0 + 2.0 * mt * t * p1.0 + t * t * p2.0;
+                    let py = mt * mt * p0.1 + 2.0 * mt * t * p1.1 + t * t * p2.1;
+                    cur_pts.push((px, py));
+                    total_pts += 1;
+                }
+                cur = p2;
+            }
+            b'C' | b'c' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                ) else {
+                    break;
+                };
+                let p0 = cur;
+                let p1 = if c == b'c' { (cur.0 + x1, cur.1 + y1) } else { (x1, y1) };
+                let p2 = if c == b'c' { (cur.0 + x2, cur.1 + y2) } else { (x2, y2) };
+                let p3 = if c == b'c' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                for step in 1..=8 {
+                    let t = step as f32 / 8.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * mt * p0.0
+                        + 3.0 * mt * mt * t * p1.0
+                        + 3.0 * mt * t * t * p2.0
+                        + t * t * t * p3.0;
+                    let py = mt * mt * mt * p0.1
+                        + 3.0 * mt * mt * t * p1.1
+                        + 3.0 * mt * t * t * p2.1
+                        + t * t * t * p3.1;
+                    cur_pts.push((px, py));
+                    total_pts += 1;
+                }
+                cur = p3;
+            }
+            b'Z' | b'z' => {
+                if !cur_pts.is_empty() {
+                    subpaths.push((std::mem::take(&mut cur_pts), true));
+                }
+                cur = start_pt;
+                cmd = None;
+            }
+            _ => {
+                // 不支持的命令跳过其后紧跟数字
+                if next_num(&mut i).is_none() {
+                    cmd = None;
+                }
+            }
+        }
+    }
+    if !cur_pts.is_empty() {
+        subpaths.push((cur_pts, false));
+    }
+    subpaths
+}
+
+/// 纯矢量绘制抗锯齿图标（全部使用 `egui::Painter` 几何原语，尺寸与基线精确对齐；
+/// 若当前动态主题对 `kind` 声明了经净化审核的 SVG 图标覆写，优先走 `paint_sanitized_svg_icon` 真实绘制）
 pub fn paint_icon(
     painter: &Painter,
     center: Pos2,
@@ -974,6 +1583,11 @@ pub fn paint_icon(
     color: Color32,
     elapsed: f32,
 ) {
+    if let Some(svg_xml) = crate::theme::active_theme_icon_svg(kind) {
+        if paint_sanitized_svg_icon(painter, center, size, &svg_xml, color) {
+            return;
+        }
+    }
     let tp = active_palette();
     let glint = if tp.is_light {
         tp.text_primary
@@ -3786,5 +4400,88 @@ mod tests {
             assert!(!out.shapes.is_empty());
         }
         set_active_theme(ThemeId::default());
+    }
+
+    #[test]
+    fn wave9_p1_21_paint_icon_renders_active_theme_svg_override_and_falls_back() {
+        let ctx = egui::Context::default();
+        let custom_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><circle cx=\"12\" cy=\"12\" r=\"8\"/><path d=\"M4 12 L20 12 M12 4 Q18 12 12 20 Z\"/></svg>";
+
+        // 1) 注入主题 SVG 覆写后，正式 paint_icon 必须直接消费并向 Painter 提交自定义图元
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(IconKind::Galaxy, custom_svg.to_string());
+        crate::theme::set_active_theme_icon_svgs(overrides);
+
+        let target_color = Color32::from_rgb(0x2E, 0xE6, 0xB8);
+        let mut svg_rendered_ok = false;
+        let out_custom = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                svg_rendered_ok = paint_sanitized_svg_icon(
+                    ui.painter(),
+                    pos2(40.0, 40.0),
+                    24.0,
+                    custom_svg,
+                    target_color,
+                );
+                paint_icon(
+                    ui.painter(),
+                    pos2(90.0, 40.0),
+                    24.0,
+                    IconKind::Galaxy,
+                    target_color,
+                    0.0,
+                );
+            });
+        });
+        assert!(svg_rendered_ok, "paint_sanitized_svg_icon 应成功绘制自定义 SVG");
+
+        let count_matching_circles = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+            fn walk(shape: &Shape, target: Color32) -> usize {
+                match shape {
+                    Shape::Circle(c) if c.stroke.color == target => 1,
+                    Shape::Vec(list) => list.iter().map(|s| walk(s, target)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|cs| walk(&cs.shape, target_color)).sum()
+        };
+        let count_matching_paths = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+            fn walk(shape: &Shape, target: Color32) -> usize {
+                match shape {
+                    Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(target) => 1,
+                    Shape::Vec(list) => list.iter().map(|s| walk(s, target)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|cs| walk(&cs.shape, target_color)).sum()
+        };
+
+        // 两次调用（直接调用 + 经正式 paint_icon 消费缓存）应至少提交 2 个目标色描边圆和 4 条目标色路径
+        assert!(
+            count_matching_circles(&out_custom.shapes) >= 2,
+            "paint_icon 必须将主题 SVG <circle> 提交给 Painter，实测={}",
+            count_matching_circles(&out_custom.shapes)
+        );
+        assert!(
+            count_matching_paths(&out_custom.shapes) >= 4,
+            "paint_icon 必须将主题 SVG <path> 提交给 Painter，实测={}",
+            count_matching_paths(&out_custom.shapes)
+        );
+
+        // 2) 清空主题 SVG 覆写后，正式 paint_icon 无缝回退内置矢量绘制
+        crate::theme::set_active_theme_icon_svgs(std::collections::HashMap::new());
+        let out_fallback = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_icon(
+                    ui.painter(),
+                    pos2(90.0, 40.0),
+                    24.0,
+                    IconKind::Galaxy,
+                    target_color,
+                    0.0,
+                );
+            });
+        });
+        assert!(!out_fallback.shapes.is_empty());
     }
 }

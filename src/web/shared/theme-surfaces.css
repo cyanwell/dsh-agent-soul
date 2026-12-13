@@ -321,7 +321,7 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 18px 48px rgba(8, 28, 84, 0.12);
 }
 
-/* ── 7. MOTION MODES: REDUCED & ZEN 静谧降级规则 ───────────────────────────── */
+/* ── 7. MOTION MODES: REDUCED, ZEN & OFF 静谧降级规则 ─────────────────────── */
 [data-motion="reduced"] *,
 [data-motion="reduced"] *::before,
 [data-motion="reduced"] *::after {
@@ -346,13 +346,24 @@
   scroll-behavior: auto !important;
 }
 
+/* Off 完全零动效模式 (P1-22)：零动画、零过渡、零位移、零脉冲 */
+[data-motion="off"] *,
+[data-motion="off"] *::before,
+[data-motion="off"] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
 [data-motion="zen"] body::before {
   opacity: calc(var(--bg-art-opacity, 0.76) * 0.35) !important;
   filter: saturate(0.65);
 }
 
 [data-motion="zen"] .as-card::before,
-[data-motion="zen"] .as-card:hover::before {
+[data-motion="zen"] .as-card:hover::before,
+[data-motion="off"] .as-card::before,
+[data-motion="off"] .as-card:hover::before {
   opacity: 0 !important;
 }
 
@@ -360,13 +371,21 @@
 [data-motion="zen"] .as-card-hover:hover,
 [data-motion="zen"] .as-btn:hover,
 [data-motion="zen"] .as-btn:active,
-[data-motion="zen"] .as-nav-item:active {
+[data-motion="zen"] .as-nav-item:active,
+[data-motion="off"] .as-card:hover,
+[data-motion="off"] .as-card-hover:hover,
+[data-motion="off"] .as-btn:hover,
+[data-motion="off"] .as-btn:active,
+[data-motion="off"] .as-nav-item:active {
   transform: none !important;
 }
 
 [data-motion="zen"] .as-dot.pulse,
-[data-motion="zen"] .as-chip-pulse {
+[data-motion="zen"] .as-chip-pulse,
+[data-motion="off"] .as-dot.pulse,
+[data-motion="off"] .as-chip-pulse {
   box-shadow: none !important;
+  animation: none !important;
 }
 
 /* ── 8. JOUSKA v3.2 全站统一对称悬空液璃剧场（「居中平衡 ↔ 铺满全宽」） ── */

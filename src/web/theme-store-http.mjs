@@ -18,11 +18,27 @@ import { redactHome } from '../util/redact-home.mjs';
 import {
   validateThemeManifest,
   readThemeState,
+  installThemeTransactionally,
+  verifyThemeDirectoryIdentity,
   DEFAULT_THEME_ID,
   ID_RE,
   FILE_RE,
   MAX_COMMUNITY_PR_BYTES,
 } from './themes.mjs';
+import {
+  THEME_SCHEMA_V11,
+  isReservedThemeId,
+  isAllowedAssetKeyForRole,
+  detectExpectedFormatFromAssetKey,
+  parseJsonRejectDuplicateKeys,
+  isAllowedExternalAssetUrl,
+  validateExternalAsset,
+  buildThemeAssetGraph,
+  validateBinaryAssetMagic,
+  sanitizeThemeSvg,
+  auditThemeManifest,
+  isValidAssetKey,
+} from './theme-audit.mjs';
 import {
   scanAndSanitizeText,
   loadLocalPrivacyRules,
@@ -100,7 +116,7 @@ function defaultIsLoopbackReq(req) {
 
 function safeReadJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    return parseJsonRejectDuplicateKeys(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     return null;
   }
@@ -226,23 +242,7 @@ function isWithinDir(parentDir, targetPath) {
 // ── SSRF 白名单 URL 校验与受控拉取 ──────────────────────────────────────────
 
 export function isAllowedThemeStoreUrl(rawUrl, extraHosts = null) {
-  if (typeof rawUrl !== 'string') return false;
-  const s = rawUrl.trim();
-  if (!s || s.length > 1024 || /[\r\n\0\s]/.test(s)) return false;
-  let u;
-  try {
-    u = new URL(s);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'https:') return false;
-  if (u.username || u.password) return false;
-  if (u.port && u.port !== '443') return false;
-  const host = u.hostname.toLowerCase();
-  if (!host) return false;
-  if (ALLOWED_HOST_SET.has(host)) return true;
-  if (Array.isArray(extraHosts) && extraHosts.map((x) => String(x).toLowerCase()).includes(host)) return true;
-  return false;
+  return isAllowedExternalAssetUrl(rawUrl, extraHosts);
 }
 
 /**
@@ -699,8 +699,22 @@ function readThemeManifestForStore(themeId, { dataDir, deps }) {
   candidates.push(path.join(repoThemesDir(deps), themeId, 'manifest.json'));
   candidates.push(path.join(BUILTIN_LEGACY_THEMES_DIR, themeId, 'manifest.json'));
   for (const fp of candidates) {
-    const mf = safeReadJson(fp);
-    if (mf && typeof mf === 'object') return { manifest: mf, filePath: fp };
+    if (!fs.existsSync(fp)) continue;
+    let rawText;
+    try {
+      rawText = fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, '');
+    } catch (err) {
+      return { parseError: err, filePath: fp };
+    }
+    try {
+      const mf = parseJsonRejectDuplicateKeys(rawText);
+      if (mf && typeof mf === 'object' && !Array.isArray(mf)) {
+        return { manifest: mf, filePath: fp };
+      }
+      return { parseError: new Error('manifest 必须是 JSON 对象'), filePath: fp };
+    } catch (err) {
+      return { parseError: err, filePath: fp };
+    }
   }
   return null;
 }
@@ -951,6 +965,10 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
       sendJson(res, 400, { ok: false, error: '非法主题 id' });
       return true;
     }
+    if (isReservedThemeId(id)) {
+      sendJson(res, 400, { ok: false, code: 'RESERVED_THEME_ID', error: '禁止使用内部管理保留名称作为主题 ID：' + id });
+      return true;
+    }
 
     const officialIds = getOfficialThemeIds(deps);
     if (officialIds.has(id) && body.allowOfficialOverride !== true) {
@@ -1035,9 +1053,14 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
     const manifestText = manifestBuf.toString('utf8').replace(/^\uFEFF/, '');
     let rawManifest;
     try {
-      rawManifest = JSON.parse(manifestText);
-    } catch {
-      sendJson(res, 400, { ok: false, code: 'INVALID_MANIFEST_JSON', error: 'manifest.json 解析失败' });
+      rawManifest = parseJsonRejectDuplicateKeys(manifestText);
+    } catch (parseErr) {
+      const isDup = parseErr && parseErr.code === 'JSON_DUPLICATE_KEY';
+      sendJson(res, 400, {
+        ok: false,
+        code: isDup ? 'JSON_DUPLICATE_KEY' : 'INVALID_MANIFEST_JSON',
+        error: isDup ? ('manifest.json 包含重复键：' + parseErr.message) : 'manifest.json 解析失败',
+      });
       return true;
     }
 
@@ -1073,12 +1096,11 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
       return true;
     }
 
-    // 拉取轻量预览/背景资产（总计 <= 2MB）
+    // P1-14: 按统一 ThemeAssetGraph 收集全部声明资产（backdrop / preview / icons / scenes / fonts / licenses，总计 <= 2MB）
     const mf = checked.manifest;
-    const assetNames = Array.from(new Set([
-      mf.backdrop && mf.backdrop.image,
-      mf.preview,
-    ].filter((n) => typeof n === 'string' && n.trim())));
+    const isV11Flow = mf.schema === THEME_SCHEMA_V11 || Boolean(mf.typography || mf.iconOverrides || mf.sceneSlots);
+    const assetGraph = buildThemeAssetGraph(mf);
+    const assetNodes = Array.from(assetGraph.nodes.values());
 
     const resolvedAssetBase = hasExplicitAssetBase
       ? body.assetBaseUrl.trim().replace(/\/+$/, '')
@@ -1087,17 +1109,20 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
     let totalBytes = Buffer.byteLength(JSON.stringify(mf, null, 2) + '\n', 'utf8');
     const fetchedAssets = [];
 
-    for (const fname of assetNames) {
-      if (!isSafeSingleAssetFilename(fname)) {
-        sendJson(res, 400, { ok: false, code: 'INVALID_ASSET_NAME', error: '非法主题图片文件名：' + fname });
+    for (const node of assetNodes) {
+      const relKey = node.key;
+      if (!isAllowedAssetKeyForRole(relKey, node.role, { allowLegacySvgPreview: !isV11Flow })) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_ASSET_NAME', error: '非法主题资产路径或角色后缀不匹配：' + relKey });
         return true;
       }
-      const ext = path.extname(fname).toLowerCase();
+      const expectedFmt = detectExpectedFormatFromAssetKey(relKey);
       let buf = null;
-      if (sourceMode !== 'remote' && fs.existsSync(path.join(localThemeDir, fname))) {
-        buf = fs.readFileSync(path.join(localThemeDir, fname));
+      const localCandidate = path.join(localThemeDir, ...relKey.split('/'));
+      if (sourceMode !== 'remote' && isWithinDir(localThemeDir, localCandidate) && fs.existsSync(localCandidate)) {
+        buf = fs.readFileSync(localCandidate);
       } else {
-        const assetUrl = `${resolvedAssetBase}/${encodeURIComponent(fname)}`;
+        const encodedRel = relKey.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+        const assetUrl = `${resolvedAssetBase}/${encodedRel}`;
         if (!isAllowedThemeStoreUrl(assetUrl, extraAllowedHosts)) {
           sendJson(res, 400, { ok: false, code: 'DISALLOWED_URL', error: '主题资产 URL 不在白名单内' });
           return true;
@@ -1119,7 +1144,7 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
           sendJson(res, err.statusCode || 502, {
             ok: false,
             code: err.code || 'ASSET_FETCH_FAILED',
-            error: `拉取主题资产 ${fname} 失败：` + String((err && err.message) || err),
+            error: `拉取主题资产 ${relKey} 失败：` + String((err && err.message) || err),
           });
           return true;
         }
@@ -1130,67 +1155,101 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
         sendJson(res, 413, { ok: false, code: 'THEME_TOO_LARGE', error: '主题总体积超过 2MB 上限（请使用 externalAssets 分发大图）' });
         return true;
       }
-      if (!matchesImageMagic(buf, ext)) {
-        sendJson(res, 400, { ok: false, code: 'INVALID_IMAGE_MAGIC', error: `资产 ${fname} 图片魔数校验失败` });
+      const magicCheck = validateBinaryAssetMagic(buf, expectedFmt);
+      if (!magicCheck.ok) {
+        sendJson(res, 400, { ok: false, code: magicCheck.code || 'INVALID_ASSET_MAGIC', error: `资产 ${relKey} 结构/魔数校验失败：${magicCheck.error}` });
         return true;
       }
-      fetchedAssets.push({ filename: fname, buf });
+      if (magicCheck.detected === 'svg') {
+        const san = sanitizeThemeSvg(buf, { role: node.role === 'icon' ? 'icon' : 'scene' });
+        if (!san.ok) {
+          sendJson(res, 400, { ok: false, code: 'SVG_UNSAFE', error: `资产 ${relKey} SVG 安全校验失败：${san.violations.map((v) => v.code).join(', ')}` });
+          return true;
+        }
+        buf = Buffer.from(san.sanitizedSvg, 'utf8');
+      }
+      fetchedAssets.push({ filename: relKey, buf });
     }
 
-    // 原子安装：staging 目录 -> 替换 `<dataDir>/themes/<id>/`
+    // P0-02 + P0-03: 复用统一完整目录事务安装（暂存审核 -> 身份校验 -> 切换 -> 写 state.json -> 删备份，绝不吞回滚错误）
     const themesRoot = userThemesDir(dataDir);
-    fs.mkdirSync(themesRoot, { recursive: true });
-    const targetDir = path.join(themesRoot, id);
-    if (!isWithinDir(themesRoot, targetDir)) {
-      sendJson(res, 400, { ok: false, error: '非法主题目标目录' });
-      return true;
-    }
-
-    const stagingDir = path.join(themesRoot, `.install-${id}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
-    const backupDir = path.join(themesRoot, `.backup-${id}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
-    let movedToBackup = false;
-
+    let storeAudit = null;
+    let txResult = null;
     try {
-      fs.mkdirSync(stagingDir, { recursive: true });
       const manifestToWrite = { ...mf, installedFromStoreAt: new Date().toISOString() };
-      fs.writeFileSync(path.join(stagingDir, 'manifest.json'), JSON.stringify(manifestToWrite, null, 2) + '\n', 'utf8');
-      for (const a of fetchedAssets) {
-        fs.writeFileSync(path.join(stagingDir, a.filename), a.buf);
-      }
-
-      if (fs.existsSync(targetDir)) {
-        fs.renameSync(targetDir, backupDir);
-        movedToBackup = true;
-      }
-      fs.renameSync(stagingDir, targetDir);
-      if (movedToBackup) {
-        try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
-      }
+      txResult = installThemeTransactionally({
+        dataDir,
+        id,
+        manifestToSave: manifestToWrite,
+        decodedFiles: fetchedAssets,
+        hooks: (deps && deps.installHooks) || null,
+        onStageReady: ({ stagingDir }) => {
+          storeAudit = auditThemeManifest(mf, {
+            profile: 'community',
+            themeDir: stagingDir,
+            allowBuiltinId: true,
+            legacyV1BorderAdvisory: !isV11Flow,
+            extraAllowedHosts,
+          });
+          if (!storeAudit.ok) {
+            const auditErr = new Error('社区商店主题未通过三红线审核门禁，已拒绝安装');
+            auditErr.code = 'STORE_AUDIT_GATE_FAILED';
+            auditErr.statusCode = 400;
+            auditErr.audit = storeAudit;
+            throw auditErr;
+          }
+        },
+        onBeforeFinalize: () => {
+          // P1-17: 保留并单调递增 revision（纳入同一事务提交）
+          const curState = readThemeState(dataDir);
+          if (body.activate === true || curState.activeThemeId === id) {
+            atomicWriteJson(path.join(themesRoot, 'state.json'), {
+              activeThemeId: body.activate === true ? id : curState.activeThemeId,
+              revision: (Number.isInteger(curState.revision) && curState.revision >= 1 ? curState.revision : 1) + 1,
+              overrides: curState.overrides,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        },
+      });
     } catch (err) {
-      try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
-      if (movedToBackup && !fs.existsSync(targetDir) && fs.existsSync(backupDir)) {
-        try { fs.renameSync(backupDir, targetDir); } catch {}
+      if (err && err.code === 'STORE_AUDIT_GATE_FAILED') {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'STORE_AUDIT_GATE_FAILED',
+          error: err.message,
+          audit: err.audit || storeAudit,
+        });
+        return true;
+      }
+      if (err && (err.code === 'RESERVED_THEME_ID' || err.code === 'TARGET_NOT_VALID_THEME_DIR')) {
+        sendJson(res, 400, { ok: false, code: err.code, error: err.message });
+        return true;
+      }
+      if (err && err.code === 'THEME_ROLLBACK_FAILED') {
+        sendJson(res, 500, {
+          ok: false,
+          code: 'THEME_ROLLBACK_FAILED',
+          rolledBack: false,
+          rollbackFailed: true,
+          backupPreserved: err.backupPreserved === true,
+          error: err.message,
+        });
+        return true;
       }
       sendJson(res, 500, { ok: false, code: 'INSTALL_WRITE_FAILED', error: '主题原子落盘失败：' + String((err && err.message) || err) });
       return true;
     }
 
-    if (body.activate === true) {
-      const cur = readThemeState(dataDir);
-      atomicWriteJson(path.join(themesRoot, 'state.json'), {
-        activeThemeId: id,
-        overrides: cur.overrides,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-
     sendJson(res, 200, {
       ok: true,
       id,
+      ...(txResult && txResult.cleanupWarning ? { cleanupWarning: txResult.cleanupWarning } : {}),
       sourceMode,
       totalBytes,
       files: ['manifest.json', ...fetchedAssets.map((a) => a.filename)],
       wcag: checked.wcag,
+      audit: storeAudit,
       theme: {
         ...mf,
         builtin: false,
@@ -1210,6 +1269,10 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
     const id = typeof body.id === 'string' ? body.id.trim() : '';
     if (!ID_RE.test(id) || FORBIDDEN_KEYS.has(id)) {
       sendJson(res, 400, { ok: false, error: '非法主题 id' });
+      return true;
+    }
+    if (isReservedThemeId(id)) {
+      sendJson(res, 400, { ok: false, code: 'RESERVED_THEME_ID', error: '禁止卸载内部管理保留目录名称：' + id });
       return true;
     }
 
@@ -1234,6 +1297,13 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
       return true;
     }
 
+    // P0-03: 卸载删除目录前验证目录内存在合法 manifest.json 且 id 匹配
+    const idCheck = verifyThemeDirectoryIdentity(targetDir, id);
+    if (!idCheck.ok) {
+      sendJson(res, 400, { ok: false, code: idCheck.code, error: idCheck.error });
+      return true;
+    }
+
     fs.rmSync(targetDir, { recursive: true, force: true });
 
     const cur = readThemeState(dataDir);
@@ -1253,6 +1323,7 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
     if (revertedToDefault) {
       atomicWriteJson(path.join(themesRoot, 'state.json'), {
         ...nextState,
+        revision: (Number.isInteger(cur.revision) && cur.revision >= 1 ? cur.revision : 1) + 1,
         updatedAt: new Date().toISOString(),
       });
     }
@@ -1274,33 +1345,85 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
       sendJson(res, 400, { ok: false, error: '非法 themeId' });
       return true;
     }
+    if (isReservedThemeId(themeId)) {
+      sendJson(res, 400, { ok: false, code: 'RESERVED_THEME_ID', error: '禁止访问内部管理保留名称：' + themeId });
+      return true;
+    }
     if (!assetKey || assetKey.length > 64 || FORBIDDEN_KEYS.has(assetKey) || !/^[A-Za-z0-9_.-]+$/.test(assetKey)) {
       sendJson(res, 400, { ok: false, error: '非法 assetKey' });
       return true;
     }
 
     const found = readThemeManifestForStore(themeId, { dataDir, deps });
-    if (!found || !found.manifest) {
+    if (!found) {
       sendJson(res, 404, { ok: false, code: 'THEME_NOT_FOUND', error: `找不到主题：${themeId}` });
+      return true;
+    }
+    if (found.parseError || !found.manifest) {
+      const pe = found.parseError;
+      sendJson(res, 400, {
+        ok: false,
+        code: (pe && pe.code) || 'INVALID_THEME_MANIFEST',
+        error: '主题 manifest 磁盘 JSON 严格解析失败：' + String((pe && pe.message) || 'invalid json'),
+      });
+      return true;
+    }
+
+    // P1-10 & P2-11: 先以原始字符串严格相等校验 manifest.id === themeId（不 trim，拒绝含首尾空白的磁盘 ID）
+    if (typeof found.manifest.id !== 'string' || found.manifest.id !== themeId) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'THEME_ID_MISMATCH',
+        error: `磁盘 manifest.id（${typeof found.manifest.id === 'string' ? JSON.stringify(found.manifest.id) : 'missing'}）与请求 themeId（${JSON.stringify(themeId)}）不严格相等`,
+      });
       return true;
     }
 
     const extAssets = isPlainObject(found.manifest.externalAssets) ? found.manifest.externalAssets : null;
-    const assetSpec = extAssets && isPlainObject(extAssets[assetKey]) ? extAssets[assetKey] : null;
-    if (!assetSpec) {
+    const rawAssetSpec = extAssets && isPlainObject(extAssets[assetKey]) ? extAssets[assetKey] : null;
+    if (!rawAssetSpec) {
       sendJson(res, 404, { ok: false, code: 'EXTERNAL_ASSET_NOT_FOUND', error: `主题 ${themeId} 未声明外置资源：${assetKey}` });
       return true;
     }
 
-    // ★ 外置资源必须在主题清单里写明合法的 sha256：白名单只限到 github.com 这一级、不限仓库，
-    //   没有哈希时「白名单 + 校验」就只剩白名单，任何人放在 GitHub 上的文件都能被下载解压到用户目录。
-    //   原来缺哈希时照样下载解压、只在返回里标 sha256Verified:false。
-    const declaredSha = typeof assetSpec.sha256 === 'string' ? assetSpec.sha256.trim().toLowerCase() : '';
+    const declaredSha = typeof rawAssetSpec.sha256 === 'string' ? rawAssetSpec.sha256.trim().toLowerCase() : '';
     if (!/^[0-9a-f]{64}$/.test(declaredSha)) {
       sendJson(res, 400, {
         ok: false,
         code: 'SHA256_REQUIRED',
         error: '该外置资源没有在主题清单里声明合法的 sha256（64 位十六进制），拒绝下载',
+      });
+      return true;
+    }
+
+    // P1-10: 对未经篡改的原始磁盘 manifest 执行完整 Schema 复核，并基于已验证 manifest 执行外链校验与下载
+    const mfChecked = validateThemeManifest(found.manifest);
+    if (!mfChecked.ok) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'INVALID_THEME_MANIFEST',
+        error: '主题 manifest 磁盘复核失败：' + (mfChecked.errors || []).join('; '),
+      });
+      return true;
+    }
+    const verifiedManifest = mfChecked.manifest;
+    const isV11Manifest = verifiedManifest.schema === THEME_SCHEMA_V11;
+    const assetSpec = (isPlainObject(verifiedManifest.externalAssets) && isPlainObject(verifiedManifest.externalAssets[assetKey]))
+      ? verifiedManifest.externalAssets[assetKey]
+      : rawAssetSpec;
+
+    // P1-10: 复用统一 validateExternalAsset，对 v1.1 主题强制启用 strictUrl + requireSizeBytes
+    const extCheck = validateExternalAsset(assetKey, assetSpec, {
+      isV11: isV11Manifest,
+      strictUrl: isV11Manifest,
+      requireSizeBytes: isV11Manifest,
+      extraAllowedHosts,
+    });
+    if (!extCheck.ok) {
+      sendJson(res, 400, {
+        ok: false,
+        code: extCheck.blockingIssues[0]?.code || 'INVALID_EXTERNAL_ASSET',
+        error: '外置资源声明校验失败：' + extCheck.blockingIssues.map((i) => i.message).join('; '),
       });
       return true;
     }
@@ -1357,6 +1480,21 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
         error: '外置资源下载失败：' + String((err && err.message) || err),
       });
       return true;
+    }
+
+    // P1-10: 下载后校验实际字节长度等于声明的 sizeBytes
+    if (assetSpec.sizeBytes != null) {
+      const expectedSize = Number(assetSpec.sizeBytes);
+      if (Number.isInteger(expectedSize) && expectedSize > 0 && downloaded.buffer.length !== expectedSize) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'EXTERNAL_ASSET_SIZE_MISMATCH',
+          error: `外置资源实际体积（${downloaded.buffer.length} 字节）与声明的 sizeBytes（${expectedSize} 字节）不一致，已丢弃`,
+          expectedSizeBytes: expectedSize,
+          actualSizeBytes: downloaded.buffer.length,
+        });
+        return true;
+      }
     }
 
     const actualSha256 = crypto.createHash('sha256').update(downloaded.buffer).digest('hex');

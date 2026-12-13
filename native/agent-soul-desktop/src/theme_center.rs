@@ -19,6 +19,7 @@ use crate::theme::{
     wcag_contrast_ratio, BackdropMode, MotionMode, P3rCastThemeSpec, StageWidgetStyle,
     SurfaceStyleOverride, ThemeId, ThemeOverrides, ThemePalette, P3R_CAST_THEMES,
 };
+use crate::theme_runtime_v11::ThemeKey;
 use crate::ui_assets::{
     compute_contain_rect, compute_cover_uv, paint_context_atlas_badge,
     paint_negative_space_wallpaper, paint_rounded_image, NegativeSpaceScene, P3rWallpaperCatalog,
@@ -133,6 +134,10 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "浅色高调",
     "生效中",
     "选人 · Tab 切风 · Enter 应用",
+    "免重编译动态主题",
+    "本地字体提示",
+    "拖拽 .soultheme v1.1 即可免重编译导入",
+    "支持本地字体环境变量 AGENT_SOUL_DISPLAY_FONT（不打包受限字体）",
 ];
 
 /// 主题中心顶部 4 分页导航枚举。
@@ -438,6 +443,10 @@ pub struct ThemeCenterState {
     pub preview_snapshot: Option<(ThemeId, ThemeOverrides)>,
     pub draft_theme: ThemeId,
     pub draft_overrides: ThemeOverrides,
+    /// Wave 9 P1-18: 动态主题身份锚点（支持 `ThemeKey::Builtin` 与 `ThemeKey::Custom`，防止自定义主题在预览/撤销/保存时被打回内置 `ThemeId`）。
+    pub persisted_theme_key: ThemeKey,
+    pub draft_theme_key: ThemeKey,
+    pub preview_key_snapshot: Option<(ThemeKey, ThemeId, ThemeOverrides)>,
     /// 向后兼容字段：在 `Flagship11` 下保留支持，或在点击工坊按钮时联动。
     pub customize_expanded: bool,
     pub feedback: Option<ThemeCenterFeedback>,
@@ -597,6 +606,9 @@ impl ThemeCenterState {
             preview_snapshot: None,
             draft_theme: theme,
             draft_overrides: clean,
+            persisted_theme_key: ThemeKey::Builtin(theme),
+            draft_theme_key: ThemeKey::Builtin(theme),
+            preview_key_snapshot: None,
             customize_expanded: false,
             feedback: None,
             copy_hex_toast: None,
@@ -794,68 +806,171 @@ impl ThemeCenterState {
 
     /// 外部通道（顶栏切换 / `Ctrl+Shift+T` / 灵犀指令板）正式提交新主题时同步锚点。
     pub fn sync_external_committed(&mut self, theme: ThemeId, overrides: ThemeOverrides) {
+        self.sync_external_committed_key(ThemeKey::Builtin(theme), theme, overrides);
+    }
+
+    /// Wave 9 P1-18: 统一以 `ThemeKey`（内置或任意社区自定义 ID）同步已持久化锚点。
+    pub fn sync_external_committed_key(
+        &mut self,
+        key: ThemeKey,
+        base_theme: ThemeId,
+        overrides: ThemeOverrides,
+    ) {
         let clean = overrides.sanitized();
-        self.persisted_theme = theme;
+        self.persisted_theme = base_theme;
         self.persisted_overrides = clean.clone();
-        self.draft_theme = theme;
+        self.draft_theme = base_theme;
         self.draft_overrides = clean;
+        self.persisted_theme_key = key.clone();
+        self.draft_theme_key = key.clone();
+        self.active_remote_theme_id = match key {
+            ThemeKey::Custom(id) => Some(id),
+            ThemeKey::Builtin(_) => None,
+        };
         self.preview_snapshot = None;
+        self.preview_key_snapshot = None;
         self.store_preview_until = None;
         self.sync_p3r_stage_from_overrides(true);
+    }
+
+    /// 返回当前生效（草稿/预览或已提交）的动态主题身份 `ThemeKey`。
+    pub fn active_theme_key(&self) -> &ThemeKey {
+        &self.draft_theme_key
     }
 
     /// 当前是否处于未保存的实时试穿或五维微调预览态。
     pub fn is_previewing(&self) -> bool {
         self.preview_snapshot.is_some()
+            || self.preview_key_snapshot.is_some()
+            || self.draft_theme_key != self.persisted_theme_key
             || self.draft_theme != self.persisted_theme
             || self.draft_overrides != self.persisted_overrides
     }
 
     /// 进入或更新实时试穿态（首次偏离持久化状态时自动锁定回退快照）。
     pub fn enter_preview(&mut self, next_theme: ThemeId, next_overrides: ThemeOverrides) {
+        let next_key = if next_theme == self.draft_theme {
+            self.draft_theme_key.clone()
+        } else {
+            ThemeKey::Builtin(next_theme)
+        };
+        self.enter_preview_key(next_key, next_theme, next_overrides);
+    }
+
+    /// Wave 9 P1-18: 支持任意 `ThemeKey`（含自定义社区主题）进入预览态，完整保留原身份回退快照。
+    pub fn enter_preview_key(
+        &mut self,
+        next_key: ThemeKey,
+        next_base_theme: ThemeId,
+        next_overrides: ThemeOverrides,
+    ) {
         let clean = next_overrides.sanitized();
         if self.preview_snapshot.is_none() {
             self.preview_snapshot = Some((self.persisted_theme, self.persisted_overrides.clone()));
         }
-        self.draft_theme = next_theme;
+        if self.preview_key_snapshot.is_none() {
+            self.preview_key_snapshot = Some((
+                self.persisted_theme_key.clone(),
+                self.persisted_theme,
+                self.persisted_overrides.clone(),
+            ));
+        }
+        self.draft_theme = next_base_theme;
+        self.draft_theme_key = next_key.clone();
         self.draft_overrides = clean;
+        self.active_remote_theme_id = match next_key {
+            ThemeKey::Custom(id) => Some(id),
+            ThemeKey::Builtin(_) => None,
+        };
         self.sync_p3r_stage_from_overrides(false);
-        if self.draft_theme == self.persisted_theme
+        if self.draft_theme_key == self.persisted_theme_key
+            && self.draft_theme == self.persisted_theme
             && self.draft_overrides == self.persisted_overrides
         {
             self.preview_snapshot = None;
+            self.preview_key_snapshot = None;
             self.store_preview_until = None;
         }
     }
 
-    /// 将当前草稿正式提交为已持久化基线。
-    pub fn commit_current(&mut self) -> (ThemeId, ThemeOverrides) {
-        self.draft_overrides = self.draft_overrides.clone().sanitized();
-        self.persisted_theme = self.draft_theme;
-        self.persisted_overrides = self.draft_overrides.clone();
-        self.preview_snapshot = None;
-        self.store_preview_until = None;
-        self.sync_p3r_stage_from_overrides(false);
-        (self.persisted_theme, self.persisted_overrides.clone())
+    /// Wave 9 P1-18: 原子切换并提交内置主题，确保 `draft_theme_key` / `persisted_theme_key` 与 `ThemeId` 绝不分裂。
+    pub fn select_builtin_and_commit(&mut self, tid: ThemeId) -> (ThemeId, ThemeOverrides) {
+        self.draft_theme = tid;
+        self.draft_theme_key = ThemeKey::Builtin(tid);
+        self.commit_current()
     }
 
-    /// 还原试穿前快照并返回应恢复的 `(ThemeId, ThemeOverrides)`。
+    /// 将当前草稿正式提交为已持久化基线（保留内置兼容返回签名）。
+    pub fn commit_current(&mut self) -> (ThemeId, ThemeOverrides) {
+        if matches!(self.draft_theme_key, ThemeKey::Builtin(cur) if cur != self.draft_theme) {
+            self.draft_theme_key = ThemeKey::Builtin(self.draft_theme);
+        }
+        let (_key, base_theme, overrides) = self.commit_current_key();
+        (base_theme, overrides)
+    }
+
+    /// Wave 9 P1-18: 将当前草稿（含自定义 `ThemeKey::Custom`）正式提交为已持久化基线。
+    pub fn commit_current_key(&mut self) -> (ThemeKey, ThemeId, ThemeOverrides) {
+        if matches!(self.draft_theme_key, ThemeKey::Builtin(cur) if cur != self.draft_theme) {
+            self.draft_theme_key = ThemeKey::Builtin(self.draft_theme);
+        }
+        self.draft_overrides = self.draft_overrides.clone().sanitized();
+        self.persisted_theme = self.draft_theme;
+        self.persisted_theme_key = self.draft_theme_key.clone();
+        self.persisted_overrides = self.draft_overrides.clone();
+        self.active_remote_theme_id = match &self.persisted_theme_key {
+            ThemeKey::Custom(id) => Some(id.clone()),
+            ThemeKey::Builtin(_) => None,
+        };
+        self.preview_snapshot = None;
+        self.preview_key_snapshot = None;
+        self.store_preview_until = None;
+        self.sync_p3r_stage_from_overrides(false);
+        (
+            self.persisted_theme_key.clone(),
+            self.persisted_theme,
+            self.persisted_overrides.clone(),
+        )
+    }
+
+    /// 还原试穿前快照并返回应恢复的 `(ThemeId, ThemeOverrides)`（内置兼容签名）。
     pub fn revert_preview(&mut self) -> Option<(ThemeId, ThemeOverrides)> {
+        self.revert_preview_key()
+            .map(|(_key, base_theme, overrides)| (base_theme, overrides))
+    }
+
+    /// Wave 9 P1-18: 无痕还原试穿前完整动态身份 `(ThemeKey, ThemeId, ThemeOverrides)`，确保自定义主题不被打回内置枚举。
+    pub fn revert_preview_key(&mut self) -> Option<(ThemeKey, ThemeId, ThemeOverrides)> {
         self.store_preview_until = None;
         if !self.is_previewing() {
             return None;
         }
-        let (orig_theme, orig_overrides) = self
-            .preview_snapshot
-            .take()
-            .unwrap_or_else(|| (self.persisted_theme, self.persisted_overrides.clone()));
+        let (orig_key, orig_theme, orig_overrides) =
+            if let Some(snap) = self.preview_key_snapshot.take() {
+                self.preview_snapshot = None;
+                snap
+            } else if let Some((t, ov)) = self.preview_snapshot.take() {
+                (self.persisted_theme_key.clone(), t, ov)
+            } else {
+                (
+                    self.persisted_theme_key.clone(),
+                    self.persisted_theme,
+                    self.persisted_overrides.clone(),
+                )
+            };
         let clean = orig_overrides.sanitized();
         self.persisted_theme = orig_theme;
+        self.persisted_theme_key = orig_key.clone();
         self.persisted_overrides = clean.clone();
         self.draft_theme = orig_theme;
+        self.draft_theme_key = orig_key.clone();
         self.draft_overrides = clean.clone();
+        self.active_remote_theme_id = match &orig_key {
+            ThemeKey::Custom(id) => Some(id.clone()),
+            ThemeKey::Builtin(_) => None,
+        };
         self.sync_p3r_stage_from_overrides(true);
-        Some((orig_theme, clean))
+        Some((orig_key, orig_theme, clean))
     }
 
     pub fn set_feedback(&mut self, message: impl Into<String>, is_ok: bool, elapsed: f32) {
@@ -2753,14 +2868,14 @@ fn render_store_theme_card(
     let matched_p3r_cast = normalize_p3r_cast_id(&entry.id);
     let is_store_previewing = state.store_preview_until.is_some()
         && if let Some(cast) = matched_p3r_cast {
-            state.draft_theme == ThemeId::P3rReload
+            state.draft_theme_key == ThemeKey::Builtin(ThemeId::P3rReload)
                 && state
                     .draft_overrides
                     .p3r_cast_id
                     .as_deref()
                     .is_some_and(|c| c == cast)
         } else {
-            matched_native.is_some_and(|t| t == state.draft_theme)
+            matched_native.is_some_and(|t| state.draft_theme_key == ThemeKey::Builtin(t))
         };
 
     let accent = entry.swatches[2];
@@ -2943,14 +3058,19 @@ fn render_store_theme_card(
             .on_hover_text("立即实时试穿 10 秒，到期自动还原或随时按 Esc 还原")
             .clicked()
             {
-                let (preview_theme, preview_ov) = if let Some(cast_id) = matched_p3r_cast {
+                let (preview_key, preview_theme, preview_ov) = if let Some(cast_id) = matched_p3r_cast {
                     let mut ov = state.draft_overrides.clone();
                     ov.p3r_cast_id = Some(cast_id.to_string());
                     ov.backdrop_mode = BackdropMode::Image;
                     state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-                    (ThemeId::P3rReload, ov.sanitized())
+                    (
+                        ThemeKey::Builtin(ThemeId::P3rReload),
+                        ThemeId::P3rReload,
+                        ov.sanitized(),
+                    )
                 } else if let Some(tid) = matched_native {
-                    (tid, state.draft_overrides.clone())
+                    // P1-18: Store builtin match MUST explicitly switch draft_theme_key to Builtin(tid)
+                    (ThemeKey::Builtin(tid), tid, state.draft_overrides.clone())
                 } else {
                     let base = if entry.color_scheme.eq_ignore_ascii_case("light") {
                         ThemeId::NeoCeladonEditorial
@@ -2961,9 +3081,11 @@ fn render_store_theme_card(
                     if let Some(ss) = parse_surface_style_override_str(&entry.surface_style) {
                         ov.surface_style = Some(ss);
                     }
-                    (base, ov)
+                    let custom_key = ThemeKey::parse(&entry.id)
+                        .unwrap_or_else(|_| ThemeKey::Builtin(base));
+                    (custom_key, base, ov)
                 };
-                state.enter_preview(preview_theme, preview_ov.clone());
+                state.enter_preview_key(preview_key, preview_theme, preview_ov.clone());
                 state.store_preview_until = Some(elapsed + 10.0);
                 state.set_feedback(
                     format!("已开启「{}」10 秒实时试穿，按 Esc 可立即还原", entry.name),
@@ -3014,8 +3136,7 @@ fn render_store_theme_card(
                         state.p3r_slash_wipe_until = Some(elapsed + 0.28);
                         out.action = Some(ThemeCenterAction::ActivateRemoteTheme(entry.id.clone()));
                     } else if let Some(tid) = matched_native {
-                        state.draft_theme = tid;
-                        let (saved_t, saved_ov) = state.commit_current();
+                        let (saved_t, saved_ov) = state.select_builtin_and_commit(tid);
                         out.action = Some(ThemeCenterAction::ApplyAndSave {
                             theme: saved_t,
                             overrides: saved_ov,
@@ -3031,22 +3152,23 @@ fn render_store_theme_card(
                     out.action = Some(ThemeCenterAction::UninstallStoreTheme(entry.id.clone()));
                 }
             } else if let Some(tid) = matched_native {
+                let is_builtin_active =
+                    state.persisted_theme_key == ThemeKey::Builtin(tid) && !state.is_previewing();
                 if action_pill_button(
                     ui,
                     Some(IconKind::Check),
-                    if tid == state.persisted_theme && !state.is_previewing() {
+                    if is_builtin_active {
                         "当前生效"
                     } else {
                         "立即应用"
                     },
                     tp.accent_primary,
-                    tid != state.persisted_theme || state.is_previewing(),
+                    !is_builtin_active,
                     elapsed,
                 )
                 .clicked()
                 {
-                    state.draft_theme = tid;
-                    let (saved_t, saved_ov) = state.commit_current();
+                    let (saved_t, saved_ov) = state.select_builtin_and_commit(tid);
                     out.action = Some(ThemeCenterAction::ApplyAndSave {
                         theme: saved_t,
                         overrides: saved_ov,
@@ -4031,9 +4153,8 @@ fn trigger_p3r_stage_apply(
     let spec = &P3R_CAST_THEMES[clamped];
     let (display_zh, _) = p3r_cast_display_meta(spec);
     let clean = build_p3r_stage_overrides(&state.draft_overrides, spec, catalog, style);
-    state.draft_theme = ThemeId::P3rReload;
     state.draft_overrides = clean;
-    let (saved_t, saved_ov) = state.commit_current();
+    let (saved_t, saved_ov) = state.select_builtin_and_commit(ThemeId::P3rReload);
     state.p3r_slash_wipe_until = Some(elapsed + 0.28);
     let style_zh = match style {
         P3rWallpaperStyle::AllOut => "16:9 总攻击风",
@@ -5379,8 +5500,9 @@ fn render_theme_gallery_card(
     out: &mut ThemeCenterOutput,
 ) {
     let pal = tid.palette();
-    let is_persisted = tid == state.persisted_theme;
-    let is_preview_target = state.is_previewing() && tid == state.draft_theme;
+    let is_persisted = state.persisted_theme_key == ThemeKey::Builtin(tid);
+    let is_preview_target =
+        state.is_previewing() && state.draft_theme_key == ThemeKey::Builtin(tid);
     let is_highlighted = is_preview_target || (!state.is_previewing() && is_persisted);
     let ratio = wcag_contrast_ratio(pal.text_primary, pal.surface_1);
     let wcag_short = if ratio >= 7.0 {
@@ -5420,7 +5542,7 @@ fn render_theme_gallery_card(
             .on_hover_text(format!("点击实时试穿 {}", tid.display_name()))
             .clicked()
         {
-            state.enter_preview(tid, state.draft_overrides.clone());
+            state.enter_preview_key(ThemeKey::Builtin(tid), tid, state.draft_overrides.clone());
             if tid == ThemeId::P3rReload {
                 state.p3r_slash_wipe_until = Some(elapsed + 0.28);
             }
@@ -5534,7 +5656,7 @@ fn render_theme_gallery_card(
             )
             .clicked()
             {
-                state.enter_preview(tid, state.draft_overrides.clone());
+                state.enter_preview_key(ThemeKey::Builtin(tid), tid, state.draft_overrides.clone());
                 if tid == ThemeId::P3rReload {
                     state.p3r_slash_wipe_until = Some(elapsed + 0.28);
                 }
@@ -5560,8 +5682,7 @@ fn render_theme_gallery_card(
                 )
                 .clicked()
                 {
-                    state.draft_theme = tid;
-                    let (saved_t, saved_ov) = state.commit_current();
+                    let (saved_t, saved_ov) = state.select_builtin_and_commit(tid);
                     if tid == ThemeId::P3rReload {
                         state.p3r_slash_wipe_until = Some(elapsed + 0.28);
                     }
@@ -6117,6 +6238,8 @@ fn render_theme_workshop_drawer(
         }
     }
 
+    let hovered_soultheme = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+
     themed_sdf_section(ui, tp, eff_pal.accent_highlight, 15, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(bold_text(
@@ -6125,6 +6248,8 @@ fn render_theme_workshop_drawer(
                 tp.text_primary,
             ));
             semantic_badge(ui, tp, "agentsoul.theme/v1", eff_pal.accent_highlight);
+            semantic_badge(ui, tp, "免重编译动态主题", eff_pal.accent_secondary);
+            semantic_badge(ui, tp, "本地字体提示", tp.semantic_ok);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
                     ui,
@@ -6532,8 +6657,47 @@ fn render_theme_workshop_drawer(
                 });
         }
 
-        // 导入 .soultheme / .json 文件
+        // 导入 .soultheme / .json 文件（含 Wave 9 v1.1 拖放导入与本地字体提示卡）
         ui.add_space(10.0);
+        let drop_accent = if hovered_soultheme {
+            tp.accent_primary
+        } else {
+            tp.accent_secondary
+        };
+        Frame::NONE
+            .fill(palette::mix_color(
+                tp.surface_2,
+                drop_accent,
+                if hovered_soultheme { 0.16 } else { 0.08 },
+                228,
+            ))
+            .stroke(Stroke::new(
+                if hovered_soultheme { 1.6_f32 } else { 1.0_f32 },
+                palette::with_alpha(drop_accent, if hovered_soultheme { 220 } else { 150 }),
+            ))
+            .corner_radius(tp.chip_radius())
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    semantic_badge(ui, tp, "免重编译动态主题", tp.accent_primary);
+                    semantic_badge(ui, tp, "本地字体提示", tp.semantic_ok);
+                    ui.label(bold_text(
+                        "拖拽 .soultheme v1.1 即可免重编译导入",
+                        type_scale::CAPTION,
+                        tp.text_primary,
+                    ));
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(
+                        "支持本地字体环境变量 AGENT_SOUL_DISPLAY_FONT（不打包受限字体）",
+                    )
+                    .size(scaled_px(type_scale::MICRO))
+                    .color(tp.text_secondary),
+                );
+            });
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
             workshop_text_input(
@@ -7677,5 +7841,93 @@ mod tests {
 
         set_active_theme(prev_theme);
         set_active_theme_overrides(prev_ov);
+    }
+
+    #[test]
+    fn p1_18_custom_theme_key_survives_preview_revert_and_commit() {
+        let mut st = ThemeCenterState::new(ThemeId::AbyssalBiolume, ThemeOverrides::default());
+        let custom_key = ThemeKey::Custom("community-tide-atelier".to_string());
+        st.sync_external_committed_key(
+            custom_key.clone(),
+            ThemeId::AbyssalBiolume,
+            ThemeOverrides::default(),
+        );
+        assert_eq!(st.persisted_theme_key, custom_key);
+        assert_eq!(
+            st.active_remote_theme_id.as_deref(),
+            Some("community-tide-atelier")
+        );
+        assert!(!st.is_previewing());
+
+        // Enter builtin preview, then revert: custom identity MUST be restored intact
+        st.enter_preview(ThemeId::HorizonPorcelain, ThemeOverrides::default());
+        assert!(st.is_previewing());
+        assert_eq!(
+            st.active_theme_key(),
+            &ThemeKey::Builtin(ThemeId::HorizonPorcelain)
+        );
+
+        let reverted = st.revert_preview_key().expect("revert should restore custom key");
+        assert_eq!(reverted.0, custom_key);
+        assert_eq!(st.persisted_theme_key, custom_key);
+        assert_eq!(st.draft_theme_key, custom_key);
+        assert_eq!(
+            st.active_remote_theme_id.as_deref(),
+            Some("community-tide-atelier")
+        );
+        assert!(!st.is_previewing());
+
+        // Preview another custom theme and commit
+        let next_custom = ThemeKey::Custom("community-ink-pavilion".to_string());
+        st.enter_preview_key(
+            next_custom.clone(),
+            ThemeId::NeoCeladonEditorial,
+            ThemeOverrides::default(),
+        );
+        let (committed_key, committed_base, _) = st.commit_current_key();
+        assert_eq!(committed_key, next_custom);
+        assert_eq!(committed_base, ThemeId::NeoCeladonEditorial);
+        assert_eq!(
+            st.active_remote_theme_id.as_deref(),
+            Some("community-ink-pavilion")
+        );
+
+        // P1-18 R3: From active Custom theme, directly clicking a builtin card to apply & save
+        // MUST atomically sync both `persisted_theme` and `persisted_theme_key` (even if base_theme == tid!)
+        let (saved_builtin, _) = st.select_builtin_and_commit(ThemeId::NeoCeladonEditorial);
+        assert_eq!(saved_builtin, ThemeId::NeoCeladonEditorial);
+        assert_eq!(st.persisted_theme, ThemeId::NeoCeladonEditorial);
+        assert_eq!(
+            st.persisted_theme_key,
+            ThemeKey::Builtin(ThemeId::NeoCeladonEditorial)
+        );
+        assert_eq!(
+            st.draft_theme_key,
+            ThemeKey::Builtin(ThemeId::NeoCeladonEditorial)
+        );
+        assert_eq!(st.active_remote_theme_id, None);
+
+        // P1-18 R4: From active Custom theme backed by `AbyssalBiolume`, previewing the SAME base
+        // builtin theme `AbyssalBiolume` in Store MUST switch `draft_theme_key` to `Builtin(AbyssalBiolume)`.
+        let custom_abyssal = ThemeKey::Custom("community-abyssal-remix".to_string());
+        st.sync_external_committed_key(
+            custom_abyssal.clone(),
+            ThemeId::AbyssalBiolume,
+            ThemeOverrides::default(),
+        );
+        st.enter_preview_key(
+            ThemeKey::Builtin(ThemeId::AbyssalBiolume),
+            ThemeId::AbyssalBiolume,
+            ThemeOverrides::default(),
+        );
+        assert!(st.is_previewing());
+        assert_eq!(
+            st.draft_theme_key,
+            ThemeKey::Builtin(ThemeId::AbyssalBiolume)
+        );
+        assert_eq!(st.active_remote_theme_id, None);
+        let restored = st.revert_preview_key().expect("revert restores custom_abyssal");
+        assert_eq!(restored.0, custom_abyssal);
+        assert_eq!(st.draft_theme_key, custom_abyssal);
     }
 }
