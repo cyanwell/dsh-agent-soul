@@ -443,6 +443,22 @@ export const HTTP_WRITE_ROUTES = {
   // ★ v3.3.0：T-Harness CCP 聚焦态（FocusState）持久化与置顶写面
   'POST /api/harness/focus': '更新指定会话 FocusState 并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
   'POST /api/harness/focus/pin': '置顶指定会话 FocusState 项并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
+  // ★ v4.0 Wave 6.5：Codex 风格 Coding 控制面与统一开发者账号代理写面（与 coding-http / dev-account-http 逐条对齐）
+  'PUT /api/coding/config': '更新 Codex 风格编码与自动审查配置',
+  'POST /api/coding/config': '更新 Codex 风格编码与自动审查配置',
+  'POST /api/coding/hooks': '更新编码生命周期钩子配置',
+  'PUT /api/coding/hooks': '更新编码生命周期钩子配置',
+  'POST /api/coding/hooks/test': '受控测试运行编码生命周期钩子',
+  'POST /api/coding/review/trigger': '触发独立代码审查任务',
+  'POST /api/coding/worktrees': '创建隔离工程 Worktree',
+  'POST /api/coding/runs': '创建持久工程运行任务',
+  'POST /api/dev-account/device/start': '发起 RFC 8628 设备码授权流程',
+  'POST /api/dev-account/device/poll': '轮询设备码授权状态并原子换取会话',
+  'POST /api/dev-account/device/cancel': '取消当前设备码授权流程',
+  'POST /api/dev-account/logout': '登出开发者账号并清理本地 SecretStore',
+  'POST /api/dev-account/developer-mode': '切换本机开发者模式状态',
+  'POST /api/dev-account/submissions/preflight': '执行本地隐私预检并生成规范化 Manifest',
+  'POST /api/dev-account/submissions': '通过 agentsoul.ink 代理提交产物并创建审核 PR',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -518,6 +534,43 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     route: 'DELETE /api/harness/focus/pin/:id',
     pattern: /^\/api\/harness\/focus\/pin\/[^/]+$/,
     why: '取消置顶指定会话 FocusState 项并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
+  },
+  // ★ v4.0 Wave 6.5：Coding 控制面带路径参数写面（Worktrees & Engineering Runs）
+  {
+    method: 'POST',
+    route: 'POST /api/coding/worktrees/:id/cleanup',
+    pattern: /^\/api\/coding\/worktrees\/[^/]+\/cleanup$/,
+    why: '安全回收工程 Worktree',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/coding/worktrees/:id/integrate',
+    pattern: /^\/api\/coding\/worktrees\/[^/]+\/integrate$/,
+    why: '整合工程 Worktree 变更',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/coding/worktrees/:id',
+    pattern: /^\/api\/coding\/worktrees\/[^/]+$/,
+    why: '安全回收工程 Worktree',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/coding/runs/:id/pause',
+    pattern: /^\/api\/coding\/runs\/[^/]+\/pause$/,
+    why: '暂停工程运行任务',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/coding/runs/:id/resume',
+    pattern: /^\/api\/coding\/runs\/[^/]+\/resume$/,
+    why: '恢复工程运行任务',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/coding/runs/:id/abort',
+    pattern: /^\/api\/coding\/runs\/[^/]+\/abort$/,
+    why: '级联中止工程运行任务',
   },
 ]);
 
@@ -612,6 +665,16 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v3.3.0：T-Harness CCP 聚焦态与编译清单只读视图（0 写盘）
   '/api/harness/focus',
   '/api/harness/manifests',
+  // ★ v4.0 Wave 6.5：Coding 控制面与统一开发者账号只读视图（0 写盘）
+  '/api/coding/config',
+  '/api/coding/hooks',
+  '/api/coding/review/runs',
+  '/api/coding/git/status',
+  '/api/coding/worktrees',
+  '/api/coding/runs',
+  '/api/dev-account/status',
+  '/api/dev-account/me',
+  '/api/dev-account/submissions',
 ];
 
 /**

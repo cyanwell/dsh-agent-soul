@@ -5,6 +5,7 @@ const require$ = createRequire(import.meta.url);
 import fs from 'node:fs';
 import dns from 'node:dns';
 import net from 'node:net';
+import { execFile } from 'node:child_process';
 import { accept as wsAccept } from '../control/ws.mjs';
 import path from 'node:path';
 import http from 'node:http';
@@ -74,6 +75,8 @@ import { isHuanqiRoutePath, handleHuanqiRoutes } from './routes/huanqi-routes.mj
 import { isSystemV3RoutePath, handleSystemV3Routes } from './routes/system-v3-routes.mjs';
 import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
+import { isCodingApiPath, handleCodingApi, createCodingController, CODING_WRITE_ROUTES } from '../harness/coding-http.mjs';
+import { isDevAccountPath as isDevAccountApiPath, handleDevAccountApi, createDevAccountService, DEV_ACCOUNT_WRITE_ROUTES } from './dev-account-http.mjs';
 import { createTeamHub } from '../team/team-hub.mjs';
 import { isTeamPath, handleTeamHttp, disposeTeamSse } from '../team/team-http.mjs';
 import { createCognitiveHub } from '../cognitive/cognitive-hub.mjs';
@@ -1270,7 +1273,89 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null }) {
+function createDefaultGitStatusProvider(repoRoot) {
+  const cwd = String(repoRoot || '').trim();
+  return () => new Promise((resolve) => {
+    if (!cwd || !fs.existsSync(cwd)) {
+      resolve({
+        available: false,
+        branch: 'unknown',
+        headShort: '',
+        ahead: 0,
+        behind: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        clean: true,
+      });
+      return;
+    }
+    execFile(
+      'git',
+      ['status', '--porcelain=v2', '--branch'],
+      { cwd, timeout: 1500, windowsHide: true, maxBuffer: 512 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          resolve({
+            available: false,
+            branch: 'unknown',
+            headShort: '',
+            ahead: 0,
+            behind: 0,
+            stagedCount: 0,
+            unstagedCount: 0,
+            untrackedCount: 0,
+            clean: true,
+          });
+          return;
+        }
+        let branch = 'HEAD';
+        let headShort = '';
+        let ahead = 0;
+        let behind = 0;
+        let stagedCount = 0;
+        let unstagedCount = 0;
+        let untrackedCount = 0;
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          if (!line) continue;
+          if (line.startsWith('# branch.oid ')) {
+            const oid = line.slice('# branch.oid '.length).trim();
+            headShort = oid === '(initial)' ? 'initial' : oid.slice(0, 7);
+          } else if (line.startsWith('# branch.head ')) {
+            branch = line.slice('# branch.head '.length).trim() || 'HEAD';
+          } else if (line.startsWith('# branch.ab ')) {
+            const m = /^\+(\d+)\s+-(\d+)/.exec(line.slice('# branch.ab '.length).trim());
+            if (m) {
+              ahead = Number(m[1]) || 0;
+              behind = Number(m[2]) || 0;
+            }
+          } else if (line.startsWith('1 ') || line.startsWith('2 ')) {
+            const xy = line.slice(2, 4);
+            if (xy[0] && xy[0] !== '.') stagedCount += 1;
+            if (xy[1] && xy[1] !== '.') unstagedCount += 1;
+          } else if (line.startsWith('u ')) {
+            unstagedCount += 1;
+          } else if (line.startsWith('? ')) {
+            untrackedCount += 1;
+          }
+        }
+        resolve({
+          available: true,
+          branch,
+          headShort,
+          ahead,
+          behind,
+          stagedCount,
+          unstagedCount,
+          untrackedCount,
+          clean: (stagedCount + unstagedCount + untrackedCount) === 0,
+        });
+      },
+    );
+  });
+}
+
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({ dataDir: (config && config.dataDir) || undefined });
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
@@ -1364,6 +1449,14 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
 
   const LOOPBACK_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1']);
   const isLoopbackReq = (req) => LOOPBACK_REMOTE_ADDRS.has(String((req && req.socket && req.socket.remoteAddress) || ''));
+  const isAuthorized = (req, urlObj) => auth.ok(req, urlObj);
+  const codingRepoRoot = (config && (config.repoRoot || config.workspace)) || appRoot();
+  const codingCtrl = codingController || createCodingController({
+    gitProvider: createDefaultGitStatusProvider(codingRepoRoot),
+  });
+  const devAccountSvc = devAccountService || createDevAccountService({
+    cloudBaseUrl: (config && config.devAccount && config.devAccount.cloudBaseUrl) || undefined,
+  });
   const invalidateSessionListCache = () => {
     globalThis.__sessCache = null;
     globalThis.__sessCacheAt = 0;
@@ -1502,6 +1595,40 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
     }
 
     try {
+      // —— v4.0 Wave 6.5：Codex 风格 Coding 控制面 (/api/coding/*) ——
+      if (isCodingApiPath(p)) {
+        const handled = await handleCodingApi(req, res, url, {
+          controller: codingCtrl,
+          auth,
+          checkAuth: isAuthorized,
+          requireAuth: isAuthorized,
+          isLoopbackReq,
+          isReadonly: () => readonlyEnabled(),
+          readonly: readonlyEnabled(),
+          repoRoot: codingRepoRoot,
+          workspaceRoot: codingRepoRoot,
+          writeRoutes: CODING_WRITE_ROUTES,
+        });
+        if (handled) return;
+      }
+
+      // —— v4.0 Wave 6.5：统一开发者账号本地代理 (/api/dev-account/*) ——
+      if (isDevAccountApiPath(p)) {
+        const handled = await handleDevAccountApi(req, res, url, {
+          service: devAccountSvc,
+          auth,
+          checkAuth: isAuthorized,
+          requireAuth: isAuthorized,
+          isLoopbackReq,
+          isReadonly: () => readonlyEnabled(),
+          readonly: readonlyEnabled(),
+          repoRoot: codingRepoRoot,
+          workspaceRoot: codingRepoRoot,
+          writeRoutes: DEV_ACCOUNT_WRITE_ROUTES,
+        });
+        if (handled) return;
+      }
+
       // —— 静态壳 ——
       // ★★ 2026-11-11（开发者拍板）：**首页是对话页，不是监控台**。
       //   起因：打开旧首页（dashboard）时它要装配 81 个会话的索引 + 读会话元数据，

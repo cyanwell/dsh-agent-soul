@@ -1292,6 +1292,163 @@
     .diary-layout { grid-template-columns: 1fr; }
     .hmm-input-grid { grid-template-columns: 1fr; }
   }
+
+  /* ── ECHO v4.0 只读版本仓与各向同性观测卡片（严格零硬编码色值） ───────── */
+  .v4-obs-card {
+    margin-bottom: 16px;
+    padding: 0;
+    overflow: hidden;
+    background: var(--bg-surface);
+    border: var(--surface-border-width, 1px) solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+  }
+  .v4-obs-summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 14px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    user-select: none;
+    border-bottom: 1px solid transparent;
+  }
+  .v4-obs-card[open] > .v4-obs-summary {
+    border-bottom-color: var(--border-subtle);
+  }
+  .v4-obs-summary::-webkit-details-marker { display: none; }
+  .v4-obs-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 14.5px;
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+  .v4-obs-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+  .v4-obs-body {
+    padding: 16px 18px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .v4-obs-tabs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border-subtle);
+    padding-bottom: 10px;
+  }
+  .v4-obs-tab {
+    padding: 6px 13px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+  }
+  .v4-obs-tab:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .v4-obs-tab[aria-selected="true"] {
+    background: var(--bg-active);
+    color: var(--text-primary);
+    border-color: var(--accent-ice);
+  }
+  .v4-obs-pane { display: none; }
+  .v4-obs-pane.active { display: flex; flex-direction: column; gap: 12px; }
+  .v4-obs-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+  }
+  .v4-obs-kv {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .v4-obs-k {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .v4-obs-v {
+    margin-top: 4px;
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    word-break: break-all;
+  }
+  .v4-obs-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border-radius: var(--radius-pill);
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+  .v4-obs-badge[data-tone="ok"] {
+    color: var(--status-ok);
+    background: var(--status-ok-bg);
+    border-color: var(--status-ok-border);
+  }
+  .v4-obs-badge[data-tone="warn"] {
+    color: var(--status-warn);
+    background: var(--status-warn-bg);
+    border-color: var(--status-warn-border);
+  }
+  .v4-obs-badge[data-tone="bad"] {
+    color: var(--status-bad);
+    background: var(--status-bad-bg);
+    border-color: var(--status-bad-border);
+  }
+  .v4-obs-badge[data-tone="info"] {
+    color: var(--status-info);
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+  }
+  .v4-obs-notice {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .v4-obs-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .v4-obs-table th,
+  .v4-obs-table td {
+    text-align: left;
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+  .v4-obs-table th {
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+  .v4-obs-mono { font-family: var(--font-mono); }
 </style>
 </head>
 <body>
@@ -1750,8 +1907,35 @@
     </div>
   </section>
 
-  <!-- Tab 8: ECHO v3.0 神经观测台（反射弧 / 适应度 / Darwin 进化实验室） -->
+  <!-- Tab 8: ECHO v3.0 神经观测台（反射弧 / 适应度 / Darwin 进化实验室） + v4.0 只读观测 -->
   <section class="tab-panel" id="panel-observatory">
+    <details class="as-card v4-obs-card" id="echoV4Observatory" open>
+      <summary class="v4-obs-summary">
+        <div>
+          <div class="v4-obs-title">
+            <span>ECHO v4.0 版本仓与各向同性观测（GeneVault &amp; Isotropy Observatory）</span>
+            <span class="v4-obs-badge" data-tone="info">只读观测</span>
+            <span class="v4-obs-badge" id="v4ObsSummaryPill" data-tone="muted">等待加载</span>
+          </div>
+          <div class="v4-obs-sub">只读检查 GeneVault 版本链快照与白化几何帧校准指标（缺失值统一显示 —，绝不补零）</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnRefreshV4Obs">刷新 v4 观测</button>
+        </div>
+      </summary>
+      <div class="v4-obs-body">
+        <div class="v4-obs-tabs" id="v4ObsTabs" role="tablist">
+          <button type="button" class="v4-obs-tab" data-v4obs-tab="vault" role="tab" aria-selected="true">GeneVault 版本仓</button>
+          <button type="button" class="v4-obs-tab" data-v4obs-tab="isotropy" role="tab" aria-selected="false">Isotropy 几何校准</button>
+        </div>
+        <div class="v4-obs-pane active" id="v4ObsPaneVault" role="tabpanel">
+          <div class="v4-obs-notice">正在读取 <code>/api/echo/vault/status</code> 与 <code>/api/echo/vault/history</code>…</div>
+        </div>
+        <div class="v4-obs-pane" id="v4ObsPaneIsotropy" role="tabpanel">
+          <div class="v4-obs-notice">正在读取 <code>/api/echo/isotropy/status</code>…</div>
+        </div>
+      </div>
+    </details>
     <div id="v3ObservatoryMount" style="padding:4px 0"></div>
   </section>
 </div>
@@ -1961,6 +2145,7 @@ function switchTab(t, pushHash = true) {
         v3ObservatoryCtrl.refresh();
       }
     }
+    loadEchoV4Observatory();
   }
 }
 
@@ -4771,6 +4956,191 @@ $('btnRefToLedger').addEventListener('click', () => {
   $('composeRef').value = ptrToUse;
   toast('已带入出处门牌：' + ptrToUse, 'ok', 2200);
 });
+
+/* ── ECHO v4.0 只读观测面板（GeneVault & Isotropy Observatory） ── */
+function v4TextOrDash(val) {
+  if (val === null || val === undefined) return '—';
+  const s = String(val).trim();
+  return s ? s : '—';
+}
+
+function v4NumOrDash(val, digits = null) {
+  if (val === null || val === undefined || val === '') return '—';
+  const n = Number(val);
+  if (!Number.isFinite(n)) return '—';
+  return digits === null ? String(n) : n.toFixed(digits);
+}
+
+function normalizeV4Isotropy(raw) {
+  const src = raw && typeof raw === 'object' ? (raw.isotropy || raw.status || raw) : {};
+  const modeRaw = String(src.state || src.mode || 'unavailable').toLowerCase();
+  const isUnavailable = !raw || raw.ok === false || modeRaw === 'unavailable' || (!src.frameId && modeRaw !== 'raw');
+  const isRaw = modeRaw === 'raw';
+  const map = {
+    softwhite: { label: 'Softwhite', tone: 'ok', note: '白化几何帧已启用，可用于投影与无量纲 Z 评分。' },
+    raw: { label: 'Raw 回退', tone: 'warn', note: String(src.fallbackReason || '当前回退至原始余弦，未启用白化投影；Z 与白化分保持 —。') },
+    rebuild_pending: { label: '待重建', tone: 'warn', note: String(src.driftReason || '旧几何帧仍在服务，检测到语料或均值漂移。') },
+    incompatible: { label: '不兼容', tone: 'bad', note: String(src.mismatchReason || '模型、维度或语料代与当前索引不匹配。') },
+    unavailable: { label: '未校准', tone: 'muted', note: '尚未建立几何校准帧或接口暂不可达（缺失指标统一显示 —，绝不补零）。' },
+  };
+  const key = map[modeRaw] && !isUnavailable ? modeRaw : (isRaw && raw && raw.ok !== false ? 'raw' : 'unavailable');
+  const meta = map[key];
+  return {
+    mode: key,
+    label: meta.label,
+    tone: meta.tone,
+    note: meta.note,
+    frameId: isUnavailable ? '—' : v4TextOrDash(src.frameId),
+    modelKey: isUnavailable ? '—' : v4TextOrDash(src.modelKey),
+    dim: isUnavailable ? '—' : (Number.isFinite(Number(src.dim)) && Number(src.dim) > 0 ? String(Number(src.dim)) : '—'),
+    sampleCount: isUnavailable ? '—' : v4NumOrDash(src.sampleCount),
+    corpusCount: isUnavailable ? '—' : v4NumOrDash(src.corpusCount),
+    whitenK: isUnavailable ? '—' : v4NumOrDash(src.whitenK),
+    whitenEps: isUnavailable ? '—' : v4NumOrDash(src.whitenEps),
+    rawScore: isUnavailable ? '—' : v4NumOrDash(src.rawScore, 2),
+    vectorScore: (isUnavailable || isRaw) ? '—' : v4NumOrDash(src.vectorScore, 2),
+    zScore: (isUnavailable || isRaw) ? '—' : v4NumOrDash(src.zScore, 2),
+    noiseMean: isUnavailable ? '—' : v4NumOrDash(src.noiseMean, 3),
+    noiseStd: isUnavailable ? '—' : v4NumOrDash(src.noiseStd, 3),
+    computed: Boolean(!isUnavailable && (src.computed || src.frameId)),
+    projectionReady: Boolean(!isUnavailable && src.projectionReady),
+    deployApproved: Boolean(!isUnavailable && src.deployApproved),
+  };
+}
+
+function renderV4VaultPane(statusRes, historyRes) {
+  const pane = $('v4ObsPaneVault');
+  if (!pane) return;
+  const available = Boolean(statusRes && statusRes.ok !== false && statusRes.available !== false);
+  const active = (statusRes && (statusRes.active || statusRes.current || statusRes.snapshot)) || statusRes || {};
+  const historyList = historyRes && historyRes.ok !== false
+    ? (Array.isArray(historyRes.history) ? historyRes.history : (Array.isArray(historyRes.versions) ? historyRes.versions : (Array.isArray(historyRes.items) ? historyRes.items : [])))
+    : [];
+
+  if (!available) {
+    pane.innerHTML = `
+      <div class="v4-obs-notice">GeneVault 版本仓当前未配置或服务暂不可达（只读空态，所有缺失字段保持 —）。</div>
+      <div class="v4-obs-grid">
+        <div class="v4-obs-kv"><div class="v4-obs-k">当前版本</div><div class="v4-obs-v">—</div></div>
+        <div class="v4-obs-kv"><div class="v4-obs-k">父版本</div><div class="v4-obs-v">—</div></div>
+        <div class="v4-obs-kv"><div class="v4-obs-k">活跃代次</div><div class="v4-obs-v">—</div></div>
+        <div class="v4-obs-kv"><div class="v4-obs-k">几何帧</div><div class="v4-obs-v">—</div></div>
+        <div class="v4-obs-kv"><div class="v4-obs-k">语料代</div><div class="v4-obs-v">—</div></div>
+        <div class="v4-obs-kv"><div class="v4-obs-k">历史版本数</div><div class="v4-obs-v">—</div></div>
+      </div>
+    `;
+    return;
+  }
+
+  const versionId = v4TextOrDash(active.versionId || active.activeVersionId || active.id);
+  const parentId = v4TextOrDash(active.parentVersionId || active.parentId);
+  const epoch = v4NumOrDash(active.activationEpoch ?? statusRes.activationEpoch);
+  const frameId = v4TextOrDash(active.geometryFrameId || active.frameId || statusRes.geometryFrameId);
+  const corpusEpoch = v4NumOrDash(active.corpusCompatEpoch ?? statusRes.corpusCompatEpoch);
+  const histCount = historyRes && historyRes.ok !== false ? String(historyList.length) : '—';
+
+  const rowsHtml = historyList.length
+    ? `<table class="v4-obs-table">
+        <thead><tr><th>版本</th><th>状态</th><th>父版本</th><th>时间</th></tr></thead>
+        <tbody>
+          ${historyList.slice(0, 10).map((item) => `
+            <tr>
+              <td class="v4-obs-mono">${escapeHtml(v4TextOrDash(item && (item.versionId || item.id)))}</td>
+              <td><span class="v4-obs-badge" data-tone="${item && item.status === 'active' ? 'ok' : (item && (item.status === 'failed' || item.status === 'revoked') ? 'bad' : 'info')}">${escapeHtml(v4TextOrDash(item && item.status))}</span></td>
+              <td class="v4-obs-mono">${escapeHtml(v4TextOrDash(item && (item.parentVersionId || item.parentId)))}</td>
+              <td class="v4-obs-mono">${escapeHtml(formatTime(item && (item.createdAt || item.activatedAt || item.timestamp), { fallback: '—' }))}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>`
+    : '<div class="v4-obs-notice">暂无 GeneVault 版本演进记录（仅只读展示，不执行发布或回滚）。</div>';
+
+  pane.innerHTML = `
+    <div class="v4-obs-grid">
+      <div class="v4-obs-kv"><div class="v4-obs-k">当前版本</div><div class="v4-obs-v">${escapeHtml(versionId)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">父版本</div><div class="v4-obs-v">${escapeHtml(parentId)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">活跃代次</div><div class="v4-obs-v">${escapeHtml(epoch)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">几何帧</div><div class="v4-obs-v">${escapeHtml(frameId)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">语料代</div><div class="v4-obs-v">${escapeHtml(corpusEpoch)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">历史版本数</div><div class="v4-obs-v">${escapeHtml(histCount)}</div></div>
+    </div>
+    ${rowsHtml}
+  `;
+}
+
+function renderV4IsotropyPane(isoRes) {
+  const pane = $('v4ObsPaneIsotropy');
+  if (!pane) return;
+  const v = normalizeV4Isotropy(isoRes);
+  pane.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <span class="v4-obs-badge" data-tone="${escapeHtml(v.tone)}">${escapeHtml(v.label)}</span>
+        <span class="v4-obs-badge" data-tone="${v.computed ? 'ok' : 'muted'}">已计算：${v.computed ? '是' : '—'}</span>
+        <span class="v4-obs-badge" data-tone="${v.projectionReady ? 'ok' : 'muted'}">可用于投影：${v.projectionReady ? '是' : '—'}</span>
+        <span class="v4-obs-badge" data-tone="${v.deployApproved ? 'ok' : 'muted'}">已获准部署：${v.deployApproved ? '是' : '—'}</span>
+      </div>
+    </div>
+    <div class="v4-obs-notice">${escapeHtml(v.note)}</div>
+    <div class="v4-obs-grid">
+      <div class="v4-obs-kv"><div class="v4-obs-k">帧标识 frameId</div><div class="v4-obs-v">${escapeHtml(v.frameId)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">模型 modelKey</div><div class="v4-obs-v">${escapeHtml(v.modelKey)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">维度 / 样本 / 语料</div><div class="v4-obs-v">${escapeHtml(v.dim)} / ${escapeHtml(v.sampleCount)} / ${escapeHtml(v.corpusCount)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">白化秩 K / ε</div><div class="v4-obs-v">${escapeHtml(v.whitenK)} / ${escapeHtml(v.whitenEps)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">原始余弦 rawScore</div><div class="v4-obs-v">${escapeHtml(v.rawScore)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">白化余弦 vectorScore</div><div class="v4-obs-v">${escapeHtml(v.vectorScore)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">无量纲 Z (zScore)</div><div class="v4-obs-v">${escapeHtml(v.zScore)}</div></div>
+      <div class="v4-obs-kv"><div class="v4-obs-k">背景 μ / σ</div><div class="v4-obs-v">${escapeHtml(v.noiseMean)} / ${escapeHtml(v.noiseStd)}</div></div>
+    </div>
+  `;
+}
+
+async function loadEchoV4Observatory() {
+  const pill = $('v4ObsSummaryPill');
+  if (pill) {
+    pill.dataset.tone = 'info';
+    pill.textContent = '读取中…';
+  }
+  const [vaultStatus, vaultHistory, isotropyStatus] = await Promise.all([
+    apiGet('/api/echo/vault/status', { timeoutMs: 6000 }).catch(() => ({ ok: false, unavailable: true })),
+    apiGet('/api/echo/vault/history', { timeoutMs: 6000 }).catch(() => ({ ok: false, unavailable: true })),
+    apiGet('/api/echo/isotropy/status', { timeoutMs: 6000 }).catch(() => ({ ok: false, unavailable: true })),
+  ]);
+  renderV4VaultPane(vaultStatus, vaultHistory);
+  renderV4IsotropyPane(isotropyStatus);
+  if (pill) {
+    const vaultOk = Boolean(vaultStatus && vaultStatus.ok !== false && vaultStatus.available !== false);
+    const iso = normalizeV4Isotropy(isotropyStatus);
+    if (vaultOk || iso.mode === 'softwhite') {
+      pill.dataset.tone = iso.tone === 'bad' ? 'warn' : 'ok';
+      pill.textContent = `Vault ${vaultOk ? '在线' : '未配置'} · Isotropy ${iso.label}`;
+    } else {
+      pill.dataset.tone = 'muted';
+      pill.textContent = '未配置 / 只读就绪';
+    }
+  }
+}
+
+document.querySelectorAll('#v4ObsTabs .v4-obs-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const tab = btn.dataset.v4obsTab;
+    document.querySelectorAll('#v4ObsTabs .v4-obs-tab').forEach((b) => {
+      b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+    });
+    const pVault = $('v4ObsPaneVault');
+    const pIso = $('v4ObsPaneIsotropy');
+    if (pVault) pVault.classList.toggle('active', tab === 'vault');
+    if (pIso) pIso.classList.toggle('active', tab === 'isotropy');
+  });
+});
+
+if ($('btnRefreshV4Obs')) {
+  $('btnRefreshV4Obs').addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    loadEchoV4Observatory();
+  });
+}
 
 // 初始化启动
 updateScopeUi();

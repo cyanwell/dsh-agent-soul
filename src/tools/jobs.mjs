@@ -16,6 +16,7 @@
 
 import { spawn } from 'node:child_process';
 import { decodeOutput } from '../util/decode.mjs';
+import { killProcessTree } from '../harness/child-process.mjs';
 
 const OUT_MAX = 256 * 1024;      // 每流上限
 const DEFAULT_TIMEOUT = 10 * 60 * 1000;
@@ -43,45 +44,118 @@ export function createJobManager({ workspace, log = () => {} } = {}) {
     for (const j of done.slice(0, done.length - KEEP_FINISHED)) jobs.delete(j.id);
   }
 
-  function start({ command, timeoutMs, cwd } = {}) {
+  function cleanupJobHooks(job) {
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = null;
+    }
+    if (job.abortSignal && job.onAbort) {
+      try { job.abortSignal.removeEventListener('abort', job.onAbort); } catch { /* ignore */ }
+      job.abortSignal = null;
+      job.onAbort = null;
+    }
+  }
+
+  function terminateJobTree(job, nextStatus, { forceImmediate = false, graceMs = 1000, note = '' } = {}) {
+    if (job.status === 'running') {
+      job.status = nextStatus;
+    }
+    if (note) pushStream(job.err, note, job.errState);
+    cleanupJobHooks(job);
+    if (!job.killPromise) {
+      job.killPromise = killProcessTree(job.pid, { forceImmediate, graceMs })
+        .catch(() => ({ killed: false, alreadyExited: true, forced: forceImmediate }));
+    }
+    return job.killPromise;
+  }
+
+  function start({ command, timeoutMs, cwd, runId, sessionId, signal } = {}, ctx = {}) {
     const cmd = String(command || '').trim();
     if (!cmd) throw new Error('command 是空的');
     const id = 'job-' + (++seq);
     const tmo = Math.min(Math.max(Number(timeoutMs) || DEFAULT_TIMEOUT, 1000), 60 * 60 * 1000);
+    const effectiveCwd = cwd || (ctx && ctx.workspace) || workspace;
+    const effectiveSignal = signal || (ctx && ctx.signal) || null;
     const child = spawn('cmd.exe', ['/c', cmd], {
-      cwd: cwd || workspace,
+      cwd: effectiveCwd,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const job = {
-      id, command: cmd, pid: child.pid, startedAt: Date.now(), endedAt: 0,
-      status: 'running', exitCode: null, signal: null, truncated: false,
-      out: [], err: [], outState: { total: 0, truncated: false }, errState: { total: 0, truncated: false },
+      id,
+      command: cmd,
+      cwd: effectiveCwd || null,
+      runId: runId || (ctx && ctx.runId) || null,
+      sessionId: sessionId || (ctx && ctx.sessionId) || null,
+      pid: child.pid,
+      startedAt: Date.now(),
+      endedAt: 0,
+      status: 'running',
+      exitCode: null,
+      signal: null,
+      truncated: false,
+      out: [],
+      err: [],
+      outState: { total: 0, truncated: false },
+      errState: { total: 0, truncated: false },
       timer: null,
+      abortSignal: null,
+      onAbort: null,
+      killPromise: null,
     };
     jobs.set(id, job);
     child.stdout.on('data', (c) => pushStream(job.out, c, job.outState));
     child.stderr.on('data', (c) => pushStream(job.err, c, job.errState));
     child.on('error', (e) => {
       pushStream(job.err, String((e && e.message) || e) + '\n', job.errState);
-      job.status = 'error'; job.endedAt = Date.now();
+      job.status = 'error';
+      job.endedAt = Date.now();
+      cleanupJobHooks(job);
     });
-    child.on('exit', (code, signal) => {
-      job.exitCode = code; job.signal = signal;
+    child.on('exit', (code, exitSignal) => {
+      job.exitCode = code;
+      job.signal = exitSignal;
       if (job.status === 'running') job.status = 'done';
-      if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+      cleanupJobHooks(job);
       job.endedAt = Date.now();
       if (job.endedAt - job.startedAt > 5000) log('后台任务结束 ' + id + ' exit=' + code + ' ' + (job.endedAt - job.startedAt) + 'ms');
       reap();
     });
     job.timer = setTimeout(() => {
       if (job.status !== 'running') return;
-      job.status = 'timeout';
-      try { child.kill('SIGKILL'); } catch { /* 已经没了 */ }
-      pushStream(job.err, '\n[超时 ' + Math.round(tmo / 1000) + 's，已强杀]\n', job.errState);
+      terminateJobTree(job, 'timeout', {
+        forceImmediate: false,
+        graceMs: 1000,
+        note: '\n[超时 ' + Math.round(tmo / 1000) + 's，已终止进程树]\n',
+      });
     }, tmo);
     job.timer.unref?.();
-    return { jobId: id, pid: child.pid, command: cmd, timeoutMs: tmo };
+
+    if (effectiveSignal) {
+      const onAbort = () => {
+        if (job.status !== 'running') return;
+        terminateJobTree(job, 'cancelled', {
+          forceImmediate: true,
+          graceMs: 0,
+          note: '\n[收到取消信号，已终止进程树]\n',
+        });
+      };
+      if (effectiveSignal.aborted) {
+        onAbort();
+      } else {
+        job.abortSignal = effectiveSignal;
+        job.onAbort = onAbort;
+        effectiveSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    return {
+      jobId: id,
+      pid: child.pid,
+      command: cmd,
+      timeoutMs: tmo,
+      ...(job.runId ? { runId: job.runId } : {}),
+    };
   }
 
   function snapshot(job, since) {
@@ -93,65 +167,114 @@ export function createJobManager({ workspace, log = () => {} } = {}) {
     // ★ since 按「已读字符数」算，不是字节 —— 调用方拿的是文本长度。
     const cut = (s) => (off > 0 && off < s.length ? s.slice(off) : (off >= s.length ? '' : s));
     return {
-      jobId: job.id, status: job.status, exitCode: job.exitCode, signal: job.signal,
-      command: job.command, pid: job.pid,
+      jobId: job.id,
+      status: job.status,
+      exitCode: job.exitCode,
+      signal: job.signal,
+      command: job.command,
+      pid: job.pid,
+      ...(job.runId ? { runId: job.runId } : {}),
       elapsedMs: (job.endedAt || Date.now()) - job.startedAt,
-      stdout: cut(outText), stderr: cut(errText),
-      stdoutChars: outText.length, stderrChars: errText.length,
+      stdout: cut(outText),
+      stderr: cut(errText),
+      stdoutChars: outText.length,
+      stderrChars: errText.length,
       truncated: job.outState.truncated || job.errState.truncated,
     };
   }
 
-  function output({ jobId, wait = false, timeoutMs = 5000, since = 0 } = {}) {
+  function output({ jobId, wait = false, timeoutMs = 5000, since = 0 } = {}, ctx = {}) {
     const job = jobs.get(String(jobId || ''));
     if (!job) return { ok: false, error: '没有这个任务：' + String(jobId || '') };
     if (job.status !== 'running' || !wait) return { ok: true, ...snapshot(job, since) };
     const budget = Math.min(Math.max(Number(timeoutMs) || 5000, 200), 120000);
+    const sig = (ctx && ctx.signal) || null;
     return new Promise((resolve) => {
       const t0 = Date.now();
+      let done = false;
+      let timer = null;
+      const finish = (extra = {}) => {
+        if (done) return;
+        done = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (sig) { try { sig.removeEventListener('abort', onAbort); } catch { /* ignore */ } }
+        resolve({ ok: true, ...extra, ...snapshot(job, since) });
+      };
+      const onAbort = () => finish({ aborted: true });
+      if (sig) {
+        if (sig.aborted) { finish({ aborted: true }); return; }
+        sig.addEventListener('abort', onAbort, { once: true });
+      }
       const tick = () => {
-        if (job.status !== 'running') { resolve({ ok: true, ...snapshot(job, since) }); return; }
-        if (Date.now() - t0 >= budget) { resolve({ ok: true, waitedOut: true, ...snapshot(job, since) }); return; }
-        setTimeout(tick, 100);
+        if (done) return;
+        if (job.status !== 'running') { finish(); return; }
+        if (Date.now() - t0 >= budget) { finish({ waitedOut: true }); return; }
+        timer = setTimeout(tick, 100);
       };
       tick();
     });
   }
 
-  function kill({ jobId } = {}) {
+  function kill({ jobId, force = true } = {}) {
     const job = jobs.get(String(jobId || ''));
     if (!job) return { ok: false, error: '没有这个任务：' + String(jobId || '') };
     if (job.status !== 'running') return { ok: true, already: true, ...snapshot(job, 0) };
-    try { process.kill(job.pid); } catch { /* 已经不在了 */ }
-    job.status = 'killed';
+    terminateJobTree(job, 'killed', { forceImmediate: force !== false, graceMs: force === false ? 1000 : 0 });
     return { ok: true, killed: true, jobId: job.id, pid: job.pid };
+  }
+
+  async function killAsync({ jobId, force = true } = {}) {
+    const job = jobs.get(String(jobId || ''));
+    if (!job) return { ok: false, error: '没有这个任务：' + String(jobId || '') };
+    if (job.status !== 'running') return { ok: true, already: true, ...snapshot(job, 0) };
+    const treeResult = await terminateJobTree(job, 'killed', {
+      forceImmediate: force !== false,
+      graceMs: force === false ? 1000 : 0,
+    });
+    return { ok: true, killed: true, jobId: job.id, pid: job.pid, treeResult };
   }
 
   function list() {
     return [...jobs.values()].map((j) => ({
-      jobId: j.id, command: j.command, status: j.status, pid: j.pid,
-      elapsedMs: (j.endedAt || Date.now()) - j.startedAt, exitCode: j.exitCode,
+      jobId: j.id,
+      command: j.command,
+      status: j.status,
+      pid: j.pid,
+      ...(j.runId ? { runId: j.runId } : {}),
+      elapsedMs: (j.endedAt || Date.now()) - j.startedAt,
+      exitCode: j.exitCode,
     }));
   }
 
-  /** v4 退出时把所有活着的子进程收掉 —— 否则会留下一串孤儿 cmd.exe。 */
+  /** v4 退出时把所有活着的子进程树收掉 —— 否则会留下一串孤儿 cmd.exe 及孙进程。 */
   function killAll(reason = 'shutdown') {
     const alive = [...jobs.values()].filter((j) => j.status === 'running');
     for (const j of alive) {
-      try { process.kill(j.pid); } catch { /* ignore */ }
-      j.status = 'killed';
+      terminateJobTree(j, 'killed', { forceImmediate: true, graceMs: 0 });
     }
     if (alive.length) log('退出时收了 ' + alive.length + ' 个后台任务（' + reason + '）');
     return alive.length;
   }
 
-  return { start, output, kill, list, killAll };
+  async function killAllAsync(reason = 'shutdown') {
+    const alive = [...jobs.values()].filter((j) => j.status === 'running');
+    await Promise.all(
+      alive.map((j) => terminateJobTree(j, 'killed', { forceImmediate: true, graceMs: 0 }))
+    );
+    if (alive.length) log('退出时收了 ' + alive.length + ' 个后台任务（' + reason + '）');
+    return alive.length;
+  }
+
+  return { start, output, kill, killAsync, list, killAll, killAllAsync };
 }
 
 export function registerJobTools(registry, { workspace, log = () => {} } = {}) {
   const mgr = createJobManager({ workspace, log });
   registry.register({
     name: 'job_start',
+    effect: 'exec',
+    concurrentSafe: false,
+    replaySafe: false,
     description: '起一个后台命令，立刻返回 jobId（不阻塞）。之后用 job_output 取输出，job_kill 终止。默认 10 分钟超时。',
     parameters: {
       type: 'object',
@@ -172,10 +295,13 @@ export function registerJobTools(registry, { workspace, log = () => {} } = {}) {
         lockedArgKeys: ['command'],
       },
     },
-    handler: (a) => mgr.start(a),
+    handler: (a, ctx) => mgr.start(a, ctx),
   });
   registry.register({
     name: 'job_output',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '取后台任务的输出。wait=true 时最多等 timeoutMs；since 传上次读到的字符数，只回新增内容。',
     parameters: {
       type: 'object',
@@ -193,11 +319,14 @@ export function registerJobTools(registry, { workspace, log = () => {} } = {}) {
       foldPolicy: 'turn-end',
       supersedeKey: (args) => `job_output:${(args && args.jobId) || ''}`,
     },
-    handler: (a) => mgr.output(a),
+    handler: (a, ctx) => mgr.output(a, ctx),
   });
   registry.register({
     name: 'job_kill',
-    description: '终止一个后台任务。',
+    effect: 'exec',
+    concurrentSafe: false,
+    replaySafe: false,
+    description: '终止一个后台任务（清理整棵进程树）。',
     parameters: {
       type: 'object',
       properties: { jobId: { type: 'string' } },
@@ -208,10 +337,13 @@ export function registerJobTools(registry, { workspace, log = () => {} } = {}) {
       targetArgs: ['jobId'],
       foldPolicy: 'turn-end',
     },
-    handler: (a) => mgr.kill(a),
+    handler: (a) => mgr.killAsync(a),
   });
   registry.register({
     name: 'job_list',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '列出所有后台任务（含已结束的最近 20 个）。',
     parameters: { type: 'object', properties: {} },
     digest: {

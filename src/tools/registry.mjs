@@ -5,7 +5,6 @@
 //   返回字符串 = 拒绝（字符串即理由）；返回 undefined = 不表态。
 //   **没有 allow 这个返回值** —— 所以多守卫的求值顺序不会把否决翻回允许。
 
-import { withTimeout } from '../util/timeout.mjs';
 import {
   validateDigestSpec,
   createFoldedArgSentinelGuard,
@@ -14,6 +13,13 @@ import {
   resolveSupersedeKey,
   countLines,
 } from './digest-protocol.mjs';
+import { normalizeToolOutcome } from '../harness/tool-executor.mjs';
+import {
+  DEFAULT_POLICY,
+  classifyTool,
+  evaluateToolPolicy,
+  normalizePolicy,
+} from '../harness/tool-policy.mjs';
 
 export const DEFAULT_DIGEST = Object.freeze({
   kind: 'auto',
@@ -21,17 +27,249 @@ export const DEFAULT_DIGEST = Object.freeze({
   foldPolicy: 'turn-end',
 });
 
+export const DEFAULT_REGISTRY_LOG_CAP = 2048;
+const MAX_LATE_SETTLEMENTS = 256;
+
+const READ_CLASS = Object.freeze({ effects: Object.freeze(['read']), concurrentSafe: true, replaySafe: true });
+const WRITE_CLASS = Object.freeze({ effects: Object.freeze(['write']), concurrentSafe: false, replaySafe: false });
+const EXEC_CLASS = Object.freeze({ effects: Object.freeze(['exec']), concurrentSafe: false, replaySafe: false });
+const NETWORK_CLASS = Object.freeze({ effects: Object.freeze(['network']), concurrentSafe: false, replaySafe: false });
+
+/**
+ * Built-in known AgentSoul tool effect classifications extending tool-policy's
+ * DEFAULT_TOOL_EFFECT_MAP. Any tool absent from explicit def.effect(s),
+ * DEFAULT_TOOL_EFFECT_MAP, this table, and controlled built-in namespaces
+ * remains strictly `unknown` (fail-closed).
+ */
+export const KNOWN_AGENT_SOUL_EFFECT_MAP = Object.freeze({
+  // Builtin & coder tools
+  read_file: READ_CLASS,
+  read_file_range: READ_CLASS,
+  list_dir: READ_CLASS,
+  glob: READ_CLASS,
+  glob_files: READ_CLASS,
+  grep: READ_CLASS,
+  grep_files: READ_CLASS,
+  workspace_status: READ_CLASS,
+  tool_log_read: READ_CLASS,
+  todo_read: READ_CLASS,
+  ask_user: READ_CLASS,
+  write_file: WRITE_CLASS,
+  edit_file: WRITE_CLASS,
+  patch_file: WRITE_CLASS,
+  apply_patch: WRITE_CLASS,
+  multi_edit: WRITE_CLASS,
+  todo_write: WRITE_CLASS,
+  run_shell: EXEC_CLASS,
+  delegate: EXEC_CLASS,
+  web_fetch: NETWORK_CLASS,
+  web_search: NETWORK_CLASS,
+  notify_lead: NETWORK_CLASS,
+  // Background job tools
+  job_start: EXEC_CLASS,
+  job_output: READ_CLASS,
+  job_kill: EXEC_CLASS,
+  job_list: READ_CLASS,
+  // PTC & Harness orchestration tools
+  ptc_run: EXEC_CLASS,
+  ptc_batch: EXEC_CLASS,
+  soul_ptc_catalog: READ_CLASS,
+  soul_ptc_exec: EXEC_CLASS,
+  harness_list_subtasks: READ_CLASS,
+  harness_spawn_subtask: EXEC_CLASS,
+  harness_steer: EXEC_CLASS,
+  harness_abort: EXEC_CLASS,
+  // DSH & DualCore built-in plugins
+  dsh_status: READ_CLASS,
+  dsh_sessions: READ_CLASS,
+  dsh_context_inspect: READ_CLASS,
+  dsh_dispatch: EXEC_CLASS,
+  dualcore_status: READ_CLASS,
+  dualcore_heal_now: EXEC_CLASS,
+  dualcore_rollback: EXEC_CLASS,
+});
+
+const MCP_NAMESPACED_RE = /^mcp_[a-z0-9_-]+__[a-z0-9_-]+$/i;
+const PLUGIN_NAMESPACED_RE = /^plugin_[a-z0-9_-]+$/i;
+
+const SOUL_READ_ONLY_TOOLS = new Set([
+  'soul_echo_search',
+  'soul_echo_graph',
+  'soul_echo_open',
+  'soul_echo_stats',
+  'soul_echo_semantic_search',
+  'soul_echo_window_search',
+  'soul_recall',
+  'soul_query',
+  'soul_grep',
+  'soul_file',
+  'soul_frame',
+  'soul_sessions',
+  'soul_self',
+  'soul_persona',
+  'soul_skill',
+  'soul_context',
+  'soul_health',
+  'soul_diagnose',
+  'soul_mnemon',
+  'soul_autonomy',
+  'soul_ledger_trace',
+  'soul_federation_peers',
+  'soul_telemetry_status',
+  'soul_telemetry_ping',
+  'soul_ptc_catalog',
+]);
+
+/**
+ * Resolve built-in / controlled subsystem effect metadata when a tool definition
+ * did not explicitly declare effect/effects/sideEffect/classify.
+ * Truly unknown / arbitrary tools ALWAYS return null so tool-policy stays fail-closed.
+ */
+export function resolveKnownToolEffect(toolName, args = {}, toolDef = null) {
+  const name = String(toolName || '').trim();
+  if (!name) return null;
+  if (
+    toolDef
+    && (typeof toolDef.classify === 'function'
+      || toolDef.effects !== undefined
+      || toolDef.effect !== undefined
+      || toolDef.sideEffect !== undefined)
+  ) {
+    return null;
+  }
+  if (Object.prototype.hasOwnProperty.call(KNOWN_AGENT_SOUL_EFFECT_MAP, name)) {
+    return KNOWN_AGENT_SOUL_EFFECT_MAP[name];
+  }
+  const safeArgs = args && typeof args === 'object' ? args : {};
+
+  if (name.startsWith('soul_')) {
+    if (name === 'soul_ledger') {
+      return String(safeArgs.action || '').toLowerCase() === 'write' ? WRITE_CLASS : READ_CLASS;
+    }
+    if (name === 'soul_echo_graph' && safeArgs.track === true) return WRITE_CLASS;
+    if (name === 'soul_echo_pulse' && String(safeArgs.action || 'state').toLowerCase() !== 'state') return WRITE_CLASS;
+    if (name === 'soul_federation_send' || name === 'soul_federation_reply' || name === 'soul_federation_inbox') {
+      return NETWORK_CLASS;
+    }
+    if (SOUL_READ_ONLY_TOOLS.has(name)) return READ_CLASS;
+    return WRITE_CLASS;
+  }
+  if (name.startsWith('harness_')) {
+    return name === 'harness_list_subtasks' ? READ_CLASS : EXEC_CLASS;
+  }
+  if (name.startsWith('job_')) {
+    return (name === 'job_output' || name === 'job_list') ? READ_CLASS : EXEC_CLASS;
+  }
+  if (name.startsWith('ptc_')) {
+    return EXEC_CLASS;
+  }
+  if (name.startsWith('swarm_') || name.startsWith('committee_') || name.startsWith('dag_')) {
+    return /_(?:status|read|report)$/i.test(name) ? READ_CLASS : WRITE_CLASS;
+  }
+  if (name.startsWith('dejavu_')) {
+    return READ_CLASS;
+  }
+  if (name.startsWith('qq_')) {
+    return NETWORK_CLASS;
+  }
+  if (name.startsWith('dsh_') || name.startsWith('dualcore_')) {
+    return /_(?:status|sessions|inspect)$/i.test(name) ? READ_CLASS : EXEC_CLASS;
+  }
+  if (MCP_NAMESPACED_RE.test(name)) {
+    return NETWORK_CLASS;
+  }
+  if (PLUGIN_NAMESPACED_RE.test(name)) {
+    return EXEC_CLASS;
+  }
+  return null;
+}
+
+/**
+ * Attach inferred built-in effect metadata onto a shallow copy of toolDef only for
+ * recognized AgentSoul tools; unrecognized tools stay unclassified (fail-closed).
+ */
+export function resolveEffectiveToolDef(toolName, args = {}, toolDef = null) {
+  const inferred = resolveKnownToolEffect(toolName, args, toolDef);
+  if (!inferred) return toolDef;
+  return {
+    ...(toolDef && typeof toolDef === 'object' ? toolDef : { name: toolName }),
+    effects: inferred.effects,
+    concurrentSafe: inferred.concurrentSafe,
+    replaySafe: inferred.replaySafe,
+  };
+}
+
 export class ToolRegistry {
-  constructor() {
+  constructor(options = {}) {
     this.tools = new Map();      // name -> def
     this.guards = [];            // 单调守卫
     this.log = [];
+    this.maxLogEntries = DEFAULT_REGISTRY_LOG_CAP;
+    this.lateSettlements = [];
+    // ★ Wave 6 P1-2：默认启用 fail-closed ToolPolicy（未知副作用工具默认 require_approval / deny，handler 绝不静默执行）
+    this.defaultPolicy = options && options.policy ? normalizePolicy(options.policy) : DEFAULT_POLICY;
+    this.customEffectMap = (options && options.customEffectMap) || null;
+    this.approveTool = (options && typeof options.approveTool === 'function') ? options.approveTool : null;
     // ★ 工具执行的默认时限。
     //   之前这里没有边 —— handler 不返回，整条回合永远不返回，MAX_STEPS 救不了。
     //   300 秒 = 够跑完一个慢工具，又不至于让人干等半小时。
     this.defaultTimeoutMs = 300000;
     // ★ 内置单调哨兵守卫（不可卸载）：拦截模型误把 [FOLDED_ARG:...] 占位符当真实参数写入（Design §5.2）
     this._sentinelGuard = createFoldedArgSentinelGuard();
+  }
+
+  /**
+   * 对工具调用进行默认 fail-closed 策略评估（支持显式 policy / approved / approvedTools / approveTool 回调）。
+   */
+  async evaluatePolicy(name, args = {}, ctx = {}) {
+    const def = this.tools.get(name) || null;
+    const effectiveDef = resolveEffectiveToolDef(name, args, def);
+    const activePolicy = (ctx && (ctx.toolPolicy || ctx.policy)) || this.defaultPolicy || DEFAULT_POLICY;
+    const baseOpts = {
+      toolDef: effectiveDef,
+      customMap: this.customEffectMap,
+      approved: Boolean(ctx && ctx.approved === true),
+      approvedTools: ctx && ctx.approvedTools,
+    };
+    let verdict = evaluateToolPolicy(name, args, activePolicy, baseOpts);
+    if (!verdict.allowed && verdict.decision === 'require_approval') {
+      const approver = (ctx && typeof ctx.approveTool === 'function')
+        ? ctx.approveTool
+        : this.approveTool;
+      if (typeof approver === 'function') {
+        try {
+          const decision = await approver({ name, args, verdict, ctx });
+          const granted = decision === true || Boolean(decision && decision.approved === true);
+          if (granted) {
+            verdict = evaluateToolPolicy(name, args, activePolicy, { ...baseOpts, approved: true });
+          }
+        } catch { /* approval callback error stays fail-closed */ }
+      }
+    }
+    return verdict;
+  }
+
+  classifyTool(name, args = {}) {
+    const def = this.tools.get(name) || null;
+    const effectiveDef = resolveEffectiveToolDef(name, args, def);
+    return classifyTool(name, args, { toolDef: effectiveDef, customMap: this.customEffectMap });
+  }
+
+  _pushLog(entry) {
+    this.log.push(entry);
+    const cap = Number.isFinite(this.maxLogEntries) && this.maxLogEntries > 0
+      ? Math.floor(this.maxLogEntries)
+      : DEFAULT_REGISTRY_LOG_CAP;
+    if (this.log.length > cap) {
+      this.log.splice(0, this.log.length - cap);
+    }
+  }
+
+  _recordLateSettlement(entry) {
+    this.lateSettlements.push(entry);
+    if (this.lateSettlements.length > MAX_LATE_SETTLEMENTS) {
+      this.lateSettlements.splice(0, this.lateSettlements.length - MAX_LATE_SETTLEMENTS);
+    }
   }
 
   /**
@@ -108,50 +346,248 @@ export class ToolRegistry {
       }
     }
 
-    const tms = def.timeoutMs === undefined ? this.defaultTimeoutMs : def.timeoutMs;
-    const t0 = performance.now();
-    try {
-      const rawResult = await withTimeout(def.handler(args ?? {}, ctx), tms, '工具 ' + name);
-      const durationMs = Math.max(0, Math.round((performance.now() - t0) * 100) / 100);
-      const content = typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult ?? null);
-      const digestInfo = extractToolDigest(def, args ?? {}, rawResult, content, { ok: true, durationMs });
-      const lifecycle = resolveLifecycleMeta(def, args ?? {}, rawResult, ctx);
-      const supersedeKey = resolveSupersedeKey(def, args ?? {}, rawResult);
-      const origBytes = Buffer.byteLength(content, 'utf8');
-      const origLines = countLines(content);
-      this.log.push({ name, at: exec.at, ok: true, durationMs });
+    // ★ Wave 6 P1-2：默认 fail-closed 策略门禁（未声明 effect 且非内置/受控子系统的未知工具一律拒绝/需审批）
+    const policyEval = await this.evaluatePolicy(name, args ?? {}, ctx);
+    if (!policyEval.allowed) {
+      const requiresApproval = policyEval.decision === 'require_approval';
+      const code = requiresApproval ? 'TOOL_APPROVAL_REQUIRED' : 'TOOL_POLICY_DENIED';
+      this._pushLog({
+        name,
+        at: exec.at,
+        ok: false,
+        denied: true,
+        requiresApproval,
+        error: policyEval.reason,
+        errorCode: code,
+        policyCode: policyEval.code,
+        timeout: false,
+        durationMs: 0,
+      });
       return {
-        ok: true,
+        ok: false,
+        denied: true,
+        requiresApproval,
+        code,
+        errorCode: code,
+        policyCode: policyEval.code,
+        effect: policyEval.effect,
+        reason: policyEval.reason,
+        error: policyEval.reason,
+      };
+    }
+
+    const tms = ctx && ctx.timeoutMs !== undefined
+      ? ctx.timeoutMs
+      : (def.timeoutMs === undefined ? this.defaultTimeoutMs : def.timeoutMs);
+    const t0 = performance.now();
+
+    // ★ Audit Fix #2：为每次工具执行创建独立 AbortController（同时联动外部 ctx.signal 与 timeoutMs），
+    //   并用 settled 栅栏严格隔离超时/取消后迟到的 handler 返回值，防止污染日志或调用方状态。
+    const controller = new AbortController();
+    const externalSignal = (ctx && ctx.signal) || null;
+    let settled = false;
+    let timer = null;
+
+    const makeTimeoutError = (ms) => {
+      const err = new Error('工具 ' + name + ' 超时（' + ms + 'ms）—— 已触发取消信号并放弃等待');
+      err.code = 'TIMEOUT';
+      err.timeoutMs = ms;
+      return err;
+    };
+
+    const onExternalAbort = () => {
+      const reason = externalSignal && externalSignal.reason !== undefined
+        ? externalSignal.reason
+        : 'aborted';
+      if (!controller.signal.aborted) {
+        try { controller.abort(reason); } catch { /* ignore */ }
+      }
+    };
+
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const cleanupSignals = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (externalSignal) {
+        try { externalSignal.removeEventListener('abort', onExternalAbort); } catch { /* ignore */ }
+      }
+    };
+
+    const execCtx = {
+      ...(ctx && typeof ctx === 'object' ? ctx : {}),
+      signal: controller.signal,
+    };
+
+    const outcome = await new Promise((resolve) => {
+      let onExtAbortSettle = null;
+      const settleOnce = (result) => {
+        if (settled) {
+          this._recordLateSettlement({
+            name,
+            at: Date.now(),
+            kind: result.kind,
+            sessionId: exec.sessionId,
+          });
+          return;
+        }
+        settled = true;
+        cleanupSignals();
+        if (externalSignal && onExtAbortSettle) {
+          try { externalSignal.removeEventListener('abort', onExtAbortSettle); } catch { /* ignore */ }
+        }
+        resolve(result);
+      };
+
+      if (controller.signal.aborted) {
+        const reason = String((controller.signal.reason && controller.signal.reason.message) || controller.signal.reason || 'aborted');
+        settleOnce({ kind: 'aborted', reason });
+        return;
+      }
+
+      if (externalSignal) {
+        onExtAbortSettle = () => {
+          const reason = String((controller.signal.reason && controller.signal.reason.message) || controller.signal.reason || 'aborted');
+          settleOnce({ kind: 'aborted', reason });
+        };
+        externalSignal.addEventListener('abort', onExtAbortSettle, { once: true });
+      }
+
+      if (Number.isFinite(Number(tms)) && Number(tms) > 0) {
+        const timeoutMs = Number(tms);
+        timer = setTimeout(() => {
+          const timeoutErr = makeTimeoutError(timeoutMs);
+          if (!controller.signal.aborted) {
+            try { controller.abort(timeoutErr); } catch { /* ignore */ }
+          }
+          settleOnce({ kind: 'timeout', err: timeoutErr });
+        }, timeoutMs);
+      }
+
+      Promise.resolve()
+        .then(() => def.handler(args ?? {}, execCtx))
+        .then(
+          (value) => settleOnce({ kind: 'resolved', value }),
+          (err) => settleOnce({ kind: 'rejected', err })
+        );
+    });
+
+    const durationMs = Math.max(0, Math.round((performance.now() - t0) * 100) / 100);
+
+    if (outcome.kind === 'resolved') {
+      const rawResult = outcome.value;
+      // ★ Audit Fix #1：统一归一化内层失败表示（{ok:false} / {success:false} / {isError:true} / 非零 exitCode / JSON 编码失败），
+      //   确保外层 ok 如实反映业务成败，同时完整保留 content 与 rawResult 字段以兼容全部现有调用方。
+      const norm = normalizeToolOutcome(rawResult);
+      const content = norm.content;
+      const origBytes = norm.origBytes;
+      const origLines = countLines(content);
+      const lifecycle = resolveLifecycleMeta(def, args ?? {}, rawResult, execCtx);
+      const supersedeKey = resolveSupersedeKey(def, args ?? {}, rawResult);
+
+      if (norm.ok) {
+        const digestInfo = extractToolDigest(def, args ?? {}, rawResult, content, { ok: true, durationMs });
+        this._pushLog({ name, at: exec.at, ok: true, durationMs });
+        return {
+          ok: true,
+          content,
+          rawResult,
+          durationMs,
+          origBytes,
+          origLines,
+          contentHash: norm.contentHash,
+          ...(norm.exitCode !== null ? { exitCode: norm.exitCode } : {}),
+          digestSpec: def.digest,
+          digestInfo,
+          lifecycle,
+          supersedeKey,
+          timeout: false,
+          aborted: false,
+        };
+      }
+
+      const errMsg = String(norm.error || 'tool returned failure status');
+      const digestInfo = extractToolDigest(def, args ?? {}, rawResult, content, {
+        ok: false,
+        error: errMsg,
+        durationMs,
+        timeout: false,
+      });
+      this._pushLog({
+        name,
+        at: exec.at,
+        ok: false,
+        error: errMsg,
+        errorCode: norm.errorCode,
+        timeout: false,
+        durationMs,
+      });
+      return {
+        ok: false,
+        error: errMsg,
+        errorCode: norm.errorCode,
+        ...(norm.exitCode !== null ? { exitCode: norm.exitCode } : {}),
         content,
         rawResult,
         durationMs,
         origBytes,
         origLines,
+        contentHash: norm.contentHash,
         digestSpec: def.digest,
         digestInfo,
         lifecycle,
         supersedeKey,
         timeout: false,
-      };
-    } catch (e) {
-      const durationMs = Math.max(0, Math.round((performance.now() - t0) * 100) / 100);
-      const timedOut = e && e.code === 'TIMEOUT';
-      const errMsg = String((e && e.message) || e);
-      const digestInfo = extractToolDigest(def, args ?? {}, null, errMsg, { ok: false, error: errMsg, durationMs, timeout: !!timedOut });
-      const supersedeKey = resolveSupersedeKey(def, args ?? {}, null);
-      this.log.push({ name, at: exec.at, ok: false, error: errMsg, timeout: timedOut, durationMs });
-      return {
-        ok: false,
-        error: errMsg,
-        durationMs,
-        origBytes: Buffer.byteLength(errMsg, 'utf8'),
-        origLines: countLines(errMsg),
-        digestSpec: def.digest,
-        digestInfo,
-        lifecycle: null,
-        supersedeKey,
-        timeout: !!timedOut,
+        aborted: false,
       };
     }
+
+    const timedOut = outcome.kind === 'timeout' || Boolean(outcome.err && outcome.err.code === 'TIMEOUT');
+    const aborted = outcome.kind === 'aborted' || (!timedOut && Boolean(outcome.err && outcome.err.code === 'ABORTED'));
+    const errMsg = outcome.kind === 'aborted'
+      ? String(outcome.reason || 'aborted')
+      : String((outcome.err && outcome.err.message) || outcome.err || 'unknown error');
+    const errCode = timedOut
+      ? 'TIMEOUT'
+      : (aborted ? 'ABORTED' : String((outcome.err && outcome.err.code) || 'TOOL_EXCEPTION'));
+    const digestInfo = extractToolDigest(def, args ?? {}, null, errMsg, {
+      ok: false,
+      error: errMsg,
+      durationMs,
+      timeout: timedOut,
+    });
+    const supersedeKey = resolveSupersedeKey(def, args ?? {}, null);
+    this._pushLog({
+      name,
+      at: exec.at,
+      ok: false,
+      error: errMsg,
+      errorCode: errCode,
+      timeout: timedOut,
+      aborted,
+      durationMs,
+    });
+    return {
+      ok: false,
+      error: errMsg,
+      errorCode: errCode,
+      durationMs,
+      origBytes: Buffer.byteLength(errMsg, 'utf8'),
+      origLines: countLines(errMsg),
+      digestSpec: def.digest,
+      digestInfo,
+      lifecycle: null,
+      supersedeKey,
+      timeout: timedOut,
+      aborted,
+    };
   }
 }

@@ -453,6 +453,8 @@
       <a href="#sec-persona-viz">人格层预算</a>
       <a href="#sec-notify">4 引擎 TTS 与提示音</a>
       <a href="#sec-update-github">版本更新与 GitHub 协作</a>
+      <a href="#sec-coding">编码与自动化审查</a>
+      <a href="#sec-developer">开发者工作台</a>
       <div class="set-nav-sep"></div>
       <div class="set-nav-title">参数分组</div>
       <div id="groupNavLinks"></div>
@@ -759,6 +761,28 @@
         </div>
       </section>
 
+      <!-- 3c. Wave 6.5：编码与自动化审查控制面 -->
+      <section class="as-card sec-anchor" id="sec-coding">
+        <div class="sec-head">
+          <div>
+            <h2>编码与自动化审查</h2>
+            <div class="sec-note">配置工作区 Worktree 策略、独立 Code Review Agent 触发条件、受控生命周期钩子与仓库脱敏状态。</div>
+          </div>
+        </div>
+        <div id="codingPanelMount"><div class="as-empty">加载编码控制面中…</div></div>
+      </section>
+
+      <!-- 3d. Wave 6.5：统一开发者工作台 -->
+      <section class="as-card sec-anchor" id="sec-developer">
+        <div class="sec-head">
+          <div>
+            <h2>开发者工作台</h2>
+            <div class="sec-note">通过 RFC 8628 设备码连接统一开发者账号，完成本地隐私预检、规范化 Manifest 投稿与本地观测。</div>
+          </div>
+        </div>
+        <div id="developerWorkbenchMount"><div class="as-empty">加载开发者工作台中…</div></div>
+      </section>
+
       <!-- 4. 完整 config.json 分组表单 -->
       <div id="configGroupsHost" style="display:flex;flex-direction:column;gap:18px">
         <div class="as-card"><div class="as-empty">加载配置字段中…</div></div>
@@ -782,8 +806,10 @@
 <script type="module">
 import { initShell, toast, themeEngine } from '/shared/shell.js';
 import {
+  apiFetch,
   apiGet,
   apiPost,
+  getToken,
   formatBytes,
   formatNum,
   escapeHtml,
@@ -2034,6 +2060,80 @@ $('btnSetGhLogin').addEventListener('click', async () => {
 
 loadSettingsUpdateCard(false);
 loadSettingsGhCard();
+
+/* ── v4.0 Wave 6.5：挂载编码控制面与开发者工作台 ── */
+function getSettingsAuthHeaders() {
+  const tok = getToken();
+  return tok ? { 'X-Soul-Token': tok } : {};
+}
+
+function authedApiGet(url, opts = {}) {
+  return apiGet(url, {
+    ...opts,
+    headers: { ...getSettingsAuthHeaders(), ...(opts && opts.headers ? opts.headers : {}) },
+  });
+}
+
+function authedApiPost(url, body = {}, opts = {}) {
+  return apiPost(url, body, {
+    ...opts,
+    headers: { ...getSettingsAuthHeaders(), ...(opts && opts.headers ? opts.headers : {}) },
+  });
+}
+
+function authedApiPut(url, body = {}, opts = {}) {
+  return apiFetch(url, {
+    ...opts,
+    method: 'PUT',
+    body,
+    headers: { ...getSettingsAuthHeaders(), ...(opts && opts.headers ? opts.headers : {}) },
+  });
+}
+
+async function mountWave65SettingsPanels() {
+  const codingEl = $('codingPanelMount');
+  const devEl = $('developerWorkbenchMount');
+
+  if (codingEl) {
+    try {
+      const { mountCodingPanel } = await import('/shared/coding-panel.js');
+      mountCodingPanel(codingEl, {
+        apiGet: authedApiGet,
+        apiPost: authedApiPost,
+        apiPut: authedApiPut,
+        getToken,
+        getAuthHeaders: getSettingsAuthHeaders,
+        toast,
+        onOpenWorkbench: () => {
+          const sec = $('sec-developer');
+          if (sec && typeof sec.scrollIntoView === 'function') {
+            sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        },
+      });
+    } catch (err) {
+      codingEl.innerHTML = `<div class="as-empty" style="color:var(--status-bad)">编码控制面模块加载失败：${escapeHtml((err && err.message) || err)}</div>`;
+    }
+  }
+
+  if (devEl) {
+    try {
+      const { mountDeveloperWorkbench } = await import('/shared/developer-workbench.js');
+      mountDeveloperWorkbench(devEl, {
+        apiGet: authedApiGet,
+        apiPost: authedApiPost,
+        getToken,
+        getAuthHeaders: getSettingsAuthHeaders,
+        toast,
+        enableLocalObservatory: true,
+      });
+    } catch (err) {
+      devEl.innerHTML = `<div class="as-empty" style="color:var(--status-bad)">开发者工作台模块加载失败：${escapeHtml((err && err.message) || err)}</div>`;
+    }
+  }
+}
+
+mountWave65SettingsPanels();
 </script>
 <script src="/notify-client.js" defer></script>
 <script type="module" src="/notify-settings.js"></script>

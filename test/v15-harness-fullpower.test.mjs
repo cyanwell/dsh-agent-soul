@@ -98,6 +98,7 @@ test('1. 解除 12 步硬编码限制：20 步连续工具调用顺畅跑完不�
     let executed = 0;
     tools.register({
       name: 'step_worker',
+      effect: 'read',
       description: '模拟多步开发工具',
       parameters: { type: 'object', properties: { idx: { type: 'integer' } } },
       digest: { kind: 'text', targetArgs: ['idx'], foldPolicy: 'turn-end' },
@@ -153,6 +154,7 @@ test('2. 近限温柔提醒 (remaining===3) + 结构化 step_limit 续跑回执 
     const tools = new ToolRegistry();
     tools.register({
       name: 'probe_item',
+      effect: 'read',
       description: '读取不同项',
       parameters: { type: 'object', properties: { n: { type: 'integer' } } },
       digest: { kind: 'text', targetArgs: ['n'], foldPolicy: 'turn-end' },
@@ -254,6 +256,7 @@ test('3. 智能死循环守卫：同参无进展先温和提示后安全熔断�
     const tools = new ToolRegistry();
     tools.register({
       name: 'same_tool',
+      effect: 'read',
       description: '固定返回',
       parameters: { type: 'object', properties: { a: { type: 'integer' }, b: { type: 'integer' } } },
       digest: { kind: 'text', targetArgs: ['a', 'b'], foldPolicy: 'turn-end' },
@@ -298,6 +301,7 @@ test('3. 智能死循环守卫：同参无进展先温和提示后安全熔断�
     let tick = 0;
     tools.register({
       name: 'poll_status',
+      effect: 'read',
       description: '返回递增进度',
       parameters: { type: 'object', properties: { job: { type: 'string' } } },
       digest: { kind: 'text', targetArgs: ['job'], foldPolicy: 'turn-end' },
@@ -456,6 +460,7 @@ test('5. AbortSignal 优雅中止 + 实时 Steer 纠偏注入（真 AgentLoop + 
 
     tools.register({
       name: 'slow_step',
+      effect: 'read',
       description: '慢步骤工具',
       digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' },
       handler: async () => {
@@ -608,13 +613,13 @@ test('6. 全能力桥接：42 个 soul_*/qq_* + 4 个 harness_* + 热重载插�
 
     // 3) 安全闸门验证：soul_ledger 写被永久锁定 LEDGER_AUTH_REQUIRED；soul_ledger_append 未人签 promise 被硬拒
     const ledgerDeny = await tools.execute('soul_ledger', { action: 'write', type: 'fact', text: 'illegal-write' });
-    assert.equal(ledgerDeny.ok, true);
+    assert.equal(ledgerDeny.ok, false);
     const ledgerDenyObj = JSON.parse(ledgerDeny.content);
     assert.equal(ledgerDenyObj.status, 'rejected');
     assert.equal(ledgerDenyObj.code, 'LEDGER_AUTH_REQUIRED');
 
     const promiseDeny = await tools.execute('soul_ledger_append', { type: 'promise', text: '越权承诺' });
-    assert.equal(promiseDeny.ok, true);
+    assert.equal(promiseDeny.ok, false);
     const promiseDenyObj = JSON.parse(promiseDeny.content);
     assert.equal(promiseDenyObj.ok, false);
     assert.equal(promiseDenyObj.code, 'PROMISE_HUMAN_REQUIRED');
@@ -664,7 +669,7 @@ test('6. 全能力桥接：42 个 soul_*/qq_* + 4 个 harness_* + 热重载插�
     const roRegistry = new ToolRegistry();
     const roBridge = registerSoulToolsBridge(roRegistry, { harnessRuntime, readonly: true });
     const roWrite = await roRegistry.execute('soul_index', { session: 'x', type: 'user', text: 'blocked' });
-    assert.equal(roWrite.ok, true);
+    assert.equal(roWrite.ok, false);
     assert.equal(JSON.parse(roWrite.content).code, 'SOUL_READONLY');
     const roSpawn = await roRegistry.execute('harness_spawn_subtask', { task: 'blocked' });
     assert.equal(JSON.parse(roSpawn.content).code, 'SOUL_READONLY');
@@ -686,6 +691,7 @@ test('7. HTTP 端到端：POST /api/turn 走 harnessRuntime + maxSteps + continu
     const tools = new ToolRegistry();
     tools.register({
       name: 'counter_tool',
+      effect: 'read',
       description: '计数工具',
       parameters: { type: 'object', properties: { n: { type: 'integer' } } },
       digest: { kind: 'text', targetArgs: ['n'], foldPolicy: 'turn-end' },

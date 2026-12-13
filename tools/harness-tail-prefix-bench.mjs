@@ -185,6 +185,7 @@ export async function runPrefixBench({ srcDir = DEFAULT_SRC, protocol = 'openai'
     const tools = new ToolRegistry();
     tools.register({
       name: 'read_chunk',
+      effect: 'read',
       description: '读一段模块日志',
       parameters: { type: 'object', properties: { i: { type: 'integer' } } },
       digest: { kind: 'text', targetArgs: ['i'], foldPolicy: 'turn-end' },
@@ -192,6 +193,7 @@ export async function runPrefixBench({ srcDir = DEFAULT_SRC, protocol = 'openai'
     });
     tools.register({
       name: 'poll_job',
+      effect: 'read',
       description: '查看后台任务进度',
       parameters: { type: 'object', properties: { job: { type: 'string' } } },
       digest: { kind: 'text', targetArgs: ['job'], foldPolicy: 'turn-end' },

@@ -43,8 +43,13 @@ import {
   shouldFoldToolOutput,
   foldToolCallArgs,
   getActiveToolLogClient,
+  tryParseToolPtr,
   countLines,
 } from '../tools/digest-protocol.mjs';
+import { computeExecKey } from '../harness/tool-executor.mjs';
+import { DEFAULT_POLICY, evaluateToolPolicy } from '../harness/tool-policy.mjs';
+import { createTaskWatchdog, computeCallSignature } from '../harness/watchdog.mjs';
+import { resolveEffectiveToolDef } from '../tools/registry.mjs';
 import { formatReflexTailSection } from '../memory/echo-kernel.mjs';
 import {
   computeWorkingSetBreakdown,
@@ -82,6 +87,8 @@ export const DEFAULT_LOOP_REPEAT_LIMIT = 4;
 export const TOOL_RESULT_PREVIEW_CHARS = 800;
 /** 进程内完整工具输出 LRU 保留条数上限 */
 export const TOOL_OUTPUT_LRU_MAX = 200;
+/** 进程内完整工具输出 LRU 总字节上限（16 MiB，DS7 W6-J） */
+export const TOOL_OUTPUT_LRU_MAX_BYTES = 16 * 1024 * 1024;
 /** 单条完整工具输出内存缓存硬上限（512KB，HTTP 读取口再按 256KB 安全封顶） */
 export const TOOL_OUTPUT_RECORD_MAX_CHARS = 512 * 1024;
 /** 包尾排障留底最多保留的会话数（只在内存里，超出按最久未更新淘汰）。 */
@@ -366,24 +373,39 @@ export class AgentLoop {
     this.__sessionEngineSnapshots = new Map();
     // ★ 包尾排障回显：每个会话最近一次实际随请求发出的包尾（只在内存、不落盘，按会话数封顶）
     this.__lastRuntimeTails = new Map();
-    // ★ v2.2：最近 200 条完整工具输出内存 LRU（按 sessionId\0callId 隔离存储，含完整 Diff 与输入参数）
+    // ★ v2.2 / Wave 6：最近 200 条且总计 ≤16 MiB 的完整工具输出内存 LRU
+    //   使用复合稳定键防跨轮同名 callId 覆写，同时保留按 (sessionId, callId) 查最新条目的兼容索引
     this.__toolOutputs = new Map();
+    this.__toolOutputsLatest = new Map();
+    this.__toolOutputsByPtr = new Map();
+    this.__toolOutputsTotalBytes = 0;
   }
 
-  /** 写入一条完整工具调用输出至内存 LRU（保留最近 200 条）。 */
+  /** 写入一条完整工具调用输出至内存 LRU（保留最近 200 条且 ≤16 MiB，跨轮同名 callId 零覆写）。 */
   recordToolOutput(record) {
     try {
       if (!record || !record.sessionId || !record.callId) return null;
       const sid = String(record.sessionId);
       const cid = String(record.callId);
-      const key = `${sid}\0${cid}`;
+      const legacyKey = `${sid}\0${cid}`;
+      const hasScope = Boolean(
+        record.execKey
+        || record.turnId
+        || (record.step !== undefined && record.step !== null)
+        || (record.callOrdinal !== undefined && record.callOrdinal !== null)
+      );
+      const key = hasScope
+        ? `${legacyKey}\0${record.execKey || `${record.turnId || ''}:${record.step ?? ''}:${record.callOrdinal ?? ''}`}`
+        : legacyKey;
       const rawContent = String(record.content ?? '');
       const fullLength = Number.isFinite(Number(record.fullLength)) ? Number(record.fullLength) : rawContent.length;
       const storageTruncated = rawContent.length > TOOL_OUTPUT_RECORD_MAX_CHARS;
       const storedContent = storageTruncated ? rawContent.slice(0, TOOL_OUTPUT_RECORD_MAX_CHARS) : rawContent;
+      const storedBytes = Buffer.byteLength(storedContent, 'utf8');
       const entry = {
         sessionId: sid,
         callId: cid,
+        ...(record.execKey ? { execKey: String(record.execKey) } : {}),
         name: String(record.name || 'tool'),
         tool: String(record.name || 'tool'),
         args: record.args && typeof record.args === 'object' ? structuredClone(record.args) : (record.args ?? {}),
@@ -394,6 +416,7 @@ export class AgentLoop {
         truncated: Boolean(record.truncated),
         storageTruncated,
         fullLength,
+        storedBytes,
         durationMs: Math.max(0, Math.round(Number(record.durationMs) || 0)),
         outputRef: String(record.outputRef || buildToolOutputRef(sid, cid)),
         ...(record.toolPtr ? { toolPtr: String(record.toolPtr) } : {}),
@@ -402,10 +425,34 @@ export class AgentLoop {
         step: Number.isFinite(Number(record.step)) ? Number(record.step) : null,
         createdAt: record.createdAt || new Date().toISOString(),
       };
-      this.__toolOutputs.delete(key);
+      const prevEntry = this.__toolOutputs.get(key);
+      if (prevEntry) {
+        this.__toolOutputsTotalBytes = Math.max(0, this.__toolOutputsTotalBytes - (prevEntry.storedBytes || 0));
+        this.__toolOutputs.delete(key);
+      }
       this.__toolOutputs.set(key, entry);
-      while (this.__toolOutputs.size > TOOL_OUTPUT_LRU_MAX) {
-        this.__toolOutputs.delete(this.__toolOutputs.keys().next().value);
+      this.__toolOutputsTotalBytes += storedBytes;
+      this.__toolOutputsLatest.set(legacyKey, key);
+      if (entry.toolPtr) {
+        this.__toolOutputsByPtr.set(entry.toolPtr, key);
+      }
+      while (
+        this.__toolOutputs.size > TOOL_OUTPUT_LRU_MAX
+        || (this.__toolOutputsTotalBytes > TOOL_OUTPUT_LRU_MAX_BYTES && this.__toolOutputs.size > 1)
+      ) {
+        const oldestKey = this.__toolOutputs.keys().next().value;
+        const oldest = this.__toolOutputs.get(oldestKey);
+        this.__toolOutputs.delete(oldestKey);
+        if (oldest) {
+          this.__toolOutputsTotalBytes = Math.max(0, this.__toolOutputsTotalBytes - (oldest.storedBytes || 0));
+          const oldLegacy = `${oldest.sessionId}\0${oldest.callId}`;
+          if (this.__toolOutputsLatest.get(oldLegacy) === oldestKey) {
+            this.__toolOutputsLatest.delete(oldLegacy);
+          }
+          if (oldest.toolPtr && this.__toolOutputsByPtr.get(oldest.toolPtr) === oldestKey) {
+            this.__toolOutputsByPtr.delete(oldest.toolPtr);
+          }
+        }
       }
       return entry;
     } catch {
@@ -413,12 +460,45 @@ export class AgentLoop {
     }
   }
 
-  /** 按 sessionId + callId 读取内存 LRU 中的完整工具输出（严格 session 隔离）。 */
-  getToolOutput(sessionId, callId) {
+  /** 按 sessionId + callId（可选 turnId/step/execKey/toolPtr 精准定位）读取内存 LRU 中的完整工具输出。 */
+  getToolOutput(sessionId, callId, lookupOpts = null) {
     const sid = String(sessionId || '').trim();
     const cid = String(callId || '').trim();
     if (!sid || !cid) return null;
-    const key = `${sid}\0${cid}`;
+
+    let key = null;
+    if (lookupOpts && typeof lookupOpts === 'object') {
+      if (lookupOpts.toolPtr && this.__toolOutputsByPtr.has(String(lookupOpts.toolPtr))) {
+        const candidateKey = this.__toolOutputsByPtr.get(String(lookupOpts.toolPtr));
+        const candidate = this.__toolOutputs.get(candidateKey);
+        if (candidate && candidate.sessionId === sid) key = candidateKey;
+      }
+      if (!key && (lookupOpts.execKey || lookupOpts.turnId || lookupOpts.step != null)) {
+        const legacyPrefix = `${sid}\0${cid}`;
+        if (lookupOpts.execKey && this.__toolOutputs.has(`${legacyPrefix}\0${lookupOpts.execKey}`)) {
+          key = `${legacyPrefix}\0${lookupOpts.execKey}`;
+        } else {
+          for (const [k, v] of this.__toolOutputs.entries()) {
+            if (v.sessionId !== sid || v.callId !== cid) continue;
+            if (lookupOpts.turnId && v.turnId && v.turnId !== lookupOpts.turnId) continue;
+            if (lookupOpts.step != null && v.step != null && v.step !== Number(lookupOpts.step)) continue;
+            key = k;
+          }
+        }
+      }
+    }
+
+    if (!key) {
+      const legacyKey = `${sid}\0${cid}`;
+      if (this.__toolOutputs.has(legacyKey)) {
+        key = legacyKey;
+      } else if (this.__toolOutputsLatest.has(legacyKey)) {
+        const latestKey = this.__toolOutputsLatest.get(legacyKey);
+        if (this.__toolOutputs.has(latestKey)) key = latestKey;
+      }
+    }
+
+    if (!key) return null;
     const entry = this.__toolOutputs.get(key);
     if (!entry) return null;
     // 刷新 LRU 热度
@@ -867,7 +947,36 @@ export class AgentLoop {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
     const activeTools = (turnOpts && turnOpts.tools) || this.tools;
     const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || {};
-    const currentTurnId = 'turn_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
+    const currentTurnId = (turnOpts && typeof turnOpts.turnId === 'string' && turnOpts.turnId.trim())
+      ? turnOpts.turnId.trim()
+      : ('turn_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex'));
+    // ★ Wave 6 可选 Harness 内核集成（未传入时保持默认行为 100% 不变）
+    const activeRunId = (turnOpts && typeof turnOpts.runId === 'string' && turnOpts.runId.trim())
+      ? turnOpts.runId.trim()
+      : null;
+    const taskRunManager = (turnOpts && turnOpts.taskRunManager) || null;
+    const trackedRun = (
+      taskRunManager
+      && activeRunId
+      && taskRunManager.store
+      && typeof taskRunManager.store.getRun === 'function'
+    ) ? taskRunManager.store.getRun(activeRunId) : null;
+    const hasTrackedRun = Boolean(trackedRun);
+    const activeWatchdog = (turnOpts && turnOpts.watchdog === true)
+      ? createTaskWatchdog({ runId: activeRunId || sessionId })
+      : ((turnOpts && turnOpts.watchdog && typeof turnOpts.watchdog === 'object') ? turnOpts.watchdog : null);
+    // ★ Wave 6 P1-2：默认始终应用 fail-closed ToolPolicy（未传 turnOpts.toolPolicy 时使用 DEFAULT_POLICY）
+    const activeToolPolicy = (turnOpts && turnOpts.toolPolicy && typeof turnOpts.toolPolicy === 'object')
+      ? turnOpts.toolPolicy
+      : ((activeTools && activeTools.defaultPolicy) || DEFAULT_POLICY);
+    const activeProjectHooks = (turnOpts && turnOpts.projectHooks && typeof turnOpts.projectHooks.runEvent === 'function')
+      ? turnOpts.projectHooks
+      : null;
+    const effectiveWorkspace = (turnOpts && typeof turnOpts.workspace === 'string' && turnOpts.workspace.trim())
+      ? turnOpts.workspace.trim()
+      : null;
+    const workspaceHash = (turnOpts && typeof turnOpts.workspaceHash === 'string') ? turnOpts.workspaceHash : '';
+    const pendingWatchdogHints = [];
     // ★ 同轮思考临时透传缓存（Design §6.4）：严格仅存于本次 turn() 局部内存栈帧，
     //   绝不写进 frames.jsonl / Domain 5 / 任何记忆索引；回合结束无论何种路径一律清空！
     const turnThinkingMap = new Map();
@@ -876,7 +985,15 @@ export class AgentLoop {
     const resolveLifecycleActive = typeof (turnOpts && turnOpts.isLifecycleActive) === 'function'
       ? (k) => Boolean(turnOpts.isLifecycleActive(k))
       : (k) => this.isLifecycleActive(k);
-    const initSignal = (turnOpts && turnOpts.signal) || baseLlmCallOpts.signal || null;
+    const callerSignal = (turnOpts && turnOpts.signal) || baseLlmCallOpts.signal || null;
+    const runSignal = hasTrackedRun
+      ? ((trackedRun.status === 'cancelled' || trackedRun.status === 'paused')
+          ? AbortSignal.abort(`run_${trackedRun.status}`)
+          : (typeof taskRunManager.getSignal === 'function' ? taskRunManager.getSignal(activeRunId) : null))
+      : null;
+    const initSignal = (callerSignal && runSignal && callerSignal !== runSignal && typeof AbortSignal.any === 'function')
+      ? AbortSignal.any([callerSignal, runSignal])
+      : (callerSignal || runSignal || null);
 
     const resolveEffectiveStepCall = () => {
       const savedModelCfg = this.__sessionModelConfigs.get(sessionId) || {};
@@ -999,7 +1116,7 @@ export class AgentLoop {
       if (touched) emitSteps();
     };
 
-    const prepareToolArtifact = async (call, r, { durationMs, parallel = false, batchSize = 1 }) => {
+    const prepareToolArtifact = async (call, r, { durationMs, parallel = false, batchSize = 1, callOrdinal = 0, execKey = null }) => {
       const ok = Boolean(r && r.ok);
       const content = ok ? String(r.content ?? '') : ('[失败] ' + ((r && (r.reason || r.error)) || '未知'));
       const fullLength = content.length;
@@ -1025,15 +1142,21 @@ export class AgentLoop {
         try { return JSON.stringify(call.args ?? {}); } catch { return '{}'; }
       })();
 
-      // 1. 写入 Domain 5 滚动分卷库（Rust Kernel / 纯 Node 单测极简内存桩）
+      // 1. 写入 Domain 5 滚动分卷库（Rust Kernel / 纯 Node 单测极简内存桩），携带稳定复合执行键防跨轮同名 callId 覆写
       let toolPtr = null;
       let shardId = null;
       let rolledNewShard = false;
+      let storageCallId = null;
       try {
         const putReceipt = await toolLogClient.put({
           sessionId,
+          ...(activeRunId ? { runId: activeRunId } : {}),
           turnId: currentTurnId,
+          step: steps,
           callId: call.id,
+          callOrdinal,
+          attempt: 1,
+          ...(execKey ? { execKey } : {}),
           ...(call.parentCallId ? { parentCallId: String(call.parentCallId) } : {}),
           ...(call.childSeq != null ? { childSeq: Number(call.childSeq) } : {}),
           ...(call.pinShardId ? { pinShardId: String(call.pinShardId) } : {}),
@@ -1051,6 +1174,7 @@ export class AgentLoop {
           toolPtr = putReceipt.ptr;
           shardId = putReceipt.shardId || null;
           rolledNewShard = Boolean(putReceipt.rolledNewShard);
+          storageCallId = putReceipt.storageCallId || (tryParseToolPtr(toolPtr)?.callId) || null;
         }
       } catch { /* Domain 5 写失败时降级内联，绝不中断主对话 */ }
 
@@ -1070,15 +1194,20 @@ export class AgentLoop {
         ? r.rawResult._ptcChildren
         : null;
       if (ptcChildren && ptcChildren.length && shardId) {
+        const parentKeyForChildren = storageCallId || call.id;
         for (let ci = 0; ci < ptcChildren.length; ci++) {
           const ch = ptcChildren[ci];
           if (!ch || typeof ch !== 'object') continue;
           try {
             await toolLogClient.put({
               sessionId,
+              ...(activeRunId ? { runId: activeRunId } : {}),
               turnId: currentTurnId,
+              step: steps,
               callId: String(ch.callId || `${call.id}_child_${ci + 1}`),
-              parentCallId: call.id,
+              callOrdinal: ci + 1,
+              parentCallId: parentKeyForChildren,
+              parentStorageCallId: parentKeyForChildren,
               childSeq: ci + 1,
               pinShardId: shardId,
               toolName: String(ch.toolName || ch.name || 'ptc_child'),
@@ -1124,6 +1253,8 @@ export class AgentLoop {
       this.recordToolOutput({
         sessionId,
         callId: call.id,
+        execKey,
+        callOrdinal,
         name: call.name,
         args: call.args,
         ok,
@@ -1501,10 +1632,362 @@ export class AgentLoop {
       || (pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('ledger') : null)
       || null;
 
+    // ★ Wave 6 TaskRunManager 步骤/检查点辅助（仅在传入有效 taskRunManager + runId 时激活）
+    let currentRunStepId = null;
+    const beginTrackedRunStep = (stepNum) => {
+      if (!hasTrackedRun) return null;
+      const sid = `${currentTurnId}:step-${stepNum}`;
+      currentRunStepId = sid;
+      try {
+        taskRunManager.addSteps(activeRunId, [{
+          stepId: sid,
+          ordinal: stepNum,
+          title: `Turn step ${stepNum}`,
+          status: 'pending',
+        }]);
+        taskRunManager.startStep(activeRunId, sid, (turnOpts && turnOpts.agentId) || 'lead');
+      } catch { /* ignore run step tracking failure */ }
+      return sid;
+    };
+    const finishTrackedRunStep = (stepId, { ok = true, evidence = null, error = null, toolCount = 0 } = {}) => {
+      if (!hasTrackedRun || !stepId) return { budgetOk: true };
+      try {
+        if (ok) {
+          taskRunManager.completeStep(activeRunId, stepId, {
+            evidence,
+            watchdogSnapshot: activeWatchdog && typeof activeWatchdog.snapshot === 'function'
+              ? activeWatchdog.snapshot()
+              : null,
+          });
+        } else {
+          taskRunManager.failStep(activeRunId, stepId, error || 'step failed');
+        }
+        const budgetRes = taskRunManager.consumeBudget(activeRunId, {
+          steps: 1,
+          ...(toolCount > 0 ? { toolCalls: toolCount } : {}),
+        });
+        currentRunStepId = null;
+        return { budgetOk: budgetRes ? budgetRes.ok !== false : true, budgetRes };
+      } catch {
+        currentRunStepId = null;
+        return { budgetOk: true };
+      }
+    };
+
+    // ★ Wave 6 统一工具单次执行管线（Watchdog 前置拦截 -> ToolPolicy -> ProjectHooks -> RunStore intent/outcome -> Watchdog 2-strike PIVOT_REQUIRED）
+    const executeOneToolCall = async (call, callOrdinal) => {
+      const callStartedAt = Date.now();
+      const execKey = computeExecKey({
+        runId: activeRunId || sessionId,
+        turnId: currentTurnId,
+        step: steps,
+        callId: callOrdinal > 0 ? `${call.id}#${callOrdinal}` : call.id,
+        attempt: 1,
+      });
+      const safeArgs = (call && call.args && typeof call.args === 'object') ? call.args : {};
+      const toolDef = activeTools && activeTools.tools && typeof activeTools.tools.get === 'function'
+        ? activeTools.tools.get(call.name)
+        : null;
+
+      // 1) Watchdog pre-execution check（第 3 次相同失败调用在执行前阻断，handler 绝不运行）
+      if (activeWatchdog && typeof activeWatchdog.beforeToolCall === 'function') {
+        const preCheck = activeWatchdog.beforeToolCall({
+          toolName: call.name,
+          args: safeArgs,
+          workspaceHash,
+        });
+        if (preCheck && !preCheck.allow) {
+          const reason = String(preCheck.reason || `watchdog blocked frozen operation "${call.name}"`);
+          pendingWatchdogHints.push(
+            `[PIVOT_REQUIRED] 工具 "${call.name}" 因连续相同失败已被 Watchdog 冻结并阻断执行（${preCheck.code || 'WATCHDOG_FROZEN_FAILURE'}）。请立即更换参数、切换工具或调整方案，切勿再重复相同调用。`
+          );
+          emit({
+            kind: 'watchdog_blocked',
+            type: 'watchdog_blocked',
+            sessionId,
+            step: steps,
+            callId: call.id,
+            name: call.name,
+            code: preCheck.code || 'WATCHDOG_FROZEN_FAILURE',
+            pivotRequired: Boolean(preCheck.pivotRequired),
+            reason,
+          });
+          return {
+            res: {
+              ok: false,
+              denied: true,
+              watchdogBlocked: true,
+              errorCode: preCheck.code || 'WATCHDOG_FROZEN_FAILURE',
+              reason,
+              error: reason,
+            },
+            durationMs: Math.max(0, Date.now() - callStartedAt),
+            execKey,
+          };
+        }
+      }
+
+      // 2) ToolPolicy check（默认始终启用 fail-closed 策略，未知未分类工具在调用 handler 前拦截）
+      if (activeToolPolicy) {
+        let policyEval;
+        if (activeTools && typeof activeTools.evaluatePolicy === 'function') {
+          policyEval = await activeTools.evaluatePolicy(call.name, safeArgs, {
+            toolPolicy: activeToolPolicy,
+            approved: Boolean(turnOpts && turnOpts.approved === true),
+            approvedTools: turnOpts && turnOpts.approvedTools,
+            approveTool: turnOpts && turnOpts.approveTool,
+            sessionId,
+            turnId: currentTurnId,
+            runId: activeRunId,
+          });
+        } else {
+          const effectiveDef = resolveEffectiveToolDef(call.name, safeArgs, toolDef);
+          policyEval = evaluateToolPolicy(call.name, safeArgs, activeToolPolicy, {
+            toolDef: effectiveDef,
+            approved: Boolean(turnOpts && turnOpts.approved === true),
+            approvedTools: turnOpts && turnOpts.approvedTools,
+          });
+        }
+        if (policyEval && !policyEval.allowed) {
+          const requiresApproval = policyEval.decision === 'require_approval';
+          const code = requiresApproval ? 'TOOL_APPROVAL_REQUIRED' : 'TOOL_POLICY_DENIED';
+          const reason = String(policyEval.reason || `tool "${call.name}" blocked by policy (${policyEval.code})`);
+          emit({
+            kind: 'policy_blocked',
+            type: 'policy_blocked',
+            sessionId,
+            step: steps,
+            callId: call.id,
+            name: call.name,
+            code,
+            policyCode: policyEval.code,
+            decision: policyEval.decision,
+            effect: policyEval.effect,
+            reason,
+          });
+          return {
+            res: {
+              ok: false,
+              denied: true,
+              requiresApproval,
+              code,
+              errorCode: code,
+              policyCode: policyEval.code,
+              effect: policyEval.effect,
+              reason,
+              error: reason,
+            },
+            durationMs: Math.max(0, Date.now() - callStartedAt),
+            execKey,
+          };
+        }
+      }
+
+      // 3) ProjectHooks pre-tool（deny-first，阻断时不执行 handler）
+      if (activeProjectHooks) {
+        try {
+          const preHookRes = await activeProjectHooks.runEvent('pre-tool', {
+            toolName: call.name,
+            callId: call.id,
+            toolArgs: safeArgs,
+            repoRoot: effectiveWorkspace || workspaceRoot || undefined,
+          });
+          if (preHookRes && !preHookRes.allowed) {
+            const firstBlock = Array.isArray(preHookRes.results)
+              ? preHookRes.results.find((x) => x && x.decision === 'block')
+              : null;
+            const reason = String((firstBlock && firstBlock.reason) || `blocked by pre-tool hook (${preHookRes.blockedBy || 'hook'})`);
+            emit({
+              kind: 'hook_blocked',
+              type: 'hook_blocked',
+              sessionId,
+              step: steps,
+              callId: call.id,
+              name: call.name,
+              blockedBy: preHookRes.blockedBy || null,
+              reason,
+            });
+            return {
+              res: {
+                ok: false,
+                denied: true,
+                errorCode: 'PRE_HOOK_BLOCKED',
+                reason,
+                error: reason,
+              },
+              durationMs: Math.max(0, Date.now() - callStartedAt),
+              execKey,
+            };
+          }
+        } catch (hookErr) {
+          const reason = `pre-tool hook error: ${String((hookErr && hookErr.message) || hookErr)}`;
+          return {
+            res: { ok: false, denied: true, errorCode: 'PRE_HOOK_ERROR', reason, error: reason },
+            durationMs: Math.max(0, Date.now() - callStartedAt),
+            execKey,
+          };
+        }
+      }
+
+      // 4) RunStore tool intent（仅在启用 tracked TaskRun 时落库）
+      if (hasTrackedRun && typeof taskRunManager.store.recordToolIntent === 'function') {
+        try {
+          taskRunManager.store.recordToolIntent({
+            execKey,
+            runId: activeRunId,
+            turnId: currentTurnId,
+            stepId: currentRunStepId || `${currentTurnId}:step-${steps}`,
+            callId: call.id,
+            attempt: 1,
+            toolName: call.name,
+            effect: (toolDef && (toolDef.effect || (Array.isArray(toolDef.effects) ? toolDef.effects[0] : null))) || 'unknown',
+            argsSummary: safeArgs,
+            startedAt: callStartedAt,
+          });
+          if (typeof taskRunManager.store.markToolRunning === 'function') {
+            taskRunManager.store.markToolRunning(execKey);
+          }
+        } catch { /* ignore intent log error */ }
+      }
+
+      // 5) 实际执行工具 handler（透传已通过的策略评估上下文，避免重复触发一次性审批回调）
+      let r;
+      try {
+        r = await activeTools.execute(call.name, call.args, {
+          sessionId,
+          turnId: currentTurnId,
+          step: steps,
+          callId: call.id,
+          ...(activeRunId ? { runId: activeRunId } : {}),
+          execKey,
+          signal,
+          runtimeTailSink,
+          activeTools,
+          onEvent: emit,
+          toolPolicy: activeToolPolicy,
+          approved: true,
+          ...(effectiveWorkspace ? { workspace: effectiveWorkspace } : {}),
+          ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
+        });
+        if (!r || typeof r !== 'object') {
+          r = { ok: false, error: '未知工具返回' };
+        }
+      } catch (err) {
+        r = { ok: false, error: String((err && err.message) || err) };
+      }
+
+      const durationMs = Math.max(0, Date.now() - callStartedAt);
+
+      // 6) ProjectHooks post-tool（仅审计，不重跑工具、不覆写已发生结果）
+      if (activeProjectHooks) {
+        try {
+          await activeProjectHooks.runEvent('post-tool', {
+            toolName: call.name,
+            callId: call.id,
+            toolArgs: safeArgs,
+            ok: Boolean(r && r.ok),
+            repoRoot: effectiveWorkspace || workspaceRoot || undefined,
+          });
+        } catch { /* post-tool hook failure never corrupts tool outcome */ }
+      }
+
+      // 7) RunStore tool outcome
+      if (hasTrackedRun && typeof taskRunManager.store.recordToolOutcome === 'function') {
+        try {
+          taskRunManager.store.recordToolOutcome(execKey, {
+            phase: r.ok ? 'completed' : (r.timeout ? 'timed_out' : (r.aborted ? 'cancelled' : 'failed')),
+            ok: Boolean(r.ok),
+            result: r.ok ? { content: String(r.content ?? '').slice(0, 4000) } : null,
+            error: r.ok ? null : { code: r.errorCode || 'TOOL_ERROR', message: String(r.reason || r.error || 'failed') },
+            durationMs,
+            finishedAt: Date.now(),
+          });
+        } catch { /* ignore outcome log error */ }
+      }
+
+      // 8) Watchdog post-execution evaluation（2 次相同失败触发 PIVOT_REQUIRED 注入包尾并冻结）
+      if (activeWatchdog) {
+        if (!r.ok && !r.aborted && !r.watchdogBlocked) {
+          if (r.timeout && typeof activeWatchdog.reportTimeout === 'function') {
+            try {
+              activeWatchdog.reportTimeout({
+                target: 'tool',
+                toolName: call.name,
+                execKey,
+                elapsedMs: durationMs,
+              });
+            } catch { /* ignore */ }
+          }
+          if (typeof activeWatchdog.recordToolFailure === 'function') {
+            const wdVerdict = activeWatchdog.recordToolFailure({
+              toolName: call.name,
+              args: safeArgs,
+              errorCode: r.errorCode || (r.timeout ? 'TIMEOUT' : 'TOOL_ERROR'),
+              errorHead: String(r.reason || r.error || ''),
+              workspaceHash,
+            });
+            r.watchdog = wdVerdict;
+            if (wdVerdict && wdVerdict.action === 'PIVOT_REQUIRED') {
+              const pivotText = `[PIVOT_REQUIRED] 工具 "${call.name}" 连续 ${wdVerdict.count} 次相同失败（${wdVerdict.reason}）。该相同调用已被冻结，下次若再重复将在执行前直接拦截；请立即调整参数、更换工具或拆分思路。`;
+              pendingWatchdogHints.push(pivotText);
+              try {
+                this.store.append(sessionId, FRAME.EVENT, {
+                  kind: 'watchdog-pivot',
+                  step: steps,
+                  tool: call.name,
+                  count: wdVerdict.count,
+                  fingerprint: wdVerdict.fingerprint,
+                  reason: wdVerdict.reason,
+                });
+              } catch { /* ignore */ }
+              emit({
+                kind: 'watchdog_pivot',
+                type: 'watchdog_pivot',
+                sessionId,
+                step: steps,
+                callId: call.id,
+                name: call.name,
+                signal: 'PIVOT_REQUIRED',
+                count: wdVerdict.count,
+                fingerprint: wdVerdict.fingerprint,
+                reason: wdVerdict.reason,
+              });
+            }
+          }
+        } else if (r.ok && typeof activeWatchdog.recordProgress === 'function') {
+          try {
+            activeWatchdog.recordProgress({
+              kind: 'tool_succeeded',
+              summary: `${call.name} succeeded`,
+              artifactHash: r.contentHash || null,
+            });
+          } catch { /* ignore */ }
+        }
+      }
+
+      return { res: r, durationMs, execKey };
+    };
+
     try {
     while (steps < stepCap) {
       if (signal && signal.aborted) {
         return finishAborted('before-step');
+      }
+      if (activeWatchdog && typeof activeWatchdog.checkHealth === 'function') {
+        const wdHealth = activeWatchdog.checkHealth();
+        if (wdHealth && (wdHealth.status === 'stop' || wdHealth.status === 'stopped')) {
+          const stopReason = wdHealth.stopReason || activeWatchdog.stopReason || 'loop_guard';
+          const reason = (wdHealth.event && wdHealth.event.reason) || `watchdog stopped execution (${stopReason})`;
+          emit({ kind: 'watchdog_stop', type: 'watchdog_stop', sessionId, step: steps, stopReason, reason });
+          return {
+            text: lastText,
+            steps,
+            maxSteps,
+            watchdogStopped: true,
+            stopReason,
+            reason,
+          };
+        }
       }
 
       // ★ 兜底红线 1（Design §6.4）：每步重算生效模型档案；若中途切模型/供应商/协议/思考档位，立刻清空旧档案的临时思考缓存
@@ -1519,6 +2002,7 @@ export class AgentLoop {
       }
 
       steps++;
+      beginTrackedRunStep(steps);
       emit({
         kind: 'step',
         step: steps,
@@ -1683,10 +2167,16 @@ export class AgentLoop {
         rawMaterial,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
-      // 一次性提醒（步数近限 / 执行策略）：包尾模式下进包尾最后一段，不再拼进 system
+      // 一次性提醒（步数近限 / 执行策略 / Watchdog PIVOT_REQUIRED）：包尾模式下进包尾最后一段，不污染 system 前缀缓存
+      let watchdogHintBlock = '';
+      if (pendingWatchdogHints.length > 0) {
+        watchdogHintBlock = '===== Watchdog 执行转向要求（PIVOT_REQUIRED） =====\n' + pendingWatchdogHints.join('\n');
+        pendingWatchdogHints.length = 0;
+      }
       const ephemeralSystemAlerts = [
         nearLimitBlock,
         repeatHintBlock,
+        watchdogHintBlock,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
       // ★ 插件 <runtime_tail> 包尾提供者接线（Step 1 采集后整轮冻结为 frozenPluginTailSections，
@@ -1860,7 +2350,11 @@ export class AgentLoop {
       };
 
       const rawOutputForFrame = (callId, frame) => {
-        const record = this.getToolOutput(sessionId, callId);
+        const record = this.getToolOutput(sessionId, callId, {
+          turnId: frame && frame.turnId,
+          step: frame && frame.step,
+          toolPtr: frame && frame.toolPtr,
+        });
         if (!record || (record.turnId && record.turnId !== frame.turnId)
           || (frame.step != null && record.step !== frame.step)) return null;
         return record;
@@ -2599,7 +3093,16 @@ export class AgentLoop {
           }
         }
 
-        const canParallel = allowParallel && toolCalls.length > 1 && toolCalls.every(isParallelReadOnlyCall);
+        const hasDuplicateWatchdogCallInBatch = Boolean(activeWatchdog && toolCalls.length > 1) && (() => {
+          const seenSigs = new Set();
+          for (const c of toolCalls) {
+            const sig = computeCallSignature({ toolName: c.name, args: c.args || {}, workspaceHash });
+            if (seenSigs.has(sig)) return true;
+            seenSigs.add(sig);
+          }
+          return false;
+        })();
+        const canParallel = allowParallel && toolCalls.length > 1 && !hasDuplicateWatchdogCallInBatch && toolCalls.every(isParallelReadOnlyCall);
         const batchOutcomes = [];
         const batchSize = toolCalls.length;
         const waveStartedAt = Date.now();
@@ -2626,31 +3129,20 @@ export class AgentLoop {
           // 2. Promise.all 并发执行，每个调用独立精确计时
           turnToolCount += toolCalls.length;
           const rawResults = await Promise.all(
-            toolCalls.map((call) => {
-              const callStartedAt = Date.now();
-              return Promise.resolve()
-                .then(() => activeTools.execute(call.name, call.args, {
-                  sessionId,
-                  turnId: currentTurnId,
-                  signal,
-                  runtimeTailSink,
-                  activeTools,
-                  onEvent: emit,
-                  ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
-                }))
-                .then((res) => ({ res: res || { ok: false, error: '未知工具返回' }, durationMs: Math.max(0, Date.now() - callStartedAt) }))
-                .catch((err) => ({
-                  res: { ok: false, error: String((err && err.message) || err) },
-                  durationMs: Math.max(0, Date.now() - callStartedAt),
-                }));
-            })
+            toolCalls.map((call, callIdx) => executeOneToolCall(call, callIdx))
           );
           // 3. 落 Domain 5 并准备轻量帧（保持严格原始调用顺序）
           const artifacts = [];
           for (let i = 0; i < toolCalls.length; i++) {
             const call = toolCalls[i];
-            const item = rawResults[i] || { res: { ok: false, error: '未知工具返回' }, durationMs: 0 };
-            artifacts.push(await prepareToolArtifact(call, item.res, { durationMs: item.durationMs, parallel: true, batchSize }));
+            const item = rawResults[i] || { res: { ok: false, error: '未知工具返回' }, durationMs: 0, execKey: null };
+            artifacts.push(await prepareToolArtifact(call, item.res, {
+              durationMs: item.durationMs,
+              parallel: true,
+              batchSize,
+              callOrdinal: i,
+              execKey: item.execKey,
+            }));
           }
           // 4. 先按原序连续落 TOOL_CALL 帧（保证合并进单条 assistant.tool_calls），再按原序落 TOOL_RESULT 帧
           for (const a of artifacts) {
@@ -2666,39 +3158,32 @@ export class AgentLoop {
           waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
           emitSteps();
           if (signal && signal.aborted) {
+            finishTrackedRunStep(currentRunStepId, { ok: false, error: 'aborted after tools', toolCount: toolCalls.length });
             return finishAborted('after-tools');
           }
         } else {
           const serialArtifacts = [];
-          for (const call of toolCalls) {
+          for (let i = 0; i < toolCalls.length; i++) {
+            const call = toolCalls[i];
             if (signal && signal.aborted) {
               for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
               for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
+              finishTrackedRunStep(currentRunStepId, { ok: false, error: 'aborted during tools', toolCount: serialArtifacts.length });
               return finishAborted('during-tools');
             }
             const fc = classifyToolFocus(call);
             emitFocus({ phase: fc.phase, tool: fc.tool, label: fc.label });
             emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args });
 
-            const callStartedAt = Date.now();
             turnToolCount += 1;
-            let r;
-            try {
-              // runtimeTailSink：工具的一次性回执（如 _hmmChain）交给包尾，不写进会落盘的工具结果
-              r = await activeTools.execute(call.name, call.args, {
-                sessionId,
-                turnId: currentTurnId,
-                signal,
-                runtimeTailSink,
-                activeTools,
-                onEvent: emit,
-                ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
-              });
-            } catch (err) {
-              r = { ok: false, error: String((err && err.message) || err) };
-            }
-            const callDurationMs = Math.max(0, Date.now() - callStartedAt);
-            const art = await prepareToolArtifact(call, r, { durationMs: callDurationMs, parallel: false, batchSize });
+            const { res: r, durationMs: callDurationMs, execKey } = await executeOneToolCall(call, i);
+            const art = await prepareToolArtifact(call, r, {
+              durationMs: callDurationMs,
+              parallel: false,
+              batchSize,
+              callOrdinal: i,
+              execKey,
+            });
             serialArtifacts.push(art);
             emit(art.sseEvent);
             emitStructuredToolSideEffects(art.r, art.ok, art.content);
@@ -2707,6 +3192,7 @@ export class AgentLoop {
             if (signal && signal.aborted) {
               for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
               for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
+              finishTrackedRunStep(currentRunStepId, { ok: false, error: 'aborted during tools', toolCount: serialArtifacts.length });
               return finishAborted('during-tools');
             }
           }
@@ -2716,6 +3202,26 @@ export class AgentLoop {
           waveStep.durationMs = Math.max(0, Date.now() - waveStartedAt);
           waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
           emitSteps();
+        }
+
+        // ★ TaskRunManager 步骤收口 + 周期检查点 + 预算核验
+        const stepTrackRes = finishTrackedRunStep(currentRunStepId, {
+          ok: batchOutcomes.every((x) => x.ok),
+          evidence: { toolCount: toolCalls.length, okCount: batchOutcomes.filter((x) => x.ok).length },
+          error: batchOutcomes.every((x) => x.ok) ? null : 'tool batch had failure(s)',
+          toolCount: toolCalls.length,
+        });
+        if (stepTrackRes && stepTrackRes.budgetOk === false) {
+          const reason = 'TaskRun budget exhausted';
+          emit({ kind: 'budget_exhausted', type: 'budget_exhausted', sessionId, step: steps, runId: activeRunId, reason });
+          return {
+            text: lastText,
+            steps,
+            maxSteps,
+            budgetExhausted: true,
+            stopReason: 'budget_exhausted',
+            reason,
+          };
         }
 
         // ★ 工具波次结束后即时刷新 FocusState（记录活跃文件 LRU + 当前步进度，只读零写盘）
@@ -2884,6 +3390,7 @@ export class AgentLoop {
         }
       } catch { /* 情绪事件发射异常绝不打断主对话 */ }
 
+      finishTrackedRunStep(currentRunStepId, { ok: true, evidence: { finalReplyChars: (lastText || '').length } });
       turnSteps.push({
         title: turnSteps.length === 0 ? '分析需求并生成回复' : '汇总结果并生成回复',
         status: 'done',

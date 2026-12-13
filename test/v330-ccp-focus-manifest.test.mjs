@@ -136,6 +136,7 @@ test('1. 5 轮工具 + 记忆 + 检查点：cache-aware-turn-fold 跨回合前�
       const tools = new ToolRegistry();
       tools.register({
         name: 'read_module',
+        effect: 'read',
         description: '读取模块源码片段（含多行内容以便验证跨回合折叠与缓存复用）',
         parameters: { type: 'object', properties: { path: { type: 'string' }, turn: { type: 'integer' } } },
         digest: { kind: 'text', targetArgs: ['path', 'turn'], foldPolicy: 'turn-end' },

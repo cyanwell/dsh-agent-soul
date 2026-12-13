@@ -363,6 +363,7 @@ test('7. PTC soul_ptc_catalog 按需返回精简 TS 签名（自动排除 PTC �
   const reg = new ToolRegistry();
   reg.register({
     name: 'read_item',
+    effect: 'read',
     description: '读取指定 ID 的数据项',
     parameters: {
       type: 'object',
@@ -373,6 +374,7 @@ test('7. PTC soul_ptc_catalog 按需返回精简 TS 签名（自动排除 PTC �
   });
   reg.register({
     name: 'search_docs',
+    effect: 'read',
     description: '检索文档内容',
     parameters: {
       type: 'object',
@@ -402,6 +404,7 @@ test('8. PTC soul_ptc_exec 跑通 TS 脚本 + Promise.all 真并发 + 2 次 chec
 
   reg.register({
     name: 'fetch_shard',
+    effect: 'read',
     description: '模拟异步读取分片',
     parameters: { type: 'object', properties: { shard: { type: 'number' } }, required: ['shard'] },
     handler: async ({ shard }) => {
@@ -481,6 +484,7 @@ test('9. PTC 安全沙箱红线：process/fetch/require/原型逃逸/递归/写�
   });
   reg.register({
     name: 'guarded_read',
+    effect: 'read',
     description: '受守卫保护的读取',
     parameters: { type: 'object', properties: { target: { type: 'string' } } },
     handler: async ({ target }) => ({ target }),
@@ -541,6 +545,7 @@ test('10. PTC 五重硬熔断（死循环 computeMs 强杀 / maxToolCalls 熔断
   const reg = new ToolRegistry();
   reg.register({
     name: 'echo_val',
+    effect: 'read',
     description: '返回给定值',
     parameters: { type: 'object', properties: { n: { type: 'number' } } },
     handler: async ({ n }) => ({ n }),

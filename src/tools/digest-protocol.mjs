@@ -9,6 +9,7 @@
 
 import { getActiveKernel } from '../native/kernel-client.mjs';
 import { makeToolPtr, parseToolPtr, tryParseToolPtr, isToolPtr } from '../db/ptr.mjs';
+import { computeExecKey } from '../harness/tool-executor.mjs';
 
 export const DIGEST_KINDS = Object.freeze([
   'file-read',
@@ -1141,30 +1142,103 @@ function currentMockShardId() {
   return `${y}${m}p1`;
 }
 
+const STABLE_CALL_SUFFIX_RE = /~[0-9a-f]{12}(?:~s\d+)?$/;
+
+function sanitizeToolPtrCallSegment(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/:args\./g, '_args_')
+    .replace(/#child=/g, '_child_')
+    .replace(/[^A-Za-z0-9._~:-]/g, '_')
+    .replace(/\.\./g, '__');
+}
+
+function appendCallSuffixBounded(base, suffix) {
+  const maxBaseLen = Math.max(1, 128 - suffix.length);
+  const safeBase = sanitizeToolPtrCallSegment(base).slice(0, maxBaseLen) || 'call';
+  return `${safeBase}${suffix}`;
+}
+
+/**
+ * Audit Fix #3：为工具日志存储构造稳定复合键（合并 runId / turnId / step / callOrdinal / attempt），
+ * 防止跨轮或跨步复用相同 provider callId（如每轮都叫 call_1）时覆盖历史工具日志。
+ * 生成的键严格满足 TOOL_CALL_RE，与 tool:<shard>:<session>#call=<id>[:args.<k>|#child=<n>] 100% 兼容。
+ */
+export function buildStableToolLogCallId(rec = {}) {
+  const rawCallId = String(rec && rec.callId != null ? rec.callId : '').trim();
+  if (!rawCallId) return '';
+  if (STABLE_CALL_SUFFIX_RE.test(rawCallId)) {
+    return sanitizeToolPtrCallSegment(rawCallId).slice(0, 128);
+  }
+  const hasScope = Boolean(
+    rec.execKey
+    || rec.turnId
+    || (rec.step !== undefined && rec.step !== null && rec.step !== '')
+    || (rec.stepId !== undefined && rec.stepId !== null && rec.stepId !== '')
+    || (rec.callOrdinal !== undefined && rec.callOrdinal !== null && rec.callOrdinal !== '')
+    || (Number.isInteger(rec.attempt) && rec.attempt > 1)
+  );
+  if (!hasScope) {
+    return sanitizeToolPtrCallSegment(rawCallId).slice(0, 128);
+  }
+  const execHex = rec.execKey
+    ? String(rec.execKey).replace(/[^0-9a-fA-F]/g, '').slice(0, 12).toLowerCase()
+    : computeExecKey({
+        runId: rec.runId || rec.sessionId || '',
+        turnId: rec.turnId || '',
+        step: rec.step !== undefined && rec.step !== null && rec.step !== ''
+          ? rec.step
+          : (rec.stepId ?? ''),
+        callId: (rec.callOrdinal !== undefined && rec.callOrdinal !== null && rec.callOrdinal !== '')
+          ? `${rawCallId}#${rec.callOrdinal}`
+          : rawCallId,
+        attempt: Number.isInteger(rec.attempt) && rec.attempt > 0 ? rec.attempt : 1,
+      }).slice(0, 12);
+  const suffix = `~${execHex || computeExecKey({ callId: rawCallId, turnId: String(rec.turnId || '') }).slice(0, 12)}`;
+  return appendCallSuffixBounded(rawCallId, suffix);
+}
+
 /**
  * 极简内存 Mock 桩（仅在无 Rust 内核的纯 Node 单测中生效，不写盘、不实现双轨持久化引擎）。
+ * 显式声明 durable:false（DS7 W6-J），并确保重复 callId 跨轮/跨步写入 0 覆盖、100% 无损历史回查。
  */
 export function createInMemoryToolLogStub() {
   const byPtr = new Map();
   const bySessionCall = new Map();
   const prunedShards = new Set();
+  let collisionSeq = 0;
 
   return {
     backend: 'memory-stub',
+    durable: false,
     async put(rec) {
       const shardId = (rec.pinShardId && /^\d{6}p[1-9]\d*$/.test(rec.pinShardId))
         ? rec.pinShardId
         : currentMockShardId();
-      const ptr = makeToolPtr(shardId, rec.sessionId, rec.callId);
+      const providerCallId = String(rec.providerCallId || rec.callId || '');
+      let storageCallId = buildStableToolLogCallId(rec) || providerCallId;
+      let ptr = makeToolPtr(shardId, rec.sessionId, storageCallId);
+      // 终极防覆写兜底：即便调用方多次传入完全相同的无作用域 callId，也绝不覆写已有历史记录
+      while (byPtr.has(ptr)) {
+        collisionSeq += 1;
+        storageCallId = appendCallSuffixBounded(storageCallId, `~s${collisionSeq}`);
+        ptr = makeToolPtr(shardId, rec.sessionId, storageCallId);
+      }
       const rawArgsJson = String(rec.rawArgsJson || '{}');
       const rawOutput = String(rec.rawOutput || '');
       const row = {
         ptr,
         shardId,
         sessionId: String(rec.sessionId),
+        runId: rec.runId || null,
         turnId: rec.turnId || null,
+        step: rec.step ?? rec.stepId ?? null,
         callId: String(rec.callId),
+        providerCallId,
+        storageCallId,
+        execKey: rec.execKey || null,
         parentCallId: rec.parentCallId || null,
+        parentStorageCallId: rec.parentStorageCallId || null,
         childSeq: rec.childSeq ?? null,
         frameSeq: rec.frameSeq ?? null,
         toolName: String(rec.toolName || ''),
@@ -1182,13 +1256,19 @@ export function createInMemoryToolLogStub() {
         rawOutLines: countLines(rawOutput),
       };
       byPtr.set(ptr, row);
-      bySessionCall.set(`${row.sessionId}\0${row.callId}`, row);
+      bySessionCall.set(`${row.sessionId}\0${storageCallId}`, row);
+      if (providerCallId) {
+        bySessionCall.set(`${row.sessionId}\0${providerCallId}`, row);
+      }
       return {
         ok: true,
+        durable: false,
         ptr,
         shardId,
         sessionId: row.sessionId,
         callId: row.callId,
+        providerCallId,
+        storageCallId,
         rawArgsBytes: row.rawArgsBytes,
         rawOutBytes: row.rawOutBytes,
         rawOutLines: row.rawOutLines,
@@ -1283,8 +1363,17 @@ export function createInMemoryToolLogStub() {
     async children(ptr, { onlyFailed = false } = {}) {
       const parsed = tryParseToolPtr(ptr);
       if (!parsed) return { ok: false, code: 'INVALID_TOOL_PTR', error: 'invalid tool ptr' };
+      const parentRow = byPtr.get(parsed.basePtr) || null;
       const list = [...byPtr.values()]
-        .filter((r) => r.sessionId === parsed.sessionId && r.parentCallId === parsed.callId && (!onlyFailed || !r.ok))
+        .filter((r) => {
+          if (r.sessionId !== parsed.sessionId) return false;
+          if (onlyFailed && r.ok) return false;
+          if (r.parentCallId === parsed.callId || r.parentStorageCallId === parsed.callId) return true;
+          if (parentRow && r.parentCallId && r.parentCallId === parentRow.providerCallId) {
+            if (!parentRow.turnId || !r.turnId || r.turnId === parentRow.turnId) return true;
+          }
+          return false;
+        })
         .sort((a, b) => (a.childSeq ?? 0) - (b.childSeq ?? 0));
       return { ok: true, count: list.length, children: list };
     },
@@ -1311,6 +1400,7 @@ export function createInMemoryToolLogStub() {
       for (const r of byPtr.values()) totalBytes += r.rawArgsBytes + r.rawOutBytes;
       return {
         ok: true,
+        durable: false,
         backend: 'memory-stub',
         rootDir: ':memory:',
         activeShardId: currentMockShardId(),
@@ -1350,11 +1440,23 @@ export function createToolLogClient({ getKernel = getActiveKernel, fallbackStub 
 
   return {
     get isNative() { return Boolean(resolveKernel()); },
+    get durable() { return Boolean(resolveKernel()); },
     async put(rec) {
       const k = resolveKernel();
       if (k) {
-        const res = await k.toolLogsPut(rec);
-        if (res && res.ok) return res;
+        const storageCallId = buildStableToolLogCallId(rec) || String((rec && rec.callId) || '');
+        const kernelRec = storageCallId && storageCallId !== rec.callId
+          ? { ...rec, callId: storageCallId, providerCallId: rec.providerCallId || rec.callId }
+          : rec;
+        const res = await k.toolLogsPut(kernelRec);
+        if (res && res.ok) {
+          return {
+            durable: true,
+            storageCallId,
+            providerCallId: (rec && (rec.providerCallId || rec.callId)) || null,
+            ...res,
+          };
+        }
         if (res && res.code) return res;
       }
       return stub.put(rec);

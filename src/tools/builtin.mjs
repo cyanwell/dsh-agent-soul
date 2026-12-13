@@ -4,8 +4,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import { decodeOutput } from '../util/decode.mjs';
+import { runChildProcess } from '../harness/child-process.mjs';
 import { summarizeWriteFileArg, summarizeEditDeltaArg } from './digest-protocol.mjs';
 
 // ★ 2026-11-10 第十轮：notify_lead 的**回执外壳**。
@@ -73,16 +73,49 @@ export function globToRegex(pattern) {
 export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, notify = null }) {
   const WS = path.resolve(workspace);
 
+  function resolveWs(ctx) {
+    if (ctx && typeof ctx.workspace === 'string' && ctx.workspace.trim()) {
+      return path.resolve(ctx.workspace);
+    }
+    return WS;
+  }
+
   /** 把用户给的相对路径解析成工作区内的绝对路径；越界直接抛 */
-  function inside(p) {
-    const abs = path.resolve(WS, String(p || '.'));
-    const rel = path.relative(WS, abs);
+  function inside(p, ctx = null) {
+    const root = resolveWs(ctx);
+    const abs = path.resolve(root, String(p || '.'));
+    const rel = path.relative(root, abs);
     if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('路径越界: ' + p);
-    return abs;
+    return { abs, root };
+  }
+
+  function assertWriteAllowed(abs, ctx = null) {
+    if (!ctx || typeof ctx !== 'object') return;
+    if (typeof ctx.assertWrite === 'function') {
+      const verdict = ctx.assertWrite([abs], ctx);
+      if (verdict && verdict.ok === false) {
+        throw new Error(verdict.reason || '写域所有权校验失败: ' + abs);
+      }
+      return;
+    }
+    if (ctx.ownership && typeof ctx.ownership.assertWrite === 'function') {
+      const verdict = ctx.ownership.assertWrite({
+        workspaceId: ctx.workspaceId,
+        agentId: ctx.agentId,
+        leaseEpoch: ctx.leaseEpoch,
+        paths: [abs],
+      });
+      if (verdict && verdict.ok === false) {
+        throw new Error(verdict.reason || '写域所有权校验失败: ' + abs);
+      }
+    }
   }
 
   registry.register({
     name: 'read_file',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '读一个文本文件（相对工作区）。可选 offset/limit 按行取。',
     parameters: {
       type: 'object',
@@ -98,8 +131,8 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['path', 'offset', 'limit'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ path: p, offset, limit }) => {
-      const abs = inside(p);
+    handler: ({ path: p, offset, limit }, ctx) => {
+      const { abs } = inside(p, ctx);
       const text = fs.readFileSync(abs, 'utf8');
       if (offset == null && limit == null) return text;
       const lines = text.split('\n');
@@ -111,6 +144,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
 
   registry.register({
     name: 'write_file',
+    effect: 'write',
+    concurrentSafe: false,
+    replaySafe: false,
     description: '写一个文本文件（相对工作区）。目录会自动创建。',
     parameters: {
       type: 'object',
@@ -126,8 +162,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       foldPolicy: 'turn-end',
       summarizeArg: summarizeWriteFileArg,
     },
-    handler: ({ path: p, content }) => {
-      const abs = inside(p);
+    handler: ({ path: p, content }, ctx) => {
+      const { abs } = inside(p, ctx);
+      assertWriteAllowed(abs, ctx);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, String(content ?? ''), 'utf8');
       return '已写入 ' + abs + '（' + Buffer.byteLength(String(content ?? '')) + ' 字节）';
@@ -136,6 +173,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
 
   registry.register({
     name: 'list_dir',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '列一个目录（相对工作区）。',
     parameters: {
       type: 'object',
@@ -146,8 +186,8 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['path'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ path: p }) => {
-      const abs = inside(p || '.');
+    handler: ({ path: p }, ctx) => {
+      const { abs } = inside(p || '.', ctx);
       const items = fs.readdirSync(abs, { withFileTypes: true }).map(e => {
         if (e.isDirectory()) return e.name + '/';
         try { return e.name + '  (' + fs.statSync(path.join(abs, e.name)).size + 'B)'; }
@@ -165,6 +205,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
   //   ★ 跳 node_modules / .git —— 否则一次 glob 就是几十万条。
   registry.register({
     name: 'glob',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '按通配符找文件（相对工作区）。支持 * ? **。跳 node_modules/.git。最多返回 limit 条。',
     parameters: {
       type: 'object',
@@ -180,8 +223,8 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['pattern', 'path'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, path: p, limit }) => {
-      const root = inside(p || '.');
+    handler: ({ pattern, path: p, limit }, ctx) => {
+      const { abs: root, root: wsRoot } = inside(p || '.', ctx);
       const max = Math.min(Number(limit) || 100, 500);
       const re = globToRegex(String(pattern || ''));
       const out = [];
@@ -196,7 +239,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
           const full = path.join(dir, e.name);
           scanned++;
           if (e.isDirectory()) { stack.push(full); continue; }
-          const rel = path.relative(WS, full).split(path.sep).join('/');
+          const rel = path.relative(wsRoot, full).split(path.sep).join('/');
           if (re.test(rel)) out.push(rel);
           if (out.length >= max) break;
         }
@@ -213,6 +256,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
 
   registry.register({
     name: 'grep',
+    effect: 'read',
+    concurrentSafe: true,
+    replaySafe: true,
     description: '按正则搜文件内容，返回 文件:行号: 内容。跳 node_modules/.git 与二进制；单文件上限 2MB。',
     parameters: {
       type: 'object',
@@ -229,15 +275,15 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['pattern', 'path'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, path: p, include, limit }) => {
-      const target = inside(p || '.');
+    handler: ({ pattern, path: p, include, limit }, ctx) => {
+      const { abs: target, root: wsRoot } = inside(p || '.', ctx);
       const max = Math.min(Number(limit) || 50, 300);
       let re;
       try { re = new RegExp(String(pattern || '')); } catch (e) { throw new Error('正则不合法：' + e.message); }
       const incRe = include ? globToRegex(String(include)) : null;
       const out = [];
       const scanFile = (full) => {
-        const rel = path.relative(WS, full).split(path.sep).join('/');
+        const rel = path.relative(wsRoot, full).split(path.sep).join('/');
         if (incRe && !incRe.test(rel)) return;
         let st; try { st = fs.statSync(full); } catch { return; }
         if (!st.isFile() || st.size > 2 * 1024 * 1024) return;
@@ -271,6 +317,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
   });
   registry.register({
     name: 'edit_file',
+    effect: 'write',
+    concurrentSafe: false,
+    replaySafe: false,
     description: '在文件里精确替换一段文本。★ old_string 必须**唯一出现一次**（不唯一就报错，让你给更长的上下文）。' +
       '比 write_file 安全得多 —— 改一行不用重写整个文件。',
     parameters: {
@@ -289,8 +338,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       foldPolicy: 'turn-end',
       summarizeArg: summarizeEditDeltaArg('old_string', 'new_string'),
     },
-    handler: ({ path: p, old_string: oldStr, new_string: newStr, replace_all: all }) => {
-      const abs = inside(String(p || ''));
+    handler: ({ path: p, old_string: oldStr, new_string: newStr, replace_all: all }, ctx) => {
+      const { abs } = inside(String(p || ''), ctx);
+      assertWriteAllowed(abs, ctx);
       const before = fs.readFileSync(abs, 'utf8');
       const needle = String(oldStr == null ? '' : oldStr);
       const repl = String(newStr == null ? '' : newStr);
@@ -309,9 +359,12 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     },
   });
 
-  // ── run_shell ──
+  // ── run_shell（接入 Wave 6 child-process.mjs：AbortSignal + Windows 进程树清理 + 有界输出 + 退出码归一化）──
   registry.register({
     name: 'run_shell',
+    effect: 'exec',
+    concurrentSafe: false,
+    replaySafe: false,
     description: '在工作区里跑一条命令（cmd /c）。有超时，输出会被截断。',
     parameters: {
       type: 'object',
@@ -326,23 +379,64 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['command'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ command, timeoutMs }) => new Promise((resolve, reject) => {
-      execFile('cmd.exe', ['/c', String(command)], {
-        cwd: WS,
-        timeout: Math.min(Number(timeoutMs) || shellTimeoutMs, 300000),
-        maxBuffer: 4 * 1024 * 1024,
+    handler: async ({ command, timeoutMs }, ctx) => {
+      const MAX_STREAM_BYTES = 256 * 1024;
+      const outChunks = [];
+      const errChunks = [];
+      let outKept = 0;
+      let errKept = 0;
+      const pushBounded = (chunks, chunk, kept) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+        if (kept >= MAX_STREAM_BYTES || buf.length === 0) return kept;
+        const remain = MAX_STREAM_BYTES - kept;
+        chunks.push(buf.length <= remain ? buf : buf.subarray(0, remain));
+        return kept + Math.min(buf.length, remain);
+      };
+
+      const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || shellTimeoutMs, 100), 300000);
+      const res = await runChildProcess('cmd.exe', ['/c', String(command)], {
+        cwd: resolveWs(ctx),
+        timeoutMs: effectiveTimeout,
+        killGraceMs: 1000,
+        maxStdoutBytes: MAX_STREAM_BYTES,
+        maxStderrBytes: MAX_STREAM_BYTES,
         windowsHide: true,
-        // ★ 2026-11-11：拿 Buffer 自己解 —— encoding:'utf8' 会把中文 Windows 的 GBK 输出解成乱码，
-        //   而模型看到乱码会以为命令失败。判据在 util/decode.mjs（先 UTF-8，坏了再 GBK）。
-        encoding: 'buffer',
-      }, (err, stdout, stderr) => {
-        const out = decodeOutput(stdout);
-        const errText = decodeOutput(stderr);
-        if (err && err.killed) return reject(new Error('命令超时'));
-        const body = (out + (errText ? '\n[stderr]\n' + errText : '')).slice(0, 20000);
-        resolve(body + '\n[exit ' + (err ? (err.code ?? '?') : 0) + ']');
+        signal: (ctx && ctx.signal) || null,
+        onStdout: (c) => { outKept = pushBounded(outChunks, c, outKept); },
+        onStderr: (c) => { errKept = pushBounded(errChunks, c, errKept); },
       });
-    }),
+
+      if (res.timedOut) {
+        const err = new Error('命令超时');
+        err.code = 'TIMEOUT';
+        throw err;
+      }
+      if (res.aborted) {
+        const err = new Error('命令已中止: ' + (res.cancelReason || 'aborted'));
+        err.code = 'ABORTED';
+        throw err;
+      }
+
+      // ★ 2026-11-11：拿 Buffer 自己解 —— encoding:'utf8' 会把中文 Windows 的 GBK 输出解成乱码，
+      //   而模型看到乱码会以为命令失败。判据在 util/decode.mjs（先 UTF-8，坏了再 GBK）。
+      const out = decodeOutput(Buffer.concat(outChunks));
+      const errText = decodeOutput(Buffer.concat(errChunks));
+      const truncNote = (res.stdoutTruncated || res.stderrTruncated) ? '\n...[output truncated]...' : '';
+      const body = (out + (errText ? '\n[stderr]\n' + errText : '') + truncNote).slice(0, 20000);
+
+      if (res.exitCode !== 0 || !res.ok) {
+        return {
+          ok: false,
+          exitCode: res.exitCode ?? -1,
+          stdout: out.slice(0, 16000),
+          stderr: errText.slice(0, 8000),
+          truncated: Boolean(res.stdoutTruncated || res.stderrTruncated),
+          error: res.error || ('命令非零退出（exit ' + (res.exitCode ?? '?') + '）'),
+          output: body + '\n[exit ' + (res.exitCode ?? '?') + ']',
+        };
+      }
+      return body + '\n[exit 0]';
+    },
   });
 
   // ★ 2026-11-07 新增：叫醒主导。
@@ -352,6 +446,9 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
   if (typeof notify === 'function') {
     registry.register({
       name: 'notify_lead',
+      effect: 'network',
+      concurrentSafe: false,
+      replaySafe: false,
       description:
         '叫醒主导会话（DSH 里那个正在跟开发者说话的Agent）。' +
         '当你在面板里意识到「这件事该让主导知道 / 该让主导去做」，用它传话。' +
