@@ -255,7 +255,11 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 dev.agentsoul.mobile.ui.harness.VisionGateStrip(ui.profile?.name ?: "当前模型", onOpenSettings = onOpenModels)
             }
             // 肺活量：输入框正上方（电脑端 composer.rs:350-356：有窗口才显示）
-            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }) }
+            // 三段式肺活量和缓存护盾（U-01）：体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计
+            val lungStats by androidx.compose.runtime.produceState<dev.agentsoul.mobile.core.ContextStats?>(null, ui.current, ui.vitals?.estimatedTokens) {
+                value = ui.current?.let { vm.stats(it) }
+            }
+            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats) }
             Composer(
                 input = input,
                 onInput = { input = it },
