@@ -7,7 +7,8 @@
 //! - 锚点 user（本回合开头那条）之前的回合 = 过往回合：tool_result 换成「一行摘要 + 门牌 `v4log:<sid>#seq=<n>`」，
 //!   只有原文比指针长 32 字符以上才折；同一 supersedeKey（如 `todo_read`）只留最新一次，旧的压成单行；
 //!   tool_call 的大入参按字段原地折成 `[FOLDED_ARG: … | ref=v4log:<sid>#seq=<n>:args.<key>]`。
-//! - 当前回合：原文照发（超巨型仍走 [`cap_giant_tool_result`]）。
+//! - 当前回合：原文照发（超巨型仍走 [`cap_giant_tool_result`]）；工具观察累计过了压力线以后，较早的步做步级遮蔽
+//!   （电脑端 v3.0 / v3.3 `step-masker.mjs`，见 [`STEP_MASK_PRESSURE_CHARS`]）。
 //!
 //! 纯内存投影，绝不改写磁盘上的帧。长度一律按 UTF-16 计（同 JS 的 `.length`）。
 
@@ -715,10 +716,73 @@ fn already_placeholder(raw: &str) -> bool {
         || raw.contains("[... 超巨型工具输出已做确定性门牌截断")
 }
 
+// —— 本回合内的步级遮蔽（电脑端 v3.0 Stage 1 / v3.3 `src/memory/huanqi/step-masker.mjs`，对齐 v4.2.4 差距 K-02）——
+// 本回合工具观察累计没过压力线时一个字节都不动（保护前缀缓存）；过线以后，最近 3 步保留原文，更早的大段只读输出
+// 折成无损指针（门牌 `v4log:<sid>#seq=<n>`，`tool_log_read` 能取回原文）。遮蔽边界按 3 步一批跳，免得每一步都改写前缀。
+// 永不遮蔽：失败的、写入 / 变更类工具（按名字）或 `fold_policy = never` 的、短于 1200 字的、已经是指针的。
+
+/// 本回合工具观察累计超过这么多字（UTF-16）才开始遮蔽（约 4.3 万 token）。
+pub const STEP_MASK_PRESSURE_CHARS: usize = 96_000;
+/// 最近几步保留原文。
+pub const STEP_MASK_KEEP_STEPS: usize = 3;
+/// 短于这么多字的不遮蔽。
+pub const STEP_MASK_MIN_CHARS: usize = 1_200;
+/// 遮蔽边界的步幅。
+pub const STEP_MASK_BATCH_STRIDE: usize = 3;
+
+/// 分批遮蔽的截止波次（电脑端 `computeStepMaskBatchCutoff`）：`[0, cutoff)` 的波次允许遮蔽，cutoff 按步幅阶梯跳（2 → 5 → 8 …）。
+pub fn step_mask_batch_cutoff(total_waves: usize, keep: usize, stride: usize) -> usize {
+    let keep = keep.max(1);
+    let stride = stride.max(1);
+    let eligible = total_waves.saturating_sub(keep);
+    if eligible == 0 {
+        return 0;
+    }
+    if stride == 1 {
+        return eligible;
+    }
+    let anchor = stride - 1;
+    if eligible < anchor {
+        return 0;
+    }
+    anchor + (eligible - anchor) / stride * stride
+}
+
+/// 写入 / 变更类工具（电脑端 `isProtectedMutationTool`）：输出短、承载状态契约，本回合内不遮蔽。
+pub fn is_protected_mutation_tool(name: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:write|edit|patch|delete|remove|create|mkdir|rename|move|commit|push|apply|save|set_|update_|put_|post_)").expect("正则写错了"));
+    !name.trim().is_empty() && RE.is_match(name)
+}
+
+/// 本回合（`seq >= anchor`）的工具结果按「步」编号：连续的一串 tool_result 是同一步，中间隔了调用、回答或用户消息就是下一步。
+/// 返回（帧下标 → 步号，总步数）。
+fn current_turn_waves(frames: &[Frame], anchor: u64) -> (HashMap<usize, usize>, usize) {
+    let mut waves = HashMap::new();
+    let mut wave: Option<usize> = None;
+    let mut in_run = false;
+    for (i, f) in frames.iter().enumerate() {
+        if f.seq < anchor {
+            continue;
+        }
+        match f.kind.as_str() {
+            "tool_result" => {
+                if !in_run {
+                    wave = Some(wave.map_or(0, |w| w + 1));
+                    in_run = true;
+                }
+                waves.insert(i, wave.unwrap_or(0));
+            }
+            "tool_call" | "assistant" | "user" => in_run = false,
+            _ => {}
+        }
+    }
+    (waves, wave.map_or(0, |w| w + 1))
+}
+
 /// 发给模型前的帧投影（电脑端 `projectTurnFoldFrames` 的老帧分支）。
 ///
 /// `anchor_seq` 是本回合开头那条 user 帧；seq 比它小的工具帧属于过往回合。`enabled = false` 或没有锚点时
-/// 只做超巨型截断（同关掉 turn-fold 的电脑端 sticky 模式）。返回新帧，输入不动。
+/// 只做超巨型截断（同关掉 turn-fold 的电脑端 sticky 模式）。本回合内过了压力线做步级遮蔽（见上）。返回新帧，输入不动。
 pub fn project_turn_fold(frames: &[Frame], session_id: &str, anchor_seq: Option<u64>, enabled: bool) -> Vec<Frame> {
     let sid = session_id.trim();
     let anchor = match anchor_seq {
@@ -745,6 +809,11 @@ pub fn project_turn_fold(frames: &[Frame], session_id: &str, anchor_seq: Option<
         }
     }
 
+    // 本回合的步级遮蔽：先算压力，没过线就不动
+    let (waves, total_waves) = current_turn_waves(frames, anchor);
+    let pressure: usize = waves.keys().map(|&i| utf16_len(&content_string(frames[i].fields.get("content")))).sum();
+    let cutoff = if pressure > STEP_MASK_PRESSURE_CHARS { step_mask_batch_cutoff(total_waves, STEP_MASK_KEEP_STEPS, STEP_MASK_BATCH_STRIDE) } else { 0 };
+
     let empty = Value::Object(Map::new());
     frames
         .iter()
@@ -753,6 +822,30 @@ pub fn project_turn_fold(frames: &[Frame], session_id: &str, anchor_seq: Option<
             let name = f.str_field("name").filter(|s| !s.is_empty()).unwrap_or("tool");
             let ptr = format!("v4log:{sid}#seq={}", f.seq);
             match f.kind.as_str() {
+                "tool_result" if !past(f) && waves.get(&idx).is_some_and(|&w| w < cutoff) => {
+                    let spec = resolve_known_digest(name);
+                    let raw = content_string(f.fields.get("content"));
+                    let protected = spec.fold_policy == FoldPolicy::Never
+                        || is_protected_mutation_tool(name)
+                        || tool_failed(f, &raw)
+                        || utf16_len(&raw) < STEP_MASK_MIN_CHARS
+                        || already_placeholder(&raw)
+                        || raw.starts_with("[STEP_MASK ");
+                    if protected {
+                        return cap_giant_tool_result(f, session_id);
+                    }
+                    let args = f.str_field("callId").and_then(|id| call_args.get(id).copied()).unwrap_or(&empty);
+                    let (summary, target) = extract_tool_digest(&spec, args, &raw, true);
+                    let lines = if raw.is_empty() { 0 } else { raw.split('\n').count() };
+                    let pointer = render_tool_pointer(&ptr, name, true, raw.len(), lines, &target, &summary);
+                    // 至少净省 35% 才遮蔽
+                    if utf16_len(&pointer) * 100 >= utf16_len(&raw) * 65 {
+                        return cap_giant_tool_result(f, session_id);
+                    }
+                    let mut g = f.clone();
+                    g.fields.insert("content".into(), Value::String(pointer));
+                    g
+                }
                 "tool_call" if past(f) => {
                     let spec = resolve_known_digest(name);
                     if spec.fold_policy != FoldPolicy::Never
@@ -861,6 +954,59 @@ mod tests {
         let off = project_turn_fold(&frames, SID, Some(8), false);
         assert_eq!(off, frames, "关掉就原样（只有超巨型截断）");
         assert_eq!(project_turn_fold(&frames, SID, None, true), frames, "没有锚点就不折");
+    }
+
+    /// 分批遮蔽的截止线：按 3 步一批阶梯跳（电脑端 computeStepMaskBatchCutoff 的数值）。
+    #[test]
+    fn step_mask_cutoff_steps_in_batches() {
+        let got: Vec<usize> = (0..=14).map(|n| step_mask_batch_cutoff(n, 3, 3)).collect();
+        assert_eq!(got, [0, 0, 0, 0, 0, 2, 2, 2, 5, 5, 5, 8, 8, 8, 11]);
+        assert_eq!(step_mask_batch_cutoff(10, 3, 1), 7, "步幅 1 就是逐格滑");
+        assert!(is_protected_mutation_tool("write_file") && !is_protected_mutation_tool("soul_ledger_append") && is_protected_mutation_tool("todo_write"));
+        assert!(!is_protected_mutation_tool("grep") && !is_protected_mutation_tool(""));
+    }
+
+    /// 本回合内：没过压力线一个字节都不动；过线后较早的大段只读输出折成指针，最近 3 步、写入类、失败的、短的不动。
+    #[test]
+    fn step_mask_only_under_pressure() {
+        let big = |tag: &str| format!("{tag}\n") + &"src/a.rs:1: fn some_function_name() {}\n".repeat(500);
+        // 本回合 8 步：每步一个 grep，第 2 步是写文件，第 3 步失败
+        let mut frames = vec![fr(1, "user", json!({"text": "查"}))];
+        let mut seq = 2;
+        for step in 0..8 {
+            let (name, content) = match step {
+                1 => ("write_file", big("写")),
+                2 => ("grep", format!("[失败] {}", big("错"))),
+                _ => ("grep", big(&format!("第{step}步"))),
+            };
+            frames.push(fr(seq, "tool_call", json!({"callId": format!("c{step}"), "name": name, "args": {"pattern": "fn"}})));
+            frames.push(fr(seq + 1, "tool_result", json!({"callId": format!("c{step}"), "name": name, "content": content})));
+            seq += 2;
+        }
+        let total: usize = frames.iter().filter(|f| f.kind == "tool_result").map(|f| utf16_len(content(f))).sum();
+        assert!(total > STEP_MASK_PRESSURE_CHARS, "造的数据要过压力线：{total}");
+        let out = project_turn_fold(&frames, SID, Some(1), true);
+        let res: Vec<String> = out.iter().filter(|f| f.kind == "tool_result").map(|f| content(f).to_string()).collect();
+        // 8 步、保留 3 步、步幅 3：截止线 5，第 0..4 步可以遮
+        assert!(res[0].starts_with(&format!("[TOOL_REF v4log:{SID}#seq=3 | grep | ok |")), "{}", res[0].chars().take(60).collect::<String>());
+        assert!(res[1].starts_with("写"), "写入类不遮");
+        assert!(res[2].starts_with("[失败]"), "失败的不遮");
+        assert!(res[3].starts_with("[TOOL_REF ") && res[4].starts_with("[TOOL_REF "));
+        for r in &res[5..] {
+            assert!(r.starts_with("第"), "最近 3 步保留原文");
+        }
+        // 没过压力线：同样 8 步，每步只有一小段，全部原样
+        let small: Vec<Frame> = frames
+            .iter()
+            .map(|f| {
+                let mut g = f.clone();
+                if g.kind == "tool_result" {
+                    g.fields.insert("content".into(), json!("src/a.rs:1: fn x() {}\n".repeat(80)));
+                }
+                g
+            })
+            .collect();
+        assert_eq!(project_turn_fold(&small, SID, Some(1), true), small, "没过压力线一个字节都不动");
     }
 
     /// 同一 supersedeKey 的旧结果压成单行，最新一次照常折。
