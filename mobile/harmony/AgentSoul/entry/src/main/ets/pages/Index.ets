@@ -14,6 +14,7 @@ import { NOTIFY_ASKED_KEY } from '../common/platform/SystemNotice';
 import { MainTabs } from '../view/MainTabs';
 import { OnboardingView } from '../view/OnboardingView';
 import { ReadOnlyBanner } from '../view/Widgets';
+import { persistRemotePrefs } from '../view/remote/RemoteSoulStore';
 
 // 会话的本地改名落盘（同安卓 SessionPrefs）
 PersistentStorage.persistProp(TITLES_KEY, '{}');
@@ -21,6 +22,8 @@ PersistentStorage.persistProp(TITLES_KEY, '{}');
 PersistentStorage.persistProp(NOTIFY_ASKED_KEY, false);
 // 外观里选的主题（THEME_ID_KEY，空串 = 跟随系统明暗）
 PersistentStorage.persistProp(THEME_ID_KEY, '');
+// 远程灵魂（§1.18）：本机 / 远程模式、上次连的地址、pin、鉴权三项、当前会话（不含凭证）
+persistRemotePrefs();
 
 @Entry
 @Component

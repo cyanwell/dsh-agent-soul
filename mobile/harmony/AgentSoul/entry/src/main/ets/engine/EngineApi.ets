@@ -1717,6 +1717,277 @@ export interface ReopenInfo {
   forced: boolean;
 }
 
+// —— 远程灵魂（FFI 18，契约 §1.18）：App 作 ACP 客户端连电脑上的 soul，手机只当界面 ——
+// 类型名都避开绑定里的 Remote*（RemoteInfo、RemoteStatus……），界面文件只认这里的。
+
+/** 鉴权（§1.18 A 的 RemoteAuth）：凭证只放在 WebSocket 升级请求的这个头里，不含凭证本身。 */
+export interface RemoteAuthInput {
+  /** 头名，默认 Authorization。 */
+  header: string;
+  /** 放在凭证前面的前缀，默认「Bearer 」（末尾空格是有意的）。 */
+  prefix: string;
+  /** device-token / acp-token / none（none 只给 debug 构建）。 */
+  source: string;
+}
+
+/** 对方在 agentCapabilities._meta["dev.agentsoul/ext"] 里声明的自家扩展。 */
+export interface RemoteExtInfo {
+  version: number;
+  methods: string[];
+  notifications: string[];
+}
+
+/** 握手结果（RemoteInfo）。 */
+export interface RemoteHello {
+  agentName: string;
+  agentTitle?: string;
+  agentVersion: string;
+  protocolVersion: number;
+  loadSession: boolean;
+  listSessions: boolean;
+  resume: boolean;
+  images: boolean;
+  /** 为空：第三方 agent 或旧版电脑端。 */
+  ext?: RemoteExtInfo;
+}
+
+/** 连接状态（RemoteState，同绑定从 1 起）。 */
+export enum RemoteLinkState {
+  Disconnected = 1,
+  Connecting = 2,
+  Connected = 3,
+  Reconnecting = 4,
+  /** 切到后台断开了，回前台会自动重连。 */
+  Paused = 5
+}
+
+/** 保护等级（RemoteProtection）：界面常驻显示。 */
+export enum RemoteProtectionKind {
+  /** ws：只限局域网，明文。 */
+  Plaintext = 1,
+  /** wss，公共证书。 */
+  PublicCa = 2,
+  /** wss，已钉证书。 */
+  Pinned = 3
+}
+
+/** 当前连接状态（RemoteStatus）。 */
+export interface RemoteLinkStatus {
+  state: RemoteLinkState;
+  /** 最近一次成功连上的地址。 */
+  url?: string;
+  plaintext: boolean;
+  protection?: RemoteProtectionKind;
+  agentName?: string;
+  agentVersion?: string;
+  lastOkAt?: string;
+  /** 最近一次断开或失败的原因（§1.18 G 的码），连上后清空。 */
+  errorCode?: string;
+  errorDetail?: string;
+  /** Reconnecting 时下一次重试还要等多少毫秒。 */
+  retryInMs?: number;
+  /** 「当前会话」：重连后引擎恢复的就是它。 */
+  currentSessionId?: string;
+}
+
+/** 电脑上的一个会话（RemoteSessionInfo）。 */
+export interface RemoteSessionItem {
+  sessionId: string;
+  cwd: string;
+  title?: string;
+  /** 电脑端给的 ISO 8601 原文。 */
+  updatedAt?: string;
+}
+
+/** 会话列表的一页（RemoteSessionPage）。 */
+export interface RemoteSessionBatch {
+  items: RemoteSessionItem[];
+  nextCursor?: string;
+}
+
+/** remoteLoad 的结果（RemoteLoadResult）。 */
+export interface RemoteLoadInfo {
+  /** 这次发过 onReset。 */
+  reset: boolean;
+  /** 这次回放触到的时间线项数。 */
+  items: number;
+}
+
+/** 时间线项的种类（RemoteItemKind，同绑定从 1 起）。 */
+export enum RemoteItemType {
+  User = 1,
+  Agent = 2,
+  Thought = 3,
+  Tool = 4
+}
+
+/** 时间线的一项（RemoteItem）。界面按 key upsert。 */
+export interface RemoteTimelineEntry {
+  /** 在一个会话里唯一，界面不要解析。 */
+  key: string;
+  kind: RemoteItemType;
+  text: string;
+  /** 电脑端会话里的帧号（实时到达的没有）。 */
+  seq?: number;
+  attachments: number;
+  pointers: string[];
+  toolTitle?: string;
+  toolKind?: string;
+  /** pending / in_progress / completed / failed。 */
+  toolStatus?: string;
+}
+
+/** 计划的一条（RemotePlanEntry）。 */
+export interface RemotePlanStep {
+  content: string;
+  priority: string;
+  status: string;
+}
+
+/** 上下文用量（RemoteUsage）。 */
+export interface RemoteUsageInfo {
+  used: number;
+  size: number;
+  costAmount?: number;
+  costCurrency?: string;
+}
+
+/** 配置项的一个可选值（RemoteChoice）。 */
+export interface RemoteChoiceInfo {
+  value: string;
+  name: string;
+  description?: string;
+  group?: string;
+}
+
+/** 一个配置项（RemoteConfigOption）。kind 取 select / boolean。 */
+export interface RemoteOptionInfo {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  kind: string;
+  current: string;
+  choices: RemoteChoiceInfo[];
+}
+
+/** 会话的配置项（RemoteConfig）。 */
+export interface RemoteConfigInfo {
+  options: RemoteOptionInfo[];
+  modelOptionId?: string;
+  thoughtLevelOptionId?: string;
+  /** 电脑端会话的当前模式（只显示）。 */
+  mode?: string;
+}
+
+/** 审批卡（RemotePermission）。 */
+export interface RemotePermissionInfo {
+  /** 原样带回，不要解析。 */
+  requestKey: string;
+  title: string;
+  toolKind?: string;
+  toolKey?: string;
+  /** L1 / L2 / L3；第三方 agent 不给。 */
+  level?: string;
+  canAllow: boolean;
+  canReject: boolean;
+}
+
+/** 提问卡（RemoteElicitation）。mode 取 form / url。 */
+export interface RemoteElicitationInfo {
+  requestKey: string;
+  message: string;
+  mode: string;
+  schemaJson?: string;
+  url?: string;
+  toolKey?: string;
+}
+
+/** 回调里的错误（ErrorView）。 */
+export interface RemoteErrorInfo {
+  code: string;
+  detail: string;
+}
+
+/** 这台手机发起的回合收尾（RemoteTurnEnd）。 */
+export interface RemoteTurnEndInfo {
+  sessionId: string;
+  requestId: string;
+  stopReason?: string;
+  error?: RemoteErrorInfo;
+  /** 请求已经发出，但连接断了或超时：结果不明，不要自动重发。 */
+  unconfirmed: boolean;
+}
+
+/** 答提问（ElicitationAction）。 */
+export enum ElicitReply {
+  Accept = 1,
+  Decline = 2,
+  Cancel = 3
+}
+
+/**
+ * 远程事件的监听者：和 RemoteObserver 的 11 个回调（RemoteEvent 的 11 个变体）一一对应。
+ * 真引擎在拉取循环里（JS 线程上）调；回调里不要阻塞。
+ */
+export interface RemoteListener {
+  onRemoteConnection(status: RemoteLinkStatus): void;
+  onRemoteItem(sessionId: string, item: RemoteTimelineEntry, inserted: boolean): void;
+  onRemoteReset(sessionId: string): void;
+  onRemotePlan(sessionId: string, entries: RemotePlanStep[]): void;
+  onRemoteUsage(sessionId: string, usage: RemoteUsageInfo): void;
+  onRemoteConfig(sessionId: string, config: RemoteConfigInfo): void;
+  onRemotePermission(sessionId: string, request: RemotePermissionInfo): void;
+  onRemoteElicitation(sessionId: string | null, request: RemoteElicitationInfo): void;
+  onRemoteWithdrawn(sessionId: string | null, requestKey: string): void;
+  onRemoteTurnEnded(end: RemoteTurnEndInfo): void;
+  onRemoteExt(method: string, paramsJson: string): void;
+}
+
+/** 远程方法抛的错误属于哪一类（SoulError 的变体）。界面据此翻人话（RemoteSoulStore.remoteErrorText）。 */
+export enum RemoteFailKind {
+  Invalid = 1,
+  Gate = 2,
+  NotConfigured = 3,
+  Busy = 4,
+  ReadOnly = 5,
+  NotFound = 6,
+  /** 请求没发出去就失败了（连不上）。 */
+  NetworkBeforeSend = 7,
+  /** 请求发出后断线或超时：结果不明。 */
+  NetworkAfterSend = 8,
+  Http = 9,
+  Tls = 10,
+  Cancelled = 11,
+  Other = 12
+}
+
+/**
+ * 远程方法（remote*）抛的错误：在 EngineError 之外带上异常类别和原始字段，
+ * 界面按 §1.18 G 的码翻成人话。message 仍是一句通用说明。
+ */
+export class RemoteError extends EngineError {
+  kind: RemoteFailKind;
+  detail: string;
+  /** Http 的状态码；别的类别为 0。 */
+  status: number;
+  /** NotFound 的对象；别的类别为空串。 */
+  what: string;
+
+  constructor(message: string, kind: RemoteFailKind, code: string, field: string, detail: string, status: number,
+    what: string) {
+    super(message, code, field);
+    this.name = 'RemoteError';
+    this.kind = kind;
+    this.detail = detail;
+    this.status = status;
+    this.what = what;
+  }
+}
+
+/** 演示模式（假引擎）连远程灵魂时的说明。 */
+export const FAKE_REMOTE_TEXT: string = '演示模式不支持远程灵魂';
+
 /** 界面用到的全部引擎能力。 */
 export interface EngineApi {
   /** live 或 fake。 */
@@ -1973,6 +2244,44 @@ export interface EngineApi {
   reopen(timeoutMs: number): Promise<ReopenInfo>;
   /** 最近一次打开引擎（冷启动或 reopen）时的换根说明；没有是 null。 */
   lastRestoreNote(): string | null;
+
+  // —— 远程灵魂（FFI 18，契约 §1.18；界面只经 view/remote/RemoteSoulStore 调） ——
+  // 抛的错误一律是 RemoteError（演示模式是普通 EngineError）。远程模式不写手机的账本和会话（§1.18 H）。
+
+  /**
+   * 连上电脑上的 soul 并握手（§1.18 A）。url 写 ws://局域网IP:端口/api/acp/ws 或 wss://主机名/api/acp/ws；
+   * pin 是 wss 时可选的证书钉（ws 时必须为 null）。已连着或正在连的先断开旧的。成功后引擎负责断线重连，
+   * 状态和时间线经 onRemoteEvent 登记的监听者送到。
+   */
+  remoteConnect(url: string, pin: string | null, auth: RemoteAuthInput): Promise<RemoteHello>;
+  /** 断开并停掉自动重连。幂等，不抛。 */
+  remoteDisconnect(): void;
+  /** 当前连接状态，不联网。 */
+  remoteStatus(): RemoteLinkStatus;
+  /** 存 ACP 专用凭证（auth.source = acp-token 用）；传 null 清掉。整体只读时抛。 */
+  remoteSetToken(token: string | null): void;
+  /** 忘掉引擎记下的远程地址（link.json 里的地址、pin、auth）。连着的先断开。幂等，不抛。 */
+  remoteForget(): void;
+  /** 电脑上的会话（session/list）；cursor 为 null 取第一页。 */
+  remoteSessions(cursor: string | null): Promise<RemoteSessionBatch>;
+  /** 开新会话，它成为「当前会话」。cwd 为 null 用电脑端给的默认目录，没有时抛 REMOTE_CWD_REQUIRED。 */
+  remoteNewSession(cwd: string | null): Promise<RemoteSessionItem>;
+  /** 载入历史，它成为「当前会话」。回放先经监听者到达，全部到齐后才返回。afterSeq 为 null 时整份重放（先 onReset）。 */
+  remoteLoad(sessionId: string, afterSeq: number | null): Promise<RemoteLoadInfo>;
+  /** 发一轮（只发文字），发出即返回；过程和结果走监听者，以 onRemoteTurnEnded 收尾。结果不明时绝不自动重发。 */
+  remotePrompt(sessionId: string, text: string, requestId: string): Promise<void>;
+  /** 停下这个会话的回合；挂着的审批、提问由引擎一并按取消答掉。 */
+  remoteCancel(sessionId: string): Promise<void>;
+  /** 答审批：true = 允许一次，false = 拒绝（对方没给「拒绝一次」时引擎改走停下这一轮）。false 返回值表示没送出去。不抛。 */
+  remoteAnswerPermission(requestKey: string, allow: boolean): boolean;
+  /** 答提问。表单模式 Accept 时带 contentJson；不合规抛 REMOTE_FORM_INVALID，什么都不发。 */
+  remoteAnswerElicitation(requestKey: string, action: ElicitReply, contentJson: string | null): boolean;
+  /** 这个会话最新的配置项；还不知道时为 null。不抛。 */
+  remoteConfig(sessionId: string): RemoteConfigInfo | null;
+  /** 设一个配置项（值只能从 choices 里选），返回设完以后的整份配置。 */
+  remoteSetConfig(sessionId: string, configId: string, value: string): Promise<RemoteConfigInfo>;
+  /** 登记远程事件的监听者，返回注销函数。引擎重启后照样有效。 */
+  onRemoteEvent(listener: RemoteListener): () => void;
 
   about(): Promise<AboutInfo>;
 }

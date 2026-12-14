@@ -1,5 +1,5 @@
 // 底栏「设置」：分组照安卓 Settings.kt 的设置首页——
-//   模型：模型与供应商、模型价格；灵魂：灵魂机制、提示与语音；数据：用量与花费（右边挂花费胶囊）、灵魂方舟；
+//   模型：模型与供应商、模型价格；灵魂：灵魂机制、提示与语音；连接：远程灵魂（§1.18）；数据：用量与花费（右边挂花费胶囊）、灵魂方舟；
 //   外观：主题（12 套旗舰主题，默认跟随系统明暗）；关于：体检、关于与诊断。
 // 子页走 Navigation + NavDestination；导航栈由 MainTabs 传进来（只读横幅要能直接推到「灵魂机制」）。
 // 用量页、价格页、花费胶囊由记忆与数据子代理建（view/usage/**，自带 NavDestination）；体检页在 view/doctor/**。
@@ -15,6 +15,7 @@ import { PricingPage } from './usage/PricingPage';
 import { SpendCapsule } from './usage/SpendCapsule';
 import { PRICING_ROUTE, USAGE_ROUTE } from './usage/UsageFormat';
 import { UsagePage } from './usage/UsagePage';
+import { REMOTE_CONNECT_FROM_CHAT_ROUTE, REMOTE_CONNECT_ROUTE, RemoteConnectPage } from './remote/RemoteConnectPage';
 
 /** 体检页的路由名。 */
 const DOCTOR_ROUTE: string = 'doctor';
@@ -209,7 +210,7 @@ export struct SettingsView {
   @StorageProp('themeId') themeId: string = '';
   /**
    * 导航栈（MainTabs 传进来；单独用时自己建一个）。
-   * 路由名：providers / pricing / soul / notify / usage / ark / doctor / about。
+   * 路由名：providers / pricing / soul / notify / remote（远程灵魂；从对话页过来的是 remote_from_chat）/ usage / ark / doctor / about。
    */
   stack: NavPathStack = new NavPathStack();
 
@@ -237,6 +238,9 @@ export struct SettingsView {
       DoctorPage()
     } else if (name === 'about') {
       AboutPage()
+    } else if (name === REMOTE_CONNECT_ROUTE || name === REMOTE_CONNECT_FROM_CHAT_ROUTE) {
+      // 从对话页过来的（切换开关、远程对话页的「去设置」），连上就回对话页；从设置进来的留在这页看状态和能力
+      RemoteConnectPage({ fromChat: name === REMOTE_CONNECT_FROM_CHAT_ROUTE })
     }
   }
 
@@ -308,6 +312,9 @@ export struct SettingsView {
           this.sectionTitle('灵魂')
           this.entry('灵魂机制', '自主思考、换气、主动想起、心跳', 'open_soul', 'soul')
           this.entry('提示与语音', '需要你处理、任务完成时响一声或念一句；系统通知', 'open_notify', 'notify')
+          // 连接（同安卓：灵魂之后、数据之前）。鸿蒙这一版只有「远程灵魂」，还没有「连接电脑」「记忆同步」
+          this.sectionTitle('连接')
+          this.entry('远程灵魂', '连电脑上的 soul，手机只当界面（ACP）', 'open_remote', REMOTE_CONNECT_ROUTE)
           this.sectionTitle('数据')
           this.usageEntry()
           this.entry('灵魂方舟', '导出、校验、还原书房、账本、会话；扫到密钥整个拦下', 'open_ark', 'ark')

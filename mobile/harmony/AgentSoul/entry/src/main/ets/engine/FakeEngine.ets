@@ -87,6 +87,17 @@ import {
   ReadOnlyInfo,
   ReadOnlyKind,
   Readiness,
+  ElicitReply,
+  FAKE_REMOTE_TEXT,
+  RemoteAuthInput,
+  RemoteConfigInfo,
+  RemoteHello,
+  RemoteLinkState,
+  RemoteLinkStatus,
+  RemoteListener,
+  RemoteLoadInfo,
+  RemoteSessionBatch,
+  RemoteSessionItem,
   ReopenInfo,
   RequestEventInfo,
   RequestQueryInput,
@@ -2883,6 +2894,68 @@ export class FakeEngine implements EngineApi {
 
   lastRestoreNote(): string | null {
     return this.restoreNote;
+  }
+
+  // —— 远程灵魂（FFI 18）：演示模式不连电脑。连接、开会话、发消息、改配置报「演示模式不支持远程灵魂」，其余返回空 ——
+
+  async remoteConnect(url: string, pin: string | null, auth: RemoteAuthInput): Promise<RemoteHello> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  remoteDisconnect(): void {
+  }
+
+  remoteStatus(): RemoteLinkStatus {
+    const s: RemoteLinkStatus = { state: RemoteLinkState.Disconnected, plaintext: false };
+    return s;
+  }
+
+  remoteSetToken(token: string | null): void {
+  }
+
+  remoteForget(): void {
+  }
+
+  async remoteSessions(cursor: string | null): Promise<RemoteSessionBatch> {
+    const b: RemoteSessionBatch = { items: [] };
+    return b;
+  }
+
+  async remoteNewSession(cwd: string | null): Promise<RemoteSessionItem> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  async remoteLoad(sessionId: string, afterSeq: number | null): Promise<RemoteLoadInfo> {
+    const r: RemoteLoadInfo = { reset: false, items: 0 };
+    return r;
+  }
+
+  async remotePrompt(sessionId: string, text: string, requestId: string): Promise<void> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  async remoteCancel(sessionId: string): Promise<void> {
+  }
+
+  remoteAnswerPermission(requestKey: string, allow: boolean): boolean {
+    return false;
+  }
+
+  remoteAnswerElicitation(requestKey: string, action: ElicitReply, contentJson: string | null): boolean {
+    return false;
+  }
+
+  remoteConfig(sessionId: string): RemoteConfigInfo | null {
+    return null;
+  }
+
+  async remoteSetConfig(sessionId: string, configId: string, value: string): Promise<RemoteConfigInfo> {
+    throw new EngineError(FAKE_REMOTE_TEXT, 'FAKE_REMOTE');
+  }
+
+  onRemoteEvent(listener: RemoteListener): () => void {
+    return () => {
+    };
   }
 
   // —— 关于 ——

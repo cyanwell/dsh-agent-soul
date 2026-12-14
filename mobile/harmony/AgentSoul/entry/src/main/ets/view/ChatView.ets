@@ -103,6 +103,7 @@ import { SessionModelPanel } from './chat/SessionModelPanel';
 import { BODY_MIN_CHARS, SessionBodySearch } from './chat/SessionSearch';
 import { StepCapChip, StepLimitBanner } from './chat/TurnControls';
 import { EchoOpenSheet } from './echo/EchoOpenSheet';
+import { SoulModeSwitch } from './remote/SoulModeSwitch';
 
 @Extend(Button)
 function primaryButton(p: Palette) {
@@ -178,6 +179,11 @@ export struct ChatView {
   @StorageProp('isDark') isDark: boolean = false;
   @StorageProp('themeId') themeId: string = '';
   goSettings: () => void = () => {};
+  /** 去「设置 → 远程灵魂」（顶上的本机 / 远程切换条切到远程、还没配地址时用；MainTabs 传进来）。 */
+  goRemote: () => void = () => {};
+  /** 远程灵魂（§1.18 H）：记过的远程地址（RemoteSoulStore 的 REMOTE_URL_KEY）和模式（REMOTE_MODE_KEY）。切换条只在记过地址或已在远程模式时出现。 */
+  @StorageProp('remoteUrl') remoteUrl: string = '';
+  @StorageProp('remoteMode') remoteOn: boolean = false;
 
   @State sessions: SessionItem[] = [];
   @State currentId: string = '';
@@ -2005,6 +2011,16 @@ export struct ChatView {
         }
         .width('100%')
         .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+
+        // 本机灵魂 / 远程灵魂的显式切换（UI-CONTRACT §1.18 H）：第一行已经放满，单独一窄行，不挤标题和按钮。
+        // 只在记过远程地址（连上过一次）或已在远程模式时出现：没用过远程灵魂的人不需要它，也不占对话页的高度
+        if (this.remoteUrl.trim().length > 0 || this.remoteOn) {
+          Row() {
+            SoulModeSwitch({ openConnect: this.goRemote })
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, bottom: 4 })
+        }
 
         // 肺活量（G07）：有窗口才显示
         if (this.vitalsOn && this.vitals.windowTokens > 0) {

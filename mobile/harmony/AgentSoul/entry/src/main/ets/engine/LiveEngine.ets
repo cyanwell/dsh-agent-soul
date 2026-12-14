@@ -7,6 +7,8 @@
 //   再推给界面；接回（attachTurn）、续跑（resolveInterrupted）、继续执行（continueTurn）都新建一个队列再 attachObserver。
 // - 重启（FFI 17 §1.17 H）：reopen() 先 shutdown 旧引擎再用同一套配置、同一个加密器、新的事件队列 open，
 //   两步之间不让出 JS 线程；LiveEngine 对象本身不换，界面手里的 getEngine() 结果照样能用。
+// - 远程灵魂（FFI 18 §1.18）：remoteConnect 时新建 RemoteEventQueue，observer() 交给引擎，拉取循环把 11 种事件
+//   转成 App 类型交给 onRemoteEvent 登记的监听者；remote* 的错误翻成 RemoteError（带类别和原始码）。
 // 错误翻成一句人话（同安卓 EngineVm.describe）。u64 在绑定里是 bigint，这里转成 number（行号、帧号、时间戳都远小于 2^53）。
 // 绑定不生成默认实参：带默认值的参数（exportBundle 的 label、continueTurn 的 maxSteps、shutdown 的 timeoutMs）
 // 和带默认值的非可空记录字段（EchoQuery.surfaces / kinds / limit / fresh、RequestQuery.limit / failedOnly、
@@ -48,6 +50,7 @@ import {
   EchoResult,
   EchoSegment,
   EchoSurface,
+  ElicitationAction,
   EngineConfig,
   EngineEvent,
   EngineEventQueue,
@@ -65,6 +68,8 @@ import {
   InterruptedTurn,
   KeyState,
   LayerStatus,
+  LinkKind,
+  LinkTarget,
   LedgerDraft,
   LedgerEntryView,
   LedgerQuery,
@@ -88,6 +93,25 @@ import {
   QuietHours,
   ReadOnlyLevel,
   ReadOnlyState,
+  RemoteAuth,
+  RemoteChoice,
+  RemoteConfig,
+  RemoteConfigOption,
+  RemoteElicitation,
+  RemoteEvent,
+  RemoteEventQueue,
+  RemoteInfo,
+  RemoteItem,
+  RemoteItemKind,
+  RemotePermission,
+  RemotePlanEntry,
+  RemoteProtection,
+  RemoteSessionInfo,
+  RemoteSessionPage,
+  RemoteState,
+  RemoteStatus,
+  RemoteTurnEnd,
+  RemoteUsage,
   RequestEvent,
   RequestQuery,
   SearchMode,
@@ -170,6 +194,7 @@ import {
   DoctorModeKind,
   DoctorReportInfo,
   ECHO_DEFAULT_LIMIT,
+  ElicitReply,
   EchoHitItem,
   EchoOpenedInfo,
   EchoQueryInput,
@@ -223,6 +248,29 @@ import {
   ReadOnlyInfo,
   ReadOnlyKind,
   Readiness,
+  RemoteAuthInput,
+  RemoteChoiceInfo,
+  RemoteConfigInfo,
+  RemoteElicitationInfo,
+  RemoteError,
+  RemoteErrorInfo,
+  RemoteExtInfo,
+  RemoteFailKind,
+  RemoteHello,
+  RemoteItemType,
+  RemoteLinkState,
+  RemoteLinkStatus,
+  RemoteListener,
+  RemoteLoadInfo,
+  RemoteOptionInfo,
+  RemotePermissionInfo,
+  RemotePlanStep,
+  RemoteProtectionKind,
+  RemoteSessionBatch,
+  RemoteSessionItem,
+  RemoteTimelineEntry,
+  RemoteTurnEndInfo,
+  RemoteUsageInfo,
   ReopenInfo,
   RequestEventInfo,
   RequestQueryInput,
@@ -363,6 +411,285 @@ export function mapError(e: Error): EngineError {
   }
   return new EngineError(`出错了：${e.message}`);
 }
+
+/**
+ * 远程方法（remote*）的错误 → RemoteError：带上异常类别和原始的 code / detail / status / what，
+ * 界面按 §1.18 G 翻成人话（view/remote/RemoteSoulStore 的 remoteErrorText）。
+ */
+function remoteFail(e: Error): EngineError {
+  if (e instanceof EngineError) {
+    return e as EngineError;
+  }
+  if (!(e instanceof SoulError)) {
+    return mapError(e);
+  }
+  const se = e as SoulError;
+  const base = describeSoul(se);
+  const pl = se.payload;
+  if (pl instanceof SoulErrorInvalidPayload) {
+    const x = pl as SoulErrorInvalidPayload;
+    return new RemoteError(base.message, RemoteFailKind.Invalid, x.code, x.field, x.detail, 0, '');
+  }
+  if (pl instanceof SoulErrorGatePayload) {
+    const x = pl as SoulErrorGatePayload;
+    return new RemoteError(base.message, RemoteFailKind.Gate, x.code, '', x.detail, 0, '');
+  }
+  if (pl instanceof SoulErrorNotConfiguredPayload) {
+    const x = pl as SoulErrorNotConfiguredPayload;
+    return new RemoteError(base.message, RemoteFailKind.NotConfigured, x.code, '', x.detail, 0, '');
+  }
+  if (pl instanceof SoulErrorBusyPayload) {
+    const x = pl as SoulErrorBusyPayload;
+    return new RemoteError(base.message, RemoteFailKind.Busy, x.code, '', x.detail, 0, '');
+  }
+  if (pl instanceof SoulErrorReadOnlyPayload) {
+    const x = pl as SoulErrorReadOnlyPayload;
+    return new RemoteError(base.message, RemoteFailKind.ReadOnly, x.code, '', x.detail, 0, '');
+  }
+  if (pl instanceof SoulErrorNotFoundPayload) {
+    const x = pl as SoulErrorNotFoundPayload;
+    return new RemoteError(base.message, RemoteFailKind.NotFound, 'NOT_FOUND', '', '', 0, x.what);
+  }
+  if (pl instanceof SoulErrorNetworkPayload) {
+    const x = pl as SoulErrorNetworkPayload;
+    const after = x.phase === SendPhase.AfterSend;
+    return new RemoteError(base.message, after ? RemoteFailKind.NetworkAfterSend : RemoteFailKind.NetworkBeforeSend,
+      base.code, '', x.detail, 0, '');
+  }
+  if (pl instanceof SoulErrorHttpPayload) {
+    const x = pl as SoulErrorHttpPayload;
+    return new RemoteError(base.message, RemoteFailKind.Http, base.code, '', x.detail, x.status, '');
+  }
+  if (pl instanceof SoulErrorTlsPayload) {
+    const x = pl as SoulErrorTlsPayload;
+    return new RemoteError(base.message, RemoteFailKind.Tls, base.code, '', x.detail, 0, '');
+  }
+  if (pl instanceof SoulErrorCancelledPayload) {
+    return new RemoteError(base.message, RemoteFailKind.Cancelled, base.code, '', '', 0, '');
+  }
+  return new RemoteError(base.message, RemoteFailKind.Other, base.code, base.field, '', 0, '');
+}
+
+// —— 远程灵魂的转换（FFI 18，§1.18）：u64 转 number，可选字段原样带过去 ——
+
+function remoteLinkState(s: RemoteState): RemoteLinkState {
+  if (s === RemoteState.Connecting) {
+    return RemoteLinkState.Connecting;
+  }
+  if (s === RemoteState.Connected) {
+    return RemoteLinkState.Connected;
+  }
+  if (s === RemoteState.Reconnecting) {
+    return RemoteLinkState.Reconnecting;
+  }
+  if (s === RemoteState.Paused) {
+    return RemoteLinkState.Paused;
+  }
+  return RemoteLinkState.Disconnected;
+}
+
+function remoteProtectionKind(p: RemoteProtection | undefined): RemoteProtectionKind | undefined {
+  if (p === undefined) {
+    return undefined;
+  }
+  if (p === RemoteProtection.Plaintext) {
+    return RemoteProtectionKind.Plaintext;
+  }
+  if (p === RemoteProtection.Pinned) {
+    return RemoteProtectionKind.Pinned;
+  }
+  return RemoteProtectionKind.PublicCa;
+}
+
+function remoteLinkStatus(s: RemoteStatus): RemoteLinkStatus {
+  const x: RemoteLinkStatus = {
+    state: remoteLinkState(s.state),
+    url: s.url,
+    plaintext: s.plaintext,
+    protection: remoteProtectionKind(s.protection),
+    agentName: s.agentName,
+    agentVersion: s.agentVersion,
+    lastOkAt: s.lastOkAt,
+    errorCode: s.errorCode,
+    errorDetail: s.errorDetail,
+    retryInMs: optNum(s.retryInMs),
+    currentSessionId: s.currentSessionId
+  };
+  return x;
+}
+
+function remoteHello(i: RemoteInfo): RemoteHello {
+  const raw = i.ext;
+  let ext: RemoteExtInfo | undefined = undefined;
+  if (raw !== undefined) {
+    const v: RemoteExtInfo = { version: raw.version, methods: raw.methods.slice(), notifications: raw.notifications.slice() };
+    ext = v;
+  }
+  const x: RemoteHello = {
+    agentName: i.agentName,
+    agentTitle: i.agentTitle,
+    agentVersion: i.agentVersion,
+    protocolVersion: i.protocolVersion,
+    loadSession: i.loadSession,
+    listSessions: i.listSessions,
+    resume: i.resume,
+    images: i.images,
+    ext: ext
+  };
+  return x;
+}
+
+function remoteSessionItem(s: RemoteSessionInfo): RemoteSessionItem {
+  const x: RemoteSessionItem = { sessionId: s.sessionId, cwd: s.cwd, title: s.title, updatedAt: s.updatedAt };
+  return x;
+}
+
+function remoteSessionBatch(p: RemoteSessionPage): RemoteSessionBatch {
+  const x: RemoteSessionBatch = {
+    items: p.items.map((s: RemoteSessionInfo) => remoteSessionItem(s)),
+    nextCursor: p.nextCursor
+  };
+  return x;
+}
+
+function remoteItemType(k: RemoteItemKind): RemoteItemType {
+  if (k === RemoteItemKind.User) {
+    return RemoteItemType.User;
+  }
+  if (k === RemoteItemKind.Thought) {
+    return RemoteItemType.Thought;
+  }
+  if (k === RemoteItemKind.Tool) {
+    return RemoteItemType.Tool;
+  }
+  return RemoteItemType.Agent;
+}
+
+function remoteEntry(i: RemoteItem): RemoteTimelineEntry {
+  const x: RemoteTimelineEntry = {
+    key: i.key,
+    kind: remoteItemType(i.kind),
+    text: i.text,
+    seq: optNum(i.seq),
+    attachments: i.attachments,
+    pointers: i.pointers.slice(),
+    toolTitle: i.toolTitle,
+    toolKind: i.toolKind,
+    toolStatus: i.toolStatus
+  };
+  return x;
+}
+
+function remotePlanStep(e: RemotePlanEntry): RemotePlanStep {
+  const x: RemotePlanStep = { content: e.content, priority: e.priority, status: e.status };
+  return x;
+}
+
+function remoteUsageInfo(u: RemoteUsage): RemoteUsageInfo {
+  const x: RemoteUsageInfo = {
+    used: Number(u.used),
+    size: Number(u.size),
+    costAmount: u.costAmount,
+    costCurrency: u.costCurrency
+  };
+  return x;
+}
+
+function remoteChoiceInfo(c: RemoteChoice): RemoteChoiceInfo {
+  const x: RemoteChoiceInfo = { value: c.value, name: c.name, description: c.description, group: c.group };
+  return x;
+}
+
+function remoteOptionInfo(o: RemoteConfigOption): RemoteOptionInfo {
+  const x: RemoteOptionInfo = {
+    id: o.id,
+    name: o.name,
+    description: o.description,
+    category: o.category,
+    kind: o.kind,
+    current: o.current,
+    choices: o.choices.map((c: RemoteChoice) => remoteChoiceInfo(c))
+  };
+  return x;
+}
+
+function remoteConfigInfo(c: RemoteConfig): RemoteConfigInfo {
+  const x: RemoteConfigInfo = {
+    options: c.options.map((o: RemoteConfigOption) => remoteOptionInfo(o)),
+    modelOptionId: c.modelOptionId,
+    thoughtLevelOptionId: c.thoughtLevelOptionId,
+    mode: c.mode
+  };
+  return x;
+}
+
+function remotePermissionInfo(r: RemotePermission): RemotePermissionInfo {
+  const x: RemotePermissionInfo = {
+    requestKey: r.requestKey,
+    title: r.title,
+    toolKind: r.toolKind,
+    toolKey: r.toolKey,
+    level: r.level,
+    canAllow: r.canAllow,
+    canReject: r.canReject
+  };
+  return x;
+}
+
+function remoteElicitationInfo(r: RemoteElicitation): RemoteElicitationInfo {
+  const x: RemoteElicitationInfo = {
+    requestKey: r.requestKey,
+    message: r.message,
+    mode: r.mode,
+    schemaJson: r.schemaJson,
+    url: r.url,
+    toolKey: r.toolKey
+  };
+  return x;
+}
+
+function remoteTurnEndInfo(t: RemoteTurnEnd): RemoteTurnEndInfo {
+  const raw = t.error;
+  let err: RemoteErrorInfo | undefined = undefined;
+  if (raw !== undefined) {
+    const v: RemoteErrorInfo = { code: raw.code, detail: raw.detail };
+    err = v;
+  }
+  const x: RemoteTurnEndInfo = {
+    sessionId: t.sessionId,
+    requestId: t.requestId,
+    stopReason: t.stopReason,
+    error: err,
+    unconfirmed: t.unconfirmed
+  };
+  return x;
+}
+
+function elicitationAction(a: ElicitReply): ElicitationAction {
+  if (a === ElicitReply.Accept) {
+    return ElicitationAction.Accept;
+  }
+  if (a === ElicitReply.Decline) {
+    return ElicitationAction.Decline;
+  }
+  return ElicitationAction.Cancel;
+}
+
+/** 一条远程事件队列的拉取循环的开关。 */
+class RemotePump {
+  queue: RemoteEventQueue;
+  /** 停了：剩下的事件取完、照常分发后退出，再释放队列。 */
+  stopped: boolean = false;
+  /** 上次看到的「队列满了丢掉的事件数」。 */
+  lastDropped: number = 0;
+
+  constructor(queue: RemoteEventQueue) {
+    this.queue = queue;
+  }
+}
+
+/** 停掉的远程队列最多再取几轮（每轮 256 条）。 */
+const REMOTE_DRAIN_ROUNDS: number = 20;
 
 // —— 转换 ——
 
@@ -1766,6 +2093,13 @@ export class LiveEngine implements EngineApi {
   private cipher: SecretCipher;
   /** 最近一次打开时的换根说明。 */
   private restoreNote: string | null;
+  /**
+   * 远程灵魂的拉取循环（§1.18 F）：每次 remoteConnect 新建一个 RemoteEventQueue，把 observer() 交给引擎。
+   * 连上以后旧的循环停掉（剩下的事件取完照常分发）；一般只有一个在跑。
+   */
+  private remotePumps: RemotePump[] = [];
+  /** 远程事件的监听者（RemoteSoulStore）。引擎重启后照样有效：LiveEngine 对象本身不换。 */
+  private remoteListeners: RemoteListener[] = [];
 
   constructor(engine: SoulEngine, events: EngineEventQueue, config: EngineConfig, cipher: SecretCipher) {
     this.engine = engine;
@@ -2628,6 +2962,8 @@ export class LiveEngine implements EngineApi {
    */
   async reopen(timeoutMs: number): Promise<ReopenInfo> {
     this.stopEvents();
+    // 旧引擎的远程连接随 shutdown 断开（§1.18 F）：它的拉取循环取完剩下的事件就退出；界面按引擎代数重连
+    this.stopRemotePumps(null);
     const old = this.engine;
     const oldEvents = this.events;
     let cancelled = 0;
@@ -2697,6 +3033,315 @@ export class LiveEngine implements EngineApi {
       }
     } catch (e) {
       console.warn(`AgentSoul 读丢弃数出错：${(e as Error).message}`);
+    }
+  }
+
+  // —— 远程灵魂（FFI 18，契约 §1.18） ——
+  // 观察者用 Rust 实现的 RemoteEventQueue（§1.16 / §1.18 F）：ArkTS 只有一个 JS 线程，Rust 不能同步回调 JS。
+  // 每次 remoteConnect 新建一个队列，起一个 nextBatch(64, 1000) 的拉取循环，把 11 种事件转成 App 类型交给监听者。
+
+  private remoteWrap<T>(f: () => T): T {
+    try {
+      return f();
+    } catch (e) {
+      throw remoteFail(e as Error);
+    }
+  }
+
+  async remoteConnect(url: string, pin: string | null, auth: RemoteAuthInput): Promise<RemoteHello> {
+    const target: LinkTarget = { kind: LinkKind.Remote, address: '', url: url, pin: pin !== null ? pin : undefined };
+    const a: RemoteAuth = { header: auth.header, prefix: auth.prefix, source: auth.source };
+    // 先起循环再连：连接过程中的状态（连接中、失败原因）实时送到界面
+    const queue = new RemoteEventQueue();
+    const pump = new RemotePump(queue);
+    this.remotePumps.push(pump);
+    this.remotePump(pump);
+    try {
+      const info = await this.engine.remoteConnect(target, queue.observer(), a);
+      // 连上了：旧观察者之后不再收到回调，旧循环取完剩下的事件就退出
+      this.stopRemotePumps(pump);
+      return remoteHello(info);
+    } catch (e) {
+      const f = remoteFail(e as Error);
+      if (f instanceof RemoteError && (f as RemoteError).kind === RemoteFailKind.Invalid) {
+        // 参数没过校验（地址、pin、鉴权）：引擎没碰旧连接，新队列用不上
+        pump.stopped = true;
+      } else {
+        // 已经动过连接（旧的先断开了）：以新队列为准
+        this.stopRemotePumps(pump);
+      }
+      throw f;
+    }
+  }
+
+  remoteDisconnect(): void {
+    try {
+      this.engine.remoteDisconnect();
+    } catch (e) {
+      console.warn(`AgentSoul 断开远程灵魂出错：${mapError(e as Error).message}`);
+    }
+  }
+
+  remoteStatus(): RemoteLinkStatus {
+    return this.remoteWrap<RemoteLinkStatus>(() => remoteLinkStatus(this.engine.remoteStatus()));
+  }
+
+  remoteSetToken(token: string | null): void {
+    this.remoteWrap<void>(() => {
+      this.engine.remoteSetToken(token !== null ? token : undefined);
+    });
+  }
+
+  remoteForget(): void {
+    try {
+      this.engine.remoteForget();
+    } catch (e) {
+      console.warn(`AgentSoul 忘掉远程地址出错：${mapError(e as Error).message}`);
+    }
+  }
+
+  async remoteSessions(cursor: string | null): Promise<RemoteSessionBatch> {
+    try {
+      const p = await this.engine.remoteSessions(cursor !== null ? cursor : undefined);
+      return remoteSessionBatch(p);
+    } catch (e) {
+      throw remoteFail(e as Error);
+    }
+  }
+
+  async remoteNewSession(cwd: string | null): Promise<RemoteSessionItem> {
+    try {
+      const s = await this.engine.remoteNewSession(cwd !== null ? cwd : undefined);
+      return remoteSessionItem(s);
+    } catch (e) {
+      throw remoteFail(e as Error);
+    }
+  }
+
+  async remoteLoad(sessionId: string, afterSeq: number | null): Promise<RemoteLoadInfo> {
+    const after: bigint | undefined = afterSeq !== null ? BigInt(Math.max(0, Math.floor(afterSeq))) : undefined;
+    try {
+      const r = await this.engine.remoteLoad(sessionId, after);
+      const x: RemoteLoadInfo = { reset: r.reset, items: r.items };
+      return x;
+    } catch (e) {
+      throw remoteFail(e as Error);
+    }
+  }
+
+  async remotePrompt(sessionId: string, text: string, requestId: string): Promise<void> {
+    // 这一期只发文字；步数由电脑端定（maxSteps 不用）
+    const input: UserInput = { text: text, images: [], maxSteps: undefined };
+    try {
+      await this.engine.remotePrompt(sessionId, input, requestId);
+    } catch (e) {
+      throw remoteFail(e as Error);
+    }
+  }
+
+  async remoteCancel(sessionId: string): Promise<void> {
+    try {
+      await this.engine.remoteCancel(sessionId);
+    } catch (e) {
+      throw remoteFail(e as Error);
+    }
+  }
+
+  remoteAnswerPermission(requestKey: string, allow: boolean): boolean {
+    try {
+      return this.engine.remoteAnswerPermission(requestKey, allow);
+    } catch (e) {
+      console.warn(`AgentSoul 答远程审批出错：${mapError(e as Error).message}`);
+      return false;
+    }
+  }
+
+  remoteAnswerElicitation(requestKey: string, action: ElicitReply, contentJson: string | null): boolean {
+    return this.remoteWrap<boolean>(() => this.engine.remoteAnswerElicitation(requestKey, elicitationAction(action),
+      contentJson !== null ? contentJson : undefined));
+  }
+
+  remoteConfig(sessionId: string): RemoteConfigInfo | null {
+    try {
+      const c = this.engine.remoteConfig(sessionId);
+      return c !== undefined ? remoteConfigInfo(c) : null;
+    } catch (e) {
+      console.warn(`AgentSoul 取远程配置项出错：${mapError(e as Error).message}`);
+      return null;
+    }
+  }
+
+  async remoteSetConfig(sessionId: string, configId: string, value: string): Promise<RemoteConfigInfo> {
+    try {
+      const c = await this.engine.remoteSetConfig(sessionId, configId, value);
+      return remoteConfigInfo(c);
+    } catch (e) {
+      throw remoteFail(e as Error);
+    }
+  }
+
+  onRemoteEvent(listener: RemoteListener): () => void {
+    this.remoteListeners.push(listener);
+    return () => {
+      const i = this.remoteListeners.indexOf(listener);
+      if (i >= 0) {
+        this.remoteListeners.splice(i, 1);
+      }
+    };
+  }
+
+  /** 停掉除 keep 以外的远程拉取循环（keep 为 null 时全停）。停掉的循环把剩下的事件取完、分发后退出。 */
+  private stopRemotePumps(keep: RemotePump | null): void {
+    for (const p of this.remotePumps) {
+      if (p !== keep) {
+        p.stopped = true;
+      }
+    }
+    this.remotePumps = this.remotePumps.filter((p: RemotePump) => p === keep);
+  }
+
+  /**
+   * 远程事件的拉取循环：nextBatch(64, 1000) 一批批取，转给监听者。停掉以后改成不等待地取（nextBatch(256, 0)），
+   * 取空了就退出并释放队列。dropped() 变大（队列满了丢过事件）时对当前会话 remoteLoad 一次重新对齐（§1.18 F）。
+   */
+  private async remotePump(p: RemotePump): Promise<void> {
+    let drainRounds = 0;
+    while (true) {
+      const draining = p.stopped;
+      let batch: RemoteEvent[] = [];
+      try {
+        batch = draining ? await p.queue.nextBatch(256, BigInt(0)) : await p.queue.nextBatch(64, BigInt(1000));
+      } catch (e) {
+        console.warn(`AgentSoul 取远程事件出错：${(e as Error).message}`);
+        if (draining) {
+          break;
+        }
+        await sleep(1000);
+        continue;
+      }
+      for (const ev of batch) {
+        try {
+          this.dispatchRemote(ev);
+        } catch (e) {
+          console.warn(`AgentSoul 分发远程事件出错：${(e as Error).message}`);
+        }
+      }
+      if (draining) {
+        drainRounds += 1;
+        if (batch.length === 0 || drainRounds >= REMOTE_DRAIN_ROUNDS) {
+          break;
+        }
+      } else {
+        this.checkRemoteDropped(p);
+      }
+    }
+    try {
+      p.queue.destroy();
+    } catch (e) {
+      console.warn(`AgentSoul 释放远程事件队列出错：${(e as Error).message}`);
+    }
+  }
+
+  /** 一个远程事件 → 各监听者。不认识的变体安全跳过。 */
+  private dispatchRemote(ev: RemoteEvent): void {
+    const ls = this.remoteListeners.slice();
+    switch (ev.tag) {
+      case 'Connection': {
+        const s = remoteLinkStatus(ev.status);
+        ls.forEach((l: RemoteListener) => l.onRemoteConnection(s));
+        break;
+      }
+      case 'Item': {
+        const sid = ev.sessionId;
+        const item = remoteEntry(ev.item);
+        const inserted = ev.inserted;
+        ls.forEach((l: RemoteListener) => l.onRemoteItem(sid, item, inserted));
+        break;
+      }
+      case 'Reset': {
+        const sid = ev.sessionId;
+        ls.forEach((l: RemoteListener) => l.onRemoteReset(sid));
+        break;
+      }
+      case 'Plan': {
+        const sid = ev.sessionId;
+        const entries = ev.entries.map((e: RemotePlanEntry) => remotePlanStep(e));
+        ls.forEach((l: RemoteListener) => l.onRemotePlan(sid, entries));
+        break;
+      }
+      case 'Usage': {
+        const sid = ev.sessionId;
+        const u = remoteUsageInfo(ev.usage);
+        ls.forEach((l: RemoteListener) => l.onRemoteUsage(sid, u));
+        break;
+      }
+      case 'Config': {
+        const sid = ev.sessionId;
+        const c = remoteConfigInfo(ev.config);
+        ls.forEach((l: RemoteListener) => l.onRemoteConfig(sid, c));
+        break;
+      }
+      case 'Permission': {
+        const sid = ev.sessionId;
+        const r = remotePermissionInfo(ev.request);
+        ls.forEach((l: RemoteListener) => l.onRemotePermission(sid, r));
+        break;
+      }
+      case 'Elicitation': {
+        const sid: string | null = ev.sessionId !== undefined ? ev.sessionId : null;
+        const r = remoteElicitationInfo(ev.request);
+        ls.forEach((l: RemoteListener) => l.onRemoteElicitation(sid, r));
+        break;
+      }
+      case 'Withdrawn': {
+        const sid: string | null = ev.sessionId !== undefined ? ev.sessionId : null;
+        const key = ev.requestKey;
+        ls.forEach((l: RemoteListener) => l.onRemoteWithdrawn(sid, key));
+        break;
+      }
+      case 'TurnEnded': {
+        const end = remoteTurnEndInfo(ev.end);
+        ls.forEach((l: RemoteListener) => l.onRemoteTurnEnded(end));
+        break;
+      }
+      case 'Ext': {
+        const method = ev.method;
+        const params = ev.paramsJson;
+        ls.forEach((l: RemoteListener) => l.onRemoteExt(method, params));
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /** 远程队列满了丢过事件：补一次连接状态，再对当前会话 remoteLoad（不带 afterSeq，整份重放）重新对齐。 */
+  private checkRemoteDropped(p: RemotePump): void {
+    let d = 0;
+    try {
+      d = Number(p.queue.dropped());
+    } catch (e) {
+      console.warn(`AgentSoul 读远程丢弃数出错：${(e as Error).message}`);
+      return;
+    }
+    if (d <= p.lastDropped) {
+      return;
+    }
+    p.lastDropped = d;
+    this.realignRemote();
+  }
+
+  private async realignRemote(): Promise<void> {
+    try {
+      const st = this.engine.remoteStatus();
+      const s = remoteLinkStatus(st);
+      this.remoteListeners.slice().forEach((l: RemoteListener) => l.onRemoteConnection(s));
+      const sid = st.currentSessionId;
+      if (sid !== undefined && st.state === RemoteState.Connected) {
+        await this.engine.remoteLoad(sid, undefined);
+      }
+    } catch (e) {
+      console.warn(`AgentSoul 远程队列丢过事件，重新对齐出错：${mapError(e as Error).message}`);
     }
   }
 
