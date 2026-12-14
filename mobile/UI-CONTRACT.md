@@ -1200,7 +1200,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - `reason: String`：`manual` / `pre-rewind-safety` / 压缩的原因（`watermark`、`manual` …）；
   - `label: String`：最多 180 字，脱敏；
   - `frameCount: UInt`、`estimatedTokens: ULong`：在这个检查点的活跃视图里，有多少帧、多少 token；
-  - `current: Boolean`：是不是当前活跃视图所在的分支上最近的一个。
+  - `current: Boolean`：时间轴上要高亮的那一个，也就是当前活跃视图所在分支上最近的检查点。整条时间轴恰好一个为 true。
 - `CheckpointDiff { fromId, toId, from: CheckpointStat, to: CheckpointStat, deltaFrames: Long, deltaTokens: Long, addedKinds: Map<String, UInt>, removedKinds: Map<String, UInt>, addedPreviews: List<DiffPreview> }`：
   - `CheckpointStat { frameCount: UInt, estimatedTokens: ULong }`；
   - `DiffPreview { seq: ULong, kind: String, preview: String }`：最多 20 条，每条最多 160 字，过脱敏（`sk-`、Bearer、`token=` 一类）。
@@ -1211,7 +1211,12 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 - 回溯以后：
   - 模型看到的上下文从回溯点接着往下（`select_active_window` 照控制帧过滤）；
   - `frames()` 照旧能翻到被跳过的帧，`FrameView` 加 `rewoundAway: Boolean = false`，界面可以画灰；
+  - `frames()` 也返回回溯控制帧本身，`kind = "rewind"`，`FrameView` 加 `rewind: RewindMark? = null`：`RewindMark { targetCheckpointId, label: String, hiddenFrames: UInt, safetyCheckpointId: String }`。界面据此在对话里画分隔线「回溯到 <label>（跳过 N 帧）」。书签控制帧不出现在 `frames()` 里，只在时间轴里；
   - `SessionSummary.frames` 仍是总帧数。
+- **撤销回溯**：
+  - 对回溯时自动打的保护书签（`RewindResult.safetyCheckpointId`）再走一遍 `rewindPreview` → `rewindToCheckpoint`，就回到回溯前的活跃视图，被跳过的那段重新变成活跃。界面在回溯成功的提示里放「撤销」按钮，调的就是这个。
+  - 撤销本身也会先打一个保护书签，所以撤销也能再撤销。
+  - 回溯以后新说的话，撤销以后会被跳过；同样不删，还能再回溯回去。
 - 规则：
   - 会话里有回合在跑、或者正在手动换气，报 `Busy(TURN_ACTIVE)`；
   - 整体只读时 `createCheckpoint`、`rewind*` 报 `ReadOnly`，`checkpoints`、`checkpointDiff` 照常可用；
@@ -1225,15 +1230,19 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 - `EchoQuery` 加 `explain: Boolean = false`。为 true 时每条命中带上 `explain`。
 - `EchoHit` 加 `explain: EchoExplain? = null`：
   - `matchKind: String`：`phrase`（整串命中）/ `terms`（按词命中）；
-  - `matchedTerms: UInt`、`totalTerms: UInt`；
+  - `matchedTerms: UInt`、`totalTerms: UInt`；`matchedTermList: List<String>`：命中了哪几个词（内核切的词，界面列「命中 / 没中」和高亮都用它，不要自己再切一遍）；
   - `lexicalScore: Double`：词面分；
   - `temporalBoost: Double`：时间加分；
   - `temporalReason: String?`：`in_window` / `outside_window` / `no_time` / null（查询没有时间意图）；
   - `rank: UInt`：最终名次（从 1 数）；
   - `channels: List<String>`：这一版恒为 `["ngram"]`，加上时间加分时多一个 `"temporal"`。
+  - 最终分：**`EchoHit.score = lexicalScore + temporalBoost`**，抽屉可以直接把加号写出来。
+    - `lexicalScore` 取两种算法里高的：用原文算，和用去掉时间片段以后的查询算。
+    - `phrase` 整串命中记 1；`terms` 是命中词数 ÷ 总词数。
 - `EchoResult` 加：
   - `temporal: EchoTemporal? = null`：解析出的时间窗 `{ startMs: Long?, endMs: Long?, direction: String?, phrases: List<String> }`；
-  - `verdict: String? = null`：CRAG 裁决（`correct` / `ambiguous` / `incorrect`）。**这一版恒为 null**，等 K-13 做了弃权门控再填，界面先留好位置。
+  - `verdict: String? = null`：CRAG 裁决（`correct` / `ambiguous` / `incorrect`）。**这一版恒为 null**，等 K-13 做了弃权门控再填，界面先留好位置；
+  - `verdictReason: String? = null`：裁决的原因，同样先恒为 null。
 
 #### C. 上下文体征（U-23 / H-01）
 
