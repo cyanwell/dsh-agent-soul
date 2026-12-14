@@ -48,6 +48,7 @@ use super::runtime_tail::{TailSection, js_trim};
 use super::stall::{StallDetector, StallVerdict};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
 use super::turn::{self, Resolution};
+use super::watchdog::{ToolObservation, Watchdog, WatchdogConfig, WatchdogVerdict};
 use super::window::{DEFAULT_MAX_OUTPUT, DEFAULT_WINDOW, Watermarks, effective_budget_with};
 use crate::capability::{Level, Origin, TicketGate, Verdict, evaluate, scope_hash};
 use crate::compact::{CompactOptions, TokenCalibrator, compact_session, compact_session_rules, is_context_overflow};
@@ -133,6 +134,8 @@ pub struct LoopConfig {
     pub stall: StallConfig,
     /// 主动想起（电脑端 HMM 主动联想的 2-gram 降级版，FFI 17）。
     pub recall: RecallConfig,
+    /// 行为监督：模糊错误循环、无进展，轻推加冷却（电脑端 watchdog.mjs，差距清单 H-01）。
+    pub watchdog: WatchdogConfig,
 }
 
 /// 换气停滞检测的参数（UI-CONTRACT §1.17 B）。
@@ -191,6 +194,7 @@ impl Default for LoopConfig {
             checkpoint_keep_relational: true,
             stall: StallConfig::default(),
             recall: RecallConfig::default(),
+            watchdog: WatchdogConfig::default(),
         }
     }
 }
@@ -779,6 +783,9 @@ impl AgentLoop {
         let mut repeat_streak = 0u32;
         let mut repeat_warned_for: Option<String> = None;
         let mut pending_repeat_hint: Option<String> = None;
+        // 行为监督（H-01）：一个回合一份
+        let mut watchdog = Watchdog::new(&cfg.watchdog);
+        let mut pending_watchdog_hint: Option<String> = None;
         // 轮内思考回传：工具调用 id → 那一步的思考原文。只在本回合内存里；换了模型或挡位就清空。
         let mut turn_thinking: HashMap<String, Value> = HashMap::new();
         let mut thinking_key = String::new();
@@ -839,6 +846,9 @@ impl AgentLoop {
             }
             if let Some(h) = pending_repeat_hint.take() {
                 alerts.push(format!("===== 执行策略提醒 =====\n{h}"));
+            }
+            if let Some(h) = pending_watchdog_hint.take() {
+                alerts.push(format!("===== 行为监督提醒 =====\n{h}"));
             }
 
             // 当前模型：每一步重取（回合中途换了模型，下一步就按新窗口算）
@@ -1223,6 +1233,39 @@ impl AgentLoop {
                             json!({"kind": "loop-repeat-warn", "step": step, "repeatCount": repeat_streak, "limit": limit, "tools": names}),
                         );
                     }
+                }
+
+                // 行为监督（H-01）：模糊错误循环、无进展；先轻推，满额以后还不收敛就停
+                let obs: Vec<ToolObservation<'_>> = calls
+                    .iter()
+                    .zip(&outs)
+                    .map(|(c, o)| ToolObservation {
+                        name: &c.name,
+                        args: &c.args,
+                        ok: o.ok,
+                        content: &o.content,
+                        is_write: self.tools.get(&c.name).is_some_and(|t| !t.read_only_ok(&c.args)),
+                    })
+                    .collect();
+                match watchdog.observe_step(&obs) {
+                    WatchdogVerdict::Nudge { count, max, signal, hint } => {
+                        pending_watchdog_hint = Some(hint);
+                        let _ = self.append(
+                            sid,
+                            FrameType::Event,
+                            json!({"kind": "watchdog-nudge", "step": step, "signal": signal.kind.as_str(), "summary": signal.summary, "nudgeCount": count, "maxNudges": max}),
+                        );
+                    }
+                    WatchdogVerdict::Break { count, signal, reason } => {
+                        self.keep_leftover_steers(sid, io, cancel);
+                        let _ = self.append(
+                            sid,
+                            FrameType::Event,
+                            json!({"kind": "watchdog-break", "step": step, "signal": signal.kind.as_str(), "summary": signal.summary, "nudgeCount": count, "reason": reason}),
+                        );
+                        return self.finish(acc, Outcome::LoopFused { reason });
+                    }
+                    WatchdogVerdict::Quiet { .. } => {}
                 }
                 continue;
             }

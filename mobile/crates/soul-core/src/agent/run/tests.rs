@@ -177,6 +177,34 @@ async fn max_steps_and_repeat_fuse() {
     assert!(!reqs[5].tail.as_deref().unwrap().contains("执行策略提醒"), "提醒只给一次");
 }
 
+/// 行为监督（H-01）：每次换一个不存在的路径读文件，参数都不同（死循环守卫拦不住），报错高度相似 →
+/// 第 3 步轻推、隔 3 步再推一次（「最后一次」），之后还在循环就停止本回合。
+#[tokio::test]
+async fn watchdog_nudges_on_fuzzy_error_loop_then_breaks() {
+    let steps: Vec<Script> = (1..=20).map(|i| Script::tools(vec![call(&format!("c{i}"), "read_file", json!({"path": format!("notes/missing-{i:02}.md")}))])).collect();
+    let h = harness(ScriptedLlm::new(steps));
+    let r = h.lp.run(TurnInput::user(&h.sid, "把笔记一篇篇读出来"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(&r.outcome, Outcome::LoopFused { reason } if reason.contains("行为监督") && reason.contains("error_loop")), "{:?}", r.outcome);
+    assert_eq!(r.calls, 9, "第 3 步推、第 6 步再推、第 9 步停");
+    let events: Vec<Value> = frames(&h).iter().filter(|f| f.kind == "event").map(|f| Value::Object(f.fields.clone())).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["watchdog-nudge", "watchdog-nudge", "watchdog-break"]);
+    assert_eq!((events[0]["step"].as_u64(), events[0]["signal"].as_str(), events[0]["nudgeCount"].as_u64()), (Some(3), Some("error_loop"), Some(1)));
+    assert_eq!((events[1]["step"].as_u64(), events[1]["nudgeCount"].as_u64()), (Some(6), Some(2)));
+    let reqs = h.llm.requests();
+    assert!(reqs[3].tail.as_deref().unwrap().contains("===== 行为监督提醒 ====="), "轻推后的下一步包尾里有提醒");
+    assert!(!reqs[4].tail.as_deref().unwrap().contains("行为监督提醒"), "提醒只给一次");
+    assert!(reqs[6].tail.as_deref().unwrap().contains("最后一次"));
+
+    // 关掉行为监督：照样跑满（这里由步数上限收尾）
+    let steps: Vec<Script> = (1..=6).map(|i| Script::tools(vec![call(&format!("c{i}"), "read_file", json!({"path": format!("notes/missing-{i:02}.md")}))])).collect();
+    let cfg = LoopConfig { max_steps: 6, watchdog: crate::agent::watchdog::WatchdogConfig { enabled: false, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new(steps), ToolRegistry::standard(), vec![], cfg, false);
+    let r = h.lp.run(TurnInput::user(&h.sid, "读"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.outcome, Outcome::StepLimit);
+    assert!(!frames(&h).iter().any(|f| f.sub_kind().is_some_and(|k| k.starts_with("watchdog"))));
+}
+
 struct Slow {
     name: &'static str,
     write: bool,
