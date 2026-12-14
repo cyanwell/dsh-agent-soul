@@ -116,6 +116,12 @@ impl ActionCategory {
         }
     }
 
+    /// 能不能「本会话允许同类」：只有改动能。特权操作（L3，比如写 promise）是要人每次签的动作，
+    /// 账本闸门要求每次人签，所以选了也只当「允许一次」（和电脑端不同：电脑端执行类也能授权）。
+    pub fn grantable(&self) -> bool {
+        matches!(self, ActionCategory::Edit)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             ActionCategory::Read => "读取",

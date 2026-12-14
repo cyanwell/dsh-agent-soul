@@ -127,6 +127,20 @@ struct ErrorEntry {
     grams: HashSet<[char; GRAM_SIZE]>,
 }
 
+/// 一个回合的监督数字（给体征用；回合结束后由 `AgentLoop::watchdog_stats` 按会话留着最近一个回合的）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchdogStats {
+    pub enabled: bool,
+    pub nudge_count: u32,
+    pub max_nudges: u32,
+    pub no_progress_steps: u32,
+    /// 最近一次发现的异常（含冷却期里只记不推的）：`error_loop` / `no_progress`。
+    pub last_signal: Option<String>,
+    pub last_summary: Option<String>,
+    /// 这个回合是不是被行为监督停掉的。
+    pub broke: bool,
+}
+
 /// 一个回合一份。
 pub struct Watchdog {
     cfg: WatchdogConfig,
@@ -137,11 +151,36 @@ pub struct Watchdog {
     writes: u32,
     nudges: u32,
     last_nudge_step: Option<u32>,
+    last_signal: Option<Signal>,
+    broke: bool,
 }
 
 impl Watchdog {
     pub fn new(cfg: &WatchdogConfig) -> Self {
-        Self { cfg: cfg.clone(), step: 0, recent_errors: Vec::new(), seen_results: HashSet::new(), no_progress_steps: 0, writes: 0, nudges: 0, last_nudge_step: None }
+        Self {
+            cfg: cfg.clone(),
+            step: 0,
+            recent_errors: Vec::new(),
+            seen_results: HashSet::new(),
+            no_progress_steps: 0,
+            writes: 0,
+            nudges: 0,
+            last_nudge_step: None,
+            last_signal: None,
+            broke: false,
+        }
+    }
+
+    pub fn stats(&self) -> WatchdogStats {
+        WatchdogStats {
+            enabled: self.cfg.enabled,
+            nudge_count: self.nudges,
+            max_nudges: self.cfg.max_nudges.max(1),
+            no_progress_steps: self.no_progress_steps,
+            last_signal: self.last_signal.as_ref().map(|s| s.kind.as_str().to_string()),
+            last_summary: self.last_signal.as_ref().map(|s| s.summary.clone()),
+            broke: self.broke,
+        }
     }
 
     pub fn nudges(&self) -> u32 {
@@ -189,7 +228,12 @@ impl Watchdog {
         let Some(signal) = self.error_loop().or_else(|| self.no_progress()) else {
             return WatchdogVerdict::Quiet { cooling: None };
         };
-        self.escalate(signal)
+        self.last_signal = Some(signal.clone());
+        let v = self.escalate(signal);
+        if matches!(v, WatchdogVerdict::Break { .. }) {
+            self.broke = true;
+        }
+        v
     }
 
     fn error_loop(&self) -> Option<Signal> {

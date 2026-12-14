@@ -21,6 +21,10 @@ use soul_ffi::*;
 const TEXT: u8 = 0;
 const TOOLS: u8 = 1;
 const HANG: u8 = 2;
+/// 每步列一个不存在的目录：参数各不相同，报错高度相似（行为监督的「模糊错误循环」）。
+const FAILING: u8 = 3;
+/// 交替列「.」和「./」：参数不同（死循环守卫不认），结果都见过（行为监督的「无进展」）。
+const SAME_RESULT: u8 = 4;
 
 /// 一段 openai 流：先一段思考，再正文。
 fn sse_think_text(reasoning: &str, text: &str) -> Reply {
@@ -29,16 +33,22 @@ fn sse_think_text(reasoning: &str, text: &str) -> Reply {
     Reply::Sse { chunks: vec![format!("data: {think}\n\n"), format!("data: {body}\n\n"), "data: [DONE]\n\n".into()], delay: Duration::ZERO }
 }
 
-/// 一段带工具调用的 openai 流；参数每次不同，免得撞上死循环守卫。
-fn sse_tool(seq: usize) -> Reply {
-    let args = json!({"path": format!("d{seq}")}).to_string();
-    let delta = json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": format!("c{seq}"), "type": "function", "function": {"name": "list_dir", "arguments": args}}]}}]});
+/// 一段带一个工具调用的 openai 流。
+fn sse_call(seq: usize, name: &str, args: serde_json::Value) -> Reply {
+    let delta = json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": format!("c{seq}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}]});
     Reply::Sse { chunks: vec![format!("data: {delta}\n\n"), "data: [DONE]\n\n".into()], delay: Duration::ZERO }
+}
+
+/// 每步写一个新文件：参数和结果都不同、写入成功，算真有进展，死循环守卫和行为监督（H-01）都不介入，步数上限才测得到。
+fn sse_tool(seq: usize) -> Reply {
+    sse_call(seq, "write_file", json!({"path": format!("notes/n{seq}.md"), "content": format!("第 {seq} 条")}))
 }
 
 fn reply_for(mode: u8, seq: usize) -> Reply {
     match mode {
         TOOLS => sse_tool(seq),
+        FAILING => sse_call(seq, "list_dir", json!({"path": format!("missing/d{seq}")})),
+        SAME_RESULT => sse_call(seq, "list_dir", json!({"path": if seq.is_multiple_of(2) { "." } else { "./" }})),
         HANG => Reply::Hang,
         _ => sse_think_text("先想一想", "好"),
     }
@@ -185,6 +195,34 @@ fn max_steps_and_continue_turn() {
     // 整体只读（单写锁被别人占着）
     let ro = read_only_engine(w);
     assert!(matches!(ro.engine.continue_turn(ro.sid.clone(), None), Err(SoulError::ReadOnly { .. })));
+}
+
+/// 行为监督（H-01，默认开）经 FFI 的整条路：没进展时提前停，回合以 LoopFused 结束，不跑满 80 步。
+/// - 模糊错误循环：每步列一个不存在的目录（参数都不同，死循环守卫不认）→ 第 3、6 步轻推，第 9 步停；
+/// - 无进展：交替列「.」和「./」，结果都见过 → 第 10、18 步轻推，第 26 步停。
+#[test]
+fn watchdog_stops_turns_without_progress() {
+    let w = world();
+    for (mode, signal, steps, nudge_steps) in [(FAILING, "error_loop", 9u64, [3u64, 6]), (SAME_RESULT, "no_progress", 26, [10, 18])] {
+        w.mode.store(mode, Ordering::SeqCst);
+        let sid = w.engine.create_session(Some(format!("监督 {signal}"))).unwrap().session_id;
+        let before = w.mock.count();
+        let s = run_turn(&w, &sid, input("一直列目录", None));
+        assert_eq!(s.outcome, TurnOutcome::LoopFused, "{signal}：{s:?}");
+        assert_eq!(w.mock.count() - before, steps as usize, "{signal}：提前停，没跑满 80 步");
+        let raw = std::fs::read_to_string(data_root(w.dir.path()).join("sessions").join(&sid).join("frames.jsonl")).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"] == "event" && v["kind"].as_str().is_some_and(|k| k.starts_with("watchdog")))
+            .collect();
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap_or("")).collect();
+        assert_eq!(kinds, ["watchdog-nudge", "watchdog-nudge", "watchdog-break"], "{signal}");
+        assert!(events.iter().all(|e| e["signal"] == signal), "{signal}：{events:?}");
+        let at: Vec<u64> = events[..2].iter().map(|e| e["step"].as_u64().unwrap()).collect();
+        assert_eq!(at, nudge_steps, "{signal}");
+        assert_eq!(events[2]["step"].as_u64(), Some(steps), "{signal}");
+    }
 }
 
 /// 关掉 world 的引擎，让「另一个进程」占住单写锁，再以整体只读方式打开。
