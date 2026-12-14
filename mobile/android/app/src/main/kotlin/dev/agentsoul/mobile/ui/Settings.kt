@@ -417,6 +417,8 @@ fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
                 Text("想起的那条会随这一轮一起发给模型服务。", style = Soul.type.micro)
             }
         }
+        // 语音输入（H-12）：本机开关，默认关
+        Section("语音输入") { dev.agentsoul.mobile.ui.voice.VoiceSettingContent() }
         Section("既视感续接") {
             val c = cont
             if (c != null && c.armed) {
