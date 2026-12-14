@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use soul_core::agent::{self, ApprovalAsk, AskReply, AskRequest, LlmUsage, Phase, RecallNote, ToolNote, TurnIo};
 use soul_core::capability::{Level, TicketGate};
+use soul_core::permission::ActionCategory;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -292,6 +293,8 @@ impl TurnCore {
             args_preview: ask.args_preview.clone(),
             scope_hash: ask.scope_hash.clone(),
             expires_in_sec: ask.expires_in_sec,
+            session_grantable: self.origin != TurnOrigin::Autonomy && ActionCategory::of(ask.level).grantable(),
+            category: Some(ActionCategory::of(ask.level).as_str().to_string()),
         };
         *lock(&self.pending_approval) = Some(PendingApproval { req: req.clone(), tool: ask.tool.clone(), args: ask.args.clone(), level: ask.level, tx });
         self.set_state(TurnState::WaitingApproval { request_id: req.request_id.clone() });
@@ -623,6 +626,29 @@ impl TurnHandle {
             }
         };
         let _ = p.tx.send(reply);
+        Ok(())
+    }
+
+    /// 「本会话允许同类」（FFI 19 E）：这次照常签票据，之后这个会话同类动作不再问。
+    /// 只给 L2：L3 是要每次人签的动作（账本闸门 `PROMISE_HUMAN_REQUIRED`），报 `Invalid(APPROVAL_NOT_GRANTABLE)`，审批留着不动。
+    pub fn approve_for_session(&self, request_id: String) -> Result<(), SoulError> {
+        let mut slot = lock(&self.core.pending_approval);
+        let level = match slot.as_ref() {
+            Some(p) if p.req.request_id == request_id => p.level,
+            _ => return Err(SoulError::NotFound { what: format!("request_id={request_id}") }),
+        };
+        if !slot.as_ref().is_some_and(|p| p.req.session_grantable) {
+            let what = ActionCategory::of(level).label();
+            return Err(SoulError::invalid("APPROVAL_NOT_GRANTABLE", "request_id", format!("{what}要每次确认，不能本会话一直允许")));
+        }
+        let p = slot.take().expect("刚检查过");
+        drop(slot);
+        let Some(tickets) = &self.core.tickets else {
+            let _ = p.tx.send(agent::ApprovalReply::Denied);
+            return Err(SoulError::internal("这个回合没有票据闸门"));
+        };
+        let t = lock(tickets).issue(&p.tool, &p.args, p.level, None, soul_core::session::frame::now_ms());
+        let _ = p.tx.send(agent::ApprovalReply::ApprovedForSession { ticket_id: t.id });
         Ok(())
     }
 }

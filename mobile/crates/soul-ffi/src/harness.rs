@@ -585,7 +585,8 @@ fn settings_from_json(bytes: &[u8]) -> HuanqiSettings {
 
 /// 引擎打开时用：读 `config/harness.json` 合成回合配置。没有就用默认值；坏了宽松回落（只记日志，不让引擎打不开）。
 pub(crate) fn loop_config_from_disk(paths: &soul_core::paths::Paths) -> soul_core::agent::LoopConfig {
-    let base = soul_core::agent::LoopConfig::default();
+    // 新会话的默认权限档单独存在 config/permission.json（FFI 19 E），存换气设置时不会被冲掉
+    let base = soul_core::agent::LoopConfig { permission_mode: crate::permission::default_from_disk(paths), ..Default::default() };
     let Ok(bytes) = std::fs::read(settings_file(paths)) else { return base };
     apply_to(base, &settings_from_json(&bytes))
 }

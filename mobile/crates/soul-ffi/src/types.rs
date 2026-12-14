@@ -720,6 +720,12 @@ pub struct ApprovalRequest {
     pub args_preview: String,
     pub scope_hash: String,
     pub expires_in_sec: u32,
+    /// 能不能「本会话允许同类」（FFI 19 E）：交互回合里的 L2 才是 true；L3 要每次人签，不给。
+    #[uniffi(default = false)]
+    pub session_grantable: bool,
+    /// `edit` / `execute`，界面据此写「本会话允许改动」。
+    #[uniffi(default = None)]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

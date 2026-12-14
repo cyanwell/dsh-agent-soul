@@ -249,6 +249,8 @@ impl SoulEngine {
             return Err(e);
         }
         invalidate_pending(inner);
+        // 会话自己的权限档（FFI 19 E）：存在侧车里，开跑前设回内核；值没变不清同类许可
+        crate::permission::restore_session_mode(inner, sid);
         if origin != Origin::Autonomy {
             // 用户发起的回合（含续跑）就是用户在场的真实依据
             crate::p4::touch_activity(inner, sid);

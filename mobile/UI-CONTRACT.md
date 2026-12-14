@@ -1291,14 +1291,14 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 | `TurnHandle.approveForSession(requestId)` | 同步 | 抛 | 「本会话允许同类」：照常核销票据，再记许可。**建议只对 L2 开放**，L3 报 `Invalid(APPROVAL_NOT_GRANTABLE)`，见下 |
 
 - `ApprovalRequest` 加：
-  - `sessionGrantable: Boolean = false`：交互回合、档位不是 `plan`、等级是 L2 时为 true；
+  - `sessionGrantable: Boolean = false`：交互回合、等级是 L2 时为 true（`plan` 档的改动直接拒，不会弹审批）；
   - `category: String? = null`：`edit` / `execute`，界面据此写「本会话允许改动」「本会话允许特权操作」。
 - **和 dshgo 草案的差别**：
   - 「本会话允许」做成 `TurnHandle` 上的新方法，**不往 `ApprovalDecision` 里加枚举值**。Kotlin 的 `when`、Swift 的 `switch` 都按穷举写，加值会让三端已有代码编不过（同上游审计 B-dev §4.3 的结论）。
   - 全局默认档做成两个方法，不放进 `HuanqiSettings`：枚举字段写不了默认值。
 - 持久化（主会话让任务2 定）：
   - 会话档位存会话目录里的侧车 `permission.json`，写法同 `model.json`，跟着会话归档、删除；
-  - 全局默认存 `config/harness.json` 的 `permissionMode`；
+  - 全局默认单独存 `config/permission.json`（实现时从 `harness.json` 挪出来：存换气设置会整份重写 `harness.json`，放一起会被冲掉）；
   - 同类许可只在内存里，重启就没了（同电脑端）。
   - 开会话、开回合前，由 FFI 把档位设回内核。
 - **L3 不给「本会话允许」**（和电脑端不同，请主会话、dshgo 确认）：手机的 L3 主要是写 promise 这类「人签」动作，账本闸门要求每次人签（`PROMISE_HUMAN_REQUIRED`）。一次授权放行整个会话的 L3，会绕开这条红线。电脑端的 execute 类（shell 等）手机本来就没有。
