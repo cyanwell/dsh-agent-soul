@@ -566,6 +566,16 @@ impl SoulEngine {
         let hub = self.inner.remote.live()?;
         self.inner.run_cancellable(move |_| async move { hub.set_config(&session_id, &config_id, value).await }).await
     }
+
+    /// 切电脑端会话的权限模式（§1.19 D），返回切完以后的整份配置。
+    /// 不在 `RemoteConfig.modes` 里报 Invalid(ACP_INVALID)；`auto` 报 Gate(REMOTE_MODE_DESKTOP_ONLY)；
+    /// 往宽了切（plan < default < accept-edits，认不出的一律当往宽了切）没带 `confirmWiden` 报 Gate(REMOTE_MODE_CONFIRM_REQUIRED)。
+    #[uniffi::method(default(confirm_widen = false))]
+    pub async fn remote_set_mode(&self, session_id: String, mode_id: String, confirm_widen: bool) -> Result<RemoteConfig, SoulError> {
+        self.inner.alive()?;
+        let hub = self.inner.remote.live()?;
+        self.inner.run_cancellable(move |_| async move { hub.set_mode(&session_id, &mode_id, confirm_widen).await }).await
+    }
 }
 
 /// 测试入口（不导出给 App）：用给定的传输连接，跳过地址、鉴权和凭证；调短切后台的等待和重连退避。
