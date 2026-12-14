@@ -61,7 +61,7 @@ async fn limits_and_key_source() {
 
     // 最多 500 个：按返回的顺序取前 500 个（服务器倒序给 m599…m000，取到 m100 为止），再排序
     let out = probe_models(&http, &resolver, &req(&base("/many"), Some("sk-explicit-test-1234"), None), &mut no_saved(), &cancel).await.unwrap();
-    let ProbeOutcome::Ok { models, endpoint } = out else { panic!("{out:?}") };
+    let ProbeOutcome::Ok { models, endpoint, .. } = out else { panic!("{out:?}") };
     assert_eq!((models.len(), models[0].as_str(), models[499].as_str(), endpoint), (500, "m100", "m599", base("/many/models")));
     assert!(models.windows(2).all(|w| w[0] < w[1]), "排好序");
     // 超过 2MB
@@ -169,10 +169,17 @@ async fn lan_allowed_metadata_blocked() {
     let e = validate_probe_base_url("http://evil.example/v1", &resolver).await.unwrap_err();
     assert!(e.message.contains("受限地址"), "{}", e.message);
 
-    let srv = start(|_, _| json_reply(200, json!({"data": [{"id": "qwen3:14b"}]}))).await;
-    // 域名解析到本机：放行，探测成功
+    let srv = start(|_, _| json_reply(200, json!({"data": [{"id": "qwen3:14b", "context_length": 40960}]}))).await;
+    // 域名解析到本机：放行，探测成功（FFI 19：上游给了 context_length 就一并带回）
     let out = probe_models(&http, &resolver, &req(&format!("http://lan.example:{}/v1", srv.port), None, None), &mut no_saved(), &cancel).await.unwrap();
-    assert_eq!(out, ProbeOutcome::Ok { models: vec!["qwen3:14b".into()], endpoint: format!("http://lan.example:{}/v1/models", srv.port) });
+    assert_eq!(
+        out,
+        ProbeOutcome::Ok {
+            models: vec!["qwen3:14b".into()],
+            windows: std::collections::BTreeMap::from([("qwen3:14b".to_string(), 40_960)]),
+            endpoint: format!("http://lan.example:{}/v1/models", srv.port)
+        }
+    );
     // DNS 重绑定：校验时解析到本机，连接时解析到元数据地址 → 连接时被拦
     let out = probe_models(&http, &resolver, &req(&format!("http://rebind.example:{}/v1", srv.port), None, None), &mut no_saved(), &cancel).await.unwrap();
     assert!(matches!(&out, ProbeOutcome::Failed { error, .. } if error.contains("受限地址")), "{out:?}");

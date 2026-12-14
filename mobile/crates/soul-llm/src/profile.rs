@@ -198,6 +198,8 @@ pub struct ProviderConfig {
     pub temperature: Option<f64>,
     /// 鉴权写法（见 [`AuthStyle::parse`]）；None 或 `auto` 按协议默认。
     pub auth_style: Option<String>,
+    /// 供应商级默认窗口（FFI 19 §1.19 F）：这个供应商的模型没有更具体的覆写时用它，来源记 User。
+    pub context_window: Option<u64>,
 }
 
 /// 单次调用最终生效的档案。

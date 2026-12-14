@@ -180,9 +180,24 @@ fn client_settings(s: &LlmSettings) -> ClientSettings {
                 // FFI 17：温度和鉴权写法原样透传，不合法的由 soul-llm 宽松回落到默认值
                 temperature: p.temperature,
                 auth_style: p.auth_style.clone(),
+                // FFI 19 §1.19 F：供应商级默认窗口
+                context_window: p.context_window,
             })
             .collect(),
         stream: true,
+        // FFI 19 §1.19 F：只写模型名的覆写（不合法的忽略，同 model_overrides）、探测记下的上游窗口
+        global_model_overrides: s
+            .global_model_overrides
+            .iter()
+            .filter_map(|(m, spec)| match validate_override(&override_from_spec(spec)) {
+                Ok(ov) => Some((m.clone(), ov)),
+                Err(e) => {
+                    log::warn!("{m} 的全局模型覆写不合法，忽略：{} {}", e.field, e.message);
+                    None
+                }
+            })
+            .collect(),
+        upstream_windows: s.upstream_windows.clone(),
         model_overrides: s
             .model_overrides
             .iter()
@@ -448,9 +463,11 @@ impl Llm {
             api_key_ref,
             enabled: true,
             custom: true,
-            created_at: prev.map(|p| p.created_at).filter(|t| *t > 0).unwrap_or_else(now_ms),
+            created_at: prev.as_ref().map(|p| p.created_at).filter(|t| *t > 0).unwrap_or_else(now_ms),
             temperature,
             auth_style,
+            // FFI 19 §1.19 F：ProviderInput.contextWindow 接上之前，保留原来存的值
+            context_window: prev.and_then(|p| p.context_window),
         };
         s.providers.insert(clean.id.clone(), spec);
         self.commit(&s)?;
@@ -597,7 +614,7 @@ impl Llm {
         };
         let out = probe_models(&self.probe_http, &self.probe_resolver, &req, &mut saved, cancel).await?;
         Ok(match out {
-            ProbeOutcome::Ok { models, endpoint } => ProbeResult { ok: true, models, endpoint, error: None, detail: None, hint: None },
+            ProbeOutcome::Ok { models, endpoint, .. } => ProbeResult { ok: true, models, endpoint, error: None, detail: None, hint: None },
             ProbeOutcome::Failed { error, detail, endpoint, hint } => ProbeResult { ok: false, models: vec![], endpoint, error: Some(error), detail, hint },
         })
     }
