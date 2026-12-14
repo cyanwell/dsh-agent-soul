@@ -174,6 +174,23 @@ class UiFlowTest {
             e.saveProvider(ProviderInput("mock-ui", "本机模拟", "openai", "http://127.0.0.1:${llm.port}/v1", "m", null, null))
             e.selectModel(ModelSelection("mock-ui", "m", null))
         }
+        clearRemoteResidue()
+    }
+
+    /**
+     * 隔离：UiRemoteSoulTest 中途挂掉时，可能留下回环的远程地址（ws://127.0.0.1:…）和远程模式。
+     * 对话页顶部的「本机 / 远程」切换条会因此出现，占掉高度，把 k 的工具组挤出可见范围。
+     * 这里只清这种测试残留：真实地址（非回环）一律不动；配对和凭证也不动（remoteForget 只清地址、pin、auth）。
+     */
+    private fun clearRemoteResidue() {
+        val prefs = dev.agentsoul.mobile.ui.remote.RemoteSoulStore.get(app).prefs
+        val url = prefs.endpoint?.url ?: return
+        if (!url.startsWith("ws://127.0.0.1:")) return
+        prefs.endpoint = null
+        prefs.lastSessionId = null
+        prefs.setRemoteMode(false)
+        try { runBlocking { app.engineHolder.engine().remoteForget() } } catch (ignored: Throwable) { }
+        rule.waitForIdle()
     }
 
     @After
