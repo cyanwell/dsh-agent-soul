@@ -155,15 +155,18 @@ pub fn assemble(inp: SlotInputs) -> Assembled {
     }
     // 第 2 顺位：最老的整轮历史
     if total > budget && kept_history.len() > 1 {
-        let lead = kept_history.iter().take_while(|m| m["role"] == "system").count();
-        let leading: Vec<Value> = kept_history[..lead].to_vec();
-        let mut turns = group_into_turns(&kept_history[lead..]);
+        // 开头的检查点不裁：老格式是开头的 system，新格式（电脑端 v3.3.0）是开头 user 里带标签的那一段
+        let (checkpoint, body) = super::context::split_leading_checkpoint(&kept_history);
+        let lead = body.iter().take_while(|m| m["role"] == "system").count();
+        let leading: Vec<Value> = body[..lead].to_vec();
+        let mut turns = group_into_turns(&body[lead..]);
         let min_turns = inp.min_history_turns.max(1);
         while total > budget && turns.len() > min_turns {
             let dropped = turns.remove(0);
             dropped_history_messages += dropped.len();
             dropped_turns += 1;
-            kept_history = leading.iter().cloned().chain(turns.iter().flatten().cloned()).collect();
+            let rest: Vec<Value> = leading.iter().cloned().chain(turns.iter().flatten().cloned()).collect();
+            kept_history = super::context::with_leading_checkpoint(checkpoint.as_deref(), rest);
             (msgs, tail) = build(&items, &kept_state, &kept_history);
             total = measure(&msgs, &tail);
         }
@@ -222,6 +225,23 @@ mod tests {
         assert!(a.messages.len() >= 3, "至少保留一整轮");
         assert_eq!(a.messages[0]["role"], "system");
         assert_eq!(a.messages[1]["role"], "user", "整轮裁剪后从 user 开始");
+    }
+
+    /// 开头的检查点（user + 标签）裁整轮时不裁：留在最前面，并进剩下的第一条 user。
+    #[test]
+    fn leading_checkpoint_survives_turn_trimming() {
+        let mut h = history(12, 600);
+        let block = crate::agent::context::wrap_checkpoint_context("会话检查点：之前聊过的要点");
+        let first = h[0]["content"].as_str().unwrap().to_string();
+        h[0]["content"] = Value::String(format!("{block}\n\n{first}"));
+        let a = assemble(SlotInputs { persona: "我是谁".into(), history: h, max_tokens: 3_000, ..Default::default() });
+        assert!(a.dropped_turns > 0);
+        assert_eq!(a.messages[0]["role"], "system");
+        assert_eq!(a.messages[1]["role"], "user");
+        let t = a.messages[1]["content"].as_str().unwrap();
+        assert!(t.starts_with(&block), "检查点还在最前面：{}", t.chars().take(40).collect::<String>());
+        assert!(!t.contains("问0"), "第一轮的用户正文跟着那一轮被裁掉了");
+        assert_eq!(a.messages.iter().filter(|m| m["role"] == "user").count() * 2, a.messages.len() - 1, "没有连续 user");
     }
 
     #[test]
