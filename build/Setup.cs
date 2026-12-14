@@ -162,7 +162,8 @@ static class Program
         bool silent = HasFlag(args, "/S") || HasFlag(args, "/silent")
             || HasFlag(args, "/VERYSILENT") || HasFlag(args, "/verysilent")
             || HasFlag(args, "/SUPPRESSMSGBOXES");
-        bool restartAfter = HasFlag(args, "/RESTART") || HasFlag(args, "--restart");
+        bool restartAfter = HasFlag(args, "/RESTART") || HasFlag(args, "--restart")
+            || HasFlag(args, "/RESTARTAPPLICATIONS");
         string dirArg = ArgValue(args, "/D=");
         if (dirArg == null || dirArg.Length == 0) dirArg = ArgValue(args, "/DIR=");
         bool dirExplicit = dirArg != null && dirArg.Length > 0;
