@@ -1099,7 +1099,7 @@ export struct RemoteChatView {
       .width('100%')
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
       .backgroundColor(mixColor(this.p.surface1, this.p.err, this.p.isLight ? 0.1 : 0.15))
-      .id('remote_turn_end')
+      .id('remote_turn_error')
     } else if (this.stopReasonText(end.stopReason).length > 0) {
       Row({ space: 8 }) {
         Text(this.stopReasonText(end.stopReason))
