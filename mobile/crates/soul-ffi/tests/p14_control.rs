@@ -222,7 +222,16 @@ fn watchdog_stops_turns_without_progress() {
         let at: Vec<u64> = events[..2].iter().map(|e| e["step"].as_u64().unwrap()).collect();
         assert_eq!(at, nudge_steps, "{signal}");
         assert_eq!(events[2]["step"].as_u64(), Some(steps), "{signal}");
+        // FFI 19：体征里看得到这一回合的监督数字
+        let wd = w.engine.context_stats(sid.clone()).watchdog.expect("体征里有监督");
+        assert_eq!((wd.nudge_count, wd.max_nudges, wd.last_signal.as_deref()), (2, 2, Some(signal)), "{wd:?}");
     }
+    // 设置里关掉监督：内核照办，设置读回来也是关
+    let mut hs = w.engine.huanqi_settings();
+    assert!(hs.watchdog_enabled, "默认开");
+    hs.watchdog_enabled = false;
+    w.engine.set_huanqi_settings(hs).unwrap();
+    assert!(!w.engine.huanqi_settings().watchdog_enabled);
 }
 
 /// 关掉 world 的引擎，让「另一个进程」占住单写锁，再以整体只读方式打开。

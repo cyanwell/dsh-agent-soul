@@ -416,6 +416,9 @@ pub struct HuanqiSettings {
     /// 同一条放过以后几轮内不再放（4；0..=50）。
     #[uniffi(default = 4)]
     pub recall_cooldown_turns: u32,
+    /// 行为监督（true；FFI 19，H-01）。阈值保持内核默认，不开放。
+    #[uniffi(default = true)]
+    pub watchdog_enabled: bool,
 }
 
 impl Default for HuanqiSettings {
@@ -449,6 +452,7 @@ fn from_loop(c: &soul_core::agent::LoopConfig) -> HuanqiSettings {
         recall_min_score: c.recall.min_score,
         recall_dwell_turns: c.recall.dwell_turns,
         recall_cooldown_turns: c.recall.cooldown_turns,
+        watchdog_enabled: c.watchdog.enabled,
     }
 }
 
@@ -475,6 +479,7 @@ fn apply_to(mut c: soul_core::agent::LoopConfig, s: &HuanqiSettings) -> soul_cor
         dwell_turns: s.recall_dwell_turns,
         cooldown_turns: s.recall_cooldown_turns,
     };
+    c.watchdog.enabled = s.watchdog_enabled;
     c
 }
 

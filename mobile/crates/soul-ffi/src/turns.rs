@@ -422,8 +422,17 @@ impl SoulEngine {
 
     /// 上下文统计：没采样到的字段一律 `None`。
     pub fn context_stats(&self, session_id: String) -> ContextStats {
+        // 行为监督：最近一个回合的数字（dshgo 的 AgentLoop::watchdog_stats，回合结束后还留着）
+        let watchdog = self.inner.agent.watchdog_stats(&session_id).map(|w| WatchdogVitals {
+            enabled: w.enabled,
+            nudge_count: w.nudge_count,
+            max_nudges: w.max_nudges,
+            no_progress_steps: w.no_progress_steps,
+            last_signal: w.last_signal,
+            last_summary: w.last_summary,
+        });
         match lock(&self.inner.samples).get(&session_id) {
-            None => ContextStats::default(),
+            None => ContextStats { watchdog, ..ContextStats::default() },
             Some(s) => ContextStats {
                 body_tokens: Some(s.body_tokens),
                 tail_tokens: Some(s.tail_tokens),
@@ -438,6 +447,10 @@ impl SoulEngine {
                 cache_read_tokens: s.cache_read_tokens,
                 cache_write_tokens: s.cache_write_tokens,
                 break_reason: s.break_reason.clone(),
+                prefix_cache_boundary: s.prefix_cache_boundary,
+                step_masked_results: s.step_masked_results,
+                step_mask_saved_tokens: s.step_mask_saved_tokens,
+                watchdog,
             },
         }
     }

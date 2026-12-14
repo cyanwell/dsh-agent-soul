@@ -784,11 +784,25 @@ fn current_turn_waves(frames: &[Frame], anchor: u64) -> (HashMap<usize, usize>, 
 /// `anchor_seq` 是本回合开头那条 user 帧；seq 比它小的工具帧属于过往回合。`enabled = false` 或没有锚点时
 /// 只做超巨型截断（同关掉 turn-fold 的电脑端 sticky 模式）。本回合内过了压力线做步级遮蔽（见上）。返回新帧，输入不动。
 pub fn project_turn_fold(frames: &[Frame], session_id: &str, anchor_seq: Option<u64>, enabled: bool) -> Vec<Frame> {
+    project_turn_fold_stats(frames, session_id, anchor_seq, enabled).0
+}
+
+/// 步级遮蔽的统计（这一次投影的），给上下文统计用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepMaskStats {
+    pub masked: u32,
+    /// 省下的 token（UTF-16 长度 / 2.2，同电脑端 `savedTokens`）。
+    pub saved_tokens: u64,
+}
+
+/// 同 [`project_turn_fold`]，外加步级遮蔽的统计。
+pub fn project_turn_fold_stats(frames: &[Frame], session_id: &str, anchor_seq: Option<u64>, enabled: bool) -> (Vec<Frame>, StepMaskStats) {
     let sid = session_id.trim();
     let anchor = match anchor_seq {
         Some(a) if enabled && !sid.is_empty() => a,
-        _ => return frames.iter().map(|f| cap_giant_tool_result(f, session_id)).collect(),
+        _ => return (frames.iter().map(|f| cap_giant_tool_result(f, session_id)).collect(), StepMaskStats::default()),
     };
+    let mut stats = StepMaskStats::default();
     let past = |f: &Frame| f.seq < anchor;
 
     // 第一遍：调用入参配对 + 每个 supersedeKey 在过往回合里最新的一次
@@ -815,7 +829,7 @@ pub fn project_turn_fold(frames: &[Frame], session_id: &str, anchor_seq: Option<
     let cutoff = if pressure > STEP_MASK_PRESSURE_CHARS { step_mask_batch_cutoff(total_waves, STEP_MASK_KEEP_STEPS, STEP_MASK_BATCH_STRIDE) } else { 0 };
 
     let empty = Value::Object(Map::new());
-    frames
+    let out: Vec<Frame> = frames
         .iter()
         .enumerate()
         .map(|(idx, f)| {
@@ -842,6 +856,8 @@ pub fn project_turn_fold(frames: &[Frame], session_id: &str, anchor_seq: Option<
                     if utf16_len(&pointer) * 100 >= utf16_len(&raw) * 65 {
                         return cap_giant_tool_result(f, session_id);
                     }
+                    stats.masked += 1;
+                    stats.saved_tokens += (utf16_len(&raw).saturating_sub(utf16_len(&pointer)) as f64 / 2.2).ceil() as u64;
                     let mut g = f.clone();
                     g.fields.insert("content".into(), Value::String(pointer));
                     g
@@ -886,7 +902,8 @@ pub fn project_turn_fold(frames: &[Frame], session_id: &str, anchor_seq: Option<
                 _ => cap_giant_tool_result(f, session_id),
             }
         })
-        .collect()
+        .collect();
+    (out, stats)
 }
 
 #[cfg(test)]
@@ -985,7 +1002,9 @@ mod tests {
         }
         let total: usize = frames.iter().filter(|f| f.kind == "tool_result").map(|f| utf16_len(content(f))).sum();
         assert!(total > STEP_MASK_PRESSURE_CHARS, "造的数据要过压力线：{total}");
-        let out = project_turn_fold(&frames, SID, Some(1), true);
+        let (out, stats) = project_turn_fold_stats(&frames, SID, Some(1), true);
+        assert_eq!(stats.masked, 3, "第 0、3、4 步");
+        assert!(stats.saved_tokens > 10_000, "{stats:?}");
         let res: Vec<String> = out.iter().filter(|f| f.kind == "tool_result").map(|f| content(f).to_string()).collect();
         // 8 步、保留 3 步、步幅 3：截止线 5，第 0..4 步可以遮
         assert!(res[0].starts_with(&format!("[TOOL_REF v4log:{SID}#seq=3 | grep | ok |")), "{}", res[0].chars().take(60).collect::<String>());

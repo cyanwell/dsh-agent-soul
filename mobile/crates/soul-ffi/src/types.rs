@@ -351,6 +351,29 @@ pub struct ContextStats {
     /// `index-changed`、`window-slide`、`trimmed`、`turn-fold`。没断开、第一次请求或判断不了都是 `None`。
     #[uniffi(default = None)]
     pub break_reason: Option<String>,
+    /// 前缀缓存锁死到第几条消息（FFI 19）：开头的 system 加检查点块。
+    #[uniffi(default = None)]
+    pub prefix_cache_boundary: Option<u32>,
+    /// 最近一次请求里步级遮蔽的工具结果条数、省下的 token（FFI 19，K-02）。
+    #[uniffi(default = 0)]
+    pub step_masked_results: u32,
+    #[uniffi(default = 0)]
+    pub step_mask_saved_tokens: u64,
+    /// 行为监督（FFI 19，H-01）：最近一个回合的。
+    #[uniffi(default = None)]
+    pub watchdog: Option<WatchdogVitals>,
+}
+
+/// 行为监督的体征（FFI 19 §1.19 C）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct WatchdogVitals {
+    pub enabled: bool,
+    pub nudge_count: u32,
+    pub max_nudges: u32,
+    pub no_progress_steps: u32,
+    /// `error_loop` / `no_progress`。
+    pub last_signal: Option<String>,
+    pub last_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

@@ -182,6 +182,10 @@ fn mock_llm_turn_offline() {
     let stats = w.engine.context_stats(w.sid.clone());
     assert!(stats.body_tokens.is_some() && stats.tail_tokens.is_some());
     assert_eq!(stats.prefix_ratio, None, "第一次请求没有前缀可比");
+    // FFI 19：前缀锁死区只有开头的 system（还没有检查点）；没过压力线，没有步级遮蔽；监督开着、这一回合没出事
+    assert_eq!((stats.prefix_cache_boundary, stats.step_masked_results, stats.step_mask_saved_tokens), (Some(1), 0, 0));
+    let wd = stats.watchdog.expect("跑过回合就有监督的数字");
+    assert!(wd.enabled && wd.nudge_count == 0 && wd.last_signal.is_none(), "{wd:?}");
     assert_eq!(w.engine.context_stats("s_ffffffffffffffff".into()), ContextStats::default(), "没采样的会话全是 None");
     let st = w.engine.status();
     assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
@@ -373,6 +377,7 @@ fn turn_end_indexes_the_session() {
         kinds: vec![],
         limit: 10,
         fresh: false,
+        explain: false,
     };
     // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
     let deadline = Instant::now() + Duration::from_secs(5);

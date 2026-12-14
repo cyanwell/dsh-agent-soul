@@ -40,7 +40,7 @@ use super::context::{
     Fingerprint, canonical_json, drop_orphan_tool_results, estimate_tokens, frames_to_dialog_with, prefix_break_at, prefix_fingerprint, prefix_match,
     select_active_window, sha256_hex,
 };
-use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold};
+use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold_stats};
 use super::guard::{GuardVerdict, ProcessGuard};
 use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
 use super::recall::{self, Recaller};
@@ -291,6 +291,25 @@ pub struct ContextSample {
     /// `window-slide`（长会话尾读的起点往后挪了）、`trimmed`（预算裁掉的老轮数变了）、`turn-fold`（新回合把上一回合的工具结果折叠了）。
     /// 没断开、第一次请求、判断不了都是 `None`。
     pub break_reason: Option<String>,
+    /// 前缀缓存锁死到第几条消息（FFI 19）：开头的 system，加上历史开头的检查点块（K-01 以后是 user 消息）。
+    pub prefix_cache_boundary: Option<u32>,
+    /// 这一次请求里步级遮蔽了几条工具结果、省了多少 token（K-02，FFI 19）。
+    pub step_masked_results: u32,
+    pub step_mask_saved_tokens: u64,
+}
+
+/// 前缀缓存锁死区有几条消息：开头的 system，加上紧跟的检查点（老格式的 system，或 K-01 以后以标签开头的 user）。
+fn prefix_cache_boundary(messages: &[Value]) -> u32 {
+    let mut n = messages.iter().take_while(|m| m["role"] == "system").count();
+    if let Some(m) = messages.get(n)
+        && m["role"] == "user"
+    {
+        let text = m["content"].as_str().or_else(|| m["content"][0]["text"].as_str()).unwrap_or("");
+        if text.starts_with(super::context::CHECKPOINT_CONTEXT_TAG) {
+            n += 1;
+        }
+    }
+    n as u32
 }
 
 /// 某个会话上一次请求的前缀记录（只在内存里）：指纹，加上判断前缀为什么断开要用的几样。
@@ -948,7 +967,7 @@ impl AgentLoop {
             // 一步之内最多两次重来：水位到了先压缩再装配；服务商回「上下文超长」时压缩后只重发一次
             let (reply, partial_reasoning, raw_estimate) = 'attempt: loop {
                 // turn-fold：过往回合的工具结果折成「摘要 + 门牌」，当前回合原文（超巨型照样截断）；纯内存投影
-                let window: Vec<Frame> = project_turn_fold(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
+                let (window, mask_stats) = project_turn_fold_stats(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
                 let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
                 let assembled = assemble(SlotInputs {
                     persona: prompt.persona.clone(),
@@ -1047,6 +1066,9 @@ impl AgentLoop {
                     cache_read_tokens: None,
                     cache_write_tokens: None,
                     break_reason,
+                    prefix_cache_boundary: Some(prefix_cache_boundary(&assembled.messages)),
+                    step_masked_results: mask_stats.masked,
+                    step_mask_saved_tokens: mask_stats.saved_tokens,
                 });
 
                 if cancel.is_cancelled() {
