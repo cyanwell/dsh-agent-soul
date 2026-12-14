@@ -679,6 +679,8 @@ pub struct SearchOpts<'a> {
     /// 也扫每个活动会话游标之后、还没进索引的帧，以及账本游标之后的行（只读，不写索引）。
     /// 刚说过的话、刚写的账本也能搜到。
     pub fresh: bool,
+    /// 「现在」（毫秒），解析「昨天」「上周」这类时间用；`None` 取当前时刻（测试里固定它）。
+    pub now_ms: Option<i64>,
 }
 
 /// `fresh` 时每个会话、以及账本，最多扫多少条游标之后的帧 / 行（取最新的）。
@@ -714,11 +716,25 @@ pub fn search(paths: &Paths, query: &str, limit: usize) -> io::Result<Vec<Hit>> 
 /// 带选项的检索：按面、会话、类型、时间过滤，Any / All 两种模式，可选扫没进索引的尾帧。
 /// 排序同 [`search`]：分数降序、时间升序、门牌升序。
 pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<Vec<Hit>> {
+    // 时间意图（电脑端 v4.2 echo-temporal，K-12）：时间片段不参与词面打分，命中落在时间窗里的有界加分
+    let now = opts.now_ms.unwrap_or_else(|| crate::session::frame::now_ms() as i64);
+    let spec = super::temporal::extract(query, now, super::temporal::local_offset_ms());
+    // 词面分取两种算法里高的：原文（「今天下雨」本身就是正文时照样整串命中），和去掉时间片段以后的
     let terms = tokenize(query);
     if terms.is_empty() {
         return Ok(vec![]);
     }
     let needle = query.to_lowercase();
+    let stripped = (spec.has_temporal && !spec.phrases.is_empty()).then(|| super::temporal::strip_phrases(query, &spec)).filter(|s| s != query);
+    let alt = stripped.map(|s| (s.to_lowercase(), tokenize(&s))).filter(|(_, t)| !t.is_empty());
+    let score_of = |u: &Unit, mode: SearchMode| -> Option<f64> {
+        let a = score_unit(u, &needle, &terms, mode);
+        let b = alt.as_ref().and_then(|(n, t)| score_unit(u, n, t, mode));
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        }
+    };
     let meta = load_meta(paths);
     let only_source = opts.session.map(|s| format!("session-{s}"));
     let surface_on = |s: Surface| only_source.is_none() && (opts.surfaces.is_empty() || opts.surfaces.contains(&s));
@@ -742,7 +758,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+                if let Some(score) = score_of(&u, opts.mode) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -772,7 +788,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+                if let Some(score) = score_of(&u, opts.mode) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -795,9 +811,14 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
             if !unit_wanted(&u, opts) {
                 continue;
             }
-            if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+            if let Some(score) = score_of(&u, opts.mode) {
                 hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: LEDGER_SOURCE.into() });
             }
+        }
+    }
+    if spec.has_temporal {
+        for h in &mut hits {
+            h.score += super::temporal::boost(h.t as i64, &spec);
         }
     }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.t.cmp(&b.t)).then(a.ptr.cmp(&b.ptr)));
@@ -961,7 +982,9 @@ mod tests {
             let back = resolve(&w.paths, &w.sessions, &w.ledger, &h.ptr).unwrap_or_else(|| panic!("{} 回取不到", h.ptr));
             assert!(back.contains("传输") || back.contains("拆分"), "{}：{back}", h.ptr);
         }
-        assert!(search(&w.paths, "今天下雨", 5).unwrap()[0].score == 1.0, "整串命中记 1 分");
+        assert!(search(&w.paths, "说点别的", 5).unwrap()[0].score == 1.0, "整串命中记 1 分");
+        // 带时间字眼的整串命中：词面照样是整串的 1 分，再加上落在「今天」窗口里的 0.12
+        assert!((search(&w.paths, "今天下雨", 5).unwrap()[0].score - 1.12).abs() < 1e-9, "整串命中 + 时间窗加分");
     }
 
     /// 删除会话以后，它的正文在索引里一个字都不留：检索搜不到，来源从 meta 摘掉，分片目录删掉。
@@ -1042,6 +1065,24 @@ mod tests {
         let inc = fs::read(index_root(&w.paths).join(META_FILE)).unwrap();
         rebuild_all(&w.paths, &w.sessions).unwrap();
         assert_eq!(inc, fs::read(index_root(&w.paths).join(META_FILE)).unwrap());
+    }
+
+    #[test]
+    fn temporal_queries_boost_hits_in_window() {
+        let w = w();
+        let a = w.sessions.create(None).unwrap().id;
+        say(&w, &a, FrameType::User, "传输层拆分按两步走");
+        update(&w.paths, &w.sessions).unwrap();
+        let score = |q: &str| search_opts(&w.paths, q, &SearchOpts { limit: 5, ..Default::default() }).unwrap().first().map(|h| h.score);
+        let plain = score("传输层拆分").expect("词面能搜到");
+        // 「今天」不参与词面打分，刚说的这条落在今天的窗口里，加 0.12
+        let today = score("今天 传输层拆分").expect("带时间也能搜到");
+        assert!((today - plain - 0.12).abs() < 1e-9, "today {today} vs plain {plain}");
+        // 「去年」不在窗口里：不加分，也不因为多了时间字眼丢分
+        assert_eq!(score("去年 传输层拆分"), Some(plain));
+        // 固定「现在」到很久以后：今天说的那条就不在「昨天」里了
+        let later = search_opts(&w.paths, "昨天 传输层拆分", &SearchOpts { limit: 5, now_ms: Some(i64::MAX / 4), ..Default::default() }).unwrap();
+        assert_eq!(later.first().map(|h| h.score), Some(plain));
     }
 
     #[test]

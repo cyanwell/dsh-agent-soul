@@ -4,3 +4,4 @@
 pub mod ngram;
 pub mod open;
 pub mod self_asm;
+pub mod temporal;
