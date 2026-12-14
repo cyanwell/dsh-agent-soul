@@ -390,6 +390,7 @@ static class Program
         string runtimeDir = Path.Combine(targetDir, "runtime");
         string[] names = new string[] { "AgentSoul", "AgentSoulNative", "agent-soul-kernel", "always-on-engine", "node" };
         List<Process> targets = new List<Process>();
+        HashSet<int> targetPids = new HashSet<int>();
 
         for (int n = 0; n < names.Length; n++)
         {
@@ -409,7 +410,7 @@ static class Program
                 else
                     match = IsPathUnder(exePath, targetDir);
 
-                if (match) targets.Add(p);
+                if (match && targetPids.Add(p.Id)) targets.Add(p);
             }
         }
 
@@ -458,6 +459,18 @@ static class Program
             finally { try { p.Dispose(); } catch { } }
         }
 
+        // Kill 只代表请求已发出。确认所有目标句柄已退出后再覆盖版本文件。
+        Stopwatch verify = Stopwatch.StartNew();
+        while (verify.ElapsedMilliseconds < 5000)
+        {
+            bool anyAlive = false;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                try { if (!targets[i].HasExited) { anyAlive = true; break; } } catch { }
+            }
+            if (!anyAlive) break;
+            Thread.Sleep(100);
+        }
         if (stopped > 0) Thread.Sleep(400);   // 等待 Windows 释放 exe / dll 文件句柄
         return stopped;
     }
