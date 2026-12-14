@@ -89,6 +89,9 @@ pub struct ApprovalAsk {
 pub enum ApprovalReply {
     /// 用户批准，界面那边已签好票据。
     Approved { ticket_id: String },
+    /// 用户选了「本会话允许同类」（H-02）：这次照常核销票据；之后这个会话同一类（改动 / 特权操作）不再问，
+    /// 只在内存里，换档或重开引擎就没了。
+    ApprovedForSession { ticket_id: String },
     Denied,
 }
 

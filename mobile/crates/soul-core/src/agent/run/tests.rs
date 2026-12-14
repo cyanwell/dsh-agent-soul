@@ -27,6 +27,8 @@ pub(crate) struct TestIo {
     pub steers: Arc<StdMutex<Vec<String>>>,
     /// 收到的主动想起事件。
     pub recalls: StdMutex<Vec<RecallNote>>,
+    /// 批准时选「本会话允许同类」（H-02）。
+    pub for_session: bool,
 }
 
 impl TestIo {
@@ -42,6 +44,7 @@ impl TestIo {
             answers: Default::default(),
             steers: Default::default(),
             recalls: Default::default(),
+            for_session: false,
         }
     }
 }
@@ -67,7 +70,7 @@ impl TurnIo for TestIo {
         self.approvals.lock().unwrap().push(req.clone());
         let reply = if self.approve {
             let t = self.tickets.lock().unwrap().issue(&req.tool, &req.args, req.level, None, now_ms());
-            ApprovalReply::Approved { ticket_id: t.id }
+            if self.for_session { ApprovalReply::ApprovedForSession { ticket_id: t.id } } else { ApprovalReply::Approved { ticket_id: t.id } }
         } else {
             ApprovalReply::Denied
         };
@@ -451,6 +454,77 @@ async fn promise_needs_approval_ticket() {
     assert!(io3.approvals.lock().unwrap().is_empty());
     let res = frames(&h).into_iter().find(|f| f.kind == "tool_result").unwrap();
     assert!(res.str_field("content").unwrap().contains("CAPABILITY_APPROVAL_REQUIRED"));
+}
+
+/// 4 档会话权限（H-02）：default 问改动、本会话允许同类以后不再问；plan 直接拒；auto 特权操作也不问；
+/// 默认档保持以前的行为（accept-edits）；换档清空同类许可；自主回合不受档位影响。
+#[tokio::test]
+async fn session_permission_modes() {
+    let two_writes = || {
+        ScriptedLlm::new([
+            Script::tools(vec![call("w1", "write_file", json!({"path": "a.md", "content": "1"}))]),
+            Script::tools(vec![call("w2", "write_file", json!({"path": "b.md", "content": "2"}))]),
+            Script::text("写好了"),
+        ])
+    };
+    let results = |h: &H| -> Vec<String> { frames(h).into_iter().filter(|f| f.kind == "tool_result").map(|f| f.str_field("content").unwrap().to_string()).collect() };
+
+    // 默认档（没单独设）：以前的行为，改动不问
+    let h = harness(two_writes());
+    assert_eq!(h.lp.permission_mode(&h.sid), PermissionMode::AcceptEdits);
+    let io0 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io0, &CancellationToken::new()).await;
+    assert!(io0.approvals.lock().unwrap().is_empty());
+
+    // default：两次改动各问一次
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let io1 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io1, &CancellationToken::new()).await;
+    assert_eq!(io1.approvals.lock().unwrap().len(), 2);
+    assert!(results(&h).iter().all(|c| !c.contains("失败")), "{:?}", results(&h));
+
+    // default + 本会话允许同类：只问第一次，落 permission-grant 事件
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let mut io2 = io(&h);
+    io2.for_session = true;
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io2, &CancellationToken::new()).await;
+    assert_eq!(io2.approvals.lock().unwrap().len(), 1);
+    assert_eq!(h.lp.session_grants(&h.sid), vec![ActionCategory::Edit]);
+    assert!(frames(&h).iter().any(|f| f.sub_kind() == Some("permission-grant") && f.str_field("category") == Some("edit")));
+    // 换档清空同类许可；设回同一档不清
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    assert_eq!(h.lp.session_grants(&h.sid), vec![ActionCategory::Edit]);
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Plan));
+    assert!(h.lp.session_grants(&h.sid).is_empty());
+
+    // plan：改动直接拒，不弹窗
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Plan));
+    let io3 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写两个"), &io3, &CancellationToken::new()).await;
+    assert!(io3.approvals.lock().unwrap().is_empty());
+    assert!(results(&h).iter().all(|c| c.contains("PERMISSION_PLAN_READONLY")), "{:?}", results(&h));
+
+    // auto：L3（写 promise）也不问
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("p", "soul_ledger_append", json!({"type": "promise", "text": "明天提醒你"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Auto));
+    let io4 = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "答应我"), &io4, &CancellationToken::new()).await;
+    assert!(io4.approvals.lock().unwrap().is_empty());
+    assert!(!results(&h)[0].contains("CAPABILITY_APPROVAL"), "{:?}", results(&h));
+
+    // 自主回合不看档位：auto 也照旧拒绝改动
+    let h = harness(two_writes());
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Auto));
+    let io5 = io(&h);
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "自主") }, &io5, &CancellationToken::new()).await;
+    assert!(results(&h)[0].contains("CAPABILITY_APPROVAL_REQUIRED"));
+
+    // 回到默认档
+    h.lp.set_permission_mode(&h.sid, None);
+    assert_eq!((h.lp.permission_mode(&h.sid), h.lp.permission_mode_explicit(&h.sid)), (PermissionMode::AcceptEdits, None));
 }
 
 /// 整体只读：表外（写）的调用一律 SOUL_READONLY，读照常。

@@ -23,7 +23,7 @@
 //! - 六槽位与缓存遥测：[`ContextSample`] 多了 persona / manual / index / tools 的估算、服务端缓存读写和前缀断开的原因；
 //! - 设置里的 `budgetRatio`、`checkpointModelFill`、`checkpointKeepRelational` 接进预算与回合内压缩。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -50,7 +50,8 @@ use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_secti
 use super::turn::{self, Resolution};
 use super::watchdog::{ToolObservation, Watchdog, WatchdogConfig, WatchdogVerdict};
 use super::window::{DEFAULT_MAX_OUTPUT, DEFAULT_WINDOW, Watermarks, effective_budget_with};
-use crate::capability::{Level, Origin, TicketGate, Verdict, evaluate, scope_hash};
+use crate::capability::{Level, Origin, TicketGate, Verdict, scope_hash};
+use crate::permission::{ActionCategory, PermissionMode, evaluate_mode};
 use crate::compact::{CompactOptions, TokenCalibrator, compact_session, compact_session_rules, is_context_overflow};
 use crate::session::store::ImagePolicy;
 use crate::session::{Frame, FrameType, IndexLine, SessionStore, frame::now_ms};
@@ -136,6 +137,8 @@ pub struct LoopConfig {
     pub recall: RecallConfig,
     /// 行为监督：模糊错误循环、无进展，轻推加冷却（电脑端 watchdog.mjs，差距清单 H-01）。
     pub watchdog: WatchdogConfig,
+    /// 没单独设过档位的会话用这一档（H-02，见 [`crate::permission`]）。
+    pub permission_mode: PermissionMode,
 }
 
 /// 换气停滞检测的参数（UI-CONTRACT §1.17 B）。
@@ -195,6 +198,7 @@ impl Default for LoopConfig {
             stall: StallConfig::default(),
             recall: RecallConfig::default(),
             watchdog: WatchdogConfig::default(),
+            permission_mode: crate::permission::DEFAULT_MOBILE_MODE,
         }
     }
 }
@@ -387,6 +391,10 @@ pub struct AgentLoop {
     guard_breaks: AtomicU64,
     stall_breaks: AtomicU64,
     recall_pushes: AtomicU64,
+    /// 会话的权限档位（H-02）：只在内存里，持久化归调用方（FFI 开会话时设回来）。没设过的用 `LoopConfig::permission_mode`。
+    perm_modes: Mutex<HashMap<String, PermissionMode>>,
+    /// 「本会话允许同类」（H-02）：只在内存里；换档、清空或重开引擎就没了。
+    perm_grants: Mutex<HashMap<String, HashSet<ActionCategory>>>,
 }
 
 /// 怎么取排队的插话。
@@ -455,7 +463,47 @@ impl AgentLoop {
             guard_breaks: AtomicU64::new(0),
             stall_breaks: AtomicU64::new(0),
             recall_pushes: AtomicU64::new(0),
+            perm_modes: Mutex::new(HashMap::new()),
+            perm_grants: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 会话当前的权限档位（没单独设过就是配置里的默认档）。
+    pub fn permission_mode(&self, sid: &str) -> PermissionMode {
+        let explicit = self.perm_modes.lock().unwrap_or_else(|p| p.into_inner()).get(sid).copied();
+        explicit.unwrap_or_else(|| self.config().permission_mode)
+    }
+
+    /// 会话有没有单独设过档位。
+    pub fn permission_mode_explicit(&self, sid: &str) -> Option<PermissionMode> {
+        self.perm_modes.lock().unwrap_or_else(|p| p.into_inner()).get(sid).copied()
+    }
+
+    /// 设会话的档位；`None` 表示回到默认档。档位一变，「本会话允许同类」清空（同类许可是在旧档位下给的）。
+    /// 下一次工具调用就生效（回合中途换档也一样）。
+    pub fn set_permission_mode(&self, sid: &str, mode: Option<PermissionMode>) {
+        let mut modes = self.perm_modes.lock().unwrap_or_else(|p| p.into_inner());
+        let before = modes.get(sid).copied();
+        match mode {
+            Some(m) => modes.insert(sid.to_string(), m),
+            None => modes.remove(sid),
+        };
+        if before != mode {
+            self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).remove(sid);
+        }
+    }
+
+    /// 这个会话「本会话允许同类」过的类别。
+    pub fn session_grants(&self, sid: &str) -> Vec<ActionCategory> {
+        let g = self.perm_grants.lock().unwrap_or_else(|p| p.into_inner());
+        let mut v: Vec<ActionCategory> = g.get(sid).map(|s| s.iter().copied().collect()).unwrap_or_default();
+        v.sort_by_key(|c| c.as_str());
+        v
+    }
+
+    /// 清掉这个会话的同类许可（界面上的「收回」）。
+    pub fn clear_session_grants(&self, sid: &str) {
+        self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).remove(sid);
     }
 
     /// 当前回合配置的快照。
@@ -1419,10 +1467,13 @@ impl AgentLoop {
             return (ToolOutput::fail("UNAVAILABLE（SOUL_READONLY：整体只读，拒绝写操作）"), ToolPhase::Denied, ms(t0));
         }
         let mut approved = false;
-        match evaluate(Some(tool.level()), tool.call_level(&c.args), origin) {
+        // 能力闸 + 会话权限档（H-02）：档位和同类许可每次调用现取，回合中途换档下一次调用就生效
+        let mode = self.permission_mode(sid);
+        let grants = self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).get(sid).cloned().unwrap_or_default();
+        match evaluate_mode(Some(tool.level()), tool.call_level(&c.args), origin, mode, &grants) {
             Verdict::Allow { .. } => {}
             Verdict::Deny { code, reason, .. } => return (ToolOutput::fail(format!("{code}：{reason}")), ToolPhase::Denied, ms(t0)),
-            Verdict::NeedsApproval { level } => match self.approve(c, level, io, cancel).await {
+            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, io, cancel).await {
                 Ok(()) => {
                     approved = true;
                     io.phase(Phase::RunningTool { step, tool: c.name.clone() });
@@ -1445,7 +1496,7 @@ impl AgentLoop {
     }
 
     /// 弹窗审批：用户批准后核销界面签好的票据（动作 = 工具名，范围 = 参数，等级 = 这次要求的等级）。
-    async fn approve(&self, c: &ToolCallReq, level: Level, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
+    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
         let request_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let ask = ApprovalAsk {
             request_id: request_id.clone(),
@@ -1466,6 +1517,15 @@ impl AgentLoop {
             ApprovalReply::Approved { ticket_id } => {
                 let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
                 r.map(|_| ()).map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))
+            }
+            ApprovalReply::ApprovedForSession { ticket_id } => {
+                // 票据照常核销；核销成功才记同类许可（票据不对就当没批）
+                let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
+                r.map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))?;
+                let category = ActionCategory::of(level);
+                self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).entry(sid.to_string()).or_default().insert(category);
+                let _ = self.append(sid, FrameType::Event, json!({"kind": "permission-grant", "category": category.as_str(), "tool": c.name}));
+                Ok(())
             }
         }
     }
