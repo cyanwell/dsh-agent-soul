@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// 底栏四页：对话 / 记忆 / 事件（收件箱）/ 设置（同安卓底栏的对话、记忆、事件、设置；灵境以后再做）。
+/// 底栏五页：对话 / 灵境 / 记忆 / 事件（收件箱）/ 设置（同安卓底栏的对话、灵境、记忆、事件、设置）。
 enum AppTab: Hashable {
-    case chat, memory, inbox, settings
+    case chat, stage, memory, inbox, settings
 }
 
 /// App 级状态：用哪个引擎、首启做没做、当前底栏页；冷启动 / 前后台切换时告诉引擎（O-02 心跳）。

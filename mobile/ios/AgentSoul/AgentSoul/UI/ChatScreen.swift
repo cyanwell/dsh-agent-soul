@@ -113,6 +113,8 @@ struct ChatContent: View {
                 // 本机灵魂 / 远程灵魂的显式切换（§1.18 H）：只在记过远程地址或已在远程模式时出现
                 SoulModeStrip()
                 topBanners
+                // 伴随灵境（D17，Stage/Companion/CompanionStageView.swift）：横幅之下、消息列表之上的一条，能展开 / 全屏，外观里能关
+                CompanionStageView()
                 messages
                 bottomStrips
                 composer

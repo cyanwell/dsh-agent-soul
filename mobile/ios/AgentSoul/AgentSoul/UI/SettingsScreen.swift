@@ -4,7 +4,7 @@ import SwiftUI
 /// - 模型：模型与供应商、模型价格；
 /// - 灵魂：灵魂机制（自主思考、主动想起、换气）、心跳、提示与语音；
 /// - 数据：用量与花费（右边挂花费胶囊）、灵魂方舟；
-/// - 外观：12 套旗舰主题，默认跟随系统明暗；
+/// - 外观：12 套旗舰主题，默认跟随系统明暗；对话页显示伴随灵境；
 /// - 关于：体检、关于与诊断。
 @MainActor
 struct SettingsScreen: View {
@@ -105,6 +105,8 @@ struct SettingsScreen: View {
                         EntryLabel(title: "主题", detail: themeId.isEmpty ? "跟随系统明暗（深色「\(SoulPalette.abyssal.shortName)」、浅色「\(SoulPalette.celadon.shortName)」）" : p.name)
                     }
                     .accessibilityIdentifier("open_appearance")
+                    // 对话页显示伴随灵境（D17）：开关组件在 Stage/Companion/CompanionStageView.swift
+                    CompanionSettingCard()
                 } header: {
                     Text("外观")
                 }
