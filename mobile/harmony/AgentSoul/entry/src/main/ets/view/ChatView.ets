@@ -174,6 +174,7 @@ function endMessage(end: TurnEnd | undefined): string {
 @Component
 export struct ChatView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   goSettings: () => void = () => {};
 
   @State sessions: SessionItem[] = [];
@@ -279,7 +280,7 @@ export struct ChatView {
   private offEnded: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

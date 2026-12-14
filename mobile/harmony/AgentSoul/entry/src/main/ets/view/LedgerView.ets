@@ -108,6 +108,7 @@ function rowMeta(r: LedgerRow): string {
 @Component
 struct LedgerRowView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop row: LedgerRow = {
     rowId: 0, t: '', entryType: '', text: '', byUser: false, imported: false
   };
@@ -118,7 +119,7 @@ struct LedgerRowView {
   onOpenRef: (ptr: string) => void = (ptr: string) => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   long(): boolean {
@@ -174,6 +175,7 @@ struct LedgerRowView {
 @Component
 export struct LedgerView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 只读级别（EngineBus.BUS_READ_ONLY_LEVEL_KEY，装饰器里写字面值）：1 账本只读、2 整体只读，都写不了账本。 */
   @StorageProp('busReadOnlyLevel') roLevel: number = 0;
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY）：变了整页重取。 */
@@ -223,7 +225,7 @@ export struct LedgerView {
   private debounceTimer: number = -1;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   get engine(): EngineApi {

@@ -64,6 +64,7 @@ function parseCount(raw: string): number {
 @Component
 export struct SoulAutonomyCard {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就整卡重取。 */
   @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   /** 保存成功后通知外面（灵魂机制页重取心跳策略）。 */
@@ -84,7 +85,7 @@ export struct SoulAutonomyCard {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

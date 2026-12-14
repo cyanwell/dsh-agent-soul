@@ -132,6 +132,7 @@ function priceLine(p: ModelPriceInfo): string {
 @Component
 struct PriceDraftEditor {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @ObjectLink draft: PriceDraft;
   /** 第几条（从 0 起），组件 id 用。 */
   @Prop index: number = 0;
@@ -143,7 +144,7 @@ struct PriceDraftEditor {
   onRemove: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   bad(name: string): boolean {
@@ -330,6 +331,7 @@ struct PriceDraftEditor {
 @Component
 export struct PricingPage {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY）：变了重读价目表。 */
   @StorageProp('engineGeneration') @Watch('onEngineGeneration') engineGen: number = 0;
   /** 内置价目，只读（目前是空表）。 */
@@ -352,7 +354,7 @@ export struct PricingPage {
   private nextId: number = 1;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   get engine(): EngineApi {

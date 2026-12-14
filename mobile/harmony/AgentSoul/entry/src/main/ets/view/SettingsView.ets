@@ -1,11 +1,11 @@
 // 底栏「设置」：分组照安卓 Settings.kt 的设置首页——
 //   模型：模型与供应商、模型价格；灵魂：灵魂机制、提示与语音；数据：用量与花费（右边挂花费胶囊）、灵魂方舟；
-//   外观：默认主题；关于：体检、关于与诊断。
+//   外观：主题（12 套旗舰主题，默认跟随系统明暗）；关于：体检、关于与诊断。
 // 子页走 Navigation + NavDestination；导航栈由 MainTabs 传进来（只读横幅要能直接推到「灵魂机制」）。
 // 用量页、价格页、花费胶囊由记忆与数据子代理建（view/usage/**，自带 NavDestination）；体检页在 view/doctor/**。
 import { AboutInfo, EngineApi } from '../engine/EngineApi';
 import { getEngine } from '../engine/EngineHolder';
-import { ABYSSAL, CELADON, Palette, paletteFor } from '../common/Theme';
+import { ABYSSAL, ALL_PALETTES, CELADON, Palette, paletteFor, THEME_ID_KEY } from '../common/Theme';
 import { ArkPage } from './ArkPage';
 import { DoctorPage } from './doctor/DoctorPage';
 import { NotifyPage } from './NotifyPage';
@@ -18,6 +18,8 @@ import { UsagePage } from './usage/UsagePage';
 
 /** 体检页的路由名。 */
 const DOCTOR_ROUTE: string = 'doctor';
+/** 主题页的路由名。 */
+const THEME_ROUTE: string = 'theme';
 
 /** 设置 → 模型与供应商。 */
 @Component
@@ -43,6 +45,7 @@ struct ProvidersPage {
 @Component
 struct AboutPage {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就重取。 */
   @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   @State info: AboutInfo = { coreVersion: '', ffiApiVersion: 0, gitRev: '', engineKind: '' };
@@ -50,7 +53,7 @@ struct AboutPage {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {
@@ -113,9 +116,97 @@ struct AboutPage {
   }
 }
 
+/** 设置 → 外观 → 主题：12 套旗舰主题（电脑端 ThemeId::ALL 的顺序）外加「跟随系统明暗」。点了立刻生效，持久化在 AppStorage('themeId')。 */
+@Component
+struct ThemePage {
+  @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
+
+  get p(): Palette {
+    return paletteFor(this.isDark, this.themeId);
+  }
+
+  choose(id: string): void {
+    AppStorage.setOrCreate<string>(THEME_ID_KEY, id);
+  }
+
+  @Builder
+  row(id: string, title: string, detail: string, swatch: Palette | null) {
+    Row({ space: 12 }) {
+      if (swatch !== null) {
+        Row() {
+          Column().width(16).height(28).backgroundColor(swatch.surface1)
+          Column().width(16).height(28).backgroundColor(swatch.accentPrimary)
+          Column().width(16).height(28).backgroundColor(swatch.textPrimary)
+        }
+        .borderRadius(6)
+        .border({ width: 1, color: this.p.hairline })
+        .clip(true)
+      } else {
+        Text('◐')
+          .fontSize(20)
+          .width(48)
+          .textAlign(TextAlign.Center)
+          .fontColor(this.p.accentPrimary)
+      }
+      Column({ space: 2 }) {
+        Text(title)
+          .fontSize(15)
+          .fontColor(this.p.textPrimary)
+        Text(detail)
+          .fontSize(12)
+          .fontColor(this.p.textSecondary)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+      if (this.themeId === id) {
+        Text('✓')
+          .fontSize(16)
+          .fontColor(this.p.accentPrimary)
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 48 })
+    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+    .backgroundColor(this.p.surface1)
+    .borderRadius(this.p.cardRadius)
+    .onClick(() => {
+      this.choose(id);
+    })
+    .id(id.length === 0 ? 'theme_follow_system' : `theme_${id}`)
+  }
+
+  build() {
+    NavDestination() {
+      Scroll() {
+        Column({ space: 8 }) {
+          this.row('', '跟随系统明暗', `深色用「${ABYSSAL.name}」，浅色用「${CELADON.name}」`, null)
+          Text('旗舰十二曜')
+            .fontSize(13)
+            .fontColor(this.p.textMuted)
+            .margin({ top: 10 })
+          ForEach(ALL_PALETTES, (t: Palette) => {
+            this.row(t.id, t.name, t.isLight ? '浅色' : '深色', t)
+          }, (t: Palette) => t.id)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .padding(16)
+        .width('100%')
+      }
+      .width('100%')
+      .height('100%')
+      .align(Alignment.Top)
+      .backgroundColor(this.p.surface0)
+      .id('theme_picker')
+    }
+    .title('主题')
+  }
+}
+
 @Component
 export struct SettingsView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /**
    * 导航栈（MainTabs 传进来；单独用时自己建一个）。
    * 路由名：providers / pricing / soul / notify / usage / ark / doctor / about。
@@ -123,7 +214,7 @@ export struct SettingsView {
   stack: NavPathStack = new NavPathStack();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   @Builder
@@ -134,6 +225,8 @@ export struct SettingsView {
       PricingPage()
     } else if (name === 'soul') {
       SoulPage()
+    } else if (name === THEME_ROUTE) {
+      ThemePage()
     } else if (name === 'notify') {
       NotifyPage()
     } else if (name === USAGE_ROUTE) {
@@ -219,7 +312,7 @@ export struct SettingsView {
           this.usageEntry()
           this.entry('灵魂方舟', '导出、校验、还原书房、账本、会话；扫到密钥整个拦下', 'open_ark', 'ark')
           this.sectionTitle('外观')
-          this.entry('默认主题 · 跟随系统明暗', `深色用「${ABYSSAL.name}」，浅色用「${CELADON.name}」。更多主题以后再做。`, 'appearance', '')
+          this.entry('主题', this.themeId.length === 0 ? `跟随系统明暗（深色「${ABYSSAL.shortName}」、浅色「${CELADON.shortName}」）` : this.p.name, 'open_appearance', THEME_ROUTE)
           this.sectionTitle('关于')
           this.entry('体检', '快检 / 深检、六层健康、会话回看（绕圈、空转、重复、重影）', 'open_doctor', DOCTOR_ROUTE)
           this.entry('关于与诊断', '版本、引擎身份', 'open_about', 'about')

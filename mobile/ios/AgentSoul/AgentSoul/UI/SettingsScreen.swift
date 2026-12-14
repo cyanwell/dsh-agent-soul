@@ -4,7 +4,7 @@ import SwiftUI
 /// - 模型：模型与供应商、模型价格；
 /// - 灵魂：灵魂机制（自主思考、主动想起、换气）、心跳、提示与语音；
 /// - 数据：用量与花费（右边挂花费胶囊）、灵魂方舟；
-/// - 外观（先用默认主题）；
+/// - 外观：12 套旗舰主题，默认跟随系统明暗；
 /// - 关于：体检、关于与诊断。
 @MainActor
 struct SettingsScreen: View {
@@ -13,6 +13,7 @@ struct SettingsScreen: View {
     @Environment(\.palette) private var p
     /// 自主开没开（「灵魂机制」一行的说明用）；还没读到是 nil。
     @State private var autonomyOn: Bool? = nil
+    @AppStorage(SoulThemePrefs.key) private var themeId = ""
 
     private var soulDetail: String {
         let state = autonomyOn.map { $0 ? "（已打开）" : "（关闭）" } ?? ""
@@ -87,10 +88,12 @@ struct SettingsScreen: View {
                     Text("数据")
                 }
                 Section {
-                    EntryLabel(
-                        title: "默认主题 · 跟随系统明暗",
-                        detail: "深色用「\(SoulPalette.abyssal.name)」，浅色用「\(SoulPalette.celadon.name)」。更多主题以后再做。"
-                    )
+                    NavigationLink {
+                        ThemePickerScreen()
+                    } label: {
+                        EntryLabel(title: "主题", detail: themeId.isEmpty ? "跟随系统明暗（深色「\(SoulPalette.abyssal.shortName)」、浅色「\(SoulPalette.celadon.shortName)」）" : p.name)
+                    }
+                    .accessibilityIdentifier("open_appearance")
                 } header: {
                     Text("外观")
                 }
@@ -119,6 +122,70 @@ struct SettingsScreen: View {
                 autonomyOn = await app.engine.autonomySettings().enabled
             }
         }
+    }
+}
+
+/// 外观 → 主题：12 套旗舰主题（电脑端 ThemeId::ALL 的顺序），外加「跟随系统明暗」。选了立刻生效，存在 UserDefaults。
+@MainActor
+struct ThemePickerScreen: View {
+    @Environment(\.palette) private var p
+    @AppStorage(SoulThemePrefs.key) private var themeId = ""
+
+    var body: some View {
+        List {
+            Section {
+                row(id: "", title: "跟随系统明暗", detail: "深色用「\(SoulPalette.abyssal.name)」，浅色用「\(SoulPalette.celadon.name)」", swatch: nil)
+            }
+            Section {
+                ForEach(SoulPalette.all) { t in
+                    row(id: t.id, title: t.name, detail: t.isLight ? "浅色" : "深色", swatch: t)
+                }
+            } header: {
+                Text("旗舰十二曜")
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(p.surface0)
+        .navigationTitle("主题")
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("theme_picker")
+    }
+
+    private func row(id: String, title: String, detail: String, swatch: SoulPalette?) -> some View {
+        Button {
+            themeId = id
+        } label: {
+            HStack(spacing: 12) {
+                if let s = swatch {
+                    // 色样：底色 + 强调色 + 正文色
+                    HStack(spacing: 0) {
+                        s.surface1
+                        s.accentPrimary
+                        s.textPrimary
+                    }
+                    .frame(width: 48, height: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(p.hairline, lineWidth: 1))
+                } else {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .frame(width: 48, height: 28)
+                        .foregroundColor(p.accentPrimary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundColor(p.textPrimary)
+                    Text(detail).font(.caption).foregroundColor(p.textSecondary)
+                }
+                Spacer(minLength: 4)
+                if themeId == id {
+                    Image(systemName: "checkmark").foregroundColor(p.accentPrimary)
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id.isEmpty ? "theme_follow_system" : "theme_\(id)")
+        .accessibilityAddTraits(themeId == id ? .isSelected : [])
     }
 }
 

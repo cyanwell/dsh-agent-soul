@@ -121,11 +121,12 @@ function inlineText(text: string, size: number, color: string, bold: boolean, p:
 export struct MarkdownView {
   // 换了明暗也重解析一次：块的 key 带上明暗，整块重建（颜色是按值传进行内 Builder 的）
   @StorageProp('isDark') @Watch('reparse') isDark: boolean = false;
+  @StorageProp('themeId') @Watch('reparse') themeId: string = '';
   @Prop @Watch('reparse') text: string = '';
   @State blocks: MdBlock[] = [];
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {
@@ -221,6 +222,7 @@ export struct MarkdownView {
 @Component
 export struct MdCodeBlock {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   // 下面三项只在创建时给一次：内容变了外层会换 key 重建这个组件
   code: string = '';
   lang: string = '';
@@ -231,7 +233,7 @@ export struct MdCodeBlock {
   private numbers: string = '';
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {
@@ -347,6 +349,7 @@ export struct MdCodeBlock {
 @Component
 export struct MdTable {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   // 只在创建时给一次（同 MdCodeBlock）
   header: string[] = [];
   aligns: MdAlign[] = [];
@@ -354,7 +357,7 @@ export struct MdTable {
   private widths: number[] = [];
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

@@ -7,6 +7,7 @@ import { mixColor } from '../Widgets';
 @Component
 export struct MemChip {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop label: string = '';
   @Prop selected: boolean = false;
   /** 置灰、不能点。 */
@@ -18,7 +19,7 @@ export struct MemChip {
   onTap: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   tone(): string {
@@ -48,13 +49,14 @@ export struct MemChip {
 @Component
 export struct MemBadge {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop text: string = '';
   /** 徽章颜色（#AARRGGBB）；空串用弱化文字色。 */
   @Prop badgeColor: string = '';
   @Prop badgeId: string = '';
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   tone(): string {
@@ -79,13 +81,14 @@ export struct MemBadge {
 @Component
 export struct MemRefTag {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop ptr: string = '';
   @Prop label: string = '';
   @Prop tagId: string = '';
   onOpen: (ptr: string) => void = (ptr: string) => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   build() {
@@ -109,12 +112,13 @@ export struct MemRefTag {
 @Component
 export struct MemKpi {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop label: string = '';
   @Prop value: string = '';
   @Prop kpiId: string = '';
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   build() {

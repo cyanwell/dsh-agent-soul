@@ -95,6 +95,7 @@ function engineTag(which: TtsEngineKind): string {
 @Component
 export struct NotifyPage {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** PlatformFacts.PLATFORM_NOTIFY_KEY（装饰器里写字面值）。 */
   @StorageProp('platformNotifyGranted') notifyGranted: boolean = false;
   /** 引擎里存着的设置。 */
@@ -116,7 +117,7 @@ export struct NotifyPage {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

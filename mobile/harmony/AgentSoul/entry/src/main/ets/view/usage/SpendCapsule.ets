@@ -32,6 +32,7 @@ export function spendText(s: SpendSummaryInfo): string {
 @Component
 export struct SpendCapsule {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY）：变了重读（用量跟着数据根走）。 */
   @StorageProp('engineGeneration') @Watch('onEngineGeneration') engineGen: number = 0;
   /** 最宽多少 vp；字多时省略。 */
@@ -44,7 +45,7 @@ export struct SpendCapsule {
   private seq: number = 0;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

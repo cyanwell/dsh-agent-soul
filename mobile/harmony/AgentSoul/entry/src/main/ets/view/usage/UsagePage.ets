@@ -112,6 +112,7 @@ function eventDetail(e: RequestEventInfo, currency: string): string {
 @Component
 export struct UsagePage {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY）：变了汇总和明细都重取。 */
   @StorageProp('engineGeneration') @Watch('onEngineGeneration') engineGen: number = 0;
   /** 点「模型价格」时怎么走；不给（undefined）就推导航栈里的 PRICING_ROUTE。 */
@@ -145,7 +146,7 @@ export struct UsagePage {
   private shownOnce: boolean = false;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   get engine(): EngineApi {

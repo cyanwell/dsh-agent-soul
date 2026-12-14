@@ -64,6 +64,7 @@ function round2(v: number): number {
 @Component
 export struct SoulHuanqiCards {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就整份重取。 */
   @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   @State loaded: boolean = false;
@@ -88,7 +89,7 @@ export struct SoulHuanqiCards {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

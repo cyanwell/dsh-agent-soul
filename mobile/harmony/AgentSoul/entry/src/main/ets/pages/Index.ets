@@ -8,7 +8,7 @@
 import { AppStatus, describeError } from '../engine/EngineApi';
 import { engineOpenError, getEngine, restartEngine, retryOpen } from '../engine/EngineHolder';
 import { TITLES_KEY } from '../common/SessionTitles';
-import { Palette, paletteFor } from '../common/Theme';
+import { Palette, paletteFor, THEME_ID_KEY } from '../common/Theme';
 import { reportFacts } from '../common/platform/PlatformFacts';
 import { NOTIFY_ASKED_KEY } from '../common/platform/SystemNotice';
 import { MainTabs } from '../view/MainTabs';
@@ -19,11 +19,14 @@ import { ReadOnlyBanner } from '../view/Widgets';
 PersistentStorage.persistProp(TITLES_KEY, '{}');
 // 自动申请过通知权限没有：只自动申请一次，用户拒了不反复弹（设置页还能手动申请）
 PersistentStorage.persistProp(NOTIFY_ASKED_KEY, false);
+// 外观里选的主题（THEME_ID_KEY，空串 = 跟随系统明暗）
+PersistentStorage.persistProp(THEME_ID_KEY, '');
 
 @Entry
 @Component
 struct Index {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineHolder.ENGINE_RESTARTING_KEY：正在重启引擎（装饰器里写字面值）。 */
   @StorageProp('busRestarting') restarting: boolean = false;
   /** EngineHolder.ENGINE_RESTART_ERROR_KEY：上一次重启没成功的原因；非空 = 引擎关着。 */
@@ -42,7 +45,7 @@ struct Index {
   @State restartRetryFailed: boolean = false;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

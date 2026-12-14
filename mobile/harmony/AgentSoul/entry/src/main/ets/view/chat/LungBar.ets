@@ -18,6 +18,7 @@ import { Palette, paletteFor } from '../../common/Theme';
 @Component
 export struct LungBar {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @Prop vitals: ContextVitalsInfo = EMPTY_VITALS;
   /** 正在换气。 */
   @Prop compacting: boolean = false;
@@ -27,7 +28,7 @@ export struct LungBar {
   onCompact: (useModel: boolean) => void = (useModel: boolean) => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   color(): string {

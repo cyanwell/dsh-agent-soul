@@ -83,6 +83,7 @@ function findingDetail(f: DiagFindingInfo): string {
 @Component
 export struct DoctorSessionCard {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就重取。 */
   @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   /** 点了某条发现：交出它的范围门牌。 */
@@ -103,7 +104,7 @@ export struct DoctorSessionCard {
   private ticket: number = 0;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

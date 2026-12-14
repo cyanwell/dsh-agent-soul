@@ -165,6 +165,7 @@ function errorWhy(e: Error): string {
 @Component
 export struct ArkPage {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就重取账本名、重查只读（还原结果和重启进度留着）。 */
   @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   // —— 导出 ——
@@ -210,7 +211,7 @@ export struct ArkPage {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

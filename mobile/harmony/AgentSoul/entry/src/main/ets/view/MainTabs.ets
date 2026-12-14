@@ -21,6 +21,7 @@ const TAB_SETTINGS: number = 3;
 @Component
 export struct MainTabs {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 密钥柜重建过的提示（EngineHolder.VAULT_NOTICE_KEY）。 */
   @StorageLink('vaultNotice') vaultNotice: string = '';
   /** 收件箱未读数（EngineBus.BUS_INBOX_UNREAD_KEY，装饰器里写字面值）。 */
@@ -34,7 +35,7 @@ export struct MainTabs {
   private settingsStack: NavPathStack = new NavPathStack();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   goTab(i: number): void {
