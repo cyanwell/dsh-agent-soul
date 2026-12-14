@@ -5,9 +5,15 @@ import SwiftUI
 @MainActor
 struct ChatScreen: View {
     @EnvironmentObject private var app: AppModel
+    /// 远程灵魂（§1.18 H）：对话页按「本机 / 远程」分流。电脑离线也不落回本机灵魂，要用本机由用户自己点切换。
+    @AppStorage(RemoteSoulPrefs.Keys.mode) private var remoteMode = false
 
     var body: some View {
-        ChatContent(engine: app.engine)
+        if remoteMode {
+            RemoteChatScreen()
+        } else {
+            ChatContent(engine: app.engine)
+        }
     }
 }
 
@@ -104,6 +110,8 @@ struct ChatContent: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                // 本机灵魂 / 远程灵魂的显式切换（§1.18 H）：只在记过远程地址或已在远程模式时出现
+                SoulModeStrip()
                 topBanners
                 messages
                 bottomStrips

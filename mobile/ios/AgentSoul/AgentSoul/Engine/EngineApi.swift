@@ -11,6 +11,8 @@ struct EngineError: Error, LocalizedError, Equatable {
     var code: String? = nil
     /// Invalid 才有：哪个字段不合规（点分字段名，如 tts.api.baseUrl、done.text、images）。
     var field: String? = nil
+    /// 引擎异常的原样分类（远程灵魂按它说人话，§1.18 G）；不是引擎抛的错误时为 nil。
+    var remote: RemoteFailure? = nil
     var errorDescription: String? { message }
 }
 
@@ -457,6 +459,41 @@ protocol EngineApi: AnyObject {
     func events() -> AsyncStream<EngineSignal>
 
     func about() async -> AboutInfo
+
+    // —— 远程灵魂（FFI 18，§1.18 A–D）——
+    // 和本机灵魂分开：remote* 不写手机的账本和会话；没连上报 Gate(ACP_CLOSED)，绝不落回本机灵魂（H 节）。
+    // 假引擎用下面协议扩展里的默认实现（连接报「演示模式不支持远程灵魂」，其余返回空）。
+
+    /// 连上并握手（A 节）。url 是 ws://局域网IP:端口/api/acp/ws 或 wss://主机名/api/acp/ws；pin 只给 wss；auth 为 nil 用默认。
+    /// 已连着或正在连的先断开旧的，旧的 handler 之后不再收到信号。成功后引擎负责断线重连（F 节）。
+    func remoteConnect(url: String, pin: String?, auth: RemoteAuthSpec?, onSignal: @escaping RemoteSignalHandler) async throws -> RemoteAgentInfo
+    /// 断开，并停掉自动重连。幂等。
+    func remoteDisconnect() async
+    /// 当前连接状态，不联网。
+    func remoteStatus() async -> RemoteLinkStatus
+    /// 忘掉记下的远程地址（地址、pin、auth 三项），连着的先断开。幂等，不抛错；不动配对和 remoteSetToken 存的凭证。
+    func remoteForget() async
+    /// 存一个 ACP 专用凭证（auth.source = acp-token 用）；nil 清掉。整体只读时报 ReadOnly。
+    func remoteSetToken(_ token: String?) async throws
+    /// 电脑上的会话（B 节）；对方没声明 list 时报 Gate(ACP_UNSUPPORTED)。
+    func remoteSessions(cursor: String?) async throws -> RemoteSessionList
+    /// 开新会话，它成为「当前会话」。cwd 为 nil 用对方声明的默认目录，没有就报 Invalid(REMOTE_CWD_REQUIRED)。
+    func remoteNewSession(cwd: String?) async throws -> RemoteSessionEntry
+    /// 载入历史，它成为「当前会话」。回放先经信号到达，全部到齐后才返回。
+    func remoteLoad(sessionId: String, afterSeq: UInt64?) async throws -> RemoteLoadOutcome
+    /// 发一轮（C 节），发出即返回；过程和结果都走信号，最后以 turnEnded 收尾。这一期只发文字。
+    /// requestId 由 App 生成（1..=64 个字母、数字、-、_）；手动重发用同一个。结果不明时绝不自动重发。
+    func remotePrompt(sessionId: String, text: String, requestId: String) async throws
+    /// 停下这个会话的回合，挂着的审批、提问一并按「取消」答掉。
+    func remoteCancel(sessionId: String) async throws
+    /// 答审批：true = 允许一次，false = 拒绝一次（对方没给拒绝一次时走「停下这一轮」）。返回 false 表示没送出去。
+    func remoteAnswerPermission(requestKey: String, allow: Bool) async -> Bool
+    /// 答提问。表单模式 accept 时带 contentJson；不合规报 Invalid(REMOTE_FORM_INVALID)，什么都不发。返回 false 表示没送出去。
+    func remoteAnswerElicitation(requestKey: String, action: RemoteElicitReply, contentJson: String?) async throws -> Bool
+    /// 这个会话最新的配置项（D 节）；还不知道时为 nil。
+    func remoteConfig(sessionId: String) async -> RemoteSessionConfig?
+    /// 设一个配置项，返回设完以后的整份配置。值不在 choices 里报 Invalid(ACP_INVALID)，什么都不发。
+    func remoteSetConfig(sessionId: String, configId: String, value: String) async throws -> RemoteSessionConfig
 }
 
 extension EngineApi {
@@ -491,5 +528,62 @@ extension EngineApi {
     /// 不带标签导出。
     func exportBundle() async throws -> ExportResult {
         try await exportBundle(label: nil)
+    }
+}
+
+// —— 远程灵魂的默认实现（假引擎用）：连接报「演示模式不支持远程灵魂」，其余返回空 ——
+
+/// 假引擎（演示模式、UI 测试）不支持远程灵魂时报的错。
+private func remoteDemoError() -> EngineError {
+    EngineError(message: "演示模式不支持远程灵魂")
+}
+
+extension EngineApi {
+    func remoteConnect(url: String, pin: String?, auth: RemoteAuthSpec?, onSignal: @escaping RemoteSignalHandler) async throws -> RemoteAgentInfo {
+        throw remoteDemoError()
+    }
+
+    func remoteDisconnect() async {}
+
+    func remoteStatus() async -> RemoteLinkStatus {
+        RemoteLinkStatus(state: .disconnected)
+    }
+
+    func remoteForget() async {}
+
+    func remoteSetToken(_ token: String?) async throws {}
+
+    func remoteSessions(cursor: String?) async throws -> RemoteSessionList {
+        RemoteSessionList(items: [], nextCursor: nil)
+    }
+
+    func remoteNewSession(cwd: String?) async throws -> RemoteSessionEntry {
+        throw remoteDemoError()
+    }
+
+    func remoteLoad(sessionId: String, afterSeq: UInt64?) async throws -> RemoteLoadOutcome {
+        RemoteLoadOutcome(reset: false, items: 0)
+    }
+
+    func remotePrompt(sessionId: String, text: String, requestId: String) async throws {
+        throw remoteDemoError()
+    }
+
+    func remoteCancel(sessionId: String) async throws {}
+
+    func remoteAnswerPermission(requestKey: String, allow: Bool) async -> Bool {
+        false
+    }
+
+    func remoteAnswerElicitation(requestKey: String, action: RemoteElicitReply, contentJson: String?) async throws -> Bool {
+        false
+    }
+
+    func remoteConfig(sessionId: String) async -> RemoteSessionConfig? {
+        nil
+    }
+
+    func remoteSetConfig(sessionId: String, configId: String, value: String) async throws -> RemoteSessionConfig {
+        throw remoteDemoError()
     }
 }

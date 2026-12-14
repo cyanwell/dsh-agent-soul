@@ -198,7 +198,7 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     /// 引擎错误 → EngineError（话术同安卓 EngineVm.describe）。
     static func map(_ error: Error) -> Error {
         if let e = error as? EngineError { return e }
-        if let e = error as? SoulError { return EngineError(message: describe(e), code: code(e), field: field(e)) }
+        if let e = error as? SoulError { return EngineError(message: describe(e), code: code(e), field: field(e), remote: remoteFailure(e)) }
         if let e = error as? CipherError { return EngineError(message: "密钥需要重新输入：\(e)", code: "CIPHER") }
         return EngineError(message: "出错了：\(error.localizedDescription)")
     }
@@ -1868,6 +1868,287 @@ private final class LiveTurnControl: TurnControl {
         } catch {
             throw LiveEngine.map(error)
         }
+    }
+}
+
+// —— 远程灵魂（FFI 18，§1.18）——
+// 绑定名已按 swift-names-ffi18/soul_ffi.swift 核对：同步的 remoteStatus / remoteConfig / remoteDisconnect / remoteForget /
+// remoteAnswerPermission（不抛）、remoteSetToken / remoteAnswerElicitation（throws），其余 async throws。
+// 同步的放到后台队列上调（io / ioValue），async 的经 call 调；错误统一走 LiveEngine.map（EngineError.remote 带原样分类）。
+
+extension LiveEngine {
+    func remoteConnect(url: String, pin: String?, auth: RemoteAuthSpec?, onSignal: @escaping RemoteSignalHandler) async throws -> RemoteAgentInfo {
+        let target = LinkTarget(kind: .remote, address: "", url: url, pin: pin)
+        let a: RemoteAuth? = auth.map { RemoteAuth(header: $0.header, prefix: $0.prefix, source: $0.source) }
+        let observer = RemoteObserverBridge(emit: onSignal)
+        let info = try await call { try await engine.remoteConnect(target: target, observer: observer, auth: a) }
+        return LiveEngine.agentInfoOf(info)
+    }
+
+    func remoteDisconnect() async {
+        await ioValue { [engine] () -> Void in engine.remoteDisconnect() }
+    }
+
+    func remoteStatus() async -> RemoteLinkStatus {
+        await ioValue { [engine] () -> RemoteLinkStatus in LiveEngine.linkStatusOf(engine.remoteStatus()) }
+    }
+
+    func remoteForget() async {
+        await ioValue { [engine] () -> Void in engine.remoteForget() }
+    }
+
+    func remoteSetToken(_ token: String?) async throws {
+        try await io { [engine] () throws -> Void in try engine.remoteSetToken(token: token) }
+    }
+
+    func remoteSessions(cursor: String?) async throws -> RemoteSessionList {
+        let page = try await call { try await engine.remoteSessions(cursor: cursor) }
+        return RemoteSessionList(items: page.items.map(LiveEngine.sessionEntryOf), nextCursor: page.nextCursor)
+    }
+
+    func remoteNewSession(cwd: String?) async throws -> RemoteSessionEntry {
+        let s = try await call { try await engine.remoteNewSession(cwd: cwd) }
+        return LiveEngine.sessionEntryOf(s)
+    }
+
+    func remoteLoad(sessionId: String, afterSeq: UInt64?) async throws -> RemoteLoadOutcome {
+        let r = try await call { try await engine.remoteLoad(sessionId: sessionId, afterSeq: afterSeq) }
+        return RemoteLoadOutcome(reset: r.reset, items: r.items)
+    }
+
+    func remotePrompt(sessionId: String, text: String, requestId: String) async throws {
+        // 这一期只发文字；步数由电脑端定，maxSteps 不用
+        let input = UserInput(text: text, images: [], maxSteps: nil)
+        try await call { try await engine.remotePrompt(sessionId: sessionId, input: input, requestId: requestId) }
+    }
+
+    func remoteCancel(sessionId: String) async throws {
+        try await call { try await engine.remoteCancel(sessionId: sessionId) }
+    }
+
+    func remoteAnswerPermission(requestKey: String, allow: Bool) async -> Bool {
+        await ioValue { [engine] () -> Bool in engine.remoteAnswerPermission(requestKey: requestKey, allow: allow) }
+    }
+
+    func remoteAnswerElicitation(requestKey: String, action: RemoteElicitReply, contentJson: String?) async throws -> Bool {
+        let a = LiveEngine.elicitationActionOf(action)
+        return try await io { [engine] () throws -> Bool in
+            try engine.remoteAnswerElicitation(requestKey: requestKey, action: a, contentJson: contentJson)
+        }
+    }
+
+    func remoteConfig(sessionId: String) async -> RemoteSessionConfig? {
+        await ioValue { [engine] () -> RemoteSessionConfig? in engine.remoteConfig(sessionId: sessionId).map(LiveEngine.sessionConfigOf) }
+    }
+
+    func remoteSetConfig(sessionId: String, configId: String, value: String) async throws -> RemoteSessionConfig {
+        let c = try await call { try await engine.remoteSetConfig(sessionId: sessionId, configId: configId, value: value) }
+        return LiveEngine.sessionConfigOf(c)
+    }
+
+    // —— 远程的转换（绑定 → App 类型）——
+
+    /// SoulError → 远程错误的原样分类（13 种照绑定逐个写，不带 default）。
+    fileprivate static func remoteFailure(_ e: SoulError) -> RemoteFailure {
+        switch e {
+        case let .ReadOnly(code, detail): return .readOnly(code: code, detail: detail)
+        case let .Busy(code, detail): return .busy(code: code, detail: detail)
+        case let .Gate(code, detail): return .gate(code: code, detail: detail)
+        case let .NotConfigured(code, detail): return .notConfigured(code: code, detail: detail)
+        case let .Invalid(code, _, detail): return .invalid(code: code, detail: detail)
+        case let .NotFound(what): return .notFound(what: what)
+        case let .Io(detail): return .other(detail: detail)
+        case let .Network(phase, detail): return .network(afterSend: phase == .afterSend, detail: detail)
+        case let .Http(status, detail): return .http(status: status, detail: detail)
+        case let .Tls(detail): return .tls(detail: detail)
+        case let .Cipher(detail): return .other(detail: detail)
+        case .Cancelled: return .cancelled
+        case let .Internal(detail): return .other(detail: detail)
+        }
+    }
+
+    fileprivate static func linkStateOf(_ s: RemoteState) -> RemoteLinkState {
+        switch s {
+        case .disconnected: return .disconnected
+        case .connecting: return .connecting
+        case .connected: return .connected
+        case .reconnecting: return .reconnecting
+        case .paused: return .paused
+        }
+    }
+
+    fileprivate static func protectionOf(_ p: RemoteProtection) -> RemoteProtectionLevel {
+        switch p {
+        case .plaintext: return .plaintext
+        case .publicCa: return .publicCa
+        case .pinned: return .pinned
+        }
+    }
+
+    fileprivate static func linkStatusOf(_ s: RemoteStatus) -> RemoteLinkStatus {
+        RemoteLinkStatus(
+            state: linkStateOf(s.state),
+            url: s.url,
+            plaintext: s.plaintext,
+            protection: s.protection.map(LiveEngine.protectionOf),
+            agentName: s.agentName,
+            agentVersion: s.agentVersion,
+            lastOkAt: s.lastOkAt,
+            errorCode: s.errorCode,
+            errorDetail: s.errorDetail,
+            retryInMs: s.retryInMs,
+            currentSessionId: s.currentSessionId
+        )
+    }
+
+    fileprivate static func agentInfoOf(_ i: RemoteInfo) -> RemoteAgentInfo {
+        RemoteAgentInfo(
+            agentName: i.agentName,
+            agentTitle: i.agentTitle,
+            agentVersion: i.agentVersion,
+            protocolVersion: i.protocolVersion,
+            loadSession: i.loadSession,
+            listSessions: i.listSessions,
+            resume: i.resume,
+            images: i.images,
+            ext: i.ext.map { RemoteAgentExt(version: $0.version, methods: $0.methods, notifications: $0.notifications) }
+        )
+    }
+
+    fileprivate static func sessionEntryOf(_ s: RemoteSessionInfo) -> RemoteSessionEntry {
+        RemoteSessionEntry(sessionId: s.sessionId, cwd: s.cwd, title: s.title, updatedAt: s.updatedAt)
+    }
+
+    fileprivate static func entryKindOf(_ k: RemoteItemKind) -> RemoteEntryKind {
+        switch k {
+        case .user: return .user
+        case .agent: return .agent
+        case .thought: return .thought
+        case .tool: return .tool
+        }
+    }
+
+    fileprivate static func timelineEntryOf(_ i: RemoteItem) -> RemoteTimelineEntry {
+        RemoteTimelineEntry(
+            key: i.key,
+            kind: entryKindOf(i.kind),
+            text: i.text,
+            seq: i.seq,
+            attachments: i.attachments,
+            pointers: i.pointers,
+            toolTitle: i.toolTitle,
+            toolKind: i.toolKind,
+            toolStatus: i.toolStatus
+        )
+    }
+
+    fileprivate static func sessionConfigOf(_ c: RemoteConfig) -> RemoteSessionConfig {
+        RemoteSessionConfig(
+            options: c.options.map { o in
+                RemoteConfigItem(
+                    id: o.id,
+                    name: o.name,
+                    description: o.description,
+                    category: o.category,
+                    kind: o.kind,
+                    current: o.current,
+                    choices: o.choices.map { RemoteConfigChoice(value: $0.value, name: $0.name, description: $0.description, group: $0.group) }
+                )
+            },
+            modelOptionId: c.modelOptionId,
+            thoughtLevelOptionId: c.thoughtLevelOptionId,
+            mode: c.mode
+        )
+    }
+
+    fileprivate static func approvalOf(_ p: RemotePermission) -> RemoteApproval {
+        RemoteApproval(
+            requestKey: p.requestKey,
+            title: p.title,
+            toolKind: p.toolKind,
+            toolKey: p.toolKey,
+            level: p.level,
+            canAllow: p.canAllow,
+            canReject: p.canReject
+        )
+    }
+
+    fileprivate static func questionOf(_ e: RemoteElicitation) -> RemoteQuestion {
+        RemoteQuestion(requestKey: e.requestKey, message: e.message, mode: e.mode, schemaJson: e.schemaJson, url: e.url, toolKey: e.toolKey)
+    }
+
+    fileprivate static func turnResultOf(_ t: RemoteTurnEnd) -> RemoteTurnResult {
+        RemoteTurnResult(
+            sessionId: t.sessionId,
+            requestId: t.requestId,
+            stopReason: t.stopReason,
+            error: t.error.map { RemoteErrorInfo(code: $0.code, detail: $0.detail) },
+            unconfirmed: t.unconfirmed
+        )
+    }
+
+    fileprivate static func elicitationActionOf(_ a: RemoteElicitReply) -> ElicitationAction {
+        switch a {
+        case .accept: return .accept
+        case .decline: return .decline
+        case .cancel: return .cancel
+        }
+    }
+}
+
+/// 远程观察者（UniFFI 回调接口 RemoteObserver 的实现，§1.18 F）。
+/// - 回调在引擎的 soul-ui-dispatch 线程上：这里只做类型转换，再交给 emit（RemoteSoulStore 把它塞进自己的 AsyncStream，
+///   在主线程上按先后归约），不阻塞，也不回头调引擎（同 §1.9）；
+/// - 每次 remoteConnect 新建一个；引擎换了观察者以后旧的不再被调。
+private final class RemoteObserverBridge: RemoteObserver, @unchecked Sendable {
+    private let emit: RemoteSignalHandler
+
+    init(emit: @escaping RemoteSignalHandler) {
+        self.emit = emit
+    }
+
+    func onConnection(status: RemoteStatus) {
+        emit(.connection(LiveEngine.linkStatusOf(status)))
+    }
+
+    func onItem(sessionId: String, item: RemoteItem, inserted: Bool) {
+        emit(.item(sessionId: sessionId, item: LiveEngine.timelineEntryOf(item), inserted: inserted))
+    }
+
+    func onReset(sessionId: String) {
+        emit(.reset(sessionId: sessionId))
+    }
+
+    func onPlan(sessionId: String, entries: [RemotePlanEntry]) {
+        emit(.plan(sessionId: sessionId, entries: entries.map { RemotePlanStep(content: $0.content, priority: $0.priority, status: $0.status) }))
+    }
+
+    func onUsage(sessionId: String, usage: RemoteUsage) {
+        emit(.usage(sessionId: sessionId, usage: RemoteContextUsage(used: usage.used, size: usage.size, costAmount: usage.costAmount, costCurrency: usage.costCurrency)))
+    }
+
+    func onConfig(sessionId: String, config: RemoteConfig) {
+        emit(.config(sessionId: sessionId, config: LiveEngine.sessionConfigOf(config)))
+    }
+
+    func onPermission(sessionId: String, request: RemotePermission) {
+        emit(.permission(sessionId: sessionId, request: LiveEngine.approvalOf(request)))
+    }
+
+    func onElicitation(sessionId: String?, request: RemoteElicitation) {
+        emit(.elicitation(sessionId: sessionId, request: LiveEngine.questionOf(request)))
+    }
+
+    func onRequestWithdrawn(sessionId: String?, requestKey: String) {
+        emit(.withdrawn(sessionId: sessionId, requestKey: requestKey))
+    }
+
+    func onTurnEnded(end: RemoteTurnEnd) {
+        emit(.turnEnded(LiveEngine.turnResultOf(end)))
+    }
+
+    func onExt(method: String, paramsJson: String) {
+        emit(.ext(method: method, paramsJson: paramsJson))
     }
 }
 

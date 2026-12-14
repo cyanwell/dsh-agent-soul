@@ -64,6 +64,17 @@ struct SettingsScreen: View {
                 } header: {
                     Text("灵魂")
                 }
+                // 连接（同安卓 Settings 的「连接」组）：iOS 这一版只有远程灵魂，没有「连接电脑」配对和记忆同步
+                Section {
+                    NavigationLink {
+                        RemoteConnectScreen()
+                    } label: {
+                        EntryLabel(title: "远程灵魂", detail: "连电脑上的 soul，手机只当界面（ACP）")
+                    }
+                    .accessibilityIdentifier("open_remote")
+                } header: {
+                    Text("连接")
+                }
                 Section {
                     NavigationLink {
                         UsageScreen()

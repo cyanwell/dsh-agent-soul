@@ -1230,3 +1230,253 @@ struct AutonomyState: Equatable {
     var lastSuccessAt: String? = nil
     var targetSession: String? = nil
 }
+
+// —— 远程灵魂（FFI 18，UI-CONTRACT §1.18）——
+// App 作 ACP 客户端，经 WebSocket 连电脑上的 soul，手机只当界面。下面都是 App 自己的类型，
+// 名字故意和绑定（RemoteStatus、RemoteItem 等）错开：同一个模块里重名会把绑定的类型遮住。
+
+/// 连接状态（对应 RemoteState）。
+enum RemoteLinkState: Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case reconnecting
+    /// 切到后台断开了，回前台会自动重连。
+    case paused
+}
+
+/// 当前地址的保护等级（对应 RemoteProtection）：界面要常驻标清楚。
+enum RemoteProtectionLevel: Equatable {
+    /// ws://，只限局域网，明文。
+    case plaintext
+    /// wss://，公共证书。
+    case publicCa
+    /// wss://，已钉证书。
+    case pinned
+}
+
+/// 连接状态（对应 RemoteStatus）。
+struct RemoteLinkStatus: Equatable {
+    var state: RemoteLinkState
+    /// 最近一次成功连上的地址。
+    var url: String? = nil
+    /// ws:// 为 true。
+    var plaintext: Bool = false
+    var protection: RemoteProtectionLevel? = nil
+    var agentName: String? = nil
+    var agentVersion: String? = nil
+    /// 本进程里最近一次连上的时间。
+    var lastOkAt: String? = nil
+    /// 最近一次断开或失败的原因（§1.18 G 的码）；连上后清空。
+    var errorCode: String? = nil
+    var errorDetail: String? = nil
+    /// Reconnecting 时，下一次重试还要等多久。
+    var retryInMs: UInt64? = nil
+    /// 「当前会话」：重连后引擎恢复的就是它。
+    var currentSessionId: String? = nil
+}
+
+/// 对方声明的自家扩展（对应 RemoteExt）。为空表示第三方 agent 或旧版电脑端。
+struct RemoteAgentExt: Equatable {
+    var version: UInt32
+    var methods: [String]
+    var notifications: [String]
+}
+
+/// 握手结果（对应 RemoteInfo）。
+struct RemoteAgentInfo: Equatable {
+    var agentName: String
+    var agentTitle: String?
+    var agentVersion: String
+    var protocolVersion: UInt16
+    var loadSession: Bool
+    var listSessions: Bool
+    var resume: Bool
+    var images: Bool
+    var ext: RemoteAgentExt?
+}
+
+/// 鉴权（对应 RemoteAuth）：凭证只放在 WebSocket 升级请求的一个头里，这里不含凭证本身。
+struct RemoteAuthSpec: Equatable {
+    var header: String = "Authorization"
+    var prefix: String = "Bearer "
+    /// device-token / acp-token / none（none 只给 debug 构建）。
+    var source: String = "device-token"
+}
+
+/// 电脑上的一个会话（对应 RemoteSessionInfo）。updatedAt 是电脑端给的 ISO 8601 原文。
+struct RemoteSessionEntry: Identifiable, Equatable {
+    var sessionId: String
+    var cwd: String
+    var title: String?
+    var updatedAt: String?
+    var id: String { sessionId }
+}
+
+/// 一页会话（对应 RemoteSessionPage）。
+struct RemoteSessionList: Equatable {
+    var items: [RemoteSessionEntry]
+    var nextCursor: String?
+}
+
+/// 载入的结果（对应 RemoteLoadResult）。
+struct RemoteLoadOutcome: Equatable {
+    /// 这次发过 onReset。
+    var reset: Bool
+    /// 这次回放触到的时间线项数。
+    var items: UInt32
+}
+
+/// 时间线项的种类（对应 RemoteItemKind）。
+enum RemoteEntryKind: Equatable {
+    case user
+    case agent
+    case thought
+    case tool
+}
+
+/// 时间线的一项（对应 RemoteItem）。界面按 key upsert，不要解析 key。
+struct RemoteTimelineEntry: Identifiable, Equatable {
+    var key: String
+    var kind: RemoteEntryKind
+    var text: String
+    /// 电脑端会话里的帧号；实时到达的为 nil。
+    var seq: UInt64?
+    /// 图片等非文字块的个数，这一期不传内容。
+    var attachments: UInt32
+    /// 门牌，这一期只显示（远程门牌在电脑上，echoOpen 打不开）。
+    var pointers: [String]
+    var toolTitle: String?
+    var toolKind: String?
+    /// pending / in_progress / completed / failed。
+    var toolStatus: String?
+    var id: String { key }
+}
+
+/// 计划的一项（对应 RemotePlanEntry）。
+struct RemotePlanStep: Equatable {
+    var content: String
+    var priority: String
+    var status: String
+}
+
+/// 上下文用量（对应 RemoteUsage）。
+struct RemoteContextUsage: Equatable {
+    var used: UInt64
+    var size: UInt64
+    var costAmount: Double?
+    var costCurrency: String?
+}
+
+/// 配置项的一个选项（对应 RemoteChoice）。
+struct RemoteConfigChoice: Equatable {
+    var value: String
+    var name: String
+    var description: String?
+    /// 分组名；没分组时为 nil。
+    var group: String?
+}
+
+/// 一个配置项（对应 RemoteConfigOption）。kind 取 select 或 boolean；boolean 时 current 是 "true" / "false"，choices 为空。
+struct RemoteConfigItem: Equatable {
+    var id: String
+    var name: String
+    var description: String?
+    var category: String?
+    var kind: String
+    var current: String
+    var choices: [RemoteConfigChoice]
+}
+
+/// 会话的配置项（对应 RemoteConfig）。
+struct RemoteSessionConfig: Equatable {
+    var options: [RemoteConfigItem]
+    var modelOptionId: String?
+    var thoughtLevelOptionId: String?
+    /// 电脑端会话的当前模式：只显示，这一期手机不能改。
+    var mode: String?
+}
+
+/// 审批卡（对应 RemotePermission）。
+struct RemoteApproval: Identifiable, Equatable {
+    /// 界面原样带回，不要解析。
+    var requestKey: String
+    var title: String
+    var toolKind: String?
+    /// 对应时间线里那一项工具调用的 key。
+    var toolKey: String?
+    /// L1 / L2 / L3，第三方 agent 不给。
+    var level: String?
+    var canAllow: Bool
+    var canReject: Bool
+    var id: String { requestKey }
+}
+
+/// 提问卡（对应 RemoteElicitation）。mode 取 form / url。
+struct RemoteQuestion: Identifiable, Equatable {
+    var requestKey: String
+    var message: String
+    var mode: String
+    var schemaJson: String?
+    var url: String?
+    var toolKey: String?
+    var id: String { requestKey }
+}
+
+/// 提问的答法（对应 ElicitationAction）。
+enum RemoteElicitReply: Equatable {
+    case accept
+    case decline
+    case cancel
+}
+
+/// 回调里带的错误（对应 ErrorView）。
+struct RemoteErrorInfo: Equatable {
+    var code: String
+    var detail: String
+}
+
+/// 这台手机发起的回合收尾（对应 RemoteTurnEnd），每次 remotePrompt 恰好一次。
+struct RemoteTurnResult: Equatable {
+    var sessionId: String
+    var requestId: String
+    /// end_turn / max_tokens / max_turn_requests / refusal / cancelled，以后新增的原样给。
+    var stopReason: String?
+    var error: RemoteErrorInfo?
+    /// 请求已经发出，但连接断了或超时，结果不明。不要自动重发。
+    var unconfirmed: Bool
+}
+
+/// 远程观察者的 11 种回调（对应 RemoteObserver 的 11 个方法），由适配层转成这个枚举推给界面。
+enum RemoteSignal: Equatable {
+    case connection(RemoteLinkStatus)
+    case item(sessionId: String, item: RemoteTimelineEntry, inserted: Bool)
+    case reset(sessionId: String)
+    case plan(sessionId: String, entries: [RemotePlanStep])
+    case usage(sessionId: String, usage: RemoteContextUsage)
+    case config(sessionId: String, config: RemoteSessionConfig)
+    case permission(sessionId: String, request: RemoteApproval)
+    case elicitation(sessionId: String?, request: RemoteQuestion)
+    case withdrawn(sessionId: String?, requestKey: String)
+    case turnEnded(RemoteTurnResult)
+    case ext(method: String, paramsJson: String)
+}
+
+/// 收远程回调的闭包：在引擎的派发线程上调，实现里不许阻塞（RemoteSoulStore 只把信号塞进自己的流，主线程上再归约）。
+typealias RemoteSignalHandler = @Sendable (RemoteSignal) -> Void
+
+/// 引擎异常的原样分类（远程灵魂的错误要按异常类型和码说人话，§1.18 G）。LiveEngine.map 填进 EngineError.remote。
+enum RemoteFailure: Equatable {
+    case invalid(code: String, detail: String)
+    case gate(code: String, detail: String)
+    case notConfigured(code: String, detail: String)
+    case busy(code: String, detail: String)
+    case readOnly(code: String, detail: String)
+    case notFound(what: String)
+    /// afterSend：请求发出后断线或超时，结果不明。
+    case network(afterSend: Bool, detail: String)
+    case http(status: UInt16, detail: String)
+    case tls(detail: String)
+    case cancelled
+    case other(detail: String)
+}
