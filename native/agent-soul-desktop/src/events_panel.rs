@@ -489,23 +489,19 @@ impl EventsPanelState {
 
             ApiExtEvent::AurabotRustPersonas(res) => {
                 if let Ok(val) = res {
-                    if let Some(list) = val.get("personas") {
-                        if let Ok(parsed) =
-                            serde_json::from_value::<Vec<AurabotPersonaView>>(list.clone())
-                        {
-                            if !parsed.is_empty() {
-                                self.aurabot_studio.personas = parsed;
-                                let cur = val
-                                    .get("current")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                if !cur.is_empty() {
-                                    self.aurabot_studio.draft_config.persona.current = cur.clone();
-                                    if !self.aurabot_studio.persona_dirty {
-                                        self.aurabot_studio.select_persona(&cur);
-                                    }
-                                }
+                    let parsed = parse_aurabot_personas_lenient(val);
+                    if !parsed.is_empty() {
+                        self.aurabot_studio.personas = parsed;
+                        let cur = val
+                            .get("current")
+                            .or_else(|| val.pointer("/data/current"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if !cur.is_empty() {
+                            self.aurabot_studio.draft_config.persona.current = cur.clone();
+                            if !self.aurabot_studio.persona_dirty {
+                                self.aurabot_studio.select_persona(&cur);
                             }
                         }
                     }
@@ -4255,4 +4251,90 @@ mod events_p0_tests {
         let _ = st.apply_ext_event(&ApiExtEvent::Events(Ok(EventsResponse::default())));
         assert!(st.events_error.is_none());
     }
+
+    #[test]
+    fn test_aurabot_personas_null_safe_parsing() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "current": "custom",
+            "personas": [
+                { "id": "custom", "name": "小鱼儿2", "tags": null, "body": "正文内容", "chars": null },
+                { "id": "dafeiyu", "name": "大肥鱼", "tags": ["活泼", null], "content": "备用字段", "chars": 4 }
+            ]
+        });
+        let list = super::parse_aurabot_personas_lenient(&payload);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "custom");
+        assert_eq!(list[0].name, "小鱼儿2");
+        assert!(list[0].tags.is_empty());
+        assert_eq!(list[0].body, "正文内容");
+        assert_eq!(list[0].chars, "正文内容".chars().count());
+        assert_eq!(list[1].id, "dafeiyu");
+        assert_eq!(list[1].tags, vec!["活泼".to_string()]);
+        assert_eq!(list[1].body, "备用字段");
+    }
+}
+
+/// 逐条容错解析 `/api/aurabot/rust/api/personas` 响应，容忍 `null` 字段与 `data.personas` 包装，
+/// 避免单条字段为 `null` 导致整组 `Vec<AurabotPersonaView>` 反序列化静默失败。
+fn parse_aurabot_personas_lenient(val: &Value) -> Vec<AurabotPersonaView> {
+    let arr = val
+        .get("personas")
+        .or_else(|| val.pointer("/data/personas"))
+        .or_else(|| val.get("items"))
+        .and_then(Value::as_array);
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else { continue };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_string();
+        let tags = obj
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let body = obj
+            .get("body")
+            .or_else(|| obj.get("content"))
+            .or_else(|| obj.get("prompt"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let chars = obj
+            .get("chars")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or_else(|| body.chars().count());
+        out.push(AurabotPersonaView {
+            id,
+            name,
+            tags,
+            body,
+            chars,
+        });
+    }
+    out
 }
