@@ -68,6 +68,12 @@ pub const RULES: &[Rule] = &[
     // 会话级模型（FFI 17 `setSessionModel`）：跟着会话目录归档、删除
     r("sessions/*/model.json", Authority, Some(Echo)),
     r("sessions-archive/*/model.json", Authority, Some(Echo)),
+    // 最近一次检查点回溯（FFI 19 时间旅行）：回溯事件帧的缓存，但读上下文只认它，所以按权威登记
+    r("sessions/*/rewind.json", Authority, Some(Echo)),
+    r("sessions-archive/*/rewind.json", Authority, Some(Echo)),
+    // 会话权限档（FFI 19 H-02）：跟着会话目录归档、删除
+    r("sessions/*/permission.json", Authority, Some(Echo)),
+    r("sessions-archive/*/permission.json", Authority, Some(Echo)),
     r("sessions-archive/*/index.jsonl", Derived, Some(Echo)),
     r("sessions/_meta.jsonl", Derived, Some(Echo)),
     r("sessions-trash/**", Runtime, None),

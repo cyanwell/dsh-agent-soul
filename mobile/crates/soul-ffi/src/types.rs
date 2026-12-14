@@ -290,6 +290,12 @@ pub struct FrameView {
     /// assistant 帧里存的思考内容（FFI 17）；没有就是 None。最多 16000 字，超出截断并以「…」结尾。
     #[uniffi(default = None)]
     pub reasoning: Option<String>,
+    /// 回溯以后被跳过的帧（FFI 19）：还在盘上，模型看不见，界面可以画灰。
+    #[uniffi(default = false)]
+    pub rewound_away: bool,
+    /// 回溯控制帧（`kind = "rewind"`）的说明（FFI 19），界面据此画分隔线。
+    #[uniffi(default = None)]
+    pub rewind: Option<crate::timetravel::RewindMark>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

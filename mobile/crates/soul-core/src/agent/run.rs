@@ -765,21 +765,24 @@ impl AgentLoop {
     /// 回合开头定锚：最新一条 user 帧的索引行。先在尾读范围里找；找不到而且会话比尾读范围长（续跑时上一回合特别长）
     /// 再翻整份索引——只读索引，不读帧文件。
     fn anchor_line(&self, sid: &str) -> io::Result<Option<IndexLine>> {
-        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
+        // 回溯过（FFI 19）就只在活跃视图里找
+        let tail = crate::session::timetravel::visible_tail_lines(&self.sessions, sid, CONTEXT_TAIL_FRAMES)?;
         if let Some(l) = tail.iter().rev().find(|l| l.kind == "user") {
             return Ok(Some(l.clone()));
         }
         if tail.len() < CONTEXT_TAIL_FRAMES || tail.first().is_some_and(|l| l.seq == 0) {
             return Ok(None);
         }
-        Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user"))
+        let rw = crate::session::timetravel::current(&self.sessions, sid);
+        Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user" && crate::session::timetravel::is_visible(rw.as_ref(), l.seq)))
     }
 
     /// 这一步的上下文帧（S-03）：按索引偏移只读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧（起点对齐、锚点钉住，见
     /// [`pick_context_lines`]），图片只原样读最新一条带图的 user 帧。截断了就去掉调用在范围外的工具结果。
     /// 活跃窗口照旧从最后一个压缩检查点算起；检查点早于尾读范围时按尾读范围算（同电脑端）。返回帧和尾读起点。
     fn context_frames(&self, sid: &str, anchor: Option<&IndexLine>) -> io::Result<(Vec<Frame>, Option<u64>)> {
-        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
+        // 回溯过（FFI 19 时间旅行）就只取活跃视图里的帧；被跳过的那段在盘上，模型看不见
+        let tail = crate::session::timetravel::visible_tail_lines(&self.sessions, sid, CONTEXT_TAIL_FRAMES)?;
         let (lines, tail_start) = pick_context_lines(tail, anchor, CONTEXT_TAIL_FRAMES, CONTEXT_TAIL_ALIGN);
         let mut frames = self.sessions.read_frames(sid, &lines, ImagePolicy::LatestUser)?;
         if tail_start.is_some() {

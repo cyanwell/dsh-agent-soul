@@ -113,6 +113,11 @@ fn load_tail(store: &SessionStore, sid: &str, max_frames: usize) -> io::Result<V
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("会话不存在：{sid}")));
     }
     let n = (if max_frames == 0 { 400 } else { max_frames }).clamp(60, 2000);
+    // 回溯过（FFI 19）就只压活跃视图里的帧，被跳过的那段不进检查点
+    if crate::session::timetravel::current(store, sid).is_some() {
+        let lines = crate::session::timetravel::visible_tail_lines(store, sid, n)?;
+        return store.read_frames(sid, &lines, crate::session::store::ImagePolicy::Stub);
+    }
     store.load_tail(sid, n, crate::session::store::ImagePolicy::Stub)
 }
 

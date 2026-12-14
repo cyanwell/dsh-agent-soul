@@ -126,6 +126,8 @@ fn frame_view(line: &IndexLine, f: FrameLite) -> FrameView {
         tool_name: f.name,
         steer: f.steer.unwrap_or(false),
         reasoning: None,
+        rewound_away: false,
+        rewind: None,
     }
 }
 
@@ -412,10 +414,20 @@ impl SoulEngine {
             return Err(not_found(&session_id));
         };
         let page = store.page(&session_id, before_seq, limit.clamp(1, FRAMES_PAGE_MAX) as usize).map_err(io_err)?;
+        // 时间旅行（FFI 19）：书签控制帧不进对话；回溯控制帧变成 kind = rewind 的分隔帧；被跳过的帧标 rewoundAway
+        let rw = soul_core::session::timetravel::current(store, &session_id);
         let frames = page
             .items
             .into_iter()
-            .map(|(l, f)| FrameView { reasoning: frame_reasoning(store, &session_id, &l), ..frame_view(&l, f) })
+            .filter(|(_, f)| !(f.kind == "event" && f.sub_kind.as_deref() == Some(soul_core::session::timetravel::CONTROL_KIND)))
+            .map(|(l, f)| {
+                if f.kind == "event" && f.sub_kind.as_deref() == Some(soul_core::session::timetravel::REWIND_KIND) {
+                    let mark = store.read_frame_at(&session_id, &l).ok().map(|full| crate::timetravel::rewind_mark(&full.fields));
+                    return FrameView { kind: "rewind".into(), rewind: mark, ..frame_view(&l, f) };
+                }
+                let away = f.kind != "event" && f.kind != "session" && !soul_core::session::timetravel::is_visible(rw.as_ref(), f.seq);
+                FrameView { reasoning: frame_reasoning(store, &session_id, &l), rewound_away: away, ..frame_view(&l, f) }
+            })
             .collect();
         Ok(FramePage { frames, has_more: page.has_more })
     }

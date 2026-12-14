@@ -38,6 +38,7 @@ pub mod p5;
 pub mod providers;
 pub mod pull;
 pub mod remote;
+pub mod timetravel;
 pub mod turn;
 pub mod turns;
 pub mod types;
@@ -53,6 +54,7 @@ pub use harness::{CompactReport, ContextLevel, ContextVitals, HuanqiSettings, Mo
 pub use pull::{EngineEvent, EngineEventQueue, TurnEvent, TurnEventQueue, memory_key_cipher};
 pub use remote::{RemoteEvent, RemoteEventQueue, RemoteObserver};
 pub use remote::types::*;
+pub use timetravel::{CheckpointDiff, CheckpointInfo, CheckpointStat, DiffPreview, RewindMark, RewindPreview, RewindResult};
 pub use turn::TurnHandle;
 pub use types::*;
 
