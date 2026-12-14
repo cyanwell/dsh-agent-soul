@@ -2,13 +2,13 @@ use crate::config::validate_target_url;
 use crate::models::{
     AnswerQuestionResponse, ArtifactDetailResponse, ArtifactListResponse, ArtifactReviewResponse,
     AurabotActionResponse, AurabotStatusResponse, AutonomyResponse, AvatarsListResponse,
-    CleanupResponse, CodingCockpitSnapshot, CodingHookTestResponse, CodingHooksResponse,
-    CodingReviewRunsResponse, CodingReviewTriggerResponse, CodingRunActionResponse,
-    CodingRunsResponse, CodingWorktreesResponse, CognitiveFeedbackResponse,
-    CognitiveOverviewResponse, CognitiveQueryResponse,
-    CognitiveTimelineResponse, CommitteeGraphResponse, CommitteeOverviewResponse,
-    ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse, ContextVitalsResponse,
-    CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
+    CheckpointCreateResponse, CheckpointDiff, CleanupResponse, CodingCockpitSnapshot,
+    CodingHookTestResponse, CodingHooksResponse, CodingReviewRunsResponse,
+    CodingReviewTriggerResponse, CodingRunActionResponse, CodingRunsResponse,
+    CodingWorktreesResponse, CognitiveFeedbackResponse, CognitiveOverviewResponse,
+    CognitiveQueryResponse, CognitiveTimelineResponse, CommitteeGraphResponse,
+    CommitteeOverviewResponse, ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse,
+    ContextVitalsResponse, CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
     DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
     DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, DiagnoseResponse,
     DiaryDocResponse, DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse,
@@ -30,10 +30,10 @@ use crate::models::{
     McpHubStatusResponse, MicroRigValidateResponse, OrgansResponse, OutboxResponse,
     PairingCodeResponse, PairingRevokeResponse, PairingStatusResponse, PluginSnapshotsResponse,
     PluginsViewResponse, PresenceStatusResponse, PromptPreviewResponse, QqConnectResponse,
-    QqProbeResponse, QuestionsResponse, SearchResponse, SelectableModelsResponse,
-    SessionCreateResponse, SessionEngineSnapshot, SessionFramesResponse, SessionPresetResponse,
-    SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse, SetupCompleteResponse,
-    SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
+    QqProbeResponse, QuestionsResponse, RewindResult, SearchResponse, SelectableModelsResponse,
+    SessionCheckpoints, SessionCreateResponse, SessionEngineSnapshot, SessionFramesResponse,
+    SessionPresetResponse, SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse,
+    SetupCompleteResponse, SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
     StorageMaintainResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
     TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
     ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeDeleteResponse, ThemeImportResponse,
@@ -411,6 +411,22 @@ pub enum ApiExtEvent {
         session_id: String,
         result: Result<SessionFramesResponse, String>,
     },
+    SessionCheckpoints {
+        session_id: String,
+        result: Result<SessionCheckpoints, String>,
+    },
+    CheckpointDiff {
+        session_id: String,
+        result: Result<CheckpointDiff, String>,
+    },
+    CheckpointCreated {
+        session_id: String,
+        result: Result<CheckpointCreateResponse, String>,
+    },
+    SessionRewound {
+        session_id: String,
+        result: Result<RewindResult, String>,
+    },
     PromptPreview(Result<PromptPreviewResponse, String>),
 
     // ── 2. 事件 / 出站 / 拍板问答 / 唤醒台账 / Aurabot ──
@@ -444,6 +460,7 @@ pub enum ApiExtEvent {
     SetupSaved(Result<SetupSaveResponse, String>),
     SetupCompleted(Result<SetupCompleteResponse, String>),
     PairingStatus(Result<PairingStatusResponse, String>),
+    RemoteAcpToggled(Result<PairingStatusResponse, String>),
     PairingCode(Result<PairingCodeResponse, String>),
     PairingRevoked(Result<PairingRevokeResponse, String>),
 
@@ -2197,6 +2214,116 @@ impl ApiHub {
         });
     }
 
+    #[allow(dead_code)]
+    pub fn fetch_session_checkpoints(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/sessions/{}/checkpoints", encode_segment(&session_id));
+            let result = request_json_lenient::<SessionCheckpoints>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx,
+                &repaint,
+                ApiExtEvent::SessionCheckpoints { session_id, result },
+            );
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn create_session_checkpoint(
+        &self,
+        session_id: String,
+        label: Option<String>,
+        reason: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/sessions/{}/checkpoints", encode_segment(&session_id));
+            let body =
+                serde_json::to_vec(&json!({"label":label,"reason":reason})).unwrap_or_default();
+            let result = request_json_lenient::<CheckpointCreateResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx,
+                &repaint,
+                ApiExtEvent::CheckpointCreated { session_id, result },
+            );
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_checkpoint_diff(&self, session_id: String, checkpoint_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let qs = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("from", &checkpoint_id)
+                .append_pair("to", "current")
+                .finish();
+            let ep = format!(
+                "/api/sessions/{}/checkpoints/diff?{qs}",
+                encode_segment(&session_id)
+            );
+            let result = request_json_lenient::<CheckpointDiff>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx,
+                &repaint,
+                ApiExtEvent::CheckpointDiff { session_id, result },
+            );
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn rewind_session_checkpoint(&self, session_id: String, checkpoint_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/sessions/{}/checkpoints/{}/rewind",
+                encode_segment(&session_id),
+                encode_segment(&checkpoint_id)
+            );
+            let result = request_json_lenient::<RewindResult>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(b"{}".to_vec()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx,
+                &repaint,
+                ApiExtEvent::SessionRewound { session_id, result },
+            );
+        });
+    }
+
     /// 预览当前系统提示词头部（`GET /api/prompt` 或 `GET /api/prompt?session=...`）。
     #[allow(dead_code)]
     pub fn fetch_prompt_preview(&self, session_id: Option<String>) {
@@ -3325,6 +3452,25 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::PairingStatus(res));
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_remote_acp(&self, enabled: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({"enabled": enabled})).unwrap_or_default();
+            let res = request_json_lenient::<PairingStatusResponse>(
+                &cfg,
+                Method::POST,
+                "/api/pairing/acp",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::RemoteAcpToggled(res));
         });
     }
 
@@ -6324,8 +6470,8 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({ "id": hook_id }))
-                .unwrap_or_else(|_| b"{}".to_vec());
+            let body =
+                serde_json::to_vec(&json!({ "id": hook_id })).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<CodingHookTestResponse>(
                 &cfg,
                 Method::POST,

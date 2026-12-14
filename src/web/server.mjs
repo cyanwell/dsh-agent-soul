@@ -83,6 +83,8 @@ import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './arti
 import { isCodingApiPath, handleCodingApi, createCodingController, CODING_WRITE_ROUTES } from '../harness/coding-http.mjs';
 import { isDevAccountPath as isDevAccountApiPath, handleDevAccountApi, createDevAccountService, DEV_ACCOUNT_WRITE_ROUTES } from './dev-account-http.mjs';
 import { isDevHubPath, handleDevHubApi } from './dev-hub-http.mjs';
+import { buildChatStatusPayload } from '../chat/admin-http.mjs';
+import { setRemoteAcpEnabled } from '../chat/mobile.mjs';
 import { isPluginMarketplacePath, handlePluginMarketplaceApi } from './plugin-marketplace-http.mjs';
 import { isPresenceApiPath, handlePresenceApi } from '../presence/http.mjs';
 import { createChannelLeaseManager, createPersistentPresenceEventStore } from '../presence/lease.mjs';
@@ -1394,7 +1396,7 @@ export function resolveRustAurabotProxyTimeoutMs(routePath) {
   return 8000;
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null, mobileChat = null, getMobileChat = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({
     dataDir: (config && config.dataDir) || undefined,
@@ -1402,6 +1404,7 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
     getUpdateChannel: () => (config && config.update && config.update.channel) || undefined,
   });
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
+  const currentMobileChat = () => (typeof getMobileChat === 'function' ? getMobileChat() : mobileChat);
   const ownedTeamHub = !teamHubIn ? createTeamHub({
     dataDir: (config && config.dataDir) || null,
     pluginHost,
@@ -2052,6 +2055,58 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
     }
 
     try {
+      // —— v4.2.1：桌面端手机配对与远程 ACP 可观测控制面 (/api/pairing/status, POST /api/pairing/acp) ——
+      if (p === '/api/pairing/status') {
+        if (!isGetOrHead) return json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' }, { 'Cache-Control': 'no-store' });
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: '只接受本机回环操作' }, { 'Cache-Control': 'no-store' });
+        return json(res, 200, buildChatStatusPayload({ mobileChat: currentMobileChat(), config }), { 'Cache-Control': 'no-store' });
+      }
+      if (p === '/api/pairing/acp') {
+        if (req.method !== 'POST') return json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' }, { 'Cache-Control': 'no-store' });
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: '只接受本机回环操作' }, { 'Cache-Control': 'no-store' });
+        if (hasForbiddenQueryToken(url)) {
+          return json(res, 401, {
+            ok: false,
+            code: 'QUERY_TOKEN_FORBIDDEN',
+            error: '禁止通过 URL 查询参数传递认证凭据，请使用 X-Soul-Token 请求头',
+          }, { 'Cache-Control': 'no-store' });
+        }
+        if (!isHeaderAuthorized(req)) {
+          return json(res, 401, {
+            ok: false,
+            code: 'UNAUTHORIZED',
+            error: 'missing-or-bad-token',
+            hint: '请通过 X-Soul-Token 请求头提供有效宿主鉴权令牌',
+          }, { 'Cache-Control': 'no-store' });
+        }
+        if (readonlyEnabled()) {
+          return json(res, 403, rejection('http', classifyHttp(req.method, p), { method: req.method, path: p }), { 'Cache-Control': 'no-store' });
+        }
+        let body;
+        try { body = await readBody(req, 4096); }
+        catch (e) {
+          const stCode = e && e.statusCode === 413 ? 413 : 400;
+          return json(res, stCode, { ok: false, code: stCode === 413 ? 'BODY_TOO_LARGE' : 'BAD_JSON', error: String((e && e.message) || '请求体不是合法 JSON') }, { 'Cache-Control': 'no-store' });
+        }
+        if (!body || typeof body !== 'object' || typeof body.enabled !== 'boolean') {
+          return json(res, 400, { ok: false, code: 'INVALID_ENABLED', error: 'enabled 字段必填且必须是布尔值' }, { 'Cache-Control': 'no-store' });
+        }
+        try {
+          const result = setRemoteAcpEnabled({ mobileChat: currentMobileChat(), config, enabled: body.enabled });
+          return json(res, 200, {
+            ok: true,
+            persisted: Boolean(result && result.persisted),
+            remoteAcp: result.remoteAcp,
+          }, { 'Cache-Control': 'no-store' });
+        } catch (e) {
+          return json(res, 500, {
+            ok: false,
+            code: (e && e.code) || 'PERSIST_FAILED',
+            error: String((e && e.message) || '保存远程 ACP 开关失败'),
+          }, { 'Cache-Control': 'no-store' });
+        }
+      }
+
       // —— v4.0 Wave 6.5：Codex 风格 Coding 控制面 (/api/coding/*) ——
       if (isCodingApiPath(p)) {
         const handled = await handleCodingApi(req, res, url, {

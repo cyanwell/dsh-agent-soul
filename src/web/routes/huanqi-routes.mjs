@@ -7,6 +7,7 @@
 import { resolveEffectiveContextWindow, computeEffectiveContextBudget } from '../../llm/context-window.mjs';
 import { estimateTokens, frameTokens } from '../../agent/context-budget.mjs';
 import { compactNativeSession, buildSixSlotsTelemetry } from '../../agent/context-manager.mjs';
+import { createCheckpoint, diffCheckpoints, listCheckpoints, rewindToCheckpoint } from '../../agent/checkpoint-timeline.mjs';
 import {
   computeWorkingSetBreakdown,
   extractPagedOutContract,
@@ -14,6 +15,20 @@ import {
 } from '../../memory/huanqi/working-set.mjs';
 
 const SESSION_VITALS_RE = /^\/api\/sessions\/([^/]+)\/vitals$/;
+const SESSION_CHECKPOINTS_RE = /^\/api\/sessions\/([^/]+)\/checkpoints(?:\/diff|\/([^/]+)\/rewind)?$/;
+
+function safePathId(raw) {
+  if (!raw || /%2f|%5c/i.test(raw)) return null;
+  let value;
+  try { value = decodeURIComponent(raw); } catch { return null; }
+  if (!value || value === '.' || value === '..' || /[\\/\0%]/.test(value) || value.includes('..')) return null;
+  return value;
+}
+
+function checkpointWritesBlocked(readonlyEnabled) {
+  try { return typeof readonlyEnabled !== 'function' || Boolean(readonlyEnabled()); }
+  catch { return true; }
+}
 
 export function extractSessionVitalsId(pathname) {
   const m = SESSION_VITALS_RE.exec(String(pathname || ''));
@@ -30,7 +45,8 @@ export function isHuanqiRoutePath(pathname) {
   return p === '/api/context/vitals'
     || p === '/api/context/huanqi'
     || p === '/api/huanqi/panel'
-    || SESSION_VITALS_RE.test(p);
+    || SESSION_VITALS_RE.test(p)
+    || SESSION_CHECKPOINTS_RE.test(p);
 }
 
 /**
@@ -241,6 +257,61 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
     rejection,
   } = deps;
   const p = url.pathname;
+
+  const checkpointMatch = SESSION_CHECKPOINTS_RE.exec(p);
+  if (checkpointMatch && ['GET', 'POST'].includes(req.method)) {
+    const sessionId = safePathId(checkpointMatch[1]);
+    const checkpointParam = checkpointMatch[2] ? safePathId(checkpointMatch[2]) : null;
+    if (!sessionId || (checkpointMatch[2] && !checkpointParam)) {
+      json(res, 400, { ok: false, error: 'INVALID_PATH_ID' });
+      return true;
+    }
+    const entry = store && typeof store.load === 'function' ? store.load(sessionId) : null;
+    if (!entry) {
+      json(res, 404, { ok: false, error: 'SESSION_NOT_FOUND' });
+      return true;
+    }
+    if (req.method === 'GET' && p.endsWith('/diff')) {
+      const from = String(url.searchParams.get('from') || '');
+      const to = String(url.searchParams.get('to') || '');
+      if (!from || !to || !safePathId(from) || (to !== 'current' && !safePathId(to))) {
+        json(res, 400, { ok: false, error: 'INVALID_CHECKPOINT_ID' });
+        return true;
+      }
+      const diff = diffCheckpoints(store, sessionId, from, to);
+      if (diff === undefined) json(res, 404, { ok: false, error: 'CHECKPOINT_NOT_FOUND' });
+      else if (!diff) json(res, 404, { ok: false, error: 'SESSION_NOT_FOUND' });
+      else json(res, 200, { ok: true, diff });
+      return true;
+    }
+    if (req.method === 'GET' && p.endsWith('/checkpoints')) {
+      const checkpoints = listCheckpoints(store, sessionId) || [];
+      const currentEstimatedTokens = entry.frames.filter((frame) => frame && frame.type !== 'session' && frame.type !== 'event').reduce((sum, frame) => sum + frameTokens(frame), 0);
+      const active = checkpoints.length ? diffCheckpoints(store, sessionId, checkpoints[checkpoints.length - 1].checkpointId, 'current') : null;
+      const currentFrameCount = active ? active.to.frameCount : entry.frames.filter((frame) => frame && frame.type !== 'session' && frame.type !== 'event').length;
+      json(res, 200, { ok: true, sessionId, currentFrameCount, currentEstimatedTokens: active ? active.to.estimatedTokens : currentEstimatedTokens, checkpoints });
+      return true;
+    }
+    if (req.method === 'POST' && p.endsWith('/checkpoints')) {
+      if (typeof isLoopbackReq === 'function' && !isLoopbackReq(req)) { json(res, 403, { ok: false, error: 'LOOPBACK_ONLY' }); return true; }
+      if (checkpointWritesBlocked(readonlyEnabled)) { json(res, 403, typeof rejection === 'function' ? rejection('http', { key: 'POST /api/sessions/:id/checkpoints' }) : { ok: false, code: 'SOUL_READONLY' }); return true; }
+      const body = await readBody(req);
+      const checkpoint = createCheckpoint(store, sessionId, { label: body && body.label, reason: body && body.reason || 'manual' });
+      json(res, checkpoint ? 201 : 404, checkpoint ? { ok: true, sessionId, checkpoint } : { ok: false, error: 'SESSION_NOT_FOUND' });
+      return true;
+    }
+    if (req.method === 'POST' && checkpointParam && p.endsWith('/rewind')) {
+      if (typeof isLoopbackReq === 'function' && !isLoopbackReq(req)) { json(res, 403, { ok: false, error: 'LOOPBACK_ONLY' }); return true; }
+      if (checkpointWritesBlocked(readonlyEnabled)) { json(res, 403, typeof rejection === 'function' ? rejection('http', { key: 'POST /api/sessions/:id/checkpoints/:cpId/rewind' }) : { ok: false, code: 'SOUL_READONLY' }); return true; }
+      const known = listCheckpoints(store, sessionId) || [];
+      if (!known.some((cp) => cp.checkpointId === checkpointParam)) { json(res, 404, { ok: false, error: 'CHECKPOINT_NOT_FOUND' }); return true; }
+      const body = await readBody(req);
+      const result = rewindToCheckpoint(store, sessionId, checkpointParam, { reason: body && body.reason });
+      if (!result) { json(res, 404, { ok: false, error: 'CHECKPOINT_NOT_FOUND' }); return true; }
+      json(res, 200, { ok: true, sessionId, rewoundTo: checkpointParam, safetyCheckpointId: result.safetyCheckpointId, activeFrameCount: result.activeFrameCount, preservedOriginalFrames: true });
+      return true;
+    }
+  }
 
   if ((p === '/api/context/vitals' || SESSION_VITALS_RE.test(p)) && (req.method === 'GET' || req.method === 'HEAD')) {
     const pathSid = extractSessionVitalsId(p);

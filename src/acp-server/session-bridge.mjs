@@ -514,9 +514,25 @@ export function createSessionBridge({
     }
   }
 
+  /** 只读运行时遥测：活跃会话数（已关联在线连接或正在运行回合的去重会话集合）与运行中回合数。 */
+  function getTelemetry() {
+    const activeSet = new Set();
+    for (const [sid, owner] of ownerConnBySession.entries()) {
+      if (owner && owner.open) activeSet.add(sid);
+    }
+    for (const sid of activeAcpTurns.keys()) {
+      activeSet.add(sid);
+    }
+    return {
+      activeSessions: activeSet.size,
+      activeTurns: activeAcpTurns.size,
+    };
+  }
+
   return {
     defaultCwd: resolvedDefaultCwd,
     getOwnerConn,
+    getTelemetry,
     listSessions,
     newSession,
     loadSession,

@@ -353,6 +353,8 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/memory/import': '手机通道记忆同步导入一页：写 SQLite mo_ledger 导入批次 + mo_ledger_visibility，并改写 <dataDir>/memsync-state.json',
   'POST /api/chat/memsync': '设置记忆同步 accept（off/pull/push/both）：写 <dataDir>/memsync-state.json',
   'POST /api/chat/memsync/reset-epoch': '清掉某个手机来源的同步纪元（firstRowHash）：写 <dataDir>/memsync-state.json',
+  // ★ v4.2.1：桌面端一键热切换远程 ACP（/api/acp/ws）端点开关并原子落盘
+  'POST /api/pairing/acp': '热切换远程灵魂 ACP (/api/acp/ws) 端点开关并原子持久化至 <dataDir>/remote-acp-state.json（仅回环 + X-Soul-Token）',
   'POST /api/avatars/active': '切换当前 Live2D 角色或默认舞台模式：写 <dataDir>/avatars/state.json',
   'POST /api/avatars/import': '导入 Live2D / 2.5D 角色立绘资源：写 <dataDir>/avatars/<id>/',
   'DELETE /api/avatars': '删除用户导入的角色立绘目录',
@@ -650,6 +652,19 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/live2d\/import\/[^/]+\/cancel$/,
     why: '取消进行中的 Live2D / 桌宠 Creative Studio 异步模型导入任务',
   },
+  // ★ v4.2.1：换气检查点时间旅行（创建手动书签与带 pre-rewind 保护快照的安全回溯）
+  {
+    method: 'POST',
+    route: 'POST /api/sessions/:id/checkpoints',
+    pattern: /^\/api\/sessions\/[^/]+\/checkpoints$/,
+    why: '向指定会话只追加一个手动换气/阶段检查点书签',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/sessions/:id/checkpoints/:cpId/rewind',
+    pattern: /^\/api\/sessions\/[^/]+\/checkpoints\/[^/]+\/rewind$/,
+    why: '自动生成 pre-rewind-safety 保护快照并以只追加控制帧安全回溯会话活跃视图（零丢原话）',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -794,6 +809,11 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v4.2：六槽位 / Prefix Cache 锁死边界 / dSB 三态记忆决策实时遥测只读视图（0 写盘）
   '/api/huanqi/panel',
   '/api/sessions/:id/vitals',
+  // ★ v4.2.1：桌面端手机配对与远程 ACP 只读状态视图（0 写盘，零凭据泄露）
+  '/api/pairing/status',
+  // ★ v4.2.1：换气检查点时间旅行列表与结构化 Diff 只读视图（0 写盘）
+  '/api/sessions/:id/checkpoints',
+  '/api/sessions/:id/checkpoints/diff',
 ];
 
 /**

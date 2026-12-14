@@ -2050,6 +2050,18 @@ impl SettingsPanelState {
                 }
                 None
             }
+            ApiExtEvent::RemoteAcpToggled(res) => match res {
+                Ok(st) if st.ok => {
+                    if let Some(remote) = &st.remote_acp {
+                        self.pairing_status
+                            .get_or_insert_with(Default::default)
+                            .remote_acp = Some(remote.clone());
+                    }
+                    Some(("移动端 ACP 状态已更新".to_string(), true))
+                }
+                Ok(_) => Some(("移动端 ACP 状态更新失败".to_string(), false)),
+                Err(err) => Some((format!("移动端 ACP 请求失败：{err}"), false)),
+            },
 
             ApiExtEvent::PairingCode(res) => {
                 self.pairing_code_busy = false;
@@ -7130,6 +7142,93 @@ fn render_mobile_pairing_tab(
 ) {
     let tp = active_palette();
     let ps = state.pairing_status.as_ref();
+    let remote = ps.and_then(|s| s.remote_acp.as_ref());
+    glass_section_box(ui, tp.accent_secondary, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text(
+                "移动端远程灵魂 · ACP v1 与记忆同步",
+                14.0,
+                tp.text_primary,
+            ));
+            let mut active = remote.is_some_and(|r| r.enabled);
+            if toggle_pill_switch(ui, &mut active, "ACP 远程通道", tp.accent_secondary).clicked()
+            {
+                api.toggle_remote_acp(active);
+            }
+        });
+        let counts = remote.cloned().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in [
+                ("在线连接", counts.active_connections),
+                ("活跃远程会话", counts.active_sessions),
+                ("待批手机审批", counts.pending_approvals),
+            ] {
+                crate::ui_kit::semantic_badge(
+                    ui,
+                    &tp,
+                    &format!("{label} {value}"),
+                    tp.accent_secondary,
+                );
+            }
+            crate::ui_kit::semantic_badge(
+                ui,
+                &tp,
+                if counts.memsync_enabled {
+                    "MEMSYNC 同步"
+                } else {
+                    "MEMSYNC 关闭"
+                },
+                if counts.memsync_enabled {
+                    tp.semantic_ok
+                } else {
+                    tp.text_muted
+                },
+            );
+        });
+        if let Some((base, ws_path)) = counts.lan_urls.iter().find_map(|u| {
+            let parsed = url::Url::parse(u).ok()?;
+            let host = parsed.host_str()?;
+            let port = parsed.port_or_known_default()?;
+            Some((
+                format!(
+                    "{}://{}:{}",
+                    if parsed.scheme() == "https" {
+                        "wss"
+                    } else {
+                        "ws"
+                    },
+                    if host.contains(':') && !host.starts_with('[') {
+                        format!("[{host}]")
+                    } else {
+                        host.to_string()
+                    },
+                    port
+                ),
+                counts.ws_path.as_str(),
+            ))
+        }) {
+            let ws = format!("{base}{ws_path}");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&ws)
+                        .monospace()
+                        .size(11.5)
+                        .color(tp.accent_secondary),
+                );
+                if mini_chip(ui, "复制 WS 地址", false, tp.accent_secondary).clicked() {
+                    ui.ctx().copy_text(ws.clone());
+                    state.copied_hint = Some((format!("已复制 ACP 地址 {ws}"), elapsed + 2.5));
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new("暂无局域网地址，连接局域网后会显示 ACP 地址")
+                    .size(11.5)
+                    .color(tp.text_muted),
+            );
+        }
+    });
+    ui.add_space(10.0);
     let is_running = ps.map(|s| s.enabled && s.started).unwrap_or(false);
     let reason = ps.and_then(|s| s.reason.as_deref()).unwrap_or("");
     let accent = if is_running {

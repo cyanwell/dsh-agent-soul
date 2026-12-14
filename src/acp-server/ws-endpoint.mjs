@@ -295,14 +295,38 @@ export function createAcpWsServer({
   function status() {
     const enabledNow = typeof endpointEnabled === 'function' ? Boolean(endpointEnabled()) : Boolean(endpointEnabled);
     const disabledNow = typeof remoteDisabled === 'function' ? Boolean(remoteDisabled()) : Boolean(remoteDisabled);
+    const sess = sessionBridge && typeof sessionBridge.getTelemetry === 'function'
+      ? sessionBridge.getTelemetry()
+      : { activeSessions: 0, activeTurns: 0 };
+    const pendingApprovals = approvalBridge && typeof approvalBridge.pendingCount === 'function'
+      ? approvalBridge.pendingCount()
+      : 0;
     return {
       path: ACP_WS_PATH,
+      wsPath: ACP_WS_PATH,
       enabled: enabledNow && !disabledNow,
       endpointEnabled: enabledNow,
       remoteDisabled: disabledNow,
       activeConnections: connections.size,
+      activeSessions: sess.activeSessions,
+      pendingApprovals,
       protocolVersion: ACP_PROTOCOL_VERSION,
       extVersion: 1,
+    };
+  }
+
+  /** 干净只读运行时遥测（零凭据泄露，供桌面端/状态面板聚合）。 */
+  function getAcpStatus({ lanUrls = [], memsyncEnabled = false } = {}) {
+    const st = status();
+    return {
+      enabled: Boolean(st.enabled),
+      wsPath: ACP_WS_PATH,
+      protocolVersion: st.protocolVersion,
+      activeConnections: st.activeConnections,
+      activeSessions: st.activeSessions,
+      pendingApprovals: st.pendingApprovals,
+      lanUrls: Array.isArray(lanUrls) ? lanUrls.map((u) => String(u)).filter(Boolean) : [],
+      memsyncEnabled: Boolean(memsyncEnabled),
     };
   }
 
@@ -318,6 +342,7 @@ export function createAcpWsServer({
   return {
     handleUpgrade,
     status,
+    getAcpStatus,
     dispose,
     connections,
   };

@@ -814,6 +814,8 @@ pub struct ChatPanelState {
     pub context_vitals: Option<ContextVitalsResponse>,
     pub huanqi_busy: bool,
     pub pending_vitals_refresh: bool,
+    pub pending_checkpoint_refresh: bool,
+    pub pending_frames_refresh: bool,
     pub last_vitals_poll_elapsed: f32,
     pub last_vitals_session_id: Option<String>,
     pub pending_open_settings: Option<(Option<String>, String)>,
@@ -951,6 +953,8 @@ impl Default for ChatPanelState {
             context_vitals: None,
             huanqi_busy: false,
             pending_vitals_refresh: false,
+            pending_checkpoint_refresh: false,
+            pending_frames_refresh: false,
             last_vitals_poll_elapsed: -30.0,
             last_vitals_session_id: None,
             pending_open_settings: None,
@@ -2171,6 +2175,53 @@ impl ChatPanelState {
                 None
             }
 
+            ApiExtEvent::SessionCheckpoints { session_id, result } => {
+                if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                    if let Ok(items) = result {
+                        self.inspector.checkpoints = Some(items.clone());
+                    }
+                }
+                None
+            }
+            ApiExtEvent::CheckpointDiff { session_id, result } => {
+                if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                    match result {
+                        Ok(diff) => {
+                            self.inspector.checkpoint_diff = Some(diff.clone());
+                            return None;
+                        }
+                        Err(err) => return Some((format!("检查点差异对比失败：{err}"), false)),
+                    }
+                }
+                None
+            }
+            ApiExtEvent::CheckpointCreated { session_id, result } => {
+                if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                    match result {
+                        Ok(resp) if resp.ok => {
+                            self.pending_checkpoint_refresh = true;
+                        }
+                        Ok(_) => return Some(("检查点创建失败".into(), false)),
+                        Err(err) => return Some((format!("检查点创建失败：{err}"), false)),
+                    }
+                }
+                None
+            }
+            ApiExtEvent::SessionRewound { session_id, result } => match result {
+                Ok(resp) if resp.ok && resp.preserved_original_frames => {
+                    if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                        self.pending_frames_refresh = true;
+                        self.pending_checkpoint_refresh = true;
+                        self.pending_vitals_refresh = true;
+                        self.inspector.checkpoint_diff = None;
+                        self.inspector.rewind_confirm_id = None;
+                    }
+                    Some(("已安全回溯，会话已刷新，原始对话帧完整保留".into(), true))
+                }
+                Ok(_) => Some(("回溯未完成，原始对话保持不变".into(), false)),
+                Err(err) => Some((format!("安全回溯失败：{err}"), false)),
+            },
+
             ApiExtEvent::TurnStream(sev) => {
                 let target_sid = sev
                     .session_id()
@@ -2358,7 +2409,11 @@ impl ChatPanelState {
                                 .unwrap_or_else(|| "-".to_string());
                             format!(
                                 "独立代码审阅完成（{} · 快照 {}）",
-                                if run.is_passed() { "通过" } else { "待修改" },
+                                if run.is_passed() {
+                                    "通过"
+                                } else {
+                                    "待修改"
+                                },
                                 hash
                             )
                         } else {
@@ -4148,6 +4203,24 @@ pub fn render_chat_panel_with_companion(
     if state.last_vitals_session_id != state.selected_session_id {
         state.last_vitals_session_id = state.selected_session_id.clone();
         state.pending_vitals_refresh = true;
+        state.pending_checkpoint_refresh = true;
+        state.inspector.checkpoints = None;
+        state.inspector.checkpoint_diff = None;
+        state.inspector.selected_checkpoint_id = None;
+        state.inspector.rewind_confirm_id = None;
+    }
+    if state.pending_frames_refresh {
+        state.pending_frames_refresh = false;
+        if let Some(sid) = state.selected_session_id.clone() {
+            state.frames_loading = true;
+            api.fetch_session_frames(sid, state.frames_tail_limit);
+        }
+    }
+    if state.pending_checkpoint_refresh {
+        state.pending_checkpoint_refresh = false;
+        if let Some(sid) = state.selected_session_id.clone() {
+            api.fetch_session_checkpoints(sid);
+        }
     }
     let vitals_poll_interval = if state.streaming { 4.0_f32 } else { 20.0_f32 };
     if state.pending_vitals_refresh

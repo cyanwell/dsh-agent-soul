@@ -921,6 +921,7 @@ pub fn compact_toolbar_header(
     child.label(bold_text(title, 15.5, tp.text_primary));
     child.add_space(4.0);
     let mut selected = None;
+    let mut active_tab_rect = None;
     if has_toolbar_space && !tabs.is_empty() {
         child.painter().line_segment(
             [
@@ -953,18 +954,11 @@ pub fn compact_toolbar_header(
             }
             if child.is_rect_visible(tab_rect) {
                 if *active {
+                    active_tab_rect = Some(tab_rect);
                     child.painter().rect_filled(
                         tab_rect.shrink2(vec2(1.0, 0.0)),
                         CornerRadius::same(5),
                         palette::with_alpha(*tab_accent, if tp.is_light { 22 } else { 28 }),
-                    );
-                    child.painter().rect_filled(
-                        Rect::from_min_size(
-                            pos2(tab_rect.left() + 5.0, tab_rect.bottom() - 2.0),
-                            vec2((tab_rect.width() - 10.0).max(8.0), 2.0),
-                        ),
-                        CornerRadius::same(1),
-                        *tab_accent,
                     );
                 }
                 child.painter().galley(
@@ -993,6 +987,56 @@ pub fn compact_toolbar_header(
     } else {
         drop(actions);
     }
+    if let Some(target) = active_tab_rect {
+        let motion = active_motion_mode();
+        let id = egui::Id::new(("toolbar_light_blade", title));
+        let mut springs = ui
+            .ctx()
+            .data(|d| d.get_temp::<(ui_motion::SpringState, ui_motion::SpringState)>(id));
+        let (mut left, mut width) = springs.take().unwrap_or_else(|| {
+            let mut l = ui_motion::SpringState::new(
+                target.left() + 5.0,
+                target.left() + 5.0,
+                ui_motion::SpringConfig::SNAPPY_TAB,
+            );
+            let mut w = ui_motion::SpringState::new(
+                (target.width() - 10.0).max(8.0),
+                (target.width() - 10.0).max(8.0),
+                ui_motion::SpringConfig::SNAPPY_TAB,
+            );
+            l.snap(target.left() + 5.0);
+            w.snap((target.width() - 10.0).max(8.0));
+            (l, w)
+        });
+        let goal_left = target.left() + 5.0;
+        let goal_width = (target.width() - 10.0).max(8.0);
+        left.set_target(goal_left);
+        width.set_target(goal_width);
+        let moving = if motion == MotionMode::Full {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+            left.step_with_mode(dt, motion) | width.step_with_mode(dt, motion)
+        } else {
+            left.snap(goal_left);
+            width.snap(goal_width);
+            false
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(id, (left, width)));
+        if moving {
+            ui.ctx().request_repaint();
+        }
+        let blade = Rect::from_min_size(
+            pos2(left.value, target.bottom() - 2.0),
+            vec2(width.value, 2.0),
+        );
+        child.painter().rect_filled(
+            blade.expand(2.0),
+            CornerRadius::same(2),
+            palette::with_alpha(accent, 34),
+        );
+        child
+            .painter()
+            .rect_filled(blade, CornerRadius::same(1), accent);
+    }
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
         Stroke::new(
@@ -1007,11 +1051,42 @@ pub fn compact_toolbar_header(
 pub fn render_floating_toast_layer(ctx: &egui::Context, message: &str, ok: bool) {
     let tp = active_palette();
     let accent = if ok { tp.semantic_ok } else { tp.semantic_err };
+    let motion = active_motion_mode();
+    let id = egui::Id::new("global_floating_toast_motion");
+    let mut state = ctx.data(|d| d.get_temp::<(String, ui_motion::SpringState)>(id));
+    let mut slide = match state.take() {
+        Some((old, spring)) if old == message => spring,
+        _ => {
+            let mut spring =
+                ui_motion::SpringState::new(28.0, 0.0, ui_motion::SpringConfig::SNAPPY_TAB);
+            spring.snap(28.0);
+            spring
+        }
+    };
+    slide.set_target(0.0);
+    let moving = if motion == MotionMode::Full {
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        slide.step_with_mode(dt, motion)
+    } else {
+        slide.snap(0.0);
+        false
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (message.to_string(), slide)));
+    if moving {
+        ctx.request_repaint();
+    }
+    let dx = if motion == MotionMode::Full {
+        slide.value
+    } else {
+        0.0
+    };
+    let alpha = (1.0 - dx / 28.0).clamp(0.0, 1.0);
     egui::Area::new(egui::Id::new("global_floating_toast"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -42.0))
+        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0 + dx, -42.0))
         .interactable(false)
         .show(ctx, |ui| {
+            ui.set_opacity(alpha);
             Frame::NONE
                 .fill(palette::mix_color(
                     tp.surface_2,

@@ -1708,6 +1708,7 @@ const server = createServer({
     exitCode: Number.isInteger(exitCode) ? exitCode : RESTART_EXIT_CODE,
     spawnRestart: true,
   }),
+  getMobileChat: () => mobileChat,
 });
 
 // ── POST /api/shutdown（2026-11-09 · M0 壳集成）──────────────────────────────

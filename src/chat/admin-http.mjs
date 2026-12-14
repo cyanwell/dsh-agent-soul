@@ -11,7 +11,7 @@
 //                                       清掉这个来源记下的 firstRowHash 纪元（手机账本被替换后报 ORIGIN_CHANGED 时用；实例绑定不动）
 //
 // ★ 只读模式（AGENT_SOUL_READONLY=1）下这些 POST 由 core-entry 外层按 write-manifest 拒绝。
-import { chatSettings } from './mobile.mjs';
+import { chatSettings, buildRemoteAcpStatus } from './mobile.mjs';
 import { createMemsync } from './memsync-http.mjs';
 
 const PATHS = new Set(['/api/chat/status', '/api/chat/pair-code', '/api/chat/revoke', '/api/chat/memsync', '/api/chat/memsync/reset-epoch']);
@@ -72,6 +72,31 @@ function send(res, code, obj) {
   res.end(body);
 }
 
+/** 构造手机配对与远程 ACP 状态只读快照（100% 向后兼容 /api/chat/status 与 /api/pairing/status，严禁泄露任何配对码或凭证）。 */
+export function buildChatStatusPayload({ mobileChat, config } = {}) {
+  const S = chatSettings(config);
+  const started = Boolean(mobileChat && mobileChat.started);
+  const pairing = started ? mobileChat.pairing : null;
+  const urls = started ? (mobileChat.urls || []) : [];
+  const v = pairing ? pairing.view() : { devices: [], pendingCode: null };
+  return {
+    ok: true,
+    enabled: S.enabled,
+    started,
+    reason: started ? null : (mobileChat && mobileChat.reason) || (S.enabled ? 'STARTING' : 'OFF_BY_CONFIG'),
+    hint: started ? null : (mobileChat && mobileChat.hint) || (S.enabled ? '手机通道还在启动' : 'config.json 里 chat.enabled=false（或 AGENT_SOUL_CHAT=off）'),
+    auth: S.auth,
+    port: started ? mobileChat.port : S.port,
+    urls,
+    devices: v.devices,
+    pendingCode: v.pendingCode,
+    lastBurnedAt: v.lastBurnedAt || null,
+    ...(v.loadError ? { loadError: v.loadError } : {}),
+    memorySync: (() => { try { return memsyncOf(mobileChat, config).view(); } catch { return null; } })(),
+    remoteAcp: buildRemoteAcpStatus({ mobileChat, config }),
+  };
+}
+
 /**
  * @param {{ mobileChat: object|null, config: object }} deps
  */
@@ -87,22 +112,7 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
   }
 
   if (p === '/api/chat/status' && req.method === 'GET') {
-    const v = pairing ? pairing.view() : { devices: [], pendingCode: null };
-    return send(res, 200, {
-      ok: true,
-      enabled: S.enabled,
-      started,
-      reason: started ? null : (mobileChat && mobileChat.reason) || (S.enabled ? 'STARTING' : 'OFF_BY_CONFIG'),
-      hint: started ? null : (mobileChat && mobileChat.hint) || (S.enabled ? '手机通道还在启动' : 'config.json 里 chat.enabled=false（或 AGENT_SOUL_CHAT=off）'),
-      auth: S.auth,
-      port: started ? mobileChat.port : S.port,
-      urls,
-      devices: v.devices,
-      pendingCode: v.pendingCode,
-      lastBurnedAt: v.lastBurnedAt || null,
-      ...(v.loadError ? { loadError: v.loadError } : {}),
-      memorySync: (() => { try { return memsyncOf(mobileChat, config).view(); } catch { return null; } })(),
-    });
+    return send(res, 200, buildChatStatusPayload({ mobileChat, config }));
   }
 
   if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED' });

@@ -35,6 +35,7 @@
 //   没搬的那些会回 410（不是 404）—— 「刻意关掉」和「没这个路由」必须能分开。
 
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -50,9 +51,73 @@ import { withRequestContext } from '../powertools/telemetry.mjs';
 import { createMemsync, registerSyncOriginLabels } from './memsync-http.mjs';
 import { IMPORT_MAX_BODY_BYTES } from './memsync.mjs';
 import { createAcpWsServer, ACP_WS_PATH } from '../acp-server/ws-endpoint.mjs';
+import { ACP_PROTOCOL_VERSION } from '../acp-server/protocol.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PHONE_HTML = path.join(HERE, '..', 'web', 'phone.html');
+export const REMOTE_ACP_STATE_FILE = 'remote-acp-state.json';
+
+/** 只读加载 <dataDir>/remote-acp-state.json；文件不存在或格式异常时返回 null。 */
+export function readRemoteAcpState(dataDir) {
+  if (!dataDir) return null;
+  const file = path.join(String(dataDir), REMOTE_ACP_STATE_FILE);
+  try {
+    if (!fs.existsSync(file)) return null;
+    const raw = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.enabled !== 'boolean') return null;
+    return {
+      enabled: parsed.enabled,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+      file,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 原子持久化远程 ACP 开关至 <dataDir>/remote-acp-state.json（不污染仓库 config.json）。 */
+export function writeRemoteAcpState(dataDir, enabled) {
+  if (!dataDir) {
+    const err = new Error('缺少 dataDir，无法持久化 remoteAcp 状态');
+    err.code = 'NO_DATADIR';
+    throw err;
+  }
+  const dir = String(dataDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, REMOTE_ACP_STATE_FILE);
+  const updatedAt = new Date().toISOString();
+  const payload = JSON.stringify({ enabled: Boolean(enabled), updatedAt }, null, 2) + '\n';
+  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  try {
+    const fd = fs.openSync(tmp, 'w', 0o600);
+    try {
+      fs.writeFileSync(fd, payload, 'utf8');
+      try { fs.fsyncSync(fd); } catch { /* 某些虚拟文件系统不支持 fsync */ }
+    } finally {
+      fs.closeSync(fd);
+    }
+    let lastErr = null;
+    for (let i = 0; i < 4; i++) {
+      try {
+        fs.renameSync(tmp, file);
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        const code = e && e.code;
+        if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') break;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (e) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    const err = new Error('持久化 remote-acp-state.json 失败：' + String((e && e.message) || e));
+    err.code = 'PERSIST_FAILED';
+    throw err;
+  }
+  return { enabled: Boolean(enabled), updatedAt, file };
+}
 
 /**
  * 默认值。
@@ -84,6 +149,7 @@ export function chatSettings(config) {
   const envOff = envChat === 'off' || envChat === '0' || envChat === 'false' || envChat === 'no';
   const envRemoteAcp = String(process.env.AGENT_SOUL_REMOTE_ACP || '').trim().toLowerCase();
   const envRemoteOff = envRemoteAcp === 'off' || envRemoteAcp === '0' || envRemoteAcp === 'false' || envRemoteAcp === 'no';
+  const envRemoteOn = envRemoteAcp === 'on' || envRemoteAcp === '1' || envRemoteAcp === 'true' || envRemoteAcp === 'yes';
   const envPort = Number(process.env.AGENT_SOUL_CHAT_PORT || '');
   const envHost = process.env.AGENT_SOUL_CHAT_HOST || '';
   const envAuth = String(process.env.AGENT_SOUL_CHAT_AUTH || '').trim().toLowerCase();
@@ -91,9 +157,25 @@ export function chatSettings(config) {
   // 认证模式只有两个合法值；写错（'none' / 'false' / 拼错）一律按 'pairing' —— 宁可多一道门。
   const rawAuth = envAuth || String(c.auth || '').trim().toLowerCase() || CHAT_DEFAULTS.auth;
   const rc = (c.remoteAcp && typeof c.remoteAcp === 'object') ? c.remoteAcp : {};
-  const remoteAcpEnabled = envRemoteOff
-    ? false
-    : (rc.enabled === undefined ? CHAT_DEFAULTS.remoteAcpEnabled : Boolean(rc.enabled));
+  const persistedRemote = readRemoteAcpState(config && config.dataDir);
+  let remoteAcpEnabled;
+  let remoteAcpSource;
+  if (envRemoteOff) {
+    remoteAcpEnabled = false;
+    remoteAcpSource = 'env';
+  } else if (envRemoteOn) {
+    remoteAcpEnabled = true;
+    remoteAcpSource = 'env';
+  } else if (persistedRemote && typeof persistedRemote.enabled === 'boolean') {
+    remoteAcpEnabled = persistedRemote.enabled;
+    remoteAcpSource = 'state';
+  } else if (rc.enabled !== undefined) {
+    remoteAcpEnabled = Boolean(rc.enabled);
+    remoteAcpSource = 'config';
+  } else {
+    remoteAcpEnabled = CHAT_DEFAULTS.remoteAcpEnabled;
+    remoteAcpSource = 'default';
+  }
   const remoteAcpDisabled = rc.disabled === true;
   const remoteAcpApprovalTimeoutMs = num(rc.approvalTimeoutMs, CHAT_DEFAULTS.remoteAcpApprovalTimeoutMs);
   return {
@@ -119,6 +201,7 @@ export function chatSettings(config) {
       host: envHost ? 'env' : (c.host ? 'config' : 'default'),
       port: envPort ? 'env' : (c.port ? 'config' : 'default'),
       auth: envAuth ? 'env' : (c.auth ? 'config' : 'default'),
+      remoteAcp: remoteAcpSource,
     },
   };
 }
@@ -817,12 +900,39 @@ export function createMobileServer({
     }
   });
 
+  const getAcpStatus = () => {
+    const addr = server.address() || {};
+    const urls = reachableUrls(addr.address || S.host, addr.port != null ? addr.port : S.port);
+    let memsyncEnabled = false;
+    try { memsyncEnabled = memsync.acceptNow().accept !== 'off'; } catch { memsyncEnabled = false; }
+    return acpWsServer.getAcpStatus({ lanUrls: urls, memsyncEnabled });
+  };
+
+  const setRemoteAcpEnabledOnServer = (enabled) => {
+    const next = Boolean(enabled);
+    let persisted = false;
+    if (config && config.dataDir) {
+      writeRemoteAcpState(config.dataDir, next);
+      persisted = true;
+    }
+    S.remoteAcp.enabled = next;
+    S.sources.remoteAcp = persisted ? 'state' : 'runtime';
+    if (config && typeof config === 'object') {
+      if (!config.chat || typeof config.chat !== 'object') config.chat = {};
+      if (!config.chat.remoteAcp || typeof config.chat.remoteAcp !== 'object') config.chat.remoteAcp = {};
+      config.chat.remoteAcp.enabled = next;
+    }
+    return { persisted, remoteAcp: getAcpStatus() };
+  };
+
   // 自检需要它；也给将来接进 index.mjs 用
   server.chatState = () => ({ ...state, settings: S, remoteAcp: acpWsServer.status() });
   server.chatQueue = queue;
   server.chatSettings = S;
   server.memsync = memsync;   // 7310 管理口（admin-http.mjs）读同步状态用
   server.acpWsServer = acpWsServer;
+  server.getAcpStatus = getAcpStatus;
+  server.setRemoteAcpEnabled = setRemoteAcpEnabledOnServer;
   return server;
 }
 
@@ -942,12 +1052,69 @@ export async function startMobileChat({
     started: true, server, settings: S, host: addr.address, port: addr.port,
     urls: reachableUrls(addr.address, addr.port),
     selfCheck, pairing,
+    getAcpStatus: () => server.getAcpStatus(),
+    setRemoteAcpEnabled: (enabled) => server.setRemoteAcpEnabled(enabled),
     stop: () => {
       try { if (server.acpWsServer) server.acpWsServer.dispose(); } catch {}
       try { server.close(); } catch {}
     },
     ...(selfCheck.ok ? {} : { warning: selfCheck.hint }),
   };
+}
+
+/** 聚合干净只读的 remoteAcp 遥测对象（即使手机通道尚未启动也可安全调用，严禁泄露任何凭据）。 */
+export function buildRemoteAcpStatus({ mobileChat = null, config = null } = {}) {
+  if (mobileChat && typeof mobileChat.getAcpStatus === 'function') {
+    return mobileChat.getAcpStatus();
+  }
+  if (mobileChat && mobileChat.server && typeof mobileChat.server.getAcpStatus === 'function') {
+    return mobileChat.server.getAcpStatus();
+  }
+  const S = chatSettings(config);
+  const urls = Array.isArray(mobileChat && mobileChat.urls)
+    ? mobileChat.urls.map((u) => String(u)).filter(Boolean)
+    : reachableUrls(S.host, (mobileChat && mobileChat.port) || S.port);
+  let memsyncEnabled = false;
+  try {
+    const ms = (mobileChat && mobileChat.server && mobileChat.server.memsync) || createMemsync({ config });
+    memsyncEnabled = ms.acceptNow().accept !== 'off';
+  } catch { memsyncEnabled = false; }
+  return {
+    enabled: Boolean(S.remoteAcp.enabled && !S.remoteAcp.disabled),
+    wsPath: ACP_WS_PATH,
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    activeConnections: 0,
+    activeSessions: 0,
+    pendingApprovals: 0,
+    lanUrls: urls,
+    memsyncEnabled,
+  };
+}
+
+/** 热切换 remoteAcp.enabled 并原子落盘（实时生效于运行中的手机通道与新 WS 握手）。 */
+export function setRemoteAcpEnabled({ mobileChat = null, config = null, enabled } = {}) {
+  if (typeof enabled !== 'boolean') {
+    const err = new Error('enabled 必须是布尔值');
+    err.code = 'INVALID_ENABLED';
+    throw err;
+  }
+  if (mobileChat && typeof mobileChat.setRemoteAcpEnabled === 'function') {
+    return mobileChat.setRemoteAcpEnabled(enabled);
+  }
+  if (mobileChat && mobileChat.server && typeof mobileChat.server.setRemoteAcpEnabled === 'function') {
+    return mobileChat.server.setRemoteAcpEnabled(enabled);
+  }
+  let persisted = false;
+  if (config && config.dataDir) {
+    writeRemoteAcpState(config.dataDir, enabled);
+    persisted = true;
+  }
+  if (config && typeof config === 'object') {
+    if (!config.chat || typeof config.chat !== 'object') config.chat = {};
+    if (!config.chat.remoteAcp || typeof config.chat.remoteAcp !== 'object') config.chat.remoteAcp = {};
+    config.chat.remoteAcp.enabled = enabled;
+  }
+  return { persisted, remoteAcp: buildRemoteAcpStatus({ mobileChat, config }) };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

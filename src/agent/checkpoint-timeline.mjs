@@ -11,6 +11,7 @@
 
 import { FRAME } from '../session/frame.mjs';
 import { estimateSegmentedTokens } from '../llm/token-estimate.mjs';
+import { frameTokens } from './context-budget.mjs';
 import {
   THREAD_DEFAULTS,
   cleanDialogFrameText,
@@ -22,6 +23,8 @@ import {
 } from './session-threads.mjs';
 
 export const CHECKPOINT_TIMELINE_FORMAT = 'thread-timeline-v1';
+const CHECKPOINT_CONTROL_KIND = 'checkpoint_control';
+const CHECKPOINT_REWIND_KIND = 'checkpoint_rewind';
 const SUMMARY_FRAME_TYPE = FRAME.SUMMARY || 'summary';
 
 export const TIME_AWARENESS_MANUAL_NOTE =
@@ -1249,4 +1252,165 @@ export function renderTimelineCheckpoint(state, opts = {}) {
 
   lines.push('', `【回取】任一行可凭门牌用 soul_frame / soul_query / tool_log_read 回取原文（总范围 ${spanPtr}）。`);
   return lines.join('\n');
+}
+
+// Checkpoint controls live in frames.jsonl as ordinary append-only event frames.
+// They move the active view while leaving every original conversation frame intact.
+function checkpointFrames(store, sessionId) {
+  const entry = store && typeof store.load === 'function' ? store.load(sessionId) : null;
+  if (!entry || !Array.isArray(entry.frames)) return null;
+  const frames = entry.frames;
+  let rewind = null;
+  for (const frame of frames) {
+    if (frame && frame.type === FRAME.EVENT && frame.eventType === CHECKPOINT_REWIND_KIND) rewind = frame;
+  }
+  const visible = frames.filter((frame) => frame && frame.type !== FRAME.EVENT
+    && !(frame.type === FRAME.SESSION)
+    && (!rewind || (Number(frame.seq) > Number(rewind.seq)
+      || (Number(frame.seq) <= Number(rewind.targetSeq)
+        && (!rewind.branchStartSeq || Number(frame.seq) <= Number(rewind.branchBaseSeq) || Number(frame.seq) >= Number(rewind.branchStartSeq))))));
+  return { frames, visible, rewind };
+}
+
+function checkpointStats(frames) {
+  const dialog = frames.filter((frame) => frame && frame.type !== FRAME.SESSION
+    && !(frame.type === FRAME.EVENT && [CHECKPOINT_CONTROL_KIND, CHECKPOINT_REWIND_KIND].includes(frame.eventType)));
+  return {
+    frameCount: dialog.length,
+    estimatedTokens: dialog.reduce((sum, frame) => sum + (Number(frameTokens(frame)) || 0), 0),
+  };
+}
+
+function checkpointId() {
+  return `cp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function checkpointControls(frames) {
+  return frames.filter((frame) => frame && frame.type === FRAME.EVENT && frame.eventType === CHECKPOINT_CONTROL_KIND);
+}
+
+function checkpointFor(frames, id) {
+  if (id === 'current') return null;
+  const controls = checkpointControls(frames);
+  const found = controls.find((frame) => frame.checkpointId === id);
+  if (found) return { checkpointId: found.checkpointId, seq: Number(found.targetSeq) || 0, branchBaseSeq: Number(found.branchBaseSeq) || 0, branchStartSeq: Number(found.branchStartSeq) || 0, createdAt: new Date(found.t).toISOString(), reason: found.reason || 'manual', summary: found.label || found.reason || '' , isAutoSafetySnapshot: Boolean(found.isAutoSafetySnapshot) };
+  const visible = checkpointFramesFromRaw(frames);
+  if (id === 'base' && visible.length) return { checkpointId: 'base', seq: Number(visible[0].seq) || 0, createdAt: new Date(visible[0].t || Date.now()).toISOString(), reason: 'derived-base', summary: 'Session start', isAutoSafetySnapshot: false };
+  return undefined;
+}
+
+function checkpointFramesFromRaw(frames) {
+  return frames.filter((frame) => frame && frame.type !== FRAME.SESSION
+    && !(frame.type === FRAME.EVENT && [CHECKPOINT_CONTROL_KIND, CHECKPOINT_REWIND_KIND].includes(frame.eventType)));
+}
+
+function viewAt(frames, targetSeq) {
+  return checkpointFramesFromRaw(frames).filter((frame) => Number(frame.seq) <= targetSeq);
+}
+
+function viewAtCheckpoint(frames, checkpoint) {
+  return checkpointFramesFromRaw(frames).filter((frame) => Number(frame.seq) <= checkpoint.seq
+    && (!checkpoint.branchStartSeq || Number(frame.seq) <= checkpoint.branchBaseSeq || Number(frame.seq) >= checkpoint.branchStartSeq));
+}
+
+function redactCheckpointText(value, maxLength = 160) {
+  return String(value || '')
+    .replace(/(?:bearer\s+)[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, '[REDACTED]')
+    .replace(/\b(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    .replace(/\s+/g, ' ').trim().slice(0, maxLength);
+}
+
+/** Return metadata only. Frame text is never exposed by checkpoint listing. */
+export function listCheckpoints(store, sessionId) {
+  const state = checkpointFrames(store, sessionId);
+  if (!state) return null;
+  const rows = checkpointControls(state.frames).map((frame) => {
+    const cp = checkpointFor(state.frames, frame.checkpointId);
+    const snapshotFrames = viewAtCheckpoint(state.frames, cp);
+    return {
+      checkpointId: frame.checkpointId,
+      seq: Number(frame.targetSeq) || 0,
+      createdAt: new Date(frame.t).toISOString(),
+      reason: redactCheckpointText(frame.reason || 'manual', 64),
+      ...checkpointStats(snapshotFrames),
+      summary: redactCheckpointText(frame.label || frame.summary || frame.reason || '', 180),
+      isAutoSafetySnapshot: Boolean(frame.isAutoSafetySnapshot),
+    };
+  });
+  if (!rows.length && state.visible.length) {
+    const baseSeq = Number(state.visible[0].seq) || 0;
+    rows.push({ checkpointId: 'base', seq: baseSeq, createdAt: new Date(state.visible[0].t || Date.now()).toISOString(), reason: 'derived-base', ...checkpointStats(viewAt(state.frames, baseSeq)), summary: 'Session start', isAutoSafetySnapshot: false });
+  }
+  return rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.seq - b.seq);
+}
+
+/** Append a durable checkpoint bookmark at the current active head. */
+export function createCheckpoint(store, sessionId, { label = '', reason = 'manual', isAutoSafetySnapshot = false } = {}) {
+  const state = checkpointFrames(store, sessionId);
+  if (!state) return null;
+  const head = state.visible.reduce((max, frame) => Math.max(max, Number(frame.seq) || 0), 0);
+  const lastRewind = state.rewind;
+  const id = checkpointId();
+  store.append(sessionId, FRAME.EVENT, {
+    eventType: CHECKPOINT_CONTROL_KIND,
+    checkpointId: id,
+    targetSeq: head,
+    branchBaseSeq: lastRewind ? Number(lastRewind.targetSeq) || 0 : 0,
+    branchStartSeq: lastRewind ? Number(lastRewind.seq) + 1 : 0,
+    reason: redactCheckpointText(reason, 64) || 'manual',
+    label: redactCheckpointText(label, 180),
+    isAutoSafetySnapshot: Boolean(isAutoSafetySnapshot),
+  });
+  return listCheckpoints(store, sessionId)?.find((row) => row.checkpointId === id) || null;
+}
+
+/** Compare a checkpoint view with another checkpoint or the current active head. */
+export function diffCheckpoints(store, sessionId, fromId, toId) {
+  const state = checkpointFrames(store, sessionId);
+  if (!state) return null;
+  const fromCp = checkpointFor(state.frames, fromId);
+  const toCp = toId === 'current' ? { checkpointId: 'current', seq: state.visible.reduce((m, f) => Math.max(m, Number(f.seq) || 0), 0) } : checkpointFor(state.frames, toId);
+  if (!fromCp || !toCp) return undefined;
+  const fromFrames = fromId === 'current' ? state.visible : viewAtCheckpoint(state.frames, fromCp);
+  const toFrames = toId === 'current' ? state.visible : viewAtCheckpoint(state.frames, toCp);
+  const fromKeys = new Set(fromFrames.map((f) => `${f.seq}:${f.type}`));
+  const toKeys = new Set(toFrames.map((f) => `${f.seq}:${f.type}`));
+  const added = toFrames.filter((f) => !fromKeys.has(`${f.seq}:${f.type}`));
+  const removed = fromFrames.filter((f) => !toKeys.has(`${f.seq}:${f.type}`));
+  const counts = (list) => list.reduce((out, frame) => { out[frame.type] = (out[frame.type] || 0) + 1; return out; }, {});
+  const fs = checkpointStats(fromFrames);
+  const ts = checkpointStats(toFrames);
+  return {
+    sessionId,
+    from: { checkpointId: fromId, ...fs },
+    to: { checkpointId: toId, ...ts },
+    deltaFrames: ts.frameCount - fs.frameCount,
+    deltaTokens: ts.estimatedTokens - fs.estimatedTokens,
+    addedKinds: counts(added),
+    removedKinds: counts(removed),
+    addedPreviews: added.slice(0, 20).map((frame) => ({ seq: Number(frame.seq) || 0, kind: frame.type, preview: redactCheckpointText(frame.text || frame.inlineContent || frame.pointerText || frame.message || frame.name || '', 160) })),
+  };
+}
+
+/** Rewind the active view by appending a safety bookmark and an audited control frame. */
+export function rewindToCheckpoint(store, sessionId, id, { reason = 'manual-rewind' } = {}) {
+  const state = checkpointFrames(store, sessionId);
+  if (!state) return null;
+  const target = checkpointFor(state.frames, id);
+  if (!target) return undefined;
+  const safety = createCheckpoint(store, sessionId, { reason: 'pre-rewind-safety', label: 'Automatic pre-rewind safety snapshot', isAutoSafetySnapshot: true });
+  if (!safety) return null;
+  store.append(sessionId, FRAME.EVENT, {
+    eventType: CHECKPOINT_REWIND_KIND,
+    targetCheckpointId: id,
+    targetSeq: target.seq,
+    branchBaseSeq: target.branchBaseSeq || 0,
+    branchStartSeq: target.branchStartSeq || 0,
+    safetyCheckpointId: safety.checkpointId,
+    reason: redactCheckpointText(reason, 100) || 'manual-rewind',
+    preservedOriginalFrames: true,
+  });
+  const after = checkpointFrames(store, sessionId);
+  return { safetyCheckpointId: safety.checkpointId, activeFrameCount: checkpointStats(after.visible).frameCount };
 }

@@ -14,7 +14,6 @@ use crate::models::{
     ArtifactItem, CacheTelemetrySnapshot, CodingCockpitSnapshot, CodingHookTestResponse,
     ContextVitalsResponse, HarnessSubtaskItem, SessionEngineSnapshot, SixSlotBreakdown,
 };
-use std::collections::HashMap;
 use crate::powertools::PowertoolsNav;
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::stage::{compute_grounded_contain_rect, BottomFeather, StageAffectiveInput};
@@ -30,11 +29,17 @@ use egui::{
     Vec2,
 };
 use serde_json::json;
+use std::collections::HashMap;
 
 fn render_decision_badge(ui: &mut Ui, text: &str, color: Color32) {
-    Frame::NONE.fill(palette::with_alpha(color, 36)).stroke(Stroke::new(0.6_f32, color)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(11.0).color(color));
-    });
+    Frame::NONE
+        .fill(palette::with_alpha(color, 36))
+        .stroke(Stroke::new(0.6_f32, color))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(color));
+        });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +111,10 @@ pub struct RightInspectorState {
     pub open: bool,
     pub width: f32,
     pub active_tab: InspectorTab,
+    pub checkpoints: Option<crate::models::SessionCheckpoints>,
+    pub checkpoint_diff: Option<crate::models::CheckpointDiff>,
+    pub selected_checkpoint_id: Option<String>,
+    pub rewind_confirm_id: Option<String>,
 
     // Artifact 审阅器
     pub artifacts: Vec<ArtifactItem>,
@@ -147,6 +156,10 @@ impl Default for RightInspectorState {
             open: true,
             width: 396.0,
             active_tab: InspectorTab::SoulRig,
+            checkpoints: None,
+            checkpoint_diff: None,
+            selected_checkpoint_id: None,
+            rewind_confirm_id: None,
             artifacts: Vec::new(),
             artifacts_loading: false,
             selected_artifact_id: None,
@@ -429,6 +442,7 @@ pub fn render_right_inspector(
                         pt_nav = render_telemetry_tab(
                             ui,
                             api,
+                            inspector,
                             chat_snapshot,
                             session_id,
                             cache_snap,
@@ -1710,6 +1724,7 @@ fn paint_horizontal_gradient_strip(
 fn render_telemetry_tab(
     ui: &mut Ui,
     api: &ApiHub,
+    inspector: &mut RightInspectorState,
     chat_snapshot: &ChatPanelState,
     session_id: Option<&str>,
     cache_snap: Option<&CacheTelemetrySnapshot>,
@@ -1852,6 +1867,23 @@ fn render_telemetry_tab(
                         eff.memory,
                     ];
                     let total = slots.budget_tokens.max(1) as f32;
+                    let motion = crate::theme::active_motion_mode();
+                    let spring_id = Id::new(("telemetry_six_slots", session_id.unwrap_or("none")));
+                    let mut smooth = ui.ctx().data(|d| d.get_temp::<[crate::ui_motion::SpringState; 6]>(spring_id))
+                        .unwrap_or_else(|| std::array::from_fn(|idx| {
+                            let initial = values[idx] as f32 / total;
+                            let mut spring = crate::ui_motion::SpringState::new(initial, initial, crate::ui_motion::SpringConfig::SNAPPY_TAB);
+                            spring.snap(initial); spring
+                        }));
+                    let mut spring_active = false;
+                    for (idx, spring) in smooth.iter_mut().enumerate() {
+                        spring.set_target(values[idx] as f32 / total);
+                        if motion == crate::theme::MotionMode::Full {
+                            spring_active |= spring.step_with_mode(ui.input(|i| i.stable_dt).clamp(0.0, 0.05), motion);
+                        } else { spring.snap(values[idx] as f32 / total); }
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(spring_id, smooth));
+                    if spring_active { ui.ctx().request_repaint(); }
                     let colors = [
                         tp.accent_primary,
                         tp.accent_secondary,
@@ -1865,8 +1897,8 @@ fn render_telemetry_tab(
                     let (bar, _) = ui.allocate_exact_size(vec2(bar_w, 14.0), Sense::hover());
                     ui.painter().rect_filled(bar, 3.0, tp.surface_3);
                     let mut x = bar.left();
-                    for (value, color) in values.iter().zip(colors) {
-                        let width = (bar.width() * (*value as f32 / total))
+                    for (spring, color) in smooth.iter().zip(colors) {
+                        let width = (bar.width() * spring.value)
                             .clamp(0.0, (bar.right() - x).max(0.0));
                         if width > 0.0 {
                             ui.painter().rect_filled(
@@ -1891,6 +1923,10 @@ fn render_telemetry_tab(
                         ],
                         Stroke::new(1.5_f32, tp.text_primary),
                     );
+                    let prism_y = bar.top() - 4.0;
+                    let pulse = if chat_snapshot.streaming { 0.72 + 0.28 * (elapsed * 3.0).sin().abs() } else { 0.88 };
+                    let diamond = vec![pos2(boundary_x, prism_y - 2.5), pos2(boundary_x + 2.5, prism_y), pos2(boundary_x, prism_y + 2.5), pos2(boundary_x - 2.5, prism_y)];
+                    ui.painter().add(Shape::convex_polygon(diamond, palette::with_alpha(tp.accent_highlight, (245.0 * pulse) as u8), Stroke::new(0.6_f32, tp.text_primary)));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         for (idx, name) in names.iter().enumerate() {
@@ -1979,6 +2015,48 @@ fn render_telemetry_tab(
                         });
                     ui.add_space(6.0);
                 }
+                egui::CollapsingHeader::new("换气时间轴 · 检查点时间旅行")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if crate::ui_kit::micro_pill_button(ui, "刷新", tp.accent_secondary, false).clicked() {
+                                if let Some(sid) = session_id { api.fetch_session_checkpoints(sid.to_string()); }
+                            }
+                            if crate::ui_kit::micro_pill_button(ui, "打书签", tp.accent_primary, false).clicked() {
+                                if let Some(sid) = session_id { api.create_session_checkpoint(sid.to_string(), None, Some("manual".into())); }
+                            }
+                        });
+                        if let Some(list) = &inspector.checkpoints {
+                            for cp in &list.checkpoints {
+                                let kind = if cp.is_auto_safety_snapshot { "安全快照" } else if cp.reason.as_deref().is_some_and(|r| r.contains("manual")) { "手动书签" } else { "换气点" };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(mono_meta(format!("{kind} · #{} · {} 帧 · {} tokens", cp.seq, cp.frame_count, cp.estimated_tokens), type_scale::MICRO, tp.text_secondary));
+                                    if crate::ui_kit::micro_pill_button(ui, "对比当前", tp.accent_secondary, false).clicked() {
+                                        inspector.selected_checkpoint_id = Some(cp.checkpoint_id.clone());
+                                        inspector.checkpoint_diff = None;
+                                        if let Some(sid) = session_id { api.fetch_checkpoint_diff(sid.to_string(), cp.checkpoint_id.clone()); }
+                                    }
+                                    let confirm = inspector.rewind_confirm_id.as_deref() == Some(cp.checkpoint_id.as_str());
+                                    if crate::ui_kit::micro_pill_button(ui, if confirm { "确认回溯（自动留保护点）" } else { "安全回溯" }, tp.semantic_warn, false).clicked() {
+                                        if confirm {
+                                            inspector.rewind_confirm_id = None;
+                                            if let Some(sid) = session_id { api.rewind_session_checkpoint(sid.to_string(), cp.checkpoint_id.clone()); }
+                                        } else { inspector.rewind_confirm_id = Some(cp.checkpoint_id.clone()); }
+                                    }
+                                });
+                                if let Some(summary) = cp.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                                    ui.label(mono_meta(summary.chars().take(160).collect::<String>(), type_scale::MICRO, tp.text_muted));
+                                }
+                            }
+                        } else { ui.label(RichText::new("暂无检查点，请刷新读取当前会话时间轴").size(type_scale::CAPTION).color(tp.text_muted)); }
+                        if let Some(diff) = &inspector.checkpoint_diff {
+                            ui.label(mono_meta(format!("当前差异：{} 帧 · {} tokens", diff.diff.delta_frames, diff.diff.delta_tokens), type_scale::MICRO, tp.accent_secondary));
+                            for preview in diff.diff.added_previews.iter().take(8) {
+                                ui.label(mono_meta(format!("{} {}: {}", preview.seq, preview.kind, preview.preview.chars().take(120).collect::<String>()), type_scale::MICRO, tp.text_muted));
+                            }
+                        }
+                        ui.label(RichText::new("回溯前会自动创建保护点，原始对话帧完整保留。零丢原话。") .size(type_scale::MICRO).color(tp.semantic_ok));
+                    });
                 if let Some(watchdog) = &vitals.watchdog {
                     ui.label(bold_text(
                         "Watchdog 行为监督",
@@ -2206,7 +2284,11 @@ fn render_runs_tab(
             let busy_review = inspector.coding_action_busy.as_deref() == Some("review");
             if crate::ui_kit::micro_pill_button(
                 ui,
-                if busy_review { "审阅中..." } else { "触发审阅" },
+                if busy_review {
+                    "审阅中..."
+                } else {
+                    "触发审阅"
+                },
                 tp.accent_highlight,
                 false,
             )
@@ -2240,7 +2322,10 @@ fn render_runs_tab(
     if let Some(err) = inspector.coding_error.as_deref() {
         Frame::NONE
             .fill(palette::with_alpha(tp.semantic_err, 22))
-            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_err, 120)))
+            .stroke(Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.semantic_err, 120),
+            ))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(9, 6))
             .show(ui, |ui| {

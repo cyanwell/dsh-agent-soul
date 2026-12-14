@@ -1,3 +1,11 @@
+## [4.2.1-preview.1] — 2026-12-14
+
+AgentSoul v4.2.1-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **移动端 ↔ PC Core 全链路闭环与桌面配对控制面**：`GET /api/chat/status` 与 `GET /api/pairing/status` 增量透出 `remoteAcp` 实时遥测（`enabled / wsPath / activeConnections / activeSessions / pendingApprovals / lanUrls / memsyncEnabled`，零凭据泄露）；新增受回环 + `X-Soul-Token` + `SOUL_READONLY` fail-closed 保护的 `POST /api/pairing/acp` 原子持久化热切换；新增端到端模拟移动端联调单测（48/48 PASS）并验证 `mobile/` 纯 Rust 核心 `soul-core` (348) + `soul-llm` (106) 共 454/454 单测全绿；桌面端手机配对页新增「移动端远程灵魂 · ACP v1 与记忆同步」状态卡与一键复制 `ws://.../api/acp/ws`。
+- **换气检查点「时间旅行（Checkpoint Diff & Rewind）」前后端闭环**：基于零丢原话只追加控制帧，开放 `GET /api/sessions/:id/checkpoints`、`POST /api/sessions/:id/checkpoints`、`GET /api/sessions/:id/checkpoints/diff`、`POST /api/sessions/:id/checkpoints/:cpId/rewind`（自动先建 `pre-rewind-safety` 保护快照，支持反悔回溯，23/23 PASS）；桌面端右翼 `Telemetry` Tab 新增可展开「换气时间轴 · 检查点时间旅行」区块（手动打书签、对比当前差异预览、两步二次确认安全回溯）。
+- **低性能开销物理弹簧微动效体系 Phase 1**：`compact_toolbar_header` 底部 2px 霓虹光刃升级为临界阻尼物理弹簧滑动指示器、六槽令牌分段条升级弹簧平滑缓动 + 锁死边界棱镜微光点、右下角全局前景 Toast 升级弹簧滑入淡入；严格遵守收敛即停重绘、`MotionMode::Off` 与纯白低功耗零开销瞬切。
+
 ## [4.2.0-preview.1] — 2026-12-14
 
 AgentSoul v4.2.0-preview.1（「棱镜 · Prism」`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

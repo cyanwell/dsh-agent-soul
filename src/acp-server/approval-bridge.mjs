@@ -265,6 +265,24 @@ export function createApprovalBridge({
     return true;
   }
 
+  /** 只读运行时遥测：统计当前挂起未决审批数（不泄露审批内容或凭据）。 */
+  function pendingCount() {
+    const ids = new Set(activeByQuestion.keys());
+    if (questionStore && typeof questionStore.list === 'function') {
+      try {
+        const all = questionStore.list({ status: 'open' });
+        if (Array.isArray(all)) {
+          for (const q of all) {
+            if (q && q.id && q.status === 'open' && q.stage === 'approval-pending') {
+              ids.add(String(q.id));
+            }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    return ids.size;
+  }
+
   function dispose() {
     for (const off of unsubs) {
       try { off(); } catch { /* ignore */ }
@@ -281,6 +299,7 @@ export function createApprovalBridge({
     resendPendingForSession,
     onConnectionClosed,
     handleClientResponse,
+    pendingCount,
     dispose,
   };
 }

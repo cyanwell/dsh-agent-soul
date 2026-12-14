@@ -80,6 +80,8 @@ export const GUARDED = [
   '/api/waker/decide',
   // ★ 2026-12-02：手机配对管理（生成配对码 = 授权一台新设备；连 status 也要 token —— 它列出局域网地址与设备）
   '/api/chat',
+  // ★ v4.2.1：桌面端手机配对与远程 ACP 控制面（/api/pairing/status 与 POST /api/pairing/acp）
+  '/api/pairing',
   // ★ 2026-12-02：立即同步索引会起子进程写库（状态 /api/index/status 是只读，不设卡）
   '/api/index/sync',
   // ★ 2026-12-02：首启向导（status 列出本机目录与宿主；save / complete 写配置与标记文件）

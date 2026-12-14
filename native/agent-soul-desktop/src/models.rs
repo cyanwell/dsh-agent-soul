@@ -1103,11 +1103,16 @@ pub struct EchoSearchResponse {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EchoCragVerdict {
-    #[serde(default)] pub verdict: Option<String>,
-    #[serde(default)] pub confidence: Option<f64>,
-    #[serde(default)] pub abstained: bool,
-    #[serde(default)] pub abstain_reason: Option<String>,
-    #[serde(default)] pub locks: Vec<Value>,
+    #[serde(default)]
+    pub verdict: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub abstained: bool,
+    #[serde(default)]
+    pub abstain_reason: Option<String>,
+    #[serde(default)]
+    pub locks: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -4431,6 +4436,154 @@ pub struct PairingStatusResponse {
     pub last_burned_at: Option<String>,
     #[serde(default)]
     pub load_error: Option<String>,
+    #[serde(default)]
+    pub remote_acp: Option<RemoteAcpStatus>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAcpStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ws_path: String,
+    #[serde(default)]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub active_connections: u64,
+    #[serde(default)]
+    pub active_sessions: u64,
+    #[serde(default)]
+    pub pending_approvals: u64,
+    #[serde(default)]
+    pub lan_urls: Vec<String>,
+    #[serde(default)]
+    pub memsync_enabled: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCheckpoint {
+    #[serde(default)]
+    pub checkpoint_id: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub frame_count: u64,
+    #[serde(default)]
+    pub estimated_tokens: u64,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub is_auto_safety_snapshot: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCheckpoints {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub current_frame_count: u64,
+    #[serde(default)]
+    pub current_estimated_tokens: u64,
+    #[serde(default)]
+    pub checkpoints: Vec<SessionCheckpoint>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointCreateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub checkpoint: SessionCheckpoint,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointPreview {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub preview: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffEndpoint {
+    #[serde(default)]
+    pub checkpoint_id: String,
+    #[serde(default)]
+    pub frame_count: u64,
+    #[serde(default)]
+    pub estimated_tokens: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffData {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub from: CheckpointDiffEndpoint,
+    #[serde(default)]
+    pub to: CheckpointDiffEndpoint,
+    #[serde(default)]
+    pub delta_frames: i64,
+    #[serde(default)]
+    pub delta_tokens: i64,
+    #[serde(default)]
+    pub added_kinds: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub removed_kinds: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub added_previews: Vec<CheckpointPreview>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiff {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub diff: CheckpointDiffData,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub rewound_to: String,
+    #[serde(default)]
+    pub safety_checkpoint_id: String,
+    #[serde(default)]
+    pub active_frame_count: u64,
+    #[serde(default)]
+    pub preserved_original_frames: bool,
 }
 
 #[allow(dead_code)]
@@ -9821,20 +9974,36 @@ pub struct SixSlots {
 impl SixSlots {
     pub fn merge_prefer_non_zero(&self, fallback: &Self) -> Self {
         Self {
-            system: if self.system > 0 { self.system } else { fallback.system },
-            tools: if self.tools > 0 { self.tools } else { fallback.tools },
+            system: if self.system > 0 {
+                self.system
+            } else {
+                fallback.system
+            },
+            tools: if self.tools > 0 {
+                self.tools
+            } else {
+                fallback.tools
+            },
             static_skeleton: if self.static_skeleton > 0 {
                 self.static_skeleton
             } else {
                 fallback.static_skeleton
             },
-            history: if self.history > 0 { self.history } else { fallback.history },
+            history: if self.history > 0 {
+                self.history
+            } else {
+                fallback.history
+            },
             dynamic_tail: if self.dynamic_tail > 0 {
                 self.dynamic_tail
             } else {
                 fallback.dynamic_tail
             },
-            memory: if self.memory > 0 { self.memory } else { fallback.memory },
+            memory: if self.memory > 0 {
+                self.memory
+            } else {
+                fallback.memory
+            },
         }
     }
 }
@@ -9945,7 +10114,9 @@ impl DsbDecision {
     pub fn state_code(&self) -> Option<i8> {
         match &self.state {
             Value::Number(n) => {
-                let i = n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64))?;
+                let i = n
+                    .as_i64()
+                    .or_else(|| n.as_f64().map(|f| f.round() as i64))?;
                 match i {
                     1 => Some(1),
                     0 => Some(0),
@@ -10430,13 +10601,33 @@ pub struct CodingWorktreesResponse {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CodingReviewCounts {
-    #[serde(default, rename = "P0", alias = "p0", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        rename = "P0",
+        alias = "p0",
+        deserialize_with = "de_null_default"
+    )]
     pub p0: u64,
-    #[serde(default, rename = "P1", alias = "p1", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        rename = "P1",
+        alias = "p1",
+        deserialize_with = "de_null_default"
+    )]
     pub p1: u64,
-    #[serde(default, rename = "P2", alias = "p2", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        rename = "P2",
+        alias = "p2",
+        deserialize_with = "de_null_default"
+    )]
     pub p2: u64,
-    #[serde(default, rename = "P3", alias = "p3", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        rename = "P3",
+        alias = "p3",
+        deserialize_with = "de_null_default"
+    )]
     pub p3: u64,
 }
 
@@ -12508,11 +12699,20 @@ mod v200_model_tests {
     fn v42_echo_and_telemetry_dtos_parse_actual_hybrid_fields() {
         let echo: EchoSearchResponse = serde_json::from_str(r#"{"ok":true,"crag":{"verdict":"pass","confidence":0.91,"abstained":false,"locks":["keep"]},"results":[{"channels":{"fts":0.2,"graph":0.4,"dense":0.8,"session":0.1},"evidenceScore":0.75,"temporalBoost":{"recent":0.1,"durable":0.2},"signedScore":0.6,"signedDelta":-0.2,"suppressedBy":["edge-1"]}]}"#).unwrap();
         assert_eq!(echo.crag.as_ref().unwrap().verdict.as_deref(), Some("pass"));
-        assert_eq!(echo.results[0].channels.as_ref().unwrap()["dense"].as_f64(), Some(0.8));
+        assert_eq!(
+            echo.results[0].channels.as_ref().unwrap()["dense"].as_f64(),
+            Some(0.8)
+        );
         assert_eq!(echo.results[0].signed_delta, Some(-0.2));
         assert_eq!(echo.results[0].channel_entries().len(), 4);
-        assert!(echo.results[0].temporal_boost_label().unwrap().contains("recent:0.10"));
-        assert_eq!(echo.results[0].suppressed_by_label().as_deref(), Some("被抑制: edge-1"));
+        assert!(echo.results[0]
+            .temporal_boost_label()
+            .unwrap()
+            .contains("recent:0.10"));
+        assert_eq!(
+            echo.results[0].suppressed_by_label().as_deref(),
+            Some("被抑制: edge-1")
+        );
         let telemetry: SixSlotsTelemetry = serde_json::from_str(r#"{"sampled":true,"budgetTokens":100,"totalTokens":80,"watermarkRatio":0.8,"prefixCacheBoundary":{"lockedPrefixTokens":30,"lockedPrefixRatio":0.3,"boundarySlot":"history","prefixStable":true,"prefixMatchRatio":0.9,"prefixCacheMode":"locked"},"slots":{"system":10,"tools":10,"staticSkeleton":10,"history":20,"dynamicTail":20,"memory":10}}"#).unwrap();
         assert_eq!(telemetry.slots.history, 20);
         assert!(telemetry.prefix_cache_boundary.prefix_stable);
@@ -12599,7 +12799,9 @@ mod v200_model_tests {
         assert_eq!(nested_only.slots.memory, 50);
 
         // dSB 整数三态 1 / 0 / -1 解析与展示校验
-        let dsb = vitals.dsb_decision_summary.expect("dsbDecisionSummary must parse");
+        let dsb = vitals
+            .dsb_decision_summary
+            .expect("dsbDecisionSummary must parse");
         assert_eq!(dsb.decisions.len(), 3);
         assert_eq!(dsb.decisions[0].state_code(), Some(1));
         assert_eq!(dsb.decisions[0].display_state(), "+1 全文");
@@ -12609,7 +12811,8 @@ mod v200_model_tests {
         assert_eq!(dsb.decisions[2].display_state(), "-1 冲突警示");
 
         // 真实 echo-hybrid-search.mjs 数组 channels + 数字 temporalBoost + 字符串 suppressedBy
-        let real_echo: EchoSearchResponse = serde_json::from_str(r#"{
+        let real_echo: EchoSearchResponse = serde_json::from_str(
+            r#"{
             "ok": true,
             "engine": "echo-hybrid-p0",
             "crag": { "verdict": "high", "confidence": 0.88, "abstained": false },
@@ -12627,7 +12830,9 @@ mod v200_model_tests {
                 "suppressedBy": "v4log:s1#seq=28",
                 "snippet": "AgentSoul 7310"
             }]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let item = &real_echo.results[0];
         let chs = item.channel_entries();
         assert_eq!(chs.len(), 3);
@@ -12636,13 +12841,20 @@ mod v200_model_tests {
         assert_eq!(chs[1].0, "vector");
         assert_eq!(chs[1].1, Some(0.81));
         assert_eq!(chs[1].2, Some(2));
-        assert_eq!(item.temporal_boost_label().as_deref(), Some("时序加成 +0.150"));
-        assert_eq!(item.suppressed_by_label().as_deref(), Some("被抑制: v4log:s1#seq=28"));
+        assert_eq!(
+            item.temporal_boost_label().as_deref(),
+            Some("时序加成 +0.150")
+        );
+        assert_eq!(
+            item.suppressed_by_label().as_deref(),
+            Some("被抑制: v4log:s1#seq=28")
+        );
     }
 
     #[test]
     fn v42_isotropy_vault_and_coding_cockpit_dtos_deserialize_real_payloads() {
-        let iso: EchoIsotropyStatusResponse = serde_json::from_str(r#"{
+        let iso: EchoIsotropyStatusResponse = serde_json::from_str(
+            r#"{
             "ok": true,
             "state": "softwhite",
             "frameCount": 1,
@@ -12666,7 +12878,9 @@ mod v200_model_tests {
                 "approvedForDeploy": true
             },
             "frames": []
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         assert!(iso.ok && iso.state == "softwhite");
         assert_eq!(iso.active_frame.as_ref().unwrap().dim, 512);
 
@@ -12740,7 +12954,8 @@ mod v200_model_tests {
         assert!(!rev.runs[0].is_passed());
         assert_eq!(rev.runs[0].counts.p0, 1);
 
-        let hook_res: CodingHookTestResponse = serde_json::from_str(r#"{
+        let hook_res: CodingHookTestResponse = serde_json::from_str(
+            r#"{
             "ok": true,
             "hookId": "privacy-preflight",
             "lifecycle": "pre-commit",
@@ -12750,8 +12965,15 @@ mod v200_model_tests {
             "checkedFiles": 5,
             "scanner": "privacy-guard",
             "message": "隐私预检通过"
-        }"#).unwrap();
-        assert!(hook_res.ok && hook_res.passed && hook_res.duration_ms == 37 && hook_res.checked_files == Some(5));
+        }"#,
+        )
+        .unwrap();
+        assert!(
+            hook_res.ok
+                && hook_res.passed
+                && hook_res.duration_ms == 37
+                && hook_res.checked_files == Some(5)
+        );
     }
 
     #[test]
@@ -13170,5 +13392,38 @@ mod v200_model_tests {
         let ev_null: EventsResponse =
             serde_json::from_str(r#"{"ingress":{"lastError":null}}"#).unwrap();
         assert_eq!(ev_null.ingress.unwrap().last_error, None);
+    }
+
+    #[test]
+    fn test_v421_checkpoint_diff_real_backend_payload() {
+        // 真实 Core `GET /api/sessions/:id/checkpoints/diff` 返回样本（from/to 对象 + kinds 计数表）
+        let real_json = r#"{
+            "ok": true,
+            "diff": {
+                "sessionId": "sess-v421-demo",
+                "from": { "checkpointId": "cp_001", "frameCount": 4, "estimatedTokens": 320 },
+                "to": { "checkpointId": "current", "frameCount": 7, "estimatedTokens": 610 },
+                "deltaFrames": 3,
+                "deltaTokens": 290,
+                "addedKinds": { "user": 1, "assistant": 2 },
+                "removedKinds": {},
+                "addedPreviews": [
+                    { "seq": 5, "kind": "user", "preview": "请帮我核对 v4.2.1 差异" }
+                ]
+            }
+        }"#;
+        let parsed: CheckpointDiff =
+            serde_json::from_str(real_json).expect("deserialize real checkpoint diff");
+        assert!(parsed.ok);
+        assert_eq!(parsed.diff.session_id, "sess-v421-demo");
+        assert_eq!(parsed.diff.from.checkpoint_id, "cp_001");
+        assert_eq!(parsed.diff.from.frame_count, 4);
+        assert_eq!(parsed.diff.to.checkpoint_id, "current");
+        assert_eq!(parsed.diff.to.frame_count, 7);
+        assert_eq!(parsed.diff.delta_frames, 3);
+        assert_eq!(parsed.diff.delta_tokens, 290);
+        assert_eq!(parsed.diff.added_kinds.get("assistant").copied(), Some(2));
+        assert!(parsed.diff.removed_kinds.is_empty());
+        assert_eq!(parsed.diff.added_previews.len(), 1);
     }
 }
