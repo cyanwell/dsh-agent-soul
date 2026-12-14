@@ -270,6 +270,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                     else picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
                 onStop = { vm.stop() },
+                // 语音输入（H-12）：识别出的文字追加进输入框，不自动发送
+                voice = { dev.agentsoul.mobile.ui.voice.VoiceSlot { t -> input += t } },
                 onModelChip = { if (ui.current != null) modelSheet = true else onOpenModels() },
                 stepCap = stepCap,
                 onStepCap = { sessionStore.setStepCap(it) },
@@ -678,6 +680,8 @@ private fun Composer(
     canSend: Boolean,
     /** 回合在收尾：这时发送按「排队」处理（插话会被引擎丢掉）。 */
     finishing: Boolean = false,
+    /** 语音输入按钮（H-12，设置里打开了才有），放在贴图按钮后面。 */
+    voice: (@Composable () -> Unit)? = null,
 ) {
     val p = Soul.palette
     val shape = p.blockShape(15f)
@@ -722,6 +726,7 @@ private fun Composer(
             IconButton(onClick = onPick, enabled = !running, modifier = Modifier.testTag("chat_pick_image")) {
                 Icon(SoulIcons.Image, contentDescription = if (visionOff) "贴图（当前模型没开图片识别）" else "贴图", tint = if (running || visionOff) p.textMuted.copy(alpha = 0.5f) else p.textSecondary)
             }
+            voice?.invoke()
             // 本轮步数上限（A32）：发新消息时填 UserInput.maxSteps。回合在跑时发的是插话，用不上，收起来给停止、排队腾地方
             if (!running) StepCapPicker(stepCap, onPick = onStepCap)
             Spacer(Modifier.weight(1f))
