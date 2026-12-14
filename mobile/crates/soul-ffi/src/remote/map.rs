@@ -14,10 +14,20 @@ use crate::error::{SendPhase, SoulError};
 /// ACP 层的错误 → 方法抛出的异常。`sent`：请求是不是已经发出去了（断线发生在发出后 = 结果不明）。
 pub(crate) fn acp_error(e: AcpError, sent: bool) -> SoulError {
     match e {
-        AcpError::Rpc { method, error } => match error.code {
-            code::RESOURCE_NOT_FOUND => SoulError::NotFound { what: format!("远程会话（{method}：{}）", error.message) },
-            code::AUTH_REQUIRED => SoulError::Gate { code: "ACP_AUTH_REQUIRED".into(), detail: format!("电脑上的这个后端要先登录（{method}）") },
-            c => SoulError::Gate { code: "ACP_RPC".into(), detail: format!("{method} 失败：{c} {}", error.message) },
+        // 电脑端在 data.code 里给的大写码优先（§1.19 D）；第三方 agent 没有它，按 JSON-RPC 的 code 兜底
+        AcpError::Rpc { method, error } => match (error.data_code(), error.code) {
+            (Some("SESSION_BUSY"), _) => SoulError::Busy { code: "REMOTE_SESSION_BUSY".into(), detail: format!("电脑上这个会话正在跑一轮，等它跑完或者先停下（{}）", error.message) },
+            (Some("RUNTIME_UNAVAILABLE"), _) => SoulError::NotConfigured { code: "REMOTE_RUNTIME_UNAVAILABLE".into(), detail: format!("电脑端的回合运行器没就绪，请在电脑上打开 AgentSoul 主程序（{}）", error.message) },
+            (Some("METHOD_NOT_FOUND"), _) => SoulError::Gate { code: "ACP_UNSUPPORTED".into(), detail: format!("电脑端不支持 {method}（{}）", error.message) },
+            (_, code::RESOURCE_NOT_FOUND) => SoulError::NotFound { what: format!("远程会话（{method}：{}）", error.message) },
+            (_, code::AUTH_REQUIRED) => SoulError::Gate { code: "ACP_AUTH_REQUIRED".into(), detail: format!("电脑上的这个后端要先登录（{method}）") },
+            (dc, c) => SoulError::Gate {
+                code: "ACP_RPC".into(),
+                detail: match dc {
+                    Some(dc) => format!("{method} 失败：{c} {dc} {}", error.message),
+                    None => format!("{method} 失败：{c} {}", error.message),
+                },
+            },
         },
         AcpError::Timeout { method } => SoulError::Network { phase: SendPhase::AfterSend, detail: format!("ACP_TIMEOUT：{method} 超时，结果不明") },
         AcpError::Cancelled { .. } => SoulError::Cancelled,
@@ -89,10 +99,12 @@ pub(crate) fn config_view(st: &SessionConfigState) -> RemoteConfig {
             let (kind, current, choices) = match &o.kind {
                 ConfigKind::Select { current_value, options } => {
                     let choices = match options {
-                        SelectOptions::Flat(v) => v.iter().map(|c| RemoteChoice { value: c.value.clone(), name: c.name.clone(), description: None, group: None }).collect(),
+                        SelectOptions::Flat(v) => v.iter().map(|c| RemoteChoice { value: c.value.clone(), name: c.name.clone(), description: None, group: None, selectable: true }).collect(),
                         SelectOptions::Grouped(g) => g
                             .iter()
-                            .flat_map(|g| g.options.iter().map(|c| RemoteChoice { value: c.value.clone(), name: c.name.clone(), description: None, group: Some(g.name.clone()) }))
+                            .flat_map(|g| {
+                                g.options.iter().map(|c| RemoteChoice { value: c.value.clone(), name: c.name.clone(), description: None, group: Some(g.name.clone()), selectable: true })
+                            })
                             .collect(),
                     };
                     ("select", current_value.clone(), choices)
@@ -113,7 +125,57 @@ pub(crate) fn config_view(st: &SessionConfigState) -> RemoteConfig {
         })
         .collect();
     let mode = st.modes.as_ref().map(|m| m.available_modes.iter().find(|x| x.id == m.current_mode_id).map(|x| x.name.clone()).unwrap_or_else(|| m.current_mode_id.clone()));
-    RemoteConfig { options, model_option_id: st.model().map(|o| o.id.clone()), thought_level_option_id: st.thought_level().map(|o| o.id.clone()), mode }
+    let mode_id = st.modes.as_ref().map(|m| m.current_mode_id.clone());
+    let modes = st
+        .modes
+        .as_ref()
+        .map(|m| {
+            m.available_modes
+                .iter()
+                .map(|x| RemoteChoice { value: x.id.clone(), name: x.name.clone(), description: None, group: None, selectable: mode_rank(&x.id) != Some(MODE_AUTO_RANK) })
+                .collect()
+        })
+        .unwrap_or_default();
+    RemoteConfig { options, model_option_id: st.model().map(|o| o.id.clone()), thought_level_option_id: st.thought_level().map(|o| o.id.clone()), mode, mode_id, modes }
+}
+
+// —— 远程模式（§1.19 D）——
+
+/// `auto` 的宽严档（只能在电脑上切）。
+pub(crate) const MODE_AUTO_RANK: u8 = 3;
+
+/// 电脑端权限模式的宽严：plan < default < accept-edits < auto。认不出的返回 `None`（一律按往宽了切处理）。
+/// 名字照电脑端 permission-policy.mjs 的别名表归一（`soul_core::permission::PermissionMode::parse`）。
+pub(crate) fn mode_rank(id: &str) -> Option<u8> {
+    use soul_core::permission::PermissionMode as M;
+    Some(match M::parse(id)? {
+        M::Plan => 0,
+        M::Default => 1,
+        M::AcceptEdits => 2,
+        M::Auto => MODE_AUTO_RANK,
+    })
+}
+
+/// 手机上切远程模式前的检查：不在列表里 → Invalid；`auto` → 只能在电脑上切；往宽了切（或者新旧任一认不出）又没确认 → 要二次确认。
+pub(crate) fn check_mode_switch(available: &[String], current: Option<&str>, target: &str, confirm_widen: bool) -> Result<(), SoulError> {
+    if !available.iter().any(|m| m == target) {
+        return Err(SoulError::invalid("ACP_INVALID", "modeId", format!("{target} 不在电脑端给的模式里")));
+    }
+    let to = mode_rank(target);
+    if to == Some(MODE_AUTO_RANK) {
+        return Err(SoulError::Gate { code: "REMOTE_MODE_DESKTOP_ONLY".into(), detail: "「全自动」只能在电脑上切".into() });
+    }
+    if current == Some(target) {
+        return Ok(());
+    }
+    let widen = match (current.and_then(mode_rank), to) {
+        (Some(from), Some(to)) => to > from,
+        _ => true,
+    };
+    if widen && !confirm_widen {
+        return Err(SoulError::Gate { code: "REMOTE_MODE_CONFIRM_REQUIRED".into(), detail: format!("切到「{target}」会放宽电脑上的审批，请确认后再切") });
+    }
+    Ok(())
 }
 
 // —— 表单 ——
@@ -194,6 +256,60 @@ pub(crate) fn check_auth(a: &RemoteAuth, debug_tools: bool) -> Result<(), SoulEr
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// §1.19 D：电脑端 data.code 的映射；没有 data.code 时按 JSON-RPC code 兜底，ACP_RPC 的 detail 带上 data.code。
+    #[test]
+    fn desktop_data_codes_map_to_soul_errors() {
+        use soul_llm::acp::RpcError;
+        let rpc = |code: i64, data: Option<Value>| AcpError::Rpc { method: "session/prompt".into(), error: RpcError { code, message: "x".into(), data } };
+        let with = |c: &str| Some(json!({"code": c}));
+        let busy = acp_error(rpc(-32001, with("SESSION_BUSY")), true);
+        assert!(matches!(&busy, SoulError::Busy { code, .. } if code == "REMOTE_SESSION_BUSY"), "{busy:?}");
+        let rt = acp_error(rpc(-32603, with("RUNTIME_UNAVAILABLE")), true);
+        assert!(matches!(&rt, SoulError::NotConfigured { code, .. } if code == "REMOTE_RUNTIME_UNAVAILABLE"), "{rt:?}");
+        let nf = acp_error(rpc(-32601, with("METHOD_NOT_FOUND")), true);
+        assert!(matches!(&nf, SoulError::Gate { code, .. } if code == "ACP_UNSUPPORTED"), "{nf:?}");
+        match acp_error(rpc(-32602, with("INVALID_REQUEST_ID")), true) {
+            SoulError::Gate { code, detail } => assert!(code == "ACP_RPC" && detail.contains("INVALID_REQUEST_ID") && detail.contains("-32602"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        // 回调里的码一致
+        assert_eq!(error_code(&busy), "REMOTE_SESSION_BUSY");
+        assert_eq!(error_code(&rt), "REMOTE_RUNTIME_UNAVAILABLE");
+        // 第三方 agent：没有 data.code，照旧按 code
+        assert!(matches!(acp_error(rpc(-32002, None), true), SoulError::NotFound { .. }));
+        assert!(matches!(acp_error(rpc(-32000, None), true), SoulError::Gate { code, .. } if code == "ACP_AUTH_REQUIRED"));
+        assert!(matches!(acp_error(rpc(-32001, Some(json!({"code": "sk-lower"}))), true), SoulError::Gate { code, .. } if code == "ACP_RPC"), "不认小写码");
+    }
+
+    /// §1.19 D：模式切换规则。
+    #[test]
+    fn mode_switch_rules() {
+        let all: Vec<String> = ["plan", "default", "accept-edits", "auto", "custom-x"].map(String::from).to_vec();
+        let code = |r: Result<(), SoulError>| match r {
+            Ok(()) => "ok".to_string(),
+            Err(SoulError::Gate { code, .. } | SoulError::Invalid { code, .. }) => code,
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(code(check_mode_switch(&all, Some("default"), "nope", true)), "ACP_INVALID");
+        assert_eq!(code(check_mode_switch(&all, Some("default"), "auto", true)), "REMOTE_MODE_DESKTOP_ONLY", "确认了也不行");
+        // 往严：直接切
+        assert_eq!(code(check_mode_switch(&all, Some("accept-edits"), "default", false)), "ok");
+        assert_eq!(code(check_mode_switch(&all, Some("default"), "plan", false)), "ok");
+        assert_eq!(code(check_mode_switch(&all, Some("auto"), "accept-edits", false)), "ok", "从电脑上设的 auto 往回收也是往严");
+        // 往宽：要确认
+        assert_eq!(code(check_mode_switch(&all, Some("plan"), "default", false)), "REMOTE_MODE_CONFIRM_REQUIRED");
+        assert_eq!(code(check_mode_switch(&all, Some("default"), "accept-edits", false)), "REMOTE_MODE_CONFIRM_REQUIRED");
+        assert_eq!(code(check_mode_switch(&all, Some("default"), "accept-edits", true)), "ok");
+        // 认不出的（目标或当前）一律当往宽
+        assert_eq!(code(check_mode_switch(&all, Some("default"), "custom-x", false)), "REMOTE_MODE_CONFIRM_REQUIRED");
+        assert_eq!(code(check_mode_switch(&all, Some("weird"), "plan", false)), "REMOTE_MODE_CONFIRM_REQUIRED");
+        assert_eq!(code(check_mode_switch(&all, None, "plan", false)), "REMOTE_MODE_CONFIRM_REQUIRED");
+        // 同一档：不算切
+        assert_eq!(code(check_mode_switch(&all, Some("custom-x"), "custom-x", false)), "ok");
+        // auto 在列表里显示但不可选
+        assert_eq!((mode_rank("ACCEPT_EDITS"), mode_rank("yolo"), mode_rank("custom-x")), (Some(2), Some(MODE_AUTO_RANK), None));
+    }
 
     #[test]
     fn form_rules() {

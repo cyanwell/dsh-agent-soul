@@ -26,7 +26,7 @@ use soul_llm::acp::{AcpConnection, AcpError, ConfigKind, ConfigValue};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::map::{acp_error, config_view, error_code, request_key};
+use super::map::{acp_error, check_mode_switch, config_view, error_code, request_key};
 use super::observer::RemoteObserver;
 use super::timeline::{Out, Timeline};
 use super::types::*;
@@ -65,6 +65,9 @@ struct HubState {
     stale: Vec<(String, PermissionRequest)>,
     /// 这台手机发起、还没收尾的回合：会话 → requestId。
     prompts: HashMap<String, String>,
+    /// 这台手机发起、断线时还没收尾（结果不明）的回合所在的会话（§1.19 D）：重连恢复时不增量补拉，先 onReset 再整份载入。
+    /// 电脑端实时推送和回放的 messageId 对不上（实时 `m_<sid>_t<n>_a`、回放 `m_<sid>_<seq>_a`），增量补拉会把这一轮重复一遍。
+    interrupted: HashSet<String>,
     loading: HashSet<String>,
     /// 「当前会话」：重连后自动恢复的那个。
     current: Option<String>,
@@ -384,10 +387,12 @@ impl Hub {
         lock(&self.st).timelines.get(session_id).and_then(Timeline::max_seq)
     }
 
-    /// 重连后恢复当前会话（§1.18 F）：有扩展且见过 seq 就增量补拉；否则能 load 就先清空再整份载入；只能 resume 就只接回。
+    /// 重连后恢复当前会话（§1.18 F、§1.19 D）：有扩展且见过 seq 就增量补拉；否则能 load 就先清空再整份载入；只能 resume 就只接回。
+    /// 这台手机在这个会话里有断线时没收尾的回合：不增量，先 onReset 再整份载入（见 [`HubState::interrupted`]）。
     async fn restore(self: Arc<Self>) {
         let Some(sid) = self.current() else { return };
-        let after = if self.info().ext.is_some() { self.max_seq(&sid) } else { None };
+        let interrupted = lock(&self.st).interrupted.remove(&sid);
+        let after = if self.info().ext.is_some() && !interrupted { self.max_seq(&sid) } else { None };
         if let Err(e) = self.load(sid.clone(), after).await {
             log::warn!("远程灵魂：重连后恢复会话 {sid} 失败：{e}");
         }
@@ -551,6 +556,21 @@ impl Hub {
             e => acp_error(e, true),
         })?;
         conn.session_config(session_id).map(|s| config_view(&s)).ok_or_else(|| SoulError::internal("设完以后读不到配置"))
+    }
+
+    /// 切电脑端会话的权限模式（§1.19 D）：只发列表里的值；`auto` 只能在电脑上切；往宽了切要 `confirm_widen`。
+    pub(crate) async fn set_mode(&self, session_id: &str, mode_id: &str, confirm_widen: bool) -> Result<RemoteConfig, SoulError> {
+        let conn = self.conn()?;
+        let modes = conn.session_config(session_id).and_then(|s| s.modes).ok_or_else(|| SoulError::invalid("ACP_INVALID", "modeId", "电脑端没给这个会话的模式列表"))?;
+        let available: Vec<String> = modes.available_modes.iter().map(|m| m.id.clone()).collect();
+        check_mode_switch(&available, Some(modes.current_mode_id.as_str()), mode_id, confirm_widen)?;
+        if modes.current_mode_id != mode_id {
+            conn.set_mode(session_id, mode_id, &CancellationToken::new()).await.map_err(|e| match e {
+                AcpError::Invalid(d) => SoulError::invalid("ACP_INVALID", "modeId", d),
+                e => acp_error(e, true),
+            })?;
+        }
+        conn.session_config(session_id).map(|s| config_view(&s)).ok_or_else(|| SoulError::internal("切完以后读不到配置"))
     }
 
     // —— 泵 ——
@@ -729,6 +749,9 @@ impl Hub {
             let mut st = lock(&self.st);
             if st.prompts.get(&end.session_id) == Some(&end.request_id) {
                 st.prompts.remove(&end.session_id);
+            }
+            if end.unconfirmed {
+                st.interrupted.insert(end.session_id.clone());
             }
             let sid = end.session_id.clone();
             st.stale.retain(|(s, _)| s != &sid);
