@@ -53,6 +53,26 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::{PI, TAU};
 
+/// Small editorial location mark used by the ECHO archive page under Tide R2.
+pub(super) fn render_tide_r2_page_marker(ui: &mut Ui, index: &str, section: &str) {
+    if active_theme() != ThemeId::TideLetterR2 {
+        return;
+    }
+    let tp = active_palette();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(crate::ui_kit::bold_text(index, 12.0, tp.accent_primary));
+        ui.label(crate::ui_kit::bold_text(section, 12.0, tp.text_secondary));
+        let (rule, _) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(24.0), 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [rule.left_center(), rule.right_center()],
+            Stroke::new(1.0_f32, tp.hairline),
+        );
+    });
+    ui.add_space(6.0);
+}
+
 /// 供自检审计的五大业务工作台固定文案清单（严禁出现任何易乱码 Unicode / Emoji / 箭头符号）
 #[allow(dead_code)]
 pub(crate) const PANEL_UI_LABELS: &[&str] = &[

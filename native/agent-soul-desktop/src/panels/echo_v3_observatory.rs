@@ -4,9 +4,7 @@
 
 use super::{render_chip_badge, render_section_title, themed_glass_card, PanelsState};
 use crate::api::ApiHub;
-use crate::models::{
-    EchoEmbedderStatusResponse, EchoV31OverviewResponse, EchoV4GovernanceBundle,
-};
+use crate::models::{EchoEmbedderStatusResponse, EchoV31OverviewResponse, EchoV4GovernanceBundle};
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{
     action_pill_button, bold_text, micro_pill_button, toggle_pill_switch, IconKind,

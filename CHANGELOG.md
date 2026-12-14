@@ -1,3 +1,14 @@
+## [4.2.4-preview.1] — 2026-12-14
+
+AgentSoul v4.2.4-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **潮汐来信 · Tide R2（海岸邮局）100% 原版视觉与 7 张超清插画重构**：
+  - 将原作者 7 张核心超清美术资产（20.72 MB PNG → 3.79 MB 高清带 Alpha WebP，保留 3340×1884 锐度）正式编入 `native/agent-soul-desktop/assets/tide-r2/`，包含白龙坐姿×深蓝鲸尾主视觉（高/标两档）、近景红枫海浪双角色、2:1 宽幅角色档案、透明底「TIDAL LETTERS · 潮汐来信」雕版主标题、海燕衔信邮局徽章、3×2 共 6 枚版画功能入口图集（严守零商业字体入仓，仅本机只读探测回退）；
+  - 新建 `native/agent-soul-desktop/src/tide_r2.rs` 并完整接入 `main.rs` / `theme_center.rs` / `workspace/mod.rs` / `panels/`：激活 Tide R2（或按 `F8`）即呈现海岸邮局全屏开场首页、深海蓝 `#3A5B79` 标牌衬底雕版主标题、3×2 精准 UV 切片版画六入口卡片（直达对话 / 记忆 / 团队 / 灵犀 / 插件 / 设置）与「潮汐邮差 · 半鲸 / 雾港领航员 · 白龙」双原画角色档案页；主题中心直接展示真实白龙主视觉插画预览；纹理按需解码并在离页时释放显存、静止零空转帧。
+- **HORIZON × P3R 液璃典藏包 & Playbook v4 七项美学缺口满血补全**：
+  - **18 张高清双画风 P3R 壁纸正式随包分发**：将 9 角色 × 双画风（`style1` 1600×2400 负空间立绘 + `style2` 3200×1800 16:9 总攻击）正式纳入 `wallpapers/p3r-4k/` 与 `tools/payload-policy.mjs` / `tools/make-dist.mjs` 发行链路，GPU 上传上限提升至 `3200px`，补齐按 `p3r_cast_id` 回退命中 `themes/p3r-<cast>/backdrop.webp`，并修正分辨率标注为真实像素；
+  - **全站居中对称与交互精修**：消除 P3R 左侧 68px 单边扣除导致的居中剧场偏右 34px（统一左右安全区并将顶栏提示与常量对齐为 `1180px`）；HORIZON/P3R 顶栏玻璃岛去多余粗描边并为 `paint_horizon_island_lightblade` 增加 `MotionMode::Full` 门控流动高光芯；左侧 01–09 换魂色环与攻/立/纯赏点击热区扩容至 `≥32×32px` 并移除默认刺眼实线框；ECHO / Committee / Events 高频 `11px` 元信息提档至 `CAPTION`（`≥12px`）；Events QQ 执行轨迹与列表消除卡片套卡片；输入框角色流光在未聚焦闲置态收敛为 `0.0` 仅留极细静息主题边。
+
 ## [4.2.3-preview.1] — 2026-12-14
 
 AgentSoul v4.2.3-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

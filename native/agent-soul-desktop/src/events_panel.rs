@@ -93,11 +93,13 @@ mod v422_timeline_tests {
         let events: EventsResponse = serde_json::from_value(json!({"ingress":{"events":{"items":[
             {"eventId":"e2","receivedAt":"2026-01-02T00:00:00Z"},
             {"eventId":"e1","receivedAt":"2026-01-01T00:00:00Z"}
-        ]}}})).unwrap();
+        ]}}}))
+        .unwrap();
         let outbox: OutboxResponse = serde_json::from_value(json!({"recent":[
             {"at":"2026-01-03T00:00:00Z","action":"send","ok":true,"messageId":1},
             {"at":"2026-01-04T00:00:00Z","action":"send","ok":false}
-        ]})).unwrap();
+        ]}))
+        .unwrap();
         let pulses = build_unified_presence_timeline(Some(&events), None, None, Some(&outbox));
         assert_eq!(pulses.len(), 4);
         assert_eq!(pulses[0].stable_id.as_deref(), Some("e1"));
@@ -108,7 +110,10 @@ mod v422_timeline_tests {
 
     #[test]
     fn v422_timeline_marks_missing_ids_and_handles_empty_input() {
-        let event: EventsResponse = serde_json::from_value(json!({"ingress":{"events":{"items":[{"receivedAt":"2026-01-01T00:00:00Z"}]}}})).unwrap();
+        let event: EventsResponse = serde_json::from_value(
+            json!({"ingress":{"events":{"items":[{"receivedAt":"2026-01-01T00:00:00Z"}]}}}),
+        )
+        .unwrap();
         let pulses = build_unified_presence_timeline(Some(&event), None, None, None);
         assert_eq!(pulses.len(), 1);
         assert!(pulses[0].stable_id.is_none());
@@ -523,20 +528,20 @@ impl EventsPanelState {
             ApiExtEvent::AurabotRustPersonas(res) => {
                 if let Ok(val) = res {
                     if let Some(parsed) = parse_aurabot_personas_lenient(&val) {
-                            if !parsed.is_empty() {
-                                self.aurabot_studio.personas = parsed;
-                                let cur = val
-                                    .get("current")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                if !cur.is_empty() {
-                                    self.aurabot_studio.draft_config.persona.current = cur.clone();
-                                    if !self.aurabot_studio.persona_dirty {
-                                        self.aurabot_studio.select_persona(&cur);
-                                    }
+                        if !parsed.is_empty() {
+                            self.aurabot_studio.personas = parsed;
+                            let cur = val
+                                .get("current")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if !cur.is_empty() {
+                                self.aurabot_studio.draft_config.persona.current = cur.clone();
+                                if !self.aurabot_studio.persona_dirty {
+                                    self.aurabot_studio.select_persona(&cur);
                                 }
                             }
+                        }
                     }
                 }
                 None
@@ -1016,31 +1021,67 @@ impl EventsPanelState {
 /// Null collections and null body aliases are ignored so valid fallback keys win.
 fn parse_aurabot_personas_lenient(value: &Value) -> Option<Vec<AurabotPersonaView>> {
     fn find_list(value: &Value, depth: usize) -> Option<&Vec<Value>> {
-        if depth > 4 { return None; }
+        if depth > 4 {
+            return None;
+        }
         if let Some(items) = value.get("personas").and_then(Value::as_array) {
             return Some(items);
         }
         for key in ["data", "result", "payload", "value"] {
             if let Some(child) = value.get(key) {
-                if let Some(items) = find_list(child, depth + 1) { return Some(items); }
+                if let Some(items) = find_list(child, depth + 1) {
+                    return Some(items);
+                }
             }
         }
         value.as_array()
     }
     let items = find_list(value, 0)?;
-    Some(items.iter().filter_map(|item| {
-        let object = item.as_object()?;
-        let string = |keys: &[&str]| {
-            keys.iter()
-                .find_map(|key| object.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()))
-        };
-        let tags = object.get("tags").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-        let body = string(&["body", "content", "prompt"]).unwrap_or_default().to_owned();
-        let id = string(&["id", "personaId", "key"]).unwrap_or_default().to_owned();
-        let name = string(&["name", "title"]).unwrap_or(&id).to_owned();
-        let chars = object.get("chars").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| body.chars().count());
-        Some(AurabotPersonaView { id, name, tags, body, chars })
-    }).collect())
+    Some(
+        items
+            .iter()
+            .filter_map(|item| {
+                let object = item.as_object()?;
+                let string = |keys: &[&str]| {
+                    keys.iter().find_map(|key| {
+                        object
+                            .get(*key)
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                };
+                let tags = object
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let body = string(&["body", "content", "prompt"])
+                    .unwrap_or_default()
+                    .to_owned();
+                let id = string(&["id", "personaId", "key"])
+                    .unwrap_or_default()
+                    .to_owned();
+                let name = string(&["name", "title"]).unwrap_or(&id).to_owned();
+                let chars = object
+                    .get("chars")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or_else(|| body.chars().count());
+                Some(AurabotPersonaView {
+                    id,
+                    name,
+                    tags,
+                    body,
+                    chars,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// 渲染原生事件、唤醒、拍板与 AuraBot 原生工坊中心（彻底移除任何外部浏览器跳转）。
@@ -1128,7 +1169,7 @@ fn render_presence_error_banner_if_any(ui: &mut Ui, state: &EventsPanelState) {
                 mini_badge(ui, "Presence 异常", tp.semantic_err);
                 ui.label(
                     RichText::new(err.display_zh())
-                        .size(11.5)
+                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                         .color(tp.text_primary),
                 );
             });
@@ -1251,7 +1292,7 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
                     mini_badge(ui, "Presence 异常", tp.semantic_err);
                     ui.label(
                         RichText::new(err.display_zh())
-                            .size(11.5)
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                             .color(tp.text_primary),
                     );
                 });
@@ -1520,8 +1561,15 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
                             |ui| {
                                 let (ir, _) =
                                     ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                paint_icon(ui.painter(), ir.center(), 12.5, *icon, *accent, elapsed);
-                                ui.label(RichText::new(*title).size(11.5).color(tp.text_muted));
+                                paint_icon(
+                                    ui.painter(),
+                                    ir.center(),
+                                    12.5,
+                                    *icon,
+                                    *accent,
+                                    elapsed,
+                                );
+                                ui.label(RichText::new(*title).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                                 ui.label(crate::ui_kit::bold_text(val.as_str(), 12.5, *accent))
                                     .on_hover_text(sub.as_str());
                             },
@@ -1536,7 +1584,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                             paint_icon(ui.painter(), ir.center(), 12.5, *icon, *accent, elapsed);
-                            ui.label(RichText::new(*title).size(11.5).color(tp.text_muted));
+                            ui.label(RichText::new(*title).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                             ui.label(crate::ui_kit::bold_text(val.as_str(), 12.5, *accent))
                                 .on_hover_text(sub.as_str());
                         });
@@ -1996,7 +2044,7 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
                     c,
                     Align2::CENTER_CENTER,
                     "!",
-                    FontId::proportional(11.0),
+                    FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                     tp.text_primary,
                 );
             }
@@ -2005,7 +2053,7 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
                     c,
                     Align2::CENTER_CENTER,
                     (idx + 1).to_string(),
-                    FontId::proportional(11.0),
+                    FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                     if st == QqTrackStepState::Active {
                         tp.text_primary
                     } else {
@@ -2025,7 +2073,7 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
             pos2(c.x, label_y),
             Align2::CENTER_CENTER,
             LABELS[idx],
-            FontId::proportional(11.0),
+            FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
             lbl_col,
         );
     }
@@ -2357,7 +2405,7 @@ fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                             RichText::new(
                                 "全部字段均为可选项。留空时由后端自动从现有 config.json 或标准回环端口探测；Token 仅注入进程内存环境变量，绝不落盘明文。",
                             )
-                            .size(11.0)
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                             .color(tp.text_muted),
                         );
                         ui.add_space(9.0);
@@ -2399,7 +2447,7 @@ fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("可选临时 Access Token (仅内存注入)")
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_secondary),
                             );
                             if mini_toggle_chip(
@@ -2472,7 +2520,7 @@ fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
         } else {
             crate::theme::active_palette().semantic_err
         };
-        glass_section_box(ui, accent, |ui| {
+        ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
                 paint_icon(
@@ -2506,47 +2554,46 @@ fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
             });
 
             if !conn.steps.is_empty() {
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
                 for (i, step) in conn.steps.iter().enumerate() {
                     let scol = if step.ok {
                         crate::theme::active_palette().semantic_ok
                     } else {
                         crate::theme::active_palette().semantic_err
                     };
-                    Frame::NONE
-                        .fill(palette::mix_color(tp.bg_card, scol, 0.07, 215))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(scol, 105)))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::symmetric(11, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let (ir, _) =
-                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                paint_icon(
-                                    ui.painter(),
-                                    ir.center(),
-                                    13.5,
-                                    if step.ok {
-                                        IconKind::Check
-                                    } else {
-                                        IconKind::Error
-                                    },
-                                    scol,
-                                    elapsed,
-                                );
-                                ui.label(crate::ui_kit::bold_text(
-                                    format!("{}. {}", i + 1, qq_step_title_zh(&step.id)),
-                                    12.5,
-                                    scol,
-                                ));
-                                ui.label(
-                                    RichText::new(step.detail.as_str())
-                                        .size(12.5)
-                                        .color(tp.text_primary),
-                                );
-                            });
+                    if i > 0 {
+                        ui.add_space(2.0);
+                        ui.separator();
+                        ui.add_space(3.0);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let (ir, _) =
+                            ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            ir.center(),
+                            13.5,
+                            if step.ok {
+                                IconKind::Check
+                            } else {
+                                IconKind::Error
+                            },
+                            scol,
+                            elapsed,
+                        );
+                        ui.label(crate::ui_kit::bold_text(
+                            format!("{}. {}", i + 1, qq_step_title_zh(&step.id)),
+                            12.5,
+                            scol,
+                        ));
+                        ui.label(
+                            RichText::new(step.detail.as_str())
+                                .size(12.5)
+                                .color(tp.text_primary),
+                        );
                         });
-                    ui.add_space(5.0);
                 }
             }
 
@@ -2558,7 +2605,11 @@ fn render_aurabot_qq_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
-                    ui.label(crate::ui_kit::bold_text("下一步指引", 11.0, accent));
+                    ui.label(crate::ui_kit::bold_text(
+                        "下一步指引",
+                        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+                        accent,
+                    ));
                     ui.add_space(3.0);
                     ui.label(RichText::new(next_guide).size(12.5).color(tp.text_primary));
                 });
@@ -2804,7 +2855,7 @@ fn render_waker_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, ela
             ui.add_space(6.0);
             ui.label(
                 RichText::new("提示：点击右上角「演练唤醒」可写入一条安全测试记录，用于现场验证批准放行、转审计、拒绝拦截与持久化闭环。")
-                    .size(11.5)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                     .color(tp.text_muted),
             );
             return;
@@ -2874,7 +2925,7 @@ fn render_waker_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, ela
                 );
                 ui.label(
                     RichText::new(meta_line)
-                        .size(11.5)
+                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                         .monospace()
                         .color(tp.text_muted),
                 );
@@ -3078,7 +3129,7 @@ fn render_questions_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState,
                             mini_badge(ui, &format!("会话 {sid}"), tp.accent_secondary);
                         }
                         if let Some(at) = q.asked_at.as_deref() {
-                            ui.label(RichText::new(at).size(11.0).color(tp.text_muted));
+                            ui.label(RichText::new(at).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                         }
                     });
                     ui.add_space(6.0);
@@ -3100,7 +3151,7 @@ fn render_questions_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState,
                     if !q.options.is_empty() {
                         ui.add_space(7.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("建议选项:").size(11.0).color(tp.text_muted));
+                            ui.label(RichText::new("建议选项:").size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                             for opt in &q.options {
                                 if mini_toggle_chip(ui, opt, draft == opt, tp.accent_secondary)
                                     .clicked()
@@ -3197,7 +3248,7 @@ fn render_questions_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState,
                         if let Some(at) = q.answered_at.as_deref() {
                             ui.label(
                                 RichText::new(format!("时间: {at}"))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_muted),
                             );
                         }
@@ -3213,54 +3264,169 @@ fn render_questions_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState,
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PresenceTimelinePulse { at: String, lane: u8, stable_id: Option<String>, title: String, status: Option<String> }
+struct PresenceTimelinePulse {
+    at: String,
+    lane: u8,
+    stable_id: Option<String>,
+    title: String,
+    status: Option<String>,
+}
 
-fn build_unified_presence_timeline(events: Option<&EventsResponse>, waker: Option<&WakerResponse>, questions: Option<&QuestionsResponse>, outbox: Option<&OutboxResponse>) -> Vec<PresenceTimelinePulse> {
+fn build_unified_presence_timeline(
+    events: Option<&EventsResponse>,
+    waker: Option<&WakerResponse>,
+    questions: Option<&QuestionsResponse>,
+    outbox: Option<&OutboxResponse>,
+) -> Vec<PresenceTimelinePulse> {
     let mut pulses = Vec::new();
-    if let Some(items) = events.and_then(|e| e.ingress.as_ref()).and_then(|i| i.events.as_ref()) {
+    if let Some(items) = events
+        .and_then(|e| e.ingress.as_ref())
+        .and_then(|i| i.events.as_ref())
+    {
         for event in &items.items {
-            pulses.push(PresenceTimelinePulse { at: event.received_at.as_ref().or(event.created_at.as_ref()).and_then(|v| v.as_str()).unwrap_or("").to_owned(), lane: 0,
-                stable_id: event.event_id.clone().filter(|s| !s.is_empty()), title: format!("Inbound Envelope · {}", event.event_type.as_deref().unwrap_or("event")), status: None });
+            pulses.push(PresenceTimelinePulse {
+                at: event
+                    .received_at
+                    .as_ref()
+                    .or(event.created_at.as_ref())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                lane: 0,
+                stable_id: event.event_id.clone().filter(|s| !s.is_empty()),
+                title: format!(
+                    "Inbound Envelope · {}",
+                    event.event_type.as_deref().unwrap_or("event")
+                ),
+                status: None,
+            });
         }
     }
     if let Some(waker) = waker {
-        for item in [&waker.views.act, &waker.views.done, &waker.views.audit, &waker.views.auto, &waker.views.blocked].into_iter().flatten() {
-            pulses.push(PresenceTimelinePulse { at: item.t.clone().unwrap_or_default(), lane: 2, stable_id: (!item.key.is_empty()).then(|| item.key.clone()), title: format!("Waker · {}", item.title), status: item.decision.clone() });
+        for item in [
+            &waker.views.act,
+            &waker.views.done,
+            &waker.views.audit,
+            &waker.views.auto,
+            &waker.views.blocked,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pulses.push(PresenceTimelinePulse {
+                at: item.t.clone().unwrap_or_default(),
+                lane: 2,
+                stable_id: (!item.key.is_empty()).then(|| item.key.clone()),
+                title: format!("Waker · {}", item.title),
+                status: item.decision.clone(),
+            });
         }
     }
     if let Some(questions) = questions {
         for item in questions.open.iter().chain(questions.answered.iter()) {
-            pulses.push(PresenceTimelinePulse { at: item.asked_at.clone().or(item.answered_at.clone()).unwrap_or_default(), lane: 2, stable_id: (!item.id.is_empty()).then(|| item.id.clone()), title: format!("Ask · {}", item.question), status: Some(item.status.clone()) });
+            pulses.push(PresenceTimelinePulse {
+                at: item
+                    .asked_at
+                    .clone()
+                    .or(item.answered_at.clone())
+                    .unwrap_or_default(),
+                lane: 2,
+                stable_id: (!item.id.is_empty()).then(|| item.id.clone()),
+                title: format!("Ask · {}", item.question),
+                status: Some(item.status.clone()),
+            });
         }
     }
     if let Some(outbox) = outbox {
         for item in &outbox.recent {
             let state = item.honest_delivery_state().to_owned();
-            pulses.push(PresenceTimelinePulse { at: item.at.clone().unwrap_or_default(), lane: 3, stable_id: None, title: format!("Core Outbox · {}", item.action.as_deref().unwrap_or("delivery")), status: Some(state) });
+            pulses.push(PresenceTimelinePulse {
+                at: item.at.clone().unwrap_or_default(),
+                lane: 3,
+                stable_id: None,
+                title: format!(
+                    "Core Outbox · {}",
+                    item.action.as_deref().unwrap_or("delivery")
+                ),
+                status: Some(state),
+            });
         }
     }
-    pulses.sort_by(|a, b| a.at.cmp(&b.at).then(a.lane.cmp(&b.lane)).then(a.title.cmp(&b.title)));
+    pulses.sort_by(|a, b| {
+        a.at.cmp(&b.at)
+            .then(a.lane.cmp(&b.lane))
+            .then(a.title.cmp(&b.title))
+    });
     pulses
 }
 
 fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
-    let pulses = build_unified_presence_timeline(state.events.as_ref(), state.waker.as_ref(), state.questions.as_ref(), state.outbox.as_ref());
-    egui::CollapsingHeader::new(RichText::new("灵犀单轴实时事件脉冲时间线 · Inbound → Policy Route → Ask/Waker → Core Outbox").color(tp.text_primary).strong()).default_open(true).show(ui, |ui| {
+    let pulses = build_unified_presence_timeline(
+        state.events.as_ref(),
+        state.waker.as_ref(),
+        state.questions.as_ref(),
+        state.outbox.as_ref(),
+    );
+    egui::CollapsingHeader::new(crate::ui_kit::bold_text(
+        "灵犀单轴实时事件脉冲时间线 · Inbound → Policy Route → Ask/Waker → Core Outbox",
+        crate::theme::scaled_px(crate::theme::type_scale::SUBTITLE),
+        tp.text_primary,
+    ))
+    .default_open(true)
+    .show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            for (label, color) in [("Inbound Envelope", tp.accent_secondary), ("Policy Route", tp.accent_primary), ("Ask/Waker", tp.semantic_warn), ("Core Outbox 回执", tp.semantic_info)] {
-                ui.label(RichText::new(format!("● {label}")).small().strong().color(color));
+            for (label, color) in [
+                ("Inbound Envelope", tp.accent_secondary),
+                ("Policy Route", tp.accent_primary),
+                ("Ask/Waker", tp.semantic_warn),
+                ("Core Outbox 回执", tp.semantic_info),
+            ] {
+                ui.label(crate::ui_kit::bold_text(
+                    format!("● {label}"),
+                    crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+                    color,
+                ));
             }
         });
-        ui.label(RichText::new("Policy Route · 当前 API 未提供可验证路由记录，保留为空段").small().color(tp.text_muted));
-        if pulses.is_empty() { ui.label(RichText::new("暂无可显示的事件记录").color(tp.text_muted)); }
+        ui.label(
+            RichText::new("Policy Route · 当前 API 未提供可验证路由记录，保留为空段")
+                .small()
+                .color(tp.text_muted),
+        );
+        if pulses.is_empty() {
+            ui.label(RichText::new("暂无可显示的事件记录").color(tp.text_muted));
+        }
         for pulse in &pulses {
-            let id_label = pulse.stable_id.as_deref().map(|id| format!("ID {id}")).unwrap_or_else(|| "独立记录 / 关联缺失".to_owned());
+            let id_label = pulse
+                .stable_id
+                .as_deref()
+                .map(|id| format!("ID {id}"))
+                .unwrap_or_else(|| "独立记录 / 关联缺失".to_owned());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(["Inbound Envelope", "Policy Route", "Ask/Waker", "Core Outbox 回执"][pulse.lane as usize]).color([tp.accent_secondary, tp.accent_primary, tp.semantic_warn, tp.semantic_info][pulse.lane as usize]).strong());
-                ui.label(RichText::new(&pulse.title).color(tp.text_primary)); ui.label(RichText::new(id_label).small().color(tp.text_secondary));
-                if let Some(status) = &pulse.status { ui.label(RichText::new(status).small().color(tp.text_secondary)); }
-                if !pulse.at.is_empty() { ui.label(RichText::new(&pulse.at).small().color(tp.text_muted)); }
+                ui.label(crate::ui_kit::bold_text(
+                    [
+                        "Inbound Envelope",
+                        "Policy Route",
+                        "Ask/Waker",
+                        "Core Outbox 回执",
+                    ][pulse.lane as usize],
+                    crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+                    [
+                        tp.accent_secondary,
+                        tp.accent_primary,
+                        tp.semantic_warn,
+                        tp.semantic_info,
+                    ][pulse.lane as usize],
+                ));
+                ui.label(RichText::new(&pulse.title).color(tp.text_primary));
+                ui.label(RichText::new(id_label).small().color(tp.text_secondary));
+                if let Some(status) = &pulse.status {
+                    ui.label(RichText::new(status).small().color(tp.text_secondary));
+                }
+                if !pulse.at.is_empty() {
+                    ui.label(RichText::new(&pulse.at).small().color(tp.text_muted));
+                }
             });
         }
     });
@@ -3291,7 +3457,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
 
     ui.columns(2, |cols| {
         // 左列：事件总线与接入时间轴
-        glass_section_box(&mut cols[0], tp.accent_secondary, |ui| {
+        cols[0].vertical(|ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     crate::ui_kit::bold_text("入站事件总线", 14.0, tp.text_primary),
@@ -3314,6 +3480,8 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                     status_beacon(ui, txt, col, ig.connected, elapsed);
                 }
             });
+            ui.add_space(4.0);
+            ui.separator();
             ui.add_space(6.0);
 
             if let Some(err) = state.events_error.as_deref().filter(|s| !s.is_empty()) {
@@ -3327,7 +3495,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                             mini_badge(ui, "事件拉取异常", tp.semantic_err);
                             ui.label(
                                 RichText::new(truncate_chars(err, 140))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_primary),
                             );
                         });
@@ -3344,13 +3512,13 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                             ig.dedup_count,
                             ig.last_source.as_deref().unwrap_or("--")
                         ))
-                        .size(11.0)
+                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                         .color(tp.text_secondary),
                     );
                     if let Some(err) = ig.last_error.as_deref().filter(|s| !s.is_empty()) {
                         ui.label(
                             RichText::new(format!("最近错误: {}", truncate_chars(err, 90)))
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .color(crate::theme::active_palette().semantic_err),
                         );
                     }
@@ -3380,7 +3548,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                                         if let Some(seq) = it.seq {
                                             ui.label(
                                                 RichText::new(format!("#{seq}"))
-                                                    .size(11.0)
+                                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                                     .monospace()
                                                     .color(tp.text_muted),
                                             );
@@ -3390,7 +3558,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                                         ui.add_space(3.0);
                                         ui.label(
                                             RichText::new(ptr)
-                                                .size(11.0)
+                                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                                 .monospace()
                                                 .color(tp.text_secondary),
                                         );
@@ -3404,7 +3572,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                     for val in ev.recent.iter().rev().take(20) {
                         ui.label(
                             RichText::new(truncate_chars(&val.to_string(), 140))
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .monospace()
                                 .color(tp.text_secondary),
                         );
@@ -3427,7 +3595,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
         });
 
         // 右列：出站记录时间轴
-        glass_section_box(&mut cols[1], tp.accent_primary, |ui| {
+        cols[1].vertical(|ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     crate::ui_kit::bold_text("出站投递通道 (Outbox)", 14.0, tp.text_primary),
@@ -3446,6 +3614,8 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                     status_beacon(ui, txt, col, ob.configured && !ob.closed, elapsed);
                 }
             });
+            ui.add_space(4.0);
+            ui.separator();
             ui.add_space(6.0);
 
             if let Some(ob) = &state.outbox {
@@ -3483,7 +3653,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                             .or(ob.mode.as_deref())
                             .unwrap_or("off")
                     ))
-                    .size(11.0)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                     .color(tp.text_secondary),
                 );
                 ui.add_space(8.0);
@@ -3510,7 +3680,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                                 if let Some(act) = rec.action.as_deref() {
                                     ui.label(
                                         RichText::new(act)
-                                            .size(11.0)
+                                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                             .monospace()
                                             .color(tp.text_primary),
                                     );
@@ -3518,7 +3688,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                                 if let Some(at) = rec.at.as_deref() {
                                     ui.label(
                                         RichText::new(at)
-                                            .size(11.0)
+                                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                             .color(tp.text_muted),
                                     );
                                 }
@@ -3529,7 +3699,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                                     RichText::new(
                                         "请求已发出但未收到网关回执（已锁定禁止自动重发，请人工核对）",
                                     )
-                                    .size(10.5)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.semantic_warn),
                                 );
                             }
@@ -3537,7 +3707,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(truncate_chars(prev, 120))
-                                        .size(11.0)
+                                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                         .color(tp.text_secondary),
                                 );
                             }
@@ -3545,7 +3715,7 @@ fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(truncate_chars(err, 120))
-                                        .size(11.0)
+                                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                         .color(crate::theme::active_palette().semantic_err),
                                 );
                             }
@@ -3681,13 +3851,13 @@ fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: 
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE.inner_margin(Margin::same(10)).show(ui, |ui| {
         ui.set_min_width((ui.available_width() - 4.0).max(120.0));
-        ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
+        ui.label(RichText::new(title).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
         ui.add_space(3.0);
         ui.label(crate::ui_kit::bold_text(value, 14.0, accent));
         ui.add_space(2.0);
         ui.label(
             RichText::new(truncate_chars(detail, 44))
-                .size(11.0)
+                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                 .monospace()
                 .color(tp.text_secondary),
         );
@@ -3721,7 +3891,7 @@ fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: 
 fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
     let tp = active_palette();
     ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(11.0).color(tp.text_secondary));
+        ui.label(RichText::new(label).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_secondary));
         ui.add_space(3.0);
         let slot = ui.painter().add(Shape::Noop);
         let inner = Frame::NONE

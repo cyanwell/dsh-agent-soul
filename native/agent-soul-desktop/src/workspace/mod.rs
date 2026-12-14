@@ -60,6 +60,20 @@ use tool_group::{
     render_tool_group_card, FlowRenderSegment, ToolGroupUiState,
 };
 
+/// Map Tide R2's six illustrated home stamps onto the existing primary workspaces.
+pub(crate) fn tide_r2_workspace_tab(
+    destination: crate::tide_r2::EntryDestination,
+) -> crate::WorkspaceTab {
+    match destination {
+        crate::tide_r2::EntryDestination::Dialogue => crate::WorkspaceTab::Chat,
+        crate::tide_r2::EntryDestination::Memory => crate::WorkspaceTab::Echo,
+        crate::tide_r2::EntryDestination::Team => crate::WorkspaceTab::Team,
+        crate::tide_r2::EntryDestination::Lingxi => crate::WorkspaceTab::Events,
+        crate::tide_r2::EntryDestination::Plugins => crate::WorkspaceTab::PluginsHub,
+        crate::tide_r2::EntryDestination::Settings => crate::WorkspaceTab::Settings,
+    }
+}
+
 /// 5 档思考强度配置（对应后端 `off / low / medium / high / max`）
 const REASONING_EFFORT_OPTIONS: [(&str, &str); 5] = [
     ("off", "关闭"),

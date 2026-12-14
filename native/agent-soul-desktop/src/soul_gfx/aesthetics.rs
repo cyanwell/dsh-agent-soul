@@ -1086,6 +1086,8 @@ pub fn paint_horizon_island_lightblade(
     primary_accent: Color32,
     secondary_accent: Color32,
     crimson_spark: Option<Color32>,
+    elapsed: f32,
+    motion_mode: crate::theme::MotionMode,
 ) {
     if island_rect.width() < 48.0 || island_rect.height() < 12.0 {
         return;
@@ -1100,6 +1102,11 @@ pub fn paint_horizon_island_lightblade(
 
     let segs = 28usize;
     let specular = Color32::from_rgb(0xF2, 0xFC, 0xFF);
+    let shimmer_center = if motion_mode == crate::theme::MotionMode::Full && elapsed.is_finite() {
+        (elapsed * 0.22).rem_euclid(1.0)
+    } else {
+        0.5
+    };
     for i in 0..segs {
         let t0 = i as f32 / segs as f32;
         let t1 = (i + 1) as f32 / segs as f32;
@@ -1130,6 +1137,16 @@ pub fn paint_horizon_island_lightblade(
             [pos2(xa, y), pos2(xb, y)],
             Stroke::new(1.45_f32, palette::with_alpha(core_col, (215.0 * env) as u8)),
         );
+        if motion_mode == crate::theme::MotionMode::Full {
+            let shimmer = (-((tm - shimmer_center) / 0.075).powi(2) * 0.5).exp() * env;
+            if shimmer > 0.02 {
+                let shimmer_col = palette::mix_color(core_col, specular, 0.78, 255);
+                painter.line_segment(
+                    [pos2(xa, y - 0.15), pos2(xb, y - 0.15)],
+                    Stroke::new(2.0_f32, palette::with_alpha(shimmer_col, (220.0 * shimmer) as u8)),
+                );
+            }
+        }
     }
 }
 
@@ -1422,6 +1439,8 @@ mod tests {
                     p3r.accent_primary,
                     p3r.accent_secondary,
                     Some(p3r.decor_seal),
+                    1.6,
+                    MotionMode::Full,
                 );
             });
         });

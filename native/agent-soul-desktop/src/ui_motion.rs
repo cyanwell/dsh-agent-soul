@@ -86,7 +86,9 @@ pub fn spring_value(
         return (target, false);
     }
     state.set_target(target);
-    let dt = ctx.input(|input| input.predicted_dt).clamp(0.0, SPRING_MAX_FRAME_DT);
+    let dt = ctx
+        .input(|input| input.predicted_dt)
+        .clamp(0.0, SPRING_MAX_FRAME_DT);
     let active = state.step(dt);
     let value = state.value;
     ctx.data_mut(|data| data.insert_temp(id, state));
@@ -928,7 +930,10 @@ mod v422_hover_spring_tests {
             let active = spring.step(1.0 / 60.0);
             assert!(spring.value + 0.001 >= last);
             last = spring.value;
-            if !active { settled = true; break; }
+            if !active {
+                settled = true;
+                break;
+            }
         }
         assert!(settled);
         assert!(!spring.step(1.0 / 60.0));

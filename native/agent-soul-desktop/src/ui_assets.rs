@@ -11,7 +11,7 @@
 //!   支持 `whale_core <-> crystal_butterfly`、`cinnabar_seal_hun <-> cinnabar_seal_mo`、`crescent_wave_moon <-> lotus_moon` 双向同义解析。
 
 use crate::config::{discover_app_root, load_embedded_app_icon_color_image, resolve_code_dir};
-use crate::theme::ThemeId;
+use crate::theme::{normalize_p3r_cast_id, ThemeId};
 use egui::epaint::{Mesh, Vertex};
 use egui::{
     pos2, Color32, ColorImage, Context, CornerRadius, Id, Painter, Pos2, Rect, Shape, Stroke,
@@ -28,8 +28,8 @@ use std::thread;
 
 /// 默认显存预算上限：384 MiB（确保 18 张壁纸热切零淘汰零卡顿，LG-005）
 pub const DEFAULT_TEXTURE_LRU_BUDGET_BYTES: usize = 384 * 1024 * 1024;
-/// P3R 全图壁纸后台解码最长边上限（肉眼 2K/4K 无损清晰，显存骤降约一半、GPU 上传快 3 倍）
-pub const P3R_FULL_WALLPAPER_MAX_EDGE_PX: u32 = 2560;
+/// P3R 全图壁纸后台解码最长边上限，保留 3200×1800 横幅的原生清晰度。
+pub const P3R_FULL_WALLPAPER_MAX_EDGE_PX: u32 = 3200;
 /// 每帧最多从后台解码通道上传至 GPU 的纹理数，杜绝单帧 GPU 上传卡顿
 pub const ASYNC_TEX_MAX_UPLOADS_PER_FRAME: usize = 2;
 /// 每个圆角的扇形分段数（4 角 × (7 + 1) = 32 圆周顶点 + 1 中心点 = 33 顶点）
@@ -1501,6 +1501,31 @@ impl TextureLruCache {
         self.load_or_get_file_with_size(ctx, &key, &path, TextureOptions::LINEAR)
     }
 
+    /// 按主题加载舞台背景；P3R 会先查找当前角色的专属底图，再回退到 Reload 通用底图。
+    pub fn load_theme_backdrop_for_cast(
+        &mut self,
+        ctx: &Context,
+        locator: &V22AssetLocator,
+        theme: ThemeId,
+        cast_id: Option<&str>,
+    ) -> Option<(TextureId, [usize; 2])> {
+        if theme != ThemeId::P3rReload {
+            return self.load_theme_backdrop(ctx, locator, theme);
+        }
+        if crate::theme::is_low_power_lite_mode() {
+            return None;
+        }
+        let cast = cast_id.and_then(normalize_p3r_cast_id).unwrap_or("reload");
+        let key = format!("v23_backdrop_p3r_cast_{cast}");
+        if let Some(handle) = self.inner.get(&key) {
+            return Some((handle.id(), handle.size()));
+        }
+        let path = locator
+            .resolve_p3r_cast_backdrop(cast_id)
+            .or_else(|| locator.resolve_theme_backdrop(theme))?;
+        self.load_or_get_file_with_size(ctx, &key, &path, TextureOptions::LINEAR)
+    }
+
     /// 按主题加载新目录规范高定动态立绘主图 (`stage-mascot.png`)。
     pub fn load_theme_stage_mascot(
         &mut self,
@@ -1637,9 +1662,9 @@ impl TextureLruCache {
         }
     }
 
-    /// 全异步后台解码加载 P3R 4K 壁纸并返回完整可视化元数据（含自动采样的边缘纯色 `edge_bg_color` 与实际竖图标记）：
+    /// 全异步后台解码加载 P3R 高清壁纸并返回完整可视化元数据（含自动采样的边缘纯色 `edge_bg_color` 与实际竖图标记）：
     /// - 命中缓存 → O(1) 立即返回；
-    /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 2560px，负空间竖图同步执行 3.2%/2.0% 平滑羽化与边缘中位采样）；
+    /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 3200px，负空间竖图同步执行 3.2%/2.0% 平滑羽化与边缘中位采样）；
     /// - 解码期间自动返回上一张已就绪壁纸及其自身对应的 `edge_bg_color / is_portrait` 无缝托底，杜绝黑闪与横竖错配！
     pub fn load_p3r_wallpaper_full_with_meta(
         &mut self,
@@ -1700,7 +1725,7 @@ impl TextureLruCache {
         None
     }
 
-    /// 全异步后台解码加载 P3R 4K 壁纸进 LRU 纹理缓存（向后兼容接口，委托至 `load_p3r_wallpaper_full_with_meta`）。
+    /// 全异步后台解码加载 P3R 高清壁纸进 LRU 纹理缓存（向后兼容接口，委托至 `load_p3r_wallpaper_full_with_meta`）。
     pub fn load_p3r_wallpaper_full(
         &mut self,
         ctx: &Context,
@@ -2066,6 +2091,31 @@ impl V22AssetLocator {
             }
         }
         None
+    }
+
+    /// P3R 本地双画风包缺失时，按角色主题底图回退，再使用 Reload 通用底图。
+    pub fn resolve_p3r_cast_backdrop(&self, cast_id: Option<&str>) -> Option<PathBuf> {
+        if let Some(cast) = cast_id.and_then(normalize_p3r_cast_id) {
+            let cast_rel = format!("themes/p3r-{cast}/backdrop.webp");
+            if let Some(path) = self.resolve_web(&cast_rel) {
+                return Some(path);
+            }
+        }
+        self.resolve_web("themes/p3r-reload/backdrop.webp")
+    }
+
+    /// 解析主题背景并支持 P3R 按当前角色优先回退。
+    pub fn resolve_theme_backdrop_for_cast(
+        &self,
+        theme: ThemeId,
+        cast_id: Option<&str>,
+    ) -> Option<PathBuf> {
+        if theme == ThemeId::P3rReload {
+            self.resolve_p3r_cast_backdrop(cast_id)
+                .or_else(|| self.resolve_theme_backdrop(theme))
+        } else {
+            self.resolve_theme_backdrop(theme)
+        }
     }
 
     /// 定位新目录规范主题舞台主立绘 (`portraits/<slug>.png`、`themes/<slug>/stage-mascot.{png,webp}` 或 `src/web/avatars/<slug>/base.png`)，返回 `(路径, 是否私享)`。
@@ -2466,16 +2516,16 @@ fn scan_soul_root_skin_override(soul_root: &Path) -> Option<DiscoveredSkinOverri
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// v2.6 P3R 九角色 18 张 4K 壁纸智能发现器 (P3rWallpaperCatalog)
+// v2.6 P3R 九角色 18 张高清双画风壁纸智能发现器 (P3rWallpaperCatalog)
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// P3R 4K 壁纸双画风枚举。
+/// P3R 高清壁纸双画风枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum P3rWallpaperStyle {
-    /// 负空间立绘 (2160x3240，slug 后缀 `_s1`)
+    /// 负空间立绘 (1600×2400，slug 后缀 `_s1`)
     Portrait,
-    /// 16:9 总攻击 4K 壁纸 (3840x2160，slug 后缀 `_s2`)
+    /// 16:9 总攻击壁纸 (3200×1800，slug 后缀 `_s2`)
     AllOut,
 }
 
@@ -2493,7 +2543,7 @@ impl P3rWallpaperStyle {
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::Portrait => "负空间立绘",
-            Self::AllOut => "16:9 总攻击 4K",
+            Self::AllOut => "16:9 总攻击 · 3200×1800",
         }
     }
 }
@@ -2584,7 +2634,7 @@ pub const P3R_CHARACTER_SPECS: [P3rCharacterSpec; 9] = [
     },
 ];
 
-/// 单张已发现的 P3R 4K 壁纸条目（仅保存轻量路径元数据，按需延迟加载纹理）。
+/// 单张已发现的 P3R 高清壁纸条目（仅保存轻量路径元数据，按需延迟加载纹理）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct P3rWallpaperEntry {
     /// 规范 slug（如 `"deepseek_s2"`、`"gemini_s1"`），可直接写入 `ThemeOverrides::p3r_wallpaper_slug`。
@@ -2599,7 +2649,7 @@ pub struct P3rWallpaperEntry {
     pub file_size_bytes: u64,
 }
 
-/// P3R 九角色 18 张 4K 壁纸动态扫描目录（零启动解码、零用户名硬编码）。
+/// P3R 九角色 18 张高清壁纸动态扫描目录（零启动解码、零用户名硬编码）。
 #[derive(Debug, Clone, Default)]
 pub struct P3rWallpaperCatalog {
     root_dir: Option<PathBuf>,
@@ -2905,6 +2955,34 @@ mod tests {
             None,
         );
         assert!(loc.resolve_v22("missing_hero.webp").is_none());
+    }
+
+    #[test]
+    fn p3r_backdrop_fallback_prefers_cast_then_reload() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(91);
+        let root = std::env::temp_dir().join(format!("agentsoul_p3r_backdrop_test_{nonce}"));
+        let web = root.join("src").join("web");
+        let cast_backdrop = web.join("themes").join("p3r-gpt").join("backdrop.webp");
+        let reload_backdrop = web.join("themes").join("p3r-reload").join("backdrop.webp");
+        fs::create_dir_all(cast_backdrop.parent().unwrap()).unwrap();
+        fs::create_dir_all(reload_backdrop.parent().unwrap()).unwrap();
+        fs::write(&cast_backdrop, b"cast").unwrap();
+        fs::write(&reload_backdrop, b"reload").unwrap();
+
+        let locator = V22AssetLocator::discover_with_options(Some(&root), None, None);
+        assert_eq!(
+            locator.resolve_theme_backdrop_for_cast(ThemeId::P3rReload, Some("chatgpt")),
+            Some(cast_backdrop.clone())
+        );
+        fs::remove_file(&cast_backdrop).unwrap();
+        assert_eq!(
+            locator.resolve_theme_backdrop_for_cast(ThemeId::P3rReload, Some("chatgpt")),
+            Some(reload_backdrop)
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3242,9 +3320,40 @@ mod tests {
     }
 
     #[test]
+    fn p3r_wallpaper_catalog_discovers_shipped_style_folders() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(93);
+        let root = std::env::temp_dir().join(format!("agentsoul_p3r_styles_test_{nonce}"));
+        let casts = [
+            "claude", "deepseek", "gemini", "glm", "gpt", "grok", "kimi", "minimax", "qwen",
+        ];
+        for (style_dir, suffix) in [("style1", "s1"), ("style2", "s2")] {
+            let dir = root.join(style_dir);
+            fs::create_dir_all(&dir).unwrap();
+            for cast in casts {
+                fs::write(dir.join(format!("{cast}_{suffix}.jpg")), b"stub").unwrap();
+            }
+        }
+
+        let catalog = P3rWallpaperCatalog::discover_in_dirs(&[root.clone()]);
+        assert_eq!(catalog.len(), 18);
+        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::Portrait).len(), 9);
+        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::AllOut).len(), 9);
+        for cast in casts {
+            let spec_id = if cast == "gpt" { "chatgpt" } else { cast };
+            assert!(catalog.find_by_slug(&format!("{spec_id}_s1")).is_some());
+            assert!(catalog.find_by_slug(&format!("{spec_id}_s2")).is_some());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn p3r_portrait_wallpaper_uv_is_top_anchored_and_contain_never_crops_head() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
-        let portrait_sz = [2160usize, 3240usize];
+        let portrait_sz = [1600usize, 2400usize];
         let uv_portrait =
             compute_p3r_wallpaper_cover_uv(screen, portrait_sz, P3rWallpaperStyle::Portrait);
         assert!(
@@ -3259,12 +3368,12 @@ mod tests {
         assert!(uv_auto.min.y.abs() < 1e-6);
 
         // 16:9 总攻击横图在 16:9 屏幕下完整铺满
-        let allout_sz = [3840usize, 2160usize];
+        let allout_sz = [3200usize, 1800usize];
         let uv_allout =
             compute_p3r_wallpaper_cover_uv(screen, allout_sz, P3rWallpaperStyle::AllOut);
         assert!((uv_allout.min.y).abs() < 1e-5 && (uv_allout.max.y - 1.0).abs() < 1e-5);
 
-        // 画廊卡片 contain 模式：380x156 扁卡容纳 2160x3240 竖图，应完整居中零裁切
+        // 画廊卡片 contain 模式：380x156 扁卡容纳 1600x2400 竖图，应完整居中零裁切
         let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(380.0, 156.0));
         let fit = compute_contain_rect(card, portrait_sz);
         assert!((fit.height() - 156.0).abs() < 0.5);

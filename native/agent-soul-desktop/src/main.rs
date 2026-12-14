@@ -29,6 +29,7 @@ mod stage;
 mod theme;
 mod theme_center;
 pub mod theme_runtime_v11;
+mod tide_r2;
 mod ui_assets;
 mod ui_kit;
 mod ui_motion;
@@ -115,7 +116,9 @@ use ui_kit::{
     paint_themed_control_surface, status_beacon, status_beacon_button, toggle_pill_switch,
     ControlRole, IconKind,
 };
-use ui_recovery::{reconnect_toast_text, CoreLinkState, CoreRecoveryTracker, HealthProbeOutcome, HealthTransition};
+use ui_recovery::{
+    reconnect_toast_text, CoreLinkState, CoreRecoveryTracker, HealthProbeOutcome, HealthTransition,
+};
 
 fn toggle_f8_theme(current: ThemeId, restore: Option<ThemeId>) -> (ThemeId, Option<ThemeId>) {
     match restore {
@@ -1140,7 +1143,7 @@ struct AgentSoulApp {
     // v2.5 无痛检测更新状态（启动仅提醒一次 + 底栏胶囊 + 双模式应用）
     update_ui: UpdateUiState,
 
-    // v2.6.0 GitHub 反馈提 Issue / P3R 4K 壁纸目录 / WorkerW 壁纸挂载 / P3R 斜切转场 / 情绪流光轮询 / 双端主题热同步
+    // v2.6.0 GitHub 反馈提 Issue / P3R 高清壁纸目录 / WorkerW 壁纸挂载 / P3R 斜切转场 / 情绪流光轮询 / 双端主题热同步
     github_feedback: GithubFeedbackState,
     p3r_wallpapers: P3rWallpaperCatalog,
     wallpaper_mount: Option<WallpaperMountState>,
@@ -1175,6 +1178,7 @@ struct AgentSoulApp {
     events: EventsPanelState,
     settings: SettingsPanelState,
     theme_center: ThemeCenterState,
+    tide_r2: tide_r2::TideR2State,
     toast: Option<Toast>,
     powertools: powertools::PowertoolsUi,
 }
@@ -1528,6 +1532,7 @@ impl AgentSoulApp {
             events: EventsPanelState::default(),
             settings: SettingsPanelState::default(),
             theme_center,
+            tide_r2: tide_r2::TideR2State::default(),
             github_feedback: GithubFeedbackState::default(),
             p3r_wallpapers,
             wallpaper_mount: None,
@@ -1845,7 +1850,12 @@ impl AgentSoulApp {
 
         match rel {
             CoreVersionRelation::CoreOlder(core_ver) => {
-                let bg = palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, if tp.is_light { 246 } else { 236 });
+                let bg = palette::mix_color(
+                    tp.surface_2,
+                    tp.semantic_warn,
+                    0.14,
+                    if tp.is_light { 246 } else { 236 },
+                );
                 let border = palette::with_alpha(tp.semantic_warn, 175);
                 egui::Area::new(egui::Id::new("core_version_mismatch_banner"))
                     .order(egui::Order::Foreground)
@@ -1902,7 +1912,12 @@ impl AgentSoulApp {
                     });
             }
             CoreVersionRelation::CoreNewer(core_ver) => {
-                let bg = palette::mix_color(tp.surface_2, tp.semantic_info, 0.14, if tp.is_light { 246 } else { 236 });
+                let bg = palette::mix_color(
+                    tp.surface_2,
+                    tp.semantic_info,
+                    0.14,
+                    if tp.is_light { 246 } else { 236 },
+                );
                 let border = palette::with_alpha(tp.semantic_info, 175);
                 egui::Area::new(egui::Id::new("core_version_mismatch_banner"))
                     .order(egui::Order::Foreground)
@@ -2087,6 +2102,14 @@ impl AgentSoulApp {
         target: ThemeId,
         overrides: &ThemeOverrides,
     ) {
+        if target == ThemeId::TideLetterR2
+            && !(self.tab == WorkspaceTab::Settings
+                && self.settings.sub_tab == SettingsSubTab::ThemeCenter)
+        {
+            self.tide_r2.set_view(tide_r2::TideR2View::Home);
+        } else {
+            self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
+        }
         let clean = overrides.clone().sanitized();
         let was_custom = theme::active_custom_theme_id().is_some()
             || self.theme_runtime_v11.active().key.is_custom()
@@ -2286,7 +2309,7 @@ impl AgentSoulApp {
     }
 
     /// 左侧 01-09 换魂色环或「攻/立」速切一键换魂：
-    /// 同步切换 P3R 角色色板 + 对应画风 4K 壁纸 + 320ms 棱镜虹光斜扫 + 原子落盘！
+    /// 同步切换 P3R 角色色板 + 对应画风高清壁纸 + 320ms 棱镜虹光斜扫 + 原子落盘！
     fn switch_p3r_soul_cast(
         &mut self,
         ctx: &egui::Context,
@@ -2350,7 +2373,7 @@ impl AgentSoulApp {
         self.switch_p3r_soul_cast(ctx, &cast_id, Some(next_style));
     }
 
-    /// 根据 P3R 角色 ID 自动在本地 4K 目录中匹配对应壁纸条目（兼容 `"gpt"` <-> `"chatgpt"`，优先当前画风）。
+    /// 根据 P3R 角色 ID 自动在本地壁纸目录中匹配对应壁纸条目（兼容 `"gpt"` <-> `"chatgpt"`，优先当前画风）。
     fn find_p3r_wallpaper_for_cast(&self, cast_id: &str) -> Option<&ui_assets::P3rWallpaperEntry> {
         let matches_char = |e: &ui_assets::P3rWallpaperEntry| -> bool {
             e.character_id.eq_ignore_ascii_case(cast_id)
@@ -2371,7 +2394,7 @@ impl AgentSoulApp {
     }
 
     /// 识别形如 `"p3r-<char>"`（例如 `"p3r-claude"`、`"p3r-gpt"`）的远端/社区主题 ID，
-    /// 直接切换原生桌面端至 `ThemeId::P3rReload` + 对应角色完整色板 + 匹配 4K 壁纸 + 对角线斜切转场。
+    /// 直接切换原生桌面端至 `ThemeId::P3rReload` + 对应角色完整色板 + 匹配高清壁纸 + 对角线斜切转场。
     fn try_apply_p3r_cast_theme_by_id(&mut self, ctx: &egui::Context, theme_id: &str) -> bool {
         let trimmed = theme_id.trim().to_ascii_lowercase();
         let has_p3r_prefix = trimmed.starts_with("p3r-") || trimmed.starts_with("p3r_");
@@ -2419,6 +2442,9 @@ impl AgentSoulApp {
     fn handle_theme_center_action(&mut self, ctx: &egui::Context, action: ThemeCenterAction) {
         match action {
             ThemeCenterAction::Preview { theme, overrides } => {
+                if theme == ThemeId::TideLetterR2 {
+                    self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
+                }
                 // Wave 9 P1-19：首次进入预览时保存显式覆盖快照，撤销时完整还原，杜绝未保存编辑污染下次切换
                 if self.preview_explicit_overrides_snapshot.is_none() {
                     self.preview_explicit_overrides_snapshot =
@@ -2484,6 +2510,7 @@ impl AgentSoulApp {
                     }) {
                         let _ = self.apply_remote_theme_snapshot_dto(ctx, &dto, None, true);
                         if custom_id.eq_ignore_ascii_case("tide-r2") {
+                            self.tide_r2.set_view(tide_r2::TideR2View::Home);
                             self.show_toast("已应用并保存本地 Tide R2 主题".to_string(), true);
                             return;
                         }
@@ -2511,6 +2538,9 @@ impl AgentSoulApp {
                 }
                 self.committed_custom_snapshot = None;
                 self.apply_theme_live(ctx, theme, &clean);
+                if theme == ThemeId::TideLetterR2 {
+                    self.tide_r2.set_view(tide_r2::TideR2View::Home);
+                }
                 let _ = save_desktop_theme_key_pref(
                     &self.prefs_dir,
                     &theme_runtime_v11::ThemeKey::Builtin(theme),
@@ -2540,6 +2570,9 @@ impl AgentSoulApp {
                 self.show_toast(format!("已应用并保存 {toast_name}"), true);
             }
             ThemeCenterAction::RevertPreview { theme, overrides } => {
+                if theme == ThemeId::TideLetterR2 {
+                    self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
+                }
                 // Wave 9 P1-19：撤销预览时无条件还原进入预览前的显式覆盖快照，防止已撤销编辑污染下次主题切换
                 if let Some(prev_explicit) = self.preview_explicit_overrides_snapshot.take() {
                     self.explicit_theme_overrides = prev_explicit;
@@ -2579,6 +2612,7 @@ impl AgentSoulApp {
                     self.exit_lite_mode_for_explicit_theme();
                     let dto = tide_r2_local_snapshot();
                     if self.apply_remote_theme_snapshot_dto(ctx, &dto, None, true) {
+                        self.tide_r2.set_view(tide_r2::TideR2View::Home);
                         self.show_toast("已应用本地 Tide R2 · 潮汐来信主题".to_string(), true);
                     } else {
                         self.show_toast("Tide R2 主题初始化失败，已保留原主题".to_string(), false);
@@ -3009,6 +3043,11 @@ impl AgentSoulApp {
             self.avatar_custom_active = false;
         }
         self.begin_theme_crossfade(ctx, target, &overrides);
+        self.tide_r2.set_view(if target == ThemeId::TideLetterR2 {
+            tide_r2::TideR2View::Home
+        } else {
+            tide_r2::TideR2View::Workspace
+        });
         if sync_avatar {
             self.live2d_state.sync_theme(target);
             self.live2d_bank.sync_theme(ctx, target);
@@ -3983,6 +4022,9 @@ impl AgentSoulApp {
     }
 
     fn switch_to_tab(&mut self, raw_tab: WorkspaceTab) {
+        if active_theme() == ThemeId::TideLetterR2 {
+            self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
+        }
         // 旧扩展变体（Vital / Cognitive / DejaVu / Committee）无损路由到新 7 主域与对应子页
         let tab = match raw_tab {
             WorkspaceTab::Vital => {
@@ -4652,7 +4694,11 @@ impl AgentSoulApp {
                         }
                         self.health = Some(h);
                         let transition = self.recovery.on_health_probe(
-                            if healthy { HealthProbeOutcome::Healthy } else { HealthProbeOutcome::Disconnected },
+                            if healthy {
+                                HealthProbeOutcome::Healthy
+                            } else {
+                                HealthProbeOutcome::Disconnected
+                            },
                             self.chat.streaming,
                             self.panels.search_busy || self.panels.echo_v3.loading,
                         );
@@ -5363,8 +5409,7 @@ impl AgentSoulApp {
                             if bundle.errors.is_empty() {
                                 self.panels.echo_v3.v4_gov_error = None;
                             } else {
-                                self.panels.echo_v3.v4_gov_error =
-                                    Some(bundle.errors.join(" · "));
+                                self.panels.echo_v3.v4_gov_error = Some(bundle.errors.join(" · "));
                             }
                             self.panels.echo_v3.v4_governance = Some(bundle);
                         }
@@ -5417,29 +5462,30 @@ impl AgentSoulApp {
                     | ApiExtEvent::TurnStreamSession { event: te, .. }
                     if !matches!(te, TurnStreamEvent::Error { .. })
             );
-            let ext_api_success = stream_event_ok || matches!(
-                &ev,
-                ApiExtEvent::SetupStatus(Ok(_))
-                    | ApiExtEvent::Avatars(Ok(_))
-                    | ApiExtEvent::AvatarSelected(Ok(_))
-                    | ApiExtEvent::Sessions(Ok(_))
-                    | ApiExtEvent::SessionsArchived(Ok(_))
-                    | ApiExtEvent::SessionCreated(Ok(_))
-                    | ApiExtEvent::HarnessEngine { result: Ok(_), .. }
-                    | ApiExtEvent::GraphTopology(Ok(_))
-                    | ApiExtEvent::GraphEnrich(Ok(_))
-                    | ApiExtEvent::HmmCandidates(Ok(_))
-                    | ApiExtEvent::StorageHealth(Ok(_))
-                    | ApiExtEvent::DejaVuStatus(Ok(_))
-                    | ApiExtEvent::DejaVuCards(Ok(_))
-                    | ApiExtEvent::DejaVuRecall(Ok(_))
-                    | ApiExtEvent::CommitteeOverview(Ok(_))
-                    | ApiExtEvent::SwarmOverview(Ok(_))
-                    | ApiExtEvent::CognitiveOverview(Ok(_))
-                    | ApiExtEvent::CognitiveQuery(Ok(_))
-                    | ApiExtEvent::ThemesCatalog(Ok(_))
-                    | ApiExtEvent::ThemeSynced(Ok(_))
-            );
+            let ext_api_success = stream_event_ok
+                || matches!(
+                    &ev,
+                    ApiExtEvent::SetupStatus(Ok(_))
+                        | ApiExtEvent::Avatars(Ok(_))
+                        | ApiExtEvent::AvatarSelected(Ok(_))
+                        | ApiExtEvent::Sessions(Ok(_))
+                        | ApiExtEvent::SessionsArchived(Ok(_))
+                        | ApiExtEvent::SessionCreated(Ok(_))
+                        | ApiExtEvent::HarnessEngine { result: Ok(_), .. }
+                        | ApiExtEvent::GraphTopology(Ok(_))
+                        | ApiExtEvent::GraphEnrich(Ok(_))
+                        | ApiExtEvent::HmmCandidates(Ok(_))
+                        | ApiExtEvent::StorageHealth(Ok(_))
+                        | ApiExtEvent::DejaVuStatus(Ok(_))
+                        | ApiExtEvent::DejaVuCards(Ok(_))
+                        | ApiExtEvent::DejaVuRecall(Ok(_))
+                        | ApiExtEvent::CommitteeOverview(Ok(_))
+                        | ApiExtEvent::SwarmOverview(Ok(_))
+                        | ApiExtEvent::CognitiveOverview(Ok(_))
+                        | ApiExtEvent::CognitiveQuery(Ok(_))
+                        | ApiExtEvent::ThemesCatalog(Ok(_))
+                        | ApiExtEvent::ThemeSynced(Ok(_))
+                );
             if ext_api_success {
                 let transition = self.recovery.on_any_api_success();
                 self.online = self.recovery.is_online();
@@ -6565,13 +6611,18 @@ impl AgentSoulApp {
                 let src = vis
                     .map(|v| (v.tex_id, v.size))
                     .or_else(|| {
+                        self.v22_tex_cache
+                            .load_theme_backdrop_for_cast(
+                                ctx,
+                                &self.v22_assets,
+                                cur_theme,
+                                top_overrides.p3r_cast_id.as_deref(),
+                            )
+                    })
+                    .or_else(|| {
                         self.live2d_bank
                             .backdrop_for_theme(cur_theme)
                             .map(|h| (h.id(), h.size()))
-                    })
-                    .or_else(|| {
-                        self.v22_tex_cache
-                            .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
                     });
                 (src, vis)
             } else {
@@ -6935,6 +6986,9 @@ impl AgentSoulApp {
                             island_style.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
                             island_style.refraction_strength = tp.glass_refraction.min(0.06);
                             island_style.shadow_blur = 14.0;
+                            if is_horizon || is_p3r {
+                                island_style.border_width = 0.0;
+                            }
                             soul_gfx::paint_sdf_surface_into_slot(
                                 ui.painter(),
                                 island_slot,
@@ -6942,13 +6996,19 @@ impl AgentSoulApp {
                                 &island_style,
                             );
                             // HORIZON 无框光刃灵动岛：胶囊底部绘制冰电青 / 角色主色微光刃高光线
+                            let blade_motion = theme::active_motion_mode();
                             liquid_glass::paint_horizon_island_lightblade(
                                 ui.painter(),
                                 island_rect,
                                 tp.accent_primary,
                                 tp.accent_secondary,
                                 if is_p3r { Some(tp.decor_seal) } else { None },
+                                self.elapsed,
+                                blade_motion,
                             );
+                            if blade_motion == theme::MotionMode::Full && island_hover.is_some() {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                            }
 
                             if let Some(target) = active_tab_rect {
                                 let nav_x = self.spring_pool.animate(
@@ -7170,7 +7230,7 @@ impl AgentSoulApp {
                                 self.elapsed,
                             )
                             .on_hover_text(if theater_centered_on {
-                                "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）
+                                "当前：居中平衡液璃剧场（最大 1180px，两侧透视壁纸）
 点击切换为「铺满全宽」"
                             } else {
                                 "当前：铺满全宽工作区
@@ -7848,7 +7908,7 @@ impl AgentSoulApp {
                                     self.elapsed,
                                 )
                                 .on_hover_text(if theater_centered_on {
-                                    "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）
+                                    "当前：居中平衡液璃剧场（最大 1180px，两侧透视壁纸）
 点击切换为「铺满全宽」"
                                 } else {
                                     "当前：铺满全宽工作区
@@ -7957,7 +8017,7 @@ impl AgentSoulApp {
         let tp = active_palette();
         let (active_cast, active_style) = self.current_p3r_cast_and_style();
         let screen = ctx.screen_rect();
-        let dock_h = 318.0_f32;
+        let dock_h = 420.0_f32;
         let dock_y = ((screen.height() - dock_h) * 0.52)
             .clamp(62.0, (screen.height() - dock_h - 36.0).max(62.0));
 
@@ -7974,7 +8034,7 @@ impl AgentSoulApp {
                     .inner_margin(Margin::symmetric(5, 8))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
 
                             // 01–09 旗舰大模型紧凑垂直色环
                             for spec in &ui_assets::P3R_CHARACTER_SPECS {
@@ -7987,7 +8047,7 @@ impl AgentSoulApp {
                                     spec.accent_rgb[2],
                                 );
                                 let (r, resp) =
-                                    ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+                                    ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
                                 if resp.hovered() {
                                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                                 }
@@ -8056,7 +8116,7 @@ impl AgentSoulApp {
                                 tp.accent_highlight
                             };
                             let (sr, sresp) =
-                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                                ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
                             if sresp.hovered() {
                                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                             }
@@ -8065,7 +8125,7 @@ impl AgentSoulApp {
                                 CornerRadius::same(7),
                                 palette::with_alpha(
                                     style_col,
-                                    if sresp.hovered() { 62 } else { 36 },
+                                    if sresp.hovered() { 48 } else { 24 },
                                 ),
                             );
                             ui.painter().rect_stroke(
@@ -8075,7 +8135,7 @@ impl AgentSoulApp {
                                     1.1_f32,
                                     palette::with_alpha(
                                         style_col,
-                                        if sresp.hovered() { 235 } else { 175 },
+                                        if sresp.hovered() { 155 } else { 98 },
                                     ),
                                 ),
                                 StrokeKind::Inside,
@@ -8084,7 +8144,7 @@ impl AgentSoulApp {
                                 sr.center(),
                                 Align2::CENTER_CENTER,
                                 style_char,
-                                FontId::proportional(11.5),
+                                FontId::proportional(13.0),
                                 tp.text_primary,
                             );
                             let style_tip = if is_allout {
@@ -8100,7 +8160,7 @@ impl AgentSoulApp {
 
                             // ✦ 一键纯赏壁纸按钮
                             let (pr, presp) =
-                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                                ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
                             if presp.hovered() {
                                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                             }
@@ -8112,18 +8172,14 @@ impl AgentSoulApp {
                                     palette::with_alpha(star_col, 48),
                                 );
                             }
-                            ui.painter().rect_stroke(
-                                pr,
-                                CornerRadius::same(7),
-                                Stroke::new(
-                                    1.0_f32,
-                                    palette::with_alpha(
-                                        star_col,
-                                        if presp.hovered() { 220 } else { 125 },
-                                    ),
-                                ),
-                                StrokeKind::Inside,
-                            );
+                            if presp.hovered() {
+                                ui.painter().rect_stroke(
+                                    pr,
+                                    CornerRadius::same(9),
+                                    Stroke::new(1.0_f32, palette::with_alpha(star_col, 145)),
+                                    StrokeKind::Inside,
+                                );
+                            }
                             paint_four_star_vec(
                                 ui.painter(),
                                 pr.center(),
@@ -8136,7 +8192,7 @@ impl AgentSoulApp {
                             );
                             if presp
                                 .on_hover_text(
-                                    "一键纯赏 4K 壁纸（隐藏前景面板，按 Esc 或点击右下角恢复）",
+                                    "一键纯赏高清壁纸（隐藏前景面板，按 Esc 或点击右下角恢复）",
                                 )
                                 .clicked()
                             {
@@ -11374,6 +11430,9 @@ impl eframe::App for AgentSoulApp {
             let (target, restore) = toggle_f8_theme(active_theme(), self.f8_restore_theme);
             self.f8_restore_theme = restore;
             self.apply_theme_live(ctx, target, &active_theme_overrides());
+            if target == ThemeId::TideLetterR2 {
+                self.tide_r2.set_view(tide_r2::TideR2View::Home);
+            }
             self.show_toast(format!("主题：{}", target.display_name()), true);
         }
         if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
@@ -11810,7 +11869,33 @@ impl eframe::App for AgentSoulApp {
 
         // ── 主工作区 ────────────────────────────────────────────────────────
         let tp = active_palette();
+        if self.tab != WorkspaceTab::Settings
+            || self.settings.sub_tab != SettingsSubTab::ThemeCenter
+        {
+            self.tide_r2.assets.release_preview();
+        }
+        let tide_core_status = match self.recovery.link_state() {
+            CoreLinkState::Online => tide_r2::CoreStatus {
+                label: self
+                    .last_latency_ms
+                    .map(|ms| format!("在线 · {ms}ms"))
+                    .unwrap_or_else(|| "Core 在线".to_string()),
+                color: tp.semantic_ok,
+            },
+            CoreLinkState::BusyHighLatency => tide_r2::CoreStatus {
+                label: "Core 繁忙 · 高延迟".to_string(),
+                color: tp.semantic_warn,
+            },
+            CoreLinkState::Offline => tide_r2::CoreStatus {
+                label: "Core 离线".to_string(),
+                color: tp.semantic_err,
+            },
+        };
         let inner_margin = if wallpaper_zen {
+            Margin::same(0)
+        } else if active_theme() == ThemeId::TideLetterR2
+            && self.tide_r2.view != tide_r2::TideR2View::Workspace
+        {
             Margin::same(0)
         } else {
             match self.tab {
@@ -11835,6 +11920,7 @@ impl eframe::App for AgentSoulApp {
         let mut pending_theme_center_action: Option<ThemeCenterAction> = None;
         let mut pending_always_on_action: Option<AlwaysOnIntentAction> = None;
         let mut pending_exit_lite_mode = false;
+        let mut tide_entry_open: Option<tide_r2::EntryDestination> = None;
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(tp.bg_void).inner_margin(inner_margin))
@@ -11849,6 +11935,31 @@ impl eframe::App for AgentSoulApp {
                 if self.pending_gl_blur_purge {
                     self.pending_gl_blur_purge = false;
                     soul_gfx::purge_gl_blur_caches_on_next_frame(ui.painter(), ui.max_rect());
+                }
+                if active_theme() == ThemeId::TideLetterR2 {
+                    if let Some(next_view) = tide_r2::render_navigation(
+                        ui,
+                        self.tide_r2.view,
+                        &tide_core_status,
+                    ) {
+                        self.tide_r2.set_view(next_view);
+                        return;
+                    }
+                    match self.tide_r2.view {
+                        tide_r2::TideR2View::Home => {
+                            tide_entry_open = tide_r2::render_home(
+                                ui,
+                                &mut self.tide_r2.assets,
+                                &tide_core_status,
+                            );
+                            return;
+                        }
+                        tide_r2::TideR2View::CharacterArchive => {
+                            tide_r2::render_character_archive(ui, &mut self.tide_r2.assets);
+                            return;
+                        }
+                        tide_r2::TideR2View::Workspace => {}
+                    }
                 }
                 let panel_full_rect = ui.max_rect().expand2(vec2(
                     inner_margin.left as f32,
@@ -11889,13 +12000,18 @@ impl eframe::App for AgentSoulApp {
                     let src = p3r_vis
                         .map(|v| (v.tex_id, v.size))
                         .or_else(|| {
+                            self.v22_tex_cache
+                                .load_theme_backdrop_for_cast(
+                                    ctx,
+                                    &self.v22_assets,
+                                    cur_theme,
+                                    overrides.p3r_cast_id.as_deref(),
+                                )
+                        })
+                        .or_else(|| {
                             self.live2d_bank
                                 .backdrop_for_theme(cur_theme)
                                 .map(|h| (h.id(), h.size()))
-                        })
-                        .or_else(|| {
-                            self.v22_tex_cache
-                                .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
                         });
                     (src, p3r_vis)
                 } else {
@@ -11952,7 +12068,7 @@ impl eframe::App for AgentSoulApp {
                     );
                 }
 
-                // 纯壁纸禅意视图：挂载至桌面壁纸层时全屏纯净渲染当前主题动态视界 / P3R 4K 壁纸 / 主题 2K 舞台光影，零面板遮挡
+                // 纯壁纸禅意视图：挂载至桌面壁纸层时全屏纯净渲染当前主题动态视界 / P3R 高清壁纸 / 主题 2K 舞台光影，零面板遮挡
                 if wallpaper_zen {
                     let wp_painter = ui.painter().with_clip_rect(panel_full_rect);
                     match cur_theme {
@@ -12387,8 +12503,11 @@ impl eframe::App for AgentSoulApp {
                         && self.stage_sub_tab == StageSubTab::Live2D)
                     && base_content_rect.width() > 640.0
                 {
-                    // LG-003：为左侧 01-09 换魂色环竖岛留出 >= 64px 安全净空，杜绝与对话/设置左栏重叠
+                    // LG-003：左侧竖岛预留 68px；居中剧场使用对称安全区，保持视口中心不偏移。
                     base_content_rect.min.x += 68.0;
+                    if use_theater_centered {
+                        base_content_rect.max.x -= 68.0;
+                    }
                 }
                 let theater_rect =
                     compute_theater_content_rect(base_content_rect, use_theater_centered);
@@ -12402,13 +12521,21 @@ impl eframe::App for AgentSoulApp {
                         Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 56)),
                         StrokeKind::Outside,
                     );
+                    let blade_motion = theme::active_motion_mode();
                     liquid_glass::paint_horizon_island_lightblade(
                         ui.painter(),
                         frame_rect,
                         tp.accent_primary,
                         tp.accent_secondary,
                         None,
+                        self.elapsed,
+                        blade_motion,
                     );
+                    if blade_motion == theme::MotionMode::Full
+                        && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| frame_rect.contains(p)))
+                    {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                    }
                 }
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
@@ -12811,12 +12938,17 @@ impl eframe::App for AgentSoulApp {
                                 tex_cache: &mut self.v22_tex_cache,
                                 live2d_bank: &self.live2d_bank,
                                 p3r_catalog: Some(&self.p3r_wallpapers),
+                                tide_r2_assets: &mut self.tide_r2.assets,
                             }),
                             self.elapsed,
                         );
                     }
                 }
             });
+
+        if let Some(destination) = tide_entry_open {
+            self.switch_to_tab(crate::workspace::tide_r2_workspace_tab(destination));
+        }
 
         // ── 提案 A：灵境 ↔ 对话右翼 Live2D 共享坐标镜头推移置顶层（Order::Middle, interactable(false)） ──
         if self.hero_morph.active {
@@ -16190,7 +16322,7 @@ fn classify_core_version_relation(core_raw: &str, app_raw: &str) -> Option<CoreV
     }
 }
 
-/// 计算全站对称悬空液璃剧场内容矩形（居中平衡最大宽度 1120px，全宽原样返回）。
+/// 计算全站对称悬空液璃剧场内容矩形（居中平衡最大宽度 1180px，全宽原样返回）。
 fn compute_theater_content_rect(avail: Rect, centered: bool) -> Rect {
     const THEATER_MAX_WIDTH: f32 = 1180.0;
     if !centered || avail.width() <= THEATER_MAX_WIDTH + 24.0 {
@@ -17264,7 +17396,10 @@ mod v422_motion_entry_tests {
             let moving = spring.step(1.0 / 60.0);
             assert!(spring.value <= previous + 0.001);
             previous = spring.value;
-            if !moving { settled = true; break; }
+            if !moving {
+                settled = true;
+                break;
+            }
         }
         assert!(settled);
         assert!(!spring.step(1.0 / 60.0));

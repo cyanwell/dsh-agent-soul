@@ -958,10 +958,10 @@ pub fn render_composer(
                 | ThemeId::HorizonPorcelain
                 | ThemeId::SpatialAstralStudy
         );
-        let eff_strength = if is_p3r_or_horizon {
-            (0.24 + 0.76 * focus_t).clamp(0.0, 1.0)
+        let eff_strength = if is_p3r_or_horizon && !active_beam {
+            0.0
         } else {
-            focus_t
+            focus_t.clamp(0.0, 1.0)
         };
         if eff_strength > 0.02 {
             let beam_radius = if tp.use_chamfer { 3.0 } else { 15.0 };

@@ -2,10 +2,10 @@
 //!
 //! 工业级旗舰原生 `egui` 主题工作台，顶部清晰 4 分页导航：
 //! 1. **旗舰十二曜 (`Flagship11`)**：展示全部 12 套原生旗舰主题（原有 11 套 + Tide R2）、
-//!    高定标本卡、P3R 18x4K 壁纸速切黄金双栏舞台、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
+//!    高定标本卡、P3R 18 张高清双画风壁纸速切黄金双栏舞台、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
 //! 2. **在线社区商店 (`OnlineStore`)**：对接 Core `GET /api/themes/store` 拉取 `v4main/themes/registry.json`，
 //!    支持拉取刷新、10 秒实时试穿（可 `Esc` 提前还原）、一键安装/卸载、按需下载 4K 扩展包（`externalAssetUrl`）及本地社区库管理；
-//! 3. **五维深度工坊 (`FiveAxisWorkshop`)**：独立大视野五维混搭微调 + 前往 P3R 18x4K 速切舞台快捷入口 +
+//! 3. **五维深度工坊 (`FiveAxisWorkshop`)**：独立大视野五维混搭微调 + 前往 P3R 高清双画风速切舞台快捷入口 +
 //!    阅读降暗背景开关 (`reading_dim_backdrop`) + 实时情绪流光边框开关 (`mood_border_beam`) + Win32 桌面动态壁纸层挂载开关；
 //! 4. **打包投稿与 PR 发布 (`PackageAndPr`)**：自定义 6 色调色工坊 + 实时 WCAG 2.1 AA 校验 + `.soultheme` 打包导入 +
 //!    `.microrig` 活体校验台 + GitHub CLI (`gh`) 一键提 PR (`POST /api/github/theme-pr`) 与本地投稿包生成。
@@ -118,18 +118,18 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "阅读场景自动降暗背景",
     "实时情绪流光边框",
     "Win32 桌面动态壁纸层挂载",
-    "P3R 18x4K 壁纸速切",
-    "16:9 总攻击风",
-    "2:3 负空间立绘",
+    "P3R 18 张高清双画风壁纸速切（3200×1800 / 1600×2400）",
+    "16:9 总攻击风 · 3200×1800",
+    "2:3 负空间立绘 · 1600×2400",
     "切换同角色双风",
     "随机",
     "还原默认",
     "设为当前壁纸",
     "已设为当前壁纸",
     "当前预览生效中",
-    "本地尚未安装 4K 壁纸扩展包",
+    "本地尚未安装 P3R 高清壁纸",
     "前往在线商店一键下载",
-    "前往 P3R 18x4K 速切舞台",
+    "前往 P3R 高清双画风速切舞台",
     "深色战术",
     "浅色高调",
     "生效中",
@@ -469,7 +469,7 @@ pub struct ThemeCenterState {
     pub microrig_busy: bool,
     pub last_microrig: Option<MicroRigValidateResponse>,
 
-    // v2.6.0 四分页升级：在线社区商店 + P3R 4K 壁纸速切 + Win32 动态壁纸层挂载 + GitHub CLI PR
+    // v2.6.0 四分页升级：在线社区商店 + P3R 高清壁纸速切 + Win32 动态壁纸层挂载 + GitHub CLI PR
     pub store_loaded: bool,
     pub store_busy: bool,
     pub store_error: Option<String>,
@@ -487,14 +487,14 @@ pub struct ThemeCenterState {
     pub gh_pr_notes: String,
     /// 10 秒在线商店实时试穿倒计时截止时间戳（`elapsed` 秒）；到期自动无痕还原。
     pub store_preview_until: Option<f32>,
-    /// 当前 P3R 18x4K 黄金双栏舞台选中的角色下标（`0..9`，自动与 `p3r_cast_id` 对齐）。
+    /// 当前 P3R 高清双画风黄金双栏舞台选中的角色下标（`0..9`，自动与 `p3r_cast_id` 对齐）。
     pub p3r_selected_idx: usize,
-    /// 当前 P3R 4K 壁纸面板筛选画风（总攻击 16:9 / 负空间立绘）。
+    /// 当前 P3R 高清壁纸面板筛选画风（总攻击 16:9 / 负空间立绘）。
     pub p3r_style_filter: P3rWallpaperStyle,
     /// 向后兼容保留字段（旧展开态标记，已由 Flagship11 唯一黄金双栏舞台取代）。
     #[allow(dead_code)]
     pub p3r_panel_force_open: bool,
-    /// 切换 P3R 4K 壁纸时触发的对角线战术斜切转场截止时间戳（供本面板与外部舞台读取）。
+    /// 切换 P3R 高清壁纸时触发的对角线战术斜切转场截止时间戳（供本面板与外部舞台读取）。
     pub p3r_slash_wipe_until: Option<f32>,
     /// 本机硬件探测摘要（用于顶部「纯白极简低功耗模式」性能开关卡片展示）。
     pub hardware_summary_zh: String,
@@ -583,6 +583,7 @@ pub struct ThemeCenterAssets<'a> {
     pub tex_cache: &'a mut TextureLruCache,
     pub live2d_bank: &'a Live2DTextureBank,
     pub p3r_catalog: Option<&'a P3rWallpaperCatalog>,
+    pub tide_r2_assets: &'a mut crate::tide_r2::TideR2Assets,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1426,7 +1427,8 @@ fn parse_theme_id_strict(raw: &str) -> Result<ThemeId, String> {
             Ok(ThemeId::HorizonVoid)
         } else if s.contains("void") || s.contains("黑洞") {
             Ok(ThemeId::HorizonVoid)
-        } else if s.contains("潮汐来信") || s.contains("海岸邮局") || s.contains("tide-letter-r2") {
+        } else if s.contains("潮汐来信") || s.contains("海岸邮局") || s.contains("tide-letter-r2")
+        {
             Ok(ThemeId::TideLetterR2)
         } else if s.contains("persona") || s.contains("午夜") {
             Ok(ThemeId::P3rReload)
@@ -1626,6 +1628,9 @@ fn resolve_backdrop_thumb(
     theme: ThemeId,
 ) -> Option<(TextureId, [usize; 2])> {
     let a = assets.as_mut()?;
+    if theme == ThemeId::TideLetterR2 {
+        return a.tide_r2_assets.ensure_preview(ctx);
+    }
     if let Some(h) = a.live2d_bank.backdrop_for_theme(theme) {
         return Some((h.id(), h.size()));
     }
@@ -1840,7 +1845,7 @@ pub fn render_theme_center(
                 ui.add_space(12.0);
             }
 
-            // 唯一的 P3R 18x4K 壁纸速切 · 主机级黄金双栏舞台（置于旗舰页核心焦点位，杜绝重复铺排）
+            // 唯一的 P3R 高清双画风壁纸速切 · 主机级黄金双栏舞台（置于旗舰页核心焦点位，杜绝重复铺排）
             let p3r_expanded = ui.ctx().data(|d| {
                 d.get_temp::<bool>(egui::Id::new("theme_center_p3r_expanded"))
                     .unwrap_or(cur_theme == ThemeId::P3rReload)
@@ -1889,7 +1894,7 @@ pub fn render_theme_center(
         }
     }
 
-    // 4. P3R 4K 壁纸切换对角线斜切扫屏特效叠加层（280ms 瞬时动效，遵循 MotionMode）
+    // 4. P3R 高清壁纸切换对角线斜切扫屏特效叠加层（280ms 瞬时动效，遵循 MotionMode）
     if let Some(wipe_until) = state.p3r_slash_wipe_until {
         const WIPE_DUR: f32 = 0.28;
         let remaining = wipe_until - elapsed;
@@ -2225,7 +2230,7 @@ fn render_hero_left_column(
         }
         if let Some(ref slug) = state.draft_overrides.p3r_wallpaper_slug {
             if cur_theme == ThemeId::P3rReload {
-                semantic_badge(ui, tp, &format!("4K 壁纸: {slug}"), eff_pal.accent_primary);
+                semantic_badge(ui, tp, &format!("高清壁纸: {slug}"), eff_pal.accent_primary);
             }
         }
         if let Some((ref sync_txt, sync_ok)) = state.remote_sync_status {
@@ -2330,7 +2335,7 @@ fn render_hero_left_column(
             ov_count > 0,
             elapsed,
         )
-        .on_hover_text("前往五维深度工坊（色板 / 材质 / 背景 / P3R 4K 壁纸 / 情绪流光 / 动态桌面）")
+        .on_hover_text("前往五维深度工坊（色板 / 材质 / 背景 / P3R 高清壁纸 / 情绪流光 / 动态桌面）")
         .clicked()
         {
             state.active_tab = ThemeCenterTab::FiveAxisWorkshop;
@@ -3266,7 +3271,7 @@ fn render_five_axis_workshop_tab(
     render_v26_exclusive_switches_card(ui, state, tp, eff_pal, elapsed, out);
     ui.add_space(12.0);
 
-    // 3. P3R 18x4K 黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十二曜」，绝不重复铺排）
+    // 3. P3R 高清双画风黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十二曜」，绝不重复铺排）
     let p3r_accent = ThemeId::P3rReload.palette().accent_primary;
     themed_sdf_section(ui, tp, p3r_accent, 13, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3281,7 +3286,7 @@ fn render_five_axis_workshop_tab(
                 elapsed,
             );
             ui.label(bold_text(
-                "P3R 18x4K 壁纸速切",
+                "P3R 18 张高清双画风速切",
                 type_scale::BODY,
                 tp.text_primary,
             ));
@@ -3297,7 +3302,7 @@ fn render_five_axis_workshop_tab(
                 if action_pill_button(
                     ui,
                     Some(IconKind::ChevronRight),
-                    "前往 P3R 18x4K 速切舞台",
+                    "前往 P3R 高清双画风速切舞台",
                     p3r_accent,
                     true,
                     elapsed,
@@ -4045,7 +4050,7 @@ fn render_flagship_gallery_grid(
     }
 }
 
-/// 按 P3R 角色 ID 与优先画风（Style 2 总攻击 16:9 / Style 1 负空间立绘）匹配本机 4K 壁纸条目，
+/// 按 P3R 角色 ID 与优先画风（Style 2 为 3200×1800 / Style 1 为 1600×2400）匹配本机壁纸条目，
 /// 自动兼容 `"gpt"` <-> `"chatgpt"` 目录标识。
 fn find_p3r_wallpaper_for_cast<'a>(
     catalog: Option<&'a P3rWallpaperCatalog>,
@@ -4064,7 +4069,7 @@ fn find_p3r_wallpaper_for_cast<'a>(
         .or_else(|| cat.entries().iter().find(|e| matches_char(e)))
 }
 
-/// 严格按 P3R 角色 ID 与指定画风匹配本机 4K 壁纸条目（不做跨画风回退）。
+/// 严格按 P3R 角色 ID 与指定画风匹配本机高清壁纸条目（不做跨画风回退）。
 fn find_p3r_wallpaper_exact_style<'a>(
     catalog: Option<&'a P3rWallpaperCatalog>,
     cast_id: &str,
@@ -4244,7 +4249,7 @@ fn paint_p3r_up_down_keycap(painter: &Painter, rect: Rect, color: Color32) {
     ));
 }
 
-/// 绘出角色专属 P3R 丝网斜切海报渐变底（用于无本地 4K 包或解码首帧占位）。
+/// 绘出角色专属 P3R 丝网斜切海报渐变底（用于无本地壁纸包或解码首帧占位）。
 fn paint_p3r_stage_fallback_poster(
     painter: &Painter,
     rect: Rect,
@@ -4316,7 +4321,7 @@ fn paint_p3r_stage_fallback_poster(
     );
 }
 
-/// 方案 A · 主机级黄金双栏舞台：唯一的 P3R 18x4K 壁纸速切总控区（放置于 `Flagship11` 核心焦点位）。
+/// 方案 A · 主机级黄金双栏舞台：唯一的 P3R 18 张高清双画风壁纸速切总控区（放置于 `Flagship11` 核心焦点位）。
 fn render_p3r_gold_stage_section(
     ui: &mut Ui,
     state: &mut ThemeCenterState,
@@ -4489,7 +4494,7 @@ fn render_p3r_stage_top_bar(
             elapsed,
         );
         ui.label(bold_text(
-            "P3R 18x4K 壁纸速切",
+            "P3R 18 张高清双画风壁纸速切",
             type_scale::SUBTITLE,
             tp.text_primary,
         ));
@@ -4518,7 +4523,7 @@ fn render_p3r_stage_top_bar(
 
             // 轻钮 2：随机
             if interactive_chip(ui, tp, "随机", false, selected_spec.accent_secondary)
-                .on_hover_text("随机抽取另一位 P3R 角色并秒切主题色板与 4K 壁纸")
+                .on_hover_text("随机抽取另一位 P3R 角色并秒切主题色板与高清壁纸")
                 .clicked()
             {
                 let seed = ((elapsed * 1000.0) as usize).wrapping_mul(2654435761)
@@ -4577,7 +4582,7 @@ fn render_p3r_stage_top_bar(
                                 state.p3r_style_filter == P3rWallpaperStyle::AllOut,
                                 p3r_cyan,
                             )
-                            .on_hover_text("切换至 16:9 总攻击终结技画风 4K 壁纸")
+                            .on_hover_text("切换至 16:9 总攻击终结技画风 · 3200×1800")
                             .clicked()
                             {
                                 trigger_p3r_stage_preview(
@@ -4596,7 +4601,7 @@ fn render_p3r_stage_top_bar(
                                 state.p3r_style_filter == P3rWallpaperStyle::Portrait,
                                 p3r_crimson,
                             )
-                            .on_hover_text("切换至 2:3 负空间全身立绘 4K 壁纸")
+                            .on_hover_text("切换至 2:3 负空间全身立绘 · 1600×2400")
                             .clicked()
                             {
                                 trigger_p3r_stage_preview(
@@ -4949,7 +4954,7 @@ fn render_p3r_cast_list_row(
     let (display_zh, _) = p3r_cast_display_meta(spec);
     if resp
         .on_hover_text(format!(
-            "点击秒切 {} {} 主题色板与 4K 壁纸 · {}",
+            "点击秒切 {} {} 主题色板与高清壁纸 · {}",
             spec.num, display_zh, spec.title_zh
         ))
         .clicked()
@@ -5165,6 +5170,7 @@ fn render_p3r_live_stage_preview(
             }
 
             let mut loaded_dims: Option<[usize; 2]> = None;
+            let mut cast_backdrop_loaded = false;
 
             if ui.is_rect_visible(canvas_rect) {
                 let p = ui.painter();
@@ -5238,7 +5244,7 @@ fn render_p3r_live_stage_preview(
                         clipped.text(
                             tag_rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            "4K 异步解码中...",
+                            "高清异步解码中...",
                             FontId::monospace(11.0),
                             spec.accent_primary,
                         );
@@ -5252,8 +5258,29 @@ fn render_p3r_live_stage_preview(
                         );
                     }
                 } else {
-                    // 本机尚未下载 4K 扩展包（或当前画风缺失）：渲染角色高定渐变斜切底
-                    paint_p3r_stage_fallback_poster(p, canvas_rect, spec, &cast_pal, ui.ctx());
+                    // 双画风包缺失时，先展示该角色专属 themes/p3r-<cast>/backdrop.webp。
+                    let cast_backdrop = assets.as_mut().and_then(|a| {
+                        a.tex_cache.load_theme_backdrop_for_cast(
+                            ui.ctx(),
+                            a.v22_assets,
+                            ThemeId::P3rReload,
+                            Some(spec.id),
+                        )
+                    });
+                    if let Some((tex_id, size)) = cast_backdrop {
+                        loaded_dims = Some(size);
+                        cast_backdrop_loaded = true;
+                        let uv = compute_cover_uv(canvas_rect, size, 0.5, 0.45);
+                        paint_rounded_image(&clipped, canvas_rect, tex_id, uv, 0.0, Color32::WHITE);
+                    } else {
+                        paint_p3r_stage_fallback_poster(
+                            p,
+                            canvas_rect,
+                            spec,
+                            &cast_pal,
+                            ui.ctx(),
+                        );
+                    }
                 }
 
                 // 舞台内 280ms P3R 对角线斜切转场叠加
@@ -5304,8 +5331,8 @@ fn render_p3r_live_stage_preview(
                 );
             }
 
-            // 未安装本地 4K 壁纸扩展包时，在舞台中央叠放精致引导浮卡与「前往在线商店一键下载」主按钮
-            if exact_entry.is_none() {
+            // 未安装本地高清壁纸包时，在舞台中央叠放精致引导浮卡与「前往在线商店一键下载」主按钮
+            if exact_entry.is_none() && !cast_backdrop_loaded {
                 let card_w = (stage_w - 48.0).clamp(260.0, 420.0);
                 let card_h = 146.0_f32;
                 let overlay_rect = Rect::from_center_size(canvas_rect.center(), vec2(card_w, card_h));
@@ -5330,9 +5357,9 @@ fn render_p3r_live_stage_preview(
                         ui.vertical_centered(|ui| {
                             ui.label(bold_text(
                                 if catalog_owned_has_any {
-                                    "当前画风下暂未找到该角色 4K 壁纸"
+                                    "当前画风下暂未找到该角色高清壁纸"
                                 } else {
-                                    "本地尚未安装 4K 壁纸扩展包"
+                                    "本地尚未安装 P3R 高清壁纸"
                                 },
                                 type_scale::BODY,
                                 cast_pal.text_primary,
@@ -5340,9 +5367,9 @@ fn render_p3r_live_stage_preview(
                             ui.add_space(5.0);
                             ui.label(
                                 RichText::new(if catalog_owned_has_any {
-                                    "可按 Tab 切换另一画风预览，或前往在线商店补齐完整 18 张 4K 壁纸扩展包。"
+                                    "可按 Tab 切换另一画风预览，或前往在线商店补齐 18 张角色壁纸。"
                                 } else {
-                                    "包含 9 位角色 x 双画风共 18 张 4K 原画（约 76 MB），下载后即可零延迟全屏速切。"
+                                    "9 位角色各含两种画风，分辨率为 3200×1800 与 1600×2400，安装后即可全屏切换。"
                                 })
                                 .size(scaled_px(type_scale::MICRO))
                                 .color(cast_pal.text_secondary),
@@ -5392,16 +5419,16 @@ fn render_p3r_live_stage_preview(
                     ui.set_min_height((footer_h - 20.0).max(68.0));
 
                     let style_tag = match state.p3r_style_filter {
-                        P3rWallpaperStyle::AllOut => "16:9 总攻击风",
-                        P3rWallpaperStyle::Portrait => "2:3 负空间立绘",
+                        P3rWallpaperStyle::AllOut => "16:9 总攻击风 · 3200×1800",
+                        P3rWallpaperStyle::Portrait => "2:3 负空间立绘 · 1600×2400",
                     };
                     let res_meta = if let Some(ref entry) = exact_entry {
                         let dim_txt = if let Some([w, h]) = loaded_dims {
                             format!("{w}x{h}")
                         } else if entry.style == P3rWallpaperStyle::AllOut {
-                            "3840x2160".to_string()
+                            "3200×1800".to_string()
                         } else {
-                            "2160x3240".to_string()
+                            "1600×2400".to_string()
                         };
                         if entry.file_size_bytes > 0 {
                             format!(
@@ -5411,8 +5438,10 @@ fn render_p3r_live_stage_preview(
                         } else {
                             dim_txt
                         }
+                    } else if let Some([w, h]) = loaded_dims {
+                        format!("{w}×{h} · 角色主题回退底图")
                     } else {
-                        "色板预览模式 · 4K 包待下载".to_string()
+                        "色板预览模式 · 高清双画风壁纸待安装".to_string()
                     };
 
                     // 上半行：左（大号序号 + 中英文角色名 + 画风胶囊） / 右（分辨率体积微标 + 快捷键胶囊）
@@ -5562,9 +5591,13 @@ fn render_theme_gallery_card(
     let inner = Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
         ui.set_width((card_w - 24.0).max(200.0));
 
-        // 1. 顶部原生微缩桌面仿真预览区（98px 高）
+        // Tide R2 uses a taller real artwork preview so the two character silhouettes remain legible.
         let mock_w = (card_w - 24.0).max(200.0);
-        let mock_h = 98.0_f32;
+        let mock_h = if tid == ThemeId::TideLetterR2 {
+            122.0
+        } else {
+            98.0
+        };
         let (mock_rect, mock_resp) = ui.allocate_exact_size(vec2(mock_w, mock_h), Sense::click());
         if mock_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -5595,6 +5628,16 @@ fn render_theme_gallery_card(
                 theme: tid,
                 overrides: state.draft_overrides.clone(),
             });
+        }
+
+        if tid == ThemeId::TideLetterR2 {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("标准 1670 × 942   ·   高清 3340 × 1884")
+                    .size(12.0)
+                    .color(pal.text_secondary),
+            );
+            ui.add_space(6.0);
         }
 
         ui.add_space(9.0);
@@ -5796,9 +5839,20 @@ fn paint_miniature_desktop_mockup(
     // 1. 外轮廓与底色（Horizon 系列严禁叠任何照片底图，直接呈现纯正径向渐变 + V8 黑洞视界）
     if tid == ThemeId::TideLetterR2 {
         painter.rect_filled(rect, cr, pal.bg_deep);
-        painter.line_segment(
-            [pos2(rect.left() + 5.0, rect.bottom() - 12.0), pos2(rect.right() - 5.0, rect.bottom() - 12.0)],
+        if let Some((tex_id, size)) = bg_thumb {
+            let image_rect = crate::tide_r2::fit_image_rect(rect.shrink2(vec2(2.0, 2.0)), size);
+            painter.image(
+                tex_id,
+                image_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            cr,
             Stroke::new(1.0_f32, pal.hairline),
+            StrokeKind::Inside,
         );
     } else if matches!(tid, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain) {
         let clipped = painter.with_clip_rect(rect);
@@ -6019,11 +6073,20 @@ fn paint_miniature_desktop_mockup(
         }
     }
     if tid == ThemeId::TideLetterR2 {
-        let seal = Rect::from_min_size(pos2(main_rect.right() - 18.0, main_rect.top() + 5.0), vec2(12.0, 12.0));
+        let seal = Rect::from_min_size(
+            pos2(main_rect.right() - 18.0, main_rect.top() + 5.0),
+            vec2(12.0, 12.0),
+        );
         painter.circle_stroke(seal.center(), 5.0, Stroke::new(1.0_f32, pal.decor_seal));
         painter.circle_stroke(seal.center(), 2.0, Stroke::new(0.8_f32, pal.accent_primary));
-        painter.line_segment([seal.left_center(), seal.right_center()], Stroke::new(0.8_f32, pal.hairline));
-        painter.line_segment([seal.center_top(), seal.center_bottom()], Stroke::new(0.8_f32, pal.hairline));
+        painter.line_segment(
+            [seal.left_center(), seal.right_center()],
+            Stroke::new(0.8_f32, pal.hairline),
+        );
+        painter.line_segment(
+            [seal.center_top(), seal.center_bottom()],
+            Stroke::new(0.8_f32, pal.hairline),
+        );
     } else if tid == ThemeId::NeoCeladonEditorial {
         let seal = Rect::from_min_size(
             pos2(main_rect.right() - 14.0, main_rect.top() + 5.0),
@@ -7623,7 +7686,7 @@ mod tests {
                     "externalAssets": {
                         "wallpapers4k": {
                             "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
-                            "description": "18张 4K 原画壁纸包",
+                            "description": "18 张高清双画风壁纸（3200×1800 / 1600×2400）",
                             "sizeBytes": 79457721,
                             "hasUrl": true
                         }

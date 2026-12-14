@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { isDevelopmentResidualName, isPayloadNote, isTestArtifact, listPayloadFiles, gitTrackedSet, trackedMatcher } from './payload-policy.mjs';
+import { isDevelopmentResidualName, isPayloadNote, isTestArtifact, listPayloadFiles, gitTrackedSet, trackedMatcher, P3R_WALLPAPER_FILES } from './payload-policy.mjs';
 import { signingConfig, signFiles, writeChecksums, createPosixZip, assertPosixZipEntries, findUserPathsInBinary } from './dist-sign.mjs';
 import { scanAndSanitizeText, loadLocalPrivacyRules } from '../.githooks/privacy-guard.mjs';
 
@@ -161,6 +161,24 @@ for (const legal of ['LICENSE', 'THIRD-PARTY-NOTICES.txt']) {
 }
 log('  壳 5 个文件（含 exe.config）+ LICENSE + THIRD-PARTY-NOTICES.txt');
 log('  runtime ' + copyDir(path.join(SHELL, 'runtime'), path.join(STAGE, 'runtime')) + ' 个文件');
+
+// 根目录壁纸供安装根下的原生 P3R 目录发现器直接读取。
+{
+  const wallpaperRoot = path.join(DEV, 'wallpapers', 'p3r-4k');
+  const expected = new Set(P3R_WALLPAPER_FILES.map((rel) => rel.replace(/\\/g, '/')));
+  const actual = walk(wallpaperRoot).map((item) => 'wallpapers/p3r-4k/' + item.r.replace(/\\/g, '/'));
+  if (actual.length !== P3R_WALLPAPER_FILES.length || actual.some((rel) => !expected.has(rel))) {
+    die('wallpapers/p3r-4k 必须恰好包含 style1/style2 各 9 张指定 JPEG');
+  }
+  for (const rel of P3R_WALLPAPER_FILES) {
+    const src = path.join(DEV, ...rel.split('/'));
+    if (!fs.statSync(src).isFile()) die('P3R 壁纸缺失: ' + rel);
+    const dst = path.join(STAGE, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+  }
+  log('  wallpapers/p3r-4k/ 18 张高清双画风壁纸复制到安装根');
+}
 
 const MODEL_SRC = path.join(DEV, 'models');
 if (!fs.existsSync(path.join(MODEL_SRC, 'bge-small-zh', 'onnx', 'model_quantized.onnx'))) {

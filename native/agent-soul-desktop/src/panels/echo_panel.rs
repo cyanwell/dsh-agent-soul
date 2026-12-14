@@ -5,9 +5,9 @@ use super::{
     build_highlighted_job, filter_chip, ledger_type_color, ledger_type_label, ledger_types,
     non_empty_opt, paint_bezier_comet, paint_canvas_tech_grid, paint_starfield_dots,
     quad_bezier_eval, quad_bezier_points, render_chip_badge, render_empty_glass_notice,
-    render_icon_disc, render_inline_icon, render_section_title,
-    render_semantic_accent_card, themed_glass_card, truncate_chars, EchoSubTab, PanelsState,
-    StarMapState, StarMapViewMode, StarRelationKind,
+    render_icon_disc, render_inline_icon, render_section_title, render_semantic_accent_card,
+    themed_glass_card, truncate_chars, EchoSubTab, PanelsState, StarMapState, StarMapViewMode,
+    StarRelationKind,
 };
 use crate::api::{ApiHub, EchoSurface, SearchMode};
 use crate::models::{
@@ -16,8 +16,8 @@ use crate::models::{
 };
 use crate::theme::{active_palette, palette};
 use crate::ui_kit::{
-    action_pill_button, paint_glass_panel, paint_radial_glow, status_beacon,
-    toggle_pill_switch, IconKind,
+    action_pill_button, paint_glass_panel, paint_radial_glow, status_beacon, toggle_pill_switch,
+    IconKind,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
@@ -122,6 +122,7 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
             }
         },
     );
+    super::render_tide_r2_page_marker(ui, "02", "MEMORY ARCHIVE   /   ECHO");
     ui.add_space(8.0);
 
     let wide = ui.available_width() >= 860.0;
@@ -147,24 +148,50 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
 }
 
 fn render_echo_narrow_navigation(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
-    ScrollArea::horizontal().id_salt("echo_subtab_blade_strip").show(ui, |nav| {
-        nav.horizontal(|nav| {
-            for tab in EchoSubTab::ALL {
-                let active = state.echo_sub_tab == tab;
-                let width = (tab.label_zh().chars().count() as f32 * 12.0 + 20.0).max(52.0);
-                let (rect, response) = nav.allocate_exact_size(vec2(width, 29.0), Sense::click());
-                let tp = active_palette();
-                if response.hovered() || active {
-                    nav.painter().rect_filled(rect, CornerRadius::same(2), palette::with_alpha(tab.accent(), if active { 14 } else { 8 }));
+    ScrollArea::horizontal()
+        .id_salt("echo_subtab_blade_strip")
+        .show(ui, |nav| {
+            nav.horizontal(|nav| {
+                for tab in EchoSubTab::ALL {
+                    let active = state.echo_sub_tab == tab;
+                    let width = (tab.label_zh().chars().count() as f32 * 12.0 + 20.0).max(52.0);
+                    let (rect, response) =
+                        nav.allocate_exact_size(vec2(width, 29.0), Sense::click());
+                    let tp = active_palette();
+                    if response.hovered() || active {
+                        nav.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(2),
+                            palette::with_alpha(tab.accent(), if active { 14 } else { 8 }),
+                        );
+                    }
+                    nav.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        tab.label_zh(),
+                        FontId::proportional(12.0),
+                        if active {
+                            tp.text_primary
+                        } else {
+                            tp.text_secondary
+                        },
+                    );
+                    if active {
+                        nav.painter().rect_filled(
+                            Rect::from_min_size(
+                                pos2(rect.left() + 4.0, rect.bottom() - 2.0),
+                                vec2(rect.width() - 8.0, 2.0),
+                            ),
+                            CornerRadius::ZERO,
+                            tab.accent(),
+                        );
+                    }
+                    if response.clicked() {
+                        activate_echo_subtab(api, state, tab);
+                    }
                 }
-                nav.painter().text(rect.center(), Align2::CENTER_CENTER, tab.label_zh(), FontId::proportional(12.0), if active { tp.text_primary } else { tp.text_secondary });
-                if active {
-                    nav.painter().rect_filled(Rect::from_min_size(pos2(rect.left() + 4.0, rect.bottom() - 2.0), vec2(rect.width() - 8.0, 2.0)), CornerRadius::ZERO, tab.accent());
-                }
-                if response.clicked() { activate_echo_subtab(api, state, tab); }
-            }
+            });
         });
-    });
 }
 
 fn render_echo_active_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
@@ -181,15 +208,33 @@ fn render_echo_active_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
 }
 
 fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
-    ui.label(crate::ui_kit::bold_text("核心检索", 11.0, active_palette().text_secondary));
+    ui.label(crate::ui_kit::bold_text(
+        "核心检索",
+        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+        active_palette().text_secondary,
+    ));
     ui.add_space(4.0);
-    for tab in [EchoSubTab::Search, EchoSubTab::StarMap, EchoSubTab::Ledger, EchoSubTab::Hmm] {
+    for tab in [
+        EchoSubTab::Search,
+        EchoSubTab::StarMap,
+        EchoSubTab::Ledger,
+        EchoSubTab::Hmm,
+    ] {
         render_echo_rail_item(ui, api, state, tab);
     }
     ui.add_space(10.0);
-    ui.label(crate::ui_kit::bold_text("引擎治理", 11.0, active_palette().text_secondary));
+    ui.label(crate::ui_kit::bold_text(
+        "引擎治理",
+        crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
+        active_palette().text_secondary,
+    ));
     ui.add_space(4.0);
-    for tab in [EchoSubTab::IndexSync, EchoSubTab::Doctor, EchoSubTab::Observatory, EchoSubTab::Diary] {
+    for tab in [
+        EchoSubTab::IndexSync,
+        EchoSubTab::Doctor,
+        EchoSubTab::Observatory,
+        EchoSubTab::Diary,
+    ] {
         render_echo_rail_item(ui, api, state, tab);
     }
 }
@@ -199,25 +244,85 @@ fn render_echo_rail_item(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, tab
     let tp = active_palette();
     let (rect, response) = ui.allocate_exact_size(vec2(168.0, 30.0), Sense::click());
     if active {
-        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), CornerRadius::ZERO, tp.accent_primary);
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+            CornerRadius::ZERO,
+            tp.accent_primary,
+        );
     }
     if response.hovered() || active {
-        ui.painter().rect_filled(rect, CornerRadius::same(2), palette::with_alpha(tp.accent_primary, if active { 18 } else { 10 }));
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(2),
+            palette::with_alpha(tp.accent_primary, if active { 18 } else { 10 }),
+        );
     }
-    ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, tab.label_zh(), FontId::proportional(12.0), if active { tp.text_primary } else { tp.text_secondary });
-    if response.clicked() { activate_echo_subtab(api, state, tab); }
+    ui.painter().text(
+        rect.left_center() + vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        tab.label_zh(),
+        FontId::proportional(12.0),
+        if active {
+            tp.text_primary
+        } else {
+            tp.text_secondary
+        },
+    );
+    if response.clicked() {
+        activate_echo_subtab(api, state, tab);
+    }
 }
 
 fn activate_echo_subtab(api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) {
     state.echo_sub_tab = tab;
     match tab {
         EchoSubTab::Search => {}
-        EchoSubTab::StarMap => { state.graph_topology_busy = true; state.graph_topology_loaded = true; state.graph_topology_error = None; api.fetch_graph_topology(non_empty_opt(&state.hmm_session_id), Some(state.star_map.limit_nodes)); }
-        EchoSubTab::Ledger => { api.fetch_ledger_stats(); api.fetch_ledger_list(30, state.ledger_filter_type.clone(), non_empty_opt(&state.ledger_filter_query)); }
-        EchoSubTab::Hmm => { api.fetch_hmm_state(None); state.hmm_candidates_busy = true; state.hmm_candidates_loaded = true; api.fetch_hmm_candidates(); }
-        EchoSubTab::IndexSync => { api.fetch_echo_authority(); api.fetch_echo_live(); api.fetch_index_status(); }
-        EchoSubTab::Doctor => { api.fetch_echo_doctor(false); api.fetch_echo_sentinel(false); state.storage_health_busy = true; state.storage_health_loaded = true; api.fetch_storage_health(); }
-        EchoSubTab::Observatory => { state.echo_v3.loaded = true; state.echo_v3.loading = true; state.echo_v3.v31_loading = true; state.echo_v3.embedder_loading = true; state.echo_v3.v4_gov_loading = true; api.fetch_echo_v3_observatory(); api.fetch_echo_v31_overview(); api.fetch_echo_embedder_status(); api.fetch_echo_v4_governance(); }
+        EchoSubTab::StarMap => {
+            state.graph_topology_busy = true;
+            state.graph_topology_loaded = true;
+            state.graph_topology_error = None;
+            api.fetch_graph_topology(
+                non_empty_opt(&state.hmm_session_id),
+                Some(state.star_map.limit_nodes),
+            );
+        }
+        EchoSubTab::Ledger => {
+            api.fetch_ledger_stats();
+            api.fetch_ledger_list(
+                30,
+                state.ledger_filter_type.clone(),
+                non_empty_opt(&state.ledger_filter_query),
+            );
+        }
+        EchoSubTab::Hmm => {
+            api.fetch_hmm_state(None);
+            state.hmm_candidates_busy = true;
+            state.hmm_candidates_loaded = true;
+            api.fetch_hmm_candidates();
+        }
+        EchoSubTab::IndexSync => {
+            api.fetch_echo_authority();
+            api.fetch_echo_live();
+            api.fetch_index_status();
+        }
+        EchoSubTab::Doctor => {
+            api.fetch_echo_doctor(false);
+            api.fetch_echo_sentinel(false);
+            state.storage_health_busy = true;
+            state.storage_health_loaded = true;
+            api.fetch_storage_health();
+        }
+        EchoSubTab::Observatory => {
+            state.echo_v3.loaded = true;
+            state.echo_v3.loading = true;
+            state.echo_v3.v31_loading = true;
+            state.echo_v3.embedder_loading = true;
+            state.echo_v3.v4_gov_loading = true;
+            api.fetch_echo_v3_observatory();
+            api.fetch_echo_v31_overview();
+            api.fetch_echo_embedder_status();
+            api.fetch_echo_v4_governance();
+        }
         EchoSubTab::Diary => api.fetch_diary_list(),
     }
 }
@@ -314,7 +419,7 @@ fn render_echo_search_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
         // 3. Surface 筛选（仅 EchoFts）+ 实时耗时/元数据遥测行
         ui.horizontal_wrapped(|ui| {
             if state.search_mode == SearchMode::EchoFts {
-                ui.label(RichText::new("检索面:").size(11.0).color(tp.text_muted));
+                ui.label(RichText::new("检索面:").size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                 for sf in EchoSurface::ALL {
                     let act = state.echo_surface == sf;
                     if filter_chip(
@@ -543,7 +648,7 @@ fn render_search_results_list(
                             if let Some(hint) = res.hint.as_deref() {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(hint).size(11.0).color(tp.text_secondary),
+                                    RichText::new(hint).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_secondary),
                                 );
                             }
                         });
@@ -575,7 +680,7 @@ fn render_search_results_list(
                                     render_chip_badge(ui, &format!("置信度 {:.0}%", confidence * 100.0), tp.accent_secondary);
                                 }
                                 if let Some(reason) = crag.abstain_reason.as_deref() {
-                                    ui.label(RichText::new(reason).size(11.0).color(tp.text_secondary));
+                                    ui.label(RichText::new(reason).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_secondary));
                                 }
                             });
                         });
@@ -606,7 +711,7 @@ fn render_search_results_list(
                                     ui.label(
                                         RichText::new(ptr)
                                             .monospace()
-                                            .size(11.0)
+                                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                             .color(crate::theme::active_palette().semantic_ok),
                                     );
                                 }
@@ -645,7 +750,7 @@ fn render_search_results_list(
                                         t,
                                         item.session.as_deref().unwrap_or("—")
                                     ))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_muted),
                                 );
                             }
@@ -659,7 +764,7 @@ fn render_search_results_list(
                                 if entries.is_empty() {
                                     ui.label(
                                         RichText::new("通道归因：当前命中未返回细分通道明细")
-                                            .size(11.0)
+                                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                             .color(tp.text_muted),
                                     );
                                 } else if has_numeric_scores {
@@ -670,7 +775,7 @@ fn render_search_results_list(
                                                     Some(r) => format!("{name} #{r}"),
                                                     None => name.clone(),
                                                 };
-                                                ui.label(RichText::new(lbl).size(11.0).color(tp.text_secondary));
+                                                ui.label(RichText::new(lbl).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_secondary));
                                                 let width = (ui.available_width() - 62.0).max(24.0);
                                                 let (rect, _) = ui.allocate_exact_size(vec2(width, 7.0), Sense::hover());
                                                 ui.painter().rect_filled(rect, 3.0, tp.surface_1);
@@ -682,7 +787,7 @@ fn render_search_results_list(
                                                     3.0,
                                                     tp.accent_secondary,
                                                 );
-                                                ui.label(RichText::new(format!("{value:.3}")).size(11.0).color(tp.text_muted));
+                                                ui.label(RichText::new(format!("{value:.3}")).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                                             });
                                         } else {
                                             ui.horizontal_wrapped(|ui| {
@@ -696,7 +801,7 @@ fn render_search_results_list(
                                     }
                                 } else {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("命中通道:").size(11.0).color(tp.text_muted));
+                                        ui.label(RichText::new("命中通道:").size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                                         for (name, _, rank_opt) in &entries {
                                             let lbl = match rank_opt {
                                                 Some(r) => format!("{name} #{r}"),
@@ -825,7 +930,7 @@ fn render_search_results_list(
                                     ui.label(
                                         RichText::new(ptr)
                                             .monospace()
-                                            .size(11.0)
+                                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                             .color(crate::theme::active_palette().semantic_ok),
                                     );
                                 }
@@ -864,7 +969,7 @@ fn render_search_results_list(
                                 item.edge_kind.as_deref().unwrap_or("—"),
                                 item.calls.unwrap_or(0)
                             );
-                            ui.label(RichText::new(meta_line).size(11.0).color(tp.text_muted));
+                            ui.label(RichText::new(meta_line).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                             ui.add_space(4.0);
                             let raw = item
                                 .snippet
@@ -921,7 +1026,7 @@ fn render_search_results_list(
                                         ui.label(
                                             RichText::new(format!("会话 {sid}"))
                                                 .monospace()
-                                                .size(11.0)
+                                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                                 .color(crate::theme::active_palette().semantic_ok),
                                         );
                                     }
@@ -929,7 +1034,7 @@ fn render_search_results_list(
                                         ui.label(
                                             RichText::new(ptr)
                                                 .monospace()
-                                                .size(11.0)
+                                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                                 .color(tp.accent_primary),
                                         );
                                     }
@@ -1013,7 +1118,7 @@ pub(super) fn render_echo_open_drawer(
             ui.label(
                 RichText::new(ptr)
                     .monospace()
-                    .size(11.0)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                     .color(tp.accent_secondary),
             );
         }
@@ -1051,7 +1156,7 @@ pub(super) fn render_echo_open_drawer(
                     if !ctx.before.is_empty() {
                         ui.label(crate::ui_kit::bold_text(
                             "前文邻居脉络",
-                            11.0,
+                            crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
                             tp.text_muted,
                         ));
                         ui.add_space(4.0);
@@ -1087,14 +1192,14 @@ pub(super) fn render_echo_open_drawer(
                                     render_chip_badge(ui, role, tp.accent_secondary);
                                 }
                                 if let Some(t) = w.t.as_deref() {
-                                    ui.label(RichText::new(t).size(11.0).color(tp.text_muted));
+                                    ui.label(RichText::new(t).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                                 }
                             } else if let Some(s) = &open.summary {
                                 if let Some(cid) = s.cmp_id.as_deref() {
                                     render_chip_badge(ui, cid, tp.accent_primary);
                                 }
                                 if let Some(t) = s.t.as_deref() {
-                                    ui.label(RichText::new(t).size(11.0).color(tp.text_muted));
+                                    ui.label(RichText::new(t).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                                 }
                             }
                         });
@@ -1113,7 +1218,7 @@ pub(super) fn render_echo_open_drawer(
                         ui.add_space(8.0);
                         ui.label(crate::ui_kit::bold_text(
                             "后文邻居脉络",
-                            11.0,
+                            crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
                             tp.text_muted,
                         ));
                         ui.add_space(4.0);
@@ -1151,7 +1256,7 @@ fn render_neighbor_row(
                     ui.label(
                         RichText::new(format!("#{seq}"))
                             .monospace()
-                            .size(11.0)
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                             .color(tp.text_muted),
                     );
                 }
@@ -1173,7 +1278,7 @@ fn render_neighbor_row(
                 }
             });
             if let Some(snip) = item.snippet.as_deref() {
-                ui.label(RichText::new(snip).size(11.0).color(col));
+                ui.label(RichText::new(snip).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(col));
             }
         });
     ui.add_space(4.0);
@@ -1753,7 +1858,7 @@ fn render_relation_filter_pill(
     let label_txt = format!("{} {}", kind.label_zh(), sampled_cnt);
     let galley = ui.painter().layout_no_wrap(
         label_txt,
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         if enabled {
             tp.text_primary
         } else {
@@ -2241,7 +2346,7 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                             .or(enr.status.as_deref())
                             .filter(|s| !s.trim().is_empty())
                         {
-                            ui.label(RichText::new(msg).size(11.0).color(if is_err {
+                            ui.label(RichText::new(msg).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(if is_err {
                                 col
                             } else {
                                 tp.text_secondary
@@ -2281,7 +2386,7 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                         );
                         ui.label(
                             RichText::new(format!("星图/织网接口异常: {err}"))
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .color(crate::theme::active_palette().semantic_err),
                         );
                     });
@@ -2521,7 +2626,7 @@ fn render_selected_star_card(
             ui.label(
                 RichText::new(format!("门牌: {}", truncate_chars(&node.ptr, 42)))
                     .monospace()
-                    .size(11.0)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                     .color(crate::theme::active_palette().semantic_ok),
             );
         }
@@ -2820,9 +2925,12 @@ fn render_starmap_3d_canvas(
     let hovered_idx = resp
         .hover_pos()
         .and_then(|ptr_pos| hit_test_projected_stars(&visible_projected, ptr_pos));
-    let last_hovered_idx = ui.ctx().data(|data| data.get_temp::<usize>(egui::Id::new("echo_star_last_hovered_idx")));
+    let last_hovered_idx = ui
+        .ctx()
+        .data(|data| data.get_temp::<usize>(egui::Id::new("echo_star_last_hovered_idx")));
     if let Some(idx) = hovered_idx {
-        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("echo_star_last_hovered_idx"), idx));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new("echo_star_last_hovered_idx"), idx));
     }
     let visual_hover_idx = hovered_idx.or(last_hovered_idx);
     let motion = crate::theme::active_motion_mode();
@@ -2911,15 +3019,16 @@ fn render_starmap_3d_canvas(
         let pb = projected[ib];
         let avg_z = (pa.depth_z + pb.depth_z) * 0.5;
         let depth_factor = ((avg_z + 1.35) / 2.65).clamp(0.24, 1.0);
-        let spotlight = if visual_hover_idx.is_some() && (hovered_idx.is_some() || hover_blend > 0.01) {
-            if touches_hover {
-                0.16 + hover_blend * 0.84
+        let spotlight =
+            if visual_hover_idx.is_some() && (hovered_idx.is_some() || hover_blend > 0.01) {
+                if touches_hover {
+                    0.16 + hover_blend * 0.84
+                } else {
+                    1.0 - hover_blend * 0.84
+                }
             } else {
-                1.0 - hover_blend * 0.84
-            }
-        } else {
-            1.0
-        };
+                1.0
+            };
         let col = rk.color();
 
         match rk {
@@ -2981,7 +3090,9 @@ fn render_starmap_3d_canvas(
 
                 // 仅对悬停边或少量跨平台星桥点缀克制流光微星
                 if touches_hover
-                    || (edge.cross_platform && bridge_comet_budget < 20 && visual_hover_idx.is_none())
+                    || (edge.cross_platform
+                        && bridge_comet_budget < 20
+                        && visual_hover_idx.is_none())
                 {
                     bridge_comet_budget += 1;
                     let speed = 0.22 + (edge_idx % 5) as f32 * 0.03;
@@ -3078,15 +3189,16 @@ fn render_starmap_3d_canvas(
         let is_search_hit = search_hits.contains(&idx);
 
         // 悬停星座聚光灯：无关恒星平滑降至 16% 透明度
-        let spotlight = if visual_hover_idx.is_some() && (hovered_idx.is_some() || hover_blend > 0.01) {
-            if is_hovered || is_neighbor || is_selected {
-                1.0
+        let spotlight =
+            if visual_hover_idx.is_some() && (hovered_idx.is_some() || hover_blend > 0.01) {
+                if is_hovered || is_neighbor || is_selected {
+                    1.0
+                } else {
+                    1.0 - hover_blend * 0.84
+                }
             } else {
-                1.0 - hover_blend * 0.84
-            }
-        } else {
-            1.0
-        };
+                1.0
+            };
         let depth_alpha = ((st.depth_z + 1.35) / 2.65).clamp(0.38, 1.0);
         let eff_alpha = (depth_alpha * vis_fade * spotlight).clamp(0.0, 1.0);
         if eff_alpha <= 0.02 {
@@ -3263,11 +3375,9 @@ fn render_starmap_3d_canvas(
                 truncate_chars(&node.id, 14)
             };
             let font_sz = if is_hovered || is_selected {
-                12.0
-            } else if is_neighbor || is_search_hit {
-                11.5
+                crate::theme::scaled_px(crate::theme::type_scale::CAPTION) + 1.0
             } else {
-                11.0
+                crate::theme::scaled_px(crate::theme::type_scale::CAPTION)
             };
             let lbl_alpha = if is_hovered || is_selected || is_search_hit {
                 245
@@ -3299,7 +3409,7 @@ fn render_starmap_3d_canvas(
             }
             let col = rk.color();
             let galley =
-                p.layout_no_wrap(rk.label_zh().to_string(), FontId::proportional(11.0), col);
+                p.layout_no_wrap(rk.label_zh().to_string(), FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)), col);
             let box_size = galley.size() + vec2(10.0, 4.0);
             let tag_rect = Rect::from_center_size(mid_pt, box_size);
             if !rect.shrink(6.0).contains_rect(tag_rect) {
@@ -3418,13 +3528,14 @@ fn render_starmap_3d_canvas(
             "{mode_hint} · 拖拽 360° 旋转 · 滚轮缩放 ({:.0}%) · 悬停进入星座聚光灯 · 点击选星看详情",
             state.star_map.zoom * 100.0
         ),
-        FontId::proportional(11.0),
+        FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         palette::with_alpha(tp.text_muted, 210),
     );
 
     let focused = ui.ctx().input(|i| i.focused);
     let dragging = resp.dragged_by(egui::PointerButton::Primary);
-    let allow_motion = motion == crate::theme::MotionMode::Full && !crate::theme::is_low_power_lite_mode();
+    let allow_motion =
+        motion == crate::theme::MotionMode::Full && !crate::theme::is_low_power_lite_mode();
     let active_60fps = dragging
         || (allow_motion
             && (state.star_map.vel_yaw.abs() > 0.002
@@ -3616,7 +3727,7 @@ fn paint_celestial_sphere_and_sectors(
                 let scol = kind.color();
                 let galley = painter.layout_no_wrap(
                     kind.sector_title().to_string(),
-                    FontId::proportional(11.0),
+                    FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                     palette::with_alpha(scol, a),
                 );
                 let dot_x = pt.x - galley.size().x * 0.5 - 6.0;
@@ -3662,7 +3773,7 @@ fn paint_celestial_sphere_and_sectors(
                     pt,
                     Align2::CENTER_CENTER,
                     title,
-                    FontId::proportional(11.0),
+                    FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                     palette::with_alpha(scol, a),
                 );
             }
@@ -3774,28 +3885,28 @@ fn paint_starmap_hover_tooltip(
         pos2(left_x, tip_rect.top() + 29.0),
         Align2::LEFT_TOP,
         line_sector,
-        FontId::proportional(11.0),
+        FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         accent,
     );
     painter.text(
         pos2(left_x, tip_rect.top() + 47.0),
         Align2::LEFT_TOP,
         line_stats,
-        FontId::proportional(11.0),
+        FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         tp.text_secondary,
     );
     painter.text(
         pos2(left_x, tip_rect.top() + 65.0),
         Align2::LEFT_TOP,
         truncate_chars(&line_rels, 40),
-        FontId::proportional(11.0),
+        FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         tp.text_secondary,
     );
     painter.text(
         pos2(left_x, tip_rect.top() + 83.0),
         Align2::LEFT_TOP,
         line_ptr,
-        FontId::monospace(11.0),
+        FontId::monospace(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
         crate::theme::active_palette().semantic_ok,
     );
     if !node.ptr.trim().is_empty() {
@@ -3803,7 +3914,7 @@ fn paint_starmap_hover_tooltip(
             pos2(left_x, tip_rect.top() + 103.0),
             Align2::LEFT_TOP,
             "点击该恒星展开右侧档案与一手原文",
-            FontId::proportional(11.0),
+            FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
             tp.text_muted,
         );
     }
@@ -3884,7 +3995,7 @@ fn render_echo_ledger_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                         ),
                         None => "等待 GET /api/ledger/stats 同步…".to_string(),
                     };
-                    ui.label(RichText::new(span_txt).size(11.0).color(tp.text_muted));
+                    ui.label(RichText::new(span_txt).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4057,7 +4168,7 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("记录类型:").size(11.0).color(tp.text_muted));
+            ui.label(RichText::new("记录类型:").size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
             for (ty, zh, col) in ledger_types() {
                 let act = state.ledger_new_type == ty;
                 if filter_chip(ui, &format!("{ty} {zh}"), None, act, col, elapsed).clicked() {
@@ -4134,7 +4245,7 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     RichText::new(
                         "门牌 ref 传入时将经过服务端格式强校验，非法格式将诚实返回 INVALID_REF",
                     )
-                    .size(11.0)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                     .color(tp.text_muted),
                 );
             }
@@ -4278,7 +4389,7 @@ fn render_ledger_items_list(
                             },
                         );
                         if let Some(t) = item.t.as_deref() {
-                            ui.label(RichText::new(t).size(11.0).color(tp.text_muted));
+                            ui.label(RichText::new(t).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_muted));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if item.r#ref.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -4308,14 +4419,14 @@ fn render_ledger_items_list(
                                 ui.label(
                                     RichText::new(format!("门牌 {rf}"))
                                         .monospace()
-                                        .size(11.0)
+                                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                         .color(tp.accent_secondary),
                                 );
                             }
                             if let Some(feel) = item.feel.as_deref().filter(|s| !s.is_empty()) {
                                 ui.label(
                                     RichText::new(format!("感受: {feel}"))
-                                        .size(11.0)
+                                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                         .color(crate::theme::active_palette().seal_red),
                                 );
                             }
@@ -4424,7 +4535,7 @@ fn render_ledger_trace_drawer(
                         ui.label(
                             RichText::new(format!("门牌: {rf}"))
                                 .monospace()
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .color(tp.accent_secondary),
                         );
                     }
@@ -4450,7 +4561,7 @@ fn render_ledger_trace_drawer(
                             .show(ui, |ui| {
                                 ui.label(crate::ui_kit::bold_text(
                                     "溯源一手原文",
-                                    11.0,
+                                    crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
                                     crate::theme::active_palette().accent_highlight,
                                 ));
                                 ui.add_space(4.0);
@@ -4477,7 +4588,7 @@ fn render_ledger_trace_drawer(
                                 tr.context_before.len(),
                                 tr.context_after.len()
                             ))
-                            .size(11.0)
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                             .color(tp.text_muted),
                         );
                         for n in tr
@@ -4493,7 +4604,7 @@ fn render_ledger_trace_drawer(
                                         n.role.as_deref().unwrap_or("ctx"),
                                         truncate_chars(s, 120)
                                     ))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_secondary),
                                 );
                             }

@@ -883,7 +883,9 @@ impl Live2DState {
                     }
                     ThemeId::HorizonPorcelain => "视界瓷白已澄明展开——光学液璃与悬浮灵动岛已就位。",
                     ThemeId::HorizonVoid => "事件视界已校准——深空黑洞引力环与极光星环已点亮。",
-                    ThemeId::TideLetterR2 => "潮汐来信 · Tide R2 已展开——海岸邮局信纸与克莱因蓝航线已就位。",
+                    ThemeId::TideLetterR2 => {
+                        "潮汐来信 · Tide R2 已展开——海岸邮局信纸与克莱因蓝航线已就位。"
+                    }
                     ThemeId::AbyssalBiolume => "深海鲸歌已响起。",
                 };
                 self.show_bubble_silent(whisper, 3.2);

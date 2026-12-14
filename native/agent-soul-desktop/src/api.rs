@@ -916,7 +916,10 @@ impl ApiHub {
                 .await
                 .map_err(|error| {
                     let lower = error.to_ascii_lowercase();
-                    if lower.contains("timeout") || lower.contains("timed out") || error.contains("超时") {
+                    if lower.contains("timeout")
+                        || lower.contains("timed out")
+                        || error.contains("超时")
+                    {
                         format!("health_timeout: {error}")
                     } else {
                         format!("health_disconnected: {error}")

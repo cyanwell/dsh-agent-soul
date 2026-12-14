@@ -81,7 +81,15 @@ export function isTestArtifact(rel) {
 }
 
 /** 运行时本体：整树打包的目录（完整单包，含 contracts/ 共享契约、src/aurabot/、bin/agent-soul-kernel.exe、顶层官方 themes/ 社区主题库与 gsv.cpp/ 本地语音工具链）。 */
-export const PAYLOAD_TREES = Object.freeze(['src', 'contracts', 'sql', 'seed', 'bin', 'themes', 'gsv.cpp']);
+export const PAYLOAD_TREES = Object.freeze(['src', 'contracts', 'sql', 'seed', 'bin', 'themes', 'wallpapers', 'gsv.cpp']);
+
+/** Curated P3R source artwork. These files ship even before their first git commit. */
+export const P3R_WALLPAPER_FILES = Object.freeze(
+  ['style1', 'style2'].flatMap((style) =>
+    ['claude', 'deepseek', 'gemini', 'glm', 'gpt', 'grok', 'kimi', 'minimax', 'qwen']
+      .map((cast) => `wallpapers/p3r-4k/${style}/${cast}_${style === 'style1' ? 's1' : 's2'}.jpg`),
+  ),
+);
 
 /**
  * 使用者要自己跑的命令行工具（文档 / howToFix / 迁移说明点名的）。
@@ -168,7 +176,7 @@ export function referencedFiles(devRoot, rel) {
  */
 export function listPayloadFiles(devRoot, { trackedOnly = true } = {}) {
   const isTracked = trackedOnly ? trackedMatcher(gitTrackedSet(devRoot)) : null;
-  const allowed = (rel) => !isTracked || isTracked(rel) || BUILD_ARTIFACTS.includes(rel);
+  const allowed = (rel) => !isTracked || isTracked(rel) || BUILD_ARTIFACTS.includes(rel) || P3R_WALLPAPER_FILES.includes(rel);
   const files = new Set();
   for (const top of PAYLOAD_TREES) for (const rel of walkTree(devRoot, top, [])) if (allowed(rel)) files.add(rel);
   const queue = [...files].filter((r) => CODE_EXT.test(r));

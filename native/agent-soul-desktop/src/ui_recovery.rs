@@ -69,7 +69,11 @@ impl CoreRecoveryTracker {
             consecutive_failures: 0,
             auto_refresh_count: 0,
             consecutive_timeouts: 0,
-            link_state: if initial_online { CoreLinkState::Online } else { CoreLinkState::Offline },
+            link_state: if initial_online {
+                CoreLinkState::Online
+            } else {
+                CoreLinkState::Offline
+            },
         }
     }
 
@@ -86,7 +90,9 @@ impl CoreRecoveryTracker {
     pub fn on_active_stream_activity(&mut self) {
         self.consecutive_failures = 0;
         self.consecutive_timeouts = 0;
-        if self.online { self.link_state = CoreLinkState::Online; }
+        if self.online {
+            self.link_state = CoreLinkState::Online;
+        }
     }
 
     /// 任意非 health API 成功即证明 Core 可达，清除累计失败并恢复在线。
@@ -107,7 +113,9 @@ impl CoreRecoveryTracker {
         }
     }
 
-    pub fn link_state(&self) -> CoreLinkState { self.link_state }
+    pub fn link_state(&self) -> CoreLinkState {
+        self.link_state
+    }
 
     pub fn on_health_probe(
         &mut self,
@@ -408,21 +416,39 @@ mod tests {
     fn v423_timeout_is_busy_until_six_inactive_probes() {
         let mut tracker = CoreRecoveryTracker::new(true);
         for _ in 0..5 {
-            assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, false), HealthTransition::StillOnline);
+            assert_eq!(
+                tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, false),
+                HealthTransition::StillOnline
+            );
             assert_eq!(tracker.link_state(), CoreLinkState::BusyHighLatency);
             assert!(tracker.is_online());
         }
-        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, false), HealthTransition::BecameOffline);
+        assert_eq!(
+            tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, false),
+            HealthTransition::BecameOffline
+        );
         assert_eq!(tracker.link_state(), CoreLinkState::Offline);
     }
 
     #[test]
     fn v423_disconnected_requires_three_and_success_restores_online() {
         let mut tracker = CoreRecoveryTracker::new(true);
-        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false), HealthTransition::StillOnline);
-        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false), HealthTransition::StillOnline);
-        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false), HealthTransition::BecameOffline);
-        assert_eq!(tracker.on_any_api_success(), HealthTransition::BecameOnline { cold_start: false });
+        assert_eq!(
+            tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false),
+            HealthTransition::StillOnline
+        );
+        assert_eq!(
+            tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false),
+            HealthTransition::StillOnline
+        );
+        assert_eq!(
+            tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false),
+            HealthTransition::BecameOffline
+        );
+        assert_eq!(
+            tracker.on_any_api_success(),
+            HealthTransition::BecameOnline { cold_start: false }
+        );
         assert_eq!(tracker.link_state(), CoreLinkState::Online);
         assert_eq!(tracker.consecutive_failures(), 0);
     }
@@ -431,19 +457,31 @@ mod tests {
     fn v423_timeout_with_active_task_has_bounded_grace_before_offline() {
         let mut tracker = CoreRecoveryTracker::new(true);
         for _ in 0..11 {
-            assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, true), HealthTransition::StillOnline);
+            assert_eq!(
+                tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, true),
+                HealthTransition::StillOnline
+            );
         }
         assert!(tracker.is_online());
         assert_eq!(tracker.link_state(), CoreLinkState::BusyHighLatency);
         // 超过有界宽限上限（12 次）后仍必须诚实转 Offline，防卡死活动标志永久掩盖断联
-        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, true), HealthTransition::BecameOffline);
+        assert_eq!(
+            tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, true),
+            HealthTransition::BecameOffline
+        );
         assert_eq!(tracker.link_state(), CoreLinkState::Offline);
 
         // 真连接拒绝（Disconnected）即便带活跃标志也应在有界宽限（6 次）内诚实转 Offline
         let mut t2 = CoreRecoveryTracker::new(true);
         for _ in 0..5 {
-            assert_eq!(t2.on_health_probe(HealthProbeOutcome::Disconnected, true, true), HealthTransition::StillOnline);
+            assert_eq!(
+                t2.on_health_probe(HealthProbeOutcome::Disconnected, true, true),
+                HealthTransition::StillOnline
+            );
         }
-        assert_eq!(t2.on_health_probe(HealthProbeOutcome::Disconnected, true, true), HealthTransition::BecameOffline);
+        assert_eq!(
+            t2.on_health_probe(HealthProbeOutcome::Disconnected, true, true),
+            HealthTransition::BecameOffline
+        );
     }
 }

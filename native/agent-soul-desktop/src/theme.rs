@@ -282,7 +282,11 @@ pub enum ThemeId {
     )]
     HorizonVoid,
     /// 潮汐来信 · Tide R2 海岸邮局纸面主题。
-    #[serde(rename = "tide-letter-r2", alias = "tide_letter_r2", alias = "TideLetterR2")]
+    #[serde(
+        rename = "tide-letter-r2",
+        alias = "tide_letter_r2",
+        alias = "TideLetterR2"
+    )]
     TideLetterR2,
 }
 
@@ -473,7 +477,10 @@ impl ThemeId {
     pub fn is_light(self) -> bool {
         matches!(
             self,
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory | ThemeId::HorizonPorcelain | ThemeId::TideLetterR2
+            ThemeId::NeoCeladonEditorial
+                | ThemeId::SunlitConservatory
+                | ThemeId::HorizonPorcelain
+                | ThemeId::TideLetterR2
         )
     }
 
@@ -519,7 +526,8 @@ impl ThemeId {
             || s.contains("瓷白")
         {
             ThemeId::HorizonPorcelain
-        } else if s.contains("tide-letter-r2") || s.contains("潮汐来信") || s.contains("海岸邮局") {
+        } else if s.contains("tide-letter-r2") || s.contains("潮汐来信") || s.contains("海岸邮局")
+        {
             ThemeId::TideLetterR2
         } else if s.contains("starcat")
             || s.contains("gemini")
@@ -1529,7 +1537,7 @@ pub struct ThemeOverrides {
     /// HORIZON 绕边情绪流光边框开关。
     #[serde(default = "default_true")]
     pub mood_border_beam: bool,
-    /// 当前选用的 P3R 角色 4K 壁纸 slug（例如 `"deepseek_s2"`）。
+    /// 当前选用的 P3R 角色高清壁纸 slug（例如 `"deepseek_s2"`）。
     #[serde(default)]
     pub p3r_wallpaper_slug: Option<String>,
     /// 当前选用的 P3R 九姐妹角色专属色板 ID（`"gemini" | "deepseek" | "gpt" | "claude" | "kimi" | "qwen" | "minimax" | "grok" | "glm"`）。
@@ -3554,7 +3562,11 @@ pub fn build_cjk_font_definitions_for(theme: ThemeId) -> (FontDefinitions, FontL
             (theme == ThemeId::TideLetterR2)
                 .then(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
                 .flatten()
-                .map(|profile| profile.join("Downloads").join("5d26daa43b46a1562827428.ttf"))
+                .map(|profile| {
+                    profile
+                        .join("Downloads")
+                        .join("5d26daa43b46a1562827428.ttf")
+                })
         });
     if let Some(path) = local_display_font {
         if let Ok(bytes) = fs::read(&path) {
@@ -3722,7 +3734,11 @@ mod tests {
             let [r, g, b, _] = c.to_srgba_unmultiplied();
             let f = |v: u8| {
                 let x = v as f32 / 255.0;
-                if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
             };
             0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
         };
@@ -3855,7 +3871,10 @@ mod tests {
         assert_eq!(ThemeId::from_str_id("视界瓷白"), ThemeId::HorizonPorcelain);
         assert_eq!(ThemeId::from_str_id("horizon-void"), ThemeId::HorizonVoid);
         assert_eq!(ThemeId::from_str_id("事件视界"), ThemeId::HorizonVoid);
-        assert_eq!(ThemeId::from_str_id("tide-letter-r2"), ThemeId::TideLetterR2);
+        assert_eq!(
+            ThemeId::from_str_id("tide-letter-r2"),
+            ThemeId::TideLetterR2
+        );
         assert_eq!(ThemeId::from_str_id("潮汐来信"), ThemeId::TideLetterR2);
 
         // 校验全部 12 套主题序列化再反序列化闭环无损

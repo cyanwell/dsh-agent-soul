@@ -1268,9 +1268,9 @@ fn test_always_on_v25_rules_parsing_and_cognitive_subtab_render() {
 #[test]
 fn v42_echo_observatory_isotropy_vault_and_hybrid_trace_dual_theme_headless() {
     use crate::models::{
-        EchoIsotropyFrame, EchoIsotropyStatusResponse, EchoV4GovernanceBundle,
-        EchoVaultAudit, EchoVaultHistoryResponse, EchoVaultPermissions, EchoVaultSnapshot,
-        EchoVaultStatusResponse, EchoVaultVersionItem,
+        EchoIsotropyFrame, EchoIsotropyStatusResponse, EchoV4GovernanceBundle, EchoVaultAudit,
+        EchoVaultHistoryResponse, EchoVaultPermissions, EchoVaultSnapshot, EchoVaultStatusResponse,
+        EchoVaultVersionItem,
     };
 
     let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
@@ -1366,7 +1366,8 @@ fn v42_echo_observatory_isotropy_vault_and_hybrid_trace_dual_theme_headless() {
     });
 
     // 同时喂入数组形态和对象形态的 ECHO hybrid-search 归因结果
-    let hybrid_resp: EchoSearchResponse = serde_json::from_str(r#"{
+    let hybrid_resp: EchoSearchResponse = serde_json::from_str(
+        r#"{
         "ok": true,
         "engine": "echo-hybrid-p0",
         "query": "7310",
@@ -1397,7 +1398,9 @@ fn v42_echo_observatory_isotropy_vault_and_hybrid_trace_dual_theme_headless() {
                 "supersededBy": "v4log:s1#seq=10"
             }
         ]
-    }"#).unwrap();
+    }"#,
+    )
+    .unwrap();
     state.echo_search_result = Some(hybrid_resp);
     state.echo_trace_expanded.insert(0);
     state.echo_trace_expanded.insert(1);

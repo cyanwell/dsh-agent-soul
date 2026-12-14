@@ -268,7 +268,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         themed_glass_card(&mut cols[3], Some(tp.accent_secondary), |ui| {
             ui.label(
                 RichText::new("四宿主通道在线矩阵")
-                    .size(11.0)
+                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                     .color(tp.text_muted),
             );
             ui.add_space(6.0);
@@ -392,7 +392,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                                         "{} | {} 委员 | {}",
                                         cm.deliberation_mode, cm.member_count, dag_txt
                                     ))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_muted),
                                 );
                                 ui.add_space(5.0);
@@ -577,7 +577,7 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
             pos2(r.center().x, r.top() + r.height() * 0.36),
             Align2::CENTER_CENTER,
             phase_label_zh(st),
-            FontId::proportional(11.0),
+            FontId::proportional(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
             if is_cur || is_vis {
                 tp.text_primary
             } else {
@@ -588,7 +588,7 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
             pos2(r.center().x, r.top() + r.height() * 0.72),
             Align2::CENTER_CENTER,
             truncate_chars(st, 10),
-            FontId::monospace(11.0),
+            FontId::monospace(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
             if is_cur { st_col } else { tp.text_muted },
         );
 
@@ -601,7 +601,7 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
                     badge_c,
                     Align2::CENTER_CENTER,
                     format!("{cnt}"),
-                    FontId::monospace(crate::theme::scaled_px(11.0)),
+                    FontId::monospace(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)),
                     crate::theme::contrast_on(badge_bg),
                 );
             }
@@ -657,7 +657,7 @@ fn render_committee_state_machine_view(ui: &mut Ui, graph: &CommitteeGraphRespon
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(truncate_chars(&graph.committee.question, 220))
-                            .size(11.0)
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                             .color(tp.text_secondary),
                     );
                 }
@@ -689,7 +689,7 @@ fn render_committee_state_machine_view(ui: &mut Ui, graph: &CommitteeGraphRespon
                                     short_time(&tr.at),
                                     truncate_chars(&tr.reason, 48)
                                 ))
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .color(tp.text_secondary),
                             );
                         });
@@ -746,14 +746,14 @@ fn render_committee_state_machine_view(ui: &mut Ui, graph: &CommitteeGraphRespon
                                         status,
                                         truncate_chars(text, 78)
                                     ))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_primary),
                                 );
                             }
                         } else {
                             ui.label(
                                 RichText::new("本次审议未进入有限讨论阶段（或纯盲审直达定案）")
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_muted),
                             );
                         }
@@ -832,7 +832,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                                     if lk.stale { " (stale)" } else { "" }
                                 ))
                                 .monospace()
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .color(tp.text_primary),
                             );
                         });
@@ -847,7 +847,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                             };
                             ui.label(
                                 RichText::new(format!("受阻于: {blockers}"))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_secondary),
                             );
                         });
@@ -923,7 +923,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                                     .unwrap_or(&rep.summary),
                                 150,
                             ))
-                            .size(11.0)
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                             .color(tp.text_secondary),
                         );
                     }
@@ -1006,7 +1006,7 @@ fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse
                                         truncate_chars(&cmd.command, 66)
                                     ))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(if cmd.ok {
                                         crate::theme::active_palette().semantic_ok
                                     } else {
@@ -1019,7 +1019,7 @@ fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse
                                 RichText::new(
                                     "尚未执行程序取证门（DAG 节点全部核验通过后自动触发）",
                                 )
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .color(tp.text_muted),
                             );
                         }
@@ -1041,7 +1041,7 @@ fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse
                         if graph.attentions.is_empty() {
                             ui.label(
                                 RichText::new("零未处理告警：推理循环与工具空转看门狗均正常。")
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(crate::theme::active_palette().semantic_ok),
                             );
                         } else {
@@ -1062,7 +1062,7 @@ fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse
                                             a.member.as_deref().unwrap_or("-"),
                                             truncate_chars(&a.summary, 68)
                                         ))
-                                        .size(11.0)
+                                        .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                         .color(tp.text_primary),
                                     );
                                 });
@@ -1123,7 +1123,7 @@ fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse
                         }
                         ui.label(
                             RichText::new(format!("预算 {budget}"))
-                                .size(11.0)
+                                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                 .color(tp.text_muted),
                         );
                     });
@@ -1146,7 +1146,7 @@ fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse
                 if graph.board.is_empty() {
                     ui.label(
                         RichText::new("公共板暂无可见消息（未封轮阶段自动脱敏隐藏）")
-                            .size(11.0)
+                            .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                             .color(tp.text_muted),
                     );
                 } else {
@@ -1156,12 +1156,12 @@ fn render_committee_swarm_audit_view(ui: &mut Ui, graph: &CommitteeGraphResponse
                             render_chip_badge(ui, &b.channel, tp.accent_secondary);
                             ui.label(crate::ui_kit::bold_text(
                                 b.agent.as_deref().unwrap_or("system"),
-                                11.0,
+                                crate::theme::scaled_px(crate::theme::type_scale::CAPTION),
                                 crate::theme::active_palette().semantic_info,
                             ));
                             ui.label(
                                 RichText::new(truncate_chars(&b.text.replace('\n', " "), 92))
-                                    .size(11.0)
+                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
                                     .color(tp.text_secondary),
                             );
                         });
