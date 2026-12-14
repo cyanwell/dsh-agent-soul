@@ -6,15 +6,225 @@
 
 import { resolveEffectiveContextWindow, computeEffectiveContextBudget } from '../../llm/context-window.mjs';
 import { estimateTokens, frameTokens } from '../../agent/context-budget.mjs';
-import { compactNativeSession } from '../../agent/context-manager.mjs';
+import { compactNativeSession, buildSixSlotsTelemetry } from '../../agent/context-manager.mjs';
 import {
   computeWorkingSetBreakdown,
   extractPagedOutContract,
   createPagedOutRegistry,
 } from '../../memory/huanqi/working-set.mjs';
 
+const SESSION_VITALS_RE = /^\/api\/sessions\/([^/]+)\/vitals$/;
+
+export function extractSessionVitalsId(pathname) {
+  const m = SESSION_VITALS_RE.exec(String(pathname || ''));
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]).trim() || null;
+  } catch {
+    return m[1].trim() || null;
+  }
+}
+
 export function isHuanqiRoutePath(pathname) {
-  return pathname === '/api/context/vitals' || pathname === '/api/context/huanqi';
+  const p = String(pathname || '');
+  return p === '/api/context/vitals'
+    || p === '/api/context/huanqi'
+    || p === '/api/huanqi/panel'
+    || SESSION_VITALS_RE.test(p);
+}
+
+/**
+ * 单一权威口径：为指定会话（或最新活跃采样会话）提取六槽遥测、Prefix Cache 锁死边界与 dSB 三态决策快照。
+ * 供 GET /api/context/vitals、GET /api/sessions/:id/vitals 与 GET /api/huanqi/panel 共同复用，杜绝两把尺子。
+ */
+export function buildSessionVitalsPayload({ targetSid = '', config, llm, store, loop, tools } = {}) {
+  let resolvedSid = String(targetSid || '').trim();
+  if (!resolvedSid && loop && loop.__sessionEngineSnapshots instanceof Map && loop.__sessionEngineSnapshots.size > 0) {
+    let bestSid = '';
+    let bestAt = -1;
+    for (const [sid, snap] of loop.__sessionEngineSnapshots.entries()) {
+      const ts = snap && snap.updatedAt ? Date.parse(snap.updatedAt) : 0;
+      if (!bestSid || ts >= bestAt) {
+        bestSid = sid;
+        bestAt = ts;
+      }
+    }
+    if (bestSid) resolvedSid = bestSid;
+  }
+  if (!resolvedSid && store && typeof store.list === 'function') {
+    try {
+      const ls = store.list();
+      if (Array.isArray(ls) && ls.length) resolvedSid = String(ls[0].id || ls[0].sessionId || '');
+    } catch { /* ignore */ }
+  }
+
+  const ctxCfg = (config && config.context) || {};
+  const wmCfg = (ctxCfg.watermark && typeof ctxCfg.watermark === 'object') ? ctxCfg.watermark : {};
+  const warnTh = Number.isFinite(Number(wmCfg.warn)) ? Number(wmCfg.warn) : 0.45;
+  const alertTh = Number.isFinite(Number(wmCfg.alert)) ? Number(wmCfg.alert) : 0.60;
+  const emergencyTh = Number.isFinite(Number(wmCfg.emergency)) ? Number(wmCfg.emergency) : 0.80;
+  const compactTh = Number.isFinite(Number(ctxCfg.compactWatermarkRatio)) ? Number(ctxCfg.compactWatermarkRatio) : 0.72;
+  const maxFrames = Number(ctxCfg.maxFrames) || 60;
+
+  const sessionModelCfg = (loop && typeof loop.getSessionModelConfig === 'function' && resolvedSid)
+    ? loop.getSessionModelConfig(resolvedSid)
+    : null;
+  const winInfo = resolveEffectiveContextWindow({
+    config,
+    llm,
+    providerId: (sessionModelCfg && sessionModelCfg.provider) || undefined,
+    modelId: (sessionModelCfg && sessionModelCfg.model) || undefined,
+  });
+  const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
+  const budgetCalc = computeEffectiveContextBudget({
+    contextWindow: winInfo.contextWindow,
+    maxOutputTokens: Number(config && config.llm && config.llm.maxTokens) || 4096,
+    userMaxTokens: explicitCfgBudget,
+    budgetRatio: ctxCfg.budgetRatio,
+    safetyMargin: ctxCfg.safetyMargin,
+  });
+
+  let windowTokens = winInfo.contextWindow;
+  let budgetTokens = budgetCalc.budgetTokens;
+  let contextWindowSource = winInfo.contextWindowSource || 'default';
+  let frameCount = 0;
+  let historyTokens = 0;
+  let systemPrefixTokens = 0;
+  let toolsTokens = 0;
+  let estimatedTokens = 0;
+  let source = 'estimated';
+
+  if (resolvedSid && store) {
+    try {
+      const frames = typeof store.readAll === 'function'
+        ? store.readAll(resolvedSid)
+        : (typeof store.recent === 'function' ? store.recent(resolvedSid, Math.max(maxFrames, 200)) : []);
+      if (Array.isArray(frames)) {
+        frameCount = frames.length;
+        let startIdx = 0;
+        for (let i = frames.length - 1; i >= 0; i--) {
+          if (frames[i] && frames[i].type === 'summary') { startIdx = i; break; }
+        }
+        for (let i = startIdx; i < frames.length; i++) {
+          historyTokens += frameTokens(frames[i]);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const liveBudget = resolvedSid && loop
+    ? (typeof loop.getSessionBudget === 'function'
+      ? loop.getSessionBudget(resolvedSid)
+      : ((loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.get(resolvedSid))
+        || (loop.__lastBudget && loop.__budgetSession === resolvedSid ? loop.__lastBudget : null)))
+    : null;
+  if (liveBudget && Number.isFinite(Number(liveBudget.budgetTokens)) && Number(liveBudget.budgetTokens) > 0) {
+    source = 'live-budget';
+    windowTokens = Number(liveBudget.contextWindow) >= 2048 ? Number(liveBudget.contextWindow) : windowTokens;
+    budgetTokens = Number(liveBudget.budgetTokens);
+    contextWindowSource = liveBudget.contextWindowSource || contextWindowSource;
+    const cal = Number(liveBudget.calibratedTotalTokens);
+    const rawTot = Number(liveBudget.totalTokens);
+    estimatedTokens = Number.isFinite(cal) && cal > 0 ? Math.round(cal) : (Number.isFinite(rawTot) ? Math.round(rawTot) : historyTokens);
+    const liveKept = Number(liveBudget.keptTokens);
+    if (Number.isFinite(liveKept) && liveKept >= 0) {
+      historyTokens = Math.round(liveKept);
+      systemPrefixTokens = Math.max(0, estimatedTokens - historyTokens);
+    }
+  } else {
+    try {
+      if (loop && typeof loop.systemPrompt === 'function' && resolvedSid) {
+        const sysText = loop.systemPrompt(resolvedSid, { tools });
+        if (sysText) systemPrefixTokens += estimateTokens(sysText);
+      }
+    } catch { /* ignore */ }
+    try {
+      const specs = tools && typeof tools.specs === 'function' ? tools.specs() : [];
+      if (Array.isArray(specs) && specs.length > 0) {
+        toolsTokens = estimateTokens(JSON.stringify(specs));
+        systemPrefixTokens += toolsTokens;
+      }
+    } catch { /* ignore */ }
+    estimatedTokens = historyTokens + systemPrefixTokens;
+  }
+
+  const usageRatio = budgetTokens > 0
+    ? Number(Math.min(1.5, estimatedTokens / budgetTokens).toFixed(4))
+    : 0;
+  const level = usageRatio >= emergencyTh ? 'emergency'
+    : (usageRatio >= alertTh ? 'alert'
+      : (usageRatio >= warnTh ? 'warn' : 'ok'));
+
+  const engineSnap = (loop && loop.__sessionEngineSnapshots && resolvedSid)
+    ? loop.__sessionEngineSnapshots.get(resolvedSid)
+    : null;
+  const workingSet = (engineSnap && engineSnap.workingSet) || computeWorkingSetBreakdown({
+    slotTokens: { persona: systemPrefixTokens, history: historyTokens, input: 0, material: 0 },
+    totalTokens: estimatedTokens,
+    budgetTokens,
+    foldedTools: engineSnap ? engineSnap.foldedTools : {},
+    stepMasked: engineSnap ? engineSnap.stepMasked : {},
+    cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
+  });
+  const pagedOutCount = (loop && loop.__pagedOutRegistry && resolvedSid)
+    ? loop.__pagedOutRegistry.list(resolvedSid).length
+    : 0;
+
+  const dsbDecisionSummary = (engineSnap && engineSnap.dsbDecisionSummary)
+    || (liveBudget && liveBudget.dsbDecisionSummary)
+    || null;
+  const rawSixSlotBreakdown = (engineSnap && engineSnap.sixSlotBreakdown)
+    || (liveBudget && liveBudget.sixSlotBreakdown)
+    || null;
+  const sixSlots = (engineSnap && engineSnap.sixSlots)
+    || (liveBudget && liveBudget.sixSlots)
+    || buildSixSlotsTelemetry({
+      sixSlotBreakdown: rawSixSlotBreakdown || {
+        persona: Math.max(0, systemPrefixTokens - toolsTokens),
+        manual: 0,
+        index: 0,
+        history: historyTokens,
+        material: 0,
+        input: 0,
+      },
+      toolsTokens,
+      memoryTokens: dsbDecisionSummary ? Number(dsbDecisionSummary.usedTokens) || 0 : 0,
+      budgetTokens,
+      totalTokens: estimatedTokens,
+      systemPrefixHash: (engineSnap && engineSnap.systemPrefixHash) || null,
+      toolsHash: (engineSnap && engineSnap.toolsHash) || null,
+      prefixHash: (engineSnap && engineSnap.prefixHash) || null,
+      prefixStable: engineSnap ? engineSnap.prefixStable !== false : true,
+      prefixMatchRatio: engineSnap && engineSnap.prefixMatchRatio !== undefined ? engineSnap.prefixMatchRatio : null,
+      prefixCacheMode: (engineSnap && engineSnap.prefixCacheMode) || undefined,
+      sampled: Boolean(engineSnap || liveBudget),
+    });
+
+  return {
+    ok: true,
+    sessionId: resolvedSid || null,
+    model: winInfo.modelId || (llm && llm.model) || (config && config.llm && config.llm.model) || null,
+    contextWindowSource,
+    source,
+    estimatedTokens,
+    historyTokens,
+    systemPrefixTokens,
+    budgetTokens,
+    windowTokens,
+    frameCount,
+    maxFrames,
+    usageRatio,
+    watermark: { warn: warnTh, alert: alertTh, emergency: emergencyTh, compact: compactTh },
+    level,
+    workingSet,
+    stepMasked: (engineSnap && engineSnap.stepMasked) || { count: 0, savedChars: 0, savedTokens: 0, items: [] },
+    cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
+    pagedOutCount,
+    sixSlots,
+    prefixCacheBoundary: sixSlots ? sixSlots.prefixCacheBoundary : null,
+    dsbDecisionSummary,
+    ...(engineSnap && engineSnap.watchdog ? { watchdog: engineSnap.watchdog } : {}),
+  };
 }
 
 export async function handleHuanqiRoutes(req, res, url, deps = {}) {
@@ -32,145 +242,39 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
   } = deps;
   const p = url.pathname;
 
-  if (p === '/api/context/vitals' && req.method === 'GET') {
+  if ((p === '/api/context/vitals' || SESSION_VITALS_RE.test(p)) && (req.method === 'GET' || req.method === 'HEAD')) {
+    const pathSid = extractSessionVitalsId(p);
+    const reqSid = pathSid || String(url.searchParams.get('session') || url.searchParams.get('sessionId') || '').trim();
+    const payload = buildSessionVitalsPayload({ targetSid: reqSid, config, llm, store, loop, tools });
+    json(res, 200, payload);
+    return true;
+  }
+
+  if (p === '/api/huanqi/panel' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const t0 = Date.now();
     const reqSid = String(url.searchParams.get('session') || url.searchParams.get('sessionId') || '').trim();
-    let targetSid = reqSid;
-    if (!targetSid && store && typeof store.list === 'function') {
-      try {
-        const ls = store.list();
-        if (Array.isArray(ls) && ls.length) targetSid = String(ls[0].id || ls[0].sessionId || '');
-      } catch { /* ignore */ }
-    }
-    const ctxCfg = (config && config.context) || {};
-    const wmCfg = (ctxCfg.watermark && typeof ctxCfg.watermark === 'object') ? ctxCfg.watermark : {};
-    const warnTh = Number.isFinite(Number(wmCfg.warn)) ? Number(wmCfg.warn) : 0.45;
-    const alertTh = Number.isFinite(Number(wmCfg.alert)) ? Number(wmCfg.alert) : 0.60;
-    const emergencyTh = Number.isFinite(Number(wmCfg.emergency)) ? Number(wmCfg.emergency) : 0.80;
-    const compactTh = Number.isFinite(Number(ctxCfg.compactWatermarkRatio)) ? Number(ctxCfg.compactWatermarkRatio) : 0.72;
-    const maxFrames = Number(ctxCfg.maxFrames) || 60;
-
-    const sessionModelCfg = (loop && typeof loop.getSessionModelConfig === 'function' && targetSid)
-      ? loop.getSessionModelConfig(targetSid)
-      : null;
-    const winInfo = resolveEffectiveContextWindow({
-      config,
-      llm,
-      providerId: (sessionModelCfg && sessionModelCfg.provider) || undefined,
-      modelId: (sessionModelCfg && sessionModelCfg.model) || undefined,
-    });
-    const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
-    const budgetCalc = computeEffectiveContextBudget({
-      contextWindow: winInfo.contextWindow,
-      maxOutputTokens: Number(config && config.llm && config.llm.maxTokens) || 4096,
-      userMaxTokens: explicitCfgBudget,
-      budgetRatio: ctxCfg.budgetRatio,
-      safetyMargin: ctxCfg.safetyMargin,
-    });
-
-    let windowTokens = winInfo.contextWindow;
-    let budgetTokens = budgetCalc.budgetTokens;
-    let contextWindowSource = winInfo.contextWindowSource || 'default';
-    let frameCount = 0;
-    let historyTokens = 0;
-    let systemPrefixTokens = 0;
-    let estimatedTokens = 0;
-    let source = 'estimated';
-
-    if (targetSid && store) {
-      try {
-        const frames = typeof store.readAll === 'function'
-          ? store.readAll(targetSid)
-          : (typeof store.recent === 'function' ? store.recent(targetSid, Math.max(maxFrames, 200)) : []);
-        if (Array.isArray(frames)) {
-          frameCount = frames.length;
-          let startIdx = 0;
-          for (let i = frames.length - 1; i >= 0; i--) {
-            if (frames[i] && frames[i].type === 'summary') { startIdx = i; break; }
-          }
-          for (let i = startIdx; i < frames.length; i++) {
-            historyTokens += frameTokens(frames[i]);
-          }
-        }
-      } catch { /* ignore */ }
-    }
-
-    const liveBudget = targetSid && loop
-      ? (typeof loop.getSessionBudget === 'function'
-        ? loop.getSessionBudget(targetSid)
-        : ((loop.__sessionBudgets instanceof Map && loop.__sessionBudgets.get(targetSid))
-          || (loop.__lastBudget && loop.__budgetSession === targetSid ? loop.__lastBudget : null)))
-      : null;
-    if (liveBudget && Number.isFinite(Number(liveBudget.budgetTokens)) && Number(liveBudget.budgetTokens) > 0) {
-      source = 'live-budget';
-      windowTokens = Number(liveBudget.contextWindow) >= 2048 ? Number(liveBudget.contextWindow) : windowTokens;
-      budgetTokens = Number(liveBudget.budgetTokens);
-      contextWindowSource = liveBudget.contextWindowSource || contextWindowSource;
-      const cal = Number(liveBudget.calibratedTotalTokens);
-      const rawTot = Number(liveBudget.totalTokens);
-      estimatedTokens = Number.isFinite(cal) && cal > 0 ? Math.round(cal) : (Number.isFinite(rawTot) ? Math.round(rawTot) : historyTokens);
-      const liveKept = Number(liveBudget.keptTokens);
-      if (Number.isFinite(liveKept) && liveKept >= 0) {
-        historyTokens = Math.round(liveKept);
-        systemPrefixTokens = Math.max(0, estimatedTokens - historyTokens);
-      }
-    } else {
-      try {
-        if (loop && typeof loop.systemPrompt === 'function' && targetSid) {
-          const sysText = loop.systemPrompt(targetSid, { tools });
-          if (sysText) systemPrefixTokens += estimateTokens(sysText);
-        }
-      } catch { /* ignore */ }
-      try {
-        const specs = tools && typeof tools.specs === 'function' ? tools.specs() : [];
-        if (Array.isArray(specs) && specs.length > 0) {
-          systemPrefixTokens += estimateTokens(JSON.stringify(specs));
-        }
-      } catch { /* ignore */ }
-      estimatedTokens = historyTokens + systemPrefixTokens;
-    }
-
-    const usageRatio = budgetTokens > 0
-      ? Number(Math.min(1.5, estimatedTokens / budgetTokens).toFixed(4))
-      : 0;
-    const level = usageRatio >= emergencyTh ? 'emergency'
-      : (usageRatio >= alertTh ? 'alert'
-        : (usageRatio >= warnTh ? 'warn' : 'ok'));
-
-    const engineSnap = (loop && loop.__sessionEngineSnapshots && targetSid)
-      ? loop.__sessionEngineSnapshots.get(targetSid)
-      : null;
-    const workingSet = (engineSnap && engineSnap.workingSet) || computeWorkingSetBreakdown({
-      slotTokens: { persona: systemPrefixTokens, history: historyTokens, input: 0, material: 0 },
-      totalTokens: estimatedTokens,
-      budgetTokens,
-      foldedTools: engineSnap ? engineSnap.foldedTools : {},
-      stepMasked: engineSnap ? engineSnap.stepMasked : {},
-      cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
-    });
-    const pagedOutCount = (loop && loop.__pagedOutRegistry && targetSid)
-      ? loop.__pagedOutRegistry.list(targetSid).length
-      : 0;
-
+    const vitals = buildSessionVitalsPayload({ targetSid: reqSid, config, llm, store, loop, tools });
     json(res, 200, {
       ok: true,
-      sessionId: targetSid || null,
-      model: winInfo.modelId || (llm && llm.model) || (config && config.llm && config.llm.model) || null,
-      contextWindowSource,
-      source,
-      estimatedTokens,
-      historyTokens,
-      systemPrefixTokens,
-      budgetTokens,
-      windowTokens,
-      frameCount,
-      maxFrames,
-      usageRatio,
-      watermark: { warn: warnTh, alert: alertTh, emergency: emergencyTh, compact: compactTh },
-      level,
-      workingSet,
-      stepMasked: (engineSnap && engineSnap.stepMasked) || { count: 0, savedChars: 0, savedTokens: 0, items: [] },
-      cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
-      pagedOutCount,
+      at: new Date().toISOString(),
+      activeMinutes: 180,
+      scanned: 0,
+      viaBridge: false,
+      degraded: true,
+      degradedReason: '独立 Web 服务模式，已返回原生六槽与 dSB 实时遥测视图',
+      judged: 0,
+      byLevel: {},
+      sessions: [],
+      purged: [],
+      purgedCount: 0,
+      thresholds: { watch: 0.25, warn: 0.15, intervene: 0.10 },
+      recentRuns: { ok: true, count: 0, runs: [], intervalMinutes: 30 },
+      telemetrySessionId: vitals.sessionId,
+      sixSlots: vitals.sixSlots,
+      prefixCacheBoundary: vitals.prefixCacheBoundary,
+      dsbDecisionSummary: vitals.dsbDecisionSummary,
+      ...(vitals.watchdog ? { watchdog: vitals.watchdog } : {}),
+      ms: Date.now() - t0,
     });
     return true;
   }
@@ -269,4 +373,4 @@ export async function handleHuanqiRoutes(req, res, url, deps = {}) {
   return false;
 }
 
-export default { isHuanqiRoutePath, handleHuanqiRoutes };
+export default { isHuanqiRoutePath, extractSessionVitalsId, buildSessionVitalsPayload, handleHuanqiRoutes };

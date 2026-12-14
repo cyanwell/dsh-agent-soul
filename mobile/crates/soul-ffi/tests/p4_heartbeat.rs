@@ -84,6 +84,8 @@ fn autonomy_acts_only_when_user_really_away() {
                 model: Some("m".into()),
                 models: None,
                 api_key: None,
+                temperature: None,
+                auth_style: None,
             })
             .unwrap();
         engine.select_model(ModelSelection { provider: "mock-local".into(), model: "m".into(), reasoning_effort: None }).unwrap();
@@ -125,7 +127,9 @@ fn autonomy_acts_only_when_user_really_away() {
     let o = rt.block_on(engine.heartbeat(HeartbeatTrigger::AutonomyPeriodic, Some(60_000)));
     assert!(!o.autonomy.unwrap().acted);
     let caps = engine.capabilities();
-    assert_eq!(caps.items.len(), 16);
+    assert_eq!(caps.items.len(), 18, "仓库 12 个 + 手机端 6 个（含连接电脑、记忆同步）");
+    let link = caps.items.iter().find(|c| c.id == "desktop-link").unwrap();
+    assert!(!link.available && link.why.as_deref().is_some_and(|w| w.contains("/pairing")), "没配对：{link:?}");
     let auto = caps.items.iter().find(|c| c.id == "autonomy").unwrap();
     assert!(auto.available && auto.why.is_none());
     let _ = Arc::new(());

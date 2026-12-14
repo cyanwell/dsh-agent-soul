@@ -231,13 +231,23 @@ pub fn client(
     keys: Arc<MapKeys>,
     timeouts: soul_llm::http::Timeouts,
 ) -> soul_llm::LlmClient {
-    let settings = soul_llm::ClientSettings {
+    soul_llm::LlmClient::with_http(settings_for(base, id, model, "openai", stream), keys, http(timeouts))
+}
+
+/// 同 [`client`]，协议可选（`openai` / `anthropic` / `gemini`）。
+pub fn client_proto(base: &str, id: &str, model: &str, protocol: &str, stream: bool, keys: Arc<MapKeys>) -> soul_llm::LlmClient {
+    soul_llm::LlmClient::with_http(settings_for(base, id, model, protocol, stream), keys, http(soul_llm::http::Timeouts::default()))
+}
+
+/// 单供应商的客户端配置。
+pub fn settings_for(base: &str, id: &str, model: &str, protocol: &str, stream: bool) -> soul_llm::ClientSettings {
+    soul_llm::ClientSettings {
         provider: id.into(),
         model: Some(model.into()),
         stream,
         providers: vec![soul_llm::profile::ProviderConfig {
             id: id.into(),
-            protocol: Some("openai".into()),
+            protocol: Some(protocol.into()),
             base_url: Some(base.into()),
             model: Some(model.into()),
             key_ref: Some(format!("keystore:{id}")),
@@ -245,8 +255,7 @@ pub fn client(
             ..Default::default()
         }],
         ..Default::default()
-    };
-    soul_llm::LlmClient::with_http(settings, keys, http(timeouts))
+    }
 }
 
 /// 测试用的密钥来源：引用 → key。

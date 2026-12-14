@@ -11,9 +11,10 @@ use crate::api::ApiHub;
 use crate::chat_panel::{ChatCompanionContext, ChatPanelState, ToolTraceEntry};
 use crate::live2d::Live2DAction;
 use crate::models::{
-    ArtifactItem, CacheTelemetrySnapshot, HarnessSubtaskItem, SessionEngineSnapshot,
-    SixSlotBreakdown,
+    ArtifactItem, CacheTelemetrySnapshot, CodingCockpitSnapshot, CodingHookTestResponse,
+    ContextVitalsResponse, HarnessSubtaskItem, SessionEngineSnapshot, SixSlotBreakdown,
 };
+use std::collections::HashMap;
 use crate::powertools::PowertoolsNav;
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::stage::{compute_grounded_contain_rect, BottomFeather, StageAffectiveInput};
@@ -30,6 +31,12 @@ use egui::{
 };
 use serde_json::json;
 
+fn render_decision_badge(ui: &mut Ui, text: &str, color: Color32) {
+    Frame::NONE.fill(palette::with_alpha(color, 36)).stroke(Stroke::new(0.6_f32, color)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
+        ui.label(RichText::new(text).size(11.0).color(color));
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
     Artifact,
@@ -37,15 +44,17 @@ pub enum InspectorTab {
     Media,
     SoulRig,
     Telemetry,
+    Runs,
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SoulRig,
         Self::Artifact,
         Self::Diff,
         Self::Media,
         Self::Telemetry,
+        Self::Runs,
     ];
 
     pub fn label_zh(self) -> &'static str {
@@ -55,6 +64,7 @@ impl InspectorTab {
             Self::Diff => "Diff",
             Self::Media => "媒体",
             Self::Telemetry => "遥测",
+            Self::Runs => "工程",
         }
     }
 
@@ -66,6 +76,7 @@ impl InspectorTab {
             Self::Diff => tp.semantic_ok,
             Self::Media => tp.accent_secondary,
             Self::Telemetry => tp.accent_warm,
+            Self::Runs => tp.semantic_info,
         }
     }
 }
@@ -119,6 +130,15 @@ pub struct RightInspectorState {
     pub media_ab_compare: bool,
     pub media_ab_other_idx: usize,
     pub media_ab_split: f32,
+
+    // Harness v4 工程驾驶舱 (Runs / Worktrees / Review / Hooks)
+    pub coding_loaded: bool,
+    pub coding_loading: bool,
+    pub coding_needs_refresh: bool,
+    pub coding_cockpit: Option<CodingCockpitSnapshot>,
+    pub coding_error: Option<String>,
+    pub coding_action_busy: Option<String>,
+    pub coding_hook_results: HashMap<String, CodingHookTestResponse>,
 }
 
 impl Default for RightInspectorState {
@@ -145,6 +165,13 @@ impl Default for RightInspectorState {
             media_ab_compare: false,
             media_ab_other_idx: 1,
             media_ab_split: 0.5,
+            coding_loaded: false,
+            coding_loading: false,
+            coding_needs_refresh: false,
+            coding_cockpit: None,
+            coding_error: None,
+            coding_action_busy: None,
+            coding_hook_results: HashMap::new(),
         }
     }
 }
@@ -189,6 +216,7 @@ pub fn render_right_inspector(
     gallery: &[MediaGalleryItem],
     cache_snap: Option<&CacheTelemetrySnapshot>,
     six_slots: Option<&SixSlotBreakdown>,
+    context_vitals: Option<&ContextVitalsResponse>,
     engine_snap: Option<&SessionEngineSnapshot>,
     tool_trace: &[ToolTraceEntry],
     mut companion: Option<&mut ChatCompanionContext<'_>>,
@@ -235,6 +263,15 @@ pub fn render_right_inspector(
                         lbl = format!("{}({})", tab.label_zh(), inspector.artifacts.len());
                     } else if tab == InspectorTab::Media && !gallery.is_empty() {
                         lbl = format!("{}({})", tab.label_zh(), gallery.len());
+                    } else if tab == InspectorTab::Runs {
+                        if let Some(cnt) = inspector
+                            .coding_cockpit
+                            .as_ref()
+                            .map(|c| c.runs.len())
+                            .filter(|&n| n > 0)
+                        {
+                            lbl = format!("{}({cnt})", tab.label_zh());
+                        }
                     }
                     let tab_accent = tab.accent();
                     let font = if active {
@@ -286,6 +323,11 @@ pub fn render_right_inspector(
                         if tab == InspectorTab::Artifact {
                             inspector.artifacts_loading = true;
                             api.list_artifacts(session_id.map(str::to_string), None);
+                        } else if tab == InspectorTab::Runs {
+                            inspector.coding_loaded = true;
+                            inspector.coding_loading = true;
+                            inspector.coding_needs_refresh = false;
+                            api.fetch_coding_cockpit();
                         }
                     }
                 }
@@ -391,11 +433,17 @@ pub fn render_right_inspector(
                             session_id,
                             cache_snap,
                             six_slots,
+                            context_vitals,
                             engine_snap,
                             tool_trace,
                             companion,
                             elapsed,
                         );
+                    }
+                    InspectorTab::Runs => {
+                        if let Some(t) = render_runs_tab(ui, api, inspector, elapsed) {
+                            toast_out = Some(t);
+                        }
                     }
                     InspectorTab::SoulRig => {}
                 });
@@ -1666,6 +1714,7 @@ fn render_telemetry_tab(
     session_id: Option<&str>,
     cache_snap: Option<&CacheTelemetrySnapshot>,
     six_slots: Option<&SixSlotBreakdown>,
+    context_vitals: Option<&ContextVitalsResponse>,
     engine_snap: Option<&SessionEngineSnapshot>,
     tool_trace: &[ToolTraceEntry],
     companion: Option<&mut ChatCompanionContext<'_>>,
@@ -1786,6 +1835,181 @@ fn render_telemetry_tab(
                 cache_inner.response.rect,
                 &cache_style,
             );
+
+            ui.add_space(10.0);
+
+            if let Some(vitals) = context_vitals {
+                if let Some(slots) = &vitals.six_slots {
+                    let eff = slots.effective_slots();
+                    ui.label(bold_text("六槽令牌分布", type_scale::CAPTION, tp.text_primary));
+                    ui.add_space(4.0);
+                    let values = [
+                        eff.system,
+                        eff.tools,
+                        eff.static_skeleton,
+                        eff.history,
+                        eff.dynamic_tail,
+                        eff.memory,
+                    ];
+                    let total = slots.budget_tokens.max(1) as f32;
+                    let colors = [
+                        tp.accent_primary,
+                        tp.accent_secondary,
+                        tp.accent_highlight,
+                        tp.semantic_ok,
+                        tp.accent_warm,
+                        tp.semantic_warn,
+                    ];
+                    let names = ["系统", "工具", "静态骨架", "历史", "动态包尾", "记忆"];
+                    let bar_w = ui.available_width().max(1.0);
+                    let (bar, _) = ui.allocate_exact_size(vec2(bar_w, 14.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 3.0, tp.surface_3);
+                    let mut x = bar.left();
+                    for (value, color) in values.iter().zip(colors) {
+                        let width = (bar.width() * (*value as f32 / total))
+                            .clamp(0.0, (bar.right() - x).max(0.0));
+                        if width > 0.0 {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height())),
+                                2.0,
+                                color,
+                            );
+                        }
+                        x += width;
+                    }
+                    let boundary_ratio = if slots.prefix_cache_boundary.locked_budget_ratio > 0.0 {
+                        slots.prefix_cache_boundary.locked_budget_ratio
+                    } else {
+                        slots.prefix_cache_boundary.locked_prefix_ratio
+                    };
+                    let boundary_x =
+                        bar.left() + bar.width() * boundary_ratio.clamp(0.0, 1.0) as f32;
+                    ui.painter().line_segment(
+                        [
+                            pos2(boundary_x, bar.top() - 3.0),
+                            pos2(boundary_x, bar.bottom() + 3.0),
+                        ],
+                        Stroke::new(1.5_f32, tp.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, name) in names.iter().enumerate() {
+                            ui.label(mono_meta(
+                                format!("{name}:{}", values[idx]),
+                                type_scale::MICRO,
+                                colors[idx],
+                            ));
+                        }
+                    });
+                    ui.label(mono_meta(
+                        format!(
+                            "前缀锁定 {} tokens · {}",
+                            slots.prefix_cache_boundary.locked_prefix_tokens,
+                            slots
+                                .prefix_cache_boundary
+                                .prefix_cache_mode
+                                .as_deref()
+                                .unwrap_or("默认")
+                        ),
+                        type_scale::MICRO,
+                        tp.text_secondary,
+                    ));
+                    ui.add_space(6.0);
+                }
+                if let Some(dsb) = &vitals.dsb_decision_summary {
+                    ui.label(bold_text(
+                        "dSB 三态打包决策",
+                        type_scale::CAPTION,
+                        tp.text_primary,
+                    ));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        render_decision_badge(
+                            ui,
+                            &format!("+1 全文 {}", dsb.counts.full),
+                            tp.semantic_ok,
+                        );
+                        render_decision_badge(
+                            ui,
+                            &format!("0 门牌 {}", dsb.counts.pointer),
+                            tp.accent_secondary,
+                        );
+                        render_decision_badge(
+                            ui,
+                            &format!("-1 警示 {}", dsb.counts.conflict_warning),
+                            tp.semantic_warn,
+                        );
+                        render_decision_badge(
+                            ui,
+                            &format!("{}/{} tokens", dsb.used_tokens, dsb.budget_tokens),
+                            tp.text_secondary,
+                        );
+                    });
+                    egui::CollapsingHeader::new("dSB 三态打包决策明细")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for decision in &dsb.decisions {
+                                let has_warn = decision
+                                    .warning_line
+                                    .as_deref()
+                                    .is_some_and(|w| !w.trim().is_empty())
+                                    || decision.state_code() == Some(-1);
+                                let id_or_lbl = if !decision.id.is_empty() {
+                                    decision.id.as_str()
+                                } else if !decision.label.is_empty() {
+                                    decision.label.as_str()
+                                } else {
+                                    "记忆项"
+                                };
+                                ui.label(mono_meta(
+                                    format!(
+                                        "{} · {} · {} tokens",
+                                        id_or_lbl,
+                                        decision.display_state(),
+                                        decision.token_cost
+                                    ),
+                                    type_scale::MICRO,
+                                    if has_warn {
+                                        tp.semantic_warn
+                                    } else {
+                                        tp.text_secondary
+                                    },
+                                ));
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+                if let Some(watchdog) = &vitals.watchdog {
+                    ui.label(bold_text(
+                        "Watchdog 行为监督",
+                        type_scale::CAPTION,
+                        tp.text_primary,
+                    ));
+                    ui.add_space(3.0);
+                    ui.label(mono_meta(
+                        format!(
+                            "轻推 {}/{} · 写操作 {} · 测试 {} · 写宽限 +{} · 停滞上限 {} · 硬刹车 {}",
+                            watchdog.nudge_count,
+                            watchdog.max_nudges,
+                            watchdog.write_calls_in_window,
+                            watchdog.test_calls_in_window,
+                            watchdog.active_write_step_bonus,
+                            watchdog.effective_no_progress_step_limit,
+                            if watchdog.behavior_broken {
+                                "已触发"
+                            } else {
+                                "正常"
+                            }
+                        ),
+                        type_scale::MICRO,
+                        if watchdog.behavior_broken {
+                            tp.semantic_warn
+                        } else {
+                            tp.text_secondary
+                        },
+                    ));
+                }
+            }
 
             ui.add_space(10.0);
 
@@ -1928,5 +2152,833 @@ fn render_subtask_row(ui: &mut Ui, node: &HarnessSubtaskItem, depth: usize) {
     });
     for c in &node.children {
         render_subtask_row(ui, c, depth + 1);
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Tab 6: Harness v4 工程驾驶舱（SQLite WAL TaskRun / Worktree / ReviewEngine / Hooks）
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_runs_tab(
+    ui: &mut Ui,
+    api: &ApiHub,
+    inspector: &mut RightInspectorState,
+    elapsed: f32,
+) -> Option<(String, bool)> {
+    let tp = active_palette();
+    let mut toast_out: Option<(String, bool)> = None;
+
+    if (!inspector.coding_loaded || inspector.coding_needs_refresh) && !inspector.coding_loading {
+        inspector.coding_loaded = true;
+        inspector.coding_loading = true;
+        inspector.coding_needs_refresh = false;
+        api.fetch_coding_cockpit();
+    }
+
+    let persistence_raw = inspector
+        .coding_cockpit
+        .as_ref()
+        .and_then(|c| c.persistence.as_deref())
+        .or_else(|| {
+            inspector
+                .coding_cockpit
+                .as_ref()
+                .and_then(|c| c.runs.first())
+                .and_then(|r| r.persistence.as_deref())
+        });
+    let (persist_label, persist_col) = match persistence_raw {
+        Some("sqlite-wal") => ("SQLite WAL", tp.semantic_ok),
+        Some("memory-sqlite") => ("Memory SQLite", tp.semantic_warn),
+        Some("memory") => ("Memory", tp.semantic_warn),
+        Some(other) if !other.trim().is_empty() => (other, tp.accent_secondary),
+        _ => ("未连接", tp.text_muted),
+    };
+
+    // 顶行标题 + 持久化徽章 + 一键刷新 & 触发审阅
+    ui.horizontal_wrapped(|ui| {
+        ui.label(bold_text(
+            "Harness v4 工程驾驶舱",
+            type_scale::CAPTION,
+            tp.text_primary,
+        ));
+        semantic_badge(ui, &tp, persist_label, persist_col);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let busy_review = inspector.coding_action_busy.as_deref() == Some("review");
+            if crate::ui_kit::micro_pill_button(
+                ui,
+                if busy_review { "审阅中..." } else { "触发审阅" },
+                tp.accent_highlight,
+                false,
+            )
+            .clicked()
+                && inspector.coding_action_busy.is_none()
+            {
+                inspector.coding_action_busy = Some("review".to_string());
+                api.coding_trigger_review(None);
+            }
+            if crate::ui_kit::micro_pill_button(
+                ui,
+                if inspector.coding_loading {
+                    "刷新中..."
+                } else {
+                    "刷新"
+                },
+                tp.accent_secondary,
+                false,
+            )
+            .clicked()
+                && !inspector.coding_loading
+            {
+                inspector.coding_loading = true;
+                inspector.coding_error = None;
+                api.fetch_coding_cockpit();
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    if let Some(err) = inspector.coding_error.as_deref() {
+        Frame::NONE
+            .fill(palette::with_alpha(tp.semantic_err, 22))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_err, 120)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(9, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("工程控制面提示：{err}"))
+                        .size(type_scale::MICRO)
+                        .color(tp.semantic_err),
+                );
+            });
+        ui.add_space(6.0);
+    }
+
+    let Some(cockpit) = inspector.coding_cockpit.clone() else {
+        Frame::NONE
+            .fill(tp.surface_1)
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(if inspector.coding_loading {
+                        "正在连接本机 Harness v4 工程控制面 (/api/coding/*)..."
+                    } else {
+                        "暂未拉取到工程控制面数据。点击右上角「刷新」连接 SQLite WAL 持久化任务、Worktree 隔离分支、ReviewEngine 与项目钩子。"
+                    })
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_muted),
+                );
+            });
+        let _ = elapsed;
+        return toast_out;
+    };
+
+    let mut run_action_req: Option<(String, &'static str)> = None;
+    let mut hook_test_req: Option<String> = None;
+    let mut jump_to_diff: Option<(String, Option<u64>, String, String)> = None;
+
+    ScrollArea::vertical()
+        .id_salt("inspector_runs_cockpit_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // ── 1. 工程任务列表 + 步骤时间轴 ─────────────────────────────────
+            ui.label(bold_text(
+                format!("工程任务 TaskRun ({})", cockpit.runs.len()),
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
+            ui.add_space(4.0);
+            if cockpit.runs.is_empty() {
+                Frame::NONE
+                    .fill(tp.surface_1)
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 150)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("暂无工程任务记录。通过 /api/coding/runs 创建持久任务后，可在此实时追踪步骤时间轴与检查点，并一键暂停、继续或中止。")
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
+                    });
+            } else {
+                for run in cockpit.runs.iter().take(8) {
+                    let st_col = match run.status.as_str() {
+                        "running" => tp.semantic_ok,
+                        "paused" => tp.semantic_warn,
+                        "aborted" | "failed" | "cancelled" => tp.semantic_err,
+                        "completed" | "done" => tp.accent_secondary,
+                        _ => tp.text_muted,
+                    };
+                    let busy_this = inspector.coding_action_busy.as_deref() == Some(run.id.as_str());
+                    Frame::NONE
+                        .fill(tp.surface_1)
+                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(st_col, 110)))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(bold_text(&run.title, type_scale::MICRO + 0.5, tp.text_primary));
+                                semantic_badge(ui, &tp, &run.status, st_col);
+                                semantic_badge(
+                                    ui,
+                                    &tp,
+                                    &format!("检查点 #{}", run.checkpoint_seq.max(run.checkpoints_count)),
+                                    tp.accent_primary,
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(mono_meta(
+                                    format!(
+                                        "{} · 分支 {} · 代理 {}/{}",
+                                        run.id, run.branch, run.active_agents, run.max_agents
+                                    ),
+                                    type_scale::MICRO,
+                                    tp.text_muted,
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let is_terminal = matches!(
+                                        run.status.as_str(),
+                                        "aborted" | "completed" | "failed" | "cancelled"
+                                    );
+                                    if !is_terminal {
+                                        if crate::ui_kit::micro_pill_button(
+                                            ui,
+                                            if busy_this { "..." } else { "中止" },
+                                            tp.semantic_err,
+                                            false,
+                                        )
+                                        .clicked()
+                                            && inspector.coding_action_busy.is_none()
+                                        {
+                                            run_action_req = Some((run.id.clone(), "abort"));
+                                        }
+                                    }
+                                    if run.status == "paused" {
+                                        if crate::ui_kit::micro_pill_button(
+                                            ui,
+                                            "继续",
+                                            tp.semantic_ok,
+                                            true,
+                                        )
+                                        .clicked()
+                                            && inspector.coding_action_busy.is_none()
+                                        {
+                                            run_action_req = Some((run.id.clone(), "resume"));
+                                        }
+                                    } else if !is_terminal {
+                                        if crate::ui_kit::micro_pill_button(
+                                            ui,
+                                            "暂停",
+                                            tp.semantic_warn,
+                                            false,
+                                        )
+                                        .clicked()
+                                            && inspector.coding_action_busy.is_none()
+                                        {
+                                            run_action_req = Some((run.id.clone(), "pause"));
+                                        }
+                                    }
+                                });
+                            });
+                            if !run.steps.is_empty() {
+                                ui.add_space(4.0);
+                                for step in &run.steps {
+                                    let step_col = match step.status.as_str() {
+                                        "done" | "completed" => tp.semantic_ok,
+                                        "running" | "verifying" => tp.accent_primary,
+                                        "blocked" | "waiting_lock" => tp.semantic_warn,
+                                        "failed" => tp.semantic_err,
+                                        _ => tp.text_muted,
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        let (dot_r, _) =
+                                            ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                                        ui.painter().circle_filled(dot_r.center(), 2.5, step_col);
+                                        ui.label(mono_meta(
+                                            format!(
+                                                "{} · {} [{}] · seq {}",
+                                                step.step_id,
+                                                step.title,
+                                                step.status,
+                                                step.updated_seq
+                                            ),
+                                            type_scale::MICRO,
+                                            tp.text_secondary,
+                                        ));
+                                    });
+                                }
+                            }
+                        });
+                    ui.add_space(5.0);
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // ── 2. Git Worktree 隔离分支列表 ──────────────────────────────────
+            ui.label(bold_text(
+                format!("Git Worktree 隔离分支 ({})", cockpit.worktrees.len()),
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
+            ui.add_space(4.0);
+            if cockpit.worktrees.is_empty() {
+                Frame::NONE
+                    .fill(tp.surface_1)
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 150)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("暂无隔离 Worktree 分支。多代理并行修改仓库时，隔离工作树与锁状态将在此实时呈现。")
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
+                    });
+            } else {
+                for wt in cockpit.worktrees.iter().take(6) {
+                    let wt_col = if wt.locked {
+                        tp.semantic_warn
+                    } else if wt.status == "integrated" {
+                        tp.semantic_ok
+                    } else if wt.status == "blocked" {
+                        tp.semantic_err
+                    } else {
+                        tp.accent_secondary
+                    };
+                    Frame::NONE
+                        .fill(tp.surface_1)
+                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(wt_col, 95)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(bold_text(&wt.branch, type_scale::MICRO, tp.text_primary));
+                                semantic_badge(ui, &tp, &wt.status, wt_col);
+                                if wt.dirty {
+                                    semantic_badge(ui, &tp, "未提交变更", tp.semantic_warn);
+                                }
+                                if wt.locked {
+                                    semantic_badge(ui, &tp, "已锁定", tp.semantic_err);
+                                }
+                            });
+                            ui.label(mono_meta(
+                                format!("基线 {} · 路径 {}", wt.base_ref, wt.workspace_rel),
+                                type_scale::MICRO,
+                                tp.text_muted,
+                            ));
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // ── 3. ReviewEngine 审阅记录 ──────────────────────────────────────
+            ui.label(bold_text(
+                format!("ReviewEngine 独立审阅 ({})", cockpit.review_runs.len()),
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
+            ui.add_space(4.0);
+            if cockpit.review_runs.is_empty() {
+                Frame::NONE
+                    .fill(tp.surface_1)
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 150)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("暂无独立代码审阅记录，可点击右上角「触发审阅」运行快照哈希与门禁核验。")
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
+                    });
+            } else {
+                for rev in cockpit.review_runs.iter().take(6) {
+                    let passed = rev.is_passed();
+                    let rev_col = if passed {
+                        tp.semantic_ok
+                    } else {
+                        tp.semantic_warn
+                    };
+                    let short_hash = rev
+                        .effective_snapshot_hash()
+                        .map(|h| h.chars().take(12).collect::<String>())
+                        .unwrap_or_else(|| "-".to_string());
+                    Frame::NONE
+                        .fill(tp.surface_1)
+                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(rev_col, 100)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                semantic_badge(
+                                    ui,
+                                    &tp,
+                                    if passed { "审阅通过" } else { "待修改" },
+                                    rev_col,
+                                );
+                                ui.label(mono_meta(
+                                    format!("快照 {short_hash}"),
+                                    type_scale::MICRO,
+                                    tp.accent_secondary,
+                                ));
+                                ui.label(mono_meta(
+                                    format!(
+                                        "P0:{} P1:{} P2:{} P3:{}",
+                                        rev.counts.p0,
+                                        rev.counts.p1,
+                                        rev.counts.p2,
+                                        rev.counts.p3
+                                    ),
+                                    type_scale::MICRO,
+                                    tp.text_muted,
+                                ));
+                            });
+                            if !rev.findings.is_empty() {
+                                ui.add_space(4.0);
+                                for finding in rev.findings.iter().take(6) {
+                                    let f_col = match finding.severity.as_str() {
+                                        "P0" => tp.semantic_err,
+                                        "P1" => tp.semantic_warn,
+                                        _ => tp.accent_secondary,
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        render_decision_badge(ui, &finding.severity, f_col);
+                                        if !finding.file.trim().is_empty() {
+                                            let loc = match finding.line {
+                                                Some(ln) => format!("{}:{}", finding.file, ln),
+                                                None => finding.file.clone(),
+                                            };
+                                            if crate::ui_kit::micro_pill_button(
+                                                ui,
+                                                &loc,
+                                                tp.accent_primary,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                jump_to_diff = Some((
+                                                    finding.file.clone(),
+                                                    finding.line,
+                                                    finding.severity.clone(),
+                                                    finding.title.clone(),
+                                                ));
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new(&finding.title)
+                                                .size(type_scale::MICRO)
+                                                .color(tp.text_secondary),
+                                        );
+                                    });
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // ── 4. 项目生命周期 Hooks 与一键测试 ──────────────────────────────
+            ui.label(bold_text(
+                format!("生命周期钩子 Hooks ({})", cockpit.hooks.len()),
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
+            ui.add_space(4.0);
+            if cockpit.hooks.is_empty() {
+                Frame::NONE
+                    .fill(tp.surface_1)
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 150)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("暂无已注册的工程生命周期钩子。")
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
+                    });
+            } else {
+                for hook in &cockpit.hooks {
+                    let st_col = match hook.last_status.as_str() {
+                        "passed" => tp.semantic_ok,
+                        "failed" => tp.semantic_err,
+                        _ => tp.text_muted,
+                    };
+                    let busy_hook =
+                        inspector.coding_action_busy.as_deref() == Some(hook.id.as_str());
+                    Frame::NONE
+                        .fill(tp.surface_1)
+                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 155)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(bold_text(&hook.name, type_scale::MICRO, tp.text_primary));
+                                semantic_badge(ui, &tp, &hook.lifecycle, tp.accent_secondary);
+                                semantic_badge(ui, &tp, &hook.last_status, st_col);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if hook.trusted {
+                                        if crate::ui_kit::micro_pill_button(
+                                            ui,
+                                            if busy_hook { "测试中..." } else { "测试" },
+                                            tp.accent_primary,
+                                            false,
+                                        )
+                                        .clicked()
+                                            && inspector.coding_action_busy.is_none()
+                                        {
+                                            hook_test_req = Some(hook.id.clone());
+                                        }
+                                    } else {
+                                        semantic_badge(ui, &tp, "未受信任", tp.semantic_warn);
+                                    }
+                                });
+                            });
+                            if !hook.summary.is_empty() {
+                                ui.label(
+                                    RichText::new(&hook.summary)
+                                        .size(type_scale::MICRO)
+                                        .color(tp.text_muted),
+                                );
+                            }
+                            if let Some(res) = inspector.coding_hook_results.get(&hook.id) {
+                                let files_txt = res
+                                    .checked_files
+                                    .map(|n| format!(" · 检查文件 {n}"))
+                                    .unwrap_or_default();
+                                let msg_txt = res.message.as_deref().unwrap_or("执行完成");
+                                ui.label(mono_meta(
+                                    format!(
+                                        "{} · 耗时 {}ms{} · {}",
+                                        if res.passed { "通过" } else { "阻断" },
+                                        res.duration_ms,
+                                        files_txt,
+                                        msg_txt
+                                    ),
+                                    type_scale::MICRO,
+                                    if res.passed {
+                                        tp.semantic_ok
+                                    } else {
+                                        tp.semantic_err
+                                    },
+                                ));
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+
+    if let Some((run_id, action)) = run_action_req {
+        inspector.coding_action_busy = Some(run_id.clone());
+        api.coding_run_action(run_id, action);
+    }
+    if let Some(hook_id) = hook_test_req {
+        inspector.coding_action_busy = Some(hook_id.clone());
+        api.coding_test_hook(hook_id);
+    }
+    if let Some((file, line, severity, title)) = jump_to_diff {
+        let line_no = line.unwrap_or(1);
+        inspector.diff_custom_text = format!(
+            "--- a/{file}\n+++ b/{file}\n@@ -{line_no},1 +{line_no},1 @@\n- // 审阅定位 [{severity}] {file}:{line_no}\n+ // {title}\n"
+        );
+        inspector.active_tab = InspectorTab::Diff;
+        toast_out = Some((format!("已切换至 Diff 视图定位 {file}:{line_no}"), true));
+    }
+
+    let _ = elapsed;
+    toast_out
+}
+
+#[cfg(test)]
+mod v42_inspector_tests {
+    use super::*;
+    use crate::api::ApiExtEvent;
+    use crate::models::{
+        CodingHookItem, CodingHookTestResponse, CodingReviewCounts, CodingReviewFinding,
+        CodingReviewReceipt, CodingReviewRunItem, CodingRunActionResponse, CodingRunItem,
+        CodingRunStep, CodingWorktreeItem,
+    };
+    use crate::theme::{active_theme, apply_theme_for, set_active_theme, ThemeId};
+
+    #[test]
+    fn v42_telemetry_and_runs_cockpit_dual_theme_headless_and_events() {
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let prev = active_theme();
+
+        let vitals: ContextVitalsResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "sessionId": "s-v42",
+            "budgetTokens": 12000,
+            "estimatedTokens": 11000,
+            "sixSlots": {
+                "sampled": true,
+                "budgetTokens": 12000,
+                "totalTokens": 11000,
+                "watermarkRatio": 0.9167,
+                "prefixCacheBoundary": {
+                    "lockedPrefixTokens": 3840,
+                    "lockedPrefixRatio": 0.349,
+                    "lockedBudgetRatio": 0.32,
+                    "boundarySlot": "staticSkeleton",
+                    "prefixStable": true,
+                    "prefixMatchRatio": null,
+                    "prefixCacheMode": "cache-aware-turn-fold"
+                },
+                "slots": {
+                    "system": { "tokens": 2400, "locked": true },
+                    "tools": { "tokens": 960, "locked": true },
+                    "staticSkeleton": { "tokens": 480, "locked": true },
+                    "history": { "tokens": 6000, "locked": false },
+                    "dynamicTail": { "tokens": 760, "locked": false },
+                    "memory": { "tokens": 400, "locked": false }
+                },
+                "tokens": { "system": 2400, "tools": 960, "staticSkeleton": 480, "history": 6000, "dynamicTail": 760, "memory": 400 }
+            },
+            "dsbDecisionSummary": {
+                "ok": true,
+                "mode": "dsb",
+                "usedTokens": 140,
+                "budgetTokens": 200,
+                "counts": { "full": 1, "pointer": 1, "omitted": 0, "conflictWarning": 1 },
+                "decisions": [
+                    { "id": "m1", "state": 1, "label": "full", "tokenCost": 48 },
+                    { "id": "m2", "state": 0, "label": "pointer", "tokenCost": 18 },
+                    { "id": "m3", "state": -1, "label": "conflict_warning", "tokenCost": 24, "warningLine": "旧配置废弃" }
+                ]
+            },
+            "watchdog": {
+                "nudgeCount": 1,
+                "maxNudges": 2,
+                "writeCallsInWindow": 2,
+                "testCallsInWindow": 3,
+                "activeWriteStepBonus": 5,
+                "effectiveNoProgressStepLimit": 9,
+                "behaviorBroken": false
+            }
+        }"#).unwrap();
+
+        let mut chat = ChatPanelState::default();
+        chat.initialized = true;
+        chat.context_vitals = Some(vitals);
+
+        let cockpit = CodingCockpitSnapshot {
+            persistence: Some("sqlite-wal".to_string()),
+            runs: vec![CodingRunItem {
+                id: "run-01".to_string(),
+                title: "Wave 6 持久化任务".to_string(),
+                status: "running".to_string(),
+                branch: "v4-dev".to_string(),
+                active_agents: 1,
+                max_agents: 4,
+                checkpoint_seq: 3,
+                checkpoints_count: 3,
+                persistence: Some("sqlite-wal".to_string()),
+                steps: vec![
+                    CodingRunStep {
+                        step_id: "plan".to_string(),
+                        title: "架构拆解".to_string(),
+                        owner_agent_id: "lead".to_string(),
+                        status: "done".to_string(),
+                        updated_seq: 1,
+                        ..Default::default()
+                    },
+                    CodingRunStep {
+                        step_id: "build".to_string(),
+                        title: "SQLite 装配".to_string(),
+                        owner_agent_id: "worker-1".to_string(),
+                        status: "running".to_string(),
+                        updated_seq: 2,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            worktrees: vec![CodingWorktreeItem {
+                id: "wt-1".to_string(),
+                branch: "feat/v42-durable".to_string(),
+                base_ref: "HEAD".to_string(),
+                workspace_rel: "worktrees/wt-1".to_string(),
+                status: "active".to_string(),
+                ..Default::default()
+            }],
+            review_runs: vec![CodingReviewRunItem {
+                id: "rev-1".to_string(),
+                status: "changes_requested".to_string(),
+                counts: CodingReviewCounts {
+                    p0: 1,
+                    p1: 0,
+                    p2: 0,
+                    p3: 0,
+                },
+                blocking: true,
+                snapshot_hash: Some("0123456789abcdef".to_string()),
+                receipt: Some(CodingReviewReceipt {
+                    receipt_id: "rc-1".to_string(),
+                    snapshot_hash: "0123456789abcdef".to_string(),
+                    passed: false,
+                    digest: "dg-1".to_string(),
+                    issued_at: "2026-12-14T00:00:00Z".to_string(),
+                }),
+                findings: vec![CodingReviewFinding {
+                    id: "F-1".to_string(),
+                    severity: "P0".to_string(),
+                    file: "src/app.mjs".to_string(),
+                    line: Some(18),
+                    title: "需要补齐脱敏门禁".to_string(),
+                    status: "open".to_string(),
+                }],
+                ..Default::default()
+            }],
+            hooks: vec![CodingHookItem {
+                id: "privacy-preflight".to_string(),
+                name: "Privacy & Secret Preflight".to_string(),
+                lifecycle: "pre-commit".to_string(),
+                enabled: true,
+                trusted: true,
+                last_status: "passed".to_string(),
+                summary: "隐私与密钥预检".to_string(),
+                ..Default::default()
+            }],
+            errors: Vec::new(),
+        };
+
+        // 验证 ChatPanelState::apply_ext_event 事件消费（含 hook durationMs + checkedFiles）
+        chat.inspector.coding_loaded = true;
+        let _ = chat.apply_ext_event(&ApiExtEvent::CodingCockpit(Ok(cockpit)));
+        let hook_toast = chat.apply_ext_event(&ApiExtEvent::CodingHookTested {
+            hook_id: "privacy-preflight".to_string(),
+            result: Ok(CodingHookTestResponse {
+                ok: true,
+                hook_id: "privacy-preflight".to_string(),
+                lifecycle: "pre-commit".to_string(),
+                dry_run: true,
+                passed: true,
+                duration_ms: 42,
+                checked_files: Some(7),
+                message: Some("隐私预检通过".to_string()),
+                ..Default::default()
+            }),
+        });
+        let (msg, ok) = hook_toast.expect("hook test should return toast");
+        assert!(ok && msg.contains("42ms") && msg.contains("7"));
+
+        let run_toast = chat.apply_ext_event(&ApiExtEvent::CodingRunAction {
+            run_id: "run-01".to_string(),
+            action: "pause".to_string(),
+            result: Ok(CodingRunActionResponse {
+                ok: true,
+                run: Some(CodingRunItem {
+                    id: "run-01".to_string(),
+                    title: "Wave 6 持久化任务".to_string(),
+                    status: "paused".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        });
+        assert!(run_toast.is_some_and(|(_, ok)| ok));
+        assert_eq!(
+            chat.inspector.coding_cockpit.as_ref().unwrap().runs[0].status,
+            "paused"
+        );
+        chat.inspector.coding_needs_refresh = false;
+
+        // 暗/亮双主题无头渲染 Telemetry 与 Runs（有数据 + 空态）
+        for theme in [ThemeId::AbyssalBiolume, ThemeId::NeoCeladonEditorial] {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, theme);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(440.0, 820.0))),
+                ..Default::default()
+            };
+
+            let mut ins_tele = chat.inspector.clone();
+            ins_tele.active_tab = InspectorTab::Telemetry;
+            let out_tele = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_right_inspector(
+                        ui,
+                        &api,
+                        &mut ins_tele,
+                        &chat,
+                        Some("s-v42"),
+                        None,
+                        &[],
+                        None,
+                        None,
+                        chat.context_vitals.as_ref(),
+                        None,
+                        &[],
+                        None,
+                        1.0,
+                    );
+                });
+            });
+            assert!(!out_tele.shapes.is_empty());
+
+            let mut ins_runs = chat.inspector.clone();
+            ins_runs.active_tab = InspectorTab::Runs;
+            ins_runs.coding_loaded = true;
+            ins_runs.coding_needs_refresh = false;
+            let out_runs = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_right_inspector(
+                        ui,
+                        &api,
+                        &mut ins_runs,
+                        &chat,
+                        Some("s-v42"),
+                        None,
+                        &[],
+                        None,
+                        None,
+                        chat.context_vitals.as_ref(),
+                        None,
+                        &[],
+                        None,
+                        1.0,
+                    );
+                });
+            });
+            assert!(!out_runs.shapes.is_empty());
+
+            // Runs 空态渲染（绝不假绿、零 panic）
+            let mut ins_empty = RightInspectorState::default();
+            ins_empty.active_tab = InspectorTab::Runs;
+            ins_empty.coding_loaded = true;
+            let out_empty = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_right_inspector(
+                        ui,
+                        &api,
+                        &mut ins_empty,
+                        &chat,
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        None,
+                        1.0,
+                    );
+                });
+            });
+            assert!(!out_empty.shapes.is_empty());
+        }
+
+        set_active_theme(prev);
     }
 }

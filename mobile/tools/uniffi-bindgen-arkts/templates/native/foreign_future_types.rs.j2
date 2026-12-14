@@ -1,0 +1,10 @@
+#[repr(C)]
+struct {{ result_type }} {
+{% if has_return %}
+    return_value: {{ return_type }},
+{% endif %}
+    call_status: RustCallStatus,
+}
+
+type {{ complete_type }} = extern "C" fn(u64, {{ result_type }});
+

@@ -1,0 +1,13 @@
+    unsafe extern "C" {
+        #[link_name = "{{ link_name }}"]
+        fn __arkts_ffi({{ ffi_params }}){% if has_return %} -> {{ ffi_return_type }}{% endif %};
+    }
+{{ lowered_args }}
+{% if has_call_status %}
+    let mut call_status = RustCallStatus::default();
+{% endif %}
+    let ffi_result = unsafe { __arkts_ffi({{ call_args }}) };
+{% if has_call_status %}
+    check_call_status(&mut call_status)?;
+{% endif %}
+    {{ lifted_return }}

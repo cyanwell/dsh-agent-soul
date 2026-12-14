@@ -414,7 +414,23 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
       pushAll(idxById.get(normPtr));
       pushAll(lookupByPtrScoped(normPtr, expectedSourceId));
     }
-    return out;
+    // Scoped relations may only resolve inside their declared source. For an unscoped
+    // relation, refuse ambiguous IDs shared by multiple sources.
+    let scoped = out;
+    if (expectedSourceId) {
+      const sid = String(expectedSourceId).trim().toLowerCase();
+      scoped = out.filter((idx) => {
+        const candidateSid = list[idx]?.echoSourceId == null ? '' : String(list[idx].echoSourceId).trim().toLowerCase();
+        return candidateSid === sid;
+      });
+    } else {
+      const sourceIds = new Set(out.map((idx) => list[idx]?.echoSourceId == null ? '' : String(list[idx].echoSourceId).trim().toLowerCase()).filter(Boolean));
+      if (sourceIds.size > 1) {
+        if (diag) diag.skippedAmbiguousCrossSource += 1;
+        scoped = [];
+      }
+    }
+    return scoped;
   };
 
   // Source 1: Explicit mo_ledger_supersede map / chains
@@ -498,7 +514,7 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
 
     const newerKeys = toStringArray(c.supersededBy);
     for (const rawNew of newerKeys) {
-      for (const fromIdx of lookupIndicesByIdOrPtr(rawNew, null)) {
+      for (const fromIdx of lookupIndicesByIdOrPtr(rawNew, candSid)) {
         tryAddEdge(fromIdx, i, defaultWeight, 'exact_superseded_by');
       }
     }
@@ -789,7 +805,7 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     allNegEdges.push({ fromIdx: u, toIdx: v });
 
     // Eligible for Phase 2 discrete order projection when base(new) >= dominanceRatio * base(old)
-    if (baseF64[u] > 0 && baseF64[u] >= baseF64[v] * dominanceRatio - 1e-12) {
+    if (baseF64[u] > 0) {
       dominanceEdges.push({ fromIdx: u, toIdx: v });
     }
     negEdgesApplied += 1;

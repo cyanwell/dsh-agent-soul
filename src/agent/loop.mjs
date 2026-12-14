@@ -2000,6 +2000,54 @@ export class AgentLoop {
             });
           } catch { /* ignore */ }
         }
+
+        // 8b) Issue #40 全过程行为监督（4-gram 相似报错归并 + 重复测试探测 + 写操作宽限 + 渐进冷却轻推与硬刹车）
+        if (!r.aborted && !r.watchdogBlocked && typeof activeWatchdog.observeToolOutcome === 'function') {
+          try {
+            const behaviorVerdict = activeWatchdog.observeToolOutcome({
+              toolName: call.name,
+              args: safeArgs,
+              ok: Boolean(r.ok),
+              output: String(r.content ?? r.stdout ?? ''),
+              error: String(r.error ?? r.stderr ?? ''),
+              errorHead: String(r.reason || r.error || ''),
+              isError: !r.ok,
+              step: steps,
+            });
+            r.watchdogBehavior = behaviorVerdict;
+            if (behaviorVerdict && behaviorVerdict.action === 'NUDGE' && behaviorVerdict.hint) {
+              pendingWatchdogHints.push(behaviorVerdict.hint);
+              emit({
+                kind: 'watchdog_nudge',
+                type: 'watchdog_nudge',
+                sessionId,
+                step: steps,
+                callId: call.id,
+                name: call.name,
+                nudgeCount: behaviorVerdict.nudgeCount,
+                maxNudges: behaviorVerdict.maxNudges,
+                primary: behaviorVerdict.primary,
+                signals: behaviorVerdict.signals,
+                hint: behaviorVerdict.hint,
+              });
+            } else if (behaviorVerdict && behaviorVerdict.action === 'BREAK_TURN') {
+              emit({
+                kind: 'watchdog_behavior_break',
+                type: 'watchdog_behavior_break',
+                sessionId,
+                step: steps,
+                callId: call.id,
+                name: call.name,
+                nudgeCount: behaviorVerdict.nudgeCount,
+                maxNudges: behaviorVerdict.maxNudges,
+                stopReason: behaviorVerdict.stopReason,
+                primary: behaviorVerdict.primary,
+                signals: behaviorVerdict.signals,
+                reason: behaviorVerdict.reason,
+              });
+            }
+          } catch { /* 行为监督异常绝不破坏主工具执行回执 */ }
+        }
       }
 
       return { res: r, durationMs, execKey };
@@ -2014,15 +2062,20 @@ export class AgentLoop {
         const wdHealth = activeWatchdog.checkHealth();
         if (wdHealth && (wdHealth.status === 'stop' || wdHealth.status === 'stopped')) {
           const stopReason = wdHealth.stopReason || activeWatchdog.stopReason || 'loop_guard';
-          const reason = (wdHealth.event && wdHealth.event.reason) || `watchdog stopped execution (${stopReason})`;
-          emit({ kind: 'watchdog_stop', type: 'watchdog_stop', sessionId, step: steps, stopReason, reason });
+          const wdStats = typeof activeWatchdog.getStats === 'function' ? activeWatchdog.getStats() : null;
+          const reason = (wdHealth.event && wdHealth.event.reason)
+            || (wdStats && wdStats.lastBehaviorSignal && wdStats.lastBehaviorSignal.summary)
+            || `watchdog stopped execution (${stopReason})`;
+          emit({ kind: 'watchdog_stop', type: 'watchdog_stop', sessionId, step: steps, stopReason, reason, watchdog: wdStats });
           return {
             text: lastText,
             steps,
             maxSteps,
             watchdogStopped: true,
+            breakTurn: Boolean(wdStats && wdStats.behaviorBroken),
             stopReason,
             reason,
+            watchdog: wdStats,
           };
         }
       }
@@ -2396,6 +2449,19 @@ export class AgentLoop {
           || (frame.step != null && record.step !== frame.step)) return null;
         return record;
       };
+      const effectivePackerMode = turnOpts && turnOpts.packerMode !== undefined
+        ? turnOpts.packerMode
+        : (ctxCfg && ctxCfg.packerMode !== undefined ? ctxCfg.packerMode : 'dsb');
+      const effectiveMemoryCandidates = Array.isArray(turnOpts?.memoryCandidates)
+        ? turnOpts.memoryCandidates
+        : null;
+      const effectiveMemoryCouplings = Array.isArray(turnOpts?.memoryCouplings)
+        ? turnOpts.memoryCouplings
+        : [];
+      const effectiveMemoryBudget = turnOpts && turnOpts.memoryBudget !== undefined
+        ? turnOpts.memoryBudget
+        : (ctxCfg && ctxCfg.memoryBudget !== undefined ? ctxCfg.memoryBudget : null);
+
       const buildPrepared = (allowSyncAutoCompact = false) => prepareHarnessContext({
         store: this.store,
         sessionId,
@@ -2431,6 +2497,10 @@ export class AgentLoop {
         readonly: readonlyEnabled(),
         tools: canonicalSpecs,
         checkpointOpts: stepCheckpointOpts,
+        packerMode: effectivePackerMode,
+        memoryCandidates: effectiveMemoryCandidates,
+        memoryCouplings: effectiveMemoryCouplings,
+        memoryBudget: effectiveMemoryBudget,
       });
 
       // 先做无副作用装配，再结合真实 usage 校准值与切模型窗口变化决定是否触发异步两段式检查点压缩
@@ -2518,6 +2588,8 @@ export class AgentLoop {
         watermarkRatio: calibratedWatermark,
         foldedTools: prepared.foldedTools,
         sixSlotBreakdown: prepared.sixSlotBreakdown,
+        sixSlots: prepared.sixSlots || null,
+        dsbDecisionSummary: prepared.dsbDecisionSummary || null,
       });
 
       const compactedInfo = asyncCompacted || prepared.compacted;
@@ -2864,6 +2936,25 @@ export class AgentLoop {
         }),
         ccpVersion: CCP_VERSION,
       };
+      const liveSixSlots = prepared.sixSlots
+        ? {
+          ...prepared.sixSlots,
+          prefixCacheBoundary: {
+            ...prepared.sixSlots.prefixCacheBoundary,
+            prefixStable: stability.prefixStable,
+            prefixMatchRatio: stability.prefixMatchRatio,
+            prefixHash: currFp.fullHash.slice(0, 16),
+            systemPrefixHash: prepared.systemPrefixHash,
+            toolsHash: currFp.toolsHash.slice(0, 16),
+            prefixCacheMode: prepared.prefixCacheMode,
+          },
+        }
+        : null;
+      const liveDsbDecisionSummary = prepared.dsbDecisionSummary || null;
+      const liveWatchdogStats = activeWatchdog && typeof activeWatchdog.getStats === 'function'
+        ? activeWatchdog.getStats()
+        : null;
+
       const telemetryEvent = {
         type: 'cache_telemetry',
         kind: 'cache_telemetry',
@@ -2887,6 +2978,9 @@ export class AgentLoop {
         systemPrefixHash: prepared.systemPrefixHash,
         toolsHash: currFp.toolsHash.slice(0, 16),
         sixSlotBreakdown: prepared.sixSlotBreakdown,
+        sixSlots: liveSixSlots,
+        dsbDecisionSummary: liveDsbDecisionSummary,
+        watchdog: liveWatchdogStats,
         ccpVersion: CCP_VERSION,
         ccpSegments: ccpReport.segments,
         totalContextTokens: prepared.totalTokens,
@@ -2909,6 +3003,9 @@ export class AgentLoop {
         sessionId,
         step: steps,
         sixSlotBreakdown: prepared.sixSlotBreakdown,
+        sixSlots: liveSixSlots,
+        dsbDecisionSummary: liveDsbDecisionSummary,
+        watchdog: liveWatchdogStats,
         ccpVersion: CCP_VERSION,
         ccpSegments: ccpReport.segments,
         totalContextTokens: prepared.totalTokens,
@@ -3275,6 +3372,29 @@ export class AgentLoop {
             readonly: readonlyEnabled(),
           });
         } catch { /* ignore */ }
+
+        // ★ Issue #40 Watchdog 行为监督硬刹车：若本波次工具执行触发 Watchdog 停机（如 2 次轻推后仍未收敛），立即安全终止回合
+        if (activeWatchdog && activeWatchdog.stopped) {
+          const wdStats = typeof activeWatchdog.getStats === 'function' ? activeWatchdog.getStats() : null;
+          const prevSnap = this.__sessionEngineSnapshots.get(sessionId);
+          if (prevSnap && wdStats) {
+            this.__sessionEngineSnapshots.set(sessionId, { ...prevSnap, watchdog: wdStats });
+          }
+          const stopReason = activeWatchdog.stopReason || 'watchdog_behavior_break';
+          const reason = (wdStats && wdStats.lastBehaviorSignal && wdStats.lastBehaviorSignal.summary)
+            || `watchdog stopped execution (${stopReason})`;
+          emit({ kind: 'watchdog_stop', type: 'watchdog_stop', sessionId, step: steps, stopReason, reason, watchdog: wdStats });
+          return {
+            text: lastText,
+            steps,
+            maxSteps,
+            watchdogStopped: true,
+            breakTurn: Boolean(wdStats && wdStats.behaviorBroken),
+            stopReason,
+            reason,
+            watchdog: wdStats,
+          };
+        }
 
         // ★ 智能死循环守卫：追踪连续相同工具+参数签名且无新进展
         if (repeatLimit > 0) {

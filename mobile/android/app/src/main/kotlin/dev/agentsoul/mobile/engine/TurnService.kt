@@ -84,6 +84,9 @@ class TurnService : LifecycleService() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
 
+        /** 点通知回到 App（[Notifier] 的完成提醒也用它）。 */
+        fun openPendingIntentFor(context: Context): PendingIntent = openPendingIntent(context)
+
         private fun openPendingIntent(context: Context): PendingIntent =
             PendingIntent.getActivity(
                 context,
@@ -112,7 +115,10 @@ class TurnService : LifecycleService() {
             Build.VERSION.SDK_INT < 33 ||
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-        /** ask_user / 审批在后台等着：发一条高优先级通知，点开回到 App（Kotlin 只负责发，不做判断）。 */
+        /**
+         * ask_user / 审批在后台等着：发一条高优先级通知，点开回到 App（Kotlin 只负责发，不做判断）。
+         * 通知本身静音：提示音由 [Notifier] 按「提示与语音」设置放（开关、冷却、念文字都在那边），免得响两声。
+         */
         fun notifyAttention(context: Context, item: AttentionItem) {
             if (!canNotify(context)) return
             val n = NotificationCompat.Builder(context, CHANNEL_ATTENTION)
@@ -120,6 +126,7 @@ class TurnService : LifecycleService() {
                 .setContentTitle(item.title)
                 .setContentText(item.body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(item.body))
+                .setSilent(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setAutoCancel(true)

@@ -58,7 +58,7 @@ export function arbitrateTurnBudget(params = {}) {
   const C_S4_before = nonNegInt(params.C_S4, 0);
   const C_nav_before = nonNegInt(params.C_nav, 0);
   const C_S6_reserve = nonNegInt(params.C_S6_reserve, 0);
-  const pageCap = Math.max(0, nonNegInt(params.pageCap, MAX_PAGE_IN_CAP));
+  const pageCap = Math.min(MAX_PAGE_IN_CAP, Math.max(0, nonNegInt(params.pageCap, MAX_PAGE_IN_CAP)));
   const minPageIn = Math.max(1, nonNegInt(params.minPageIn, MIN_PAGE_IN_FLOOR));
   const comfortFloor = Math.max(minPageIn, nonNegInt(params.comfortFloor, COMFORT_PAGE_IN_THRESHOLD));
   const slot4Watermark = Number.isFinite(Number(params.slot4Watermark))
@@ -154,7 +154,7 @@ export function arbitrateTurnBudget(params = {}) {
       B_page_in = Math.min(pageCap, remainingAfter);
       mode = 'halved_recovered_multi_page';
     } else if (remainingAfter >= minPageIn) {
-      B_page_in = remainingAfter;
+      B_page_in = Math.min(pageCap, remainingAfter);
       mode = 'halved_recovered_single_page';
     } else {
       B_page_in = 0;
@@ -164,7 +164,7 @@ export function arbitrateTurnBudget(params = {}) {
     B_page_in = Math.min(pageCap, phase1Remaining);
     mode = 'full_page_in';
   } else {
-    B_page_in = phase1Remaining;
+    B_page_in = Math.min(pageCap, phase1Remaining);
     mode = 'degraded_single_page';
   }
 

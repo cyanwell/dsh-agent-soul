@@ -1264,3 +1264,182 @@ fn test_always_on_v25_rules_parsing_and_cognitive_subtab_render() {
     });
     assert!(!out.shapes.is_empty());
 }
+
+#[test]
+fn v42_echo_observatory_isotropy_vault_and_hybrid_trace_dual_theme_headless() {
+    use crate::models::{
+        EchoIsotropyFrame, EchoIsotropyStatusResponse, EchoV4GovernanceBundle,
+        EchoVaultAudit, EchoVaultHistoryResponse, EchoVaultPermissions, EchoVaultSnapshot,
+        EchoVaultStatusResponse, EchoVaultVersionItem,
+    };
+
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let prev = crate::theme::active_theme();
+
+    let mut state = PanelsState::default();
+    state.echo_v3.loaded = true;
+    state.echo_v3.v4_governance = Some(EchoV4GovernanceBundle {
+        isotropy: Some(EchoIsotropyStatusResponse {
+            ok: true,
+            state: "softwhite".to_string(),
+            frame_count: 1,
+            active_frame: Some(EchoIsotropyFrame {
+                frame_id: "iso-01".to_string(),
+                model_key: "bge-small-zh".to_string(),
+                source: "windows".to_string(),
+                dim: 512,
+                whiten_k: 16,
+                whiten_eps: 0.001,
+                noise_mean: 0.13,
+                noise_std: 0.055,
+                sample_count: 1024,
+                corpus_count: 4200,
+                current_corpus_count: 4250,
+                is_active: true,
+                rebuild_needed: false,
+                state: "softwhite".to_string(),
+                computed: true,
+                projectable: true,
+                approved_for_deploy: true,
+                created_at: None,
+            }),
+            frames: Vec::new(),
+            ms: Some(3),
+            error: None,
+        }),
+        vault_status: Some(EchoVaultStatusResponse {
+            ok: true,
+            available: true,
+            mode: "gene_vault".to_string(),
+            snapshot: Some(EchoVaultSnapshot {
+                version_id: "gv-003".to_string(),
+                activation_epoch: 3,
+                ..Default::default()
+            }),
+            audit: Some(EchoVaultAudit {
+                ok: true,
+                pointer_ok: true,
+                active_version_id: Some("gv-003".to_string()),
+                activation_epoch: 3,
+                transition_chain_valid: true,
+                total_versions: 2,
+                verified_compatible_count: 2,
+                ..Default::default()
+            }),
+            compatible_fallbacks: vec![EchoVaultVersionItem {
+                version_id: "gv-002".to_string(),
+                status: "verified".to_string(),
+                compatible: true,
+                integrity_ok: true,
+                ..Default::default()
+            }],
+            permissions: EchoVaultPermissions {
+                readonly: false,
+                can_approve: true,
+                can_rollback: true,
+            },
+            ..Default::default()
+        }),
+        vault_history: Some(EchoVaultHistoryResponse {
+            ok: true,
+            available: true,
+            total_versions: 2,
+            versions: vec![
+                EchoVaultVersionItem {
+                    version_id: "gv-003".to_string(),
+                    status: "active".to_string(),
+                    compatible: true,
+                    integrity_ok: true,
+                    ..Default::default()
+                },
+                EchoVaultVersionItem {
+                    version_id: "gv-002".to_string(),
+                    status: "verified".to_string(),
+                    compatible: true,
+                    integrity_ok: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        errors: Vec::new(),
+    });
+
+    // 同时喂入数组形态和对象形态的 ECHO hybrid-search 归因结果
+    let hybrid_resp: EchoSearchResponse = serde_json::from_str(r#"{
+        "ok": true,
+        "engine": "echo-hybrid-p0",
+        "query": "7310",
+        "crag": { "verdict": "high", "confidence": 0.92, "abstained": false },
+        "results": [
+            {
+                "ptr": "v4log:s1#seq=10",
+                "snippet": "生产端口 7310",
+                "score": 0.88,
+                "rrfScore": 0.032,
+                "vectorScore": 0.84,
+                "zScore": 5.1,
+                "channels": ["fts", "vector"],
+                "ranks": { "fts": 1, "vector": 2 },
+                "temporalBoost": 0.15,
+                "signedDelta": 0.04,
+                "suppressedBy": null
+            },
+            {
+                "ptr": "v4log:s1#seq=4",
+                "snippet": "旧端口 7300",
+                "score": 0.21,
+                "channels": { "fts": 0.4, "dense": 0.25 },
+                "temporalBoost": { "recent": 0.1 },
+                "signedDelta": -0.18,
+                "suppressedBy": ["v4log:s1#seq=10"],
+                "superseded": true,
+                "supersededBy": "v4log:s1#seq=10"
+            }
+        ]
+    }"#).unwrap();
+    state.echo_search_result = Some(hybrid_resp);
+    state.echo_trace_expanded.insert(0);
+    state.echo_trace_expanded.insert(1);
+
+    for theme in [ThemeId::AbyssalBiolume, ThemeId::NeoCeladonEditorial] {
+        set_active_theme(theme);
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme_for(&ctx, theme);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+
+        state.echo_sub_tab = EchoSubTab::Search;
+        let out_search = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_echo_panel(ui, &api, &mut state, 1.0);
+            });
+        });
+        assert!(!out_search.shapes.is_empty());
+
+        state.echo_sub_tab = EchoSubTab::Observatory;
+        let out_obs = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::render_echo_v3_observatory_subtab(ui, &api, &mut state, 1.0);
+            });
+        });
+        assert!(!out_obs.shapes.is_empty());
+
+        // 空态冒烟验证
+        let mut empty_state = PanelsState::default();
+        empty_state.echo_v3.loaded = true;
+        let out_empty = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::render_echo_v3_observatory_subtab(ui, &api, &mut empty_state, 1.0);
+            });
+        });
+        assert!(!out_empty.shapes.is_empty());
+    }
+
+    set_active_theme(prev);
+}

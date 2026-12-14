@@ -1,3 +1,12 @@
+## [4.2.0-preview.1] — 2026-12-14
+
+AgentSoul v4.2.0-preview.1（「棱镜 · Prism」`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **共创对齐与移动端底座**：目录级精准对齐 `origin/dev` 移动端 `0.4.0`（FFI 18 + Android / iOS SwiftUI / 鸿蒙 NEXT + MEMSYNC）、PC 端通用 `/api/acp/ws` ACP v1 服务端（4/4 端到端测试 PASS）与独立实时语音插件 `plugins/live-voice/`；
+- **社区 PR / Issue 彻底清零**：合入并加固 PR #63（AuraBot 人格列表空字段与 `body+content` 共存容错解析）、干净重写 PR #64（`build/Setup.cs` 升级前等待子进程退出并在 5 秒确认后再释放句柄 + 原生 `/RESTART`，`csc /langversion:5` 编译 0 错）、根治 Issue #60（`mount-preflight.mjs` 独占临时空库不误删旧 `preflight-1` 且失败返非零）、吸收 Issue #40 全过程行为监督（4-gram `error_loop`、`redundant_testing` 三模式 + TDD 零误报、写宽限 + 渐进式冷却轻推）；
+- **ECHO v4.2 记忆内核双破局与数学反例清零**：新建 `echo-temporal.mjs` 中英双语绝对/相对时间解析与双时态加权；扩展双语多跳聚合触发词与会话多样性配额；引入 CRAG 软分层豁免与单峰安全快轨；彻底清零 3 处数学反例（弱新证拓扑线性扩张投影、来源限定负边身份谓词、`budget-arbiter` 单页预算硬上限）；Golden 80 实测 Recall@5 `98.4%`、负例拒答 `16/16` (`100%`)、P95 压至 `135.2 ms`；
+- **点亮 Wave 6 Harness v4 真实后端与桌面端白盒驾驶舱**：`/api/coding/*` 正式接入 SQLite WAL `RunStore`、Worktrees、ReviewEngine、ProjectHooks 与 Ownership（告别内存假壳与 12ms 假回执）；`/api/huanqi/panel` 透出六槽令牌分布、Prefix Cache 边界、dSB 三态打包决策与 Watchdog 状态；桌面端落地 ECHO 白盒归因抽屉、GeneVault/Isotropy 观测台、右翼 `工程 / Runs` 驾驶舱（直连双栏 Diff）与六槽/dSB 实时透视条（396/396 PASS）。
+
 ## [4.1.2] — 2026-12-14
 
 AgentSoul v4.1.2 灵犀出站全链路闭环与桌面端 Tide R2 × HORIZON×P3R 布局减负稳定版（`ASstable` 稳定轨）：

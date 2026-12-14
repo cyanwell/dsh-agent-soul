@@ -1,0 +1,13 @@
+{{ doc }}export {% if is_async %}async {% endif %}function {{ name }}({% for argument in arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ return_type }} {
+{%- if throws_lifter != "" %}
+  try {
+{% if has_return %}    return {{ return_expr }};
+{% else %}    {{ call_expr }};
+{% endif %}  } catch (error) {
+    __arktsRethrowNativeError(error, {{ throws_lifter }});
+  }
+{%- else %}
+{% if has_return %}  return {{ return_expr }};
+{% else %}  {{ call_expr }};
+{% endif %}{%- endif %}
+}

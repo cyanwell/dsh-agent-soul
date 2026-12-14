@@ -791,6 +791,9 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/live2d/models',
   '/api/live2d/import/:jobId',
   '/api/live2d/runtime-status',
+  // ★ v4.2：六槽位 / Prefix Cache 锁死边界 / dSB 三态记忆决策实时遥测只读视图（0 写盘）
+  '/api/huanqi/panel',
+  '/api/sessions/:id/vitals',
 ];
 
 /**

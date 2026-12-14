@@ -19,3 +19,5 @@ android/soulcore/src/main/jniLibs/
 
 *.apk
 *.aab
+# 独立工作区的工具（如 tools/uniffi-bindgen-arkts）自己的构建目录
+/tools/*/target/

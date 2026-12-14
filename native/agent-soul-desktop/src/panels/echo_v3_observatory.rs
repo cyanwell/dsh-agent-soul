@@ -4,7 +4,9 @@
 
 use super::{render_chip_badge, render_section_title, themed_glass_card, PanelsState};
 use crate::api::ApiHub;
-use crate::models::{EchoEmbedderStatusResponse, EchoV31OverviewResponse};
+use crate::models::{
+    EchoEmbedderStatusResponse, EchoV31OverviewResponse, EchoV4GovernanceBundle,
+};
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{
     action_pill_button, bold_text, micro_pill_button, toggle_pill_switch, IconKind,
@@ -43,6 +45,10 @@ pub const ECHO_V31_UI_LABELS: &[&str] = &[
     "切换激活 (双库共存零覆盖)",
     "后台增量建窗 (2000 词)",
     "一键切回 bge-small-zh (512d)",
+    "Isotropy 软白化健康卡",
+    "GeneVault 离线进化事务仓",
+    "一键回滚",
+    "刷新治理状态",
 ];
 
 /// 按中英文逗号、分号或换行拆解条件词，去空白与去重。
@@ -87,6 +93,12 @@ pub struct EchoV3ObservatoryState {
     pub embedder_message: Option<String>,
     pub embedder_use_mirror: bool,
     pub last_embedder_poll: Instant,
+    // ── ECHO v4.2 Isotropy 软白化 + GeneVault 离线进化事务仓状态 ──
+    pub v4_gov_loading: bool,
+    pub v4_governance: Option<EchoV4GovernanceBundle>,
+    pub v4_gov_error: Option<String>,
+    pub v4_vault_busy: bool,
+    pub v4_vault_message: Option<String>,
 }
 
 impl Default for EchoV3ObservatoryState {
@@ -118,6 +130,11 @@ impl Default for EchoV3ObservatoryState {
             embedder_message: None,
             embedder_use_mirror: true,
             last_embedder_poll: Instant::now() - Duration::from_secs(10),
+            v4_gov_loading: false,
+            v4_governance: None,
+            v4_gov_error: None,
+            v4_vault_busy: false,
+            v4_vault_message: None,
         }
     }
 }
@@ -171,9 +188,11 @@ pub fn render_echo_v3_observatory_subtab(
         state.echo_v3.loading = true;
         state.echo_v3.v31_loading = true;
         state.echo_v3.embedder_loading = true;
+        state.echo_v3.v4_gov_loading = true;
         api.fetch_echo_v3_observatory();
         api.fetch_echo_v31_overview();
         api.fetch_echo_embedder_status();
+        api.fetch_echo_v4_governance();
     }
 
     ScrollArea::vertical()
@@ -198,7 +217,8 @@ pub fn render_echo_v3_observatory_subtab(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let any_loading = state.echo_v3.loading
                             || state.echo_v3.v31_loading
-                            || state.echo_v3.embedder_loading;
+                            || state.echo_v3.embedder_loading
+                            || state.echo_v3.v4_gov_loading;
                         if action_pill_button(
                             ui,
                             Some(IconKind::RefreshSync),
@@ -213,9 +233,11 @@ pub fn render_echo_v3_observatory_subtab(
                             state.echo_v3.loading = true;
                             state.echo_v3.v31_loading = true;
                             state.echo_v3.embedder_loading = true;
+                            state.echo_v3.v4_gov_loading = true;
                             api.fetch_echo_v3_observatory();
                             api.fetch_echo_v31_overview();
                             api.fetch_echo_embedder_status();
+                            api.fetch_echo_v4_governance();
                         }
                     });
                 });
@@ -518,6 +540,11 @@ pub fn render_echo_v3_observatory_subtab(
                     }
                 });
             });
+
+            ui.add_space(10.0);
+
+            // ── 4.5 ECHO v4.2 · Isotropy 软白化健康卡 + GeneVault 离线进化事务仓 ──
+            render_echo_v4_isotropy_and_vault_cards(ui, api, state, elapsed);
 
             ui.add_space(10.0);
 
@@ -1504,4 +1531,350 @@ fn render_embedder_tier_tile(
                 },
             );
         });
+}
+
+fn render_echo_v4_isotropy_and_vault_cards(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let gov = state.echo_v3.v4_governance.clone();
+    let gov_loading = state.echo_v3.v4_gov_loading;
+    let gov_error = state.echo_v3.v4_gov_error.clone();
+    let vault_busy = state.echo_v3.v4_vault_busy;
+    let vault_msg = state.echo_v3.v4_vault_message.clone();
+
+    let mut trigger_refresh = false;
+    let mut rollback_req: Option<(String, u64)> = None;
+
+    ui.columns(2, |cols| {
+        // ── 左栏：Isotropy 软白化健康卡 ───────────────────────────────────────
+        themed_glass_card(&mut cols[0], Some(tp.accent_secondary), |ui| {
+            ui.horizontal(|ui| {
+                render_section_title(
+                    ui,
+                    IconKind::VitalPulse,
+                    "Isotropy 软白化健康卡",
+                    tp.accent_secondary,
+                    elapsed,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if micro_pill_button(
+                        ui,
+                        if gov_loading { "刷新中..." } else { "刷新" },
+                        tp.accent_secondary,
+                        false,
+                    )
+                    .clicked()
+                        && !gov_loading
+                    {
+                        trigger_refresh = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if let Some(iso) = gov.as_ref().and_then(|g| g.isotropy.as_ref()) {
+                let (state_lbl, state_col) = match iso.state.as_str() {
+                    "softwhite" => ("软白化已启用", tp.semantic_ok),
+                    "rebuild_pending" => ("需重建白化帧", tp.semantic_warn),
+                    "raw" => ("原始余弦态", tp.accent_highlight),
+                    _ => ("未启用 / 未建帧", tp.text_muted),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    render_chip_badge(ui, state_lbl, state_col);
+                    render_chip_badge(
+                        ui,
+                        &format!("校准帧 {} 个", iso.frame_count),
+                        tp.accent_primary,
+                    );
+                });
+                ui.add_space(6.0);
+
+                if let Some(frame) = iso.active_frame.as_ref().or_else(|| iso.frames.first()) {
+                    let health_lbl = if !frame.projectable {
+                        "不可投影"
+                    } else if frame.rebuild_needed {
+                        "语料漂移·建议重建"
+                    } else {
+                        "健康可投影"
+                    };
+                    let health_col = if !frame.projectable {
+                        tp.semantic_err
+                    } else if frame.rebuild_needed {
+                        tp.semantic_warn
+                    } else {
+                        tp.semantic_ok
+                    };
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        let tiles = [
+                            ("向量维度", format!("{}d", frame.dim), tp.accent_primary),
+                            ("白化主成分", format!("k={}", frame.whiten_k), tp.accent_secondary),
+                            (
+                                "采样 / 语料",
+                                format!("{} / {}", frame.sample_count, frame.current_corpus_count.max(frame.corpus_count)),
+                                tp.semantic_info,
+                            ),
+                            ("几何健康度", health_lbl.to_string(), health_col),
+                        ];
+                        for (k, v, col) in tiles {
+                            Frame::NONE
+                                .fill(palette::with_alpha(tp.surface_1, 215))
+                                .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 90)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(9, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(116.0);
+                                    ui.label(
+                                        RichText::new(k)
+                                            .size(type_scale::MICRO)
+                                            .color(tp.text_muted),
+                                    );
+                                    ui.label(bold_text(v, type_scale::CAPTION, col));
+                                });
+                        }
+                    });
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "噪声基底 mean={:.3} · std={:.4} · 模型 {} · 帧 {}",
+                            frame.noise_mean,
+                            frame.noise_std,
+                            if frame.model_key.is_empty() {
+                                "-"
+                            } else {
+                                frame.model_key.as_str()
+                            },
+                            if frame.frame_id.is_empty() {
+                                "-"
+                            } else {
+                                frame.frame_id.as_str()
+                            }
+                        ))
+                        .size(type_scale::MICRO)
+                        .color(tp.text_secondary),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("当前向量库尚未生成 Isotropy 软白化帧，向量检索将安全回退原始余弦相似度。")
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_muted),
+                    );
+                }
+            } else {
+                ui.label(
+                    RichText::new("尚未获取到 Isotropy 软白化状态，点击右上角「刷新」同步几何校准读数。")
+                        .size(type_scale::CAPTION)
+                        .color(tp.text_muted),
+                );
+            }
+        });
+
+        // ── 右栏：GeneVault 离线进化事务仓卡 ──────────────────────────────────
+        themed_glass_card(&mut cols[1], Some(tp.accent_highlight), |ui| {
+            ui.horizontal(|ui| {
+                render_section_title(
+                    ui,
+                    IconKind::ArkShield,
+                    "GeneVault 离线进化事务仓",
+                    tp.accent_highlight,
+                    elapsed,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if micro_pill_button(
+                        ui,
+                        if gov_loading { "刷新中..." } else { "刷新" },
+                        tp.accent_highlight,
+                        false,
+                    )
+                    .clicked()
+                        && !gov_loading
+                    {
+                        trigger_refresh = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if let Some(msg) = vault_msg.as_deref() {
+                ui.label(
+                    RichText::new(msg)
+                        .size(type_scale::MICRO)
+                        .color(tp.semantic_ok),
+                );
+                ui.add_space(4.0);
+            }
+            if let Some(err) = gov_error.as_deref() {
+                ui.label(
+                    RichText::new(format!("治理接口提示：{err}"))
+                        .size(type_scale::MICRO)
+                        .color(tp.semantic_warn),
+                );
+                ui.add_space(4.0);
+            }
+
+            if let Some(bundle) = gov.as_ref() {
+                if let Some(vst) = bundle.vault_status.as_ref() {
+                    let active_ver = bundle.active_version_id().unwrap_or("未激活");
+                    let active_epoch = bundle.active_epoch();
+                    let chain_ok = vst
+                        .audit
+                        .as_ref()
+                        .map(|a| a.transition_chain_valid)
+                        .unwrap_or(false);
+                    let mode_lbl = match vst.mode.as_str() {
+                        "gene_vault" => "事务仓在线",
+                        "fallback_memory" => "内存回退模式",
+                        _ => "未挂载",
+                    };
+                    let mode_col = if vst.available {
+                        tp.semantic_ok
+                    } else {
+                        tp.text_muted
+                    };
+
+                    ui.horizontal_wrapped(|ui| {
+                        render_chip_badge(ui, mode_lbl, mode_col);
+                        render_chip_badge(
+                            ui,
+                            &format!("活跃版本 {active_ver}"),
+                            tp.accent_primary,
+                        );
+                        render_chip_badge(ui, &format!("Epoch #{active_epoch}"), tp.accent_secondary);
+                        if vst.available {
+                            render_chip_badge(
+                                ui,
+                                if chain_ok { "审计链完整" } else { "审计链告警" },
+                                if chain_ok { tp.semantic_ok } else { tp.semantic_warn },
+                            );
+                        }
+                        if vst.permissions.readonly {
+                            render_chip_badge(ui, "只读模式", tp.semantic_warn);
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let versions = bundle.merged_versions();
+                    if versions.is_empty() {
+                        ui.label(
+                            RichText::new("暂无历史演化版本记录；完成离线权重进化与签认后将在此展示版本链。")
+                                .size(type_scale::CAPTION)
+                                .color(tp.text_muted),
+                        );
+                    } else {
+                        for ver in versions.iter().take(6) {
+                            let is_active = Some(ver.version_id.as_str())
+                                == bundle.active_version_id()
+                                || ver.status.eq_ignore_ascii_case("active");
+                            let can_rollback = vst.available
+                                && !vst.permissions.readonly
+                                && !is_active
+                                && ver.compatible
+                                && !ver.status.eq_ignore_ascii_case("revoked")
+                                && !ver.status.eq_ignore_ascii_case("failed");
+
+                            Frame::NONE
+                                .fill(palette::with_alpha(tp.surface_1, 210))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    palette::with_alpha(
+                                        if is_active {
+                                            tp.accent_primary
+                                        } else {
+                                            tp.hairline
+                                        },
+                                        115,
+                                    ),
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(9, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&ver.version_id)
+                                                .monospace()
+                                                .size(type_scale::MICRO)
+                                                .color(if is_active {
+                                                    tp.accent_primary
+                                                } else {
+                                                    tp.text_primary
+                                                }),
+                                        );
+                                        let st_col = match ver.status.as_str() {
+                                            "active" => tp.semantic_ok,
+                                            "verified" | "retired" => tp.accent_secondary,
+                                            "revoked" | "failed" => tp.semantic_err,
+                                            _ => tp.text_muted,
+                                        };
+                                        render_chip_badge(ui, &ver.status, st_col);
+                                        if ver.compatible {
+                                            render_chip_badge(ui, "兼容", tp.semantic_ok);
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if can_rollback {
+                                                    if micro_pill_button(
+                                                        ui,
+                                                        if vault_busy {
+                                                            "回滚中..."
+                                                        } else {
+                                                            "一键回滚"
+                                                        },
+                                                        tp.semantic_warn,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                        && !vault_busy
+                                                    {
+                                                        rollback_req = Some((
+                                                            ver.version_id.clone(),
+                                                            active_epoch,
+                                                        ));
+                                                    }
+                                                } else if is_active {
+                                                    render_chip_badge(
+                                                        ui,
+                                                        "当前活跃",
+                                                        tp.accent_primary,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("暂未获取到 GeneVault 事务仓状态，点击右上角「刷新」重新拉取。")
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_muted),
+                    );
+                }
+            } else {
+                ui.label(
+                    RichText::new("暂未获取到 GeneVault 离线进化事务仓数据，点击右上角「刷新」加载版本链。")
+                        .size(type_scale::CAPTION)
+                        .color(tp.text_muted),
+                );
+            }
+        });
+    });
+
+    if trigger_refresh {
+        state.echo_v3.v4_gov_loading = true;
+        state.echo_v3.v4_gov_error = None;
+        api.fetch_echo_v4_governance();
+    }
+    if let Some((ver_id, epoch)) = rollback_req {
+        state.echo_v3.v4_vault_busy = true;
+        state.echo_v3.v4_gov_error = None;
+        api.rollback_echo_vault(ver_id, epoch);
+    }
 }

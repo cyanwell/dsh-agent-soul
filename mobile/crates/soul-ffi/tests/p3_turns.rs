@@ -21,6 +21,7 @@ enum Ev {
     Tool(ToolEvent),
     Ask(AskUserRequest),
     Approval(ApprovalRequest),
+    Recall(MemoryRecall),
     Finished(TurnSummary),
 }
 
@@ -91,6 +92,10 @@ impl TurnObserver for Obs {
     fn on_usage(&self, _: String, _: UsageView) -> Result<(), UiCallbackError> {
         Ok(())
     }
+    fn on_memory_recall(&self, _: String, r: MemoryRecall) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::Recall(r));
+        Ok(())
+    }
     fn on_finished(&self, _: String, s: TurnSummary) -> Result<(), UiCallbackError> {
         self.0.push(Ev::Finished(s));
         Ok(())
@@ -131,6 +136,8 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
             model: Some("mock-model".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     let r = engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
@@ -140,7 +147,7 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
 }
 
 fn input(text: &str) -> UserInput {
-    UserInput { text: text.into(), images: vec![] }
+    UserInput { text: text.into(), images: vec![], max_steps: None }
 }
 
 fn tool_results(w: &World) -> Vec<String> {
@@ -313,6 +320,132 @@ fn busy_not_configured_and_cancel() {
     // 取消后同一个会话可以马上再开
     std::thread::sleep(Duration::from_millis(50));
     assert!(w.engine.active_turns().is_empty());
+}
+
+/// FFI 17 主动想起：话题连续停留两轮（默认 dwellTurns = 2），第二轮把别的会话里说过的那句带门牌放进包尾，
+/// 经 on_memory_recall 推一次，在 on_finished 之前；当前会话最近的帧不算；包尾不落盘。
+#[test]
+fn memory_recall_pushed_over_ffi() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    let other = w.engine.create_session(Some("以前聊过".into())).unwrap().session_id;
+    let (rec, o) = obs();
+    w.engine.start_turn(other.clone(), input("番茄炒蛋怎么做才好吃：先炒蛋再炒番茄"), o).unwrap();
+    rec.finished();
+    // 第一轮：话题才停留 1 轮，不放
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("番茄炒蛋怎么做好吃"), o).unwrap();
+    rec.finished();
+    assert!(rec.all().iter().all(|e| !matches!(e, Ev::Recall(_))));
+    // 第二轮：还在这个话题上，放分数最高的那条（自己这个会话里刚说的不算）
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("番茄炒蛋怎么做才好吃呢"), o).unwrap();
+    rec.finished();
+    let evs = rec.all();
+    let recalls: Vec<(usize, MemoryRecall)> = evs.iter().enumerate().filter_map(|(i, e)| if let Ev::Recall(r) = e { Some((i, r.clone())) } else { None }).collect();
+    assert_eq!(recalls.len(), 1, "{evs:?}");
+    let (at, r) = &recalls[0];
+    assert!(*at < evs.len() - 1 && matches!(evs.last(), Some(Ev::Finished(_))), "在 on_finished 之前");
+    assert_eq!((r.ptr.clone(), r.surface, r.origin.clone()), (format!("v4log:{other}#seq=1"), soul_ffi::echo_ffi::EchoSurface::Sessions, None));
+    assert_eq!((r.session_id.as_deref(), r.session_title.as_deref()), (Some(other.as_str()), Some("以前聊过")));
+    assert!(r.t.as_deref().is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()), "{r:?}");
+    assert!(r.score >= 0.6 && r.snippet.contains("先炒蛋再炒番茄") && r.snippet.chars().count() <= 200, "{r:?}");
+    let body = w.mock.bodies().last().cloned().unwrap();
+    let tail = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(tail.contains("主动想起") && tail.contains(&r.ptr) && tail.contains("不一定相关"), "{tail}");
+    let frames = w.engine.frames(w.sid.clone(), None, 50).unwrap().frames;
+    assert!(frames.iter().all(|f| !f.text.contains("主动想起")), "包尾不落盘");
+}
+
+/// R-18：回合结束后马上做一次增量索引，不扫尾帧（fresh = false）也能搜到这一轮说的话；不等心跳。
+#[test]
+fn turn_end_indexes_the_session() {
+    let w = world(|_, _| mock::sse_text(&["记下了"]));
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("检索暗号 翡翠钟楼"), o).unwrap();
+    rec.finished();
+    let q = || soul_ffi::echo_ffi::EchoQuery {
+        query: "翡翠钟楼".into(),
+        surfaces: vec![],
+        session_id: None,
+        mode: soul_ffi::echo_ffi::SearchMode::All,
+        since: None,
+        until: None,
+        kinds: vec![],
+        limit: 10,
+        fresh: false,
+    };
+    // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = w._rt.block_on(w.engine.echo_search(q())).unwrap();
+        if r.hits.iter().any(|h| h.session_id.as_deref() == Some(w.sid.as_str()) && h.kind == "user") {
+            assert!(r.indexed_units > 0 && r.index_updated_at.is_some(), "{r:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "回合结束 5 秒后索引里还没有这一轮的话：{r:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// FFI 17 shutdown（UI-CONTRACT §1.17 H）：有回合在跑时关掉引擎——回合被取消、observer 照常收到 on_finished；
+/// 返回后同一个数据根马上能再打开（不报 ENGINE_OPEN）；旧对象的调用报 ENGINE_CLOSED，旧句柄报回合已结束；连调两次不出错。
+#[test]
+fn shutdown_cancels_turns_and_frees_the_root() {
+    let w = world(|_, _| Reply::Hang);
+    let (rec, o) = obs();
+    let h = w.engine.start_turn(w.sid.clone(), input("等一下再关"), o).unwrap();
+    rec.wait("Requesting", |evs| evs.iter().any(|e| matches!(e, Ev::State(TurnState::Requesting { .. }))).then_some(()));
+
+    let started = Instant::now();
+    let r = w.engine.shutdown(3000);
+    assert_eq!(r.cancelled_turns, 1, "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "关引擎不能卡住：{:?}", started.elapsed());
+    // shutdown 返回时 on_finished 已经发到 observer（派发队列先发完再停）
+    assert!(rec.all().iter().any(|e| matches!(e, Ev::Finished(s) if s.outcome == TurnOutcome::Cancelled)), "{:#?}", rec.all());
+    assert!(matches!(rec.all().last(), Some(Ev::Finished(_))), "on_finished 是最后一条");
+
+    // 同一个数据根马上再打开：不报 Busy(ENGINE_OPEN)，而且拿得到单写锁（不是整体只读）
+    let (again, _e) = open(w._dir.path(), true);
+    assert!(again.read_only_state().is_none(), "{:?}", again.read_only_state());
+    assert!(again.frames(w.sid.clone(), None, 50).unwrap().frames.iter().any(|f| f.text.contains("等一下再关")), "回合帧都在");
+
+    // 旧对象：会报错的方法一律 Busy(ENGINE_CLOSED)；旧句柄：回合已结束
+    let closed = |e: SoulError| matches!(e, SoulError::Busy { ref code, .. } if code == "ENGINE_CLOSED");
+    assert!(closed(w.engine.create_session(None).unwrap_err()));
+    assert!(matches!(w.engine.start_turn(w.sid.clone(), input("还在吗"), obs().1), Err(SoulError::Busy { ref code, .. }) if code == "ENGINE_CLOSED"));
+    assert!(closed(w.engine.frames(w.sid.clone(), None, 10).unwrap_err()));
+    assert!(closed(w.engine.echo_open(format!("v4log:{}#seq=1", w.sid), 0).unwrap_err()));
+    assert!(closed(w._rt.block_on(w.engine.export_bundle()).unwrap_err()));
+    assert!(h.steer("太晚了".into()).is_err());
+    assert!(w._rt.block_on(w.engine.heartbeat(HeartbeatTrigger::ColdStart, None)).skipped.is_some_and(|s| s.contains("关闭")));
+
+    // 幂等：再关一次什么都不做
+    assert_eq!(w.engine.shutdown(3000), ShutdownReport::default());
+    // 旧对象被回收时不能把新引擎的登记撤掉：之后再开第三个，仍然报 ENGINE_OPEN；新引擎照常能写
+    let dir = w._dir.path().to_path_buf();
+    drop(h);
+    let World { engine: old, _rt, mock, _dir, .. } = w;
+    drop(old);
+    std::thread::sleep(Duration::from_millis(50));
+    match SoulEngine::open(config(&dir, true), Arc::new(XorCipher), Arc::new(Events::default())) {
+        Err(SoulError::Busy { code, .. }) => assert_eq!(code, "ENGINE_OPEN"),
+        Ok(_) => panic!("同一个数据根被打开了两次"),
+        Err(e) => panic!("应当报 ENGINE_OPEN：{e:?}"),
+    }
+    assert!(again.create_session(Some("重开以后".into())).is_ok());
+    drop((again, mock, _rt, _dir));
+}
+
+/// 没有回合在跑时关引擎：很快返回，不算强行放下。
+#[test]
+fn shutdown_idle_engine_is_quick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _e) = open(dir.path(), true);
+    let started = Instant::now();
+    assert_eq!(engine.shutdown(3000), ShutdownReport { cancelled_turns: 0, forced: false });
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    let (again, _e2) = open(dir.path(), true);
+    assert!(again.read_only_state().is_none());
 }
 
 /// 翻页、按需取图、账本用会话身份写。

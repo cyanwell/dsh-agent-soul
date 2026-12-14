@@ -180,26 +180,79 @@ CREATE TABLE IF NOT EXISTS run_error_counters (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (run_id, fingerprint)
 );
+
+CREATE TABLE IF NOT EXISTS coding_state (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coding_reviews (
+  review_id TEXT PRIMARY KEY,
+  run_id TEXT,
+  trigger TEXT NOT NULL,
+  preset TEXT,
+  model TEXT,
+  target_ref TEXT,
+  status TEXT NOT NULL,
+  round INTEGER NOT NULL DEFAULT 1,
+  max_rounds INTEGER NOT NULL DEFAULT 5,
+  review_until_clean INTEGER NOT NULL DEFAULT 0,
+  counts_json TEXT,
+  blocking INTEGER NOT NULL DEFAULT 0,
+  findings_json TEXT,
+  receipt_json TEXT,
+  idempotency_key TEXT,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_coding_reviews_started ON coding_reviews(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_coding_reviews_idem ON coding_reviews(idempotency_key);
+
+CREATE TABLE IF NOT EXISTS coding_worktrees (
+  worktree_id TEXT PRIMARY KEY,
+  task_id TEXT,
+  run_id TEXT,
+  branch TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  workspace_rel TEXT,
+  worktree_path TEXT,
+  dirty INTEGER NOT NULL DEFAULT 0,
+  locked INTEGER NOT NULL DEFAULT 0,
+  lock_reason TEXT,
+  disk_bytes INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  metadata_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_coding_worktrees_updated ON coding_worktrees(updated_at DESC);
 `;
 
 export class RunStore {
   constructor(options = {}) {
     this.dbPath = options.dbPath || ':memory:';
     this.isMemory = this.dbPath === ':memory:';
+    this.readOnly = options.readOnly === true && !this.isMemory;
     this.journalDir = options.journalDir || null;
-    if (!this.isMemory) {
+    if (!this.isMemory && !this.readOnly) {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     }
-    this.db = openDatabase(this.dbPath);
+    this.db = openDatabase(this.dbPath, { readOnly: this.readOnly });
     this.pragmaInfo = configureConnection(this.db, {
       memory: this.isMemory,
+      readOnly: this.readOnly,
       timeoutMs: options.busyTimeoutMs ?? 5000,
     });
-    if (!this.isMemory) {
+    if (!this.isMemory && !this.readOnly) {
       // DS4 W6-B: critical execution state transactions require synchronous=FULL.
       this.db.exec('PRAGMA synchronous = FULL');
     }
-    this.db.exec(SCHEMA_SQL);
+    if (!this.readOnly) {
+      this.db.exec(SCHEMA_SQL);
+    }
     this._closed = false;
   }
 
@@ -879,6 +932,226 @@ export class RunStore {
     };
     atomicWriteJsonSync(filePath, payload);
     return payload;
+  }
+
+  // ── Wave 6.5 / v4.2 Coding Control Plane Durable State ───────────────────
+
+  getCodingState(key, fallback = null) {
+    try {
+      const row = this.db.prepare('SELECT value_json FROM coding_state WHERE key = ?').get(String(key || ''));
+      if (!row) return fallback;
+      return safeJsonParse(row.value_json, fallback);
+    } catch {
+      return fallback;
+    }
+  }
+
+  setCodingState(key, value) {
+    return this.transaction(() => {
+      const now = Date.now();
+      this.db.prepare(`
+        INSERT INTO coding_state (key, value_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value_json = excluded.value_json,
+          updated_at = excluded.updated_at
+      `).run(String(key || ''), JSON.stringify(value ?? null), now);
+      return value;
+    });
+  }
+
+  _mapCodingReviewRow(row) {
+    if (!row) return null;
+    return {
+      id: row.review_id,
+      runId: row.run_id || null,
+      trigger: row.trigger,
+      preset: row.preset || 'Engineering Reviewer',
+      model: row.model || 'independent-default',
+      targetRef: row.target_ref || 'HEAD',
+      status: row.status,
+      round: row.round,
+      maxRounds: row.max_rounds,
+      reviewUntilClean: row.review_until_clean === 1,
+      counts: safeJsonParse(row.counts_json, { P0: 0, P1: 0, P2: 0, P3: 0 }),
+      blocking: row.blocking === 1,
+      findings: safeJsonParse(row.findings_json, []),
+      receipt: safeJsonParse(row.receipt_json, null),
+      idempotencyKey: row.idempotency_key || null,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at ?? null,
+    };
+  }
+
+  saveReviewRun(rec) {
+    return this.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO coding_reviews (
+          review_id, run_id, trigger, preset, model, target_ref, status,
+          round, max_rounds, review_until_clean, counts_json, blocking,
+          findings_json, receipt_json, idempotency_key, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(review_id) DO UPDATE SET
+          status = excluded.status,
+          round = excluded.round,
+          counts_json = excluded.counts_json,
+          blocking = excluded.blocking,
+          findings_json = excluded.findings_json,
+          receipt_json = excluded.receipt_json,
+          finished_at = excluded.finished_at
+      `).run(
+        rec.id,
+        rec.runId || null,
+        rec.trigger || 'manual',
+        rec.preset || 'Engineering Reviewer',
+        rec.model || 'independent-default',
+        rec.targetRef || 'HEAD',
+        rec.status || 'completed',
+        Number(rec.round) || 1,
+        Number(rec.maxRounds) || 5,
+        rec.reviewUntilClean ? 1 : 0,
+        safeJsonStringify(rec.counts || { P0: 0, P1: 0, P2: 0, P3: 0 }),
+        rec.blocking ? 1 : 0,
+        safeJsonStringify(Array.isArray(rec.findings) ? rec.findings : []),
+        safeJsonStringify(rec.receipt || null),
+        rec.idempotencyKey || null,
+        Number(rec.startedAt) || Date.now(),
+        rec.finishedAt ?? null,
+      );
+      return this.getReviewRun(rec.id);
+    });
+  }
+
+  getReviewRun(reviewId) {
+    try {
+      const row = this.db.prepare('SELECT * FROM coding_reviews WHERE review_id = ?').get(String(reviewId || ''));
+      return this._mapCodingReviewRow(row);
+    } catch {
+      return null;
+    }
+  }
+
+  getReviewRunByIdempotency(idemKey) {
+    if (!idemKey) return null;
+    try {
+      const row = this.db.prepare(
+        'SELECT * FROM coding_reviews WHERE idempotency_key = ? ORDER BY started_at DESC LIMIT 1',
+      ).get(String(idemKey));
+      return this._mapCodingReviewRow(row);
+    } catch {
+      return null;
+    }
+  }
+
+  listReviewRuns(limit = 50) {
+    try {
+      const safeLim = Math.min(200, Math.max(1, Number(limit) || 50));
+      const rows = this.db.prepare(
+        'SELECT * FROM coding_reviews ORDER BY started_at DESC LIMIT ?',
+      ).all(safeLim);
+      return rows.map((r) => this._mapCodingReviewRow(r));
+    } catch {
+      return [];
+    }
+  }
+
+  _mapCodingWorktreeRow(row) {
+    if (!row) return null;
+    return {
+      id: row.worktree_id,
+      taskId: row.task_id || null,
+      runId: row.run_id || null,
+      branch: row.branch,
+      baseRef: row.base_ref,
+      workspaceRel: row.workspace_rel || `worktrees/${row.worktree_id}`,
+      worktreePath: row.worktree_path || null,
+      dirty: row.dirty === 1,
+      locked: row.locked === 1,
+      lockReason: row.lock_reason || null,
+      diskBytes: Number(row.disk_bytes) || 0,
+      status: row.status || 'active',
+      metadata: safeJsonParse(row.metadata_json, {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  saveWorktreeRecord(wt) {
+    return this.transaction(() => {
+      const now = Date.now();
+      this.db.prepare(`
+        INSERT INTO coding_worktrees (
+          worktree_id, task_id, run_id, branch, base_ref, workspace_rel, worktree_path,
+          dirty, locked, lock_reason, disk_bytes, status, metadata_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(worktree_id) DO UPDATE SET
+          task_id = excluded.task_id,
+          run_id = excluded.run_id,
+          branch = excluded.branch,
+          base_ref = excluded.base_ref,
+          workspace_rel = excluded.workspace_rel,
+          worktree_path = excluded.worktree_path,
+          dirty = excluded.dirty,
+          locked = excluded.locked,
+          lock_reason = excluded.lock_reason,
+          disk_bytes = excluded.disk_bytes,
+          status = excluded.status,
+          metadata_json = excluded.metadata_json,
+          updated_at = excluded.updated_at
+      `).run(
+        wt.id,
+        wt.taskId || null,
+        wt.runId || null,
+        wt.branch || 'detached',
+        wt.baseRef || 'main',
+        wt.workspaceRel || `worktrees/${wt.id}`,
+        wt.worktreePath || null,
+        wt.dirty ? 1 : 0,
+        wt.locked ? 1 : 0,
+        wt.lockReason || null,
+        Number(wt.diskBytes) || 0,
+        wt.status || 'active',
+        safeJsonStringify(wt.metadata || {}),
+        Number(wt.createdAt) || now,
+        Number(wt.updatedAt) || now,
+      );
+      return this.getWorktreeRecord(wt.id);
+    });
+  }
+
+  getWorktreeRecord(worktreeId) {
+    try {
+      const row = this.db.prepare('SELECT * FROM coding_worktrees WHERE worktree_id = ?').get(String(worktreeId || ''));
+      return this._mapCodingWorktreeRow(row);
+    } catch {
+      return null;
+    }
+  }
+
+  listWorktreeRecords(filter = {}) {
+    try {
+      const clauses = [];
+      const params = [];
+      if (filter.status) {
+        clauses.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter.excludeCleaned) {
+        clauses.push("status != 'cleaned'");
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = this.db.prepare(`SELECT * FROM coding_worktrees ${where} ORDER BY updated_at DESC`).all(...params);
+      return rows.map((r) => this._mapCodingWorktreeRow(r));
+    } catch {
+      return [];
+    }
+  }
+
+  deleteWorktreeRecord(worktreeId) {
+    return this.transaction(() => {
+      const res = this.db.prepare('DELETE FROM coding_worktrees WHERE worktree_id = ?').run(String(worktreeId || ''));
+      return { deleted: res.changes > 0 };
+    });
   }
 
   close() {

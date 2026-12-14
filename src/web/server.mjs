@@ -1494,9 +1494,13 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const isLoopbackReq = (req) => LOOPBACK_REMOTE_ADDRS.has(String((req && req.socket && req.socket.remoteAddress) || ''));
   const isAuthorized = (req, urlObj) => auth.ok(req, urlObj);
   const codingRepoRoot = (config && (config.repoRoot || config.workspace)) || appRoot();
-  const codingCtrl = codingController || createCodingController({
+  const ownedCodingCtrl = !codingController ? createCodingController({
+    dataDir: (config && config.dataDir) || null,
+    repoRoot: codingRepoRoot,
     gitProvider: createDefaultGitStatusProvider(codingRepoRoot),
-  });
+    isReadonly: () => readonlyEnabled(),
+  }) : null;
+  const codingCtrl = codingController || ownedCodingCtrl;
   const createDpapiDevAccountSecretStore = () => {
     const hasNativeSecretStore = typeof secretStoreRunner === 'function' || fs.existsSync(secretStorePath(appRoot()));
     if (!hasNativeSecretStore) return undefined;
@@ -2014,7 +2018,7 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
     }
     if ((needsAuth(p, req.method, req) || wave7WriteNeedsAuth) && !auth.ok(req, url)) {
       return json(res, 401, {
-        ok: false, error: 'missing-or-bad-token',
+        ok: false, code: 'UNAUTHORIZED', error: 'missing-or-bad-token',
         hint: '页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里',
       });
     }
@@ -5753,12 +5757,24 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     });
   }
 
-  server.on('close', () => {
+  let ownedCleanedUp = false;
+  const cleanupOwnedResources = () => {
+    if (ownedCleanedUp) return;
+    ownedCleanedUp = true;
     try { disposeTeamSse(); } catch {}
     if (ownedTeamHub) { try { ownedTeamHub.dispose()?.catch?.(() => {}); } catch {} }
     if (ownedCognitiveHub) { try { ownedCognitiveHub.dispose(); } catch {} }
     if (ownedLive2dPetController) { try { ownedLive2dPetController.dispose(); } catch {} }
-  });
+    if (ownedCodingCtrl && typeof ownedCodingCtrl.close === 'function') {
+      try { ownedCodingCtrl.close(); } catch {}
+    }
+  };
+  server.on('close', cleanupOwnedResources);
+  const origServerClose = server.close.bind(server);
+  server.close = function closeWithOwnedCleanup(cb) {
+    cleanupOwnedResources();
+    return origServerClose(cb);
+  };
 
   if (!config?.quiet && llm && typeof llm.probeUpstreamContextWindow === 'function' && llm.ready()) {
     const tProbe = setTimeout(() => { llm.probeUpstreamContextWindow({ timeoutMs: 4000 }).catch(() => null); }, 800);

@@ -1,0 +1,28 @@
+#[repr(C)]
+struct {{ vtable_name }} {
+    uniffi_free: extern "C" fn(u64),
+    uniffi_clone: extern "C" fn(u64) -> u64,
+{% for method in methods %}
+    {{ method.field }}: {{ method.callback_symbol }},
+{% endfor %}
+}
+
+{{ method_type_definitions }}
+{{ foreign_future_types }}
+static {{ vtable_static }}: {{ vtable_name }} = {{ vtable_name }} {
+    uniffi_free: {{ free_fn }},
+    uniffi_clone: {{ clone_fn }},
+{% for method in methods %}
+    {{ method.field }}: {{ method.function_name }},
+{% endfor %}
+};
+
+unsafe extern "C" {
+    #[link_name = "{{ init_symbol }}"]
+    fn {{ init_fn }}(vtable: *const {{ vtable_name }});
+}
+
+fn {{ init_wrapper_fn }}() {
+    unsafe { {{ init_fn }}(&{{ vtable_static }} as *const {{ vtable_name }}) };
+}
+

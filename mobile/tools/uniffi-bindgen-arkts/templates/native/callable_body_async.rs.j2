@@ -1,0 +1,29 @@
+    unsafe extern "C" {
+        #[link_name = "{{ link_name }}"]
+        fn __arkts_ffi({{ ffi_params }}) -> u64;
+        #[link_name = "{{ poll_symbol }}"]
+        fn __arkts_future_poll(handle: u64, callback: RustFutureContinuationCallback, callback_data: u64);
+        #[link_name = "{{ complete_symbol }}"]
+        fn __arkts_future_complete(handle: u64, call_status: &mut RustCallStatus){% if has_return %} -> {{ ffi_return_type }}{% endif %};
+        #[link_name = "{{ free_symbol }}"]
+        fn __arkts_future_free(handle: u64);
+    }
+{{ lowered_args }}
+    let rust_future_handle = unsafe { __arkts_ffi({{ call_args }}) };
+    let rust_future = RustFutureGuard::new(rust_future_handle, __arkts_future_free);
+    env.spawn_future_with_callback(
+        async move {
+            poll_rust_future(rust_future.handle(), __arkts_future_poll).await?;
+            Ok(rust_future)
+        },
+        move |_env, rust_future| {
+            let mut call_status = RustCallStatus::default();
+{% if has_return %}
+            let ffi_result = unsafe { __arkts_future_complete(rust_future.handle(), &mut call_status) };
+{% else %}
+            unsafe { __arkts_future_complete(rust_future.handle(), &mut call_status) };
+{% endif %}
+            check_call_status(&mut call_status)?;
+            {{ lifted_return }}
+        },
+    )

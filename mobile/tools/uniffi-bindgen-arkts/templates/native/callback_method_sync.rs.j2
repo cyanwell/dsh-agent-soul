@@ -1,0 +1,52 @@
+extern "C" fn {{ function_name }}({{ signature }}) {
+    let callback = match {{ handles_fn }}().lock().expect("UniFFI callback handle map poisoned").get(uniffi_handle) {
+        Some(callback) => callback,
+        None => {
+            set_callback_error(call_status, format!("unknown UniFFI callback handle {uniffi_handle}"));
+            return;
+        }
+    };
+{% if snapshot_kind == "return0" %}
+    let result = match &callback.{{ method_field }} {
+        CallbackRustBufferReturn0::Function(function) => match function.call_blocking(()) {
+            Ok(result) => result.as_ref().to_vec(),
+            Err(err) => {
+                set_callback_error(call_status, err.to_string());
+                return;
+            }
+        },
+        CallbackRustBufferReturn0::Snapshot(output) => output.clone(),
+    };
+{% else if snapshot_kind == "arg1" %}
+    let __arkts_snapshot_key = {{ snapshot_arg_name }}.destroy_into_vec();
+    let result = match &callback.{{ method_field }} {
+        CallbackRustBufferReturn1::Function(function) => {
+            let __arkts_arg_napi = napi_ohos::bindgen_prelude::Uint8Array::from(__arkts_snapshot_key.clone());
+            match function.call_blocking(FnArgs::from((__arkts_arg_napi, ))) {
+                Ok(result) => result.as_ref().to_vec(),
+                Err(err) => {
+                    set_callback_error(call_status, err.to_string());
+                    return;
+                }
+            }
+        }
+        CallbackRustBufferReturn1::Snapshots(snapshots) => match snapshots.get(&__arkts_snapshot_key) {
+            Some(output) => output.clone(),
+            None => {
+                set_callback_error(call_status, "unknown UniFFI snapshot callback argument");
+                return;
+            }
+        },
+    };
+{% else %}
+{{ input_lets }}
+    let result = match callback.{{ method_field }}.call_blocking({{ call_args }}) {
+        Ok(result) => result,
+        Err(err) => {
+            set_callback_error(call_status, err.to_string());
+            return;
+        }
+    };
+{% endif %}
+{{ write_return }}
+}

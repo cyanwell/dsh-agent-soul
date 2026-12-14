@@ -153,6 +153,11 @@ pub const CHAT_PANEL_UI_LABELS: &[&str] = &[
     "只读安全",
     "内置",
     "自定义",
+    "六槽令牌分布",
+    "dSB 三态打包决策",
+    "Watchdog 行为监督",
+    "Harness v4 工程驾驶舱",
+    "工程",
 ];
 
 /// 图片对话安全配额（与加固后端保持一致）
@@ -2276,6 +2281,154 @@ impl ChatPanelState {
                 }
             }
 
+            ApiExtEvent::CodingCockpit(res) => {
+                self.inspector.coding_loading = false;
+                match res {
+                    Ok(snap) => {
+                        if snap.errors.is_empty() {
+                            self.inspector.coding_error = None;
+                        } else {
+                            self.inspector.coding_error = Some(snap.errors.join(" · "));
+                        }
+                        self.inspector.coding_cockpit = Some(snap.clone());
+                    }
+                    Err(e) => {
+                        self.inspector.coding_error = Some(e.clone());
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::CodingRunAction {
+                run_id,
+                action,
+                result,
+            } => {
+                self.inspector.coding_action_busy = None;
+                match result {
+                    Ok(resp) if resp.ok => {
+                        if let Some(updated) = &resp.run {
+                            if let Some(cockpit) = self.inspector.coding_cockpit.as_mut() {
+                                if let Some(slot) =
+                                    cockpit.runs.iter_mut().find(|r| r.id == *run_id)
+                                {
+                                    *slot = updated.clone();
+                                } else {
+                                    cockpit.runs.insert(0, updated.clone());
+                                }
+                            }
+                        }
+                        self.inspector.coding_needs_refresh = true;
+                        let act_zh = match action.as_str() {
+                            "pause" => "已暂停",
+                            "resume" => "已继续",
+                            "abort" => "已中止",
+                            _ => "已更新",
+                        };
+                        Some((format!("工程任务 {run_id} {act_zh}"), true))
+                    }
+                    Ok(resp) => {
+                        let err = resp
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| format!("工程任务操作 {action} 失败"));
+                        self.inspector.coding_error = Some(err.clone());
+                        Some((err, false))
+                    }
+                    Err(e) => {
+                        let msg = format!("工程任务操作失败: {e}");
+                        self.inspector.coding_error = Some(msg.clone());
+                        Some((msg, false))
+                    }
+                }
+            }
+
+            ApiExtEvent::CodingReviewTriggered(res) => {
+                self.inspector.coding_action_busy = None;
+                match res {
+                    Ok(resp) if resp.ok => {
+                        let label = if let Some(run) = &resp.run {
+                            if let Some(cockpit) = self.inspector.coding_cockpit.as_mut() {
+                                cockpit.review_runs.retain(|r| r.id != run.id);
+                                cockpit.review_runs.insert(0, run.clone());
+                            }
+                            let hash = run
+                                .effective_snapshot_hash()
+                                .map(|h| h.chars().take(10).collect::<String>())
+                                .unwrap_or_else(|| "-".to_string());
+                            format!(
+                                "独立代码审阅完成（{} · 快照 {}）",
+                                if run.is_passed() { "通过" } else { "待修改" },
+                                hash
+                            )
+                        } else {
+                            "独立代码审阅已触发".to_string()
+                        };
+                        self.inspector.coding_needs_refresh = true;
+                        Some((label, true))
+                    }
+                    Ok(resp) => {
+                        let err = resp
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "触发代码审阅失败".to_string());
+                        self.inspector.coding_error = Some(err.clone());
+                        Some((err, false))
+                    }
+                    Err(e) => {
+                        let msg = format!("触发代码审阅失败: {e}");
+                        self.inspector.coding_error = Some(msg.clone());
+                        Some((msg, false))
+                    }
+                }
+            }
+
+            ApiExtEvent::CodingHookTested { hook_id, result } => {
+                self.inspector.coding_action_busy = None;
+                match result {
+                    Ok(resp) if resp.ok => {
+                        self.inspector
+                            .coding_hook_results
+                            .insert(hook_id.clone(), resp.clone());
+                        if let Some(cockpit) = self.inspector.coding_cockpit.as_mut() {
+                            if let Some(h) = cockpit.hooks.iter_mut().find(|h| h.id == *hook_id) {
+                                h.last_status = if resp.passed {
+                                    "passed".to_string()
+                                } else {
+                                    "failed".to_string()
+                                };
+                            }
+                        }
+                        let files_note = resp
+                            .checked_files
+                            .map(|n| format!("，检查 {n} 个文件"))
+                            .unwrap_or_default();
+                        let msg = format!(
+                            "钩子 {} 测试{}（{}ms{}）",
+                            hook_id,
+                            if resp.passed { "通过" } else { "阻断" },
+                            resp.duration_ms,
+                            files_note
+                        );
+                        Some((msg, resp.passed))
+                    }
+                    Ok(resp) => {
+                        let err = resp
+                            .error
+                            .clone()
+                            .or_else(|| resp.message.clone())
+                            .unwrap_or_else(|| format!("测试钩子 {hook_id} 失败"));
+                        self.inspector.coding_error = Some(err.clone());
+                        Some((err, false))
+                    }
+                    Err(e) => {
+                        let msg = format!("测试钩子 {hook_id} 失败: {e}");
+                        self.inspector.coding_error = Some(msg.clone());
+                        Some((msg, false))
+                    }
+                }
+            }
+
             ApiExtEvent::TurnSteer(res) => {
                 self.steer_busy = false;
                 match res {
@@ -4353,6 +4506,7 @@ pub fn render_chat_panel_with_companion(
                                 &gallery,
                                 cache_snap.as_ref(),
                                 six_slots.as_ref(),
+                                state.context_vitals.as_ref(),
                                 engine_snap.as_ref(),
                                 &tool_trace,
                                 companion.as_mut(),
@@ -4376,6 +4530,7 @@ pub fn render_chat_panel_with_companion(
                                     &gallery,
                                     cache_snap.as_ref(),
                                     six_slots.as_ref(),
+                                    state.context_vitals.as_ref(),
                                     engine_snap.as_ref(),
                                     &tool_trace,
                                     companion.as_mut(),
@@ -4397,6 +4552,7 @@ pub fn render_chat_panel_with_companion(
                                 &gallery,
                                 cache_snap.as_ref(),
                                 six_slots.as_ref(),
+                                state.context_vitals.as_ref(),
                                 engine_snap.as_ref(),
                                 &tool_trace,
                                 companion.as_mut(),

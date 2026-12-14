@@ -1,0 +1,8 @@
+# XcodeGen 生成物，不提交
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+build/
+# XcodeGen 按 project.yml 里 info: 的属性生成，不提交
+AgentSoul/Info.plist

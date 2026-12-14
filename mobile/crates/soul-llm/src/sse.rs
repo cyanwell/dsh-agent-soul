@@ -31,6 +31,16 @@ pub struct ToolCall {
     pub args: Value,
 }
 
+/// 一次回复解析出来的东西（anthropic / gemini 的解析器用）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Parsed {
+    pub text: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    /// 协议原样的思考载荷（见 `ChatResult::thinking`）。
+    pub thinking: Option<Value>,
+}
+
 /// 一行里最多攒多少字节（防止服务商发来一条永远不换行的流把内存吃光）。
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -42,11 +52,25 @@ fn js_trim(s: &str) -> &str {
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     buf: Vec<u8>,
+    /// 当前事件名（`event:` 行），空行时清掉（anthropic 流按它分派，同电脑端 `sseEvents`）。
+    event: String,
+}
+
+/// 一条 SSE 事件：事件名（可能为空）和 `data:` 负载。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: String,
+    pub data: String,
 }
 
 impl SseDecoder {
     /// 喂进一块字节，取出这一块里完整行的 `data:` 负载（不含 `[DONE]`）。
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, LlmError> {
+        Ok(self.push_events(chunk)?.into_iter().map(|e| e.data).collect())
+    }
+
+    /// 同 [`push`](Self::push)，外加每条负载所属的事件名。
+    pub fn push_events(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, LlmError> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         let mut start = 0;
@@ -54,10 +78,14 @@ impl SseDecoder {
             let line = String::from_utf8_lossy(&self.buf[start..start + rel]).into_owned();
             start += rel + 1;
             let line = js_trim(&line);
-            if let Some(data) = line.strip_prefix("data:") {
+            if line.is_empty() {
+                self.event.clear();
+            } else if let Some(ev) = line.strip_prefix("event:") {
+                self.event = js_trim(ev).to_string();
+            } else if let Some(data) = line.strip_prefix("data:") {
                 let data = js_trim(data);
                 if data != "[DONE]" {
-                    out.push(data.to_string());
+                    out.push(SseEvent { event: self.event.clone(), data: data.to_string() });
                 }
             }
         }
@@ -77,11 +105,16 @@ struct PartialCall {
 }
 
 fn random_call_id() -> String {
+    random_id("call_")
+}
+
+/// 补一个随机 id：前缀 + 8 位 base36（anthropic 用 `toolu_`，gemini 用 `gcall_`）。
+pub(crate) fn random_id(prefix: &str) -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut h = RandomState::new().build_hasher();
     h.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
     let mut n = h.finish();
-    let mut s = String::from("call_");
+    let mut s = String::from(prefix);
     for _ in 0..8 {
         let d = (n % 36) as u32;
         s.push(char::from_digit(d, 36).expect("0–35"));
@@ -90,7 +123,7 @@ fn random_call_id() -> String {
     s
 }
 
-fn parse_args(raw: &str) -> Value {
+pub(crate) fn parse_args(raw: &str) -> Value {
     if raw.is_empty() {
         return json!({});
     }

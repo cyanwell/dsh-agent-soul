@@ -49,6 +49,7 @@ import { withRequestContext } from '../powertools/telemetry.mjs';
 // ★ 2.6 记忆同步（agent-soul-memsync/v1）：/api/memory/status|export|import，默认关，见 README「记忆同步」
 import { createMemsync, registerSyncOriginLabels } from './memsync-http.mjs';
 import { IMPORT_MAX_BODY_BYTES } from './memsync.mjs';
+import { createAcpWsServer, ACP_WS_PATH } from '../acp-server/ws-endpoint.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PHONE_HTML = path.join(HERE, '..', 'web', 'phone.html');
@@ -71,6 +72,9 @@ export const CHAT_DEFAULTS = {
   maxTextChars: 8000,     // 单条消息进页面的上限（不是发送上限，发送上限见 maxBodyBytes）
   maxBodyBytes: 64 * 1024,
   tailBytes: 512 * 1024,  // 只读 frames.jsonl 的尾部这么多字节，见 tailFrames 的注释
+  remoteAcpEnabled: true, // /api/acp/ws 通用 ACP v1 远程灵魂端点开关
+  remoteAcpDisabled: false, // 已配对但管理员临时禁用远程灵魂（回 403 REMOTE_DISABLED）
+  remoteAcpApprovalTimeoutMs: 5 * 60 * 1000,
 };
 
 /** 合并顺序：默认值 ← config.chat ← 环境变量。环境变量放最后，因为它是最不容易改错的那个。 */
@@ -78,12 +82,20 @@ export function chatSettings(config) {
   const c = (config && config.chat) || {};
   const envChat = String(process.env.AGENT_SOUL_CHAT || '').trim().toLowerCase();
   const envOff = envChat === 'off' || envChat === '0' || envChat === 'false' || envChat === 'no';
+  const envRemoteAcp = String(process.env.AGENT_SOUL_REMOTE_ACP || '').trim().toLowerCase();
+  const envRemoteOff = envRemoteAcp === 'off' || envRemoteAcp === '0' || envRemoteAcp === 'false' || envRemoteAcp === 'no';
   const envPort = Number(process.env.AGENT_SOUL_CHAT_PORT || '');
   const envHost = process.env.AGENT_SOUL_CHAT_HOST || '';
   const envAuth = String(process.env.AGENT_SOUL_CHAT_AUTH || '').trim().toLowerCase();
   const num = (v, d) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : d);
   // 认证模式只有两个合法值；写错（'none' / 'false' / 拼错）一律按 'pairing' —— 宁可多一道门。
   const rawAuth = envAuth || String(c.auth || '').trim().toLowerCase() || CHAT_DEFAULTS.auth;
+  const rc = (c.remoteAcp && typeof c.remoteAcp === 'object') ? c.remoteAcp : {};
+  const remoteAcpEnabled = envRemoteOff
+    ? false
+    : (rc.enabled === undefined ? CHAT_DEFAULTS.remoteAcpEnabled : Boolean(rc.enabled));
+  const remoteAcpDisabled = rc.disabled === true;
+  const remoteAcpApprovalTimeoutMs = num(rc.approvalTimeoutMs, CHAT_DEFAULTS.remoteAcpApprovalTimeoutMs);
   return {
     enabled: envOff ? false : (c.enabled === undefined ? CHAT_DEFAULTS.enabled : Boolean(c.enabled)),
     host: envHost || c.host || CHAT_DEFAULTS.host,
@@ -94,6 +106,11 @@ export function chatSettings(config) {
     maxTextChars: num(c.maxTextChars, CHAT_DEFAULTS.maxTextChars),
     maxBodyBytes: num(c.maxBodyBytes, CHAT_DEFAULTS.maxBodyBytes),
     tailBytes: num(c.tailBytes, CHAT_DEFAULTS.tailBytes),
+    remoteAcp: {
+      enabled: remoteAcpEnabled,
+      disabled: remoteAcpDisabled,
+      approvalTimeoutMs: remoteAcpApprovalTimeoutMs,
+    },
     /** 额外允许的 Host 名（反向代理 / 隧道）；本机地址与回环名字不用写。见 src/web/host-guard.mjs */
     allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts.map((x) => String(x)).filter(Boolean) : [],
     /** 这些值是哪儿来的 —— status 里要能说清「你改的那行到底生效了没有」 */
@@ -429,9 +446,20 @@ const REMOVED = new Map([
 const ROUTES = Object.freeze([
   'GET /', 'POST /api/pair', 'GET /api/recent', 'POST /api/send', 'GET /api/status',
   'GET /api/memory/status', 'GET /api/memory/export', 'POST /api/memory/import',
+  'WS ' + ACP_WS_PATH,
 ]);
 
-export function createMobileServer({ store, loop, config, log = () => {}, pairing = null, ledgerService = null }) {
+export function createMobileServer({
+  store,
+  loop,
+  config,
+  log = () => {},
+  pairing = null,
+  harnessRuntime = null,
+  questionStore = null,
+  ledgerService = null,
+  docRoots = null,
+}) {
   const S = chatSettings(config);
   // ★ 记忆同步要知道「是哪台配对设备」（实例绑定），所以这里保留 verify() 返回的设备对象，不只取布尔值。
   //   auth=off（只允许回环）时没有设备，统一记成 loopback。
@@ -678,6 +706,7 @@ export function createMobileServer({ store, loop, config, log = () => {}, pairin
           ],
           howToDisable: 'config.json 里写 "chat": { "enabled": false }，或设环境变量 AGENT_SOUL_CHAT=off，然后重启（这个键在设置面板里看不见，见 src/chat/README.md）',
           routes: [...ROUTES],
+          remoteAcp: acpWsServer.status(),
           memorySync: { accept: memsync.acceptNow().accept, ledgerAttached: Boolean(ledgerService) },
           stats: {
             sends: state.sends, turnsStarted: state.turnsStarted, turnErrors: state.turnErrors,
@@ -734,6 +763,11 @@ export function createMobileServer({ store, loop, config, log = () => {}, pairin
         return json(res, r.status, r.body);
       }
 
+      if (p === ACP_WS_PATH) {
+        if (!S.remoteAcp.enabled) return json(res, 404, { code: 'NOT_FOUND' });
+        return json(res, 426, { code: 'UPGRADE_REQUIRED', message: '请使用 WebSocket 升级连接 ' + ACP_WS_PATH });
+      }
+
       // —— 刻意关掉的老路由 ——
       if (REMOVED.has(p)) {
         return json(res, 410, {
@@ -754,11 +788,41 @@ export function createMobileServer({ store, loop, config, log = () => {}, pairin
     }
   });
 
+  const acpWsServer = createAcpWsServer({
+    store,
+    harnessRuntime: harnessRuntime || globalThis.__harnessRuntime || null,
+    loop,
+    questionStore: questionStore || globalThis.__questionStore || null,
+    ledgerService: ledgerService || globalThis.__ledgerService || null,
+    config,
+    pairing,
+    authMode: S.auth,
+    endpointEnabled: () => S.remoteAcp.enabled,
+    remoteDisabled: () => S.remoteAcp.disabled,
+    getHostOpts: hostOpts,
+    docRoots,
+    approvalTimeoutMs: S.remoteAcp.approvalTimeoutMs,
+    log,
+  });
+
+  server.on('upgrade', (req, socket) => {
+    try {
+      const handled = acpWsServer.handleUpgrade(req, socket);
+      if (!handled) {
+        socket.end('HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"code":"NOT_FOUND"}');
+      }
+    } catch (e) {
+      try { log('upgrade 异常：' + String((e && e.message) || e)); } catch {}
+      try { socket.destroy(); } catch {}
+    }
+  });
+
   // 自检需要它；也给将来接进 index.mjs 用
-  server.chatState = () => ({ ...state, settings: S });
+  server.chatState = () => ({ ...state, settings: S, remoteAcp: acpWsServer.status() });
   server.chatQueue = queue;
   server.chatSettings = S;
   server.memsync = memsync;   // 7310 管理口（admin-http.mjs）读同步状态用
+  server.acpWsServer = acpWsServer;
   return server;
 }
 
@@ -810,7 +874,19 @@ async function verifyMyself(port, address) {
  *   ★ 端口冲突在手机这个场景特别常见 —— 老插件可能还在跑同一个 8898。
  *   这里把 EADDRINUSE 翻成一句人话，让调用方能直接报给用户。
  */
-export async function startMobileChat({ store, loop, config, log = () => {}, port, host, pairing = null, ledgerService = null } = {}) {
+export async function startMobileChat({
+  store,
+  loop,
+  config,
+  log = () => {},
+  port,
+  host,
+  pairing = null,
+  harnessRuntime = null,
+  questionStore = null,
+  ledgerService = null,
+  docRoots = null,
+} = {}) {
   // 召回导入行的来源标签不依赖手机通道是否开着（手机通道关了，之前同步进来的行也要标「来自 <手机>」）
   registerSyncOriginLabels(config && config.dataDir);
   const S = chatSettings(config);
@@ -836,7 +912,9 @@ export async function startMobileChat({ store, loop, config, log = () => {}, por
     }
     pairing = createChatPairing({ dataDir, log });
   }
-  const server = createMobileServer({ store, loop, config, log, pairing, ledgerService });
+  const server = createMobileServer({
+    store, loop, config, log, pairing, harnessRuntime, questionStore, ledgerService, docRoots,
+  });
   await new Promise((resolve, reject) => {
     const onErr = (e) => { server.off('listening', onOk); reject(e); };
     const onOk = () => { server.off('error', onErr); resolve(); };
@@ -864,6 +942,10 @@ export async function startMobileChat({ store, loop, config, log = () => {}, por
     started: true, server, settings: S, host: addr.address, port: addr.port,
     urls: reachableUrls(addr.address, addr.port),
     selfCheck, pairing,
+    stop: () => {
+      try { if (server.acpWsServer) server.acpWsServer.dispose(); } catch {}
+      try { server.close(); } catch {}
+    },
     ...(selfCheck.ok ? {} : { warning: selfCheck.hint }),
   };
 }

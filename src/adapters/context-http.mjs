@@ -17,6 +17,7 @@
 //   ★ 三条都不是「防坏人」，是「防手滑」和「防自己循环」。
 import fs from 'node:fs'
 import { declStats } from '../agent/process-guard.mjs'
+import { buildSessionVitalsPayload } from '../web/routes/huanqi-routes.mjs'
 
 const PURGE_GUARD = {
   windowMs: 5 * 60 * 1000,
@@ -684,6 +685,21 @@ export async function handleContextApi (req, res, o) {
         totalTurns: x.totalTurns,
         ageMinutes: x.ageMinutes,
       }))
+      let telemetryVitals = null
+      try {
+        const uPanel = new URL(req.url, 'http://x')
+        const reqSid = String(uPanel.searchParams.get('session') || uPanel.searchParams.get('sessionId') || '').trim()
+        if (o && (o.loop || o.store || o.config)) {
+          telemetryVitals = buildSessionVitalsPayload({
+            targetSid: reqSid,
+            config: o.config,
+            llm: o.llm,
+            store: o.store,
+            loop: o.loop,
+            tools: o.tools,
+          })
+        }
+      } catch { telemetryVitals = null }
       const out = {
         ok: true,
         at: new Date().toISOString(),
@@ -712,6 +728,11 @@ export async function handleContextApi (req, res, o) {
           const r = readRecentRuns(20)
           return { ...r, intervalMinutes: 30 }
         })(),
+        telemetrySessionId: telemetryVitals ? telemetryVitals.sessionId : null,
+        sixSlots: telemetryVitals ? telemetryVitals.sixSlots : null,
+        prefixCacheBoundary: telemetryVitals ? telemetryVitals.prefixCacheBoundary : null,
+        dsbDecisionSummary: telemetryVitals ? telemetryVitals.dsbDecisionSummary : null,
+        ...(telemetryVitals && telemetryVitals.watchdog ? { watchdog: telemetryVitals.watchdog } : {}),
         ms: Date.now() - t0,
       }
       log('[huanqi/panel] ' + rows.length + '/' + list.length + ' 可判 · ' + out.ms + 'ms')

@@ -1,0 +1,26 @@
+{% if emit_read_write %}
+export function __arktsWrite{{ suffix }}(writer: ByteWriter, value: {{ public_type }}): void {
+  {{ write_statement }}
+}
+
+export function __arktsRead{{ suffix }}(reader: ByteReader): {{ public_type }} {
+  return {{ read_expression }};
+}
+
+{% endif %}
+export function __arktsLower{{ suffix }}(value: {{ public_type }}): Uint8Array {
+{% if direct_lower_expression != "" %}  return {{ direct_lower_expression }};
+{% else %}
+  const writer = new ByteWriter();
+  {{ write_statement }}
+  return writer.finish();
+{% endif %}
+}
+
+export function __arktsLift{{ suffix }}(bytes: Uint8Array): {{ public_type }} {
+{% if direct_lift_expression != "" %}  return {{ direct_lift_expression }};
+{% else %}
+  const reader = new ByteReader(bytes);
+  return {{ read_expression }};
+{% endif %}
+}

@@ -1,0 +1,8 @@
+{{ adapter_body }}
+
+{% if has_extern_crate %}
+extern crate {{ extern_crate_name }} as _;
+{% else %}
+// Link the UniFFI Rust crate here, for example:
+// extern crate your_crate as _;
+{% endif %}

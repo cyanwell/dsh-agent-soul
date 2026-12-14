@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "AgentSoul 主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "住在手机里的灵魂"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "AgentSoul"
+    }
+  ]
+}

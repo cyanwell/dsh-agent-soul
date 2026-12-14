@@ -1,0 +1,62 @@
+extern "C" fn {{ function_name }}({{ signature }}) {
+    let pending_handle = insert_pending_foreign_future();
+    *uniffi_out_dropped_callback = uniffi::ForeignFutureDroppedCallbackStruct { callback_data: pending_handle, callback: uniffi_callback_future_dropped };
+    let callback = match {{ handles_fn }}().lock().expect("UniFFI callback handle map poisoned").get(uniffi_handle) {
+        Some(callback) => callback,
+        None => {
+            if take_pending_foreign_future(pending_handle) {
+                uniffi_future_callback(uniffi_callback_data, {{ missing_handle_result }});
+            }
+            return;
+        }
+    };
+{{ input_lets }}
+    let dispatch_result = callback.{{ method_field }}.call_with_return_callback(
+        {{ call_args }},
+        move |promise_result, _env| {
+            let promise = match promise_result {
+                Ok(promise) => promise,
+                Err(err) => {
+                    if take_pending_foreign_future(pending_handle) {
+                        uniffi_future_callback(uniffi_callback_data, {{ call_error_result }});
+                    }
+                    return Ok(());
+                }
+            };
+            let success_callback = uniffi_future_callback;
+            let success_data = uniffi_callback_data;
+            let success_pending_handle = pending_handle;
+            let rejected_callback = uniffi_future_callback;
+            let rejected_data = uniffi_callback_data;
+            let rejected_pending_handle = pending_handle;
+            let result = promise
+                .then(move |ctx| {
+                    let value = ctx.value;
+                    if take_pending_foreign_future(success_pending_handle) {
+                        success_callback(success_data, {{ success_result }});
+                    }
+                    Ok(())
+                })
+                .and_then(|promise| {
+                    promise.catch(move |ctx: napi_ohos::bindgen_prelude::CallbackContext<napi_ohos::bindgen_prelude::Unknown>| {
+                        let err = promise_rejection_message(&ctx.value);
+                        if take_pending_foreign_future(rejected_pending_handle) {
+                            rejected_callback(rejected_data, {{ rejected_result }});
+                        }
+                        Ok(())
+                    })
+                });
+            if let Err(err) = result {
+                if take_pending_foreign_future(pending_handle) {
+                    uniffi_future_callback(uniffi_callback_data, {{ dispatch_error_result }});
+                }
+            }
+            Ok(())
+        },
+    );
+    if let Err(err) = dispatch_result {
+        if take_pending_foreign_future(pending_handle) {
+            uniffi_future_callback(uniffi_callback_data, {{ dispatch_error_result }});
+        }
+    }
+}

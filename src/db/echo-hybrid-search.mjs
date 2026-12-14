@@ -10,6 +10,7 @@
 
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
+import { extractTemporalQuerySpec, computeBitemporalBoost } from './echo-temporal.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import {
   signedEdgeRerank,
@@ -141,7 +142,28 @@ const GENERIC_EN_TECH_TERMS = new Set([
 ]);
 
 // 显式多跳关系词（路 4 触发门控之一）
-const MULTIHOP_REL_RE = /(?:指向|别名|代号|底层|依赖|驱动|负责|对应|映射|关联|所属|上游|下游|谁负责|属于哪个|挂载在|引用了|背后是|实际是)/;
+export const MULTIHOP_REL_RE = /(?:指向|别名|代号|底层|依赖|驱动|负责|对应|映射|关联|所属|上游|下游|谁负责|属于哪个|挂载在|引用了|背后是|实际是|\b(?:both|all|how many|total|compare|across|mentioned|every|list|difference|combine|between|first and last|which sessions|in each session|across sessions)\b|全部|都提到|多少次|总共|比较|跨会话|每次|分别|列出|差异|合并|先后)/iu;
+export const MULTI_SESSION_AGG_RE = /\b(?:both|all|how many|total|across|every|list|combine|between|first and last|which sessions|in each session|across sessions)\b|跨会话|所有会话|每次|分别|都提到|总共|列出/iu;
+
+export function applySessionDiversityQuota(candidates, { query = '', limit = 10, maxPerSession } = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (!list.length) return [];
+  const sessionCounts = new Map();
+  for (const item of list.slice(0, Math.max(6, limit * 2))) {
+    const key = String(item?.session || item?.echoSourceId || '__unknown__');
+    sessionCounts.set(key, (sessionCounts.get(key) || 0) + 1);
+  }
+  const concentrated = Math.max(0, ...sessionCounts.values()) / Math.max(1, Math.min(list.length, Math.max(6, limit * 2))) >= 0.6;
+  if (!MULTI_SESSION_AGG_RE.test(String(query)) && !concentrated) return list;
+  const cap = Math.max(1, Number(maxPerSession) || Math.ceil(Math.max(1, limit) / 3));
+  const counts = new Map(); const selected = []; const deferred = [];
+  for (const item of list) {
+    const key = String(item?.session || item?.echoSourceId || '__unknown__');
+    const n = counts.get(key) || 0;
+    if (n < cap) { selected.push(item); counts.set(key, n + 1); } else deferred.push(item);
+  }
+  return [...selected, ...deferred];
+}
 const BOOK_TITLE_ENTITY_RE = /《([^》\n]{2,24})》/g;
 const PATH_TWO_SEG_RE = /(?:^|[\s(`"'【（])([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.(?:mjs|cjs|js|ts|tsx|jsx|json|sqlite|sql|md|rs|py|toml|yaml|yml))\b/g;
 
@@ -2715,6 +2737,9 @@ export function fuseHybridCandidates({
   bridgeWeight = 0.22,
   hopfieldWeight = DEFAULT_HOPFIELD_WEIGHT,
   batchTemplateSignatures = null,
+  query = intent?.query || '',
+  temporalSpec = null,
+  selectionLimit = 10,
 }) {
   const map = new Map();
 
@@ -2955,12 +2980,14 @@ export function fuseHybridCandidates({
       }
     }
 
-    const score = rrf * multiplier;
+    const tBoost = temporalSpec ? computeBitemporalBoost(entry, temporalSpec) : 0;
+    const score = rrf * multiplier * (1 + tBoost);
     fused.push({
       ...entry,
       rrfScore: Number(rrf.toFixed(6)),
       score: Number(score.toFixed(6)),
       batchTemplateDemoted,
+      temporalBoost: tBoost,
       reranked: false,
       rerankScore: null,
     });
@@ -2988,7 +3015,7 @@ export function fuseHybridCandidates({
     return String(a.ptr || '').localeCompare(String(b.ptr || ''));
   });
 
-  return fused;
+  return applySessionDiversityQuota(fused, { query, limit: selectionLimit });
 }
 
 function isHopfieldWithoutVector(candidate) {
@@ -3086,6 +3113,11 @@ export function evaluateCragGate({
   const multiChannelHits = nonHopfieldChannels.length > 0 ? nonHopfieldChannels.length : 1;
   const top1Superseded = Boolean(top1.superseded);
   const top1BridgeHit = Boolean(top1.bridgedVia && top1.bridgedVia.length > 0);
+  const softMultichannelSupport = !verifiedRerank
+    && nonHopfieldChannels.length >= 2
+    && !top1Superseded
+    && (exactSymbolCoverage >= 0.5 || extractQueryDomainTerms(query, intent).length > 0 || Boolean(top1.temporalBoost > 0))
+    && (lexicalCoverage >= 0.12 || exactSymbolCoverage >= 0.5 || Boolean(top1.temporalBoost > 0));
   const top1PromotedLedger = Boolean(
     top1.kind === 'mo_ledger'
     && !top1.superseded
@@ -3220,7 +3252,7 @@ export function evaluateCragGate({
   const noStrongVector = soft ? locks.topZScore < th.abstainZMin : vectorCosine === null || vectorCosine < effectiveVecMin;
   const noStrongRerank = rerankScore === null || rerankScore < th.abstainRerankMin;
 
-  if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support) {
+  if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support && !softMultichannelSupport) {
     return {
       verdict: 'abstain',
       confidence,
@@ -3238,6 +3270,7 @@ export function evaluateCragGate({
     && !top1PromotedLedger
     && !top1BridgeHit
     && !hasStrongTop3Support
+    && !softMultichannelSupport
     && !highVector
     && (rerankScore === null || rerankScore < th.highRerankMin)
   ) {
@@ -3273,7 +3306,7 @@ export function evaluateCragGate({
     };
   }
 
-  if (confidence < th.abstainConfidence && !hasStrongTop3Support) {
+  if (confidence < th.abstainConfidence && !hasStrongTop3Support && !softMultichannelSupport) {
     return {
       verdict: 'abstain',
       confidence,
@@ -3333,27 +3366,33 @@ export function canFastTrackSkipRerank(intent, candidates = []) {
   if (!intent || !Array.isArray(candidates) || candidates.length === 0) {
     return { skip: false, reason: 'no_candidates' };
   }
-  const strongSyms = intent.strongSymbols || intent.exactSymbols || [];
-  if (strongSyms.length === 0) return { skip: false, reason: 'no_strong_symbols' };
   if (intent.hasNegation) return { skip: false, reason: 'has_negation' };
-  if (intent.hasTemporal) return { skip: false, reason: 'has_temporal' };
+  if (intent.hasTemporal || intent.temporalSpec?.hasTemporal || intent.multiSessionAggregate
+      || MULTIHOP_REL_RE.test(String(intent.query || '')) || MULTI_SESSION_AGG_RE.test(String(intent.query || ''))) {
+    return { skip: false, reason: 'complex_temporal_or_aggregate' };
+  }
 
   const top1 = candidates[0];
   if (!top1 || top1.superseded) return { skip: false, reason: 'top1_superseded' };
+  const strongSyms = intent.strongSymbols || intent.exactSymbols || [];
   const symCov = Number(top1.overlap?.exactSymbolCoverage || 0);
-  if (symCov < 0.99) return { skip: false, reason: 'incomplete_symbol_coverage' };
+  const lexicalCov = Number(top1.overlap?.weightedLexicalCoverage ?? top1.overlap?.lexicalCoverage ?? 0);
 
   const vecScore = top1.vectorScore !== null && top1.vectorScore !== undefined ? Number(top1.vectorScore) : null;
   const multiCh = Array.isArray(top1.channels) ? top1.channels.filter((c) => c !== 'hopfield').length : 1;
   const top2 = candidates.length > 1 ? candidates[1] : null;
   const margin = top2 && top1.score > 0 ? Math.max(0, (top1.score - top2.score) / top1.score) : 1;
+  const hasConflict = candidates.some((c) => c && (c.superseded || c.suppressedBy || c.conflict === true
+    || c.supersedesId || c.supersedesIds || c.supersedesPtr || c.supersedesPtrs || c.supersededBy));
+  if (hasConflict || top1.signedDelta < 0) return { skip: false, reason: 'signed_conflict' };
 
   const highVector = top1.geometry?.mode === 'softwhite'
     ? top1.zScore >= DEFAULT_CRAG_THRESHOLDS.highZMin : vecScore >= DEFAULT_CRAG_THRESHOLDS.highVectorMin;
-  if (highVector || (multiCh >= 2 && margin >= 0.25)) {
+  if ((strongSyms.length > 0 && symCov >= 0.99 && (highVector || (multiCh >= 2 && margin >= 0.25)))
+      || (strongSyms.length === 0 && !intent.hasTemporal && !intent.multiSessionAggregate && multiCh >= 2 && margin >= 0.38 && lexicalCov >= 0.5 && (vecScore === null || vecScore >= 0.62))) {
     return {
       skip: true,
-      reason: highVector ? 'strong_symbol_high_vector_fast_track' : 'strong_symbol_dual_channel_margin_fast_track',
+      reason: strongSyms.length ? (highVector ? 'strong_symbol_high_vector_fast_track' : 'strong_symbol_dual_channel_margin_fast_track') : 'safe_single_peak_fast_track',
     };
   }
   return { skip: false, reason: 'confidence_needs_rerank' };
@@ -3779,6 +3818,9 @@ async function searchHybridOnConnection(db, q, options) {
 
   // 1. 意图识别与特征提取
   const intent = classifyQueryIntent(q);
+  const temporalSpec = extractTemporalQuerySpec(q, Number(opts.nowMs) || Date.now());
+  intent.temporalSpec = temporalSpec;
+  intent.multiSessionAggregate = MULTI_SESSION_AGG_RE.test(q);
   if (genome && genome.intentWeights) {
     const gKey = intent.intent === 'ledger_temporal' ? 'temporal' : intent.intent;
     const gw = genome.intentWeights[gKey] || genome.intentWeights[intent.intent];
@@ -3912,6 +3954,9 @@ async function searchHybridOnConnection(db, q, options) {
     hopfieldItems: hopfieldRes.items,
     weights: effectiveWeights,
     intent,
+    query: q,
+    temporalSpec,
+    selectionLimit: limit,
     supersededMap: ledgerRes.supersededMap,
     supersededPenalty: opts.supersededPenalty,
     k: effRrfK,
@@ -4172,12 +4217,15 @@ async function searchHybridOnConnection(db, q, options) {
     rerankProb: item.rerankProb,
     l0Boost: item.l0Boost,
     ...(item.hopfieldScore !== undefined && item.hopfieldScore !== null ? { hopfieldScore: Number(item.hopfieldScore.toFixed(6)) } : {}),
-    channels: item.channels,
+    channels: Array.isArray(item.channels) ? item.channels : [],
     ranks: item.ranks,
     authority: item.authority,
     superseded: Boolean(item.superseded),
     supersededBy: item.supersededBy ?? null,
-    ...(item.suppressedBy !== undefined && item.suppressedBy !== null ? { suppressedBy: item.suppressedBy } : {}),
+    suppressedBy: item.suppressedBy ?? null,
+    temporalBoost: Number.isFinite(item.temporalBoost) ? item.temporalBoost : 0,
+    signedDelta: Number.isFinite(item.signedDelta) ? item.signedDelta : null,
+    crag: item.crag || null,
     ...(item.evidenceScore !== undefined ? { evidenceScore: item.evidenceScore } : {}),
     ...(item.signedScore !== undefined ? { signedScore: item.signedScore, signedDelta: item.signedDelta } : {}),
     ...(item.signedRank !== undefined ? { signedRank: item.signedRank } : {}),
@@ -4211,7 +4259,10 @@ async function searchHybridOnConnection(db, q, options) {
 
   const finalResults = crag.abstained
     ? []
-    : rankedCandidates.slice(0, limit).map(cleanResultItem);
+    : rankedCandidates.slice(0, limit).map((item) => cleanResultItem({
+      ...item,
+      crag: { verdict: crag.verdict, confidence: crag.confidence, abstained: crag.abstained, needsVerification: crag.needsVerification },
+    }));
 
   const payload = {
     ok: true,

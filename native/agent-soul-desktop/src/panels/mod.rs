@@ -15,7 +15,8 @@ pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_ac
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
-pub use echo_v3_observatory::EchoV3ObservatoryState;
+#[allow(unused_imports)]
+pub use echo_v3_observatory::{render_echo_v3_observatory_subtab, EchoV3ObservatoryState};
 pub use federation_panel::render_federation_panel;
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
 pub use team_panel::{render_team_panel, TeamKindFilter};
@@ -1553,6 +1554,7 @@ pub struct PanelsState {
     pub search_client_ms: Option<u64>,
     pub search_result: Option<SearchResponse>,
     pub echo_search_result: Option<EchoSearchResponse>,
+    pub echo_trace_expanded: std::collections::HashSet<usize>,
     pub echo_graph_result: Option<EchoGraphResponse>,
     pub search_error: Option<String>,
     pub open_busy: bool,
@@ -1809,6 +1811,7 @@ impl Default for PanelsState {
             search_client_ms: None,
             search_result: None,
             echo_search_result: None,
+            echo_trace_expanded: std::collections::HashSet::new(),
             echo_graph_result: None,
             search_error: None,
             open_busy: false,

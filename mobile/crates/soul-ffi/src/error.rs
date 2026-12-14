@@ -77,6 +77,10 @@ impl From<soul_llm::SendPhase> for SendPhase {
     }
 }
 
+fn safe(s: &str) -> String {
+    soul_llm::error::safe_error_text(s)
+}
+
 /// LLM 客户端的错误 → FFI 错误（§5.5）。密钥解不开按设计报 `Cipher`。
 impl From<soul_llm::LlmError> for SoulError {
     fn from(e: soul_llm::LlmError) -> Self {
@@ -87,11 +91,12 @@ impl From<soul_llm::LlmError> for SoulError {
             L::ProtocolNotImplemented(_) => Self::NotConfigured { code, detail: e.to_string() },
             L::UnknownProtocol(_) => Self::Invalid { code, field: "protocol".into(), detail: e.to_string() },
             L::KeyUnavailable(_) => Self::Cipher { detail: e.to_string() },
-            L::Http { status, excerpt } => Self::Http { status, detail: excerpt },
-            L::Network { phase, detail } => Self::Network { phase: phase.into(), detail },
+            // 上游报错正文可能回显 key：一律过脱敏（回合路径在 backend::map_failure 里也过了同一个函数）
+            L::Http { status, excerpt } => Self::Http { status, detail: safe(&excerpt) },
+            L::Network { phase, detail } => Self::Network { phase: phase.into(), detail: safe(&detail) },
             L::Cancelled => Self::Cancelled,
-            L::Tls(d) => Self::Tls { detail: d },
-            L::Decode(d) => Self::Internal { detail: format!("响应解析失败：{d}") },
+            L::Tls(d) => Self::Tls { detail: safe(&d) },
+            L::Decode(d) => Self::Internal { detail: safe(&format!("响应解析失败：{d}")) },
             L::Random => Self::Internal { detail: e.to_string() },
         }
     }

@@ -108,9 +108,11 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
                         state.echo_v3.loading = true;
                         state.echo_v3.v31_loading = true;
                         state.echo_v3.embedder_loading = true;
+                        state.echo_v3.v4_gov_loading = true;
                         api.fetch_echo_v3_observatory();
                         api.fetch_echo_v31_overview();
                         api.fetch_echo_embedder_status();
+                        api.fetch_echo_v4_governance();
                     }
                     EchoSubTab::Diary => {
                         state.diary_loading = true;
@@ -179,9 +181,11 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
                         state.echo_v3.loading = true;
                         state.echo_v3.v31_loading = true;
                         state.echo_v3.embedder_loading = true;
+                        state.echo_v3.v4_gov_loading = true;
                         api.fetch_echo_v3_observatory();
                         api.fetch_echo_v31_overview();
                         api.fetch_echo_embedder_status();
+                        api.fetch_echo_v4_governance();
                     }
                     EchoSubTab::Diary => {
                         api.fetch_diary_list();
@@ -492,7 +496,7 @@ fn render_echo_search_meta_badges(ui: &mut Ui, state: &PanelsState) {
 
 fn render_search_results_list(
     ui: &mut Ui,
-    state: &PanelsState,
+    state: &mut PanelsState,
     elapsed: f32,
     ptr_to_open: &mut Option<String>,
 ) {
@@ -542,6 +546,27 @@ fn render_search_results_list(
                         );
                         return;
                     }
+                    if let Some(crag) = &res.crag {
+                        let verdict = crag.verdict.as_deref().unwrap_or(if crag.abstained { "abstain" } else { "ambiguous" });
+                        let crag_accent = if crag.abstained {
+                            tp.semantic_warn
+                        } else if verdict.eq_ignore_ascii_case("ambiguous") {
+                            tp.accent_highlight
+                        } else {
+                            tp.semantic_ok
+                        };
+                        themed_glass_card(ui, Some(crag_accent), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                render_chip_badge(ui, &format!("CRAG {verdict}"), crag_accent);
+                                if let Some(confidence) = crag.confidence {
+                                    render_chip_badge(ui, &format!("置信度 {:.0}%", confidence * 100.0), tp.accent_secondary);
+                                }
+                                if let Some(reason) = crag.abstain_reason.as_deref() {
+                                    ui.label(RichText::new(reason).size(11.0).color(tp.text_secondary));
+                                }
+                            });
+                        });
+                    }
                     let q = res.query.as_deref().unwrap_or(state.search_query.trim());
                     for (idx, item) in res.results.iter().enumerate() {
                         let surface = item.surface.as_deref().unwrap_or("words");
@@ -573,6 +598,10 @@ fn render_search_results_list(
                                     );
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let expanded = state.echo_trace_expanded.contains(&idx);
+                                    if action_pill_button(ui, Some(IconKind::Layers), "白盒归因", tp.accent_highlight, expanded, elapsed).clicked() {
+                                        if expanded { state.echo_trace_expanded.remove(&idx); } else { state.echo_trace_expanded.insert(idx); }
+                                    }
                                     if let Some(ptr) = item.ptr.as_deref() {
                                         if action_pill_button(
                                             ui,
@@ -610,6 +639,103 @@ fn render_search_results_list(
                             ui.add_space(4.0);
                             let raw = item.snippet.as_deref().unwrap_or("(无文本片段)");
                             ui.label(build_highlighted_job(raw, q));
+                            if state.echo_trace_expanded.contains(&idx) {
+                                ui.add_space(5.0);
+                                let entries = item.channel_entries();
+                                let has_numeric_scores = entries.iter().any(|(_, sc, _)| sc.is_some());
+                                if entries.is_empty() {
+                                    ui.label(
+                                        RichText::new("通道归因：当前命中未返回细分通道明细")
+                                            .size(11.0)
+                                            .color(tp.text_muted),
+                                    );
+                                } else if has_numeric_scores {
+                                    for (name, val_opt, rank_opt) in &entries {
+                                        if let Some(value) = val_opt {
+                                            ui.horizontal(|ui| {
+                                                let lbl = match rank_opt {
+                                                    Some(r) => format!("{name} #{r}"),
+                                                    None => name.clone(),
+                                                };
+                                                ui.label(RichText::new(lbl).size(11.0).color(tp.text_secondary));
+                                                let width = (ui.available_width() - 62.0).max(24.0);
+                                                let (rect, _) = ui.allocate_exact_size(vec2(width, 7.0), Sense::hover());
+                                                ui.painter().rect_filled(rect, 3.0, tp.surface_1);
+                                                ui.painter().rect_filled(
+                                                    Rect::from_min_size(
+                                                        rect.min,
+                                                        vec2(rect.width() * value.abs().clamp(0.0, 1.0) as f32, rect.height()),
+                                                    ),
+                                                    3.0,
+                                                    tp.accent_secondary,
+                                                );
+                                                ui.label(RichText::new(format!("{value:.3}")).size(11.0).color(tp.text_muted));
+                                            });
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let lbl = match rank_opt {
+                                                    Some(r) => format!("通道 {name} #{r}"),
+                                                    None => format!("通道 {name}"),
+                                                };
+                                                render_chip_badge(ui, &lbl, tp.accent_secondary);
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("命中通道:").size(11.0).color(tp.text_muted));
+                                        for (name, _, rank_opt) in &entries {
+                                            let lbl = match rank_opt {
+                                                Some(r) => format!("{name} #{r}"),
+                                                None => name.clone(),
+                                            };
+                                            render_chip_badge(ui, &lbl, tp.accent_secondary);
+                                        }
+                                    });
+                                }
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(rrf) = item.rrf_score {
+                                        render_chip_badge(ui, &format!("RRF {rrf:.4}"), tp.accent_secondary);
+                                    }
+                                    if let Some(z) = item.z_score {
+                                        render_chip_badge(ui, &format!("Z分 {z:.2}"), tp.accent_primary);
+                                    }
+                                    if let Some(score) = item.evidence_score {
+                                        render_chip_badge(ui, &format!("证据分 {score:.3}"), tp.accent_primary);
+                                    }
+                                    if let Some(boost_lbl) = item.temporal_boost_label() {
+                                        render_chip_badge(ui, &boost_lbl, tp.accent_highlight);
+                                    }
+                                    if let Some(delta) = item.signed_delta {
+                                        render_chip_badge(
+                                            ui,
+                                            &format!("有向修正 {delta:+.3}"),
+                                            if delta < 0.0 { tp.semantic_warn } else { tp.semantic_ok },
+                                        );
+                                    }
+                                    if let Some(suppressed_lbl) = item.suppressed_by_label() {
+                                        render_chip_badge(ui, &suppressed_lbl, tp.semantic_warn);
+                                    }
+                                    if item.superseded {
+                                        let label = match item.superseded_by.as_deref() {
+                                            Some(by) if !by.trim().is_empty() => format!("已废止 ({by})"),
+                                            _ => "已废止".to_string(),
+                                        };
+                                        render_chip_badge(ui, &label, tp.semantic_warn);
+                                    }
+                                    if let Some(score) = item.signed_score {
+                                        render_chip_badge(ui, &format!("有向分 {score:.3}"), tp.text_secondary);
+                                    }
+                                    if let Some(crag) = &res.crag {
+                                        render_chip_badge(
+                                            ui,
+                                            &format!("CRAG {}", crag.verdict.as_deref().unwrap_or("ambiguous")),
+                                            if crag.abstained { tp.semantic_warn } else { tp.semantic_ok },
+                                        );
+                                    }
+                                });
+                            }
                         });
                         ui.add_space(8.0);
                     }
@@ -617,7 +743,7 @@ fn render_search_results_list(
                     render_empty_glass_notice(
                         ui,
                         IconKind::SearchEcho,
-                        "当前已选中「ECHO 词/摘要真索引」(GET /api/echo/search)，输入关键词按 Enter 即可直接检索 meta.sqlite 真派生索引，并一键回取一手原文。",
+                        "当前已选中「ECHO 词/摘要真索引」(GET /api/echo/hybrid-search)，输入关键词按 Enter 即可直接检索 meta.sqlite 真派生索引，并一键回取一手原文。",
                         tp.accent_secondary,
                         elapsed,
                     );

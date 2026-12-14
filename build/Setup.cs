@@ -7,6 +7,7 @@
 //   AgentSoul-Setup-<ver>.exe                  双击弹出极简现代 WinForms 安装向导（新/老用户自动识别）
 //   AgentSoul-Setup-<ver>.exe /S               静默安装/升级到默认或已探测的老目录（绝不弹窗、不读 stdin）
 //   AgentSoul-Setup-<ver>.exe /S /D=C:\path    静默安装到指定目录（兼容 /silent /VERYSILENT /SUPPRESSMSGBOXES /DIR=）
+//   AgentSoul-Setup-<ver>.exe /S /RESTART      静默安装/升级完成后自动重启主程序（兼容 --restart）
 //   AgentSoul-Setup-<ver>.exe /uninstall       卸载（仅删程序文件，完整保留用户 config.json / data / workspace / SELF.md）
 //
 // ★ 编译约束 /langversion:5：禁止插值字符串、?.、nameof、表达式体、out var。
@@ -161,6 +162,7 @@ static class Program
         bool silent = HasFlag(args, "/S") || HasFlag(args, "/silent")
             || HasFlag(args, "/VERYSILENT") || HasFlag(args, "/verysilent")
             || HasFlag(args, "/SUPPRESSMSGBOXES");
+        bool restartAfter = HasFlag(args, "/RESTART") || HasFlag(args, "--restart");
         string dirArg = ArgValue(args, "/D=");
         if (dirArg == null || dirArg.Length == 0) dirArg = ArgValue(args, "/DIR=");
         bool dirExplicit = dirArg != null && dirArg.Length > 0;
@@ -241,6 +243,25 @@ static class Program
         WriteOut("  数据：" + res.DataDir);
         WriteOut("  现有内容：" + DescribeData(res.DataDir));
         WriteOut("  卸载：运行 \"" + Path.Combine(dir, "uninstall.exe") + "\" 或 设置→应用→AgentSoul");
+        if (restartAfter)
+        {
+            string primaryExe = ResolvePrimaryExe(dir);
+            if (FileNonEmpty(primaryExe))
+            {
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(primaryExe);
+                    psi.WorkingDirectory = dir;
+                    psi.UseShellExecute = false;
+                    Process.Start(psi);
+                    WriteOut("  已自动重启：" + primaryExe);
+                }
+                catch (Exception ex)
+                {
+                    WriteErr("  自动重启失败：" + ex.Message);
+                }
+            }
+        }
         return 0;
     }
 
@@ -381,14 +402,15 @@ static class Program
         catch { return false; }
     }
 
-    /// 精确停止位于 targetDir 目录树下的旧进程（AgentSoul.exe / agent-soul-kernel.exe / runtime\node.exe）。
-    /// 先发 CloseMainWindow 等 2 秒，未退出再 Kill，绝不误杀其他目录的进程。
+    /// 精确停止位于 targetDir 目录树下的旧进程（AgentSoul.exe / AgentSoulNative.exe / agent-soul-kernel.exe / runtime\node.exe）。
+    /// 先发 CloseMainWindow 等 2 秒，未退出再 Kill，随后在 5 秒确认循环内验证全部 HasExited，最后统一 Dispose 句柄。
     public static int StopTargetProcesses(string targetDir, Action<string> log)
     {
         if (string.IsNullOrEmpty(targetDir) || !Directory.Exists(targetDir)) return 0;
         int selfPid = Process.GetCurrentProcess().Id;
         string runtimeDir = Path.Combine(targetDir, "runtime");
         string[] names = new string[] { "AgentSoul", "AgentSoulNative", "agent-soul-kernel", "always-on-engine", "node" };
+        HashSet<int> seenPids = new HashSet<int>();
         List<Process> targets = new List<Process>();
 
         for (int n = 0; n < names.Length; n++)
@@ -398,64 +420,120 @@ static class Program
             for (int i = 0; i < ps.Length; i++)
             {
                 Process p = ps[i];
-                if (p.Id == selfPid) continue;
-                string exePath = null;
-                try { exePath = p.MainModule.FileName; } catch { exePath = null; }
-                if (string.IsNullOrEmpty(exePath)) continue;
+                bool keep = false;
+                try
+                {
+                    int pid = p.Id;
+                    if (pid != selfPid && seenPids.Add(pid))
+                    {
+                        string exePath = null;
+                        try { exePath = p.MainModule.FileName; } catch { exePath = null; }
+                        if (!string.IsNullOrEmpty(exePath))
+                        {
+                            bool match = false;
+                            if (string.Equals(names[n], "node", StringComparison.OrdinalIgnoreCase))
+                                match = IsPathUnder(exePath, runtimeDir);
+                            else
+                                match = IsPathUnder(exePath, targetDir);
 
-                bool match = false;
-                if (string.Equals(names[n], "node", StringComparison.OrdinalIgnoreCase))
-                    match = IsPathUnder(exePath, runtimeDir);
-                else
-                    match = IsPathUnder(exePath, targetDir);
-
-                if (match) targets.Add(p);
+                            if (match)
+                            {
+                                targets.Add(p);
+                                keep = true;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (!keep)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
             }
         }
 
         if (targets.Count == 0) return 0;
         if (log != null) log("正在优雅停止旧版本进程（" + targets.Count + " 个）…");
 
-        // 第一阶段：对有主窗口的进程发 CloseMainWindow
-        for (int i = 0; i < targets.Count; i++)
+        int stopped = 0;
+        try
         {
-            try
-            {
-                if (!targets[i].HasExited && targets[i].MainWindowHandle != IntPtr.Zero)
-                    targets[i].CloseMainWindow();
-            }
-            catch { }
-        }
-
-        // 等最多 2 秒让进程优雅退出
-        Stopwatch sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < 2000)
-        {
-            bool anyAlive = false;
+            // 第一阶段：对有主窗口的进程发 CloseMainWindow
             for (int i = 0; i < targets.Count; i++)
             {
-                try { if (!targets[i].HasExited) { anyAlive = true; break; } } catch { }
-            }
-            if (!anyAlive) break;
-            Thread.Sleep(100);
-        }
-
-        // 第二阶段：仍未退出的强制结束
-        int stopped = 0;
-        for (int i = 0; i < targets.Count; i++)
-        {
-            Process p = targets[i];
-            try
-            {
-                if (!p.HasExited)
+                try
                 {
-                    p.Kill();
-                    p.WaitForExit(3000);
+                    if (!targets[i].HasExited && targets[i].MainWindowHandle != IntPtr.Zero)
+                        targets[i].CloseMainWindow();
                 }
-                stopped++;
+                catch { }
             }
-            catch { }
-            finally { try { p.Dispose(); } catch { } }
+
+            // 等最多 2 秒让进程优雅退出
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 2000)
+            {
+                bool anyAlive = false;
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    try { if (!targets[i].HasExited) { anyAlive = true; break; } } catch { }
+                }
+                if (!anyAlive) break;
+                Thread.Sleep(100);
+            }
+
+            // 第二阶段：仍未退出的强制结束（此处绝不提前 Dispose，保留句柄给后续 HasExited 确认）
+            for (int i = 0; i < targets.Count; i++)
+            {
+                Process p = targets[i];
+                try
+                {
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        p.WaitForExit(3000);
+                    }
+                    stopped++;
+                }
+                catch { }
+            }
+
+            // 第三阶段：最多等待 5 秒确认全部目标子进程真正退出，避免升级覆盖时文件句柄仍被占用
+            Stopwatch exitSw = Stopwatch.StartNew();
+            bool stillRunning = false;
+            while (exitSw.ElapsedMilliseconds < 5000)
+            {
+                stillRunning = false;
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    try
+                    {
+                        if (!targets[i].HasExited)
+                        {
+                            stillRunning = true;
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+                if (!stillRunning) break;
+                Thread.Sleep(100);
+            }
+            if (stillRunning && log != null)
+            {
+                log("警告：部分旧版本进程在 5 秒确认窗口后仍未完全退出，将继续尝试覆盖并在占用时自动重试…");
+            }
+        }
+        finally
+        {
+            // 统一在 HasExited 确认循环之后释放所有 Process 句柄
+            for (int i = 0; i < targets.Count; i++)
+            {
+                try { targets[i].Dispose(); } catch { }
+            }
         }
 
         if (stopped > 0) Thread.Sleep(400);   // 等待 Windows 释放 exe / dll 文件句柄

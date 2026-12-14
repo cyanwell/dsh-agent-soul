@@ -129,6 +129,17 @@ fn seed_container_fact_idempotent() {
     assert_eq!(open(dir.path()).len(), 2, "重开后仍是两条");
 }
 
+/// 不是安卓（iOS、鸿蒙 NEXT 传 android_api = 0）：容器登记不写「android=0」，只写平台名。
+#[test]
+fn seed_container_without_android_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = SeedInfo { device_model: "iPhone15,2".into(), platform: "ios/aarch64".into(), android_api: 0, app_version: "0.1.0".into() };
+    let mut l = open(dir.path());
+    assert!(l.ensure_first_install_seed(&info).unwrap().seeded);
+    let c = l.get(1).unwrap();
+    assert_eq!(c.text, "首装容器登记：host=iPhone15,2 · platform=ios/aarch64 · AgentSoul=0.1.0");
+}
+
 fn write_n(l: &mut Ledger, n: usize) {
     for i in 0..n {
         l.append(req("fact", &format!("第 {i} 条事实，{}", "填充".repeat(40)), Some(A))).unwrap();

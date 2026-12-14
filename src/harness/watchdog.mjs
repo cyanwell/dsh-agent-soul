@@ -23,7 +23,116 @@ export const DEFAULT_WATCHDOG_CONFIG = Object.freeze({
   heartbeatIntervalMs: 5_000,
   windowSize: 128,
   maxTrackedFingerprints: 512,
+  // Issue #40 全过程行为监督参数
+  maxRepeatedErrors: 3,
+  errorContainmentMin: 0.78,
+  maxSameTestWithoutEdit: 2,
+  maxAnyTestWithoutEdit: 3,
+  maxExtraTestsAfterPass: 2,
+  maxRepeatedTestFailures: 3,
+  activeWriteStepBonus: 5,
+  cooldownMs: 60_000,
+  cooldownMinSteps: 3,
+  maxNudges: 2,
+  autoBreakOnMaxNudges: true,
 });
+
+const GRAM_SIZE = 4;
+const WRITE_TOOL_RE = /^(?:write|edit|multi_edit|write_file|write_to_file|edit_file|multi_replace_file_content|replace_file_content|apply_patch|patch_file|create_file|delete_file|str_replace|file_write|file_edit|fs_write)$/i;
+const SHELL_OR_CODE_TOOL_RE = /^(?:pwsh|run_shell|run_command|bash|shell|exec|terminal|command|run_code|execute_command|powershell)$/i;
+const TEST_CMD_RE = /\b(?:node\s+--test|npm\s+(?:run\s+)?test\b|pnpm\s+(?:run\s+)?test\b|yarn\s+test\b|npx\s+(?:vitest|jest|mocha|playwright)|vitest\b|jest\b|mocha\b|pytest\b|python(?:\d)?\s+-m\s+(?:pytest|unittest)|cargo\s+test\b|go\s+test\b|mvn\s+test\b|gradle\s+test\b|dotnet\s+test\b|ctest\b|rspec\b|phpunit\b)/i;
+const PTC_WRITE_RE = /\b(?:write_file|edit_file|apply_patch|writeFileSync|writeFile|appendFileSync|fs\.write|replace_file|create_file)\b/;
+const FAIL_OUT_RE = /(?:✖|✗|\bAssertionError\b|\bERR_ASSERTION\b|Traceback \(most recent|\bFAILED\b|Command exited with code [1-9]|exit(?:ed)? with code [1-9]|\bfail(?:ed|ures?)?\s*[:=]?\s*[1-9]\d*|ℹ\s+fail\s+[1-9]\d*|^\[失败\])/im;
+const PASS_OUT_RE = /(?:ℹ\s+fail\s+0|\b0\s+failed?\b|\bfail(?:ed|ures?)?\s*[:=]?\s*0\b|\ball\s+\d*\s*tests?\s+passed\b|\btest result:\s*ok\b|✔.*\bpass\b|\b\d+\s+passed\b)/i;
+
+export function grams(text, size = GRAM_SIZE) {
+  const s = String(text || '');
+  const n = size || GRAM_SIZE;
+  const out = new Set();
+  for (let i = 0; i + n <= s.length; i++) out.add(s.slice(i, i + n));
+  return out;
+}
+
+export function containment(a, b) {
+  if (!a || !b || a.size === 0 || b.size === 0) return 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  let shared = 0;
+  for (const g of small) if (large.has(g)) shared++;
+  return shared / small.size;
+}
+
+export function extractCommandOrCode(args) {
+  if (args === null || args === undefined) return '';
+  if (typeof args === 'object' && !Array.isArray(args)) {
+    const cand = args.command || args.CommandLine || args.cmd || args.code || args.script;
+    if (typeof cand === 'string') return cand;
+    return canonicalizeArgs(args);
+  }
+  const raw = String(args).trim();
+  if (!raw) return '';
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const cand = parsed.command || parsed.CommandLine || parsed.cmd || parsed.code || parsed.script;
+      if (typeof cand === 'string') return cand;
+    }
+  } catch {
+    // 非 JSON 则按原始命令文本处理
+  }
+  return raw;
+}
+
+export function normalizeCommandText(raw) {
+  return String(raw || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\b\d{10,13}\b/g, '<ts>')
+    .trim()
+    .slice(0, 320);
+}
+
+export function classifyBehaviorToolCall(toolName, args) {
+  const name = String(toolName || '').trim();
+  const cmdText = extractCommandOrCode(args);
+  const isShellOrCode = SHELL_OR_CODE_TOOL_RE.test(name);
+  const isTest = isShellOrCode && TEST_CMD_RE.test(cmdText);
+  const isWrite = WRITE_TOOL_RE.test(name)
+    || (name.toLowerCase() === 'run_code' && PTC_WRITE_RE.test(cmdText));
+  const rawArgsText = isShellOrCode
+    ? cmdText
+    : (typeof args === 'string' ? args : canonicalizeArgs(args));
+  const normArgs = normalizeCommandText(rawArgsText);
+  return {
+    name,
+    isShellOrCode,
+    isWrite,
+    isTest,
+    commandPreview: cmdText.replace(/\s+/g, ' ').trim().slice(0, 140),
+    signature: name.toLowerCase() + '::' + normArgs.toLowerCase(),
+  };
+}
+
+export function normalizeCommandSignature(toolName, args) {
+  return classifyBehaviorToolCall(toolName, args).signature;
+}
+
+export function classifyBehaviorToolOutput(text, explicitError = false) {
+  const s = String(text || '');
+  if (explicitError || FAIL_OUT_RE.test(s)) return 'fail';
+  if (PASS_OUT_RE.test(s)) return 'pass';
+  return 'unknown';
+}
+
+export function normalizeBehaviorErrorText(text) {
+  return String(text || '')
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<TS>')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, '<dur>')
+    .replace(/:\d+:\d+/g, ':<line>')
+    .replace(/\b\d{10,13}\b/g, '<ts>')
+    .replace(/\b0x[0-9a-fA-F]{6,}\b/g, '<HEX>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1200);
+}
 
 const VOLATILE_ARG_KEYS = new Set([
   '_ts',
@@ -137,6 +246,25 @@ export class TaskWatchdog {
     // Separate transport retry telemetry (429 / 5xx / transient network)
     this._transportRetries = [];
     this._monitorTimer = null;
+
+    // Issue #40 全过程行为监督状态（4-gram 相似报错归并 + 重复测试探测 + 写宽限 + 冷却轻推/硬刹车）
+    this._behaviorStep = 0;
+    this._writeCallsInWindow = 0;
+    this._testCallsInWindow = 0;
+    this._recentErrors = [];
+    this._recentTestFailures = [];
+    this._consecutiveTestsNoEdit = 0;
+    this._consecutiveSameTestNoEdit = 0;
+    this._lastTestSigNoEdit = '';
+    this._lastTestCmdPreview = '';
+    this._sawPassingTestNoEdit = false;
+    this._extraTestsAfterPass = 0;
+    this._nudgeCount = 0;
+    this._lastNudgeAt = 0;
+    this._lastNudgeStep = -Infinity;
+    this._activeSignals = [];
+    this._lastBehaviorSignal = null;
+    this._behaviorBroken = false;
   }
 
   _emit(type, payload = {}) {
@@ -365,6 +493,309 @@ export class TaskWatchdog {
     return { counted: true, lastProgressAt: now, summary: this.lastProgressSummary };
   }
 
+  _checkConsecutiveSimilarErrors(list, thresholdCount, minContainment) {
+    if (!Array.isArray(list) || list.length < thresholdCount) return null;
+    const tail = list.slice(-thresholdCount);
+    let minSim = 1;
+    for (let i = 1; i < tail.length; i++) {
+      const a = tail[i - 1];
+      const b = tail[i];
+      const sim = (a.grams.size === 0 && b.grams.size === 0)
+        ? (a.text === b.text && a.text.length > 0 ? 1 : 0)
+        : containment(a.grams, b.grams);
+      if (sim < minSim) minSim = sim;
+      if (sim < minContainment) return null;
+    }
+    return {
+      count: tail.length,
+      similarity: Number(minSim.toFixed(3)),
+      sample: tail[tail.length - 1].text.slice(0, 160),
+    };
+  }
+
+  /**
+   * Issue #40 全过程行为监督单步观察：
+   *   1. 相似报错 4-gram 模糊归并（error_loop，containment >= 0.78，剥离耗时与行列号）
+   *   2. 无意义重复测试探测（redundant_testing：test_without_edit / over_testing_after_pass / repeated_test_failure，正常 TDD 零误报）
+   *   3. 命令/脚本语义归一化（command/CommandLine/cmd/code/script，清洗空白与 10-13 位时间戳）
+   *   4. 活跃写操作宽限（activeWriteStepBonus=5）+ 渐进式冷却轻推（cooldownMs=60000 / cooldownMinSteps=3 / maxNudges=2 后硬刹车 breakTurn）
+   */
+  observeToolOutcome({
+    toolName = '',
+    args = {},
+    ok = true,
+    output = '',
+    error = '',
+    errorHead = '',
+    isError = false,
+    step = null,
+  } = {}) {
+    const now = this._now();
+    this._behaviorStep = Number.isFinite(Number(step)) && Number(step) > this._behaviorStep
+      ? Math.floor(Number(step))
+      : this._behaviorStep + 1;
+
+    const cls = classifyBehaviorToolCall(toolName, args);
+    const combinedText = [output, error, errorHead]
+      .filter((x) => x !== null && x !== undefined && String(x).trim() !== '')
+      .join('\n');
+    const explicitError = Boolean(isError || ok === false);
+    const outcome = classifyBehaviorToolOutput(combinedText, explicitError);
+
+    // 1. 工具类型状态更新（正常改→测→改→测 TDD 在每次写操作后立即清零未改代码测试计数）
+    if (cls.isWrite) {
+      if (ok !== false) {
+        this._writeCallsInWindow += 1;
+      }
+      this._consecutiveTestsNoEdit = 0;
+      this._consecutiveSameTestNoEdit = 0;
+      this._lastTestSigNoEdit = '';
+      this._sawPassingTestNoEdit = false;
+      this._extraTestsAfterPass = 0;
+    } else if (cls.isTest) {
+      this._testCallsInWindow += 1;
+      this._consecutiveTestsNoEdit += 1;
+      this._lastTestCmdPreview = cls.commandPreview;
+      if (cls.signature === this._lastTestSigNoEdit) {
+        this._consecutiveSameTestNoEdit += 1;
+      } else {
+        this._lastTestSigNoEdit = cls.signature;
+        this._consecutiveSameTestNoEdit = 1;
+      }
+      if (this._sawPassingTestNoEdit) {
+        this._extraTestsAfterPass += 1;
+      }
+    }
+
+    // 2. 输出归类：失败累积至 4-gram 相似报错窗口；成功/通过则清空连续错误链
+    if (outcome === 'fail') {
+      const normErr = normalizeBehaviorErrorText(combinedText || `${cls.name} failed`);
+      const entry = {
+        step: this._behaviorStep,
+        toolName: cls.name,
+        text: normErr,
+        grams: grams(normErr, GRAM_SIZE),
+        isTest: cls.isTest,
+        at: now,
+      };
+      this._recentErrors.push(entry);
+      if (this._recentErrors.length > 32) this._recentErrors.shift();
+      if (cls.isTest) {
+        this._recentTestFailures.push(entry);
+        if (this._recentTestFailures.length > 32) this._recentTestFailures.shift();
+      }
+    } else {
+      this._recentErrors.length = 0;
+      if (cls.isTest && outcome === 'pass') {
+        this._sawPassingTestNoEdit = true;
+        this._recentTestFailures.length = 0;
+      }
+    }
+
+    const signals = [];
+    const maxRepeatedErrors = Math.max(2, Number(this.config.maxRepeatedErrors) || 3);
+    const errorContainmentMin = Number.isFinite(Number(this.config.errorContainmentMin))
+      ? Number(this.config.errorContainmentMin)
+      : 0.78;
+    const maxSameTestWithoutEdit = Math.max(2, Number(this.config.maxSameTestWithoutEdit) || 2);
+    const maxAnyTestWithoutEdit = Math.max(2, Number(this.config.maxAnyTestWithoutEdit) || 3);
+    const maxExtraTestsAfterPass = Math.max(1, Number(this.config.maxExtraTestsAfterPass) || 2);
+    const maxRepeatedTestFailures = Math.max(2, Number(this.config.maxRepeatedTestFailures) || 3);
+
+    // 3. 信号 A：4-gram 相似报错归并（error_loop）
+    const errLoop = this._checkConsecutiveSimilarErrors(
+      this._recentErrors,
+      maxRepeatedErrors,
+      errorContainmentMin,
+    );
+    if (errLoop) {
+      signals.push({
+        kind: 'error_loop',
+        severity: 'high',
+        summary: `连续 ${errLoop.count} 次工具执行触发高度相似报错（4-gram 相似度 ${(errLoop.similarity * 100).toFixed(0)}%）`,
+        evidence: errLoop,
+      });
+    }
+
+    // 4. 信号 B：无意义重复测试探测（3 种互斥/互补子模式）
+    if (cls.isTest) {
+      if (this._sawPassingTestNoEdit && this._extraTestsAfterPass >= maxExtraTestsAfterPass) {
+        signals.push({
+          kind: 'redundant_testing',
+          subkind: 'over_testing_after_pass',
+          severity: 'medium',
+          summary: `测试已全部通过后未再修改代码，仍连续追加 ${this._extraTestsAfterPass} 轮重复测试`,
+          evidence: {
+            extraTestsAfterPass: this._extraTestsAfterPass,
+            command: this._lastTestCmdPreview,
+            signature: cls.signature,
+          },
+        });
+      } else if (this._consecutiveSameTestNoEdit >= maxSameTestWithoutEdit) {
+        signals.push({
+          kind: 'redundant_testing',
+          subkind: 'test_without_edit',
+          severity: 'medium',
+          summary: `未修改代码的情况下连续 ${this._consecutiveSameTestNoEdit} 次重复运行同一测试命令 (${this._lastTestCmdPreview || 'test'})`,
+          evidence: {
+            count: this._consecutiveSameTestNoEdit,
+            command: this._lastTestCmdPreview,
+            signature: cls.signature,
+          },
+        });
+      } else if (this._consecutiveTestsNoEdit >= maxAnyTestWithoutEdit) {
+        signals.push({
+          kind: 'redundant_testing',
+          subkind: 'test_without_edit',
+          severity: 'medium',
+          summary: `未修改代码的情况下连续执行了 ${this._consecutiveTestsNoEdit} 次测试命令`,
+          evidence: {
+            count: this._consecutiveTestsNoEdit,
+            lastCommand: this._lastTestCmdPreview,
+            signature: cls.signature,
+          },
+        });
+      }
+
+      const repTestFail = this._checkConsecutiveSimilarErrors(
+        this._recentTestFailures,
+        maxRepeatedTestFailures,
+        errorContainmentMin,
+      );
+      if (repTestFail) {
+        signals.push({
+          kind: 'redundant_testing',
+          subkind: 'repeated_test_failure',
+          severity: 'high',
+          summary: `同一类测试连续失败 ${repTestFail.count} 次且报错高度雷同（相似度 ${(repTestFail.similarity * 100).toFixed(0)}%）`,
+          evidence: repTestFail,
+        });
+      }
+    }
+
+    const rank = { high: 3, medium: 2, low: 1 };
+    signals.sort((a, b) => (rank[b.severity] || 0) - (rank[a.severity] || 0));
+    this._activeSignals = signals;
+
+    const maxNudges = Math.max(1, Number(this.config.maxNudges) || 2);
+    const cooldownMs = Math.max(0, Number.isFinite(Number(this.config.cooldownMs)) ? Number(this.config.cooldownMs) : 60_000);
+    const cooldownMinSteps = Math.max(1, Number(this.config.cooldownMinSteps) || 3);
+
+    if (signals.length === 0) {
+      return {
+        triggered: false,
+        action: 'ALLOW',
+        nudge: false,
+        breakTurn: false,
+        stopped: this.stopped,
+        signals: [],
+        primary: null,
+        nudgeCount: this._nudgeCount,
+        maxNudges,
+        classification: cls,
+        outcome,
+      };
+    }
+
+    const primary = signals[0];
+    this._lastBehaviorSignal = { ...primary, at: now, step: this._behaviorStep };
+
+    // 5. 渐进式冷却轻推 -> 满 maxNudges (2) 次后硬刹车 breakTurn
+    if (this._nudgeCount > 0) {
+      const elapsedMs = Math.max(0, now - this._lastNudgeAt);
+      const stepDelta = Math.max(0, this._behaviorStep - this._lastNudgeStep);
+      const cooledDown = elapsedMs >= cooldownMs || stepDelta >= cooldownMinSteps;
+      if (!cooledDown) {
+        return {
+          triggered: true,
+          action: 'COOLDOWN',
+          inCooldown: true,
+          nudge: false,
+          breakTurn: false,
+          stopped: this.stopped,
+          signals,
+          primary,
+          nudgeCount: this._nudgeCount,
+          maxNudges,
+          cooldownRemainingMs: Math.max(0, cooldownMs - elapsedMs),
+          cooldownRemainingSteps: Math.max(0, cooldownMinSteps - stepDelta),
+          classification: cls,
+          outcome,
+        };
+      }
+    }
+
+    if (this._nudgeCount >= maxNudges && this.config.autoBreakOnMaxNudges !== false) {
+      this.stopped = true;
+      this.stopReason = 'watchdog_behavior_break';
+      this._behaviorBroken = true;
+      const reason = `Watchdog 行为监督在 ${this._nudgeCount}/${maxNudges} 次轻推后仍未收敛（${primary.kind}${primary.subkind ? '/' + primary.subkind : ''}：${primary.summary}），已触发硬刹车`;
+      const event = this._emit('watchdog.behavior_break', {
+        signal: 'BEHAVIOR_BREAK',
+        stopReason: this.stopReason,
+        nudgeCount: this._nudgeCount,
+        maxNudges,
+        primary,
+        signals,
+        reason,
+      });
+      if (this._onStop) {
+        try { this._onStop(event); } catch { /* ignore */ }
+      }
+      return {
+        triggered: true,
+        action: 'BREAK_TURN',
+        nudge: false,
+        breakTurn: true,
+        stopped: true,
+        stopReason: this.stopReason,
+        signals,
+        primary,
+        nudgeCount: this._nudgeCount,
+        maxNudges,
+        reason,
+        event,
+        classification: cls,
+        outcome,
+      };
+    }
+
+    this._nudgeCount += 1;
+    this._lastNudgeAt = now;
+    this._lastNudgeStep = this._behaviorStep;
+    const isFinal = this._nudgeCount >= maxNudges;
+    const hint = [
+      `[WATCHDOG_NUDGE ${this._nudgeCount}/${maxNudges}] 行为监督检测到异常（${primary.kind}${primary.subkind ? '/' + primary.subkind : ''}）：${primary.summary}。`,
+      isFinal
+        ? '这是最后一次温和纠偏提醒：请立刻停止重复尝试或空跑测试，切换根因排查思路或汇报阻塞；再次触发将硬刹车中断当前回合。'
+        : '请先分析根因、修改代码或更换方案，不要继续重复相同测试/报错路径。',
+    ].join(' ');
+    const event = this._emit('watchdog.behavior_nudge', {
+      signal: 'BEHAVIOR_NUDGE',
+      nudgeCount: this._nudgeCount,
+      maxNudges,
+      isFinal,
+      primary,
+      signals,
+      reason: primary.summary,
+    });
+    return {
+      triggered: true,
+      action: 'NUDGE',
+      nudge: true,
+      breakTurn: false,
+      stopped: false,
+      signals,
+      primary,
+      nudgeCount: this._nudgeCount,
+      maxNudges,
+      hint,
+      event,
+      classification: cls,
+      outcome,
+    };
+  }
+
   /**
    * Emit the DS7 ordered timeout sequence loudly:
    *   1. watchdog.timeout
@@ -431,8 +862,12 @@ export class TaskWatchdog {
       return { status: 'stopped', idleMs, stopReason: this.stopReason, lastProgressSummary: this.lastProgressSummary };
     }
 
+    const activeWriteBonus = this._writeCallsInWindow > 0
+      ? Math.max(0, Number(this.config.activeWriteStepBonus) || 0)
+      : 0;
+    const effectiveNoProgressStepLimit = this.config.noProgressStepLimit + activeWriteBonus;
     const hitTimeStop = idleMs >= this.config.noProgressStopMs;
-    const hitStepStop = this.consecutiveNoProgressSteps >= this.config.noProgressStepLimit;
+    const hitStepStop = this.consecutiveNoProgressSteps >= effectiveNoProgressStepLimit;
 
     if (hitTimeStop || hitStepStop) {
       this.stopped = true;
@@ -442,10 +877,12 @@ export class TaskWatchdog {
         stopReason: this.stopReason,
         idleMs,
         consecutiveNoProgressSteps: this.consecutiveNoProgressSteps,
+        effectiveNoProgressStepLimit,
+        activeWriteStepBonus: activeWriteBonus,
         lastProgressSummary: this.lastProgressSummary,
         reason: hitTimeStop
           ? `no task progress for ${idleMs}ms (limit ${this.config.noProgressStopMs}ms)`
-          : `${this.consecutiveNoProgressSteps} consecutive steps without progress (limit ${this.config.noProgressStepLimit})`,
+          : `${this.consecutiveNoProgressSteps} consecutive steps without progress (limit ${effectiveNoProgressStepLimit})`,
       });
       if (this._onStop) {
         try { this._onStop(event); } catch { /* ignore */ }
@@ -505,17 +942,31 @@ export class TaskWatchdog {
   }
 
   getStats() {
+    const activeWriteBonus = this._writeCallsInWindow > 0
+      ? Math.max(0, Number(this.config.activeWriteStepBonus) || 0)
+      : 0;
     return {
       startedAt: this.startedAt,
       lastProgressAt: this.lastProgressAt,
       lastProgressSummary: this.lastProgressSummary,
       consecutiveNoProgressSteps: this.consecutiveNoProgressSteps,
+      effectiveNoProgressStepLimit: this.config.noProgressStepLimit + activeWriteBonus,
       trackedFingerprints: this._failures.size,
       frozenCount: this._frozenCalls.size,
       transportRetryCount: this._transportRetries.length,
       windowLength: this._window.length,
       stopped: this.stopped,
       stopReason: this.stopReason,
+      behaviorStep: this._behaviorStep,
+      writeCallsInWindow: this._writeCallsInWindow,
+      testCallsInWindow: this._testCallsInWindow,
+      activeWriteStepBonus: activeWriteBonus,
+      nudgeCount: this._nudgeCount,
+      maxNudges: Math.max(1, Number(this.config.maxNudges) || 2),
+      lastNudgeAt: this._lastNudgeAt || null,
+      behaviorBroken: this._behaviorBroken,
+      activeSignals: this._activeSignals.slice(),
+      lastBehaviorSignal: this._lastBehaviorSignal ? { ...this._lastBehaviorSignal } : null,
     };
   }
 
@@ -529,6 +980,14 @@ export class TaskWatchdog {
       consecutiveNoProgressSteps: this.consecutiveNoProgressSteps,
       stopped: this.stopped,
       stopReason: this.stopReason,
+      behaviorStep: this._behaviorStep,
+      writeCallsInWindow: this._writeCallsInWindow,
+      testCallsInWindow: this._testCallsInWindow,
+      nudgeCount: this._nudgeCount,
+      lastNudgeAt: this._lastNudgeAt,
+      lastNudgeStep: Number.isFinite(this._lastNudgeStep) ? this._lastNudgeStep : null,
+      behaviorBroken: this._behaviorBroken,
+      lastBehaviorSignal: this._lastBehaviorSignal ? { ...this._lastBehaviorSignal } : null,
       failures: Array.from(this._failures.values()),
       frozenCalls: Array.from(this._frozenCalls.entries()).map(([callSignature, info]) => ({
         callSignature,
@@ -546,6 +1005,16 @@ export class TaskWatchdog {
     if (typeof snap.lastProgressSummary === 'string') this.lastProgressSummary = snap.lastProgressSummary;
     if (Number.isFinite(snap.consecutiveNoProgressSteps)) {
       this.consecutiveNoProgressSteps = snap.consecutiveNoProgressSteps;
+    }
+    if (Number.isFinite(snap.behaviorStep)) this._behaviorStep = snap.behaviorStep;
+    if (Number.isFinite(snap.writeCallsInWindow)) this._writeCallsInWindow = snap.writeCallsInWindow;
+    if (Number.isFinite(snap.testCallsInWindow)) this._testCallsInWindow = snap.testCallsInWindow;
+    if (Number.isFinite(snap.nudgeCount)) this._nudgeCount = snap.nudgeCount;
+    if (Number.isFinite(snap.lastNudgeAt)) this._lastNudgeAt = snap.lastNudgeAt;
+    if (Number.isFinite(snap.lastNudgeStep)) this._lastNudgeStep = snap.lastNudgeStep;
+    if (typeof snap.behaviorBroken === 'boolean') this._behaviorBroken = snap.behaviorBroken;
+    if (snap.lastBehaviorSignal && typeof snap.lastBehaviorSignal === 'object') {
+      this._lastBehaviorSignal = { ...snap.lastBehaviorSignal };
     }
     if (Array.isArray(snap.failures)) {
       for (const f of snap.failures) {

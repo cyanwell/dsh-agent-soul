@@ -1,0 +1,22 @@
+use napi_derive_ohos::napi;
+use napi_ohos::{Error, Result, Status};
+{% if has_callbacks %}
+use napi_ohos::bindgen_prelude::{FnArgs, Function, Object};
+use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use std::collections::BTreeMap;
+{% endif %}
+use std::mem::ManuallyDrop;
+{% if has_async %}
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+{% endif %}
+{% if has_callbacks %}
+use std::sync::{Arc, Mutex, OnceLock};
+use uniffi::{ForeignBytes, RustBuffer, RustCallStatus, RustCallStatusCode};
+{% else if has_async %}
+use std::sync::{Arc, Mutex};
+use uniffi::{ForeignBytes, RustBuffer, RustCallStatus, RustCallStatusCode};
+{% else %}
+use uniffi::{ForeignBytes, RustBuffer, RustCallStatus, RustCallStatusCode};
+{% endif %}

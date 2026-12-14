@@ -46,6 +46,15 @@ export function accept(req, socket, opts = {}) {
   if (subprotocol) {
     lines.push('Sec-WebSocket-Protocol: ' + subprotocol);
   }
+  const extraHeaders = opts && opts.extraHeaders;
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (!k || v === undefined || v === null) continue;
+      const ck = String(k).replace(/[\r\n:]/g, '').trim();
+      const cv = String(v).replace(/[\r\n]/g, '').trim();
+      if (ck && cv) lines.push(ck + ': ' + cv);
+    }
+  }
   socket.write(lines.join('\r\n') + '\r\n\r\n');
 
   const defaultMax = wantsV2 ? CONTROL_V2_MAX_FRAME_BYTES : LEGACY_MAX_FRAME_BYTES;
@@ -69,6 +78,7 @@ export class Conn {
     this.lastActivityAt = Date.now();
     this.onmessage = null;
     this.onclose = null;
+    this.onactivity = null;
     this.onpong = null;
     this.onping = null;
     this.closeCode = null;
@@ -141,6 +151,7 @@ export class Conn {
       }
       this.buf = this.buf.subarray(off + maskLen + len);
       this.lastActivityAt = Date.now();
+      try { this.onactivity && this.onactivity(opcode); } catch {}
 
       if (opcode === 0x8) { this.close(); return; }          // close
       if (opcode === 0x9) {

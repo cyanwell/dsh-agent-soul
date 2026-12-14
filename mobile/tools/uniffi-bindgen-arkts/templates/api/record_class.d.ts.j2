@@ -1,0 +1,6 @@
+{{ doc }}export declare class {{ name }} {
+{% for field in fields %}{{ field.doc }}  {{ field.name }}{% if field.optional %}?{% endif %}: {{ field.type_name }};
+{% endfor %}  constructor({% for argument in field_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %});
+{% for constructor in constructors %}  static {{ constructor.name }}({% for argument in constructor.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ constructor.return_type }};
+{% endfor %}{% for method in methods %}  {{ method.name }}({% for argument in method.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.return_type }};
+{% endfor %}}

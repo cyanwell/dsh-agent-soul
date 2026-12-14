@@ -1,0 +1,28 @@
+[package]
+name = "uniffi-bindgen-arkts"
+version = "0.0.1-beta.2+uniffi033"
+description = "Generate ArkTS bindings for UniFFI Rust libraries (local probe: bumped to uniffi_bindgen 0.33)"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[lib]
+name = "uniffi_bindgen_arkts"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uniffi-bindgen-arkts"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+askama = "0.14.0"
+camino = "1"
+cargo_metadata = "0.23"
+clap = { version = "4.5", features = ["derive"] }
+heck = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+uniffi_bindgen = "=0.33.0"

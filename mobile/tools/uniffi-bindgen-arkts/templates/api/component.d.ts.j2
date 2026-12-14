@@ -1,0 +1,7 @@
+{{ header }}{% if external_imports != "" %}{{ external_imports }}
+
+{% endif %}{% if has_manual_load %}export declare function uniffiLoad(): void;
+export declare function uniffiUnload(): void;
+
+{% endif %}{% if has_body %}{{ body }}
+{% endif %}

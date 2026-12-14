@@ -2,7 +2,10 @@ use crate::config::validate_target_url;
 use crate::models::{
     AnswerQuestionResponse, ArtifactDetailResponse, ArtifactListResponse, ArtifactReviewResponse,
     AurabotActionResponse, AurabotStatusResponse, AutonomyResponse, AvatarsListResponse,
-    CleanupResponse, CognitiveFeedbackResponse, CognitiveOverviewResponse, CognitiveQueryResponse,
+    CleanupResponse, CodingCockpitSnapshot, CodingHookTestResponse, CodingHooksResponse,
+    CodingReviewRunsResponse, CodingReviewTriggerResponse, CodingRunActionResponse,
+    CodingRunsResponse, CodingWorktreesResponse, CognitiveFeedbackResponse,
+    CognitiveOverviewResponse, CognitiveQueryResponse,
     CognitiveTimelineResponse, CommitteeGraphResponse, CommitteeOverviewResponse,
     ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse, ContextVitalsResponse,
     CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
@@ -10,10 +13,11 @@ use crate::models::{
     DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, DiagnoseResponse,
     DiaryDocResponse, DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse,
     EchoAuthorityViewResponse, EchoDoctorResponse, EchoEmbedderActionResponse,
-    EchoEmbedderStatusResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse,
-    EchoSearchResponse, EchoSentinelResponse, EchoV31HygienePurifyResponse,
+    EchoEmbedderStatusResponse, EchoGraphResponse, EchoIsotropyStatusResponse, EchoLiveResponse,
+    EchoOpenResponse, EchoSearchResponse, EchoSentinelResponse, EchoV31HygienePurifyResponse,
     EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse, EchoV31OverviewResponse,
-    EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse, EventsResponse,
+    EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse, EchoV4GovernanceBundle,
+    EchoVaultHistoryResponse, EchoVaultRollbackResponse, EchoVaultStatusResponse, EventsResponse,
     FederationDeliverResponse, FederationMessagesResponse, FederationPeersResponse,
     FederationSendRequest, FederationWorkspacesResponse, GenericActionResponse,
     GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse, HarnessCompactResponse,
@@ -355,6 +359,11 @@ pub enum ApiEvent {
         tier: String,
         result: Result<EchoEmbedderActionResponse, String>,
     },
+    EchoV4Governance(Result<EchoV4GovernanceBundle, String>),
+    EchoVaultRollback {
+        version_id: String,
+        result: Result<EchoVaultRollbackResponse, String>,
+    },
 }
 
 /// v1.6.0 全量主程序对齐扩展事件通道（含真 SSE 流式 `/api/turn`）。
@@ -650,6 +659,18 @@ pub enum ApiExtEvent {
     /// v4.0.0 Wave 10 P1 #18 Live2D 与桌宠统一配置双向同步（`GET / PUT /api/live2d/config`）
     Live2dConfigLoaded(Result<Live2dPetConfigResponse, String>),
     Live2dConfigSaved(Result<Live2dPetConfigResponse, String>),
+    /// v4.2.0-preview Harness v4 工程驾驶舱（SQLite WAL 持久 runs/worktrees/reviews/hooks）
+    CodingCockpit(Result<CodingCockpitSnapshot, String>),
+    CodingRunAction {
+        run_id: String,
+        action: String,
+        result: Result<CodingRunActionResponse, String>,
+    },
+    CodingReviewTriggered(Result<CodingReviewTriggerResponse, String>),
+    CodingHookTested {
+        hook_id: String,
+        result: Result<CodingHookTestResponse, String>,
+    },
 }
 
 /// 社区反馈 / 一键 PR 拖拽附件载荷（传给 `POST /api/github/issue` 或 `POST /api/github/pr`）。
@@ -902,7 +923,7 @@ impl ApiHub {
     }
 
     /// 统一 4 路检索引擎入口：
-    /// - `EchoFts`       -> `GET /api/echo/search?q=...&surface=...&limit=...`
+    /// - `EchoFts`       -> `GET /api/echo/hybrid-search?q=...&surface=...&limit=...`
     /// - `EchoGraph`     -> `GET /api/echo/graph?q=...&limit=...&session=...`
     /// - `SessionFrames` -> `GET /api/search?q=...&limit=...`
     /// - `RustKernel`    -> `GET /api/kernel/search` (fallback `/api/sessions/search`)
@@ -933,7 +954,7 @@ impl ApiHub {
                 .append_pair("surface", surface.as_param())
                 .append_pair("limit", &limit.clamp(1, 50).to_string())
                 .finish();
-            let ep = format!("/api/echo/search?{encoded}");
+            let ep = format!("/api/echo/hybrid-search?{encoded}");
             let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(10))
                 .await
             {
@@ -6057,6 +6078,270 @@ impl ApiHub {
             .await;
             let _ = tx.send(ApiEvent::EchoEmbedderBuildWindows { tier, result: res });
             notify_repaint(&repaint);
+        });
+    }
+
+    // ── 16d. v4.2.0-preview ECHO Isotropy 软白化 + GeneVault 离线进化事务仓 ──
+
+    /// 聚合拉取 `/api/echo/isotropy/status`、`/api/echo/vault/status` 与 `/api/echo/vault/history`（并兼容 `/api/echo/vault/versions`）。
+    pub fn fetch_echo_v4_governance(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let iso = request_json_lenient::<EchoIsotropyStatusResponse>(
+                &cfg,
+                Method::GET,
+                "/api/echo/isotropy/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let vst = request_json_lenient::<EchoVaultStatusResponse>(
+                &cfg,
+                Method::GET,
+                "/api/echo/vault/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let vhist = match request_json_lenient::<EchoVaultHistoryResponse>(
+                &cfg,
+                Method::GET,
+                "/api/echo/vault/history?limit=20",
+                None,
+                Duration::from_secs(6),
+            )
+            .await
+            {
+                Ok(h) => Ok(h),
+                Err(_) => {
+                    request_json_lenient::<EchoVaultHistoryResponse>(
+                        &cfg,
+                        Method::GET,
+                        "/api/echo/vault/versions",
+                        None,
+                        Duration::from_secs(6),
+                    )
+                    .await
+                }
+            };
+
+            let mut bundle = EchoV4GovernanceBundle::default();
+            match iso {
+                Ok(v) => bundle.isotropy = Some(v),
+                Err(e) => bundle.errors.push(format!("Isotropy: {e}")),
+            }
+            match vst {
+                Ok(v) => bundle.vault_status = Some(v),
+                Err(e) => bundle.errors.push(format!("GeneVault 状态: {e}")),
+            }
+            match vhist {
+                Ok(v) => bundle.vault_history = Some(v),
+                Err(e) => bundle.errors.push(format!("GeneVault 历史: {e}")),
+            }
+
+            let res = if bundle.isotropy.is_none()
+                && bundle.vault_status.is_none()
+                && bundle.vault_history.is_none()
+            {
+                Err(bundle.errors.join("; "))
+            } else {
+                Ok(bundle)
+            };
+            let _ = tx.send(ApiEvent::EchoV4Governance(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 执行 GeneVault 授权回滚（`POST /api/echo/vault/rollback`，携带 CAS `expectedActiveEpoch` 与人工确认标记）。
+    pub fn rollback_echo_vault(&self, version_id: String, expected_active_epoch: u64) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "targetVersionId": version_id,
+                "expectedActiveEpoch": expected_active_epoch.max(1),
+                "confirmed": true,
+                "verifiedHumanAction": true,
+                "revokeCurrent": true,
+                "actor": "desktop-operator",
+                "reason": "desktop_observatory_rollback",
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoVaultRollbackResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/vault/rollback",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoVaultRollback {
+                version_id,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    // ── 16e. v4.2.0-preview Harness v4 工程驾驶舱 (/api/coding/*) ──
+
+    /// 聚合拉取 `/api/coding/runs`、`/api/coding/worktrees`、`/api/coding/review/runs` 与 `/api/coding/hooks`。
+    pub fn fetch_coding_cockpit(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let runs_res = request_json_lenient::<CodingRunsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/coding/runs?limit=20",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let wts_res = request_json_lenient::<CodingWorktreesResponse>(
+                &cfg,
+                Method::GET,
+                "/api/coding/worktrees",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let revs_res = request_json_lenient::<CodingReviewRunsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/coding/review/runs?limit=15",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            let hooks_res = request_json_lenient::<CodingHooksResponse>(
+                &cfg,
+                Method::GET,
+                "/api/coding/hooks",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+
+            let mut snap = CodingCockpitSnapshot::default();
+            let mut any_ok = false;
+            match runs_res {
+                Ok(r) => {
+                    any_ok = true;
+                    snap.persistence = r.persistence;
+                    snap.runs = r.runs;
+                }
+                Err(e) => snap.errors.push(format!("runs: {e}")),
+            }
+            match wts_res {
+                Ok(w) => {
+                    any_ok = true;
+                    snap.worktrees = w.worktrees;
+                }
+                Err(e) => snap.errors.push(format!("worktrees: {e}")),
+            }
+            match revs_res {
+                Ok(rv) => {
+                    any_ok = true;
+                    snap.review_runs = rv.runs;
+                }
+                Err(e) => snap.errors.push(format!("reviews: {e}")),
+            }
+            match hooks_res {
+                Ok(hk) => {
+                    any_ok = true;
+                    snap.hooks = hk.hooks;
+                }
+                Err(e) => snap.errors.push(format!("hooks: {e}")),
+            }
+
+            let out = if any_ok {
+                Ok(snap)
+            } else {
+                Err(snap.errors.join("; "))
+            };
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CodingCockpit(out));
+        });
+    }
+
+    /// 控制工程任务状态流转（`POST /api/coding/runs/:id/{pause|resume|abort}`）。
+    pub fn coding_run_action(&self, run_id: String, action: &'static str) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/coding/runs/{}/{}", encode_segment(&run_id), action);
+            let res = request_json_lenient::<CodingRunActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(b"{}".to_vec()),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::CodingRunAction {
+                    run_id,
+                    action: action.to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 触发独立代码审阅引擎（`POST /api/coding/review/trigger`）。
+    pub fn coding_trigger_review(&self, target_ref: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "trigger": "manual",
+                "targetRef": target_ref.unwrap_or_else(|| "HEAD".to_string()),
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodingReviewTriggerResponse>(
+                &cfg,
+                Method::POST,
+                "/api/coding/review/trigger",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CodingReviewTriggered(res));
+        });
+    }
+
+    /// 真实受控测试指定项目钩子（`POST /api/coding/hooks/test`，返回真实 `durationMs` 与 `checkedFiles`）。
+    pub fn coding_test_hook(&self, hook_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "id": hook_id }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodingHookTestResponse>(
+                &cfg,
+                Method::POST,
+                "/api/coding/hooks/test",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::CodingHookTested {
+                    hook_id,
+                    result: res,
+                },
+            );
         });
     }
 

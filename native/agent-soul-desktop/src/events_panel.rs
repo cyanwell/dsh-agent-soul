@@ -490,10 +490,7 @@ impl EventsPanelState {
 
             ApiExtEvent::AurabotRustPersonas(res) => {
                 if let Ok(val) = res {
-                    if let Some(list) = val.get("personas") {
-                        if let Ok(parsed) =
-                            serde_json::from_value::<Vec<AurabotPersonaView>>(list.clone())
-                        {
+                    if let Some(parsed) = parse_aurabot_personas_lenient(&val) {
                             if !parsed.is_empty() {
                                 self.aurabot_studio.personas = parsed;
                                 let cur = val
@@ -508,7 +505,6 @@ impl EventsPanelState {
                                     }
                                 }
                             }
-                        }
                     }
                 }
                 None
@@ -982,6 +978,37 @@ impl EventsPanelState {
             _ => None,
         }
     }
+}
+
+/// Parses both the legacy persona array and the newer nested response shape.
+/// Null collections and null body aliases are ignored so valid fallback keys win.
+fn parse_aurabot_personas_lenient(value: &Value) -> Option<Vec<AurabotPersonaView>> {
+    fn find_list(value: &Value, depth: usize) -> Option<&Vec<Value>> {
+        if depth > 4 { return None; }
+        if let Some(items) = value.get("personas").and_then(Value::as_array) {
+            return Some(items);
+        }
+        for key in ["data", "result", "payload", "value"] {
+            if let Some(child) = value.get(key) {
+                if let Some(items) = find_list(child, depth + 1) { return Some(items); }
+            }
+        }
+        value.as_array()
+    }
+    let items = find_list(value, 0)?;
+    Some(items.iter().filter_map(|item| {
+        let object = item.as_object()?;
+        let string = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| object.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()))
+        };
+        let tags = object.get("tags").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+        let body = string(&["body", "content", "prompt"]).unwrap_or_default().to_owned();
+        let id = string(&["id", "personaId", "key"]).unwrap_or_default().to_owned();
+        let name = string(&["name", "title"]).unwrap_or(&id).to_owned();
+        let chars = object.get("chars").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| body.chars().count());
+        Some(AurabotPersonaView { id, name, tags, body, chars })
+    }).collect())
 }
 
 /// 渲染原生事件、唤醒、拍板与 AuraBot 原生工坊中心（彻底移除任何外部浏览器跳转）。
@@ -3954,6 +3981,27 @@ fn build_qq_connect_payload(state: &EventsPanelState) -> Value {
 
 #[cfg(test)]
 mod events_p0_tests {
+    #[test]
+    fn aurabot_persona_lenient_parser_handles_nulls_and_alias_fallbacks() {
+        let value = serde_json::json!({
+            "personas": null,
+            "data": {
+                "personas": [
+                    {"id":"p1","name":"One","body":"正文","content":"备用","tags":null,"chars":null},
+                    {"id":"p2","body":null,"content":"真实内容","tags":["safe"],"chars":null},
+                    {"id":"p3","body":"","content":"空串回退内容","prompt":"备选提示"}
+                ]
+            }
+        });
+        let parsed = super::parse_aurabot_personas_lenient(&value).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].body, "正文");
+        assert!(parsed[0].tags.is_empty());
+        assert_eq!(parsed[0].chars, 2);
+        assert_eq!(parsed[1].body, "真实内容");
+        assert_eq!(parsed[1].chars, 4);
+        assert_eq!(parsed[2].body, "空串回退内容");
+    }
     use super::*;
     use crate::theme::{apply_theme_for, set_active_theme, ThemeId};
 

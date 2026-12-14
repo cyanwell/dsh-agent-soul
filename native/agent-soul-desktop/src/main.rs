@@ -5236,6 +5236,56 @@ impl AgentSoulApp {
                         }
                     }
                 }
+                ApiEvent::EchoV4Governance(res) => {
+                    self.panels.echo_v3.v4_gov_loading = false;
+                    match res {
+                        Ok(bundle) => {
+                            if bundle.errors.is_empty() {
+                                self.panels.echo_v3.v4_gov_error = None;
+                            } else {
+                                self.panels.echo_v3.v4_gov_error =
+                                    Some(bundle.errors.join(" · "));
+                            }
+                            self.panels.echo_v3.v4_governance = Some(bundle);
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v4_gov_error = Some(e);
+                        }
+                    }
+                }
+                ApiEvent::EchoVaultRollback { version_id, result } => {
+                    self.panels.echo_v3.v4_vault_busy = false;
+                    match result {
+                        Ok(resp) if resp.ok => {
+                            let target = resp
+                                .active_version_id
+                                .as_deref()
+                                .unwrap_or(version_id.as_str());
+                            let epoch_note = resp
+                                .activation_epoch
+                                .map(|e| format!(" · Epoch #{e}"))
+                                .unwrap_or_default();
+                            let msg = format!("GeneVault 已回滚至版本 {target}{epoch_note}");
+                            self.panels.echo_v3.v4_vault_message = Some(msg.clone());
+                            self.panels.echo_v3.v4_gov_error = None;
+                            self.show_toast(msg, true);
+                            self.panels.echo_v3.v4_gov_loading = true;
+                            self.api.fetch_echo_v4_governance();
+                        }
+                        Ok(resp) => {
+                            let err = resp
+                                .error
+                                .or(resp.reason)
+                                .unwrap_or_else(|| format!("回滚版本 {version_id} 失败"));
+                            self.panels.echo_v3.v4_gov_error = Some(err.clone());
+                            self.show_toast(format!("GeneVault 回滚失败：{err}"), false);
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v4_gov_error = Some(e.clone());
+                            self.show_toast(format!("GeneVault 回滚失败：{e}"), false);
+                        }
+                    }
+                }
             }
         }
 

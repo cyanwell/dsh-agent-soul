@@ -52,6 +52,7 @@ import {
   formatFoldedPointer,
   formatCounterfactualWarning,
 } from '../memory/huanqi/dsb-packer.mjs';
+import { arbitrateTurnBudget } from '../vctx/budget-arbiter.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -116,7 +117,7 @@ export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
   stepMaskBatchStride: DEFAULT_STEP_MASK_CONFIG.batchStride,
   stickyImagesUntilEpoch: true,
   maxStickyImages: 8,
-  packerMode: null, // optional: 'dsb' | 'greedy' | 'knapsack-density'
+  packerMode: 'dsb', // 默认安全启用 Blume-Capel dSB 三态记忆打包（仅在 memoryCandidates 非空时生效；传 'off'/false/null 可关闭）
 });
 
 function extractMessageFirstText(msg) {
@@ -2596,6 +2597,194 @@ export function packMemoryCandidatesForContext(candidates, couplings = [], opts 
     ...packRes,
     usedTokens: Math.max(packRes.usedTokens, renderedTotal),
     materialItems: outItems,
+    decisionSummary: buildDsbDecisionSummary({
+      ...packRes,
+      usedTokens: Math.max(packRes.usedTokens, renderedTotal),
+    }),
+  };
+}
+
+/**
+ * 构建可直出遥测/UI 消费的 dSB 三态记忆决策摘要（+1 全文 / 0 门牌指针 / -1 冲突警示，零静默丢原话）。
+ */
+export function buildDsbDecisionSummary(memoryPackerResult) {
+  if (!memoryPackerResult || typeof memoryPackerResult !== 'object') return null;
+  const decisions = [];
+  for (const s of (Array.isArray(memoryPackerResult.selected) ? memoryPackerResult.selected : [])) {
+    decisions.push({
+      id: String(s.id ?? ''),
+      ptr: s.ptr ?? null,
+      state: 1,
+      label: 'full',
+      tokenCost: Number(s.tokenCost) || 0,
+      score: Number(s.score) || 0,
+      isHardConstraint: Boolean(s.isHardConstraint),
+    });
+  }
+  for (const f of (Array.isArray(memoryPackerResult.foldedPointers) ? memoryPackerResult.foldedPointers : [])) {
+    decisions.push({
+      id: String(f.id ?? ''),
+      ptr: f.ptr ?? f.pointerRef ?? null,
+      pointerRef: f.pointerRef ?? null,
+      state: 0,
+      label: 'pointer',
+      tokenCost: Number(f.tokenCost) || 0,
+      score: Number(f.score) || 0,
+      omitted: false,
+    });
+  }
+  for (const o of (Array.isArray(memoryPackerResult.omittedPointers) ? memoryPackerResult.omittedPointers : [])) {
+    decisions.push({
+      id: String(o.id ?? ''),
+      ptr: o.ptr ?? o.pointerRef ?? null,
+      pointerRef: o.pointerRef ?? null,
+      state: 0,
+      label: 'pointer_omitted',
+      tokenCost: 0,
+      score: Number(o.score) || 0,
+      omitted: true,
+    });
+  }
+  for (const w of (Array.isArray(memoryPackerResult.counterfactuals) ? memoryPackerResult.counterfactuals : [])) {
+    decisions.push({
+      id: String(w.id ?? ''),
+      ptr: w.ptr ?? null,
+      state: -1,
+      label: 'conflict_warning',
+      tokenCost: Number(w.tokenCost) || 0,
+      score: Number(w.score) || 0,
+      warningLine: String(w.warningLine || ''),
+    });
+  }
+  const counts = {
+    full: (memoryPackerResult.selected || []).length,
+    pointer: (memoryPackerResult.foldedPointers || []).length,
+    omitted: (memoryPackerResult.omittedPointers || []).length,
+    conflictWarning: (memoryPackerResult.counterfactuals || []).length,
+  };
+  return {
+    ok: Boolean(memoryPackerResult.ok),
+    code: memoryPackerResult.code || null,
+    mode: String(memoryPackerResult.mode || 'dsb'),
+    usedTokens: Number(memoryPackerResult.usedTokens) || 0,
+    budgetTokens: Number(memoryPackerResult.effectiveBudget ?? memoryPackerResult.budget) || 0,
+    envelopeTokens: Number(memoryPackerResult.envelopeTokens) || 0,
+    counts,
+    triStateCounts: {
+      '+1': counts.full,
+      '0': counts.pointer,
+      '-1': counts.conflictWarning,
+    },
+    decisions: decisions.slice(0, 128),
+    objectiveValue: Number(memoryPackerResult.objectiveValue) || 0,
+    usedGreedyFallback: Boolean(memoryPackerResult.usedGreedyFallback),
+    budgetCompliant: Boolean(memoryPackerResult.metrics?.budgetCompliant ?? memoryPackerResult.ok),
+    zeroSilentDrop: true,
+  };
+}
+
+function roundRatio(n) {
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n * 10000) / 10000;
+}
+
+/**
+ * 构建 6 槽（system / tools / staticSkeleton / history / dynamicTail / memory）Token 占比、
+ * Prefix Cache 锁死边界与 VCTX 两阶段仲裁遥测快照（供 /api/huanqi/panel 与 /api/sessions/:id/vitals 消费）。
+ */
+export function buildSixSlotsTelemetry({
+  sixSlotBreakdown = null,
+  toolsTokens = 0,
+  memoryTokens = 0,
+  budgetTokens = DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens,
+  totalTokens = null,
+  systemPrefixHash = null,
+  toolsHash = null,
+  prefixHash = null,
+  prefixStable = true,
+  prefixMatchRatio = null,
+  prefixCacheMode = DEFAULT_CONTEXT_MANAGER_OPTS.prefixCacheMode,
+  vctxArbitration = null,
+  sampled = true,
+} = {}) {
+  const b = sixSlotBreakdown && typeof sixSlotBreakdown === 'object' ? sixSlotBreakdown : {};
+  const systemTok = Math.max(0, Math.round((Number(b.persona) || 0) + (Number(b.manual) || 0)));
+  const toolsTok = Math.max(0, Math.round(Number(toolsTokens) || 0));
+  const staticSkeletonTok = Math.max(0, Math.round(Number(b.index) || 0));
+  const historyTok = Math.max(0, Math.round((Number(b.history) || 0) + (Number(b.input) || 0)));
+  const rawMaterialTok = Math.max(0, Math.round(Number(b.material) || 0));
+  const memTok = Math.max(0, Math.round(Number(memoryTokens) || 0));
+  const dynamicTailTok = Math.max(0, rawMaterialTok - Math.min(rawMaterialTok, memTok));
+  const sumSlots = systemTok + toolsTok + staticSkeletonTok + historyTok + dynamicTailTok + memTok;
+  const effTotal = Number.isFinite(Number(totalTokens)) && Number(totalTokens) > 0
+    ? Math.max(sumSlots, Math.round(Number(totalTokens)))
+    : sumSlots;
+  const effBudget = Math.max(1, Math.round(Number(budgetTokens) || DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens));
+  const denom = Math.max(1, effTotal);
+  const lockedPrefixTokens = systemTok + toolsTok + staticSkeletonTok;
+
+  const makeSlot = (tok, locked) => ({
+    tokens: tok,
+    ratio: roundRatio(tok / denom),
+    budgetRatio: roundRatio(tok / effBudget),
+    locked,
+  });
+
+  const slots = {
+    system: makeSlot(systemTok, true),
+    tools: makeSlot(toolsTok, true),
+    staticSkeleton: makeSlot(staticSkeletonTok, true),
+    history: makeSlot(historyTok, false),
+    dynamicTail: makeSlot(dynamicTailTok, false),
+    memory: makeSlot(memTok, false),
+  };
+
+  return {
+    sampled: Boolean(sampled),
+    budgetTokens: effBudget,
+    totalTokens: effTotal,
+    watermarkRatio: roundRatio(effTotal / effBudget),
+    prefixCacheBoundary: {
+      lockedPrefixTokens,
+      lockedPrefixRatio: roundRatio(lockedPrefixTokens / denom),
+      lockedBudgetRatio: roundRatio(lockedPrefixTokens / effBudget),
+      boundarySlot: 'staticSkeleton',
+      dynamicTailExcludedFromPrefix: true,
+      systemPrefixHash: systemPrefixHash || null,
+      toolsHash: toolsHash || null,
+      prefixHash: prefixHash || null,
+      prefixStable: Boolean(prefixStable),
+      prefixMatchRatio: prefixMatchRatio === null || prefixMatchRatio === undefined ? null : roundRatio(Number(prefixMatchRatio)),
+      prefixCacheMode: String(prefixCacheMode || DEFAULT_CONTEXT_MANAGER_OPTS.prefixCacheMode),
+    },
+    slots,
+    tokens: {
+      system: systemTok,
+      tools: toolsTok,
+      staticSkeleton: staticSkeletonTok,
+      history: historyTok,
+      dynamicTail: dynamicTailTok,
+      memory: memTok,
+      total: effTotal,
+    },
+    ratios: {
+      system: slots.system.ratio,
+      tools: slots.tools.ratio,
+      staticSkeleton: slots.staticSkeleton.ratio,
+      history: slots.history.ratio,
+      dynamicTail: slots.dynamicTail.ratio,
+      memory: slots.memory.ratio,
+    },
+    ...(vctxArbitration ? {
+      vctxArbitration: {
+        ok: Boolean(vctxArbitration.ok),
+        mode: String(vctxArbitration.mode || 'unknown'),
+        B_total: Number(vctxArbitration.B_total) || effBudget,
+        B_page_in: Number(vctxArbitration.B_page_in) || 0,
+        halved: Boolean(vctxArbitration.halved),
+        overflow: Boolean(vctxArbitration.overflow),
+      },
+    } : {}),
   };
 }
 
@@ -2620,6 +2809,7 @@ export function assembleSixSlotMessages({
   memoryCouplings = [],
   memoryBudget = null,
   memoryEnvelopeTokens = 16,
+  toolsTokens = 0,
 } = {}) {
   const s1 = String(persona || '').trim();
   const s2 = String(manual || '').trim();
@@ -2828,19 +3018,36 @@ export function assembleSixSlotMessages({
   //   (when explicitly provided, i.e. not null/undefined). NEVER retroactively trims extra history turns or
   //   alters prefix fingerprint, and verifies final rendered `totalTokens <= budget` (returning
   //   `INFEASIBLE_HARD_BUDGET` if hard constraints cannot fit after full serialization).
-  if (packerMode && Array.isArray(memoryCandidates) && memoryCandidates.length > 0) {
+  const normalizedPackerMode = (packerMode === false || packerMode === null || packerMode === 'off' || packerMode === 'none')
+    ? null
+    : (String(packerMode).trim().toLowerCase() || null);
+  let vctxArbitration = null;
+  if (normalizedPackerMode && Array.isArray(memoryCandidates) && memoryCandidates.length > 0) {
     const baseTotalTokens = totalTokens;
     const baseMaterialsSnapshot = keptMaterials.slice();
     const availableWindow = Math.max(0, budget - baseTotalTokens);
+    const estS123 = estimateTokens(s1) + estimateTokens(s2) + estimateTokens(s3) + Math.max(0, Math.round(Number(toolsTokens) || 0));
+    const estInputReserve = input != null ? estimateTokens(String(input)) : 0;
+    const estS4 = Math.max(0, baseTotalTokens - estS123 - estInputReserve);
+    vctxArbitration = arbitrateTurnBudget({
+      B_total: budget,
+      C_S123: estS123,
+      C_S4: estS4,
+      C_nav: 0,
+      C_S6_reserve: estInputReserve,
+    });
     // P1-7: only treat memoryBudget as explicit when NOT null/undefined/empty (avoid Number(null) === 0!)
     const hasExplicitMemBudget = memoryBudget !== null
       && memoryBudget !== undefined
       && memoryBudget !== ''
       && Number.isFinite(Number(memoryBudget))
       && Number(memoryBudget) >= 0;
+    const vctxSuggested = (vctxArbitration && vctxArbitration.ok && vctxArbitration.B_page_in > 0)
+      ? vctxArbitration.B_page_in
+      : availableWindow;
     const requestedMemBudget = hasExplicitMemBudget
       ? Math.floor(Number(memoryBudget))
-      : Math.min(6000, availableWindow);
+      : Math.min(6000, availableWindow, vctxSuggested);
     const effectiveMemBudget = Math.min(requestedMemBudget, availableWindow);
 
     // Measure exact runtimeTail envelope overhead when injecting a material section into tailMode
@@ -2862,7 +3069,7 @@ export function assembleSixSlotMessages({
     );
 
     memoryPackerResult = packMemoryCandidatesForContext(memoryCandidates, memoryCouplings, {
-      packerMode,
+      packerMode: normalizedPackerMode,
       budget: effectiveMemBudget,
       envelopeTokens: effEnvelope,
     });
@@ -2978,19 +3185,34 @@ export function assembleSixSlotMessages({
     total: totalTokens,
   };
 
+  const dsbDecisionSummary = memoryPackerResult ? buildDsbDecisionSummary(memoryPackerResult) : null;
+  const sysPrefixHash = sha1Short(stableSystemContent);
+  const sixSlots = buildSixSlotsTelemetry({
+    sixSlotBreakdown,
+    toolsTokens,
+    memoryTokens: memoryPackerResult && memoryPackerResult.ok ? Number(memoryPackerResult.usedTokens) || 0 : 0,
+    budgetTokens: budget,
+    totalTokens,
+    systemPrefixHash: sysPrefixHash,
+    vctxArbitration,
+    sampled: true,
+  });
+
   return {
     messages: assembled,
     slotOrder: SIX_SLOT_ORDER,
     slotTokens,
     sixSlotBreakdown,
+    sixSlots,
     totalTokens,
     budgetTokens: budget,
     watermarkRatio: budget > 0 ? totalTokens / budget : 0,
     stableSystemPrefix: stableSystemContent,
-    systemPrefixHash: sha1Short(stableSystemContent),
+    systemPrefixHash: sysPrefixHash,
     droppedMaterials,
     droppedHistoryMessages,
     runtimeTail: builtTail,
+    ...(dsbDecisionSummary ? { dsbDecisionSummary } : {}),
     ...(memoryPackerResult ? { memoryPacker: memoryPackerResult } : {}),
   };
 }
@@ -3049,6 +3271,7 @@ export function prepareHarnessContext({
   memoryCouplings = [],
   memoryBudget = null,
   memoryEnvelopeTokens = 16,
+  toolsTokens = 0,
 } = {}) {
   const sid = String(sessionId || '');
   // maxFrames is a storage page hint. It must never truncate the active history
@@ -3111,6 +3334,9 @@ export function prepareHarnessContext({
       maxStickyImages,
       repairToolProtocol: true,
     });
+    const toolsEstimatedTokens = Array.isArray(tools) && tools.length > 0
+      ? estimateTokens(JSON.stringify(canonicalizeTools(tools)))
+      : 0;
     const assembled = assembleSixSlotMessages({
       persona,
       manual,
@@ -3130,6 +3356,7 @@ export function prepareHarnessContext({
       memoryCouplings,
       memoryBudget,
       memoryEnvelopeTokens,
+      toolsTokens: toolsEstimatedTokens,
     });
     return { raw, win, folded: projected, dialogMeta, assembled };
   };
@@ -3174,6 +3401,19 @@ export function prepareHarnessContext({
 
   const prefixFingerprint = Array.isArray(tools)
     ? computePrefixFingerprint(pass.assembled.messages, tools)
+    : null;
+  const enrichedSixSlots = pass.assembled.sixSlots
+    ? {
+      ...pass.assembled.sixSlots,
+      prefixCacheBoundary: {
+        ...pass.assembled.sixSlots.prefixCacheBoundary,
+        prefixCacheMode: effectiveCacheMode,
+        ...(prefixFingerprint ? {
+          prefixHash: prefixFingerprint.fullHash.slice(0, 16),
+          toolsHash: prefixFingerprint.toolsHash.slice(0, 16),
+        } : {}),
+      },
+    }
     : null;
 
   const stepMaskedObj = {
@@ -3227,12 +3467,14 @@ export function prepareHarnessContext({
     slotOrder: SIX_SLOT_ORDER,
     slotTokens: pass.assembled.slotTokens,
     sixSlotBreakdown: pass.assembled.sixSlotBreakdown,
+    sixSlots: enrichedSixSlots || pass.assembled.sixSlots,
     systemPrefixHash: pass.assembled.systemPrefixHash,
     ...(prefixFingerprint ? { prefixFingerprint } : {}),
     droppedMaterials: pass.assembled.droppedMaterials,
     droppedHistoryMessages: pass.assembled.droppedHistoryMessages,
     // 包尾（buildRuntimeTail 的产物；全空时为 null = 不发信封）。指纹只覆盖正文，包尾永远不进前缀统计。
     runtimeTail: pass.assembled.runtimeTail || null,
+    ...(pass.assembled.dsbDecisionSummary ? { dsbDecisionSummary: pass.assembled.dsbDecisionSummary } : {}),
     ...(pass.assembled.memoryPacker ? { memoryPacker: pass.assembled.memoryPacker } : {}),
   };
 }

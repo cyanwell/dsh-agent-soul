@@ -1,0 +1,14 @@
+export function __arktsWrite{{ suffix }}(writer: ByteWriter, value: {{ type_name }}): void {
+{% for write in writes %}  {{ write }}
+{% endfor %}
+}
+
+export function __arktsRead{{ suffix }}(reader: ByteReader): {{ type_name }} {
+{% if use_constructor %}  return new {{ type_name }}({% for read in reads %}{{ read.expr }}{% if !loop.last %}, {% endif %}{% endfor %});
+{% else %}
+  return {
+{% for read in reads %}    {{ read.name }}: {{ read.expr }},
+{% endfor %}
+  };
+{% endif %}
+}

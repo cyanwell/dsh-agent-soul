@@ -13,12 +13,14 @@ use std::time::Instant;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
-use soul_core::config::{self, LlmSettings, ProviderSpec};
+use soul_core::agent::StepProfile;
+use soul_core::config::{self, LlmSettings, ModelOverrideSpec, ProviderSpec};
 use soul_core::doctor::{LlmSummary, SecretsHealth};
 use soul_core::paths::Paths;
 use soul_llm::body::ChatRequest;
 use soul_llm::custom::{CustomProviderInput, MAX_MODEL_ID_LEN, validate_api_key, validate_custom_provider};
 use soul_llm::http::{Http, Resolver, SystemLookup, Timeouts};
+use soul_llm::model_profile::{EffectiveModel, ModelOverride as LlmModelOverride, effective_model, validate_override};
 use soul_llm::presets::{normalize_reasoning_effort, presets, resolve_provider_preset};
 use soul_llm::probe::{ProbeOutcome, ProbeRequest, SavedKey, probe_guard, probe_models};
 use soul_llm::profile::{Profile, ProviderConfig};
@@ -175,10 +177,61 @@ fn client_settings(s: &LlmSettings) -> ClientSettings {
                 enabled: p.enabled,
                 custom: p.custom,
                 created_at: p.created_at,
+                // FFI 17：温度和鉴权写法原样透传，不合法的由 soul-llm 宽松回落到默认值
+                temperature: p.temperature,
+                auth_style: p.auth_style.clone(),
             })
             .collect(),
         stream: true,
+        model_overrides: s
+            .model_overrides
+            .iter()
+            .map(|(pid, models)| {
+                let models = models
+                    .iter()
+                    .filter_map(|(m, spec)| match validate_override(&override_from_spec(spec)) {
+                        Ok(ov) => Some((m.clone(), ov)),
+                        Err(e) => {
+                            // 落盘文件被手改坏了：这一项不生效，其余照常（不让整个客户端起不来）
+                            log::warn!("{pid}/{m} 的模型覆写不合法，忽略：{} {}", e.field, e.message);
+                            None
+                        }
+                    })
+                    .collect();
+                (pid.clone(), models)
+            })
+            .collect(),
         ..Default::default()
+    }
+}
+
+/// 落盘形状 → 客户端用的覆写。
+pub(crate) fn override_from_spec(s: &ModelOverrideSpec) -> LlmModelOverride {
+    LlmModelOverride {
+        context_window: s.context_window,
+        max_output_tokens: s.max_tokens,
+        supports_vision: s.supports_vision,
+        supports_reasoning: s.supports_reasoning,
+        reasoning_efforts: s.reasoning_efforts.clone(),
+        default_reasoning_effort: s.default_reasoning_effort.clone(),
+        disable_thinking_compat: s.disable_thinking_compat,
+    }
+}
+
+/// 落盘的覆写过一遍校验再用：文件被手改坏（比如窗口写成天文数字）时这一项不生效，不让后面的算式溢出。
+fn checked_override(s: &ModelOverrideSpec) -> Option<LlmModelOverride> {
+    validate_override(&override_from_spec(s)).ok()
+}
+
+fn spec_from_override(o: &LlmModelOverride) -> ModelOverrideSpec {
+    ModelOverrideSpec {
+        context_window: o.context_window,
+        max_tokens: o.max_output_tokens,
+        supports_vision: o.supports_vision,
+        supports_reasoning: o.supports_reasoning,
+        reasoning_efforts: o.reasoning_efforts.clone(),
+        default_reasoning_effort: o.default_reasoning_effort.clone(),
+        disable_thinking_compat: o.disable_thinking_compat,
     }
 }
 
@@ -198,6 +251,8 @@ fn usage_view(u: Option<soul_llm::usage::Usage>) -> UsageView {
         cached_tokens: u.cache_read_tokens,
         reasoning_tokens: u.reasoning_tokens.unwrap_or(0),
         calls: 1,
+        cache_write_tokens: u.cache_write_tokens,
+        cache_miss_tokens: u.cache_miss_tokens.unwrap_or(0),
     }
 }
 
@@ -280,9 +335,17 @@ impl Llm {
     }
 
     pub fn readiness(&self) -> LlmReadiness {
-        let prof = self.active_profile();
-        let (ready, reason) = self.usable(&prof);
-        let state = self.key_state(&prof);
+        self.readiness_of(&self.active_profile())
+    }
+
+    /// 某个会话开回合前的就绪判定：设了会话级模型就看它，否则看全局（FFI 17）。
+    pub fn readiness_for(&self, sid: Option<&str>) -> LlmReadiness {
+        self.readiness_of(&self.profile_for(sid))
+    }
+
+    fn readiness_of(&self, prof: &Profile) -> LlmReadiness {
+        let (ready, reason) = self.usable(prof);
+        let state = self.key_state(prof);
         LlmReadiness {
             ready,
             keyless: prof.keyless(),
@@ -301,7 +364,14 @@ impl Llm {
 
     fn view(&self, prof: &Profile, active_id: &str) -> ProviderView {
         let state = self.key_state(prof);
+        let (temperature, auth_style) = lock(&self.settings)
+            .providers
+            .get(&prof.id)
+            .map(|s| (soul_llm::profile::valid_temperature(s.temperature), s.auth_style.clone()))
+            .unwrap_or((None, None));
         ProviderView {
+            temperature,
+            auth_style: auth_style.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "auto".into()),
             id: prof.id.clone(),
             name: prof.name.clone(),
             protocol: prof.protocol.as_str().into(),
@@ -331,6 +401,20 @@ impl Llm {
     }
 
     pub fn save_provider(&self, input: ProviderInput) -> Result<ProviderView, SoulError> {
+        // FFI 17：温度 0..=2；鉴权写法只认那 7 种（auto 存成不填）
+        let temperature = match input.temperature {
+            None => None,
+            Some(t) => Some(
+                soul_llm::profile::valid_temperature(Some(t))
+                    .ok_or_else(|| SoulError::invalid("INVALID_INPUT", "temperature", format!("温度要在 0 到 2 之间（收到 {t}）")))?,
+            ),
+        };
+        let auth_style = match input.auth_style.as_deref() {
+            None => None,
+            Some(s) => soul_llm::profile::AuthStyle::parse(s)
+                .map_err(|e| SoulError::invalid("INVALID_INPUT", "authStyle", e))?
+                .map(|st| st.as_str().to_string()),
+        };
         let key = Zeroizing::new(input.api_key.unwrap_or_default());
         let clean = validate_custom_provider(&CustomProviderInput {
             id: input.id,
@@ -340,12 +424,9 @@ impl Llm {
             model: input.model,
             models: input.models,
         })?;
-        if clean.protocol != "openai" {
-            return Err(SoulError::invalid(
-                "PROTOCOL_NOT_IMPLEMENTED",
-                "protocol",
-                "anthropic / gemini 协议在手机端还没实现（排在 P6 之前补齐），自定义供应商目前只能用 openai 兼容协议",
-            ));
+        // 期 C 起 openai、anthropic、gemini 三种协议都实现了；这里只拦「认识但还没实现」的协议
+        if !soul_llm::profile::normalize_protocol(&clean.protocol).map(|p| p.implemented()).unwrap_or(false) {
+            return Err(SoulError::invalid("PROTOCOL_NOT_IMPLEMENTED", "protocol", format!("{} 协议在手机端还没实现", clean.protocol)));
         }
         let key = validate_api_key(&key)?;
         let mut s = lock(&self.settings);
@@ -368,6 +449,8 @@ impl Llm {
             enabled: true,
             custom: true,
             created_at: prev.map(|p| p.created_at).filter(|t| *t > 0).unwrap_or_else(now_ms),
+            temperature,
+            auth_style,
         };
         s.providers.insert(clean.id.clone(), spec);
         self.commit(&s)?;
@@ -388,8 +471,9 @@ impl Llm {
         if s.providers.remove(id).is_none() {
             return Err(SoulError::NotFound { what: format!("自定义供应商 {id}") });
         }
-        // 连同它的密钥一起删
+        // 连同它的密钥、逐模型覆写一起删
         self.vault.remove(id)?;
+        s.model_overrides.remove(id);
         if s.provider.as_deref() == Some(id) {
             s.provider = None;
             s.model = None;
@@ -423,6 +507,19 @@ impl Llm {
 
     /// 选定默认供应商和模型。没配好（没 key 又不是免 key 的地址）就拒绝，不做「空切换」。
     pub fn select_model(&self, sel: ModelSelection) -> Result<LlmReadiness, SoulError> {
+        let clean = self.validate_selection(&sel)?;
+        let mut s = lock(&self.settings);
+        s.provider = Some(clean.provider);
+        s.model = Some(clean.model);
+        s.reasoning_effort = clean.reasoning_effort;
+        self.commit(&s)?;
+        drop(s);
+        Ok(self.readiness())
+    }
+
+    /// 规范化并校验一个模型选择（全局 `select_model` 和会话级模型共用）：供应商要认识（别名换成正式 id），
+    /// 模型名合规，思考强度合法（空串当不填）；没配好（没 key 又不是免 key 的）报 `PROVIDER_UNCONFIGURED`。
+    pub fn validate_selection(&self, sel: &ModelSelection) -> Result<ModelSelection, SoulError> {
         let id = self.known_id(&sel.provider)?;
         let model = validate_model_id(&sel.model)?.to_string();
         let effort = match sel.reasoning_effort.as_deref().map(str::trim) {
@@ -436,13 +533,54 @@ impl Llm {
         if let (false, Some(why)) = self.usable(&prof) {
             return Err(SoulError::NotConfigured { code: "PROVIDER_UNCONFIGURED".into(), detail: format!("{id} 还不能用：{why}") });
         }
-        let mut s = lock(&self.settings);
-        s.provider = Some(id);
-        s.model = Some(model);
-        s.reasoning_effort = effort;
-        self.commit(&s)?;
-        drop(s);
-        Ok(self.readiness())
+        Ok(ModelSelection { provider: id, model, reasoning_effort: effort })
+    }
+
+    // —— 会话级模型（FFI 17，UI-CONTRACT §1.17 B）——
+
+    /// 这个会话单独设的模型（`sessions/<sid>/model.json`）；没设、读不了都是 None（跟随全局）。
+    pub fn session_selection(&self, sid: &str) -> Option<ModelSelection> {
+        if !soul_core::session::frame::is_session_id(sid) {
+            return None;
+        }
+        crate::control::read_model_file(&self.paths.sessions().join(sid))
+    }
+
+    /// 会话级选择 → 调用参数。没填思考强度时取这个模型覆写里的默认挡位，再没有就不发思考参数
+    /// （不落回全局的挡位：全局挡位是给全局那个模型选的）。
+    fn selection_opts(&self, sel: &ModelSelection) -> CallOpts {
+        let effort = sel.reasoning_effort.clone().filter(|e| !e.trim().is_empty()).or_else(|| {
+            lock(&self.settings)
+                .model_overrides
+                .get(&sel.provider)
+                .and_then(|m| m.get(&sel.model))
+                .and_then(checked_override)
+                .and_then(|o| o.default_reasoning_effort)
+        });
+        CallOpts { provider: Some(sel.provider.clone()), model: Some(sel.model.clone()), reasoning_effort: Some(effort.unwrap_or_default()), ..Default::default() }
+    }
+
+    /// 这个会话每一步的调用参数：设了会话级模型（而且它的供应商还在）就用它，否则跟随全局。
+    pub fn session_call_opts(&self, sid: Option<&str>) -> CallOpts {
+        sid.and_then(|s| self.session_selection(s))
+            .map(|sel| self.selection_opts(&sel))
+            .filter(|o| self.client.resolve_profile(o).is_ok())
+            .unwrap_or_default()
+    }
+
+    /// 这个会话实际会用的档案（会话级模型 > 全局）。
+    pub fn profile_for(&self, sid: Option<&str>) -> Profile {
+        let opts = self.session_call_opts(sid);
+        if opts.provider.is_none() {
+            return self.active_profile();
+        }
+        self.client.resolve_profile(&opts).unwrap_or_else(|_| self.active_profile())
+    }
+
+    /// 这个会话实际会用的供应商和模型。
+    pub fn model_for(&self, sid: Option<&str>) -> (String, String) {
+        let p = self.profile_for(sid);
+        (p.id, p.model)
     }
 
     pub async fn probe(&self, input: ProbeInput, cancel: &CancellationToken) -> Result<ProbeResult, SoulError> {
@@ -488,6 +626,64 @@ impl Llm {
             reasoning_chars,
             usage: usage_view(r.usage),
         })
+    }
+
+    // —— 逐模型配置（FFI 8）——
+
+    /// 规范化 (供应商, 模型)：供应商要认识（预设别名换成正式 id），模型名要合规。
+    pub fn model_key(&self, provider: &str, model: &str) -> Result<(String, String), SoulError> {
+        Ok((self.known_id(provider)?, validate_model_id(model)?.to_string()))
+    }
+
+    /// 某个模型合成后的样子（覆写 > 预设 > 保守默认）。
+    pub fn effective(&self, provider: &str, model: &str) -> Result<(EffectiveModel, Option<LlmModelOverride>), SoulError> {
+        let (pid, mid) = self.model_key(provider, model)?;
+        let ov = lock(&self.settings).model_overrides.get(&pid).and_then(|m| m.get(&mid)).and_then(checked_override);
+        Ok((effective_model(&pid, &mid, ov.as_ref()), ov))
+    }
+
+    /// 写入覆写（已由调用方校验）；全空等于清除。
+    pub fn put_model_override(&self, provider: &str, model: &str, ov: Option<LlmModelOverride>) -> Result<(), SoulError> {
+        let (pid, mid) = self.model_key(provider, model)?;
+        let mut s = lock(&self.settings);
+        match ov.filter(|o| !o.is_empty()) {
+            Some(o) => {
+                s.model_overrides.entry(pid).or_default().insert(mid, spec_from_override(&o));
+            }
+            None => {
+                if let Some(m) = s.model_overrides.get_mut(&pid) {
+                    m.remove(&mid);
+                    if m.is_empty() {
+                        s.model_overrides.remove(&pid);
+                    }
+                }
+            }
+        }
+        self.commit(&s)
+    }
+
+    /// 当前选中的供应商和模型。
+    pub fn current_model(&self) -> (String, String) {
+        let p = self.active_profile();
+        (p.id, p.model)
+    }
+
+    /// 回合循环每一步要的当前模型：窗口、请求里的 max_tokens、协议，以及「换没换模型 / 挡位」的键。
+    pub fn step_profile(&self) -> StepProfile {
+        self.step_profile_for(None)
+    }
+
+    /// 同 [`Self::step_profile`]，按会话：设了会话级模型就按它算窗口（FFI 17）。
+    pub fn step_profile_for(&self, sid: Option<&str>) -> StepProfile {
+        let p = self.profile_for(sid);
+        let ov = lock(&self.settings).model_overrides.get(&p.id).and_then(|m| m.get(&p.model)).and_then(checked_override);
+        let eff = effective_model(&p.id, &p.model, ov.as_ref());
+        StepProfile {
+            key: format!("{}\n{}\n{}", p.id, p.model, p.reasoning_effort),
+            protocol: p.protocol.as_str().to_string(),
+            context_window: eff.context_window,
+            max_output: u64::from(p.max_tokens),
+        }
     }
 
     /// 体检要用的两样：每个密钥能不能解开、当前供应商能不能用。

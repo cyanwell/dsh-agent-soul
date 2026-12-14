@@ -393,6 +393,7 @@ pub async fn run_s8(
         origin: Origin::Autonomy,
         runtime_context: None,
         cancel_is_abandon: false,
+        max_steps: None,
     };
     // 截止时间到了只发取消，回合在步边界上从容停下。不起任务：soul-core 不带运行时（只用同步原语和计时器）
     let run = agent.run(input, &NullIo, &cancel);

@@ -1,5 +1,6 @@
 # AgentSoul
 
+> **v4.2.0-preview.1 预览版（`v4main` 预览轨 · 代号「棱镜 · Prism」）**：对齐 `mobile/` 0.4.0（FFI 18 + iOS + 鸿蒙）与 PC 端 `/api/acp/ws`、清零 PR #63/#64 与 Issue #60/#40、落地 ECHO v4.2 双时态/双语多跳/CRAG 软分层并清零 3 处数学反例、点亮 Wave 6 Harness v4 SQLite WAL 持久化装配，桌面端新增 ECHO 白盒归因抽屉、GeneVault/Isotropy 观测台、右翼「工程 / Runs」驾驶舱与六槽/dSB 实时透视条。
 > **v4.1.2 稳定版摘要**：打通灵犀（Presence / AuraBot）Rust → Core Outbox 全链路出站契约，并全面沿用 Tide R2 × HORIZON×P3R 液璃典藏布局重整桌面端各视图顶部层级，消灭多层横幅叠罗汉。
 > - **灵犀出站全链路闭环**：补齐 `CoreOutboxEnvelope.runtime`、在 `acquire/renew` 与出站构造时保底回填被公开视图隐藏的本地 `instance_id`、兼容解析 `payload.message` / `payload` 参数、对齐 `send_poke` 白名单与路由，并双侧透出顶层 `externalMessageId`，彻底根治 `core_outbox_http_403:CHANNEL_LEASE_REQUIRED` 及后续隐性断链。
 > - **Tide R2 液璃布局全面减负**：全站引入单行 `40px` `compact_toolbar_header` 与右下前景浮层 Toast；设置页宽屏改为左 `196px` 固定目录 + 右侧独立滚动区，主题中心移除重复低功耗大横幅、折叠摘要条并按需展开 P3R 黄金双栏舞台，让主题大卡直占首屏；灵犀、记忆、团队、插件、体征统一收口紧凑单行顶条与等宽自适应摘要条。

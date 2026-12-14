@@ -1,0 +1,10 @@
+# 由 cargo xtask ios 生成，不提交：XCFramework 和它配套的 Swift 绑定必须出自同一次构建
+/Artifacts/
+/Sources/SoulCore/Generated/
+
+# SwiftPM / Xcode 的本机产物
+/.build/
+/.swiftpm/
+*.xcodeproj
+xcuserdata/
+DerivedData/

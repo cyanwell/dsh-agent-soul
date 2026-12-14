@@ -119,6 +119,35 @@ pub fn provider_error_excerpt(t: &str) -> String {
     truncate_utf16(&TAIL_ECHO.replace_all(t, "〔回显的包尾已省略〕"), 500)
 }
 
+/// 上游报错是不是「上下文超长 / token 超限」（电脑端 `context-window.mjs` 的 `isContextLengthOverflowError`）。
+/// 这类 400 不做降级重发，原样交给上层压缩自愈。`protocol` 是 `openai` / `anthropic` / `gemini`。
+pub fn is_context_overflow(status: u16, text: &str, protocol: &str) -> bool {
+    static OPENAI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:context_length_exceeded|maximum\s+context\s+length|too\s+many\s+tokens|reduce\s+the\s+length\s+of\s+the\s+messages|prompt\s+is\s+too\s+long|input\s+(?:length|tokens?)\s+exceeds?|token\s+limit\s+exceeded|exceeds?\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context)").expect("合法正则")
+    });
+    static ANTHROPIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:prompt\s+is\s+too\s+long|input\s+(?:is\s+)?too\s+long|exceed(?:s|ed)?\s+(?:the\s+)?maximum\s+(?:allowed\s+)?(?:number\s+of\s+)?tokens|max_tokens.*context|context\s+window\s+exceeded)").expect("合法正则")
+    });
+    static GEMINI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:exceeds?\s+the\s+maximum\s+number\s+of\s+tokens|input\s+token\s+count.*exceeds?|token\s+count\s+exceeds|request\s+payload\s+size\s+exceeds|context\s+length\s+exceeded)").expect("合法正则")
+    });
+    static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:context_length_exceeded|prompt\s+is\s+too\s+long|maximum\s+context\s+length|exceeds?\s+the\s+maximum\s+number\s+of\s+tokens)").expect("合法正则")
+    });
+    if status != 0 && status != 400 && status != 413 && status != 422 {
+        return false;
+    }
+    if text.trim().is_empty() {
+        return false;
+    }
+    let specific = match protocol {
+        "anthropic" => &*ANTHROPIC,
+        "gemini" => &*GEMINI,
+        _ => &*OPENAI,
+    };
+    specific.is_match(text) || GENERIC.is_match(text)
+}
+
 /// 按 UTF-16 码元截断（与 JS 的 `slice(0, n)` 一致），不会切开一个字符。
 pub fn truncate_utf16(s: &str, max: usize) -> String {
     let mut units = 0;

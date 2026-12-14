@@ -1,0 +1,76 @@
+{{ doc }}{{ visibility }}class {{ class_name }} {
+  private handle: bigint;
+  private destroyed: boolean;
+{% if has_primary_constructor %}
+
+  constructor({% for argument in primary_constructor_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}) {
+{% if primary_constructor_throws_lifter != "" %}    try {
+      this.handle = BigInt(native.{{ primary_constructor_symbol }}({% for argument in primary_constructor_call_args %}{{ argument }}{% if !loop.last %}, {% endif %}{% endfor %}));
+      this.destroyed = false;
+    } catch (error) {
+      __arktsRethrowNativeError(error, {{ primary_constructor_throws_lifter }});
+    }
+{% else %}
+    this.handle = BigInt(native.{{ primary_constructor_symbol }}({% for argument in primary_constructor_call_args %}{{ argument }}{% if !loop.last %}, {% endif %}{% endfor %}));
+    this.destroyed = false;
+{% endif %}
+  }
+{% else %}
+
+  constructor() {
+    throw new Error('Use a static constructor for this UniFFI object.');
+  }
+{% endif %}
+
+  static fromHandle(handle: bigint): {{ class_name }} {
+    const value = Object.create({{ class_name }}.prototype) as {{ class_name }};
+    value.handle = handle;
+    value.destroyed = false;
+    return value;
+  }
+
+  uniffiHandle(): bigint {
+    if (this.destroyed) {
+      throw new Error('{{ class_name }} has been destroyed.');
+    }
+    return this.handle;
+  }
+{% for constructor in alternate_constructors %}
+
+  static {% if constructor.is_async %}async {% endif %}{{ constructor.name }}({% for argument in constructor.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ constructor.return_type }} {
+{% if constructor.throws_lifter != "" %}    try {
+      return {{ constructor.return_expr }};
+    } catch (error) {
+      __arktsRethrowNativeError(error, {{ constructor.throws_lifter }});
+    }
+{% else %}    return {{ constructor.return_expr }};
+{% endif %}
+  }
+{% endfor %}
+{% for method in methods %}
+
+  {% if method.is_async %}async {% endif %}{{ method.name }}({% for argument in method.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.return_type }} {
+{% if method.throws_lifter != "" %}    try {
+{% if method.has_return %}      return {{ method.return_expr }};
+{% else %}      {{ method.call_expr }};
+{% endif %}    } catch (error) {
+      __arktsRethrowNativeError(error, {{ method.throws_lifter }});
+    }
+{% else %}
+{% if method.has_return %}    return {{ method.return_expr }};
+{% else %}    {{ method.call_expr }};
+{% endif %}{% endif %}  }
+{% endfor %}
+
+  destroy(): void {
+    if (this.destroyed) {
+      return;
+    }
+    native.{{ free_symbol }}(this.handle);
+    this.destroyed = true;
+  }
+}
+
+export function __arktsClone{{ class_name }}(value: {{ class_name }}): bigint {
+  return native.{{ clone_symbol }}((value as object as { uniffiHandle: () => bigint }).uniffiHandle());
+}

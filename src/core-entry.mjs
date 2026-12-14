@@ -150,6 +150,7 @@ import { createMcpClientHub } from './harness/mcp-client-hub.mjs';
 import { createHarnessRuntime } from './harness/session-runtime.mjs';
 import { registerSoulToolsBridge } from './harness/soul-tools-bridge.mjs';
 import { isHarnessPath, handleHarnessApi } from './harness/http.mjs';
+import { createCodingController } from './harness/coding-http.mjs';
 import { initPowertools } from './powertools/index.mjs';
 import { createDshHarnessPlugin } from './plugins/dsh-harness-plugin.mjs';
 import { createPeerWatchdogPlugin } from './plugins/peer-watchdog-plugin.mjs';
@@ -1676,12 +1677,20 @@ async function syncAurabotConfigForQqConnect({ httpUrl = '', wsUrl = '', botQq =
   }
 }
 
+const codingController = createCodingController({
+  dataDir: config.dataDir || null,
+  repoRoot: (config && (config.repoRoot || config.workspace)) || ROOT,
+  isReadonly: () => readonlyEnabled(),
+});
+globalThis.__codingController = codingController;
+
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
   control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   presenceLeaseManager,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
+  codingController,
   ledgerService, hmmTracker, hmmDispatcher, echoKernel, teamHub, cognitiveHub,
   aurabotStatus: () => getAurabotStatusSnapshot(),
   onAurabotDiskChanged: (routeName) => reloadNodeAurabotConfigFromDisk(routeName),
@@ -1972,7 +1981,15 @@ server.on('request', (req, res) => {
     //     如果写成 `if (await handleEchoApi(...))` 会直接 SyntaxError（我踩了一下）。
     // ★ 上下文手术（异步：要等 bridge 回执）
     if (isContextPath(req)) {
-      handleContextApi(req, res, { dispatch: sessionDispatch, log: (m) => { if (!config.quiet) console.log(m) } })
+      handleContextApi(req, res, {
+        dispatch: sessionDispatch,
+        loop,
+        store,
+        tools,
+        config,
+        llm,
+        log: (m) => { if (!config.quiet) console.log(m) },
+      })
         .catch((e) => { try { res.destroy() } catch {} });
       return;
     }
@@ -2371,7 +2388,9 @@ server.listen(config.port, config.host, () => {
   //   单独一个端口、不带认证 —— 所以它只读最近的对话 + 能发消息，
   //   **不给文件访问、不给命令执行**。关掉它：config.chat.enabled = false。
   //   ★ 2.6 记忆同步：把《墨》账本服务一起注入（/api/memory/*，默认关，见 src/chat/README.md「记忆同步」）。
-  import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({ store, loop, config, ledgerService, log: console.log }))
+  import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({
+    store, loop, config, harnessRuntime, questionStore, ledgerService, log: console.log,
+  }))
     .then((r) => {
       mobileChat = r;   // ★ 退出时要把这个监听也关掉（它绑的是另一个端口）
       if (r && r.started) {
@@ -2531,6 +2550,7 @@ async function shutdown(reason, opts = {}) {
   //     （39MB 单文件 3.3 秒，那正是 5 秒超时与 graceful:false 的来源）。
   //     无上限的那一段只留给「让出本身」，它几毫秒。
   try { if (syncRuntime) syncRuntime.cancelSync('shutdown'); } catch {}
+  try { if (codingController && typeof codingController.close === 'function') codingController.close(); } catch {}
   // ★★ 2026-11-11：1000ms → 200ms。诊断结论（shutdown.log 的 stages 一直是空对象，
   //   说明 mark('quiesce') 一次都没执行 —— 卡就卡在这一行）：
   //   syncQuiesce 自己的超时用 setTimeout，而它要等的那个轮次正在做**同步大文件解析**

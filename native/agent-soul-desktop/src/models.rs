@@ -853,6 +853,210 @@ pub struct EchoSearchItem {
     pub score: Option<f64>,
     #[serde(default)]
     pub match_mode: Option<String>,
+    #[serde(default)]
+    pub channels: Option<Value>,
+    #[serde(default)]
+    pub ranks: Option<Value>,
+    #[serde(default)]
+    pub rrf_score: Option<f64>,
+    #[serde(default)]
+    pub vector_score: Option<f64>,
+    #[serde(default)]
+    pub z_score: Option<f64>,
+    #[serde(default)]
+    pub rerank_score: Option<f64>,
+    #[serde(default)]
+    pub rerank_prob: Option<f64>,
+    #[serde(default)]
+    pub l0_boost: Option<f64>,
+    #[serde(default)]
+    pub hopfield_score: Option<f64>,
+    #[serde(default)]
+    pub evidence_score: Option<f64>,
+    #[serde(default)]
+    pub temporal_boost: Option<Value>,
+    #[serde(default)]
+    pub signed_score: Option<f64>,
+    #[serde(default)]
+    pub signed_delta: Option<f64>,
+    #[serde(default)]
+    pub suppressed_by: Option<Value>,
+    #[serde(default)]
+    pub superseded: bool,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+}
+
+impl EchoSearchItem {
+    /// 统一提取通道归因条目 `(通道名, 贡献分值, 通道排名)`，兼容后端数组 `["fts", "vector"]` 与对象 `{"fts": 0.4}` 两种形态。
+    pub fn channel_entries(&self) -> Vec<(String, Option<f64>, Option<u64>)> {
+        let lookup_rank = |name: &str| -> Option<u64> {
+            self.ranks
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(name))
+                .and_then(Value::as_u64)
+        };
+        let Some(ch) = self.channels.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(obj) = ch.as_object() {
+            let preferred = [
+                "fts", "vector", "vec", "dense", "ledger", "graph", "hopfield", "session", "l0",
+            ];
+            let mut seen = Vec::new();
+            for key in preferred {
+                if let Some(v) = obj.get(key) {
+                    let score = v.as_f64();
+                    out.push((key.to_string(), score, lookup_rank(key)));
+                    seen.push(key);
+                }
+            }
+            for (k, v) in obj {
+                if !seen.iter().any(|s| *s == k.as_str()) {
+                    out.push((k.clone(), v.as_f64(), lookup_rank(k)));
+                }
+            }
+        } else if let Some(arr) = ch.as_array() {
+            for item in arr {
+                if let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let score = match name {
+                        "vector" | "vec" | "dense" => self.vector_score,
+                        "hopfield" => self.hopfield_score,
+                        "l0" => self.l0_boost,
+                        _ => None,
+                    };
+                    out.push((name.to_string(), score, lookup_rank(name)));
+                }
+            }
+        } else if let Some(name) = ch.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((name.to_string(), None, lookup_rank(name)));
+        }
+        out
+    }
+
+    /// 将 `temporalBoost`（兼容数字 `0.15`、对象 `{"recent": 0.1}` 与字符串）格式化为紧凑中文标签。
+    pub fn temporal_boost_label(&self) -> Option<String> {
+        let v = self.temporal_boost.as_ref()?;
+        match v {
+            Value::Null => None,
+            Value::Number(n) => {
+                let f = n.as_f64()?;
+                if f.abs() < 1e-9 {
+                    None
+                } else {
+                    Some(format!("时序加成 {f:+.3}"))
+                }
+            }
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(format!("时序加成 {t}"))
+                }
+            }
+            Value::Object(map) => {
+                let parts: Vec<String> = map
+                    .iter()
+                    .filter_map(|(k, val)| match val {
+                        Value::Number(n) => n.as_f64().map(|f| format!("{k}:{f:.2}")),
+                        Value::String(s) if !s.trim().is_empty() => {
+                            Some(format!("{k}:{}", s.trim()))
+                        }
+                        Value::Bool(b) => Some(format!("{k}:{b}")),
+                        _ => None,
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(format!("时序加成 {}", parts.join(" · ")))
+                }
+            }
+            Value::Array(arr) => {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| match x {
+                        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(format!("时序加成 {}", parts.join(", ")))
+                }
+            }
+            Value::Bool(b) => {
+                if *b {
+                    Some("时序加成 启用".to_string())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// 将 `suppressedBy`（兼容字符串、数组、对象与 null）格式化为紧凑中文标签；空数组或 null 返回 None。
+    pub fn suppressed_by_label(&self) -> Option<String> {
+        let v = self.suppressed_by.as_ref()?;
+        match v {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(format!("被抑制: {t}"))
+                }
+            }
+            Value::Array(arr) => {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| match x {
+                        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Object(m) => m
+                            .get("ptr")
+                            .or_else(|| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        _ => None,
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(format!("被抑制: {}", parts.join(", ")))
+                }
+            }
+            Value::Object(map) => {
+                let label = map
+                    .get("ptr")
+                    .or_else(|| map.get("id"))
+                    .or_else(|| map.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| Value::Object(map.clone()).to_string());
+                Some(format!("被抑制: {label}"))
+            }
+            Value::Number(n) => Some(format!("被抑制: {n}")),
+            Value::Bool(b) => {
+                if *b {
+                    Some("已被有向边抑制".to_string())
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -891,7 +1095,19 @@ pub struct EchoSearchResponse {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub crag: Option<EchoCragVerdict>,
+    #[serde(default)]
     pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoCragVerdict {
+    #[serde(default)] pub verdict: Option<String>,
+    #[serde(default)] pub confidence: Option<f64>,
+    #[serde(default)] pub abstained: bool,
+    #[serde(default)] pub abstain_reason: Option<String>,
+    #[serde(default)] pub locks: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -4696,6 +4912,12 @@ pub struct VitalsResponse {
     pub persona: Option<VitalsPersonaBrief>,
     #[serde(default)]
     pub context: Option<VitalsContextBrief>,
+    #[serde(default)]
+    pub six_slots: Option<SixSlotsTelemetry>,
+    #[serde(default)]
+    pub dsb_decision_summary: Option<DsbDecisionSummary>,
+    #[serde(default)]
+    pub watchdog: Option<WatchdogTelemetry>,
 }
 
 #[allow(dead_code)]
@@ -4929,6 +5151,12 @@ pub struct HuanqiPanelResponse {
     pub ms: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub six_slots: Option<SixSlotsTelemetry>,
+    #[serde(default)]
+    pub dsb_decision_summary: Option<DsbDecisionSummary>,
+    #[serde(default)]
+    pub watchdog: Option<WatchdogTelemetry>,
 }
 
 #[allow(dead_code)]
@@ -9488,10 +9716,943 @@ pub struct ContextVitalsResponse {
     #[serde(default)]
     pub working_set: Option<WorkingSetBreakdown>,
     #[serde(default)]
+    pub six_slots: Option<SixSlotsTelemetry>,
+    #[serde(default)]
+    pub dsb_decision_summary: Option<DsbDecisionSummary>,
+    #[serde(default)]
+    pub watchdog: Option<WatchdogTelemetry>,
+    #[serde(default)]
     pub cache_hit_ratio: Option<f64>,
     #[serde(default)]
     pub paged_out_count: usize,
     #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+fn de_slot_tokens<'de, D>(d: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(d)?;
+    let Some(v) = val else {
+        return Ok(0);
+    };
+    match v {
+        Value::Null => Ok(0),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(u)
+            } else if let Some(i) = n.as_i64() {
+                Ok(i.max(0) as u64)
+            } else if let Some(f) = n.as_f64() {
+                Ok(if f.is_finite() && f > 0.0 {
+                    f.round() as u64
+                } else {
+                    0
+                })
+            } else {
+                Ok(0)
+            }
+        }
+        Value::Object(map) => {
+            let tok = map.get("tokens").or_else(|| map.get("value"));
+            match tok {
+                Some(Value::Number(n)) => {
+                    if let Some(u) = n.as_u64() {
+                        Ok(u)
+                    } else if let Some(i) = n.as_i64() {
+                        Ok(i.max(0) as u64)
+                    } else if let Some(f) = n.as_f64() {
+                        Ok(if f.is_finite() && f > 0.0 {
+                            f.round() as u64
+                        } else {
+                            0
+                        })
+                    } else {
+                        Ok(0)
+                    }
+                }
+                _ => Ok(0),
+            }
+        }
+        Value::String(s) => Ok(s.trim().parse::<u64>().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefixCacheBoundary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub locked_prefix_tokens: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub locked_prefix_ratio: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub locked_budget_ratio: f64,
+    #[serde(default)]
+    pub boundary_slot: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dynamic_tail_excluded_from_prefix: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub prefix_stable: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub prefix_match_ratio: f64,
+    #[serde(default)]
+    pub prefix_cache_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SixSlots {
+    #[serde(default, deserialize_with = "de_slot_tokens")]
+    pub system: u64,
+    #[serde(default, deserialize_with = "de_slot_tokens")]
+    pub tools: u64,
+    #[serde(default, deserialize_with = "de_slot_tokens")]
+    pub static_skeleton: u64,
+    #[serde(default, deserialize_with = "de_slot_tokens")]
+    pub history: u64,
+    #[serde(default, deserialize_with = "de_slot_tokens")]
+    pub dynamic_tail: u64,
+    #[serde(default, deserialize_with = "de_slot_tokens")]
+    pub memory: u64,
+}
+
+impl SixSlots {
+    pub fn merge_prefer_non_zero(&self, fallback: &Self) -> Self {
+        Self {
+            system: if self.system > 0 { self.system } else { fallback.system },
+            tools: if self.tools > 0 { self.tools } else { fallback.tools },
+            static_skeleton: if self.static_skeleton > 0 {
+                self.static_skeleton
+            } else {
+                fallback.static_skeleton
+            },
+            history: if self.history > 0 { self.history } else { fallback.history },
+            dynamic_tail: if self.dynamic_tail > 0 {
+                self.dynamic_tail
+            } else {
+                fallback.dynamic_tail
+            },
+            memory: if self.memory > 0 { self.memory } else { fallback.memory },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SixSlotsTelemetryRaw {
+    #[serde(default, deserialize_with = "de_null_default")]
+    sampled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    budget_tokens: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    total_tokens: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    watermark_ratio: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    prefix_cache_boundary: PrefixCacheBoundary,
+    #[serde(default, deserialize_with = "de_null_default")]
+    slots: SixSlots,
+    #[serde(default)]
+    tokens: Option<SixSlots>,
+    #[serde(default)]
+    ratios: Option<Value>,
+    #[serde(default)]
+    vctx_arbitration: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(from = "SixSlotsTelemetryRaw", rename_all = "camelCase")]
+pub struct SixSlotsTelemetry {
+    pub sampled: bool,
+    pub budget_tokens: u64,
+    pub total_tokens: u64,
+    pub watermark_ratio: f64,
+    pub prefix_cache_boundary: PrefixCacheBoundary,
+    pub slots: SixSlots,
+    pub tokens: Option<SixSlots>,
+    pub ratios: Option<Value>,
+    pub vctx_arbitration: Option<Value>,
+}
+
+impl From<SixSlotsTelemetryRaw> for SixSlotsTelemetry {
+    fn from(raw: SixSlotsTelemetryRaw) -> Self {
+        let merged = match &raw.tokens {
+            Some(tok) => tok.merge_prefer_non_zero(&raw.slots),
+            None => raw.slots.clone(),
+        };
+        Self {
+            sampled: raw.sampled,
+            budget_tokens: raw.budget_tokens,
+            total_tokens: raw.total_tokens,
+            watermark_ratio: raw.watermark_ratio,
+            prefix_cache_boundary: raw.prefix_cache_boundary,
+            slots: merged,
+            tokens: raw.tokens,
+            ratios: raw.ratios,
+            vctx_arbitration: raw.vctx_arbitration,
+        }
+    }
+}
+
+impl SixSlotsTelemetry {
+    /// 返回统一六槽令牌数（优先 `tokens`，回退 `slots.*.tokens` 或直接数字形态）。
+    pub fn effective_slots(&self) -> SixSlots {
+        match &self.tokens {
+            Some(tok) => tok.merge_prefer_non_zero(&self.slots),
+            None => self.slots.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DsbDecisionCounts {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub full: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pointer: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub omitted: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub conflict_warning: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DsbDecision {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub ptr: Option<String>,
+    #[serde(default)]
+    pub state: Value,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub token_cost: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub score: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_hard_constraint: bool,
+    #[serde(default)]
+    pub warning_line: Option<String>,
+}
+
+impl DsbDecision {
+    /// 识别 dSB 三态编码（兼容后端整数 `1/0/-1` 与字符串 `"full"/"pointer"/"conflict_warning"`）。
+    pub fn state_code(&self) -> Option<i8> {
+        match &self.state {
+            Value::Number(n) => {
+                let i = n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64))?;
+                match i {
+                    1 => Some(1),
+                    0 => Some(0),
+                    -1 => Some(-1),
+                    _ => None,
+                }
+            }
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "+1" | "full" => Some(1),
+                "0" | "pointer" | "pointer_omitted" | "folded" => Some(0),
+                "-1" | "conflict_warning" | "conflict" | "warning" => Some(-1),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// 渲染友好的中文三态标签，兼容数字与字符串形态。
+    pub fn display_state(&self) -> String {
+        match self.state_code() {
+            Some(1) => "+1 全文".to_string(),
+            Some(0) => "0 门牌指针".to_string(),
+            Some(-1) => "-1 冲突警示".to_string(),
+            _ => match &self.state {
+                Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ if !self.label.trim().is_empty() => self.label.trim().to_string(),
+                _ => "-".to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DsbDecisionSummary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub used_tokens: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub budget_tokens: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub counts: DsbDecisionCounts,
+    #[serde(default)]
+    pub tri_state_counts: Value,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub decisions: Vec<DsbDecision>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub objective_value: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub budget_compliant: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub zero_silent_drop: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchdogTelemetry {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub nudge_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub max_nudges: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub write_calls_in_window: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub test_calls_in_window: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_write_step_bonus: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub effective_no_progress_step_limit: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub behavior_broken: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_signals: Vec<Value>,
+    #[serde(default)]
+    pub last_behavior_signal: Option<Value>,
+}
+
+// ── v4.2.0-preview ECHO Isotropy 软白化 + GeneVault 离线进化事务仓 DTO ──────
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoIsotropyFrame {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub frame_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub model_key: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dim: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub whiten_k: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub whiten_eps: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub noise_mean: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub noise_std: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sample_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub corpus_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub current_corpus_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_active: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub rebuild_needed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub computed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub projectable: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub approved_for_deploy: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoIsotropyStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default)]
+    pub active_frame: Option<EchoIsotropyFrame>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub frame_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub frames: Vec<EchoIsotropyFrame>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoVaultSnapshot {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub version_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub activation_epoch: u64,
+    #[serde(default)]
+    pub geometry_frame_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub corpus_compat_epoch: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub index_epoch: u64,
+    #[serde(default)]
+    pub genome_sha256: Option<String>,
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoVaultAudit {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pointer_ok: bool,
+    #[serde(default)]
+    pub active_version_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub activation_epoch: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub transition_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub transition_chain_valid: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_versions: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub verified_compatible_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub min_retention_target: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub meets_min_retention: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub has_at_least_two_verified: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_readers: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoVaultPermissions {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub readonly: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub can_approve: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub can_rollback: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoVaultVersionItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub version_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub was_legitimately_promoted: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub corpus_compat_epoch: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub index_epoch: u64,
+    #[serde(default)]
+    pub geometry_frame_id: Option<String>,
+    #[serde(default)]
+    pub model_key: Option<String>,
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+    #[serde(default)]
+    pub approver: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub integrity_ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub compatible: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoVaultStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub available: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub mode: String,
+    #[serde(default)]
+    pub snapshot: Option<EchoVaultSnapshot>,
+    #[serde(default)]
+    pub audit: Option<EchoVaultAudit>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub compatible_fallbacks: Vec<EchoVaultVersionItem>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub permissions: EchoVaultPermissions,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoVaultHistoryResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub available: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_versions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_transitions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub versions: Vec<EchoVaultVersionItem>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub transitions: Vec<Value>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV4GovernanceBundle {
+    pub isotropy: Option<EchoIsotropyStatusResponse>,
+    pub vault_status: Option<EchoVaultStatusResponse>,
+    pub vault_history: Option<EchoVaultHistoryResponse>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+impl EchoV4GovernanceBundle {
+    pub fn active_epoch(&self) -> u64 {
+        self.vault_status
+            .as_ref()
+            .and_then(|st| {
+                st.snapshot
+                    .as_ref()
+                    .map(|s| s.activation_epoch)
+                    .filter(|&e| e >= 1)
+                    .or_else(|| {
+                        st.audit
+                            .as_ref()
+                            .map(|a| a.activation_epoch)
+                            .filter(|&e| e >= 1)
+                    })
+            })
+            .unwrap_or(1)
+    }
+
+    pub fn active_version_id(&self) -> Option<&str> {
+        self.vault_status.as_ref().and_then(|st| {
+            st.snapshot
+                .as_ref()
+                .map(|s| s.version_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    st.audit
+                        .as_ref()
+                        .and_then(|a| a.active_version_id.as_deref())
+                        .filter(|s| !s.is_empty())
+                })
+        })
+    }
+
+    pub fn merged_versions(&self) -> Vec<EchoVaultVersionItem> {
+        let mut list = self
+            .vault_history
+            .as_ref()
+            .map(|h| h.versions.clone())
+            .unwrap_or_default();
+        if let Some(st) = &self.vault_status {
+            for fb in &st.compatible_fallbacks {
+                if !list.iter().any(|v| v.version_id == fb.version_id) {
+                    list.push(fb.clone());
+                }
+            }
+        }
+        list
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoVaultRollbackResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub tx_id: Option<String>,
+    #[serde(default)]
+    pub activation_epoch: Option<u64>,
+    #[serde(default)]
+    pub rolled_back_from: Option<String>,
+    #[serde(default)]
+    pub revoked_version_id: Option<String>,
+    #[serde(default)]
+    pub active_version_id: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+// ── v4.2.0-preview Harness v4 工程驾驶舱 (/api/coding/*) DTO ────────────────
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingRunStep {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub step_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub owner_agent_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub depends_on: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub evidence_refs: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub updated_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingRunItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub branch: String,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_agents: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub max_agents: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub context_pct: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub checkpoint_seq: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub checkpoints_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub latest_event_seq: u64,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub locks_count: u64,
+    #[serde(default)]
+    pub persistence: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub steps: Vec<CodingRunStep>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub created_at: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingRunsResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default)]
+    pub persistence: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub runs: Vec<CodingRunItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingWorktreeItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub branch: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub base_ref: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub workspace_rel: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dirty: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub locked: bool,
+    #[serde(default)]
+    pub lock_reason: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub disk_bytes: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub created_at: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingWorktreesResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub worktrees: Vec<CodingWorktreeItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CodingReviewCounts {
+    #[serde(default, rename = "P0", alias = "p0", deserialize_with = "de_null_default")]
+    pub p0: u64,
+    #[serde(default, rename = "P1", alias = "p1", deserialize_with = "de_null_default")]
+    pub p1: u64,
+    #[serde(default, rename = "P2", alias = "p2", deserialize_with = "de_null_default")]
+    pub p2: u64,
+    #[serde(default, rename = "P3", alias = "p3", deserialize_with = "de_null_default")]
+    pub p3: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingReviewFinding {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub severity: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub file: String,
+    #[serde(default)]
+    pub line: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingReviewReceipt {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub receipt_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub snapshot_hash: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub passed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub digest: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub issued_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingReviewRunItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub trigger: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub preset: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub target_ref: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub round: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub max_rounds: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub review_until_clean: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub counts: CodingReviewCounts,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub blocking: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub findings_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub findings: Vec<CodingReviewFinding>,
+    #[serde(default)]
+    pub snapshot_hash: Option<String>,
+    #[serde(default)]
+    pub termination_reason: Option<String>,
+    #[serde(default)]
+    pub receipt: Option<CodingReviewReceipt>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub started_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+}
+
+impl CodingReviewRunItem {
+    pub fn is_passed(&self) -> bool {
+        if let Some(rec) = &self.receipt {
+            rec.passed
+        } else {
+            !self.blocking && matches!(self.status.as_str(), "clean" | "passed" | "completed")
+        }
+    }
+
+    pub fn effective_snapshot_hash(&self) -> Option<&str> {
+        self.snapshot_hash
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.receipt
+                    .as_ref()
+                    .map(|r| r.snapshot_hash.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingReviewRunsResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub runs: Vec<CodingReviewRunItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingHookItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub lifecycle: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub trusted: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub last_run_at: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingHooksResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hooks: Vec<CodingHookItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingCockpitSnapshot {
+    #[serde(default)]
+    pub persistence: Option<String>,
+    #[serde(default)]
+    pub runs: Vec<CodingRunItem>,
+    #[serde(default)]
+    pub worktrees: Vec<CodingWorktreeItem>,
+    #[serde(default)]
+    pub review_runs: Vec<CodingReviewRunItem>,
+    #[serde(default)]
+    pub hooks: Vec<CodingHookItem>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingRunActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub run: Option<CodingRunItem>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingReviewTriggerResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub idempotent: bool,
+    #[serde(default)]
+    pub run: Option<CodingReviewRunItem>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingHookTestResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hook_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub lifecycle: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dry_run: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub passed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub checked_files: Option<u64>,
+    #[serde(default)]
+    pub scanner: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -11341,6 +12502,256 @@ mod v200_model_tests {
         )
         .unwrap();
         assert!(cog_fb.ok && cog_fb.persisted_dejavu_event && cog_fb.feedback_stats.adopted == 6);
+    }
+
+    #[test]
+    fn v42_echo_and_telemetry_dtos_parse_actual_hybrid_fields() {
+        let echo: EchoSearchResponse = serde_json::from_str(r#"{"ok":true,"crag":{"verdict":"pass","confidence":0.91,"abstained":false,"locks":["keep"]},"results":[{"channels":{"fts":0.2,"graph":0.4,"dense":0.8,"session":0.1},"evidenceScore":0.75,"temporalBoost":{"recent":0.1,"durable":0.2},"signedScore":0.6,"signedDelta":-0.2,"suppressedBy":["edge-1"]}]}"#).unwrap();
+        assert_eq!(echo.crag.as_ref().unwrap().verdict.as_deref(), Some("pass"));
+        assert_eq!(echo.results[0].channels.as_ref().unwrap()["dense"].as_f64(), Some(0.8));
+        assert_eq!(echo.results[0].signed_delta, Some(-0.2));
+        assert_eq!(echo.results[0].channel_entries().len(), 4);
+        assert!(echo.results[0].temporal_boost_label().unwrap().contains("recent:0.10"));
+        assert_eq!(echo.results[0].suppressed_by_label().as_deref(), Some("被抑制: edge-1"));
+        let telemetry: SixSlotsTelemetry = serde_json::from_str(r#"{"sampled":true,"budgetTokens":100,"totalTokens":80,"watermarkRatio":0.8,"prefixCacheBoundary":{"lockedPrefixTokens":30,"lockedPrefixRatio":0.3,"boundarySlot":"history","prefixStable":true,"prefixMatchRatio":0.9,"prefixCacheMode":"locked"},"slots":{"system":10,"tools":10,"staticSkeleton":10,"history":20,"dynamicTail":20,"memory":10}}"#).unwrap();
+        assert_eq!(telemetry.slots.history, 20);
+        assert!(telemetry.prefix_cache_boundary.prefix_stable);
+        let dsb: DsbDecisionSummary = serde_json::from_str(r#"{"ok":true,"mode":"budget","usedTokens":3,"budgetTokens":10,"counts":{"full":1,"pointer":1,"omitted":0,"conflictWarning":1},"decisions":[{"id":"x","ptr":"v4log:x","state":"pointer","label":"item","tokenCost":3,"score":0.7,"isHardConstraint":true,"warningLine":"conflict"}],"budgetCompliant":true,"zeroSilentDrop":true}"#).unwrap();
+        assert_eq!(dsb.decisions[0].state_code(), Some(0));
+        assert_eq!(dsb.decisions[0].display_state(), "0 门牌指针");
+        assert_eq!(dsb.counts.conflict_warning, 1);
+        let wd: WatchdogTelemetry = serde_json::from_str(r#"{"nudgeCount":2,"maxNudges":3,"writeCallsInWindow":1,"testCallsInWindow":4,"activeWriteStepBonus":5,"effectiveNoProgressStepLimit":12,"behaviorBroken":false,"activeSignals":["tests"]}"#).unwrap();
+        assert_eq!(wd.nudge_count, 2);
+        assert_eq!(wd.effective_no_progress_step_limit, 12);
+    }
+
+    #[test]
+    fn v42_real_backend_six_slots_dsb_and_echo_hybrid_contract() {
+        // 严格对齐 src/agent/context-manager.mjs 与 test/v42-harness-watchdog-vctx.test.mjs 真实输出
+        let real_vitals_json = r#"{
+            "ok": true,
+            "sessionId": "sess-dsb-slots",
+            "budgetTokens": 12000,
+            "estimatedTokens": 12800,
+            "sixSlots": {
+                "sampled": true,
+                "budgetTokens": 12000,
+                "totalTokens": 12800,
+                "watermarkRatio": 1.0667,
+                "prefixCacheBoundary": {
+                    "lockedPrefixTokens": 3840,
+                    "lockedPrefixRatio": 0.3,
+                    "lockedBudgetRatio": 0.32,
+                    "boundarySlot": "staticSkeleton",
+                    "dynamicTailExcludedFromPrefix": true,
+                    "prefixStable": true,
+                    "prefixMatchRatio": null,
+                    "prefixCacheMode": "cache-aware-turn-fold"
+                },
+                "slots": {
+                    "system": { "tokens": 2400, "ratio": 0.1875, "budgetRatio": 0.2, "locked": true },
+                    "tools": { "tokens": 960, "ratio": 0.075, "budgetRatio": 0.08, "locked": true },
+                    "staticSkeleton": { "tokens": 480, "ratio": 0.0375, "budgetRatio": 0.04, "locked": true },
+                    "history": { "tokens": 7800, "ratio": 0.6094, "budgetRatio": 0.65, "locked": false },
+                    "dynamicTail": { "tokens": 760, "ratio": 0.0594, "budgetRatio": 0.0633, "locked": false },
+                    "memory": { "tokens": 400, "ratio": 0.0313, "budgetRatio": 0.0333, "locked": false }
+                },
+                "tokens": {
+                    "system": 2400,
+                    "tools": 960,
+                    "staticSkeleton": 480,
+                    "history": 7800,
+                    "dynamicTail": 760,
+                    "memory": 400,
+                    "total": 12800
+                }
+            },
+            "dsbDecisionSummary": {
+                "ok": true,
+                "mode": "dsb",
+                "usedTokens": 140,
+                "budgetTokens": 200,
+                "counts": { "full": 2, "pointer": 2, "omitted": 0, "conflictWarning": 1 },
+                "triStateCounts": { "+1": 2, "0": 2, "-1": 1 },
+                "decisions": [
+                    { "id": "hard-rule-1", "ptr": "v4log:s#seq=10", "state": 1, "label": "full", "tokenCost": 48, "score": 0.98, "isHardConstraint": true },
+                    { "id": "tail-note-1", "ptr": "v4log:s#seq=50", "state": 0, "label": "pointer", "tokenCost": 18, "score": 0.22 },
+                    { "id": "old-port", "ptr": "v4log:s#seq=3", "state": -1, "label": "conflict_warning", "tokenCost": 24, "score": 0.25, "warningLine": "端口 7300 已废弃" }
+                ],
+                "budgetCompliant": true,
+                "zeroSilentDrop": true
+            }
+        }"#;
+        let vitals: ContextVitalsResponse = serde_json::from_str(real_vitals_json).unwrap();
+        let six = vitals.six_slots.expect("sixSlots must parse");
+        assert_eq!(six.slots.system, 2400);
+        assert_eq!(six.slots.tools, 960);
+        assert_eq!(six.slots.static_skeleton, 480);
+        assert_eq!(six.slots.history, 7800);
+        assert_eq!(six.slots.dynamic_tail, 760);
+        assert_eq!(six.slots.memory, 400);
+        assert_eq!(six.effective_slots(), six.slots);
+        assert_eq!(six.prefix_cache_boundary.prefix_match_ratio, 0.0);
+
+        // 仅含嵌套 slots 对象（无 tokens 字段）同样正确提取
+        let nested_only: SixSlotsTelemetry = serde_json::from_str(r#"{"sampled":true,"budgetTokens":1000,"totalTokens":600,"slots":{"system":{"tokens":100,"locked":true},"tools":{"tokens":50},"staticSkeleton":{"tokens":25},"history":{"tokens":300},"dynamicTail":{"tokens":75},"memory":{"tokens":50}}}"#).unwrap();
+        assert_eq!(nested_only.slots.system, 100);
+        assert_eq!(nested_only.slots.memory, 50);
+
+        // dSB 整数三态 1 / 0 / -1 解析与展示校验
+        let dsb = vitals.dsb_decision_summary.expect("dsbDecisionSummary must parse");
+        assert_eq!(dsb.decisions.len(), 3);
+        assert_eq!(dsb.decisions[0].state_code(), Some(1));
+        assert_eq!(dsb.decisions[0].display_state(), "+1 全文");
+        assert_eq!(dsb.decisions[1].state_code(), Some(0));
+        assert_eq!(dsb.decisions[1].display_state(), "0 门牌指针");
+        assert_eq!(dsb.decisions[2].state_code(), Some(-1));
+        assert_eq!(dsb.decisions[2].display_state(), "-1 冲突警示");
+
+        // 真实 echo-hybrid-search.mjs 数组 channels + 数字 temporalBoost + 字符串 suppressedBy
+        let real_echo: EchoSearchResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "engine": "echo-hybrid-p0",
+            "crag": { "verdict": "high", "confidence": 0.88, "abstained": false },
+            "results": [{
+                "ptr": "v4log:s1#seq=12",
+                "score": 0.72,
+                "rrfScore": 0.031,
+                "vectorScore": 0.81,
+                "zScore": 4.9,
+                "channels": ["fts", "vector", "ledger"],
+                "ranks": { "fts": 1, "vector": 2 },
+                "temporalBoost": 0.15,
+                "signedScore": 0.65,
+                "signedDelta": -0.07,
+                "suppressedBy": "v4log:s1#seq=28",
+                "snippet": "AgentSoul 7310"
+            }]
+        }"#).unwrap();
+        let item = &real_echo.results[0];
+        let chs = item.channel_entries();
+        assert_eq!(chs.len(), 3);
+        assert_eq!(chs[0].0, "fts");
+        assert_eq!(chs[0].2, Some(1));
+        assert_eq!(chs[1].0, "vector");
+        assert_eq!(chs[1].1, Some(0.81));
+        assert_eq!(chs[1].2, Some(2));
+        assert_eq!(item.temporal_boost_label().as_deref(), Some("时序加成 +0.150"));
+        assert_eq!(item.suppressed_by_label().as_deref(), Some("被抑制: v4log:s1#seq=28"));
+    }
+
+    #[test]
+    fn v42_isotropy_vault_and_coding_cockpit_dtos_deserialize_real_payloads() {
+        let iso: EchoIsotropyStatusResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "state": "softwhite",
+            "frameCount": 1,
+            "activeFrame": {
+                "frameId": "iso-f1",
+                "modelKey": "bge-small-zh",
+                "source": "windows",
+                "dim": 512,
+                "whitenK": 16,
+                "whitenEps": 0.001,
+                "noiseMean": 0.14,
+                "noiseStd": 0.062,
+                "sampleCount": 1200,
+                "corpusCount": 4800,
+                "currentCorpusCount": 4950,
+                "isActive": true,
+                "rebuildNeeded": false,
+                "state": "softwhite",
+                "computed": true,
+                "projectable": true,
+                "approvedForDeploy": true
+            },
+            "frames": []
+        }"#).unwrap();
+        assert!(iso.ok && iso.state == "softwhite");
+        assert_eq!(iso.active_frame.as_ref().unwrap().dim, 512);
+
+        let vault: EchoVaultStatusResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "available": true,
+            "mode": "gene_vault",
+            "snapshot": { "versionId": "gv-003", "activationEpoch": 4, "corpusCompatEpoch": 1, "indexEpoch": 2 },
+            "audit": { "ok": true, "pointerOk": true, "activeVersionId": "gv-003", "activationEpoch": 4, "transitionChainValid": true, "totalVersions": 3, "verifiedCompatibleCount": 2 },
+            "compatibleFallbacks": [{ "versionId": "gv-002", "status": "verified", "compatible": true, "integrityOk": true }],
+            "permissions": { "readonly": false, "canApprove": true, "canRollback": true }
+        }"#).unwrap();
+        assert!(vault.available && vault.permissions.can_rollback);
+
+        let hist: EchoVaultHistoryResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "available": true,
+            "totalVersions": 2,
+            "versions": [
+                { "versionId": "gv-003", "status": "active", "compatible": true, "integrityOk": true },
+                { "versionId": "gv-002", "status": "verified", "compatible": true, "integrityOk": true }
+            ]
+        }"#).unwrap();
+        let bundle = EchoV4GovernanceBundle {
+            isotropy: Some(iso),
+            vault_status: Some(vault),
+            vault_history: Some(hist),
+            errors: Vec::new(),
+        };
+        assert_eq!(bundle.active_epoch(), 4);
+        assert_eq!(bundle.active_version_id(), Some("gv-003"));
+        assert_eq!(bundle.merged_versions().len(), 2);
+
+        // 真实 /api/coding/* SQLite WAL 响应样板
+        let runs: CodingRunsResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "count": 1,
+            "persistence": "sqlite-wal",
+            "runs": [{
+                "id": "run-abc123",
+                "title": "Wave 6 Durable Backend Verification",
+                "status": "running",
+                "branch": "v4-dev",
+                "activeAgents": 1,
+                "maxAgents": 4,
+                "checkpointSeq": 2,
+                "checkpointsCount": 2,
+                "persistence": "sqlite-wal",
+                "steps": [
+                    { "stepId": "plan", "title": "架构拆解", "ownerAgentId": "lead", "status": "done", "updatedSeq": 1 },
+                    { "stepId": "build", "title": "SQLite 装配", "ownerAgentId": "worker-1", "dependsOn": ["plan"], "status": "running", "updatedSeq": 2 }
+                ]
+            }]
+        }"#).unwrap();
+        assert_eq!(runs.persistence.as_deref(), Some("sqlite-wal"));
+        assert_eq!(runs.runs[0].steps.len(), 2);
+
+        let rev: CodingReviewRunsResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "count": 1,
+            "runs": [{
+                "id": "rev-1",
+                "status": "changes_requested",
+                "counts": { "P0": 1, "P1": 0, "P2": 0, "P3": 0 },
+                "blocking": true,
+                "snapshotHash": "abcdef1234567890abcdef",
+                "receipt": { "receiptId": "rc-1", "snapshotHash": "abcdef1234567890abcdef", "passed": false, "digest": "d1" },
+                "findings": [{ "id": "F1", "severity": "P0", "file": "src/app.mjs", "line": 42, "title": "安全检查", "status": "open" }]
+            }]
+        }"#).unwrap();
+        assert!(!rev.runs[0].is_passed());
+        assert_eq!(rev.runs[0].counts.p0, 1);
+
+        let hook_res: CodingHookTestResponse = serde_json::from_str(r#"{
+            "ok": true,
+            "hookId": "privacy-preflight",
+            "lifecycle": "pre-commit",
+            "dryRun": true,
+            "passed": true,
+            "durationMs": 37,
+            "checkedFiles": 5,
+            "scanner": "privacy-guard",
+            "message": "隐私预检通过"
+        }"#).unwrap();
+        assert!(hook_res.ok && hook_res.passed && hook_res.duration_ms == 37 && hook_res.checked_files == Some(5));
     }
 
     #[test]

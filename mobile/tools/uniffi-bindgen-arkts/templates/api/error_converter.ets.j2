@@ -1,0 +1,23 @@
+export function __arktsWrite{{ type_name }}(writer: ByteWriter, value: {{ type_name }}): void {
+  switch (value.variant) {
+{% for variant in write_cases %}    case '{{ variant.tag }}': {
+      writer.writeI32({{ variant.discriminant }});
+{% if variant.writes.len() > 0 %}
+      const payload = value.payload as {{ variant.payload_class }};
+{% for write in variant.writes %}      {{ write }}
+{% endfor %}{% endif %}      break;
+    }
+{% endfor %}    default:
+      throw new Error(`Unknown {{ type_name }} variant: ${value.variant}`);
+  }
+}
+
+export function __arktsRead{{ type_name }}(reader: ByteReader): {{ type_name }} {
+  const variant = reader.readI32();
+  switch (variant) {
+{% for variant in read_cases %}    case {{ variant.discriminant }}:
+      return {{ type_name }}.{{ variant.factory }}({{ variant.fields }});
+{% endfor %}    default:
+      throw new Error(`Unknown {{ type_name }} variant index: ${variant}`);
+  }
+}

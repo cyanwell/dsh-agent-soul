@@ -1,0 +1,12 @@
+{
+  "name": "entry",
+  "version": "0.2.0",
+  "description": "AgentSoul 主模块：界面只依赖 ets/engine/EngineApi.ets",
+  "main": "",
+  "author": "",
+  "license": "",
+  // @agentsoul/soulcore：UniFFI 生成的 ArkTS 绑定 HAR，由 cargo xtask ohos 生成到 mobile/harmony/SoulCore（不提交）
+  "dependencies": {
+    "@agentsoul/soulcore": "file:../../SoulCore"
+  }
+}
