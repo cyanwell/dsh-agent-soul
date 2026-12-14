@@ -162,6 +162,7 @@ import {
   CheckItemInfo,
   CompactResult,
   ContextLevelKind,
+  ContextSlotsInfo,
   ContextVitalsInfo,
   DiagFindingInfo,
   DiagType,
@@ -2126,6 +2127,28 @@ export class LiveEngine implements EngineApi {
   }
 
   // —— 换气 ——
+
+  async contextStats(sessionId: string): Promise<ContextSlotsInfo | null> {
+    try {
+      const s = this.engine.contextStats(sessionId);
+      const r: ContextSlotsInfo = {
+        persona: optNum(s.personaTokens),
+        manual: optNum(s.manualTokens),
+        index: optNum(s.indexTokens),
+        tools: optNum(s.toolsTokens),
+        body: optNum(s.bodyTokens),
+        tail: optNum(s.tailTokens),
+        cacheHitRatio: s.cacheHitRatio,
+        cacheReadTokens: optNum(s.cacheReadTokens),
+        cacheWriteTokens: optNum(s.cacheWriteTokens),
+        breakReason: s.breakReason
+      };
+      return r;
+    } catch (e) {
+      // 绑定里 contextStats 不抛；只有引擎关着（重启中）会出错，那就当没有
+      return null;
+    }
+  }
 
   async contextVitals(sessionId: string): Promise<ContextVitalsInfo> {
     return this.wrap<ContextVitalsInfo>(() => vitalsInfo(this.engine.contextVitals(sessionId)));

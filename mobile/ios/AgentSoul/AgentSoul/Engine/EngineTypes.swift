@@ -243,6 +243,26 @@ enum ContextUsageLevel: Equatable {
 }
 
 /// 会话的上下文水位（对应 ContextVitals）。刷新时机见 §1.10：回合结束后、选模型后、改覆写后、切会话时，不要轮询。
+/// 上一轮请求的上下文统计（FFI 17 ContextStats 里界面要用的部分）：六槽 token、缓存、前缀缓存断开的原因。
+/// 三段式肺活量（U-01）和六槽透视（U-23）用；拿不到的项是 nil。
+struct ContextSlots: Equatable {
+    var persona: UInt64?
+    var manual: UInt64?
+    var index: UInt64?
+    var tools: UInt64?
+    var body: UInt64?
+    var tail: UInt64?
+    var cacheHitRatio: Double?
+    var cacheReadTokens: UInt64?
+    var cacheWriteTokens: UInt64?
+    /// model-switch / tools-changed / compact / … ；nil 表示没断开。
+    var breakReason: String?
+
+    /// 固定前缀：人格 + 手册 + 索引 + 工具（能吃到前缀缓存的部分）。
+    var prefixTokens: UInt64 { (persona ?? 0) + (manual ?? 0) + (index ?? 0) + (tools ?? 0) }
+    /// 六槽里至少有一项有数。
+    var hasSlots: Bool { prefixTokens + (body ?? 0) + (tail ?? 0) > 0 }
+}
 struct ContextUsage: Equatable {
     var sessionId: String
     var provider: String

@@ -19,6 +19,8 @@ import {
   AskPrompt,
   AskReply,
   AskReplyKind,
+  ContextSlotsInfo,
+  EMPTY_SLOTS,
   ContextVitalsInfo,
   EndKind,
   EngineApi,
@@ -217,6 +219,8 @@ export struct ChatView {
   // —— 肺活量和换气（G07） ——
   @State vitals: ContextVitalsInfo = EMPTY_VITALS;
   @State vitalsOn: boolean = false;
+  /** 上一轮的上下文统计（三段式肺活量、六槽）。 */
+  @State lungStats: ContextSlotsInfo = EMPTY_SLOTS;
   @State compacting: boolean = false;
   // —— 贴图（G06）：图的字节和缩略图放在 picStore（不进 @State），界面只绑 key 列表 ——
   @State visionOff: boolean = false;
@@ -417,6 +421,11 @@ export struct ChatView {
           if (sid === this.currentId) {
             this.vitals = v;
             this.vitalsOn = true;
+          }
+          // 体征刷新的同时重读上一轮的上下文统计（三段式肺活量、六槽，U-01 / U-23）；拿不到就是一整段
+          const s = await this.engine.contextStats(sid);
+          if (sid === this.currentId) {
+            this.lungStats = s ?? EMPTY_SLOTS;
           }
         } catch (e) {
           if (sid === this.currentId) {
@@ -2001,6 +2010,7 @@ export struct ChatView {
         if (this.vitalsOn && this.vitals.windowTokens > 0) {
           LungBar({
             vitals: this.vitals,
+            stats: this.lungStats,
             compacting: this.compacting,
             busy: this.liveOn,
             onCompact: (useModel: boolean) => {

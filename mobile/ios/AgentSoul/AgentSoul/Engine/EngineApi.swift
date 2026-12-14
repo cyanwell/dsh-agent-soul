@@ -324,6 +324,8 @@ protocol EngineApi: AnyObject {
 
     /// 会话的上下文水位，按当前选中的模型算。
     func contextVitals(sessionId: String) async throws -> ContextUsage
+    /// 上一轮请求的上下文统计（六槽、缓存）；拿不到时 nil，不抛。
+    func contextStats(sessionId: String) async -> ContextSlots?
     /// 手动换气。useModel = false 是纯规则版（毫秒级、不联网），true 是两段式（用当前模型，最多 25 秒）。
     func compactSession(sessionId: String, useModel: Bool) async throws -> CompactResult
     /// 换气设置（FFI 17 起含步数上限、停滞检测、主动想起），整包读。
@@ -458,6 +460,9 @@ protocol EngineApi: AnyObject {
 }
 
 extension EngineApi {
+    /// 假引擎等不提供上下文统计的实现：一律没有。
+    func contextStats(sessionId: String) async -> ContextSlots? { nil }
+
     /// 不带思考挡位地选模型（不发思考参数）。
     func selectModel(provider: String, model: String) async throws -> Readiness {
         try await selectModel(provider: provider, model: model, reasoningEffort: nil)

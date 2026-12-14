@@ -3,7 +3,7 @@
 // 点条子展开明细（估算 / 窗口、来源、帧数、水位线、每步预算）。
 // 「换气」：点一下是纯规则版（不联网、毫秒级）；长按是「用模型提炼检查点」（要联网，最长约 25 秒）。到了预警水位（canCompact）按钮高亮。
 // 刷新时机由对话页按契约管（回合结束后、Usage 更新时、切会话、选模型后），这里只画。
-import { ContextVitalsInfo } from '../../engine/EngineApi';
+import { ContextSlotsInfo, ContextVitalsInfo, EMPTY_SLOTS, slotsPrefix, slotsTotal } from '../../engine/EngineApi';
 import {
   EMPTY_VITALS,
   clampRatio,
@@ -24,6 +24,8 @@ export struct LungBar {
   @Prop compacting: boolean = false;
   /** 有回合在跑：这时换气会报 TURN_ACTIVE，按钮置灰。 */
   @Prop busy: boolean = false;
+  /** 上一轮的上下文统计：有六槽数据时填充分三段（固定前缀 / 正文 / 包尾），并显示缓存命中（U-01、U-23）。 */
+  @Prop stats: ContextSlotsInfo = EMPTY_SLOTS;
   @State open: boolean = false;
   onCompact: (useModel: boolean) => void = (useModel: boolean) => {};
 
@@ -37,6 +39,25 @@ export struct LungBar {
 
   canPress(): boolean {
     return !this.compacting && !this.busy;
+  }
+
+  /** 三段各占填充的百分比。 */
+  segPct(n: number): string {
+    const total = slotsTotal(this.stats);
+    return total > 0 ? `${(n / total) * 100}%` : '0%';
+  }
+
+  /** 六槽一行：人格 / 手册 / 索引 / 工具 / 正文 / 包尾，外加缓存读写（U-23）。 */
+  slotsLine(): string {
+    const s = this.stats;
+    let line = `六槽：人格 ${tok(s.persona)} · 手册 ${tok(s.manual)} · 索引 ${tok(s.index)} · 工具 ${tok(s.tools)} · 正文 ${tok(s.body)} · 包尾 ${tok(s.tail)}`;
+    if (s.cacheReadTokens !== undefined) {
+      line += ` · 缓存读 ${tok(s.cacheReadTokens)}`;
+    }
+    if (s.cacheWriteTokens !== undefined) {
+      line += ` · 缓存写 ${tok(s.cacheWriteTokens)}`;
+    }
+    return line;
   }
 
   /** 到了预警水位、能点：按钮用档位色填满。 */
@@ -56,12 +77,27 @@ export struct LungBar {
             .backgroundColor(this.p.surface2)
           // 填充（> 0.2% 时至少 3vp）
           if (clampRatio(this.vitals.usageRatio) > 0.002) {
-            Column()
+            if (slotsTotal(this.stats) > 0) {
+              // 三段：固定前缀（人格、手册、索引、工具）/ 正文 / 包尾，按 token 比例分
+              Row() {
+                Column().width(this.segPct(slotsPrefix(this.stats))).height(4).backgroundColor(this.p.accentSecondary)
+                Column().width(this.segPct(this.stats.body ?? 0)).height(4).backgroundColor(this.color())
+                Column().width(this.segPct(this.stats.tail ?? 0)).height(4).backgroundColor(this.p.accentPrimary)
+              }
               .width(`${clampRatio(this.vitals.usageRatio) * 100}%`)
               .constraintSize({ minWidth: 3 })
               .height(4)
               .borderRadius(2)
-              .backgroundColor(this.color())
+              .clip(true)
+              .id('lung_segments')
+            } else {
+              Column()
+                .width(`${clampRatio(this.vitals.usageRatio) * 100}%`)
+                .constraintSize({ minWidth: 3 })
+                .height(4)
+                .borderRadius(2)
+                .backgroundColor(this.color())
+            }
           }
           // 刻度：预警水位（到这里 canCompact 为真）
           Column()
@@ -78,6 +114,14 @@ export struct LungBar {
           .fontFamily('monospace')
           .fontColor(this.color())
           .id('lung_pct')
+
+        if (this.stats.cacheHitRatio !== undefined) {
+          Text(`缓存 ${percentOf(this.stats.cacheHitRatio)}%`)
+            .fontSize(11)
+            .fontFamily('monospace')
+            .fontColor(this.p.ok)
+            .id('lung_cache')
+        }
 
         Text(this.compacting ? '换气中…' : '换气')
           .fontSize(12)
@@ -127,6 +171,16 @@ export struct LungBar {
           Text(watermarkLine(this.vitals))
             .fontSize(11)
             .fontColor(this.p.textMuted)
+          if (slotsTotal(this.stats) > 0) {
+            Text(this.slotsLine())
+              .fontSize(11)
+              .fontColor(this.p.textMuted)
+              .id('lung_parts')
+            Text(this.stats.breakReason !== undefined ? `前缀缓存这一轮断开了：${breakLabel(this.stats.breakReason)}` : '前缀缓存没有断开')
+              .fontSize(11)
+              .fontColor(this.stats.breakReason !== undefined ? this.p.warn : this.p.textMuted)
+              .id('six_slots_break')
+          }
           Text('点「换气」按规则整理（不联网）；长按「换气」用模型提炼检查点（要联网，最长约 25 秒）。')
             .fontSize(11)
             .fontColor(this.p.textMuted)
@@ -172,5 +226,45 @@ export struct LungBar {
     .width('100%')
     .padding({ left: 14, right: 14 })
     .id('lung_bar')
+  }
+}
+
+/** 1234567 → 1.23M；45678 → 45.7K；没有数写「-」（同安卓 compactTokens）。 */
+function tok(n: number | undefined): string {
+  if (n === undefined) {
+    return '-';
+  }
+  if (n >= 1000000) {
+    return `${(n / 1000000).toFixed(2)}M`;
+  }
+  if (n >= 1000) {
+    return `${(n / 1000).toFixed(1)}K`;
+  }
+  return `${n}`;
+}
+
+/** 前缀缓存断开的原因（UI-CONTRACT §1.17 C），同安卓 cacheBreakLabel；认不出的原样显示。 */
+function breakLabel(code: string): string {
+  switch (code) {
+    case 'model-switch':
+      return '换了模型';
+    case 'tools-changed':
+      return '工具列表变了';
+    case 'compact':
+      return '刚换过气';
+    case 'persona-changed':
+      return '人格变了';
+    case 'manual-changed':
+      return '手册变了';
+    case 'index-changed':
+      return '索引变了';
+    case 'window-slide':
+      return '窗口往前滑了';
+    case 'trimmed':
+      return '裁掉了旧材料';
+    case 'turn-fold':
+      return '旧回合折叠了';
+    default:
+      return code;
   }
 }

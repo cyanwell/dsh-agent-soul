@@ -1347,6 +1347,19 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         }
     }
 
+    func contextStats(sessionId: String) async -> ContextSlots? {
+        // 绑定里 contextStats 同步、不抛；io 只在引擎已关闭（重启中）时抛，那就当没有
+        try? await io { [engine] () throws -> ContextSlots in
+            let s = engine.contextStats(sessionId: sessionId)
+            return ContextSlots(
+                persona: s.personaTokens, manual: s.manualTokens, index: s.indexTokens, tools: s.toolsTokens,
+                body: s.bodyTokens, tail: s.tailTokens,
+                cacheHitRatio: s.cacheHitRatio,
+                cacheReadTokens: s.cacheReadTokens, cacheWriteTokens: s.cacheWriteTokens,
+                breakReason: s.breakReason
+            )
+        }
+    }
     func compactSession(sessionId: String, useModel: Bool) async throws -> CompactResult {
         let r = try await call { try await engine.compactSession(sessionId: sessionId, useModel: useModel) }
         return LiveEngine.compactResult(r)

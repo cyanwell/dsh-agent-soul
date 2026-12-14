@@ -26,6 +26,7 @@ import {
   CheckItemInfo,
   CompactResult,
   ContextLevelKind,
+  ContextSlotsInfo,
   ContextVitalsInfo,
   DiagFindingInfo,
   DiagType,
@@ -1587,6 +1588,11 @@ export class FakeEngine implements EngineApi {
       }
     }
     return start;
+  }
+
+  async contextStats(sessionId: string): Promise<ContextSlotsInfo | null> {
+    // 假引擎不算六槽：肺活量照旧一整段
+    return null;
   }
 
   async contextVitals(sessionId: string): Promise<ContextVitalsInfo> {

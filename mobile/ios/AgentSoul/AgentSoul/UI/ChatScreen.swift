@@ -27,6 +27,8 @@ struct ChatContent: View {
     @State private var echoTarget: ChatEchoTarget? = nil
     /// 已经处理过的跨页面跳转（ChatSessionJump）序号。
     @State private var jumpSerial = 0
+    /// 上一轮的上下文统计（三段式肺活量、六槽，U-01 / U-23）。
+    @State private var lungStats: ContextSlots? = nil
 
     init(engine: EngineApi) {
         _model = StateObject(wrappedValue: ChatModel(engine: engine))
@@ -248,8 +250,13 @@ struct ChatContent: View {
             )
         }
         if let v = model.vitals, v.windowTokens > 0 {
-            ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil) { useModel in
+            ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil, onCompact: { useModel in
                 model.compact(useModel: useModel)
+            }, stats: lungStats)
+            // 体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计（三段式肺活量）
+            .task(id: "\(model.currentId ?? "")#\(v.estimatedTokens)") {
+                lungStats = nil
+                if let sid = model.currentId { lungStats = await app.engine.contextStats(sessionId: sid) }
             }
         }
     }

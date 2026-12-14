@@ -198,6 +198,37 @@ export enum ContextLevelKind {
   Emergency = 4
 }
 
+/**
+ * 上一轮请求的上下文统计（FFI 17 ContextStats 里界面要用的部分）：六槽 token、缓存、前缀缓存断开的原因。
+ * 三段式肺活量（U-01）和六槽透视（U-23）用；拿不到的项是 undefined。
+ */
+export interface ContextSlotsInfo {
+  persona?: number;
+  manual?: number;
+  index?: number;
+  tools?: number;
+  body?: number;
+  tail?: number;
+  cacheHitRatio?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** model-switch / tools-changed / compact / …；undefined 表示没断开。 */
+  breakReason?: string;
+}
+
+/** 还没有统计时的占位（六槽都没有数）。 */
+export const EMPTY_SLOTS: ContextSlotsInfo = {};
+
+/** 固定前缀：人格 + 手册 + 索引 + 工具（能吃到前缀缓存的部分）。 */
+export function slotsPrefix(s: ContextSlotsInfo): number {
+  return (s.persona ?? 0) + (s.manual ?? 0) + (s.index ?? 0) + (s.tools ?? 0);
+}
+
+/** 六槽里至少有一项有数。 */
+export function slotsTotal(s: ContextSlotsInfo): number {
+  return slotsPrefix(s) + (s.body ?? 0) + (s.tail ?? 0);
+}
+
 /** 会话的上下文水位（对应 ContextVitals）。按当前选中的模型算。 */
 export interface ContextVitalsInfo {
   sessionId: string;
@@ -1766,6 +1797,8 @@ export interface EngineApi {
 
   /** 会话的上下文水位。刷新时机：回合结束后、选模型后、切换会话时、回合中收到 Usage 更新时；不要轮询。 */
   contextVitals(sessionId: string): Promise<ContextVitalsInfo>;
+  /** 上一轮请求的上下文统计（六槽、缓存）；拿不到时是 null，不抛。 */
+  contextStats(sessionId: string): Promise<ContextSlotsInfo | null>;
   /** 手动换气。useModel = false 是纯规则版（毫秒级）；true 用当前模型填写（最长约 25 秒，失败退回规则版）。 */
   compactSession(sessionId: string, useModel: boolean): Promise<CompactResult>;
   /** 当前换气设置（FFI 11 起；FFI 17 多了步数、停滞检测、主动想起等字段）。 */
