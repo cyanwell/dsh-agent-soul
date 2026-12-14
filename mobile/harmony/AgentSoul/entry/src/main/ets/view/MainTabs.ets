@@ -1,4 +1,6 @@
-// 首启做完以后的主界面：底栏四页（对话 / 记忆 / 事件 / 设置；同安卓底栏，灵境以后再搬）。
+// 首启做完以后的主界面：底栏五页（对话 / 灵境 / 记忆 / 事件 / 设置；同安卓底栏）。
+// 灵境页（stage/view/StagePage.ets）页签 id 是 tab_stage；其余页签沿用原来的 id（tab_0 对话、tab_1 记忆、tab_2 事件、tab_3 设置），
+// 加了灵境以后下标变了，id 不跟着变。
 // 顶部常驻：只读告警横幅（G02）、没接上真引擎时的「演示模式」、密钥柜重建过的提示。
 // 「事件」页是收件箱（G10），底栏上带未读角标（绑 EngineBus 的 BUS_INBOX_UNREAD_KEY = 'busInboxUnread'）。
 // 重启引擎的等待层、失败阻挡层和换根说明在 pages/Index.ets（盖在首启向导和这里上面）。
@@ -15,11 +17,13 @@ import { SettingsView } from './SettingsView';
 import { ReadOnlyBanner } from './Widgets';
 import { RemoteChatView } from './remote/RemoteChatView';
 import { REMOTE_CONNECT_FROM_CHAT_ROUTE } from './remote/RemoteConnectPage';
+import { StagePage } from '../stage/view/StagePage';
 
 const TAB_CHAT: number = 0;
-const TAB_MEMORY: number = 1;
-const TAB_EVENTS: number = 2;
-const TAB_SETTINGS: number = 3;
+const TAB_STAGE: number = 1;
+const TAB_MEMORY: number = 2;
+const TAB_EVENTS: number = 3;
+const TAB_SETTINGS: number = 4;
 
 @Component
 export struct MainTabs {
@@ -72,9 +76,9 @@ export struct MainTabs {
     }
   }
 
-  /** 底栏一项。未读角标直接读 this.unread（@Builder 参数按值传，会变的东西不走参数）。 */
+  /** 底栏一项。未读角标直接读 this.unread（@Builder 参数按值传，会变的东西不走参数）。tabId 是组件 id。 */
   @Builder
-  tabItem(index: number, label: string) {
+  tabItem(index: number, label: string, tabId: string) {
     Column() {
       if (index === TAB_EVENTS) {
         Badge({
@@ -101,7 +105,7 @@ export struct MainTabs {
     .width('100%')
     .height('100%')
     .justifyContent(FlexAlign.Center)
-    .id(`tab_${index}`)
+    .id(tabId)
   }
 
   build() {
@@ -162,7 +166,13 @@ export struct MainTabs {
             })
           }
         }
-        .tabBar(this.tabItem(TAB_CHAT, '对话'))
+        .tabBar(this.tabItem(TAB_CHAT, '对话', 'tab_0'))
+
+        TabContent() {
+          // 灵境（照安卓 AppRoot 的底栏顺序：对话之后）
+          StagePage()
+        }
+        .tabBar(this.tabItem(TAB_STAGE, '灵境', 'tab_stage'))
 
         TabContent() {
           // 门牌抽屉里「到对话里看」：先切到对话页，再让对话页打开那个会话、滚到那一帧
@@ -173,7 +183,7 @@ export struct MainTabs {
             }
           })
         }
-        .tabBar(this.tabItem(TAB_MEMORY, '记忆'))
+        .tabBar(this.tabItem(TAB_MEMORY, '记忆', 'tab_1'))
 
         TabContent() {
           Column() {
@@ -185,12 +195,12 @@ export struct MainTabs {
           .width('100%')
           .height('100%')
         }
-        .tabBar(this.tabItem(TAB_EVENTS, '事件'))
+        .tabBar(this.tabItem(TAB_EVENTS, '事件', 'tab_2'))
 
         TabContent() {
           SettingsView({ stack: this.settingsStack })
         }
-        .tabBar(this.tabItem(TAB_SETTINGS, '设置'))
+        .tabBar(this.tabItem(TAB_SETTINGS, '设置', 'tab_3'))
       }
       .layoutWeight(1)
       .barBackgroundColor(this.p.surface1)

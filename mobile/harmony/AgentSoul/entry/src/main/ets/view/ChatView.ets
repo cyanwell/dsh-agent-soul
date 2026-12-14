@@ -104,6 +104,9 @@ import { BODY_MIN_CHARS, SessionBodySearch } from './chat/SessionSearch';
 import { StepCapChip, StepLimitBanner } from './chat/TurnControls';
 import { EchoOpenSheet } from './echo/EchoOpenSheet';
 import { SoulModeSwitch } from './remote/SoulModeSwitch';
+import { CompanionStage } from '../stage/companion/CompanionStage';
+import { stageTurnInputOf } from '../stage/feed/StageFeed';
+import { StageMood } from '../stage/logic/StageMood';
 
 @Extend(Button)
 function primaryButton(p: Palette) {
@@ -288,6 +291,9 @@ export struct ChatView {
   private pendingOpen: ChatOpenRequest | null = null;
   private offStarted: () => void = () => {};
   private offEnded: () => void = () => {};
+  /** 灵境情绪喂入（stage/feed/StageFeed.ets）：这一次跟随用的回合键（空串 = 还没定），审批弹窗挂着的 id。 */
+  private stageTurnKey: string = '';
+  private stageApprovalId: string | null = null;
 
   get p(): Palette {
     return paletteFor(this.isDark, this.themeId);
@@ -843,6 +849,8 @@ export struct ChatView {
     this.livePhase = phaseOf(PhaseKind.Queued, 0, '');
     this.askOn = false;
     this.liveOn = true;
+    this.stageTurnKey = '';
+    this.stageApprovalId = null;
     this.refreshRecalls();
     // 回合进行中切到后台：申请短时任务把这一轮跑完
     beginTurnBackground();
@@ -891,6 +899,7 @@ export struct ChatView {
       this.askText = '';
       this.askOn = true;
     } else if (u.kind === UpdateKind.Approval && u.approval !== undefined) {
+      this.stageApprovalId = (u.approval as ApprovalPrompt).id;
       this.showApproval(u.approval as ApprovalPrompt);
     } else if (u.kind === UpdateKind.Usage) {
       // 用量变了：借这个时机重取一次水位（契约 §1.10「刷新时机」）
@@ -899,6 +908,8 @@ export struct ChatView {
       this.onRecall(u.recall as MemoryRecallInfo, token);
     } else if (u.kind === UpdateKind.Finished) {
       const end = u.end;
+      // 灵境：回合结束（Finished 没带结果按没做完算，不庆祝）
+      this.feedStage(end !== undefined ? end : endOf(EndKind.Interrupted, ''));
       if (end !== undefined && end.kind === EndKind.StepLimit) {
         // 步数到顶（A33）：不当错误报，对话末尾给「继续执行」横幅
         this.error = '';
@@ -908,6 +919,23 @@ export struct ChatView {
       }
       this.finishLive(token);
     }
+    // 灵境情绪喂入：回合快照变了就喂一次（结束那一下在 Finished 里喂过）
+    if (u.kind === UpdateKind.Phase || u.kind === UpdateKind.Text || u.kind === UpdateKind.Reasoning ||
+      u.kind === UpdateKind.Tool || u.kind === UpdateKind.Ask || u.kind === UpdateKind.Approval) {
+      this.feedStage(null);
+    }
+  }
+
+  /**
+   * 把正在跟的回合喂给灵境情绪导演（照安卓 ChatViewModel.follow 里的 StageMood.feed(st)）。end 为 null 表示还没结束。
+   * 回合键：接回 / 续跑时开头就知道真回合 id 就用它；新开的回合拿到控制之前还不知道，用跟随号拼一个，同一次跟随里不换。
+   */
+  feedStage(end: TurnEnd | null): void {
+    if (this.stageTurnKey.length === 0) {
+      this.stageTurnKey = this.followTurnId.length > 0 ? this.followTurnId : `chat-follow-${this.followToken}`;
+    }
+    StageMood.feed(stageTurnInputOf(this.stageTurnKey, this.liveReasoning, this.liveText, this.liveTools,
+      this.askOn ? this.ask.id : null, this.stageApprovalId, end));
   }
 
   // —— 主动想起（FFI 17，契约 §1.17 C） ——
@@ -1185,6 +1213,8 @@ export struct ChatView {
     this.control = null;
     this.liveOn = false;
     this.askOn = false;
+    // 灵境：不再跟这个回合（已经喂过结束的就什么都不做；没开起来的按中止安静收尾）
+    StageMood.feed(null);
     // 没有该保活的回合了才归还短时任务（别的会话的回合可能还在跑）
     settleTurnBackground();
     await this.afterTurn();
@@ -1209,6 +1239,8 @@ export struct ChatView {
     this.control = null;
     this.liveOn = false;
     this.askOn = false;
+    // 灵境：放掉回合（同安卓 ChatViewModel.detach 里的 StageMood.feed(null)）
+    StageMood.feed(null);
     if (c !== null) {
       c.detach();
     }
@@ -1312,6 +1344,7 @@ export struct ChatView {
     if (this.liveOn) {
       if (e.turnId.length > 0 && e.turnId === this.followTurnId) {
         // 回合流没送来 Finished（比如在别处又接回了一次）：按结束处理
+        this.feedStage(endOf(e.outcome, e.detail));
         if (e.outcome === EndKind.StepLimit) {
           this.error = '';
           this.showStepLimit(e.sessionId, e.steps);
@@ -1431,6 +1464,10 @@ export struct ChatView {
 
   answer(r: AskReply): void {
     this.askOn = false;
+    if (this.liveOn) {
+      // 灵境：待回答解除
+      this.feedStage(null);
+    }
     if (this.control === null) {
       return;
     }
@@ -1442,6 +1479,13 @@ export struct ChatView {
   }
 
   approve(id: string, allow: boolean): void {
+    if (this.stageApprovalId === id) {
+      // 灵境：待批准解除
+      this.stageApprovalId = null;
+      if (this.liveOn) {
+        this.feedStage(null);
+      }
+    }
     if (this.control === null) {
       return;
     }
@@ -2066,6 +2110,9 @@ export struct ChatView {
         if (this.pendingOn && !this.liveOn) {
           this.resumeBanner()
         }
+
+        // 伴随灵境（D17，stage/companion/CompanionStage.ets）：横幅之下、消息列表之上的一条，能展开 / 全屏，外观里能关
+        CompanionStage()
 
         List({ scroller: this.scroller, space: 10 }) {
           if (this.showEarlier()) {

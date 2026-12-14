@@ -16,6 +16,7 @@ import { SpendCapsule } from './usage/SpendCapsule';
 import { PRICING_ROUTE, USAGE_ROUTE } from './usage/UsageFormat';
 import { UsagePage } from './usage/UsagePage';
 import { REMOTE_CONNECT_FROM_CHAT_ROUTE, REMOTE_CONNECT_ROUTE, RemoteConnectPage } from './remote/RemoteConnectPage';
+import { CompanionSettingCard } from '../stage/companion/CompanionStage';
 
 /** 体检页的路由名。 */
 const DOCTOR_ROUTE: string = 'doctor';
@@ -320,6 +321,8 @@ export struct SettingsView {
           this.entry('灵魂方舟', '导出、校验、还原书房、账本、会话；扫到密钥整个拦下', 'open_ark', 'ark')
           this.sectionTitle('外观')
           this.entry('主题', this.themeId.length === 0 ? `跟随系统明暗（深色「${ABYSSAL.shortName}」、浅色「${CELADON.shortName}」）` : this.p.name, 'open_appearance', THEME_ROUTE)
+          // 对话页显示伴随灵境（D17）：开关组件在 stage/companion/CompanionStage.ets
+          CompanionSettingCard()
           this.sectionTitle('关于')
           this.entry('体检', '快检 / 深检、六层健康、会话回看（绕圈、空转、重复、重影）', 'open_doctor', DOCTOR_ROUTE)
           this.entry('关于与诊断', '版本、引擎身份', 'open_about', 'about')
