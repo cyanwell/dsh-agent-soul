@@ -347,6 +347,7 @@ fn run_search(inner: &Inner, plan: &Plan) -> Result<EchoResult, SoulError> {
         until_ms: plan.until_ms,
         limit: plan.limit,
         fresh: plan.fresh,
+        now_ms: None,
     };
     let hits = ngram::search_opts(&inner.paths, &plan.query, &opts)?;
     let meta = ngram::load_meta(&inner.paths);

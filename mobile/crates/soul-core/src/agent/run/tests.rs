@@ -542,9 +542,15 @@ async fn watermark_triggers_compaction_before_request() {
     assert!(!cps.is_empty(), "到水位后应当压缩过");
     assert_eq!(cps[0].str_field("reason"), Some("watermark"));
     assert!(frames(&h).iter().any(|f| f.kind == "event" && f.sub_kind() == Some("huanqi-native-compact")));
-    // 压缩之后的请求里带着检查点（summary 渲染成 system 消息）
+    // 压缩之后的请求里带着检查点：user 消息开头的 [CHECKPOINT_CONTEXT] 块（电脑端 v3.3.0），不再是中间的 system
     let last = h.llm.requests().last().cloned().unwrap();
-    assert!(last.messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap_or("").contains("会话检查点")), "{:?}", last.messages);
+    let text_of = |m: &serde_json::Value| m["content"].as_str().map(str::to_string).unwrap_or_else(|| m["content"][0]["text"].as_str().unwrap_or("").to_string());
+    assert!(
+        last.messages.iter().any(|m| m["role"] == "user" && text_of(m).starts_with(crate::agent::context::CHECKPOINT_CONTEXT_TAG) && text_of(m).contains("会话检查点")),
+        "{:?}",
+        last.messages
+    );
+    assert_eq!(last.messages.iter().filter(|m| m["role"] == "system").count(), 1, "只有开头那一条 system");
     assert!(!h.llm.fill_requests().is_empty(), "先尝试了模型填写（失败后退回规则版）");
 }
 
