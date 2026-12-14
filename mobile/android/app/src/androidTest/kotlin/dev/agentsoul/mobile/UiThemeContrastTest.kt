@@ -14,23 +14,23 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 11 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
+ * 12 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
  * 再加上手机端映射给 Material3 的 on* 色必须够用。纯计算，不碰引擎。
  */
 @RunWith(AndroidJUnit4::class)
 class UiThemeContrastTest {
 
     @Test
-    fun elevenThemesInDesktopOrder() {
-        // 顺序同电脑端 ThemeId::ALL（theme.rs:378-390 @5dad624）：2.5 的 8 套 + 2.6 新增 3 套
+    fun twelveThemesInDesktopOrder() {
+        // 顺序同电脑端 ThemeId::ALL（theme.rs:406-419 @v4.2.4-preview.1）：2.5 的 8 套 + 2.6 新增 3 套 + v4.2.3 的 Tide R2
         assertEquals(
             listOf(
                 "abyssal-biolume", "obsidian-prism", "spatial-astral-study", "neo-celadon-editorial", "sunlit-conservatory", "astrolabe-lattice", "golden-dusk-study", "gemini-starcat",
-                "p3r-reload", "horizon-porcelain", "horizon-void",
+                "p3r-reload", "horizon-porcelain", "horizon-void", "tide-letter-r2",
             ),
             SoulThemeId.entries.map { it.slug },
         )
-        assertEquals(listOf(SoulThemeId.Celadon, SoulThemeId.Sunlit, SoulThemeId.HorizonPorcelain), SoulPalettes.all.filter { it.isLight }.map { it.id })
+        assertEquals(listOf(SoulThemeId.Celadon, SoulThemeId.Sunlit, SoulThemeId.HorizonPorcelain, SoulThemeId.TideLetterR2), SoulPalettes.all.filter { it.isLight }.map { it.id })
     }
 
     @Test
