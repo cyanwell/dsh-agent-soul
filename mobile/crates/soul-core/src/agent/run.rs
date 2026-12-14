@@ -48,7 +48,7 @@ use super::runtime_tail::{TailSection, js_trim};
 use super::stall::{StallDetector, StallVerdict};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
 use super::turn::{self, Resolution};
-use super::watchdog::{ToolObservation, Watchdog, WatchdogConfig, WatchdogVerdict};
+use super::watchdog::{ToolObservation, Watchdog, WatchdogConfig, WatchdogStats, WatchdogVerdict};
 use super::window::{DEFAULT_MAX_OUTPUT, DEFAULT_WINDOW, Watermarks, effective_budget_with};
 use crate::capability::{Level, Origin, TicketGate, Verdict, scope_hash};
 use crate::permission::{ActionCategory, PermissionMode, evaluate_mode};
@@ -395,6 +395,8 @@ pub struct AgentLoop {
     perm_modes: Mutex<HashMap<String, PermissionMode>>,
     /// 「本会话允许同类」（H-02）：只在内存里；换档、清空或重开引擎就没了。
     perm_grants: Mutex<HashMap<String, HashSet<ActionCategory>>>,
+    /// 每个会话最近一个回合的行为监督数字（H-01 体征；只在内存里）。
+    watchdog_last: Mutex<HashMap<String, WatchdogStats>>,
 }
 
 /// 怎么取排队的插话。
@@ -465,7 +467,17 @@ impl AgentLoop {
             recall_pushes: AtomicU64::new(0),
             perm_modes: Mutex::new(HashMap::new()),
             perm_grants: Mutex::new(HashMap::new()),
+            watchdog_last: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 这个会话最近一个回合的行为监督数字（回合开始时清零，每个工具步更新；没跑过回合是 `None`）。
+    pub fn watchdog_stats(&self, sid: &str) -> Option<WatchdogStats> {
+        self.watchdog_last.lock().unwrap_or_else(|p| p.into_inner()).get(sid).cloned()
+    }
+
+    fn record_watchdog(&self, sid: &str, w: &Watchdog) {
+        self.watchdog_last.lock().unwrap_or_else(|p| p.into_inner()).insert(sid.to_string(), w.stats());
     }
 
     /// 会话当前的权限档位（没单独设过就是配置里的默认档）。
@@ -833,6 +845,7 @@ impl AgentLoop {
         let mut pending_repeat_hint: Option<String> = None;
         // 行为监督（H-01）：一个回合一份
         let mut watchdog = Watchdog::new(&cfg.watchdog);
+        self.record_watchdog(sid, &watchdog);
         let mut pending_watchdog_hint: Option<String> = None;
         // 轮内思考回传：工具调用 id → 那一步的思考原文。只在本回合内存里；换了模型或挡位就清空。
         let mut turn_thinking: HashMap<String, Value> = HashMap::new();
@@ -1295,7 +1308,9 @@ impl AgentLoop {
                         is_write: self.tools.get(&c.name).is_some_and(|t| !t.read_only_ok(&c.args)),
                     })
                     .collect();
-                match watchdog.observe_step(&obs) {
+                let verdict = watchdog.observe_step(&obs);
+                self.record_watchdog(sid, &watchdog);
+                match verdict {
                     WatchdogVerdict::Nudge { count, max, signal, hint } => {
                         pending_watchdog_hint = Some(hint);
                         let _ = self.append(
@@ -1523,8 +1538,11 @@ impl AgentLoop {
                 let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
                 r.map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))?;
                 let category = ActionCategory::of(level);
-                self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).entry(sid.to_string()).or_default().insert(category);
-                let _ = self.append(sid, FrameType::Event, json!({"kind": "permission-grant", "category": category.as_str(), "tool": c.name}));
+                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」
+                if category.grantable() {
+                    self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).entry(sid.to_string()).or_default().insert(category);
+                    let _ = self.append(sid, FrameType::Event, json!({"kind": "permission-grant", "category": category.as_str(), "tool": c.name}));
+                }
                 Ok(())
             }
         }

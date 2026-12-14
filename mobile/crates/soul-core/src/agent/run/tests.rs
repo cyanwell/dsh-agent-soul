@@ -198,6 +198,9 @@ async fn watchdog_nudges_on_fuzzy_error_loop_then_breaks() {
     assert!(reqs[3].tail.as_deref().unwrap().contains("===== 行为监督提醒 ====="), "轻推后的下一步包尾里有提醒");
     assert!(!reqs[4].tail.as_deref().unwrap().contains("行为监督提醒"), "提醒只给一次");
     assert!(reqs[6].tail.as_deref().unwrap().contains("最后一次"));
+    // 回合结束后体征还读得到（FFI 19 的 WatchdogVitals）
+    let st = h.lp.watchdog_stats(&h.sid).expect("跑过回合就有");
+    assert_eq!((st.enabled, st.nudge_count, st.max_nudges, st.broke, st.last_signal.as_deref()), (true, 2, 2, true, Some("error_loop")));
 
     // 关掉行为监督：照样跑满（这里由步数上限收尾）
     let steps: Vec<Script> = (1..=6).map(|i| Script::tools(vec![call(&format!("c{i}"), "read_file", json!({"path": format!("notes/missing-{i:02}.md")}))])).collect();
@@ -514,6 +517,16 @@ async fn session_permission_modes() {
     h.lp.run(TurnInput::user(&h.sid, "答应我"), &io4, &CancellationToken::new()).await;
     assert!(io4.approvals.lock().unwrap().is_empty());
     assert!(!results(&h)[0].contains("CAPABILITY_APPROVAL"), "{:?}", results(&h));
+
+    // 特权操作（L3，写 promise）选了「本会话允许同类」也只算这一次，不记许可（每次都要人签）
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("p", "soul_ledger_append", json!({"type": "promise", "text": "明天提醒你"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let mut io6 = io(&h);
+    io6.for_session = true;
+    h.lp.run(TurnInput::user(&h.sid, "答应我"), &io6, &CancellationToken::new()).await;
+    assert_eq!(io6.approvals.lock().unwrap().len(), 1);
+    assert!(h.lp.session_grants(&h.sid).is_empty());
+    assert!(!frames(&h).iter().any(|f| f.sub_kind() == Some("permission-grant")));
 
     // 自主回合不看档位：auto 也照旧拒绝改动
     let h = harness(two_writes());
