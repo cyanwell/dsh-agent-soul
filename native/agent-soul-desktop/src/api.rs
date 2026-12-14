@@ -912,7 +912,16 @@ impl ApiHub {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let t0 = Instant::now();
-            let res = get_json::<HealthResponse>(&cfg, "/api/health", Duration::from_secs(6)).await;
+            let res = get_json::<HealthResponse>(&cfg, "/api/health", Duration::from_secs(10))
+                .await
+                .map_err(|error| {
+                    let lower = error.to_ascii_lowercase();
+                    if lower.contains("timeout") || lower.contains("timed out") || error.contains("超时") {
+                        format!("health_timeout: {error}")
+                    } else {
+                        format!("health_disconnected: {error}")
+                    }
+                });
             let _ = tx.send(ApiEvent::Health {
                 result: res,
                 latency_ms: t0.elapsed().as_millis() as u64,

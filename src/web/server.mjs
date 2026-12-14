@@ -37,6 +37,10 @@ import { createRuntimeStatusCollector, buildControlView } from './runtime-status
 import { recordOverview, getSeries } from './series.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HEALTH_APP_VERSION = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version || null; }
+  catch { return null; }
+})();
 
 // /api/session 认的四个动作（白名单，见路由处的理由）。
 const SESSION_ACTIONS = ['resolve', 'followup', 'steer', 'create'];
@@ -1397,6 +1401,7 @@ export function resolveRustAurabotProxyTimeoutMs(routePath) {
 }
 
 export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null, mobileChat = null, getMobileChat = null }) {
+  const healthToolsSnapshot = [...(tools?.tools?.keys?.() || [])];
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({
     dataDir: (config && config.dataDir) || undefined,
@@ -3731,13 +3736,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const kStat = kernel && typeof kernel.status === 'function' ? kernel.status() : null;
         const fastSessions = (kStat && kStat.ready && Number.isFinite(kStat.sessions) && kStat.sessions > 0)
           ? kStat.sessions
-          : (store.listCache ? store.listCache.length : store.list().length);
-        let appVer = '';
-        try { appVer = JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version || ''; } catch {}
+          : (Array.isArray(store.listCache) ? store.listCache.length : 0);
         return json(res, 200, {
           ok: true,
           service: 'agent-soul-core',
-          version: appVer || null,
+          version: HEALTH_APP_VERSION,
           pid: process.pid,
           port: config.port,
           kernel: kStat,
@@ -3761,14 +3764,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           apiKeyRef: refDesc.kind === 'empty' ? null : refDesc.display,
           apiKeyRefKind: refDesc.kind,
           apiKeyRefValid: refDesc.valid,
-          tools: (() => {
-            try {
-              if (globalThis.__soulToolsBridge && typeof globalThis.__soulToolsBridge.syncPluginTools === 'function') {
-                globalThis.__soulToolsBridge.syncPluginTools();
-              }
-            } catch { /* ignore */ }
-            return [...tools.tools.keys()];
-          })(),
+          tools: healthToolsSnapshot,
           harness: {
             maxSteps: (config && config.harness && config.harness.maxSteps !== undefined) ? config.harness.maxSteps : 120,
             parallelReadOnlyTools: !(config && config.harness && config.harness.parallelReadOnlyTools === false),

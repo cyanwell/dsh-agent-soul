@@ -362,7 +362,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let theme_ok = visuals.dark_mode
         && visuals.panel_fill == ThemeId::default().palette().surface_0
         && visuals.window_fill == ThemeId::default().palette().surface_1
-        && ThemeId::ALL.len() == 11
+        && ThemeId::ALL.len() == 12
         && check_visuals_dark_luma(&v_astral)
         && check_visuals_dark_luma(&v_monolith)
         && check_visuals_dark_luma(&v_whale)
@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
-        assert_eq!(ThemeId::ALL.len(), 11);
+        assert_eq!(ThemeId::ALL.len(), 12);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
             if theme.is_light() {
@@ -2160,10 +2160,19 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
 
-        // 行为校验 2 (P0-2): 四界专属高定 2048x1152 WebP 舞台底图互不重复
+        // 行为校验 2 (P0-2): 带背景图的旗舰主题使用互不重复的 v2.2 WebP 舞台底图；纯海雾纸面 TideLetterR2 刻意无壁纸
         let mut backdrops = HashSet::new();
         for theme in ThemeId::ALL {
             let fname = theme.backdrop_filename();
+            if theme == ThemeId::TideLetterR2 {
+                assert!(
+                    fname.is_empty(),
+                    "theme {:?} must stay paper-clean without backdrop image, got {}",
+                    theme,
+                    fname
+                );
+                continue;
+            }
             assert!(
                 fname.ends_with(".webp"),
                 "theme {:?} backdrop must use v2.2 WebP asset, got {}",
@@ -2176,7 +2185,7 @@ mod tests {
                 fname
             );
         }
-        assert_eq!(backdrops.len(), ThemeId::COUNT);
+        assert_eq!(backdrops.len(), ThemeId::COUNT - 1);
 
         // 行为校验 3 (P1-3): 工作台三栏布局偏好向后兼容反序列化与往返
         let empty_default: WorkspaceLayoutPrefs =
@@ -2193,9 +2202,9 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // 行为校验 4 (v4.2.2-preview.1): 版本号与 Cargo.toml 同步及悬浮桌宠自适应帧率门禁
+        // 行为校验 4 (v4.2.3-preview.1): 版本号与 Cargo.toml 同步及悬浮桌宠自适应帧率门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.2.2-preview.1");
+        assert_eq!(APP_VERSION, "4.2.3-preview.1");
         assert_eq!(
             crate::compute_floating_repaint_interval_ms(
                 false, false, false, false, false, 0.0, false, false

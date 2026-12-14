@@ -521,6 +521,7 @@ pub fn render_rules_text(
 
     match kind {
         RulesKind::Social => {
+            lines.push("- 你拥有受控只读工具 qq_web_search（联网查询公开资料）、qq_painting_ledger（查询生图成品台账）和 qq_inspect_painting（免 shell 验证图片分辨率与 GIF 帧数），可以查证资料和图片信息，不必靠猜。严守零本机命令、零写系统边界，绝不调用 shell 或修改本机文件。".to_string());
             lines.push("【边界】".to_string());
             lines.push(format!(
                 "- 你在群聊或和非{owner}的人私聊：你没有任何电脑操作能力，也不要假装有。"

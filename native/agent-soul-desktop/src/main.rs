@@ -115,7 +115,30 @@ use ui_kit::{
     paint_themed_control_surface, status_beacon, status_beacon_button, toggle_pill_switch,
     ControlRole, IconKind,
 };
-use ui_recovery::{reconnect_toast_text, CoreRecoveryTracker, HealthTransition};
+use ui_recovery::{reconnect_toast_text, CoreLinkState, CoreRecoveryTracker, HealthProbeOutcome, HealthTransition};
+
+fn toggle_f8_theme(current: ThemeId, restore: Option<ThemeId>) -> (ThemeId, Option<ThemeId>) {
+    match restore {
+        Some(previous) => (previous, None),
+        None => (ThemeId::TideLetterR2, Some(current)),
+    }
+}
+
+#[cfg(test)]
+mod v423_f8_tests {
+    use super::{toggle_f8_theme, ThemeId};
+
+    #[test]
+    fn v423_f8_switch_round_trips_previous_theme() {
+        let original = ThemeId::ObsidianPrism;
+        let (tide, saved) = toggle_f8_theme(original, None);
+        assert_eq!(tide, ThemeId::TideLetterR2);
+        assert_eq!(saved, Some(original));
+        let (restored, saved) = toggle_f8_theme(tide, saved);
+        assert_eq!(restored, original);
+        assert_eq!(saved, None);
+    }
+}
 use update_ui::{
     render_update_modal, render_update_status_pill, UpdatePillClick, UpdateUiAction, UpdateUiState,
 };
@@ -619,6 +642,7 @@ fn theme_icon_for(theme: ThemeId) -> IconKind {
         ThemeId::P3rReload => IconKind::Sparkles,
         ThemeId::HorizonPorcelain => IconKind::MoonGlass,
         ThemeId::HorizonVoid => IconKind::Galaxy,
+        ThemeId::TideLetterR2 => IconKind::SearchEcho,
     }
 }
 
@@ -1014,6 +1038,7 @@ struct AgentSoulApp {
     lifecycle: CoreLifecycle,
     /// 用户点击「稍后」临时隐藏后台旧 Core 版本错配自愈横幅
     core_mismatch_dismissed: bool,
+    core_mismatch_open: bool,
     /// 关窗确认弹框是否正在显示（点 X 且行为设为每次询问时置 true）
     close_prompt_open: bool,
     /// 主窗口是否已主动隐藏到系统托盘（用于零能耗休眠、15s 低功耗心跳与托盘左键显隐切换）
@@ -1095,6 +1120,7 @@ struct AgentSoulApp {
     // 实时遥测与冷启动自愈状态（全部来自真实 HTTP API）
     online: bool,
     recovery: CoreRecoveryTracker,
+    f8_restore_theme: Option<ThemeId>,
     last_latency_ms: Option<u64>,
     latency_history: Vec<f32>,
     health: Option<HealthResponse>,
@@ -1198,7 +1224,7 @@ impl AgentSoulApp {
             saved_overrides.backdrop_mode = BackdropMode::None;
         }
         // Wave 9 P2-04：启动只构建一次 CJK 字体定义并直接安装到 egui::Context，避免重复磁盘扫描
-        let (base_font_defs, font_report) = theme::build_cjk_font_definitions();
+        let (base_font_defs, font_report) = theme::build_cjk_font_definitions_for(saved_theme);
         cc.egui_ctx.set_fonts(base_font_defs.clone());
         cc.egui_ctx
             .data_mut(|d| d.insert_temp(egui::Id::new("as_v22_custom_font_families_ready"), true));
@@ -1407,6 +1433,7 @@ impl AgentSoulApp {
             api,
             lifecycle,
             core_mismatch_dismissed: false,
+            core_mismatch_open: false,
             close_prompt_open: false,
             hidden_to_tray: false,
             was_sleeping_in_tray: false,
@@ -1471,6 +1498,7 @@ impl AgentSoulApp {
             v22_tex_cache: ui_assets::TextureLruCache::new(),
             online: initial_online,
             recovery: CoreRecoveryTracker::new(initial_online),
+            f8_restore_theme: None,
             last_latency_ms: None,
             latency_history: Vec::with_capacity(24),
             health: None,
@@ -1793,6 +1821,23 @@ impl AgentSoulApp {
         let Some(rel) = self.core_version_relation() else {
             return;
         };
+        if !self.core_mismatch_open {
+            let tp = active_palette();
+            let tint = match rel {
+                CoreVersionRelation::CoreOlder(_) => tp.semantic_warn,
+                CoreVersionRelation::CoreNewer(_) => tp.semantic_info,
+            };
+            egui::Area::new(egui::Id::new("core_version_mismatch_badge"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 54.0))
+                .show(ctx, |ui| {
+                    if ui_kit::interactive_chip(ui, &tp, "Core 版本", false, tint).clicked() {
+                        self.core_mismatch_open = true;
+                        ctx.request_repaint();
+                    }
+                });
+            return;
+        }
         let tp = active_palette();
         let mut do_upgrade_core = false;
         let mut do_check_desktop_update = false;
@@ -1924,6 +1969,7 @@ impl AgentSoulApp {
             ctx.request_repaint();
         } else if do_dismiss {
             self.core_mismatch_dismissed = true;
+            self.core_mismatch_open = false;
         }
     }
 
@@ -4529,6 +4575,64 @@ impl AgentSoulApp {
 
     fn drain_api_events(&mut self, ctx: &egui::Context) {
         while let Some(ev) = self.api.try_recv() {
+            let api_success = matches!(
+                &ev,
+                ApiEvent::Status(Ok(_))
+                    | ApiEvent::Harnesses(Ok(_))
+                    | ApiEvent::Search { result: Ok(_), .. }
+                    | ApiEvent::EchoSearch { result: Ok(_), .. }
+                    | ApiEvent::EchoGraph { result: Ok(_), .. }
+                    | ApiEvent::EchoOpen { result: Ok(_), .. }
+                    | ApiEvent::LedgerStats(Ok(_))
+                    | ApiEvent::LedgerList(Ok(_))
+                    | ApiEvent::LedgerAppend(Ok(_))
+                    | ApiEvent::LedgerTrace { result: Ok(_), .. }
+                    | ApiEvent::HmmState(Ok(_))
+                    | ApiEvent::HmmObserve(Ok(_))
+                    | ApiEvent::HmmAck(Ok(_))
+                    | ApiEvent::HmmReset(Ok(_))
+                    | ApiEvent::Plugins(Ok(_))
+                    | ApiEvent::PluginSnapshots(Ok(_))
+                    | ApiEvent::PluginAction { ok: true, .. }
+                    | ApiEvent::HarnessStatus(Ok(_))
+                    | ApiEvent::DshTurboStatus(Ok(_))
+                    | ApiEvent::DshTurboAction { ok: true, .. }
+                    | ApiEvent::DualCoreStatus(Ok(_))
+                    | ApiEvent::DualCoreProbe { ok: true, .. }
+                    | ApiEvent::FederationPeers(Ok(_))
+                    | ApiEvent::FederationInbox { result: Ok(_), .. }
+                    | ApiEvent::FederationMessages(Ok(_))
+                    | ApiEvent::FederationSend { ok: true, .. }
+                    | ApiEvent::AvatarAsset { .. }
+                    | ApiEvent::RerankerStatus { result: Ok(_), .. }
+                    | ApiEvent::RerankerInstall { result: Ok(_), .. }
+                    | ApiEvent::RerankerCancel(Ok(_))
+                    | ApiEvent::RerankerUninstall { result: Ok(_), .. }
+                    | ApiEvent::EchoV3ObservatorySnapshot(Ok(_))
+                    | ApiEvent::EchoV3Recall(Ok(_))
+                    | ApiEvent::EchoV3Action(Ok(_))
+                    | ApiEvent::EchoV31Overview(Ok(_))
+                    | ApiEvent::EchoV31HygieneScan(Ok(_))
+                    | ApiEvent::EchoV31HygienePurify(Ok(_))
+                    | ApiEvent::EchoV31HygieneRestore(Ok(_))
+                    | ApiEvent::EchoV31SetCondition(Ok(_))
+                    | ApiEvent::EchoV31ResolveBlindspot { result: Ok(_), .. }
+                    | ApiEvent::EchoEmbedderStatus(Ok(_))
+                    | ApiEvent::EchoEmbedderInstall { result: Ok(_), .. }
+                    | ApiEvent::EchoEmbedderActivate { result: Ok(_), .. }
+                    | ApiEvent::EchoEmbedderBuildWindows { result: Ok(_), .. }
+                    | ApiEvent::EchoV4Governance(Ok(_))
+                    | ApiEvent::EchoVaultRollback { result: Ok(_), .. }
+            );
+            if api_success {
+                let transition = self.recovery.on_any_api_success();
+                self.online = self.recovery.is_online();
+                if let HealthTransition::BecameOnline { cold_start } = transition {
+                    self.refresh_active_page(true);
+                    self.show_toast(reconnect_toast_text(cold_start), true);
+                    ctx.request_repaint();
+                }
+            }
             match ev {
                 ApiEvent::AvatarAsset { key, bytes } => {
                     if self.avatar_custom_active {
@@ -4547,9 +4651,11 @@ impl AgentSoulApp {
                             self.latency_history.drain(0..overflow);
                         }
                         self.health = Some(h);
-                        let transition = self
-                            .recovery
-                            .on_health_result_with_activity(healthy, self.chat.streaming);
+                        let transition = self.recovery.on_health_probe(
+                            if healthy { HealthProbeOutcome::Healthy } else { HealthProbeOutcome::Disconnected },
+                            self.chat.streaming,
+                            self.panels.search_busy || self.panels.echo_v3.loading,
+                        );
                         self.online = self.recovery.is_online();
                         if let HealthTransition::BecameOnline { cold_start } = transition {
                             self.refresh_active_page(true);
@@ -4569,10 +4675,20 @@ impl AgentSoulApp {
                             ctx.request_repaint();
                         }
                     }
-                    Err(_) => {
-                        let _ = self
-                            .recovery
-                            .on_health_result_with_activity(false, self.chat.streaming);
+                    Err(error) => {
+                        let outcome = if error.to_ascii_lowercase().contains("timeout")
+                            || error.to_ascii_lowercase().contains("timed out")
+                            || error.contains("超时")
+                        {
+                            HealthProbeOutcome::TimeoutBusy
+                        } else {
+                            HealthProbeOutcome::Disconnected
+                        };
+                        let _ = self.recovery.on_health_probe(
+                            outcome,
+                            self.chat.streaming,
+                            self.panels.search_busy || self.panels.echo_v3.loading,
+                        );
                         self.online = self.recovery.is_online();
                     }
                 },
@@ -5295,6 +5411,44 @@ impl AgentSoulApp {
 
         // ── 全量扩展事件泵（真 SSE 对话 / 事件与 Aurabot / 设置与向导 / ECHO / Vital / Live2D） ──
         while let Some(ev) = self.api.try_recv_ext() {
+            let stream_event_ok = matches!(
+                &ev,
+                ApiExtEvent::TurnStream(te)
+                    | ApiExtEvent::TurnStreamSession { event: te, .. }
+                    if !matches!(te, TurnStreamEvent::Error { .. })
+            );
+            let ext_api_success = stream_event_ok || matches!(
+                &ev,
+                ApiExtEvent::SetupStatus(Ok(_))
+                    | ApiExtEvent::Avatars(Ok(_))
+                    | ApiExtEvent::AvatarSelected(Ok(_))
+                    | ApiExtEvent::Sessions(Ok(_))
+                    | ApiExtEvent::SessionsArchived(Ok(_))
+                    | ApiExtEvent::SessionCreated(Ok(_))
+                    | ApiExtEvent::HarnessEngine { result: Ok(_), .. }
+                    | ApiExtEvent::GraphTopology(Ok(_))
+                    | ApiExtEvent::GraphEnrich(Ok(_))
+                    | ApiExtEvent::HmmCandidates(Ok(_))
+                    | ApiExtEvent::StorageHealth(Ok(_))
+                    | ApiExtEvent::DejaVuStatus(Ok(_))
+                    | ApiExtEvent::DejaVuCards(Ok(_))
+                    | ApiExtEvent::DejaVuRecall(Ok(_))
+                    | ApiExtEvent::CommitteeOverview(Ok(_))
+                    | ApiExtEvent::SwarmOverview(Ok(_))
+                    | ApiExtEvent::CognitiveOverview(Ok(_))
+                    | ApiExtEvent::CognitiveQuery(Ok(_))
+                    | ApiExtEvent::ThemesCatalog(Ok(_))
+                    | ApiExtEvent::ThemeSynced(Ok(_))
+            );
+            if ext_api_success {
+                let transition = self.recovery.on_any_api_success();
+                self.online = self.recovery.is_online();
+                if let HealthTransition::BecameOnline { cold_start } = transition {
+                    self.refresh_active_page(true);
+                    self.show_toast(reconnect_toast_text(cold_start), true);
+                    ctx.request_repaint();
+                }
+            }
             // 收到活跃 SSE 流式 chunk 说明本机 Core 正在输出，立即归零健康滞回失败计数
             if matches!(
                 ev,
@@ -6368,18 +6522,19 @@ impl AgentSoulApp {
             tp.bg_chrome
         };
 
-        let core_badge_full = if self.online {
-            match self.last_latency_ms {
-                Some(ms) => format!("Core :{} · {ms}ms", self.cfg.port),
-                None => format!("Core :{} · 在线", self.cfg.port),
-            }
-        } else {
-            "Core 离线".to_string()
+        let core_link_state = self.recovery.link_state();
+        let core_badge_full = match core_link_state {
+            CoreLinkState::Online => match self.last_latency_ms {
+                Some(ms) => format!("在线 · {ms}ms"),
+                None => "Core 在线".to_string(),
+            },
+            CoreLinkState::BusyHighLatency => "Core 繁忙 · 高延迟".to_string(),
+            CoreLinkState::Offline => "Core 离线".to_string(),
         };
-        let core_dot_col = if self.online {
-            tp.semantic_ok
-        } else {
-            tp.semantic_err
+        let core_dot_col = match core_link_state {
+            CoreLinkState::Online => tp.semantic_ok,
+            CoreLinkState::BusyHighLatency => tp.semantic_warn,
+            CoreLinkState::Offline => tp.semantic_err,
         };
 
         // 02 星穹液璃 / P3R Reload：尊重 5 轴 BackdropMode 与 backdrop_opacity，取同源 2K/4K 背景供透明顶条衔接
@@ -10640,7 +10795,8 @@ impl AgentSoulApp {
                         }
                         ThemeId::NeoCeladonEditorial
                         | ThemeId::SunlitConservatory
-                        | ThemeId::HorizonPorcelain => {}
+                        | ThemeId::HorizonPorcelain
+                        | ThemeId::TideLetterR2 => {}
                     }
                 }
 
@@ -11214,6 +11370,12 @@ impl eframe::App for AgentSoulApp {
             self.v22_tex_cache.poll_async_uploads(ctx);
         }
         self.drain_api_events(ctx);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
+            let (target, restore) = toggle_f8_theme(active_theme(), self.f8_restore_theme);
+            self.f8_restore_theme = restore;
+            self.apply_theme_live(ctx, target, &active_theme_overrides());
+            self.show_toast(format!("主题：{}", target.display_name()), true);
+        }
         if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
             self.show_toast(msg, ok);
         }
@@ -12002,7 +12164,8 @@ impl eframe::App for AgentSoulApp {
                             | ThemeId::AstrolabeLattice
                             | ThemeId::GoldenDuskStudy
                             | ThemeId::GeminiStarcat
-                            | ThemeId::P3rReload => {
+                            | ThemeId::P3rReload
+                            | ThemeId::TideLetterR2 => {
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                                 if let Some((prev_id, prev_sz)) = xfade_prev_bg_src {
                                     if use_bg_image && xfade_t < 0.995 {
@@ -16361,7 +16524,7 @@ mod topbar_layout_tests {
                                 let is_obsidian = cur_theme == ThemeId::ObsidianPrism;
                                 let is_paper_editorial = matches!(
                                     cur_theme,
-                                    ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory | ThemeId::TideLetterR2
                                 );
                                 let is_astrolabe = cur_theme == ThemeId::AstrolabeLattice;
 

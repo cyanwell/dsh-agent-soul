@@ -1,6 +1,6 @@
-//! AgentSoulNative v2.6「十一曜旗舰」设计系统单一真相源 (Design Token SSOT)、5 轴主题定制底座与三阶排印骨相。
+//! AgentSoulNative v2.6「十二曜旗舰」设计系统单一真相源 (Design Token SSOT)、5 轴主题定制底座与三阶排印骨相。
 //!
-//! 十一曜旗舰皮肤矩阵（默认开源主题为 `AbyssalBiolume` 深海鲸歌 · 开源大肥鱼）：
+//! 十二曜旗舰皮肤矩阵（默认开源主题为 `AbyssalBiolume` 深海鲸歌 · 开源大肥鱼）：
 //! - `04` `AbyssalBiolume`（深海鲸歌 · 生物荧光，**默认 `#[default]`**）：海渊深蓝阶梯 + 荧光青/电光蓝 + 鎏金贝壳；
 //! - `01` `ObsidianPrism`（玄曜棱镜 · 终末仪轨）：零偏色碳黑 + 翡翠棱镜青 + 45° 非对称精密斜切角；
 //! - `02` `SpatialAstralStudy`（星穹液璃书房）：星夜深空阶梯 + 冰蝶蓝/星纱紫 + 20px 液态折射玻璃与居中悬浮灵动岛；
@@ -138,7 +138,7 @@ pub fn font_id(ctx: &egui::Context, role: FontRole) -> FontId {
     }
 }
 
-/// 十一曜旗舰主题专属舞台视觉仪轨风格枚举（驱动 `soul_gfx::stage_widgets`）。
+/// 十二曜旗舰主题专属舞台视觉仪轨风格枚举（驱动 `soul_gfx::stage_widgets`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StageWidgetStyle {
     /// 04 深海鲸歌：实时声呐波形 + 80K 三水位深度标尺
@@ -281,6 +281,9 @@ pub enum ThemeId {
         alias = "blackhole"
     )]
     HorizonVoid,
+    /// 潮汐来信 · Tide R2 海岸邮局纸面主题。
+    #[serde(rename = "tide-letter-r2", alias = "tide_letter_r2", alias = "TideLetterR2")]
+    TideLetterR2,
 }
 
 /// 统一单一真相源 `ThemePalette`：涵盖 5 级表面阶梯、深浅自适应 WCAG 语义色、`decor_*` 非文本装饰色与 `soul-gfx` SDF 材质特征。
@@ -394,7 +397,7 @@ impl ThemeId {
     #[allow(non_upper_case_globals, dead_code)]
     pub const CeladonLight: Self = Self::NeoCeladonEditorial;
 
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
 
     pub const ALL: [ThemeId; Self::COUNT] = [
         ThemeId::AbyssalBiolume,
@@ -408,6 +411,7 @@ impl ThemeId {
         ThemeId::P3rReload,
         ThemeId::HorizonPorcelain,
         ThemeId::HorizonVoid,
+        ThemeId::TideLetterR2,
     ];
 
     #[inline]
@@ -424,6 +428,7 @@ impl ThemeId {
             ThemeId::P3rReload => 8,
             ThemeId::HorizonPorcelain => 9,
             ThemeId::HorizonVoid => 10,
+            ThemeId::TideLetterR2 => 11,
         }
     }
 
@@ -441,6 +446,7 @@ impl ThemeId {
             8 => ThemeId::P3rReload,
             9 => ThemeId::HorizonPorcelain,
             10 => ThemeId::HorizonVoid,
+            11 => ThemeId::TideLetterR2,
             _ => ThemeId::AbyssalBiolume,
         }
     }
@@ -459,6 +465,7 @@ impl ThemeId {
             ThemeId::P3rReload => "12",
             ThemeId::HorizonPorcelain => "13",
             ThemeId::HorizonVoid => "14",
+            ThemeId::TideLetterR2 => "15",
         }
     }
 
@@ -466,7 +473,7 @@ impl ThemeId {
     pub fn is_light(self) -> bool {
         matches!(
             self,
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory | ThemeId::HorizonPorcelain
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory | ThemeId::HorizonPorcelain | ThemeId::TideLetterR2
         )
     }
 
@@ -483,6 +490,7 @@ impl ThemeId {
             ThemeId::P3rReload => "p3r-reload",
             ThemeId::HorizonPorcelain => "horizon-porcelain",
             ThemeId::HorizonVoid => "horizon-void",
+            ThemeId::TideLetterR2 => "tide-letter-r2",
         }
     }
 
@@ -511,6 +519,8 @@ impl ThemeId {
             || s.contains("瓷白")
         {
             ThemeId::HorizonPorcelain
+        } else if s.contains("tide-letter-r2") || s.contains("潮汐来信") || s.contains("海岸邮局") {
+            ThemeId::TideLetterR2
         } else if s.contains("starcat")
             || s.contains("gemini")
             || s.contains("星语")
@@ -601,6 +611,7 @@ impl ThemeId {
             ThemeId::P3rReload => "午夜电青 · P3R Reload",
             ThemeId::HorizonPorcelain => "视界瓷白 · Horizon Porcelain",
             ThemeId::HorizonVoid => "事件视界 · Horizon Void",
+            ThemeId::TideLetterR2 => "潮汐来信 · Tide R2",
         }
     }
 
@@ -617,6 +628,7 @@ impl ThemeId {
             ThemeId::P3rReload => "P3R电青",
             ThemeId::HorizonPorcelain => "视界瓷白",
             ThemeId::HorizonVoid => "事件视界",
+            ThemeId::TideLetterR2 => "潮汐来信",
         }
     }
 
@@ -633,6 +645,7 @@ impl ThemeId {
             ThemeId::P3rReload => "深钴午夜基底 · 冰电青战术斜切 · 绯红印记与九角色4K壁纸",
             ThemeId::HorizonPorcelain => "瓷白晴空液态玻璃 · 深渊钴蓝水墨 · 悬浮灵动岛与内棱镜",
             ThemeId::HorizonVoid => "深空黑洞引力视界 · 极光星环青紫 · 液态折射与内棱镜高光",
+            ThemeId::TideLetterR2 => "海岸邮局 · 克莱因蓝与信纸纸面",
         }
     }
 
@@ -649,6 +662,7 @@ impl ThemeId {
             ThemeId::P3rReload => "kinetic_monolith",
             ThemeId::HorizonPorcelain => "astral_study",
             ThemeId::HorizonVoid => "echo_constellation",
+            ThemeId::TideLetterR2 => "coastal_postmark",
         }
     }
 
@@ -663,7 +677,7 @@ impl ThemeId {
             ThemeId::GoldenDuskStudy => StageWidgetStyle::GoldenDuskSpectrum,
             ThemeId::GeminiStarcat => StageWidgetStyle::StarcatConstellation,
             ThemeId::P3rReload => StageWidgetStyle::P3rTacticalSlash,
-            ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
                 StageWidgetStyle::HorizonEventHorizon
             }
         }
@@ -681,10 +695,11 @@ impl ThemeId {
             | ThemeId::GoldenDuskStudy
             | ThemeId::HorizonPorcelain
             | ThemeId::HorizonVoid => "yanqing-obsidian",
+            ThemeId::TideLetterR2 => "yanqing-obsidian",
         }
     }
 
-    /// 十一曜专属新目录规范 2048×1152 高定 WebP 舞台背景相对路径（`assets/v22/themes/<slug>/backdrop-2k.webp`）。
+    /// 十二曜专属新目录规范 2048×1152 高定 WebP 舞台背景相对路径（`assets/v22/themes/<slug>/backdrop-2k.webp`）。
     pub fn backdrop_filename(self) -> &'static str {
         match self {
             ThemeId::AbyssalBiolume => "themes/abyssal-biolume/backdrop-2k.webp",
@@ -698,6 +713,7 @@ impl ThemeId {
             ThemeId::P3rReload => "themes/p3r-reload/backdrop-2k.webp",
             ThemeId::HorizonPorcelain => "themes/horizon-porcelain/backdrop-2k.webp",
             ThemeId::HorizonVoid => "themes/horizon-void/backdrop-2k.webp",
+            ThemeId::TideLetterR2 => "",
         }
     }
 
@@ -715,6 +731,7 @@ impl ThemeId {
             ThemeId::P3rReload => "themes/p3r-reload/stage-mascot.png",
             ThemeId::HorizonPorcelain => "themes/horizon-porcelain/stage-mascot.png",
             ThemeId::HorizonVoid => "themes/horizon-void/stage-mascot.png",
+            ThemeId::TideLetterR2 => "",
         }
     }
 
@@ -738,7 +755,8 @@ impl ThemeId {
             ],
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
-            | ThemeId::HorizonPorcelain => &[
+            | ThemeId::HorizonPorcelain
+            | ThemeId::TideLetterR2 => &[
                 "bg-celadon-editorial-v22.webp",
                 "bg-neo-celadon-editorial.webp",
                 "bg-celadon-editorial-v22.png",
@@ -761,6 +779,7 @@ impl ThemeId {
         match self {
             ThemeId::AbyssalBiolume | ThemeId::P3rReload => "bg-whale-abyss.jpg",
             ThemeId::GeminiStarcat | ThemeId::HorizonVoid => "bg-nebula-ink.jpg",
+            ThemeId::TideLetterR2 => "",
             ThemeId::ObsidianPrism
             | ThemeId::SpatialAstralStudy
             | ThemeId::NeoCeladonEditorial
@@ -1394,6 +1413,7 @@ impl ThemeId {
                 ambient_mult: [0.89, 0.95, 1.10],
                 ambient_screen: [0.02, 0.07, 0.16],
             },
+            ThemeId::TideLetterR2 => tide_r2_palette_for(self),
         }
     }
 }
@@ -1401,20 +1421,59 @@ impl ThemeId {
 /// Tide R2's desktop palette, applied through the dynamic `ThemeKey::Custom("tide-r2")`
 /// path so the compiled `ThemeId` enum and its legacy match sites stay stable.
 pub fn tide_r2_palette() -> ThemePalette {
+    tide_r2_palette_for(ThemeId::TideLetterR2)
+}
+
+fn tide_r2_palette_for(id: ThemeId) -> ThemePalette {
     let mut p = ThemeId::HorizonPorcelain.palette();
-    p.accent_primary = Color32::from_rgb(0x14, 0x56, 0x6C);
-    p.accent_secondary = Color32::from_rgb(0x2E, 0x5F, 0x83);
-    p.accent_highlight = Color32::from_rgb(0x2B, 0x6B, 0x68);
-    p.accent_warm = Color32::from_rgb(0x8A, 0x5B, 0x2B);
-    p.semantic_accent_soft = Color32::from_rgba_unmultiplied(20, 86, 108, 22);
-    p.decor_double_rim = Color32::from_rgba_unmultiplied(83, 155, 168, 118);
-    p.specular_rim = Color32::from_rgb(0xE5, 0xF8, 0xFA);
-    p.border_glow = Color32::from_rgba_unmultiplied(83, 155, 168, 68);
-    p.double_border_inset = 1.25;
-    p.glass_refraction = 0.05;
-    p.noise_amount = 0.008;
-    p.card_radius = 16.0;
-    p.floating_island_chrome = true;
+    let c = |r, g, b| Color32::from_rgb(r, g, b);
+    p.id = id;
+    p.surface_0 = c(0xEC, 0xF1, 0xF3);
+    p.surface_1 = c(0xF5, 0xFA, 0xF6);
+    p.surface_2 = c(0xFF, 0xFF, 0xFF);
+    p.surface_3 = c(0xF5, 0xFA, 0xF6);
+    p.surface_4 = c(0xEC, 0xF1, 0xF3);
+    p.bg_void = c(0xEC, 0xF1, 0xF3);
+    p.bg_deep = c(0xEC, 0xF1, 0xF3);
+    p.bg_card = c(0xF5, 0xFA, 0xF6);
+    p.bg_elevated = c(0xFF, 0xFF, 0xFF);
+    p.bg_input = c(0xFF, 0xFF, 0xFF);
+    p.bg_chrome = c(0xEC, 0xF1, 0xF3);
+    p.bg_glass = c(0xF5, 0xFA, 0xF6);
+    p.bg_glass_strong = c(0xF5, 0xFA, 0xF6);
+    p.bg_tray = c(0xF5, 0xFA, 0xF6);
+    p.hairline = c(0x96, 0xA9, 0xBB);
+    p.border_glass = c(0x96, 0xA9, 0xBB);
+    p.border_glow = c(0x96, 0xA9, 0xBB);
+    p.accent_primary = c(0x00, 0x2F, 0xA7);
+    p.accent_secondary = c(0x3A, 0x5B, 0x79);
+    p.accent_highlight = c(0x00, 0x2F, 0xA7);
+    p.accent_warm = c(0x84, 0x40, 0x08);
+    p.semantic_ok = c(0x00, 0x5E, 0x53);
+    p.semantic_warn = c(0x84, 0x40, 0x08);
+    p.semantic_err = c(0x98, 0x26, 0x23);
+    p.semantic_info = c(0x3F, 0x50, 0x66);
+    p.semantic_accent_soft = Color32::from_rgba_unmultiplied(0, 47, 167, 20);
+    p.seal_red = c(0x98, 0x26, 0x23);
+    p.decor_seal = c(0x10, 0x23, 0x2C);
+    p.decor_bookmark_primary = c(0x00, 0x2F, 0xA7);
+    p.decor_bookmark_secondary = c(0x3A, 0x5B, 0x79);
+    p.decor_double_rim = Color32::TRANSPARENT;
+    p.code_bg = c(0xF5, 0xFA, 0xF6);
+    p.code_text = c(0x08, 0x19, 0x22);
+    p.text_primary = c(0x08, 0x19, 0x22);
+    p.text_secondary = c(0x3F, 0x50, 0x66);
+    p.text_muted = c(0x3F, 0x50, 0x66);
+    p.is_light = true;
+    p.use_chamfer = false;
+    p.chamfer_px = 0.0;
+    p.chamfer_corners = [0.0; 4];
+    p.card_radius = 2.0;
+    p.border_width = 1.0;
+    p.double_border_inset = 0.0;
+    p.glass_refraction = 0.0;
+    p.noise_amount = 0.0;
+    p.floating_island_chrome = false;
     p
 }
 
@@ -3413,6 +3472,10 @@ fn load_first_valid_font(candidates: &[PathBuf]) -> Option<(String, Vec<u8>)> {
 /// - `Monospace`：等宽代码/遥测字体（CascadiaMono / JetBrainsMono / consola.ttf）+ `"system_cjk"` 中文无方块回退；
 /// - `FontFamily::Name("Serif")`：展示衬线体（思源宋体 / STSong / simsun.ttc）+ `"system_cjk"` 回退。
 pub fn build_cjk_font_definitions() -> (FontDefinitions, FontLoadReport) {
+    build_cjk_font_definitions_for(active_theme())
+}
+
+pub fn build_cjk_font_definitions_for(theme: ThemeId) -> (FontDefinitions, FontLoadReport) {
     let mut fonts = FontDefinitions::default();
     let regular_candidates = discover_cjk_font_paths();
     let bold_candidates = discover_bold_cjk_font_paths();
@@ -3485,8 +3548,15 @@ pub fn build_cjk_font_definitions() -> (FontDefinitions, FontLoadReport) {
 
     // Optional user-owned display font. The file stays outside the repository and
     // is accepted only after SFNT validation, with the platform stack as fallback.
-    if let Some(path) = std::env::var_os("AGENT_SOUL_DISPLAY_FONT") {
-        let path = PathBuf::from(path);
+    let local_display_font = std::env::var_os("AGENT_SOUL_DISPLAY_FONT")
+        .map(PathBuf::from)
+        .or_else(|| {
+            (theme == ThemeId::TideLetterR2)
+                .then(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                .flatten()
+                .map(|profile| profile.join("Downloads").join("5d26daa43b46a1562827428.ttf"))
+        });
+    if let Some(path) = local_display_font {
         if let Ok(bytes) = fs::read(&path) {
             if bytes.len() <= crate::theme_runtime_v11::MAX_LOCAL_FONT_BYTES
                 && crate::theme_runtime_v11::validate_sfnt_font_bytes(&bytes).is_ok()
@@ -3630,10 +3700,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v423_tide_letter_r2_tokens_and_contrast_are_exact() {
+        let p = ThemeId::TideLetterR2.palette();
+        assert_eq!(p.bg_deep, Color32::from_rgb(0xEC, 0xF1, 0xF3));
+        assert_eq!(p.bg_card, Color32::from_rgb(0xF5, 0xFA, 0xF6));
+        assert_eq!(p.bg_elevated, Color32::WHITE);
+        assert_eq!(p.text_primary, Color32::from_rgb(0x08, 0x19, 0x22));
+        assert_eq!(p.text_secondary, Color32::from_rgb(0x3F, 0x50, 0x66));
+        assert_eq!(p.accent_primary, Color32::from_rgb(0x00, 0x2F, 0xA7));
+        assert_eq!(p.accent_secondary, Color32::from_rgb(0x3A, 0x5B, 0x79));
+        assert_eq!(p.decor_seal, Color32::from_rgb(0x10, 0x23, 0x2C));
+        assert_eq!(p.semantic_ok, Color32::from_rgb(0x00, 0x5E, 0x53));
+        assert_eq!(p.semantic_warn, Color32::from_rgb(0x84, 0x40, 0x08));
+        assert_eq!(p.semantic_err, Color32::from_rgb(0x98, 0x26, 0x23));
+        assert_eq!(p.hairline, Color32::from_rgb(0x96, 0xA9, 0xBB));
+        assert!(p.is_light && !p.use_chamfer);
+        assert_eq!(p.card_radius, 2.0);
+        assert_eq!(p.border_width, 1.0);
+        assert_eq!(p.glass_refraction, 0.0);
+        let lum = |c: Color32| {
+            let [r, g, b, _] = c.to_srgba_unmultiplied();
+            let f = |v: u8| {
+                let x = v as f32 / 255.0;
+                if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+        };
+        let (fg, bg) = (lum(p.text_primary), lum(p.bg_card));
+        assert!((bg.max(fg) + 0.05) / (bg.min(fg) + 0.05) > 14.0);
+    }
+
+    #[test]
     fn default_theme_is_open_source_abyssal_biolume() {
         assert_eq!(ThemeId::default(), ThemeId::AbyssalBiolume);
-        assert_eq!(ThemeId::COUNT, 11);
-        assert_eq!(ThemeId::ALL.len(), 11);
+        assert_eq!(ThemeId::COUNT, 12);
+        assert_eq!(ThemeId::ALL.len(), 12);
         assert_eq!(
             ThemeId::from_str_id("unknown-random-theme"),
             ThemeId::AbyssalBiolume
@@ -3660,7 +3761,9 @@ mod tests {
         });
         assert!(tide.is_light);
         assert!(tide.noise_amount <= 0.01);
-        assert!(tide.double_border_inset > 0.0);
+        assert_eq!(tide.double_border_inset, 0.0);
+        assert_eq!(tide.card_radius, 2.0);
+        assert_eq!(tide.border_width, 1.0);
     }
 
     #[test]
@@ -3752,8 +3855,10 @@ mod tests {
         assert_eq!(ThemeId::from_str_id("视界瓷白"), ThemeId::HorizonPorcelain);
         assert_eq!(ThemeId::from_str_id("horizon-void"), ThemeId::HorizonVoid);
         assert_eq!(ThemeId::from_str_id("事件视界"), ThemeId::HorizonVoid);
+        assert_eq!(ThemeId::from_str_id("tide-letter-r2"), ThemeId::TideLetterR2);
+        assert_eq!(ThemeId::from_str_id("潮汐来信"), ThemeId::TideLetterR2);
 
-        // 校验全部 11 套主题序列化再反序列化闭环无损
+        // 校验全部 12 套主题序列化再反序列化闭环无损
         for theme in ThemeId::ALL {
             let encoded = serde_json::to_string(&theme).unwrap();
             let decoded: ThemeId = serde_json::from_str(&encoded).unwrap();
@@ -3993,7 +4098,7 @@ mod tests {
     #[test]
     fn p3r_all_nine_cast_palettes_pass_wcag_and_auto_switch_light_dark() {
         assert_eq!(P3R_CAST_THEMES.len(), 9);
-        assert_eq!(ThemeId::COUNT, 11);
+        assert_eq!(ThemeId::COUNT, 12);
 
         let mut violations = Vec::new();
         for spec in &P3R_CAST_THEMES {
@@ -4029,7 +4134,7 @@ mod tests {
             violations.join("\n")
         );
 
-        // 校验全部 11 套内置主题与 Tide R2 均严守 ST-LG-1 折射上限 <= 0.06
+        // 校验全部 12 套内置主题均严守 ST-LG-1 折射上限 <= 0.06
         for t in ThemeId::ALL {
             assert!(
                 t.palette().glass_refraction <= 0.06,

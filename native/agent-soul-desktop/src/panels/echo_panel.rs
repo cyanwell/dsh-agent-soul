@@ -5,7 +5,7 @@ use super::{
     build_highlighted_job, filter_chip, ledger_type_color, ledger_type_label, ledger_types,
     non_empty_opt, paint_bezier_comet, paint_canvas_tech_grid, paint_starfield_dots,
     quad_bezier_eval, quad_bezier_points, render_chip_badge, render_empty_glass_notice,
-    render_icon_disc, render_inline_icon, render_section_title, render_segmented_glass_bar_wrapped,
+    render_icon_disc, render_inline_icon, render_section_title,
     render_semantic_accent_card, themed_glass_card, truncate_chars, EchoSubTab, PanelsState,
     StarMapState, StarMapViewMode, StarRelationKind,
 };
@@ -16,7 +16,7 @@ use crate::models::{
 };
 use crate::theme::{active_palette, palette};
 use crate::ui_kit::{
-    action_pill_button, nav_pill_button, paint_glass_panel, paint_radial_glow, status_beacon,
+    action_pill_button, paint_glass_panel, paint_radial_glow, status_beacon,
     toggle_pill_switch, IconKind,
 };
 use egui::{
@@ -124,79 +124,50 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
     );
     ui.add_space(8.0);
 
-    // 7 态暗玻璃分段切换胶囊（宽屏单行舒展、窄屏优雅折行）
-    render_segmented_glass_bar_wrapped(ui, state.echo_sub_tab.accent(), |ui| {
-        for tab in EchoSubTab::ALL {
-            let active = state.echo_sub_tab == tab;
-            if nav_pill_button(
-                ui,
-                tab.icon(),
-                tab.label_zh(),
-                active,
-                tab.accent(),
-                elapsed,
-            )
-            .clicked()
-            {
-                state.echo_sub_tab = tab;
-                match tab {
-                    EchoSubTab::Search => {}
-                    EchoSubTab::StarMap => {
-                        state.graph_topology_busy = true;
-                        state.graph_topology_loaded = true;
-                        state.graph_topology_error = None;
-                        api.fetch_graph_topology(
-                            non_empty_opt(&state.hmm_session_id),
-                            Some(state.star_map.limit_nodes),
-                        );
-                    }
-                    EchoSubTab::Ledger => {
-                        api.fetch_ledger_stats();
-                        api.fetch_ledger_list(
-                            30,
-                            state.ledger_filter_type.clone(),
-                            non_empty_opt(&state.ledger_filter_query),
-                        );
-                    }
-                    EchoSubTab::Hmm => {
-                        api.fetch_hmm_state(None);
-                        state.hmm_candidates_busy = true;
-                        state.hmm_candidates_loaded = true;
-                        api.fetch_hmm_candidates();
-                    }
-                    EchoSubTab::IndexSync => {
-                        api.fetch_echo_authority();
-                        api.fetch_echo_live();
-                        api.fetch_index_status();
-                    }
-                    EchoSubTab::Doctor => {
-                        api.fetch_echo_doctor(false);
-                        api.fetch_echo_sentinel(false);
-                        state.storage_health_busy = true;
-                        state.storage_health_loaded = true;
-                        api.fetch_storage_health();
-                    }
-                    EchoSubTab::Observatory => {
-                        state.echo_v3.loaded = true;
-                        state.echo_v3.loading = true;
-                        state.echo_v3.v31_loading = true;
-                        state.echo_v3.embedder_loading = true;
-                        state.echo_v3.v4_gov_loading = true;
-                        api.fetch_echo_v3_observatory();
-                        api.fetch_echo_v31_overview();
-                        api.fetch_echo_embedder_status();
-                        api.fetch_echo_v4_governance();
-                    }
-                    EchoSubTab::Diary => {
-                        api.fetch_diary_list();
-                    }
-                }
-            }
-        }
-    });
+    let wide = ui.available_width() >= 860.0;
+    if wide {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(172.0, 0.0), Layout::top_down(Align::Min), |rail| {
+                render_echo_rail(rail, api, state);
+            });
+            ui.add_space(10.0);
+            let body_width = ui.available_width().max(1.0);
+            ui.allocate_ui_with_layout(
+                vec2(body_width, 0.0),
+                Layout::top_down(Align::Min),
+                |body| render_echo_active_subtab(body, api, state, elapsed),
+            );
+        });
+    } else {
+        render_echo_narrow_navigation(ui, api, state);
+        ui.add_space(8.0);
+        render_echo_active_subtab(ui, api, state, elapsed);
+    }
     let _ = tp;
-    ui.add_space(10.0);
+}
 
+fn render_echo_narrow_navigation(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
+    ScrollArea::horizontal().id_salt("echo_subtab_blade_strip").show(ui, |nav| {
+        nav.horizontal(|nav| {
+            for tab in EchoSubTab::ALL {
+                let active = state.echo_sub_tab == tab;
+                let width = (tab.label_zh().chars().count() as f32 * 12.0 + 20.0).max(52.0);
+                let (rect, response) = nav.allocate_exact_size(vec2(width, 29.0), Sense::click());
+                let tp = active_palette();
+                if response.hovered() || active {
+                    nav.painter().rect_filled(rect, CornerRadius::same(2), palette::with_alpha(tab.accent(), if active { 14 } else { 8 }));
+                }
+                nav.painter().text(rect.center(), Align2::CENTER_CENTER, tab.label_zh(), FontId::proportional(12.0), if active { tp.text_primary } else { tp.text_secondary });
+                if active {
+                    nav.painter().rect_filled(Rect::from_min_size(pos2(rect.left() + 4.0, rect.bottom() - 2.0), vec2(rect.width() - 8.0, 2.0)), CornerRadius::ZERO, tab.accent());
+                }
+                if response.clicked() { activate_echo_subtab(api, state, tab); }
+            }
+        });
+    });
+}
+
+fn render_echo_active_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     match state.echo_sub_tab {
         EchoSubTab::Search => render_echo_search_subtab(ui, api, state, elapsed),
         EchoSubTab::StarMap => render_echo_starmap_subtab(ui, api, state, elapsed),
@@ -206,6 +177,48 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         EchoSubTab::Doctor => render_echo_doctor_subtab(ui, api, state, elapsed),
         EchoSubTab::Observatory => render_echo_v3_observatory_subtab(ui, api, state, elapsed),
         EchoSubTab::Diary => render_echo_diary_subtab(ui, api, state, elapsed),
+    }
+}
+
+fn render_echo_rail(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState) {
+    ui.label(crate::ui_kit::bold_text("核心检索", 11.0, active_palette().text_secondary));
+    ui.add_space(4.0);
+    for tab in [EchoSubTab::Search, EchoSubTab::StarMap, EchoSubTab::Ledger, EchoSubTab::Hmm] {
+        render_echo_rail_item(ui, api, state, tab);
+    }
+    ui.add_space(10.0);
+    ui.label(crate::ui_kit::bold_text("引擎治理", 11.0, active_palette().text_secondary));
+    ui.add_space(4.0);
+    for tab in [EchoSubTab::IndexSync, EchoSubTab::Doctor, EchoSubTab::Observatory, EchoSubTab::Diary] {
+        render_echo_rail_item(ui, api, state, tab);
+    }
+}
+
+fn render_echo_rail_item(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) {
+    let active = state.echo_sub_tab == tab;
+    let tp = active_palette();
+    let (rect, response) = ui.allocate_exact_size(vec2(168.0, 30.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), CornerRadius::ZERO, tp.accent_primary);
+    }
+    if response.hovered() || active {
+        ui.painter().rect_filled(rect, CornerRadius::same(2), palette::with_alpha(tp.accent_primary, if active { 18 } else { 10 }));
+    }
+    ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, tab.label_zh(), FontId::proportional(12.0), if active { tp.text_primary } else { tp.text_secondary });
+    if response.clicked() { activate_echo_subtab(api, state, tab); }
+}
+
+fn activate_echo_subtab(api: &ApiHub, state: &mut PanelsState, tab: EchoSubTab) {
+    state.echo_sub_tab = tab;
+    match tab {
+        EchoSubTab::Search => {}
+        EchoSubTab::StarMap => { state.graph_topology_busy = true; state.graph_topology_loaded = true; state.graph_topology_error = None; api.fetch_graph_topology(non_empty_opt(&state.hmm_session_id), Some(state.star_map.limit_nodes)); }
+        EchoSubTab::Ledger => { api.fetch_ledger_stats(); api.fetch_ledger_list(30, state.ledger_filter_type.clone(), non_empty_opt(&state.ledger_filter_query)); }
+        EchoSubTab::Hmm => { api.fetch_hmm_state(None); state.hmm_candidates_busy = true; state.hmm_candidates_loaded = true; api.fetch_hmm_candidates(); }
+        EchoSubTab::IndexSync => { api.fetch_echo_authority(); api.fetch_echo_live(); api.fetch_index_status(); }
+        EchoSubTab::Doctor => { api.fetch_echo_doctor(false); api.fetch_echo_sentinel(false); state.storage_health_busy = true; state.storage_health_loaded = true; api.fetch_storage_health(); }
+        EchoSubTab::Observatory => { state.echo_v3.loaded = true; state.echo_v3.loading = true; state.echo_v3.v31_loading = true; state.echo_v3.embedder_loading = true; state.echo_v3.v4_gov_loading = true; api.fetch_echo_v3_observatory(); api.fetch_echo_v31_overview(); api.fetch_echo_embedder_status(); api.fetch_echo_v4_governance(); }
+        EchoSubTab::Diary => api.fetch_diary_list(),
     }
 }
 

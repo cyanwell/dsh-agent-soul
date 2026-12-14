@@ -65,29 +65,32 @@ import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SNIPPET_CHARS = 280;
-const LARGE_DB_THRESHOLD_BYTES = 32 * 1024 * 1024;
 const ECHO_WORKER_TIMEOUT_MS = 8000;
+const MAX_HYBRID_HTTP_WORKERS = 8;
+let activeHybridHttpWorkers = 0;
 const ECHO_QUERY_WORKER_URL = new URL('../db/echo-query-worker.mjs', import.meta.url);
 
-function dbFileSize(dbPath) {
-  if (!dbPath) return 0;
-  let total = 0;
-  for (const suffix of ['', '-wal']) {
-    try {
-      const st = fs.statSync(dbPath + suffix);
-      if (st && Number.isFinite(st.size)) total += st.size;
-    } catch {}
-  }
-  return total;
-}
-
+let activeEchoSearchWorkers = 0;
+const MAX_ECHO_SEARCH_WORKERS = 4;
 function runEchoSearchInWorker(workerData, timeoutMs = ECHO_WORKER_TIMEOUT_MS) {
   return new Promise((resolve) => {
+    if (activeEchoSearchWorkers >= MAX_ECHO_SEARCH_WORKERS) {
+      resolve({ ok: false, code: 'ECHO_SEARCH_BUSY', error: 'echo query worker capacity reached' });
+      return;
+    }
+    activeEchoSearchWorkers += 1;
     let settled = false;
-    const worker = new Worker(ECHO_QUERY_WORKER_URL, { workerData, execArgv: [] });
+    let worker;
+    try { worker = new Worker(ECHO_QUERY_WORKER_URL, { workerData, execArgv: [] }); }
+    catch (err) {
+      activeEchoSearchWorkers -= 1;
+      resolve({ ok: false, code: 'ECHO_SEARCH_FAILED', error: sanitizeErrorText(err) });
+      return;
+    }
     const done = (val) => {
       if (settled) return;
       settled = true;
+      activeEchoSearchWorkers = Math.max(0, activeEchoSearchWorkers - 1);
       clearTimeout(timer);
       resolve(val);
     };
@@ -680,8 +683,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     // 大库（>=32MB）直接卸载独立只读 Worker + 快速 docsize 对齐核验 + 8s 熔断，主线程 0ms 阻塞
     const useWorker = !(deps && deps.metaStore && !deps.metaStore.closed)
       && metaDbPath
-      && fs.existsSync(metaDbPath)
-      && dbFileSize(metaDbPath) >= LARGE_DB_THRESHOLD_BYTES;
+      && fs.existsSync(metaDbPath);
 
     if (useWorker) {
       const wr = await runEchoSearchInWorker({
@@ -693,7 +695,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         echoSourceId: echoSourceId || null,
         since: since || null,
         until: until || null,
-      });
+      }, clampInt(deps.workerTimeoutMs, ECHO_WORKER_TIMEOUT_MS, 1, ECHO_WORKER_TIMEOUT_MS));
       if (wr && wr.ok) {
         sendJson(res, 200, {
           ok: true,
@@ -884,6 +886,24 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       return true;
     }
 
+    if (activeHybridHttpWorkers >= MAX_HYBRID_HTTP_WORKERS) {
+      if (opened.owned) { try { opened.store.close(); } catch {} }
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-hybrid-p0',
+        degraded: true,
+        code: 'ECHO_QUERY_BUSY',
+        error: 'ECHO query worker capacity reached',
+        verdict: 'abstain',
+        abstained: true,
+        results: [],
+        items: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    activeHybridHttpWorkers += 1;
     try {
       const hasExplicitViewer = Boolean(deps && Object.prototype.hasOwnProperty.call(deps, 'viewer') && deps.viewer !== undefined);
       const vectorSearchFn = deps && typeof deps.vectorSearchFn === 'function' ? deps.vectorSearchFn : undefined;
@@ -905,6 +925,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         vectorSearchFn,
         embedder: resolvedEmbedder || undefined,
         rerankerFn: deps && typeof deps.rerankerFn === 'function' ? deps.rerankerFn : undefined,
+        offload: !(deps && (typeof deps.vectorSearchFn === 'function'
+          || typeof deps.rerankerFn === 'function' || deps.embedder
+          || (deps.metaStore && !deps.metaStore.closed))),
+        timeoutMs: ECHO_WORKER_TIMEOUT_MS,
         ...(hasExplicitViewer ? { viewer: deps.viewer } : {}),
       });
       sendJson(res, 200, Object.assign({}, hybridRes, { ms: Date.now() - t0 }), isHead);
@@ -926,6 +950,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       }, isHead);
       return true;
     } finally {
+      activeHybridHttpWorkers = Math.max(0, activeHybridHttpWorkers - 1);
       if (opened.owned) { try { opened.store.close(); } catch {} }
     }
   }

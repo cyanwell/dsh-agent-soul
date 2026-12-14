@@ -2711,7 +2711,7 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.36, 255)
         }
         ThemeId::P3rReload => palette::mix_color(tp.accent_primary, tp.decor_seal, 0.24, 255),
-        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.38, 255)
         }
     };
@@ -2757,7 +2757,7 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
             palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.44, 255)
         }
         ThemeId::P3rReload => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255),
-        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.40, 255)
         }
     };
@@ -2803,7 +2803,7 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
             palette::mix_color(tp.accent_highlight, tp.accent_primary, 0.38, 255)
         }
         ThemeId::P3rReload => palette::mix_color(tp.accent_highlight, tp.decor_seal, 0.22, 255),
-        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.accent_primary, tp.accent_warm, 0.24, 255)
         }
     };
@@ -2847,7 +2847,7 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
             palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.36, 255)
         }
         ThemeId::P3rReload => palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255),
-        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.32, 255)
         }
     };

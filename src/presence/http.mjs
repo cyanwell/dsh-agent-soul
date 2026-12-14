@@ -58,6 +58,7 @@ export const PRESENCE_WRITE_ROUTES = Object.freeze([
 ]);
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
+const MAX_OUTBOX_DISPATCH_BODY_BYTES = 16 * 1024 * 1024;
 const WEBHOOK_ROUTE_RE = /^\/api\/presence\/webhook\/([^/]+)$/;
 const PROPOSAL_APPROVE_RE = /^\/api\/presence\/proposals\/([^/]+)\/approve$/;
 const SAFE_CHANNEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -1101,7 +1102,7 @@ export async function handlePresenceApi(
         return true;
       }
       let body;
-      try { body = await readJsonBody(req); }
+      try { body = await readJsonBody(req, MAX_OUTBOX_DISPATCH_BODY_BYTES); }
       catch (e) {
         const isTooLarge = e && e.code === 'BODY_TOO_LARGE';
         sendSafeJson(res, isTooLarge ? 413 : 400, {

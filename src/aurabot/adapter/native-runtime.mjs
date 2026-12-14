@@ -17,6 +17,13 @@ import { enforceToolAccess } from '../../presence/envelope.mjs';
 import { resolveStaticModelInfo } from '../../llm/providers.mjs';
 // ★ 2026-12：Powertools 请求遥测按来源归类 —— QQ 会话的回合记为 source=chat
 import { withRequestContext } from '../../powertools/telemetry.mjs';
+import {
+  containsFoldedArgSentinel,
+  inspectPaintingByBatch,
+  queryPaintingLedger,
+  recordPaintingReceipt,
+  safeWebSearch,
+} from './social-tools-safe.mjs';
 
 const normPath = (p) => String(p || '').replace(/[\\/]+$/, '').toLowerCase();
 
@@ -798,7 +805,7 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
 }
 
 const SOCIAL_SENSITIVE_KEY_RE = /(?:^|[_-])(?:token|apikey|api_key|secret|cookie|authorization|password|passwd|private_key|privatekey|credential|cred|access_token|accesstoken|signing_secret|signingsecret|httptoken|wstoken)(?:$|[_-])/i;
-const SOCIAL_ABS_PATH_RE = /(?:[A-Za-z]:\\[^\s"'`]+|\/(?:Users|home|etc|var|opt|tmp|root|proc|sys)\/[^\s"'`]+)/gi;
+const SOCIAL_ABS_PATH_RE = /(?:[A-Za-z]:[\\/][^\r\n"'`<>|*?]+|(?<![A-Za-z0-9:._-])\/(?:Users|home|etc|var|opt|tmp|root|proc|sys|mnt|workspace|Volumes|Library|srv|run|data|app)\/[^\r\n"'`<>|*?]+)/gi;
 const SOCIAL_SECRET_STR_RE = /(?:\b(?:sk-|sk-ant-|gh[pousr]_|AKIA)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/gi;
 
 /**
@@ -843,6 +850,9 @@ export function deepSanitizeSocialToolOutput(value, maxDepth = 12) {
  */
 export const SOCIAL_SAFE_EXTRA_TOOLS = new Set([
   'qq_draw_image',
+  'qq_web_search',
+  'qq_painting_ledger',
+  'qq_inspect_painting',
 ]);
 
 /**
@@ -1238,6 +1248,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
         : null);
 
   const extraSocialTools = {};
+  const paintingsDir = path.join(path.resolve(String((config && config.dataDir) || path.join(process.cwd(), 'data'))), 'aurabot', 'paintings');
   const img2imgEnabled = Boolean(body.img2imgEnabled);
   const hasCharacterRef = Boolean(body.hasCharacterRef);
   const turnRefImages = Array.isArray(body.turnRefImages)
@@ -1301,6 +1312,9 @@ export async function executeInternalAurabotTurn(payload = {}, {
       },
       async execute(args = {}) {
         const prompt = String(args.prompt || '').trim();
+        if (containsFoldedArgSentinel(prompt)) {
+          return { ok: false, code: 'FOLDED_ARG_NOT_ALLOWED', error: 'prompt 包含上下文折叠占位符 [FOLDED_ARG]，请写出完整画面描述，不要直接复制折叠标记' };
+        }
         if (!prompt) {
           return { ok: false, error: 'prompt 不能为空，请描述要画的画面内容' };
         }
@@ -1347,17 +1361,34 @@ export async function executeInternalAurabotTurn(payload = {}, {
             };
           }
           const savedPath = String(res.path).trim();
-          if (savedPath && !generatedImages.includes(savedPath)) {
-            generatedImages.push(savedPath);
-          }
-          return {
-            ok: true,
+          if (!savedPath) return { ok: false, error: '生成结果缺少图片文件' };
+          fs.mkdirSync(paintingsDir, { recursive: true });
+          const sourceExt = path.extname(savedPath).toLowerCase();
+          const ext = ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(sourceExt) ? sourceExt : '.img';
+          const fileName = `painting-${randomUUID()}${ext}`;
+          fs.copyFileSync(savedPath, path.join(paintingsDir, fileName));
+          if (!generatedImages.includes(savedPath)) generatedImages.push(savedPath);
+          const receipt = recordPaintingReceipt(paintingsDir, {
+            fileName,
             mode: res.mode || (useSelfRef || turnRefTokens.length > 0 ? 'img2img' : 'txt2img'),
             usedSelfRef: Boolean(res.usedSelfRef ?? useSelfRef),
-            refCount: Number(res.refCount || 0),
+            refCount: Number(res.refCount || turnRefTokens.length),
             model: res.model || '',
-            size: res.size || '',
-            bytes: Number(res.bytes || 0),
+            deliveryState: 'queued',
+          });
+          return {
+            ok: true,
+            batchId: receipt.batchId,
+            format: receipt.format,
+            width: receipt.width,
+            height: receipt.height,
+            bytes: receipt.bytes,
+            gifFrames: receipt.gifFrames,
+            isAnimated: receipt.isAnimated,
+            mode: receipt.mode,
+            usedSelfRef: receipt.usedSelfRef,
+            refCount: receipt.refCount,
+            model: receipt.model,
             queuedForDelivery: true,
             note: '图片已成功生成并将在你回复后自动发送到聊天窗口；直接自然说一句话即可，不需要在文字里写本地路径或 Markdown 图片语法。',
           };
@@ -1371,6 +1402,27 @@ export async function executeInternalAurabotTurn(payload = {}, {
     };
   }
 
+  const ledgerEnabled = Boolean(body.imageGenEnabled === true || fs.existsSync(paintingsDir));
+  if (ledgerEnabled) {
+    extraSocialTools.qq_painting_ledger = {
+      name: 'qq_painting_ledger', description: '查询最近生成图片的脱敏成品台账。',
+      parameters: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 20 }, batchId: { type: 'string' } } },
+      async execute(args = {}) { return { ok: true, entries: queryPaintingLedger(paintingsDir, { limit: args.limit, batchId: args.batchId }) }; },
+    };
+    extraSocialTools.qq_inspect_painting = {
+      name: 'qq_inspect_painting', description: '免 shell 复验台账图片的格式、分辨率、字节数和 GIF 帧数。',
+      parameters: { type: 'object', properties: { batchId: { type: 'string' } } },
+      async execute(args = {}) { return inspectPaintingByBatch(paintingsDir, { batchId: args.batchId }); },
+    };
+  }
+  if (body.webSearchEnabled !== false) {
+    extraSocialTools.qq_web_search = {
+      name: 'qq_web_search', description: '使用受控公开搜索查询互联网资料，只接受关键词。',
+      parameters: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 10 } }, required: ['query'] },
+      async execute(args = {}) { return safeWebSearch({ query: args.query, limit: args.limit }); },
+    };
+  }
+
   // 不可覆盖的权威身份域：群聊与非主人私聊一律锁定为 social_isolated
   const isGroupTurn = Boolean(body.isGroup) || String(chatKey || '').startsWith('group:') || Boolean(body.groupId);
   const turnIdentityDomain = (!isGroupTurn && body.isOwner === true) ? 'owner_private' : 'social_isolated';
@@ -1381,7 +1433,12 @@ export async function executeInternalAurabotTurn(payload = {}, {
   );
   const socialTools = createSocialSafeToolView(tools, extraSocialTools, {
     identityDomain: turnIdentityDomain,
-    approvedExtraCapabilities: { qq_draw_image: drawCapabilityApproved },
+    approvedExtraCapabilities: {
+      qq_draw_image: drawCapabilityApproved,
+      qq_web_search: body.webSearchEnabled !== false,
+      qq_painting_ledger: ledgerEnabled,
+      qq_inspect_painting: ledgerEnabled,
+    },
   });
 
   let visionRejectedByUpstream = false;

@@ -1,6 +1,7 @@
 # AgentSoul
 
-> **v4.2.2-preview.1 预览版（`v4main` 预览轨）**：完成 Wave 8D 灵犀跨语言群策略唯一契约收敛（`contracts/group-policy.v1.json`，Node/Rust 12 条 Golden Vectors 零漂移校验并保留 `legacy-v1` 兼容档）、落地低性能开销物理弹簧动效 Phase 2（顶栏滑动霓虹光棱、切页 `Full` 专属渐入、ECHO 星图悬停弹簧与静止零重绘彻底治理）及灵犀单轴事件脉冲时间线，同时上线 ECHO 双时态冲突/覆盖证据链（`temporalProvenance`）与离线确定性多臂消融 Runner（`benchmarks/v3/echo-ablation-runner.mjs`）。
+> **v4.2.3-preview.1 预览版（`v4main` 预览轨）**：根治大库检索主线程卡死与 Harness 卡点误判「Core 离线」（ECHO 文件型检索全量卸载至后台 Worker、`/api/health` 纯内存 `<1ms` 极速化、桌面端引入「在线 / Core 繁忙高延迟 / 真离线」三态、灵犀续租抗抖动与 Outbox 16 MiB 媒体上限）；兑现 AuraBot 分身受控只读工具集（`qq_web_search` 固定端点防 SSRF 联网查、`qq_painting_ledger` 脱敏台账、`qq_inspect_painting` 纯 JS 验 GIF 帧数与分辨率，并拦截 `[FOLDED_ARG]` 误传）；100% 原味照搬前端仙人「潮汐来信 · Tide R2（海岸邮局）」为一等旗舰主题（克莱因蓝 `#002FA7` × 信纸 `#F5FAF6` × `F8` 一键速切 + 记忆页左侧 172px 功能轨）。
+> **v4.2.2-preview.1 基础**：完成 Wave 8D 灵犀跨语言群策略唯一契约收敛（`contracts/group-policy.v1.json`，Node/Rust 12 条 Golden Vectors 零漂移校验并保留 `legacy-v1` 兼容档）、落地低性能开销物理弹簧动效 Phase 2（顶栏滑动霓虹光棱、切页 `Full` 专属渐入、ECHO 星图悬停弹簧与静止零重绘彻底治理）及灵犀单轴事件脉冲时间线，同时上线 ECHO 双时态冲突/覆盖证据链（`temporalProvenance`）与离线确定性多臂消融 Runner（`benchmarks/v3/echo-ablation-runner.mjs`）。
 > **v4.2.1-preview.1 基础**：打通移动端 ↔ PC Core 全链路 ACP/MEMSYNC 互联与桌面端手机配对 ACP 状态卡/热切换、上线零丢原话「换气检查点时间旅行（Checkpoint Diff & Rewind）」前后端闭环，并首发低性能开销物理弹簧微动效体系（滑动光刃指示器、六槽缓动与前景 Toast 弹入，静止 0 重绘）。
 > **v4.2.0-preview.1 基础**：对齐 `mobile/` 0.4.0（FFI 18 + iOS + 鸿蒙）与 PC 端 `/api/acp/ws`、清零 PR #63/#64 与 Issue #60/#40、落地 ECHO v4.2 双时态/双语多跳/CRAG 软分层并清零 3 处数学反例、点亮 Wave 6 Harness v4 SQLite WAL 持久化装配，桌面端新增 ECHO 白盒归因抽屉、GeneVault/Isotropy 观测台、右翼「工程 / Runs」驾驶舱与六槽/dSB 实时透视条。
 > **v4.1.2 稳定版摘要**：打通灵犀（Presence / AuraBot）Rust → Core Outbox 全链路出站契约，并全面沿用 Tide R2 × HORIZON×P3R 液璃典藏布局重整桌面端各视图顶部层级，消灭多层横幅叠罗汉。

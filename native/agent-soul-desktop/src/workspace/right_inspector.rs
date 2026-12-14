@@ -257,7 +257,8 @@ pub fn render_right_inspector(
             ThemeId::ObsidianPrism | ThemeId::P3rReload => palette::with_alpha(tp.surface_0, 215),
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
-            | ThemeId::HorizonPorcelain => palette::with_alpha(tp.surface_0, 232),
+            | ThemeId::HorizonPorcelain
+            | ThemeId::TideLetterR2 => palette::with_alpha(tp.surface_0, 232),
         }
     } else {
         Color32::TRANSPARENT

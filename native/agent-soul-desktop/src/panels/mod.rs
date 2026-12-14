@@ -3537,6 +3537,7 @@ pub(super) fn render_icon_disc(
     paint_icon(p, r.center(), diameter * 0.56, icon, accent, elapsed);
 }
 
+#[allow(dead_code)]
 pub(super) fn render_segmented_glass_bar_wrapped(
     ui: &mut Ui,
     accent: Color32,

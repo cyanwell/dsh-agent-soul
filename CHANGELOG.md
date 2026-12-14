@@ -1,3 +1,20 @@
+## [4.2.3-preview.1] — 2026-12-14
+
+AgentSoul v4.2.3-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **Core 防主线程卡死、防 Harness 卡点假离线与灵犀续租韧性**：
+  - `src/web/echo-query-http.mjs` 将文件型 `/api/echo/search` 与 `/api/echo/hybrid-search` 大库查询统一卸载至后台 Worker 线程（8s 超时 + 并发上限 + 优雅降级），彻底解除 15 GB 大库同步扫描钉死 Node 主事件循环导致 193s 卡死的顽疾；
+  - `src/web/server.mjs` 缓存版本号、移除心跳中的磁盘扫描与插件同步，`/api/health` 实现纯内存极速响应；
+  - `src/presence/http.mjs` 仅针对 `POST /api/presence/outbox/dispatch` 放宽媒体出站体上限至 `16 MiB`（其余路由保持 `1 MiB`），彻底消除分身发大图撞 `413 BODY_TOO_LARGE`；
+  - `native/agent-soul-kernel/src/aurabot_host.rs` 将灵犀续租单次超时调优至 `10s`（提前 18s 续约 `45s` TTL，保持 4xx 立即 fail-closed），大幅降低 Core 短暂抖动误断 QQ；
+  - 桌面端 `ui_recovery.rs` / `api.rs` / `main.rs` 区分 `Disconnected` 与 `TimeoutBusy`，`/api/health` 放宽至 `10s` 并接入「在线 / Core 繁忙（琥珀高延迟）/ 真离线（红）」三态（活跃 Harness 任务或任意 API 成功回包绝不误标离线）。
+- **AuraBot 分身受控只读安全工具升级与生图回执根治**：
+  - 新增零依赖安全工具模块 `src/aurabot/adapter/social-tools-safe.mjs` 并经 `SOCIAL_SAFE_EXTRA_TOOLS` 独立能力审批接入 `native-runtime.mjs` 与 `persona.rs`：受控联网查询 `qq_web_search`（固定可信端点防 SSRF + 256 KB 限流 + 注入清洗 + Wikipedia 降级）、脱敏成品台账 `qq_painting_ledger`（只追加 `paintings/ledger.jsonl`，零主机绝对路径）、纯 JS 免 shell 验帧工具 `qq_inspect_painting`（解析 PNG/JPEG/WebP 分辨率与 GIF `0x21F9` 真实帧数和总延迟）；
+  - `qq_draw_image` 入口自动拦截 `[FOLDED_ARG` 换气折叠占位符（未扣次即拒），成功后直接回传完整脱敏回执（`batchId / format / width / height / bytes / gifFrames / isAnimated`），彻底治好「回执空靠猜」。
+- **100% 原味照搬前端仙人「潮汐来信 · Tide R2（海岸邮局）」为一等旗舰主题**：
+  - `theme.rs` & `theme_center.rs` 新增 `ThemeId::TideLetterR2`（旗舰十二曜），精确沿用 `tokens.json` 原配色（版面纸底 `#ECF1F3` / 信纸 `#F5FAF6` / 浮层 `#FFFFFF` / 深墨正文 `#081922` / 克莱因蓝 `#002FA7` / 灰蓝 `#3A5B79` / 反白深墨 `#10232C` / 刻度 `#96A9BB` / `0–2px` 锐利邮票纸边），支持 `F8` 一键切换/还原与本地可选展示字体探测（严守零商业字体入包）；
+  - `panels/echo_panel.rs` 落地 Tide R2 宽屏左侧 `172px` 紧凑功能轨（窄屏横向无框导航条）；`main.rs` 将版本不匹配横幅收敛为顶栏延迟点旁紧凑可展开角标（零推压视口）。
+
 ## [4.2.2-preview.1] — 2026-12-14
 
 AgentSoul v4.2.2-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

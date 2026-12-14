@@ -73,9 +73,9 @@ const DEDUP_MAX_ENTRIES: usize = 4096;
 const MAX_CONCURRENT_TURNS: usize = 8;
 const LOGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOGIN_REPROBE_INTERVAL_MS: u64 = 10_000;
-const LEASE_CORE_TIMEOUT: Duration = Duration::from_secs(5);
-const LEASE_RELEASE_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
-const LEASE_RENEW_RETRY_DELAY: Duration = Duration::from_millis(300);
+const LEASE_CORE_TIMEOUT: Duration = Duration::from_secs(10);
+const LEASE_RELEASE_NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
+const LEASE_RENEW_RETRY_DELAY: Duration = Duration::from_millis(800);
 const WS_ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const WS_CONSECUTIVE_FAIL_RELEASE_THRESHOLD: u32 = 2;
 
@@ -1583,11 +1583,11 @@ impl AurabotRuntimeState {
                                         reload_triggered = true;
                                         break;
                                     }
-                                    // 若持有 Core 签发句柄且距到期不足 12 秒，主动向 Core 事务续约
+                                    // 若持有 Core 签发句柄且距到期不足 18 秒，主动向 Core 事务续约（45s TTL 留足抗瞬态抖动余量）
                                     if lease_now.lease_handle.is_some()
-                                        && lease_now.expires_at_ms.saturating_sub(now) <= 12_000
+                                        && lease_now.expires_at_ms.saturating_sub(now) <= 18_000
                                     {
-                                        if let Err(err) = rt.renew_lease_with_core(30_000).await {
+                                        if let Err(err) = rt.renew_lease_with_core(45_000).await {
                                             rt.api_state.log_event(
                                                 "warn",
                                                 "ws",

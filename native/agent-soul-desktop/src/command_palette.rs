@@ -1144,6 +1144,7 @@ fn theme_icon(theme: ThemeId) -> IconKind {
         ThemeId::P3rReload => IconKind::Layers,
         ThemeId::HorizonPorcelain => IconKind::MoonGlass,
         ThemeId::HorizonVoid => IconKind::Galaxy,
+        ThemeId::TideLetterR2 => IconKind::CeladonLeaf,
     }
 }
 

@@ -236,6 +236,15 @@ impl Live2DAction {
                 Self::Alert => "引力红移告警触发，请立即查看体征与双核看护。",
                 Self::Sleepy => "深空归于静谧……切入低功耗轨道巡航模式。",
             },
+            ThemeId::TideLetterR2 => match self {
+                Self::Idle => "海岸邮局信笺已铺好，克莱因蓝刻度线静候来信。",
+                Self::Happy => "今天的潮汐与航线都恰到好处，邮戳落印清朗。",
+                Self::Think => "正在翻阅信纸档案与海图航线，核对线索……",
+                Self::Focus => "海岸邮局专注态已开启，六层核心指标安静守望。",
+                Self::Butterfly => "潮汐信笺正在跨端投递，联邦航线顺畅同步中。",
+                Self::Alert => "海面观测到异常告警信号，请留意体征与系统状态。",
+                Self::Sleepy => "潮水渐退、灯塔微明……暂入低功耗静息巡航。",
+            },
         }
     }
 }
@@ -874,6 +883,7 @@ impl Live2DState {
                     }
                     ThemeId::HorizonPorcelain => "视界瓷白已澄明展开——光学液璃与悬浮灵动岛已就位。",
                     ThemeId::HorizonVoid => "事件视界已校准——深空黑洞引力环与极光星环已点亮。",
+                    ThemeId::TideLetterR2 => "潮汐来信 · Tide R2 已展开——海岸邮局信纸与克莱因蓝航线已就位。",
                     ThemeId::AbyssalBiolume => "深海鲸歌已响起。",
                 };
                 self.show_bubble_silent(whisper, 3.2);
@@ -2869,6 +2879,9 @@ pub fn render_live2d_stage_v24(
             }
             ThemeId::HorizonVoid => {
                 "AgentSoul 灵境 · 事件视界\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::TideLetterR2 => {
+                "AgentSoul 灵境 · 潮汐来信\n（未发现本地立绘 PNG，已启用矢量守护形态）"
             }
         };
         painter.text(
@@ -5914,7 +5927,8 @@ fn render_golden_stage_left_deck(
         ThemeId::GeminiStarcat
         | ThemeId::P3rReload
         | ThemeId::HorizonPorcelain
-        | ThemeId::HorizonVoid => {
+        | ThemeId::HorizonVoid
+        | ThemeId::TideLetterR2 => {
             let star_h = (deck_h * 0.52).clamp(168.0, 218.0);
             let star_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, star_h));
             let star_resp = ui.interact(
@@ -6516,6 +6530,7 @@ fn draw_stage_status_card(
         ThemeId::P3rReload => "午夜电青",
         ThemeId::HorizonPorcelain => "视界瓷白",
         ThemeId::HorizonVoid => "事件视界",
+        ThemeId::TideLetterR2 => "潮汐来信",
     };
     painter.text(
         card.left_top() + vec2(26.0, 12.0),
@@ -8663,7 +8678,8 @@ fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f3
             | ThemeId::GeminiStarcat
             | ThemeId::P3rReload
             | ThemeId::HorizonPorcelain
-            | ThemeId::HorizonVoid => {
+            | ThemeId::HorizonVoid
+            | ThemeId::TideLetterR2 => {
                 let tp = theme.palette();
                 match i % 4 {
                     0 => with_alpha(tp.text_primary, alpha),

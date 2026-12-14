@@ -150,6 +150,14 @@ impl GalaxyDimension {
                 Self::Ops => Color32::from_rgb(0x7D, 0xD3, 0xFC),
                 Self::Events => Color32::from_rgb(0xFF, 0x82, 0x98),
             },
+            ThemeId::TideLetterR2 => match self {
+                Self::Echo => Color32::from_rgb(0x00, 0x2F, 0xA7),
+                Self::Vital => Color32::from_rgb(0x00, 0x5E, 0x53),
+                Self::Capability => Color32::from_rgb(0x84, 0x40, 0x08),
+                Self::Archive => Color32::from_rgb(0x3A, 0x5B, 0x79),
+                Self::Ops => Color32::from_rgb(0x10, 0x23, 0x2C),
+                Self::Events => Color32::from_rgb(0x98, 0x26, 0x23),
+            },
         }
     }
 }

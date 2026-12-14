@@ -2191,7 +2191,8 @@ impl V22AssetLocator {
         let candidates: &[&str] = match theme {
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
-            | ThemeId::HorizonPorcelain => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
+            | ThemeId::HorizonPorcelain
+            | ThemeId::TideLetterR2 => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
             ThemeId::ObsidianPrism | ThemeId::P3rReload => {
                 &["tex-slate-matte.png", "tex-obsidian-grain.png"]
             }
@@ -2228,7 +2229,8 @@ impl V22AssetLocator {
             | ThemeId::HorizonVoid => "astral-study",
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
-            | ThemeId::HorizonPorcelain => "celadon-editorial",
+            | ThemeId::HorizonPorcelain
+            | ThemeId::TideLetterR2 => "celadon-editorial",
         };
         if !matches!(
             theme,

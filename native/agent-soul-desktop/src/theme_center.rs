@@ -1,7 +1,7 @@
 //! AgentSoulNative v2.6.0 旗舰四分页原生主题中心 (`theme_center.rs`)。
 //!
 //! 工业级旗舰原生 `egui` 主题工作台，顶部清晰 4 分页导航：
-//! 1. **旗舰十一曜 (`Flagship11`)**：展示全部 11 套原生旗舰主题（原有 8 曜 + P3R Reload + Horizon Porcelain + Horizon Void）、
+//! 1. **旗舰十二曜 (`Flagship11`)**：展示全部 12 套原生旗舰主题（原有 11 套 + Tide R2）、
 //!    高定标本卡、P3R 18x4K 壁纸速切黄金双栏舞台、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
 //! 2. **在线社区商店 (`OnlineStore`)**：对接 Core `GET /api/themes/store` 拉取 `v4main/themes/registry.json`，
 //!    支持拉取刷新、10 秒实时试穿（可 `Esc` 提前还原）、一键安装/卸载、按需下载 4K 扩展包（`externalAssetUrl`）及本地社区库管理；
@@ -40,14 +40,14 @@ use serde_json::Value;
 #[allow(dead_code)]
 pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "原生主题中心",
-    "十一曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
-    "旗舰十一曜",
+    "十二曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
+    "旗舰十二曜",
     "在线社区商店",
     "五维深度工坊",
     "打包投稿与 PR",
-    "全部主题 (11)",
+    "全部主题 (12)",
     "深色静谧 (8)",
-    "浅色书房 (3)",
+    "浅色书房 (4)",
     "角色与联动 (3)",
     "深色静谧",
     "浅色书房",
@@ -84,7 +84,7 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "切换主题时自动联动舞台立绘",
     "搜索主题名 / 编号 / 标识 / 风格...",
     "清空",
-    "未匹配到符合条件的主题，可清空检索词查看全部十一曜旗舰。",
+    "未匹配到符合条件的主题，可清空检索词查看全部十二曜旗舰。",
     "磨砂玻璃",
     "液态折射",
     "宣纸乌丝",
@@ -160,7 +160,7 @@ impl ThemeCenterTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Flagship11 => "旗舰十一曜",
+            Self::Flagship11 => "旗舰十二曜",
             Self::OnlineStore => "在线社区商店",
             Self::FiveAxisWorkshop => "五维深度工坊",
             Self::PackageAndPr => "打包投稿与 PR",
@@ -169,7 +169,7 @@ impl ThemeCenterTab {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Flagship11 => "11 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
+            Self::Flagship11 => "12 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
             Self::OnlineStore => "v4main 商店清单 · 一键安装卸载 · 4K 扩展包",
             Self::FiveAxisWorkshop => "五维混搭 · 阅读降暗 · 流光边框 · 动态桌面",
             Self::PackageAndPr => "调色工坊 · .soultheme · .microrig · gh 一键提 PR",
@@ -1014,7 +1014,7 @@ impl ThemeCenterState {
         });
     }
 
-    /// 按当前筛选标签 + 搜索关键词过滤十一曜旗舰主题列表。
+    /// 按当前筛选标签 + 搜索关键词过滤十二曜旗舰主题列表。
     pub fn filtered_themes(&self) -> Vec<ThemeId> {
         let q = self.search_query.trim().to_lowercase();
         ThemeId::ALL
@@ -1416,6 +1416,9 @@ fn parse_theme_id_strict(raw: &str) -> Result<ThemeId, String> {
         "视界",
         "瓷白",
         "黑洞",
+        "潮汐来信",
+        "海岸邮局",
+        "tide-letter-r2",
     ];
     if known.iter().any(|k| s.contains(k)) {
         if s.contains("horizon") && (s.contains("void") || s.contains("黑洞") || s.contains("事件"))
@@ -1423,6 +1426,8 @@ fn parse_theme_id_strict(raw: &str) -> Result<ThemeId, String> {
             Ok(ThemeId::HorizonVoid)
         } else if s.contains("void") || s.contains("黑洞") {
             Ok(ThemeId::HorizonVoid)
+        } else if s.contains("潮汐来信") || s.contains("海岸邮局") || s.contains("tide-letter-r2") {
+            Ok(ThemeId::TideLetterR2)
         } else if s.contains("persona") || s.contains("午夜") {
             Ok(ThemeId::P3rReload)
         } else if s.contains("视界") || s.contains("瓷白") {
@@ -1498,6 +1503,7 @@ fn theme_icon(theme: ThemeId) -> IconKind {
         ThemeId::P3rReload => IconKind::Sparkles,
         ThemeId::HorizonPorcelain => IconKind::MoonGlass,
         ThemeId::HorizonVoid => IconKind::Galaxy,
+        ThemeId::TideLetterR2 => IconKind::SearchEcho,
     }
 }
 
@@ -3260,7 +3266,7 @@ fn render_five_axis_workshop_tab(
     render_v26_exclusive_switches_card(ui, state, tp, eff_pal, elapsed, out);
     ui.add_space(12.0);
 
-    // 3. P3R 18x4K 黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十一曜」，绝不重复铺排）
+    // 3. P3R 18x4K 黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十二曜」，绝不重复铺排）
     let p3r_accent = ThemeId::P3rReload.palette().accent_primary;
     themed_sdf_section(ui, tp, p3r_accent, 13, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3282,7 +3288,7 @@ fn render_five_axis_workshop_tab(
             semantic_badge(ui, tp, "黄金双栏舞台 · 9 角色 x 双画风", p3r_accent);
             ui.label(
                 RichText::new(
-                    "已在「旗舰十一曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
+                    "已在「旗舰十二曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
                 )
                 .size(scaled_px(type_scale::MICRO))
                 .color(tp.text_secondary),
@@ -3523,7 +3529,7 @@ fn render_package_and_pr_tab(
     }
 }
 
-/// 原生十一曜主题自适应精密滑轨控件（替代原生 `egui::Slider`，全面遵循 11px 排印下限与切角/圆角骨相）。
+/// 原生十二曜主题自适应精密滑轨控件（替代原生 `egui::Slider`，全面遵循 11px 排印下限与切角/圆角骨相）。
 pub(crate) fn themed_range_slider(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -4002,7 +4008,7 @@ fn render_flagship_gallery_grid(
         themed_sdf_section(ui, tp, tp.semantic_warn, 18, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("未匹配到符合条件的主题，可清空检索词查看全部十一曜旗舰。")
+                    RichText::new("未匹配到符合条件的主题，可清空检索词查看全部十二曜旗舰。")
                         .size(type_scale::BODY)
                         .color(tp.text_secondary),
                 );
@@ -5778,7 +5784,9 @@ fn paint_miniature_desktop_mockup(
     wcag_short: &str,
     _elapsed: f32,
 ) {
-    let r = if pal.use_chamfer {
+    let r = if tid == ThemeId::TideLetterR2 {
+        2.0
+    } else if pal.use_chamfer {
         0.0
     } else {
         pal.card_radius.clamp(4.0, 12.0)
@@ -5786,7 +5794,13 @@ fn paint_miniature_desktop_mockup(
     let cr = CornerRadius::same(r as u8);
 
     // 1. 外轮廓与底色（Horizon 系列严禁叠任何照片底图，直接呈现纯正径向渐变 + V8 黑洞视界）
-    if matches!(tid, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain) {
+    if tid == ThemeId::TideLetterR2 {
+        painter.rect_filled(rect, cr, pal.bg_deep);
+        painter.line_segment(
+            [pos2(rect.left() + 5.0, rect.bottom() - 12.0), pos2(rect.right() - 5.0, rect.bottom() - 12.0)],
+            Stroke::new(1.0_f32, pal.hairline),
+        );
+    } else if matches!(tid, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain) {
         let clipped = painter.with_clip_rect(rect);
         soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(&clipped, rect, pal.is_light);
         soul_gfx::aesthetics::paint_horizon_event_horizon_backdrop_scaled(
@@ -6004,7 +6018,13 @@ fn paint_miniature_desktop_mockup(
             );
         }
     }
-    if tid == ThemeId::NeoCeladonEditorial {
+    if tid == ThemeId::TideLetterR2 {
+        let seal = Rect::from_min_size(pos2(main_rect.right() - 18.0, main_rect.top() + 5.0), vec2(12.0, 12.0));
+        painter.circle_stroke(seal.center(), 5.0, Stroke::new(1.0_f32, pal.decor_seal));
+        painter.circle_stroke(seal.center(), 2.0, Stroke::new(0.8_f32, pal.accent_primary));
+        painter.line_segment([seal.left_center(), seal.right_center()], Stroke::new(0.8_f32, pal.hairline));
+        painter.line_segment([seal.center_top(), seal.center_bottom()], Stroke::new(0.8_f32, pal.hairline));
+    } else if tid == ThemeId::NeoCeladonEditorial {
         let seal = Rect::from_min_size(
             pos2(main_rect.right() - 14.0, main_rect.top() + 5.0),
             vec2(9.0, 9.0),
@@ -7486,11 +7506,11 @@ mod tests {
     fn theme_center_filter_search_and_json_roundtrip() {
         let mut st = ThemeCenterState::new(ThemeId::GeminiStarcat, ThemeOverrides::default());
 
-        assert_eq!(st.filtered_themes().len(), 11);
+        assert_eq!(st.filtered_themes().len(), 12);
         st.filter = ThemeFilterTab::Dark;
         assert_eq!(st.filtered_themes().len(), 8);
         st.filter = ThemeFilterTab::Light;
-        assert_eq!(st.filtered_themes().len(), 3);
+        assert_eq!(st.filtered_themes().len(), 4);
         st.filter = ThemeFilterTab::Character;
         assert_eq!(
             st.filtered_themes(),

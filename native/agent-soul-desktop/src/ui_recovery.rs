@@ -15,6 +15,22 @@ pub const STEADY_ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 在线态下判定为真正离线的连续健康探活失败阈值（防单次/两次瞬态抖动闪红）。
 pub const OFFLINE_FAILURE_THRESHOLD: u8 = 3;
+/// 连续超时且没有任务活动或其他 API 成功时，才将在线状态降为离线。
+pub const BUSY_TIMEOUT_OFFLINE_THRESHOLD: u8 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthProbeOutcome {
+    Healthy,
+    TimeoutBusy,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreLinkState {
+    Online,
+    BusyHighLatency,
+    Offline,
+}
 
 /// 健康探活回执触发的状态跃迁事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +56,8 @@ pub struct CoreRecoveryTracker {
     ever_online: bool,
     consecutive_failures: u8,
     auto_refresh_count: u64,
+    consecutive_timeouts: u8,
+    link_state: CoreLinkState,
 }
 
 impl CoreRecoveryTracker {
@@ -50,6 +68,8 @@ impl CoreRecoveryTracker {
             ever_online: initial_online,
             consecutive_failures: 0,
             auto_refresh_count: 0,
+            consecutive_timeouts: 0,
+            link_state: if initial_online { CoreLinkState::Online } else { CoreLinkState::Offline },
         }
     }
 
@@ -65,12 +85,93 @@ impl CoreRecoveryTracker {
     /// 收到活跃 SSE 流式对话 chunk 时调用：本机 Core 正在输出数据，立即归零连续失败计数。
     pub fn on_active_stream_activity(&mut self) {
         self.consecutive_failures = 0;
+        self.consecutive_timeouts = 0;
+        if self.online { self.link_state = CoreLinkState::Online; }
+    }
+
+    /// 任意非 health API 成功即证明 Core 可达，清除累计失败并恢复在线。
+    pub fn on_any_api_success(&mut self) -> HealthTransition {
+        self.consecutive_failures = 0;
+        self.consecutive_timeouts = 0;
+        let was_online = self.online;
+        self.online = true;
+        self.link_state = CoreLinkState::Online;
+        if !was_online {
+            let cold_start = !self.ever_online;
+            self.ever_online = true;
+            self.auto_refresh_count += 1;
+            HealthTransition::BecameOnline { cold_start }
+        } else {
+            self.ever_online = true;
+            HealthTransition::StillOnline
+        }
+    }
+
+    pub fn link_state(&self) -> CoreLinkState { self.link_state }
+
+    pub fn on_health_probe(
+        &mut self,
+        outcome: HealthProbeOutcome,
+        streaming_active: bool,
+        api_activity_active: bool,
+    ) -> HealthTransition {
+        if outcome == HealthProbeOutcome::Healthy {
+            return self.on_any_api_success();
+        }
+        if !self.online {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.link_state = CoreLinkState::Offline;
+            return HealthTransition::StillOffline;
+        }
+        match outcome {
+            HealthProbeOutcome::Healthy => unreachable!(),
+            HealthProbeOutcome::Disconnected => {
+                self.consecutive_timeouts = 0;
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let threshold = if streaming_active || api_activity_active {
+                    OFFLINE_FAILURE_THRESHOLD.saturating_mul(2)
+                } else {
+                    OFFLINE_FAILURE_THRESHOLD
+                };
+                if self.consecutive_failures >= threshold {
+                    self.online = false;
+                    self.link_state = CoreLinkState::Offline;
+                    HealthTransition::BecameOffline
+                } else {
+                    self.link_state = if streaming_active || api_activity_active {
+                        CoreLinkState::BusyHighLatency
+                    } else {
+                        CoreLinkState::Online
+                    };
+                    HealthTransition::StillOnline
+                }
+            }
+            HealthProbeOutcome::TimeoutBusy => {
+                self.consecutive_failures = 0;
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                let limit = if streaming_active || api_activity_active {
+                    BUSY_TIMEOUT_OFFLINE_THRESHOLD.saturating_mul(2)
+                } else {
+                    BUSY_TIMEOUT_OFFLINE_THRESHOLD
+                };
+                if self.consecutive_timeouts < limit {
+                    self.link_state = CoreLinkState::BusyHighLatency;
+                    HealthTransition::StillOnline
+                } else {
+                    self.online = false;
+                    self.link_state = CoreLinkState::Offline;
+                    HealthTransition::BecameOffline
+                }
+            }
+        }
     }
 
     /// 主动触发平滑重启 Core 时调用：显式切入离线等待态以启用 1 秒快速探活。
     pub fn mark_restarting(&mut self) {
         self.online = false;
         self.consecutive_failures = 0;
+        self.consecutive_timeouts = 0;
+        self.link_state = CoreLinkState::Offline;
     }
 
     /// 消费一次 `/api/health` 结果并判定是否需要触发状态跃迁（兼容无流式活动上下文的调用）。
@@ -89,6 +190,8 @@ impl CoreRecoveryTracker {
             self.consecutive_failures = 0;
             let prev = self.online;
             self.online = true;
+            self.consecutive_timeouts = 0;
+            self.link_state = CoreLinkState::Online;
             if !prev {
                 let cold_start = !self.ever_online;
                 self.ever_online = true;
@@ -108,8 +211,10 @@ impl CoreRecoveryTracker {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             if self.consecutive_failures >= OFFLINE_FAILURE_THRESHOLD {
                 self.online = false;
+                self.link_state = CoreLinkState::Offline;
                 HealthTransition::BecameOffline
             } else {
+                self.link_state = CoreLinkState::Online;
                 HealthTransition::StillOnline
             }
         }
@@ -297,5 +402,48 @@ mod tests {
             HealthTransition::BecameOffline
         );
         assert!(!tracker.is_online());
+    }
+
+    #[test]
+    fn v423_timeout_is_busy_until_six_inactive_probes() {
+        let mut tracker = CoreRecoveryTracker::new(true);
+        for _ in 0..5 {
+            assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, false), HealthTransition::StillOnline);
+            assert_eq!(tracker.link_state(), CoreLinkState::BusyHighLatency);
+            assert!(tracker.is_online());
+        }
+        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, false), HealthTransition::BecameOffline);
+        assert_eq!(tracker.link_state(), CoreLinkState::Offline);
+    }
+
+    #[test]
+    fn v423_disconnected_requires_three_and_success_restores_online() {
+        let mut tracker = CoreRecoveryTracker::new(true);
+        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false), HealthTransition::StillOnline);
+        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false), HealthTransition::StillOnline);
+        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::Disconnected, false, false), HealthTransition::BecameOffline);
+        assert_eq!(tracker.on_any_api_success(), HealthTransition::BecameOnline { cold_start: false });
+        assert_eq!(tracker.link_state(), CoreLinkState::Online);
+        assert_eq!(tracker.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn v423_timeout_with_active_task_has_bounded_grace_before_offline() {
+        let mut tracker = CoreRecoveryTracker::new(true);
+        for _ in 0..11 {
+            assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, true), HealthTransition::StillOnline);
+        }
+        assert!(tracker.is_online());
+        assert_eq!(tracker.link_state(), CoreLinkState::BusyHighLatency);
+        // 超过有界宽限上限（12 次）后仍必须诚实转 Offline，防卡死活动标志永久掩盖断联
+        assert_eq!(tracker.on_health_probe(HealthProbeOutcome::TimeoutBusy, false, true), HealthTransition::BecameOffline);
+        assert_eq!(tracker.link_state(), CoreLinkState::Offline);
+
+        // 真连接拒绝（Disconnected）即便带活跃标志也应在有界宽限（6 次）内诚实转 Offline
+        let mut t2 = CoreRecoveryTracker::new(true);
+        for _ in 0..5 {
+            assert_eq!(t2.on_health_probe(HealthProbeOutcome::Disconnected, true, true), HealthTransition::StillOnline);
+        }
+        assert_eq!(t2.on_health_probe(HealthProbeOutcome::Disconnected, true, true), HealthTransition::BecameOffline);
     }
 }
