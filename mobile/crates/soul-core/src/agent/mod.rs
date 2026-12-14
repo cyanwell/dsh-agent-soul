@@ -26,6 +26,7 @@ pub mod runtime_tail;
 pub mod stall;
 pub mod tail;
 pub mod turn;
+pub mod watchdog;
 pub mod window;
 
 pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, StepProfile, ToolCallReq};
