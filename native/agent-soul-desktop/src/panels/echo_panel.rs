@@ -5,9 +5,9 @@ use super::{
     build_highlighted_job, filter_chip, ledger_type_color, ledger_type_label, ledger_types,
     non_empty_opt, paint_bezier_comet, paint_canvas_tech_grid, paint_starfield_dots,
     quad_bezier_eval, quad_bezier_points, render_chip_badge, render_empty_glass_notice,
-    render_icon_disc, render_inline_icon, render_panel_header, render_section_title,
-    render_segmented_glass_bar_wrapped, render_semantic_accent_card, themed_glass_card,
-    truncate_chars, EchoSubTab, PanelsState, StarMapState, StarMapViewMode, StarRelationKind,
+    render_icon_disc, render_inline_icon, render_section_title, render_segmented_glass_bar_wrapped,
+    render_semantic_accent_card, themed_glass_card, truncate_chars, EchoSubTab, PanelsState,
+    StarMapState, StarMapViewMode, StarRelationKind,
 };
 use crate::api::{ApiHub, EchoSurface, SearchMode};
 use crate::models::{
@@ -34,11 +34,12 @@ use std::f32::consts::{PI, TAU};
 pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
 
-    render_panel_header(
+    crate::ui_kit::compact_toolbar_header(
         ui,
+        &tp,
         state.echo_sub_tab.icon(),
-        "ECHO · 《墨》 · HMM 记忆中枢",
-        "统一真索引检索、3D 记忆星图、SQLite 主动记忆、动态推理链与候选《墨》、四域分层存储体检与日记档案",
+        "ECHO 记忆",
+        &[],
         state.echo_sub_tab.accent(),
         elapsed,
         |ui| {

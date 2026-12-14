@@ -578,15 +578,29 @@ pub fn render_left_rail(
             {
                 rail_state.trigger_folder_picker();
             }
-            if action_pill_button(ui, None, "排序", tp.text_secondary, rail_state.show_sort_bar, elapsed)
-                .on_hover_text("排序")
-                .clicked()
+            if action_pill_button(
+                ui,
+                None,
+                "排序",
+                tp.text_secondary,
+                rail_state.show_sort_bar,
+                elapsed,
+            )
+            .on_hover_text("排序")
+            .clicked()
             {
                 rail_state.show_sort_bar = !rail_state.show_sort_bar;
             }
-            if action_pill_button(ui, Some(IconKind::SearchEcho), "搜索", tp.text_secondary, rail_state.show_search_bar, elapsed)
-                .on_hover_text("搜索")
-                .clicked()
+            if action_pill_button(
+                ui,
+                Some(IconKind::SearchEcho),
+                "搜索",
+                tp.text_secondary,
+                rail_state.show_search_bar,
+                elapsed,
+            )
+            .on_hover_text("搜索")
+            .clicked()
             {
                 rail_state.show_search_bar = !rail_state.show_search_bar;
             }
@@ -839,9 +853,16 @@ pub fn render_left_rail(
                         workspace_state_dirty = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_pill_button(ui, Some(IconKind::Close), "移除", tp.semantic_warn, false, elapsed)
-                            .on_hover_text("移除工作区，会话移回临时会话")
-                            .clicked()
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Close),
+                            "移除",
+                            tp.semantic_warn,
+                            false,
+                            elapsed,
+                        )
+                        .on_hover_text("移除工作区，会话移回临时会话")
+                        .clicked()
                         {
                             remove_workspace = Some(index);
                         }
@@ -905,11 +926,7 @@ pub fn render_left_rail(
             }
 
             ui.horizontal(|ui| {
-                let arrow = if rail_state.temp_expanded {
-                    "v"
-                } else {
-                    ">"
-                };
+                let arrow = if rail_state.temp_expanded { "v" } else { ">" };
                 let active = rail_state.active_temp_workspace;
                 if ui
                     .add(

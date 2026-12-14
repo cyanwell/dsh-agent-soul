@@ -1800,115 +1800,117 @@ impl AgentSoulApp {
 
         match rel {
             CoreVersionRelation::CoreOlder(core_ver) => {
-                let bg = palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, 242);
+                let bg = palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, if tp.is_light { 246 } else { 236 });
                 let border = palette::with_alpha(tp.semantic_warn, 175);
-                egui::TopBottomPanel::top("core_version_mismatch_banner")
-                    .frame(
+                egui::Area::new(egui::Id::new("core_version_mismatch_banner"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 54.0))
+                    .show(ctx, |ui| {
                         Frame::NONE
                             .fill(bg)
-                            .inner_margin(Margin::symmetric(16, 7))
-                            .stroke(Stroke::new(1.0_f32, border)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            ui_kit::semantic_badge(
-                                ui,
-                                &tp,
-                                format!("Core v{core_ver} < v{APP_VERSION}").as_str(),
-                                tp.semantic_warn,
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "检测到后台 Core 仍为旧版 v{core_ver}，建议平滑重启切至 v{APP_VERSION}。"
-                                ))
-                                .size(theme::scaled_px(theme::type_scale::CAPTION))
-                                .color(tp.text_primary),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if ui_kit::interactive_chip(
-                                    ui,
-                                    &tp,
-                                    "稍后",
-                                    false,
-                                    tp.text_secondary,
-                                )
-                                .clicked()
-                                {
-                                    do_dismiss = true;
-                                }
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::RefreshSync),
-                                    &format!("一键平滑重启 Core 切至 v{APP_VERSION}"),
-                                    tp.semantic_warn,
-                                    true,
-                                    self.elapsed,
-                                )
-                                .on_hover_text("优雅退出旧后台 Core 并立即拉起最新托管 Core 自动重连")
-                                .clicked()
-                                {
-                                    do_upgrade_core = true;
-                                }
+                            .stroke(Stroke::new(1.0_f32, border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_max_width(520.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                    ui_kit::semantic_badge(
+                                        ui,
+                                        &tp,
+                                        format!("Core v{core_ver} < v{APP_VERSION}").as_str(),
+                                        tp.semantic_warn,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "后台 Core 仍为旧版 v{core_ver}，建议平滑重启切至 v{APP_VERSION}。"
+                                        ))
+                                        .size(theme::scaled_px(theme::type_scale::CAPTION))
+                                        .color(tp.text_primary),
+                                    );
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::RefreshSync),
+                                        &format!("一键平滑重启 Core 切至 v{APP_VERSION}"),
+                                        tp.semantic_warn,
+                                        true,
+                                        self.elapsed,
+                                    )
+                                    .on_hover_text("优雅退出旧后台 Core 并立即拉起最新托管 Core 自动重连")
+                                    .clicked()
+                                    {
+                                        do_upgrade_core = true;
+                                    }
+                                    if ui_kit::interactive_chip(
+                                        ui,
+                                        &tp,
+                                        "稍后",
+                                        false,
+                                        tp.text_secondary,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_dismiss = true;
+                                    }
+                                });
                             });
-                        });
                     });
             }
             CoreVersionRelation::CoreNewer(core_ver) => {
-                let bg = palette::mix_color(tp.surface_2, tp.semantic_info, 0.13, 242);
-                let border = palette::with_alpha(tp.semantic_info, 170);
-                egui::TopBottomPanel::top("core_version_mismatch_banner")
-                    .frame(
+                let bg = palette::mix_color(tp.surface_2, tp.semantic_info, 0.14, if tp.is_light { 246 } else { 236 });
+                let border = palette::with_alpha(tp.semantic_info, 175);
+                egui::Area::new(egui::Id::new("core_version_mismatch_banner"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 54.0))
+                    .show(ctx, |ui| {
                         Frame::NONE
                             .fill(bg)
-                            .inner_margin(Margin::symmetric(16, 7))
-                            .stroke(Stroke::new(1.0_f32, border)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            ui_kit::semantic_badge(
-                                ui,
-                                &tp,
-                                format!("Core v{core_ver} > v{APP_VERSION}").as_str(),
-                                tp.semantic_info,
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "后台 Core (v{core_ver}) 新于当前桌面端 (v{APP_VERSION})，请检查桌面端更新包。"
-                                ))
-                                .size(theme::scaled_px(theme::type_scale::CAPTION))
-                                .color(tp.text_primary),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if ui_kit::interactive_chip(
-                                    ui,
-                                    &tp,
-                                    "忽略",
-                                    false,
-                                    tp.text_secondary,
-                                )
-                                .clicked()
-                                {
-                                    do_dismiss = true;
-                                }
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::Sparkles),
-                                    "检查更新",
-                                    tp.semantic_info,
-                                    true,
-                                    self.elapsed,
-                                )
-                                .on_hover_text("打开桌面端无痛更新检测以升级至与 Core 匹配的新版本")
-                                .clicked()
-                                {
-                                    do_check_desktop_update = true;
-                                }
+                            .stroke(Stroke::new(1.0_f32, border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_max_width(520.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                    ui_kit::semantic_badge(
+                                        ui,
+                                        &tp,
+                                        format!("Core v{core_ver} > v{APP_VERSION}").as_str(),
+                                        tp.semantic_info,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "后台 Core (v{core_ver}) 新于当前桌面端 (v{APP_VERSION})，请检查桌面端更新包。"
+                                        ))
+                                        .size(theme::scaled_px(theme::type_scale::CAPTION))
+                                        .color(tp.text_primary),
+                                    );
+                                    if action_pill_button(
+                                        ui,
+                                        Some(IconKind::Sparkles),
+                                        "检查更新",
+                                        tp.semantic_info,
+                                        true,
+                                        self.elapsed,
+                                    )
+                                    .on_hover_text("打开桌面端无痛更新检测以升级至与 Core 匹配的新版本")
+                                    .clicked()
+                                    {
+                                        do_check_desktop_update = true;
+                                    }
+                                    if ui_kit::interactive_chip(
+                                        ui,
+                                        &tp,
+                                        "忽略",
+                                        false,
+                                        tp.text_secondary,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_dismiss = true;
+                                    }
+                                });
                             });
-                        });
                     });
             }
         }
@@ -6688,7 +6690,8 @@ impl AgentSoulApp {
                                         );
                                         if cresp
                                             .on_hover_text(format!(
-                                                "{core_badge_full}\n点击开启 L2 内核诊断总览"
+                                                "{core_badge_full}
+点击开启 L2 内核诊断总览"
                                             ))
                                             .clicked()
                                         {
@@ -6944,9 +6947,11 @@ impl AgentSoulApp {
                                 self.elapsed,
                             )
                             .on_hover_text(if theater_centered_on {
-                                "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）\n点击切换为「铺满全宽」"
+                                "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）
+点击切换为「铺满全宽」"
                             } else {
-                                "当前：铺满全宽工作区\n点击切换为「居中平衡」对称悬空液璃剧场（两侧留出壁纸呼吸感）"
+                                "当前：铺满全宽工作区
+点击切换为「居中平衡」对称悬空液璃剧场（两侧留出壁纸呼吸感）"
                             })
                             .clicked()
                             {
@@ -6967,7 +6972,8 @@ impl AgentSoulApp {
                                 self.elapsed,
                             )
                             .on_hover_text(if lite_mode_on {
-                                "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊）\n点击一键切回华丽活体主题"
+                                "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊）
+点击一键切回华丽活体主题"
                             } else {
                                 "开启纯白极简低功耗模式：立即释放活体模型与壁纸显存，关闭模糊与动效（核显/轻薄本推荐）"
                             })
@@ -6987,7 +6993,8 @@ impl AgentSoulApp {
                                 true,
                             )
                             .on_hover_text(format!(
-                                "当前主题：{}\n点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
+                                "当前主题：{}
+点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
                                 cur_theme.display_name(),
                             ));
                             if theme_resp.secondary_clicked() {
@@ -7539,7 +7546,8 @@ impl AgentSoulApp {
                                 self.elapsed,
                             )
                             .on_hover_text(format!(
-                                "{core_badge_full}\n点击打开 L2 Cinema Rack Focus 内核诊断总览"
+                                "{core_badge_full}
+点击打开 L2 Cinema Rack Focus 内核诊断总览"
                             ))
                             .clicked()
                             {
@@ -7579,7 +7587,9 @@ impl AgentSoulApp {
                                 self.elapsed,
                             )
                             .on_hover_text(format!(
-                                "唤出/收起无边框透明置顶悬浮桌宠 (Ctrl+Shift+C)\n与主工作台并存 · 拖曳人物即可移动位置\n{core_badge_full}"
+                                "唤出/收起无边框透明置顶悬浮桌宠 (Ctrl+Shift+C)
+与主工作台并存 · 拖曳人物即可移动位置
+{core_badge_full}"
                             ))
                             .clicked()
                             {
@@ -7601,9 +7611,11 @@ impl AgentSoulApp {
                                     self.elapsed,
                                 )
                                 .on_hover_text(if theater_centered_on {
-                                    "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）\n点击切换为「铺满全宽」"
+                                    "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）
+点击切换为「铺满全宽」"
                                 } else {
-                                    "当前：铺满全宽工作区\n点击切换为「居中平衡」对称悬空液璃剧场"
+                                    "当前：铺满全宽工作区
+点击切换为「居中平衡」对称悬空液璃剧场"
                                 })
                                 .clicked()
                                 {
@@ -7627,7 +7639,8 @@ impl AgentSoulApp {
                                 self.elapsed,
                             )
                             .on_hover_text(if lite_mode_on {
-                                "纯白极简低功耗模式已开启（已释放壁纸与活体模型显存）\n点击一键切回华丽活体主题"
+                                "纯白极简低功耗模式已开启（已释放壁纸与活体模型显存）
+点击一键切回华丽活体主题"
                             } else {
                                 "开启纯白极简低功耗模式：纯白高对比零模糊界面、禁载活体与大壁纸并立即释放显存（预计省 > 800 MB 显存）"
                             })
@@ -7647,7 +7660,8 @@ impl AgentSoulApp {
                                 false,
                             )
                             .on_hover_text(format!(
-                                "当前主题：{}\n点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
+                                "当前主题：{}
+点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
                                 cur_theme.display_name(),
                             ));
                             if theme_resp.secondary_clicked() {
@@ -7837,9 +7851,11 @@ impl AgentSoulApp {
                                 tp.text_primary,
                             );
                             let style_tip = if is_allout {
-                                "当前画风：16:9 总攻击 (攻)\n点击速切至「负空间立绘 (立)」"
+                                "当前画风：16:9 总攻击 (攻)
+点击速切至「负空间立绘 (立)」"
                             } else {
-                                "当前画风：负空间立绘 (立)\n点击速切至「16:9 总攻击 (攻)」"
+                                "当前画风：负空间立绘 (立)
+点击速切至「16:9 总攻击 (攻)」"
                             };
                             if sresp.on_hover_text(style_tip).clicked() {
                                 toggle_style = true;
@@ -8211,7 +8227,8 @@ impl AgentSoulApp {
                         self.elapsed,
                     )
                     .on_hover_text(if lite_mode_on {
-                        "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊，已释放显存）\n点击一键切回华丽活体主题"
+                        "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊，已释放显存）
+点击一键切回华丽活体主题"
                     } else {
                         "一键开启纯白极简低功耗模式：释放 .microrig 与 2K/4K 壁纸显存、关闭粒子与模糊着色器（预计节省 > 800 MB 显存）"
                     })
@@ -12135,7 +12152,7 @@ impl eframe::App for AgentSoulApp {
                     ui.painter().rect_stroke(
                         frame_rect,
                         CornerRadius::same(if tp.use_chamfer { 4 } else { 14 }),
-                        Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 115)),
+                        Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 56)),
                         StrokeKind::Outside,
                     );
                     liquid_glass::paint_horizon_island_lightblade(
@@ -12987,9 +13004,11 @@ fn render_frameless_subtab_bar<T: Copy + Eq>(
                     } else {
                         FontId::proportional(fsize)
                     };
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(label_of(item).to_string(), font, tp.text_primary);
+                    let galley = ui.painter().layout_no_wrap(
+                        label_of(item).to_string(),
+                        font,
+                        tp.text_primary,
+                    );
                     let bw = (galley.size().x + 34.0).max(76.0).ceil();
                     let bh = (galley.size().y + 12.0).max(28.0).ceil();
                     let (rect, resp) = ui.allocate_exact_size(vec2(bw, bh), Sense::click());
@@ -14971,7 +14990,14 @@ fn main() {
         let report = self_check::run_self_check(&cfg);
         let json = serde_json::to_string_pretty(&report)
             .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize\"}".to_string());
-        let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{json}\n").as_bytes());
+        let _ = std::io::Write::write_all(
+            &mut std::io::stdout(),
+            format!(
+                "{json}
+"
+            )
+            .as_bytes(),
+        );
         let _ = std::io::Write::flush(&mut std::io::stdout());
         std::process::exit(if report.ok { 0 } else { 1 });
     }
@@ -15822,10 +15848,10 @@ mod v25_modal_guard_tests {
     }
 
     #[test]
-    fn theater_centered_rect_is_symmetric_and_clamped_to_1120px() {
+    fn theater_centered_rect_is_symmetric_and_clamped_to_1180px() {
         let wide = Rect::from_min_max(pos2(40.0, 60.0), pos2(1920.0, 1020.0));
         let centered = compute_theater_content_rect(wide, true);
-        assert!((centered.width() - 1120.0).abs() < 0.01);
+        assert!((centered.width() - 1180.0).abs() < 0.01);
         let left_gap = centered.left() - wide.left();
         let right_gap = wide.right() - centered.right();
         assert!(
@@ -15919,7 +15945,7 @@ fn classify_core_version_relation(core_raw: &str, app_raw: &str) -> Option<CoreV
 
 /// 计算全站对称悬空液璃剧场内容矩形（居中平衡最大宽度 1120px，全宽原样返回）。
 fn compute_theater_content_rect(avail: Rect, centered: bool) -> Rect {
-    const THEATER_MAX_WIDTH: f32 = 1120.0;
+    const THEATER_MAX_WIDTH: f32 = 1180.0;
     if !centered || avail.width() <= THEATER_MAX_WIDTH + 24.0 {
         return avail;
     }

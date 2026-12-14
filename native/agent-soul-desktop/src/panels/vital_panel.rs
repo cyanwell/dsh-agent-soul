@@ -1,8 +1,7 @@
 use super::{
     extract_json_field_str, format_value_brief, non_empty_opt, paint_dashed_line,
     render_chip_badge, render_empty_glass_notice, render_icon_disc, render_inline_icon,
-    render_mini_stat, render_panel_header, render_section_title,
-    render_segmented_glass_bar_wrapped, themed_glass_card, truncate_chars, PanelsState,
+    render_mini_stat, render_section_title, themed_glass_card, truncate_chars, PanelsState,
     VitalSubTab,
 };
 use crate::api::ApiHub;
@@ -11,8 +10,7 @@ use crate::models::{
 };
 use crate::theme::{active_palette, palette};
 use crate::ui_kit::{
-    action_pill_button, nav_pill_button, paint_metric_ring, paint_sparkline, status_beacon,
-    IconKind,
+    action_pill_button, paint_metric_ring, paint_sparkline, status_beacon, IconKind,
 };
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
@@ -84,12 +82,16 @@ pub fn render_vital_panel_with_state(
         .id_salt("vital_panel_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            // ── 顶部高定标题栏 ─────────────────────────────────────────────
-            render_panel_header(
+            let tabs: Vec<_> = VitalSubTab::ALL
+                .iter()
+                .map(|sub| (sub.label_zh(), state.vital_sub_tab == *sub, sub.accent()))
+                .collect();
+            let chosen = crate::ui_kit::compact_toolbar_header(
                 ui,
+                &tp,
                 state.vital_sub_tab.icon(),
-                "体征与多宿主监测台",
-                "Core 健康脉冲、换气诊断上下文自愈、自主运行与核心器官明细",
+                "体征与宿主",
+                &tabs,
                 state.vital_sub_tab.accent(),
                 elapsed,
                 |ui| {
@@ -121,54 +123,34 @@ pub fn render_vital_panel_with_state(
                         }
                     }
                     if let Some(ms) = status.and_then(|s| s.took_ms) {
-                        render_chip_badge(
-                            ui,
-                            &format!("status {ms}ms"),
-                            crate::theme::active_palette().semantic_ok,
-                        );
+                        render_chip_badge(ui, &format!("status {ms}ms"), tp.semantic_ok);
                     }
                 },
             );
-            ui.add_space(8.0);
-
-            // ── 顶部 3 态暗玻璃子页切换栏 ──────────────────────────────────
-            render_segmented_glass_bar_wrapped(ui, state.vital_sub_tab.accent(), |ui| {
-                for sub in VitalSubTab::ALL {
-                    let active = state.vital_sub_tab == sub;
-                    if nav_pill_button(
-                        ui,
-                        sub.icon(),
-                        sub.label_zh(),
-                        active,
-                        sub.accent(),
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.vital_sub_tab = sub;
-                        match sub {
-                            VitalSubTab::Overview => {
-                                api.fetch_health();
-                                api.fetch_status();
-                                api.fetch_harnesses();
-                            }
-                            VitalSubTab::Huanqi => {
-                                api.fetch_vitals();
-                                api.fetch_huanqi_panel();
-                                api.fetch_diagnose(non_empty_opt(&state.diagnose_session_filter));
-                                api.fetch_cleanup();
-                            }
-                            VitalSubTab::Autonomy => {
-                                api.fetch_vitals();
-                                api.fetch_autonomy();
-                                api.fetch_organs();
-                            }
+            if let Some(idx) = chosen {
+                if let Some(sub) = VitalSubTab::ALL.get(idx).copied() {
+                    state.vital_sub_tab = sub;
+                    match sub {
+                        VitalSubTab::Overview => {
+                            api.fetch_health();
+                            api.fetch_status();
+                            api.fetch_harnesses();
+                        }
+                        VitalSubTab::Huanqi => {
+                            api.fetch_vitals();
+                            api.fetch_huanqi_panel();
+                            api.fetch_diagnose(non_empty_opt(&state.diagnose_session_filter));
+                            api.fetch_cleanup();
+                        }
+                        VitalSubTab::Autonomy => {
+                            api.fetch_vitals();
+                            api.fetch_autonomy();
+                            api.fetch_organs();
                         }
                     }
                 }
-            });
-            ui.add_space(12.0);
-
+            }
+            ui.add_space(4.0);
             match state.vital_sub_tab {
                 VitalSubTab::Overview => render_vital_overview_subtab(
                     ui,

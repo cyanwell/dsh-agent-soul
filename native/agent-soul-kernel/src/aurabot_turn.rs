@@ -41,6 +41,7 @@ use agent_soul_aurabot::onebot::{now_millis, GroupMemberInfo, OneBotClient, OneB
 use agent_soul_aurabot::persona::{render_rules_text, RulesKind};
 use agent_soul_aurabot::presence_bridge::{
     derive_presence_channel_id, is_allowed_outbox_action, CoreOutboxEnvelope, PresenceLeaseState,
+    PRESENCE_OWNER_RUST_CONNECTOR,
 };
 #[cfg(test)]
 use agent_soul_aurabot::storage::PersistedOutboxRow;
@@ -297,9 +298,23 @@ async fn post_core_outbox_envelope_attempt(
                 .await
             {
                 Ok(lease) => {
+                    let retry_instance_id = if lease.instance_id.trim().is_empty() {
+                        runtime.instance_id.clone()
+                    } else {
+                        lease.instance_id.clone()
+                    };
+                    let retry_runtime = {
+                        let rt = lease.effective_runtime().trim();
+                        if rt.is_empty() {
+                            PRESENCE_OWNER_RUST_CONNECTOR.to_string()
+                        } else {
+                            rt.to_string()
+                        }
+                    };
                     let retry_envelope = CoreOutboxEnvelope {
+                        runtime: retry_runtime,
                         lease_epoch: lease.lease_epoch,
-                        instance_id: lease.instance_id.clone(),
+                        instance_id: retry_instance_id,
                         lease_handle: lease.lease_handle.clone(),
                         ..envelope.clone()
                     };
@@ -342,14 +357,18 @@ async fn post_core_outbox_envelope_attempt(
                 .to_string(),
         },
         "sent" | "confirmed" => {
-            let external_id = core_external_message_id(&val).map(str::to_string);
+            let external_id = core_external_message_id(&val);
             if external_id.is_none() {
                 return OutboundDeliveryResult::Unconfirmed {
                     reason: "core_outbox_sent_without_external_message_id".to_string(),
                 };
             }
+            let message_id = val
+                .get("messageId")
+                .and_then(Value::as_i64)
+                .or_else(|| external_id.as_deref().and_then(|s| s.parse::<i64>().ok()));
             OutboundDeliveryResult::Sent {
-                message_id: val.get("messageId").and_then(Value::as_i64),
+                message_id,
                 external_message_id: external_id,
             }
         }
@@ -401,12 +420,26 @@ fn should_recover_lease(status: u16, code: &str, recovery_used: bool) -> bool {
     status == 403 && code == "LEASE_OWNERSHIP_MISMATCH" && !recovery_used
 }
 
-fn core_external_message_id(value: &Value) -> Option<&str> {
-    value
-        .get("externalMessageId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
+fn core_external_message_id(value: &Value) -> Option<String> {
+    let extract = |v: &Value| -> Option<String> {
+        if let Some(s) = v.as_str() {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        } else if let Some(n) = v.as_i64() {
+            return Some(n.to_string());
+        } else if let Some(n) = v.as_u64() {
+            return Some(n.to_string());
+        }
+        None
+    };
+    value.get("externalMessageId").and_then(extract).or_else(|| {
+        value
+            .get("record")
+            .and_then(|r| r.get("externalMessageId"))
+            .and_then(extract)
+    })
 }
 
 fn restricted_core_error_message(value: &str) -> String {
@@ -567,6 +600,19 @@ impl OneBotOutboxGateway {
             self.runtime.sent_today.load(Ordering::Relaxed)
         );
         let idem_key = format!("{channel_id}:{chat_id}:{action}:{now_ms}");
+        let effective_instance_id = if lease.instance_id.trim().is_empty() {
+            self.runtime.instance_id.clone()
+        } else {
+            lease.instance_id.clone()
+        };
+        let effective_runtime = {
+            let rt = lease.effective_runtime().trim();
+            if rt.is_empty() {
+                PRESENCE_OWNER_RUST_CONNECTOR.to_string()
+            } else {
+                rt.to_string()
+            }
+        };
         CoreOutboxEnvelope::new(
             cmd_id.clone(),
             idem_key,
@@ -579,7 +625,8 @@ impl OneBotOutboxGateway {
             cfg.dry_run,
             payload,
         )
-        .with_lease_snapshot(lease.instance_id.clone(), lease.lease_handle.clone())
+        .with_runtime(effective_runtime)
+        .with_lease_snapshot(effective_instance_id, lease.lease_handle.clone())
     }
 
     /// 诚实五态文本/富媒体段出站入口（P0-02 + P1-13）：
@@ -1231,6 +1278,19 @@ pub async fn flush_outbox(runtime: &AurabotRuntimeState) -> (usize, usize, usize
             let params = item.params.clone();
             async move {
                 let lease_c = runtime_c.presence_lease_snapshot();
+                let effective_instance_id = if lease_c.instance_id.trim().is_empty() {
+                    runtime_c.instance_id.clone()
+                } else {
+                    lease_c.instance_id.clone()
+                };
+                let effective_runtime = {
+                    let rt = lease_c.effective_runtime().trim();
+                    if rt.is_empty() {
+                        PRESENCE_OWNER_RUST_CONNECTOR.to_string()
+                    } else {
+                        rt.to_string()
+                    }
+                };
                 let envelope = CoreOutboxEnvelope::new(
                     id.clone(),
                     format!("flush:{id}"),
@@ -1243,7 +1303,8 @@ pub async fn flush_outbox(runtime: &AurabotRuntimeState) -> (usize, usize, usize
                     false,
                     params.clone(),
                 )
-                .with_lease_snapshot(lease_c.instance_id.clone(), lease_c.lease_handle.clone());
+                .with_runtime(effective_runtime)
+                .with_lease_snapshot(effective_instance_id, lease_c.lease_handle.clone());
                 if let Err(reason) = envelope.validate_for_core_dispatch(&lease_c, now_millis()) {
                     return Err(agent_soul_aurabot::onebot::OneBotError::Api {
                         retcode: -403,
@@ -3036,7 +3097,15 @@ mod tests {
         assert!(!should_recover_lease(403, "LEASE_OWNERSHIP_MISMATCH", true));
         assert_eq!(
             core_external_message_id(&json!({"externalMessageId":"real-id"})),
-            Some("real-id")
+            Some("real-id".to_string())
+        );
+        assert_eq!(
+            core_external_message_id(&json!({"record":{"externalMessageId":"nested-id-42"}})),
+            Some("nested-id-42".to_string())
+        );
+        assert_eq!(
+            core_external_message_id(&json!({"externalMessageId": 123456})),
+            Some("123456".to_string())
         );
         assert_eq!(
             core_external_message_id(&json!({"externalMessageId":" "})),
@@ -3660,6 +3729,18 @@ mod tests {
                                 })),
                             );
                         }
+                        if txt.contains("trigger-nested-receipt") {
+                            return (
+                                http::StatusCode::OK,
+                                Json(json!({
+                                    "ok": true,
+                                    "state": "sent",
+                                    "record": {
+                                        "externalMessageId": "556677"
+                                    }
+                                })),
+                            );
+                        }
                         (
                             http::StatusCode::OK,
                             Json(json!({
@@ -3800,7 +3881,10 @@ mod tests {
             "mismatch must produce exactly one retry"
         );
         assert_eq!(dispatches[3]["leaseEpoch"], 1);
+        assert_eq!(dispatches[3]["runtime"], "rust_connector");
+        assert_eq!(dispatches[3]["instanceId"], rt.instance_id);
         assert_eq!(dispatches[4]["leaseEpoch"], 2);
+        assert_eq!(dispatches[4]["runtime"], "rust_connector");
         assert_eq!(dispatches[4]["instanceId"], rt.instance_id);
         assert_eq!(dispatches[4]["leaseHandle"], "refreshed-handle");
         drop(dispatches);
@@ -3809,6 +3893,38 @@ mod tests {
             "Core Outbox mode must NEVER bypass to direct OneBot"
         );
         assert_eq!(core_dispatches.lock().len(), 5);
+
+        // 3b. 即便本地租约快照 instance_id 意外为空、Core 响应只把 externalMessageId 放在 record 中，
+        // build_outbox_envelope 与 flush_outbox 仍必须自动兜底非空 runtime + instanceId 并诚实判为 Sent
+        {
+            let mut l = rt.presence_lease.write();
+            l.instance_id.clear();
+        }
+        let nested_res = gw
+            .dispatch_segments_honest(
+                "group:90000001",
+                &[OneBotSegment::text("trigger-nested-receipt")],
+                "nested",
+            )
+            .await;
+        assert_eq!(
+            nested_res,
+            OutboundDeliveryResult::Sent {
+                message_id: Some(556677),
+                external_message_id: Some("556677".to_string()),
+            }
+        );
+        let (flushed_sent, _, flushed_left) = flush_outbox(&rt).await;
+        assert_eq!(flushed_sent, 1);
+        assert_eq!(flushed_left, 0);
+        {
+            let dispatches = core_dispatches.lock();
+            assert_eq!(dispatches.len(), 7);
+            assert_eq!(dispatches[5]["runtime"], "rust_connector");
+            assert_eq!(dispatches[5]["instanceId"], rt.instance_id);
+            assert_eq!(dispatches[6]["runtime"], "rust_connector");
+            assert_eq!(dispatches[6]["instanceId"], rt.instance_id);
+        }
 
         // 4. P0-02：Core Outbox 地址非法时严禁回落直调 OneBot，返回 core_outbox_required 并记 OUTBOX_BYPASS_BLOCKED
         *rt.core_url.write() = String::new();

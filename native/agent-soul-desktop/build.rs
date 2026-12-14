@@ -176,11 +176,7 @@ fn find_windres() -> Option<PathBuf> {
     }
 
     // 2. 从 PATH 中探测标准 GNU / LLVM windres
-    for candidate in [
-        "windres",
-        "x86_64-w64-mingw32-windres",
-        "llvm-windres",
-    ] {
+    for candidate in ["windres", "x86_64-w64-mingw32-windres", "llvm-windres"] {
         if tool_exists(candidate, "--version") {
             return Some(PathBuf::from(candidate));
         }
@@ -243,12 +239,9 @@ fn generate_win32_res_from_ico(ico_path: &Path, res_out: &Path) -> bool {
         let base = 6 + i * 16;
         let mut head12 = [0u8; 12];
         head12.copy_from_slice(&ico[base..base + 12]);
-        let size = u32::from_le_bytes([
-            ico[base + 8],
-            ico[base + 9],
-            ico[base + 10],
-            ico[base + 11],
-        ]) as usize;
+        let size =
+            u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                as usize;
         let offset = u32::from_le_bytes([
             ico[base + 12],
             ico[base + 13],

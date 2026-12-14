@@ -176,6 +176,7 @@ impl ThemeCenterTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::Flagship11 => IconKind::Galaxy,
@@ -1786,92 +1787,7 @@ pub fn render_theme_center(
 
     // 1. 顶部清晰 4 分页导航栏
     render_top_four_tab_nav(ui, state, &tp, &eff_pal, elapsed, &mut out);
-    ui.add_space(8.0);
-
-    // 1b. 外观与性能快捷开关：纯白极简低功耗模式（核显/轻薄本一键省显存与内存，随时可切回华丽活体模式）
-    {
-        let lite_on = crate::theme::is_low_power_lite_mode();
-        let accent = if lite_on {
-            tp.semantic_ok
-        } else if state.hardware_recommend_lite {
-            tp.semantic_warn
-        } else {
-            tp.accent_primary
-        };
-        let fill = if lite_on {
-            palette::mix_color(tp.surface_1, tp.semantic_ok, 0.08, 255)
-        } else if state.hardware_recommend_lite {
-            palette::mix_color(tp.surface_2, tp.semantic_warn, 0.10, 240)
-        } else {
-            palette::with_alpha(tp.surface_1, 224)
-        };
-        Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(
-                if lite_on || state.hardware_recommend_lite { 1.25_f32 } else { 0.85_f32 },
-                palette::with_alpha(accent, if lite_on { 185 } else { 140 }),
-            ))
-            .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
-            .inner_margin(Margin::symmetric(12, 9))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
-                    ui.label(bold_text(
-                        "纯白极简低功耗模式",
-                        type_scale::BODY,
-                        tp.text_primary,
-                    ));
-                    if lite_on {
-                        semantic_badge(ui, &tp, "已开启 · 零活体/零壁纸/零模糊", tp.semantic_ok);
-                    } else if state.hardware_recommend_lite {
-                        semantic_badge(ui, &tp, "本机推荐开启", tp.semantic_warn);
-                    } else {
-                        semantic_badge(ui, &tp, "按需省电可选", tp.semantic_info);
-                    }
-                    if !state.hardware_summary_zh.trim().is_empty() {
-                        ui.label(
-                            RichText::new(format!("本机：{}", state.hardware_summary_zh.trim()))
-                                .size(scaled_px(type_scale::CAPTION))
-                                .color(tp.text_muted),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn_label = if lite_on {
-                            "切回华丽活体模式"
-                        } else {
-                            "一键开启纯白极简模式"
-                        };
-                        if action_pill_button(
-                            ui,
-                            Some(IconKind::CeladonLeaf),
-                            btn_label,
-                            if lite_on { tp.accent_secondary } else { tp.semantic_ok },
-                            !lite_on,
-                            elapsed,
-                        )
-                        .on_hover_text(
-                            "开启后切换纯白高对比零模糊主题，物理禁载 .microrig 活体与 2K/4K 大壁纸并立即释放显存，关闭全部粒子动效与空闲高频重绘；可随时一键切回华丽主题。",
-                        )
-                        .clicked()
-                        {
-                            out.action = Some(ThemeCenterAction::ToggleLowPowerLiteMode(!lite_on));
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                let sub_desc = if lite_on {
-                    "当前已释放全部壁纸与活体模型显存，关闭 GLSL 模糊着色器与空闲高频重绘；在下方直接应用任意华丽主题或点击右侧按钮即可随时切回。"
-                } else {
-                    "专为核显共享显存 / 老旧轻薄本 / 办公续航优化：纯白高对比界面、禁用 .microrig 与 2K/4K 壁纸并立即释放显存（预计节省 > 800 MB 显存与 60% 内存）。"
-                };
-                ui.label(
-                    RichText::new(sub_desc)
-                        .size(scaled_px(type_scale::CAPTION))
-                        .color(tp.text_secondary),
-                );
-            });
-    }
-    ui.add_space(8.0);
+    ui.add_space(4.0);
 
     // 2. 顶部反馈提示条（复制色值 / JSON 导入导出 / 商店与工坊回执）
     let active_toast: Option<(String, bool)> =
@@ -1892,42 +1808,21 @@ pub fn render_theme_center(
         };
 
     if let Some((msg, is_ok)) = active_toast {
-        let col = if is_ok {
-            tp.semantic_ok
-        } else {
-            tp.semantic_err
-        };
-        Frame::NONE
-            .fill(palette::mix_color(tp.surface_2, col, 0.14, 236))
-            .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 170)))
-            .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 10 }))
-            .inner_margin(Margin::symmetric(12, 7))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        ir.center(),
-                        13.0,
-                        if is_ok {
-                            IconKind::Check
-                        } else {
-                            IconKind::Warn
-                        },
-                        col,
-                        elapsed,
-                    );
-                    ui.label(bold_text(msg, type_scale::CAPTION, tp.text_primary));
-                });
-            });
-        ui.add_space(10.0);
+        crate::ui_kit::render_floating_toast_layer(ui.ctx(), &msg, is_ok);
     }
 
     // 3. 分页主内容区路由
     match state.active_tab {
         ThemeCenterTab::Flagship11 => {
-            render_hero_specimen_card(ui, state, &tp, &eff_pal, &mut assets, elapsed, &mut out);
-            ui.add_space(12.0);
+            let hero_open = ui.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::new("theme_center_summary_expanded"))
+                    .unwrap_or(false)
+            });
+            render_compact_theme_summary(ui, state, &eff_pal, elapsed, hero_open);
+            if hero_open {
+                render_hero_specimen_card(ui, state, &tp, &eff_pal, &mut assets, elapsed, &mut out);
+                ui.add_space(6.0);
+            }
 
             // 向后兼容：若测试或旧入口显式打开 customize_expanded / workshop_open，仍支持在当前页渲染
             if state.customize_expanded {
@@ -1940,11 +1835,40 @@ pub fn render_theme_center(
             }
 
             // 唯一的 P3R 18x4K 壁纸速切 · 主机级黄金双栏舞台（置于旗舰页核心焦点位，杜绝重复铺排）
-            render_p3r_gold_stage_section(ui, state, &tp, &mut assets, elapsed, &mut out);
-            ui.add_space(14.0);
-
+            let p3r_expanded = ui.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::new("theme_center_p3r_expanded"))
+                    .unwrap_or(cur_theme == ThemeId::P3rReload)
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("P3R 黄金双栏舞台")
+                        .size(12.5)
+                        .color(tp.text_secondary),
+                );
+                if crate::ui_kit::interactive_chip(
+                    ui,
+                    &tp,
+                    if p3r_expanded {
+                        "收起舞台"
+                    } else {
+                        "展开舞台"
+                    },
+                    p3r_expanded,
+                    eff_pal.accent_primary,
+                )
+                .clicked()
+                {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("theme_center_p3r_expanded"), !p3r_expanded)
+                    });
+                }
+            });
+            if p3r_expanded {
+                render_p3r_gold_stage_section(ui, state, &tp, &mut assets, elapsed, &mut out);
+                ui.add_space(6.0);
+            }
             render_filter_and_search_bar(ui, state, &tp, elapsed);
-            ui.add_space(12.0);
+            ui.add_space(6.0);
 
             render_flagship_gallery_grid(ui, state, &tp, &mut assets, elapsed, &mut out);
         }
@@ -2016,6 +1940,72 @@ pub fn render_theme_center(
     out
 }
 
+fn render_compact_theme_summary(
+    ui: &mut Ui,
+    state: &mut ThemeCenterState,
+    theme: &ThemePalette,
+    elapsed: f32,
+    expanded: bool,
+) {
+    let tp = active_palette();
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 238 } else { 218 },
+        ))
+        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 120)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold_text(theme.id.short_label_zh(), 13.0, tp.text_primary));
+                ui.add_space(6.0);
+                for color in [
+                    theme.accent_primary,
+                    theme.accent_secondary,
+                    theme.accent_highlight,
+                    theme.accent_warm,
+                    theme.bg_card,
+                    theme.text_primary,
+                ] {
+                    let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                    ui.painter().rect_filled(rect, CornerRadius::same(4), color);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(4),
+                        Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 150)),
+                        StrokeKind::Inside,
+                    );
+                    let [r, g, b, _] = color.to_array();
+                    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                    if response.on_hover_text(format!("复制 {hex}")).clicked() {
+                        ui.ctx().copy_text(hex.clone());
+                        state.copy_hex_toast = Some((format!("已复制 {hex}"), elapsed + 1.8));
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::ui_kit::interactive_chip(
+                        ui,
+                        &tp,
+                        if expanded {
+                            "收起主题详情"
+                        } else {
+                            "展开主题详情"
+                        },
+                        expanded,
+                        theme.accent_primary,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("theme_center_summary_expanded"), !expanded)
+                        });
+                    }
+                });
+            });
+        });
+}
+
 /// 顶部 4 分页导航栏。
 fn render_top_four_tab_nav(
     ui: &mut Ui,
@@ -2026,70 +2016,81 @@ fn render_top_four_tab_nav(
     out: &mut ThemeCenterOutput,
 ) {
     let ov_count = count_active_overrides(&state.draft_overrides);
-    themed_sdf_section(ui, tp, eff_pal.accent_primary, 12, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            for tab in ThemeCenterTab::ALL {
-                let active = state.active_tab == tab;
-                let badge_suffix = match tab {
-                    ThemeCenterTab::Flagship11 => format!("{} (11)", tab.label_zh()),
-                    ThemeCenterTab::OnlineStore => {
-                        if state.store_loaded && !state.store_themes.is_empty() {
-                            format!("{} ({})", tab.label_zh(), state.store_themes.len())
-                        } else {
-                            tab.label_zh().to_string()
-                        }
-                    }
-                    ThemeCenterTab::FiveAxisWorkshop => {
-                        if ov_count > 0 {
-                            format!("{} ({ov_count})", tab.label_zh())
-                        } else {
-                            tab.label_zh().to_string()
-                        }
-                    }
-                    ThemeCenterTab::PackageAndPr => tab.label_zh().to_string(),
-                };
-                let accent = match tab {
+    let tabs: Vec<_> = ThemeCenterTab::ALL
+        .iter()
+        .map(|tab| {
+            let label = match tab {
+                ThemeCenterTab::Flagship11 => format!("{} (11)", tab.label_zh()),
+                ThemeCenterTab::OnlineStore
+                    if state.store_loaded && !state.store_themes.is_empty() =>
+                {
+                    format!("{} ({})", tab.label_zh(), state.store_themes.len())
+                }
+                ThemeCenterTab::FiveAxisWorkshop if ov_count > 0 => {
+                    format!("{} ({ov_count})", tab.label_zh())
+                }
+                _ => tab.label_zh().to_string(),
+            };
+            (
+                label,
+                *tab,
+                match tab {
                     ThemeCenterTab::Flagship11 => eff_pal.accent_primary,
                     ThemeCenterTab::OnlineStore => eff_pal.accent_secondary,
                     ThemeCenterTab::FiveAxisWorkshop => eff_pal.accent_highlight,
                     ThemeCenterTab::PackageAndPr => tp.semantic_ok,
-                };
-                if action_pill_button(ui, Some(tab.icon()), &badge_suffix, accent, active, elapsed)
-                    .on_hover_text(tab.subtitle_zh())
-                    .clicked()
-                {
-                    let prev_tab = state.active_tab;
-                    state.active_tab = tab;
-                    if tab == ThemeCenterTab::OnlineStore
-                        && prev_tab != ThemeCenterTab::OnlineStore
-                        && !state.store_loaded
-                        && !state.store_busy
-                        && out.action.is_none()
-                    {
-                        state.store_busy = true;
-                        out.action = Some(ThemeCenterAction::FetchThemeStore {
-                            force_refresh: false,
-                        });
-                    }
-                }
+                },
+            )
+        })
+        .collect();
+    let view: Vec<_> = tabs
+        .iter()
+        .map(|(label, tab, accent)| (label.as_str(), state.active_tab == *tab, *accent))
+        .collect();
+    let chosen = crate::ui_kit::compact_toolbar_header(
+        ui,
+        tp,
+        IconKind::Layers,
+        "主题中心",
+        &view,
+        eff_pal.accent_primary,
+        elapsed,
+        |ui| {
+            if state.active_tab == ThemeCenterTab::OnlineStore
+                && crate::ui_kit::action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "刷新商店",
+                    eff_pal.accent_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+            {
+                out.action = Some(ThemeCenterAction::FetchThemeStore {
+                    force_refresh: true,
+                });
+                state.store_busy = true;
             }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                if state.wallpaper_mounted {
-                    semantic_badge(ui, tp, "动态壁纸层已挂载", tp.semantic_ok);
-                }
-                ui.label(
-                    RichText::new(state.active_tab.subtitle_zh())
-                        .size(scaled_px(type_scale::MICRO))
-                        .color(tp.text_muted),
-                );
-            });
-        });
-    });
+        },
+    );
+    if let Some(idx) = chosen {
+        if let Some((_, tab, _)) = tabs.get(idx) {
+            let previous = state.active_tab;
+            state.active_tab = *tab;
+            if *tab == ThemeCenterTab::OnlineStore
+                && previous != *tab
+                && !state.store_loaded
+                && !state.store_busy
+            {
+                state.store_busy = true;
+                out.action = Some(ThemeCenterAction::FetchThemeStore {
+                    force_refresh: false,
+                });
+            }
+        }
+    }
 }
-
 #[allow(clippy::too_many_arguments)]
 fn render_hero_specimen_card(
     ui: &mut Ui,

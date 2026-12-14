@@ -1,8 +1,7 @@
 use super::{
     draw_aurora_progress, paint_canvas_latency_badge, paint_canvas_pill, paint_canvas_tech_grid,
-    render_chip_badge, render_icon_disc, render_inline_icon, render_kpi_glass_tile,
-    render_mini_stat, render_panel_header, render_section_title, themed_glass_card, truncate_chars,
-    PanelsState,
+    render_chip_badge, render_icon_disc, render_inline_icon, render_mini_stat, render_panel_header,
+    render_section_title, themed_glass_card, truncate_chars, PanelsState,
 };
 use crate::api::ApiHub;
 use crate::models::{
@@ -99,11 +98,12 @@ fn native_panel_icon(target: &str) -> IconKind {
 pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
 
-    render_panel_header(
+    crate::ui_kit::compact_toolbar_header(
         ui,
+        &tp,
         IconKind::PluginCube,
-        "微内核插件工坊与时光机",
-        "热插拔能力生态、动态工具与路由装配、一键快照回滚",
+        "插件工坊",
+        &[],
         tp.accent_primary,
         elapsed,
         |ui| {
@@ -176,85 +176,79 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
             ),
             None => (0, 0, 0, 0, 0, 0, 0),
         };
-    let active_ratio = if total_cnt > 0 {
-        active_cnt as f32 / total_cnt as f32
-    } else {
-        0.0
-    };
-
-    ui.columns(4, |cols| {
-        themed_glass_card(
-            &mut cols[0],
-            Some(crate::theme::active_palette().semantic_ok),
-            |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(64.0);
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 238 } else { 218 },
+        ))
+        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            let items = [
+                (
+                    "插件",
+                    format!("{active_cnt}/{total_cnt}"),
+                    format!("活跃 {active_cnt} · 总计 {total_cnt} · 停用 {disabled_cnt} · 故障 {faulted_cnt}"),
+                    if faulted_cnt > 0 {
+                        tp.semantic_err
+                    } else {
+                        tp.semantic_ok
+                    },
+                ),
+                (
+                    "动态工具",
+                    format!("{dyn_tools}"),
+                    format!("动态工具 {dyn_tools} · 动态 MCP {dyn_mcp}"),
+                    tp.accent_primary,
+                ),
+                (
+                    "热挂路由",
+                    format!("{dyn_routes}"),
+                    format!("当前热挂 HTTP 路由 {dyn_routes} 条"),
+                    tp.accent_secondary,
+                ),
+                (
+                    "时光机快照",
+                    format!("{}", state.snapshots.len()),
+                    format!("已保存灵魂时光机快照 {} 份", state.snapshots.len()),
+                    tp.semantic_warn,
+                ),
+            ];
+            let gap = 8.0_f32;
+            let n = items.len() as f32;
+            let avail = ui.available_width().max(120.0);
+            let cell_w = ((avail - gap * (n - 1.0)) / n).max(80.0);
+            if avail >= n * 96.0 + gap * (n - 1.0) {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                    paint_metric_ring(
-                        ui.painter(),
-                        r.center(),
-                        27.0,
-                        active_ratio,
-                        crate::theme::active_palette().semantic_ok,
-                        4.5,
-                        "活跃率",
-                        &format!("{active_cnt}/{total_cnt}"),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("已装微内核插件")
-                                .size(12.0)
-                                .color(tp.text_muted),
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, value, tip, accent) in &items {
+                        ui.allocate_ui_with_layout(
+                            vec2(cell_w, 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
+                                ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
+                                    .on_hover_text(tip.as_str());
+                            },
                         );
-                        ui.label(crate::ui_kit::bold_text(
-                            format!("{active_cnt} 活跃"),
-                            16.0,
-                            crate::theme::active_palette().semantic_ok,
-                        ));
-                        ui.label(
-                            RichText::new(format!("停用 {disabled_cnt} · 故障 {faulted_cnt}"))
-                                .size(12.0)
-                                .color(if faulted_cnt > 0 {
-                                    crate::theme::active_palette().semantic_err
-                                } else {
-                                    tp.text_secondary
-                                }),
-                        );
-                    });
+                    }
                 });
-            },
-        );
-        render_kpi_glass_tile(
-            &mut cols[1],
-            IconKind::PluginCube,
-            "动态装配工具",
-            &format!("{dyn_tools}"),
-            &format!("MCP 动态工具 {dyn_mcp}"),
-            tp.accent_primary,
-            elapsed,
-        );
-        render_kpi_glass_tile(
-            &mut cols[2],
-            IconKind::FederationMesh,
-            "热挂动态路由",
-            &format!("{dyn_routes}"),
-            "零重启 HTTP 路由槽",
-            tp.accent_secondary,
-            elapsed,
-        );
-        render_kpi_glass_tile(
-            &mut cols[3],
-            IconKind::Layers,
-            "时光机快照",
-            &format!("{}", state.snapshots.len()),
-            "任意节点秒级回滚",
-            crate::theme::active_palette().semantic_warn,
-            elapsed,
-        );
-    });
-
-    ui.add_space(12.0);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+                    for (label, value, tip, accent) in &items {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
+                            ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
+                                .on_hover_text(tip.as_str());
+                        });
+                    }
+                });
+            }
+        });
+    ui.add_space(6.0);
 
     // 主区域：当灵魂时光机快照为空时，插件网格自动全宽展开，快照空态收成紧凑底部横带，彻底消除右侧 38% 空白黑洞；
     // 当快照非空时呈现左 62% 插件网格 + 右 38% 快照时间轴。
@@ -1896,9 +1890,11 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
             }
         } else {
             ui.label(
-                RichText::new("点击「刷新 MCP Hub」拉取外部 MCP Client Hub 服务器清单与工具注册状态。")
-                    .size(12.0)
-                    .color(tp.text_muted),
+                RichText::new(
+                    "点击「刷新 MCP Hub」拉取外部 MCP Client Hub 服务器清单与工具注册状态。",
+                )
+                .size(12.0)
+                .color(tp.text_muted),
             );
         }
     });
@@ -1948,7 +1944,10 @@ fn paint_fiber_rail(
 
     // 1. 外层柔光护套与光纤主芯线
     p.line_segment([a, b], Stroke::new(4.5_f32, palette::with_alpha(color, 26)));
-    p.line_segment([a, b], Stroke::new(1.5_f32, palette::with_alpha(color, 168)));
+    p.line_segment(
+        [a, b],
+        Stroke::new(1.5_f32, palette::with_alpha(color, 168)),
+    );
 
     // 2. 左右端口光纤焊盘
     for end_pt in [a, b] {
@@ -2017,7 +2016,10 @@ fn paint_topology_node_card(
     p.rect_stroke(
         card_rect,
         cr,
-        Stroke::new(1.0_f32, palette::with_alpha(accent, if tp.is_light { 138 } else { 148 })),
+        Stroke::new(
+            1.0_f32,
+            palette::with_alpha(accent, if tp.is_light { 138 } else { 148 }),
+        ),
         StrokeKind::Inside,
     );
     // 顶部微妙镜面高光棱线
@@ -2026,7 +2028,10 @@ fn paint_topology_node_card(
             pos2(card_rect.left() + 12.0, card_rect.top() + 1.0),
             pos2(card_rect.right() - 12.0, card_rect.top() + 1.0),
         ],
-        Stroke::new(1.0_f32, palette::with_alpha(tp.specular_rim, if tp.is_light { 160 } else { 72 })),
+        Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.specular_rim, if tp.is_light { 160 } else { 72 }),
+        ),
     );
     // 左侧 3px 状态色柱
     let bar = Rect::from_min_max(
@@ -2181,7 +2186,12 @@ fn paint_dualcore_topology_canvas(
         .and_then(|d| d.host_mutation_policy.as_deref())
         .unwrap_or("PeerWatchdog 自愈通道");
     paint_canvas_latency_badge(&p, pos2(center.x, center.y), &lat_txt, lat_col, elapsed);
-    paint_canvas_pill(&p, pos2(center.x, rect.bottom() - 18.0), policy_txt, right_col);
+    paint_canvas_pill(
+        &p,
+        pos2(center.x, rect.bottom() - 18.0),
+        policy_txt,
+        right_col,
+    );
 
     // 4. 渲染左右节点卡
     let left_sub = match harness {

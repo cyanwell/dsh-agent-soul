@@ -373,7 +373,12 @@ fn build_themed_control_surface_shapes(
                 shapes.push(Shape::rect_filled(
                     core_rect,
                     blade_cr,
-                    palette::mix_color(cta_col, tp.specular_rim, 0.55, if tp.is_light { 160 } else { 210 }),
+                    palette::mix_color(
+                        cta_col,
+                        tp.specular_rim,
+                        0.55,
+                        if tp.is_light { 160 } else { 210 },
+                    ),
                 ));
             }
         } else {
@@ -584,7 +589,12 @@ fn build_themed_control_surface_shapes(
 
         let fill = if is_cta {
             let tint = if hovered { 0.26 } else { 0.18 };
-            palette::mix_color(tp.bg_elevated, cta_col, tint, if tp.is_light { 244 } else { 224 })
+            palette::mix_color(
+                tp.bg_elevated,
+                cta_col,
+                tint,
+                if tp.is_light { 244 } else { 224 },
+            )
         } else {
             let tint = if active {
                 0.14
@@ -879,6 +889,155 @@ pub fn workspace_header(
             ui.with_layout(Layout::right_to_left(Align::Center), actions);
         });
     });
+}
+
+/// A single 40px toolbar that combines a concise title, frameless tabs, and trailing actions.
+pub fn compact_toolbar_header(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    icon: IconKind,
+    title: &str,
+    tabs: &[(&str, bool, Color32)],
+    accent: Color32,
+    elapsed: f32,
+    actions: impl FnOnce(&mut Ui),
+) -> Option<usize> {
+    let available = ui.available_width();
+    if available <= 16.0 {
+        drop(actions);
+        return None;
+    }
+    let has_toolbar_space = available >= 320.0;
+    let width = available;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(4.0, 1.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 6.0;
+    let (ir, _) = child.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+    paint_icon(child.painter(), ir.center(), 16.0, icon, accent, elapsed);
+    child.label(bold_text(title, 15.5, tp.text_primary));
+    child.add_space(4.0);
+    let mut selected = None;
+    if has_toolbar_space && !tabs.is_empty() {
+        child.painter().line_segment(
+            [
+                pos2(child.cursor().left(), rect.top() + 10.0),
+                pos2(child.cursor().left(), rect.bottom() - 10.0),
+            ],
+            Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 130)),
+        );
+        child.add_space(2.0);
+        for (idx, (label, active, tab_accent)) in tabs.iter().enumerate() {
+            let tab_px = crate::theme::scaled_px(12.5);
+            let font = if *active {
+                FontId::new(tab_px, bold_family_for(child.ctx()))
+            } else {
+                FontId::proportional(tab_px)
+            };
+            let galley = child.painter().layout_no_wrap(
+                (*label).to_owned(),
+                font,
+                if *active {
+                    tp.text_primary
+                } else {
+                    tp.text_secondary
+                },
+            );
+            let w = galley.size().x + 14.0;
+            let (tab_rect, response) = child.allocate_exact_size(vec2(w, 30.0), Sense::click());
+            if response.hovered() {
+                child.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if child.is_rect_visible(tab_rect) {
+                if *active {
+                    child.painter().rect_filled(
+                        tab_rect.shrink2(vec2(1.0, 0.0)),
+                        CornerRadius::same(5),
+                        palette::with_alpha(*tab_accent, if tp.is_light { 22 } else { 28 }),
+                    );
+                    child.painter().rect_filled(
+                        Rect::from_min_size(
+                            pos2(tab_rect.left() + 5.0, tab_rect.bottom() - 2.0),
+                            vec2((tab_rect.width() - 10.0).max(8.0), 2.0),
+                        ),
+                        CornerRadius::same(1),
+                        *tab_accent,
+                    );
+                }
+                child.painter().galley(
+                    pos2(
+                        tab_rect.center().x - galley.size().x * 0.5,
+                        tab_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    if *active {
+                        tp.text_primary
+                    } else {
+                        tp.text_secondary
+                    },
+                );
+            }
+            if response.on_hover_text(*label).clicked() {
+                selected = Some(idx);
+            }
+            if idx + 1 < tabs.len() {
+                child.add_space(1.0);
+            }
+        }
+    }
+    if has_toolbar_space {
+        child.with_layout(Layout::right_to_left(Align::Center), actions);
+    } else {
+        drop(actions);
+    }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(
+            0.75_f32,
+            palette::with_alpha(tp.hairline, if tp.is_light { 190 } else { 125 }),
+        ),
+    );
+    selected
+}
+
+/// Draw a non-blocking notification above the content without changing panel layout.
+pub fn render_floating_toast_layer(ctx: &egui::Context, message: &str, ok: bool) {
+    let tp = active_palette();
+    let accent = if ok { tp.semantic_ok } else { tp.semantic_err };
+    egui::Area::new(egui::Id::new("global_floating_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -42.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(palette::mix_color(
+                    tp.surface_2,
+                    accent,
+                    0.14,
+                    if tp.is_light { 244 } else { 232 },
+                ))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 170)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            ir.center(),
+                            13.0,
+                            if ok { IconKind::Check } else { IconKind::Warn },
+                            accent,
+                            0.0,
+                        );
+                        ui.label(bold_text(message, type_scale::CAPTION, tp.text_primary));
+                    });
+                });
+        });
 }
 
 /// 全量纯矢量图标枚举（零 Emoji / 零生僻 Unicode，永不出现 Windows 豆腐块 `□`）
@@ -3071,14 +3230,7 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
         .show(ui, add_contents);
     let rect = inner.response.rect;
     let fill = accent
-        .map(|c| {
-            palette::mix_color(
-                tp.bg_card,
-                c,
-                0.05,
-                if tp.is_light { 236 } else { 220 },
-            )
-        })
+        .map(|c| palette::mix_color(tp.bg_card, c, 0.05, if tp.is_light { 236 } else { 220 }))
         .unwrap_or_else(|| {
             palette::with_alpha(tp.bg_glass_strong, if tp.is_light { 234 } else { 208 })
         });

@@ -1,9 +1,9 @@
 # AgentSoul
 
-> **v4.1.1 稳定版摘要**：基于全栈深度审计，彻底清零 17 项跨端 P0/P1 真缺陷，并全站深度落实 HORIZON × P3R 液璃视觉工艺（单层折射 + 高可读磨砂浮雕卡、无框 2px 光刃导航、68px 色环安全净空、双轨光纤拓扑与 384 MiB 纹理缓存）。
-> - **稳定性与可复现发布**：修复 AuraBot 出站租约错误信息保留与受控恢复、1M 上下文帧读取、Web 图片粘贴/拖放/文件选择、ECHO OOV 拒答兼容和插件默认 effect 契约；固定 RSI 合成索引，增加全量 Node 门禁、CI 与分轨发行工具。
-> - **开发者生态与跨端界面**：加入开发者账户、高级调试面板、共创交流区和插件商店的 Core 回环接口与 Rust 设置页；离线时使用明确标记的本地示例，受 X-Soul-Token、回环、只读、权限和插件契约保护。
-> - **视觉与基准**：吸收前端设计包的跨端主题交接与验收方法；采用统一记忆基准 v3.0，并确立 `dev → v4main → ASstable` 稳定发行轨。
+> **v4.1.2 稳定版摘要**：打通灵犀（Presence / AuraBot）Rust → Core Outbox 全链路出站契约，并全面沿用 Tide R2 × HORIZON×P3R 液璃典藏布局重整桌面端各视图顶部层级，消灭多层横幅叠罗汉。
+> - **灵犀出站全链路闭环**：补齐 `CoreOutboxEnvelope.runtime`、在 `acquire/renew` 与出站构造时保底回填被公开视图隐藏的本地 `instance_id`、兼容解析 `payload.message` / `payload` 参数、对齐 `send_poke` 白名单与路由，并双侧透出顶层 `externalMessageId`，彻底根治 `core_outbox_http_403:CHANNEL_LEASE_REQUIRED` 及后续隐性断链。
+> - **Tide R2 液璃布局全面减负**：全站引入单行 `40px` `compact_toolbar_header` 与右下前景浮层 Toast；设置页宽屏改为左 `196px` 固定目录 + 右侧独立滚动区，主题中心移除重复低功耗大横幅、折叠摘要条并按需展开 P3R 黄金双栏舞台，让主题大卡直占首屏；灵犀、记忆、团队、插件、体征统一收口紧凑单行顶条与等宽自适应摘要条。
+> - **v4.1.1 基础**：清零 17 项跨端 P0/P1 真缺陷、落实 HORIZON × P3R 单层折射与高可读磨砂浮雕卡工艺，并确立 `dev → v4main → ASstable` 稳定发行轨。
 > **v4.0.0 架构基础**：
 > - **ECHO 记忆与换气内核（Wave 0–5）**：大库非阻塞工作线程与字节指纹增量快照、可证明换气前缀复用（真实 `AgentLoop` 回放 **`99.12%`** vs 旧模式 `55.71%`）、RSI M1/M2 防自反馈与 225/225 分区泄漏审计、自适应软白化 + 无量纲 Z-score CRAG（L0 误截率降至 **`0.0%`**）、精确作用域指针负边 + 经典确定性 Blume-Capel `dSB` 三态打包（60 子图净值相对 Greedy `+33.67%` / Knapsack `+9.41%`，同主题误伤率 `0.0%`）、`GeneVault` 只追加事务仓（9 类故障 × 100 次回滚 `100/100 PASS`）与离线 RSI 合并门禁，以及 **VCTX-100M** 零新增 LLM 工具虚拟上下文引擎（`100.00 MiB` 压测 Worker 扫描 `718.79 ms`、堆增量 `13.62 MB`、主线程 P99 `19.35 ms`）；同步公开数学基础文档 [`docs/v4/echo-mathematical-foundations.md`](docs/v4/echo-mathematical-foundations.md)。
 > - **工程底座、多宿主与原生事件层（Wave 6–8）**：Harness v4.0 持久化 `TaskRun` / Worktree 隔离 / 独立审查循环与 RFC 8628 开发者工作台；5 主平台（Codex / Claude Code / Antigravity / OpenCode / Generic MCP）+ 2 兼容入口（DSH / ZCode）四态实测自接入与 Ed25519 一次性签署跨宿主协调；「**灵犀（`presence`）**」原生事件层跨进程通道租约防重连冲突与六层联动。

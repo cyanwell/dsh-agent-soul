@@ -792,8 +792,13 @@ impl AurabotRuntimeState {
             return Err(format!("{code}:http_{status}"));
         }
 
-        let granted = PresenceLeaseState::from_core_lease_response(&body)
+        let mut granted = PresenceLeaseState::from_core_lease_response(&body)
             .map_err(|e| format!("invalid_core_lease_response:{e}"))?;
+        // Node Core `toPublicLeaseView` 有意隐藏内部 `instanceId`；此处必须补回本机实例 ID，
+        // 避免后续同实例 reacquire 与 Core Outbox 派发丢失 `instanceId` 导致 403 CHANNEL_LEASE_REQUIRED。
+        if granted.instance_id.trim().is_empty() {
+            granted.instance_id = self.instance_id.clone();
+        }
         let now = now_millis();
         if !granted.can_rust_consume_channel(ch, now) {
             return Err(granted
@@ -854,6 +859,14 @@ impl AurabotRuntimeState {
                 {
                     let mut updated = PresenceLeaseState::from_core_lease_response(&body)
                         .map_err(|e| format!("invalid_core_renew_response:{e}"))?;
+                    // Node Core `toPublicLeaseView` 有意隐藏 `instanceId`，续约回包后必须保底还原。
+                    if updated.instance_id.trim().is_empty() {
+                        updated.instance_id = if cur.instance_id.trim().is_empty() {
+                            self.instance_id.clone()
+                        } else {
+                            cur.instance_id.clone()
+                        };
+                    }
                     if updated.lease_handle.is_none() {
                         updated.lease_handle = Some(handle.clone());
                     }
@@ -3980,6 +3993,136 @@ mod presence_lease_tests {
         );
 
         core_srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_core_lease_acquire_and_renew_preserve_instance_id_when_public_view_omits_it() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let acquire_calls = Arc::new(AtomicU64::new(0));
+        let acq_c = acquire_calls.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/presence/leases/acquire",
+                post(move |Json(body): Json<Value>| {
+                    let acq_c = acq_c.clone();
+                    async move {
+                        let ch = body
+                            .get("channelId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("qq_onebot")
+                            .to_string();
+                        let call_no = acq_c.fetch_add(1, Ordering::AcqRel);
+                        let reacquired = call_no > 0;
+                        // 严格模拟 Node Core `toPublicLeaseView`：公开 lease 对象绝不含 instanceId！
+                        (
+                            http::StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "reacquired": reacquired,
+                                "leaseEpoch": 25,
+                                "leaseHandle": if reacquired { "handle-reacquired-25" } else { "handle-initial-25" },
+                                "lease": {
+                                    "channelId": ch,
+                                    "runtime": "rust_connector",
+                                    "owner": "rust_connector",
+                                    "state": "active",
+                                    "active": true,
+                                    "configVersion": 1,
+                                    "leaseEpoch": 25,
+                                    "expiresAtMs": now_millis() + 30_000
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/presence/leases/renew",
+                post(move |Json(body): Json<Value>| async move {
+                    let ch = body
+                        .get("channelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("qq_onebot")
+                        .to_string();
+                    let inst = body
+                        .get("instanceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    assert!(!inst.is_empty(), "renew request must include non-empty instanceId");
+                    // 同样不含 instanceId
+                    (
+                        http::StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "leaseEpoch": 25,
+                            "lease": {
+                                "channelId": ch,
+                                "runtime": "rust_connector",
+                                "owner": "rust_connector",
+                                "state": "active",
+                                "active": true,
+                                "configVersion": 1,
+                                "leaseEpoch": 25,
+                                "expiresAtMs": now_millis() + 45_000
+                            }
+                        })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock core");
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-lease-inst-preserve-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+        let core_url = format!("http://127.0.0.1:{port}");
+        let rt = AurabotRuntimeState::init_with_core_url(&dir, Some(&core_url));
+
+        // 1. 首次 acquire：即使 Core lease 公开视图不含 instanceId，也必须补回 rt.instance_id
+        let granted = rt
+            .acquire_lease_from_core("qq_onebot", 30_000)
+            .await
+            .expect("initial acquire");
+        assert_eq!(granted.instance_id, rt.instance_id);
+        assert_eq!(rt.presence_lease_snapshot().instance_id, rt.instance_id);
+        assert_eq!(granted.lease_handle.as_deref(), Some("handle-initial-25"));
+
+        // 2. renew：回包不含 instanceId，必须持续保底保留 rt.instance_id 与 lease_handle
+        let renewed = rt
+            .renew_lease_with_core(45_000)
+            .await
+            .expect("renew lease");
+        assert_eq!(renewed.instance_id, rt.instance_id);
+        assert_eq!(rt.presence_lease_snapshot().instance_id, rt.instance_id);
+        assert_eq!(renewed.lease_handle.as_deref(), Some("handle-initial-25"));
+
+        // 3. 同实例 reacquire（相同 epoch=25 + reacquired=true）：因 instance_id 保留不为空，不再误判 lease_epoch_not_monotonic
+        let reacquired = rt
+            .acquire_lease_from_core("qq_onebot", 30_000)
+            .await
+            .expect("same-instance reacquire should succeed");
+        assert_eq!(reacquired.lease_epoch, 25);
+        assert_eq!(reacquired.instance_id, rt.instance_id);
+        assert_eq!(
+            reacquired.lease_handle.as_deref(),
+            Some("handle-reacquired-25")
+        );
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

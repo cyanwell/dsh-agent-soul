@@ -13,9 +13,9 @@ use crate::models::{
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, ThemeId};
 use crate::ui_kit::{
-    action_pill_button, nav_pill_button, paint_fading_hairline, paint_glass_panel,
-    paint_glass_panel_into_slot, paint_icon, paint_obsidian_micro_brackets, paint_pill_tray,
-    paint_pill_tray_into_slot, paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
+    action_pill_button, paint_fading_hairline, paint_glass_panel_into_slot, paint_icon,
+    paint_obsidian_micro_brackets, paint_pill_tray, paint_pill_tray_into_slot, paint_radial_glow,
+    status_beacon, toggle_pill_switch, IconKind,
 };
 #[cfg(test)]
 use egui::Rect;
@@ -103,6 +103,7 @@ impl EventsSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::AurabotPanel => IconKind::Butterfly,
@@ -992,17 +993,9 @@ pub fn render_events_panel(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelSta
         .id_salt("events_panel_main_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            // ── 1. 顶部高定标题栏 ───────────────────────────────────────────
-            render_panel_banner(ui, api, state, elapsed);
-            ui.add_space(10.0);
-
-            // ── 2. 顶部 6 联暗玻璃 KPI 统计卡 ───────────────────────────────
+            render_events_toolbar(ui, api, state, elapsed);
+            render_presence_error_banner_if_any(ui, state);
             render_six_kpi_strip(ui, state, elapsed);
-            ui.add_space(12.0);
-
-            // ── 3. 5 子页暗玻璃分段切换器 ───────────────────────────────────
-            render_subtab_bar(ui, api, state, elapsed);
-            ui.add_space(12.0);
 
             // ── 4. 当前子页主体 ─────────────────────────────────────────────
             match state.sub_tab {
@@ -1057,7 +1050,124 @@ fn resolve_active_presence_lease(
     fallback_val.and_then(|v| serde_json::from_value::<PresenceLeaseItem>(v.clone()).ok())
 }
 
+/// 在工具栏下方按需渲染 Presence 错误横幅，绝不撑爆 40px 顶部工具栏。
+fn render_presence_error_banner_if_any(ui: &mut Ui, state: &EventsPanelState) {
+    let Some(ref err) = state.presence_error else {
+        return;
+    };
+    let tp = active_palette();
+    Frame::NONE
+        .fill(palette::mix_color(tp.bg_card, tp.semantic_err, 0.14, 232))
+        .stroke(Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.semantic_err, 175),
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                mini_badge(ui, "Presence 异常", tp.semantic_err);
+                ui.label(
+                    RichText::new(err.display_zh())
+                        .size(11.5)
+                        .color(tp.text_primary),
+                );
+            });
+        });
+    ui.add_space(6.0);
+}
+
+/// 顶部工具栏右侧使用的极简租约微胶囊（1 枚短标签 + 悬停完整租约详情，零碰撞）。
+fn render_presence_lease_compact_pill(ui: &mut Ui, state: &EventsPanelState) {
+    let tp = active_palette();
+    let now_ms = crate::models::unix_now_ms();
+    let has_new_presence = state.presence_status.is_some();
+    let snapshot_stale = state
+        .presence_status
+        .as_ref()
+        .is_some_and(|ps| ps.is_stale_snapshot_at(now_ms, 60_000));
+    let lease_opt = resolve_active_presence_lease(state, now_ms);
+
+    let (label, detail, col) = if let Some(ref err) = state.presence_error {
+        (
+            "租约异常".to_string(),
+            format!("Presence 状态拉取失败：{}", err.display_zh()),
+            tp.semantic_err,
+        )
+    } else if let Some(lease) = lease_opt {
+        let expired_or_stale = lease.is_stale_at(now_ms) || snapshot_stale;
+        let (st_short, st_full, st_col) = if expired_or_stale {
+            if lease.is_expired_at(now_ms) {
+                ("租约过期", "stale 已过期 (已实时降级)", tp.semantic_err)
+            } else if snapshot_stale {
+                ("快照陈旧", "stale 快照已陈旧", tp.semantic_warn)
+            } else {
+                ("租约陈旧", "stale 过期", tp.semantic_err)
+            }
+        } else if lease.is_active_at(now_ms) {
+            ("租约活跃", "active 持有中", tp.semantic_ok)
+        } else if lease.state.eq_ignore_ascii_case("released") {
+            ("已释放", "released 已释放", tp.text_muted)
+        } else {
+            ("未租约", "unleased 未租约", tp.semantic_warn)
+        };
+        let ws_txt = match lease.transport_connected {
+            Some(true) if !expired_or_stale => "WS 连通",
+            Some(false) if !expired_or_stale => "WS 未连通",
+            _ => "WS 未知",
+        };
+        (
+            format!("{st_short} #{}", lease.effective_epoch()),
+            format!(
+                "单通道入站租约: {st_full}\nowner: {} · epoch: #{} · ch: {} · {ws_txt}",
+                lease.effective_owner(),
+                lease.effective_epoch(),
+                if lease.channel_id.trim().is_empty() {
+                    "-"
+                } else {
+                    lease.channel_id.as_str()
+                }
+            ),
+            st_col,
+        )
+    } else if has_new_presence {
+        let ps = state.presence_status.as_ref().unwrap();
+        let state_txt = if ps.state.trim().is_empty() {
+            "unconfigured"
+        } else {
+            ps.state.as_str()
+        };
+        (
+            format!("灵犀:{state_txt}"),
+            format!("Presence 状态: {state_txt}"),
+            if snapshot_stale {
+                tp.semantic_warn
+            } else {
+                tp.text_muted
+            },
+        )
+    } else if state.presence_legacy_fallback {
+        (
+            "旧版兼容".to_string(),
+            "旧版兼容视图 · HTTP 404 (Core 未启用 /api/presence/status)".to_string(),
+            tp.semantic_warn,
+        )
+    } else {
+        (
+            "同步租约中".to_string(),
+            "正在拉取 Presence 单租约状态...".to_string(),
+            tp.text_muted,
+        )
+    };
+    ui.scope(|ui| {
+        mini_badge(ui, &label, col);
+    })
+    .response
+    .on_hover_text(detail);
+}
+
 /// 渲染单通道入站租约状态徽章（实时按 `expiresAt`/`checkedAt` 降级过期态）或诚实错误/404 旧版兼容横幅。
+#[allow(dead_code)]
 fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     let now_ms = crate::models::unix_now_ms();
@@ -1194,52 +1304,6 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
     });
 }
 
-fn render_panel_banner(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
-    let tp = active_palette();
-    let subtitle = if let Some(ref err) = state.presence_error {
-        format!(
-            "Presence 状态拉取失败（{}），请检查鉴权或 Core 健康状态",
-            err.display_zh()
-        )
-    } else if state.presence_status.is_some() {
-        "灵犀单通道入站租约、原生外联工坊、QQ 一键打通、唤醒审批、ask_user 拍板与诚实出站总线"
-            .to_string()
-    } else if state.presence_legacy_fallback {
-        "旧版兼容视图 · Core 返回 HTTP 404 未启用新版 Presence，当前沿用原生外联工坊与事件入出站总线".to_string()
-    } else {
-        "灵犀原生事件与外联中心 · 正在同步单通道租约与出站状态".to_string()
-    };
-    crate::ui_kit::workspace_header(
-        ui,
-        &tp,
-        IconKind::Butterfly,
-        "灵犀 · 原生事件与外联中心",
-        &subtitle,
-        tp.accent_highlight,
-        elapsed,
-        |ui| {
-            if action_pill_button(
-                ui,
-                Some(IconKind::RefreshSync),
-                if state.refreshing {
-                    "同步中..."
-                } else {
-                    "刷新全部"
-                },
-                tp.accent_secondary,
-                true,
-                elapsed,
-            )
-            .clicked()
-            {
-                state.refresh_all(api);
-            }
-        },
-    );
-    ui.add_space(6.0);
-    render_presence_lease_badge_strip(ui, state, elapsed);
-}
-
 fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
     let tp = active_palette();
     let waker_pending = state.waker.as_ref().map(|w| w.counts.act).unwrap_or(0);
@@ -1373,124 +1437,107 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
         ),
     ];
 
-    let total_w = ui.available_width().max(320.0);
-    let cols = if total_w >= 1180.0 {
-        6
-    } else if total_w >= 540.0 {
-        3
-    } else {
-        2
-    };
-    let gap = 8.0_f32;
-    let card_w = ((total_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-
-    for chunk in cards.chunks(cols) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (title, val, sub, accent, icon) in chunk {
-                let (rect, _) = ui.allocate_exact_size(vec2(card_w, 84.0), Sense::hover());
-                paint_glass_panel(
-                    ui.painter(),
-                    rect,
-                    12.0,
-                    palette::mix_color(tp.bg_card, *accent, 0.05, 228),
-                    *accent,
-                    true,
-                );
-                let mut c_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(rect.shrink2(vec2(12.0, 9.0)))
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                c_ui.horizontal(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                    paint_icon(ui.painter(), ir.center(), 12.5, *icon, *accent, elapsed);
-                    ui.label(RichText::new(*title).size(11.0).color(tp.text_muted));
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 238 } else { 218 },
+        ))
+        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            let n = cards.len() as f32;
+            let gap = 6.0_f32;
+            let avail = ui.available_width().max(120.0);
+            let cell_w = ((avail - gap * (n - 1.0)) / n).max(88.0);
+            let can_single_row = avail >= n * 96.0 + gap * (n - 1.0);
+            if can_single_row {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (title, val, sub, accent, icon) in &cards {
+                        ui.allocate_ui_with_layout(
+                            vec2(cell_w, 28.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let (ir, _) =
+                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                paint_icon(ui.painter(), ir.center(), 12.5, *icon, *accent, elapsed);
+                                ui.label(RichText::new(*title).size(11.5).color(tp.text_muted));
+                                ui.label(crate::ui_kit::bold_text(val.as_str(), 12.5, *accent))
+                                    .on_hover_text(sub.as_str());
+                            },
+                        );
+                    }
                 });
-                c_ui.add_space(4.0);
-                c_ui.label(crate::ui_kit::bold_text(val.as_str(), 20.0, *accent));
-                c_ui.add_space(2.0);
-                c_ui.label(
-                    RichText::new(sub.as_str())
-                        .size(11.0)
-                        .color(tp.text_secondary),
-                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+                    for (title, val, sub, accent, icon) in &cards {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_icon(ui.painter(), ir.center(), 12.5, *icon, *accent, elapsed);
+                            ui.label(RichText::new(*title).size(11.5).color(tp.text_muted));
+                            ui.label(crate::ui_kit::bold_text(val.as_str(), 12.5, *accent))
+                                .on_hover_text(sub.as_str());
+                        });
+                    }
+                });
             }
         });
-        ui.add_space(8.0);
-    }
 }
 
-fn render_subtab_bar(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
-    let w = ui.available_width().max(320.0);
-    let bg_slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE
-        .inner_margin(Margin::symmetric(7, 5))
-        .show(ui, |ui| {
-            ui.set_min_width((w - 14.0).max(200.0));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                for tab in EventsSubTab::ALL {
-                    let active = state.sub_tab == tab;
-                    if nav_pill_button(
-                        ui,
-                        tab.icon(),
-                        tab.label_zh(),
-                        active,
-                        tab.accent(),
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.sub_tab = tab;
-                        match tab {
-                            EventsSubTab::AurabotPanel => {
-                                state.dispatch_aurabot_rust_refresh(api);
-                            }
-                            EventsSubTab::AurabotQq => {
-                                api.fetch_aurabot_status();
-                                api.probe_qq_gateway();
-                            }
-                            EventsSubTab::Waker => api.fetch_waker(),
-                            EventsSubTab::Questions => api.fetch_questions(),
-                            EventsSubTab::BusOutbox => {
-                                api.fetch_events();
-                                api.fetch_outbox();
-                            }
-                        }
-                    }
-                }
-            });
-        });
+fn render_events_toolbar(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
-    let cur_theme = active_theme();
-    let is_editorial = matches!(
-        cur_theme,
-        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    let tabs: Vec<_> = EventsSubTab::ALL
+        .iter()
+        .map(|tab| (tab.label_zh(), state.sub_tab == *tab, tab.accent()))
+        .collect();
+    let chosen = crate::ui_kit::compact_toolbar_header(
+        ui,
+        &tp,
+        IconKind::Butterfly,
+        "灵犀",
+        &tabs,
+        tp.accent_highlight,
+        elapsed,
+        |ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                if state.refreshing {
+                    "同步中"
+                } else {
+                    "刷新"
+                },
+                tp.accent_secondary,
+                true,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.refresh_all(api);
+            }
+            render_presence_lease_compact_pill(ui, state);
+        },
     );
-    if is_editorial {
-        let r = inner.response.rect;
-        ui.painter().set(
-            bg_slot,
-            Shape::line_segment(
-                [r.left_bottom(), r.right_bottom()],
-                Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 200)),
-            ),
-        );
-    } else {
-        let mut st = SdfSurfaceStyle::from_theme(
-            &tp,
-            Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
-            Some(tp.bg_glass_strong),
-            Some(state.sub_tab.accent()),
-            None,
-            true,
-            None,
-        );
-        if tp.glass_refraction > 0.02 {
-            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    if let Some(idx) = chosen {
+        if let Some(tab) = EventsSubTab::ALL.get(idx).copied() {
+            state.sub_tab = tab;
+            match tab {
+                EventsSubTab::AurabotPanel => state.dispatch_aurabot_rust_refresh(api),
+                EventsSubTab::AurabotQq => {
+                    api.fetch_aurabot_status();
+                    api.probe_qq_gateway();
+                }
+                EventsSubTab::Waker => api.fetch_waker(),
+                EventsSubTab::Questions => api.fetch_questions(),
+                EventsSubTab::BusOutbox => {
+                    api.fetch_events();
+                    api.fetch_outbox();
+                }
+            }
         }
-        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, inner.response.rect, &st);
     }
 }
 

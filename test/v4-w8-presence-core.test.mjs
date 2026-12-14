@@ -44,6 +44,10 @@ import {
 } from '../src/presence/coordination-bridge.mjs';
 
 import {
+  createOutbox,
+} from '../src/adapters/outbox.mjs';
+
+import {
   PRESENCE_READ_ROUTES,
   PRESENCE_WRITE_ROUTES,
   isPresenceApiPath,
@@ -1664,6 +1668,273 @@ test('11. POST /api/presence/outbox/dispatch enforces channel lease epoch, actio
     assert.equal(roRes.status, 403);
     assert.equal(roRes.json.code, 'SOUL_READONLY');
   } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 12. Rust CoreOutboxEnvelope -> Core /api/presence/outbox/dispatch -> 真实 CoreOutbox 全链路契约验证
+// ═══════════════════════════════════════════════════════════════════════════
+test('12. Rust CoreOutboxEnvelope wire contract passes acquire -> renew -> dispatch for send_group_msg, send_private_msg, send_poke, and whitelisted OneBot actions', async () => {
+  const tmp = makeTempDir();
+  const clock = Date.UTC(2026, 11, 14, 1, 0, 0);
+  const authSecret = 'mock-rust-wire-contract-token';
+  const onebotToken = 'mock-onebot-http-token-wire';
+  const rustInstanceId = 'rust-kernel-9999-1765674000000';
+
+  savePresenceConfig({
+    dataDir: tmp,
+    patch: {
+      enabled: true,
+      channels: {
+        qq_onebot: { id: 'qq_onebot', kind: 'onebot_qq', enabled: true, endpoint: 'ws://127.0.0.1:3003' },
+      },
+    },
+    now: () => clock,
+  });
+
+  const onebotRequests = [];
+  let nextMsgId = 778800;
+  const realOutbox = createOutbox({
+    mode: 'onebot-http',
+    baseUrl: 'http://127.0.0.1:3002',
+    token: onebotToken,
+    register: false,
+    now: () => clock,
+    fetchImpl: async (url, init) => {
+      const parsedBody = JSON.parse(String(init.body || '{}'));
+      onebotRequests.push({
+        url: String(url),
+        auth: init.headers && init.headers.authorization,
+        body: parsedBody,
+      });
+      if (String(url).endsWith('/send_group_msg') || String(url).endsWith('/send_private_msg')) {
+        nextMsgId += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: nextMsgId } }),
+        };
+      }
+      if (String(url).endsWith('/send_poke')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ status: 'ok', retcode: 0, data: null }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ status: 'ok', retcode: 0, data: { updated: true } }),
+      };
+    },
+  });
+
+  const leaseManager = createChannelLeaseManager({ dataDir: tmp, defaultTtlMs: 30_000, now: () => clock });
+  const bridge = createPresenceCoordinationBridge({ dataDir: tmp, coreOutbox: realOutbox, now: () => clock, persist: true });
+
+  const { server, baseUrl } = await createHttpTestServer((req, res, pathname) => handlePresenceApi(req, res, pathname, {
+    dataDir: tmp,
+    leaseManager,
+    bridge,
+    auth: authSecret,
+    requireAuth: true,
+    readonly: false,
+    now: () => clock,
+  }));
+
+  try {
+    const authHeaders = { 'x-soul-token': authSecret };
+
+    // 1) Rust Kernel -> /api/presence/leases/acquire
+    const acqRes = await httpRequest(baseUrl, '/api/presence/leases/acquire', {
+      method: 'POST',
+      headers: authHeaders,
+      body: {
+        channelId: 'qq_onebot',
+        runtime: 'rust_connector',
+        instanceId: rustInstanceId,
+        configVersion: 1,
+        ttlMs: 30_000,
+        transportConnected: true,
+      },
+    });
+    assert.equal(acqRes.status, 200);
+    assert.equal(acqRes.json.ok, true);
+    assert.equal(acqRes.json.leaseEpoch, 1);
+    assert.ok(acqRes.json.leaseHandle);
+    // 公开 lease 视图有意隐藏 instanceId
+    assert.equal(Object.prototype.hasOwnProperty.call(acqRes.json.lease, 'instanceId'), false);
+
+    // 2) Rust Kernel -> /api/presence/leases/renew
+    const renewRes = await httpRequest(baseUrl, '/api/presence/leases/renew', {
+      method: 'POST',
+      headers: authHeaders,
+      body: {
+        channelId: 'qq_onebot',
+        runtime: 'rust_connector',
+        instanceId: rustInstanceId,
+        leaseEpoch: acqRes.json.leaseEpoch,
+        leaseHandle: acqRes.json.leaseHandle,
+        ttlMs: 30_000,
+        transportConnected: true,
+      },
+    });
+    assert.equal(renewRes.status, 200);
+    assert.equal(renewRes.json.ok, true);
+
+    const makeRustEnvelope = (action, chatId, payload, seq) => ({
+      commandId: `rust-ob-${clock}-${seq}`,
+      idempotencyKey: `qq_onebot:${chatId}:${action}:${clock}-${seq}`,
+      channelId: 'qq_onebot',
+      chatId,
+      action,
+      source: 'rust_connector',
+      runtime: 'rust_connector',
+      leaseEpoch: acqRes.json.leaseEpoch,
+      instanceId: rustInstanceId,
+      leaseHandle: acqRes.json.leaseHandle,
+      traceId: `trace-rust-ob-${clock}-${seq}`,
+      createdAtMs: clock,
+      dryRun: false,
+      payload,
+    });
+
+    // 3) send_group_msg（完全按 Rust CoreOutboxEnvelope JSON 形态，无 kind/segments/content）
+    const grpRes = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+      method: 'POST',
+      headers: authHeaders,
+      body: makeRustEnvelope(
+        'send_group_msg',
+        'group:90000001',
+        { group_id: 90000001, message: [{ type: 'text', data: { text: '群聊测试气泡' } }] },
+        1,
+      ),
+    });
+    assert.equal(grpRes.status, 200);
+    assert.equal(grpRes.json.ok, true);
+    assert.equal(grpRes.json.state, 'sent');
+    assert.equal(grpRes.json.delivered, true);
+    assert.equal(grpRes.json.externalMessageId, '778801');
+    assert.equal(grpRes.json.messageId, 778801);
+    assert.equal(grpRes.json.record.externalMessageId, '778801');
+    assertNoSecretLeak(grpRes.json);
+    assert.equal(onebotRequests.length, 1);
+    assert.equal(onebotRequests[0].url, 'http://127.0.0.1:3002/send_group_msg');
+    assert.equal(onebotRequests[0].auth, `Bearer ${onebotToken}`);
+    assert.deepEqual(onebotRequests[0].body, {
+      group_id: 90000001,
+      message: [{ type: 'text', data: { text: '群聊测试气泡' } }],
+    });
+
+    // 4) send_private_msg
+    const prvRes = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+      method: 'POST',
+      headers: authHeaders,
+      body: makeRustEnvelope(
+        'send_private_msg',
+        'private:10001',
+        { user_id: 10001, message: [{ type: 'text', data: { text: '私聊测试气泡' } }] },
+        2,
+      ),
+    });
+    assert.equal(prvRes.status, 200);
+    assert.equal(prvRes.json.state, 'sent');
+    assert.equal(prvRes.json.externalMessageId, '778802');
+    assert.equal(prvRes.json.messageId, 778802);
+    assert.equal(onebotRequests.length, 2);
+    assert.equal(onebotRequests[1].url, 'http://127.0.0.1:3002/send_private_msg');
+    assert.deepEqual(onebotRequests[1].body, {
+      user_id: 10001,
+      message: [{ type: 'text', data: { text: '私聊测试气泡' } }],
+    });
+
+    // 5) send_poke（无 kind，经 bridge -> realOutbox.poke）
+    const pokeRes = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+      method: 'POST',
+      headers: authHeaders,
+      body: makeRustEnvelope(
+        'send_poke',
+        'group:90000001',
+        { group_id: 90000001, user_id: 10001 },
+        3,
+      ),
+    });
+    assert.equal(pokeRes.status, 200);
+    assert.equal(pokeRes.json.ok, true);
+    assert.equal(pokeRes.json.state, 'sent');
+    assert.equal(pokeRes.json.delivered, true);
+    assert.ok(typeof pokeRes.json.externalMessageId === 'string' && pokeRes.json.externalMessageId.startsWith('ack_'));
+    assert.equal(onebotRequests.length, 3);
+    assert.equal(onebotRequests[2].url, 'http://127.0.0.1:3002/send_poke');
+    assert.deepEqual(onebotRequests[2].body, { user_id: 10001, group_id: 90000001 });
+
+    // 6) 白名单 OneBot 动作 set_qq_profile（无 kind，参数在 payload 中）
+    const actRes = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+      method: 'POST',
+      headers: authHeaders,
+      body: makeRustEnvelope(
+        'set_qq_profile',
+        'channel:qq_onebot',
+        { nickname: 'Lingxi' },
+        4,
+      ),
+    });
+    assert.equal(actRes.status, 200);
+    assert.equal(actRes.json.ok, true);
+    assert.equal(actRes.json.state, 'sent');
+    assert.equal(actRes.json.delivered, true);
+    assert.ok(typeof actRes.json.externalMessageId === 'string' && actRes.json.externalMessageId.startsWith('ack_'));
+    assert.equal(onebotRequests.length, 4);
+    assert.equal(onebotRequests[3].url, 'http://127.0.0.1:3002/set_qq_profile');
+    assert.deepEqual(onebotRequests[3].body, { nickname: 'Lingxi' });
+
+    // 7) 白名单外动作严格 fail-closed 403（0 次触网）
+    for (const badAction of ['set_group_whole_ban', 'set_msg_emoji_like']) {
+      const badRes = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+        method: 'POST',
+        headers: authHeaders,
+        body: makeRustEnvelope(badAction, 'group:90000001', { group_id: 90000001 }, 99),
+      });
+      assert.equal(badRes.status, 403);
+      assert.equal(badRes.json.code, 'OUTBOX_ACTION_NOT_ALLOWED');
+    }
+
+    // 8) 显式 kind='message' 不能越权执行 onebot_action
+    const kindMismatch = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+      method: 'POST',
+      headers: authHeaders,
+      body: {
+        ...makeRustEnvelope('set_qq_profile', 'group:90000001', { nickname: 'Nope' }, 100),
+        kind: 'message',
+      },
+    });
+    assert.equal(kindMismatch.status, 403);
+    assert.equal(kindMismatch.json.code, 'OUTBOX_ACTION_NOT_ALLOWED');
+    assert.equal(onebotRequests.length, 4);
+
+    // 9) 缺失 instanceId 必须 403 CHANNEL_LEASE_REQUIRED 且响应不泄密
+    const missingInstBody = makeRustEnvelope(
+      'send_group_msg',
+      'group:90000001',
+      { group_id: 90000001, message: [{ type: 'text', data: { text: 'missing inst' } }] },
+      101,
+    );
+    delete missingInstBody.instanceId;
+    const missingInstRes = await httpRequest(baseUrl, '/api/presence/outbox/dispatch', {
+      method: 'POST',
+      headers: authHeaders,
+      body: missingInstBody,
+    });
+    assert.equal(missingInstRes.status, 403);
+    assert.equal(missingInstRes.json.code, 'CHANNEL_LEASE_REQUIRED');
+    assert.equal(JSON.stringify(missingInstRes.json).includes(acqRes.json.leaseHandle), false);
+    assert.equal(JSON.stringify(missingInstRes.json).includes(onebotToken), false);
+    assert.equal(onebotRequests.length, 4);
+  } finally {
+    realOutbox.close();
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
   }

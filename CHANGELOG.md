@@ -1,3 +1,10 @@
+## [4.1.2] — 2026-12-14
+
+AgentSoul v4.1.2 灵犀出站全链路闭环与桌面端 Tide R2 × HORIZON×P3R 布局减负稳定版（`ASstable` 稳定轨）：
+
+- **灵犀 / AuraBot 出站 5 处连环契约根治**：补齐 `CoreOutboxEnvelope.runtime`；在 `acquire_lease_from_core` / `renew_lease_with_core` 与出站构造/重试链路保底回填被 Core 公开视图隐藏的 `instance_id`；`http.mjs` 兼容解包 Rust `payload.message` / `payload` 并补严非字符串 `kind` 400 校验；`send_poke` 对齐 `OUTBOX_PORT` 白名单并路由至 `gateway.poke`；响应体双侧对齐 `externalMessageId`，彻底根治 `core_outbox_http_403:CHANNEL_LEASE_REQUIRED` 及后续隐性 `EMPTY_OUTBOX_MESSAGE` / `Unconfirmed` 断链。
+- **桌面端全面沿用 Tide R2 × HORIZON×P3R 液璃典藏布局**：新增 `compact_toolbar_header`（40px 单行合并页头 + 底部 2px 光刃子页签）与 `Order::Foreground` 右下无遮挡浮层 Toast；设置页宽屏重构为左 `196px` 固定目录 + 右侧独立滚动正文区，彻底消灭顶部 5 层横幅叠罗汉；主题中心移除重复低功耗横幅、按需折叠 P3R 舞台并消除非商店页死按钮，让 2–3 列液璃主题大卡直占首屏；灵犀顶栏收口为极简租约微胶囊 + 按需告警横幅，灵犀/团队/插件等宽摘要条精确扣除间距防右溢，版本不匹配浮层补齐不透明底板与最大宽约束。
+
 ## [4.1.1] — 2026-12-14
 
 AgentSoul v4.1.1 深度 Debug 与全站 HORIZON × P3R 液璃美学精调版本（`ASstable` 稳定轨）：

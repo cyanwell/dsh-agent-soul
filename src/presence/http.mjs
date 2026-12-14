@@ -62,7 +62,7 @@ const WEBHOOK_ROUTE_RE = /^\/api\/presence\/webhook\/([^/]+)$/;
 const PROPOSAL_APPROVE_RE = /^\/api\/presence\/proposals\/([^/]+)\/approve$/;
 const SAFE_CHANNEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const SAFE_PROPOSAL_ID_RE = /^[a-zA-Z0-9._-]{4,64}$/;
-const OUTBOX_ALLOWED_ONEBOT_ACTIONS = new Set(ACT_ACTIONS);
+const OUTBOX_ALLOWED_ONEBOT_ACTIONS = new Set([...ACT_ACTIONS, 'send_poke']);
 const OUTBOX_ALLOWED_MESSAGE_ACTIONS = new Set(['', 'send_message', 'send_group_msg', 'send_private_msg']);
 const FORBIDDEN_QUERY_AUTH_KEYS = new Set(['token', 'access_token', 'auth_token', 'soul_token', 'api_key', 'apikey']);
 const REJECTED_OUTBOX_FILE = 'outbox-rejected.jsonl';
@@ -1124,7 +1124,7 @@ export async function handlePresenceApi(
         const instance = String(current?.instanceId || '').trim();
         persistRejectedOutbox(dataDir, {
           eventId: crypto.randomUUID(), at: new Date(now()).toISOString(), channelId,
-          runtime: String(body.runtime || '').slice(0, 64),
+          runtime: String(body.runtime || body.source || '').slice(0, 64),
           instanceIdPrefix: body.instanceId ? crypto.createHash('sha256').update(String(body.instanceId)).digest('hex').slice(0, 12) : null,
           leaseEpoch: Number.isSafeInteger(Number(body.leaseEpoch)) ? Number(body.leaseEpoch) : null,
           code, statusCode, requestId,
@@ -1153,9 +1153,26 @@ export async function handlePresenceApi(
         return true;
       }
 
-      // 动作白名单严格校验（与 Core Outbox ACT_ACTIONS 唯一真相源对齐）
-      const kind = body.kind === 'onebot_action' ? 'onebot_action' : 'message';
+      // 动作白名单严格校验（与 Core Outbox OUTBOX_PORT 唯一真相源对齐，兼容 Rust CoreOutboxEnvelope 省略 kind）
       const action = String(body.action || '').trim();
+      if (body.kind !== undefined && body.kind !== null && typeof body.kind !== 'string') {
+        auditReject('OUTBOX_KIND_INVALID', 400);
+        sendSafeJson(res, 400, { ok: false, code: 'OUTBOX_KIND_INVALID', error: '出站类型 kind 字段不合法' });
+        return true;
+      }
+      const explicitKind = typeof body.kind === 'string' ? body.kind.trim() : '';
+      let kind;
+      if (explicitKind === 'onebot_action') {
+        kind = 'onebot_action';
+      } else if (explicitKind === 'message') {
+        kind = 'message';
+      } else if (explicitKind === '') {
+        kind = OUTBOX_ALLOWED_ONEBOT_ACTIONS.has(action) ? 'onebot_action' : 'message';
+      } else {
+        auditReject('OUTBOX_KIND_INVALID', 400);
+        sendSafeJson(res, 400, { ok: false, code: 'OUTBOX_KIND_INVALID', error: '出站类型 kind 不合法' });
+        return true;
+      }
       if (kind === 'onebot_action') {
         if (!OUTBOX_ALLOWED_ONEBOT_ACTIONS.has(action)) {
           auditReject('OUTBOX_ACTION_NOT_ALLOWED', 403);
@@ -1170,7 +1187,7 @@ export async function handlePresenceApi(
 
       // 严格核验调用方持有该通道当前活跃租约、精确 leaseEpoch 与有效 leaseHandle
       const leaseEpoch = Number(body.leaseEpoch);
-      const runtime = String(body.runtime || '').trim();
+      const runtime = String(body.runtime || body.source || '').trim();
       const instanceId = String(body.instanceId || '').trim();
       const leaseHandle = String(body.leaseHandle || body.leaseToken || '').trim();
       if (!runtime || !instanceId || !Number.isInteger(leaseEpoch) || leaseEpoch <= 0 || !leaseHandle) {
@@ -1205,21 +1222,56 @@ export async function handlePresenceApi(
         return true;
       }
 
+      // 兼容 Rust CoreOutboxEnvelope 的 `payload` 字段：
+      // - 消息类（send_group_msg / send_private_msg）：从 payload.message / payload.text 提取 segments / content；
+      // - 动作类（send_poke / ACT_ACTIONS）：从 params 或 payload 提取动作参数。
+      const bodyPayload = body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+        ? body.payload
+        : null;
+      const resolvedParams = body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+        ? body.params
+        : bodyPayload;
+
+      let resolvedSegments = Array.isArray(body.segments) ? body.segments : null;
+      let resolvedContent = typeof body.content === 'string' ? body.content : '';
+      if (!resolvedSegments && bodyPayload) {
+        if (Array.isArray(bodyPayload.message)) {
+          resolvedSegments = bodyPayload.message;
+        } else if (typeof bodyPayload.message === 'string' && !resolvedContent) {
+          resolvedContent = bodyPayload.message;
+        } else if (typeof bodyPayload.text === 'string' && !resolvedContent) {
+          resolvedContent = bodyPayload.text;
+        }
+      }
+
+      let resolvedChatId = body.chatId;
+      if (!resolvedChatId && bodyPayload) {
+        if (bodyPayload.group_id != null && String(bodyPayload.group_id).trim() !== '') {
+          resolvedChatId = `group:${String(bodyPayload.group_id).trim()}`;
+        } else if (bodyPayload.user_id != null && String(bodyPayload.user_id).trim() !== '') {
+          resolvedChatId = `private:${String(bodyPayload.user_id).trim()}`;
+        }
+      }
+
       // 委托唯一 Core Outbox 投递并返回诚实状态（queued | sent | unconfirmed | failed）
       const outRes = await bridge.dispatchOutbound({
         channelId,
-        chatId: body.chatId,
+        chatId: resolvedChatId,
         targetId: body.targetId,
         targetType: body.targetType,
         kind,
-        segments: Array.isArray(body.segments) ? body.segments : null,
-        content: typeof body.content === 'string' ? body.content : '',
+        segments: resolvedSegments,
+        content: resolvedContent,
         action: action || (kind === 'message' ? 'send_message' : ''),
-        params: body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params : null,
+        params: resolvedParams,
         idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
         timeoutMs: body.timeoutMs,
       });
 
+      const externalMessageId = outRes.externalMessageId
+        || (outRes.record && outRes.record.externalMessageId)
+        || null;
+      const messageId = Number.isSafeInteger(outRes.messageId) ? outRes.messageId : null;
       const statusCode = outRes.state === 'sent'
         ? 200
         : (outRes.state === 'queued' || outRes.state === 'unconfirmed'
@@ -1231,6 +1283,8 @@ export async function handlePresenceApi(
         state: outRes.state || 'failed',
         delivered: Boolean(outRes.delivered),
         needsReconcile: Boolean(outRes.needsReconcile),
+        externalMessageId,
+        messageId,
         code: outRes.code || null,
         error: outRes.error || null,
         record: outRes.record || null,

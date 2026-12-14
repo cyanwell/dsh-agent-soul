@@ -9,7 +9,7 @@ use crate::notify::panel::{render_notify_settings_tab, NotifySettingsState};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{
-    action_pill_button, paint_glass_panel, paint_glass_panel_into_slot, paint_icon,
+    action_pill_button, bold_text, paint_glass_panel, paint_glass_panel_into_slot, paint_icon,
     paint_pill_tray, paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
 };
 use egui::{
@@ -147,6 +147,7 @@ impl SettingsSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn subtitle_zh(self) -> &'static str {
         match self {
             Self::ModelAndCore => "LLM 供应商、逐模型能力覆写、灵魂换气与自治机制",
@@ -159,6 +160,7 @@ impl SettingsSubTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(self) -> IconKind {
         match self {
             Self::ModelAndCore => IconKind::Layers,
@@ -1317,15 +1319,13 @@ impl SettingsPanelState {
                 match key.as_str() {
                     "dev-account-status" => {
                         if is_ok {
-                            if let Some(dm) = stored
-                                .get("developerModeEnabled")
-                                .and_then(Value::as_bool)
+                            if let Some(dm) =
+                                stored.get("developerModeEnabled").and_then(Value::as_bool)
                             {
                                 self.developer_mode_enabled = dm;
                             }
-                            if let Some(hd) = stored
-                                .get("highestDebugEnabled")
-                                .and_then(Value::as_bool)
+                            if let Some(hd) =
+                                stored.get("highestDebugEnabled").and_then(Value::as_bool)
                             {
                                 self.highest_debug_enabled = hd;
                             }
@@ -1336,9 +1336,8 @@ impl SettingsPanelState {
                     }
                     "dev-debug-status" => {
                         if is_ok {
-                            if let Some(hd) = stored
-                                .get("highestDebugEnabled")
-                                .and_then(Value::as_bool)
+                            if let Some(hd) =
+                                stored.get("highestDebugEnabled").and_then(Value::as_bool)
                             {
                                 self.highest_debug_enabled = hd;
                             }
@@ -1354,9 +1353,8 @@ impl SettingsPanelState {
                                 .and_then(Value::as_bool)
                                 .unwrap_or(self.developer_mode_enabled);
                             self.developer_mode_enabled = enabled;
-                            if let Some(hd) = stored
-                                .get("highestDebugEnabled")
-                                .and_then(Value::as_bool)
+                            if let Some(hd) =
+                                stored.get("highestDebugEnabled").and_then(Value::as_bool)
                             {
                                 self.highest_debug_enabled = hd;
                             } else if !enabled {
@@ -1375,9 +1373,8 @@ impl SettingsPanelState {
                                 true,
                             ))
                         } else {
-                            if let Some(dm) = stored
-                                .get("developerModeEnabled")
-                                .and_then(Value::as_bool)
+                            if let Some(dm) =
+                                stored.get("developerModeEnabled").and_then(Value::as_bool)
                             {
                                 self.developer_mode_enabled = dm;
                             } else {
@@ -1446,10 +1443,7 @@ impl SettingsPanelState {
                     }
                     "dev-device-start" => {
                         if is_ok {
-                            let code = stored
-                                .get("userCode")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let code = stored.get("userCode").and_then(Value::as_str).unwrap_or("");
                             Some((
                                 if code.is_empty() {
                                     "已启动设备码授权流程".to_string()
@@ -1465,15 +1459,13 @@ impl SettingsPanelState {
                     "dev-device-poll" => {
                         if is_ok {
                             if stored.get("authenticated").and_then(Value::as_bool) == Some(true) {
-                                if let Some(dm) = stored
-                                    .get("developerModeEnabled")
-                                    .and_then(Value::as_bool)
+                                if let Some(dm) =
+                                    stored.get("developerModeEnabled").and_then(Value::as_bool)
                                 {
                                     self.developer_mode_enabled = dm;
                                 }
-                                if let Some(hd) = stored
-                                    .get("highestDebugEnabled")
-                                    .and_then(Value::as_bool)
+                                if let Some(hd) =
+                                    stored.get("highestDebugEnabled").and_then(Value::as_bool)
                                 {
                                     self.highest_debug_enabled = hd;
                                 }
@@ -1528,9 +1520,8 @@ impl SettingsPanelState {
                     }
                     "dev-probe" => {
                         if is_ok {
-                            if let Some(enabled) = stored
-                                .get("highestDebugEnabled")
-                                .and_then(Value::as_bool)
+                            if let Some(enabled) =
+                                stored.get("highestDebugEnabled").and_then(Value::as_bool)
                             {
                                 self.highest_debug_enabled = enabled;
                             }
@@ -1613,7 +1604,10 @@ impl SettingsPanelState {
                         if is_ok {
                             None
                         } else {
-                            Some((format!("开发者生态请求失败（{key}）：{}", err_detail()), false))
+                            Some((
+                                format!("开发者生态请求失败（{key}）：{}", err_detail()),
+                                false,
+                            ))
                         }
                     }
                 }
@@ -2782,103 +2776,70 @@ pub fn render_settings_panel_with_theme_center(
     state.ensure_loaded(api);
     state.flush_pending_requests(api);
     let mut theme_center_action = None;
+    // A headless frame has no drawable viewport. Render a small safe label instead
+    // of asking multi-column form controls to divide a zero-width region.
+    if ui.available_width() <= 1.0 {
+        ui.label(bold_text("系统设置", 15.5, active_palette().text_primary));
+        return None;
+    }
 
-    ScrollArea::vertical()
-        .id_salt("settings_panel_main_scroll")
-        .auto_shrink([false; 2])
-        .show(ui, |ui| {
-            // ── 顶部高定标题栏 ─────────────────────────────────────────────
-            render_settings_header(ui, api, state, elapsed);
-            ui.add_space(10.0);
-
-            // ── 子页暗玻璃分段切换器 ───────────────────────────────────────
-            render_settings_subtabs(ui, api, state, elapsed);
-            ui.add_space(12.0);
-
-            // ── 复制成功内联提示条 ─────────────────────────────────────────
-            if let Some((msg, until)) = &state.copied_hint {
-                if elapsed < *until {
-                    let tp = active_palette();
-                    Frame::NONE
-                        .fill(palette::mix_color(
-                            tp.bg_elevated,
-                            crate::theme::active_palette().semantic_ok,
-                            0.14,
-                            232,
-                        ))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            palette::with_alpha(crate::theme::active_palette().semantic_ok, 160),
-                        ))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 7))
+    let total_w = ui.available_width();
+    let total_h = ui.available_height().max(240.0);
+    if total_w >= 860.0 {
+        let sidebar_w = 196.0_f32;
+        let gap = 12.0_f32;
+        let right_w = (total_w - sidebar_w - gap).max(320.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            render_settings_sidebar(ui, api, state, elapsed, &mut theme_center_action);
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                vec2(right_w, total_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_width(right_w);
+                    ui.set_max_width(right_w);
+                    ScrollArea::vertical()
+                        .id_salt("settings_content_scroll")
+                        .auto_shrink([false; 2])
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (ir, _) =
-                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                paint_icon(
-                                    ui.painter(),
-                                    ir.center(),
-                                    13.5,
-                                    IconKind::Check,
-                                    crate::theme::active_palette().semantic_ok,
-                                    elapsed,
-                                );
-                                ui.label(crate::ui_kit::bold_text(
-                                    msg.as_str(),
-                                    12.5,
-                                    tp.text_primary,
-                                ));
-                            });
+                            let page_action = render_settings_content(
+                                ui,
+                                api,
+                                state,
+                                harnesses,
+                                theme_center,
+                                theme_assets,
+                                elapsed,
+                                false,
+                            );
+                            if page_action.is_some() {
+                                theme_center_action = page_action;
+                            }
                         });
-                    ui.add_space(8.0);
-                }
-            }
-
-            // ── 子页内容 ───────────────────────────────────────────────────
-            match state.sub_tab {
-                SettingsSubTab::ModelAndCore => render_model_core_tab(ui, api, state, elapsed),
-                SettingsSubTab::ThemeCenter => {
-                    let tc_out = crate::theme_center::render_theme_center(
-                        ui,
-                        theme_center,
-                        theme_assets,
-                        elapsed,
-                    );
-                    theme_center_action = tc_out.action;
-                }
-                SettingsSubTab::HostsAndWorkspaces => {
-                    render_hosts_workspaces_tab(ui, api, state, harnesses, elapsed)
-                }
-                SettingsSubTab::MobilePairing => render_mobile_pairing_tab(ui, api, state, elapsed),
-                SettingsSubTab::SoulArk => render_soul_ark_tab(ui, api, state, elapsed),
-                SettingsSubTab::Notify => {
-                    render_notify_settings_tab(ui, &mut state.notify, elapsed)
-                }
-                SettingsSubTab::DeveloperEcosystem => {
-                    dev_hub_panel::render(
-                        ui,
-                        api,
-                        &mut state.dev_hub_email,
-                        &mut state.developer_mode_enabled,
-                        &mut state.highest_debug_enabled,
-                        &mut state.dev_hub_post,
-                        &state.dev_ecosystem_responses,
-                        elapsed,
-                    );
-                    ui.add_space(16.0);
-                    plugin_marketplace_ui::render(
-                        ui,
-                        api,
-                        &mut state.marketplace_query,
-                        &state.dev_ecosystem_responses,
-                        elapsed,
-                    );
-                }
-            }
-
-            ui.add_space(18.0);
+                },
+            );
         });
+    } else {
+        ScrollArea::vertical()
+            .id_salt("settings_panel_main_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                let page_action = render_settings_content(
+                    ui,
+                    api,
+                    state,
+                    harnesses,
+                    theme_center,
+                    theme_assets,
+                    elapsed,
+                    true,
+                );
+                if page_action.is_some() {
+                    theme_center_action = page_action;
+                }
+            });
+    }
 
     // 自定义供应商新建/编辑弹窗、删除确认弹窗与「同步模型」管理弹窗（全部遵循 active_palette 8 主题）
     if state.custom_form_open {
@@ -2891,6 +2852,184 @@ pub fn render_settings_panel_with_theme_center(
         render_sync_models_modal(ui.ctx(), api, state, elapsed);
     }
     theme_center_action
+}
+
+fn select_settings_subtab(api: &ApiHub, state: &mut SettingsPanelState, tab: SettingsSubTab) {
+    state.sub_tab = tab;
+    match tab {
+        SettingsSubTab::ModelAndCore => {
+            api.fetch_config();
+            api.fetch_llm_providers();
+        }
+        SettingsSubTab::ThemeCenter | SettingsSubTab::SoulArk => {}
+        SettingsSubTab::HostsAndWorkspaces => {
+            api.fetch_harnesses();
+            api.fetch_federation_workspaces();
+        }
+        SettingsSubTab::MobilePairing => api.fetch_pairing_status(),
+        SettingsSubTab::Notify => state.notify.request_reload(),
+        SettingsSubTab::DeveloperEcosystem => {
+            api.fetch_dev_ecosystem("dev-account-status", "/api/dev-account/status");
+            api.fetch_dev_ecosystem("plugin-catalog", "/api/plugins/catalog");
+            api.fetch_dev_ecosystem("dev-debug-status", "/api/dev/debug/status");
+        }
+    }
+}
+
+fn render_settings_sidebar(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+    theme_action: &mut Option<crate::theme_center::ThemeCenterAction>,
+) {
+    let tp = active_palette();
+    ui.allocate_ui_with_layout(
+        vec2(196.0, ui.available_height().max(240.0)),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_width(196.0);
+            ui.set_max_width(196.0);
+            ui.label(bold_text("设置目录", 15.5, tp.text_primary));
+            ui.add_space(6.0);
+            for tab in SettingsSubTab::ALL
+                .into_iter()
+                .chain([SettingsSubTab::DeveloperEcosystem])
+            {
+                let active = state.sub_tab == tab;
+                let nav_label = match tab {
+                    SettingsSubTab::ModelAndCore => "模型与核心配置",
+                    SettingsSubTab::ThemeCenter => "主题中心",
+                    SettingsSubTab::HostsAndWorkspaces => "宿主与专属工作区",
+                    SettingsSubTab::MobilePairing => "手机配对与远程",
+                    SettingsSubTab::SoulArk => "灵魂方舟",
+                    SettingsSubTab::Notify => "提示音与播报",
+                    SettingsSubTab::DeveloperEcosystem => "开发者账户与生态",
+                };
+                if crate::ui_kit::interactive_chip(ui, &tp, nav_label, active, tab.accent())
+                    .on_hover_text(tab.subtitle_zh())
+                    .clicked()
+                {
+                    select_settings_subtab(api, state, tab);
+                }
+            }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                let lite_on = crate::theme::is_low_power_lite_mode();
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::CeladonLeaf),
+                    if lite_on {
+                        "退出纯白低功耗"
+                    } else {
+                        "纯白低功耗模式"
+                    },
+                    if lite_on {
+                        tp.semantic_ok
+                    } else {
+                        tp.accent_secondary
+                    },
+                    lite_on,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    *theme_action = Some(
+                        crate::theme_center::ThemeCenterAction::ToggleLowPowerLiteMode(!lite_on),
+                    );
+                }
+                ui.add_space(4.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    "首启 3 步向导",
+                    tp.semantic_ok,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.wizard_open = true;
+                    state.wizard_step = 0;
+                    api.fetch_setup_status();
+                    api.fetch_llm_providers();
+                }
+                ui.add_space(8.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "刷新配置",
+                    tp.accent_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.refresh_all(api);
+                }
+            });
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings_content(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    harnesses: Option<&HarnessesResponse>,
+    theme_center: &mut crate::theme_center::ThemeCenterState,
+    theme_assets: Option<crate::theme_center::ThemeCenterAssets<'_>>,
+    elapsed: f32,
+    show_tabs: bool,
+) -> Option<crate::theme_center::ThemeCenterAction> {
+    // 宽屏左栏已展示完整目录：ThemeCenter 自带单行 40px 合并顶条，避免宽屏叠加双层 40px 死条；
+    // 其余子页在窄屏下展示紧凑横排页签条，宽屏直接以页面正文起手。
+    if show_tabs {
+        render_settings_header(ui, api, state, elapsed, true);
+        ui.add_space(4.0);
+    }
+    if let Some((msg, until)) = &state.copied_hint {
+        if elapsed < *until {
+            crate::ui_kit::render_floating_toast_layer(ui.ctx(), msg, true);
+        }
+    }
+    let mut action = None;
+    match state.sub_tab {
+        SettingsSubTab::ModelAndCore => render_model_core_tab(ui, api, state, elapsed),
+        SettingsSubTab::ThemeCenter => {
+            action =
+                crate::theme_center::render_theme_center(ui, theme_center, theme_assets, elapsed)
+                    .action;
+        }
+        SettingsSubTab::HostsAndWorkspaces => {
+            render_hosts_workspaces_tab(ui, api, state, harnesses, elapsed)
+        }
+        SettingsSubTab::MobilePairing => render_mobile_pairing_tab(ui, api, state, elapsed),
+        SettingsSubTab::SoulArk => render_soul_ark_tab(ui, api, state, elapsed),
+        SettingsSubTab::Notify => render_notify_settings_tab(ui, &mut state.notify, elapsed),
+        SettingsSubTab::DeveloperEcosystem => {
+            dev_hub_panel::render(
+                ui,
+                api,
+                &mut state.dev_hub_email,
+                &mut state.developer_mode_enabled,
+                &mut state.highest_debug_enabled,
+                &mut state.dev_hub_post,
+                &state.dev_ecosystem_responses,
+                elapsed,
+            );
+            ui.add_space(16.0);
+            plugin_marketplace_ui::render(
+                ui,
+                api,
+                &mut state.marketplace_query,
+                &state.dev_ecosystem_responses,
+                elapsed,
+            );
+        }
+    }
+    ui.add_space(18.0);
+    action
 }
 
 fn themed_modal_frame() -> Frame {
@@ -3773,224 +3912,81 @@ fn render_sync_models_modal(
     }
 }
 
-fn render_settings_header(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState, elapsed: f32) {
-    let tp = active_palette();
-    crate::ui_kit::workspace_header(
-        ui,
-        &tp,
-        IconKind::Layers,
-        "系统设置、八曜主题与灵魂方舟",
-        "八曜旗舰主题中心、模型安全凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心",
-        tp.accent_secondary,
-        elapsed,
-        |ui| {
-            if action_pill_button(
-                ui,
-                Some(IconKind::Sparkles),
-                "打开首启 3 步向导",
-                tp.semantic_ok,
-                true,
-                elapsed,
-            )
-            .clicked()
-            {
-                state.wizard_open = true;
-                state.wizard_step = 0;
-                api.fetch_setup_status();
-                api.fetch_llm_providers();
-            }
-            if action_pill_button(
-                ui,
-                Some(IconKind::RefreshSync),
-                "刷新配置",
-                tp.accent_secondary,
-                false,
-                elapsed,
-            )
-            .clicked()
-            {
-                state.refresh_all(api);
-            }
-        },
-    );
-}
-
-fn render_settings_subtabs(
+fn render_settings_header(
     ui: &mut Ui,
     api: &ApiHub,
     state: &mut SettingsPanelState,
     elapsed: f32,
+    show_tabs: bool,
 ) {
     let tp = active_palette();
-    let cur_theme = active_theme();
-    let is_editorial = matches!(
-        cur_theme,
-        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
-    );
-    let w = ui.available_width().max(320.0);
-    let slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE
-        .inner_margin(if is_editorial {
-            Margin::symmetric(2, 4)
-        } else {
-            Margin::symmetric(7, 5)
+    let tabs: Vec<_> = SettingsSubTab::ALL
+        .into_iter()
+        .chain([SettingsSubTab::DeveloperEcosystem])
+        .filter(|_| show_tabs)
+        .map(|tab| {
+            let short = match tab {
+                SettingsSubTab::ModelAndCore => "模型",
+                SettingsSubTab::HostsAndWorkspaces => "宿主",
+                SettingsSubTab::MobilePairing => "手机",
+                SettingsSubTab::SoulArk => "方舟",
+                SettingsSubTab::ThemeCenter => "主题",
+                SettingsSubTab::Notify => "通知",
+                SettingsSubTab::DeveloperEcosystem => "开发者",
+            };
+            (short, state.sub_tab == tab, tab.accent())
         })
-        .show(ui, |ui| {
-            ui.set_min_width((w - 14.0).max(200.0));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                for tab in SettingsSubTab::ALL
-                    .into_iter()
-                    .chain([SettingsSubTab::DeveloperEcosystem])
+        .collect();
+    let chosen = crate::ui_kit::compact_toolbar_header(
+        ui,
+        &tp,
+        IconKind::Layers,
+        "系统设置",
+        &tabs,
+        tp.accent_secondary,
+        elapsed,
+        |ui| {
+            if show_tabs {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    "向导",
+                    tp.semantic_ok,
+                    true,
+                    elapsed,
+                )
+                .clicked()
                 {
-                    let active = state.sub_tab == tab;
-                    let accent = tab.accent();
-                    let font = if active {
-                        FontId::new(type_scale::CAPTION, crate::theme::font_family_bold())
-                    } else {
-                        FontId::proportional(type_scale::CAPTION)
-                    };
-                    let fg = if active {
-                        if tp.is_light || cur_theme == ThemeId::ObsidianPrism {
-                            accent
-                        } else {
-                            tp.text_primary
-                        }
-                    } else {
-                        tp.text_secondary
-                    };
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(tab.label_zh().to_string(), font, fg);
-                    let bw = (galley.size().x + 34.0).max(82.0).ceil();
-                    let (rect, resp) = ui.allocate_exact_size(vec2(bw, 28.0), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if ui.is_rect_visible(rect) {
-                        // LG-002：无框轻底雾 + 底部 2px 细光刃，彻底拆除“外轨套描边胶囊”框中框
-                        let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 8 });
-                        if active {
-                            ui.painter().rect_filled(
-                                rect,
-                                cr,
-                                palette::with_alpha(accent, if tp.is_light { 24 } else { 30 }),
-                            );
-                            let blade_w = (rect.width() * 0.68).clamp(24.0, rect.width() - 12.0);
-                            let blade_rect = Rect::from_min_size(
-                                pos2(rect.center().x - blade_w * 0.5, rect.bottom() - 2.0),
-                                vec2(blade_w, 2.0),
-                            );
-                            ui.painter()
-                                .rect_filled(blade_rect, CornerRadius::same(1), accent);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                cr,
-                                palette::with_alpha(
-                                    tp.text_primary,
-                                    if tp.is_light { 14 } else { 18 },
-                                ),
-                            );
-                        }
-                        let icon_col = if active || resp.hovered() {
-                            accent
-                        } else {
-                            tp.text_muted
-                        };
-                        paint_icon(
-                            ui.painter(),
-                            pos2(rect.left() + 14.0, rect.center().y),
-                            13.0,
-                            tab.icon(),
-                            icon_col,
-                            elapsed,
-                        );
-                        let text_col = if active {
-                            fg
-                        } else if resp.hovered() {
-                            tp.text_primary
-                        } else {
-                            tp.text_secondary
-                        };
-                        ui.painter().galley(
-                            pos2(rect.left() + 25.0, rect.center().y - galley.size().y * 0.5),
-                            galley,
-                            text_col,
-                        );
-                    }
-                    if resp.on_hover_text(tab.subtitle_zh()).clicked() {
-                        state.sub_tab = tab;
-                        match tab {
-                            SettingsSubTab::ModelAndCore => {
-                                api.fetch_config();
-                                api.fetch_llm_providers();
-                            }
-                            SettingsSubTab::ThemeCenter => {}
-                            SettingsSubTab::HostsAndWorkspaces => {
-                                api.fetch_harnesses();
-                                api.fetch_federation_workspaces();
-                            }
-                            SettingsSubTab::MobilePairing => {
-                                api.fetch_pairing_status();
-                            }
-                            SettingsSubTab::SoulArk => {}
-                            SettingsSubTab::Notify => state.notify.request_reload(),
-                            SettingsSubTab::DeveloperEcosystem => {
-                                api.fetch_dev_ecosystem(
-                                    "dev-account-status",
-                                    "/api/dev-account/status",
-                                );
-                                api.fetch_dev_ecosystem("plugin-catalog", "/api/plugins/catalog");
-                                api.fetch_dev_ecosystem("dev-debug-status", "/api/dev/debug/status");
-                            }
-                        }
-                    }
+                    state.wizard_open = true;
+                    state.wizard_step = 0;
+                    api.fetch_setup_status();
+                    api.fetch_llm_providers();
                 }
-            });
-        });
-
-    let bar_rect = inner.response.rect;
-    if is_editorial {
-        // 03 天青 / 08 白昼温室：彻底告别胖圆角托盘，改用干净宣纸通栏 + 0.65px 乌丝栏底线
-        ui.painter().set(
-            slot,
-            Shape::line_segment(
-                [bar_rect.left_bottom(), bar_rect.right_bottom()],
-                Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 200)),
-            ),
-        );
-    } else {
-        let mut st = SdfSurfaceStyle::from_theme(
-            &tp,
-            Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
-            Some(palette::with_alpha(tp.surface_1, if tp.is_light { 228 } else { 196 })),
-            Some(state.sub_tab.accent()),
-            None,
-            false,
-            None,
-        );
-        st.refraction_strength = 0.0;
-        st.blur_layer = BlurSourceLayer::None;
-        st.shadow_blur = 0.0;
-        st.double_border_inset = 0.0;
-        st.border_width = 0.0;
-        st.dual_rail_glow = 0.0;
-        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, bar_rect, &st);
-        crate::ui_kit::paint_fading_hairline(
-            ui.painter(),
-            bar_rect.left() + 10.0,
-            bar_rect.right() - 10.0,
-            bar_rect.bottom() - 1.0,
-            2.0,
-            palette::with_alpha(state.sub_tab.accent(), if tp.is_light { 180 } else { 150 }),
-        );
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "刷新",
+                    tp.accent_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.refresh_all(api);
+                }
+            }
+        },
+    );
+    if let Some(index) = chosen {
+        if let Some(tab) = SettingsSubTab::ALL
+            .into_iter()
+            .chain([SettingsSubTab::DeveloperEcosystem])
+            .nth(index)
+        {
+            select_settings_subtab(api, state, tab);
+        }
     }
 }
-
-// ═════════════════════════════════════════════════════════════════════════════
-// 子页 1：双世界主题画廊 + 模型与核心配置
-// ═════════════════════════════════════════════════════════════════════════════
 
 fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelState, elapsed: f32) {
     let tp = active_palette();
@@ -4356,32 +4352,15 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
         });
 
         ui.add_space(8.0);
-        ui.columns(2, |cols| {
-            let prov_changed = labeled_input_box(
-                &mut cols[0],
-                "供应商标识",
-                &mut state.selected_provider,
-                "例如 deepseek-exclusive / openai / anthropic / ollama",
-                false,
-            );
-            if prov_changed {
-                state.llm_form_dirty = true;
-                let cur_ref = state.api_key_ref.trim();
-                if cur_ref.is_empty() || cur_ref.starts_with("dpapi:") {
-                    state.api_key_ref =
-                        suggest_dpapi_key_ref(state.selected_provider.trim()).unwrap_or_default();
-                }
-            }
-            if labeled_input_box(
-                &mut cols[1],
-                "安全密钥槽位（系统自动隔离保管）",
-                &mut state.api_key_ref,
-                "自动生成独立加密槽位；本地免密端点可留空",
-                false,
-            ) {
-                state.llm_form_dirty = true;
-            }
-        });
+        if ui.available_width() >= 560.0 {
+            ui.columns(2, |cols| {
+                render_provider_id_field(&mut cols[0], state);
+                render_key_slot_field(&mut cols[1], state);
+            });
+        } else {
+            render_provider_id_field(ui, state);
+            render_key_slot_field(ui, state);
+        }
         ui.add_space(3.0);
         ui.label(
             RichText::new(
@@ -4392,9 +4371,30 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
         );
 
         ui.add_space(8.0);
-        ui.columns(2, |cols| {
+        if ui.available_width() >= 480.0 {
+            ui.columns(2, |cols| {
+                if labeled_input_box(
+                    &mut cols[0],
+                    "Base URL (接口基础地址)",
+                    &mut state.base_url,
+                    "例如 https://api.deepseek.com 或 http://127.0.0.1:11434/v1",
+                    false,
+                ) {
+                    state.llm_form_dirty = true;
+                }
+                if labeled_input_box(
+                    &mut cols[1],
+                    "Model (模型标识)",
+                    &mut state.model,
+                    "例如 deepseek-chat / claude-sonnet-4 / qwen2.5",
+                    false,
+                ) {
+                    state.llm_form_dirty = true;
+                }
+            });
+        } else {
             if labeled_input_box(
-                &mut cols[0],
+                ui,
                 "Base URL (接口基础地址)",
                 &mut state.base_url,
                 "例如 https://api.deepseek.com 或 http://127.0.0.1:11434/v1",
@@ -4403,7 +4403,7 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
                 state.llm_form_dirty = true;
             }
             if labeled_input_box(
-                &mut cols[1],
+                ui,
                 "Model (模型标识)",
                 &mut state.model,
                 "例如 deepseek-chat / claude-sonnet-4 / qwen2.5",
@@ -4411,7 +4411,7 @@ fn render_model_core_tab(ui: &mut Ui, api: &ApiHub, state: &mut SettingsPanelSta
             ) {
                 state.llm_form_dirty = true;
             }
-        });
+        }
 
         // 从所选供应商或 /api/llm/models 提供一键点选模型芯片
         let suggested_models = collect_model_suggestions(state);
@@ -4798,7 +4798,11 @@ fn render_provider_pill(
             palette::mix_color(
                 tp.bg_elevated,
                 accent,
-                if tp.is_light { 0.12 } else { 0.20 * sel + 0.04 * hov },
+                if tp.is_light {
+                    0.12
+                } else {
+                    0.20 * sel + 0.04 * hov
+                },
                 if tp.is_light { 244 } else { 226 },
             )
         } else {
@@ -8250,6 +8254,36 @@ pub(crate) fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl
     });
 }
 
+fn render_provider_id_field(ui: &mut Ui, state: &mut SettingsPanelState) {
+    let changed = labeled_input_box(
+        ui,
+        "供应商标识",
+        &mut state.selected_provider,
+        "例如 deepseek-exclusive / openai / anthropic / ollama",
+        false,
+    );
+    if changed {
+        state.llm_form_dirty = true;
+        let cur_ref = state.api_key_ref.trim();
+        if cur_ref.is_empty() || cur_ref.starts_with("dpapi:") {
+            state.api_key_ref =
+                suggest_dpapi_key_ref(state.selected_provider.trim()).unwrap_or_default();
+        }
+    }
+}
+
+fn render_key_slot_field(ui: &mut Ui, state: &mut SettingsPanelState) {
+    if labeled_input_box(
+        ui,
+        "安全密钥槽位（系统自动隔离保管）",
+        &mut state.api_key_ref,
+        "自动生成独立加密槽位；本地免密端点可留空",
+        false,
+    ) {
+        state.llm_form_dirty = true;
+    }
+}
+
 pub(crate) fn labeled_input_box(
     ui: &mut Ui,
     label: &str,
@@ -8728,14 +8762,7 @@ fn render_ark_result_card(
                             .monospace()
                             .color(tp.text_primary),
                     );
-                    if mini_chip(
-                        ui,
-                        "复制路径",
-                        false,
-                        tp.accent_secondary,
-                    )
-                    .clicked()
-                    {
+                    if mini_chip(ui, "复制路径", false, tp.accent_secondary).clicked() {
                         ui.ctx().copy_text(path.to_string());
                         state.copied_hint =
                             Some(("已复制 Soul Ark 方舟路径".to_string(), elapsed + 2.2));

@@ -104,7 +104,11 @@ export function recommendTargetHost({
 
 export function assertOutboxGateway(gateway) {
   if (!gateway || typeof gateway !== 'object') return false;
-  return typeof gateway.send === 'function' || typeof gateway.act === 'function';
+  return (
+    typeof gateway.send === 'function'
+    || typeof gateway.act === 'function'
+    || typeof gateway.poke === 'function'
+  );
 }
 
 function normalizeOutboxChatId(chatId, targetId, targetType) {
@@ -656,8 +660,10 @@ export function createPresenceCoordinationBridge({
     const cleanKind = kind === 'onebot_action' ? 'onebot_action' : 'message';
     const cleanChannel = sanitizeCodeTag(channelId, 'default');
     const cleanAction = sanitizeCodeTag(action || (cleanKind === 'message' ? 'send_message' : ''), 'unknown_action');
+    const actionParams = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
     let normalizedChatId = '';
     let normalizedSegments = null;
+    let pokeUserId = '';
 
     if (cleanKind === 'message') {
       normalizedChatId = normalizeOutboxChatId(chatId, targetId, targetType);
@@ -676,6 +682,29 @@ export function createPresenceCoordinationBridge({
       }
     } else if (!action || !String(action).trim()) {
       return { ok: false, statusCode: 400, code: 'INVALID_OUTBOX_ACTION', error: '缺少 OneBot 动作名', delivered: false };
+    } else if (cleanAction === 'send_poke') {
+      const derivedChat = actionParams.group_id != null && String(actionParams.group_id).trim() !== ''
+        ? `group:${String(actionParams.group_id).trim()}`
+        : (actionParams.user_id != null && String(actionParams.user_id).trim() !== ''
+          ? `private:${String(actionParams.user_id).trim()}`
+          : '');
+      normalizedChatId = normalizeOutboxChatId(chatId || derivedChat, targetId, targetType);
+      pokeUserId = String(
+        actionParams.user_id != null
+          ? actionParams.user_id
+          : (actionParams.userId != null
+            ? actionParams.userId
+            : (normalizedChatId.startsWith('private:') ? normalizedChatId.slice('private:'.length) : targetId || '')),
+      ).trim();
+      if (!normalizedChatId || !pokeUserId) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INVALID_OUTBOX_TARGET',
+          error: 'send_poke 必须提供规范目标会话与 user_id',
+          delivered: false,
+        };
+      }
     }
 
     const nowMs = now();
@@ -728,13 +757,23 @@ export function createPresenceCoordinationBridge({
     try {
       let res;
       if (cleanKind === 'onebot_action') {
-        if (typeof gateway.act !== 'function') {
-          throw Object.assign(new Error('OUTBOX_ACTION_UNSUPPORTED'), { code: 'OUTBOX_ACTION_UNSUPPORTED' });
+        if (cleanAction === 'send_poke') {
+          if (typeof gateway.poke !== 'function') {
+            throw Object.assign(new Error('OUTBOX_POKE_UNSUPPORTED'), { code: 'OUTBOX_POKE_UNSUPPORTED' });
+          }
+          // 按 src/adapters/outbox.mjs 真实签名 poke(chatId, userId, opts) 调用
+          res = await gateway.poke(normalizedChatId, pokeUserId, {
+            timeoutMs,
+          });
+        } else {
+          if (typeof gateway.act !== 'function') {
+            throw Object.assign(new Error('OUTBOX_ACTION_UNSUPPORTED'), { code: 'OUTBOX_ACTION_UNSUPPORTED' });
+          }
+          // 按 src/adapters/outbox.mjs 真实签名 act(action, params, opts) 调用
+          res = await gateway.act(cleanAction, actionParams, {
+            timeoutMs,
+          });
         }
-        // 按 src/adapters/outbox.mjs 真实签名 act(action, params, opts) 调用
-        res = await gateway.act(cleanAction, params && typeof params === 'object' ? params : {}, {
-          timeoutMs,
-        });
       } else {
         if (typeof gateway.send !== 'function') {
           throw Object.assign(new Error('OUTBOX_SEND_UNSUPPORTED'), { code: 'OUTBOX_SEND_UNSUPPORTED' });
@@ -810,12 +849,20 @@ export function createPresenceCoordinationBridge({
     record.updatedAt = new Date(now()).toISOString();
     persistBridgeState();
 
+    const parsedNumericMsgId = (
+      record.externalMessageId != null && /^\d+$/.test(String(record.externalMessageId))
+    ) ? Number(record.externalMessageId) : null;
+    const safeMessageId = Number.isSafeInteger(parsedNumericMsgId) ? parsedNumericMsgId : null;
+
     return {
       ok: record.state === 'sent' || record.state === 'queued',
       commandId: record.commandId,
       state: record.state,
       delivered: record.delivered,
       needsReconcile: record.needsReconcile,
+      externalMessageId: record.externalMessageId || null,
+      messageId: safeMessageId,
+      code: record.errorCode || null,
       record: { ...record },
     };
   }

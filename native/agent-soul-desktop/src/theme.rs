@@ -1274,10 +1274,10 @@ impl ThemeId {
                 text_secondary: Color32::from_rgb(0xB6, 0xD8, 0xFA),
                 text_muted: Color32::from_rgb(0x9A, 0xC0, 0xEA),
                 is_light: false,
-                use_chamfer: true,
+                use_chamfer: false,
                 chamfer_px: 10.0,
                 chamfer_corners: [0.0, 12.0, 0.0, 12.0],
-                card_radius: 0.0,
+                card_radius: 14.0,
                 border_width: 1.2,
                 double_border_inset: 0.0,
                 glass_refraction: 0.05,
@@ -2053,7 +2053,7 @@ pub fn p3r_cast_spec(cast_id: &str) -> Option<&'static P3rCastThemeSpec> {
 pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
     let norm = normalize_p3r_cast_id(cast_id)?;
     let spec = P3R_CAST_THEMES.iter().find(|s| s.id == norm)?;
-    let pal = match norm {
+    let mut pal = match norm {
         // 01 Gemini · P3R 星海紫玫（深色）
         "gemini" => ThemePalette {
             id: ThemeId::P3rReload,
@@ -2533,6 +2533,11 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
         },
         _ => return None,
     };
+    // P3R uses the smooth glass geometry by default. Tactical artwork remains in the
+    // palette accents and wallpaper treatment, while controls follow the global radius.
+    pal.use_chamfer = false;
+    pal.card_radius = 14.0;
+    pal.floating_island_chrome = true;
     Some(pal)
 }
 
@@ -3877,7 +3882,7 @@ mod tests {
 
         let p3r = ThemeId::P3rReload.palette();
         assert!(!p3r.is_light);
-        assert!(p3r.use_chamfer);
+        assert!(!p3r.use_chamfer);
         assert_eq!(p3r.chamfer_corners, [0.0, 12.0, 0.0, 12.0]);
         assert_eq!(p3r.decor_seal, Color32::from_rgb(0xE1, 0x1D, 0x48));
         assert_eq!(
@@ -3995,7 +4000,8 @@ mod tests {
             let pal = p3r_cast_palette(spec.id)
                 .unwrap_or_else(|| panic!("missing p3r_cast_palette for {}", spec.id));
             assert_eq!(pal.id, ThemeId::P3rReload);
-            assert!(pal.use_chamfer);
+            assert!(!pal.use_chamfer);
+            assert!((pal.card_radius - 14.0).abs() < 0.01);
             assert_eq!(pal.chamfer_corners, [0.0, 12.0, 0.0, 12.0]);
             assert_eq!(pal.is_light, spec.is_light);
             if let Err(mut errs) =

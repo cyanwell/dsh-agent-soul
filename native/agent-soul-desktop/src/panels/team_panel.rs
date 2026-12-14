@@ -7,13 +7,13 @@
 //! - `POST /api/team/instances/:kind/:id/steer`：卡内行内 Steer 纠偏（支持单成员或全员广播）；
 //! - `POST /api/team/instances/:kind/:id/kill`：二次确认安全终止团队或指定分身。
 
-use super::{render_empty_glass_notice, render_kpi_glass_tile, truncate_chars, PanelsState};
+use super::{render_empty_glass_notice, truncate_chars, PanelsState};
 use crate::api::ApiHub;
 use crate::models::{TeamInstanceItem, TeamWorkerInfo};
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{
     action_pill_button, block_card, bold_text, interactive_chip, micro_pill_button, mono_meta,
-    paint_icon, semantic_badge, status_beacon, workspace_header, IconKind,
+    paint_icon, semantic_badge, status_beacon, IconKind,
 };
 use crate::ui_motion::SpringConfig;
 use egui::{
@@ -120,12 +120,12 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
     let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
 
     // 1. 统一页头
-    workspace_header(
+    crate::ui_kit::compact_toolbar_header(
         ui,
         &tp,
         IconKind::CommitteeGroup,
-        "智能体团队指挥台 (Swarm x Committee)",
-        "原生融合多路并发编队与委员会审议 · DAG 活跃波次 · Bento 分身矩阵 · 行内 Steer 纠偏与安全 Kill",
+        "智能体团队",
+        &[],
         tp.seal_red,
         elapsed,
         |ui| {
@@ -209,64 +209,84 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         None => (state.team_instances.len(), 0, 0, 0, 0, 0, 0),
     };
 
-    ui.columns(4, |cols| {
-        render_kpi_glass_tile(
-            &mut cols[0],
-            IconKind::CommitteeGroup,
-            "团队实例总数",
-            &format!("{total_teams}"),
-            &format!("活跃 {active_teams} · Swarm {swarm_cnt} / 委员会 {comm_cnt}"),
-            tp.seal_red,
-            elapsed,
-        );
-        render_kpi_glass_tile(
-            &mut cols[1],
-            IconKind::FederationMesh,
-            "并发分身席位",
-            &format!("{working_workers} / {total_workers}"),
-            if working_workers > 0 {
-                "多路并行推进中"
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 238 } else { 218 },
+        ))
+        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            let dag_cnt = state
+                .team_overview
+                .as_ref()
+                .map(|o| o.active_dag_waves.len())
+                .unwrap_or(0);
+            let items = [
+                (
+                    "团队实例",
+                    format!("{active_teams}/{total_teams}"),
+                    format!("总计 {total_teams} · 活跃 {active_teams} · Swarm {swarm_cnt} / Committee {comm_cnt}"),
+                    tp.seal_red,
+                ),
+                (
+                    "并发分身",
+                    format!("{working_workers}/{total_workers}"),
+                    format!("工作中 {working_workers} / 在线总席位 {total_workers}"),
+                    tp.semantic_ok,
+                ),
+                (
+                    "DAG 波次",
+                    format!("{dag_cnt}"),
+                    format!("当前活跃 DAG 波次 {dag_cnt}"),
+                    tp.accent_secondary,
+                ),
+                (
+                    "Attention",
+                    format!("{open_attentions}"),
+                    format!("待拍板 / 告警事项 {open_attentions} 项"),
+                    if open_attentions > 0 {
+                        tp.semantic_warn
+                    } else {
+                        tp.accent_highlight
+                    },
+                ),
+            ];
+            let gap = 8.0_f32;
+            let n = items.len() as f32;
+            let avail = ui.available_width().max(120.0);
+            let cell_w = ((avail - gap * (n - 1.0)) / n).max(80.0);
+            if avail >= n * 96.0 + gap * (n - 1.0) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, value, tip, accent) in &items {
+                        ui.allocate_ui_with_layout(
+                            vec2(cell_w, 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
+                                ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
+                                    .on_hover_text(tip.as_str());
+                            },
+                        );
+                    }
+                });
             } else {
-                "当前无执行中分身"
-            },
-            tp.semantic_ok,
-            elapsed,
-        );
-        render_kpi_glass_tile(
-            &mut cols[2],
-            IconKind::Layers,
-            "DAG 活跃波次",
-            &format!(
-                "{}",
-                state
-                    .team_overview
-                    .as_ref()
-                    .map(|o| o.active_dag_waves.len())
-                    .unwrap_or(0)
-            ),
-            "波次依赖与写域锁监控",
-            tp.accent_secondary,
-            elapsed,
-        );
-        render_kpi_glass_tile(
-            &mut cols[3],
-            IconKind::DualCoreShield,
-            "Attention 告警",
-            &format!("{open_attentions}"),
-            if open_attentions > 0 {
-                "存在待人工介入分身"
-            } else {
-                "全部成员运行平稳"
-            },
-            if open_attentions > 0 {
-                tp.semantic_warn
-            } else {
-                tp.accent_highlight
-            },
-            elapsed,
-        );
-    });
-    ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+                    for (label, value, tip, accent) in &items {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
+                            ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
+                                .on_hover_text(tip.as_str());
+                        });
+                    }
+                });
+            }
+        });
+    ui.add_space(6.0);
 
     // 3. DAG 活跃波次总览条（有数据时渲染）
     if let Some(ov) = &state.team_overview {

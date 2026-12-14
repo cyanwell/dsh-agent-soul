@@ -109,7 +109,11 @@ pub fn render(
         block_card(ui, &tp, Some(tp.accent_secondary), |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(bold_text("目录尚未载入", type_scale::CAPTION, tp.text_primary));
+                ui.label(bold_text(
+                    "目录尚未载入",
+                    type_scale::CAPTION,
+                    tp.text_primary,
+                ));
                 ui.label(
                     RichText::new("请刷新商店后查看可审计插件。")
                         .size(type_scale::CAPTION)
@@ -171,12 +175,7 @@ fn render_plugin_action_feedback(
     }
 }
 
-fn render_status_banner(
-    ui: &mut Ui,
-    tp: &crate::theme::ThemePalette,
-    ok: bool,
-    message: &str,
-) {
+fn render_status_banner(ui: &mut Ui, tp: &crate::theme::ThemePalette, ok: bool, message: &str) {
     let accent = if ok { tp.semantic_ok } else { tp.semantic_err };
     let fill = palette::mix_color(
         tp.bg_glass_strong,
@@ -191,9 +190,7 @@ fn render_status_banner(
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.add(
-                egui::Label::new(RichText::new(message).size(12.0).color(accent)).wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(message).size(12.0).color(accent)).wrap());
         });
 }
 
@@ -303,15 +300,11 @@ fn render_plugin_card(
             });
         }
         if let Some(reason) = disable_reason {
-            ui.label(
-                RichText::new(reason)
-                    .size(12.0)
-                    .color(if revoked {
-                        tp.semantic_err
-                    } else {
-                        tp.semantic_warn
-                    }),
-            );
+            ui.label(RichText::new(reason).size(12.0).color(if revoked {
+                tp.semantic_err
+            } else {
+                tp.semantic_warn
+            }));
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {

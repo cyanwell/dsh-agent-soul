@@ -54,7 +54,11 @@ pub fn render(
     block_card(ui, &tp, Some(tp.accent_primary), |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("开发者账户与设备授权", type_scale::BODY, tp.text_primary));
+            ui.label(bold_text(
+                "开发者账户与设备授权",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
             ui.label(
                 RichText::new(format!(
                     "状态：{state_str} · 角色：{role_str} · 凭据库：{secret_backend}"
@@ -291,8 +295,13 @@ pub fn render(
             ));
             // 使用临时副本捕获点击意图，绝不提前改写本地状态；等服务端真实回执再同步
             let mut desired_dev = dev_mode_now;
-            if toggle_pill_switch(ui, &mut desired_dev, "启用本机开发者模式", tp.accent_primary)
-                .changed()
+            if toggle_pill_switch(
+                ui,
+                &mut desired_dev,
+                "启用本机开发者模式",
+                tp.accent_primary,
+            )
+            .changed()
             {
                 api.post_dev_ecosystem(
                     "dev-developer-mode",
@@ -315,7 +324,10 @@ pub fn render(
                     ui,
                     &tp,
                     false,
-                    &format!("本机开发者模式切换失败（已保持原状态）：{}", extract_err_detail(res)),
+                    &format!(
+                        "本机开发者模式切换失败（已保持原状态）：{}",
+                        extract_err_detail(res)
+                    ),
                 );
             } else {
                 let on = res
@@ -480,13 +492,13 @@ pub fn render(
                     .get("probe")
                     .and_then(Value::as_str)
                     .unwrap_or("status");
-                let updated = probe
-                    .get("updatedAt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let payload = probe.get("selected").or_else(|| probe.get("snapshot")).unwrap_or(probe);
-                let pretty = serde_json::to_string_pretty(payload)
-                    .unwrap_or_else(|_| payload.to_string());
+                let updated = probe.get("updatedAt").and_then(Value::as_str).unwrap_or("");
+                let payload = probe
+                    .get("selected")
+                    .or_else(|| probe.get("snapshot"))
+                    .unwrap_or(probe);
+                let pretty =
+                    serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
                 let preview: String = pretty.chars().take(900).collect();
                 render_code_preview_box(
                     ui,
@@ -508,8 +520,8 @@ pub fn render(
                 );
             } else {
                 let report = export_res.get("report").unwrap_or(export_res);
-                let pretty = serde_json::to_string_pretty(report)
-                    .unwrap_or_else(|_| report.to_string());
+                let pretty =
+                    serde_json::to_string_pretty(report).unwrap_or_else(|_| report.to_string());
                 let preview: String = pretty.chars().take(900).collect();
                 render_code_preview_box(
                     ui,
@@ -527,7 +539,11 @@ pub fn render(
     block_card(ui, &tp, Some(tp.accent_secondary), |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("gh CLI 一键向导", type_scale::BODY, tp.text_primary));
+            ui.label(bold_text(
+                "gh CLI 一键向导",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
             if action_pill_button(
                 ui,
                 Some(IconKind::Layers),
@@ -651,7 +667,11 @@ fn render_dev_feed_column(
     block_card(ui, tp, Some(tp.accent_primary), |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("dev 分支提交与 PR", type_scale::BODY, tp.text_primary));
+            ui.label(bold_text(
+                "dev 分支提交与 PR",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
@@ -681,7 +701,11 @@ fn render_dev_messages_column(
     block_card(ui, tp, Some(tp.accent_secondary), |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(bold_text("共创者实时交流室", type_scale::BODY, tp.text_primary));
+            ui.label(bold_text(
+                "共创者实时交流室",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
@@ -744,12 +768,7 @@ fn render_dev_messages_column(
                     &format!("发帖未通过：{}", extract_err_detail(post_res)),
                 );
             } else {
-                render_feedback_strip(
-                    ui,
-                    tp,
-                    true,
-                    "隐私扫描通过，消息已发布到共创者交流室。",
-                );
+                render_feedback_strip(ui, tp, true, "隐私扫描通过，消息已发布到共创者交流室。");
             }
         }
     });
@@ -811,12 +830,7 @@ fn render_items(ui: &mut Ui, response: Option<&Value>, tp: &crate::theme::ThemeP
     }
 }
 
-fn render_feedback_strip(
-    ui: &mut Ui,
-    tp: &crate::theme::ThemePalette,
-    ok: bool,
-    message: &str,
-) {
+fn render_feedback_strip(ui: &mut Ui, tp: &crate::theme::ThemePalette, ok: bool, message: &str) {
     let accent = if ok { tp.semantic_ok } else { tp.semantic_err };
     let fill = palette::mix_color(
         tp.bg_glass_strong,
@@ -831,9 +845,7 @@ fn render_feedback_strip(
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.add(
-                egui::Label::new(RichText::new(message).size(12.0).color(accent)).wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(message).size(12.0).color(accent)).wrap());
         });
 }
 
@@ -846,7 +858,10 @@ fn render_code_preview_box(
     let fill = palette::with_alpha(tp.bg_input, if tp.is_light { 232 } else { 206 });
     Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 140)))
+        .stroke(Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.border_glass, 140),
+        ))
         .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {

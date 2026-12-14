@@ -421,6 +421,7 @@ impl PresenceLeaseState {
 
         let instance_id = lease_obj
             .get("instanceId")
+            .or_else(|| body.get("instanceId"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
@@ -611,6 +612,10 @@ fn normalize_channel_id(raw: String) -> String {
     }
 }
 
+fn default_presence_runtime() -> String {
+    PRESENCE_OWNER_RUST_CONNECTOR.to_string()
+}
+
 /// Core Outbox 统一出站命令信封 DTO。
 ///
 /// Rust 侧所有用户可见消息及白名单 OneBot 动作均应封装为此命令交由 Core Outbox 校验、幂等、
@@ -624,6 +629,8 @@ pub struct CoreOutboxEnvelope {
     pub chat_id: String,
     pub action: String,
     pub source: String,
+    #[serde(default = "default_presence_runtime")]
+    pub runtime: String,
     pub lease_epoch: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instance_id: String,
@@ -636,7 +643,7 @@ pub struct CoreOutboxEnvelope {
 }
 
 impl CoreOutboxEnvelope {
-    /// 构造面向 Core Outbox 的标准出站命令信封（默认来源标记为 `rust_connector`）。
+    /// 构造面向 Core Outbox 的标准出站命令信封（默认来源与运行时标识均为 `rust_connector`）。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         command_id: impl Into<String>,
@@ -657,6 +664,7 @@ impl CoreOutboxEnvelope {
             chat_id: chat_id.into().trim().to_string(),
             action: action.into().trim().to_string(),
             source: PRESENCE_OWNER_RUST_CONNECTOR.to_string(),
+            runtime: PRESENCE_OWNER_RUST_CONNECTOR.to_string(),
             lease_epoch,
             instance_id: String::new(),
             lease_handle: None,
@@ -667,14 +675,29 @@ impl CoreOutboxEnvelope {
         }
     }
 
+    /// 设置规范租约运行时标识（空值自动回退至 `rust_connector`）。
+    pub fn with_runtime(mut self, runtime: impl Into<String>) -> Self {
+        let rt = runtime.into();
+        let trimmed = rt.trim();
+        self.runtime = if trimmed.is_empty() {
+            PRESENCE_OWNER_RUST_CONNECTOR.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self
+    }
+
     /// Attach the atomic lease snapshot used for this dispatch.
     pub fn with_lease_snapshot(
         mut self,
         instance_id: String,
         lease_handle: Option<String>,
     ) -> Self {
-        self.instance_id = instance_id;
+        self.instance_id = instance_id.trim().to_string();
         self.lease_handle = lease_handle;
+        if self.runtime.trim().is_empty() {
+            self.runtime = PRESENCE_OWNER_RUST_CONNECTOR.to_string();
+        }
         self
     }
 
@@ -1027,6 +1050,73 @@ mod tests {
             ok_env.validate_for_core_dispatch(&core_lease, now),
             Err("lease_held_by_core")
         );
+
+        // 序列化必须包含 runtime / source / instanceId / leaseHandle / payload 等 Core 契约字段
+        let wired_env = CoreOutboxEnvelope::new(
+            "cmd-wire-1",
+            "idem-wire-1",
+            "qq_onebot",
+            "group:90000001",
+            "send_group_msg",
+            7,
+            "trace-wire-1",
+            now,
+            false,
+            json!({ "group_id": 90000001u64, "message": [{ "type": "text", "data": { "text": "hello" } }] }),
+        )
+        .with_runtime("")
+        .with_lease_snapshot(
+            "rust-kernel-42".to_string(),
+            Some("handle-wire-001".to_string()),
+        );
+        let wire_json = serde_json::to_value(&wired_env).expect("serialize wired envelope");
+        assert_eq!(wire_json["runtime"], "rust_connector");
+        assert_eq!(wire_json["source"], "rust_connector");
+        assert_eq!(wire_json["instanceId"], "rust-kernel-42");
+        assert_eq!(wire_json["leaseEpoch"], 7);
+        assert_eq!(wire_json["leaseHandle"], "handle-wire-001");
+        assert_eq!(wire_json["action"], "send_group_msg");
+        assert_eq!(wire_json["chatId"], "group:90000001");
+        assert_eq!(wire_json["payload"]["message"][0]["data"]["text"], "hello");
+
+        // Core 公开租约视图省略 instanceId 时允许空串（由 kernel host 补回），顶层带 instanceId 时可提取
+        let public_view_without_instance = json!({
+            "ok": true,
+            "leaseEpoch": 9,
+            "leaseHandle": "handle-pub-1",
+            "lease": {
+                "channelId": "qq_onebot",
+                "state": "active",
+                "runtime": "rust_connector",
+                "leaseEpoch": 9,
+                "expiresAtMs": now + 30_000
+            }
+        });
+        let parsed_no_inst =
+            PresenceLeaseState::from_core_lease_response(&public_view_without_instance)
+                .expect("parse public view without instanceId");
+        assert!(parsed_no_inst.instance_id.is_empty());
+        assert_eq!(parsed_no_inst.effective_runtime(), "rust_connector");
+
+        let recovered_top_level_instance = json!({
+            "ok": true,
+            "reacquired": true,
+            "recovered": true,
+            "leaseEpoch": 9,
+            "leaseHandle": "handle-pub-2",
+            "instanceId": "rust-kernel-99",
+            "lease": {
+                "channelId": "qq_onebot",
+                "state": "active",
+                "runtime": "rust_connector",
+                "leaseEpoch": 9,
+                "expiresAtMs": now + 30_000
+            }
+        });
+        let parsed_top_inst =
+            PresenceLeaseState::from_core_lease_response(&recovered_top_level_instance)
+                .expect("parse top-level instanceId");
+        assert_eq!(parsed_top_inst.instance_id, "rust-kernel-99");
     }
 
     #[test]
