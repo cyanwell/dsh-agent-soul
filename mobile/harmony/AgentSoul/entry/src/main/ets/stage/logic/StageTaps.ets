@@ -521,7 +521,7 @@ export class StageTapState {
   /** 第 3 级摸头（live2d.rs:1098-1133）：台词按 pat_count 轮换；pat_count ≥ 2 接摸头连击。 */
   private onHeadPat(theme: SoulThemeId): StageTapReaction {
     this.patN += 1;
-    const dir = this.patN % 2 === 0 ? 1 : -1;
+    const dir: number = this.patN % 2 === 0 ? 1 : -1;
     if (this.patN >= 2) {
       // 连击编舞第一步的台词立刻顶掉这一句，所以直接说编舞那三句
       return new StageTapReaction('head_pat_combo', ['shy_fidget', 'happy_cheer'], dir, 2.8, StageLines.HEAD_PAT_COMBO);

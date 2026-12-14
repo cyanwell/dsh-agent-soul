@@ -312,7 +312,7 @@ export class StageMotions {
     if (!(t >= 0) || t >= stageMotionDurationSec(kind)) {
       return StageMotionSample.NONE;
     }
-    const s = dir < 0 ? -1 : 1;
+    const s: number = dir < 0 ? -1 : 1;
     switch (kind) {
       case StageMotionKind.Think: {
         const env = StageMesh.smoothstep(0, 0.3, t) * (1 - StageMesh.smoothstep(0.9, 1.5, t));

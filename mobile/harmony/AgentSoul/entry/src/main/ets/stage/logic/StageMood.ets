@@ -515,7 +515,7 @@ export function cleanReplyForSpeechOrWhisper(raw: string, maxChars: number): str
   let i = 0;
   while (i < raw.length) {
     const cp = raw.codePointAt(i) as number;
-    const len = cp > 0xFFFF ? 2 : 1;
+    const len: number = cp > 0xFFFF ? 2 : 1;
     const ch = raw.substring(i, i + len);
     i += len;
     if (cp === 0x60 || cp === 0x2A || cp === 0x23 || cp === 0x3E || cp === 0x5B || cp === 0x5D) {
