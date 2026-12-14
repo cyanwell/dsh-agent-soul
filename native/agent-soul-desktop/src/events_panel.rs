@@ -84,6 +84,38 @@ pub enum EventsSubTab {
     BusOutbox,
 }
 
+#[cfg(test)]
+mod v422_timeline_tests {
+    use super::*;
+
+    #[test]
+    fn v422_timeline_orders_out_of_order_events_and_keeps_all_receipts() {
+        let events: EventsResponse = serde_json::from_value(json!({"ingress":{"events":{"items":[
+            {"eventId":"e2","receivedAt":"2026-01-02T00:00:00Z"},
+            {"eventId":"e1","receivedAt":"2026-01-01T00:00:00Z"}
+        ]}}})).unwrap();
+        let outbox: OutboxResponse = serde_json::from_value(json!({"recent":[
+            {"at":"2026-01-03T00:00:00Z","action":"send","ok":true,"messageId":1},
+            {"at":"2026-01-04T00:00:00Z","action":"send","ok":false}
+        ]})).unwrap();
+        let pulses = build_unified_presence_timeline(Some(&events), None, None, Some(&outbox));
+        assert_eq!(pulses.len(), 4);
+        assert_eq!(pulses[0].stable_id.as_deref(), Some("e1"));
+        assert_eq!(pulses[2].status.as_deref(), Some("sent"));
+        assert_eq!(pulses[3].status.as_deref(), Some("failed"));
+        assert!(pulses[2].stable_id.is_none());
+    }
+
+    #[test]
+    fn v422_timeline_marks_missing_ids_and_handles_empty_input() {
+        let event: EventsResponse = serde_json::from_value(json!({"ingress":{"events":{"items":[{"receivedAt":"2026-01-01T00:00:00Z"}]}}})).unwrap();
+        let pulses = build_unified_presence_timeline(Some(&event), None, None, None);
+        assert_eq!(pulses.len(), 1);
+        assert!(pulses[0].stable_id.is_none());
+        assert!(build_unified_presence_timeline(None, None, None, None).is_empty());
+    }
+}
+
 impl EventsSubTab {
     pub const ALL: [Self; 5] = [
         Self::AurabotPanel,
@@ -3180,8 +3212,59 @@ fn render_questions_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState,
 // 子页 4：事件总线与出站
 // ═════════════════════════════════════════════════════════════════════════════
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PresenceTimelinePulse { at: String, lane: u8, stable_id: Option<String>, title: String, status: Option<String> }
+
+fn build_unified_presence_timeline(events: Option<&EventsResponse>, waker: Option<&WakerResponse>, questions: Option<&QuestionsResponse>, outbox: Option<&OutboxResponse>) -> Vec<PresenceTimelinePulse> {
+    let mut pulses = Vec::new();
+    if let Some(items) = events.and_then(|e| e.ingress.as_ref()).and_then(|i| i.events.as_ref()) {
+        for event in &items.items {
+            pulses.push(PresenceTimelinePulse { at: event.received_at.as_ref().or(event.created_at.as_ref()).and_then(|v| v.as_str()).unwrap_or("").to_owned(), lane: 0,
+                stable_id: event.event_id.clone().filter(|s| !s.is_empty()), title: format!("Inbound Envelope · {}", event.event_type.as_deref().unwrap_or("event")), status: None });
+        }
+    }
+    if let Some(waker) = waker {
+        for item in [&waker.views.act, &waker.views.done, &waker.views.audit, &waker.views.auto, &waker.views.blocked].into_iter().flatten() {
+            pulses.push(PresenceTimelinePulse { at: item.t.clone().unwrap_or_default(), lane: 2, stable_id: (!item.key.is_empty()).then(|| item.key.clone()), title: format!("Waker · {}", item.title), status: item.decision.clone() });
+        }
+    }
+    if let Some(questions) = questions {
+        for item in questions.open.iter().chain(questions.answered.iter()) {
+            pulses.push(PresenceTimelinePulse { at: item.asked_at.clone().or(item.answered_at.clone()).unwrap_or_default(), lane: 2, stable_id: (!item.id.is_empty()).then(|| item.id.clone()), title: format!("Ask · {}", item.question), status: Some(item.status.clone()) });
+        }
+    }
+    if let Some(outbox) = outbox {
+        for item in &outbox.recent {
+            let state = item.honest_delivery_state().to_owned();
+            pulses.push(PresenceTimelinePulse { at: item.at.clone().unwrap_or_default(), lane: 3, stable_id: None, title: format!("Core Outbox · {}", item.action.as_deref().unwrap_or("delivery")), status: Some(state) });
+        }
+    }
+    pulses.sort_by(|a, b| a.at.cmp(&b.at).then(a.lane.cmp(&b.lane)).then(a.title.cmp(&b.title)));
+    pulses
+}
+
 fn render_bus_outbox_tab(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState, elapsed: f32) {
     let tp = active_palette();
+    let pulses = build_unified_presence_timeline(state.events.as_ref(), state.waker.as_ref(), state.questions.as_ref(), state.outbox.as_ref());
+    egui::CollapsingHeader::new(RichText::new("灵犀单轴实时事件脉冲时间线 · Inbound → Policy Route → Ask/Waker → Core Outbox").color(tp.text_primary).strong()).default_open(true).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (label, color) in [("Inbound Envelope", tp.accent_secondary), ("Policy Route", tp.accent_primary), ("Ask/Waker", tp.semantic_warn), ("Core Outbox 回执", tp.semantic_info)] {
+                ui.label(RichText::new(format!("● {label}")).small().strong().color(color));
+            }
+        });
+        ui.label(RichText::new("Policy Route · 当前 API 未提供可验证路由记录，保留为空段").small().color(tp.text_muted));
+        if pulses.is_empty() { ui.label(RichText::new("暂无可显示的事件记录").color(tp.text_muted)); }
+        for pulse in &pulses {
+            let id_label = pulse.stable_id.as_deref().map(|id| format!("ID {id}")).unwrap_or_else(|| "独立记录 / 关联缺失".to_owned());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(["Inbound Envelope", "Policy Route", "Ask/Waker", "Core Outbox 回执"][pulse.lane as usize]).color([tp.accent_secondary, tp.accent_primary, tp.semantic_warn, tp.semantic_info][pulse.lane as usize]).strong());
+                ui.label(RichText::new(&pulse.title).color(tp.text_primary)); ui.label(RichText::new(id_label).small().color(tp.text_secondary));
+                if let Some(status) = &pulse.status { ui.label(RichText::new(status).small().color(tp.text_secondary)); }
+                if !pulse.at.is_empty() { ui.label(RichText::new(&pulse.at).small().color(tp.text_muted)); }
+            });
+        }
+    });
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label(crate::ui_kit::bold_text(
             "入站事件接入与出站通道实时时间轴",

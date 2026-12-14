@@ -58,7 +58,11 @@ export function createEngage (opts = {}) {
   const maxTimes = Number(opts.maxTimes) > 0 ? Number(opts.maxTimes) : DEFAULT_MAX_TIMES
   // ★ 加入话题保持多久。aurabot 的 ENGAGE_MS 是 5 分钟，这里沿用 ——
   //   太短等于每次都要重新 @，太长会让她一直赖在一个已经冷掉的话题里。
-  const engageMs = Number(opts.engageMs) > 0 ? Number(opts.engageMs) : 5 * 60 * 1000
+  const engageMs = opts.engageMs != null && Number.isFinite(Number(opts.engageMs)) && Number(opts.engageMs) >= 0
+    ? Number(opts.engageMs)
+    : (opts.engageSec != null && Number.isFinite(Number(opts.engageSec)) && Number(opts.engageSec) >= 0
+      ? Number(opts.engageSec) * 1000
+      : 5 * 60 * 1000)
 
   const interjects = makeTimeTable(maxTimes)
   const replies = makeTimeTable(maxTimes)

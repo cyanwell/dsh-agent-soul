@@ -19,20 +19,16 @@
 // 群聊回复策略：什么时候必回、什么时候插话、什么时候闭嘴。纯函数，便于测试。
 
 import { coalesce } from './coalesce.mjs'
+import { readFileSync } from 'node:fs'
+
+export const GROUP_POLICY_CONTRACT = JSON.parse(readFileSync(new URL('../../contracts/group-policy.v1.json', import.meta.url), 'utf8'))
+export const GROUP_POLICY_SCHEMA_VERSION = GROUP_POLICY_CONTRACT.schemaVersion
+export const GROUP_POLICY_VERSION = GROUP_POLICY_CONTRACT.policyVersion
+const CONTRACT_DEFAULTS = GROUP_POLICY_CONTRACT.profiles['legacy-node-v1'].policy
+const POLICY_BOUNDS = GROUP_POLICY_CONTRACT.bounds
 
 export const DEFAULT_GROUP_POLICY = {
-  wakeWords: ['大肥鱼', '肥鱼'],
-  interjectChance: 0.15, // 普通消息的基础插话概率（话题越相关越高，最高 80%）
-  cooldownSec: 90, // 两次插话至少间隔
-  maxPerHour: 6, // 每群每小时插话上限
-  quietHours: [1, 8], // [开始, 结束) 小时，静默时段不插话（必回不受影响）
-  minRecentMessages: 3, // 最近 activeWindowSec 内至少有这么多条消息才算「群里在聊」
-  activeWindowSec: 300,
-  // 话题相关度：群里正在聊的东西和她有关（碰到她感兴趣的话题、或者她记得相关的事），才可能插话
-  interests: ['白米饭', '米饭', '吃饭', '好吃', '饿了', '游戏', '追剧', '番剧', '动漫', '猫', '狗', '鲸鱼', '鱼', '睡觉', '熬夜', '困', '天气', '下雨', '表情包', '女仆', '可爱', '奶茶', '甜品'],
-  minRelevance: 0.25, // 相关度低于这个就不插话（0 = 不看话题，纯随机）
-  burstMax: 8, // 安全刹车：burstWindowSec 秒内她最多说这么多次，超了就歇着（主人 @ 除外），只防失控
-  burstWindowSec: 120,
+  ...CONTRACT_DEFAULTS,
 }
 
 /**
@@ -49,10 +45,48 @@ export function topicRelevance(recentTexts, interests, memoryScore = 0) {
 }
 
 /** 合并全局策略和单群覆盖。 */
+function clampNumber(value, fallback, bounds, integer = false) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  const normalized = Math.max(bounds[0], Math.min(bounds[1], n))
+  return integer ? Math.trunc(normalized) : normalized
+}
+
+function cleanWords(value, fallback, bound) {
+  const source = Array.isArray(value) ? value : fallback
+  return source.filter((item) => typeof item === 'string').map((item) => item.trim()).filter(Boolean).slice(0, bound.maxItems)
+}
+
+export function normalizeGroupPolicy(input = {}) {
+  const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  const merged = { ...DEFAULT_GROUP_POLICY, ...source }
+  const defaults = DEFAULT_GROUP_POLICY
+  const numeric = (key, fallback, integer = true) => clampNumber(merged[key], fallback, POLICY_BOUNDS[key], integer)
+  const rawQuiet = merged.quietHours
+  const quietHours = Array.isArray(rawQuiet) && rawQuiet.length === 2 && rawQuiet.every((v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 23)
+    ? rawQuiet.map(Number) : [...defaults.quietHours]
+  return {
+    ...merged, schemaVersion: GROUP_POLICY_SCHEMA_VERSION, policyVersion: GROUP_POLICY_VERSION,
+    wakeWords: cleanWords(merged.wakeWords, defaults.wakeWords, POLICY_BOUNDS.wakeWords),
+    interjectChance: numeric('interjectChance', defaults.interjectChance, false),
+    cooldownSec: numeric('cooldownSec', defaults.cooldownSec),
+    maxPerHour: numeric('maxPerHour', defaults.maxPerHour),
+    quietHours,
+    minRecentMessages: numeric('minRecentMessages', defaults.minRecentMessages),
+    activeWindowSec: numeric('activeWindowSec', defaults.activeWindowSec),
+    interests: cleanWords(merged.interests, defaults.interests, POLICY_BOUNDS.interests),
+    minRelevance: numeric('minRelevance', defaults.minRelevance, false),
+    burstMax: numeric('burstMax', defaults.burstMax),
+    burstWindowSec: numeric('burstWindowSec', defaults.burstWindowSec),
+    engageSec: numeric('engageSec', defaults.engageSec),
+  }
+}
+
+/** 合并全局策略和单群覆盖，并按共享契约归一化。 */
 export function policyFor(global, overrides, groupId) {
   const g = { ...DEFAULT_GROUP_POLICY, ...(global || {}) }
   const o = overrides && overrides[String(groupId)]
-  return o ? { ...g, ...o } : g
+  return normalizeGroupPolicy(o ? { ...g, ...o } : g)
 }
 
 export function inQuietHours(hour, quiet) {
@@ -98,7 +132,7 @@ export function decideGroupReply(p) {
   if (inQuietHours(p.hour, pol.quietHours)) return { reply: false, mode: 'none', reason: '静默时段' }
   const minRel = Number(pol.minRelevance) || 0
   // 已经加入了这个话题：接着聊（每段看完再回，不受冷却和每小时上限限制）
-  if (p.engagedUntil && p.now < p.engagedUntil && rel >= minRel) {
+  if (pol.engageSec !== 0 && p.engagedUntil && p.now < p.engagedUntil && rel >= minRel) {
     return { reply: true, mode: 'engaged', reason: `正聊得起劲，接着说（相关度 ${rel.toFixed(2)}）` }
   }
   const times = p.interjectTimes || []

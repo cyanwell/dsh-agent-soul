@@ -9,6 +9,11 @@ const ABSOLUTE_RES = [
 ];
 function validDate(y, m, d) { const dt = new Date(Date.UTC(y, m - 1, d)); return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? dt.getTime() : null; }
 function dateValue(value) { if (Number.isFinite(Number(value)) && typeof value === 'number') return value; const n = Date.parse(value); return Number.isFinite(n) ? n : null; }
+function firstDate(...values) { for (const value of values) { const parsed = dateValue(value); if (parsed !== null) return parsed; } return null; }
+function candidateId(candidate) { const value = candidate?.id ?? candidate?.key ?? candidate?.rowId ?? candidate?.ptr; return value == null ? null : String(value); }
+function sourceId(candidate) { const value = candidate?.echoSourceId ?? candidate?.sourceId; return value == null || String(value).trim() === '' ? null : String(value).trim(); }
+function appendOnly(candidate) { return candidate?.mutability === 'append_only' || ['diary', 'experience', 'feeling'].includes(candidate?.ledgerType); }
+function listedIds(value) { return (Array.isArray(value) ? value : value == null ? [] : [value]).map(String); }
 function shiftMonth(ms, amount) { const d = new Date(ms); const day = d.getUTCDate(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + amount); const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate(); d.setUTCDate(Math.min(day, last)); return d.getTime(); }
 function findAbsoluteDates(text, nowMs) {
   const hits = [];
@@ -75,4 +80,115 @@ export function computeBitemporalBoost(candidate, spec) {
   if (spec.direction === 'latest' && eventMs !== null && spec.window) boost += eventHit ? 0.035 : 0;
   if (spec.direction === 'earliest' && eventMs !== null && spec.anchors?.length > 1) boost += eventMs === Math.min(...spec.anchors.map(a => a.startMs)) ? 0.05 : 0;
   return Math.max(-0.08, Math.min(0.18, boost));
+}
+
+/**
+ * Build deterministic, bounded temporal ranking diagnostics for one candidate list.
+ * Supersede relationships are accepted only when both endpoints resolve uniquely
+ * inside this list, share a source, and are mutable. The function never mutates input.
+ */
+export function computeBitemporalConflictProvenance(candidates, temporalSpec, opts = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  const maxBoost = Math.max(0, Math.min(0.12, Number.isFinite(Number(opts.maxBoost)) ? Number(opts.maxBoost) : 0.04));
+  const maxPenalty = Math.max(0, Math.min(0.12, Number.isFinite(Number(opts.maxPenalty)) ? Number(opts.maxPenalty) : 0.08));
+  const window = temporalSpec?.window ?? temporalSpec?.anchors?.[0] ?? null;
+  const recordsById = new Map();
+  list.forEach((candidate, index) => {
+    for (const raw of new Set([candidateId(candidate), candidate?.rowId == null ? null : String(candidate.rowId)])) {
+      if (raw == null) continue;
+      const key = `${sourceId(candidate) ?? ''}\u0000${raw}`;
+      const bucket = recordsById.get(key) || [];
+      bucket.push(index);
+      recordsById.set(key, bucket);
+    }
+  });
+  const supersederFor = new Map();
+  const conflictPeers = new Map();
+  const link = (newerIndex, oldId) => {
+    const newer = list[newerIndex];
+    const source = sourceId(newer);
+    if (!source || appendOnly(newer)) return;
+    const matches = recordsById.get(`${source}\u0000${oldId}`) || [];
+    if (matches.length !== 1) return;
+    const olderIndex = matches[0];
+    if (olderIndex === newerIndex || appendOnly(list[olderIndex])) return;
+    const newerRecorded = firstDate(newer?.recordedAt, newer?.ts, newer?.createdAt);
+    const older = list[olderIndex];
+    const olderRecorded = firstDate(older?.recordedAt, older?.ts, older?.createdAt);
+    if (newerRecorded !== null && olderRecorded !== null && newerRecorded <= olderRecorded) return;
+    const owners = supersederFor.get(olderIndex) || new Set();
+    owners.add(newerIndex);
+    supersederFor.set(olderIndex, owners);
+    const oldPeers = conflictPeers.get(olderIndex) || new Set();
+    oldPeers.add(newerIndex);
+    conflictPeers.set(olderIndex, oldPeers);
+    const newPeers = conflictPeers.get(newerIndex) || new Set();
+    newPeers.add(olderIndex);
+    conflictPeers.set(newerIndex, newPeers);
+  };
+  list.forEach((candidate, index) => {
+    for (const id of [...listedIds(candidate?.supersedesId), ...listedIds(candidate?.supersedesIds)]) link(index, id);
+    if (candidate?.supersededBy != null) {
+      const source = sourceId(candidate);
+      const matches = source ? recordsById.get(`${source}\u0000${String(candidate.supersededBy)}`) || [] : [];
+      if (matches.length === 1) link(matches[0], candidateId(candidate));
+    }
+  });
+
+  return list.map((candidate, index) => {
+    const eventTime = firstDate(candidate?.eventAt, candidate?.validAt, candidate?.eventTs, candidate?.eventTime, candidate?.t, candidate?.validFrom);
+    const recordedTime = firstDate(candidate?.recordedAt, candidate?.ts, candidate?.createdAt);
+    const from = firstDate(candidate?.validFrom, candidate?.eventAt, candidate?.validAt, candidate?.eventTs, candidate?.eventTime, candidate?.t);
+    const to = firstDate(candidate?.validTo, candidate?.validUntil);
+    const recordWindow = temporalSpec?.recordedWindow ?? window;
+    const eventMatchedWindow = Boolean(window && ((from !== null && from <= window.endMs && (to === null || to >= window.startMs))
+      || (from === null && eventTime !== null && eventTime >= window.startMs && eventTime <= window.endMs)));
+    const matchedWindow = eventMatchedWindow || Boolean(from === null && recordWindow && recordedTime !== null
+      && recordedTime >= recordWindow.startMs && recordedTime <= recordWindow.endMs);
+    const superseders = [...(supersederFor.get(index) || [])].sort((a, b) => String(candidateId(list[a])).localeCompare(String(candidateId(list[b]))));
+    const supersededBy = superseders.length === 1 ? candidateId(list[superseders[0]]) : null;
+    const ambiguousSupersede = superseders.length > 1;
+    const conflictCandidateIds = [...(conflictPeers.get(index) || [])]
+      .map(peerIndex => candidateId(list[peerIndex]))
+      .filter((id) => id !== null)
+      .sort((a, b) => a.localeCompare(b));
+    let delta = 0;
+    let reason = 'neutral';
+    const hasTime = eventTime !== null || recordedTime !== null || from !== null || to !== null;
+    if (temporalSpec?.hasTemporal && window && hasTime) {
+      if (supersededBy && matchedWindow) {
+        delta = -maxPenalty;
+        reason = 'superseded_in_window';
+      } else if (!matchedWindow && (eventTime !== null || (from === null && recordedTime !== null))) {
+        delta = -Math.min(maxPenalty, 0.04);
+        reason = 'event_outside_window';
+      } else if (matchedWindow && !ambiguousSupersede && superseders.length === 0) {
+        delta = maxBoost;
+        reason = 'valid_in_window';
+      } else if (ambiguousSupersede) {
+        reason = 'ambiguous_supersede';
+      }
+    } else if (temporalSpec?.hasTemporal && temporalSpec.direction === 'latest' && hasTime) {
+      if (supersededBy) {
+        delta = -maxPenalty;
+        reason = 'superseded_current';
+      } else if (!ambiguousSupersede && superseders.length === 0) {
+        delta = maxBoost;
+        reason = 'current_version';
+      } else if (ambiguousSupersede) {
+        reason = 'ambiguous_supersede';
+      }
+    } else if (!hasTime) {
+      reason = 'missing_timestamps';
+    }
+    return {
+      eventTime,
+      recordedTime,
+      matchedWindow,
+      supersededBy,
+      conflictCandidateIds: [...new Set(conflictCandidateIds)],
+      delta,
+      reason,
+    };
+  });
 }

@@ -1,6 +1,7 @@
 # AgentSoul
 
-> **v4.2.1-preview.1 预览版（`v4main` 预览轨）**：打通移动端 ↔ PC Core 全链路 ACP/MEMSYNC 互联与桌面端手机配对 ACP 状态卡/热切换、上线零丢原话「换气检查点时间旅行（Checkpoint Diff & Rewind）」前后端闭环，并首发低性能开销物理弹簧微动效体系（滑动光刃指示器、六槽缓动与前景 Toast 弹入，静止 0 重绘）。
+> **v4.2.2-preview.1 预览版（`v4main` 预览轨）**：完成 Wave 8D 灵犀跨语言群策略唯一契约收敛（`contracts/group-policy.v1.json`，Node/Rust 12 条 Golden Vectors 零漂移校验并保留 `legacy-v1` 兼容档）、落地低性能开销物理弹簧动效 Phase 2（顶栏滑动霓虹光棱、切页 `Full` 专属渐入、ECHO 星图悬停弹簧与静止零重绘彻底治理）及灵犀单轴事件脉冲时间线，同时上线 ECHO 双时态冲突/覆盖证据链（`temporalProvenance`）与离线确定性多臂消融 Runner（`benchmarks/v3/echo-ablation-runner.mjs`）。
+> **v4.2.1-preview.1 基础**：打通移动端 ↔ PC Core 全链路 ACP/MEMSYNC 互联与桌面端手机配对 ACP 状态卡/热切换、上线零丢原话「换气检查点时间旅行（Checkpoint Diff & Rewind）」前后端闭环，并首发低性能开销物理弹簧微动效体系（滑动光刃指示器、六槽缓动与前景 Toast 弹入，静止 0 重绘）。
 > **v4.2.0-preview.1 基础**：对齐 `mobile/` 0.4.0（FFI 18 + iOS + 鸿蒙）与 PC 端 `/api/acp/ws`、清零 PR #63/#64 与 Issue #60/#40、落地 ECHO v4.2 双时态/双语多跳/CRAG 软分层并清零 3 处数学反例、点亮 Wave 6 Harness v4 SQLite WAL 持久化装配，桌面端新增 ECHO 白盒归因抽屉、GeneVault/Isotropy 观测台、右翼「工程 / Runs」驾驶舱与六槽/dSB 实时透视条。
 > **v4.1.2 稳定版摘要**：打通灵犀（Presence / AuraBot）Rust → Core Outbox 全链路出站契约，并全面沿用 Tide R2 × HORIZON×P3R 液璃典藏布局重整桌面端各视图顶部层级，消灭多层横幅叠罗汉。
 > - **灵犀出站全链路闭环**：补齐 `CoreOutboxEnvelope.runtime`、在 `acquire/renew` 与出站构造时保底回填被公开视图隐藏的本地 `instance_id`、兼容解析 `payload.message` / `payload` 参数、对齐 `send_poke` 白名单与路由，并双侧透出顶层 `externalMessageId`，彻底根治 `core_outbox_http_403:CHANNEL_LEASE_REQUIRED` 及后续隐性断链。

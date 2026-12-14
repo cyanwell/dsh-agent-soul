@@ -65,6 +65,37 @@ pub fn motion_pulse(elapsed: f64, speed: f64) -> f32 {
     }
 }
 
+/// Context-persisted scalar spring for small, local hover effects.
+/// Spatial effects snap outside Full mode and only request frames while moving.
+pub fn spring_value(
+    ctx: &egui::Context,
+    id: egui::Id,
+    target: f32,
+    initial: f32,
+    config: SpringConfig,
+    mode: MotionMode,
+) -> (f32, bool) {
+    let mut state = ctx.data_mut(|data| {
+        data.get_temp::<SpringState>(id)
+            .unwrap_or_else(|| SpringState::new(initial, target, config))
+    });
+    state.config = config;
+    if mode != MotionMode::Full {
+        state.snap(target);
+        ctx.data_mut(|data| data.insert_temp(id, state));
+        return (target, false);
+    }
+    state.set_target(target);
+    let dt = ctx.input(|input| input.predicted_dt).clamp(0.0, SPRING_MAX_FRAME_DT);
+    let active = state.step(dt);
+    let value = state.value;
+    ctx.data_mut(|data| data.insert_temp(id, state));
+    if active {
+        ctx.request_repaint();
+    }
+    (value, active)
+}
+
 /// 二阶弹簧物理参数配置（刚度 `stiffness` 与阻尼比 `damping_ratio`，1.0 = 严格临界阻尼无过冲）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpringConfig {
@@ -881,5 +912,30 @@ mod tests {
         );
 
         crate::theme::set_active_theme_overrides(prev);
+    }
+}
+
+#[cfg(test)]
+mod v422_hover_spring_tests {
+    use super::*;
+
+    #[test]
+    fn v422_hover_spring_settles_and_off_reduced_are_idle() {
+        let mut spring = SpringState::new(1.0, 1.26, SpringConfig::MICRO_HOVER);
+        let mut last = spring.value;
+        let mut settled = false;
+        for _ in 0..180 {
+            let active = spring.step(1.0 / 60.0);
+            assert!(spring.value + 0.001 >= last);
+            last = spring.value;
+            if !active { settled = true; break; }
+        }
+        assert!(settled);
+        assert!(!spring.step(1.0 / 60.0));
+        for mode in [MotionMode::Off, MotionMode::Reduced] {
+            spring.set_target(1.0);
+            assert!(!spring.step_with_mode(1.0 / 60.0, mode));
+            assert_eq!(spring.value, 1.0);
+        }
     }
 }

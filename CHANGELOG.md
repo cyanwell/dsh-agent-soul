@@ -1,3 +1,16 @@
+## [4.2.2-preview.1] — 2026-12-14
+
+AgentSoul v4.2.2-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **Wave 8D 灵犀（Presence）跨语言策略契约单点收敛**：新增唯一真相源契约 `contracts/group-policy.v1.json`（纳入 `tools/payload-policy.mjs` `PAYLOAD_TREES` 随包分发），定义 `schemaVersion`、`policyVersion`、`bounds`、3 个兼容档（保留 `legacy-node-v1` 300s 与 `legacy-rust-v1` 180s 不暗改旧配置语义）与 12 条跨语言 Golden Vectors；Node 侧 `src/events/policy.mjs` / `engage.mjs` 与 Rust 侧 `native/agent-soul-aurabot/src/chat/group_policy.rs`（`include_str!` + `OnceLock` 零递归解析）实现归一化与判定零漂移对齐（Rust `--lib` 23/23 PASS、Node 契约与 Presence 核心测试 31/31 PASS，QQ 租约与 Core Outbox 零回归）。
+- **Desktop 低性能开销物理弹簧动效 Phase 2 + 静止零重绘治理 + 灵犀单轴脉冲时间线**：
+  - `main.rs` 两处主导航复用胶囊弹簧同步绘制窄霓虹光棱指示条；主视图切页仅在 `MotionMode::Full` 且非低功耗时叠加 `6px → 0px` 临界阻尼渐入，修复 `Reduced` 模式下 `p3r_wipe_progress` 持续重绘；
+  - `panels/echo_panel.rs` 星图悬停改由 `ui_motion::spring_value` 驱动节点放大与邻接高光平滑进退，彻底移除拓扑空态与星图静止态无条件 33ms/500ms 轮询重绘，在 `MotionMode::Off` / `Reduced` / 纯白低功耗及静止态严守 0 重绘；
+  - `events_panel.rs` `BusOutbox` 新增可折叠「灵犀单轴事件脉冲时间线」，按时间顺序融合 Events / Waker / Ask / Outbox 条目并保留权威数据源，无共同稳定关联 ID 时诚实标注「独立记录 / 关联缺失」，绝不按时间伪造因果边。
+- **ECHO 科研级双时态冲突证据链 + 离线确定性消融 Runner**：
+  - `src/db/echo-temporal.mjs` 新增 `computeBitemporalConflictProvenance` 纯函数，按事件时间、记录时间、有效时间窗与安全同源 supersede 链生成有界排序修正与结构化 `temporalProvenance` 诊断字段（严禁跨 source、歧义 ID、append-only 建冲突边）；`src/db/echo-hybrid-search.mjs` 写入独立 `rankScore` 排序、严格保留原始 `score` 与 `evidenceScore` 且不越权覆盖 CRAG 判定；
+  - 新增 `benchmarks/v3/echo-ablation-runner.mjs` 离线确定性四臂消融 Runner（`full_v422` / `no_bitemporal_conflict` / `no_signed_rerank` / `lexical_baseline`，三重 SHA-256 指纹绑定，不补零不造假），同快照实测 `full_v422` 相对 `lexical_baseline` Recall@1 `+20pp`（`0.80` vs `0.60`）、MRR@10 `+10pp`（`0.80` vs `0.70`）、旧事实压制率 `1.00` vs `0.00`、负样本诚实弃权率 `1.00` vs `0.00`、Provenance 完整率 `1.00` vs `0.00`。
+
 ## [4.2.1-preview.1] — 2026-12-14
 
 AgentSoul v4.2.1-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

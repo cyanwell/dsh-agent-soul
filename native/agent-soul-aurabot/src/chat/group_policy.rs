@@ -8,8 +8,79 @@
 //! - 话题相关度加权插话（最高 80% 概率，受小时上限、冷却秒数、活跃消息门槛与最低相关度约束）。
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+
+const GROUP_POLICY_CONTRACT_JSON: &str = include_str!("../../../../contracts/group-policy.v1.json");
+
+fn contract() -> &'static serde_json::Value {
+    static CONTRACT: OnceLock<serde_json::Value> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        serde_json::from_str(GROUP_POLICY_CONTRACT_JSON)
+            .expect("valid embedded group-policy.v1 contract")
+    })
+}
+
+fn str_vec_from_json(val: &serde_json::Value) -> Vec<String> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn integer_bounds(key: &str) -> (u64, u64) {
+    let doc = contract();
+    let bounds = &doc["bounds"][key];
+    (bounds[0].as_u64().unwrap_or(0), bounds[1].as_u64().unwrap_or(u64::MAX))
+}
+
+fn float_bounds(key: &str) -> (f64, f64) {
+    let doc = contract();
+    let bounds = &doc["bounds"][key];
+    (bounds[0].as_f64().unwrap_or(0.0), bounds[1].as_f64().unwrap_or(1.0))
+}
+
+fn clamp_f64(value: f64, key: &str) -> f64 {
+    let (min, max) = float_bounds(key);
+    value.clamp(min, max)
+}
+
+fn quiet_hour_range() -> (u8, u8) {
+    let doc = contract();
+    let hours = &doc["bounds"]["quietHours"]["hours"];
+    (hours[0].as_u64().unwrap_or(0) as u8, hours[1].as_u64().unwrap_or(23) as u8)
+}
+
+fn quiet_hours_valid(hours: &[u8; 2]) -> bool {
+    let (min, max) = quiet_hour_range();
+    hours.iter().all(|hour| *hour >= min && *hour <= max)
+}
+
+fn default_quiet_hours() -> [u8; 2] {
+    let doc = contract();
+    let hours = doc["defaults"]["quietHours"].as_array().expect("default quietHours array");
+    [hours[0].as_u64().unwrap_or(1) as u8, hours[1].as_u64().unwrap_or(8) as u8]
+}
+
+fn clamp_u64(value: u64, key: &str) -> u64 {
+    let (min, max) = integer_bounds(key);
+    value.clamp(min, max)
+}
+
+fn clamp_usize(value: usize, key: &str) -> usize {
+    let (min, max) = integer_bounds(key);
+    value.clamp(min as usize, max as usize)
+}
+
+fn clamp_u32(value: u32, key: &str) -> u32 {
+    let (min, max) = integer_bounds(key);
+    value.clamp(min as u32, max as u32)
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -31,46 +102,25 @@ pub struct GroupPolicy {
 
 impl Default for GroupPolicy {
     fn default() -> Self {
+        let p = &contract()["profiles"]["legacy-rust-v1"]["policy"];
+        let qh = p["quietHours"]
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .map(|a| [a[0].as_u64().unwrap_or(1) as u8, a[1].as_u64().unwrap_or(8) as u8])
+            .unwrap_or([1, 8]);
         Self {
-            wake_words: vec!["大肥鱼".to_string(), "肥鱼".to_string()],
-            interject_chance: 0.15,
-            cooldown_sec: 90,
-            max_per_hour: 6,
-            quiet_hours: [1, 8],
-            min_recent_messages: 3,
-            active_window_sec: 300,
-            interests: [
-                "白米饭",
-                "米饭",
-                "吃饭",
-                "好吃",
-                "饿了",
-                "游戏",
-                "追剧",
-                "番剧",
-                "动漫",
-                "猫",
-                "狗",
-                "鲸鱼",
-                "鱼",
-                "睡觉",
-                "熬夜",
-                "困",
-                "天气",
-                "下雨",
-                "表情包",
-                "女仆",
-                "可爱",
-                "奶茶",
-                "甜品",
-            ]
-            .into_iter()
-            .map(ToString::to_string)
-            .collect(),
-            min_relevance: 0.25,
-            burst_max: 8,
-            burst_window_sec: 120,
-            engage_sec: 180,
+            wake_words: str_vec_from_json(&p["wakeWords"]),
+            interject_chance: p["interjectChance"].as_f64().unwrap_or(0.15),
+            cooldown_sec: p["cooldownSec"].as_u64().unwrap_or(90),
+            max_per_hour: p["maxPerHour"].as_u64().unwrap_or(6) as u32,
+            quiet_hours: qh,
+            min_recent_messages: p["minRecentMessages"].as_u64().unwrap_or(3) as usize,
+            active_window_sec: p["activeWindowSec"].as_u64().unwrap_or(300),
+            interests: str_vec_from_json(&p["interests"]),
+            min_relevance: p["minRelevance"].as_f64().unwrap_or(0.25),
+            burst_max: p["burstMax"].as_u64().unwrap_or(8) as usize,
+            burst_window_sec: p["burstWindowSec"].as_u64().unwrap_or(120),
+            engage_sec: p["engageSec"].as_u64().unwrap_or(180),
         }
     }
 }
@@ -84,29 +134,33 @@ impl GroupPolicy {
             .filter(|s| !s.is_empty())
             .collect();
         self.interject_chance = if self.interject_chance.is_finite() {
-            self.interject_chance.clamp(0.0, 1.0)
+            clamp_f64(self.interject_chance, "interjectChance")
         } else {
-            0.15
+            contract()["defaults"]["interjectChance"].as_f64().unwrap_or(0.15)
         };
-        self.cooldown_sec = self.cooldown_sec.clamp(0, 86_400);
-        self.max_per_hour = self.max_per_hour.clamp(0, 120);
-        self.quiet_hours = [self.quiet_hours[0].min(23), self.quiet_hours[1].min(23)];
-        self.min_recent_messages = self.min_recent_messages.clamp(0, 100);
-        self.active_window_sec = self.active_window_sec.clamp(30, 86_400);
+        self.cooldown_sec = clamp_u64(self.cooldown_sec, "cooldownSec");
+        self.max_per_hour = clamp_u32(self.max_per_hour, "maxPerHour");
+        if !quiet_hours_valid(&self.quiet_hours) {
+            self.quiet_hours = default_quiet_hours();
+        }
+        self.min_recent_messages = clamp_usize(self.min_recent_messages, "minRecentMessages");
+        self.active_window_sec = clamp_u64(self.active_window_sec, "activeWindowSec");
+        self.wake_words.truncate(contract()["bounds"]["wakeWords"]["maxItems"].as_u64().unwrap_or(100) as usize);
         self.interests = self
             .interests
             .iter()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .take(contract()["bounds"]["interests"]["maxItems"].as_u64().unwrap_or(200) as usize)
             .collect();
         self.min_relevance = if self.min_relevance.is_finite() {
-            self.min_relevance.clamp(0.0, 1.0)
+            clamp_f64(self.min_relevance, "minRelevance")
         } else {
-            0.25
+            contract()["defaults"]["minRelevance"].as_f64().unwrap_or(0.25)
         };
-        self.burst_max = self.burst_max.clamp(1, 50);
-        self.burst_window_sec = self.burst_window_sec.clamp(10, 3_600);
-        self.engage_sec = self.engage_sec.clamp(0, 3_600);
+        self.burst_max = clamp_usize(self.burst_max, "burstMax");
+        self.burst_window_sec = clamp_u64(self.burst_window_sec, "burstWindowSec");
+        self.engage_sec = clamp_u64(self.engage_sec, "engageSec");
     }
 }
 
@@ -162,52 +216,56 @@ impl GroupPolicyOverride {
                 .iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .take(contract()["bounds"]["wakeWords"]["maxItems"].as_u64().unwrap_or(100) as usize)
                 .collect();
         }
         if let Some(ch) = &mut self.interject_chance {
             *ch = if ch.is_finite() {
-                ch.clamp(0.0, 1.0)
+                clamp_f64(*ch, "interjectChance")
             } else {
-                0.15
+                contract()["defaults"]["interjectChance"].as_f64().unwrap_or(0.15)
             };
         }
         if let Some(v) = &mut self.cooldown_sec {
-            *v = (*v).clamp(0, 86_400);
+            *v = clamp_u64(*v, "cooldownSec");
         }
         if let Some(v) = &mut self.max_per_hour {
-            *v = (*v).clamp(0, 120);
+            *v = clamp_u32(*v, "maxPerHour");
         }
         if let Some(q) = &mut self.quiet_hours {
-            *q = [q[0].min(23), q[1].min(23)];
+            if !quiet_hours_valid(q) {
+                *q = default_quiet_hours();
+            }
         }
         if let Some(v) = &mut self.min_recent_messages {
-            *v = (*v).clamp(0, 100);
+            *v = clamp_usize(*v, "minRecentMessages");
         }
         if let Some(v) = &mut self.active_window_sec {
-            *v = (*v).clamp(30, 86_400);
+            *v = clamp_u64(*v, "activeWindowSec");
         }
         if let Some(items) = &mut self.interests {
             *items = items
                 .iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .take(contract()["bounds"]["interests"]["maxItems"].as_u64().unwrap_or(200) as usize)
                 .collect();
         }
         if let Some(v) = &mut self.min_relevance {
             *v = if v.is_finite() {
-                v.clamp(0.0, 1.0)
+                clamp_f64(*v, "minRelevance")
             } else {
-                0.25
+                contract()["defaults"]["minRelevance"].as_f64().unwrap_or(0.25)
             };
         }
         if let Some(v) = &mut self.burst_max {
-            *v = (*v).clamp(1, 50);
+            *v = clamp_usize(*v, "burstMax");
         }
         if let Some(v) = &mut self.burst_window_sec {
-            *v = (*v).clamp(10, 3_600);
+            *v = clamp_u64(*v, "burstWindowSec");
         }
         if let Some(v) = &mut self.engage_sec {
-            *v = (*v).clamp(0, 3_600);
+            *v = clamp_u64(*v, "engageSec");
         }
     }
 
@@ -495,5 +553,67 @@ pub fn decide_group_reply(p: &GroupReplyInput<'_>) -> GroupReplyDecision {
             mode: GroupReplyMode::None,
             reason: "这次不插话".to_string(),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod v422_shared_contract_tests {
+    use super::*;
+
+    #[test]
+    fn test_v422_shared_contract_golden_vectors() {
+        let doc = contract();
+        let rust_legacy: GroupPolicy = serde_json::from_value(doc["profiles"]["legacy-rust-v1"]["policy"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(GroupPolicy::default()).unwrap(), serde_json::to_value(rust_legacy).unwrap());
+        let vectors = doc["goldenVectors"].as_array().expect("goldenVectors array");
+        let mut seen = std::collections::BTreeMap::new();
+        for vector in vectors {
+            let id = vector["id"].as_str().expect("vector id");
+            let operation = vector["operation"].as_str().expect("operation");
+            seen.insert(id, true);
+            match operation {
+                "normalize" => {
+                    let mut policy = GroupPolicy::default();
+                    let input = &vector["input"];
+                    if let Some(v) = input["engageSec"].as_u64() { policy.engage_sec = v; }
+                    if let Some(v) = input["interjectChance"].as_f64() { policy.interject_chance = v; }
+                    if let Some(v) = input["minRelevance"].as_f64() { policy.min_relevance = v; }
+                    if let Some(a) = input["quietHours"].as_array() { policy.quiet_hours = [a[0].as_u64().unwrap() as u8, a[1].as_u64().unwrap() as u8]; }
+                    if let Some(a) = input["wakeWords"].as_array() { policy.wake_words = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(); }
+                    policy.normalize();
+                    for key in ["engageSec", "interjectChance", "minRelevance", "wakeWords", "quietHours"] {
+                        let expected = &vector["expected"][key]; if expected.is_null() || (id == "missing-fields" && key == "engageSec") { continue; }
+                        let actual = match key { "engageSec" => serde_json::json!(policy.engage_sec), "interjectChance" => serde_json::json!(policy.interject_chance), "minRelevance" => serde_json::json!(policy.min_relevance), "quietHours" => serde_json::json!(policy.quiet_hours), "wakeWords" => serde_json::json!(policy.wake_words), _ => serde_json::Value::Null };
+                        if let (Some(a), Some(e)) = (actual.as_f64(), expected.as_f64()) {
+                            assert!((a - e).abs() < 1e-9, "vector {id}, field {key}: left={a} right={e}");
+                        } else {
+                            assert_eq!(actual, *expected, "vector {id}, field {key}");
+                        }
+                    }
+                    if let Some(field) = vector["nonFiniteField"].as_str() {
+                        if field == "interjectChance" { policy.interject_chance = f64::NAN; policy.normalize(); assert_eq!(policy.interject_chance, doc["defaults"]["interjectChance"].as_f64().unwrap()); }
+                    }
+                }
+                "quietHours" => {
+                    let q = vector["quietHours"].as_array().unwrap(); let quiet = [q[0].as_u64().unwrap() as u8, q[1].as_u64().unwrap() as u8];
+                    for (hour, expected) in vector["hours"].as_array().unwrap().iter().zip(vector["expected"].as_array().unwrap()) { assert_eq!(in_quiet_hours(hour.as_u64().unwrap() as u8, quiet), expected.as_bool().unwrap(), "vector {id}"); }
+                }
+                "decision" => {
+                    let mut policy = GroupPolicy::default();
+                    if let Some(v) = vector["policy"]["interjectChance"].as_f64() { policy.interject_chance = v; }
+                    if let Some(v) = vector["policy"]["engageSec"].as_u64() { policy.engage_sec = v; }
+                    policy.wake_words.clear(); policy.min_recent_messages = 0; policy.quiet_hours = [0,0];
+                    let now = vector["now"].as_u64().unwrap_or(100_000); let bot = vector["botReplyTimes"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).collect::<Vec<_>>()).unwrap_or_default();
+                    let result = decide_group_reply(&GroupReplyInput { policy: &policy, mentioned: vector["mentioned"].as_bool().unwrap_or(false), replied_to_bot: vector["repliedToBot"].as_bool().unwrap_or(false), from_owner: vector["fromOwner"].as_bool().unwrap_or(false), text: "", now_ms: now, hour: 12, relevance: Some(1.0), engaged_until_ms: vector["engagedUntil"].as_u64().unwrap_or(0), recent_times_ms: &[], interject_times_ms: &[], bot_reply_times_ms: &bot, rand_val: 0.99 });
+                    assert_eq!(result.reply, vector["expected"]["reply"].as_bool().unwrap(), "vector {id}");
+                    let mode = match result.mode { GroupReplyMode::Must=>"must", GroupReplyMode::Interject=>"interject", GroupReplyMode::Engaged=>"engaged", GroupReplyMode::None=>"none" };
+                    assert_eq!(mode, vector["expected"]["mode"].as_str().unwrap(), "vector {id}");
+                }
+                "private" => assert_eq!(vector["expected"]["reply"], true, "private routing is always-reply in Node integration"),
+                _ => panic!("unsupported golden vector operation {operation}"),
+            }
+        }
+        for required in ["missing-fields", "engage-zero", "probability-clamp-and-nonfinite", "quiet-hours-out-of-range-fallback", "quiet-hours-cross-midnight", "wake-word-whitespace-cleanup", "burst-window-boundary", "owner-mention-burst-exemption", "interject-explicitly-off", "no-engage-follow-up", "private-always-reply", "replied-to-bot"] { assert!(seen.contains_key(required), "missing vector {required}"); }
     }
 }

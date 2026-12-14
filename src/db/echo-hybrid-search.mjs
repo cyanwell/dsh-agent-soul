@@ -10,7 +10,7 @@
 
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
-import { extractTemporalQuerySpec, computeBitemporalBoost } from './echo-temporal.mjs';
+import { extractTemporalQuerySpec, computeBitemporalBoost, computeBitemporalConflictProvenance } from './echo-temporal.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import {
   signedEdgeRerank,
@@ -2739,6 +2739,7 @@ export function fuseHybridCandidates({
   batchTemplateSignatures = null,
   query = intent?.query || '',
   temporalSpec = null,
+  enableBitemporalConflictProvenance = true,
   selectionLimit = 10,
 }) {
   const map = new Map();
@@ -2993,6 +2994,20 @@ export function fuseHybridCandidates({
     });
   }
 
+  // Bitemporal provenance is an in-memory ranking adjustment. Preserve the
+  // retrieval score as evidenceScore and attach bounded diagnostics before sorting.
+  if (enableBitemporalConflictProvenance && temporalSpec?.hasTemporal) {
+    const provenance = computeBitemporalConflictProvenance(fused, temporalSpec);
+    for (let i = 0; i < fused.length; i++) {
+      const item = fused[i];
+      const temporalProvenance = provenance[i];
+      item.evidenceScore = item.score;
+      item.temporalProvenance = temporalProvenance;
+      item.temporalConflictDelta = temporalProvenance.delta;
+      item.temporalRankScore = item.score * (1 + temporalProvenance.delta);
+    }
+  }
+
   // 不变量保障：同一条废止链的新《墨》严格高于被它废止的旧《墨》以及级联旧原文帧
   const byRowId = new Map();
   for (const item of fused) {
@@ -3010,6 +3025,8 @@ export function fuseHybridCandidates({
   }
 
   fused.sort((a, b) => {
+    if (Number.isFinite(b.temporalRankScore) && Number.isFinite(a.temporalRankScore)
+      && b.temporalRankScore !== a.temporalRankScore) return b.temporalRankScore - a.temporalRankScore;
     if (b.score !== a.score) return b.score - a.score;
     if (a.superseded !== b.superseded) return a.superseded ? 1 : -1;
     return String(a.ptr || '').localeCompare(String(b.ptr || ''));
@@ -4177,19 +4194,22 @@ async function searchHybridOnConnection(db, q, options) {
           return {
             ...orig,
             evidenceScore: orig.evidenceScore ?? orig.score,
+            rankScore: nextRankScore,
             signedScore: nextRankScore,
             signedDelta: nextRankScore - orig.score,
             signedRank: srItem.signedRank,
             suppressionTier: srItem.suppressionTier,
             suppressedBy: srItem.suppressedBy ?? orig.suppressedBy ?? null,
-            score: nextRankScore,
+            score: orig.score,
           };
         });
         if (ledgerChanged) {
           reorderedHead.sort((a, b) => {
             const supDiff = Number(Boolean(a.superseded)) - Number(Boolean(b.superseded));
             if (supDiff !== 0) return supDiff;
-            if (b.score !== a.score) return b.score - a.score;
+            const rankA = Number.isFinite(a.rankScore) ? a.rankScore : a.score;
+            const rankB = Number.isFinite(b.rankScore) ? b.rankScore : b.score;
+            if (rankB !== rankA) return rankB - rankA;
             return (a.signedRank ?? 0) - (b.signedRank ?? 0);
           });
         }
@@ -4224,6 +4244,8 @@ async function searchHybridOnConnection(db, q, options) {
     supersededBy: item.supersededBy ?? null,
     suppressedBy: item.suppressedBy ?? null,
     temporalBoost: Number.isFinite(item.temporalBoost) ? item.temporalBoost : 0,
+    ...(item.temporalProvenance ? { temporalProvenance: item.temporalProvenance } : {}),
+    ...(Number.isFinite(item.temporalConflictDelta) ? { temporalConflictDelta: item.temporalConflictDelta } : {}),
     signedDelta: Number.isFinite(item.signedDelta) ? item.signedDelta : null,
     crag: item.crag || null,
     ...(item.evidenceScore !== undefined ? { evidenceScore: item.evidenceScore } : {}),

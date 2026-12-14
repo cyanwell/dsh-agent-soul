@@ -1,0 +1,462 @@
+{
+  "schemaVersion": "group-policy.v1",
+  "policyVersion": "v1",
+  "defaults": {
+    "wakeWords": [
+      "大肥鱼",
+      "肥鱼"
+    ],
+    "interjectChance": 0.15,
+    "cooldownSec": 90,
+    "maxPerHour": 6,
+    "quietHours": [
+      1,
+      8
+    ],
+    "minRecentMessages": 3,
+    "activeWindowSec": 300,
+    "interests": [
+      "白米饭",
+      "米饭",
+      "吃饭",
+      "好吃",
+      "饿了",
+      "游戏",
+      "追剧",
+      "番剧",
+      "动漫",
+      "猫",
+      "狗",
+      "鲸鱼",
+      "鱼",
+      "睡觉",
+      "熬夜",
+      "困",
+      "天气",
+      "下雨",
+      "表情包",
+      "女仆",
+      "可爱",
+      "奶茶",
+      "甜品"
+    ],
+    "minRelevance": 0.25,
+    "burstMax": 8,
+    "burstWindowSec": 120,
+    "engageSec": 300
+  },
+  "bounds": {
+    "wakeWords": {
+      "minItems": 0,
+      "maxItems": 100
+    },
+    "interests": {
+      "minItems": 0,
+      "maxItems": 200
+    },
+    "interjectChance": [
+      0,
+      1
+    ],
+    "cooldownSec": [
+      0,
+      86400
+    ],
+    "maxPerHour": [
+      0,
+      120
+    ],
+    "quietHours": {
+      "hours": [
+        0,
+        23
+      ],
+      "length": 2
+    },
+    "minRecentMessages": [
+      0,
+      100
+    ],
+    "activeWindowSec": [
+      30,
+      86400
+    ],
+    "minRelevance": [
+      0,
+      1
+    ],
+    "burstMax": [
+      1,
+      50
+    ],
+    "burstWindowSec": [
+      10,
+      3600
+    ],
+    "engageSec": [
+      0,
+      3600
+    ]
+  },
+  "profiles": {
+    "legacy-node-v1": {
+      "policy": {
+        "wakeWords": [
+          "大肥鱼",
+          "肥鱼"
+        ],
+        "interjectChance": 0.15,
+        "cooldownSec": 90,
+        "maxPerHour": 6,
+        "quietHours": [
+          1,
+          8
+        ],
+        "minRecentMessages": 3,
+        "activeWindowSec": 300,
+        "interests": [
+          "白米饭",
+          "米饭",
+          "吃饭",
+          "好吃",
+          "饿了",
+          "游戏",
+          "追剧",
+          "番剧",
+          "动漫",
+          "猫",
+          "狗",
+          "鲸鱼",
+          "鱼",
+          "睡觉",
+          "熬夜",
+          "困",
+          "天气",
+          "下雨",
+          "表情包",
+          "女仆",
+          "可爱",
+          "奶茶",
+          "甜品"
+        ],
+        "minRelevance": 0.25,
+        "burstMax": 8,
+        "burstWindowSec": 120,
+        "engageSec": 300
+      }
+    },
+    "legacy-rust-v1": {
+      "policy": {
+        "wakeWords": [
+          "大肥鱼",
+          "肥鱼"
+        ],
+        "interjectChance": 0.15,
+        "cooldownSec": 90,
+        "maxPerHour": 6,
+        "quietHours": [
+          1,
+          8
+        ],
+        "minRecentMessages": 3,
+        "activeWindowSec": 300,
+        "interests": [
+          "白米饭",
+          "米饭",
+          "吃饭",
+          "好吃",
+          "饿了",
+          "游戏",
+          "追剧",
+          "番剧",
+          "动漫",
+          "猫",
+          "狗",
+          "鲸鱼",
+          "鱼",
+          "睡觉",
+          "熬夜",
+          "困",
+          "天气",
+          "下雨",
+          "表情包",
+          "女仆",
+          "可爱",
+          "奶茶",
+          "甜品"
+        ],
+        "minRelevance": 0.25,
+        "burstMax": 8,
+        "burstWindowSec": 120,
+        "engageSec": 180
+      }
+    },
+    "unified-v1": {
+      "policy": {
+        "wakeWords": [
+          "大肥鱼",
+          "肥鱼"
+        ],
+        "interjectChance": 0.15,
+        "cooldownSec": 90,
+        "maxPerHour": 6,
+        "quietHours": [
+          1,
+          8
+        ],
+        "minRecentMessages": 3,
+        "activeWindowSec": 300,
+        "interests": [
+          "白米饭",
+          "米饭",
+          "吃饭",
+          "好吃",
+          "饿了",
+          "游戏",
+          "追剧",
+          "番剧",
+          "动漫",
+          "猫",
+          "狗",
+          "鲸鱼",
+          "鱼",
+          "睡觉",
+          "熬夜",
+          "困",
+          "天气",
+          "下雨",
+          "表情包",
+          "女仆",
+          "可爱",
+          "奶茶",
+          "甜品"
+        ],
+        "minRelevance": 0.25,
+        "burstMax": 8,
+        "burstWindowSec": 120,
+        "engageSec": 300
+      }
+    }
+  },
+  "goldenVectors": [
+    {
+      "id": "missing-fields",
+      "operation": "normalize",
+      "input": {},
+      "expected": {
+        "wakeWords": [
+          "大肥鱼",
+          "肥鱼"
+        ],
+        "interjectChance": 0.15,
+        "cooldownSec": 90,
+        "maxPerHour": 6,
+        "quietHours": [
+          1,
+          8
+        ],
+        "minRecentMessages": 3,
+        "activeWindowSec": 300,
+        "interests": [
+          "白米饭",
+          "米饭",
+          "吃饭",
+          "好吃",
+          "饿了",
+          "游戏",
+          "追剧",
+          "番剧",
+          "动漫",
+          "猫",
+          "狗",
+          "鲸鱼",
+          "鱼",
+          "睡觉",
+          "熬夜",
+          "困",
+          "天气",
+          "下雨",
+          "表情包",
+          "女仆",
+          "可爱",
+          "奶茶",
+          "甜品"
+        ],
+        "minRelevance": 0.25,
+        "burstMax": 8,
+        "burstWindowSec": 120,
+        "engageSec": 300
+      }
+    },
+    {
+      "id": "engage-zero",
+      "operation": "normalize",
+      "input": {
+        "engageSec": 0
+      },
+      "expected": {
+        "engageSec": 0
+      }
+    },
+    {
+      "id": "quiet-hours-out-of-range-fallback",
+      "operation": "normalize",
+      "input": {
+        "quietHours": [
+          24,
+          8
+        ]
+      },
+      "expected": {
+        "quietHours": [
+          1,
+          8
+        ]
+      }
+    },
+    {
+      "id": "probability-clamp-and-nonfinite",
+      "operation": "normalize",
+      "input": {
+        "interjectChance": 4,
+        "minRelevance": -3
+      },
+      "nonFiniteField": "interjectChance",
+      "expected": {
+        "interjectChance": 1,
+        "minRelevance": 0
+      }
+    },
+    {
+      "id": "quiet-hours-cross-midnight",
+      "operation": "quietHours",
+      "quietHours": [
+        23,
+        7
+      ],
+      "hours": [
+        22,
+        23,
+        0,
+        6,
+        7
+      ],
+      "expected": [
+        false,
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "wake-word-whitespace-cleanup",
+      "operation": "normalize",
+      "input": {
+        "wakeWords": [
+          "  hi  ",
+          "  ",
+          "x"
+        ]
+      },
+      "expected": {
+        "wakeWords": [
+          "hi",
+          "x"
+        ]
+      }
+    },
+    {
+      "id": "burst-window-boundary",
+      "operation": "decision",
+      "policy": {
+        "burstMax": 8
+      },
+      "now": 120000,
+      "botReplyTimes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "expected": {
+        "reply": true,
+        "mode": "must"
+      },
+      "mentioned": true
+    },
+    {
+      "id": "owner-mention-burst-exemption",
+      "operation": "decision",
+      "policy": {
+        "interjectChance": 0
+      },
+      "now": 120000,
+      "botReplyTimes": [
+        120000,
+        120000,
+        120000,
+        120000,
+        120000,
+        120000,
+        120000,
+        120000
+      ],
+      "fromOwner": true,
+      "mentioned": true,
+      "expected": {
+        "reply": true,
+        "mode": "must"
+      }
+    },
+    {
+      "id": "interject-explicitly-off",
+      "operation": "decision",
+      "policy": {
+        "interjectChance": 0
+      },
+      "expected": {
+        "reply": false,
+        "mode": "none"
+      }
+    },
+    {
+      "id": "no-engage-follow-up",
+      "operation": "decision",
+      "policy": {
+        "interjectChance": 0.1,
+        "engageSec": 0
+      },
+      "engagedUntil": 200000,
+      "now": 100000,
+      "expected": {
+        "reply": false,
+        "mode": "none"
+      }
+    },
+    {
+      "id": "private-always-reply",
+      "operation": "private",
+      "input": {
+        "chatKind": "private",
+        "text": "hello"
+      },
+      "expected": {
+        "reply": true
+      }
+    },
+    {
+      "id": "replied-to-bot",
+      "operation": "decision",
+      "repliedToBot": true,
+      "expected": {
+        "reply": true,
+        "mode": "must"
+      }
+    }
+  ]
+}

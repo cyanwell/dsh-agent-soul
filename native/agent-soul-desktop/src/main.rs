@@ -4002,13 +4002,17 @@ impl AgentSoulApp {
             }
 
             // 方向性 SNAPPY_TAB 入场弹簧（取代旧 160ms 全屏纯色黑幕）
-            self.spring_pool.restart_channel(
-                "tab_enter_t",
-                0.0,
-                1.0,
-                ui_motion::SpringConfig::SNAPPY_TAB,
-                ui_motion::MotionChannel::OpacityOrColor,
-            );
+            if mode == theme::MotionMode::Full && !self.low_power_lite_mode {
+                self.spring_pool.restart_channel(
+                    "tab_enter_t",
+                    0.0,
+                    1.0,
+                    ui_motion::SpringConfig::SNAPPY_TAB,
+                    ui_motion::MotionChannel::SpatialGeometry,
+                );
+            } else {
+                self.spring_pool.snap("tab_enter_t", 1.0);
+            }
         }
         self.tab = tab;
         match tab {
@@ -6817,6 +6821,20 @@ impl AgentSoulApp {
                                     cap_rect,
                                     active_accent,
                                 );
+                                let prism_y = cap_rect.bottom() - 1.5;
+                                let prism = Rect::from_min_max(
+                                    pos2(cap_rect.left() + 8.0, prism_y),
+                                    pos2(cap_rect.right() - 8.0, prism_y + 1.0),
+                                );
+                                ui.painter().rect_filled(
+                                    prism,
+                                    CornerRadius::same(1),
+                                    palette::with_alpha(tp.accent_secondary, 235),
+                                );
+                                ui.painter().line_segment(
+                                    [prism.left_top(), prism.right_top()],
+                                    Stroke::new(0.7_f32, palette::with_alpha(tp.accent_primary, 245)),
+                                );
                             }
                         },
                     );
@@ -7456,6 +7474,20 @@ impl AgentSoulApp {
                                     capsule_slot,
                                     cap_rect,
                                     active_accent,
+                                );
+                                let prism_y = cap_rect.bottom() - 1.5;
+                                let prism = Rect::from_min_max(
+                                    pos2(cap_rect.left() + 8.0, prism_y),
+                                    pos2(cap_rect.right() - 8.0, prism_y + 1.0),
+                                );
+                                ui.painter().rect_filled(
+                                    prism,
+                                    CornerRadius::same(1),
+                                    palette::with_alpha(tp.accent_secondary, 235),
+                                );
+                                ui.painter().line_segment(
+                                    [prism.left_top(), prism.right_top()],
+                                    Stroke::new(0.7_f32, palette::with_alpha(tp.accent_primary, 245)),
                                 );
                             }
                         },
@@ -12163,12 +12195,14 @@ impl eframe::App for AgentSoulApp {
                 let tab_t = self.spring_pool.get_or("tab_enter_t", 1.0).clamp(0.0, 1.0);
                 let apply_dir_slide = tab_t < 0.995
                     && !self.hero_morph.active
-                    && motion_mode != theme::MotionMode::Off;
+                    && motion_mode == theme::MotionMode::Full
+                    && !self.low_power_lite_mode;
                 let slide_dx = if apply_dir_slide && motion_mode == theme::MotionMode::Full {
                     self.tab_transition_dir * 18.0 * (1.0 - tab_t)
                 } else {
                     0.0
                 };
+                let slide_dy = if apply_dir_slide { 6.0 * (1.0 - tab_t) } else { 0.0 };
                 let content_opacity = if apply_dir_slide {
                     tab_t.clamp(0.08, 1.0)
                 } else if self.hero_morph.active && motion_mode == theme::MotionMode::Reduced {
@@ -12195,7 +12229,7 @@ impl eframe::App for AgentSoulApp {
                 }
                 let theater_rect =
                     compute_theater_content_rect(base_content_rect, use_theater_centered);
-                let content_rect = theater_rect.translate(vec2(slide_dx, 0.0));
+                let content_rect = theater_rect.translate(vec2(slide_dx, slide_dy));
                 if use_theater_centered && theater_rect.width() + 8.0 < base_content_rect.width() {
                     // 全站统一对称悬空液璃剧场轻轮廓（圆角严格跟随 tp.use_chamfer，不与内部切角冲突）
                     let frame_rect = content_rect.expand(4.0);
@@ -12895,7 +12929,7 @@ impl eframe::App for AgentSoulApp {
                 );
             }
             if self.p3r_wipe_progress < 1.0 {
-                if motion_mode == theme::MotionMode::Off {
+                if motion_mode != theme::MotionMode::Full || self.low_power_lite_mode {
                     self.p3r_wipe_progress = 1.0;
                 } else {
                     // 精确 320ms (1.0 / 0.32 = 3.125) 棱镜虹光斜扫转场
@@ -17051,5 +17085,30 @@ mod topbar_layout_tests {
         assert!(scene_path.ends_with("home.png"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod v422_motion_entry_tests {
+    use super::*;
+
+    #[test]
+    fn v422_navigation_entry_spring_converges_and_snaps_without_repaint_in_reduced_modes() {
+        let mut spring = ui_motion::SpringState::new(6.0, 0.0, ui_motion::SpringConfig::SNAPPY_TAB);
+        let mut previous = spring.value;
+        let mut settled = false;
+        for _ in 0..180 {
+            let moving = spring.step(1.0 / 60.0);
+            assert!(spring.value <= previous + 0.001);
+            previous = spring.value;
+            if !moving { settled = true; break; }
+        }
+        assert!(settled);
+        assert!(!spring.step(1.0 / 60.0));
+        for mode in [theme::MotionMode::Off, theme::MotionMode::Reduced] {
+            spring.set_target(6.0);
+            assert!(!spring.step_with_mode(1.0 / 60.0, mode));
+            assert_eq!(spring.value, 6.0);
+        }
     }
 }

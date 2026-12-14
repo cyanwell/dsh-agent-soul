@@ -2674,13 +2674,15 @@ fn render_starmap_3d_canvas(
             FontId::proportional(14.0),
             tp.text_secondary,
         );
-        let focused = ui.ctx().input(|i| i.focused);
-        let delay = if !focused {
-            std::time::Duration::from_millis(500)
-        } else {
-            std::time::Duration::from_millis(33)
-        };
-        ui.ctx().request_repaint_after(delay);
+        if state.graph_topology_busy {
+            let focused = ui.ctx().input(|i| i.focused);
+            let delay = if !focused {
+                std::time::Duration::from_millis(500)
+            } else {
+                std::time::Duration::from_millis(120)
+            };
+            ui.ctx().request_repaint_after(delay);
+        }
         return;
     };
 
@@ -2701,13 +2703,10 @@ fn render_starmap_3d_canvas(
             FontId::proportional(14.0),
             crate::theme::active_palette().semantic_warn,
         );
-        let focused = ui.ctx().input(|i| i.focused);
-        let delay = if !focused {
-            std::time::Duration::from_millis(500)
-        } else {
-            std::time::Duration::from_millis(33)
-        };
-        ui.ctx().request_repaint_after(delay);
+        if state.graph_topology_busy {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        }
         return;
     }
 
@@ -2808,6 +2807,20 @@ fn render_starmap_3d_canvas(
     let hovered_idx = resp
         .hover_pos()
         .and_then(|ptr_pos| hit_test_projected_stars(&visible_projected, ptr_pos));
+    let last_hovered_idx = ui.ctx().data(|data| data.get_temp::<usize>(egui::Id::new("echo_star_last_hovered_idx")));
+    if let Some(idx) = hovered_idx {
+        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("echo_star_last_hovered_idx"), idx));
+    }
+    let visual_hover_idx = hovered_idx.or(last_hovered_idx);
+    let motion = crate::theme::active_motion_mode();
+    let (hover_blend, hover_animating) = crate::ui_motion::spring_value(
+        ui.ctx(),
+        egui::Id::new("echo_star_hover_blend"),
+        if hovered_idx.is_some() { 1.0 } else { 0.0 },
+        0.0,
+        crate::ui_motion::SpringConfig::MICRO_HOVER,
+        motion,
+    );
     if hovered_idx.is_some() && !resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -2827,7 +2840,7 @@ fn render_starmap_3d_canvas(
     let backbone_only = state.star_map.backbone_only;
     let mut hover_neighbors: HashSet<usize> = HashSet::new();
     let mut hover_rel_counts = [0usize; 5];
-    if let Some(h) = hovered_idx {
+    if let Some(h) = visual_hover_idx {
         for edge in &topo.edges {
             if only_cp && !edge.cross_platform {
                 continue;
@@ -2875,7 +2888,7 @@ fn render_starmap_3d_canvas(
             continue;
         }
 
-        let touches_hover = hovered_idx.is_some_and(|h| h == ia || h == ib);
+        let touches_hover = visual_hover_idx.is_some_and(|h| h == ia || h == ib);
         // 仅看主干模式：过滤背景 adjacent 细丝，但悬停星的直接时序边依然在聚光灯下呈现
         if backbone_only && rk == StarRelationKind::Adjacent && !touches_hover {
             continue;
@@ -2885,11 +2898,11 @@ fn render_starmap_3d_canvas(
         let pb = projected[ib];
         let avg_z = (pa.depth_z + pb.depth_z) * 0.5;
         let depth_factor = ((avg_z + 1.35) / 2.65).clamp(0.24, 1.0);
-        let spotlight = if hovered_idx.is_some() {
+        let spotlight = if visual_hover_idx.is_some() && (hovered_idx.is_some() || hover_blend > 0.01) {
             if touches_hover {
-                1.0
+                0.16 + hover_blend * 0.84
             } else {
-                0.16
+                1.0 - hover_blend * 0.84
             }
         } else {
             1.0
@@ -2955,7 +2968,7 @@ fn render_starmap_3d_canvas(
 
                 // 仅对悬停边或少量跨平台星桥点缀克制流光微星
                 if touches_hover
-                    || (edge.cross_platform && bridge_comet_budget < 20 && hovered_idx.is_none())
+                    || (edge.cross_platform && bridge_comet_budget < 20 && visual_hover_idx.is_none())
                 {
                     bridge_comet_budget += 1;
                     let speed = 0.22 + (edge_idx % 5) as f32 * 0.03;
@@ -3046,17 +3059,17 @@ fn render_starmap_3d_canvas(
             StarMapViewMode::PlatformTopology => star_class_color(class),
         };
 
-        let is_hovered = hovered_idx == Some(idx);
+        let is_hovered = visual_hover_idx == Some(idx);
         let is_selected = state.star_map.selected_node_id.as_deref() == Some(node.id.as_str());
         let is_neighbor = hover_neighbors.contains(&idx);
         let is_search_hit = search_hits.contains(&idx);
 
         // 悬停星座聚光灯：无关恒星平滑降至 16% 透明度
-        let spotlight = if hovered_idx.is_some() {
+        let spotlight = if visual_hover_idx.is_some() && (hovered_idx.is_some() || hover_blend > 0.01) {
             if is_hovered || is_neighbor || is_selected {
                 1.0
             } else {
-                0.16
+                1.0 - hover_blend * 0.84
             }
         } else {
             1.0
@@ -3068,7 +3081,7 @@ fn render_starmap_3d_canvas(
         }
 
         let r = if is_hovered {
-            st.radius * 1.24
+            st.radius * (1.0 + hover_blend * 0.26)
         } else if is_selected || is_search_hit {
             st.radius * 1.15
         } else {
@@ -3397,19 +3410,19 @@ fn render_starmap_3d_canvas(
     );
 
     let focused = ui.ctx().input(|i| i.focused);
-    let active_60fps = resp.dragged_by(egui::PointerButton::Primary)
-        || state.star_map.vel_yaw.abs() > 0.002
-        || state.star_map.vel_pitch.abs() > 0.002
-        || fade_animating
-        || focus_animating;
-    let delay = if !focused {
-        std::time::Duration::from_millis(500)
-    } else if active_60fps {
-        std::time::Duration::from_millis(16)
-    } else {
-        std::time::Duration::from_millis(33)
-    };
-    ui.ctx().request_repaint_after(delay);
+    let dragging = resp.dragged_by(egui::PointerButton::Primary);
+    let allow_motion = motion == crate::theme::MotionMode::Full && !crate::theme::is_low_power_lite_mode();
+    let active_60fps = dragging
+        || (allow_motion
+            && (state.star_map.vel_yaw.abs() > 0.002
+                || state.star_map.vel_pitch.abs() > 0.002
+                || fade_animating
+                || focus_animating
+                || hover_animating));
+    if focused && active_60fps {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
 }
 
 /// 绘制带方向微箭头的推理链连线（纯矢量双翼箭头，零豆腐块风险）

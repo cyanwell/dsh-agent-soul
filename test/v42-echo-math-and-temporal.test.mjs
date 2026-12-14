@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractTemporalQuerySpec, computeBitemporalBoost } from '../src/db/echo-temporal.mjs';
+import { extractTemporalQuerySpec, computeBitemporalBoost, computeBitemporalConflictProvenance } from '../src/db/echo-temporal.mjs';
 import { signedEdgeRerank, buildExactSupersedeEdges } from '../src/db/echo-signed-rerank.mjs';
 import { arbitrateTurnBudget, MAX_PAGE_IN_CAP } from '../src/vctx/budget-arbiter.mjs';
-import { MULTIHOP_REL_RE, applySessionDiversityQuota, evaluateCragGate } from '../src/db/echo-hybrid-search.mjs';
+import { MULTIHOP_REL_RE, applySessionDiversityQuota, evaluateCragGate, fuseHybridCandidates, INTENT_WEIGHTS } from '../src/db/echo-hybrid-search.mjs';
 
 test('strict supersede dominance survives weak evidence, chains, and cycles', () => {
   const items = signedEdgeRerank([{ baseScore: 0.1 }, { baseScore: 1 }, { baseScore: 4 }], [
@@ -53,6 +53,74 @@ test('bilingual dates, relative intervals, ordering intent, and bitemporal boost
   const spec = extractTemporalQuerySpec('on 2024-05-12', now);
   assert.ok(computeBitemporalBoost({ validAt: '2024-05-12T12:00:00Z' }, spec) > 0);
   assert.equal(computeBitemporalBoost({ text: 'unknown date' }, spec), 0);
+});
+
+test('bitemporal provenance separates event and record time and only trusts safe same-source supersedes', () => {
+  const now = Date.UTC(2025, 0, 1);
+  const spec = { hasTemporal: true, nowMs: now, window: { startMs: Date.UTC(2024, 2, 1), endMs: Date.UTC(2024, 2, 31, 23, 59, 59, 999) } };
+  const input = [
+    { id: 'old', key: 'old', echoSourceId: 's1', eventAt: '2024-03-05T00:00:00Z', recordedAt: '2024-03-05T01:00:00Z', supersededBy: 'new' },
+    { id: 'new', key: 'new', echoSourceId: 's1', eventAt: '2024-03-05T00:00:00Z', recordedAt: '2024-04-02T00:00:00Z', supersedesId: 'old', evidenceScore: 0.7 },
+    { id: 'foreign', key: 'foreign', echoSourceId: 's2', eventAt: '2024-03-05T00:00:00Z', supersedesId: 'old' },
+    { id: 'append', key: 'append', echoSourceId: 's1', mutability: 'append_only', eventAt: '2024-03-05T00:00:00Z', supersededBy: 'new' },
+    { id: 'future', key: 'future', echoSourceId: 's3', eventAt: '2026-03-01T00:00:00Z', recordedAt: '2024-03-02T00:00:00Z' },
+    { id: 'unknown', key: 'unknown', echoSourceId: 's4' },
+    { id: 'chron-old', key: 'chron-old', echoSourceId: 's5', eventAt: '2024-03-04T00:00:00Z', recordedAt: '2024-03-04T00:00:00Z', supersededBy: 'chron-new' },
+    { id: 'chron-new', key: 'chron-new', echoSourceId: 's5', eventAt: '2024-03-04T00:00:00Z', recordedAt: '2024-03-03T00:00:00Z', supersedesId: 'chron-old' },
+    { id: 'record-only', key: 'record-only', echoSourceId: 's6', recordedAt: '2024-03-06T00:00:00Z' },
+  ];
+  const before = structuredClone(input);
+  const diagnostics = computeBitemporalConflictProvenance(input, spec, { maxBoost: 0.03, maxPenalty: 0.07 });
+  assert.equal(diagnostics[0].eventTime, Date.parse('2024-03-05T00:00:00Z'));
+  assert.equal(diagnostics[0].recordedTime, Date.parse('2024-03-05T01:00:00Z'));
+  assert.equal(diagnostics[0].supersededBy, 'new');
+  assert.deepEqual(diagnostics[0].conflictCandidateIds, ['new']);
+  assert.deepEqual(diagnostics[1].conflictCandidateIds, ['old']);
+  assert.equal(diagnostics[0].delta, -0.07);
+  assert.equal(diagnostics[1].delta, 0.03);
+  assert.equal(diagnostics[2].supersededBy, null, 'cross-source supersede references are ignored');
+  assert.equal(diagnostics[3].supersededBy, null, 'append-only records never form conflict edges');
+  assert.equal(diagnostics[4].matchedWindow, false, 'future event time does not match a historical window');
+  assert.equal(diagnostics[5].delta, 0, 'missing timestamps remain neutral');
+  assert.equal(diagnostics[6].supersededBy, null, 'a supersede link that contradicts record-time order is rejected');
+  assert.equal(diagnostics[8].matchedWindow, true, 'record time supplies a window match when event time is absent');
+  assert.equal(diagnostics[8].eventTime, null);
+  assert.equal(diagnostics[8].recordedTime, Date.parse('2024-03-06T00:00:00Z'));
+  assert.deepEqual(input, before, 'provenance calculation does not mutate retrieval evidence or candidates');
+  assert.equal(input[1].evidenceScore, 0.7);
+});
+
+test('bitemporal interval boundaries include validFrom and validTo endpoints', () => {
+  const start = Date.UTC(2024, 0, 1);
+  const end = Date.UTC(2024, 0, 2);
+  const spec = { hasTemporal: true, window: { startMs: start, endMs: end } };
+  const result = computeBitemporalConflictProvenance([
+    { id: 'at-start', echoSourceId: 's', validFrom: start },
+    { id: 'at-end', echoSourceId: 's', validFrom: end, validTo: end },
+    { id: 'after', echoSourceId: 's', eventAt: end + 1 },
+  ], spec);
+  assert.equal(result[0].matchedWindow, true);
+  assert.equal(result[1].matchedWindow, true);
+  assert.equal(result[2].matchedWindow, false);
+});
+
+test('conflict provenance adjusts order only and leaves retrieval evidence and CRAG decision intact', () => {
+  const query = 'current policy value';
+  const temporalSpec = { hasTemporal: true, direction: 'latest', window: null };
+  const intent = { query, hasTemporal: true, temporalBias: 'latest', hasExactSymbols: false, exactSymbols: [], weakSymbols: [], hasNegation: false, weights: INTENT_WEIGHTS.balanced };
+  const shared = [
+    { key: 'old', id: 'old', echoSourceId: 'same', text: 'current policy value', eventAt: '2024-01-01T00:00:00Z', recordedAt: '2024-01-01T00:00:00Z', supersededBy: 'new', overlap: { lexicalCoverage: 1, weightedLexicalCoverage: 1, exactSymbolCoverage: 0, onlyGenericHits: false } },
+    { key: 'new', id: 'new', echoSourceId: 'same', text: 'current policy value', eventAt: '2024-01-01T00:00:00Z', recordedAt: '2024-02-01T00:00:00Z', supersedesId: 'old', overlap: { lexicalCoverage: 1, weightedLexicalCoverage: 1, exactSymbolCoverage: 0, onlyGenericHits: false } },
+  ];
+  const base = { ftsItems: shared, weights: INTENT_WEIGHTS.balanced, intent, query, temporalSpec, selectionLimit: 5 };
+  const withProvenance = fuseHybridCandidates(base);
+  const withoutProvenance = fuseHybridCandidates({ ...base, enableBitemporalConflictProvenance: false });
+  const evidenceById = Object.fromEntries(withoutProvenance.map(c => [c.id, c.score]));
+  for (const c of withProvenance) assert.equal(c.evidenceScore, evidenceById[c.id]);
+  assert.equal(withProvenance.find(c => c.id === 'old').temporalProvenance.reason, 'superseded_current');
+  const gate = (candidates) => evaluateCragGate({ query, candidates }).verdict;
+  assert.equal(gate(withProvenance), gate(withoutProvenance));
+  assert.deepEqual(shared[0].score, undefined, 'fusion does not write scores to source candidates');
 });
 
 test('English aggregation intent triggers diversity and keeps multiple sessions in top-k', () => {
