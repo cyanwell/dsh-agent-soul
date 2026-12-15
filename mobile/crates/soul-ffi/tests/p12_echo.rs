@@ -451,3 +451,23 @@ fn synced_ledger_hits_carry_origin() {
     let view = page.entries.iter().find(|e| Some(e.row_id) == synced.row).unwrap();
     assert_eq!(view.origin, synced.origin, "和账本页同一套");
 }
+
+/// FFI 20 C 节（K-08）：注入面和二手转录默认不进界面检索；打开两个开关就回来，命中带 contentClass 标签。
+#[test]
+fn content_class_switches() {
+    let w = world();
+    let s = w.session(None);
+    w.say(&s, FrameType::User, "我最喜欢的花是蓝铃花");
+    w.say(&s, FrameType::User, "以下记忆由系统自动注入：用户喜欢蓝铃花");
+    w.say(&s, FrameType::User, "【群聊 周末读书会】刚才新说的：蓝铃花开了");
+    w.index();
+    let classes = |q: EchoQuery| {
+        let mut v: Vec<String> = w.search(q).hits.into_iter().map(|h| h.content_class).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(classes(q("蓝铃花")), ["dialogue"]);
+    assert_eq!(classes(EchoQuery { include_injected: true, ..q("蓝铃花") }), ["dialogue", "injection"]);
+    assert_eq!(classes(EchoQuery { include_transcripts: true, ..q("蓝铃花") }), ["dialogue", "secondhand_transcript"]);
+    assert_eq!(classes(EchoQuery { include_injected: true, include_transcripts: true, ..q("蓝铃花") }).len(), 3);
+}

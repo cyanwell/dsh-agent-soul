@@ -435,6 +435,8 @@ fn turn_end_indexes_the_session() {
         limit: 10,
         fresh: false,
         explain: false,
+        include_injected: false,
+        include_transcripts: false,
     };
     // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
     let deadline = Instant::now() + Duration::from_secs(5);
