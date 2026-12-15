@@ -398,6 +398,9 @@ fn run_search(inner: &Inner, plan: &Plan) -> Result<EchoResult, SoulError> {
         limit: plan.limit,
         fresh: plan.fresh,
         now_ms: Some(plan.now_ms),
+        // K-08：注入面和二手转录默认不进检索（同电脑端），这一版 FFI 不开放开关
+        include_injected: false,
+        include_transcripts: false,
     };
     let hits = ngram::search_opts(&inner.paths, &plan.query, &opts)?;
     let spec = soul_core::echo::temporal::extract(&plan.query, plan.now_ms, soul_core::echo::temporal::local_offset_ms());

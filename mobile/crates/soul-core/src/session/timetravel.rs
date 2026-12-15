@@ -72,6 +72,27 @@ pub fn visible_tail_lines(store: &SessionStore, sid: &str, n: usize) -> io::Resu
     }
 }
 
+/// 活跃视图里「从最后一个压缩检查点起」的索引行（K-20，同电脑端 v4.1 `readActiveFramesPaged`）：
+/// 检查点那一行加上 seq 大于它 `coveredToSeq` 的各行（没写 coveredToSeq 时取检查点之后的）；没有检查点就是整个会话。
+/// 续接帧（`dejavu-continuity`）不算检查点。不含会话头（seq 0）。只读索引和候选 summary 帧，不整读帧文件。
+pub fn active_epoch_lines(store: &SessionStore, sid: &str) -> io::Result<Vec<IndexLine>> {
+    let rw = current(store, sid);
+    let lines: Vec<IndexLine> = store.index(sid)?.into_iter().filter(|l| l.seq != 0 && is_visible(rw.as_ref(), l.seq)).collect();
+    for l in lines.iter().rev().filter(|l| l.kind == "summary") {
+        let Some(f) = store.read_frames(sid, std::slice::from_ref(l), super::store::ImagePolicy::Stub)?.into_iter().next() else { continue };
+        if f.sub_kind() == Some("dejavu-continuity") {
+            continue;
+        }
+        let cp = l.seq;
+        let covered = f.fields.get("coveredToSeq").and_then(Value::as_f64);
+        return Ok(lines
+            .into_iter()
+            .filter(|x| x.seq == cp || covered.map_or(x.seq > cp, |c| x.seq as f64 > c))
+            .collect());
+    }
+    Ok(lines)
+}
+
 /// 时间轴上的一个点。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {
