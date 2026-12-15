@@ -424,6 +424,8 @@ struct ChatContent: View {
                     .textFieldStyle(.roundedBorder)
                     .disabled(!ready)
                     .accessibilityIdentifier("chat_input")
+                // 语音输入（H-12，设置里打开了才显示）：识别出的文字追加进输入框，不自动发送
+                VoiceMicButton { model.input += $0 }
                 if isLive {
                     Button("停止") { model.stop() }
                         .buttonStyle(.bordered)

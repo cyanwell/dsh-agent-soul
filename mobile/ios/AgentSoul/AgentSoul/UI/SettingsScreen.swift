@@ -61,6 +61,8 @@ struct SettingsScreen: View {
                         EntryLabel(title: "提示与语音", detail: "需要你操作、任务完成时的提示音和语音播报")
                     }
                     .accessibilityIdentifier("open_notify")
+                    // 语音输入（H-12）：本机开关，默认关
+                    VoiceInputSettingRow()
                 } header: {
                     Text("灵魂")
                 }
