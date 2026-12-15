@@ -3577,6 +3577,18 @@ pub fn action_pill_button(
     primary: bool,
     elapsed: f32,
 ) -> Response {
+    action_pill_button_enabled(ui, icon, label, accent, primary, true, elapsed)
+}
+
+pub fn action_pill_button_enabled(
+    ui: &mut Ui,
+    icon: Option<IconKind>,
+    label: &str,
+    accent: Color32,
+    primary: bool,
+    enabled: bool,
+    elapsed: f32,
+) -> Response {
     let tp = active_palette();
     let s = font_scale();
     let fsize = scaled_px(12.5);
@@ -3602,8 +3614,13 @@ pub fn action_pill_button(
     let w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
     let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
 
-    let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if response.hovered() {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(w, h), sense);
+    if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
@@ -3625,13 +3642,14 @@ pub fn action_pill_button(
         } else {
             ControlRole::Standard
         };
+        let paint_accent = if enabled { accent } else { tp.text_muted };
         paint_themed_control_surface(
             p,
             rect,
             &tp,
             role,
-            accent,
-            primary,
+            paint_accent,
+            primary && enabled,
             response.hovered(),
             None,
         );
@@ -3639,7 +3657,9 @@ pub fn action_pill_button(
         let mut cursor_x = rect.left() + pad_x;
         if let Some(kind) = icon {
             let ic = pos2(cursor_x + icon_sz * 0.5, rect.center().y);
-            let icon_col = if primary {
+            let icon_col = if !enabled {
+                tp.text_muted
+            } else if primary {
                 if tp.is_light {
                     accent
                 } else {
@@ -3652,7 +3672,9 @@ pub fn action_pill_button(
             cursor_x += icon_sz + gap;
         }
         if !label.is_empty() {
-            let text_col = if primary {
+            let text_col = if !enabled {
+                tp.text_muted
+            } else if primary {
                 if tp.is_light {
                     accent
                 } else {

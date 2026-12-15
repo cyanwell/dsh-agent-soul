@@ -1,3 +1,21 @@
+## [4.2.5-preview.1] — 2026-12-15
+
+AgentSoul v4.2.5-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **全十二曜统一「潮汐航线（`TideArc`）」沉浸全屏壳层 + Tide R2 五页忠实复刻**：
+  - 将界面壳层（`DesktopShellMode::{Classic, TideArc}`）与 12 套旗舰主题色板/壁纸彻底解耦并持久化至 `desktop-prefs.json`（`shellMode` + `tideArcRestore`），全十二曜均可切换至弧形全屏沉浸航线首页（`01 CHAT` 斜切主入口 + `02 STAGE..07 SYSTEM` 弧线版画航点 + `1–7 / 方向键 / Enter` 快捷键，P3R 保留左侧角色色环与攻/立速切）；
+  - 完整复刻 Tide R2 五页交互语言：极简顶部浮条（`< 首页 | 页面 ∨` + `更多` 菜单 + 对话页「会话记录」开关）、`写一封信` 聊天欢迎态（加载主题主视觉/近景插画与快捷提示条）、`02 / PORTRAITS` 角色档案页、记忆页 `ECHO / INDEX` 声波拓扑导航与 248px 海岸档案侧栏、设置页校准侧栏；
+  - 主题中心新增「界面壳架构」控制卡（一键切换 `TideArc` / `Classic`、一键启用潮汐来信并保留原主题与原壳供「切回原界面」），`.soultheme` v1.2 扩展可选 `shell_profile` 声明（`tide-arc` / `classic` / `astral-island`）并完全兼容旧主题包。
+- **全 12 主题切换 13 项缺陷（9 P1 + 4 P2）地毯式根治与回归测试闭环**：
+  - 修复深色 P3R 对话页原生 `egui::ComboBox`（「选择工作区 ▼」）文字与底色样式来源分裂导致的浅米黄底橙字串色，以及 `egui 0.31.1` 禁用态控件不随深浅色板的问题；
+  - 补齐 `.soultheme` 运行时 WCAG 对比度门禁与缺省 `colorScheme` 自动明暗推断；拦截未安装自定义商店主题 10 秒试穿退化成内置主题及确认保存覆盖自定义身份的漏洞；
+  - 低功耗模式下明确禁用 10 秒试穿并提示先退出，进入低功耗严格捕获已保存主题/覆写/壳层完整快照避免退出时吃进未确认试穿态；
+  - 修复 P3R 换角残留旧壁纸 `p3r_wallpaper_slug`、卸载 `p3r-*` 商店主题后反向激活、外置资源下载后 `p3r_wp_full_` 缓存与失败键不失效的问题；
+  - 持久化本地确认的 Core 主题 `revision` 与待同步最新本地意图，根治离线切换或快速连切撞 HTTP 409 被远端旧快照回滚；统一 `F8` 与主题中心状态机、热切换 `TideLetterR2` 实时安装展示字体、试穿 Tide R2 暂切 `TideArc` 并在 Esc/到期时还原原壳（80/80 Rust 回归单测全绿）。
+- **吸收 DSH v0.3.0 架构落地独立 Computer Use 安全底座 MVP**：
+  - 产出深度吸收 RFC [dsh-v030-cua-absorption-rfc.md](docs/v4/dsh-v030-cua-absorption-rfc.md)，系统拆解 DSH v0.3.0 `packages/computer-use` 七包体系、Browser Use、Connector、Session Resume、`/side` 与 Prompt Trace；
+  - 零外部依赖落地 `src/computer-use/`（`registry.mjs`、`permission-gate.mjs`、`windows-uia-provider.mjs`、`windows-uia-provider.ps1`、`mcp-tools.mjs`、`index.mjs`）及 7 个 `soul_cua_*` MCP 工具契约：单 Provider 独占槽与等待清理完成的幂等 `dispose()`、严格限定 `owner_private` 主控会话（社交隔离/QQ/OneBot/不可信外部来源零暴露）、支付/密码/注册表/提权或未知完整性窗口默认 fail-closed、按会话与 `hwnd + pid + processName` 校验人工窗口授权、`toggleMouse` 异常必抬起防粘连、每会话速率限制、全局急停与零正文明文审计（`test/v425-computer-use.test.mjs` 12/12 含本机 Windows 只读冒烟通过）。
+
 ## [4.2.4-preview.1] — 2026-12-14
 
 AgentSoul v4.2.4-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

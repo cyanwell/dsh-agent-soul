@@ -2202,9 +2202,9 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // 行为校验 4 (v4.2.4-preview.1): 版本号与 Cargo.toml 同步及悬浮桌宠自适应帧率门禁
+        // 行为校验 4 (v4.2.5-preview.1): 版本号与 Cargo.toml 同步及悬浮桌宠自适应帧率门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.2.4-preview.1");
+        assert_eq!(APP_VERSION, "4.2.5-preview.1");
         assert_eq!(
             crate::compute_floating_repaint_interval_ms(
                 false, false, false, false, false, 0.0, false, false

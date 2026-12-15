@@ -2797,7 +2797,9 @@ pub fn render_settings_panel_with_theme_center(
 
     let total_w = ui.available_width();
     let total_h = ui.available_height().max(240.0);
-    if total_w >= 860.0 {
+    let in_tide_arc =
+        crate::theme::active_desktop_shell_mode() == crate::theme::DesktopShellMode::TideArc;
+    if total_w >= 860.0 && !in_tide_arc {
         let sidebar_w = 196.0_f32;
         let gap = 12.0_f32;
         let right_w = (total_w - sidebar_w - gap).max(320.0);
@@ -2845,7 +2847,7 @@ pub fn render_settings_panel_with_theme_center(
                     theme_center,
                     theme_assets,
                     elapsed,
-                    true,
+                    !in_tide_arc,
                 );
                 if page_action.is_some() {
                     theme_center_action = page_action;

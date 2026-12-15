@@ -48,6 +48,13 @@ pub const MAX_SVG_PATH_COMMANDS: usize = 4096;
 /// Dedicated egui named font family for theme display titles.
 pub const FONT_FAMILY_DISPLAY: &str = "Display";
 
+/// Optional shell guidance carried by `.soultheme` v1.2 manifests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeManifestV12 {
+    #[serde(default, alias = "shellProfile")]
+    pub shell_profile: Option<String>,
+}
+
 /// Strictly whitelisted host environment variables that a theme manifest may hint.
 pub const ALLOWED_FONT_ENV_VARS: [&str; 3] = [
     "AGENT_SOUL_DISPLAY_FONT",
@@ -526,6 +533,7 @@ pub struct ResolvedRuntimeTheme {
     pub revision: u64,
     pub digest: String,
     pub display_name: String,
+    pub shell_profile: Option<String>,
     pub base_theme: ThemeId,
     pub palette: ThemePalette,
     pub surface: RuntimeSurface,
@@ -567,6 +575,7 @@ impl DynamicThemeRuntime {
             revision: 0,
             digest: format!("builtin:{}", initial.as_str()),
             display_name: initial.display_name().to_string(),
+            shell_profile: None,
             base_theme: initial,
             palette: pal,
             surface: surface_from_palette(&pal),
@@ -825,16 +834,40 @@ fn resolve_manifest_core(
             "manifest must be a JSON object",
         ))?;
 
-    let is_light = manifest
+    let token_root = manifest
+        .get("tokens")
+        .or_else(|| manifest.get("palette"))
+        .unwrap_or(&Value::Null);
+    let declared_scheme = manifest
         .get("colorScheme")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            manifest_val
-                .pointer("/meta/colorScheme")
-                .and_then(|v| v.as_str())
-        })
-        .is_some_and(|s| s.eq_ignore_ascii_case("light"))
-        || key.as_str().eq_ignore_ascii_case("tide-r2");
+        .or_else(|| manifest_val.pointer("/meta/colorScheme"));
+    let is_light = if let Some(value) = declared_scheme {
+        match value
+            .as_str()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("light") => true,
+            Some("dark") => false,
+            _ => {
+                return Err(ThemeRuntimeError::InvalidManifest(
+                    "colorScheme must be light or dark",
+                ));
+            }
+        }
+    } else {
+        let fallback_bg = match &key {
+            ThemeKey::Builtin(id) => id.palette().surface_0,
+            ThemeKey::Custom(_) if key.as_str().eq_ignore_ascii_case("tide-r2") => {
+                crate::theme::tide_r2_palette().surface_0
+            }
+            ThemeKey::Custom(_) => ThemeId::AbyssalBiolume.palette().surface_0,
+        };
+        let background =
+            pick_color(token_root, &["/surface/canvas", "/surface/void"]).unwrap_or(fallback_bg);
+        crate::theme::wcag_relative_luminance(background) >= 0.5
+    };
 
     let base_theme = match &key {
         ThemeKey::Builtin(id) => *id,
@@ -855,11 +888,6 @@ fn resolve_manifest_core(
     pal.is_light = is_light;
 
     // Resolve semantic tokens from either v1.1 `tokens` or legacy `palette`
-    let token_root = manifest
-        .get("tokens")
-        .or_else(|| manifest.get("palette"))
-        .unwrap_or(&Value::Null);
-
     if let Some(c) = pick_color(token_root, &["/surface/canvas", "/surface/void"]) {
         pal.surface_0 = c;
         pal.bg_void = c;
@@ -870,6 +898,10 @@ fn resolve_manifest_core(
         pal.bg_card = c;
         pal.bg_elevated = c;
         pal.surface_2 = palette::mix_color(c, pal.surface_0, 0.25, 255);
+        // Build the raised surface steps from the custom card color so inherited
+        // surfaces do not retain the previous builtin theme's hue.
+        pal.surface_3 = palette::mix_color(c, Color32::WHITE, 0.04, 255);
+        pal.surface_4 = palette::mix_color(c, Color32::WHITE, 0.08, 255);
     }
     if let Some(c) = pick_color(token_root, &["/surface/input"]) {
         pal.bg_input = c;
@@ -1064,6 +1096,18 @@ fn resolve_manifest_core(
         .unwrap_or(key.as_str())
         .to_string();
 
+    let shell_profile = serde_json::from_value::<ThemeManifestV12>(manifest_val.clone())
+        .ok()
+        .and_then(|metadata| metadata.shell_profile)
+        .map(|profile| profile.trim().to_ascii_lowercase())
+        .filter(|profile| matches!(profile.as_str(), "tide-arc" | "classic" | "astral-island"));
+
+    if crate::theme::verify_palette_wcag_compliance(key.as_str(), &pal).is_err() {
+        return Err(ThemeRuntimeError::InvalidManifest(
+            "palette contrast below WCAG",
+        ));
+    }
+
     let digest = if raw_digest.trim().is_empty() {
         format!("rev-{}-{}", revision, key.as_str())
     } else {
@@ -1075,6 +1119,7 @@ fn resolve_manifest_core(
         revision,
         digest,
         display_name,
+        shell_profile,
         base_theme,
         palette: pal,
         surface,
@@ -3002,6 +3047,47 @@ mod tests {
         );
         assert!(resolved.palette.double_border_inset > 0.0);
         assert!(crate::theme::verify_palette_wcag_compliance("tide-r2", &resolved.palette).is_ok());
+    }
+
+    #[test]
+    fn p1_02_rejects_low_contrast_custom_manifest_palette() {
+        let snapshot = ThemeSnapshot {
+            revision: 1,
+            digest: "low-contrast".to_string(),
+            active_theme_id: "community-low-contrast".to_string(),
+            manifest: json!({
+                "colorScheme": "light",
+                "tokens": {
+                    "surface": { "canvas": "#FFFFFF", "card": "#FFFFFF" },
+                    "text": { "primary": "#FFFFFF", "secondary": "#FFFFFF", "muted": "#FFFFFF" }
+                }
+            }),
+            overrides: None,
+        };
+        assert!(matches!(
+            resolve_theme_snapshot(&snapshot),
+            Err(ThemeRuntimeError::InvalidManifest(
+                "palette contrast below WCAG"
+            ))
+        ));
+    }
+
+    #[test]
+    fn p1_02_infers_light_semantics_from_bright_canvas_without_color_scheme() {
+        let snapshot = ThemeSnapshot {
+            revision: 1,
+            digest: "inferred-light".to_string(),
+            active_theme_id: "community-inferred-light".to_string(),
+            manifest: json!({
+                "tokens": {
+                    "surface": { "canvas": "#FFFFFF", "card": "#FFFFFF" },
+                    "text": { "primary": "#0B1012", "secondary": "#344054" }
+                }
+            }),
+            overrides: None,
+        };
+        let resolved = resolve_theme_snapshot(&snapshot).expect("bright canvas resolves as light");
+        assert!(resolved.palette.is_light);
     }
 
     #[test]

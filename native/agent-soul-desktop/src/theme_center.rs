@@ -14,10 +14,10 @@ use crate::live2d::Live2DTextureBank;
 use crate::models::{MicroRigValidateResponse, ThemePackageResponse, ThemePreparePrResponse};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{
-    active_palette, bold_family_for, effective_palette_for, normalize_p3r_cast_id,
-    p3r_cast_palette, p3r_cast_spec, palette, scaled_px, serif_family_for, type_scale,
-    wcag_contrast_ratio, BackdropMode, MotionMode, P3rCastThemeSpec, StageWidgetStyle,
-    SurfaceStyleOverride, ThemeId, ThemeOverrides, ThemePalette, P3R_CAST_THEMES,
+    active_desktop_shell_mode, active_palette, bold_family_for, effective_palette_for,
+    normalize_p3r_cast_id, p3r_cast_palette, p3r_cast_spec, palette, scaled_px, serif_family_for,
+    type_scale, wcag_contrast_ratio, BackdropMode, DesktopShellMode, MotionMode, P3rCastThemeSpec,
+    StageWidgetStyle, SurfaceStyleOverride, ThemeId, ThemeOverrides, ThemePalette, P3R_CAST_THEMES,
 };
 use crate::theme_runtime_v11::ThemeKey;
 use crate::ui_assets::{
@@ -26,8 +26,9 @@ use crate::ui_assets::{
     P3rWallpaperEntry, P3rWallpaperStyle, TextureLruCache, V22AssetLocator,
 };
 use crate::ui_kit::{
-    action_pill_button, bold_text, interactive_chip, mono_meta, paint_fading_hairline, paint_icon,
-    paint_radial_glow, semantic_badge, toggle_pill_switch, IconKind,
+    action_pill_button, action_pill_button_enabled, bold_text, interactive_chip, mono_meta,
+    paint_fading_hairline, paint_icon, paint_radial_glow, semantic_badge, toggle_pill_switch,
+    IconKind,
 };
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin,
@@ -40,6 +41,12 @@ use serde_json::Value;
 #[allow(dead_code)]
 pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "原生主题中心",
+    "整套界面壳模式",
+    "Tide Arc · 全十二曜通用",
+    "沉浸航线壳 · Tide Arc",
+    "经典工作台壳",
+    "一键启用潮汐来信",
+    "切回原界面",
     "十二曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
     "旗舰十二曜",
     "在线社区商店",
@@ -440,6 +447,10 @@ pub struct ThemeCenterState {
     pub search_query: String,
     pub persisted_theme: ThemeId,
     pub persisted_overrides: ThemeOverrides,
+    pub persisted_shell_mode: DesktopShellMode,
+    pub draft_shell_mode: DesktopShellMode,
+    pub preview_shell_snapshot: Option<DesktopShellMode>,
+    pub low_power_lite_mode: bool,
     /// 进入试穿前记录的已持久化快照；按 `Esc` 或「取消并还原」时无痕回退至此状态。
     pub preview_snapshot: Option<(ThemeId, ThemeOverrides)>,
     pub draft_theme: ThemeId,
@@ -513,10 +524,20 @@ impl Default for ThemeCenterState {
 /// 主题中心回传给 `main.rs` 的高内聚动作枚举（100% 兼容既有全部变体）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThemeCenterAction {
+    SetShellMode(DesktopShellMode),
+    EnableTideLetter,
+    RestoreOriginalInterface,
     /// 实时热试穿：即时全局刷新主题与 5 轴覆写，不写入磁盘。
     Preview {
         theme: ThemeId,
         overrides: ThemeOverrides,
+    },
+    /// 商店自定义主题预览，携带在线条目的 manifest 供运行时验证和渲染。
+    PreviewStore {
+        theme: ThemeId,
+        key: ThemeKey,
+        overrides: ThemeOverrides,
+        manifest: Option<Value>,
     },
     /// 确认应用并持久化至 `desktop-prefs.json`，并异步尝试同步 Core `/api/themes/active`。
     ApplyAndSave {
@@ -549,7 +570,9 @@ pub enum ThemeCenterAction {
 
     // ── v2.6.0 新增动作变体 ──────────────────────────────────────────────────
     /// 拉取在线社区商店清单（`GET /api/themes/store`；`force_refresh = true` 时附加 `?fresh=1`）。
-    FetchThemeStore { force_refresh: bool },
+    FetchThemeStore {
+        force_refresh: bool,
+    },
     /// 从商店一键安装社区主题（`POST /api/themes/store/install`）。
     InstallStoreTheme {
         id: String,
@@ -558,7 +581,10 @@ pub enum ThemeCenterAction {
     /// 安全卸载用户已安装的社区主题（`POST /api/themes/store/uninstall`）。
     UninstallStoreTheme(String),
     /// 按需下载并安全解压主题外置 4K 扩展包（`POST /api/themes/store/external-asset`）。
-    DownloadExternalAsset { theme_id: String, url: String },
+    DownloadExternalAsset {
+        theme_id: String,
+        url: String,
+    },
     /// 通过 GitHub CLI 一键提交主题 PR（`POST /api/github/theme-pr`）。
     SubmitThemePrViaGh {
         manifest: Value,
@@ -606,6 +632,10 @@ impl ThemeCenterState {
             search_query: String::new(),
             persisted_theme: theme,
             persisted_overrides: clean.clone(),
+            persisted_shell_mode: DesktopShellMode::Classic,
+            draft_shell_mode: DesktopShellMode::Classic,
+            preview_shell_snapshot: None,
+            low_power_lite_mode: false,
             preview_snapshot: None,
             draft_theme: theme,
             draft_overrides: clean,
@@ -863,6 +893,8 @@ impl ThemeCenterState {
         };
         self.preview_snapshot = None;
         self.preview_key_snapshot = None;
+        self.draft_shell_mode = self.persisted_shell_mode;
+        self.preview_shell_snapshot = None;
         self.store_preview_until = None;
         self.sync_p3r_stage_from_overrides(true);
     }
@@ -876,6 +908,7 @@ impl ThemeCenterState {
     pub fn is_previewing(&self) -> bool {
         self.preview_snapshot.is_some()
             || self.preview_key_snapshot.is_some()
+            || self.draft_shell_mode != self.persisted_shell_mode
             || self.draft_theme_key != self.persisted_theme_key
             || self.draft_theme != self.persisted_theme
             || self.draft_overrides != self.persisted_overrides
@@ -909,6 +942,9 @@ impl ThemeCenterState {
                 self.persisted_overrides.clone(),
             ));
         }
+        if self.preview_shell_snapshot.is_none() {
+            self.preview_shell_snapshot = Some(self.persisted_shell_mode);
+        }
         self.draft_theme = next_base_theme;
         self.draft_theme_key = next_key.clone();
         self.draft_overrides = clean;
@@ -923,6 +959,7 @@ impl ThemeCenterState {
         {
             self.preview_snapshot = None;
             self.preview_key_snapshot = None;
+            self.preview_shell_snapshot = None;
             self.store_preview_until = None;
         }
     }
@@ -958,6 +995,8 @@ impl ThemeCenterState {
         };
         self.preview_snapshot = None;
         self.preview_key_snapshot = None;
+        self.persisted_shell_mode = self.draft_shell_mode;
+        self.preview_shell_snapshot = None;
         self.store_preview_until = None;
         self.sync_p3r_stage_from_overrides(false);
         (
@@ -993,6 +1032,10 @@ impl ThemeCenterState {
                 )
             };
         let clean = orig_overrides.sanitized();
+        self.draft_shell_mode = self
+            .preview_shell_snapshot
+            .take()
+            .unwrap_or(self.persisted_shell_mode);
         self.persisted_theme = orig_theme;
         self.persisted_theme_key = orig_key.clone();
         self.persisted_overrides = clean.clone();
@@ -1005,6 +1048,19 @@ impl ThemeCenterState {
         };
         self.sync_p3r_stage_from_overrides(true);
         Some((orig_key, orig_theme, clean))
+    }
+
+    pub fn commit_shell_mode(&mut self, mode: DesktopShellMode) {
+        self.persisted_shell_mode = mode;
+        self.draft_shell_mode = mode;
+        self.preview_shell_snapshot = None;
+    }
+
+    pub fn preview_shell_mode(&mut self, mode: DesktopShellMode) {
+        if self.preview_shell_snapshot.is_none() {
+            self.preview_shell_snapshot = Some(self.persisted_shell_mode);
+        }
+        self.draft_shell_mode = mode;
     }
 
     pub fn set_feedback(&mut self, message: impl Into<String>, is_ok: bool, elapsed: f32) {
@@ -1684,6 +1740,64 @@ fn themed_sdf_section(
 }
 
 /// 渲染原生旗舰四分页主题中心主面板。
+fn render_shell_architecture_card(
+    ui: &mut Ui,
+    current_theme: ThemeId,
+) -> Option<ThemeCenterAction> {
+    let tp = active_palette();
+    let current_mode = active_desktop_shell_mode();
+    let mut action = None;
+    Frame::NONE
+        .fill(palette::with_alpha(tp.surface_1, 238))
+        .stroke(Stroke::new(1.0_f32, tp.hairline))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(bold_text("整套界面壳模式", 15.0, tp.text_primary));
+                    ui.label(
+                        RichText::new("Tide Arc · 全十二曜通用")
+                            .size(12.0)
+                            .color(tp.text_secondary),
+                    );
+                });
+                ui.add_space(12.0);
+                if ui
+                    .selectable_label(
+                        current_mode == DesktopShellMode::TideArc,
+                        "沉浸航线壳 · Tide Arc",
+                    )
+                    .clicked()
+                {
+                    action = Some(ThemeCenterAction::SetShellMode(DesktopShellMode::TideArc));
+                }
+                if ui
+                    .selectable_label(current_mode == DesktopShellMode::Classic, "经典工作台壳")
+                    .clicked()
+                {
+                    action = Some(ThemeCenterAction::SetShellMode(DesktopShellMode::Classic));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if current_theme == ThemeId::TideLetterR2 {
+                        "切回原界面"
+                    } else {
+                        "一键启用潮汐来信"
+                    };
+                    if ui.button(label).clicked() {
+                        action = Some(if current_theme == ThemeId::TideLetterR2 {
+                            ThemeCenterAction::RestoreOriginalInterface
+                        } else {
+                            ThemeCenterAction::EnableTideLetter
+                        });
+                    }
+                });
+            });
+        });
+    ui.add_space(6.0);
+    action
+}
+
 pub fn render_theme_center(
     ui: &mut Ui,
     state: &mut ThemeCenterState,
@@ -1797,6 +1911,10 @@ pub fn render_theme_center(
     }
 
     // 1. 顶部清晰 4 分页导航栏
+    if let Some(action) = render_shell_architecture_card(ui, cur_theme) {
+        out.action = Some(action);
+        return out;
+    }
     render_top_four_tab_nav(ui, state, &tp, &eff_pal, elapsed, &mut out);
     ui.add_space(4.0);
 
@@ -2335,7 +2453,9 @@ fn render_hero_left_column(
             ov_count > 0,
             elapsed,
         )
-        .on_hover_text("前往五维深度工坊（色板 / 材质 / 背景 / P3R 高清壁纸 / 情绪流光 / 动态桌面）")
+        .on_hover_text(
+            "前往五维深度工坊（色板 / 材质 / 背景 / P3R 高清壁纸 / 情绪流光 / 动态桌面）",
+        )
         .clicked()
         {
             state.active_tab = ThemeCenterTab::FiveAxisWorkshop;
@@ -3091,31 +3211,43 @@ fn render_store_theme_card(
             } else {
                 "10秒实时试穿".to_string()
             };
-            if action_pill_button(
+            if action_pill_button_enabled(
                 ui,
                 Some(IconKind::EyeDejaVu),
                 &preview_lbl,
                 tp.accent_secondary,
                 is_store_previewing,
+                !state.low_power_lite_mode && !is_store_previewing,
                 elapsed,
             )
-            .on_hover_text("立即实时试穿 10 秒，到期自动还原或随时按 Esc 还原")
+            .on_hover_text(if state.low_power_lite_mode {
+                "请先退出低功耗模式再试穿"
+            } else {
+                "立即实时试穿 10 秒，到期自动还原或随时按 Esc 还原"
+            })
             .clicked()
             {
-                let (preview_key, preview_theme, preview_ov) =
+                let (preview_key, preview_theme, preview_ov, custom_manifest) =
                     if let Some(cast_id) = matched_p3r_cast {
                         let mut ov = state.draft_overrides.clone();
                         ov.p3r_cast_id = Some(cast_id.to_string());
+                        ov.p3r_wallpaper_slug = None;
                         ov.backdrop_mode = BackdropMode::Image;
                         state.p3r_slash_wipe_until = Some(elapsed + 0.28);
                         (
                             ThemeKey::Builtin(ThemeId::P3rReload),
                             ThemeId::P3rReload,
                             ov.sanitized(),
+                            None,
                         )
                     } else if let Some(tid) = matched_native {
                         // P1-18: Store builtin match MUST explicitly switch draft_theme_key to Builtin(tid)
-                        (ThemeKey::Builtin(tid), tid, state.draft_overrides.clone())
+                        (
+                            ThemeKey::Builtin(tid),
+                            tid,
+                            state.draft_overrides.clone(),
+                            None,
+                        )
                     } else {
                         let base = if entry.color_scheme.eq_ignore_ascii_case("light") {
                             ThemeId::NeoCeladonEditorial
@@ -3126,21 +3258,39 @@ fn render_store_theme_card(
                         if let Some(ss) = parse_surface_style_override_str(&entry.surface_style) {
                             ov.surface_style = Some(ss);
                         }
-                        let custom_key =
-                            ThemeKey::parse(&entry.id).unwrap_or_else(|_| ThemeKey::Builtin(base));
-                        (custom_key, base, ov)
+                        let Ok(custom_key) = ThemeKey::parse(&entry.id) else {
+                            state.set_feedback("商店主题 ID 无效，无法安全预览", false, elapsed);
+                            return;
+                        };
+                        (custom_key, base, ov, Some(entry.raw.clone()))
                     };
-                state.enter_preview_key(preview_key, preview_theme, preview_ov.clone());
+                state.enter_preview_key(preview_key.clone(), preview_theme, preview_ov.clone());
                 state.store_preview_until = Some(elapsed + 10.0);
                 state.set_feedback(
                     format!("已开启「{}」10 秒实时试穿，按 Esc 可立即还原", entry.name),
                     true,
                     elapsed,
                 );
-                out.action = Some(ThemeCenterAction::Preview {
-                    theme: preview_theme,
-                    overrides: preview_ov,
+                out.action = Some(if let Some(manifest) = custom_manifest {
+                    ThemeCenterAction::PreviewStore {
+                        theme: preview_theme,
+                        key: preview_key,
+                        overrides: preview_ov,
+                        manifest: Some(manifest),
+                    }
+                } else {
+                    ThemeCenterAction::Preview {
+                        theme: preview_theme,
+                        overrides: preview_ov,
+                    }
                 });
+            }
+            if state.low_power_lite_mode {
+                ui.label(
+                    RichText::new("请先退出低功耗模式再试穿")
+                        .size(scaled_px(type_scale::MICRO))
+                        .color(tp.semantic_warn),
+                );
             }
 
             if !entry.builtin && !entry.installed {
@@ -7417,6 +7567,26 @@ mod tests {
     };
     use crate::ui_kit::check_text_no_tofu_symbols;
     use egui::{Event, RawInput};
+
+    #[test]
+    fn p2_04_tide_r2_preview_restores_the_original_shell_mode() {
+        let mut state =
+            ThemeCenterState::new(ThemeId::ObsidianPrism, ThemeOverrides::default());
+        state.persisted_shell_mode = DesktopShellMode::Classic;
+        state.draft_shell_mode = DesktopShellMode::Classic;
+        state.enter_preview_key(
+            ThemeKey::Builtin(ThemeId::TideLetterR2),
+            ThemeId::TideLetterR2,
+            ThemeOverrides::default(),
+        );
+        state.preview_shell_mode(DesktopShellMode::TideArc);
+
+        assert_eq!(state.draft_shell_mode, DesktopShellMode::TideArc);
+        assert!(state.revert_preview_key().is_some());
+        assert_eq!(state.draft_shell_mode, DesktopShellMode::Classic);
+        assert_eq!(state.persisted_shell_mode, DesktopShellMode::Classic);
+        assert!(!state.is_previewing());
+    }
 
     #[test]
     fn remote_gallery_keeps_local_tide_r2_entry_available() {

@@ -386,6 +386,34 @@ pub struct ThemeSpec {
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 
+/// Orthogonal desktop shell selection. Theme palettes and artwork remain owned by `ThemeId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopShellMode {
+    #[default]
+    Classic,
+    TideArc,
+}
+
+static ACTIVE_DESKTOP_SHELL_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn active_desktop_shell_mode() -> DesktopShellMode {
+    match ACTIVE_DESKTOP_SHELL_MODE.load(Ordering::Relaxed) {
+        1 => DesktopShellMode::TideArc,
+        _ => DesktopShellMode::Classic,
+    }
+}
+
+pub fn set_active_desktop_shell_mode(mode: DesktopShellMode) {
+    ACTIVE_DESKTOP_SHELL_MODE.store(
+        match mode {
+            DesktopShellMode::Classic => 0,
+            DesktopShellMode::TideArc => 1,
+        },
+        Ordering::Relaxed,
+    );
+}
+
 impl ThemeId {
     // ── 100% 向后兼容旧关联常量别名（支持表达式求值与 match 分支模式匹配） ──
     #[allow(non_upper_case_globals, dead_code)]
@@ -3220,6 +3248,8 @@ pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
         v.widgets.open.corner_radius = cr_widget;
         v.widgets.open.expansion = 0.0;
 
+        set_disabled_widget_visuals(&mut v, tp, cr_widget);
+
         return v;
     }
 
@@ -3295,7 +3325,25 @@ pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
     v.widgets.open.corner_radius = cr_widget;
     v.widgets.open.expansion = 0.0;
 
+    set_disabled_widget_visuals(&mut v, tp, cr_widget);
+
     v
+}
+
+fn set_disabled_widget_visuals(v: &mut Visuals, tp: ThemePalette, cr_widget: CornerRadius) {
+    // egui 0.31 does not expose a `widgets.disabled` slot. Disabled UIs use the
+    // noninteractive visuals and fade toward `weak_bg_fill`, so theme that state here.
+    v.widgets.noninteractive.bg_fill = tp.surface_1;
+    v.widgets.noninteractive.weak_bg_fill = if tp.is_light {
+        tp.surface_0
+    } else {
+        tp.bg_input
+    };
+    v.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 96));
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tp.text_muted);
+    v.widgets.noninteractive.corner_radius = cr_widget;
+    v.widgets.noninteractive.expansion = 0.0;
 }
 
 const FONT_FAMILIES_READY_KEY: &str = "as_v22_custom_font_families_ready";
@@ -3710,6 +3758,42 @@ pub(crate) static TEST_GLOBAL_THEME_LOCK: std::sync::Mutex<()> = std::sync::Mute
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p2_02_disabled_widget_visuals_follow_dark_and_light_palettes() {
+        let was_low_power = is_low_power_lite_mode();
+        set_low_power_lite_mode(false);
+        for theme in [ThemeId::P3rReload, ThemeId::TideLetterR2] {
+            let tp = theme.palette();
+            let visuals = build_visuals_for_palette(tp);
+            let disabled = visuals.widgets.noninteractive;
+            assert_eq!(disabled.bg_fill, tp.surface_1);
+            assert_eq!(
+                disabled.weak_bg_fill,
+                if tp.is_light {
+                    tp.surface_0
+                } else {
+                    tp.bg_input
+                }
+            );
+            assert_eq!(
+                disabled.bg_stroke.color,
+                palette::with_alpha(tp.hairline, 96)
+            );
+            assert_eq!(disabled.fg_stroke.color, tp.text_muted);
+            assert_eq!(
+                disabled.corner_radius,
+                CornerRadius::same(if tp.use_chamfer {
+                    4
+                } else {
+                    (tp.card_radius.clamp(4.0, 20.0).round() as u8).min(10)
+                })
+            );
+            assert_eq!(disabled.expansion, 0.0);
+            assert_eq!(visuals.fade_out_to_color(), disabled.weak_bg_fill);
+        }
+        set_low_power_lite_mode(was_low_power);
+    }
 
     #[test]
     fn v423_tide_letter_r2_tokens_and_contrast_are_exact() {

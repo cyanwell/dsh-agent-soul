@@ -27,9 +27,13 @@ use crate::models::{
 use crate::powertools::{PowertoolsNav, PowertoolsUi};
 use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
 use crate::soulrig_stage::SoulRigStageController;
-use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
+use crate::theme::{
+    active_desktop_shell_mode, active_palette, active_theme, palette, type_scale, DesktopShellMode,
+    ThemeId,
+};
 use crate::ui_assets::{
-    paint_atlas_badge_strict, paint_rounded_image, TextureLruCache, V22AssetLocator,
+    compute_cover_uv, paint_atlas_badge_strict, paint_rounded_image, TextureLruCache,
+    V22AssetLocator,
 };
 use crate::ui_kit::{
     action_pill_button, bold_text, interactive_chip, mono_meta, paint_icon,
@@ -66,6 +70,7 @@ pub(crate) fn tide_r2_workspace_tab(
 ) -> crate::WorkspaceTab {
     match destination {
         crate::tide_r2::EntryDestination::Dialogue => crate::WorkspaceTab::Chat,
+        crate::tide_r2::EntryDestination::Stage => crate::WorkspaceTab::Stage,
         crate::tide_r2::EntryDestination::Memory => crate::WorkspaceTab::Echo,
         crate::tide_r2::EntryDestination::Team => crate::WorkspaceTab::Team,
         crate::tide_r2::EntryDestination::Lingxi => crate::WorkspaceTab::Events,
@@ -5482,37 +5487,44 @@ fn render_center_column(
                         .unwrap_or("选择工作区");
                     let mut picked: Option<Option<String>> = None;
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("composer_workspace_picker")
-                            .selected_text(
-                                RichText::new(selected_label)
-                                    .size(type_scale::CAPTION)
-                                    .color(if need_workspace_choice {
-                                        tp.semantic_warn
-                                    } else {
-                                        tp.text_primary
-                                    }),
-                            )
-                            .width(160.0)
-                            .show_ui(ui, |ui| {
-                                for (workspace_id, name) in &workspace_options {
-                                    if ui
-                                        .selectable_label(
-                                            current_workspace.as_deref() == Some(workspace_id),
-                                            name,
-                                        )
-                                        .clicked()
-                                    {
-                                        picked = Some(Some(workspace_id.clone()));
+                        ui.scope(|ui| {
+                            let mut style = (**ui.style()).clone();
+                            style.visuals = crate::theme::build_visuals_for_palette(tp);
+                            ui.set_style(style);
+
+                            egui::ComboBox::from_id_salt("composer_workspace_picker")
+                                .selected_text(
+                                    RichText::new(selected_label)
+                                        .size(type_scale::CAPTION)
+                                        .color(if need_workspace_choice {
+                                            tp.semantic_warn
+                                        } else {
+                                            tp.text_primary
+                                        }),
+                                )
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    for (workspace_id, name) in &workspace_options {
+                                        if ui
+                                            .selectable_label(
+                                                current_workspace.as_deref() == Some(workspace_id),
+                                                name,
+                                            )
+                                            .clicked()
+                                        {
+                                            picked = Some(Some(workspace_id.clone()));
+                                        }
                                     }
-                                }
-                                ui.separator();
-                                if ui.selectable_label(temp_chosen, "临时会话").clicked() {
-                                    picked = Some(None);
-                                }
-                                if ui.selectable_label(false, "+ 添加工作区...").clicked() {
-                                    state.left_rail_ui.trigger_folder_picker();
-                                }
-                            });
+                                    ui.separator();
+                                    if ui.selectable_label(temp_chosen, "临时会话").clicked() {
+                                        picked = Some(None);
+                                    }
+                                    if ui.selectable_label(false, "+ 添加工作区...").clicked()
+                                    {
+                                        state.left_rail_ui.trigger_folder_picker();
+                                    }
+                                });
+                        });
                         if need_workspace_choice {
                             ui.label(
                                 RichText::new("请先选择工作区或临时会话")
@@ -5706,6 +5718,10 @@ fn render_welcome_hero(
     max_w: f32,
     elapsed: f32,
 ) {
+    if active_desktop_shell_mode() == DesktopShellMode::TideArc {
+        render_tide_arc_welcome_hero(ui, api, state, health, max_w);
+        return;
+    }
     let tp = active_palette();
     let cur_theme = active_theme();
     let is_editorial = matches!(
@@ -5938,6 +5954,194 @@ fn render_welcome_hero(
         state.send_user_message(api, p);
     }
     let _ = elapsed;
+}
+
+fn render_tide_arc_welcome_hero(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    health: Option<&HealthResponse>,
+    max_w: f32,
+) {
+    let tp = active_palette();
+    let theme = active_theme();
+    let avail = ui.available_rect_before_wrap();
+    let target_w = max_w.min(avail.width()).max(640.0);
+    let target_h = if avail.height().is_finite() && avail.height() >= 480.0 {
+        avail.height().clamp(480.0, 680.0)
+    } else {
+        560.0
+    };
+    let (bounds, _) = ui.allocate_exact_size(vec2(target_w, target_h), Sense::hover());
+    let hero_w = bounds.width() * 0.57;
+    let hero_rect = Rect::from_min_size(bounds.min, vec2(hero_w, bounds.height()));
+    let copy_rect = Rect::from_min_max(
+        pos2(hero_rect.right() + 32.0, bounds.top()),
+        bounds.right_bottom(),
+    );
+    let painter = ui.painter().with_clip_rect(bounds);
+    painter.rect_filled(bounds, CornerRadius::ZERO, tp.surface_0);
+
+    if let Some((texture, size, _)) =
+        state
+            .asset_cache
+            .load_welcome_hero(ui.ctx(), &state.asset_locator, theme)
+    {
+        painter.image(
+            texture,
+            hero_rect,
+            compute_cover_uv(hero_rect, size, 0.5, 0.5),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(hero_rect, CornerRadius::ZERO, tp.surface_1);
+    }
+    let slash = [
+        pos2(hero_rect.right() - 45.0, hero_rect.top()),
+        pos2(hero_rect.right() + 38.0, hero_rect.top()),
+        pos2(hero_rect.right() - 46.0, hero_rect.bottom()),
+        pos2(hero_rect.right() - 126.0, hero_rect.bottom()),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        slash.to_vec(),
+        palette::with_alpha(tp.surface_0, 224),
+        Stroke::NONE,
+    ));
+    painter.line_segment(
+        [hero_rect.left_bottom(), hero_rect.right_bottom()],
+        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 185)),
+    );
+    for index in 0..5 {
+        let x = hero_rect.left() + 74.0 + index as f32 * 22.0;
+        painter.line_segment(
+            [
+                pos2(x, hero_rect.bottom() - 42.0),
+                pos2(x + 30.0, hero_rect.bottom() - 42.0),
+            ],
+            Stroke::new(0.7_f32, palette::with_alpha(tp.accent_primary, 115)),
+        );
+    }
+
+    let dark_ink = tp.text_primary;
+    painter.text(
+        pos2(copy_rect.left(), copy_rect.top() + 68.0),
+        Align2::LEFT_CENTER,
+        "AGENT SOUL   /   OUTGOING",
+        FontId::proportional(13.0),
+        tp.accent_primary,
+    );
+    let heading = if theme == ThemeId::TideLetterR2 {
+        "写一封信"
+    } else {
+        "开始一段对话"
+    };
+    painter.text(
+        pos2(copy_rect.left(), copy_rect.top() + 128.0),
+        Align2::LEFT_CENTER,
+        heading,
+        FontId::proportional(42.0),
+        dark_ink,
+    );
+    let subtitle = match health {
+        Some(status) if status.ok => {
+            format!("CORE ONLINE  ·  {} 活跃会话", status.sessions.unwrap_or(0))
+        }
+        _ => "CORE READY  ·  原生流式对话已就绪".to_string(),
+    };
+    painter.text(
+        pos2(copy_rect.left() + 2.0, copy_rect.top() + 166.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(12.0),
+        tp.text_secondary,
+    );
+
+    let quick_prompts = [
+        (
+            "01",
+            "检查当前状态",
+            "检查当前状态，并梳理需要优先关注的事项",
+        ),
+        ("02", "检索记忆脉络", "检索与当前问题相关的关键记忆"),
+        ("03", "整理今日待办", "整理今天的工作待办并给出优先级建议"),
+    ];
+    let gap = 13.0;
+    let card_h = 76.0;
+    let available_h = (copy_rect.height() - 232.0).max(card_h * 3.0 + gap * 2.0);
+    let card_h = (available_h / 3.0 - gap * 0.5).clamp(64.0, 86.0);
+    let mut send_prompt = None;
+    for (index, (number, label, prompt)) in quick_prompts.iter().enumerate() {
+        let row = Rect::from_min_size(
+            pos2(
+                copy_rect.left(),
+                copy_rect.top() + 218.0 + index as f32 * (card_h + gap),
+            ),
+            vec2(copy_rect.width(), card_h),
+        );
+        let response = ui.interact(
+            row,
+            ui.id().with(("tide_arc_chat_prompt", index)),
+            Sense::click(),
+        );
+        let chamfer = vec![
+            row.left_top(),
+            pos2(row.right() - 18.0, row.top()),
+            row.right_top(),
+            pos2(row.right() - 18.0, row.bottom()),
+            row.left_bottom(),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            chamfer,
+            if response.hovered() {
+                palette::with_alpha(tp.surface_1, 248)
+            } else {
+                palette::with_alpha(tp.surface_1, 226)
+            },
+            Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 190)),
+        ));
+        painter.line_segment(
+            [
+                pos2(row.left() + 44.0, row.top()),
+                pos2(row.left() + 90.0, row.top()),
+            ],
+            Stroke::new(2.0_f32, tp.accent_primary),
+        );
+        painter.circle_stroke(
+            pos2(row.left() + 24.0, row.center().y),
+            15.0,
+            Stroke::new(1.3_f32, tp.accent_primary),
+        );
+        painter.text(
+            pos2(row.left() + 24.0, row.center().y),
+            Align2::CENTER_CENTER,
+            *number,
+            FontId::proportional(11.0),
+            tp.accent_primary,
+        );
+        painter.text(
+            pos2(row.left() + 53.0, row.center().y - 8.0),
+            Align2::LEFT_CENTER,
+            *label,
+            FontId::proportional(17.0),
+            tp.text_primary,
+        );
+        painter.text(
+            pos2(row.left() + 53.0, row.center().y + 17.0),
+            Align2::LEFT_CENTER,
+            "快捷启程",
+            FontId::proportional(12.0),
+            tp.text_secondary,
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            send_prompt = Some(*prompt);
+        }
+    }
+    if let Some(prompt) = send_prompt {
+        state.send_user_message(api, prompt.to_string());
+    }
 }
 
 fn paint_celadon_diamond_mark(ui: &mut Ui, size: f32, color: Color32) {

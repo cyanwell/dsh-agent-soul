@@ -4,19 +4,26 @@
 //! standard image on ordinary displays and the 3340px master on 2K/4K displays. Static pages
 //! request no animation frames, and page changes drop textures that are no longer needed.
 
+use crate::panels::EchoSubTab;
+use crate::theme::{active_palette, palette, ThemeId};
 use crate::ui_kit::bold_text;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
-    Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout,
+    Margin, Modifiers, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions,
+    Ui,
 };
 
 const BG: Color32 = Color32::from_rgb(0xEC, 0xF1, 0xF3);
 const PAPER: Color32 = Color32::from_rgb(0xF5, 0xFA, 0xF6);
+#[allow(dead_code)]
 const WHITE: Color32 = Color32::WHITE;
 const INK: Color32 = Color32::from_rgb(0x08, 0x19, 0x22);
 const SECONDARY: Color32 = Color32::from_rgb(0x3F, 0x50, 0x66);
+#[allow(dead_code)]
 const TITLE_BACKING: Color32 = Color32::from_rgb(0x3A, 0x5B, 0x79);
+#[allow(dead_code)]
 const ACCENT: Color32 = Color32::from_rgb(0x00, 0x2F, 0xA7);
+#[allow(dead_code)]
 const HAIRLINE: Color32 = Color32::from_rgb(0x96, 0xA9, 0xBB);
 
 const HERO_STANDARD: &[u8] = include_bytes!("../assets/tide-r2/tide_02_1670x942.webp");
@@ -38,6 +45,7 @@ pub enum TideR2View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryDestination {
     Dialogue,
+    Stage,
     Memory,
     Team,
     Lingxi,
@@ -132,6 +140,7 @@ impl TideR2Assets {
     }
 
     fn profile_assets(&mut self, ctx: &egui::Context) -> Option<ProfileTextureSet> {
+        Self::ensure(&mut self.hero_hq, ctx, "tide_r2_stage_hero_hq", HERO_HQ);
         Self::ensure(
             &mut self.profile_banner,
             ctx,
@@ -145,9 +154,39 @@ impl TideR2Assets {
             PROFILE_NEAR,
         );
         Some(ProfileTextureSet {
+            hero: Self::info(&self.hero_hq)?,
             banner: Self::info(&self.profile_banner)?,
             near: Self::info(&self.profile_near)?,
         })
+    }
+
+    fn arc_assets(&mut self, ctx: &egui::Context, tide_art: bool, use_hq: bool) -> ArcTextureSet {
+        let hero = if tide_art {
+            self.home_assets(ctx, use_hq).map(|set| set.hero)
+        } else {
+            None
+        };
+        Self::ensure(
+            &mut self.entrance_atlas,
+            ctx,
+            "tide_r2_entrance_atlas",
+            ENTRANCE_ATLAS,
+        );
+        if tide_art {
+            Self::ensure(&mut self.title_mark, ctx, "tide_r2_title_mark", TITLE_MARK);
+            Self::ensure(
+                &mut self.swallow_badge,
+                ctx,
+                "tide_r2_swallow_badge",
+                SWALLOW_BADGE,
+            );
+        }
+        ArcTextureSet {
+            hero,
+            title: Self::info(&self.title_mark),
+            badge: Self::info(&self.swallow_badge),
+            atlas: Self::info(&self.entrance_atlas),
+        }
     }
 
     fn release_home(&mut self) {
@@ -178,6 +217,8 @@ impl TideR2Assets {
 pub struct TideR2State {
     pub view: TideR2View,
     pub assets: TideR2Assets,
+    pub selected_route: usize,
+    pub selected_profile: usize,
 }
 
 impl TideR2State {
@@ -201,6 +242,7 @@ impl TideR2State {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct HomeTextureSet {
     hero: (TextureId, [usize; 2]),
     title: Option<(TextureId, [usize; 2])>,
@@ -210,10 +252,788 @@ struct HomeTextureSet {
 
 #[derive(Clone, Copy)]
 struct ProfileTextureSet {
+    hero: (TextureId, [usize; 2]),
     banner: (TextureId, [usize; 2]),
     near: (TextureId, [usize; 2]),
 }
 
+#[derive(Clone, Copy)]
+struct ArcTextureSet {
+    hero: Option<(TextureId, [usize; 2])>,
+    title: Option<(TextureId, [usize; 2])>,
+    badge: Option<(TextureId, [usize; 2])>,
+    atlas: Option<(TextureId, [usize; 2])>,
+}
+
+const ARC_NODES: [(&str, &str); 6] = [
+    ("灵境", "02 STAGE"),
+    ("记忆", "03 MEMORY"),
+    ("团队", "04 TEAM"),
+    ("灵犀", "05 EVENTS"),
+    ("插件", "06 PLUGINS"),
+    ("设置", "07 SYSTEM"),
+];
+
+/// Full-window Tide Arc landing shared by every built-in palette.
+pub fn render_arc_home(
+    ui: &mut Ui,
+    assets: &mut TideR2Assets,
+    theme: ThemeId,
+    backdrop: Option<(TextureId, [usize; 2])>,
+    core: &CoreStatus,
+    selected_route: &mut usize,
+    use_hq_art: bool,
+    p3r_selected_idx: &mut usize,
+    p3r_style_filter: &mut crate::ui_assets::P3rWallpaperStyle,
+) -> Option<EntryDestination> {
+    let tp = active_palette();
+    let rect = ui.max_rect();
+    let tide_art = theme == ThemeId::TideLetterR2;
+    let textures = assets.arc_assets(ui.ctx(), tide_art, use_hq_art);
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, tp.surface_0);
+
+    if tide_art {
+        if let Some((id, size)) = textures.hero {
+            painter.image(id, rect, cover_uv(rect, size), Color32::WHITE);
+        }
+    } else if let Some((id, size)) = backdrop {
+        painter.image(id, rect, cover_uv(rect, size), Color32::WHITE);
+    } else {
+        painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
+        for ring in 0..7 {
+            let radius = rect.width().min(rect.height()) * (0.22 + ring as f32 * 0.075);
+            painter.circle_stroke(
+                pos2(rect.center().x * 0.76, rect.center().y * 0.52),
+                radius,
+                Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(tp.accent_primary, 28_u8.saturating_sub(ring * 2)),
+                ),
+            );
+        }
+    }
+
+    let contrast = if tp.is_light {
+        tp.text_primary
+    } else {
+        Color32::WHITE
+    };
+    let soft_contrast = if tp.is_light {
+        tp.text_secondary
+    } else {
+        palette::with_alpha(Color32::WHITE, 220)
+    };
+    let accent = tp.accent_primary;
+
+    let card_fill = if tp.is_light {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 236)
+    } else {
+        palette::with_alpha(tp.surface_2, 232)
+    };
+    let card_stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180));
+
+    // The status capsule has a solid theme accent and stays legible over the artwork.
+    let brand = Rect::from_min_size(
+        pos2(rect.left() + 34.0, rect.top() + 28.0),
+        vec2(140.0, 42.0),
+    );
+    painter.rect_filled(brand, CornerRadius::ZERO, accent);
+    painter.text(
+        brand.center(),
+        Align2::CENTER_CENTER,
+        "AGENT SOUL",
+        FontId::proportional(15.0),
+        Color32::WHITE,
+    );
+    let status_w = (core.label.chars().count() as f32 * 8.0 + 32.0).clamp(112.0, 198.0);
+    let status = Rect::from_min_size(pos2(brand.right(), brand.top()), vec2(status_w, 42.0));
+    painter.rect_filled(status, CornerRadius::ZERO, card_fill);
+    painter.rect_stroke(status, CornerRadius::ZERO, card_stroke, StrokeKind::Inside);
+    painter.text(
+        status.center(),
+        Align2::CENTER_CENTER,
+        &core.label,
+        FontId::proportional(13.0),
+        tp.text_primary,
+    );
+    if tide_art {
+        if let Some((id, size)) = textures.badge {
+            let badge = Rect::from_min_size(
+                pos2(status.right() + 10.0, status.top() - 2.0),
+                vec2(46.0, 46.0),
+            );
+            painter.image(id, badge, cover_uv(badge, size), Color32::WHITE);
+        }
+    }
+
+    // Compact shell switch in the upper right (core status already shown at top-left).
+    let shell_button = Rect::from_min_size(
+        pos2(rect.right() - 124.0, rect.top() + 24.0),
+        vec2(96.0, 38.0),
+    );
+    let shell_response = ui.interact(
+        shell_button,
+        ui.id().with("tide_arc_shell_switch"),
+        Sense::click(),
+    );
+    painter.rect_filled(shell_button, CornerRadius::same(2), accent);
+    painter.text(
+        shell_button.center(),
+        Align2::CENTER_CENTER,
+        "经典工作台",
+        FontId::proportional(12.5),
+        Color32::WHITE,
+    );
+    if shell_response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if shell_response.clicked() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("tide_arc_return_classic"), true));
+    }
+
+    if tide_art {
+        if let Some((id, size)) = textures.title {
+            // Keep the engraved title transparent so the original painting remains visible through it.
+            let title_rect = Rect::from_min_size(
+                pos2(rect.left() + 42.0, rect.bottom() - rect.height() * 0.31),
+                vec2(
+                    (rect.width() * 0.23).clamp(300.0, 410.0),
+                    rect.height() * 0.27,
+                ),
+            );
+            for glow in (1..=4).rev() {
+                painter.circle_filled(
+                    title_rect.center(),
+                    title_rect.width() * (0.36 + glow as f32 * 0.06),
+                    Color32::from_rgba_unmultiplied(87, 157, 210, (8 / glow) as u8),
+                );
+            }
+            painter.image(
+                id,
+                fit_image_rect(title_rect, size),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    } else {
+        let title_pos = pos2(rect.left() + 52.0, rect.bottom() - 160.0);
+        let name = theme.short_label_zh();
+        painter.text(
+            title_pos,
+            Align2::LEFT_BOTTOM,
+            name,
+            FontId::proportional(34.0),
+            contrast,
+        );
+        painter.text(
+            pos2(title_pos.x + 1.0, title_pos.y + 34.0),
+            Align2::LEFT_TOP,
+            theme.display_name(),
+            FontId::proportional(13.0),
+            soft_contrast,
+        );
+        painter.line_segment(
+            [
+                pos2(title_pos.x, title_pos.y + 60.0),
+                pos2(title_pos.x + 260.0, title_pos.y + 60.0),
+            ],
+            Stroke::new(1.0_f32, accent),
+        );
+    }
+
+    // P3R left floating cast color ring is already rendered by main.rs; avoid duplicating a second bar here.
+    let _ = (p3r_selected_idx, p3r_style_filter);
+
+    // Sweeping lower-right editorial arc matching original Tide R2 (07 SYSTEM top-right -> 02 STAGE bottom-center),
+    // keeping the central subject/portrait completely unobstructed across all 12 themes.
+    let arc_center = pos2(
+        rect.left() + rect.width() * 0.44,
+        rect.top() + rect.height() * 0.24,
+    );
+    let rx = (rect.width() * 0.485).max(320.0);
+    let ry = (rect.height() * 0.635).max(260.0);
+    let arc_start_deg = 78.0_f32;
+    let arc_end_deg = -14.0_f32;
+    let arc_points: Vec<_> = (0..=64)
+        .map(|step| {
+            let t = step as f32 / 64.0;
+            let angle = (arc_start_deg + (arc_end_deg - arc_start_deg) * t).to_radians();
+            pos2(
+                arc_center.x + rx * angle.cos(),
+                arc_center.y + ry * angle.sin(),
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        arc_points,
+        Stroke::new(
+            1.4_f32,
+            palette::with_alpha(accent, if tp.is_light { 190 } else { 220 }),
+        ),
+    ));
+
+    let mut clicked = None;
+    let chat_rect = Rect::from_min_size(
+        pos2(rect.left() + rect.width() * 0.29, rect.bottom() - 166.0),
+        vec2(272.0, 66.0),
+    );
+    let chat_response = ui.interact(
+        chat_rect,
+        ui.id().with("tide_arc_chat_entry"),
+        Sense::click(),
+    );
+    let wing = [
+        pos2(chat_rect.left() + 17.0, chat_rect.top()),
+        pos2(chat_rect.right() - 17.0, chat_rect.top()),
+        pos2(chat_rect.right(), chat_rect.center().y),
+        pos2(chat_rect.right() - 17.0, chat_rect.bottom()),
+        pos2(chat_rect.left() + 17.0, chat_rect.bottom()),
+        pos2(chat_rect.left(), chat_rect.center().y),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        wing.to_vec(),
+        card_fill,
+        Stroke::new(1.2_f32, accent),
+    ));
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(chat_rect.left() + 8.0, chat_rect.top() + 4.0),
+            pos2(chat_rect.left() + 24.0, chat_rect.bottom() - 4.0),
+        ),
+        CornerRadius::ZERO,
+        accent,
+    );
+    painter.text(
+        pos2(chat_rect.left() + 44.0, chat_rect.center().y),
+        Align2::LEFT_CENTER,
+        "对话",
+        FontId::proportional(23.0),
+        tp.text_primary,
+    );
+    painter.text(
+        pos2(chat_rect.right() - 50.0, chat_rect.center().y),
+        Align2::CENTER_CENTER,
+        "01 CHAT",
+        FontId::proportional(13.0),
+        tp.text_secondary,
+    );
+    if chat_response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if chat_response.clicked() {
+        clicked = Some(EntryDestination::Dialogue);
+    }
+
+    let node_angles_deg: [f32; 6] = [73.0, 56.0, 39.0, 21.5, 4.0, -11.0];
+    for (index, (name, label)) in ARC_NODES.iter().enumerate() {
+        let angle = node_angles_deg[index].to_radians();
+        let center = pos2(
+            arc_center.x + rx * angle.cos(),
+            arc_center.y + ry * angle.sin(),
+        );
+        let radius = if *selected_route == index + 1 {
+            38.0
+        } else {
+            31.0
+        };
+        let node_rect = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
+        let response = ui.interact(
+            node_rect,
+            ui.id().with(("tide_arc_node", index)),
+            Sense::click(),
+        );
+        let selected = *selected_route == index + 1;
+        painter.circle_filled(
+            center,
+            radius + 4.0,
+            Color32::from_rgba_unmultiplied(247, 251, 250, if tp.is_light { 230 } else { 188 }),
+        );
+        if let Some((atlas_id, _)) = textures.atlas {
+            let icon_rect = Rect::from_center_size(center, vec2(radius * 1.45, radius * 1.45));
+            painter.image(atlas_id, icon_rect, atlas_cell_uv(index), Color32::WHITE);
+        }
+        painter.circle_stroke(
+            center,
+            radius + 4.0,
+            Stroke::new(
+                if selected { 2.4_f32 } else { 1.2_f32 },
+                if selected {
+                    accent
+                } else {
+                    palette::with_alpha(accent, 180)
+                },
+            ),
+        );
+        let text_pos = pos2(center.x, center.y + radius + 11.0);
+        painter.text(
+            text_pos,
+            Align2::CENTER_TOP,
+            *name,
+            FontId::proportional(if selected { 19.0 } else { 16.0 }),
+            contrast,
+        );
+        painter.text(
+            pos2(text_pos.x, text_pos.y + 23.0),
+            Align2::CENTER_TOP,
+            *label,
+            FontId::proportional(12.0),
+            soft_contrast,
+        );
+        if selected {
+            painter.text(
+                pos2(center.x - radius - 13.0, center.y),
+                Align2::CENTER_CENTER,
+                "◆",
+                FontId::proportional(12.0),
+                accent,
+            );
+            painter.text(
+                pos2(center.x + radius + 13.0, center.y),
+                Align2::CENTER_CENTER,
+                "◆",
+                FontId::proportional(12.0),
+                accent,
+            );
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            *selected_route = index + 1;
+            clicked = Some(arc_destination(index));
+        }
+    }
+
+    let mut direct_route = None;
+    let mut step = 0_i32;
+    let mut enter = false;
+    if !ui.ctx().wants_keyboard_input() {
+        ui.ctx().input_mut(|input| {
+            for index in 0..7 {
+                let key = match index {
+                    0 => Key::Num1,
+                    1 => Key::Num2,
+                    2 => Key::Num3,
+                    3 => Key::Num4,
+                    4 => Key::Num5,
+                    5 => Key::Num6,
+                    _ => Key::Num7,
+                };
+                if input.consume_key(Modifiers::NONE, key) {
+                    direct_route = Some(index);
+                }
+            }
+            if input.consume_key(Modifiers::NONE, Key::ArrowDown)
+                || input.consume_key(Modifiers::NONE, Key::ArrowRight)
+            {
+                step = 1;
+            } else if input.consume_key(Modifiers::NONE, Key::ArrowUp)
+                || input.consume_key(Modifiers::NONE, Key::ArrowLeft)
+            {
+                step = -1;
+            }
+            enter = input.consume_key(Modifiers::NONE, Key::Enter);
+        });
+    }
+    if let Some(index) = direct_route {
+        clicked = Some(route_destination(index));
+        *selected_route = index;
+    } else if step != 0 {
+        *selected_route = ((*selected_route as i32 + step + 7) % 7) as usize;
+    } else if enter {
+        clicked = Some(route_destination(*selected_route));
+    }
+
+    painter.text(
+        pos2(rect.right() - 28.0, rect.bottom() - 28.0),
+        Align2::RIGHT_BOTTOM,
+        "1–7 直达     方向键 选择     Enter 进入",
+        FontId::proportional(12.0),
+        contrast,
+    );
+    ui.advance_cursor_after_rect(rect);
+    clicked
+}
+
+pub fn take_return_classic(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| {
+        data.remove_temp::<bool>(egui::Id::new("tide_arc_return_classic"))
+            .unwrap_or(false)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArcChromeAction {
+    Home,
+    SelectTab(usize),
+    SetClassic,
+    RestoreOriginal,
+    OpenThemeCenter,
+    ToggleSessionHistory,
+    OpenCommandPalette,
+}
+
+/// Minimal floating navigation shared by Tide Arc workspace pages.
+pub fn render_arc_workspace_chrome(
+    ctx: &egui::Context,
+    page_names: &[&str],
+    active_page: usize,
+    core: &CoreStatus,
+    show_session_history: bool,
+) -> Option<ArcChromeAction> {
+    let tp = active_palette();
+    let mut action = None;
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("tide_arc_workspace_topbar"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(12.0, 8.0))
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(palette::with_alpha(
+                    tp.surface_1,
+                    if tp.is_light { 240 } else { 218 },
+                ))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 190)))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_min_width((screen.width() - 40.0).max(500.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("‹ 首页").clicked() {
+                            action = Some(ArcChromeAction::Home);
+                        }
+                        let active_name = page_names.get(active_page).copied().unwrap_or("工作区");
+                        ui.menu_button(format!("{active_name}  ▼"), |ui| {
+                            for (index, name) in page_names.iter().enumerate() {
+                                if ui.selectable_label(index == active_page, *name).clicked() {
+                                    action = Some(ArcChromeAction::SelectTab(index));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.menu_button("更多", |ui| {
+                                if ui.button("切回经典工作台壳").clicked() {
+                                    action = Some(ArcChromeAction::SetClassic);
+                                    ui.close_menu();
+                                }
+                                if ui.button("切回原界面").clicked() {
+                                    action = Some(ArcChromeAction::RestoreOriginal);
+                                    ui.close_menu();
+                                }
+                                if ui.button("主题中心").clicked() {
+                                    action = Some(ArcChromeAction::OpenThemeCenter);
+                                    ui.close_menu();
+                                }
+                                if ui.button("指令板  Ctrl+K").clicked() {
+                                    action = Some(ArcChromeAction::OpenCommandPalette);
+                                    ui.close_menu();
+                                }
+                            });
+                            if show_session_history && ui.button("会话记录").clicked() {
+                                action = Some(ArcChromeAction::ToggleSessionHistory);
+                            }
+                            ui.label(
+                                egui::RichText::new(&core.label)
+                                    .size(12.0)
+                                    .color(tp.text_secondary),
+                            );
+                            ui.label(bold_text("AGENT SOUL", 12.0, tp.accent_primary));
+                        });
+                    });
+                });
+        });
+
+    action
+}
+
+pub fn render_arc_sidebar(
+    ui: &mut Ui,
+    title: &str,
+    items: &[&str],
+    selected: usize,
+) -> Option<usize> {
+    let tp = active_palette();
+    let mut chosen = None;
+    ui.add_space(56.0);
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 244 } else { 224 },
+        ))
+        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(14, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(216.0);
+            ui.set_max_width(216.0);
+            ui.label(bold_text(title, 13.0, tp.accent_primary));
+            ui.add_space(8.0);
+            ui.label(bold_text("档案航点", 18.0, tp.text_primary));
+            ui.add_space(10.0);
+            for (index, label) in items.iter().enumerate() {
+                let selected_label = if index == selected {
+                    format!("◆  {:02}   {label}", index + 1)
+                } else {
+                    format!("◇  {:02}   {label}", index + 1)
+                };
+                if ui
+                    .selectable_label(index == selected, selected_label)
+                    .clicked()
+                {
+                    chosen = Some(index);
+                }
+            }
+            ui.add_space(26.0);
+            ui.painter().line_segment(
+                [
+                    ui.cursor().left_top(),
+                    ui.cursor().left_top() + vec2(184.0, 0.0),
+                ],
+                Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 180)),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("TIDE ARC  /  COASTAL ARCHIVE")
+                    .size(11.0)
+                    .color(tp.text_secondary),
+            );
+        });
+    chosen
+}
+
+pub fn render_arc_echo_topology(ui: &mut Ui, selected: EchoSubTab) -> Option<EchoSubTab> {
+    let tp = active_palette();
+    let width = ui.available_width().max(540.0);
+    let height = (ui.available_height() * 0.72).clamp(440.0, 620.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        palette::with_alpha(tp.surface_0, 248),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 175)),
+        StrokeKind::Inside,
+    );
+    for tick in 1..12 {
+        let x = rect.left() + rect.width() * tick as f32 / 12.0;
+        painter.line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            Stroke::new(0.6_f32, palette::with_alpha(tp.hairline, 48)),
+        );
+    }
+    for tick in 1..7 {
+        let y = rect.top() + rect.height() * tick as f32 / 7.0;
+        painter.line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(0.6_f32, palette::with_alpha(tp.hairline, 48)),
+        );
+    }
+
+    let accent = tp.accent_primary;
+    let axis_x = rect.left() + rect.width() * 0.49;
+    let axis_y = rect.top() + rect.height() * 0.52;
+    painter.line_segment(
+        [
+            pos2(rect.left() + 18.0, axis_y),
+            pos2(rect.right() - 18.0, axis_y),
+        ],
+        Stroke::new(1.2_f32, palette::with_alpha(accent, 180)),
+    );
+    painter.line_segment(
+        [
+            pos2(axis_x, rect.top() + 32.0),
+            pos2(axis_x, rect.bottom() - 28.0),
+        ],
+        Stroke::new(1.0_f32, palette::with_alpha(accent, 168)),
+    );
+    for tick in 0..25 {
+        let y = rect.top() + 50.0 + tick as f32 * (rect.height() - 100.0) / 24.0;
+        let len = if tick % 4 == 0 { 14.0 } else { 7.0 };
+        painter.line_segment(
+            [pos2(axis_x - len * 0.5, y), pos2(axis_x + len * 0.5, y)],
+            Stroke::new(0.8_f32, palette::with_alpha(accent, 175)),
+        );
+    }
+
+    for layer in 0..31 {
+        let spread = 0.68 + layer as f32 * 0.018;
+        let mut points = Vec::with_capacity(64);
+        for step in 0..64 {
+            let t = step as f32 / 63.0;
+            let dx = (t - 0.46) / 0.17;
+            let envelope = (-dx * dx * 0.55).exp();
+            let side = ((t - 0.78) / 0.12).powi(2);
+            let secondary = (-side * 0.7).exp() * 0.32;
+            let wave = (t * 10.5 + layer as f32 * 0.12).sin() * (envelope + secondary);
+            points.push(pos2(
+                rect.left() + t * rect.width(),
+                axis_y + wave * rect.height() * 0.28 * spread,
+            ));
+        }
+        let tint = if layer < 17 {
+            palette::with_alpha(tp.accent_primary, 44 + layer as u8 * 3)
+        } else {
+            palette::with_alpha(tp.accent_secondary, 38 + (30 - layer) as u8 * 2)
+        };
+        painter.add(egui::Shape::line(points, Stroke::new(0.9_f32, tint)));
+    }
+
+    painter.text(
+        pos2(rect.left() + 38.0, rect.top() + 30.0),
+        Align2::LEFT_CENTER,
+        "检索档案",
+        FontId::proportional(20.0),
+        tp.text_primary,
+    );
+    painter.text(
+        pos2(rect.left() + 178.0, rect.top() + 30.0),
+        Align2::LEFT_CENTER,
+        "同步当前页",
+        FontId::proportional(13.0),
+        tp.text_secondary,
+    );
+    painter.text(
+        pos2(rect.left() + 42.0, rect.bottom() - 28.0),
+        Align2::LEFT_CENTER,
+        "ECHO   /   INDEX",
+        FontId::proportional(13.0),
+        accent,
+    );
+
+    let nodes = [
+        (EchoSubTab::Diary, "日记", "DIARY", 0.14, 0.27),
+        (EchoSubTab::StarMap, "星图", "MEMORY MAP", 0.14, 0.72),
+        (EchoSubTab::Ledger, "主动记忆", "LEDGER", 0.34, 0.72),
+        (EchoSubTab::Hmm, "推理", "INFERENCE", 0.57, 0.72),
+        (EchoSubTab::Doctor, "体检", "HEALTH", 0.69, 0.88),
+        (EchoSubTab::Observatory, "观测", "MONITOR", 0.84, 0.27),
+        (EchoSubTab::IndexSync, "索引", "INDEX", 0.88, 0.72),
+    ];
+    let node_width = (width * 0.19).clamp(146.0, 205.0);
+    let mut chosen = None;
+    for (index, (tab, title, subtitle, x_frac, y_frac)) in nodes.iter().enumerate() {
+        let center = pos2(
+            (rect.left() + rect.width() * x_frac).clamp(
+                rect.left() + node_width * 0.5 + 7.0,
+                rect.right() - node_width * 0.5 - 7.0,
+            ),
+            rect.top() + rect.height() * y_frac,
+        );
+        let node_rect = Rect::from_center_size(center, vec2(node_width, 54.0));
+        let response = ui.interact(
+            node_rect,
+            ui.id().with(("tide_arc_echo_node", index)),
+            Sense::click(),
+        );
+        let is_selected = *tab == selected;
+        let box_points = vec![
+            node_rect.left_top(),
+            pos2(node_rect.right() - 14.0, node_rect.top()),
+            node_rect.right_top(),
+            pos2(node_rect.right() - 14.0, node_rect.bottom()),
+            node_rect.left_bottom(),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            box_points,
+            if is_selected {
+                if tp.is_light {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 247)
+                } else {
+                    palette::with_alpha(tp.surface_3, 240)
+                }
+            } else {
+                palette::with_alpha(tp.surface_1, 230)
+            },
+            Stroke::new(
+                if is_selected { 1.5_f32 } else { 0.8_f32 },
+                if is_selected {
+                    accent
+                } else {
+                    palette::with_alpha(tp.hairline, 185)
+                },
+            ),
+        ));
+        let hex = pos2(node_rect.left() + 16.0, center.y);
+        painter.circle_stroke(hex, 17.0, Stroke::new(1.0_f32, accent));
+        painter.add(egui::Shape::convex_polygon(
+            (0..6)
+                .map(|corner| {
+                    let angle = (60.0 * corner as f32 - 30.0).to_radians();
+                    pos2(hex.x + angle.cos() * 11.0, hex.y + angle.sin() * 11.0)
+                })
+                .collect(),
+            accent,
+            Stroke::NONE,
+        ));
+        painter.text(
+            pos2(node_rect.left() + 40.0, node_rect.center().y - 7.0),
+            Align2::LEFT_CENTER,
+            *subtitle,
+            FontId::proportional(11.0),
+            tp.text_secondary,
+        );
+        painter.text(
+            pos2(node_rect.left() + 40.0, node_rect.center().y + 14.0),
+            Align2::LEFT_CENTER,
+            *title,
+            FontId::proportional(16.0),
+            tp.text_primary,
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            chosen = Some(*tab);
+        }
+    }
+    ui.add_space(12.0);
+    chosen
+}
+
+fn route_destination(index: usize) -> EntryDestination {
+    match index {
+        0 => EntryDestination::Dialogue,
+        1 => EntryDestination::Stage,
+        2 => EntryDestination::Memory,
+        3 => EntryDestination::Team,
+        4 => EntryDestination::Lingxi,
+        5 => EntryDestination::Plugins,
+        _ => EntryDestination::Settings,
+    }
+}
+
+fn arc_destination(index: usize) -> EntryDestination {
+    route_destination(index + 1)
+}
+
+fn cover_uv(bounds: Rect, image_size: [usize; 2]) -> Rect {
+    let image_w = image_size[0].max(1) as f32;
+    let image_h = image_size[1].max(1) as f32;
+    let image_aspect = image_w / image_h;
+    let bounds_aspect = bounds.width().max(1.0) / bounds.height().max(1.0);
+    if image_aspect > bounds_aspect {
+        let visible = bounds_aspect / image_aspect;
+        Rect::from_min_max(
+            pos2((1.0 - visible) * 0.5, 0.0),
+            pos2((1.0 + visible) * 0.5, 1.0),
+        )
+    } else {
+        let visible = image_aspect / bounds_aspect;
+        Rect::from_min_max(
+            pos2(0.0, (1.0 - visible) * 0.5),
+            pos2(1.0, (1.0 + visible) * 0.5),
+        )
+    }
+}
+
+#[allow(dead_code)]
 const ENTRIES: [(EntryDestination, &str, &str); 6] = [
     (EntryDestination::Dialogue, "来信对话", "DIALOGUE"),
     (EntryDestination::Memory, "记忆档案", "MEMORY"),
@@ -223,6 +1043,7 @@ const ENTRIES: [(EntryDestination, &str, &str); 6] = [
     (EntryDestination::Settings, "邮局设置", "SETTINGS"),
 ];
 
+#[allow(dead_code)]
 pub fn render_navigation(ui: &mut Ui, view: TideR2View, core: &CoreStatus) -> Option<TideR2View> {
     let mut next = None;
     let bar = Frame::NONE
@@ -259,6 +1080,7 @@ pub fn render_navigation(ui: &mut Ui, view: TideR2View, core: &CoreStatus) -> Op
     next
 }
 
+#[allow(dead_code)]
 fn nav_link(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let width = if label == "角色档案" { 82.0 } else { 78.0 };
     let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
@@ -287,6 +1109,7 @@ fn nav_link(ui: &mut Ui, label: &str, selected: bool) -> bool {
     response.clicked()
 }
 
+#[allow(dead_code)]
 pub fn render_home(
     ui: &mut Ui,
     assets: &mut TideR2Assets,
@@ -323,6 +1146,7 @@ pub fn render_home(
     clicked
 }
 
+#[allow(dead_code)]
 fn paint_main_artwork(ui: &Ui, rect: Rect, texture: (TextureId, [usize; 2])) {
     ui.painter().rect_filled(rect, CornerRadius::same(2), PAPER);
     let image_rect = fit_image_rect(rect.shrink(3.0), texture.1);
@@ -347,6 +1171,7 @@ fn paint_main_artwork(ui: &Ui, rect: Rect, texture: (TextureId, [usize; 2])) {
     );
 }
 
+#[allow(dead_code)]
 fn render_home_sidebar(
     ui: &mut Ui,
     rect: Rect,
@@ -507,66 +1332,209 @@ fn render_home_sidebar(
     clicked
 }
 
-pub fn render_character_archive(ui: &mut Ui, assets: &mut TideR2Assets) {
+pub fn render_character_archive(
+    ui: &mut Ui,
+    assets: &mut TideR2Assets,
+    selected_profile: &mut usize,
+) -> Option<usize> {
     let Some(textures) = assets.profile_assets(ui.ctx()) else {
         render_artwork_fallback(ui);
-        return;
+        return None;
     };
-    let content = ui.available_rect_before_wrap().shrink2(vec2(18.0, 14.0));
-    let gap = 16.0;
-    let column_w = ((content.width() - gap) * 0.5).max(1.0);
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(content)
-            .layout(Layout::top_down(Align::Min)),
-        |content_ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("tide_r2_character_archive")
-                .auto_shrink([false, false])
-                .show(content_ui, |ui| {
-            ui.set_min_width(content.width());
-            ui.label(
-                egui::RichText::new("角色档案")
-                    .size(28.0)
-                    .color(INK),
-            );
-            ui.label(bold_text(
-                "CHARACTER ARCHIVE   /   TWO VOYAGERS, ONE COAST",
-                12.0,
-                SECONDARY,
-            ));
-            ui.add_space(12.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                render_character_card(
-                    ui,
-                    column_w,
-                    textures.banner,
-                    "潮汐邮差 · 半鲸",
-                    "THE TIDAL COURIER",
-                    "深蓝发梢、鳍耳与鲸尾是她的航标。她把封蜡来信带过雾港，也把远岸的消息带回海边。",
-                );
-                render_character_card(
-                    ui,
-                    column_w,
-                    textures.near,
-                    "雾港领航员 · 白龙",
-                    "THE WHITE DRAGON",
-                    "银发、双角、紫瞳与耳侧结饰勾勒出白龙的身份。她循着灯塔、星盘与潮线，为来信标出归岸的方向。",
-                );
-            });
-            ui.add_space(14.0);
-            ui.label(
-                egui::RichText::new("在玻璃穹顶与海岸灯火之间，邮局守候每一次启程，也为每一封信留下返航的坐标。")
-                    .size(14.0)
-                    .color(SECONDARY),
-            );
-                });
-        },
+    let tp = active_palette();
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::ZERO, BG);
+    for x in (40..rect.width() as usize).step_by(106) {
+        painter.line_segment(
+            [
+                pos2(x as f32, rect.top() + 62.0),
+                pos2(x as f32, rect.bottom() - 24.0),
+            ],
+            Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(78, 111, 136, 28)),
+        );
+    }
+    let tabs = ["来信立绘", "实时角色", "系统体征"];
+    let mut next_stage_tab = None;
+    for (index, tab) in tabs.iter().enumerate() {
+        let tab_rect = Rect::from_min_size(
+            pos2(rect.left() + 22.0 + index as f32 * 122.0, rect.top() + 62.0),
+            vec2(112.0, 36.0),
+        );
+        let response = ui.interact(
+            tab_rect,
+            ui.id().with(("tide_portrait_tab", index)),
+            Sense::click(),
+        );
+        painter.rect_filled(
+            tab_rect,
+            CornerRadius::same(2),
+            if index == 0 {
+                tp.accent_primary
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 170)
+            },
+        );
+        painter.text(
+            tab_rect.center(),
+            Align2::CENTER_CENTER,
+            *tab,
+            FontId::proportional(14.0),
+            if index == 0 { Color32::WHITE } else { INK },
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if response.clicked() && index > 0 {
+            next_stage_tab = Some(index);
+        }
+    }
+
+    let left = Rect::from_min_max(
+        pos2(rect.left() + 48.0, rect.top() + 152.0),
+        pos2(rect.left() + rect.width() * 0.29, rect.bottom() - 80.0),
     );
-    ui.advance_cursor_after_rect(content);
+    painter.text(
+        pos2(left.left() + 22.0, left.top() + 12.0),
+        Align2::LEFT_CENTER,
+        "02  /  PORTRAITS",
+        FontId::proportional(14.0),
+        tp.accent_primary,
+    );
+    painter.text(
+        pos2(left.left() + 20.0, left.top() + 63.0),
+        Align2::LEFT_CENTER,
+        "角色档案",
+        FontId::proportional(35.0),
+        tp.text_primary,
+    );
+    painter.line_segment(
+        [
+            pos2(left.left() + 10.0, left.top() + 94.0),
+            pos2(left.right() - 6.0, left.top() + 94.0),
+        ],
+        Stroke::new(1.0_f32, tp.hairline),
+    );
+    painter.line_segment(
+        [
+            pos2(left.left() + 55.0, left.top() + 146.0),
+            pos2(left.left() + 55.0, left.bottom() - 116.0),
+        ],
+        Stroke::new(1.0_f32, tp.accent_primary),
+    );
+    let choices = [
+        ("DUET", "双人合照"),
+        ("01 / COURIER", "鲸娘"),
+        ("02 / PILOT", "白龙"),
+    ];
+    for (index, (tag, label)) in choices.iter().enumerate() {
+        let row = Rect::from_min_size(
+            pos2(
+                left.left() + 18.0,
+                left.top() + 136.0 + index as f32 * 124.0,
+            ),
+            vec2(left.width() - 28.0, 70.0),
+        );
+        let response = ui.interact(
+            row,
+            ui.id().with(("tide_profile_choice", index)),
+            Sense::click(),
+        );
+        let is_selected = *selected_profile == index;
+        let fill = if is_selected {
+            palette::with_alpha(tp.accent_primary, 38)
+        } else if tp.is_light {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 208)
+        } else {
+            palette::with_alpha(tp.surface_2, 214)
+        };
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                row.left_top(),
+                pos2(row.right() - 18.0, row.top()),
+                row.right_bottom(),
+                pos2(row.left() + 4.0, row.bottom()),
+            ],
+            fill,
+            Stroke::new(
+                if is_selected { 1.4_f32 } else { 0.8_f32 },
+                if is_selected {
+                    tp.accent_primary
+                } else {
+                    tp.hairline
+                },
+            ),
+        ));
+        painter.circle_filled(pos2(row.left() + 5.0, row.center().y), 18.0, tp.surface_0);
+        painter.circle_stroke(
+            pos2(row.left() + 5.0, row.center().y),
+            18.0,
+            Stroke::new(1.0_f32, tp.accent_primary),
+        );
+        painter.text(
+            pos2(row.left() + 34.0, row.top() + 19.0),
+            Align2::LEFT_CENTER,
+            *tag,
+            FontId::proportional(12.0),
+            tp.text_secondary,
+        );
+        painter.text(
+            pos2(row.left() + 34.0, row.top() + 47.0),
+            Align2::LEFT_CENTER,
+            *label,
+            FontId::proportional(19.0),
+            tp.text_primary,
+        );
+        if response.clicked() {
+            *selected_profile = index;
+        }
+    }
+    painter.text(
+        pos2(left.left() + 20.0, left.bottom() - 18.0),
+        Align2::LEFT_CENTER,
+        "潮汐来信",
+        FontId::proportional(21.0),
+        tp.text_primary,
+    );
+
+    let image = match *selected_profile {
+        1 => textures.near,
+        2 => textures.banner,
+        _ => textures.hero,
+    };
+    let image_rect = Rect::from_min_max(
+        pos2(rect.left() + rect.width() * 0.31, rect.top() + 148.0),
+        pos2(rect.right() - 44.0, rect.bottom() - 70.0),
+    );
+    let frame = image_rect.translate(vec2(18.0, 22.0));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            frame.left_top(),
+            pos2(frame.right() - 22.0, frame.top()),
+            frame.right_top(),
+            frame.right_bottom(),
+            pos2(frame.left() + 26.0, frame.bottom()),
+            frame.left_bottom(),
+        ],
+        tp.accent_primary,
+        Stroke::NONE,
+    ));
+    painter.rect_filled(image_rect, CornerRadius::ZERO, tp.surface_1);
+    painter.image(
+        image.0,
+        fit_image_rect(image_rect.shrink(2.0), image.1),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.line_segment(
+        [image_rect.left_top(), image_rect.right_top()],
+        Stroke::new(1.0_f32, tp.accent_primary),
+    );
+    ui.advance_cursor_after_rect(rect);
+    next_stage_tab
 }
 
+#[allow(dead_code)]
 fn render_character_card(
     ui: &mut Ui,
     width: f32,

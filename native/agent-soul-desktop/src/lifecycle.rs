@@ -1,5 +1,5 @@
 use crate::config::{load_embedded_app_icon, resolve_code_dir, LaunchConfig};
-use crate::theme::ThemeId;
+use crate::theme::{DesktopShellMode, ThemeId, ThemeOverrides};
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
@@ -451,6 +451,80 @@ pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), St
             serde_json::Value::String(theme.as_str().to_string()),
         );
         obj.remove("customThemeSnapshot");
+    })
+}
+
+/// Read the selected desktop shell from `desktop-prefs.json`. Older preference files default to Classic.
+pub fn load_desktop_shell_mode_pref(data_dir: &Path) -> DesktopShellMode {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return DesktopShellMode::Classic;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return DesktopShellMode::Classic;
+    };
+    value
+        .get("shellMode")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|mode| {
+            serde_json::from_value::<DesktopShellMode>(serde_json::Value::String(mode.to_string()))
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Persist the shell selection while retaining unrelated desktop preferences.
+pub fn save_desktop_shell_mode_pref(data_dir: &Path, mode: DesktopShellMode) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "shellMode".to_string(),
+            serde_json::Value::String(
+                match mode {
+                    DesktopShellMode::Classic => "classic",
+                    DesktopShellMode::TideArc => "tide-arc",
+                }
+                .to_string(),
+            ),
+        );
+    })
+}
+
+pub fn load_tide_arc_restore_pref(data_dir: &Path) -> Option<(ThemeId, DesktopShellMode)> {
+    let raw = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
+    let prefs = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let restore = prefs.get("tideArcRestore")?;
+    let theme_raw = restore.get("theme")?.as_str()?;
+    let theme = ThemeId::ALL
+        .iter()
+        .copied()
+        .find(|candidate| candidate.as_str().eq_ignore_ascii_case(theme_raw))?;
+    let shell_raw = restore.get("shellMode")?.as_str()?;
+    let shell = serde_json::from_value::<DesktopShellMode>(serde_json::Value::String(
+        shell_raw.to_string(),
+    ))
+    .ok()?;
+    Some((theme, shell))
+}
+
+pub fn save_tide_arc_restore_pref(
+    data_dir: &Path,
+    restore: Option<(ThemeId, DesktopShellMode)>,
+) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        if let Some((theme, shell)) = restore {
+            obj.insert(
+                "tideArcRestore".to_string(),
+                serde_json::json!({
+                    "theme": theme.as_str(),
+                    "shellMode": match shell {
+                        DesktopShellMode::Classic => "classic",
+                        DesktopShellMode::TideArc => "tide-arc",
+                    },
+                }),
+            );
+        } else {
+            obj.remove("tideArcRestore");
+        }
     })
 }
 
@@ -916,7 +990,7 @@ pub fn save_setup_wizard_completed(data_dir: &Path, completed: bool) -> Result<(
 }
 
 /// 纯白极简低功耗模式持久化偏好（存储于 `desktop-prefs.json` 的 `"lowPowerLiteMode"` / `"lowPowerLitePrefs"`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LowPowerLitePrefs {
     /// 是否开启纯白极简低功耗模式。
@@ -928,10 +1002,66 @@ pub struct LowPowerLitePrefs {
     /// Wave 9 P1-18：切入低功耗模式前的完整 `ThemeKey` 字符串（支持社区 `Custom(id)` 主题无损恢复）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_theme_key: Option<String>,
+    /// 完整恢复主题覆写快照，确保从预览进入低功耗时不混入活动预览值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_overrides: Option<ThemeOverrides>,
+    /// 切入低功耗前已保存的桌面壳模式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_shell_mode: Option<DesktopShellMode>,
     /// 切入低功耗模式前的动效模式（退出极简模式时无损恢复）。
     pub restore_motion_mode: Option<crate::theme::MotionMode>,
     /// 切入低功耗模式前的背景呈现模式（退出极简模式时无损恢复）。
     pub restore_backdrop_mode: Option<crate::theme::BackdropMode>,
+}
+
+/// 等待同步到 Core 的最新本地主题意图，409 后会以最新 revision 重发。
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCoreThemeIntent {
+    pub request_id: u64,
+    pub active_theme_id: String,
+    pub overrides: crate::models::ThemeOverridesRemoteDto,
+}
+
+pub fn load_core_theme_revision(data_dir: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
+    let prefs = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    prefs
+        .get("coreThemeRevision")
+        .and_then(serde_json::Value::as_u64)
+}
+
+pub fn save_core_theme_revision(data_dir: &Path, revision: Option<u64>) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        if let Some(value) = revision {
+            obj.insert("coreThemeRevision".to_string(), serde_json::json!(value));
+        } else {
+            obj.remove("coreThemeRevision");
+        }
+    })
+}
+
+pub fn load_pending_core_theme_intent(data_dir: &Path) -> Option<PendingCoreThemeIntent> {
+    let raw = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
+    let prefs = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    serde_json::from_value(prefs.get("pendingCoreThemeIntent")?.clone()).ok()
+}
+
+pub fn save_pending_core_theme_intent(
+    data_dir: &Path,
+    intent: Option<&PendingCoreThemeIntent>,
+) -> Result<(), String> {
+    let serialized = intent
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| format!("序列化待同步主题意图失败: {e}"))?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        if let Some(value) = serialized {
+            obj.insert("pendingCoreThemeIntent".to_string(), value);
+        } else {
+            obj.remove("pendingCoreThemeIntent");
+        }
+    })
 }
 
 /// 判断指定数据目录是否已存在用户保存过的 `desktop-prefs.json` 偏好（如 `"theme"`、`"lowPowerLiteMode"` 等）。
@@ -2188,6 +2318,29 @@ mod tests {
     };
 
     #[test]
+    fn low_power_restore_snapshot_fields_are_optional_for_legacy_preferences() {
+        let legacy: LowPowerLitePrefs = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "userExplicit": true,
+            "restoreTheme": "P3rReload"
+        }))
+        .expect("legacy low power preferences remain readable");
+        assert!(legacy.restore_overrides.is_none());
+        assert!(legacy.restore_shell_mode.is_none());
+
+        let intent = PendingCoreThemeIntent {
+            request_id: 9,
+            active_theme_id: "p3r-reload".to_string(),
+            overrides: crate::models::ThemeOverridesRemoteDto::default(),
+        };
+        let encoded = serde_json::to_value(&intent).expect("serialize pending local intent");
+        let decoded: PendingCoreThemeIntent =
+            serde_json::from_value(encoded).expect("deserialize pending local intent");
+        assert_eq!(decoded.request_id, 9);
+        assert_eq!(decoded.active_theme_id, "p3r-reload");
+    }
+
+    #[test]
     fn job_object_can_clear_kill_on_close_flag() {
         let job = WindowsJobObject::create_kill_on_close().expect("create job object");
         let before = job.query_limit_flags().expect("query initial flags");
@@ -2597,6 +2750,8 @@ mod tests {
             user_explicit: true,
             restore_theme: Some(ThemeId::P3rReload),
             restore_theme_key: None,
+            restore_overrides: None,
+            restore_shell_mode: None,
             restore_motion_mode: Some(MotionMode::Full),
             restore_backdrop_mode: Some(BackdropMode::Image),
         };
@@ -2615,6 +2770,8 @@ mod tests {
             user_explicit: true,
             restore_theme: Some(ThemeId::P3rReload),
             restore_theme_key: None,
+            restore_overrides: None,
+            restore_shell_mode: None,
             restore_motion_mode: Some(MotionMode::Full),
             restore_backdrop_mode: Some(BackdropMode::Image),
         };

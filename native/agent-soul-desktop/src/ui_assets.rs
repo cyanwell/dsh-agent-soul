@@ -955,6 +955,19 @@ impl<V> LruBudgetCache<V> {
         Some(removed.value)
     }
 
+    pub fn remove_keys_with_prefix(&mut self, prefix: &str) -> Vec<String> {
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in &keys {
+            self.remove(key);
+        }
+        keys
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -1662,6 +1675,34 @@ impl TextureLruCache {
         }
     }
 
+    /// 仅使 P3R 全尺寸壁纸纹理、失败标记和相关异步状态失效。
+    pub fn clear_p3r_wallpaper_full_cache(&mut self) {
+        const PREFIX: &str = "p3r_wp_full_";
+        self.inner.remove_keys_with_prefix(PREFIX);
+        self.failed_keys.retain(|key, _| !key.starts_with(PREFIX));
+        self.edge_colors.retain(|key, _| !key.starts_with(PREFIX));
+        self.inflight_full_gen
+            .retain(|key, _| !key.starts_with(PREFIX));
+        self.inflight_thumbs.retain(|key| !key.starts_with(PREFIX));
+        if self
+            .latest_full_request_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with(PREFIX))
+        {
+            self.latest_full_request_key = None;
+        }
+        if self
+            .last_ready_p3r_full_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with(PREFIX))
+        {
+            self.last_ready_p3r_full_key = None;
+        }
+        if let Some(dec) = &self.async_decoder {
+            dec.latest_full_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// 全异步后台解码加载 P3R 高清壁纸并返回完整可视化元数据（含自动采样的边缘纯色 `edge_bg_color` 与实际竖图标记）：
     /// - 命中缓存 → O(1) 立即返回；
     /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 3200px，负空间竖图同步执行 3.2%/2.0% 平滑羽化与边缘中位采样）；
@@ -2310,6 +2351,17 @@ impl V22AssetLocator {
                 }
             }
         }
+        if theme == ThemeId::TideLetterR2 {
+            for v22_dir in &self.search_dirs {
+                let Some(asset_root) = v22_dir.parent() else {
+                    continue;
+                };
+                let tide_hero = asset_root.join("tide-r2").join("tide_08_1672x941.webp");
+                if tide_hero.is_file() {
+                    return Some((tide_hero, false));
+                }
+            }
+        }
         let public_name = if theme.is_light() {
             "hero-welcome-whale-celadon-v22.webp"
         } else {
@@ -2898,6 +2950,41 @@ mod tests {
     use egui::vec2;
 
     #[test]
+    fn p2_01_clears_only_p3r_full_wallpaper_cache_and_failures() {
+        let ctx = Context::default();
+        let mut cache = TextureLruCache::new();
+        for key in ["p3r_wp_full_gpt_allout", "theme_backdrop_unrelated"] {
+            let handle = ctx.load_texture(
+                key,
+                ColorImage::new([2, 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            );
+            cache.insert(key.to_string(), handle);
+        }
+        cache
+            .failed_keys
+            .insert("p3r_wp_full_broken".to_string(), 1);
+        cache
+            .failed_keys
+            .insert("theme_backdrop_failed".to_string(), 1);
+        cache
+            .edge_colors
+            .insert("p3r_wp_full_gpt_allout".to_string(), Color32::BLACK);
+        cache.last_ready_p3r_full_key = Some("p3r_wp_full_gpt_allout".to_string());
+        cache.latest_full_request_key = Some("p3r_wp_full_broken".to_string());
+
+        cache.clear_p3r_wallpaper_full_cache();
+
+        assert!(!cache.inner.contains("p3r_wp_full_gpt_allout"));
+        assert!(cache.inner.contains("theme_backdrop_unrelated"));
+        assert!(!cache.failed_keys.contains_key("p3r_wp_full_broken"));
+        assert!(cache.failed_keys.contains_key("theme_backdrop_failed"));
+        assert!(!cache.edge_colors.contains_key("p3r_wp_full_gpt_allout"));
+        assert!(cache.last_ready_p3r_full_key.is_none());
+        assert!(cache.latest_full_request_key.is_none());
+    }
+
+    #[test]
     fn rounded_image_mesh_vertex_count_and_uv_bounds() {
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(160.0, 100.0));
         let uv = Rect::from_min_max(pos2(0.1, 0.2), pos2(0.9, 0.8));
@@ -3339,8 +3426,14 @@ mod tests {
 
         let catalog = P3rWallpaperCatalog::discover_in_dirs(&[root.clone()]);
         assert_eq!(catalog.len(), 18);
-        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::Portrait).len(), 9);
-        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::AllOut).len(), 9);
+        assert_eq!(
+            catalog.entries_for_style(P3rWallpaperStyle::Portrait).len(),
+            9
+        );
+        assert_eq!(
+            catalog.entries_for_style(P3rWallpaperStyle::AllOut).len(),
+            9
+        );
         for cast in casts {
             let spec_id = if cast == "gpt" { "chatgpt" } else { cast };
             assert!(catalog.find_by_slug(&format!("{spec_id}_s1")).is_some());

@@ -596,7 +596,10 @@ pub enum ApiExtEvent {
 
     // ── 11. v2.4 主题中心可选在线同步 (/api/themes & /api/themes/active) ──
     ThemesCatalog(Result<ThemesCatalogResponse, String>),
-    ThemeSynced(Result<ThemeActiveSyncResponse, String>),
+    ThemeSynced {
+        request_id: Option<u64>,
+        result: Result<ThemeActiveSyncResponse, String>,
+    },
     ThemePackaged(Result<ThemePackageResponse, String>),
     ThemeImported(Result<ThemeImportResponse, String>),
     ThemePrPrepared(Result<ThemePreparePrResponse, String>),
@@ -5561,6 +5564,21 @@ impl ApiHub {
         overrides: ThemeOverridesRemoteDto,
         expected_revision: Option<u64>,
     ) {
+        self.set_active_theme_remote_with_request_id(
+            active_theme_id,
+            overrides,
+            expected_revision,
+            None,
+        );
+    }
+
+    pub fn set_active_theme_remote_with_request_id(
+        &self,
+        active_theme_id: String,
+        overrides: ThemeOverridesRemoteDto,
+        expected_revision: Option<u64>,
+        request_id: Option<u64>,
+    ) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -5611,11 +5629,19 @@ impl ApiHub {
                 }
                 Err(err) => Err(err),
             };
-            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeSynced {
+                    request_id,
+                    result: res,
+                },
+            );
         });
     }
 
     /// 将当前激活主题与 5 轴稀疏覆写异步同步至 Core `POST /api/themes/active`（离线时静默失败，本地 `desktop-prefs.json` 仍为权威）。
+    #[allow(dead_code)]
     pub fn set_active_theme_remote(
         &self,
         theme_id: crate::theme::ThemeId,
