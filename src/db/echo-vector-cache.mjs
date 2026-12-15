@@ -34,8 +34,10 @@ import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapsh
 const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
 
 const ENV_TTL = 'AGENT_SOUL_ECHO_VECTOR_CACHE_TTL_MS';
+const ENV_IDLE_TTL = 'AGENT_SOUL_VECTOR_CACHE_IDLE_MS';
 const ENV_MAX_ENTRIES = 'AGENT_SOUL_ECHO_VECTOR_CACHE_MAX_ENTRIES';
 const DEFAULT_MAX_CACHED_MATRICES = 2;
+const DEFAULT_VECTOR_CACHE_IDLE_MS = 10 * 60 * 1000;
 
 /**
  * Create a deterministic fixed-capacity Top-K selector for scored ECHO rows.
@@ -139,6 +141,14 @@ function ttlMs() {
   return Number.isFinite(n) && n >= 0 ? n : 30000;
 }
 
+function idleTtlMs() {
+  const raw = process.env[ENV_IDLE_TTL];
+  if (raw === undefined || raw === '') return DEFAULT_VECTOR_CACHE_IDLE_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_VECTOR_CACHE_IDLE_MS;
+  return n <= 0 ? 0 : Math.max(1, Math.floor(n));
+}
+
 function cacheDisabled() {
   const raw = String(process.env.AGENT_SOUL_ECHO_VECTOR_CACHE || '').toLowerCase();
   return raw === 'off' || raw === '0' || raw === 'false';
@@ -153,18 +163,111 @@ function cacheDisabled() {
  */
 const pathStores = new Map();
 let memStores = new WeakMap();
+const memStoreRefs = new Set();
 const dbKeyMemo = new WeakMap();
 const windowConnectionIds = new WeakMap();
 const windowObserverVersions = new WeakMap();
 const hashRegistered = new WeakSet();
 let lruAccessSeq = 0;
+let idleEvictTimer = null;
+
+function clearIdleEvictTimer() {
+  if (idleEvictTimer) {
+    clearTimeout(idleEvictTimer);
+    idleEvictTimer = null;
+  }
+}
+
+export function evictIdleVectorEntries(now = Date.now()) {
+  clearIdleEvictTimer();
+  const ttl = idleTtlMs();
+  if (ttl <= 0) return 0;
+
+  let evicted = 0;
+  let earliestNext = Infinity;
+
+  const sweepStore = (s) => {
+    for (const [ek, val] of Array.from(s.entries.entries())) {
+      const last = (val && Number.isFinite(val.lastUsedAt)) ? val.lastUsedAt : ((val && Number.isFinite(val.checkedAt)) ? val.checkedAt : 0);
+      const elapsed = now - last;
+      if (elapsed >= ttl) {
+        s.entries.delete(ek);
+        evicted += 1;
+      } else {
+        earliestNext = Math.min(earliestNext, Math.max(1, ttl - elapsed));
+      }
+    }
+  };
+
+  for (const [pk, s] of Array.from(pathStores.entries())) {
+    sweepStore(s);
+    if (s.entries.size === 0) pathStores.delete(pk);
+  }
+
+  for (const ref of Array.from(memStoreRefs)) {
+    const s = ref.deref();
+    if (!s) {
+      memStoreRefs.delete(ref);
+      continue;
+    }
+    sweepStore(s);
+    if (s.entries.size === 0) memStoreRefs.delete(ref);
+  }
+
+  if (Number.isFinite(earliestNext)) {
+    idleEvictTimer = setTimeout(() => evictIdleVectorEntries(), earliestNext);
+    if (idleEvictTimer && typeof idleEvictTimer.unref === 'function') idleEvictTimer.unref();
+  }
+  return evicted;
+}
+
+function scheduleVectorIdleEviction() {
+  clearIdleEvictTimer();
+  const ttl = idleTtlMs();
+  if (ttl <= 0) return;
+  const now = Date.now();
+  let earliestNext = Infinity;
+
+  for (const s of pathStores.values()) {
+    for (const val of s.entries.values()) {
+      const last = (val && Number.isFinite(val.lastUsedAt)) ? val.lastUsedAt : now;
+      earliestNext = Math.min(earliestNext, Math.max(1, ttl - (now - last)));
+    }
+  }
+  for (const ref of Array.from(memStoreRefs)) {
+    const s = ref.deref();
+    if (!s) {
+      memStoreRefs.delete(ref);
+      continue;
+    }
+    for (const val of s.entries.values()) {
+      const last = (val && Number.isFinite(val.lastUsedAt)) ? val.lastUsedAt : now;
+      earliestNext = Math.min(earliestNext, Math.max(1, ttl - (now - last)));
+    }
+  }
+
+  if (Number.isFinite(earliestNext)) {
+    idleEvictTimer = setTimeout(() => evictIdleVectorEntries(), earliestNext);
+    if (idleEvictTimer && typeof idleEvictTimer.unref === 'function') idleEvictTimer.unref();
+  }
+}
 
 function touchStoreEntry(s, key, value) {
   lruAccessSeq += 1;
-  if (value && typeof value === 'object') value._lruSeq = lruAccessSeq;
+  if (value && typeof value === 'object') {
+    value._lruSeq = lruAccessSeq;
+    value.lastUsedAt = Date.now();
+  }
   // Map 保持插入顺序：删后再插把该项移到 LRU 最新端
   s.entries.delete(key);
   s.entries.set(key, value);
+  if (s.pathKey === ':memory:' && !s._weakRef) {
+    s._weakRef = new WeakRef(s);
+    memStoreRefs.add(s._weakRef);
+  } else if (s.pathKey === ':memory:' && s._weakRef && !memStoreRefs.has(s._weakRef)) {
+    memStoreRefs.add(s._weakRef);
+  }
+  scheduleVectorIdleEviction();
 }
 
 function evictPathStoresIfNeeded() {
@@ -465,7 +568,10 @@ export function loadSplitWindowMatrix(db, source, modelKey, dim, n) {
   const hit = cacheable && store.entries.get(key);
   const observer = windowObserverVersions.get(db);
   if (hit && hit.n === n && hit.dim === dim && (sameWindowChangeStamp(hit.changeStamp, stamp)
-      || (observer !== undefined && observer === hit.observer))) return hit;
+      || (observer !== undefined && observer === hit.observer))) {
+    touchStoreEntry(store, key, hit);
+    return hit;
+  }
   const fingerprint = vectorFingerprint(db, 'window', source, modelKey, null, true);
   const stable = () => {
     if (!sameWindowChangeStamp(stamp, readWindowChangeStamp(db))) {
@@ -1332,6 +1438,10 @@ export function vectorCacheStats() {
 
 /** 测试/维护用：彻底清空（含连接表）。 */
 export function clearVectorCacheAll() {
+  clearIdleEvictTimer();
   pathStores.clear();
   memStores = new WeakMap();
+  memStoreRefs.clear();
 }
+
+export const clearVectorCache = clearVectorCacheAll;

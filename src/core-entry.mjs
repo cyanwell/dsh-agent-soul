@@ -50,7 +50,7 @@ const APP_VERSION = (() => {
 }
 import { readonlyEnabled, syncDisabled, classifyHttp, rejection } from './security/write-manifest.mjs';
 import { installParentWatchdog } from './util/parent-watchdog.mjs';
-import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } from './util/core-guard.mjs';
+import { acquireSingleInstance, releaseSingleInstance, installDiagProbes } from './util/core-guard.mjs';
 import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './util/core-identity.mjs';
 import { handleManagerProofRequest } from './web/manager-proof-route.mjs';
 import { installSyncTimer as installSpanTimer, span as spanSync, spanAsync } from './util/sync-timer.mjs';
@@ -2237,28 +2237,20 @@ server.on('error', (err) => {
   }
   console.error('  server error: ' + ((err && err.message) || err));
 });
-// ★ 阻塞探针：同步占用 > 200ms 就记一行到 data/loop-stall.log（含阶段名）。只读模式不落盘探针日志。
+// ★ P0-10 阻塞探针与全局 fs.*Sync 劫持：默认生产关闭（零 50ms 定时器唤醒、零 fs monkey-patch 开销）；
+//   仅在显式设置 AGENT_SOUL_DIAG_PROBES=1 且非只读模式时开启。
 if (!readonlyEnabled()) try {
-  loopProbe = installLoopStallProbe({
-    logFile: path.join(config.dataDir, 'loop-stall.log'),
-    thresholdMs: 200,
+  const diagProbes = installDiagProbes({
+    dataDir: config.dataDir || '.',
+    loopThresholdMs: 200,
     sampleMs: 50,
+    spanThresholdMs: 200,
+    fsThresholdMs: 100,
     phase: 'startup',
+    installSpanTimer,
+    installFsWatch,
   });
-
-  // ★★ 2026-11-17（阶段 1）：同步段打桩 —— 与 loop-stall 探针互补。
-  //   探针只说「卡了多久」，桩说「卡在哪一段」。写的是 data/sync-spans.log。
-  try {
-    installSpanTimer({ logFile: path.join(config.dataDir || '.', 'sync-spans.log'), thresholdMs: 200 });
-  } catch { /* 装不上不影响服务 */ }
-
-  // ★★★ 2026-11-17（阶段 1）：全局同步 fs 打桩。
-  //   为什么：手工在几处可疑代码打桩，一次 95 秒的运行里 loop-stall 记了 9 条（含 3,474ms），
-  //   而桩一条都没触发 —— 证明阻塞不在我猜的那几段。与其继续猜，把**所有同步文件操作**一次罩住。
-  //   写 data/fs-slow.log。★ 它只记超过 100ms 的单次调用；正常调用是微秒级，不会刷屏。
-  try {
-    installFsWatch({ logFile: path.join(config.dataDir || '.', 'fs-slow.log'), thresholdMs: 100 });
-  } catch { /* 装不上不影响服务 */ }
+  loopProbe = diagProbes.loopProbe;
 } catch (e) {
   console.error('  阻塞探针起不来（不影响服务）：' + ((e && e.message) || e));
 }

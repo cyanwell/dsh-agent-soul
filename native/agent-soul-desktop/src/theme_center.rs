@@ -1958,7 +1958,7 @@ fn themed_sdf_section(
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
 }
 
-/// 渲染原生旗舰四分页主题中心主面板。
+/// 渲染原生旗舰四分页主题中心主面板顶部的 JOUSKA 三大 UI 预设展示卡与快捷操作条。
 fn render_shell_architecture_card(
     ui: &mut Ui,
     state: &ThemeCenterState,
@@ -1967,67 +1967,96 @@ fn render_shell_architecture_card(
     let tp = active_palette();
     let current_mode = active_desktop_shell_mode();
     let mut action = None;
+
+    let preset_cards = [
+        crate::tide_r2::UiPresetShowcaseCard {
+            code: "01",
+            en_label: "ORIGINAL / CORE",
+            zh_title: "经典工作台",
+            subtitle: "传统多标签与全功能底栏，熟悉稳定、低学习成本",
+            active: state.draft_ui_preset == "classic",
+        },
+        crate::tide_r2::UiPresetShowcaseCard {
+            code: "02",
+            en_label: "TIDAL LETTERS / ARC",
+            zh_title: "潮汐来信 · 蓝图重构",
+            subtitle: "无框自定义顶栏、248px 蓝图侧栏与一镜到底全十二曜适配",
+            active: state.draft_ui_preset == "tide-arc",
+        },
+        crate::tide_r2::UiPresetShowcaseCard {
+            code: "03",
+            en_label: "ASTRAL / ISLAND",
+            zh_title: "星穹灵动岛",
+            subtitle: "悬浮液璃光刃顶栏 + 全景角色舞台，适配 P3R 与高刷屏",
+            active: state.draft_ui_preset == "astral-island",
+        },
+    ];
+    if let Some(clicked_idx) = crate::tide_r2::render_ui_preset_showcase_cards(ui, &preset_cards) {
+        let preset_id = match clicked_idx {
+            0 => "classic",
+            1 => "tide-arc",
+            _ => "astral-island",
+        };
+        action = Some(ThemeCenterAction::SetUiPreset(preset_id.to_string()));
+    }
+
+    ui.add_space(6.0);
     Frame::NONE
-        .fill(palette::with_alpha(tp.surface_1, 238))
+        .fill(palette::with_alpha(tp.surface_1, 224))
         .stroke(Stroke::new(1.0_f32, tp.hairline))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(14, 10))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(bold_text("整套界面壳模式", 15.0, tp.text_primary));
-                    ui.label(
-                        RichText::new("Tide Arc · 全十二曜通用")
-                            .size(12.0)
-                            .color(tp.text_secondary),
-                    );
-                });
-                ui.add_space(12.0);
-                for (id, label) in [
-                    ("classic", "经典工作台"),
-                    ("tide-arc", "Tide Arc"),
-                    ("astral-island", "Astral Island"),
-                ] {
-                    if ui.selectable_label(state.draft_ui_preset == id, label).clicked() {
-                        action = Some(ThemeCenterAction::SetUiPreset(id.to_string()));
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if current_theme == ThemeId::TideLetterR2 {
-                        "切回原界面"
-                    } else {
-                        "一键启用潮汐来信"
-                    };
-                    if ui.button(label).clicked() {
-                        action = Some(if current_theme == ThemeId::TideLetterR2 {
-                            ThemeCenterAction::RestoreOriginalInterface
-                        } else {
-                            ThemeCenterAction::EnableTideLetter
-                        });
-                    }
-                });
-            });
-            if action_pill_button(
-                ui,
-                Some(IconKind::InkLedger),
-                "导出当前 UI 预设",
-                tp.accent_secondary,
-                false,
-                0.0,
-            )
-            .on_hover_text("复制 JSON 并生成包含当前配色与布局参数的 .soultheme 包")
-            .clicked()
-            {
-                let manifest = build_ui_preset_theme_manifest(
-                    state.draft_theme_key.as_str(),
-                    current_theme.display_name(),
-                    &state.draft_ui_preset,
-                    current_mode,
-                    &state.draft_ui_preset_layout,
-                    &tp,
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("UI 预设与外壳快切（快捷键 F8 随时在重构界面与经典工作台间往返）")
+                        .size(12.0)
+                        .color(tp.text_secondary),
                 );
-                action = Some(ThemeCenterAction::ExportUiPreset(manifest));
-            }
+                ui.add_space(10.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::InkLedger),
+                    "导出当前 UI 预设",
+                    tp.accent_secondary,
+                    false,
+                    0.0,
+                )
+                .on_hover_text("复制 JSON 并生成包含当前配色与布局参数的 .soultheme 包")
+                .clicked()
+                {
+                    let manifest = build_ui_preset_theme_manifest(
+                        state.draft_theme_key.as_str(),
+                        current_theme.display_name(),
+                        &state.draft_ui_preset,
+                        current_mode,
+                        &state.draft_ui_preset_layout,
+                        &tp,
+                    );
+                    action = Some(ThemeCenterAction::ExportUiPreset(manifest));
+                }
+                let quick_label = if current_theme == ThemeId::TideLetterR2 {
+                    "切回原界面"
+                } else {
+                    "一键启用潮汐来信"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    quick_label,
+                    tp.accent_primary,
+                    true,
+                    0.0,
+                )
+                .clicked()
+                {
+                    action = Some(if current_theme == ThemeId::TideLetterR2 {
+                        ThemeCenterAction::RestoreOriginalInterface
+                    } else {
+                        ThemeCenterAction::EnableTideLetter
+                    });
+                }
+            });
         });
     ui.add_space(6.0);
     action

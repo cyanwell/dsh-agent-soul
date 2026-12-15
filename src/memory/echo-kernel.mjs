@@ -104,7 +104,20 @@ function withRecallReadSnapshot(db, read) {
 const MAX_RECENT_TRACES = 60;
 const MAX_PENDING_TRACES = 128;
 const RECALL_READER_IDLE_MS = 30_000;
+const DEFAULT_MODEL_IDLE_MS = 12 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+function resolveModelIdleMs(override) {
+  if (override !== undefined && override !== null && override !== '') {
+    const n = Number(override);
+    if (Number.isFinite(n)) return n <= 0 ? 0 : Math.max(1, Math.floor(n));
+  }
+  const raw = process.env.AGENT_SOUL_MODEL_IDLE_MS;
+  if (raw === undefined || raw === '') return DEFAULT_MODEL_IDLE_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_MODEL_IDLE_MS;
+  return n <= 0 ? 0 : Math.max(1, Math.floor(n));
+}
 const DEFAULT_WEEKLY_INTERVAL_DAYS = 7;
 const MIN_WEEKLY_INTERVAL_DAYS = 1;
 const MAX_WEEKLY_INTERVAL_DAYS = 90;
@@ -601,6 +614,85 @@ export function createEchoMemoryKernel(options = {}) {
   let lastDbPath = null;
   let cachedOnnxReranker = null;
   let cachedOnnxTier = null;
+  let cachedOnnxLastUsedAt = 0;
+  let modelIdleTimer = null;
+
+  function disposeModelSafely(instance) {
+    if (!instance) return;
+    try {
+      if (typeof instance.dispose === 'function') {
+        Promise.resolve(instance.dispose()).catch(() => {});
+      } else if (typeof instance.release === 'function') {
+        Promise.resolve(instance.release()).catch(() => {});
+      }
+    } catch { /* ignore */ }
+  }
+
+  function clearModelIdleTimer() {
+    if (modelIdleTimer) {
+      clearTimeout(modelIdleTimer);
+      modelIdleTimer = null;
+    }
+  }
+
+  function sweepIdleModels() {
+    modelIdleTimer = null;
+    const ttl = resolveModelIdleMs(options.modelIdleMs);
+    if (ttl <= 0) return;
+    const now = Date.now();
+    let earliestNext = Infinity;
+
+    for (const [tier, entry] of Array.from(cachedEmbedderByTier.entries())) {
+      const elapsed = now - (entry.lastUsedAt || 0);
+      if (elapsed >= ttl) {
+        entry.evicted = true;
+        cachedEmbedderByTier.delete(tier);
+        if (entry.instance) {
+          const inst = entry.instance;
+          entry.instance = null;
+          disposeModelSafely(inst);
+        }
+      } else {
+        earliestNext = Math.min(earliestNext, Math.max(1, ttl - elapsed));
+      }
+    }
+
+    if (cachedOnnxReranker) {
+      const elapsed = now - cachedOnnxLastUsedAt;
+      if (elapsed >= ttl) {
+        const prev = cachedOnnxReranker;
+        cachedOnnxReranker = null;
+        cachedOnnxTier = null;
+        cachedOnnxLastUsedAt = 0;
+        disposeModelSafely(prev);
+      } else {
+        earliestNext = Math.min(earliestNext, Math.max(1, ttl - elapsed));
+      }
+    }
+
+    if (Number.isFinite(earliestNext)) {
+      modelIdleTimer = setTimeout(sweepIdleModels, earliestNext);
+      if (modelIdleTimer && typeof modelIdleTimer.unref === 'function') modelIdleTimer.unref();
+    }
+  }
+
+  function scheduleModelIdleSweep() {
+    clearModelIdleTimer();
+    const ttl = resolveModelIdleMs(options.modelIdleMs);
+    if (ttl <= 0) return;
+    const now = Date.now();
+    let earliestNext = Infinity;
+    for (const entry of cachedEmbedderByTier.values()) {
+      earliestNext = Math.min(earliestNext, Math.max(1, ttl - (now - (entry.lastUsedAt || now))));
+    }
+    if (cachedOnnxReranker) {
+      earliestNext = Math.min(earliestNext, Math.max(1, ttl - (now - (cachedOnnxLastUsedAt || now))));
+    }
+    if (Number.isFinite(earliestNext)) {
+      modelIdleTimer = setTimeout(sweepIdleModels, earliestNext);
+      if (modelIdleTimer && typeof modelIdleTimer.unref === 'function') modelIdleTimer.unref();
+    }
+  }
 
   // 4. 实时可观测统计与追踪缓冲
   const recentTraces = [];
@@ -939,13 +1031,24 @@ export function createEchoMemoryKernel(options = {}) {
         cachedOnnxReranker = createOnnxReranker({
           dataDir: rerankDataDir || mgr.dataDir,
           preferredTier: installedTier,
+          idleMs: options.modelIdleMs,
         });
         cachedOnnxTier = installedTier;
       }
+      cachedOnnxLastUsedAt = Date.now();
+      scheduleModelIdleSweep();
       const onnx = cachedOnnxReranker;
       if (!onnx || typeof onnx.rerank !== 'function') return null;
       return async (q, cands) => {
+        if (cachedOnnxReranker === onnx) {
+          cachedOnnxLastUsedAt = Date.now();
+          scheduleModelIdleSweep();
+        }
         const rr = await onnx.rerank(q, cands);
+        if (cachedOnnxReranker === onnx) {
+          cachedOnnxLastUsedAt = Date.now();
+          scheduleModelIdleSweep();
+        }
         if (!rr || !rr.reranked || !Array.isArray(rr.items)) return [];
         return rr.items.map((it) => ({
           index: Number.isInteger(it.index)
@@ -973,17 +1076,35 @@ export function createEchoMemoryKernel(options = {}) {
     try {
       const { tier: effectiveTier, hasVecs } = selection ?? selectEmbedderTier(db, vectorDb);
       if (!hasVecs) return { embedder: null, tier: effectiveTier };
-      let promise = cachedEmbedderByTier.get(effectiveTier);
-      if (!promise) {
-        promise = Promise.resolve().then(() => embedderFactory(effectiveTier));
-        cachedEmbedderByTier.set(effectiveTier, promise);
-        promise.catch(() => {
-          if (cachedEmbedderByTier.get(effectiveTier) === promise) {
+      let entry = cachedEmbedderByTier.get(effectiveTier);
+      if (!entry) {
+        const created = { promise: null, instance: null, lastUsedAt: Date.now(), evicted: false };
+        created.promise = Promise.resolve().then(() => embedderFactory(effectiveTier)).then((inst) => {
+          if (created.evicted || cachedEmbedderByTier.get(effectiveTier) !== created) {
+            disposeModelSafely(inst);
+            return inst;
+          }
+          created.instance = inst || null;
+          created.lastUsedAt = Date.now();
+          scheduleModelIdleSweep();
+          return inst;
+        });
+        cachedEmbedderByTier.set(effectiveTier, created);
+        created.promise.catch(() => {
+          if (cachedEmbedderByTier.get(effectiveTier) === created) {
             cachedEmbedderByTier.delete(effectiveTier);
           }
         });
+        entry = created;
+      } else {
+        entry.lastUsedAt = Date.now();
+        scheduleModelIdleSweep();
       }
-      const loaded = await promise;
+      const loaded = await entry.promise;
+      if (cachedEmbedderByTier.get(effectiveTier) === entry) {
+        entry.lastUsedAt = Date.now();
+        scheduleModelIdleSweep();
+      }
       return { embedder: loaded || null, tier: effectiveTier };
     } catch {
       return { embedder: null, tier: null };
@@ -1970,15 +2091,26 @@ export function createEchoMemoryKernel(options = {}) {
   }
 
   function close() {
+    clearModelIdleTimer();
     stopWeeklyScheduler();
     for (const { engine } of reflexEngines.values()) {
       try { engine.dispose(); } catch {}
     }
     reflexEngines.clear();
-    if (cachedOnnxReranker && typeof cachedOnnxReranker.dispose === 'function') {
-      cachedOnnxReranker.dispose().catch(() => {});
+    if (cachedOnnxReranker) {
+      const prev = cachedOnnxReranker;
       cachedOnnxReranker = null;
       cachedOnnxTier = null;
+      cachedOnnxLastUsedAt = 0;
+      disposeModelSafely(prev);
+    }
+    for (const entry of cachedEmbedderByTier.values()) {
+      entry.evicted = true;
+      if (entry.instance) {
+        const inst = entry.instance;
+        entry.instance = null;
+        disposeModelSafely(inst);
+      }
     }
     cachedEmbedderByTier.clear();
     closeCachedReadonlyStore();

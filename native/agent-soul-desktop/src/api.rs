@@ -1125,7 +1125,8 @@ impl ApiHub {
         self.rt.spawn(async move {
             loop {
                 let sleeping = repaint.sleeping.load(Ordering::Acquire);
-                tokio::time::sleep(Duration::from_secs(if sleeping { 15 } else { 6 })).await;
+                // P0-6 轮询瘦身：主题目录几乎静态，常态从 6s 降为 60s（托盘睡眠 120s），减少 90% 无效轮询
+                tokio::time::sleep(Duration::from_secs(if sleeping { 120 } else { 60 })).await;
                 if repaint.sleeping.load(Ordering::Acquire) {
                     continue;
                 }
@@ -5752,6 +5753,7 @@ impl ApiHub {
     // ── 11. v2.4 主题中心可选在线同步 (/api/themes & POST /api/themes/active) ──
 
     /// 拉取远端主题目录与当前激活状态（`GET /api/themes`，离线失败静默透传 Err）。
+    /// 使用 `themes_fingerprint` 指纹去重，避免重复拉取相同目录时无条件 `notify_repaint` 轰炸主线程。
     #[allow(dead_code)]
     pub fn fetch_themes(&self) {
         let cfg = Arc::clone(&self.cfg);
@@ -5766,7 +5768,14 @@ impl ApiHub {
                 Duration::from_secs(4),
             )
             .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemesCatalog(res));
+            let fp = stable_payload_fingerprint(&res);
+            send_ext_if_changed(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemesCatalog(res),
+                fp,
+                &repaint.themes_fingerprint,
+            );
         });
     }
 

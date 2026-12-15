@@ -33,9 +33,9 @@ use agent_soul_aurabot::companion::{
 use agent_soul_aurabot::config::{redact_secrets, AurabotConfig};
 use agent_soul_aurabot::media::{
     fetch_image_bytes_guarded, path_to_file_url, read_local_image_strict,
-    resolve_inbound_segment_bytes, send_image_buffer, validate_safe_local_image_source,
-    EncodedTurnImage, PaintingStore, IMAGE_FETCH_TIMEOUT_SECS, MAX_SINGLE_IMAGE_BYTES,
-    MAX_TURN_IMAGES, MAX_TURN_TOTAL_IMAGE_BYTES,
+    resolve_allowed_media_roots, resolve_inbound_segment_bytes_with_options, send_image_buffer,
+    validate_safe_local_image_source, EncodedTurnImage, PaintingStore, SsrfMode,
+    IMAGE_FETCH_TIMEOUT_SECS, MAX_SINGLE_IMAGE_BYTES, MAX_TURN_IMAGES, MAX_TURN_TOTAL_IMAGE_BYTES,
 };
 use agent_soul_aurabot::onebot::{now_millis, GroupMemberInfo, OneBotClient, OneBotSegment};
 use agent_soul_aurabot::persona::{render_rules_text, RulesKind};
@@ -1924,28 +1924,124 @@ fn normalize_vision_mode(raw: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct CollectedTurnImages {
+    images: Vec<EncodedTurnImage>,
+    has_animated: bool,
+    attempted_count: usize,
+    failed_count: usize,
+    failure_reasons: Vec<String>,
+}
+
+fn build_runtime_allowed_media_roots(aurabot_dir: &Path, cfg: &AurabotConfig) -> Vec<PathBuf> {
+    let mut roots = resolve_allowed_media_roots(&[]);
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !roots.iter().any(|existing| existing == &p) {
+            roots.push(p);
+        }
+    };
+    push_unique(aurabot_dir.to_path_buf());
+    let snowluma_dir = cfg.snowluma.dir.trim();
+    if !snowluma_dir.is_empty() {
+        push_unique(PathBuf::from(snowluma_dir));
+    }
+    roots
+}
+
+/// 脱敏日志中的图片源标识：剥离 HTTP(S) URL 的查询串（防止泄露 `rkey`/`token`/`sig` 等签名参数）并执行凭据脱敏。
+fn redact_media_key_for_log(key: &str) -> String {
+    let trimmed = key.trim();
+    let base = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://")
+        || trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")
+    {
+        trimmed.split('?').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    redact_secrets(base, &[])
+}
+
+/// 将底层图片拉取错误归类为简明、零敏感信息（绝不泄露 URL/token/cookie/IP/本地路径）的中文原因。
+fn sanitize_image_fetch_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if err.contains("SSRF") || lower.contains("ssrf") {
+        return "安全策略拦截了该图片地址".to_string();
+    }
+    if err.contains("超时") || lower.contains("timeout") || lower.contains("timed out") {
+        return "图片下载超时".to_string();
+    }
+    if err.contains("上限") || err.contains("超限") {
+        return "图片体积超过上限".to_string();
+    }
+    if err.contains("魔数") {
+        return "下载内容不是有效图片格式".to_string();
+    }
+    if err.contains("受控媒体根目录") {
+        return "本地图片缓存路径不在允许目录内".to_string();
+    }
+    if let Some(pos) = err.find("HTTP ") {
+        let code: String = err[pos + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if code.len() == 3 {
+            return format!("图片服务器返回 HTTP {code}");
+        }
+    }
+    if err.contains("DNS") || lower.contains("dns") {
+        return "图片域名解析失败".to_string();
+    }
+    if err.contains("onebot.get_image") {
+        return "QQ 网关未能返回该图片".to_string();
+    }
+    "图片拉取失败".to_string()
+}
+
+fn push_unique_reason(reasons: &mut Vec<String>, reason: String) {
+    if reasons.len() < 3 && !reasons.iter().any(|r| r == &reason) {
+        reasons.push(reason);
+    }
+}
+
+fn format_inbound_image_failure_hint(
+    attempted: usize,
+    failed: usize,
+    reasons: &[String],
+) -> Option<String> {
+    if attempted == 0 || failed == 0 {
+        return None;
+    }
+    let reason_str = if reasons.is_empty() {
+        "图片拉取失败".to_string()
+    } else {
+        reasons.join("；")
+    };
+    Some(format!(
+        "【入站图片拉取提示】本回合对方发来了 {attempted} 张图片，但有 {failed} 张拉取失败（原因：{reason_str}），因此未进入视觉上下文也不可用作图生图参考；请如实告知对方当前未能获取到该图片，不要猜测画面内容。"
+    ))
+}
+
 async fn collect_turn_images_with_client<F>(
-    vision_mode: &str,
+    should_collect: bool,
+    ssrf_mode: SsrfMode,
+    allowed_media_roots: &[PathBuf],
     segments: &[InboundMediaSegment],
     onebot: Option<&OneBotClient>,
     total_timeout_secs: u64,
     mut on_warn: F,
-) -> (Vec<EncodedTurnImage>, bool)
+) -> CollectedTurnImages
 where
     F: FnMut(&str, String),
 {
-    if normalize_vision_mode(vision_mode) == "off" || segments.is_empty() {
-        return (Vec::new(), false);
+    if !should_collect || segments.is_empty() {
+        return CollectedTurnImages::default();
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(total_timeout_secs.max(1));
+    // 先按 url/file 去重并钳制上限，保证 attempted_count / failed_count 准确统计
     let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<EncodedTurnImage> = Vec::new();
-    let mut total_raw_bytes: usize = 0;
-    let mut has_animated = false;
-
+    let mut unique_segs: Vec<(&InboundMediaSegment, String)> = Vec::new();
     for seg in segments {
-        if out.len() >= MAX_TURN_IMAGES {
+        if unique_segs.len() >= MAX_TURN_IMAGES {
             break;
         }
         let dedup_key = seg
@@ -1960,17 +2056,34 @@ where
         let Some(key) = dedup_key else {
             continue;
         };
-        if !seen.insert(key.to_string()) {
-            continue;
+        if seen.insert(key.to_string()) {
+            unique_segs.push((seg, key.to_string()));
         }
+    }
 
+    if unique_segs.is_empty() {
+        return CollectedTurnImages::default();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(total_timeout_secs.max(1));
+    let mut result = CollectedTurnImages {
+        attempted_count: unique_segs.len(),
+        ..Default::default()
+    };
+    let mut total_raw_bytes: usize = 0;
+
+    for (idx, (seg, key)) in unique_segs.iter().enumerate() {
+        let safe_key = redact_media_key_for_log(key);
         let now_inst = tokio::time::Instant::now();
         if now_inst >= deadline {
+            let remaining = unique_segs.len().saturating_sub(idx);
+            result.failed_count = result.failed_count.saturating_add(remaining);
+            push_unique_reason(&mut result.failure_reasons, "图片下载超时".to_string());
             on_warn(
                 "IMAGE_COLLECT_TIMEOUT",
                 format!(
                     "回合图片拉取达到总超时上限 ({total_timeout_secs}s)，已携带 {} 张图继续回复",
-                    out.len()
+                    result.images.len()
                 ),
             );
             break;
@@ -1982,25 +2095,41 @@ where
 
         let fetch_res = tokio::time::timeout_at(
             deadline,
-            resolve_inbound_segment_bytes(seg, onebot, MAX_SINGLE_IMAGE_BYTES, remain_secs),
+            resolve_inbound_segment_bytes_with_options(
+                seg,
+                onebot,
+                allowed_media_roots,
+                MAX_SINGLE_IMAGE_BYTES,
+                remain_secs,
+                ssrf_mode,
+            ),
         )
         .await;
 
         let bytes = match fetch_res {
             Ok(Ok(b)) => b,
             Ok(Err(err)) => {
+                result.failed_count = result.failed_count.saturating_add(1);
+                push_unique_reason(
+                    &mut result.failure_reasons,
+                    sanitize_image_fetch_error(&err),
+                );
+                let safe_err = redact_secrets(&err, &[]);
                 on_warn(
                     "IMAGE_FETCH_FAILED",
-                    format!("入站图片拉取失败，已跳过 ({key}): {err}"),
+                    format!("入站图片拉取失败，已跳过 ({safe_key}): {safe_err}"),
                 );
                 continue;
             }
             Err(_) => {
+                let remaining = unique_segs.len().saturating_sub(idx);
+                result.failed_count = result.failed_count.saturating_add(remaining);
+                push_unique_reason(&mut result.failure_reasons, "图片下载超时".to_string());
                 on_warn(
                     "IMAGE_COLLECT_TIMEOUT",
                     format!(
                         "回合图片拉取达到总超时上限 ({total_timeout_secs}s)，已携带 {} 张图继续回复",
-                        out.len()
+                        result.images.len()
                     ),
                 );
                 break;
@@ -2008,6 +2137,11 @@ where
         };
 
         if total_raw_bytes.saturating_add(bytes.len()) > MAX_TURN_TOTAL_IMAGE_BYTES {
+            result.failed_count = result.failed_count.saturating_add(1);
+            push_unique_reason(
+                &mut result.failure_reasons,
+                "图片累计体积超过上限".to_string(),
+            );
             on_warn(
                 "IMAGE_TOTAL_BYTES_CAP",
                 format!(
@@ -2035,30 +2169,40 @@ where
             Ok(enc) => {
                 total_raw_bytes = total_raw_bytes.saturating_add(bytes.len());
                 if enc.is_animated {
-                    has_animated = true;
+                    result.has_animated = true;
                 }
-                out.push(enc);
+                result.images.push(enc);
             }
             Err(err) => {
+                result.failed_count = result.failed_count.saturating_add(1);
+                push_unique_reason(
+                    &mut result.failure_reasons,
+                    sanitize_image_fetch_error(&err),
+                );
                 on_warn(
                     "IMAGE_ENCODE_FAILED",
-                    format!("入站图片校验编码失败，已跳过 ({key}): {err}"),
+                    format!("入站图片校验编码失败，已跳过 ({safe_key}): {err}"),
                 );
             }
         }
     }
 
-    (out, has_animated)
+    result
 }
 
 async fn collect_turn_images(
     runtime: &AurabotRuntimeState,
     cfg: &AurabotConfig,
+    should_collect: bool,
     segments: &[InboundMediaSegment],
-) -> (Vec<EncodedTurnImage>, bool) {
+) -> CollectedTurnImages {
     let client = runtime.onebot.current();
+    let ssrf_mode = SsrfMode::parse(&cfg.security.ssrf_mode);
+    let allowed_roots = build_runtime_allowed_media_roots(&runtime.aurabot_dir, cfg);
     collect_turn_images_with_client(
-        &cfg.model.vision,
+        should_collect,
+        ssrf_mode,
+        &allowed_roots,
         segments,
         Some(&client),
         TURN_IMAGES_TOTAL_TIMEOUT_SECS,
@@ -2182,19 +2326,55 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         .unwrap_or_else(|| turn.chat.title.clone());
 
     let system_prompt = build_system_prompt(runtime, &cfg, turn);
-    let dynamic_context = build_dynamic_context(runtime, &cfg, turn);
+    let mut dynamic_context = build_dynamic_context(runtime, &cfg, turn);
     let history = build_history_json(runtime, &turn.chat.chat_id);
     let model_override = resolve_model_override(&cfg, &turn.chat);
     let vision_mode = normalize_vision_mode(&cfg.model.vision);
-    let (encoded_images, has_animated) =
-        collect_turn_images(runtime, &cfg, &turn.media_segments).await;
-    let user_message = format_user_message_with_animation_hint(&turn.prompt_text, has_animated);
-
+    let vision_enabled = vision_mode != "off";
     let img2img_ready = is_image_gen_ready(&cfg) && cfg.image_gen.img2img;
+    let should_collect_images = vision_enabled || img2img_ready;
+
+    let collected = collect_turn_images(
+        runtime,
+        &cfg,
+        should_collect_images,
+        &turn.media_segments,
+    )
+    .await;
+    if let Some(fail_hint) = format_inbound_image_failure_hint(
+        collected.attempted_count,
+        collected.failed_count,
+        &collected.failure_reasons,
+    ) {
+        if dynamic_context.trim().is_empty() {
+            dynamic_context = fail_hint;
+        } else {
+            dynamic_context = format!("{dynamic_context}\n\n{fail_hint}");
+        }
+    }
+
+    // 视觉模型传图与图生图参考拉取解耦：visionMode == "off" 时不向多模态 `images` 传图，
+    // 但只要 img2img 开启仍可落盘并传递给 `turnRefImages`。
+    let vision_images: &[EncodedTurnImage] = if vision_enabled {
+        &collected.images
+    } else {
+        &[]
+    };
+    let user_message = format_user_message_with_animation_hint(
+        &turn.prompt_text,
+        vision_enabled && collected.has_animated,
+    );
+
     let has_character_ref =
         img2img_ready && !load_character_ref_images(&cfg, &runtime.aurabot_dir).is_empty();
-    let turn_ref_images = if img2img_ready && !encoded_images.is_empty() {
-        persist_turn_ref_images(&runtime.aurabot_dir, &encoded_images, now_millis())
+    let turn_ref_images = if img2img_ready {
+        let now_ms = now_millis();
+        let fresh_refs = if !collected.images.is_empty() {
+            persist_turn_ref_images(&runtime.aurabot_dir, &collected.images, now_ms)
+        } else {
+            Vec::new()
+        };
+        runtime.merge_and_remember_turn_refs(&turn.chat.chat_id, fresh_refs, now_ms)
     } else {
         Vec::new()
     };
@@ -2209,7 +2389,7 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         &user_message,
         history,
         model_override,
-        &encoded_images,
+        vision_images,
         vision_mode,
         has_character_ref,
         &turn_ref_images,
@@ -2984,13 +3164,25 @@ pub async fn execute_internal_draw_tool(
                 final_prompt = format!("{lock_prefix}\n\nScene prompt: {prompt}");
             }
         }
-        for tok in req.turn_ref_tokens.iter().take(3) {
+        let requested_turn_refs: Vec<&str> = req
+            .turn_ref_tokens
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .take(4)
+            .collect();
+        let mut loaded_turn_refs = 0usize;
+        for tok in &requested_turn_refs {
             if reference_images.len() >= 4 {
                 break;
             }
             if let Some(turn_ref) = load_turn_ref_image_by_token(&runtime.aurabot_dir, tok) {
                 reference_images.push(turn_ref);
+                loaded_turn_refs += 1;
             }
+        }
+        if !requested_turn_refs.is_empty() && loaded_turn_refs == 0 {
+            return Err("指定的参考图已过期或未能读取，请重新发送参考图后再试".to_string());
         }
     }
 
@@ -3362,20 +3554,41 @@ mod tests {
             },
         ];
 
-        // 1. vision_mode = "off" 时直接返回空，不发任何网络请求
-        let (off_imgs, off_anim) =
-            collect_turn_images_with_client("off", &segments, Some(&client), 10, |_, _| {}).await;
-        assert!(off_imgs.is_empty());
-        assert!(!off_anim);
+        // 1. should_collect = false（例如 vision=off 且未开启 img2img）时直接返回空，不发任何网络请求
+        let off_collected = collect_turn_images_with_client(
+            false,
+            SsrfMode::Strict,
+            &[],
+            &segments,
+            Some(&client),
+            10,
+            |_, _| {},
+        )
+        .await;
+        assert!(off_collected.images.is_empty());
+        assert!(!off_collected.has_animated);
+        assert_eq!(off_collected.attempted_count, 0);
+        assert_eq!(off_collected.failed_count, 0);
 
-        // 2. vision_mode = "auto" 拉取 2 张去重后的图，并识别动图
+        // 2. should_collect = true 拉取 2 张去重后的图，并识别动图
         let mut warns = Vec::new();
-        let (imgs, has_anim) =
-            collect_turn_images_with_client("auto", &segments, Some(&client), 10, |code, msg| {
+        let collected = collect_turn_images_with_client(
+            true,
+            SsrfMode::Strict,
+            &[],
+            &segments,
+            Some(&client),
+            10,
+            |code, msg| {
                 warns.push((code.to_string(), msg));
-            })
-            .await;
+            },
+        )
+        .await;
+        let imgs = collected.images;
+        let has_anim = collected.has_animated;
         assert!(warns.is_empty(), "unexpected warns: {warns:?}");
+        assert_eq!(collected.attempted_count, 2);
+        assert_eq!(collected.failed_count, 0);
         assert_eq!(imgs.len(), 2);
         assert!(has_anim);
         assert_eq!(imgs[0].media_type, "image/png");
@@ -3958,6 +4171,204 @@ mod tests {
 
         ob_srv.abort();
         core_srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_draw_tool_errors_when_all_turn_ref_tokens_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "as-kernel-draw-missing-ref-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let rt = AurabotRuntimeState::init(&base);
+        {
+            let mut cfg = rt.api_state.config.write();
+            cfg.enabled = true;
+            cfg.image_gen.enabled = true;
+            cfg.image_gen.provider = "openai".into();
+            cfg.image_gen.base_url = "https://api.openai.com/v1".into();
+            cfg.image_gen.api_key = "sk-test-dummy-key-123456".into();
+            cfg.image_gen.model = "gpt-image-1".into();
+            cfg.image_gen.img2img = true;
+            cfg.image_gen.owner_only = false;
+        }
+
+        let req = InternalDrawToolRequest {
+            chat_key: "private:10001".into(),
+            is_group: false,
+            group_id: None,
+            user_id: Some("10001".into()),
+            is_owner: true,
+            prompt: "按参考图画一只蓝猫".into(),
+            shape: None,
+            size: None,
+            as_gif: false,
+            use_self_ref: false,
+            turn_ref_tokens: vec!["tr_expired_00000001_0".into()],
+        };
+
+        let err = execute_internal_draw_tool(&rt, req)
+            .await
+            .expect_err("all missing turn_ref_tokens must fail explicitly instead of silently degrading");
+        assert_eq!(
+            err,
+            "指定的参考图已过期或未能读取，请重新发送参考图后再试"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_image_fetch_failure_sanitized_hint_and_vision_off_img2img_decouple() {
+        // 1. 拉图失败应返回脱敏原因并生成明确提示（绝不泄露 URL token/cookie/IP）
+        let fail_seg = InboundMediaSegment {
+            seg_type: "image".into(),
+            file: "bad.png".into(),
+            url: Some("http://127.0.0.1:9999/secret?token=super_secret_tok".into()),
+            summary: None,
+            sub_type: Some(0),
+            emoji_id: None,
+        };
+        let mut warns = Vec::new();
+        let collected = collect_turn_images_with_client(
+            true,
+            SsrfMode::Strict,
+            &[],
+            &[fail_seg],
+            None,
+            5,
+            |code, msg| warns.push((code.to_string(), msg)),
+        )
+        .await;
+        assert_eq!(collected.attempted_count, 1);
+        assert_eq!(collected.failed_count, 1);
+        assert!(collected.images.is_empty());
+        assert_eq!(warns.len(), 1);
+        assert!(!warns[0].1.contains("super_secret_tok"));
+
+        let hint = format_inbound_image_failure_hint(
+            collected.attempted_count,
+            collected.failed_count,
+            &collected.failure_reasons,
+        )
+        .expect("should produce failure hint");
+        assert!(hint.contains("【入站图片拉取提示】"));
+        assert!(hint.contains("发来了 1 张图片，但有 1 张拉取失败"));
+        assert!(hint.contains("安全策略拦截了该图片地址"));
+        assert!(!hint.contains("super_secret_tok"));
+        assert!(!hint.contains("127.0.0.1"));
+
+        // 2. 验证 visionMode == "off" 且 img2img 开启时：
+        //    collect 仍拉取入站图片落盘给 turnRefImages，而 payload.images 保持为空
+        let base = std::env::temp_dir().join(format!(
+            "as-kernel-vision-off-img2img-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let snowluma_cache = base.join("snowluma-cache");
+        std::fs::create_dir_all(&snowluma_cache).unwrap();
+        let cached_png = snowluma_cache.join("cached_ref.png");
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        std::fs::write(&cached_png, &png_bytes).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cached_path_str = cached_png.to_string_lossy().to_string();
+        let ob_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = json!({
+                "status": "ok",
+                "retcode": 0,
+                "data": { "file": cached_path_str }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AurabotConfig::default();
+        cfg.model.vision = "off".into();
+        cfg.snowluma.dir = snowluma_cache.to_string_lossy().to_string();
+        cfg.image_gen.enabled = true;
+        cfg.image_gen.provider = "openai".into();
+        cfg.image_gen.base_url = "https://api.openai.com/v1".into();
+        cfg.image_gen.api_key = "sk-test-1234567890".into();
+        cfg.image_gen.model = "gpt-image-1".into();
+        cfg.image_gen.img2img = true;
+
+        let roots = build_runtime_allowed_media_roots(&base, &cfg);
+        assert!(roots.iter().any(|p| p == &base));
+        assert!(roots.iter().any(|p| p == &snowluma_cache));
+
+        let client = OneBotClient::new(format!("http://{addr}"), "", "", "");
+        let seg = InboundMediaSegment {
+            seg_type: "image".into(),
+            file: "cached_ref.png".into(),
+            url: None,
+            summary: Some("测试参考图".into()),
+            sub_type: Some(0),
+            emoji_id: None,
+        };
+        let vision_enabled = normalize_vision_mode(&cfg.model.vision) != "off";
+        let img2img_ready = is_image_gen_ready(&cfg) && cfg.image_gen.img2img;
+        assert!(!vision_enabled);
+        assert!(img2img_ready);
+
+        let collected2 = collect_turn_images_with_client(
+            vision_enabled || img2img_ready,
+            SsrfMode::parse(&cfg.security.ssrf_mode),
+            &roots,
+            &[seg.clone()],
+            Some(&client),
+            5,
+            |_, _| {},
+        )
+        .await;
+        assert_eq!(collected2.images.len(), 1);
+        let turn_refs = persist_turn_ref_images(&base, &collected2.images, now_millis());
+        assert_eq!(turn_refs.len(), 1);
+
+        let vision_images: &[EncodedTurnImage] = if vision_enabled {
+            &collected2.images
+        } else {
+            &[]
+        };
+        let turn = sample_turn(ChatTarget::private("20001", "用户"), "按图画", vec![seg]);
+        let payload = build_core_turn_payload(
+            &turn,
+            &cfg,
+            "20001",
+            "用户",
+            "sys",
+            "",
+            "按图画",
+            vec![],
+            Value::Null,
+            vision_images,
+            "off",
+            false,
+            &turn_refs,
+        );
+        assert_eq!(payload["visionMode"], "off");
+        assert_eq!(payload["images"].as_array().map(|a| a.len()), Some(0));
+        assert_eq!(
+            payload["turnRefImages"].as_array().map(|a| a.len()),
+            Some(1)
+        );
+
+        ob_srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,3 +1,23 @@
+## [4.2.7-preview.1] — 2026-12-16
+
+AgentSoul v4.2.7-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **桌面端 P0 卡死/卡顿与全页面滚动溢出根治**：
+  - 根治 `pendingCoreThemeIntent` + `paletteThemeId: "tide-letter-r2"` 触发 Core 404 后的 0ms 无限 HTTP/重绘风暴：桌面端对 400/404/422 永久错误立即清除 intent 并净化落盘、对 409/5xx 启用 `2s → 5s → 15s` 指数退避（上限 3 次）、过滤桌面独占主题/色板 ID，Core `src/web/themes.mjs` 同步兼容桌面独占别名，`api.rs` 恢复 `ThemesCatalog` 指纹去重；
+  - 清理插件页 UI 线程同步加载 `live2d_bank.ensure_loaded`、移除 `theater_centered` 悬停 144Hz 空转重绘、先释放 `frame_scheduler` 锁再调用 `request_repaint_after`、并将 ECHO 图谱忙等重绘限频至 120ms；
+  - 修复 `panels/echo_panel.rs` 宽屏 `vec2(body_width, 0.0)` 压扁 `ScrollArea` 至 64px 的致命缺陷，`TideArc` 记忆页下抑制重复 172px 二级左栏，并在点击拓扑节点/子页时整页切入满高可滚动工作区（告别 620px 拓扑压死内容）；同步修复插件、联邦、委员会、团队、角色档案与蓝图侧栏的窄屏响应式折行与垂直滚动。
+- **全面继承 JOUSKA AAA 前端美学并创新推广至全十二旗舰主题**：
+  - 启用无框自定义窗口（`.with_decorations(false)`、四边四角 6px 隐形缩放热区、顶栏拖曳与双击最大化、严格 G-056 防键盘误触的 `- □ ×` 按钮，兼容经典与重构双壳）；
+  - 升级 7 域绘本级图文页面切换下拉抽屉、248px 海岸蓝图侧栏（领域大徽记、菱形时间轴、独立滚动与 25° 几何底角）、独立前景 Toast 浮层（G-059 零布局跳动）、角色档案标尺与人脸瞄准环、联邦居中 `SOUL HUB` 6 节点电路星图、主题中心三大 UI 预设展示卡（经典 / 潮汐来信 / 星穹灵动岛），并新增 `ArcBlueprintTokens::from_palette` 为全部十二套明暗主题自动映射高对比（≥7:1）蓝图令牌。
+- **全栈性能、内存/显存与分发包体集中瘦身**：
+  - **桌面端**：`render_arc_echo_topology` 波形顶点减载 >90% 且坐标/色板缓存静态 0 重算；`TideR2Assets` 大图 WebP 后台异步解码 + 190ms 单调时钟淡入 + 1080p 跳过 3340px 档；`TideLetterR2` 浅克隆复用基础系统字体 `Arc<FontData>`（直省 **52.8 MB** 常驻 CPU RAM）；`/api/themes` 轮询 6s→60s、Events 页 13 路请求动静拆分；消除每帧 `sync_tray_tooltip` / `sync_pet_settings_snapshot` 堆分配；`TextureLruCache` 预算压至 **160 MiB**、P3R 最大边 3200→2560 并同步回收元数据；`FrameScheduler` 支持 0/30/60/144Hz 四档自动节拍；Release 开启 `lto="thin"` + `codegen-units=1`（`AgentSoulNative.exe` 从 25.03 MB 降至 **19.77 MB**）；
+  - **Rust 微内核**：`store.rs` `IndexRow.lower` 改为空串零拷贝哨兵（纯中文/小写 0 堆分配，直省 75–90 MB Kernel RAM）；`ternary_index.rs` 补齐 SQLite 性能 PRAGMA；
+  - **Node Core & 打包器**：`src/db/engine.mjs` 全局补齐 SQLite `cache_size=16MB / temp_store=MEMORY / mmap_size=128MB / wal_autocheckpoint=1000`；默认关闭生产 50ms 阻塞探针与 `fs.*Sync` 劫持（仅 `AGENT_SOUL_DIAG_PROBES=1` 启用，直减 1,200 次/分唤醒）；ONNX Embedding、Cross-Encoder Reranker 与 Float32 向量矩阵新增 10–12 分钟空闲自动卸载；`tools/payload-policy.mjs` & `tools/make-dist.mjs` 消除 `wallpapers/p3r-4k` 双份打包（-15.37 MB）并裁剪 `models/` 中 1,785 个 `@img/sharp` 等死肉文件（-29.11 MB，自动补 `<600 B` 零依赖 stub 保障 ESM+CJS 加载，完整保留 `DirectML.dll`/`dxcompiler.dll`）。
+- **AuraBot（灵犀）参考图占位符 & 社交扩展工具全链路修复 + PR #66 合入**：
+  - **Rust 内核**：接入 `cfg.security.ssrf_mode` 并在 TUN/Fake-IP（`198.18.0.0/15`）下对 QQ 官方媒体 CDN 白名单安全放行且保留代理/TUN 路由（内网/回环/元数据仍严禁）；补齐 `aurabot_dir` / `snowluma.dir` 本地媒体白名单；新增按会话 15 分钟近期参考图队列（最多 4 张）、引用回复 `onebot.get_msg` 拉图、CQ 字符串 `[CQ:image]`/`[CQ:reply]` 解析、`visionMode=off` 与 `img2img` 解耦、拉图失败显式提示与 `turn_ref_tokens` 缺失防静默降级；
+  - **Node Core**：修复 `src/agent/loop.mjs` 跳过 `execute` 方法且兜底注册晚于执行导致 `qq_draw_image` / `qq_web_search` 报 `not registered` 的缺陷；为扩展工具补齐清晰 `content` 回执与 `tool-executor.mjs` 结构化兜底消除 `0B/0L` 空回执；`FRAME.USER` 持久化 `images` 激活跨回合视觉记忆；`turn_ref_indices` 未命中明确返回 `TURN_REF_UNAVAILABLE`；
+  - 合并 PR #66（安装器 `/RESTART` 自动重启）并收口已整合的 PR #63 / #64（`events_panel.rs` 补齐 `data.current` 回退）。
+
 ## [4.2.6-preview.1] — 2026-12-15
 
 AgentSoul v4.2.6-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

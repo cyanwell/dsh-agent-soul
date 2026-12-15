@@ -40,6 +40,19 @@ export const isAllowedRerankerUrl = isAllowedModelUrl;
 const DEFAULT_PROBE_TIMEOUT_MS = 3000;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_SINGLE_MODEL_FILE_BYTES = DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES;
+const DEFAULT_MODEL_IDLE_MS = 12 * 60 * 1000;
+
+function resolveModelIdleMs(override) {
+  if (override !== undefined && override !== null && override !== '') {
+    const n = Number(override);
+    if (Number.isFinite(n)) return n <= 0 ? 0 : Math.max(1, Math.floor(n));
+  }
+  const raw = process.env.AGENT_SOUL_MODEL_IDLE_MS;
+  if (raw === undefined || raw === '') return DEFAULT_MODEL_IDLE_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_MODEL_IDLE_MS;
+  return n <= 0 ? 0 : Math.max(1, Math.floor(n));
+}
 
 const INTEGRATED_GPU_RE = /\b(?:microsoft\s+basic|uhd\s+graphics|iris\s+(?:xe|plus|pro)?\s*graphics|hd\s+graphics|radeon\(tm\)\s+graphics|vega\s+\d+\s+graphics|virtual|vmware|parallels|citrix|remote\s+desktop|qxl|hyper-v|mirage)\b/i;
 const DISCRETE_GPU_RE = /\b(?:nvidia|geforce|rtx|gtx|quadro|tesla|titan|radeon\s+rx|radeon\s+pro|radeon\s+vii|firepro|intel\(r\)\s+arc|intel\s+arc)\b/i;
@@ -1145,6 +1158,7 @@ export function createOnnxReranker({
   transformersLoader = defaultTransformersLoader,
   tokenizerLoader = null,
   platform = process.platform,
+  idleMs = undefined,
 } = {}) {
   const resolvedDataDir = path.resolve(String(dataDir || '.'));
   let cachedSession = null;
@@ -1154,6 +1168,69 @@ export function createOnnxReranker({
   let cachedTokenizer = null;
   let inflightSessionPromise = null;
   let inflightSessionTier = null;
+  let lastUsedAt = 0;
+  let idleTimer = null;
+  let activeCalls = 0;
+
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function releaseSessionSafe(sess) {
+    if (!sess) return Promise.resolve();
+    try {
+      if (typeof sess.release === 'function') {
+        return Promise.resolve(sess.release()).catch(() => {});
+      }
+      if (typeof sess.dispose === 'function') {
+        return Promise.resolve(sess.dispose()).catch(() => {});
+      }
+    } catch { /* ignore */ }
+    return Promise.resolve();
+  }
+
+  function evictIfIdle() {
+    idleTimer = null;
+    if (!cachedSession) return;
+    const ttl = resolveModelIdleMs(idleMs);
+    if (ttl <= 0) return;
+    if (activeCalls > 0) {
+      lastUsedAt = Date.now();
+      scheduleIdleEviction();
+      return;
+    }
+    const elapsed = Date.now() - lastUsedAt;
+    if (elapsed >= ttl) {
+      const prev = cachedSession;
+      cachedSession = null;
+      cachedTier = null;
+      cachedProvider = null;
+      cachedFallbackFrom = null;
+      cachedTokenizer = null;
+      lastUsedAt = 0;
+      releaseSessionSafe(prev);
+      return;
+    }
+    scheduleIdleEviction();
+  }
+
+  function scheduleIdleEviction() {
+    clearIdleTimer();
+    if (!cachedSession) return;
+    const ttl = resolveModelIdleMs(idleMs);
+    if (ttl <= 0) return;
+    const remaining = Math.max(1, ttl - (Date.now() - lastUsedAt));
+    idleTimer = setTimeout(evictIfIdle, remaining);
+    if (idleTimer && typeof idleTimer.unref === 'function') idleTimer.unref();
+  }
+
+  function touchSession() {
+    lastUsedAt = Date.now();
+    scheduleIdleEviction();
+  }
 
   function resolveAvailableTier(overrideTier = null) {
     const want = overrideTier || preferredTier;
@@ -1171,6 +1248,7 @@ export function createOnnxReranker({
 
   async function ensureSession(tier) {
     if (cachedSession && cachedTier === tier) {
+      touchSession();
       return {
         session: cachedSession,
         tokenizer: cachedTokenizer,
@@ -1233,11 +1311,15 @@ export function createOnnxReranker({
       }
 
       session.__ort = ort;
+      if (cachedSession && cachedSession !== session) {
+        await releaseSessionSafe(cachedSession);
+      }
       cachedSession = session;
       cachedTier = tier;
       cachedProvider = activeProvider;
       cachedFallbackFrom = fallbackFrom;
       cachedTokenizer = tokenizer;
+      touchSession();
       return { session, tokenizer, provider: activeProvider, fallbackFrom, ort };
     })();
 
@@ -1391,55 +1473,61 @@ export function createOnnxReranker({
     let activeProvider = loaded.provider;
     let fallbackFrom = loaded.fallbackFrom;
 
+    activeCalls += 1;
     try {
-      scoreList = await runBatchInference(loaded.ort, loaded.session, loaded.tokenizer, String(query), texts, maxSeqLen);
-    } catch (gpuRunErr) {
-      // GPU 运行期 OOM / DirectML 设备忙：自动重建 CPU session 无缝回落一次
-      if (activeProvider !== 'cpu') {
-        try {
-          const dir = rerankerTierDir(resolvedDataDir, tier);
-          const modelPath = path.join(dir, 'model_quantized.onnx');
-          const cpuSession = await loaded.ort.InferenceSession.create(modelPath, {
-            executionProviders: ['cpu'],
-          });
-          cpuSession.__ort = loaded.ort;
-          if (cachedSession && cachedSession !== cpuSession && typeof cachedSession.release === 'function') {
-            try { await cachedSession.release(); } catch {}
+      try {
+        scoreList = await runBatchInference(loaded.ort, loaded.session, loaded.tokenizer, String(query), texts, maxSeqLen);
+      } catch (gpuRunErr) {
+        // GPU 运行期 OOM / DirectML 设备忙：自动重建 CPU session 无缝回落一次
+        if (activeProvider !== 'cpu') {
+          try {
+            const dir = rerankerTierDir(resolvedDataDir, tier);
+            const modelPath = path.join(dir, 'model_quantized.onnx');
+            const cpuSession = await loaded.ort.InferenceSession.create(modelPath, {
+              executionProviders: ['cpu'],
+            });
+            cpuSession.__ort = loaded.ort;
+            if (cachedSession && cachedSession !== cpuSession) {
+              await releaseSessionSafe(cachedSession);
+            }
+            cachedSession = cpuSession;
+            cachedProvider = 'cpu';
+            cachedFallbackFrom = activeProvider;
+            fallbackFrom = activeProvider;
+            activeProvider = 'cpu';
+            scoreList = await runBatchInference(loaded.ort, cpuSession, loaded.tokenizer, String(query), texts, maxSeqLen);
+          } catch (cpuErr) {
+            return {
+              ok: true,
+              reranked: false,
+              reason: 'inference-failed',
+              error: sanitizeErrorMessage(cpuErr),
+              tier,
+              modelId: spec.modelId,
+              provider: 'cpu',
+              fallbackFrom: activeProvider,
+              items: list.slice(),
+              ms: Date.now() - t0,
+            };
           }
-          cachedSession = cpuSession;
-          cachedProvider = 'cpu';
-          cachedFallbackFrom = activeProvider;
-          fallbackFrom = activeProvider;
-          activeProvider = 'cpu';
-          scoreList = await runBatchInference(loaded.ort, cpuSession, loaded.tokenizer, String(query), texts, maxSeqLen);
-        } catch (cpuErr) {
+        } else {
           return {
             ok: true,
             reranked: false,
             reason: 'inference-failed',
-            error: sanitizeErrorMessage(cpuErr),
+            error: sanitizeErrorMessage(gpuRunErr),
             tier,
             modelId: spec.modelId,
-            provider: 'cpu',
-            fallbackFrom: activeProvider,
+            provider: activeProvider,
+            fallbackFrom,
             items: list.slice(),
             ms: Date.now() - t0,
           };
         }
-      } else {
-        return {
-          ok: true,
-          reranked: false,
-          reason: 'inference-failed',
-          error: sanitizeErrorMessage(gpuRunErr),
-          tier,
-          modelId: spec.modelId,
-          provider: activeProvider,
-          fallbackFrom,
-          items: list.slice(),
-          ms: Date.now() - t0,
-        };
       }
+    } finally {
+      activeCalls = Math.max(0, activeCalls - 1);
+      if (cachedSession) touchSession();
     }
 
     const decorated = list.map((item, idx) => {
@@ -1477,9 +1565,8 @@ export function createOnnxReranker({
   }
 
   async function dispose() {
-    if (cachedSession && typeof cachedSession.release === 'function') {
-      try { await cachedSession.release(); } catch {}
-    }
+    clearIdleTimer();
+    const prev = cachedSession;
     cachedSession = null;
     cachedTier = null;
     cachedProvider = null;
@@ -1487,12 +1574,15 @@ export function createOnnxReranker({
     cachedTokenizer = null;
     inflightSessionPromise = null;
     inflightSessionTier = null;
+    lastUsedAt = 0;
+    await releaseSessionSafe(prev);
   }
 
   return {
     rerank,
     dispose,
     resolveAvailableTier,
+    isSessionLoaded: () => Boolean(cachedSession),
   };
 }
 

@@ -29,16 +29,19 @@ use agent_soul_aurabot::chat::group_policy::{
 };
 use agent_soul_aurabot::chat::hub::{BufferedMessage, ChatHub, ChatKind, ChatTarget};
 use agent_soul_aurabot::chat::inbound::{
-    parse_onebot_event, to_onebot_event, InboundEvent, ParsedMessage, PokeEvent,
+    extract_reply_message_content, parse_onebot_event, to_onebot_event, InboundEvent,
+    InboundMediaSegment, ParsedMessage, PokeEvent,
 };
 use agent_soul_aurabot::chat::outbound_guard::{
     OutboundCause, OutboundPolicyGovernor, OutboundTier,
 };
 use agent_soul_aurabot::chat::title_filter::{TitleFilter, TitleLookup};
-use agent_soul_aurabot::companion::{ImageGenClient, MemoryFileEntry, MoodStore};
+use agent_soul_aurabot::companion::{
+    turn_ref_image_exists, ImageGenClient, MemoryFileEntry, MoodStore, TurnRefImageInfo,
+};
 use agent_soul_aurabot::config::AurabotConfig;
 use agent_soul_aurabot::http_api::AurabotApiState;
-use agent_soul_aurabot::media::GroupDrawCooldownGuard;
+use agent_soul_aurabot::media::{GroupDrawCooldownGuard, MAX_TURN_IMAGES};
 use agent_soul_aurabot::onebot::{
     now_millis, GroupMemberInfo, LocalOutboxQueue, OneBotClient, OneBotSegment,
     DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ITEMS,
@@ -78,6 +81,16 @@ const LEASE_RELEASE_NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const LEASE_RENEW_RETRY_DELAY: Duration = Duration::from_millis(800);
 const WS_ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const WS_CONSECUTIVE_FAIL_RELEASE_THRESHOLD: u32 = 2;
+pub const RECENT_TURN_REF_TTL_MS: u64 = 15 * 60 * 1000;
+pub const MAX_RECENT_TURN_REFS_PER_CHAT: usize = 4;
+const REPLY_GET_MSG_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 按会话缓存的近期入站参考图记录（支持跨回合图生图复用，带 15 分钟 TTL 与磁盘存在性校验）。
+#[derive(Debug, Clone)]
+pub struct RecentTurnRefEntry {
+    pub info: TurnRefImageInfo,
+    pub created_at_ms: u64,
+}
 
 /// 支持热重载动态刷新的 `OneBotClient` 包装器，同时实现 `TitleLookup` 供 `TitleFilter` 实时复用最新端点。
 pub struct DynamicOneBotClient {
@@ -263,6 +276,7 @@ pub struct AurabotRuntimeState {
     pub dedup: Arc<SyncMutex<MessageDeduplicator>>,
     pub group_activity: Arc<GroupActivityTracker>,
     pub group_members_cache: Arc<SyncMutex<HashMap<String, (u64, Vec<GroupMemberInfo>)>>>,
+    pub recent_turn_refs: Arc<SyncMutex<HashMap<String, VecDeque<RecentTurnRefEntry>>>>,
     pub chat_locks: Arc<SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     pub turn_semaphore: Arc<Semaphore>,
     pub active_sessions: Arc<SyncMutex<HashSet<String>>>,
@@ -442,6 +456,7 @@ impl AurabotRuntimeState {
             dedup: Arc::new(SyncMutex::new(MessageDeduplicator::default())),
             group_activity: Arc::new(GroupActivityTracker::default()),
             group_members_cache: Arc::new(SyncMutex::new(HashMap::new())),
+            recent_turn_refs: Arc::new(SyncMutex::new(HashMap::new())),
             chat_locks: Arc::new(SyncMutex::new(HashMap::new())),
             turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
             active_sessions: Arc::new(SyncMutex::new(HashSet::new())),
@@ -489,6 +504,158 @@ impl AurabotRuntimeState {
 
     pub fn clear_active_session(&self, chat_id: &str) {
         self.active_sessions.lock().remove(chat_id);
+    }
+
+    /// 合并本回合新落盘参考图与该会话 15 分钟内仍存在于磁盘的近期参考图，并刷新会话记忆队列：
+    /// - 本回合新图排在最前，`label` 标明 `本轮图片#{i}`；
+    /// - 不足 `MAX_RECENT_TURN_REFS_PER_CHAT`（4 张）时按最新优先补充未过期的上一轮参考图，`label` 标明 `上一轮参考图`；
+    /// - 所有返回项重新规范 `index = 0, 1, 2, ...`。
+    pub fn merge_and_remember_turn_refs(
+        &self,
+        chat_id: &str,
+        current_refs: Vec<TurnRefImageInfo>,
+        now_ms: u64,
+    ) -> Vec<TurnRefImageInfo> {
+        let mut map = self.recent_turn_refs.lock();
+        let queue = map.entry(chat_id.to_string()).or_default();
+
+        // 1. 淘汰超过 TTL 或磁盘文件已失效的历史条目
+        queue.retain(|entry| {
+            now_ms.saturating_sub(entry.created_at_ms) <= RECENT_TURN_REF_TTL_MS
+                && turn_ref_image_exists(&self.aurabot_dir, &entry.info.token)
+        });
+
+        let mut merged: Vec<TurnRefImageInfo> = Vec::with_capacity(MAX_RECENT_TURN_REFS_PER_CHAT);
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+
+        // 2. 先放入本回合新图（标注 `本轮图片#N`）
+        let mut fresh_entries: Vec<RecentTurnRefEntry> = Vec::new();
+        for (i, mut info) in current_refs
+            .into_iter()
+            .take(MAX_RECENT_TURN_REFS_PER_CHAT)
+            .enumerate()
+        {
+            let tok = info.token.trim().to_string();
+            if tok.is_empty()
+                || !seen_tokens.insert(tok.clone())
+                || !turn_ref_image_exists(&self.aurabot_dir, &tok)
+            {
+                continue;
+            }
+            let raw_label = info
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let display_label = match raw_label.as_deref() {
+                Some(raw) => format!("本轮图片#{i}（{raw}）"),
+                None => format!("本轮图片#{i}"),
+            };
+            fresh_entries.push(RecentTurnRefEntry {
+                info: TurnRefImageInfo {
+                    index: 0,
+                    token: tok.clone(),
+                    label: raw_label,
+                },
+                created_at_ms: now_ms,
+            });
+            info.token = tok;
+            info.label = Some(display_label);
+            merged.push(info);
+        }
+
+        // 3. 若不足上限，补充会话近期历史参考图（最新优先，标注 `上一轮参考图`）
+        for entry in queue.iter() {
+            if merged.len() >= MAX_RECENT_TURN_REFS_PER_CHAT {
+                break;
+            }
+            if !seen_tokens.insert(entry.info.token.clone()) {
+                continue;
+            }
+            let prev_label = match entry
+                .info
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => format!("上一轮参考图（{raw}）"),
+                None => "上一轮参考图".to_string(),
+            };
+            merged.push(TurnRefImageInfo {
+                index: 0,
+                token: entry.info.token.clone(),
+                label: Some(prev_label),
+            });
+        }
+
+        // 4. 将本回合新图以最新优先写回队列并按上限截断
+        if !fresh_entries.is_empty() {
+            let fresh_token_set: HashSet<String> = fresh_entries
+                .iter()
+                .map(|e| e.info.token.clone())
+                .collect();
+            queue.retain(|e| !fresh_token_set.contains(&e.info.token));
+            for entry in fresh_entries.into_iter().rev() {
+                queue.push_front(entry);
+            }
+            while queue.len() > MAX_RECENT_TURN_REFS_PER_CHAT {
+                queue.pop_back();
+            }
+        }
+
+        if queue.is_empty() {
+            map.remove(chat_id);
+        }
+
+        // 5. 重新规范连续 index = 0, 1, 2...
+        for (idx, item) in merged.iter_mut().enumerate() {
+            item.index = idx;
+        }
+        merged
+    }
+
+    /// 按 `reply_id` 拉取被引用消息的简短文本摘要与图片段（带 3s 超时，失败不阻塞主流程）。
+    async fn fetch_reply_context(
+        &self,
+        reply_id: &str,
+    ) -> Option<(String, Vec<InboundMediaSegment>)> {
+        let mid = reply_id.trim().parse::<i64>().ok()?;
+        if mid == 0 {
+            return None;
+        }
+        let client = self.onebot.current();
+        match tokio::time::timeout(REPLY_GET_MSG_TIMEOUT, client.get_msg(mid)).await {
+            Ok(Ok(data)) => {
+                let (summary, images) = extract_reply_message_content(&data);
+                if summary.is_empty() && images.is_empty() {
+                    None
+                } else {
+                    Some((summary, images))
+                }
+            }
+            Ok(Err(err)) => {
+                self.api_state.log_event(
+                    "warn",
+                    "chat",
+                    "REPLY_GET_MSG_ERR",
+                    &format!("拉取引用消息失败 (reply_id={mid})，已跳过引用内容继续处理: {err}"),
+                    None,
+                );
+                None
+            }
+            Err(_) => {
+                self.api_state.log_event(
+                    "warn",
+                    "chat",
+                    "REPLY_GET_MSG_TIMEOUT",
+                    &format!("拉取引用消息超时 (reply_id={mid})，已跳过引用内容继续处理"),
+                    None,
+                );
+                None
+            }
+        }
     }
 
     pub fn effective_bot_qq(&self, cfg: &AurabotConfig) -> String {
@@ -2067,7 +2234,31 @@ impl AurabotRuntimeState {
             }
         }
 
-        // 7. 推入 ChatHub 防抖合桶
+        // 7. 若入站消息带有引用回复 `reply_id`，尝试短超时拉取被引用消息的图片与简短文本摘要
+        let mut merged_text = msg.text.clone();
+        let mut merged_images = msg.images.clone();
+        if let Some(ref reply_id) = msg.reply_id {
+            if let Some((quoted_summary, quoted_images)) = self.fetch_reply_context(reply_id).await
+            {
+                if !quoted_images.is_empty() {
+                    for img in quoted_images {
+                        if merged_images.len() >= MAX_TURN_IMAGES {
+                            break;
+                        }
+                        merged_images.push(img);
+                    }
+                }
+                if !quoted_summary.is_empty() {
+                    if merged_text.trim().is_empty() {
+                        merged_text = format!("[引用消息: {quoted_summary}]");
+                    } else {
+                        merged_text = format!("[引用消息: {quoted_summary}]\n{merged_text}");
+                    }
+                }
+            }
+        }
+
+        // 8. 推入 ChatHub 防抖合桶
         let target = match msg.kind {
             ChatKind::Group => ChatTarget::group(msg.group_id.clone(), msg.group_id.clone()),
             ChatKind::Private | ChatKind::System => {
@@ -2078,12 +2269,12 @@ impl AurabotRuntimeState {
             message_id: msg.message_id,
             sender_id: msg.user_id.clone(),
             sender_name: msg.display_name().to_string(),
-            text: msg.text.clone(),
+            text: merged_text,
             timestamp_ms: msg.timestamp_ms,
             is_self: false,
             from_owner: access.is_owner,
             filtered_title,
-            images: msg.images.clone(),
+            images: merged_images,
             stickers: msg.stickers.clone(),
         };
         if self.api_state.hub.ingest_message(cfg, target, buffered) {
@@ -4121,6 +4312,176 @@ mod presence_lease_tests {
             reacquired.lease_handle.as_deref(),
             Some("handle-reacquired-25")
         );
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_recent_turn_refs_merge_ttl_and_disk_eviction() {
+        use agent_soul_aurabot::companion::persist_turn_ref_images;
+        use agent_soul_aurabot::media::EncodedTurnImage;
+
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-recent-refs-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+        let rt = AurabotRuntimeState::init(&dir);
+        let chat_id = "private:10001";
+        let png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        let enc1 = EncodedTurnImage::from_bytes(&png, Some("角色设定".into())).unwrap();
+        let enc2 = EncodedTurnImage::from_bytes(&png, None).unwrap();
+
+        let t0 = 1_700_000_000_000u64;
+        let saved1 = persist_turn_ref_images(&rt.aurabot_dir, &[enc1], t0);
+        assert_eq!(saved1.len(), 1);
+        let tok1 = saved1[0].token.clone();
+
+        // 回合 1：发来一张图
+        let merged1 = rt.merge_and_remember_turn_refs(chat_id, saved1, t0);
+        assert_eq!(merged1.len(), 1);
+        assert_eq!(merged1[0].index, 0);
+        assert_eq!(merged1[0].token, tok1);
+        assert_eq!(
+            merged1[0].label.as_deref(),
+            Some("本轮图片#0（角色设定）")
+        );
+
+        // 回合 2（10 秒后，未发新图）：仍应召回上一轮参考图，index = 0
+        let t1 = t0 + 10_000;
+        let merged2 = rt.merge_and_remember_turn_refs(chat_id, Vec::new(), t1);
+        assert_eq!(merged2.len(), 1);
+        assert_eq!(merged2[0].index, 0);
+        assert_eq!(merged2[0].token, tok1);
+        assert_eq!(
+            merged2[0].label.as_deref(),
+            Some("上一轮参考图（角色设定）")
+        );
+
+        // 回合 3（30 秒后，发来一张新图）：新图在 index=0，上一轮参考图顺延至 index=1
+        let t2 = t0 + 30_000;
+        let saved2 = persist_turn_ref_images(&rt.aurabot_dir, &[enc2], t2);
+        let tok2 = saved2[0].token.clone();
+        let merged3 = rt.merge_and_remember_turn_refs(chat_id, saved2, t2);
+        assert_eq!(merged3.len(), 2);
+        assert_eq!(merged3[0].index, 0);
+        assert_eq!(merged3[0].token, tok2);
+        assert_eq!(merged3[0].label.as_deref(), Some("本轮图片#0"));
+        assert_eq!(merged3[1].index, 1);
+        assert_eq!(merged3[1].token, tok1);
+        assert_eq!(
+            merged3[1].label.as_deref(),
+            Some("上一轮参考图（角色设定）")
+        );
+
+        // 磁盘文件被删除时应自动过滤
+        let tok2_path = rt
+            .aurabot_dir
+            .join("cache")
+            .join("turn-refs")
+            .join(format!("{tok2}.png"));
+        fs::remove_file(&tok2_path).expect("remove tok2 file");
+        let merged_after_del = rt.merge_and_remember_turn_refs(chat_id, Vec::new(), t2 + 1_000);
+        assert_eq!(merged_after_del.len(), 1);
+        assert_eq!(merged_after_del[0].token, tok1);
+        assert_eq!(merged_after_del[0].index, 0);
+
+        // 超过 15 分钟 TTL 后应被彻底淘汰
+        let t_expired = t0 + RECENT_TURN_REF_TTL_MS + 1;
+        let merged_expired = rt.merge_and_remember_turn_refs(chat_id, Vec::new(), t_expired);
+        assert!(merged_expired.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_inbound_reply_message_pulls_quoted_image_and_summary() {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/get_msg",
+            post(|Json(body): Json<Value>| async move {
+                let mid = body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                if mid == 998877 {
+                    Json(json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {
+                            "message_id": 998877,
+                            "message": [
+                                { "type": "text", "data": { "text": "旧参考图在这里" } },
+                                { "type": "image", "data": { "file": "quoted_ref.png", "url": "https://multimedia.nt.qq.com.cn/dl?id=quoted" } }
+                            ]
+                        }
+                    }))
+                } else {
+                    Json(json!({ "status": "failed", "retcode": 100 }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock onebot");
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-reply-img-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+        let rt = AurabotRuntimeState::init(&dir);
+        {
+            let mut cfg = rt.api_state.config.write();
+            cfg.enabled = true;
+            cfg.owner_qq = "10001".into();
+            cfg.onebot.http_url = format!("http://127.0.0.1:{port}");
+            cfg.merge.enabled = false;
+        }
+        rt.notify_config_changed();
+
+        let raw_ev = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 10001,
+            "self_id": 88888,
+            "message_id": 123456,
+            "sender": { "nickname": "测试用户" },
+            "message": [
+                { "type": "reply", "data": { "id": "998877" } },
+                { "type": "text", "data": { "text": "按这张图画个水彩版" } }
+            ]
+        });
+        let parsed = match parse_onebot_event(&raw_ev, "88888") {
+            InboundEvent::Message(m) => m,
+            other => panic!("expected message event, got {other:?}"),
+        };
+        let cfg_snap = rt.api_state.config.read().clone();
+        rt.handle_inbound_message(&cfg_snap, "88888", &raw_ev, parsed)
+            .await;
+
+        let turns = rt.api_state.hub.flush_ready_turns(
+            &cfg_snap,
+            |c| format!("sess-{}", c.chat_id),
+            now_millis() + 10_000,
+        );
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].media_segments.len(), 1);
+        assert_eq!(turns[0].media_segments[0].file, "quoted_ref.png");
+        assert_eq!(
+            turns[0].media_segments[0].summary.as_deref(),
+            Some("引用参考图")
+        );
+        assert!(turns[0].prompt_text.contains("[引用消息: 旧参考图在这里[图片]]"));
+        assert!(turns[0].prompt_text.contains("按这张图画个水彩版"));
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

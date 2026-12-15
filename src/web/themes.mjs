@@ -2500,16 +2500,30 @@ export async function handleThemesApi(req, res, pathname, { dataDir, installHook
       }
     }
 
+    const DESKTOP_ONLY_THEME_IDS = new Set(['tide-letter-r2', 'tide-r2']);
     let nextActiveId = cur.activeThemeId;
     let targetTheme = resolveThemeByIdOrAlias(all, nextActiveId);
     const themeChangedRequested = typeof body.activeThemeId === 'string' && body.activeThemeId.trim() !== '';
     if (themeChangedRequested) {
+      const requestedIdNorm = body.activeThemeId.trim().toLowerCase();
       targetTheme = resolveThemeByIdOrAlias(all, body.activeThemeId);
       if (!targetTheme) {
-        sendJson(res, 404, { ok: false, error: '主题不存在：' + body.activeThemeId });
-        return true;
+        if (DESKTOP_ONLY_THEME_IDS.has(requestedIdNorm)) {
+          // 桌面端独占主题（如 tide-letter-r2 / tide-r2）不在 Web Core 目录中时优雅回退至当前或默认安全主题，避免触发 404 重试风暴
+          targetTheme = resolveThemeByIdOrAlias(all, cur.activeThemeId)
+            || resolveThemeByIdOrAlias(all, DEFAULT_THEME_ID)
+            || all[0]
+            || null;
+          if (targetTheme) {
+            nextActiveId = targetTheme.id;
+          }
+        } else {
+          sendJson(res, 404, { ok: false, error: '主题不存在：' + body.activeThemeId });
+          return true;
+        }
+      } else {
+        nextActiveId = targetTheme.id;
       }
-      nextActiveId = targetTheme.id;
     } else if (!targetTheme && all.length) {
       targetTheme = all[0];
       nextActiveId = targetTheme.id;
@@ -2534,12 +2548,19 @@ export async function handleThemesApi(req, res, pathname, { dataDir, installHook
       : sanitizeOverrides(body.overrides, cur.overrides);
 
     if (nextOverrides.paletteThemeId) {
+      const palIdNorm = String(nextOverrides.paletteThemeId).trim().toLowerCase();
       const palTheme = resolveThemeByIdOrAlias(all, nextOverrides.paletteThemeId);
       if (!palTheme) {
-        sendJson(res, 404, { ok: false, error: '混搭色板主题不存在：' + nextOverrides.paletteThemeId });
-        return true;
+        if (DESKTOP_ONLY_THEME_IDS.has(palIdNorm)) {
+          // 桌面端独占色板别名（tide-letter-r2 / tide-r2）在 Core 侧优雅忽略，回退为默认色板，绝不返回 404
+          nextOverrides.paletteThemeId = null;
+        } else {
+          sendJson(res, 404, { ok: false, error: '混搭色板主题不存在：' + nextOverrides.paletteThemeId });
+          return true;
+        }
+      } else {
+        nextOverrides.paletteThemeId = palTheme.id;
       }
-      nextOverrides.paletteThemeId = palTheme.id;
     }
 
     const savedState = writeThemeState(dataDir, {

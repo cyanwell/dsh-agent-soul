@@ -250,13 +250,14 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
         });
     ui.add_space(6.0);
 
-    // 主区域：当灵魂时光机快照为空时，插件网格自动全宽展开，快照空态收成紧凑底部横带，彻底消除右侧 38% 空白黑洞；
-    // 当快照非空时呈现左 62% 插件网格 + 右 38% 快照时间轴。
+    // 主区域：当灵魂时光机快照为空时，插件网格自动全宽展开，快照空态收成紧凑底部横带；
+    // 当快照非空且宽屏 (>= 820px) 时呈现左 62% 插件网格 + 右 38% 快照时间轴；
+    // 低于 820px 时自动单列垂直堆叠并包裹垂直滚动，彻底杜绝窄栏裁切与水平溢出。
     let total_w = ui.available_width();
     let has_snapshots = !state.snapshots.is_empty();
 
     if !has_snapshots {
-        let grid_cols = if total_w >= 1080.0 { 3 } else { 2 };
+        let grid_cols = calc_plugin_grid_cols(total_w);
         ScrollArea::vertical()
             .id_salt("plugins_full_scroll")
             .auto_shrink([false; 2])
@@ -301,14 +302,64 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
         return;
     }
 
-    let left_w = (total_w * 0.62).max(360.0);
-    let right_w = (total_w - left_w - 14.0).max(240.0);
+    if total_w >= 820.0 {
+        let gap = 14.0_f32;
+        let left_w = ((total_w - gap) * 0.62).clamp(360.0, (total_w - gap - 240.0).max(360.0));
+        let right_w = (total_w - left_w - gap).max(240.0);
+        let left_cols = calc_plugin_grid_cols(left_w);
+        let avail_h = ui.available_height().max(260.0);
 
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            vec2(left_w, ui.available_height()),
-            Layout::top_down(Align::LEFT),
-            |ui| {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(left_w, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    render_section_title(
+                        ui,
+                        IconKind::PluginCube,
+                        "微内核插件网格",
+                        tp.accent_primary,
+                        elapsed,
+                    );
+                    ui.add_space(8.0);
+                    ScrollArea::vertical()
+                        .id_salt("plugins_grid_scroll")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            render_plugins_card_grid(ui, api, state, left_cols, elapsed);
+                        });
+                },
+            );
+
+            ui.add_space(gap);
+
+            ui.allocate_ui_with_layout(
+                vec2(right_w, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    render_section_title(
+                        ui,
+                        IconKind::Layers,
+                        "灵魂时光机快照时间轴",
+                        crate::theme::active_palette().semantic_warn,
+                        elapsed,
+                    );
+                    ui.add_space(8.0);
+                    ScrollArea::vertical()
+                        .id_salt("snapshots_timeline_scroll")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            render_plugin_snapshots_timeline(ui, api, state, elapsed);
+                        });
+                },
+            );
+        });
+    } else {
+        let stacked_cols = calc_plugin_grid_cols(total_w);
+        ScrollArea::vertical()
+            .id_salt("plugins_stacked_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
                 render_section_title(
                     ui,
                     IconKind::PluginCube,
@@ -317,21 +368,9 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                     elapsed,
                 );
                 ui.add_space(8.0);
-                ScrollArea::vertical()
-                    .id_salt("plugins_grid_scroll")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        render_plugins_card_grid(ui, api, state, 2, elapsed);
-                    });
-            },
-        );
+                render_plugins_card_grid(ui, api, state, stacked_cols, elapsed);
 
-        ui.add_space(14.0);
-
-        ui.allocate_ui_with_layout(
-            vec2(right_w, ui.available_height()),
-            Layout::top_down(Align::LEFT),
-            |ui| {
+                ui.add_space(12.0);
                 render_section_title(
                     ui,
                     IconKind::Layers,
@@ -340,125 +379,110 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                     elapsed,
                 );
                 ui.add_space(8.0);
-                ScrollArea::vertical()
-                    .id_salt("snapshots_timeline_scroll")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        let snaps = state.snapshots.clone();
-                        for (idx, snap) in snaps.iter().enumerate() {
-                            let is_last = idx + 1 == snaps.len();
-                            ui.horizontal_top(|ui| {
-                                let (ax_r, _) =
-                                    ui.allocate_exact_size(vec2(20.0, 66.0), Sense::hover());
-                                let p = ui.painter();
-                                let c = pos2(ax_r.center().x, ax_r.top() + 18.0);
-                                if idx > 0 {
-                                    p.line_segment(
-                                        [pos2(c.x, ax_r.top()), pos2(c.x, c.y - 6.0)],
-                                        Stroke::new(
-                                            1.5_f32,
-                                            palette::with_alpha(
-                                                crate::theme::active_palette().semantic_warn,
-                                                130,
-                                            ),
-                                        ),
-                                    );
-                                }
-                                if !is_last {
-                                    p.line_segment(
-                                        [pos2(c.x, c.y + 6.0), pos2(c.x, ax_r.bottom() + 10.0)],
-                                        Stroke::new(
-                                            1.5_f32,
-                                            palette::with_alpha(
-                                                crate::theme::active_palette().semantic_warn,
-                                                90,
-                                            ),
-                                        ),
-                                    );
-                                }
-                                p.circle_filled(
-                                    c,
-                                    7.5,
-                                    palette::with_alpha(
-                                        crate::theme::active_palette().semantic_warn,
-                                        44,
-                                    ),
-                                );
-                                p.circle_filled(
-                                    c,
-                                    3.8,
-                                    crate::theme::active_palette().semantic_warn,
-                                );
-                                p.circle_filled(
-                                    c,
-                                    1.5,
-                                    crate::theme::active_palette().specular_rim,
-                                );
+                render_plugin_snapshots_timeline(ui, api, state, elapsed);
+            });
+    }
+}
 
-                                ui.vertical(|ui| {
-                                    themed_glass_card(
-                                        ui,
-                                        Some(crate::theme::active_palette().semantic_warn),
-                                        |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                ui.label(crate::ui_kit::mono_meta(
-                                                    &snap.id,
-                                                    12.5,
-                                                    crate::theme::active_palette().semantic_warn,
-                                                ));
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if action_pill_button(
-                                                            ui,
-                                                            Some(IconKind::RefreshSync),
-                                                            "一键回滚",
-                                                            crate::theme::active_palette()
-                                                                .semantic_warn,
-                                                            false,
-                                                            elapsed,
-                                                        )
-                                                        .clicked()
-                                                            && !state.plugin_busy
-                                                        {
-                                                            state.plugin_busy = true;
-                                                            api.rollback_plugin_snapshot(
-                                                                snap.id.clone(),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "原因: {}",
-                                                    snap.reason.as_deref().unwrap_or("—")
-                                                ))
-                                                .size(12.0)
-                                                .color(tp.text_secondary),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "时间: {} · 插件 {}",
-                                                    snap.at.as_deref().unwrap_or("—"),
-                                                    snap.plugin_count
-                                                        .map(|n| n.to_string())
-                                                        .unwrap_or_else(|| "—".into())
-                                                ))
-                                                .size(12.0)
-                                                .color(tp.text_muted),
-                                            );
-                                        },
-                                    );
-                                });
+fn calc_plugin_grid_cols(avail_w: f32) -> usize {
+    let gap = 8.0_f32;
+    ((avail_w + gap) / 360.0).floor().clamp(1.0, 3.0) as usize
+}
+
+fn render_plugin_snapshots_timeline(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let snaps = state.snapshots.clone();
+    for (idx, snap) in snaps.iter().enumerate() {
+        let is_last = idx + 1 == snaps.len();
+        ui.horizontal_top(|ui| {
+            let (ax_r, _) = ui.allocate_exact_size(vec2(20.0, 66.0), Sense::hover());
+            let p = ui.painter();
+            let c = pos2(ax_r.center().x, ax_r.top() + 18.0);
+            if idx > 0 {
+                p.line_segment(
+                    [pos2(c.x, ax_r.top()), pos2(c.x, c.y - 6.0)],
+                    Stroke::new(
+                        1.5_f32,
+                        palette::with_alpha(crate::theme::active_palette().semantic_warn, 130),
+                    ),
+                );
+            }
+            if !is_last {
+                p.line_segment(
+                    [pos2(c.x, c.y + 6.0), pos2(c.x, ax_r.bottom() + 10.0)],
+                    Stroke::new(
+                        1.5_f32,
+                        palette::with_alpha(crate::theme::active_palette().semantic_warn, 90),
+                    ),
+                );
+            }
+            p.circle_filled(
+                c,
+                7.5,
+                palette::with_alpha(crate::theme::active_palette().semantic_warn, 44),
+            );
+            p.circle_filled(c, 3.8, crate::theme::active_palette().semantic_warn);
+            p.circle_filled(c, 1.5, crate::theme::active_palette().specular_rim);
+
+            ui.vertical(|ui| {
+                themed_glass_card(
+                    ui,
+                    Some(crate::theme::active_palette().semantic_warn),
+                    |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(crate::ui_kit::mono_meta(
+                                &snap.id,
+                                12.5,
+                                crate::theme::active_palette().semantic_warn,
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::RefreshSync),
+                                    "一键回滚",
+                                    crate::theme::active_palette().semantic_warn,
+                                    false,
+                                    elapsed,
+                                )
+                                .clicked()
+                                    && !state.plugin_busy
+                                {
+                                    state.plugin_busy = true;
+                                    api.rollback_plugin_snapshot(snap.id.clone());
+                                }
                             });
-                            ui.add_space(6.0);
-                        }
-                    });
-            },
-        );
-    });
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "原因: {}",
+                                snap.reason.as_deref().unwrap_or("—")
+                            ))
+                            .size(12.0)
+                            .color(tp.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "时间: {} · 插件 {}",
+                                snap.at.as_deref().unwrap_or("—"),
+                                snap.plugin_count
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "—".into())
+                            ))
+                            .size(12.0)
+                            .color(tp.text_muted),
+                        );
+                    },
+                );
+            });
+        });
+        ui.add_space(6.0);
+    }
 }
 
 /// 紧凑单行空态底部横带（消除空态模块造成的大面积空白黑洞）。
@@ -542,7 +566,7 @@ fn render_plugins_card_grid(
                 themed_glass_card(&mut cols[i], Some(st_col), |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.set_min_height(148.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         render_icon_disc(ui, IconKind::PluginCube, st_col, 26.0, elapsed);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
@@ -553,9 +577,7 @@ fn render_plugins_card_grid(
                                     .color(tp.text_muted),
                             );
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            status_beacon(ui, &p.status, st_col, p.status == "active", elapsed);
-                        });
+                        status_beacon(ui, &p.status, st_col, p.status == "active", elapsed);
                     });
 
                     ui.add_space(6.0);

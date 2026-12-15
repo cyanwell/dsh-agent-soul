@@ -98,6 +98,24 @@ pub struct SessionMeta {
     pub mtime: f64,
 }
 
+#[inline]
+fn has_uppercase(text: &str) -> bool {
+    if text.is_ascii() {
+        text.bytes().any(|b| b.is_ascii_uppercase())
+    } else {
+        text.chars().any(|c| c.is_uppercase())
+    }
+}
+
+#[inline]
+fn compact_lower_for(text: &str) -> String {
+    if has_uppercase(text) {
+        text.to_lowercase()
+    } else {
+        String::new()
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct IndexRow {
     pub seq: i64,
@@ -105,8 +123,42 @@ pub struct IndexRow {
     #[serde(rename = "type")]
     pub kind: String,
     pub text: String,
+    /// 仅当 `text` 包含大写字符（ASCII 或 Unicode）时才分配小写副本；
+    /// 纯中文、数字、符号与小写英文行保持为空 `String::new()`（capacity=0，零堆拷贝零分配）。
     #[serde(skip_serializing)]
     pub lower: String,
+}
+
+impl IndexRow {
+    /// 构造索引行：仅在存在大写字符时分配 `lower`，纯中文/小写文本 100% 零堆分配。
+    pub fn new(seq: i64, t: i64, kind: String, text: String) -> Self {
+        let lower = compact_lower_for(&text);
+        Self {
+            seq,
+            t,
+            kind,
+            text,
+            lower,
+        }
+    }
+
+    /// 返回用于不区分大小写匹配的小写视图：未分配副本时零拷贝借用 `&self.text`。
+    #[inline]
+    pub fn lower_str(&self) -> &str {
+        if self.lower.is_empty() {
+            &self.text
+        } else {
+            &self.lower
+        }
+    }
+
+    /// 回收外部直接构造（如实时 push）传入的冗余 `lower` 副本，释放无大写字符行的堆缓冲。
+    #[inline]
+    pub fn compact_lower(&mut self) {
+        if !self.lower.is_empty() && !has_uppercase(&self.text) {
+            self.lower = String::new();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -157,7 +209,8 @@ impl KernelIndex {
 
     /// Merge a single live row into the index with `seq`-based deduplication.
     /// Returns `true` if inserted, `false` if deduplicated (already present).
-    pub fn merge_row(&mut self, sid: &str, row: IndexRow) -> bool {
+    pub fn merge_row(&mut self, sid: &str, mut row: IndexRow) -> bool {
+        row.compact_lower();
         if let Some(existing_arc) = self.rows_by_sid.get(sid) {
             if existing_arc.iter().rev().any(|r| r.seq == row.seq) {
                 return false;
@@ -591,14 +644,7 @@ fn read_index_jsonl(path: &Path) -> Vec<IndexRow> {
         let t = line.trim();
         if !t.is_empty() {
             if let Ok(r) = serde_json::from_str::<RawIndexRow>(t) {
-                let lower = r.text.to_lowercase();
-                rows.push(IndexRow {
-                    seq: r.seq,
-                    t: r.t,
-                    kind: r.kind,
-                    text: r.text,
-                    lower,
-                });
+                rows.push(IndexRow::new(r.seq, r.t, r.kind, r.text));
             }
         }
         line.clear();
@@ -722,15 +768,11 @@ pub fn build_or_refresh_index(
                                 .unwrap_or(0);
                             let kind = parts.next().unwrap_or("").to_string();
                             let text = parts.next().unwrap_or("").to_string();
-                            let lower = text.to_lowercase();
                             loaded_from_cache.insert(sid.to_string());
-                            staging.entry(sid.to_string()).or_default().push(IndexRow {
-                                seq,
-                                t: ts,
-                                kind,
-                                text,
-                                lower,
-                            });
+                            staging
+                                .entry(sid.to_string())
+                                .or_default()
+                                .push(IndexRow::new(seq, ts, kind, text));
                         }
                     }
                 }
@@ -837,7 +879,7 @@ pub fn search_rows(sid: &str, rows: &[IndexRow], q: &str, limit: usize) -> Vec<S
     let matcher = QueryMatcher::new(&ql, &terms);
     let mut hits = Vec::new();
     for r in rows {
-        if let Some(score) = matcher.score(&r.lower) {
+        if let Some(score) = matcher.score(r.lower_str()) {
             hits.push(SearchHit {
                 session_id: sid.to_string(),
                 seq: r.seq,
@@ -873,7 +915,7 @@ pub fn search_all(idx: &KernelIndex, q: &str, limit: usize) -> Vec<SearchHit> {
 
     for (sid, rows) in &idx.rows_by_sid {
         for r in rows.iter() {
-            if let Some(score) = matcher.score(&r.lower) {
+            if let Some(score) = matcher.score(r.lower_str()) {
                 hits.push(SearchHit {
                     session_id: sid.clone(),
                     seq: r.seq,
@@ -997,13 +1039,88 @@ mod tests {
     }
 
     fn make_row(seq: i64, t: i64, text: &str) -> IndexRow {
-        IndexRow {
-            seq,
-            t,
+        IndexRow::new(seq, t, "user".to_string(), text.to_string())
+    }
+
+    #[test]
+    fn test_index_row_lower_str_zero_alloc_for_cjk_and_handles_uppercase() {
+        // 1. 纯中文、数字、标点与小写英文：100% 零拷贝零堆分配
+        let cjk = IndexRow::new(
+            1,
+            1000,
+            "user".to_string(),
+            "微内核索引优化 2026_v4-ok".to_string(),
+        );
+        assert!(cjk.lower.is_empty());
+        assert_eq!(cjk.lower.capacity(), 0, "pure CJK/lowercase must not allocate heap for lower");
+        assert_eq!(cjk.lower_str(), "微内核索引优化 2026_v4-ok");
+        assert!(
+            std::ptr::eq(cjk.lower_str().as_ptr(), cjk.text.as_ptr()),
+            "lower_str must borrow &self.text directly when lower is empty"
+        );
+
+        // 2. 空字符串边界：零分配且返回空串
+        let empty = IndexRow::new(2, 1001, "user".to_string(), String::new());
+        assert_eq!(empty.lower.capacity(), 0);
+        assert_eq!(empty.lower_str(), "");
+
+        // 3. ASCII 大写字符：分配小写副本且搜索不区分大小写命中
+        let ascii_up = IndexRow::new(
+            3,
+            1002,
+            "assistant".to_string(),
+            "AgentSoul Rust V4 内核优化".to_string(),
+        );
+        assert!(!ascii_up.lower.is_empty());
+        assert_eq!(ascii_up.lower_str(), "agentsoul rust v4 内核优化");
+
+        // 4. 非 ASCII Unicode 大写（希腊/西里尔字母）：正确识别并转小写
+        let unicode_up = IndexRow::new(
+            4,
+            1003,
+            "user".to_string(),
+            "Δέλτα Привет 世界".to_string(),
+        );
+        assert!(!unicode_up.lower.is_empty());
+        assert_eq!(unicode_up.lower_str(), "δέλτα привет 世界");
+
+        // 5. 外部带冗余 lower 构造后经 merge_row 自动回收纯中文行堆拷贝，并保持全量搜索正确
+        let mut idx = KernelIndex {
+            built: true,
+            ..KernelIndex::default()
+        };
+        let redundant_cjk = IndexRow {
+            seq: 10,
+            t: 2000,
             kind: "user".to_string(),
-            text: text.to_string(),
-            lower: text.to_lowercase(),
-        }
+            text: "这是一段纯中文记忆检索文本".to_string(),
+            lower: "这是一段纯中文记忆检索文本".to_lowercase(),
+        };
+        assert!(redundant_cjk.lower.capacity() > 0);
+        assert!(idx.merge_row("s_mem", redundant_cjk));
+        assert!(idx.merge_row("s_mem", ascii_up));
+        assert!(idx.merge_row("s_mem", unicode_up));
+
+        let rows = idx.rows_by_sid.get("s_mem").expect("s_mem rows");
+        let stored_cjk = rows.iter().find(|r| r.seq == 10).expect("seq 10");
+        assert_eq!(
+            stored_cjk.lower.capacity(),
+            0,
+            "merge_row must compact redundant lower buffer for uppercase-free rows"
+        );
+
+        let hits_cjk = search_all(&idx, "纯中文记忆", 5);
+        assert_eq!(hits_cjk.len(), 1);
+        assert_eq!(hits_cjk[0].seq, 10);
+
+        let hits_ascii = search_all(&idx, "agentsoul rust", 5);
+        assert_eq!(hits_ascii.len(), 1);
+        assert_eq!(hits_ascii[0].seq, 3);
+
+        let hits_unicode = search_all(&idx, "Δέλτα Привет 世界", 5);
+        assert_eq!(hits_unicode.len(), 1);
+        assert_eq!(hits_unicode[0].seq, 4);
+        assert_eq!(hits_unicode[0].score, 1.0);
     }
 
     #[test]

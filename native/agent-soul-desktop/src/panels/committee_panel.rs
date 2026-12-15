@@ -229,88 +229,94 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         (cm_t, cm_act, sw_t, sw_w, att)
     };
 
-    ui.columns(4, |cols| {
-        render_kpi_glass_tile(
-            &mut cols[0],
-            IconKind::CommitteeGroup,
-            "委员会总数",
-            &format!("{cm_total}"),
-            &format!("运行中 {active_cm} 场"),
-            crate::theme::active_palette().seal_red,
-            elapsed,
-        );
-        render_kpi_glass_tile(
-            &mut cols[1],
-            IconKind::FederationMesh,
-            "Swarm 并发板",
-            &format!("{sw_total}"),
-            &format!("当前 working {sw_working} 席"),
-            crate::theme::active_palette().semantic_ok,
-            elapsed,
-        );
-        render_kpi_glass_tile(
-            &mut cols[2],
-            IconKind::DualCoreShield,
-            "行为监督告警",
-            &format!("{open_att}"),
-            if open_att > 0 {
-                "存在待处理 attention"
-            } else {
-                "全部会话运行平稳"
-            },
-            if open_att > 0 {
-                crate::theme::active_palette().semantic_warn
-            } else {
-                crate::theme::active_palette().accent_highlight
-            },
-            elapsed,
-        );
-        themed_glass_card(&mut cols[3], Some(tp.accent_secondary), |ui| {
-            ui.label(
-                RichText::new("四宿主通道在线矩阵")
-                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
-                    .color(tp.text_muted),
+    let kpi_wide = ui.available_width() >= 760.0;
+    if kpi_wide {
+        ui.columns(4, |cols| {
+            render_kpi_glass_tile(
+                &mut cols[0],
+                IconKind::CommitteeGroup,
+                "委员会总数",
+                &format!("{cm_total}"),
+                &format!("运行中 {active_cm} 场"),
+                crate::theme::active_palette().seal_red,
+                elapsed,
             );
-            ui.add_space(6.0);
-            let hosts = state
-                .committee_overview
-                .as_ref()
-                .map(|o| &o.hosts)
-                .or_else(|| state.swarm_overview.as_ref().map(|s| &s.hosts));
-            ui.horizontal_wrapped(|ui| {
-                for (k, lbl) in [
-                    ("dsh", "DSH"),
-                    ("antigravity", "AGY"),
-                    ("soul", "Soul"),
-                    ("external", "Ext"),
-                ] {
-                    let online = hosts
-                        .and_then(|h| h.get(k))
-                        .map(|info| info.online)
-                        .unwrap_or(false);
-                    status_beacon(
-                        ui,
-                        lbl,
-                        if online {
-                            crate::theme::active_palette().semantic_ok
-                        } else {
-                            tp.text_muted
-                        },
-                        online,
-                        elapsed,
-                    );
-                }
-            });
+            render_kpi_glass_tile(
+                &mut cols[1],
+                IconKind::FederationMesh,
+                "Swarm 并发板",
+                &format!("{sw_total}"),
+                &format!("当前 working {sw_working} 席"),
+                crate::theme::active_palette().semantic_ok,
+                elapsed,
+            );
+            render_kpi_glass_tile(
+                &mut cols[2],
+                IconKind::DualCoreShield,
+                "行为监督告警",
+                &format!("{open_att}"),
+                if open_att > 0 {
+                    "存在待处理 attention"
+                } else {
+                    "全部会话运行平稳"
+                },
+                if open_att > 0 {
+                    crate::theme::active_palette().semantic_warn
+                } else {
+                    crate::theme::active_palette().accent_highlight
+                },
+                elapsed,
+            );
+            render_committee_hosts_card(&mut cols[3], state, elapsed);
         });
-    });
+    } else {
+        ui.columns(2, |cols| {
+            render_kpi_glass_tile(
+                &mut cols[0],
+                IconKind::CommitteeGroup,
+                "委员会总数",
+                &format!("{cm_total}"),
+                &format!("运行中 {active_cm} 场"),
+                crate::theme::active_palette().seal_red,
+                elapsed,
+            );
+            render_kpi_glass_tile(
+                &mut cols[1],
+                IconKind::FederationMesh,
+                "Swarm 并发板",
+                &format!("{sw_total}"),
+                &format!("当前 working {sw_working} 席"),
+                crate::theme::active_palette().semantic_ok,
+                elapsed,
+            );
+        });
+        ui.add_space(6.0);
+        ui.columns(2, |cols| {
+            render_kpi_glass_tile(
+                &mut cols[0],
+                IconKind::DualCoreShield,
+                "行为监督告警",
+                &format!("{open_att}"),
+                if open_att > 0 {
+                    "存在待处理 attention"
+                } else {
+                    "全部会话运行平稳"
+                },
+                if open_att > 0 {
+                    crate::theme::active_palette().semantic_warn
+                } else {
+                    crate::theme::active_palette().accent_highlight
+                },
+                elapsed,
+            );
+            render_committee_hosts_card(&mut cols[1], state, elapsed);
+        });
+    }
 
     ui.add_space(10.0);
 
-    // 主体左右布局：左侧委员会列表 30%，右侧监控工作区 70%
+    // 主体布局：>= 760px 左右双栏，< 760px 单列垂直堆叠并包裹垂直滚动，消灭截断与滚不到底
     let total_w = ui.available_width();
-    let left_w = (total_w * 0.30).clamp(240.0, 340.0);
-    let right_w = (total_w - left_w - 14.0).max(320.0);
-
     let summaries: Vec<CommitteeSummary> = state
         .committee_overview
         .as_ref()
@@ -327,12 +333,57 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
 
     let mut select_cid: Option<String> = None;
 
-    ui.horizontal_top(|ui| {
-        // 左侧委员会列表
-        ui.allocate_ui_with_layout(
-            vec2(left_w, ui.available_height()),
-            Layout::top_down(Align::LEFT),
-            |ui| {
+    if total_w >= 760.0 {
+        let gap = 14.0_f32;
+        let left_w = ((total_w - gap) * 0.30)
+            .clamp(220.0, 340.0)
+            .min((total_w - gap - 320.0).max(220.0));
+        let right_w = (total_w - left_w - gap).max(320.0);
+        let avail_h = ui.available_height().max(260.0);
+
+        ui.horizontal_top(|ui| {
+            // 左侧委员会列表
+            ui.allocate_ui_with_layout(
+                vec2(left_w, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    render_section_title(
+                        ui,
+                        IconKind::CommitteeGroup,
+                        "委员会实例列表",
+                        crate::theme::active_palette().seal_red,
+                        elapsed,
+                    );
+                    ui.add_space(8.0);
+                    ScrollArea::vertical()
+                        .id_salt("committee_list_scroll")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            if let Some(cid) =
+                                render_committee_summary_list(ui, &summaries, state, elapsed)
+                            {
+                                select_cid = Some(cid);
+                            }
+                        });
+                },
+            );
+
+            ui.add_space(gap);
+
+            // 右侧主详情区
+            ui.allocate_ui_with_layout(
+                vec2(right_w, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    render_committee_detail_workspace(ui, state, elapsed);
+                },
+            );
+        });
+    } else {
+        ScrollArea::vertical()
+            .id_salt("committee_stacked_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
                 render_section_title(
                     ui,
                     IconKind::CommitteeGroup,
@@ -341,148 +392,193 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                     elapsed,
                 );
                 ui.add_space(8.0);
-                ScrollArea::vertical()
-                    .id_salt("committee_list_scroll")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        if summaries.is_empty() {
-                            render_empty_glass_notice(
-                                ui,
-                                IconKind::CommitteeGroup,
-                                "暂无委员会记录。通过 MCP 工具 committee_convene 召集一场多智能体盲审后将实时展示于此。",
-                                crate::theme::active_palette().seal_red,
-                                elapsed,
-                            );
-                            return;
-                        }
-                        for cm in &summaries {
-                            let selected = state.committee_selected_id.as_deref()
-                                == Some(cm.committee_id.as_str());
-                            let ph_col = phase_accent(&cm.phase);
-                            let card_accent = if selected {
-                                crate::theme::active_palette().semantic_ok
-                            } else {
-                                ph_col
-                            };
-                            themed_glass_card(ui, Some(card_accent), |ui| {
-                                ui.horizontal(|ui| {
-                                    status_beacon(
-                                        ui,
-                                        phase_label_zh(&cm.phase),
-                                        ph_col,
-                                        cm.phase != "CLOSED" && cm.phase != "DONE",
-                                        elapsed,
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        render_chip_badge(ui, &cm.acceptance_profile, tp.text_muted);
-                                    });
-                                });
-                                ui.add_space(4.0);
-                                ui.label(
-                                    crate::ui_kit::bold_text(truncate_chars(&cm.topic, 52), 12.5, tp.text_primary),
-                                );
-                                ui.add_space(3.0);
-                                let dag_txt = cm
-                                    .dag
-                                    .as_ref()
-                                    .map(|d| format!("DAG {} 节点", d.total))
-                                    .unwrap_or_else(|| "无 DAG".to_string());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} | {} 委员 | {}",
-                                        cm.deliberation_mode, cm.member_count, dag_txt
-                                    ))
-                                    .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
-                                    .color(tp.text_muted),
-                                );
-                                ui.add_space(5.0);
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::ChevronRight),
-                                    if selected { "当前查看中" } else { "查看状态机与 DAG" },
-                                    card_accent,
-                                    selected,
-                                    elapsed,
-                                )
-                                .clicked()
-                                {
-                                    select_cid = Some(cm.committee_id.clone());
-                                }
-                            });
-                            ui.add_space(6.0);
-                        }
-                    });
-            },
-        );
-
-        ui.add_space(14.0);
-
-        // 右侧主详情区
-        ui.allocate_ui_with_layout(
-            vec2(right_w, ui.available_height()),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                // 3 子视图分段器
-                let sub_accent = state.committee_sub_tab.accent();
-                let tray_slot = ui.painter().add(Shape::Noop);
-                let tray_inner = Frame::NONE
-                    .inner_margin(Margin::symmetric(6, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                            for sub in CommitteeSubTab::ALL {
-                                let active = state.committee_sub_tab == sub;
-                                if nav_pill_button(
-                                    ui,
-                                    sub.icon(),
-                                    sub.label_zh(),
-                                    active,
-                                    sub.accent(),
-                                    elapsed,
-                                )
-                                .clicked()
-                                {
-                                    state.committee_sub_tab = sub;
-                                }
-                            }
-                        });
-                    });
-                paint_pill_tray_into_slot(
-                    ui.painter(),
-                    tray_slot,
-                    tray_inner.response.rect,
-                    13.0,
-                    sub_accent,
-                );
-                ui.add_space(10.0);
-
-                let Some(graph) = state.committee_graph.clone() else {
-                    render_empty_glass_notice(
-                        ui,
-                        IconKind::CommitteeGroup,
-                        "选择左侧委员会实例以加载 14 态矢量状态机、任务 DAG 与 Swarm 并发花名册。",
-                        crate::theme::active_palette().seal_red,
-                        elapsed,
-                    );
-                    return;
-                };
-
-                match state.committee_sub_tab {
-                    CommitteeSubTab::StateMachine => {
-                        render_committee_state_machine_view(ui, &graph, elapsed)
-                    }
-                    CommitteeSubTab::Dag => render_committee_dag_view(ui, &graph, elapsed),
-                    CommitteeSubTab::SwarmAudit => {
-                        render_committee_swarm_audit_view(ui, &graph, elapsed)
-                    }
+                if let Some(cid) = render_committee_summary_list(ui, &summaries, state, elapsed) {
+                    select_cid = Some(cid);
                 }
-            },
-        );
-    });
+                ui.add_space(12.0);
+                render_committee_detail_workspace(ui, state, elapsed);
+            });
+    }
 
     if let Some(cid) = select_cid {
         state.committee_selected_id = Some(cid.clone());
         api.fetch_committee_graph(cid);
+    }
+}
+
+fn render_committee_hosts_card(ui: &mut Ui, state: &PanelsState, elapsed: f32) {
+    let tp = active_palette();
+    themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
+        ui.label(
+            RichText::new("四宿主通道在线矩阵")
+                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                .color(tp.text_muted),
+        );
+        ui.add_space(6.0);
+        let hosts = state
+            .committee_overview
+            .as_ref()
+            .map(|o| &o.hosts)
+            .or_else(|| state.swarm_overview.as_ref().map(|s| &s.hosts));
+        ui.horizontal_wrapped(|ui| {
+            for (k, lbl) in [
+                ("dsh", "DSH"),
+                ("antigravity", "AGY"),
+                ("soul", "Soul"),
+                ("external", "Ext"),
+            ] {
+                let online = hosts
+                    .and_then(|h| h.get(k))
+                    .map(|info| info.online)
+                    .unwrap_or(false);
+                status_beacon(
+                    ui,
+                    lbl,
+                    if online {
+                        crate::theme::active_palette().semantic_ok
+                    } else {
+                        tp.text_muted
+                    },
+                    online,
+                    elapsed,
+                );
+            }
+        });
+    });
+}
+
+fn render_committee_summary_list(
+    ui: &mut Ui,
+    summaries: &[CommitteeSummary],
+    state: &PanelsState,
+    elapsed: f32,
+) -> Option<String> {
+    let tp = active_palette();
+    if summaries.is_empty() {
+        render_empty_glass_notice(
+            ui,
+            IconKind::CommitteeGroup,
+            "暂无委员会记录。通过 MCP 工具 committee_convene 召集一场多智能体盲审后将实时展示于此。",
+            crate::theme::active_palette().seal_red,
+            elapsed,
+        );
+        return None;
+    }
+    let mut select_cid: Option<String> = None;
+    for cm in summaries {
+        let selected = state.committee_selected_id.as_deref() == Some(cm.committee_id.as_str());
+        let ph_col = phase_accent(&cm.phase);
+        let card_accent = if selected {
+            crate::theme::active_palette().semantic_ok
+        } else {
+            ph_col
+        };
+        themed_glass_card(ui, Some(card_accent), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                status_beacon(
+                    ui,
+                    phase_label_zh(&cm.phase),
+                    ph_col,
+                    cm.phase != "CLOSED" && cm.phase != "DONE",
+                    elapsed,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    render_chip_badge(ui, &cm.acceptance_profile, tp.text_muted);
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(crate::ui_kit::bold_text(
+                truncate_chars(&cm.topic, 52),
+                12.5,
+                tp.text_primary,
+            ));
+            ui.add_space(3.0);
+            let dag_txt = cm
+                .dag
+                .as_ref()
+                .map(|d| format!("DAG {} 节点", d.total))
+                .unwrap_or_else(|| "无 DAG".to_string());
+            ui.label(
+                RichText::new(format!(
+                    "{} | {} 委员 | {}",
+                    cm.deliberation_mode, cm.member_count, dag_txt
+                ))
+                .size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION))
+                .color(tp.text_muted),
+            );
+            ui.add_space(5.0);
+            if action_pill_button(
+                ui,
+                Some(IconKind::ChevronRight),
+                if selected {
+                    "当前查看中"
+                } else {
+                    "查看状态机与 DAG"
+                },
+                card_accent,
+                selected,
+                elapsed,
+            )
+            .clicked()
+            {
+                select_cid = Some(cm.committee_id.clone());
+            }
+        });
+        ui.add_space(6.0);
+    }
+    select_cid
+}
+
+fn render_committee_detail_workspace(ui: &mut Ui, state: &mut PanelsState, elapsed: f32) {
+    // 3 子视图分段器
+    let sub_accent = state.committee_sub_tab.accent();
+    let tray_slot = ui.painter().add(Shape::Noop);
+    let tray_inner = Frame::NONE
+        .inner_margin(Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                for sub in CommitteeSubTab::ALL {
+                    let active = state.committee_sub_tab == sub;
+                    if nav_pill_button(
+                        ui,
+                        sub.icon(),
+                        sub.label_zh(),
+                        active,
+                        sub.accent(),
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        state.committee_sub_tab = sub;
+                    }
+                }
+            });
+        });
+    paint_pill_tray_into_slot(
+        ui.painter(),
+        tray_slot,
+        tray_inner.response.rect,
+        13.0,
+        sub_accent,
+    );
+    ui.add_space(10.0);
+
+    let Some(graph) = state.committee_graph.clone() else {
+        render_empty_glass_notice(
+            ui,
+            IconKind::CommitteeGroup,
+            "选择左侧委员会实例以加载 14 态矢量状态机、任务 DAG 与 Swarm 并发花名册。",
+            crate::theme::active_palette().seal_red,
+            elapsed,
+        );
+        return;
+    };
+
+    match state.committee_sub_tab {
+        CommitteeSubTab::StateMachine => render_committee_state_machine_view(ui, &graph, elapsed),
+        CommitteeSubTab::Dag => render_committee_dag_view(ui, &graph, elapsed),
+        CommitteeSubTab::SwarmAudit => render_committee_swarm_audit_view(ui, &graph, elapsed),
     }
 }
 

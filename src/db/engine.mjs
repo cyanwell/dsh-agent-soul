@@ -108,20 +108,44 @@ export function configureConnection(db, options) {
   const readOnly = o.readOnly === true;
   const isMemory = o.memory === true;
 
+  const execPragmaSafe = (sql) => {
+    try { db.exec(sql); } catch { /* 只读连接 / 内存库 / 特殊 VFS 不支持时不阻断打开 */ }
+  };
+  const readPragmaSafe = (sql, col) => {
+    try {
+      const row = db.prepare(sql).get();
+      if (!row || typeof row !== 'object') return null;
+      if (col && Object.prototype.hasOwnProperty.call(row, col)) return row[col];
+      const keys = Object.keys(row);
+      return keys.length ? row[keys[0]] : null;
+    } catch {
+      return null;
+    }
+  };
+
   db.exec('PRAGMA busy_timeout = ' + Math.max(0, Math.floor(timeoutMs)));
   // foreign_keys 是连接级开关，只读连接也要开：它影响的是约束检查，不是写库。
   db.exec('PRAGMA foreign_keys = ON');
+  // 全局性能 PRAGMA（P0-9）：16 MB 页缓存、内存临时表、128 MB mmap；兼容只读连接。
+  execPragmaSafe('PRAGMA cache_size = -16384');
+  execPragmaSafe('PRAGMA temp_store = MEMORY');
+  execPragmaSafe('PRAGMA mmap_size = 134217728');
   if (!readOnly) {
     db.exec('PRAGMA synchronous = NORMAL');
     if (!isMemory) {
       // WAL 是持久属性，只在可写连接上设；只读连接设它会报错。
       db.exec('PRAGMA journal_mode = WAL');
+      execPragmaSafe('PRAGMA wal_autocheckpoint = 1000');
     }
   }
   return {
     busyTimeout: db.prepare('PRAGMA busy_timeout').get().timeout,
     foreignKeys: db.prepare('PRAGMA foreign_keys').get().foreign_keys,
     journalMode: db.prepare('PRAGMA journal_mode').get().journal_mode,
+    cacheSize: readPragmaSafe('PRAGMA cache_size', 'cache_size'),
+    tempStore: readPragmaSafe('PRAGMA temp_store', 'temp_store'),
+    mmapSize: readPragmaSafe('PRAGMA mmap_size', 'mmap_size'),
+    walAutocheckpoint: !readOnly && !isMemory ? readPragmaSafe('PRAGMA wal_autocheckpoint', 'wal_autocheckpoint') : null,
     readOnly,
   };
 }

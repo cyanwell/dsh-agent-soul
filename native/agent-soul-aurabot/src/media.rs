@@ -195,15 +195,118 @@ impl EncodedTurnImage {
     }
 }
 
-/// 判断目标 IP 是否命中 SSRF 拦截黑名单（P1-10 严格阻断，零豁免）：
-/// 严格拦截回环、内网、链路本地（含云元数据 `169.254.169.254`）、CGNAT、
-/// `198.18.0.0/15`（基准测试 / fake-IP 段，不再豁免）、组播、保留地址、
-/// IPv4-mapped IPv6、IPv4-compatible IPv6、NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`)、6to4 与 Teredo。
+/// SSRF 防护策略模式（与 `cfg.security.ssrf_mode` 一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SsrfMode {
+    #[default]
+    Strict,
+    Balanced,
+}
+
+impl SsrfMode {
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("balanced") {
+            Self::Balanced
+        } else {
+            Self::Strict
+        }
+    }
+}
+
+/// 精准判定目标主机名是否为受信 QQ 官方媒体 CDN：
+/// - 大小写不敏感、自动去除首尾空白与 DNS 尾点；
+/// - 仅匹配 QQ/腾讯官方媒体 CDN 域（`multimedia.nt.qq.com.cn`、`*.nt.qq.com.cn`、`multimedia.nt.qq.com`、`*.nt.qq.com`、
+///   `*.qpic.cn`、`*.qlogo.cn`、`*.gtimg.cn` 及 `*.qq.com` 明确媒体子域）；
+/// - 严禁放行任意陌生域名或伪造后缀（如 `qq.com.evil.com`、`myqpic.cn`）。
+pub fn is_trusted_qq_media_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with('.')
+        || lower.contains("..")
+        || !lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+
+    let matches_sub = |suffix: &str| -> bool {
+        lower.len() > suffix.len() && lower.ends_with(suffix)
+    };
+
+    lower == "multimedia.nt.qq.com.cn"
+        || matches_sub(".nt.qq.com.cn")
+        || lower == "multimedia.nt.qq.com"
+        || matches_sub(".nt.qq.com")
+        || matches_sub(".qpic.cn")
+        || matches_sub(".qlogo.cn")
+        || matches_sub(".gtimg.cn")
+        || matches!(
+            lower.as_str(),
+            "multimedia.qq.com"
+                | "gchat.qq.com"
+                | "c2cpicdw.qq.com"
+                | "ftn.qq.com"
+                | "p.qq.com"
+                | "img.qq.com"
+                | "pic.qq.com"
+        )
+        || matches_sub(".ftn.qq.com")
+        || matches_sub(".photo.store.qq.com")
+}
+
+/// 判断 IPv4 地址是否属于 RFC 2544 / 常见本机 TUN 代理 Fake-IP 网段（`198.18.0.0/15`）。
+pub fn is_fake_ip_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+/// 判断目标 IP 是否命中 SSRF 拦截黑名单（默认零豁免，严格拦截回环、内网、链路本地、云元数据、CGNAT、
+/// `198.18.0.0/15`、组播、保留地址、IPv4-mapped/compatible IPv6、NAT64、6to4 与 Teredo）。
 pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ssrf_v4(v4),
         IpAddr::V6(v6) => is_blocked_ssrf_v6(v6),
     }
+}
+
+/// 结合目标域名与 `SsrfMode` 判断解析到的 IP 是否应被 SSRF 策略拦截：
+/// - 所有真实内网 / 回环 / 链路本地 / 云元数据 / CGNAT / IPv6 ULA / NAT64 等地址**永远严格封禁**；
+/// - 仅当解析结果命中 `198.18.0.0/15`（TUN/Fake-IP）且带有域名时：
+///   若域名命中 `is_trusted_qq_media_host(host)` **或** `mode == SsrfMode::Balanced`，才允许放行；
+/// - 裸 IPv4 `198.18.x.x`（无域名）以及 `Strict` 模式下的非白名单域名依然严格封禁。
+pub fn is_blocked_ssrf_ip_for_host(ip: IpAddr, host: Option<&str>, mode: SsrfMode) -> bool {
+    if let IpAddr::V4(v4) = ip {
+        if is_fake_ip_v4(v4) {
+            if let Some(h) = host {
+                if is_trusted_qq_media_host(h) || mode == SsrfMode::Balanced {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    is_blocked_ssrf_ip(ip)
+}
+
+/// 校验某个域名解析出来的全部 `SocketAddr` 是否全部满足 SSRF 策略。
+pub fn validate_resolved_ips_for_host(
+    domain: &str,
+    addrs: &[SocketAddr],
+    mode: SsrfMode,
+) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("图片域名未解析出任何 IP ({domain})"));
+    }
+    for addr in addrs {
+        if is_blocked_ssrf_ip_for_host(addr.ip(), Some(domain), mode) {
+            return Err(format!(
+                "SSRF 防护拦截域名 {domain} 解析到的受限 IP: {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_blocked_ssrf_v4(v4: Ipv4Addr) -> bool {
@@ -515,7 +618,15 @@ pub fn validate_local_image_within_roots(
     Err("安全拦截：本地媒体路径超出受控媒体根目录白名单（拒绝越界或符号链接逃逸）".to_string())
 }
 
+#[cfg(test)]
 async fn validate_http_url_ssrf(url: &Url) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
+    validate_http_url_ssrf_with_mode(url, SsrfMode::Strict).await
+}
+
+async fn validate_http_url_ssrf_with_mode(
+    url: &Url,
+    mode: SsrfMode,
+) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(format!("不支持的图片协议: {scheme}"));
@@ -529,13 +640,13 @@ async fn validate_http_url_ssrf(url: &Url) -> Result<Option<(String, Vec<SocketA
 
     match host {
         Host::Ipv4(v4) => {
-            if is_blocked_ssrf_ip(IpAddr::V4(v4)) {
+            if is_blocked_ssrf_ip_for_host(IpAddr::V4(v4), None, mode) {
                 return Err(format!("SSRF 防护拦截受限/内网 IPv4 地址: {v4}"));
             }
             Ok(None)
         }
         Host::Ipv6(v6) => {
-            if is_blocked_ssrf_ip(IpAddr::V6(v6)) {
+            if is_blocked_ssrf_ip_for_host(IpAddr::V6(v6), None, mode) {
                 return Err(format!("SSRF 防护拦截受限/内网 IPv6 地址: {v6}"));
             }
             Ok(None)
@@ -554,31 +665,42 @@ async fn validate_http_url_ssrf(url: &Url) -> Result<Option<(String, Vec<SocketA
                 .await
                 .map_err(|e| format!("图片域名 DNS 解析失败 ({domain}): {e}"))?
                 .collect();
-            if addrs.is_empty() {
-                return Err(format!("图片域名未解析出任何 IP ({domain})"));
-            }
-            for addr in &addrs {
-                if is_blocked_ssrf_ip(addr.ip()) {
-                    return Err(format!(
-                        "SSRF 防护拦截域名 {domain} 解析到的受限 IP: {}",
-                        addr.ip()
-                    ));
-                }
-            }
+            validate_resolved_ips_for_host(domain, &addrs, mode)?;
             Ok(Some((domain.to_string(), addrs)))
         }
     }
 }
 
-/// 安全拉取单张图片原始字节（P1-10 严格 SSRF + 连接绑定 + 禁用代理绕过）：
+/// 安全拉取单张图片原始字节（默认 `SsrfMode::Strict`）：
 /// - 支持 `base64://...`、`data:image/...;base64,...`；
 /// - 当 `allow_local == true` 时支持本地绝对路径 / `file://`，且强制通过严格图片魔数校验；
-/// - 对 `http://` / `https://` 采用 `redirect::Policy::none()` + `.no_proxy()` + 每跳 DNS/IP 严格分类阻断（含 fake-IP/NAT64/私网/元数据）与 `resolve_to_addrs` 连接绑定。
+/// - 对 `http://` / `https://` 采用 `redirect::Policy::none()` + 每跳 DNS/IP 严格分类阻断与 `resolve_to_addrs` 连接绑定。
 pub async fn fetch_image_bytes_guarded(
     source: &str,
     max_bytes: usize,
     timeout_secs: u64,
     allow_local: bool,
+) -> Result<Vec<u8>, String> {
+    fetch_image_bytes_guarded_with_mode(
+        source,
+        max_bytes,
+        timeout_secs,
+        allow_local,
+        SsrfMode::Strict,
+    )
+    .await
+}
+
+/// 带 `SsrfMode` 的安全拉取单张图片原始字节：
+/// - 受信 QQ 官方媒体 CDN 允许放行本机 TUN Fake-IP (`198.18.0.0/15`) 且不强行 `.no_proxy()` 破坏本机代理/TUN 路由；
+/// - 非白名单域名保持 `.no_proxy()` + `resolve_to_addrs` 连接绑定；
+/// - 每一跳重定向均完整经过 SSRF 校验，并强制 8MB 流式上限与严格图片魔数校验。
+pub async fn fetch_image_bytes_guarded_with_mode(
+    source: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    allow_local: bool,
+    ssrf_mode: SsrfMode,
 ) -> Result<Vec<u8>, String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -611,18 +733,25 @@ pub async fn fetch_image_bytes_guarded(
         return read_local_image_strict(&local_path, limit).await;
     }
 
-    // 3. HTTP(S) 逐跳防 SSRF 下载（强制 no_proxy + 每跳地址绑定，绝不跳过代理或 fake-IP 校验）
+    // 3. HTTP(S) 逐跳防 SSRF 下载（每跳走 SSRF 校验；仅对非 QQ 官方媒体 CDN 强制 no_proxy）
     let fut = async move {
         let mut current_url = Url::parse(trimmed).map_err(|e| format!("无效的图片 URL: {e}"))?;
 
         for hop in 0..=MAX_IMAGE_REDIRECT_HOPS {
-            let resolved_domain = validate_http_url_ssrf(&current_url).await?;
+            let resolved_domain = validate_http_url_ssrf_with_mode(&current_url, ssrf_mode).await?;
+            let is_trusted_qq_cdn = current_url
+                .host_str()
+                .map(is_trusted_qq_media_host)
+                .unwrap_or(false);
 
             let mut builder = reqwest::Client::builder()
-                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 8)))
                 .timeout(timeout_dur);
+
+            if !is_trusted_qq_cdn {
+                builder = builder.no_proxy();
+            }
 
             if let Some((ref dom, ref addrs)) = resolved_domain {
                 builder = builder.resolve_to_addrs(dom, addrs);
@@ -729,11 +858,18 @@ pub async fn resolve_inbound_segment_bytes(
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
     let allowed_roots = resolve_allowed_media_roots(&[]);
-    resolve_inbound_segment_bytes_in_roots(seg, onebot, &allowed_roots, max_bytes, timeout_secs)
-        .await
+    resolve_inbound_segment_bytes_with_options(
+        seg,
+        onebot,
+        &allowed_roots,
+        max_bytes,
+        timeout_secs,
+        SsrfMode::Strict,
+    )
+    .await
 }
 
-/// 带显式受控媒体根目录白名单的入站图片解析入口（P1-10）。
+/// 带显式受控媒体根目录白名单的入站图片解析入口（默认 `SsrfMode::Strict`）。
 pub async fn resolve_inbound_segment_bytes_in_roots(
     seg: &InboundMediaSegment,
     onebot: Option<&OneBotClient>,
@@ -741,13 +877,35 @@ pub async fn resolve_inbound_segment_bytes_in_roots(
     max_bytes: usize,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
+    resolve_inbound_segment_bytes_with_options(
+        seg,
+        onebot,
+        allowed_media_roots,
+        max_bytes,
+        timeout_secs,
+        SsrfMode::Strict,
+    )
+    .await
+}
+
+/// 带显式受控媒体根目录白名单与 `SsrfMode` 的入站图片解析入口。
+pub async fn resolve_inbound_segment_bytes_with_options(
+    seg: &InboundMediaSegment,
+    onebot: Option<&OneBotClient>,
+    allowed_media_roots: &[PathBuf],
+    max_bytes: usize,
+    timeout_secs: u64,
+    ssrf_mode: SsrfMode,
+) -> Result<Vec<u8>, String> {
     let mut errors: Vec<String> = Vec::new();
 
     // 1. 优先 seg.url（网络地址，禁用本地路径）
     if let Some(ref url) = seg.url {
         let u = url.trim();
         if !u.is_empty() {
-            match fetch_image_bytes_guarded(u, max_bytes, timeout_secs, false).await {
+            match fetch_image_bytes_guarded_with_mode(u, max_bytes, timeout_secs, false, ssrf_mode)
+                .await
+            {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => errors.push(format!("seg.url: {e}")),
             }
@@ -762,7 +920,15 @@ pub async fn resolve_inbound_segment_bytes_in_roots(
             return Err(errors.join("; "));
         }
         if looks_like_remote_or_inline_source(file_trimmed) {
-            match fetch_image_bytes_guarded(file_trimmed, max_bytes, timeout_secs, false).await {
+            match fetch_image_bytes_guarded_with_mode(
+                file_trimmed,
+                max_bytes,
+                timeout_secs,
+                false,
+                ssrf_mode,
+            )
+            .await
+            {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => errors.push(format!("seg.file: {e}")),
             }
@@ -788,8 +954,14 @@ pub async fn resolve_inbound_segment_bytes_in_roots(
                         } else {
                             format!("base64://{b64}")
                         };
-                        match fetch_image_bytes_guarded(&prefixed, max_bytes, timeout_secs, false)
-                            .await
+                        match fetch_image_bytes_guarded_with_mode(
+                            &prefixed,
+                            max_bytes,
+                            timeout_secs,
+                            false,
+                            ssrf_mode,
+                        )
+                        .await
                         {
                             Ok(bytes) => return Ok(bytes),
                             Err(e) => errors.push(format!("get_image.base64: {e}")),
@@ -802,7 +974,14 @@ pub async fn resolve_inbound_segment_bytes_in_roots(
                         .filter(|s| !s.is_empty())
                     {
                         if looks_like_remote_or_inline_source(f) {
-                            match fetch_image_bytes_guarded(f, max_bytes, timeout_secs, false).await
+                            match fetch_image_bytes_guarded_with_mode(
+                                f,
+                                max_bytes,
+                                timeout_secs,
+                                false,
+                                ssrf_mode,
+                            )
+                            .await
                             {
                                 Ok(bytes) => return Ok(bytes),
                                 Err(e) => errors.push(format!("get_image.file: {e}")),
@@ -825,7 +1004,15 @@ pub async fn resolve_inbound_segment_bytes_in_roots(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        match fetch_image_bytes_guarded(u, max_bytes, timeout_secs, false).await {
+                        match fetch_image_bytes_guarded_with_mode(
+                            u,
+                            max_bytes,
+                            timeout_secs,
+                            false,
+                            ssrf_mode,
+                        )
+                        .await
+                        {
                             Ok(bytes) => return Ok(bytes),
                             Err(e) => errors.push(format!("get_image.url: {e}")),
                         }
@@ -1693,5 +1880,93 @@ mod tests {
         assert_eq!(ok.len(), 4096);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_trusted_qq_media_host_and_fake_ip_ssrf_policy() {
+        // 1. QQ 官方媒体 CDN 白名单判定（大小写不敏感、去掉尾点）
+        for trusted in [
+            "multimedia.nt.qq.com.cn",
+            "MULTIMEDIA.NT.QQ.COM.CN.",
+            "rkey.nt.qq.com.cn",
+            "multimedia.nt.qq.com",
+            "gchat.qpic.cn",
+            "c2cpicdw.qpic.cn",
+            "p.qlogo.cn",
+            "q1.qlogo.cn",
+            "q2.qlogo.cn",
+            "imgcache.gtimg.cn",
+            "a1.photo.store.qq.com",
+            "sz.ftn.qq.com",
+        ] {
+            assert!(
+                is_trusted_qq_media_host(trusted),
+                "expected trusted QQ media host: {trusted}"
+            );
+        }
+
+        // 陌生域名 / 伪造后缀严禁误放行
+        for untrusted in [
+            "",
+            ".qpic.cn",
+            "qpic.cn",
+            "myqpic.cn",
+            "qq.com",
+            "evil.example.com",
+            "multimedia.nt.qq.com.cn.evil.com",
+            "gchat.qpic.cn.attacker.org",
+            "localhost",
+            "198.18.1.3",
+        ] {
+            assert!(
+                !is_trusted_qq_media_host(untrusted),
+                "expected untrusted host: {untrusted}"
+            );
+        }
+
+        // 2. TUN Fake-IP (198.18.1.3) 放行矩阵
+        let fake_ip: SocketAddr = "198.18.1.3:443".parse().unwrap();
+        // QQ CDN 在 strict / balanced 下均放行 Fake-IP
+        assert!(
+            validate_resolved_ips_for_host("multimedia.nt.qq.com.cn", &[fake_ip], SsrfMode::Strict)
+                .is_ok()
+        );
+        assert!(
+            validate_resolved_ips_for_host("gchat.qpic.cn", &[fake_ip], SsrfMode::Strict).is_ok()
+        );
+        // 未知域名命中 198.18.1.3：strict 严禁拦截，balanced 允许放行
+        let err_unknown_strict =
+            validate_resolved_ips_for_host("unknown.example.com", &[fake_ip], SsrfMode::Strict)
+                .expect_err("unknown host resolving to fake-ip must be blocked in strict mode");
+        assert!(err_unknown_strict.contains("SSRF"));
+        assert!(
+            validate_resolved_ips_for_host("unknown.example.com", &[fake_ip], SsrfMode::Balanced)
+                .is_ok()
+        );
+
+        // 3. 真实内网/回环/元数据/IPv6 ULA 无论是否白名单域名、无论 strict 还是 balanced，永远严格拦截！
+        for always_blocked in [
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "172.16.0.1:443",
+            "192.168.1.1:443",
+            "169.254.169.254:80",
+            "0.0.0.0:80",
+            "100.64.0.1:80",
+            "[::1]:443",
+            "[fc00::1]:443",
+            "[fe80::1]:443",
+        ] {
+            let addr: SocketAddr = always_blocked.parse().unwrap();
+            for host in ["multimedia.nt.qq.com.cn", "unknown.example.com"] {
+                for mode in [SsrfMode::Strict, SsrfMode::Balanced] {
+                    let err = validate_resolved_ips_for_host(host, &[addr], mode)
+                        .expect_err(&format!(
+                            "must always block {always_blocked} for host={host} mode={mode:?}"
+                        ));
+                    assert!(err.contains("SSRF"));
+                }
+            }
+        }
     }
 }

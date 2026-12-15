@@ -125,16 +125,25 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
     super::render_tide_r2_page_marker(ui, "02", "MEMORY ARCHIVE   /   ECHO");
     ui.add_space(8.0);
 
-    let wide = ui.available_width() >= 860.0;
+    let in_tide_arc_shell = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("tide_arc_memory_shell_active")))
+        .unwrap_or(false);
+    let wide = !in_tide_arc_shell && ui.available_width() >= 860.0;
     if wide {
+        let avail_h = ui.available_height().max(260.0);
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(172.0, 0.0), Layout::top_down(Align::Min), |rail| {
-                render_echo_rail(rail, api, state);
-            });
+            ui.allocate_ui_with_layout(
+                vec2(172.0, avail_h),
+                Layout::top_down(Align::Min),
+                |rail| {
+                    render_echo_rail(rail, api, state);
+                },
+            );
             ui.add_space(10.0);
             let body_width = ui.available_width().max(1.0);
             ui.allocate_ui_with_layout(
-                vec2(body_width, 0.0),
+                vec2(body_width, avail_h),
                 Layout::top_down(Align::Min),
                 |body| render_echo_active_subtab(body, api, state, elapsed),
             );
@@ -3086,7 +3095,7 @@ fn render_starmap_3d_canvas(
         );
         if state.graph_topology_busy {
             ui.ctx()
-                .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+                .request_repaint_after(std::time::Duration::from_millis(120));
         }
         return;
     }

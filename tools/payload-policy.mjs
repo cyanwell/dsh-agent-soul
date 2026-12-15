@@ -80,8 +80,8 @@ export function isTestArtifact(rel) {
   return /-selftest\.mjs$/i.test(norm) || /\.test\.mjs$/i.test(norm) || /(^|\/)tools\/fixtures\//i.test(norm);
 }
 
-/** 运行时本体：整树打包的目录（完整单包，含 contracts/ 共享契约、src/aurabot/、bin/agent-soul-kernel.exe、顶层官方 themes/ 社区主题库与 gsv.cpp/ 本地语音工具链）。 */
-export const PAYLOAD_TREES = Object.freeze(['src', 'contracts', 'sql', 'seed', 'bin', 'themes', 'wallpapers', 'gsv.cpp']);
+/** 运行时本体：整树打包的目录（完整单包，含 contracts/ 共享契约、src/aurabot/、bin/agent-soul-kernel.exe、顶层官方 themes/ 社区主题库与 gsv.cpp/ 本地语音工具链；wallpapers/p3r-4k 由 make-dist.mjs 仅放唯一一份于安装根目录供桌面端直读，避免 app/<ver>/ 重复 15+ MB）。 */
+export const PAYLOAD_TREES = Object.freeze(['src', 'contracts', 'sql', 'seed', 'bin', 'themes', 'gsv.cpp']);
 
 /** Curated P3R source artwork. These files ship even before their first git commit. */
 export const P3R_WALLPAPER_FILES = Object.freeze(
@@ -198,4 +198,160 @@ export function listPayloadFiles(devRoot, { trackedOnly = true } = {}) {
     }
   }
   return [...files].sort();
+}
+
+const SKIPPED_TRANSFORMERS_DIST_FILES = new Set([
+  'transformers.js',
+  'transformers.min.js',
+  'transformers.web.js',
+  'transformers.web.min.js',
+  'transformers.node.min.mjs',
+  'transformers.node.min.cjs',
+]);
+
+/**
+ * 分发包 models/ 拷贝过滤规则（P0-2）：
+ * 过滤掉纯死肉（@img/sharp*、@img/colour、sharp 原生包、@huggingface/transformers 非 Node/minified/WASM 冗余包、types/src、*.d.ts、*.map），
+ * 严格保留 Node ESM/CJS 实际入口（transformers.node.mjs + transformers.node.cjs）以及 onnxruntime-node 的全部 DLL/.node 原生库。
+ */
+export function shouldSkipModelAsset(relPath, isDirectory = false) {
+  const norm = toPosix(relPath).replace(/^\/+/, '');
+  if (!norm) return false;
+
+  const nmMarker = 'node_modules/';
+  const nmIdx = norm.indexOf(nmMarker);
+  if (nmIdx < 0) return false;
+
+  const sub = norm.slice(nmIdx + nmMarker.length);
+  if (!sub) return false;
+
+  // 1. 纯图像处理死肉依赖（@img/sharp*、@img/colour、sharp 本体，由文本专用 stub 替代）与 .bin
+  if (
+    sub === '@img' || sub.startsWith('@img/')
+    || sub === 'sharp' || sub.startsWith('sharp/')
+    || sub === '.bin' || sub.startsWith('.bin/')
+  ) {
+    return true;
+  }
+
+  // 2. @huggingface/transformers 的类型目录、源码目录与非 Node / minified / WASM 冗余打包体
+  if (
+    sub === '@huggingface/transformers/types' || sub.startsWith('@huggingface/transformers/types/')
+    || sub === '@huggingface/transformers/src' || sub.startsWith('@huggingface/transformers/src/')
+  ) {
+    return true;
+  }
+  const tfDistPrefix = '@huggingface/transformers/dist/';
+  if (sub.startsWith(tfDistPrefix)) {
+    const fileName = sub.slice(tfDistPrefix.length);
+    if (SKIPPED_TRANSFORMERS_DIST_FILES.has(fileName)) return true;
+    if (/^ort-wasm/i.test(fileName)) return true;
+  }
+
+  // 3. 类型声明与 SourceMap
+  if (!isDirectory && (/\.d\.(?:ts|cts|mts)$/i.test(sub) || /\.map$/i.test(sub))) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * 写入极简零依赖文本专用 sharp 兼容 stub（< 600 B）：
+ * `@huggingface/transformers` 的 transformers.node.{mjs,cjs} 在模块顶层存在静态 `import/require("sharp")`
+ * 且在加载期校验其为 truthy；文本向量/精排运行时永不调用图像解码，但需要 stub 保证模块顺利加载。
+ */
+export function writeTextOnlySharpStub(sharpDir) {
+  fs.mkdirSync(sharpDir, { recursive: true });
+  const pkgJson = JSON.stringify({
+    name: 'sharp',
+    version: '0.0.0-text-only-stub',
+    main: './index.cjs',
+    exports: {
+      '.': {
+        import: './index.mjs',
+        require: './index.cjs',
+        default: './index.cjs',
+      },
+    },
+  }, null, 2) + '\n';
+  const cjsCode = [
+    "'use strict';",
+    'function sharpStub() {',
+    "  throw new Error('sharp image processing is omitted in text-only AgentSoul bundle');",
+    '}',
+    'sharpStub.default = sharpStub;',
+    'module.exports = sharpStub;',
+    '',
+  ].join('\n');
+  const mjsCode = [
+    'export default function sharpStub() {',
+    "  throw new Error('sharp image processing is omitted in text-only AgentSoul bundle');",
+    '}',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(sharpDir, 'package.json'), pkgJson, 'utf8');
+  fs.writeFileSync(path.join(sharpDir, 'index.cjs'), cjsCode, 'utf8');
+  fs.writeFileSync(path.join(sharpDir, 'index.mjs'), mjsCode, 'utf8');
+}
+
+function measureTreeBytes(dir) {
+  let bytes = 0;
+  let files = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      const sub = measureTreeBytes(abs);
+      bytes += sub.bytes;
+      files += sub.files;
+    } else if (e.isFile()) {
+      bytes += fs.statSync(abs).size;
+      files += 1;
+    }
+  }
+  return { bytes, files };
+}
+
+/** 过滤拷贝 models/ 目录，自动跳过死肉依赖并按需注入极简 sharp stub。 */
+export function copyModelTreeFiltered(fromDir, toDir) {
+  let copied = 0;
+  let skipped = 0;
+  let savedBytes = 0;
+  const transformersNodeModulesDirs = new Set();
+
+  function visit(src, dst, rel = '') {
+    fs.mkdirSync(dst, { recursive: true });
+    for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+      const r = rel ? rel + '/' + e.name : e.name;
+      const a = path.join(src, e.name);
+      const b = path.join(dst, e.name);
+      if (shouldSkipModelAsset(r, e.isDirectory())) {
+        if (e.isDirectory()) {
+          const stat = measureTreeBytes(a);
+          skipped += stat.files;
+          savedBytes += stat.bytes;
+        } else if (e.isFile()) {
+          skipped += 1;
+          savedBytes += fs.statSync(a).size;
+        }
+        continue;
+      }
+      if (e.isDirectory()) {
+        if (r.endsWith('node_modules/@huggingface/transformers')) {
+          transformersNodeModulesDirs.add(path.dirname(path.dirname(b)));
+        }
+        visit(a, b, r);
+      } else if (e.isFile()) {
+        fs.copyFileSync(a, b);
+        copied += 1;
+      }
+    }
+  }
+
+  visit(fromDir, toDir, '');
+  for (const nmDir of transformersNodeModulesDirs) {
+    writeTextOnlySharpStub(path.join(nmDir, 'sharp'));
+    copied += 3;
+  }
+  return { copied, skipped, savedBytes };
 }

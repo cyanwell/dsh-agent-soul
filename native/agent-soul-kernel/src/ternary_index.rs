@@ -2848,6 +2848,9 @@ fn open_sqlite_readonly(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(path, flags)
         .map_err(|e| format!("open sqlite readonly {} failed: {}", path.display(), e))?;
     let _ = conn.busy_timeout(Duration::from_millis(2000));
+    let _ = conn.execute_batch(
+        "PRAGMA cache_size = -16384;\nPRAGMA temp_store = MEMORY;\nPRAGMA mmap_size = 134217728;",
+    );
     Ok(conn)
 }
 

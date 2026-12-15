@@ -100,16 +100,32 @@ export function releaseSingleInstance(handle) {
   } catch { /* 锁已经不在了 / 读不出来 —— 都不是错误 */ }
 }
 
+export function isDiagProbesEnabled(env = process.env) {
+  return String((env && env.AGENT_SOUL_DIAG_PROBES) || '').trim() === '1';
+}
+
 // 50ms 一跳；某跳迟到超过 thresholdMs 就记一行（含当时的阶段名）
 export function installLoopStallProbe(opts) {
   const o = opts || {};
-  const logFile = o.logFile ? String(o.logFile) : '';
-  if (!logFile) throw new Error('installLoopStallProbe requires logFile');
   const thresholdMs = Number(o.thresholdMs) > 0 ? Number(o.thresholdMs) : 200;
   const sampleMs = Number(o.sampleMs) > 0 ? Number(o.sampleMs) : 50;
   const maxBytes = Number(o.maxBytes) > 0 ? Number(o.maxBytes) : DEFAULT_LOG_MAX_BYTES;
   const onRotateError = typeof o.onError === 'function' ? o.onError : undefined;
   const state = { phase: o.phase ? String(o.phase) : 'startup' };
+  const logFile = o.logFile ? String(o.logFile) : '';
+
+  const gatedOff = o.enabled === false || (o.respectEnv === true && !isDiagProbesEnabled(o.env));
+  if (gatedOff) {
+    return {
+      enabled: false,
+      timer: null,
+      state,
+      setPhase: function (name) { state.phase = String(name || 'unknown'); },
+      logFile: logFile || null,
+      maxBytes,
+    };
+  }
+  if (!logFile) throw new Error('installLoopStallProbe requires logFile');
 
   // ★★ 2026-11-17（阶段 1 · 定位 1,300~1,400ms 阻塞）：光记「卡了多久」不够 ——
   //   它不能回答**卡在谁身上**。而这一条恰恰是最关键的那一问：
@@ -172,11 +188,78 @@ export function installLoopStallProbe(opts) {
   }, sampleMs);
   if (timer.unref) timer.unref();
   return {
+    enabled: true,
     timer,
     state,
     setPhase: function (name) { state.phase = String(name || 'unknown'); },
     logFile,
     maxBytes,
+  };
+}
+
+/**
+ * 生产诊断探针统一闸门（P0-10）：
+ * 默认仅在 AGENT_SOUL_DIAG_PROBES=1 时安装 50ms loop-stall 探针、sync-spans 与全局 fs.*Sync 劫持；
+ * 常规生产态零定时器唤醒、零 fs monkey-patch 开销，返回干净的 { enabled: false } 结构。
+ */
+export function installDiagProbes(opts = {}) {
+  const o = opts || {};
+  const enabled = o.enabled !== undefined ? Boolean(o.enabled) : isDiagProbesEnabled(o.env);
+  const phase = o.phase ? String(o.phase) : 'startup';
+  const dataDir = o.dataDir ? String(o.dataDir) : '.';
+
+  if (!enabled) {
+    const state = { phase };
+    return {
+      enabled: false,
+      loopProbe: {
+        enabled: false,
+        timer: null,
+        state,
+        setPhase: function (name) { state.phase = String(name || 'unknown'); },
+        logFile: null,
+        maxBytes: 0,
+      },
+      spanTimer: { enabled: false, logFile: '', thresholdMs: Number(o.spanThresholdMs) || 200 },
+      fsWatch: { enabled: false, installed: false, logFile: '', thresholdMs: Number(o.fsThresholdMs) || 100, maxBytes: DEFAULT_LOG_MAX_BYTES },
+    };
+  }
+
+  const loopProbe = installLoopStallProbe({
+    logFile: path.join(dataDir, STALL_LOG),
+    thresholdMs: Number(o.loopThresholdMs) > 0 ? Number(o.loopThresholdMs) : 200,
+    sampleMs: Number(o.sampleMs) > 0 ? Number(o.sampleMs) : 50,
+    maxBytes: Number(o.maxBytes) > 0 ? Number(o.maxBytes) : DEFAULT_LOG_MAX_BYTES,
+    phase,
+    onError: o.onError,
+  });
+
+  let spanTimer = { enabled: false, logFile: '', thresholdMs: Number(o.spanThresholdMs) || 200 };
+  if (typeof o.installSpanTimer === 'function') {
+    try {
+      spanTimer = o.installSpanTimer({
+        logFile: path.join(dataDir, 'sync-spans.log'),
+        thresholdMs: Number(o.spanThresholdMs) > 0 ? Number(o.spanThresholdMs) : 200,
+      }) || spanTimer;
+    } catch { /* 装不上不影响服务 */ }
+  }
+
+  let fsWatch = { enabled: false, installed: false, logFile: '', thresholdMs: Number(o.fsThresholdMs) || 100, maxBytes: DEFAULT_LOG_MAX_BYTES };
+  if (typeof o.installFsWatch === 'function') {
+    try {
+      const res = o.installFsWatch({
+        logFile: path.join(dataDir, 'fs-slow.log'),
+        thresholdMs: Number(o.fsThresholdMs) > 0 ? Number(o.fsThresholdMs) : 100,
+      });
+      fsWatch = Object.assign({ enabled: Boolean(res && res.installed) }, res || {});
+    } catch { /* 装不上不影响服务 */ }
+  }
+
+  return {
+    enabled: true,
+    loopProbe,
+    spanTimer,
+    fsWatch,
   };
 }
 

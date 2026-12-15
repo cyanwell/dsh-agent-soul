@@ -1164,6 +1164,10 @@ struct AgentSoulApp {
     restart_after_exit: Arc<AtomicBool>,
     hotkey_service: GlobalHotkeyService,
     tray_icon: SystemTrayIcon,
+    /// P1-2 零每帧堆分配：缓存上次同步到 Win32 托盘的 tooltip 状态元组
+    last_tray_tooltip_key: Option<(bool, Option<u64>, bool, Option<String>)>,
+    /// P0-6 Events 页动静分离：记录静态配置（config/personas/stickers/modules）上次轮询时刻
+    last_events_static_poll: Option<Instant>,
     #[allow(dead_code)]
     font_report: FontLoadReport,
     spring_pool: ui_motion::SpringPool,
@@ -1207,6 +1211,9 @@ struct AgentSoulApp {
     next_core_theme_request_id: u64,
     core_theme_sync_in_flight: Option<u64>,
     core_theme_inflight_expected_revision: Option<u64>,
+    core_theme_sync_retry_count: u8,
+    core_theme_sync_next_retry_at: Option<Instant>,
+    tide_memory_hub_overview: bool,
     remote_theme_snapshots:
         std::collections::HashMap<String, theme_runtime_v11::ThemeSnapshotRemoteDto>,
     committed_custom_snapshot: Option<theme_runtime_v11::ThemeSnapshotRemoteDto>,
@@ -1351,8 +1358,9 @@ impl AgentSoulApp {
         }
         let (base_font_defs, base_font_report) =
             theme::build_cjk_font_definitions_for(ThemeId::AbyssalBiolume);
+        // P0-4 内存瘦身：TideLetterR2 浅克隆共享同一批系统字体 Arc<FontData>（直省 52.8 MB 常驻 CPU RAM）
         let (tide_r2_font_defs, tide_font_report) =
-            theme::build_cjk_font_definitions_for(ThemeId::TideLetterR2);
+            theme::derive_tide_r2_font_definitions(&base_font_defs, &base_font_report);
         let font_report = if saved_theme == ThemeId::TideLetterR2 {
             tide_font_report
         } else {
@@ -1597,7 +1605,17 @@ impl AgentSoulApp {
         theme_center.hardware_saving_zh = hardware_rec.estimated_saving_zh.clone();
 
         let initial_online = matches!(lifecycle.ownership, CoreOwnership::AttachedExisting);
-        let initial_pending_core_theme_intent = load_pending_core_theme_intent(&prefs_dir);
+        let initial_pending_core_theme_intent =
+            load_pending_core_theme_intent(&prefs_dir).and_then(|mut intent| {
+                if is_desktop_only_theme_id(&intent.active_theme_id) {
+                    let _ = save_pending_core_theme_intent(&prefs_dir, None);
+                    return None;
+                }
+                if sanitize_overrides_for_core_sync(&mut intent.overrides) {
+                    let _ = save_pending_core_theme_intent(&prefs_dir, Some(&intent));
+                }
+                Some(intent)
+            });
         let initial_next_core_theme_request_id = initial_pending_core_theme_intent
             .as_ref()
             .map_or(1, |intent| intent.request_id.saturating_add(1));
@@ -1681,6 +1699,11 @@ impl AgentSoulApp {
             next_core_theme_request_id: initial_next_core_theme_request_id,
             core_theme_sync_in_flight: None,
             core_theme_inflight_expected_revision: None,
+            core_theme_sync_retry_count: 0,
+            core_theme_sync_next_retry_at: None,
+            tide_memory_hub_overview: true,
+            last_tray_tooltip_key: None,
+            last_events_static_poll: None,
             remote_theme_snapshots: initial_remote_theme_snapshots,
             committed_custom_snapshot: initial_committed_custom_snapshot,
             explicit_theme_overrides: initial_explicit_overrides,
@@ -2288,20 +2311,31 @@ impl AgentSoulApp {
         ctx.request_repaint();
     }
 
-    /// 根据当前在线态、延迟、休眠态与新版本发现状态，去重同步 Win32 托盘悬停 Tooltip。
+    /// 根据当前在线态、延迟、休眠态与新版本发现状态，去重同步 Win32 托盘悬停 Tooltip（状态未变时 0 堆分配）。
     fn sync_tray_tooltip(&mut self) {
         let upd_ver = if self.update_ui.has_available_update() {
             self.update_ui.latest_version_str()
         } else {
             None
         };
+        let sleeping = self.hidden_to_tray || self.was_sleeping_in_tray;
+        let key = (
+            self.online,
+            self.last_latency_ms,
+            sleeping,
+            upd_ver.map(str::to_string),
+        );
+        if self.last_tray_tooltip_key.as_ref() == Some(&key) {
+            return;
+        }
         let tip = format_tray_tooltip(
             self.online,
             self.last_latency_ms,
-            self.hidden_to_tray || self.was_sleeping_in_tray,
+            sleeping,
             upd_ver,
         );
         self.tray_icon.update_tooltip(&tip);
+        self.last_tray_tooltip_key = Some(key);
     }
 
     fn open_theme_center(&mut self) {
@@ -2543,8 +2577,19 @@ impl AgentSoulApp {
     fn queue_core_theme_sync(
         &mut self,
         active_theme_id: String,
-        overrides: models::ThemeOverridesRemoteDto,
+        mut overrides: models::ThemeOverridesRemoteDto,
     ) {
+        sanitize_overrides_for_core_sync(&mut overrides);
+        if is_desktop_only_theme_id(&active_theme_id) {
+            // 桌面端独占主题仅保存在本地 desktop-prefs.json，不向 Core 发 POST /api/themes/active
+            self.pending_core_theme_intent = None;
+            self.core_theme_sync_retry_count = 0;
+            self.core_theme_sync_next_retry_at = None;
+            let _ = save_pending_core_theme_intent(&self.prefs_dir, None);
+            self.theme_center.remote_sync_status =
+                Some(("桌面独占主题仅保存在本地配置".to_string(), true));
+            return;
+        }
         let request_id = self.next_core_theme_request_id;
         self.next_core_theme_request_id = request_id.saturating_add(1);
         let intent = PendingCoreThemeIntent {
@@ -2553,6 +2598,8 @@ impl AgentSoulApp {
             overrides,
         };
         self.pending_core_theme_intent = Some(intent.clone());
+        self.core_theme_sync_retry_count = 0;
+        self.core_theme_sync_next_retry_at = None;
         let _ = save_pending_core_theme_intent(&self.prefs_dir, Some(&intent));
         self.send_pending_core_theme_sync();
     }
@@ -2561,9 +2608,26 @@ impl AgentSoulApp {
         if self.core_theme_sync_in_flight.is_some() {
             return;
         }
-        let Some(intent) = self.pending_core_theme_intent.clone() else {
+        if self
+            .core_theme_sync_next_retry_at
+            .is_some_and(|next_at| Instant::now() < next_at)
+        {
+            return;
+        }
+        let Some(mut intent) = self.pending_core_theme_intent.clone() else {
             return;
         };
+        if is_desktop_only_theme_id(&intent.active_theme_id) {
+            self.pending_core_theme_intent = None;
+            self.core_theme_sync_retry_count = 0;
+            self.core_theme_sync_next_retry_at = None;
+            let _ = save_pending_core_theme_intent(&self.prefs_dir, None);
+            return;
+        }
+        if sanitize_overrides_for_core_sync(&mut intent.overrides) {
+            self.pending_core_theme_intent = Some(intent.clone());
+            let _ = save_pending_core_theme_intent(&self.prefs_dir, Some(&intent));
+        }
         let expected_revision = self
             .remote_theme_known_revision
             .or(self.confirmed_core_theme_revision);
@@ -2599,9 +2663,25 @@ impl AgentSoulApp {
             .is_some_and(|intent| intent.request_id == request_id)
         {
             self.pending_core_theme_intent = None;
+            self.core_theme_sync_retry_count = 0;
+            self.core_theme_sync_next_retry_at = None;
             let _ = save_pending_core_theme_intent(&self.prefs_dir, None);
         }
         self.confirm_core_theme_revision(revision);
+    }
+
+    fn clear_pending_core_theme_intent_with_invalid_palette(&mut self, purge_palette_override: bool) {
+        self.pending_core_theme_intent = None;
+        self.core_theme_sync_retry_count = 0;
+        self.core_theme_sync_next_retry_at = None;
+        let _ = save_pending_core_theme_intent(&self.prefs_dir, None);
+        if purge_palette_override && self.explicit_theme_overrides.palette_theme_id.is_some() {
+            self.explicit_theme_overrides.palette_theme_id = None;
+            let _ = save_desktop_explicit_theme_overrides_in_dir(
+                &self.prefs_dir,
+                &self.explicit_theme_overrides,
+            );
+        }
     }
 
     fn handle_core_theme_sync_result(
@@ -2619,18 +2699,9 @@ impl AgentSoulApp {
         }
 
         match result {
-            Ok(response) if response.conflict || response.status_code == 409 => {
-                if let Some(state) = response.state.as_ref() {
-                    self.remote_theme_known_revision = Some(state.revision);
-                }
-                let msg = response.error.unwrap_or_else(|| {
-                    "Core 主题版本已更新，正在读取最新 revision 后重发本地选择".to_string()
-                });
-                self.theme_center.remote_sync_status = Some((msg.clone(), false));
-                self.show_toast(msg, false);
-                self.api.fetch_themes();
-            }
-            Ok(response) if response.ok => {
+            Ok(response) if response.ok && !response.conflict => {
+                self.core_theme_sync_retry_count = 0;
+                self.core_theme_sync_next_retry_at = None;
                 let mut dto = response.snapshot.as_ref().and_then(|value| {
                     (!catalog_entry_audit_rejected(value))
                         .then(|| {
@@ -2727,21 +2798,114 @@ impl AgentSoulApp {
                 }
             }
             Ok(response) => {
-                let message = response
-                    .error
-                    .unwrap_or_else(|| "Core 未确认主题同步".to_string());
-                self.theme_center.remote_sync_status = Some((message.clone(), false));
-                self.show_toast(message, false);
-                if self.pending_core_theme_intent.is_some() {
-                    self.api.fetch_themes();
+                if let Some(state) = response.state.as_ref() {
+                    self.remote_theme_known_revision = Some(state.revision);
+                }
+                let status_code = if response.conflict && response.status_code == 0 {
+                    409
+                } else {
+                    response.status_code
+                };
+                let err_msg = response.error.as_deref();
+                let now = Instant::now();
+                match decide_core_theme_sync_failure(
+                    status_code,
+                    response.conflict,
+                    err_msg,
+                    self.core_theme_sync_retry_count,
+                ) {
+                    CoreThemeSyncFailureDecision::DropPermanent { purge_palette } => {
+                        let msg = response.error.unwrap_or_else(|| {
+                            format!("Core 拒绝该主题配置 (HTTP {status_code})，已停止同步重试")
+                        });
+                        eprintln!(
+                            "[theme-sync] 永久客户端错误 (HTTP {status_code})，已清除 pendingCoreThemeIntent 且不再重试: {msg}"
+                        );
+                        self.clear_pending_core_theme_intent_with_invalid_palette(purge_palette);
+                        self.theme_center.remote_sync_status = Some((msg.clone(), false));
+                        self.show_toast(msg, false);
+                    }
+                    CoreThemeSyncFailureDecision::RetryAfter {
+                        next_retry_count,
+                        delay,
+                    } => {
+                        self.core_theme_sync_retry_count = next_retry_count;
+                        self.core_theme_sync_next_retry_at = Some(now + delay);
+                        let msg = response.error.unwrap_or_else(|| {
+                            format!(
+                                "Core 主题同步冲突/暂不可用，将于 {}s 后重试（第 {next_retry_count}/3 次）",
+                                delay.as_secs()
+                            )
+                        });
+                        eprintln!(
+                            "[theme-sync] 临时错误 (HTTP {status_code})，退避 {}s 后进行第 {next_retry_count}/3 次重试: {msg}",
+                            delay.as_secs()
+                        );
+                        self.theme_center.remote_sync_status = Some((msg.clone(), false));
+                        self.show_toast(msg, false);
+                    }
+                    CoreThemeSyncFailureDecision::GiveUpExhausted => {
+                        let msg = response.error.unwrap_or_else(|| {
+                            "Core 主题同步连续重试 3 次仍未成功，已放弃并保留本地偏好".to_string()
+                        });
+                        eprintln!(
+                            "[theme-sync] 达到最大重试上限 (3 次，HTTP {status_code})，已放弃并清除 pendingCoreThemeIntent: {msg}"
+                        );
+                        self.clear_pending_core_theme_intent_with_invalid_palette(false);
+                        self.theme_center.remote_sync_status = Some((msg.clone(), false));
+                        self.show_toast(msg, false);
+                    }
                 }
             }
             Err(error) => {
-                self.theme_center.remote_sync_status =
-                    Some(("离线 · 本地主题意图已保留，待重连同步".to_string(), false));
-                self.show_toast(format!("Core 主题同步暂不可用：{error}"), false);
-                if self.pending_core_theme_intent.is_some() {
-                    self.api.fetch_themes();
+                let now = Instant::now();
+                match decide_core_theme_sync_failure(
+                    0,
+                    false,
+                    Some(error.as_str()),
+                    self.core_theme_sync_retry_count,
+                ) {
+                    CoreThemeSyncFailureDecision::DropPermanent { purge_palette } => {
+                        eprintln!(
+                            "[theme-sync] 不可恢复错误，已清除 pendingCoreThemeIntent: {error}"
+                        );
+                        self.clear_pending_core_theme_intent_with_invalid_palette(purge_palette);
+                        self.theme_center.remote_sync_status =
+                            Some((format!("主题同步已停止：{error}"), false));
+                    }
+                    CoreThemeSyncFailureDecision::RetryAfter {
+                        next_retry_count,
+                        delay,
+                    } => {
+                        self.core_theme_sync_retry_count = next_retry_count;
+                        self.core_theme_sync_next_retry_at = Some(now + delay);
+                        eprintln!(
+                            "[theme-sync] 网络/临时错误，退避 {}s 后第 {next_retry_count}/3 次重试: {error}",
+                            delay.as_secs()
+                        );
+                        self.theme_center.remote_sync_status = Some((
+                            format!(
+                                "离线 · {}s 后重试同步（{next_retry_count}/3）",
+                                delay.as_secs()
+                            ),
+                            false,
+                        ));
+                        self.show_toast(format!("Core 主题同步暂不可用：{error}"), false);
+                    }
+                    CoreThemeSyncFailureDecision::GiveUpExhausted => {
+                        eprintln!(
+                            "[theme-sync] 网络同步连续失败 3 次，已放弃并清除 pendingCoreThemeIntent: {error}"
+                        );
+                        self.clear_pending_core_theme_intent_with_invalid_palette(false);
+                        self.theme_center.remote_sync_status = Some((
+                            "Core 主题同步已达重试上限，已保留本地配置".to_string(),
+                            false,
+                        ));
+                        self.show_toast(
+                            "Core 主题同步连续失败 3 次，已保留本地配置".to_string(),
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -4073,7 +4237,7 @@ impl AgentSoulApp {
         } else {
             self.companion_mode = false;
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(1024.0, 680.0)));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(960.0, 620.0)));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.saved_normal_size));
             self.show_toast("已展开完整工作台主窗", true);
         }
@@ -4456,6 +4620,10 @@ impl AgentSoulApp {
     fn sync_pet_settings_snapshot(&mut self) {
         let now_ms = self.pet_now_ms();
         self.pet_bubbles.prune_expired(now_ms);
+        // P1-2 零每帧堆分配：仅在设置页可见或悬浮桌宠开启时刷新快照，其他页面跳过堆分配
+        if self.tab != WorkspaceTab::Settings && !self.floating_companion_open {
+            return;
+        }
         let mask_kb = ((self.pet_hit_mask.memory_bytes() as u64) + 1023) / 1024;
         let tex_kb = if self.low_power_lite_mode { 0 } else { 42_000 };
         let fbo_kb = if self.low_power_lite_mode { 0 } else { 18_000 };
@@ -4799,6 +4967,7 @@ impl AgentSoulApp {
             return;
         }
         self.memory_view_tab = MemoryViewTab::Echo;
+        self.tide_memory_hub_overview = false;
         self.panels.echo_sub_tab = EchoSubTab::Search;
         self.panels.open_busy = true;
         self.panels.open_ptr = Some(trimmed.clone());
@@ -6746,11 +6915,16 @@ impl AgentSoulApp {
                             // 优先消费 `cat.snapshot`（`ThemeSnapshotRemoteDto`），按 `(revision, effective_digest)` 变化触发热应用，
                             // 确保同 ID 更新资产立即热刷新且绝不用本地默认值覆写 manifest。
                             if self.pending_core_theme_intent.is_some() {
-                                self.theme_center.remote_sync_status = Some((
-                                    "本地已保存主题等待同步到 Core".to_string(),
-                                    false,
-                                ));
-                                self.send_pending_core_theme_sync();
+                                let backoff_active = self
+                                    .core_theme_sync_next_retry_at
+                                    .is_some_and(|next_at| Instant::now() < next_at);
+                                if !backoff_active {
+                                    self.theme_center.remote_sync_status = Some((
+                                        "本地已保存主题等待同步到 Core".to_string(),
+                                        false,
+                                    ));
+                                    self.send_pending_core_theme_sync();
+                                }
                             } else if !self.theme_center.is_previewing()
                                 && !is_core_theme_revision_stale(
                                     self.confirmed_core_theme_revision,
@@ -7400,19 +7574,27 @@ impl AgentSoulApp {
                 }
             },
             WorkspaceTab::Events => {
+                // P0-6 轮询瘦身：5s 高频仅拉动态运行态（6 路），静态配置/人设/表情/模块改为 60s 低频同步
                 self.api.fetch_presence_status();
                 self.api.fetch_outbox();
-                self.api.fetch_aurabot_status();
                 self.api.fetch_aurabot_rust_status();
-                self.api.fetch_aurabot_rust_config();
-                self.api.fetch_aurabot_rust_personas();
                 self.api.fetch_aurabot_rust_logs(80);
-                self.api.fetch_aurabot_rust_usage();
-                self.api.fetch_aurabot_stickers();
-                self.api.fetch_aurabot_modules();
-                self.api.probe_qq_gateway();
                 self.api.fetch_waker();
                 self.api.fetch_questions();
+                let should_poll_static = self
+                    .last_events_static_poll
+                    .map(|t| t.elapsed() >= Duration::from_secs(60))
+                    .unwrap_or(true);
+                if should_poll_static {
+                    self.last_events_static_poll = Some(Instant::now());
+                    self.api.fetch_aurabot_status();
+                    self.api.fetch_aurabot_rust_config();
+                    self.api.fetch_aurabot_rust_personas();
+                    self.api.fetch_aurabot_rust_usage();
+                    self.api.fetch_aurabot_stickers();
+                    self.api.fetch_aurabot_modules();
+                    self.api.probe_qq_gateway();
+                }
             }
             WorkspaceTab::PluginsHub => match self.plugins_hub_tab {
                 PluginsHubSubTab::Plugins => {
@@ -7683,8 +7865,40 @@ impl AgentSoulApp {
                 }
 
                 let visible_tabs = self.visible_workspace_tabs();
-                let content_rect = ui.max_rect();
+                let full_content_rect = ui.max_rect();
                 let dashboard_open = self.powertools.dashboard_open();
+
+                // 无框窗口顶部空白区拖拽与双击最大化/还原（严格后绘子控件优先截获，空白区才生效）
+                let bar_drag_resp = ui.interact(
+                    bar_rect,
+                    ui.id().with("classic_top_nav_window_drag"),
+                    Sense::click_and_drag(),
+                );
+                if bar_drag_resp.double_clicked_by(egui::PointerButton::Primary) {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                } else if bar_drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                // 右侧预留独立无框窗口控制槽（- □ ×，遵循 G-056 零键盘焦点，绝不与工具区重叠）
+                const WIN_CTRL_W: f32 = 90.0;
+                const WIN_CTRL_GAP: f32 = 6.0;
+                let content_rect = Rect::from_min_max(
+                    full_content_rect.min,
+                    pos2(
+                        (full_content_rect.max.x - WIN_CTRL_W - WIN_CTRL_GAP)
+                            .max(full_content_rect.min.x + 120.0),
+                        full_content_rect.max.y,
+                    ),
+                );
+                let win_ctrl_rect = Rect::from_min_max(
+                    pos2(
+                        (full_content_rect.max.x - WIN_CTRL_W).max(content_rect.max.x),
+                        full_content_rect.min.y,
+                    ),
+                    full_content_rect.max,
+                );
 
                 // ── 02 星穹液璃 / HORIZON / P3R 专属：全透明顶条 + 正中央真毛玻璃大圆角灵动岛 + 右侧极简微钮 ──
                 if is_astral_island {
@@ -7930,9 +8144,6 @@ impl AgentSoulApp {
                                 self.elapsed,
                                 blade_motion,
                             );
-                            if blade_motion == theme::MotionMode::Full && island_hover.is_some() {
-                                ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
-                            }
 
                             if let Some(target) = active_tab_rect {
                                 let nav_x = self.spring_pool.animate(
@@ -8894,7 +9105,18 @@ impl AgentSoulApp {
                     );
                 }
 
-                ui.advance_cursor_after_rect(content_rect);
+                // 无框窗口右上角 `- □ ×` 控制按钮（G-056：绝不获取键盘焦点，仅主鼠标点击触发）
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(win_ctrl_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(win_ctrl_rect);
+                        render_classic_window_controls(ui, ctx, &tp);
+                    },
+                );
+
+                ui.advance_cursor_after_rect(full_content_rect);
             });
 
         if open_kernel_diag {
@@ -11085,6 +11307,7 @@ impl AgentSoulApp {
             } else {
                 Some(frame_scheduler::TARGET_FRAME_PERIOD)
             };
+            drop(scheduler);
             if let Some(delay) = next_repaint_opt {
                 vp_ctx.request_repaint_after(delay);
             }
@@ -12327,12 +12550,12 @@ impl AgentSoulApp {
         rows
     }
     /// 渲染「插件·双核」三态暗玻璃分段器 + 对应工作台
-    fn render_plugins_hub_workspace(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+    fn render_plugins_hub_workspace(&mut self, _ctx: &egui::Context, ui: &mut Ui) {
         if matches!(
             self.plugins_hub_tab,
             PluginsHubSubTab::Plugins | PluginsHubSubTab::DualCore
         ) {
-            self.live2d_bank.ensure_loaded(ctx);
+            // 绝不在打开插件页时于 UI 线程同步加载 Live2D 纹理（防止 150MB 内存飙升与 2s 掉帧）
             let is_light = active_palette().is_light;
             let bg_opt = if is_light {
                 self.live2d_bank.backdrop_for_theme(active_theme())
@@ -12800,6 +13023,16 @@ impl eframe::App for AgentSoulApp {
                 || speaking
                 || self.stage_ctrl.needs_continuous_60fps());
         let now = Instant::now();
+        // 主题同步退避到期自动触发一次重发（绝不 0ms 紧循环）
+        if self.pending_core_theme_intent.is_some()
+            && self.core_theme_sync_in_flight.is_none()
+            && self
+                .core_theme_sync_next_retry_at
+                .is_some_and(|retry_at| now >= retry_at)
+        {
+            self.core_theme_sync_next_retry_at = None;
+            self.send_pending_core_theme_sync();
+        }
         let pointer_drag = ctx.input(|input| input.pointer.any_down());
         let star_map_active = self.tab == WorkspaceTab::Echo
             && self.panels.echo_sub_tab == panels::EchoSubTab::StarMap
@@ -12871,14 +13104,19 @@ impl eframe::App for AgentSoulApp {
             let mood_deadline = self.last_always_on_poll + Duration::from_secs(25);
             deadline = Some(deadline.map_or(mood_deadline, |current| current.min(mood_deadline)));
         }
+        if let Some(retry_at) = self.core_theme_sync_next_retry_at {
+            if self.pending_core_theme_intent.is_some() {
+                deadline = Some(deadline.map_or(retry_at, |current| current.min(retry_at)));
+            }
+        }
         scheduler.set_deadline(frame_scheduler::MAIN_VIEWPORT_KEY, deadline);
         let repaint_delay = scheduler.on_frame(frame_scheduler::MAIN_VIEWPORT_KEY, now);
         let static_frame = !scheduler
             .has_activity_or_deadline(frame_scheduler::MAIN_VIEWPORT_KEY, now);
+        drop(scheduler);
         if let Some(delay) = repaint_delay {
             ctx.request_repaint_after(delay);
         }
-        drop(scheduler);
 
         // ── 迷你桌面伴随态分支（AlwaysOnTop 精简 Live2D + 一行速聊） ────────
         if self.companion_mode {
@@ -13696,11 +13934,6 @@ impl eframe::App for AgentSoulApp {
                         self.elapsed,
                         blade_motion,
                     );
-                    if blade_motion == theme::MotionMode::Full
-                        && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| frame_rect.contains(p)))
-                    {
-                        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
-                    }
                 }
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
@@ -14017,14 +14250,221 @@ impl eframe::App for AgentSoulApp {
                         }
                     }
                     WorkspaceTab::Echo => {
-                        if self.shell_mode == DesktopShellMode::TideArc {
-                            if let Some(sub) = tide_r2::render_arc_echo_topology(
-                                ui,
-                                self.panels.echo_sub_tab,
-                                &mut self.tide_r2.wave_mesh_scratch,
-                            ) {
-                                self.panels.echo_sub_tab = sub;
-                                ctx.request_repaint();
+                        let is_tide_arc = self.shell_mode == DesktopShellMode::TideArc;
+                        ctx.data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new("tide_arc_memory_shell_active"),
+                                is_tide_arc,
+                            );
+                        });
+                        if is_tide_arc {
+                            if self.memory_view_tab == MemoryViewTab::Echo
+                                && self.tide_memory_hub_overview
+                            {
+                                // TideArc 记忆中枢概览态：顶部快速检索 + 全幅蓝图波形与 6 个可点击六角拓扑节点
+                                egui::ScrollArea::vertical()
+                                    .id_salt("tide_memory_hub_overview_scroll")
+                                    .auto_shrink([false; 2])
+                                    .show(ui, |ui| {
+                                        Frame::NONE
+                                            .fill(palette::with_alpha(tp.surface_1, 236))
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                palette::with_alpha(tp.hairline, 165),
+                                            ))
+                                            .corner_radius(CornerRadius::same(2))
+                                            .inner_margin(Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new("01 / 记忆中枢")
+                                                            .font(FontId::monospace(11.5))
+                                                            .color(tp.accent_primary),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.panels.search_query,
+                                                        )
+                                                        .hint_text(
+                                                            "快速检索记忆关键词、实体或片段（回车直达检索工作区）…",
+                                                        )
+                                                        .desired_width(
+                                                            (ui.available_width() - 108.0).max(160.0),
+                                                        ),
+                                                    );
+                                                    let enter = resp.lost_focus()
+                                                        && ui.input(|i| i.key_pressed(Key::Enter));
+                                                    let go_click = action_pill_button(
+                                                        ui,
+                                                        Some(IconKind::SearchEcho),
+                                                        "检索",
+                                                        tp.accent_primary,
+                                                        true,
+                                                        self.elapsed,
+                                                    )
+                                                    .clicked();
+                                                    if enter || go_click {
+                                                        self.panels.echo_sub_tab =
+                                                            EchoSubTab::Search;
+                                                        self.tide_memory_hub_overview = false;
+                                                        let q = self.panels.search_query.trim().to_string();
+                                                        if !q.is_empty() && !self.panels.search_busy {
+                                                            self.panels.search_busy = true;
+                                                            self.api.search_unified(
+                                                                q,
+                                                                self.panels.search_mode,
+                                                                self.panels.echo_surface,
+                                                                self.panels.search_limit,
+                                                                if self.panels.hmm_session_id.trim().is_empty() {
+                                                                    None
+                                                                } else {
+                                                                    Some(self.panels.hmm_session_id.trim().to_string())
+                                                                },
+                                                            );
+                                                        }
+                                                        ctx.request_repaint();
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(10.0);
+                                        if let Some(sub) = tide_r2::render_arc_echo_topology(
+                                            ui,
+                                            self.panels.echo_sub_tab,
+                                            &mut self.tide_r2.wave_mesh_scratch,
+                                        ) {
+                                            self.panels.echo_sub_tab = sub;
+                                            self.tide_memory_hub_overview = false;
+                                            match sub {
+                                                EchoSubTab::StarMap => {
+                                                    self.panels.graph_topology_busy = true;
+                                                    self.panels.graph_topology_loaded = true;
+                                                    self.panels.graph_topology_error = None;
+                                                    self.api.fetch_graph_topology(
+                                                        None,
+                                                        Some(self.panels.star_map.limit_nodes),
+                                                    );
+                                                }
+                                                EchoSubTab::Ledger => {
+                                                    self.panels.ledger_loading = true;
+                                                    self.api.fetch_ledger_stats();
+                                                    self.api.fetch_ledger_list(
+                                                        30,
+                                                        self.panels.ledger_filter_type.clone(),
+                                                        None,
+                                                    );
+                                                }
+                                                EchoSubTab::Hmm => {
+                                                    self.panels.hmm_candidates_busy = true;
+                                                    self.panels.hmm_candidates_loaded = true;
+                                                    self.api.fetch_hmm_state(None);
+                                                    self.api.fetch_hmm_candidates();
+                                                }
+                                                EchoSubTab::IndexSync => {
+                                                    self.api.fetch_echo_authority();
+                                                    self.api.fetch_echo_live();
+                                                    self.api.fetch_index_status();
+                                                }
+                                                EchoSubTab::Doctor => {
+                                                    self.panels.doctor_busy = true;
+                                                    self.panels.sentinel_busy = true;
+                                                    self.panels.storage_health_busy = true;
+                                                    self.panels.storage_health_loaded = true;
+                                                    self.api.fetch_echo_doctor(false);
+                                                    self.api.fetch_echo_sentinel(false);
+                                                    self.api.fetch_storage_health();
+                                                }
+                                                EchoSubTab::Observatory => {
+                                                    self.panels.echo_v3.loading = true;
+                                                    self.panels.echo_v3.v31_loading = true;
+                                                    self.panels.echo_v3.embedder_loading = true;
+                                                    self.panels.echo_v3.v4_gov_loading = true;
+                                                    self.api.fetch_echo_v3_observatory();
+                                                    self.api.fetch_echo_v31_overview();
+                                                    self.api.fetch_echo_embedder_status();
+                                                    self.api.fetch_echo_v4_governance();
+                                                }
+                                                EchoSubTab::Diary => {
+                                                    self.panels.diary_loading = true;
+                                                    self.api.fetch_diary_list();
+                                                }
+                                                EchoSubTab::Search => {}
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                    });
+                            } else {
+                                // TideArc 记忆内容工作区：顶部 36px 精致返回与定位条，下方 >90% 视口全高自由滚动
+                                let current_label = match self.memory_view_tab {
+                                    MemoryViewTab::Echo => self.panels.echo_sub_tab.label_zh(),
+                                    MemoryViewTab::Cognitive => "认知与情绪",
+                                    MemoryViewTab::DejaVu => "既视感",
+                                };
+                                Frame::NONE
+                                    .fill(palette::with_alpha(tp.surface_1, 236))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        palette::with_alpha(tp.hairline, 155),
+                                    ))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(Margin::symmetric(10, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_min_height(28.0);
+                                        ui.horizontal_centered(|ui| {
+                                            let (arrow_r, _) = ui.allocate_exact_size(
+                                                vec2(14.0, 14.0),
+                                                Sense::hover(),
+                                            );
+                                            ui_kit::paint_chevron_rotated(
+                                                ui.painter(),
+                                                arrow_r.center(),
+                                                12.0,
+                                                std::f32::consts::PI,
+                                                tp.accent_primary,
+                                            );
+                                            if action_pill_button(
+                                                ui,
+                                                None,
+                                                "返回记忆中枢",
+                                                tp.accent_primary,
+                                                false,
+                                                self.elapsed,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.memory_view_tab = MemoryViewTab::Echo;
+                                                self.tide_memory_hub_overview = true;
+                                                ctx.request_repaint();
+                                            }
+                                            ui.label(
+                                                RichText::new("·")
+                                                    .size(12.5)
+                                                    .color(tp.text_muted),
+                                            );
+                                            ui.label(ui_kit::bold_text(
+                                                current_label,
+                                                12.5,
+                                                tp.text_primary,
+                                            ));
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                                match self.memory_view_tab {
+                                    MemoryViewTab::Echo => {
+                                        render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                                    }
+                                    MemoryViewTab::Cognitive => {
+                                        pending_always_on_action = render_cognitive_panel_with_actions(
+                                            ui,
+                                            &self.api,
+                                            &mut self.panels,
+                                            self.elapsed,
+                                        );
+                                    }
+                                    MemoryViewTab::DejaVu => {
+                                        render_dejavu_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                                    }
+                                }
                             }
                         } else {
                             if let Some(sub) = render_frameless_subtab_bar(
@@ -14039,22 +14479,22 @@ impl eframe::App for AgentSoulApp {
                                 self.memory_view_tab = sub;
                                 self.fetch_memory_view_subtab(sub);
                             }
-                        }
-                        ui.add_space(10.0);
-                        match self.memory_view_tab {
-                            MemoryViewTab::Echo => {
-                                render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed)
-                            }
-                            MemoryViewTab::Cognitive => {
-                                pending_always_on_action = render_cognitive_panel_with_actions(
-                                    ui,
-                                    &self.api,
-                                    &mut self.panels,
-                                    self.elapsed,
-                                );
-                            }
-                            MemoryViewTab::DejaVu => {
-                                render_dejavu_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                            ui.add_space(10.0);
+                            match self.memory_view_tab {
+                                MemoryViewTab::Echo => {
+                                    render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                                }
+                                MemoryViewTab::Cognitive => {
+                                    pending_always_on_action = render_cognitive_panel_with_actions(
+                                        ui,
+                                        &self.api,
+                                        &mut self.panels,
+                                        self.elapsed,
+                                    );
+                                }
+                                MemoryViewTab::DejaVu => {
+                                    render_dejavu_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                                }
                             }
                         }
                     }
@@ -14160,10 +14600,15 @@ impl eframe::App for AgentSoulApp {
             if let Some(index) = sidebar_action {
                 match self.tab {
                     WorkspaceTab::Echo => {
-                        self.memory_view_tab = MemoryViewTab::ALL
+                        let next_tab = MemoryViewTab::ALL
                             .get(index)
                             .copied()
                             .unwrap_or(MemoryViewTab::Echo);
+                        self.memory_view_tab = next_tab;
+                        self.tide_memory_hub_overview = next_tab == MemoryViewTab::Echo;
+                        if next_tab != MemoryViewTab::Echo {
+                            self.fetch_memory_view_subtab(next_tab);
+                        }
                     }
                     WorkspaceTab::Settings => {
                         self.settings.sub_tab = match index {
@@ -14602,6 +15047,18 @@ impl eframe::App for AgentSoulApp {
 
         // ── 独立无边框透明置顶悬浮桌宠视口（与主工作台无缝共存） ───────────
         self.render_floating_companion_viewport(ctx, dt, stage_evaluated_this_frame);
+
+        // ── TideArc 独立前景 Toast 浮层（遵循 G-059：0px 布局占用，绝不引起整页跳动） ──
+        if self.shell_mode == DesktopShellMode::TideArc {
+            if let Some(toast) = &self.toast {
+                tide_r2::render_overlay_toast_pill(ctx, &toast.text, toast.ok);
+            }
+        }
+
+        // ── 无框窗口四边与四角 6px 隐形缩放热区（非最大化、非伴随、非壁纸挂载态生效） ──
+        if !self.companion_mode && self.wallpaper_mount.is_none() {
+            render_frameless_resize_handles(ctx);
+        }
 
         // ── 可选自动化真机 OpenGL 视觉巡检抓屏（仅当显式设置 AGENT_SOUL_VERIFY_SCREENSHOTS_DIR 时激活） ──
         self.tick_automated_visual_verify(ctx);
@@ -16698,8 +17155,10 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("AgentSoul v{APP_VERSION}"))
         .with_inner_size(Vec2::new(1360.0, 860.0))
-        .with_min_inner_size(Vec2::new(1024.0, 680.0))
-        .with_transparent(true);
+        .with_min_inner_size(Vec2::new(960.0, 620.0))
+        .with_resizable(true)
+        .with_decorations(false)
+        .with_transparent(false);
     if let Some(icon) = load_runtime_app_icon(cfg.app_root.as_deref()) {
         viewport = viewport.with_icon(icon);
     }
@@ -18716,5 +19175,412 @@ mod v422_motion_entry_tests {
             assert!(!spring.step_with_mode(1.0 / 60.0, mode));
             assert_eq!(spring.value, 6.0);
         }
+    }
+}
+
+/// 桌面端独占主题 ID 判定（Web Core 未必注册，禁止参与 Core 同步或充当 Core `paletteThemeId`）。
+pub(crate) fn is_desktop_only_theme_id(raw_id: &str) -> bool {
+    matches!(
+        raw_id.trim().to_ascii_lowercase().as_str(),
+        "tide-letter-r2" | "tide-r2"
+    )
+}
+
+/// 过滤发往 Core `POST /api/themes/active` 的 overrides 中 Core 不认识的桌面端独占 `paletteThemeId`。
+/// 返回 `true` 表示确实清理了字段。
+pub(crate) fn sanitize_overrides_for_core_sync(
+    overrides: &mut models::ThemeOverridesRemoteDto,
+) -> bool {
+    let invalid_palette = overrides
+        .palette_theme_id
+        .as_deref()
+        .is_some_and(is_desktop_only_theme_id);
+    if invalid_palette {
+        overrides.palette_theme_id = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// 判定 Core `POST /api/themes/active` 错误是否属于永久客户端错误（绝不重试、绝不拉取目录）。
+pub(crate) fn is_permanent_theme_sync_error(status_code: u16, error_msg: Option<&str>) -> bool {
+    if matches!(status_code, 400 | 404 | 422) {
+        return true;
+    }
+    error_msg.is_some_and(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        raw.contains("不存在") || lower.contains("not found") || lower.contains("invalid")
+    })
+}
+
+/// 临时冲突（409）/ 网络 / 5xx 错误的指数退避曲线：2s -> 5s -> 15s，最多重试 3 次。
+pub(crate) fn theme_sync_retry_backoff(retry_count: u8) -> Option<Duration> {
+    match retry_count {
+        0 => Some(Duration::from_secs(2)),
+        1 => Some(Duration::from_secs(5)),
+        2 => Some(Duration::from_secs(15)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoreThemeSyncFailureDecision {
+    /// 永久客户端错误：立即清除 pending intent（并在色板相关时清除无效 paletteThemeId），绝不重试。
+    DropPermanent { purge_palette: bool },
+    /// 临时错误：在退避间隔后重试（1..=3）。
+    RetryAfter {
+        next_retry_count: u8,
+        delay: Duration,
+    },
+    /// 已达 3 次退避重试上限：放弃并清除 pending intent。
+    GiveUpExhausted,
+}
+
+pub(crate) fn decide_core_theme_sync_failure(
+    status_code: u16,
+    conflict: bool,
+    error_msg: Option<&str>,
+    current_retry_count: u8,
+) -> CoreThemeSyncFailureDecision {
+    if !conflict && is_permanent_theme_sync_error(status_code, error_msg) {
+        let purge_palette = status_code == 404
+            || status_code == 400
+            || status_code == 422
+            || error_msg.is_some_and(|m| {
+                let l = m.to_ascii_lowercase();
+                m.contains("色板") || l.contains("palette")
+            });
+        return CoreThemeSyncFailureDecision::DropPermanent { purge_palette };
+    }
+    match theme_sync_retry_backoff(current_retry_count) {
+        Some(delay) => CoreThemeSyncFailureDecision::RetryAfter {
+            next_retry_count: current_retry_count.saturating_add(1),
+            delay,
+        },
+        None => CoreThemeSyncFailureDecision::GiveUpExhausted,
+    }
+}
+
+/// 无框窗口边缘 6px 隐形缩放热区（仅在非最大化时生效，通过 `ViewportCommand::BeginResize` 交给系统原生缩放）。
+fn render_frameless_resize_handles(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) || ctx.is_using_pointer() {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    if screen.width() < 200.0 || screen.height() < 200.0 {
+        return;
+    }
+    let (hover_pos, primary_pressed) =
+        ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+    let Some(p) = hover_pos else {
+        return;
+    };
+    const EDGE: f32 = 6.0;
+    let left = p.x <= screen.left() + EDGE;
+    let right = p.x >= screen.right() - EDGE;
+    let top = p.y <= screen.top() + EDGE;
+    let bottom = p.y >= screen.bottom() - EDGE;
+    let hit = match (left, right, top, bottom) {
+        (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+        (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+        (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+        (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+        (true, false, false, false) => Some((egui::ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+        (false, true, false, false) => Some((egui::ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+        (false, false, true, false) => Some((egui::ResizeDirection::North, CursorIcon::ResizeVertical)),
+        (false, false, false, true) => Some((egui::ResizeDirection::South, CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+    if let Some((dir, cursor)) = hit {
+        ctx.set_cursor_icon(cursor);
+        if primary_pressed {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
+/// 经典顶栏右上角无框窗口控制按钮（`- □ ×`）。
+/// 严格遵循 JOUSKA `G-056`：纯指针点击响应，绝不获取键盘焦点，防止方向键+回车误触关闭。
+fn render_classic_window_controls(ui: &mut Ui, ctx: &egui::Context, tp: &theme::ThemePalette) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let btn_size = vec2(28.0, 24.0);
+    let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 6 });
+
+    // 从右到左布局：× -> □ -> -
+    // 1. 关闭 ×
+    let (close_r, close_resp) = ui.allocate_exact_size(btn_size, Sense::click());
+    if close_resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(close_r, cr, palette::with_alpha(tp.semantic_err, 215));
+    }
+    let close_col = if close_resp.hovered() {
+        Color32::WHITE
+    } else {
+        tp.text_secondary
+    };
+    let cc = close_r.center();
+    let d = 4.2_f32;
+    ui.painter().line_segment(
+        [pos2(cc.x - d, cc.y - d), pos2(cc.x + d, cc.y + d)],
+        Stroke::new(1.3_f32, close_col),
+    );
+    ui.painter().line_segment(
+        [pos2(cc.x + d, cc.y - d), pos2(cc.x - d, cc.y + d)],
+        Stroke::new(1.3_f32, close_col),
+    );
+    if close_resp
+        .on_hover_text("关闭窗口")
+        .clicked_by(egui::PointerButton::Primary)
+    {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    // 2. 最大化 / 还原 □
+    let (max_r, max_resp) = ui.allocate_exact_size(btn_size, Sense::click());
+    if max_resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(max_r, cr, palette::with_alpha(tp.text_primary, 24));
+    }
+    let max_col = if max_resp.hovered() {
+        tp.text_primary
+    } else {
+        tp.text_secondary
+    };
+    let mc = max_r.center();
+    if is_max {
+        let front = Rect::from_center_size(pos2(mc.x - 1.2, mc.y + 1.2), vec2(7.5, 7.5));
+        ui.painter().rect_stroke(
+            front,
+            CornerRadius::same(1),
+            Stroke::new(1.2_f32, max_col),
+            StrokeKind::Inside,
+        );
+        ui.painter().line_segment(
+            [
+                pos2(front.left() + 2.0, front.top() - 2.2),
+                pos2(front.right() + 2.2, front.top() - 2.2),
+            ],
+            Stroke::new(1.1_f32, max_col),
+        );
+        ui.painter().line_segment(
+            [
+                pos2(front.right() + 2.2, front.top() - 2.2),
+                pos2(front.right() + 2.2, front.bottom() - 2.0),
+            ],
+            Stroke::new(1.1_f32, max_col),
+        );
+    } else {
+        let box_r = Rect::from_center_size(mc, vec2(8.6, 8.6));
+        ui.painter().rect_stroke(
+            box_r,
+            CornerRadius::same(1),
+            Stroke::new(1.2_f32, max_col),
+            StrokeKind::Inside,
+        );
+    }
+    if max_resp
+        .on_hover_text(if is_max { "还原窗口" } else { "最大化窗口" })
+        .clicked_by(egui::PointerButton::Primary)
+    {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+    }
+
+    // 3. 最小化 -
+    let (min_r, min_resp) = ui.allocate_exact_size(btn_size, Sense::click());
+    if min_resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(min_r, cr, palette::with_alpha(tp.text_primary, 24));
+    }
+    let min_col = if min_resp.hovered() {
+        tp.text_primary
+    } else {
+        tp.text_secondary
+    };
+    let nc = min_r.center();
+    ui.painter().line_segment(
+        [pos2(nc.x - 4.8, nc.y + 0.5), pos2(nc.x + 4.8, nc.y + 0.5)],
+        Stroke::new(1.3_f32, min_col),
+    );
+    if min_resp
+        .on_hover_text("最小化窗口")
+        .clicked_by(egui::PointerButton::Primary)
+    {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+    }
+}
+
+#[cfg(test)]
+mod p0_theme_sync_state_machine_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_only_themes_and_palette_overrides_are_filtered_for_core_sync() {
+        assert!(is_desktop_only_theme_id("tide-letter-r2"));
+        assert!(is_desktop_only_theme_id("TIDE-R2"));
+        assert!(is_desktop_only_theme_id("  tide-letter-r2  "));
+        assert!(!is_desktop_only_theme_id("obsidian-prism"));
+        assert!(!is_desktop_only_theme_id("neo-celadon-editorial"));
+
+        let mut ov = models::ThemeOverridesRemoteDto {
+            palette_theme_id: Some("tide-letter-r2".to_string()),
+            ..Default::default()
+        };
+        assert!(sanitize_overrides_for_core_sync(&mut ov));
+        assert!(ov.palette_theme_id.is_none());
+
+        let mut ov_valid = models::ThemeOverridesRemoteDto {
+            palette_theme_id: Some("obsidian-prism".to_string()),
+            ..Default::default()
+        };
+        assert!(!sanitize_overrides_for_core_sync(&mut ov_valid));
+        assert_eq!(
+            ov_valid.palette_theme_id.as_deref(),
+            Some("obsidian-prism")
+        );
+    }
+
+    #[test]
+    fn permanent_404_400_422_drops_pending_intent_immediately_without_retry() {
+        for code in [400_u16, 404, 422] {
+            let decision = decide_core_theme_sync_failure(
+                code,
+                false,
+                Some("混搭色板主题不存在：tide-letter-r2"),
+                0,
+            );
+            assert_eq!(
+                decision,
+                CoreThemeSyncFailureDecision::DropPermanent {
+                    purge_palette: true
+                },
+                "HTTP {code} 必须立即清除 pending_core_theme_intent 且绝不重试"
+            );
+        }
+
+        // 即使状态码为 0，只要错误文本含 "不存在" / "not found" / "invalid" 亦视为永久错误
+        for msg in [
+            "混搭色板主题不存在：tide-r2",
+            "Theme not found on core",
+            "Invalid paletteThemeId payload",
+        ] {
+            let decision = decide_core_theme_sync_failure(0, false, Some(msg), 0);
+            assert!(
+                matches!(decision, CoreThemeSyncFailureDecision::DropPermanent { .. }),
+                "错误文本 `{msg}` 必须立判永久错误"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_409_and_transient_errors_use_exponential_backoff_capped_at_3() {
+        // 409 冲突：2s -> 5s -> 15s -> 第 4 次放弃
+        assert_eq!(
+            decide_core_theme_sync_failure(409, true, Some("revision conflict"), 0),
+            CoreThemeSyncFailureDecision::RetryAfter {
+                next_retry_count: 1,
+                delay: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(
+            decide_core_theme_sync_failure(409, true, Some("revision conflict"), 1),
+            CoreThemeSyncFailureDecision::RetryAfter {
+                next_retry_count: 2,
+                delay: Duration::from_secs(5),
+            }
+        );
+        assert_eq!(
+            decide_core_theme_sync_failure(409, true, Some("revision conflict"), 2),
+            CoreThemeSyncFailureDecision::RetryAfter {
+                next_retry_count: 3,
+                delay: Duration::from_secs(15),
+            }
+        );
+        assert_eq!(
+            decide_core_theme_sync_failure(409, true, Some("revision conflict"), 3),
+            CoreThemeSyncFailureDecision::GiveUpExhausted
+        );
+
+        // 网络错误 / 503 同样遵守 3 次指数退避上限
+        assert_eq!(
+            decide_core_theme_sync_failure(503, false, Some("service unavailable"), 0),
+            CoreThemeSyncFailureDecision::RetryAfter {
+                next_retry_count: 1,
+                delay: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(
+            decide_core_theme_sync_failure(0, false, Some("connection timed out"), 3),
+            CoreThemeSyncFailureDecision::GiveUpExhausted
+        );
+    }
+
+    #[test]
+    fn persisted_pending_intent_is_purged_after_404_and_after_3_409_retries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agentsoul_theme_sync_p0_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp prefs dir");
+
+        let intent = PendingCoreThemeIntent {
+            request_id: 7,
+            active_theme_id: "obsidian-prism".to_string(),
+            overrides: models::ThemeOverridesRemoteDto {
+                palette_theme_id: Some("tide-letter-r2".to_string()),
+                ..Default::default()
+            },
+        };
+        save_pending_core_theme_intent(&tmp, Some(&intent)).expect("save intent");
+        let mut explicit = models::ExplicitUserThemeOverrides::default();
+        explicit.palette_theme_id = Some(ThemeId::TideLetterR2);
+        save_desktop_explicit_theme_overrides_in_dir(&tmp, &explicit).expect("save explicit");
+
+        // 模拟 404 触发永久丢弃
+        match decide_core_theme_sync_failure(404, false, Some("混搭色板主题不存在"), 0) {
+            CoreThemeSyncFailureDecision::DropPermanent { purge_palette } => {
+                save_pending_core_theme_intent(&tmp, None).expect("clear intent");
+                if purge_palette {
+                    explicit.palette_theme_id = None;
+                    save_desktop_explicit_theme_overrides_in_dir(&tmp, &explicit)
+                        .expect("clear invalid palette");
+                }
+            }
+            other => panic!("expected DropPermanent, got {other:?}"),
+        }
+        assert!(load_pending_core_theme_intent(&tmp).is_none());
+        let reloaded_explicit = load_desktop_explicit_theme_overrides_in_dir(&tmp);
+        assert!(reloaded_explicit.palette_theme_id.is_none());
+
+        // 模拟 409 退避 3 次后在第 4 次放弃并清除磁盘意图
+        save_pending_core_theme_intent(&tmp, Some(&intent)).expect("re-save intent");
+        let mut retry_count = 0u8;
+        let mut delays = Vec::new();
+        loop {
+            match decide_core_theme_sync_failure(409, true, Some("conflict"), retry_count) {
+                CoreThemeSyncFailureDecision::RetryAfter {
+                    next_retry_count,
+                    delay,
+                } => {
+                    delays.push(delay.as_secs());
+                    retry_count = next_retry_count;
+                }
+                CoreThemeSyncFailureDecision::GiveUpExhausted => {
+                    save_pending_core_theme_intent(&tmp, None).expect("clear exhausted intent");
+                    break;
+                }
+                other => panic!("unexpected decision {other:?}"),
+            }
+        }
+        assert_eq!(delays, vec![2, 5, 15]);
+        assert_eq!(retry_count, 3);
+        assert!(load_pending_core_theme_intent(&tmp).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

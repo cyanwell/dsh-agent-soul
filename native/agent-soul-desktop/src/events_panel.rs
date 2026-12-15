@@ -532,6 +532,7 @@ impl EventsPanelState {
                             self.aurabot_studio.personas = parsed;
                             let cur = val
                                 .get("current")
+                                .or_else(|| val.pointer("/data/current"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();

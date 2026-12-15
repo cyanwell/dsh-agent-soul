@@ -414,6 +414,11 @@ pub fn set_active_desktop_shell_mode(mode: DesktopShellMode) {
     );
 }
 
+#[inline]
+pub fn is_tide_arc_shell() -> bool {
+    active_desktop_shell_mode() == DesktopShellMode::TideArc
+}
+
 impl ThemeId {
     // ── 100% 向后兼容旧关联常量别名（支持表达式求值与 match 分支模式匹配） ──
     #[allow(non_upper_case_globals, dead_code)]
@@ -3665,6 +3670,54 @@ pub fn build_cjk_font_definitions_for(theme: ThemeId) -> (FontDefinitions, FontL
     (fonts, report)
 }
 
+/// P0-4 内存瘦身：从基础 `FontDefinitions` 浅克隆派生 `TideLetterR2` 字体表，
+/// 100% 共享同一批系统字体 `Arc<FontData>`（零重复磁盘读，直省 ~52.8 MB 常驻 CPU RAM），
+/// 仅在存在可选用户 Display 字体时追加注册。
+pub fn derive_tide_r2_font_definitions(
+    base: &FontDefinitions,
+    base_report: &FontLoadReport,
+) -> (FontDefinitions, FontLoadReport) {
+    let mut fonts = base.clone();
+    let report = base_report.clone();
+    if !fonts.font_data.contains_key("user_local_display_font") {
+        let local_display_font = std::env::var_os("AGENT_SOUL_DISPLAY_FONT")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .map(|profile| {
+                        profile
+                            .join("Downloads")
+                            .join("5d26daa43b46a1562827428.ttf")
+                    })
+            });
+        if let Some(path) = local_display_font {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes.len() <= crate::theme_runtime_v11::MAX_LOCAL_FONT_BYTES
+                    && crate::theme_runtime_v11::validate_sfnt_font_bytes(&bytes).is_ok()
+                {
+                    let key = "user_local_display_font".to_string();
+                    fonts
+                        .font_data
+                        .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+                    let display_family = FontFamily::Name("Display".into());
+                    let fallback_chain = fonts
+                        .families
+                        .get(&FontFamily::Proportional)
+                        .cloned()
+                        .unwrap_or_default();
+                    let display_chain = fonts
+                        .families
+                        .entry(display_family)
+                        .or_insert(fallback_chain);
+                    display_chain.insert(0, key);
+                }
+            }
+        }
+    }
+    (fonts, report)
+}
+
 #[allow(dead_code)]
 pub fn install_cjk_fonts(ctx: &egui::Context) -> FontLoadReport {
     let (fonts, report) = build_cjk_font_definitions();
@@ -3724,9 +3777,54 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-/// 渲染 KPI 磁贴（严格对齐 6 档排印与真 Bold 字重，响应 `font_scale`）。
+/// 渲染 KPI 磁贴（严格对齐 6 档排印与真 Bold 字重，响应 `font_scale`；TideArc 壳下自动切换为蓝图纸面无框中框样式）。
 pub fn metric_tile(ui: &mut egui::Ui, title: &str, value: &str, subtitle: &str, accent: Color32) {
     let tp = active_palette();
+    if is_tide_arc_shell() {
+        let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
+            &tp,
+            tp.id == ThemeId::TideLetterR2,
+        );
+        let tile_bg = tokens.surface_clean;
+        let inner = Frame::NONE
+            .fill(tile_bg)
+            .inner_margin(Margin::symmetric(14, 11))
+            .show(ui, |ui| {
+                ui.set_min_width(176.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(scaled_px(type_scale::MICRO))
+                            .color(tokens.steel_decor),
+                    );
+                    ui.add_space(4.0);
+                    let fam = bold_family_for(ui.ctx());
+                    ui.label(
+                        egui::RichText::new(value)
+                            .font(FontId::new(scaled_px(type_scale::TITLE), fam))
+                            .color(tokens.ink_primary),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(subtitle)
+                            .size(scaled_px(type_scale::MICRO))
+                            .color(tokens.ink_secondary),
+                    );
+                });
+            });
+        let rect = inner.response.rect;
+        let p = ui.painter();
+        p.line_segment(
+            [rect.left_top(), rect.right_top()],
+            Stroke::new(1.0_f32, tokens.hairline_muted),
+        );
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.left_top(), vec2(18.0, 2.5)),
+            CornerRadius::ZERO,
+            accent,
+        );
+        return;
+    }
     crate::ui_kit::block_card(ui, &tp, Some(accent), |ui| {
         ui.set_min_width(184.0);
         ui.vertical(|ui| {

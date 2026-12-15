@@ -735,7 +735,7 @@ pub struct TurnRefImageInfo {
     pub label: Option<String>,
 }
 
-/// 将本回合入站图片（最多前 3 张）缓存到 `aurabot_dir/cache/turn-refs/<token>.<ext>`，
+/// 将本回合入站图片（最多前 4 张）缓存到 `aurabot_dir/cache/turn-refs/<token>.<ext>`，
 /// 并自动清理超过 30 分钟的过期缓存；返回仅含安全 token 的元数据供 Core 传递给 `qq_draw_image`。
 pub fn persist_turn_ref_images(
     aurabot_dir: &Path,
@@ -772,7 +772,7 @@ pub fn persist_turn_ref_images(
     let mut out = Vec::new();
     let salt = uuid::Uuid::new_v4().simple().to_string();
     let salt_short = &salt[..8];
-    for (idx, img) in encoded_images.iter().take(3).enumerate() {
+    for (idx, img) in encoded_images.iter().take(4).enumerate() {
         let Ok(bytes) = B64.decode(img.data.trim()) else {
             continue;
         };
@@ -793,6 +793,39 @@ pub fn persist_turn_ref_images(
         }
     }
     out
+}
+
+/// 轻量校验指定 `token` 对应的回合参考图文件是否仍在 `aurabot_dir/cache/turn-refs/<token>.<ext>` 磁盘上存在（零路径穿越）。
+pub fn turn_ref_image_exists(aurabot_dir: &Path, token: &str) -> bool {
+    let tok = token.trim();
+    if tok.len() < 8
+        || tok.len() > 64
+        || !tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    let dir = aurabot_dir.join("cache").join("turn-refs");
+    let Ok(canon_dir) = fs::canonicalize(&dir) else {
+        return false;
+    };
+    for ext in ["png", "jpg", "webp", "gif"] {
+        let cand = dir.join(format!("{tok}.{ext}"));
+        if !cand.is_file() {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            if canon.starts_with(&canon_dir) {
+                if let Ok(meta) = fs::metadata(&canon) {
+                    if meta.len() > 0 && (meta.len() as usize) <= MAX_SINGLE_IMAGE_BYTES {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 严格按白名单 token 从 `aurabot_dir/cache/turn-refs/` 读取本回合入站参考图（零路径穿越）。

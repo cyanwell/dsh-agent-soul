@@ -644,6 +644,114 @@ pub fn parse_message_event(raw: &Value, self_id: &str) -> Option<ParsedMessage> 
     })
 }
 
+/// 从 `onebot.get_msg(reply_id)` 返回的 `data` 中抽取被引用消息的简短文本摘要与图片段。
+/// 复用了与入站消息一致的数组段 / CQ 码解析逻辑，提取到的图片 `summary` 会标注「引用参考图」。
+pub fn extract_reply_message_content(raw_msg_data: &Value) -> (String, Vec<InboundMediaSegment>) {
+    let seg_values = extract_raw_segments(raw_msg_data);
+    let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<InboundMediaSegment> = Vec::new();
+
+    for seg in &seg_values {
+        let seg_type = seg.get("type").and_then(Value::as_str).unwrap_or("");
+        let data = seg.get("data").and_then(Value::as_object);
+        match seg_type {
+            "text" => {
+                if let Some(t) = data.and_then(|d| d.get("text")).and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        texts.push(t.to_string());
+                    }
+                }
+            }
+            "face" => {
+                let id = data
+                    .and_then(|d| d.get("id"))
+                    .map(value_to_string)
+                    .unwrap_or_default();
+                if let Some(name) = face_name_by_id(&id) {
+                    texts.push(format!("<face:{name}>"));
+                } else {
+                    texts.push("[表情]".to_string());
+                }
+            }
+            "image" | "mface" => {
+                let orig_summary = data
+                    .and_then(|d| d.get("summary"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let labeled_summary = match orig_summary {
+                    Some(s) if s.contains("引用参考图") => s.to_string(),
+                    Some(s) => format!("引用参考图: {s}"),
+                    None => "引用参考图".to_string(),
+                };
+                let media = InboundMediaSegment {
+                    seg_type: seg_type.to_string(),
+                    file: data
+                        .and_then(|d| d.get("file"))
+                        .map(value_to_string)
+                        .unwrap_or_default(),
+                    url: data
+                        .and_then(|d| d.get("url"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    summary: Some(labeled_summary),
+                    sub_type: data
+                        .and_then(|d| d.get("sub_type").or_else(|| d.get("subType")))
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                        }),
+                    emoji_id: data
+                        .and_then(|d| d.get("emoji_id").or_else(|| d.get("emojiId")))
+                        .map(value_to_string)
+                        .filter(|s| !s.is_empty()),
+                };
+                if !media.file.trim().is_empty()
+                    || media
+                        .url
+                        .as_deref()
+                        .map(|u| !u.trim().is_empty())
+                        .unwrap_or(false)
+                {
+                    images.push(media);
+                }
+                if is_sticker_segment(seg) {
+                    texts.push(orig_summary.unwrap_or("[表情包]").to_string());
+                } else {
+                    texts.push("[图片]".to_string());
+                }
+            }
+            "video" => texts.push("[视频]".to_string()),
+            "file" => {
+                let name = data
+                    .and_then(|d| d.get("name").or_else(|| d.get("file")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                texts.push(format!("[文件 {name}]"));
+            }
+            "json" => {
+                if let Some(card_data) = data.and_then(|d| d.get("data")) {
+                    texts.push(parse_json_share_card(card_data));
+                } else {
+                    texts.push("[卡片消息]".to_string());
+                }
+            }
+            "forward" => texts.push("[合并转发]".to_string()),
+            _ => {}
+        }
+    }
+
+    let cleaned = clean_multiline_spaces(&texts.join(""));
+    let summary = if cleaned.chars().count() > 120 {
+        let truncated: String = cleaned.chars().take(120).collect();
+        format!("{truncated}…")
+    } else {
+        cleaned
+    };
+
+    (summary, images)
+}
+
 /// 将原始 JSON 转为 `OneBotEvent`（便于传递给 `TitleFilter::should_ignore`）。
 pub fn to_onebot_event(raw: &Value) -> Option<OneBotEvent> {
     serde_json::from_value::<OneBotEvent>(raw.clone()).ok()
@@ -652,27 +760,81 @@ pub fn to_onebot_event(raw: &Value) -> Option<OneBotEvent> {
 fn extract_raw_segments(raw: &Value) -> Vec<Value> {
     match raw.get("message") {
         Some(Value::Array(arr)) => arr.iter().filter(|v| v.is_object()).cloned().collect(),
-        Some(Value::String(s)) => {
-            let cleaned = strip_cq_codes(s);
-            vec![serde_json::json!({ "type": "text", "data": { "text": cleaned } })]
-        }
-        _ => Vec::new(),
+        Some(Value::String(s)) => parse_cq_string_to_segments(s),
+        _ => raw
+            .get("raw_message")
+            .and_then(Value::as_str)
+            .map(parse_cq_string_to_segments)
+            .unwrap_or_default(),
     }
 }
 
-fn strip_cq_codes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// 反转义 OneBot CQ 码参数值与文本中的实体转义。
+fn unescape_cq_text(raw: &str) -> String {
+    raw.replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&#44;", ",")
+        .replace("&amp;", "&")
+}
+
+/// 轻量将 String 格式的 OneBot CQ 码消息（如 `[CQ:reply,id=123][CQ:image,file=a.jpg,url=https://...]看看这张`）
+/// 解析为标准消息段列表，避免直接 `strip_cq_codes` 丢失图片与引用信息。
+pub fn parse_cq_string_to_segments(s: &str) -> Vec<Value> {
+    let mut segments: Vec<Value> = Vec::new();
     let mut rest = s;
+
     while let Some(start) = rest.find("[CQ:") {
-        out.push_str(&rest[..start]);
-        if let Some(end_rel) = rest[start..].find(']') {
-            rest = &rest[start + end_rel + 1..];
-        } else {
-            return out;
+        let before = &rest[..start];
+        if !before.is_empty() {
+            let text = unescape_cq_text(before);
+            if !text.is_empty() {
+                segments.push(serde_json::json!({ "type": "text", "data": { "text": text } }));
+            }
+        }
+        let after_prefix = &rest[start + 4..];
+        let Some(end_rel) = after_prefix.find(']') else {
+            // 未闭合的 `[CQ:`，按普通文本保底丢弃尾部畸形片段
+            rest = "";
+            break;
+        };
+        let body = &after_prefix[..end_rel];
+        rest = &after_prefix[end_rel + 1..];
+
+        let mut parts = body.split(',');
+        let Some(cq_type_raw) = parts.next() else {
+            continue;
+        };
+        let cq_type = cq_type_raw.trim().to_ascii_lowercase();
+        if !matches!(
+            cq_type.as_str(),
+            "image" | "mface" | "reply" | "at" | "face" | "record" | "video" | "forward" | "poke"
+        ) {
+            continue;
+        }
+
+        let mut data_map = serde_json::Map::new();
+        for kv in parts {
+            if let Some((k, v)) = kv.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    data_map.insert(key.to_string(), Value::String(unescape_cq_text(v)));
+                }
+            }
+        }
+        segments.push(serde_json::json!({
+            "type": cq_type,
+            "data": Value::Object(data_map),
+        }));
+    }
+
+    if !rest.is_empty() {
+        let text = unescape_cq_text(rest);
+        if !text.is_empty() {
+            segments.push(serde_json::json!({ "type": "text", "data": { "text": text } }));
         }
     }
-    out.push_str(rest);
-    out
+
+    segments
 }
 
 fn clean_multiline_spaces(s: &str) -> String {
@@ -702,5 +864,60 @@ fn value_to_string(v: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cq_string_image_and_reply_segments() {
+        let raw = serde_json::json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 10001,
+            "self_id": 99999,
+            "message_id": 555,
+            "sender": { "nickname": "测试用户" },
+            "message": "[CQ:reply,id=43210]帮我看下这张[CQ:image,file=abc.png,url=https://multimedia.nt.qq.com.cn/download?appid=1407&amp;fileid=xyz,summary=测试图][CQ:unknown,foo=bar]"
+        });
+
+        let parsed = parse_message_event(&raw, "99999").expect("should parse cq string message");
+        assert_eq!(parsed.reply_id.as_deref(), Some("43210"));
+        assert_eq!(parsed.images.len(), 1);
+        assert_eq!(parsed.images[0].file, "abc.png");
+        assert_eq!(
+            parsed.images[0].url.as_deref(),
+            Some("https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=xyz")
+        );
+        assert_eq!(parsed.images[0].summary.as_deref(), Some("测试图"));
+        assert_eq!(parsed.text, "帮我看下这张[图片]");
+    }
+
+    #[test]
+    fn test_extract_reply_message_content_array_and_cq_string() {
+        let array_msg = serde_json::json!({
+            "message": [
+                { "type": "text", "data": { "text": "这是一张参考图" } },
+                { "type": "image", "data": { "file": "ref1.jpg", "url": "https://gchat.qpic.cn/gchatpic_new/1/ref1.jpg" } }
+            ]
+        });
+        let (summary, imgs) = extract_reply_message_content(&array_msg);
+        assert_eq!(summary, "这是一张参考图[图片]");
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].file, "ref1.jpg");
+        assert_eq!(imgs[0].summary.as_deref(), Some("引用参考图"));
+
+        let cq_msg = serde_json::json!({
+            "message": "老图[CQ:image,file=ref2.png,url=https://multimedia.nt.qq.com.cn/dl?a=1&amp;b=2]"
+        });
+        let (summary2, imgs2) = extract_reply_message_content(&cq_msg);
+        assert_eq!(summary2, "老图[图片]");
+        assert_eq!(imgs2.len(), 1);
+        assert_eq!(
+            imgs2[0].url.as_deref(),
+            Some("https://multimedia.nt.qq.com.cn/dl?a=1&b=2")
+        );
     }
 }

@@ -430,27 +430,36 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         }
     }
 
-    // 6. 主工作区双栏：左列团队列表 + Bento 并发分身墙 | 右列选中实例消息板/DAG/日志与 Steer/Kill 控制台
+    // 6. 主工作区双栏：>= 760px 左右双栏，< 760px 单列垂直堆叠并由外层统一滚动
     let avail_w = ui.available_width();
-    let split = avail_w >= 880.0;
+    let split = avail_w >= 760.0;
 
     if split {
-        let left_w = (avail_w * 0.56).clamp(440.0, 760.0);
-        let right_w = (avail_w - left_w - 12.0).max(320.0);
+        let gap = 12.0_f32;
+        let left_w = ((avail_w - gap) * 0.54)
+            .clamp(320.0, 740.0)
+            .min((avail_w - gap - 320.0).max(320.0));
+        let right_w = (avail_w - left_w - gap).max(320.0);
+        let avail_h = ui.available_height().max(260.0);
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(
-                vec2(left_w, ui.available_height()),
+                vec2(left_w, avail_h),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    render_team_left_column(ui, api, state, &filtered, elapsed);
+                    render_team_left_column(ui, api, state, &filtered, elapsed, false);
                 },
             );
             ui.allocate_ui_with_layout(
-                vec2(right_w, ui.available_height()),
+                vec2(right_w, avail_h),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    render_team_detail_column(ui, api, state, elapsed);
+                    ScrollArea::vertical()
+                        .id_salt("team_detail_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            render_team_detail_column(ui, api, state, elapsed);
+                        });
                 },
             );
         });
@@ -459,7 +468,7 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
             .id_salt("team_stacked_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                render_team_left_column(ui, api, state, &filtered, elapsed);
+                render_team_left_column(ui, api, state, &filtered, elapsed, true);
                 ui.add_space(10.0);
                 render_team_detail_column(ui, api, state, elapsed);
             });
@@ -472,159 +481,181 @@ fn render_team_left_column(
     state: &mut PanelsState,
     filtered: &[TeamInstanceItem],
     elapsed: f32,
+    stacked: bool,
+) {
+    if stacked {
+        render_team_left_column_inner(ui, api, state, filtered, elapsed);
+    } else {
+        ScrollArea::vertical()
+            .id_salt("team_instances_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                render_team_left_column_inner(ui, api, state, filtered, elapsed);
+            });
+    }
+}
+
+fn render_team_left_column_inner(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    filtered: &[TeamInstanceItem],
+    elapsed: f32,
 ) {
     let tp = active_palette();
-    ScrollArea::vertical()
-        .id_salt("team_instances_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if filtered.is_empty() {
-                render_empty_glass_notice(
-                    ui,
-                    IconKind::CommitteeGroup,
-                    "当前暂无活跃智能体团队实例 · 在对话中使用 /team 或派发 Swarm / Committee 任务后此处将实时呈现并发分身与 DAG 波次。",
-                    tp.seal_red,
-                    elapsed,
-                );
-                return;
-            }
+    if filtered.is_empty() {
+        render_empty_glass_notice(
+            ui,
+            IconKind::CommitteeGroup,
+            "当前暂无活跃智能体团队实例 · 在对话中使用 /team 或派发 Swarm / Committee 任务后此处将实时呈现并发分身与 DAG 波次。",
+            tp.seal_red,
+            elapsed,
+        );
+        return;
+    }
 
-            // 1. 团队实例清单
-            ui.label(bold_text(
-                format!("团队实例 ({})", filtered.len()),
-                type_scale::CAPTION,
-                tp.text_secondary,
-            ));
-            ui.add_space(6.0);
+    // 1. 团队实例清单
+    ui.label(bold_text(
+        format!("团队实例 ({})", filtered.len()),
+        type_scale::CAPTION,
+        tp.text_secondary,
+    ));
+    ui.add_space(6.0);
 
-            for item in filtered {
-                let is_sel = state
-                    .team_selected
-                    .as_ref()
-                    .is_some_and(|(k, id)| k == &item.kind && id == &item.id);
-                let accent = kind_accent(&item.kind);
-                let st_col = status_accent(&item.status);
-                let fill = if is_sel {
-                    palette::mix_color(tp.surface_2, accent, 0.14, 240)
+    for item in filtered {
+        let is_sel = state
+            .team_selected
+            .as_ref()
+            .is_some_and(|(k, id)| k == &item.kind && id == &item.id);
+        let accent = kind_accent(&item.kind);
+        let st_col = status_accent(&item.status);
+        let fill = if is_sel {
+            palette::mix_color(tp.surface_2, accent, 0.14, 240)
+        } else {
+            tp.surface_1
+        };
+        let resp = Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(
+                if is_sel { 1.35_f32 } else { 1.0_f32 },
+                if is_sel {
+                    palette::with_alpha(accent, 210)
                 } else {
-                    tp.surface_1
-                };
-                let resp = Frame::NONE
-                    .fill(fill)
-                    .stroke(Stroke::new(
-                        if is_sel { 1.35_f32 } else { 1.0_f32 },
-                        if is_sel {
-                            palette::with_alpha(accent, 210)
+                    palette::with_alpha(tp.hairline, 175)
+                },
+            ))
+            .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 11 }))
+            .inner_margin(Margin::same(11))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let kind_tag = if item.kind.eq_ignore_ascii_case("committee") {
+                        "Committee"
+                    } else {
+                        "Swarm"
+                    };
+                    semantic_badge(ui, &tp, kind_tag, accent);
+                    ui.label(bold_text(
+                        if item.title.trim().is_empty() {
+                            item.id.as_str()
                         } else {
-                            palette::with_alpha(tp.hairline, 175)
+                            item.title.as_str()
                         },
-                    ))
-                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 11 }))
-                    .inner_margin(Margin::same(11))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let kind_tag = if item.kind.eq_ignore_ascii_case("committee") {
-                                "Committee"
-                            } else {
-                                "Swarm"
-                            };
-                            semantic_badge(ui, &tp, kind_tag, accent);
-                            ui.label(bold_text(
-                                if item.title.trim().is_empty() {
-                                    item.id.as_str()
-                                } else {
-                                    item.title.as_str()
-                                },
-                                type_scale::BODY - 0.5,
-                                tp.text_primary,
-                            ));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                status_beacon(
-                                    ui,
-                                    status_label_zh(&item.status),
-                                    st_col,
-                                    matches!(
-                                        item.status.to_ascii_lowercase().as_str(),
-                                        "running" | "working" | "executing" | "active"
-                                    ),
-                                    elapsed,
-                                );
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(mono_meta(
-                                format!(
-                                    "ID {} · 分身 {}/{} · 更新 {}",
-                                    truncate_chars(&item.id, 14),
-                                    item.working_count,
-                                    item.members_count.max(item.workers.len()),
-                                    short_iso_time(item.updated_at.as_deref().unwrap_or(""))
-                                ),
-                                type_scale::MICRO,
-                                tp.text_muted,
-                            ));
-                            if item.open_attentions > 0 {
-                                semantic_badge(
-                                    ui,
-                                    &tp,
-                                    &format!("告警 {}", item.open_attentions),
-                                    tp.semantic_warn,
-                                );
-                            }
-                        });
-                    })
-                    .response
-                    .interact(Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    state.team_selected = Some((item.kind.clone(), item.id.clone()));
-                    state.team_kill_confirm = None;
-                    api.fetch_team_detail(item.kind.clone(), item.id.clone());
-                }
-                ui.add_space(6.0);
-            }
-
-            // 2. Bento 并发分身卡片墙（来自当前选中团队的明细或实例 workers）
-            let workers: Vec<TeamWorkerInfo> = state
-                .team_detail
-                .as_ref()
-                .map(|d| d.workers.clone())
-                .filter(|w| !w.is_empty())
-                .unwrap_or_else(|| {
-                    filtered
-                        .iter()
-                        .find(|it| {
-                            state
-                                .team_selected
-                                .as_ref()
-                                .is_some_and(|(k, id)| k == &it.kind && id == &it.id)
-                        })
-                        .map(|it| it.workers.clone())
-                        .unwrap_or_default()
-                });
-
-            if !workers.is_empty() {
-                ui.add_space(8.0);
-                ui.label(bold_text(
-                    format!("Bento 并发分身卡片墙 ({} 席)", workers.len()),
-                    type_scale::CAPTION,
-                    tp.text_primary,
-                ));
-                ui.add_space(6.0);
-
-                for pair in workers.chunks(2) {
-                    ui.columns(2, |cols| {
-                        for (c_idx, worker) in pair.iter().enumerate() {
-                            render_worker_bento_card(&mut cols[c_idx], worker, state, elapsed);
-                        }
+                        type_scale::BODY - 0.5,
+                        tp.text_primary,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        status_beacon(
+                            ui,
+                            status_label_zh(&item.status),
+                            st_col,
+                            matches!(
+                                item.status.to_ascii_lowercase().as_str(),
+                                "running" | "working" | "executing" | "active"
+                            ),
+                            elapsed,
+                        );
                     });
-                    ui.add_space(6.0);
-                }
-            }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(mono_meta(
+                        format!(
+                            "ID {} · 分身 {}/{} · 更新 {}",
+                            truncate_chars(&item.id, 14),
+                            item.working_count,
+                            item.members_count.max(item.workers.len()),
+                            short_iso_time(item.updated_at.as_deref().unwrap_or(""))
+                        ),
+                        type_scale::MICRO,
+                        tp.text_muted,
+                    ));
+                    if item.open_attentions > 0 {
+                        semantic_badge(
+                            ui,
+                            &tp,
+                            &format!("告警 {}", item.open_attentions),
+                            tp.semantic_warn,
+                        );
+                    }
+                });
+            })
+            .response
+            .interact(Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            state.team_selected = Some((item.kind.clone(), item.id.clone()));
+            state.team_kill_confirm = None;
+            api.fetch_team_detail(item.kind.clone(), item.id.clone());
+        }
+        ui.add_space(6.0);
+    }
+
+    // 2. Bento 并发分身卡片墙（来自当前选中团队的明细或实例 workers）
+    let workers: Vec<TeamWorkerInfo> = state
+        .team_detail
+        .as_ref()
+        .map(|d| d.workers.clone())
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| {
+            filtered
+                .iter()
+                .find(|it| {
+                    state
+                        .team_selected
+                        .as_ref()
+                        .is_some_and(|(k, id)| k == &it.kind && id == &it.id)
+                })
+                .map(|it| it.workers.clone())
+                .unwrap_or_default()
         });
+
+    if !workers.is_empty() {
+        ui.add_space(8.0);
+        ui.label(bold_text(
+            format!("Bento 并发分身卡片墙 ({} 席)", workers.len()),
+            type_scale::CAPTION,
+            tp.text_primary,
+        ));
+        ui.add_space(6.0);
+
+        if ui.available_width() >= 520.0 {
+            for pair in workers.chunks(2) {
+                ui.columns(2, |cols| {
+                    for (c_idx, worker) in pair.iter().enumerate() {
+                        render_worker_bento_card(&mut cols[c_idx], worker, state, elapsed);
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        } else {
+            for worker in &workers {
+                render_worker_bento_card(ui, worker, state, elapsed);
+                ui.add_space(6.0);
+            }
+        }
+    }
 }
 
 fn render_worker_bento_card(

@@ -3,7 +3,7 @@
 //! 职责：
 //! - `build_rounded_image_mesh` / `paint_rounded_image`：使用纯 CPU ~32 顶点凸扇形 UV `epaint::Mesh`
 //!   绘制抗锯齿真圆角图片，100% 解决 egui 默认 `painter.image()` 直角刺穿圆角边框的问题；
-//! - `TextureLruCache`：默认 384 MiB 显存预算，确保 18 张壁纸热切零淘汰零卡顿，按帧号淘汰最久未使用的 GPU 纹理句柄；
+//! - `TextureLruCache`：默认 160 MiB 显存预算，可常驻 8–10 张 2K 壁纸无切换卡顿，按帧号淘汰最久未使用的 GPU 纹理句柄并同步清理元数据；
 //! - `V22AssetLocator`：支持新目录规范 `assets/v22/themes/<slug>/{backdrop-2k.webp,stage-mascot.png}`
 //!   及本机私享目录 `<soulRoot>/51-形象/皮肤资产/agentsoul-v23-yanqing/`（无缝兼容 `v22-yanqing` 与公开大肥鱼回退，
 //!   源码零硬编码任何个人用户名或私密路径）；
@@ -26,10 +26,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-/// 默认显存预算上限：384 MiB（确保 18 张壁纸热切零淘汰零卡顿，LG-005）
-pub const DEFAULT_TEXTURE_LRU_BUDGET_BYTES: usize = 384 * 1024 * 1024;
-/// P3R 全图壁纸后台解码最长边上限，保留 3200×1800 横幅的原生清晰度。
-pub const P3R_FULL_WALLPAPER_MAX_EDGE_PX: u32 = 3200;
+/// 默认显存预算上限：160 MiB（常驻 8–10 张 2K 壁纸热切无卡顿，大幅压降 VRAM 峰值）
+pub const DEFAULT_TEXTURE_LRU_BUDGET_BYTES: usize = 160 * 1024 * 1024;
+/// P3R 全图壁纸后台解码最长边上限：2560px（2560×1440 下 1:1 像素锐利，单张壁纸 VRAM 省 36%）
+pub const P3R_FULL_WALLPAPER_MAX_EDGE_PX: u32 = 2560;
+/// 失败键缓存上限：超出时淘汰最旧记录，防止长期运行产生小内存慢泄漏
+pub const MAX_TEXTURE_FAILED_KEYS: usize = 128;
 /// 每帧最多从后台解码通道上传至 GPU 的纹理数，杜绝单帧 GPU 上传卡顿
 pub const ASYNC_TEX_MAX_UPLOADS_PER_FRAME: usize = 2;
 /// 每个圆角的扇形分段数（4 角 × (7 + 1) = 32 圆周顶点 + 1 中心点 = 33 顶点）
@@ -847,7 +849,7 @@ fn load_global_badge_atlas_once(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 有界显存 LRU 追踪器与纹理池（默认 384 MiB 预算，按帧号淘汰）
+// 有界显存 LRU 追踪器与纹理池（默认 160 MiB 预算，按帧号淘汰）
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone)]
@@ -921,6 +923,10 @@ impl<V> LruBudgetCache<V> {
     }
 
     pub fn insert(&mut self, key: String, value: V, bytes: usize) -> usize {
+        self.insert_returning_evicted(key, value, bytes).len()
+    }
+
+    pub fn insert_returning_evicted(&mut self, key: String, value: V, bytes: usize) -> Vec<String> {
         let now = self.frame;
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
@@ -939,8 +945,8 @@ impl<V> LruBudgetCache<V> {
         self.evict_over_budget(&key)
     }
 
-    fn evict_over_budget(&mut self, protected_key: &str) -> usize {
-        let mut evicted = 0usize;
+    fn evict_over_budget(&mut self, protected_key: &str) -> Vec<String> {
+        let mut evicted = Vec::new();
         while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
             let mut oldest = self.recency.iter();
             let first = oldest.next();
@@ -955,7 +961,7 @@ impl<V> LruBudgetCache<V> {
             self.recency.remove(&(frame, vk.clone()));
             if let Some(removed) = self.entries.remove(&vk) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-                evicted += 1;
+                evicted.push(vk);
             }
         }
         evicted
@@ -1208,7 +1214,7 @@ impl AsyncImageDecoder {
     }
 }
 
-/// 面向 `egui::TextureHandle` 的有界显存 LRU 纹理池（默认 384 MiB），内置双线程零卡顿异步解码管线。
+/// 面向 `egui::TextureHandle` 的有界显存 LRU 纹理池（默认 160 MiB），内置双线程零卡顿异步解码管线。
 pub struct TextureLruCache {
     inner: LruBudgetCache<TextureHandle>,
     failed_keys: HashMap<String, u64>,
@@ -1346,11 +1352,11 @@ impl TextureLruCache {
             if is_full {
                 if self.inflight_full_gen.get(&key) == Some(&full_gen) {
                     self.inflight_full_gen.remove(&key);
-                    self.failed_keys.insert(key, self.inner.current_frame());
+                    self.record_failed_key(key);
                 }
             } else {
                 self.inflight_thumbs.remove(&key);
-                self.failed_keys.insert(key, self.inner.current_frame());
+                self.record_failed_key(key);
             }
         }
 
@@ -1411,11 +1417,35 @@ impl TextureLruCache {
         self.inner.get(key)
     }
 
+    fn record_failed_key(&mut self, key: String) {
+        let now = self.inner.current_frame();
+        self.failed_keys.insert(key, now);
+        self.prune_failed_keys_if_needed();
+    }
+
+    fn prune_failed_keys_if_needed(&mut self) {
+        while self.failed_keys.len() > MAX_TEXTURE_FAILED_KEYS {
+            let oldest_key = self
+                .failed_keys
+                .iter()
+                .min_by_key(|(k, frame)| (**frame, k.as_str()))
+                .map(|(k, _)| k.clone());
+            let Some(victim) = oldest_key else {
+                break;
+            };
+            self.failed_keys.remove(&victim);
+        }
+    }
+
     pub fn insert(&mut self, key: String, handle: TextureHandle) {
         let [w, h] = handle.size();
         let bytes = w.saturating_mul(h).saturating_mul(4);
         self.failed_keys.remove(&key);
-        self.inner.insert(key, handle, bytes);
+        let evicted_keys = self.inner.insert_returning_evicted(key, handle, bytes);
+        for evicted in evicted_keys {
+            self.edge_colors.remove(&evicted);
+        }
+        self.prune_failed_keys_if_needed();
     }
 
     /// 从本地图片文件加载并缓存到 LRU 纹理池；文件缺失或损坏时静默回退返回 `None` 绝不 panic。
@@ -1445,20 +1475,17 @@ impl TextureLruCache {
             return None;
         }
         let Ok(bytes) = fs::read(path) else {
-            self.failed_keys
-                .insert(key.to_string(), self.inner.current_frame());
+            self.record_failed_key(key.to_string());
             return None;
         };
         let Ok(img) = image::load_from_memory(&bytes) else {
-            self.failed_keys
-                .insert(key.to_string(), self.inner.current_frame());
+            self.record_failed_key(key.to_string());
             return None;
         };
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         if w == 0 || h == 0 {
-            self.failed_keys
-                .insert(key.to_string(), self.inner.current_frame());
+            self.record_failed_key(key.to_string());
             return None;
         }
         let dims = [w as usize, h as usize];
@@ -1719,7 +1746,7 @@ impl TextureLruCache {
 
     /// 全异步后台解码加载 P3R 高清壁纸并返回完整可视化元数据（含自动采样的边缘纯色 `edge_bg_color` 与实际竖图标记）：
     /// - 命中缓存 → O(1) 立即返回；
-    /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 3200px，负空间竖图同步执行 3.2%/2.0% 平滑羽化与边缘中位采样）；
+    /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 2560px，负空间竖图同步执行 3.2%/2.0% 平滑羽化与边缘中位采样）；
     /// - 解码期间自动返回上一张已就绪壁纸及其自身对应的 `edge_bg_color / is_portrait` 无缝托底，杜绝黑闪与横竖错配！
     pub fn load_p3r_wallpaper_full_with_meta(
         &mut self,
@@ -3045,7 +3072,66 @@ mod tests {
         assert!(cache.contains("tex_a"));
         assert!(cache.contains("tex_c"));
         assert!(cache.total_bytes() <= cache.max_bytes());
-        assert_eq!(DEFAULT_TEXTURE_LRU_BUDGET_BYTES, 384 * 1024 * 1024);
+        assert_eq!(DEFAULT_TEXTURE_LRU_BUDGET_BYTES, 160 * 1024 * 1024);
+        assert_eq!(P3R_FULL_WALLPAPER_MAX_EDGE_PX, 2560);
+    }
+
+    #[test]
+    fn texture_lru_eviction_cleans_edge_colors_and_bounds_failed_keys() {
+        let ctx = Context::default();
+        // LruBudgetCache 最低预算夹紧 1024 bytes；单张 16x16 RGBA 占 1024 bytes，预算 2048 bytes 最多容 2 张，第 3 张必驱逐第 1 张
+        let mut cache = TextureLruCache::with_budget_bytes(2048);
+
+        cache.begin_frame();
+        let h1 = ctx.load_texture(
+            "tex_1",
+            ColorImage::new([16, 16], Color32::RED),
+            TextureOptions::LINEAR,
+        );
+        cache.insert("tex_1".to_string(), h1);
+        cache
+            .edge_colors
+            .insert("tex_1".to_string(), Color32::from_rgb(10, 20, 30));
+
+        cache.begin_frame();
+        let h2 = ctx.load_texture(
+            "tex_2",
+            ColorImage::new([16, 16], Color32::GREEN),
+            TextureOptions::LINEAR,
+        );
+        cache.insert("tex_2".to_string(), h2);
+        cache
+            .edge_colors
+            .insert("tex_2".to_string(), Color32::from_rgb(40, 50, 60));
+
+        // 注入超上限的 failed_keys，验证触发驱逐/写入时被裁剪到 <= MAX_TEXTURE_FAILED_KEYS
+        for i in 0..(MAX_TEXTURE_FAILED_KEYS + 16) {
+            cache.begin_frame();
+            cache.record_failed_key(format!("broken_{i}"));
+        }
+        assert_eq!(cache.failed_keys.len(), MAX_TEXTURE_FAILED_KEYS);
+        assert!(!cache.failed_keys.contains_key("broken_0"));
+        assert!(cache
+            .failed_keys
+            .contains_key(&format!("broken_{}", MAX_TEXTURE_FAILED_KEYS + 15)));
+
+        // 插入第 3 张触发 LRU 驱逐 tex_1，同步清理 edge_colors["tex_1"]
+        cache.begin_frame();
+        let h3 = ctx.load_texture(
+            "tex_3",
+            ColorImage::new([16, 16], Color32::BLUE),
+            TextureOptions::LINEAR,
+        );
+        cache.insert("tex_3".to_string(), h3);
+
+        assert!(!cache.inner.contains("tex_1"));
+        assert!(
+            !cache.edge_colors.contains_key("tex_1"),
+            "evicted texture key must be removed from edge_colors"
+        );
+        assert!(cache.inner.contains("tex_2"));
+        assert!(cache.edge_colors.contains_key("tex_2"));
+        assert!(cache.inner.contains("tex_3"));
     }
 
     #[test]

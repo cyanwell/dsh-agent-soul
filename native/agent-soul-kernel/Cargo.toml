@@ -30,3 +30,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+# 注意：ternary_index::ComputePool 使用 std::panic::catch_unwind 防止 worker panic 死锁，故不设 panic = "abort"

@@ -1,9 +1,46 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// 高刷交互节拍：144 Hz（拖拽、弹簧动画等对跟手度敏感的交互）
 pub const TARGET_FRAME_PERIOD: Duration = Duration::from_micros(6944);
+/// 中刷流畅节拍：60 Hz（SSE 流式打字、Live2D 口型/微动、主题淡入淡出、浮窗桌宠、星图交互）
+pub const MEDIUM_FRAME_PERIOD: Duration = Duration::from_micros(16_667);
+/// 低功耗待机节拍：30 Hz（动态壁纸环境呼吸、背景粒子、星图慢速自转等柔和动画）
+pub const AMBIENT_FRAME_PERIOD: Duration = Duration::from_micros(33_333);
+
 pub const MAIN_VIEWPORT_KEY: u64 = 0;
 pub const FLOATING_VIEWPORT_KEY: u64 = 1;
+
+const HIGH_CADENCE_MASK: u32 = ActivityReason::PointerDrag.bit() | ActivityReason::Spring.bit();
+const MEDIUM_CADENCE_MASK: u32 = ActivityReason::SseStream.bit()
+    | ActivityReason::Live2d.bit()
+    | ActivityReason::StarMap.bit()
+    | ActivityReason::ThemeTransition.bit()
+    | ActivityReason::FloatingCompanion.bit();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameCadenceTier {
+    /// 无任何活跃动画与未到期截止时间：严格 0 Hz 零唤醒
+    Idle,
+    /// 待机柔和动画档：30 Hz (`AMBIENT_FRAME_PERIOD`)
+    Ambient30Hz,
+    /// 常规动效/流式交互档：60 Hz (`MEDIUM_FRAME_PERIOD`)
+    Medium60Hz,
+    /// 高刷跟手交互档：144 Hz (`TARGET_FRAME_PERIOD`)
+    High144Hz,
+}
+
+impl FrameCadenceTier {
+    #[allow(dead_code)]
+    pub const fn period(self) -> Option<Duration> {
+        match self {
+            Self::Idle => None,
+            Self::Ambient30Hz => Some(AMBIENT_FRAME_PERIOD),
+            Self::Medium60Hz => Some(MEDIUM_FRAME_PERIOD),
+            Self::High144Hz => Some(TARGET_FRAME_PERIOD),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -23,6 +60,40 @@ impl ActivityReason {
     const fn bit(self) -> u32 {
         1 << self as u8
     }
+
+    #[allow(dead_code)]
+    pub const fn tier(self) -> FrameCadenceTier {
+        match self {
+            Self::PointerDrag | Self::Spring => FrameCadenceTier::High144Hz,
+            Self::SseStream
+            | Self::Live2d
+            | Self::StarMap
+            | Self::ThemeTransition
+            | Self::FloatingCompanion => FrameCadenceTier::Medium60Hz,
+            Self::AutoRotate | Self::Wallpaper => FrameCadenceTier::Ambient30Hz,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn frame_period(self) -> Duration {
+        match self.tier() {
+            FrameCadenceTier::High144Hz => TARGET_FRAME_PERIOD,
+            FrameCadenceTier::Medium60Hz => MEDIUM_FRAME_PERIOD,
+            FrameCadenceTier::Ambient30Hz | FrameCadenceTier::Idle => AMBIENT_FRAME_PERIOD,
+        }
+    }
+}
+
+const fn tier_for_bits(active_reasons: u32) -> FrameCadenceTier {
+    if active_reasons == 0 {
+        FrameCadenceTier::Idle
+    } else if (active_reasons & HIGH_CADENCE_MASK) != 0 {
+        FrameCadenceTier::High144Hz
+    } else if (active_reasons & MEDIUM_CADENCE_MASK) != 0 {
+        FrameCadenceTier::Medium60Hz
+    } else {
+        FrameCadenceTier::Ambient30Hz
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -32,7 +103,8 @@ struct ViewportSchedule {
     deadline: Option<Instant>,
 }
 
-/// Per-viewport on-demand cadence. An idle viewport has no scheduled wakeup.
+/// Per-viewport on-demand cadence with tiered refresh rates (144Hz / 60Hz / 30Hz / 0Hz).
+/// An idle viewport has no scheduled wakeup.
 #[derive(Debug, Default, Clone)]
 pub struct FrameScheduler {
     viewports: HashMap<u64, ViewportSchedule>,
@@ -59,16 +131,26 @@ impl FrameScheduler {
             .map_or(0, |state| state.active_reasons)
     }
 
+    #[allow(dead_code)]
+    pub fn cadence_tier(&self, viewport: u64) -> FrameCadenceTier {
+        tier_for_bits(self.activity_bits(viewport))
+    }
+
+    #[allow(dead_code)]
+    pub fn target_period(&self, viewport: u64) -> Option<Duration> {
+        self.cadence_tier(viewport).period()
+    }
+
     /// Records a rendered frame and returns its next bounded repaint delay.
     pub fn on_frame(&mut self, viewport: u64, now: Instant) -> Option<Duration> {
         let state = self.viewports.entry(viewport).or_default();
         let elapsed = state.last_frame.map(|last| now.saturating_duration_since(last));
         state.last_frame = Some(now);
 
-        let active_delay = (state.active_reasons != 0).then(|| {
+        let active_delay = tier_for_bits(state.active_reasons).period().map(|period| {
             elapsed
-                .map(|spent| TARGET_FRAME_PERIOD.saturating_sub(spent))
-                .unwrap_or(TARGET_FRAME_PERIOD)
+                .map(|spent| period.saturating_sub(spent))
+                .unwrap_or(period)
         });
         let deadline_delay = state.deadline.map(|deadline| deadline.saturating_duration_since(now));
         if deadline_delay.is_some_and(|delay| delay.is_zero()) {
@@ -106,6 +188,42 @@ mod tests {
         );
         scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Spring, false);
         assert_eq!(scheduler.on_frame(MAIN_VIEWPORT_KEY, start + Duration::from_millis(3)), None);
+    }
+
+    #[test]
+    fn tiered_cadence_scales_between_ambient_medium_high_and_zero_hz() {
+        let start = Instant::now();
+        let mut scheduler = FrameScheduler::default();
+
+        // 仅待机壁纸/自转 -> 30 Hz (AMBIENT_FRAME_PERIOD)
+        scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Wallpaper, true);
+        assert_eq!(scheduler.cadence_tier(MAIN_VIEWPORT_KEY), FrameCadenceTier::Ambient30Hz);
+        assert_eq!(scheduler.target_period(MAIN_VIEWPORT_KEY), Some(AMBIENT_FRAME_PERIOD));
+        assert_eq!(scheduler.on_frame(MAIN_VIEWPORT_KEY, start), Some(AMBIENT_FRAME_PERIOD));
+
+        // 叠加 Live2D / SSE -> 自动升档至 60 Hz (MEDIUM_FRAME_PERIOD)
+        scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Live2d, true);
+        assert_eq!(scheduler.cadence_tier(MAIN_VIEWPORT_KEY), FrameCadenceTier::Medium60Hz);
+        assert_eq!(
+            scheduler.on_frame(MAIN_VIEWPORT_KEY, start + Duration::from_millis(5)),
+            Some(Duration::from_micros(11_667))
+        );
+
+        // 叠加拖拽 -> 瞬时拉满 144 Hz (TARGET_FRAME_PERIOD)
+        scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::PointerDrag, true);
+        assert_eq!(scheduler.cadence_tier(MAIN_VIEWPORT_KEY), FrameCadenceTier::High144Hz);
+        assert_eq!(
+            scheduler.on_frame(MAIN_VIEWPORT_KEY, start + Duration::from_millis(7)),
+            Some(Duration::from_micros(4944))
+        );
+
+        // 全部停用 -> 严格 0 Hz 零唤醒
+        scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::PointerDrag, false);
+        scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Live2d, false);
+        scheduler.set_active(MAIN_VIEWPORT_KEY, ActivityReason::Wallpaper, false);
+        assert_eq!(scheduler.cadence_tier(MAIN_VIEWPORT_KEY), FrameCadenceTier::Idle);
+        assert_eq!(scheduler.target_period(MAIN_VIEWPORT_KEY), None);
+        assert_eq!(scheduler.on_frame(MAIN_VIEWPORT_KEY, start + Duration::from_millis(10)), None);
     }
 
     #[test]

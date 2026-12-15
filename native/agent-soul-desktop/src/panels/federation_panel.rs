@@ -114,7 +114,62 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                     });
                 });
                 ui.add_space(8.0);
-                if let Some(peer_id) =
+                if crate::theme::is_tide_arc_shell() {
+                    let codes = ["01", "02", "03", "04", "05", "06"];
+                    let default_peers = [
+                        ("native", "AgentSoul 原生", "在线"),
+                        ("dsh", "DSH 工作台", "待命"),
+                        ("antigravity", "Antigravity", "在线"),
+                        ("codex", "Codex CLI", "待命"),
+                        ("claude", "Claude Code", "待命"),
+                        ("mobile", "移动端伴侣", "离线"),
+                    ];
+                    let peer_rows: Vec<(String, String, String, bool)> = if state.fed_peers.is_empty() {
+                        default_peers
+                            .iter()
+                            .map(|(id, name, st)| (id.to_string(), name.to_string(), st.to_string(), *st == "在线"))
+                            .collect()
+                    } else {
+                        state
+                            .fed_peers
+                            .iter()
+                            .take(6)
+                            .map(|p| {
+                                let online = p.status == "online";
+                                let status = if online { "ONLINE" } else { "STANDBY" }.to_string();
+                                let display = if p.label.trim().is_empty() {
+                                    p.id.clone()
+                                } else {
+                                    p.label.clone()
+                                };
+                                (p.id.clone(), display, status, online)
+                            })
+                            .collect()
+                    };
+                    let selected_idx = peer_rows
+                        .iter()
+                        .position(|(id, _, _, _)| id == &state.fed_target)
+                        .unwrap_or(0);
+                    let star_nodes: Vec<crate::tide_r2::FederationStarNode<'_>> = peer_rows
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (_, name, status, online))| crate::tide_r2::FederationStarNode {
+                            code: codes.get(idx).copied().unwrap_or("00"),
+                            name: name.as_str(),
+                            status: status.as_str(),
+                            online: *online,
+                        })
+                        .collect();
+                    if let Some(clicked_idx) =
+                        crate::tide_r2::render_federation_hub_starmap(ui, &star_nodes, selected_idx)
+                    {
+                        if let Some((peer_id, _, _, _)) = peer_rows.get(clicked_idx) {
+                            state.fed_target = peer_id.clone();
+                            state.fed_inbox_peer = peer_id.clone();
+                            api.fetch_federation_inbox(peer_id.clone());
+                        }
+                    }
+                } else if let Some(peer_id) =
                     draw_federation_star_map(ui, &state.fed_peers, &state.fed_target, elapsed)
                 {
                     state.fed_target = peer_id.clone();
@@ -125,566 +180,551 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
 
             ui.add_space(12.0);
 
-            // ── 下方左右双栏：左 = 节点状态卡片列表，右 = 派发台 + 实时收件箱 ──
+            // ── 下方响应式布局：>= 760px 左右双栏，< 760px 单列垂直堆叠；消除写死 520px 溢出 ──
             let total_w = ui.available_width();
-            let left_w = (total_w * 0.42).max(290.0);
-            let right_w = (total_w - left_w - 14.0).max(320.0);
+            if total_w >= 760.0 {
+                let gap = 14.0_f32;
+                let left_w = ((total_w - gap) * 0.42).clamp(280.0, (total_w - gap - 320.0).max(280.0));
+                let right_w = (total_w - left_w - gap).max(320.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| render_federation_nodes_column(ui, api, state, elapsed),
+                    );
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| render_federation_dispatch_and_inbox(ui, api, state, elapsed),
+                    );
+                });
+            } else {
+                render_federation_nodes_column(ui, api, state, elapsed);
+                ui.add_space(12.0);
+                render_federation_dispatch_and_inbox(ui, api, state, elapsed);
+            }
+        });
+}
 
-            ui.horizontal_top(|ui| {
-                // 左栏：联邦节点矩阵卡片列表
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, 520.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        render_section_title(
-                            ui,
-                            IconKind::FederationMesh,
-                            "联邦节点矩阵",
-                            crate::theme::active_palette().seal_red,
-                            elapsed,
-                        );
-                        ui.add_space(8.0);
+fn render_federation_nodes_column(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    render_section_title(
+        ui,
+        IconKind::FederationMesh,
+        "联邦节点矩阵",
+        crate::theme::active_palette().seal_red,
+        elapsed,
+    );
+    ui.add_space(8.0);
 
-                        let defaults = [
-                            ("dsh", "DSH", "ws-push"),
-                            ("antigravity", "Antigravity", "mcp-inbox"),
-                            ("claude-code", "Claude Code", "mcp-inbox"),
-                            ("codex", "Codex", "mcp-inbox"),
-                            ("zcode", "ZCode", "mcp-inbox"),
-                            ("aurabot", "Aurabot", "builtin"),
-                        ];
-                        let mut clicked_peer: Option<String> = None;
+    let defaults = [
+        ("dsh", "DSH", "ws-push"),
+        ("antigravity", "Antigravity", "mcp-inbox"),
+        ("claude-code", "Claude Code", "mcp-inbox"),
+        ("codex", "Codex", "mcp-inbox"),
+        ("zcode", "ZCode", "mcp-inbox"),
+        ("aurabot", "Aurabot", "builtin"),
+    ];
+    let mut clicked_peer: Option<String> = None;
 
-                        for (id, fallback_label, fallback_tr) in defaults {
-                            let peer = state
-                                .fed_peers
-                                .iter()
-                                .find(|x| x.id == id || x.platform == id);
-                            let status = peer.map(|x| x.status.as_str()).unwrap_or("offline");
-                            let label = peer
-                                .map(|x| x.label.as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(fallback_label);
-                            let transport = peer
-                                .map(|x| x.transport.as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(fallback_tr);
-                            let unread = peer.map(|x| x.unread_count).unwrap_or(0);
-                            let is_sel = state.fed_target == id;
-                            let col = match status {
-                                "online" => crate::theme::active_palette().semantic_ok,
-                                "standby" => tp.accent_secondary,
-                                _ => tp.text_muted,
-                            };
+    for (id, fallback_label, fallback_tr) in defaults {
+        let peer = state
+            .fed_peers
+            .iter()
+            .find(|x| x.id == id || x.platform == id);
+        let status = peer.map(|x| x.status.as_str()).unwrap_or("offline");
+        let label = peer
+            .map(|x| x.label.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_label);
+        let transport = peer
+            .map(|x| x.transport.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_tr);
+        let unread = peer.map(|x| x.unread_count).unwrap_or(0);
+        let is_sel = state.fed_target == id;
+        let col = match status {
+            "online" => crate::theme::active_palette().semantic_ok,
+            "standby" => tp.accent_secondary,
+            _ => tp.text_muted,
+        };
 
-                            themed_glass_card(
-                                ui,
-                                Some(if is_sel { crate::theme::active_palette().seal_red } else { col }),
-                                |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    crate::ui_kit::bold_text(label, 12.5, tp.text_primary),
-                                                );
-                                                render_chip_badge(
-                                                    ui,
-                                                    transport,
-                                                    tp.accent_primary,
-                                                );
-                                                if unread > 0 {
-                                                    render_chip_badge(
-                                                        ui,
-                                                        &format!("未读 {unread}"),
-                                                        crate::theme::active_palette().semantic_warn,
-                                                    );
-                                                }
-                                            });
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "ID: {id} · 最近活跃 {}",
-                                                    peer.and_then(|x| x.last_seen_at.as_deref())
-                                                        .unwrap_or("—")
-                                                ))
-                                                .size(11.0)
-                                                .color(tp.text_muted),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if action_pill_button(
-                                                    ui,
-                                                    Some(IconKind::ChevronRight),
-                                                    if is_sel { "已选中" } else { "选定" },
-                                                    col,
-                                                    is_sel,
-                                                    elapsed,
-                                                )
-                                                .clicked()
-                                                {
-                                                    clicked_peer = Some(id.to_string());
-                                                }
-                                                status_beacon(
-                                                    ui,
-                                                    match status {
-                                                        "online" => "在线",
-                                                        "standby" => "待命",
-                                                        _ => "离线",
-                                                    },
-                                                    col,
-                                                    status == "online",
-                                                    elapsed,
-                                                );
-                                            },
-                                        );
-                                    });
-                                },
-                            );
-                            ui.add_space(6.0);
-                        }
-
-                        if let Some(pid) = clicked_peer {
-                            state.fed_target = pid.clone();
-                            state.fed_inbox_peer = pid.clone();
-                            api.fetch_federation_inbox(pid);
-                        }
-                    },
-                );
-
-                ui.add_space(14.0);
-
-                // 右栏：跨平台消息派发台 + 实时收件箱
-                ui.allocate_ui_with_layout(
-                    vec2(right_w, 520.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        // 派发台
-                        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_ok), |ui| {
-                            render_section_title(
-                                ui,
-                                IconKind::Butterfly,
-                                "跨平台消息派发台 (POST /api/federation/send)",
-                                crate::theme::active_palette().semantic_ok,
-                                elapsed,
-                            );
-                            ui.add_space(8.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("目标:").size(11.0).color(tp.text_muted));
-                                for t in [
-                                    "dsh",
-                                    "antigravity",
-                                    "claude-code",
-                                    "codex",
-                                    "zcode",
-                                    "broadcast",
-                                ] {
-                                    let act = state.fed_target == t;
-                                    if filter_chip(ui, t, None, act, crate::theme::active_palette().semantic_ok, elapsed)
-                                        .clicked()
-                                    {
-                                        state.fed_target = t.to_string();
-                                    }
-                                }
-                            });
-                            ui.add_space(5.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("类型:").size(11.0).color(tp.text_muted));
-                                for k in ["message", "task", "handoff", "event"] {
-                                    let act = state.fed_kind == k;
-                                    if filter_chip(
-                                        ui,
-                                        k,
-                                        None,
-                                        act,
-                                        tp.accent_secondary,
-                                        elapsed,
-                                    )
-                                    .clicked()
-                                    {
-                                        state.fed_kind = k.to_string();
-                                    }
-                                }
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("优先级:").size(11.0).color(tp.text_muted),
-                                );
-                                for pr in ["normal", "high", "urgent"] {
-                                    let act = state.fed_priority == pr;
-                                    let c = match pr {
-                                        "urgent" => crate::theme::active_palette().semantic_err,
-                                        "high" => crate::theme::active_palette().semantic_warn,
-                                        _ => tp.accent_primary,
-                                    };
-                                    if filter_chip(ui, pr, None, act, c, elapsed).clicked() {
-                                        state.fed_priority = pr.to_string();
-                                    }
-                                }
-                            });
-
-                            ui.add_space(8.0);
-                            // 目标工作区 (workspace) 与目标会话 ID (sessionId) 自愈投递配置
-                            ui.columns(2, |cols| {
-                                cols[0].add(
-                                    egui::TextEdit::singleline(&mut state.fed_workspace)
-                                        .hint_text("目标工作区 workspace（可选，留空由对端自动匹配）")
-                                        .desired_width(f32::INFINITY)
-                                        .margin(Margin::symmetric(10, 6)),
-                                );
-                                cols[1].add(
-                                    egui::TextEdit::singleline(&mut state.fed_session_id)
-                                        .hint_text("目标会话 ID sessionId（留空或失效自动自愈拉起）")
-                                        .desired_width(f32::INFINITY)
-                                        .margin(Margin::symmetric(10, 6)),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                toggle_pill_switch(
-                                    ui,
-                                    &mut state.fed_auto_spawn_session,
-                                    "找不到 ID 自动拉起新会话",
-                                    crate::theme::active_palette().semantic_ok,
-                                );
+        themed_glass_card(
+            ui,
+            Some(if is_sel {
+                crate::theme::active_palette().seal_red
+            } else {
+                col
+            }),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(crate::ui_kit::bold_text(label, 12.5, tp.text_primary));
+                            render_chip_badge(ui, transport, tp.accent_primary);
+                            if unread > 0 {
                                 render_chip_badge(
                                     ui,
-                                    if state.fed_auto_spawn_session {
-                                        "自愈模式: 失效自动新建会话"
-                                    } else {
-                                        "严格模式: 仅投递既有会话"
-                                    },
-                                    if state.fed_auto_spawn_session {
-                                        crate::theme::active_palette().semantic_ok
-                                    } else {
-                                        crate::theme::active_palette().semantic_warn
-                                    },
+                                    &format!("未读 {unread}"),
+                                    crate::theme::active_palette().semantic_warn,
                                 );
-                            });
-
-                            ui.add_space(7.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.fed_title)
-                                    .hint_text("消息标题 (title)…")
-                                    .desired_width(f32::INFINITY)
-                                    .margin(Margin::symmetric(10, 7)),
-                            );
-                            ui.add_space(5.0);
-                            ui.add(
-                                egui::TextEdit::multiline(&mut state.fed_body)
-                                    .hint_text("消息正文 (body)，支持任务派发、交接或协作通知（自动通过宪章脱敏闸）…")
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY)
-                                    .margin(Margin::symmetric(10, 8)),
-                            );
-                            ui.add_space(8.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                let can_send = !state.fed_sending
-                                    && (!state.fed_title.trim().is_empty()
-                                        || !state.fed_body.trim().is_empty());
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::Sparkles),
-                                    if state.fed_sending {
-                                        "自愈投递中…"
-                                    } else {
-                                        "自愈直投会话"
-                                    },
-                                    crate::theme::active_palette().semantic_ok,
-                                    can_send,
-                                    elapsed,
-                                )
-                                .clicked()
-                                    && can_send
-                                {
-                                    state.fed_sending = true;
-                                    let mut obj = serde_json::Map::new();
-                                    obj.insert("host".into(), serde_json::json!(state.fed_target));
-                                    obj.insert(
-                                        "toPeer".into(),
-                                        serde_json::json!(state.fed_target),
-                                    );
-                                    obj.insert("kind".into(), serde_json::json!(state.fed_kind));
-                                    obj.insert(
-                                        "priority".into(),
-                                        serde_json::json!(state.fed_priority),
-                                    );
-                                    obj.insert(
-                                        "autoHeal".into(),
-                                        serde_json::json!(state.fed_auto_spawn_session),
-                                    );
-                                    obj.insert(
-                                        "autoSpawnSession".into(),
-                                        serde_json::json!(state.fed_auto_spawn_session),
-                                    );
-                                    if !state.fed_workspace.trim().is_empty() {
-                                        obj.insert(
-                                            "workspace".into(),
-                                            serde_json::json!(state.fed_workspace.trim()),
-                                        );
-                                    }
-                                    if !state.fed_session_id.trim().is_empty() {
-                                        obj.insert(
-                                            "sessionId".into(),
-                                            serde_json::json!(state.fed_session_id.trim()),
-                                        );
-                                    }
-                                    if !state.fed_title.trim().is_empty() {
-                                        obj.insert(
-                                            "title".into(),
-                                            serde_json::json!(state.fed_title.trim()),
-                                        );
-                                    }
-                                    let text_body = if !state.fed_body.trim().is_empty() {
-                                        state.fed_body.trim()
-                                    } else {
-                                        state.fed_title.trim()
-                                    };
-                                    obj.insert("text".into(), serde_json::json!(text_body));
-                                    obj.insert("body".into(), serde_json::json!(text_body));
-                                    api.deliver_federation_session(Value::Object(obj));
-                                }
-
-                                if action_pill_button(
-                                    ui,
-                                    Some(IconKind::Butterfly),
-                                    if state.fed_sending {
-                                        "投递中…"
-                                    } else {
-                                        "发送跨平台消息"
-                                    },
-                                    tp.accent_secondary,
-                                    false,
-                                    elapsed,
-                                )
-                                .clicked()
-                                    && can_send
-                                {
-                                    state.fed_sending = true;
-                                    let mut body_out = state.fed_body.trim().to_string();
-                                    let mut meta_parts: Vec<String> = Vec::new();
-                                    if !state.fed_workspace.trim().is_empty() {
-                                        meta_parts.push(format!(
-                                            "workspace={}",
-                                            state.fed_workspace.trim()
-                                        ));
-                                    }
-                                    if !state.fed_session_id.trim().is_empty() {
-                                        meta_parts.push(format!(
-                                            "sessionId={}",
-                                            state.fed_session_id.trim()
-                                        ));
-                                    }
-                                    if !meta_parts.is_empty() {
-                                        meta_parts.push(format!(
-                                            "autoSpawn={}",
-                                            state.fed_auto_spawn_session
-                                        ));
-                                        let prefix =
-                                            format!("[deliver: {}]", meta_parts.join(" ; "));
-                                        if body_out.is_empty() {
-                                            body_out = prefix;
-                                        } else {
-                                            body_out = format!("{prefix}\n{body_out}");
-                                        }
-                                    }
-                                    api.send_federation_message(FederationSendRequest {
-                                        from_peer: "agent-soul".to_string(),
-                                        to_peer: state.fed_target.clone(),
-                                        kind: state.fed_kind.clone(),
-                                        priority: state.fed_priority.clone(),
-                                        title: state.fed_title.trim().to_string(),
-                                        body: body_out,
-                                    });
-                                }
-                            });
-
-                            if let Some(deliv) = &state.fed_last_deliver {
-                                ui.add_space(7.0);
-                                let col = if deliv.ok && deliv.delivered {
-                                    crate::theme::active_palette().semantic_ok
-                                } else if deliv.queued_to_inbox {
-                                    tp.accent_secondary
-                                } else {
-                                    crate::theme::active_palette().semantic_warn
-                                };
-                                Frame::NONE
-                                    .fill(palette::mix_color(tp.bg_input, col, 0.10, 220))
-                                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 140)))
-                                    .corner_radius(CornerRadius::same(9))
-                                    .inner_margin(Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            render_chip_badge(
-                                                ui,
-                                                if deliv.healed {
-                                                    "自愈拉起新会话"
-                                                } else if deliv.delivered {
-                                                    "直投送达"
-                                                } else if deliv.queued_to_inbox {
-                                                    "离线入信箱"
-                                                } else {
-                                                    "投递回执"
-                                                },
-                                                col,
-                                            );
-                                            if let Some(sid) =
-                                                deliv.resolved_session_id.as_deref()
-                                            {
-                                                render_chip_badge(
-                                                    ui,
-                                                    &format!("承接会话 {sid}"),
-                                                    tp.text_primary,
-                                                );
-                                            }
-                                            if let Some(ch) = deliv.channel.as_deref() {
-                                                render_chip_badge(ui, ch, tp.accent_primary);
-                                            }
-                                            if let Some(reason) = deliv.heal_reason.as_deref() {
-                                                ui.label(
-                                                    RichText::new(reason)
-                                                        .size(11.0)
-                                                        .color(tp.text_secondary),
-                                                );
-                                            }
-                                        });
-                                    });
                             }
                         });
+                        ui.label(
+                            RichText::new(format!(
+                                "ID: {id} · 最近活跃 {}",
+                                peer.and_then(|x| x.last_seen_at.as_deref()).unwrap_or("—")
+                            ))
+                            .size(11.0)
+                            .color(tp.text_muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::ChevronRight),
+                            if is_sel { "已选中" } else { "选定" },
+                            col,
+                            is_sel,
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            clicked_peer = Some(id.to_string());
+                        }
+                        status_beacon(
+                            ui,
+                            match status {
+                                "online" => "在线",
+                                "standby" => "待命",
+                                _ => "离线",
+                            },
+                            col,
+                            status == "online",
+                            elapsed,
+                        );
+                    });
+                });
+            },
+        );
+        ui.add_space(6.0);
+    }
 
-                        ui.add_space(10.0);
+    if let Some(pid) = clicked_peer {
+        state.fed_target = pid.clone();
+        state.fed_inbox_peer = pid.clone();
+        api.fetch_federation_inbox(pid);
+    }
+}
 
-                        // 实时收件箱与消息流
-                        themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                render_section_title(
-                                    ui,
-                                    IconKind::Layers,
-                                    "实时收件箱与联邦消息流",
-                                    tp.accent_secondary,
-                                    elapsed,
-                                );
-                                ui.add_space(8.0);
-                                if filter_chip(
-                                    ui,
-                                    "全网消息",
-                                    Some(state.fed_messages.len() as u64),
-                                    !state.fed_show_inbox_only,
-                                    tp.accent_secondary,
-                                    elapsed,
-                                )
-                                .clicked()
-                                {
-                                    state.fed_show_inbox_only = false;
-                                    api.fetch_federation_messages();
-                                }
-                                if filter_chip(
-                                    ui,
-                                    &format!("{} 节点信箱", state.fed_inbox_peer),
-                                    Some(state.fed_inbox.len() as u64),
-                                    state.fed_show_inbox_only,
-                                    tp.accent_primary,
-                                    elapsed,
-                                )
-                                .clicked()
-                                {
-                                    state.fed_show_inbox_only = true;
-                                    api.fetch_federation_inbox(state.fed_inbox_peer.clone());
-                                }
-                            });
-                            ui.add_space(8.0);
+fn render_federation_dispatch_and_inbox(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    // 派发台
+    themed_glass_card(ui, Some(crate::theme::active_palette().semantic_ok), |ui| {
+        render_section_title(
+            ui,
+            IconKind::Butterfly,
+            "跨平台消息派发台 (POST /api/federation/send)",
+            crate::theme::active_palette().semantic_ok,
+            elapsed,
+        );
+        ui.add_space(8.0);
 
-                            let list = if state.fed_show_inbox_only {
-                                &state.fed_inbox
-                            } else {
-                                &state.fed_messages
-                            };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("目标:").size(11.0).color(tp.text_muted));
+            for t in [
+                "dsh",
+                "antigravity",
+                "claude-code",
+                "codex",
+                "zcode",
+                "broadcast",
+            ] {
+                let act = state.fed_target == t;
+                if filter_chip(
+                    ui,
+                    t,
+                    None,
+                    act,
+                    crate::theme::active_palette().semantic_ok,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.fed_target = t.to_string();
+                }
+            }
+        });
+        ui.add_space(5.0);
 
-                            ScrollArea::vertical()
-                                .id_salt("fed_inbox_stream_scroll")
-                                .max_height(260.0)
-                                .auto_shrink([false; 2])
-                                .show(ui, |ui| {
-                                    if list.is_empty() {
-                                        ui.label(
-                                            RichText::new(
-                                                "当前视图暂无跨平台消息，可在上方直接派发测试。",
-                                            )
-                                            .size(11.0)
-                                            .color(tp.text_muted),
-                                        );
-                                    } else {
-                                        for m in list.iter().rev() {
-                                            let st_col = if m.status.contains("ws") {
-                                                crate::theme::active_palette().semantic_ok
-                                            } else {
-                                                tp.accent_secondary
-                                            };
-                                            Frame::NONE
-                                                .fill(palette::with_alpha(tp.bg_input, 195))
-                                                .stroke(Stroke::new(
-                                                    1.0_f32,
-                                                    palette::with_alpha(tp.border_glass, 120),
-                                                ))
-                                                .corner_radius(CornerRadius::same(10))
-                                                .inner_margin(Margin::symmetric(10, 8))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        render_chip_badge(
-                                                            ui,
-                                                            &m.from_peer,
-                                                            tp.accent_primary,
-                                                        );
-                                                        render_inline_icon(
-                                                            ui,
-                                                            IconKind::ChevronRight,
-                                                            11.0,
-                                                            tp.text_muted,
-                                                            elapsed,
-                                                        );
-                                                        render_chip_badge(
-                                                            ui,
-                                                            &m.to_peer,
-                                                            crate::theme::active_palette().semantic_ok,
-                                                        );
-                                                        render_chip_badge(
-                                                            ui,
-                                                            &m.kind,
-                                                            tp.accent_secondary,
-                                                        );
-                                                        render_chip_badge(ui, &m.status, st_col);
-                                                        ui.label(
-                                                            RichText::new(&m.created_at)
-                                                                .size(11.0)
-                                                                .color(tp.text_muted),
-                                                        );
-                                                    });
-                                                    if !m.title.is_empty() {
-                                                        ui.add_space(3.0);
-                                                        ui.label(
-                                                            crate::ui_kit::bold_text(&m.title, 12.5, tp.text_primary),
-                                                        );
-                                                    }
-                                                    if !m.body.is_empty() {
-                                                        ui.label(
-                                                            RichText::new(&m.body)
-                                                                .size(11.0)
-                                                                .color(tp.text_secondary),
-                                                        );
-                                                    }
-                                                });
-                                            ui.add_space(5.0);
-                                        }
-                                    }
-                                });
-                        });
-                    },
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("类型:").size(11.0).color(tp.text_muted));
+            for k in ["message", "task", "handoff", "event"] {
+                let act = state.fed_kind == k;
+                if filter_chip(ui, k, None, act, tp.accent_secondary, elapsed).clicked() {
+                    state.fed_kind = k.to_string();
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("优先级:").size(11.0).color(tp.text_muted));
+            for pr in ["normal", "high", "urgent"] {
+                let act = state.fed_priority == pr;
+                let c = match pr {
+                    "urgent" => crate::theme::active_palette().semantic_err,
+                    "high" => crate::theme::active_palette().semantic_warn,
+                    _ => tp.accent_primary,
+                };
+                if filter_chip(ui, pr, None, act, c, elapsed).clicked() {
+                    state.fed_priority = pr.to_string();
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        // 目标工作区 (workspace) 与目标会话 ID (sessionId) 自愈投递配置
+        if ui.available_width() >= 480.0 {
+            ui.columns(2, |cols| {
+                cols[0].add(
+                    egui::TextEdit::singleline(&mut state.fed_workspace)
+                        .hint_text("目标工作区 workspace（可选，留空由对端自动匹配）")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 6)),
+                );
+                cols[1].add(
+                    egui::TextEdit::singleline(&mut state.fed_session_id)
+                        .hint_text("目标会话 ID sessionId（留空或失效自动自愈拉起）")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 6)),
                 );
             });
+        } else {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.fed_workspace)
+                    .hint_text("目标工作区 workspace（可选，留空由对端自动匹配）")
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 6)),
+            );
+            ui.add_space(5.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.fed_session_id)
+                    .hint_text("目标会话 ID sessionId（留空或失效自动自愈拉起）")
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 6)),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            toggle_pill_switch(
+                ui,
+                &mut state.fed_auto_spawn_session,
+                "找不到 ID 自动拉起新会话",
+                crate::theme::active_palette().semantic_ok,
+            );
+            render_chip_badge(
+                ui,
+                if state.fed_auto_spawn_session {
+                    "自愈模式: 失效自动新建会话"
+                } else {
+                    "严格模式: 仅投递既有会话"
+                },
+                if state.fed_auto_spawn_session {
+                    crate::theme::active_palette().semantic_ok
+                } else {
+                    crate::theme::active_palette().semantic_warn
+                },
+            );
         });
+
+        ui.add_space(7.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.fed_title)
+                .hint_text("消息标题 (title)…")
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(10, 7)),
+        );
+        ui.add_space(5.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut state.fed_body)
+                .hint_text("消息正文 (body)，支持任务派发、交接或协作通知（自动通过宪章脱敏闸）…")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(10, 8)),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            let can_send = !state.fed_sending
+                && (!state.fed_title.trim().is_empty() || !state.fed_body.trim().is_empty());
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                if state.fed_sending {
+                    "自愈投递中…"
+                } else {
+                    "自愈直投会话"
+                },
+                crate::theme::active_palette().semantic_ok,
+                can_send,
+                elapsed,
+            )
+            .clicked()
+                && can_send
+            {
+                state.fed_sending = true;
+                let mut obj = serde_json::Map::new();
+                obj.insert("host".into(), serde_json::json!(state.fed_target));
+                obj.insert("toPeer".into(), serde_json::json!(state.fed_target));
+                obj.insert("kind".into(), serde_json::json!(state.fed_kind));
+                obj.insert("priority".into(), serde_json::json!(state.fed_priority));
+                obj.insert(
+                    "autoHeal".into(),
+                    serde_json::json!(state.fed_auto_spawn_session),
+                );
+                obj.insert(
+                    "autoSpawnSession".into(),
+                    serde_json::json!(state.fed_auto_spawn_session),
+                );
+                if !state.fed_workspace.trim().is_empty() {
+                    obj.insert(
+                        "workspace".into(),
+                        serde_json::json!(state.fed_workspace.trim()),
+                    );
+                }
+                if !state.fed_session_id.trim().is_empty() {
+                    obj.insert(
+                        "sessionId".into(),
+                        serde_json::json!(state.fed_session_id.trim()),
+                    );
+                }
+                if !state.fed_title.trim().is_empty() {
+                    obj.insert("title".into(), serde_json::json!(state.fed_title.trim()));
+                }
+                let text_body = if !state.fed_body.trim().is_empty() {
+                    state.fed_body.trim()
+                } else {
+                    state.fed_title.trim()
+                };
+                obj.insert("text".into(), serde_json::json!(text_body));
+                obj.insert("body".into(), serde_json::json!(text_body));
+                api.deliver_federation_session(Value::Object(obj));
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::Butterfly),
+                if state.fed_sending {
+                    "投递中…"
+                } else {
+                    "发送跨平台消息"
+                },
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .clicked()
+                && can_send
+            {
+                state.fed_sending = true;
+                let mut body_out = state.fed_body.trim().to_string();
+                let mut meta_parts: Vec<String> = Vec::new();
+                if !state.fed_workspace.trim().is_empty() {
+                    meta_parts.push(format!("workspace={}", state.fed_workspace.trim()));
+                }
+                if !state.fed_session_id.trim().is_empty() {
+                    meta_parts.push(format!("sessionId={}", state.fed_session_id.trim()));
+                }
+                if !meta_parts.is_empty() {
+                    meta_parts.push(format!("autoSpawn={}", state.fed_auto_spawn_session));
+                    let prefix = format!("[deliver: {}]", meta_parts.join(" ; "));
+                    if body_out.is_empty() {
+                        body_out = prefix;
+                    } else {
+                        body_out = format!("{prefix}\n{body_out}");
+                    }
+                }
+                api.send_federation_message(FederationSendRequest {
+                    from_peer: "agent-soul".to_string(),
+                    to_peer: state.fed_target.clone(),
+                    kind: state.fed_kind.clone(),
+                    priority: state.fed_priority.clone(),
+                    title: state.fed_title.trim().to_string(),
+                    body: body_out,
+                });
+            }
+        });
+
+        if let Some(deliv) = &state.fed_last_deliver {
+            ui.add_space(7.0);
+            let col = if deliv.ok && deliv.delivered {
+                crate::theme::active_palette().semantic_ok
+            } else if deliv.queued_to_inbox {
+                tp.accent_secondary
+            } else {
+                crate::theme::active_palette().semantic_warn
+            };
+            Frame::NONE
+                .fill(palette::mix_color(tp.bg_input, col, 0.10, 220))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 140)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        render_chip_badge(
+                            ui,
+                            if deliv.healed {
+                                "自愈拉起新会话"
+                            } else if deliv.delivered {
+                                "直投送达"
+                            } else if deliv.queued_to_inbox {
+                                "离线入信箱"
+                            } else {
+                                "投递回执"
+                            },
+                            col,
+                        );
+                        if let Some(sid) = deliv.resolved_session_id.as_deref() {
+                            render_chip_badge(ui, &format!("承接会话 {sid}"), tp.text_primary);
+                        }
+                        if let Some(ch) = deliv.channel.as_deref() {
+                            render_chip_badge(ui, ch, tp.accent_primary);
+                        }
+                        if let Some(reason) = deliv.heal_reason.as_deref() {
+                            ui.label(RichText::new(reason).size(11.0).color(tp.text_secondary));
+                        }
+                    });
+                });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 实时收件箱与消息流
+    themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            render_section_title(
+                ui,
+                IconKind::Layers,
+                "实时收件箱与联邦消息流",
+                tp.accent_secondary,
+                elapsed,
+            );
+            ui.add_space(8.0);
+            if filter_chip(
+                ui,
+                "全网消息",
+                Some(state.fed_messages.len() as u64),
+                !state.fed_show_inbox_only,
+                tp.accent_secondary,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.fed_show_inbox_only = false;
+                api.fetch_federation_messages();
+            }
+            if filter_chip(
+                ui,
+                &format!("{} 节点信箱", state.fed_inbox_peer),
+                Some(state.fed_inbox.len() as u64),
+                state.fed_show_inbox_only,
+                tp.accent_primary,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.fed_show_inbox_only = true;
+                api.fetch_federation_inbox(state.fed_inbox_peer.clone());
+            }
+        });
+        ui.add_space(8.0);
+
+        let list = if state.fed_show_inbox_only {
+            &state.fed_inbox
+        } else {
+            &state.fed_messages
+        };
+
+        ScrollArea::vertical()
+            .id_salt("fed_inbox_stream_scroll")
+            .max_height(260.0)
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                if list.is_empty() {
+                    ui.label(
+                        RichText::new("当前视图暂无跨平台消息，可在上方直接派发测试。")
+                            .size(11.0)
+                            .color(tp.text_muted),
+                    );
+                } else {
+                    for m in list.iter().rev() {
+                        let st_col = if m.status.contains("ws") {
+                            crate::theme::active_palette().semantic_ok
+                        } else {
+                            tp.accent_secondary
+                        };
+                        Frame::NONE
+                            .fill(palette::with_alpha(tp.bg_input, 195))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                palette::with_alpha(tp.border_glass, 120),
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    render_chip_badge(ui, &m.from_peer, tp.accent_primary);
+                                    render_inline_icon(
+                                        ui,
+                                        IconKind::ChevronRight,
+                                        11.0,
+                                        tp.text_muted,
+                                        elapsed,
+                                    );
+                                    render_chip_badge(
+                                        ui,
+                                        &m.to_peer,
+                                        crate::theme::active_palette().semantic_ok,
+                                    );
+                                    render_chip_badge(ui, &m.kind, tp.accent_secondary);
+                                    render_chip_badge(ui, &m.status, st_col);
+                                    ui.label(
+                                        RichText::new(&m.created_at)
+                                            .size(11.0)
+                                            .color(tp.text_muted),
+                                    );
+                                });
+                                if !m.title.is_empty() {
+                                    ui.add_space(3.0);
+                                    ui.label(crate::ui_kit::bold_text(
+                                        &m.title,
+                                        12.5,
+                                        tp.text_primary,
+                                    ));
+                                }
+                                if !m.body.is_empty() {
+                                    ui.label(
+                                        RichText::new(&m.body)
+                                            .size(11.0)
+                                            .color(tp.text_secondary),
+                                    );
+                                }
+                            });
+                        ui.add_space(5.0);
+                    }
+                }
+            });
+    });
 }
 
 fn draw_federation_star_map(
@@ -694,7 +734,7 @@ fn draw_federation_star_map(
     elapsed: f32,
 ) -> Option<String> {
     let tp = active_palette();
-    let desired = vec2(ui.available_width().max(480.0), 258.0);
+    let desired = vec2(ui.available_width().max(260.0), 258.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let p = ui.painter_at(rect);
 

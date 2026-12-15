@@ -174,7 +174,7 @@ test('1. POST /api/internal/aurabot/turn: auth gate, SocialToolGuard isolation, 
     assert.equal(rLoop.json.model, 'mock-model-v1');
     assert.deepEqual(rLoop.json.usage, { promptTokens: 40, completionTokens: 15, totalTokens: 55 });
     assert.equal(typeof rLoop.json.ms, 'number');
-    assert.deepEqual(seenLoopTools, ['soul_echo_graph', 'soul_echo_search'], 'AgentLoop 必须强制只看到社交只读工具');
+    assert.deepEqual(seenLoopTools, ['qq_web_search', 'soul_echo_graph', 'soul_echo_search'], 'AgentLoop 必须强制只看到社交安全只读与受控搜索工具');
 
     // 4) Graceful fallback to direct LlmClient.chat when AgentLoop fails
     failLoop = true;
@@ -527,11 +527,22 @@ test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, 
   try {
     const store = new SessionStore(dir);
     const drawCalls = [];
+    const makePng = (width = 1024, height = 1024) => {
+      const b = Buffer.alloc(24);
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(b);
+      b.write('IHDR', 12, 'ascii');
+      b.writeUInt32BE(width, 16);
+      b.writeUInt32BE(height, 20);
+      return b;
+    };
     const fakeDraw = async (req) => {
       drawCalls.push(req);
+      const outPath = path.join(dir, 'generated', `draw-${drawCalls.length}.png`);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, makePng(1024, 1024));
       return {
         ok: true,
-        path: path.join(dir, 'paintings', `draw-${drawCalls.length}.png`),
+        path: outPath,
         model: 'gpt-image-2.6-sunburst',
         size: '1024x1024',
         bytes: 4096,
@@ -576,7 +587,8 @@ test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, 
       groupId: '1001',
       userMessage: '画个小猫',
       imageGenEnabled: false,
-    }, { llm: llmStub, loop: loopDisabled, store, tools: baseTools, config: { workspace: dir }, drawImage: fakeDraw });
+      webSearchEnabled: false,
+    }, { llm: llmStub, loop: loopDisabled, store, tools: baseTools, config: { workspace: dir, dataDir: dir }, drawImage: fakeDraw });
     assert.equal(resOff.ok, true);
     assert.deepEqual(specsWhenDisabled, ['soul_echo_search']);
     assert.equal(resOff.generatedImages, undefined);
@@ -608,11 +620,12 @@ test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, 
       imageGenEnabled: true,
       img2imgEnabled: true,
       hasCharacterRef: true,
+      webSearchEnabled: false,
       turnRefImages: [{ index: 0, token: 'tr_12345678_abcd_0', label: 'ref.png' }],
-    }, { llm: llmStub, loop: loopEnabled, store, tools: baseTools, config: { workspace: dir }, drawImage: fakeDraw });
+    }, { llm: llmStub, loop: loopEnabled, store, tools: baseTools, config: { workspace: dir, dataDir: dir }, drawImage: fakeDraw });
 
     assert.equal(resOn.ok, true);
-    assert.deepEqual(specsWhenEnabled, ['soul_echo_search', 'qq_draw_image']);
+    assert.deepEqual(specsWhenEnabled.sort(), ['qq_draw_image', 'qq_inspect_painting', 'qq_painting_ledger', 'soul_echo_search']);
     assert.equal(execDenied.ok, false);
     assert.equal(execDenied.code, 'TOOL_DENIED_BY_SOCIAL_GUARD');
     assert.equal(drawRes1.ok, true);
@@ -655,7 +668,7 @@ test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, 
       img2imgEnabled: true,
       hasCharacterRef: true,
       turnRefImages: [{ index: 0, token: 'tr_99999999_beef_0', label: 'sunset.jpg' }],
-    }, { llm: llmStub, loop: loopImg2Img, store, tools: baseTools, config: { workspace: dir }, drawImage: fakeDraw });
+    }, { llm: llmStub, loop: loopImg2Img, store, tools: baseTools, config: { workspace: dir, dataDir: dir }, drawImage: fakeDraw });
     assert.equal(resImg2Img.ok, true);
     assert.equal(img2imgRes.ok, true);
     assert.equal(img2imgRes.usedSelfRef, true);

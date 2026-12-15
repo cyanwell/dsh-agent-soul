@@ -19,10 +19,24 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { isDevelopmentResidualName, isPayloadNote, isTestArtifact, listPayloadFiles, gitTrackedSet, trackedMatcher, P3R_WALLPAPER_FILES } from './payload-policy.mjs';
+import {
+  isDevelopmentResidualName,
+  isPayloadNote,
+  isTestArtifact,
+  listPayloadFiles,
+  gitTrackedSet,
+  trackedMatcher,
+  P3R_WALLPAPER_FILES,
+  shouldSkipModelAsset,
+  writeTextOnlySharpStub,
+  copyModelTreeFiltered,
+} from './payload-policy.mjs';
 import { signingConfig, signFiles, writeChecksums, createPosixZip, assertPosixZipEntries, findUserPathsInBinary } from './dist-sign.mjs';
 import { scanAndSanitizeText, loadLocalPrivacyRules } from '../.githooks/privacy-guard.mjs';
+
+export { shouldSkipModelAsset, writeTextOnlySharpStub, copyModelTreeFiltered };
 
 function loadLocalProdRoot() {
   try {
@@ -35,6 +49,7 @@ function loadLocalProdRoot() {
   return '';
 }
 
+function runMakeDist() {
 const VER = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).version;
 const DEV = process.cwd();
 
@@ -184,8 +199,8 @@ const MODEL_SRC = path.join(DEV, 'models');
 if (!fs.existsSync(path.join(MODEL_SRC, 'bge-small-zh', 'onnx', 'model_quantized.onnx'))) {
   die('向量模型不在 ' + MODEL_SRC + ' —— 装出来的包会没有语义检索');
 }
-const modelN = copyDir(MODEL_SRC, path.join(STAGE, 'models'));
-log('  models/ ' + modelN + ' 个文件（含 onnx 模型本体与 onnxruntime 原生库）');
+const modelStats = copyModelTreeFiltered(MODEL_SRC, path.join(STAGE, 'models'));
+log('  models/ ' + modelStats.copied + ' 个文件（含 onnx 模型本体与 onnxruntime 原生库；过滤死肉 ' + modelStats.skipped + ' 个 / 瘦身 ' + (modelStats.savedBytes / 1048576).toFixed(1) + ' MB）');
 
 // 白名单逐文件核对 app/<ver>（含完整 src/aurabot/ 与随包 Rust 内核 bin/agent-soul-kernel.exe）
 {
@@ -551,4 +566,9 @@ if (process.argv.includes('--verify')) {
   log('');
   log('── 端到端验证 ──');
   execFileSync(process.execPath, [path.join(DEV, 'tools/verify-setup.mjs')], { stdio: 'inherit', cwd: DEV });
+}
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  runMakeDist();
 }

@@ -69,6 +69,44 @@ function tryParseJsonObject(str) {
   }
 }
 
+const EXECUTOR_SENSITIVE_KEY_RE = /(?:^|[_-])(?:token|apikey|api_key|secret|cookie|authorization|password|passwd|private_key|privatekey|credential|cred|access_token|accesstoken|signing_secret|signingsecret|httptoken|wstoken)(?:$|[_-])/i;
+
+function safeSerializeToolResult(value) {
+  if (typeof value === 'string') return value;
+  const seen = new WeakSet();
+  try {
+    const serialized = JSON.stringify(value === undefined ? null : value, (key, val) => {
+      if (key && EXECUTOR_SENSITIVE_KEY_RE.test(key)) return '[REDACTED]';
+      if (typeof val === 'bigint') return String(val);
+      if (val && typeof val === 'object') {
+        if (seen.has(val)) return '[CIRCULAR]';
+        seen.add(val);
+      }
+      return val;
+    });
+    return typeof serialized === 'string' ? serialized : String(value ?? '');
+  } catch {
+    return String(value ?? '');
+  }
+}
+
+function deriveStructuredFallbackContent(obj) {
+  if (!obj || typeof obj !== 'object') {
+    return typeof obj === 'string' ? obj : '';
+  }
+  if (typeof obj.content === 'string' && obj.content.trim().length > 0) {
+    return obj.content;
+  }
+  const serialized = safeSerializeToolResult(obj);
+  if (serialized && serialized !== '{}' && serialized !== '[]' && serialized !== 'null') {
+    return serialized;
+  }
+  if (typeof obj.note === 'string' && obj.note.trim().length > 0) {
+    return obj.note.trim();
+  }
+  return serialized || '';
+}
+
 /**
  * Audit Fix #1: Normalize handler output so inner failure representations
  * ({ ok: false }, { success: false }, { isError: true }, non-zero exitCode,
@@ -123,9 +161,26 @@ export function normalizeToolOutcome(rawResult) {
 
   const wrappedRegistryResult = rawResult && typeof rawResult === 'object'
     && typeof rawResult.content === 'string' && Object.prototype.hasOwnProperty.call(rawResult, 'rawResult');
-  const content = wrappedRegistryResult
-    ? rawResult.content
-    : (typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult === undefined ? null : rawResult));
+  let content;
+  if (wrappedRegistryResult) {
+    content = rawResult.content;
+    if (!content.trim()) {
+      const inner = rawResult.rawResult;
+      const fallback = (inner && typeof inner === 'object')
+        ? deriveStructuredFallbackContent(inner)
+        : (typeof inner === 'string' && inner.trim() ? inner : (typeof rawResult.note === 'string' ? rawResult.note.trim() : ''));
+      if (fallback) content = fallback;
+    }
+  } else if (typeof rawResult === 'string') {
+    content = rawResult;
+  } else if (rawResult && typeof rawResult === 'object') {
+    content = safeSerializeToolResult(rawResult);
+    if ((!content || content === '{}') && typeof rawResult.note === 'string' && rawResult.note.trim()) {
+      content = rawResult.note.trim();
+    }
+  } else {
+    content = safeSerializeToolResult(rawResult === undefined ? null : rawResult);
+  }
   const logicalRawResult = wrappedRegistryResult ? rawResult.rawResult : rawResult;
   const origBytes = Buffer.byteLength(content, 'utf8');
   const origLines = content.length === 0 ? 0 : content.split(/\r?\n/).length;

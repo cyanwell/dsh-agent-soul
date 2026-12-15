@@ -669,6 +669,43 @@ pub fn block_card(
     accent: Option<Color32>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
+    // TideArc 蓝图纸面扁平模式（LG-002 零二次模糊水波纹/无框中框 + G-053 克制强调色）：
+    // 1px 顶部钢蓝灰细线 + 左上小实心角标，告别沉重圆角套娃框；Classic 模式保持 100% 原样。
+    if crate::theme::is_tide_arc_shell() {
+        let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
+            tp,
+            tp.id == ThemeId::TideLetterR2,
+        );
+        let bg_slot = ui.painter().add(Shape::Noop);
+        let inner = Frame::NONE
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, add_contents);
+        let rect = inner.response.rect;
+        let mut shapes = Vec::with_capacity(4);
+        shapes.push(Shape::rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            palette::with_alpha(tokens.surface_clean, if tokens.is_light { 244 } else { 232 }),
+        ));
+        shapes.push(Shape::line_segment(
+            [rect.left_top(), rect.right_top()],
+            Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 170)),
+        ));
+        shapes.push(Shape::line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(0.65_f32, palette::with_alpha(tokens.hairline_muted, 88)),
+        ));
+        if let Some(acc) = accent {
+            shapes.push(Shape::rect_filled(
+                Rect::from_min_size(rect.left_top(), vec2(16.0, 2.5)),
+                CornerRadius::ZERO,
+                acc,
+            ));
+        }
+        ui.painter().set(bg_slot, Shape::Vec(shapes));
+        return;
+    }
+
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin::same(14))
@@ -700,6 +737,197 @@ pub fn block_card(
     {
         let elapsed = ui.ctx().input(|i| i.time as f32);
         soul_gfx::stage_widgets::paint_card_theme_ornament(ui.painter(), rect, tp, elapsed);
+    }
+}
+
+/// JOUSKA 蓝图分区标题原语（`| 标题 / 副标` + 1px 底线；Classic 模式自动平滑融合）。
+#[allow(dead_code)]
+pub fn section_header(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    code: &str,
+    title: &str,
+    subtitle: &str,
+    accent: Color32,
+) {
+    let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
+        tp,
+        tp.id == ThemeId::TideLetterR2,
+    );
+    let is_arc = crate::theme::is_tide_arc_shell();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let (bar_r, _) = ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
+        ui.painter().rect_filled(bar_r, CornerRadius::ZERO, accent);
+        if !code.is_empty() {
+            ui.label(
+                RichText::new(code)
+                    .font(FontId::monospace(scaled_px(type_scale::MICRO)))
+                    .color(if is_arc { tokens.steel_decor } else { tp.text_muted }),
+            );
+        }
+        ui.label(
+            RichText::new(title)
+                .font(FontId::new(
+                    scaled_px(type_scale::BODY),
+                    bold_family_for(ui.ctx()),
+                ))
+                .color(if is_arc {
+                    tokens.ink_primary
+                } else {
+                    tp.text_primary
+                }),
+        );
+        if !subtitle.is_empty() {
+            ui.label(
+                RichText::new("/")
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(if is_arc { tokens.steel_decor } else { tp.hairline }),
+            );
+            ui.label(
+                RichText::new(subtitle)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(if is_arc { tokens.ink_secondary } else { tp.text_secondary }),
+            );
+        }
+    });
+    if is_arc {
+        let w = ui.available_width().max(80.0);
+        let (line_r, _) = ui.allocate_exact_size(vec2(w, 4.0), Sense::hover());
+        ui.painter().line_segment(
+            [pos2(line_r.left(), line_r.center().y), pos2(line_r.right(), line_r.center().y)],
+            Stroke::new(0.8_f32, palette::with_alpha(tokens.hairline_muted, 145)),
+        );
+    }
+}
+
+/// JOUSKA 切角主操作按钮（TideArc 壳采用右斜切实心强调色 + 矢量菱形微标，Classic 壳走统一主题 CTA）。
+#[allow(dead_code)]
+pub fn primary_button(
+    ui: &mut Ui,
+    _tp: &ThemePalette,
+    label: &str,
+    accent: Color32,
+) -> Response {
+    if !crate::theme::is_tide_arc_shell() {
+        return action_pill_button(ui, None, label, accent, true, 0.0);
+    }
+    let s = font_scale();
+    let fsize = scaled_px(12.5);
+    let font = FontId::new(fsize, bold_family_for(ui.ctx()));
+    let fg = crate::theme::contrast_on(accent);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let diamond_slot = 14.0;
+    let w = (galley.size().x + diamond_slot + 24.0).ceil();
+    let h = (galley.size().y + 11.0).max(28.0 * s).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let cut = (rect.height() * 0.24).clamp(4.0, 7.0);
+        let poly = vec![
+            rect.left_top(),
+            rect.right_top(),
+            pos2(rect.right() - cut, rect.bottom()),
+            rect.left_bottom(),
+        ];
+        let bg = if resp.hovered() {
+            palette::mix_color(accent, fg, 0.12, 255)
+        } else {
+            accent
+        };
+        let p = ui.painter();
+        p.add(Shape::convex_polygon(poly, bg, Stroke::NONE));
+        let total_content_w = diamond_slot + galley.size().x;
+        let start_x = rect.center().x - total_content_w * 0.5 - 1.5;
+        let dc = pos2(start_x + 4.0, rect.center().y);
+        let dr = 3.6;
+        p.add(Shape::convex_polygon(
+            vec![
+                pos2(dc.x, dc.y - dr),
+                pos2(dc.x + dr, dc.y),
+                pos2(dc.x, dc.y + dr),
+                pos2(dc.x - dr, dc.y),
+            ],
+            fg,
+            Stroke::NONE,
+        ));
+        p.galley(
+            pos2(start_x + diamond_slot, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    resp
+}
+
+/// JOUSKA 01/02/03/04 编号等宽 KPI 横带（告别沉重灰圆角套娃框，严守 G-028 栅格纪律）。
+#[allow(dead_code)]
+pub fn blueprint_kpi_strip(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    items: &[(&str, &str, &str, Option<Color32>)],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
+        tp,
+        tp.id == ThemeId::TideLetterR2,
+    );
+    let count = items.len();
+    let total_w = ui.available_width().max(240.0);
+    let col_w = total_w / count as f32;
+    let h = 68.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::ZERO, tokens.surface_clean);
+    p.line_segment(
+        [rect.left_top(), rect.right_top()],
+        Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 175)),
+    );
+    p.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(0.75_f32, palette::with_alpha(tokens.hairline_muted, 120)),
+    );
+    for (idx, (label, value, sub, accent_opt)) in items.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(rect.left() + idx as f32 * col_w, rect.top()), vec2(col_w, h));
+        if idx > 0 {
+            p.line_segment(
+                [pos2(cell.left(), cell.top() + 10.0), pos2(cell.left(), cell.bottom() - 10.0)],
+                Stroke::new(0.75_f32, palette::with_alpha(tokens.hairline_muted, 125)),
+            );
+        }
+        let acc = accent_opt.unwrap_or(tokens.accent);
+        p.rect_filled(
+            Rect::from_min_size(cell.left_top(), vec2(14.0, 2.5)),
+            CornerRadius::ZERO,
+            acc,
+        );
+        p.text(
+            pos2(cell.left() + 12.0, cell.top() + 16.0),
+            Align2::LEFT_CENTER,
+            format!("{:02}  {label}", idx + 1),
+            FontId::monospace(10.5),
+            tokens.steel_decor,
+        );
+        p.text(
+            pos2(cell.left() + 12.0, cell.top() + 38.0),
+            Align2::LEFT_CENTER,
+            *value,
+            FontId::new(18.0, bold_family_for(ui.ctx())),
+            tokens.ink_primary,
+        );
+        if !sub.is_empty() {
+            p.text(
+                pos2(cell.left() + 12.0, cell.bottom() - 11.0),
+                Align2::LEFT_CENTER,
+                *sub,
+                FontId::proportional(10.5),
+                tokens.ink_secondary,
+            );
+        }
     }
 }
 
@@ -766,7 +994,7 @@ pub fn interactive_chip(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let w = (galley.size().x + 18.0).ceil();
     let h = (galley.size().y + 10.0).max(24.0 * s).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
@@ -3339,7 +3567,7 @@ pub fn nav_pill_button(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let icon_sz = (13.5 * s).clamp(11.5, 17.0);
     let pad_l = 9.5_f32;
     let gap = 5.5_f32;
@@ -3477,7 +3705,7 @@ pub fn nav_pill_button_in_tray(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let icon_sz = (if compact { 12.5_f32 } else { 13.5_f32 } * s).clamp(11.0, 17.0);
     let pad_l = if compact { 7.0_f32 } else { 9.5_f32 };
     let gap = if compact { 4.2_f32 } else { 5.5_f32 };
@@ -3599,7 +3827,7 @@ pub fn action_pill_button_enabled(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let icon_sz = if icon.is_some() {
         (13.5 * s).clamp(11.5, 17.0)
     } else {
@@ -3633,6 +3861,84 @@ pub fn action_pill_button_enabled(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        if crate::theme::is_tide_arc_shell() {
+            // TideArc 蓝图纸面按钮：主操作为切角实心高对比，次操作为干净无套娃扁平纸面（G-053）
+            let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
+                &tp,
+                tp.id == ThemeId::TideLetterR2,
+            );
+            let paint_accent = if enabled { accent } else { tokens.hairline_muted };
+            if primary && enabled {
+                let cut = (rect.height() * 0.22).clamp(4.0, 6.5);
+                let fg = crate::theme::contrast_on(paint_accent);
+                let bg = if response.hovered() {
+                    palette::mix_color(paint_accent, fg, 0.12, 255)
+                } else {
+                    paint_accent
+                };
+                p.add(Shape::convex_polygon(
+                    vec![
+                        rect.left_top(),
+                        rect.right_top(),
+                        pos2(rect.right() - cut, rect.bottom()),
+                        rect.left_bottom(),
+                    ],
+                    bg,
+                    Stroke::NONE,
+                ));
+                let mut cursor_x = rect.left() + pad_x;
+                if let Some(kind) = icon {
+                    let ic = pos2(cursor_x + icon_sz * 0.5, rect.center().y);
+                    paint_icon(p, ic, icon_sz, kind, fg, elapsed);
+                    cursor_x += icon_sz + gap;
+                }
+                if !label.is_empty() {
+                    p.galley(
+                        pos2(cursor_x, rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        fg,
+                    );
+                }
+            } else {
+                let bg = if !enabled {
+                    palette::with_alpha(tokens.paper, 180)
+                } else if response.hovered() {
+                    tokens.hover_tint
+                } else {
+                    tokens.surface_clean
+                };
+                let border = if !enabled {
+                    palette::with_alpha(tokens.hairline_muted, 110)
+                } else if response.hovered() {
+                    paint_accent
+                } else {
+                    palette::with_alpha(tokens.hairline_muted, 165)
+                };
+                p.rect_filled(rect, CornerRadius::same(1), bg);
+                p.rect_stroke(rect, CornerRadius::same(1), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                let fg = if !enabled {
+                    tokens.hairline_muted
+                } else if response.hovered() {
+                    paint_accent
+                } else {
+                    tokens.ink_primary
+                };
+                let mut cursor_x = rect.left() + pad_x;
+                if let Some(kind) = icon {
+                    let ic = pos2(cursor_x + icon_sz * 0.5, rect.center().y);
+                    paint_icon(p, ic, icon_sz, kind, fg, elapsed);
+                    cursor_x += icon_sz + gap;
+                }
+                if !label.is_empty() {
+                    p.galley(
+                        pos2(cursor_x, rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        fg,
+                    );
+                }
+            }
+            return response;
+        }
         let role = if primary {
             if accent == tp.semantic_err || accent == tp.seal_red {
                 ControlRole::DangerCta
@@ -3707,7 +4013,7 @@ fn render_status_beacon_inner(
     let font = FontId::proportional(scaled_px(11.0));
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let w = (10.0 + 10.0 + 6.0 + galley.size().x + 11.0).ceil();
     let h = (galley.size().y + 10.0).max(26.0 * s).ceil();
     let sense = if clickable {
@@ -3943,7 +4249,7 @@ pub fn layer_dock_pill(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let w = (9.0 + 6.5 + 5.5 + galley.size().x + 10.0).ceil();
     let h = (galley.size().y + 7.0).max(21.0 * s).ceil();
 
@@ -4210,7 +4516,7 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
     let font = FontId::new(scaled_px(type_scale::MICRO), fam);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let w = (galley.size().x + 16.0).ceil();
     let h = (galley.size().y + 8.0).max(22.0 * s).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
@@ -4220,6 +4526,71 @@ pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: boo
     let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("mpill_hov"), resp.hovered(), 0.12);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        if crate::theme::is_tide_arc_shell() {
+            let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
+                &tp,
+                tp.id == ThemeId::TideLetterR2,
+            );
+            if primary {
+                let cut = (rect.height() * 0.22).clamp(3.0, 5.5);
+                let fg = crate::theme::contrast_on(accent);
+                let bg = if resp.hovered() {
+                    palette::mix_color(accent, fg, 0.12, 255)
+                } else {
+                    accent
+                };
+                p.add(Shape::convex_polygon(
+                    vec![
+                        rect.left_top(),
+                        rect.right_top(),
+                        pos2(rect.right() - cut, rect.bottom()),
+                        rect.left_bottom(),
+                    ],
+                    bg,
+                    Stroke::NONE,
+                ));
+                p.galley(
+                    pos2(
+                        rect.center().x - galley.size().x * 0.5,
+                        rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    fg,
+                );
+            } else {
+                let bg = if resp.hovered() {
+                    tokens.hover_tint
+                } else {
+                    tokens.surface_clean
+                };
+                let border = if resp.hovered() {
+                    accent
+                } else {
+                    palette::with_alpha(tokens.hairline_muted, 160)
+                };
+                p.rect_filled(rect, CornerRadius::same(1), bg);
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(1),
+                    Stroke::new(1.0_f32, border),
+                    StrokeKind::Inside,
+                );
+                let fg = if resp.hovered() {
+                    accent
+                } else {
+                    tokens.ink_primary
+                };
+                p.galley(
+                    pos2(
+                        rect.center().x - galley.size().x * 0.5,
+                        rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    fg,
+                );
+            }
+            return resp;
+        }
         let role = if primary {
             if accent == tp.semantic_err || accent == tp.seal_red {
                 ControlRole::DangerCta
@@ -5013,5 +5384,48 @@ mod tests {
             });
         });
         assert!(!out_fallback.shapes.is_empty());
+    }
+
+    #[test]
+    fn tide_arc_blueprint_components_render_across_all_12_themes() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_theme = crate::theme::active_theme();
+        let prev_shell = crate::theme::active_desktop_shell_mode();
+        crate::theme::set_active_desktop_shell_mode(crate::theme::DesktopShellMode::TideArc);
+        let ctx = egui::Context::default();
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let tp = theme.palette();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        section_header(ui, &tp, "01", "通信航线", "选择站点查看信箱", tp.accent_primary);
+                        blueprint_kpi_strip(
+                            ui,
+                            &tp,
+                            &[
+                                ("状态", "92%", "健康", Some(tp.semantic_ok)),
+                                ("宿主", "1/5", "在线", None),
+                                ("延迟", "19ms", "采样", None),
+                                ("记忆", "995", "索引", None),
+                            ],
+                        );
+                        block_card(ui, &tp, Some(tp.accent_primary), |ui| {
+                            let _ = primary_button(ui, &tp, "刷新体征", tp.accent_primary);
+                            let _ = action_pill_button(ui, None, "次操作", tp.accent_primary, false, 0.0);
+                        });
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty(), "TideArc blueprint components failed on {theme:?}");
+        }
+        crate::theme::set_active_desktop_shell_mode(prev_shell);
+        set_active_theme(prev_theme);
     }
 }

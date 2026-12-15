@@ -1,6 +1,6 @@
 [package]
 name = "agent-soul-desktop"
-version = "4.2.6-preview.1"
+version = "4.2.7-preview.1"
 edition = "2021"
 description = "AgentSoul v4 Native GPU-Accelerated Rust Desktop Client (egui/eframe + glow, zero WebView2)"
 
@@ -47,6 +47,7 @@ windows-sys = { version = "0.59.0", features = [
 
 [profile.release]
 opt-level = "s"
-lto = false
+lto = "thin"
+codegen-units = 1
 strip = "symbols"
 panic = "abort"

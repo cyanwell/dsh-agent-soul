@@ -1015,7 +1015,7 @@ export class AgentLoop {
       });
     if (!(turnOpts && turnOpts.toolExecutor) && activeTools?.tools && typeof activeTools.tools.entries === 'function') {
       for (const [toolName, toolDef] of activeTools.tools.entries()) {
-        if (!toolDef || typeof toolDef.handler !== 'function') continue;
+        if (!toolDef || (typeof toolDef.handler !== 'function' && typeof toolDef.execute !== 'function')) continue;
         try {
           executionToolExecutor.register({
             ...toolDef,
@@ -1187,7 +1187,20 @@ export class AgentLoop {
 
     const prepareToolArtifact = async (call, r, { durationMs, parallel = false, batchSize = 1, callOrdinal = 0, execKey = null }) => {
       const ok = Boolean(r && r.ok);
-      const content = ok ? String(r.content ?? '') : ('[失败] ' + ((r && (r.reason || r.error)) || '未知'));
+      let content = ok ? String(r.content ?? '') : ('[失败] ' + ((r && (r.reason || r.error)) || '未知'));
+      if (ok && !content.trim() && r && typeof r === 'object') {
+        const fallbackObj = (r.rawResult && typeof r.rawResult === 'object') ? r.rawResult : r;
+        if (typeof fallbackObj.content === 'string' && fallbackObj.content.trim()) {
+          content = fallbackObj.content;
+        } else if (typeof fallbackObj.note === 'string' && fallbackObj.note.trim()) {
+          content = fallbackObj.note.trim();
+        } else {
+          try {
+            const serialized = JSON.stringify(fallbackObj);
+            if (serialized && serialized !== '{}' && serialized !== 'null') content = serialized;
+          } catch { /* ignore */ }
+        }
+      }
       const fullLength = content.length;
       const truncated = fullLength > TOOL_RESULT_PREVIEW_CHARS;
       const preview = truncated ? content.slice(0, TOOL_RESULT_PREVIEW_CHARS) : content;
@@ -1198,15 +1211,19 @@ export class AgentLoop {
         ? activeTools.tools.get(call.name)
         : null;
       if (!suppliedToolExecutor && !executionToolExecutor.getTool(call.name) && activeTools && typeof activeTools.execute === 'function') {
-        executionToolExecutor.register({
-          ...(toolDef || {}),
-          name: call.name,
-          handler: (args, executionCtx) => activeTools.execute(call.name, args, {
-            ...executionCtx,
-            activeTools: executionCtx.activeTools || activeTools,
-            toolPolicy: activeToolPolicy,
-          }),
-        });
+        try {
+          executionToolExecutor.register({
+            ...(toolDef || {}),
+            name: call.name,
+            handler: (args, executionCtx) => activeTools.execute(call.name, args, {
+              ...executionCtx,
+              activeTools: executionCtx.activeTools || activeTools,
+              toolPolicy: activeToolPolicy,
+            }),
+          });
+        } catch (regErr) {
+          if (!String(regErr?.message || '').includes('duplicate tool registration')) throw regErr;
+        }
       }
       const digestSpec = (r && r.digestSpec) || (toolDef && toolDef.digest) || { kind: 'auto', targetArgs: [], foldPolicy: 'turn-end' };
       const digestInfo = (r && r.digestInfo) || extractToolDigest(
@@ -1526,7 +1543,20 @@ export class AgentLoop {
       // ★ 包尾随单次调用的 callOpts 走（messages 永远只是正文）：LlmClient 在报文组装时把它接在最后，
       //   chatRetry 的每次重试、400 降级重发都用同一份正文 + 同一份包尾，包尾始终在最后。
       const callOpts = runtimeTail ? { ...(llmCallOpts || {}), runtimeTail } : llmCallOpts;
-      const llmPromise = Promise.resolve().then(() => this.llm.chatRetry(repairToolMessageProtocol(messages), specs, onDelta, 3, callOpts));
+      const outboundMessages = (turnOpts && turnOpts.stripImages === true && Array.isArray(messages))
+        ? messages.map((m) => {
+            if (!m || !Array.isArray(m.content)) return m;
+            const textParts = m.content.filter((b) => b && b.type !== 'image' && b.type !== 'image_url');
+            if (textParts.length === m.content.length) return m;
+            const joined = textParts
+              .map((b) => (b && b.type === 'text' ? String(b.text || '') : ''))
+              .filter(Boolean)
+              .join('\n')
+              .trim();
+            return { ...m, content: joined || '[图片]' };
+          })
+        : messages;
+      const llmPromise = Promise.resolve().then(() => this.llm.chatRetry(repairToolMessageProtocol(outboundMessages), specs, onDelta, 3, callOpts));
       if (!signal) return llmPromise;
       if (signal.aborted) {
         llmPromise.catch(() => {});
@@ -1933,6 +1963,21 @@ export class AgentLoop {
       // 5) 实际执行工具 handler（透传已通过的策略评估上下文，避免重复触发一次性审批回调）
       let r;
       try {
+        if (!suppliedToolExecutor && !executionToolExecutor.getTool(call.name) && activeTools && typeof activeTools.execute === 'function') {
+          try {
+            executionToolExecutor.register({
+              ...(toolDef || {}),
+              name: call.name,
+              handler: (args, executionCtx) => activeTools.execute(call.name, args, {
+                ...executionCtx,
+                activeTools: executionCtx.activeTools || activeTools,
+                toolPolicy: activeToolPolicy,
+              }),
+            });
+          } catch (regErr) {
+            if (!String(regErr?.message || '').includes('duplicate tool registration')) throw regErr;
+          }
+        }
         const runContext = createRunContextV1({
           ...(turnOpts.runContext || {}),
           runId: activeRunId || `ephemeral_${sessionId}`,
