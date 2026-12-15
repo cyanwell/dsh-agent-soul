@@ -297,8 +297,30 @@ export const ALL_PALETTES: Palette[] = [ABYSSAL, PRISM, ASTRAL, CELADON, SUNLIT,
 /** 存主题选择的 AppStorage 键（PersistentStorage 持久化）。 */
 export const THEME_ID_KEY: string = 'themeId';
 
-/** 选了主题就用它；没选（空串）或者认不出，就跟随系统明暗。 */
+// —— 社区主题（U-14，手写部分：重新生成本文件时要保留，见 _audit/theme-gen-NOTE.md） ——
+
+/** themeId 里社区主题的前缀。 */
+export const COMMUNITY_PREFIX: string = 'community:';
+
+/** 导入的社区主题的色板（common/theme/CommunityThemes.ets 读盘后登记）。 */
+const COMMUNITY_PALETTES: Map<string, Palette> = new Map<string, Palette>();
+
+/** 换掉全部社区主题色板（按 Palette.id，即 community:<id>）。 */
+export function registerCommunityPalettes(list: Palette[]): void {
+  COMMUNITY_PALETTES.clear();
+  for (const p of list) {
+    COMMUNITY_PALETTES.set(p.id, p);
+  }
+}
+
+/** 选了主题就用它（社区主题先查登记的色板）；没选（空串）或者认不出，就跟随系统明暗。 */
 export function paletteFor(dark: boolean, themeId?: string): Palette {
+  if (themeId !== undefined && themeId.startsWith(COMMUNITY_PREFIX)) {
+    const c = COMMUNITY_PALETTES.get(themeId);
+    if (c !== undefined) {
+      return c;
+    }
+  }
   if (themeId !== undefined && themeId.length > 0) {
     for (const p of ALL_PALETTES) {
       if (p.id === themeId) {
