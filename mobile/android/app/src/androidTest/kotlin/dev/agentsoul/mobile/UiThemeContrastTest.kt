@@ -9,6 +9,7 @@ import dev.agentsoul.mobile.ui.theme.ThemePrefs
 import dev.agentsoul.mobile.ui.theme.toColorScheme
 import dev.agentsoul.mobile.ui.theme.wcagContrast
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -94,6 +95,20 @@ class UiThemeContrastTest {
         val chosen = AppearancePrefs(themeId = SoulThemeId.Starcat, motion = MotionMode.Reduced)
         assertEquals(MotionMode.Reduced, ThemePrefs.effectiveMotion(chosen, systemOff = true))
         assertEquals(SoulThemeId.Starcat, ThemePrefs.effectiveTheme(chosen, systemDark = false))
+    }
+
+    /** U-05 低功耗：盖一层，动效一律关、背景图不画；底下的选择不动，关掉低功耗就回原样。 */
+    @Test
+    fun lowPowerOverridesMotionAndBackdrop() {
+        val off = AppearancePrefs(motion = MotionMode.Full, backdrop = true)
+        assertFalse("默认不开低功耗", off.lowPower)
+        assertEquals(MotionMode.Full, ThemePrefs.effectiveMotion(off, systemOff = false))
+        assertTrue(ThemePrefs.effectiveBackdrop(off))
+        val on = off.copy(lowPower = true)
+        assertEquals(MotionMode.Off, ThemePrefs.effectiveMotion(on, systemOff = false))
+        assertFalse(ThemePrefs.effectiveBackdrop(on))
+        assertEquals(MotionMode.Full, on.motion)
+        assertTrue(on.backdrop)
     }
 
     /** 2.6 阅读场景自动降暗：阅读页 min(1, 0.20)，灵境和设置全画幅；关掉开关全页统一（电脑端 effective_backdrop_opacity）。 */

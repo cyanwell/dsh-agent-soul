@@ -19,6 +19,11 @@ data class AppearancePrefs(
     val backdrop: Boolean = true,
     /** 阅读场景自动降暗背景（2.6 reading_dim_backdrop，默认开）：对话、记忆、事件页背景图不透明度不高于 0.20，灵境和设置保持全画幅。 */
     val readingDim: Boolean = true,
+    /**
+     * 低功耗（U-05，照电脑端 3.1.0 纯白极简低功耗）：开着时动效按「关闭」、不画背景图、灵境和伴随条静止，0 帧空转。
+     * 只是盖在上面的一层：不改 [motion]、[backdrop] 本身，关掉后各项自动回到原来的设置。默认关。
+     */
+    val lowPower: Boolean = false,
 )
 
 class ThemePrefs private constructor(context: Context) {
@@ -32,7 +37,13 @@ class ThemePrefs private constructor(context: Context) {
         fontScale = sp.getFloat(K_FONT, 1f).takeIf { it.isFinite() }?.coerceIn(FONT_SCALE_MIN, FONT_SCALE_MAX) ?: 1f,
         backdrop = sp.getBoolean(K_BACKDROP, true),
         readingDim = sp.getBoolean(K_READING_DIM, true),
+        lowPower = sp.getBoolean(K_LOW_POWER, false),
     )
+
+    fun setLowPower(on: Boolean) {
+        sp.edit().putBoolean(K_LOW_POWER, on).apply()
+        _state.value = _state.value.copy(lowPower = on)
+    }
 
     fun setReadingDim(on: Boolean) {
         sp.edit().putBoolean(K_READING_DIM, on).apply()
@@ -67,6 +78,7 @@ class ThemePrefs private constructor(context: Context) {
         private const val K_FONT = "font_scale"
         private const val K_BACKDROP = "backdrop"
         private const val K_READING_DIM = "reading_dim"
+        private const val K_LOW_POWER = "low_power"
 
         /** 阅读页背景不透明度上限（电脑端 effective_backdrop_opacity，theme.rs:1495-1506 @5dad624）。 */
         const val READING_DIM_MAX = 0.20f
@@ -85,8 +97,12 @@ class ThemePrefs private constructor(context: Context) {
         fun systemAnimationsOff(context: Context): Boolean =
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
 
-        /** 实际生效的动效档：用户选过的优先，否则跟随系统。 */
-        fun effectiveMotion(p: AppearancePrefs, systemOff: Boolean): MotionMode = p.motion ?: if (systemOff) MotionMode.Off else MotionMode.Full
+        /** 实际生效的动效档：开着低功耗时一律关闭；否则用户选过的优先，再否则跟随系统。 */
+        fun effectiveMotion(p: AppearancePrefs, systemOff: Boolean): MotionMode =
+            if (p.lowPower) MotionMode.Off else p.motion ?: if (systemOff) MotionMode.Off else MotionMode.Full
+
+        /** 实际画不画背景图：开着低功耗时不画（不解码大图）。 */
+        fun effectiveBackdrop(p: AppearancePrefs): Boolean = p.backdrop && !p.lowPower
 
         /** 实际生效的主题：用户选过的优先，否则跟随系统明暗。 */
         fun effectiveTheme(p: AppearancePrefs, systemDark: Boolean): SoulThemeId =

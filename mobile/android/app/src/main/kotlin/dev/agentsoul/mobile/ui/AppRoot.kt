@@ -164,7 +164,7 @@ fun AppRoot(vm: RootVm = viewModel()) {
         // 阅读场景自动降暗（2.6 reading_dim_backdrop）：电脑端除灵境、设置外都算阅读页（main.rs:8184-8188 @5dad624）
         var readingSurface by remember { mutableStateOf(false) }
         dev.agentsoul.mobile.ui.theme.ThemeBackdrop(
-            enabled = appearance.backdrop,
+            enabled = dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdrop(appearance),
             imageAlpha = dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdropAlpha(appearance, readingSurface),
         )
         Column(Modifier.fillMaxSize()) {
