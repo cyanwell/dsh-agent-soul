@@ -24,6 +24,11 @@ data class AppearancePrefs(
      * 只是盖在上面的一层：不改 [motion]、[backdrop] 本身，关掉后各项自动回到原来的设置。默认关。
      */
     val lowPower: Boolean = false,
+    /**
+     * 正在用的社区主题（U-14，导入的 .soultheme）的 id；null = 用旗舰主题（[themeId]）。
+     * 社区主题被删掉了或读不出来时，按 [themeId] 走（themeId 也是 null 就跟随系统）。
+     */
+    val communityId: String? = null,
 )
 
 class ThemePrefs private constructor(context: Context) {
@@ -38,7 +43,14 @@ class ThemePrefs private constructor(context: Context) {
         backdrop = sp.getBoolean(K_BACKDROP, true),
         readingDim = sp.getBoolean(K_READING_DIM, true),
         lowPower = sp.getBoolean(K_LOW_POWER, false),
+        communityId = sp.getString(K_COMMUNITY, null),
     )
+
+    /** 用一套社区主题（U-14）；null = 不用社区主题，回到旗舰主题那一项。 */
+    fun setCommunity(id: String?) {
+        sp.edit().apply { if (id == null) remove(K_COMMUNITY) else putString(K_COMMUNITY, id) }.apply()
+        _state.value = _state.value.copy(communityId = id)
+    }
 
     fun setLowPower(on: Boolean) {
         sp.edit().putBoolean(K_LOW_POWER, on).apply()
@@ -55,9 +67,13 @@ class ThemePrefs private constructor(context: Context) {
         _state.value = _state.value.copy(backdrop = on)
     }
 
+    /** 选旗舰主题（或跟随系统）：同时不再用社区主题。 */
     fun setTheme(id: SoulThemeId?) {
-        sp.edit().apply { if (id == null) remove(K_THEME) else putString(K_THEME, id.slug) }.apply()
-        _state.value = _state.value.copy(themeId = id)
+        sp.edit().apply {
+            if (id == null) remove(K_THEME) else putString(K_THEME, id.slug)
+            remove(K_COMMUNITY)
+        }.apply()
+        _state.value = _state.value.copy(themeId = id, communityId = null)
     }
 
     fun setMotion(m: MotionMode?) {
@@ -79,6 +95,7 @@ class ThemePrefs private constructor(context: Context) {
         private const val K_BACKDROP = "backdrop"
         private const val K_READING_DIM = "reading_dim"
         private const val K_LOW_POWER = "low_power"
+        private const val K_COMMUNITY = "community_theme"
 
         /** 阅读页背景不透明度上限（电脑端 effective_backdrop_opacity，theme.rs:1495-1506 @5dad624）。 */
         const val READING_DIM_MAX = 0.20f
@@ -101,8 +118,8 @@ class ThemePrefs private constructor(context: Context) {
         fun effectiveMotion(p: AppearancePrefs, systemOff: Boolean): MotionMode =
             if (p.lowPower) MotionMode.Off else p.motion ?: if (systemOff) MotionMode.Off else MotionMode.Full
 
-        /** 实际画不画背景图：开着低功耗时不画（不解码大图）。 */
-        fun effectiveBackdrop(p: AppearancePrefs): Boolean = p.backdrop && !p.lowPower
+        /** 实际画不画背景图：开着低功耗时不画（不解码大图）；用社区主题时也不画（手机不加载主题包里的背景图，U-14）。 */
+        fun effectiveBackdrop(p: AppearancePrefs): Boolean = p.backdrop && !p.lowPower && p.communityId == null
 
         /** 实际生效的主题：用户选过的优先，否则跟随系统明暗。 */
         fun effectiveTheme(p: AppearancePrefs, systemDark: Boolean): SoulThemeId =

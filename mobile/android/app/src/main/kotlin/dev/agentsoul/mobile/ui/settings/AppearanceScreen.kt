@@ -75,7 +75,9 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
     val previewTheme = previewId ?: ThemePrefs.effectiveTheme(prefs.copy(themeId = null), systemDark)
     // 要保存的值：「跟随系统」存 null
     val target: SoulThemeId? = if (previewSlug == FOLLOW) null else previewId
-    val dirty = target != prefs.themeId
+    // 用着社区主题（U-14）时，点回任何一套旗舰（包括原来那套）都算改动
+    val dirty = target != prefs.themeId || prefs.communityId != null
+    val communityName = dev.agentsoul.mobile.ui.theme.community.CommunityThemes.get(ctx).find(prefs.communityId)?.name
     val systemOff = remember { ThemePrefs.systemAnimationsOff(ctx) }
     val motion = ThemePrefs.effectiveMotion(prefs, systemOff)
 
@@ -86,7 +88,7 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("外观", style = Soul.type.title)
-                Text("当前：${SoulPalettes.of(applied).id.displayName} · 字号 ${(prefs.fontScale * 100).roundToInt()}% · ${motion.label}", style = Soul.type.caption)
+                Text("当前：${communityName?.let { "社区主题「$it」" } ?: SoulPalettes.of(applied).id.displayName} · 字号 ${(prefs.fontScale * 100).roundToInt()}% · ${motion.label}", style = Soul.type.caption)
 
                 SoulCard {
                     CardTitle("主题") {
@@ -114,6 +116,9 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                         OutlinedButton(onClick = { previewSlug = prefs.themeId?.slug ?: FOLLOW }, enabled = dirty) { Text("还原") }
                     }
                 }
+
+                // 社区主题（U-14）：导入 .soultheme、本地审核、应用和删除；用着社区主题时上面的旗舰主题只是预览
+                CommunityThemeCard()
 
                 // 低功耗（U-05，电脑端 3.1.0 纯白极简低功耗）：一键关掉动效、背景图、灵境动画；只盖一层，不改下面各项
                 SoulCard {

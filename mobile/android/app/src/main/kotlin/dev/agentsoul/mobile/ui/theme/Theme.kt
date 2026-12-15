@@ -23,8 +23,14 @@ fun AgentSoulTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composa
     // 回到前台时重读系统「移除动画」设置（用户可能刚在系统设置里改过）
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val systemOff = remember(lifecycle.isAtLeast(Lifecycle.State.RESUMED)) { ThemePrefs.systemAnimationsOff(ctx) }
+    // 导入的社区主题（U-14）：选了而且还在就用它的色板，否则按旗舰主题 / 跟随系统
+    val community by dev.agentsoul.mobile.ui.theme.community.CommunityThemes.get(ctx).list.collectAsState()
+    val picked = prefs.communityId?.let { id -> community.firstOrNull { it.id == id } }
+    val palette = remember(picked, prefs.themeId, darkTheme) {
+        picked?.let { dev.agentsoul.mobile.ui.theme.community.CommunityThemes.palette(it) } ?: SoulPalettes.of(ThemePrefs.effectiveTheme(prefs, darkTheme))
+    }
     SoulTheme(
-        palette = SoulPalettes.of(ThemePrefs.effectiveTheme(prefs, darkTheme)),
+        palette = palette,
         motion = ThemePrefs.effectiveMotion(prefs, systemOff),
         fontScale = prefs.fontScale,
         content = content,
