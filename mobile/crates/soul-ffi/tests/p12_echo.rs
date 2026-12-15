@@ -471,3 +471,27 @@ fn content_class_switches() {
     assert_eq!(classes(EchoQuery { include_transcripts: true, ..q("蓝铃花") }), ["dialogue", "secondhand_transcript"]);
     assert_eq!(classes(EchoQuery { include_injected: true, include_transcripts: true, ..q("蓝铃花") }).len(), 3);
 }
+
+/// FFI 20 B 节（K-14）：盲区总览按「没解盲的在前、次数多的在前」排；人工解盲带门牌；找不到给 None。
+#[test]
+fn blindspot_overview_and_manual_resolve() {
+    use soul_core::echo::crag::{Gate, Verdict};
+    let w = world();
+    assert_eq!(w.engine.blindspots(50).total_count, 0);
+    let abstain = Gate { verdict: Verdict::Abstain, confidence: 0.1, reason: Some("零召回".into()) };
+    for q in ["向日葵的花期是什么时候", "向日葵花期是什么时候呢", "我家猫叫什么名字"] {
+        soul_core::echo::blindspot::observe(&w.paths, true, q, &abstain, None);
+    }
+    let o = w.engine.blindspots(50);
+    assert_eq!((o.open_count, o.resolved_count, o.total_count), (2, 0, 2));
+    assert_eq!((o.items[0].abstain_count, o.items[0].status.as_str()), (2, "open"), "次数多的在前：{o:?}");
+    assert_eq!(o.items[0].last_reason, "零召回");
+    assert_eq!(w.engine.blindspots(1).items.len(), 1);
+    let ptr = "墨:7".to_string();
+    let r = w.engine.resolve_blindspot("请问向日葵的花期是什么时候？".into(), Some(ptr.clone())).unwrap().expect("一句话也能找到");
+    assert_eq!((r.status.as_str(), r.resolved_by_ptr.as_deref()), ("resolved", Some(ptr.as_str())));
+    let o = w.engine.blindspots(50);
+    assert_eq!((o.open_count, o.resolved_count), (1, 1));
+    assert_eq!(o.items[0].status, "open", "没解盲的在前");
+    assert!(w.engine.resolve_blindspot("完全无关的话题".into(), None).unwrap().is_none());
+}

@@ -19,6 +19,7 @@ uniffi::setup_scaffolding!();
 pub mod appcfg;
 pub mod ark;
 pub mod backend;
+pub mod blindspot_ffi;
 pub mod callbacks;
 pub mod components;
 pub mod control;
@@ -46,6 +47,7 @@ pub mod turns;
 pub mod types;
 pub mod usage;
 
+pub use blindspot_ffi::{BlindspotOverview, BlindspotView};
 pub use callbacks::{EngineEvents, SecretCipher, TurnObserver};
 pub use engine::SoulEngine;
 pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
