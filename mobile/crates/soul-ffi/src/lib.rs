@@ -25,11 +25,13 @@ pub mod components;
 pub mod control;
 pub mod dispatch;
 pub mod echo_ffi;
+pub mod emotion_ffi;
 pub mod engine;
 pub mod error;
 pub mod feedback;
 pub mod focus_ffi;
 pub mod harness;
+pub mod hygiene_ffi;
 pub mod insight;
 pub mod link;
 mod logging;
@@ -56,6 +58,8 @@ pub use feedback::{FeedbackCategory, FeedbackDraft, FeedbackInput};
 pub use link::{LinkCheck, LinkItem, LinkKind, LinkRecent, LinkSendResult, LinkStatus, LinkTarget};
 pub use memsync::{MemorySyncMode, MemorySyncPreview, MemorySyncReport, MemorySyncStatus, SyncSample, SyncSide, SyncSkip};
 pub use harness::{CompactReport, ContextLevel, ContextVitals, HuanqiSettings, ModelOverride, ModelProfileView, ToolLogSlice, VitalsView, WindowSource};
+pub use emotion_ffi::{EmotionPoint, EmotionPresetInfo, EmotionStateView};
+pub use hygiene_ffi::{HygieneCounts, HygieneEntry, HygienePurifyResult, HygieneRestoreResult, HygieneSample, HygieneScan};
 pub use focus_ffi::{FocusConstraint, FocusFile, FocusGoal, FocusNote, FocusPinInput, FocusPinKind, FocusStateView, FocusStep};
 pub use manifest_ffi::CompileManifestView;
 pub use permission::{PermissionMode, PermissionModeInfo, SessionPermission};
@@ -86,7 +90,8 @@ pub use types::*;
 /// 以及 `TurnObserver.on_memory_recall`（破坏性）为 17（UI-CONTRACT §1.17）；
 /// 远程灵魂（ACP：`remote_*`、`RemoteObserver`、`RemoteEventQueue`，`LinkTarget.url` / `pin`）为 18（§1.18）；
 /// 时间旅行、检索白盒、上下文体征、远程档位、会话权限档、上下文窗设置为 19（§1.19）；
-/// FocusState 置顶、盲区总览、检索内容面开关、编译清单读取、远程同步间隔为 20（§1.20）。
-pub const FFI_API_VERSION: u32 = 20;
+/// FocusState 置顶、盲区总览、检索内容面开关、编译清单读取、远程同步间隔为 20（§1.20）；
+/// 可逆自净（治理页）、情绪状态、审批原因为 21（§1.21）。
+pub const FFI_API_VERSION: u32 = 21;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

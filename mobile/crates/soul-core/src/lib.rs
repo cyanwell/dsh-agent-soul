@@ -23,6 +23,7 @@ pub mod continuity;
 pub mod diagnose;
 pub mod doctor;
 pub mod echo;
+pub mod emotion;
 pub mod events;
 pub mod export;
 pub mod fsx;

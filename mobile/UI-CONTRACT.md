@@ -2,7 +2,7 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 20`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 21`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
@@ -16,12 +16,13 @@
   - 18 新增：§1.18 远程灵魂（ACP）：`remote*` 方法、`RemoteObserver`、`RemoteEventQueue`；`LinkTarget` 加 `url`、`pin`（带默认值，不破坏旧代码）。
   - 19 新增：§1.19 检查点时间旅行、检索白盒、上下文体征、会话权限档、窗口设置、远程切档；`WindowSource.Upstream` 开始真的出现（这个值 FFI 8 起就在枚举里，不是破坏性变化）。
   - 20 新增：§1.20 FocusState 读取与置顶、盲区总览与人工解盲、检索内容面开关、编译清单读取、远程同步间隔；没有破坏性变化（鸿蒙要给 `EchoQuery` 补两个字段，见 §1.20）。
+  - 21 新增：§1.21 可逆自净（治理页）、情绪状态、审批原因；`TurnSummary.emotion`、`ApprovalRequest.reasonCode` / `reason`（都带默认值）；没有破坏性变化。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
   FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
-  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；FFI 19 起共 144 个（再加 §1.19 的 14 个），`TurnHandle` 9 个；FFI 20 起共 152 个（再加 §1.20 的 8 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
+  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；FFI 19 起共 144 个（再加 §1.19 的 14 个），`TurnHandle` 9 个；FFI 20 起共 152 个（再加 §1.20 的 8 个）；FFI 21 起共 161 个（再加 §1.21 的 9 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
 
 ## 0. 通用约定
 
@@ -1447,6 +1448,108 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 - `FFI_API_VERSION = 20`。
 - `SoulEngine` 新增 8 个（A 3、B 2、D 1、E 2），共 152 个；`TurnHandle` 不变，9 个。
 - 新增枚举 1 个、记录 10 个。没有破坏性变化（鸿蒙见上面的兼容规则）。
+### 1.21 可逆自净（治理页）、情绪状态、审批原因（FFI 21）
+
+草案和各方意见见 `android-port/parity/v4.2.4-对齐/FFI21-契约草案.md`。
+
+**兼容规则**：只加东西。不往已有枚举里加值，不改已有方法签名，不给回调接口加方法。`TurnSummary`、`ApprovalRequest` 是输出记录，加的字段都带默认值；鸿蒙 App 层不构造它们，不用补字段。
+
+#### A. 可逆自净（K-15）
+
+- **零删除**：会话帧、账本一个字不动，隔离只记在旁路 `hub/echo-hygiene.jsonl`（只追加）。
+- **可逆**：恢复只追加一笔，隔离记录留痕。
+- 检索的所有路径都跳过隔离的门牌：界面检索、模型工具、主动想起。
+- 扫描三类：
+  - 注入面、二手转录（K-08 的分类）；
+  - 《墨》正文重复的旧副本：保留最新一行，归一化是小写、去空白标点、数字归成 #。
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `hygieneScan(limit: UInt = 5000, cursor: String? = null): HygieneScan` | 挂起 | — | 只读扫描一页（会话单元按索引顺序，账本重复只在第一页）；`limit` 夹到 1..=20000 |
+| `hygienePurify(dryRun: Boolean = false, limit: UInt = 500): HygienePurifyResult` | 挂起 | 抛 | 把扫出来的记进隔离，最多 `limit` 条，夹到 1..=5000。`added` 是**实际**新隔离的条数。整体只读报 `ReadOnly` |
+| `hygieneQuarantined(limit: UInt = 100): List<HygieneEntry>` | 同步 | — | 当前隔离的条目，新的在前 |
+| `hygieneQuarantine(pointers: List<String>, reason: String? = null): HygienePurifyResult` | 同步 | 抛 | **手机独有，电脑端没有**：手动隔离。检索结果上长按「别再用这条」 |
+| `hygieneRestore(pointers: List<String>, all: Boolean = false): HygieneRestoreResult` | 同步 | 抛 | 按门牌或全量恢复；整体只读报 `ReadOnly` |
+
+- `hygieneQuarantine` 的细节：
+  - 只收会话帧（`v4log:`）和账本（`墨:`）的门牌，书房文件报 `Invalid(field = pointers)`；
+  - `kind` 记 `manual`；`reason` 不给时记「用户手动隔离」；
+  - 可以恢复。
+- 参数一律叫 `pointers`：UniFFI 保留名守卫不让叫 `ptr`。
+- 记录：
+  - `HygieneCounts { injection, secondhandTranscript, duplicateLedger, manual }`；
+  - `HygieneSample { pointer, kind, reason, preview }`：`preview` 已脱敏，≤ 120 字；
+  - `HygieneScan { scannedUnits, findings, quarantined, samples, nextCursor }`：`samples` 每类 ≤ 8 条、合计 ≤ 24；`nextCursor` 为 null 表示扫完了；
+  - `HygienePurifyResult { dryRun, added, quarantined }`；
+  - `HygieneEntry { pointer, kind, reason, quarantinedAt }`；
+  - `HygieneRestoreResult { restored, quarantined }`。
+- 界面：记忆页「整理记忆」。先扫描，列三类数字和样例；确认后净化，拿 `added` 和扫描时的数核对；已隔离的可以逐条恢复，也可以全部恢复。
+
+#### B. 情绪状态（K-21）
+
+内核照电脑端 v3.2 always-on-intent 的情绪引擎搬：
+- 连续的 Valence / Arousal，指数时间衰减；
+- 10 种情绪的锚点和规则词表；
+- 5 档气质预设。
+- 状态存 `hub/emotion-state.json`。
+
+**什么时候进提示词（使用者 12-15 定「先全注入」）**：
+- **这是使用者的决定，和电脑端有意不同**：电脑端 always-on-intent（3f2f6f2a）在普通会话里只做「只读情绪观察」，代码注释原话是「绝不向普通会话注入」；它只在**主动搭话的判断提示**里注入情绪。
+- 手机：
+  - **普通用户回合**：先用用户这句话演化情绪状态（同电脑端的只读观察），再**分级**注入（群主 12-15 的示意：L0 静默平态 / L1 微澜轻漾 / L2 张力·重逢），阈值用 V/A 状态定：
+    - **L0**：|valence| < 0.20、arousal < 0.35，而且不是久别重逢 → **不注入**，包尾和没有情绪功能时完全一样；
+    - **L2**：满足任一条 → 注入「行为投影」：情绪名、强度、性格，把情绪翻译成怎么说话（如「兴致足，可以多聊两句」「可以主动追问一句」），久别重逢时加一句「先自然地打个招呼，接上上次的话头」。条件是：
+      - |valence| ≥ 0.45；
+      - arousal ≥ 0.60；
+      - intensity ≥ 0.60；
+      - 久别重逢：距上一个用户回合 ≥ 12 小时。
+    - **L1**：其余情况，注入一两句（「情绪·微澜：此刻偏「…」，语气上带一点就好」）。
+    - L1、L2 都带护栏一句：「遇代码、核查或排障时，情绪只留在称呼与收尾留白，绝不稀释事实与结论密度。」
+  - **自主回合**（S8，对应电脑端的主动搭话）：挑一种情绪，用的是兜底池 + 灵敏度 + 双轴反复抑制，同电脑端，然后同样放进包尾。
+  - 续跑回合不放。
+- **瞬态注入**：只拼进这一轮发给模型的请求，**不写进 frames，不进会话历史、检索索引和导出**。下一轮重新算、重新拼，上一轮那段不会留在历史里。一轮里每一步都用同一段，包尾稳定。
+- 位置：包尾里的「情绪姿态」一段，在 FocusState 之后、记忆段（hmm-chain 等）之前；**不进 system 前缀**，保住前缀缓存。
+- 自主回合的内容（普通回合见上面的分级）：
+  - 气质说明：`[CALIBRATED EMOTION ENGINE PROFILE …]`，同电脑端 `compileJudgingStaticBlock`；
+  - 这次的情绪：`[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]` 加 JSON，同 `compileJudgingEmotionCue`，字段顺序照抄。
+- 和电脑端格式的差别：
+  - 最后一句：电脑端是主动搭话 JSON 的要求（写 ≤ 28 字的 shortMessage），手机按场景改了；
+  - 电脑端的气质说明放 system，手机放包尾。
+- **长度上限**：合计不超过 200 token。自主回合超了，先去掉气质说明里的高 / 低灵敏度两行，还超就只留这次的情绪；自主回合同样带护栏一句。
+- 群主的「六维情绪动力学（2+2+2，慢层底流加瞬时波澜）」上游还没发布，这一版不做，发布后再对齐。
+- **开关**：`setEmotionInject(enabled)`，默认开，存在 `hub/emotion-state.json`。关掉以后情绪照样演化、照样给灵境当底色，只是包尾不放，从下一个回合起生效。
+- **换了气质预设（`setEmotionPreset`），下一轮的提示词就跟着变。**
+
+| 方法 / 字段 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `emotionState(): EmotionStateView` | 同步 | — | 读的时候按时间衰减 |
+| `emotionPresets(): List<EmotionPresetInfo>` | 同步 | — | 5 档：`balanced` / `lively` / `gentle` / `tsundere` / `calm`，文字由内核给 |
+| `setEmotionPreset(code: String)` | 同步 | 抛 | 立即生效；不认识的报 `Invalid(field = code)`；整体只读报 `ReadOnly` |
+| `setEmotionInject(enabled: Boolean)` | 同步 | 抛 | 情绪进提示词的开关，默认开；整体只读报 `ReadOnly` |
+| `TurnSummary.emotion: EmotionStateView? = null` | | | 用户回合结束时附上；自主、续跑回合为 null |
+
+- `EmotionStateView`：
+  - `valence`（-1..1）、`arousal`（0..1）、`intensity`（0..1）；
+  - `dominant`：10 种之一；`dominantLabel`：中文；
+  - `preset`；`updatedAt?`；`injectEnabled: Boolean = true`；
+  - `timeline`：≤ 24 个点，旧的在前。
+- `EmotionPoint { at, valence, arousal, dominant }`；`EmotionPresetInfo { code, label, description, current }`。
+- 界面（调研已同意）：灵境的 D16 导演保留，情绪只当底色叠加在调制目标值上，系数是界面层的事；静谧时底色归零；「性格」五档放在灵境设置里。
+
+#### C. 审批原因（dshgo H-08）
+
+- `ApprovalRequest` 加 `reasonCode: String? = null`、`reason: String? = null`。
+  - 这一版只有 `EXEC_DUPLICATE_SUSPECT`：续跑时，同工具同参数的写操作上次结果不明，再执行要用户确认。
+  - `reason` 是内核写好的中文说明，界面原样显示在审批卡标题下面。
+- 有 `reasonCode` 时 `sessionGrantable` 恒为 false：这张卡要确认的是「会不会重复」，不顺手放宽同类权限。内核也兜了底：回了 `approveForSession` 也只当允许一次。
+
+#### 版本与数量
+
+- `FFI_API_VERSION = 21`。
+- `SoulEngine` 新增 9 个（A 5、B 4），共 161 个；`TurnHandle` 不变，9 个。
+- 新记录 9 个：`HygieneCounts`、`HygieneSample`、`HygieneScan`、`HygienePurifyResult`、`HygieneEntry`、`HygieneRestoreResult`、`EmotionStateView`、`EmotionPoint`、`EmotionPresetInfo`。
+- 已有输出记录加字段：`TurnSummary` 1 个，`ApprovalRequest` 2 个，都带默认值。
+- 没有破坏性变化。
 ### 1.8 调试接口
 
 `debugPing`、`debugPingAsync`（suspend）、`debugDemoTurn`、`debugCipherRoundtrip`、`debugTlsSelftest`、`debugFail`、`debugPanic`、`debugStressLedger`。

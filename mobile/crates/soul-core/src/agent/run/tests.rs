@@ -435,16 +435,29 @@ async fn exec_journal_unknown_write_needs_confirmation() {
     let result_of = |h: &H, id: &str| frames(h).into_iter().find(|f| f.kind == "tool_result" && f.str_field("callId") == Some(id)).unwrap().str_field("content").unwrap().to_string();
     let ah = exec_journal::args_hash(&args);
 
-    // 用户批准：问了一次（默认档本来不问改动），执行了，可疑标记清掉
+    // 用户批准：问了一次（默认档本来不问改动），审批卡带原因，执行了，可疑标记清掉。
+    // 界面回了「本会话允许同类」也只当允许一次，不记同类许可
     let (h, dir) = setup(redo());
-    let ok = io(&h);
+    let mut ok = io(&h);
+    ok.for_session = true;
     h.lp.run(resume(&h), &ok, &CancellationToken::new()).await;
     let k1 = result_of(&h, "k1");
     assert!(k1.starts_with("[失败]") && k1.contains("结果不明"), "{k1}");
-    assert_eq!(ok.approvals.lock().unwrap().iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    let asks = ok.approvals.lock().unwrap().clone();
+    assert_eq!(asks.iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    assert_eq!((asks[0].reason_code, asks[0].reason.as_deref()), (Some(REASON_EXEC_DUPLICATE_SUSPECT), Some(REASON_EXEC_DUPLICATE_SUSPECT_TEXT)));
+    assert!(!frames(&h).iter().any(|f| f.kind == "event" && f.str_field("kind") == Some("permission-grant")), "可疑审批不记同类许可");
     assert!(!result_of(&h, "k2").contains("[失败]"), "{}", result_of(&h, "k2"));
     assert!(!exec_journal::is_suspect(&dir, "write_file", &ah));
     assert_eq!(exec_journal::phases(&dir).get("k2"), Some(&"done"));
+
+    // 普通审批不带原因（default 档问改动）
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("n1", "write_file", json!({"path": "n.md", "content": "1"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let plain = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写"), &plain, &CancellationToken::new()).await;
+    let a = plain.approvals.lock().unwrap()[0].clone();
+    assert_eq!((a.reason_code, a.reason), (None, None));
 
     // 用户拒绝：没执行，照样可疑
     let (h, dir) = setup(redo());
@@ -1353,6 +1366,65 @@ async fn focus_state_enters_tail_and_persists() {
     let manifest = std::fs::read_to_string(dir.join(crate::agent::manifest::FILE)).unwrap();
     let last: Value = serde_json::from_str(manifest.lines().last().unwrap()).unwrap();
     assert!(last["segments"]["s1_focusState"].as_u64().unwrap() > 0, "{last}");
+}
+
+/// K-21 情绪：普通用户回合先用用户的话演化状态，再分级瞬态注入（使用者 / 群主 12-15：L0 不注入、L1 微澜、L2 张力·行为投影；
+/// 电脑端普通对话不注入，这里有意不同）；注入的段只在这一轮请求的包尾里，不落帧、不进下一轮的历史；
+/// 自主回合（对应电脑端的主动搭话）挑一种情绪放进包尾，整轮不变；合计 ≤ 200 token、带护栏；开关关掉以后不放。
+#[tokio::test]
+async fn emotion_observed_on_user_turns_and_cued_on_autonomy() {
+    let h = harness(ScriptedLlm::new([Script::text("好"), Script::text("好呀"), Script::text("平"), Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("嗯"), Script::text("再说")]));
+    // 第一句开心：只靠用户的话演化（共情映射的驱动权重封顶 0.57，同电脑端），valence 约 0.44，落在 L1
+    h.lp.run(TurnInput::user(&h.sid, "哈哈太好了，终于搞定了"), &io(&h), &CancellationToken::new()).await;
+    let first = h.llm.requests()[0].tail.clone().unwrap_or_default();
+    assert!(first.contains("情绪·微澜：此刻偏「开心」") && first.contains(crate::emotion::GUARD), "L1：{first}");
+    // 接着再开心一句：明显偏离，L2 行为投影
+    h.lp.run(TurnInput::user(&h.sid, "哈哈太棒了，又搞定一个"), &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let t0 = reqs[1].tail.clone().unwrap_or_default();
+    assert!(t0.contains("===== 情绪姿态 =====") && t0.contains("情绪·张力") && t0.contains("行为投影") && t0.contains(crate::emotion::GUARD), "L2：{t0}");
+    let section = t0.split("===== 情绪姿态 =====").nth(1).unwrap().split("\n\n=====").next().unwrap();
+    assert!(crate::agent::context::estimate_tokens(section) <= crate::emotion::INJECT_MAX_TOKENS + 4, "{section}");
+    // 瞬态：不落帧
+    let frames = std::fs::read_to_string(h.lp.sessions.dir(&h.sid).unwrap().join(crate::session::store::FRAMES_FILE)).unwrap();
+    assert!(!frames.contains("情绪·") && !frames.contains("情绪姿态"), "情绪段不落帧");
+    // 下一轮（一分钟后衰减回平态才不注入，这里立刻再发一句中性的）：上一轮那段不在历史里
+    h.lp.run(TurnInput::user(&h.sid, "今天去超市买了菜"), &io(&h), &CancellationToken::new()).await;
+    let body = serde_json::to_string(&h.llm.requests()[2].messages).unwrap();
+    assert!(!body.contains("情绪·张力") && !body.contains("行为投影"), "上一轮的情绪段不进历史：{body}");
+    let st = h.lp.emotion_state();
+    assert!(st.valence > 0.0, "{st:?}");
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "【自主】静默 25 分钟，阈值 15 分钟。") }, &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let (t1, t2) = (reqs[3].tail.clone().unwrap(), reqs[4].tail.clone().unwrap());
+    assert!(t1.contains("===== 情绪姿态 =====") && t1.contains("[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]") && t1.contains("autonomous turn") && t1.contains(crate::emotion::GUARD), "{t1}");
+    // 200 token 的上限下，这次的情绪 + 护栏已经约 160，气质说明按顺序让位（详见 emotion::State::compose）
+    let sec = t1.split("===== 情绪姿态 =====").nth(1).unwrap().split("</runtime_tail>").next().unwrap();
+    assert!(crate::agent::context::estimate_tokens(sec) <= crate::emotion::INJECT_MAX_TOKENS + 4, "{sec}");
+    let cue = |t: &str| t.split("[STATE-MACHINE").nth(1).map(|s| s.lines().nth(1).unwrap_or("").to_string());
+    assert_eq!(cue(&t1), cue(&t2), "整轮冻结");
+    // 换气质：落盘，下一次自主回合的气质说明跟着变
+    assert!(h.lp.set_emotion_preset("calm") && !h.lp.set_emotion_preset("nope"));
+    assert_eq!(crate::emotion::load(&h.lp.env.paths).preset, "calm");
+    // 开关关掉：普通回合不再放情绪段，状态照样演化
+    h.lp.set_emotion_inject(false);
+    h.lp.run(TurnInput::user(&h.sid, "哈哈太好了，又搞定一个"), &io(&h), &CancellationToken::new()).await;
+    assert!(!h.llm.requests()[5].tail.clone().unwrap_or_default().contains("情绪姿态"));
+    assert!(!crate::emotion::load(&h.lp.env.paths).inject);
+}
+
+/// K-21 L0 静默平态：情绪平稳时不注入，包尾里没有情绪段，分段和关掉情绪功能时完全一样。
+#[tokio::test]
+async fn emotion_l0_adds_nothing_to_tail() {
+    let ids = |inject: bool| async move {
+        let h = harness(ScriptedLlm::new([Script::text("好")]));
+        h.lp.set_emotion_inject(inject);
+        h.lp.run(TurnInput::user(&h.sid, "今天去超市买了菜"), &io(&h), &CancellationToken::new()).await;
+        let t = h.llm.requests()[0].tail.clone().unwrap_or_default();
+        assert!(!t.contains("情绪"), "{t}");
+        t.lines().filter(|l| l.starts_with("=====")).map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(true).await, ids(false).await);
 }
 
 /// K-05：每一步在会话目录的 compile-manifests.jsonl 追加一行，零正文（对话、工具输出都不在里面），步号连着。

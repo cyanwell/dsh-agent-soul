@@ -771,6 +771,9 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
         base.map(|s| s + super::symbols::weak_bonus(&low, &syms))
     };
     let meta = load_meta(paths);
+    // 可逆自净（K-15）隔离了的门牌，检索的所有路径都跳过
+    let quarantined = super::hygiene::active_set(paths);
+    let class_wanted = |u: &Unit, opts: &SearchOpts| class_wanted(&u.x, opts) && !quarantined.contains(&u.p);
     let only_source = opts.session.map(|s| format!("session-{s}"));
     let surface_on = |s: Surface| only_source.is_none() && (opts.surfaces.is_empty() || opts.surfaces.contains(&s));
     let mut alive: BTreeMap<String, bool> = BTreeMap::new();
@@ -793,7 +796,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
+                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u, opts)) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -823,7 +826,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
+                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u, opts)) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -846,7 +849,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
             if !unit_wanted(&u, opts) {
                 continue;
             }
-            if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
+            if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u, opts)) {
                 hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: LEDGER_SOURCE.into() });
             }
         }
@@ -982,6 +985,26 @@ pub fn gate(query: &str, hits: &[Hit], now_ms: Option<i64>) -> super::crag::Gate
         })
         .collect();
     super::crag::evaluate(query, &cands)
+}
+
+/// 索引里的全部单元（来源名，单元），顺序固定：来源名升序、分片顺序、分片内顺序。已删会话的来源跳过。
+/// 给可逆自净（K-15）扫描用：只读，不碰帧文件。
+pub fn all_units(paths: &Paths) -> Vec<(String, Unit)> {
+    let meta = load_meta(paths);
+    let mut out = Vec::new();
+    for (source, sm) in &meta.sources {
+        if let Some(sid) = source.strip_prefix("session-")
+            && !session_alive(paths, sid)
+        {
+            continue;
+        }
+        for s in &sm.shards {
+            for u in read_units(&shard_path(paths, source, &s.name)).unwrap_or_default() {
+                out.push((source.clone(), u));
+            }
+        }
+    }
+    out
 }
 
 /// 一条命中的白盒归因（FFI 19 §1.19 B，电脑端 v4.2.0 的「白盒归因」抽屉）。手机只有 n-gram 词面加时间加分两路，

@@ -458,7 +458,7 @@ fn connect_list_load_prompt_and_incremental_reload() {
     let (engine, _e) = open(dir.path(), true);
     // 这条测实时回合本身（onTurnEnded 排在这一轮所有更新之后）：关掉定时同步，免得收尾后的补拉混进来；定时同步另有测试
     testing::set_sync(&engine, 0, false);
-    assert_eq!(engine.info().ffi_api_version, 20);
+    assert_eq!(engine.info().ffi_api_version, 21);
     let st = engine.remote_status();
     assert_eq!((st.state, st.url.as_deref()), (RemoteState::Disconnected, None));
     // 没连上：方法报 ACP_CLOSED，不会落回本机

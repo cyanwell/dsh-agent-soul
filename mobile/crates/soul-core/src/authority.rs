@@ -90,6 +90,10 @@ pub const RULES: &[Rule] = &[
     r("hub/MEMORY.md", Authority, Some(Echo)),
     r("hub/SELF.md", Derived, Some(Echo)),
     r("hub/index/**", Derived, Some(Echo)),
+    // 可逆自净（K-15）的隔离 / 恢复日志：只追加，当前隔离集合由它重放
+    r("hub/echo-hygiene.jsonl", Chronicle, Some(Echo)),
+    // 情绪状态（K-21）：V/A、气质预设、时间线，只有这一份
+    r("hub/emotion-state.json", Authority, Some(Echo)),
     // 元认知盲区地图（K-14）：弃权登记、解盲，只有这一份
     r("hub/echo-blindspots.json", Authority, Some(Echo)),
     // 索引的两阶段回执（只追加）

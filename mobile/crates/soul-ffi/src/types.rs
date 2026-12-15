@@ -742,6 +742,13 @@ pub struct ApprovalRequest {
     /// `edit` / `execute`，界面据此写「本会话允许改动」。
     #[uniffi(default = None)]
     pub category: Option<String>,
+    /// 为什么要问（FFI 21，dshgo H-08）：这一版只有 `EXEC_DUPLICATE_SUSPECT`（续跑时同工具同参数的写操作上次结果不明）。
+    /// 有值时 `session_grantable` 恒为 false。
+    #[uniffi(default = None)]
+    pub reason_code: Option<String>,
+    /// 给人看的说明，内核写好，界面原样显示在审批卡标题下面。
+    #[uniffi(default = None)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -771,7 +778,7 @@ pub struct ErrorView {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TurnSummary {
     pub turn_id: String,
     pub outcome: TurnOutcome,
@@ -779,6 +786,9 @@ pub struct TurnSummary {
     pub usage: UsageView,
     pub error: Option<ErrorView>,
     pub last_ptr: Option<String>,
+    /// 用户回合结束时演化后的情绪（FFI 21 B）；自主、续跑回合为 null。
+    #[uniffi(default = None)]
+    pub emotion: Option<crate::emotion_ffi::EmotionStateView>,
 }
 
 // —— 自检、心跳、提醒 ——

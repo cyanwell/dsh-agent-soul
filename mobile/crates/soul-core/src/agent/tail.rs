@@ -93,6 +93,8 @@ pub async fn collect_sections(providers: &[Arc<dyn TailProvider>], query: &TailQ
 pub struct StepSections {
     /// FocusState 渲染出的正文（段头由这里加）。
     pub focus: Option<String>,
+    /// 情绪姿态（K-21；普通用户回合和自主回合都有，开关关掉或续跑回合为 None）。
+    pub emotion: Option<String>,
     pub hmm_chain: Option<String>,
     pub questions: Option<String>,
     pub providers: Vec<TailSection>,
@@ -117,6 +119,9 @@ impl StepSections {
         let mut v = Vec::new();
         if let Some(t) = self.focus.filter(|t| !js_trim(t).is_empty()) {
             v.push(TailSection::new("focus-state", super::focus::TITLE, t));
+        }
+        if let Some(t) = self.emotion.filter(|t| !js_trim(t).is_empty()) {
+            v.push(TailSection::new("emotion-cue", "情绪姿态", t));
         }
         if let Some(t) = self.hmm_chain.filter(|t| !js_trim(t).is_empty()) {
             v.push(TailSection::new("hmm-chain", "", t));
@@ -191,6 +196,7 @@ mod tests {
     fn section_order_snapshot() {
         let fixed = StepSections {
             focus: Some("- 目标：焦".into()),
+            emotion: None,
             hmm_chain: Some("链".into()),
             questions: Some("问".into()),
             providers: vec![TailSection::new("p1", "", "甲"), TailSection::new("p2", "卡", "乙")],

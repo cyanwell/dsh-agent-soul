@@ -4,6 +4,7 @@
 pub mod blindspot;
 pub mod content_class;
 pub mod crag;
+pub mod hygiene;
 pub mod ngram;
 pub mod open;
 pub mod self_asm;

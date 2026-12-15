@@ -44,7 +44,7 @@ use super::context::{
 };
 use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold_stats};
 use super::guard::{GuardVerdict, ProcessGuard};
-use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
+use super::io::{ApprovalAsk, ApprovalReply, Phase, REASON_EXEC_DUPLICATE_SUSPECT, REASON_EXEC_DUPLICATE_SUSPECT_TEXT, ToolNote, ToolPhase, TurnIo};
 use super::recall::{self, Recaller};
 use super::runtime_tail::{TailSection, js_trim};
 use super::stall::{StallDetector, StallVerdict};
@@ -417,6 +417,8 @@ pub struct AgentLoop {
     guard_breaks: AtomicU64,
     stall_breaks: AtomicU64,
     recall_pushes: AtomicU64,
+    /// 情绪状态（K-21）：引擎里一份，整体只读时只在内存里演化。
+    emotion: Mutex<crate::emotion::State>,
     /// 会话的权限档位（H-02）：只在内存里，持久化归调用方（FFI 开会话时设回来）。没设过的用 `LoopConfig::permission_mode`。
     perm_modes: Mutex<HashMap<String, PermissionMode>>,
     /// 「本会话允许同类」（H-02）：只在内存里；换档、清空或重开引擎就没了。
@@ -479,7 +481,6 @@ impl AgentLoop {
             sessions,
             llm,
             tools,
-            env,
             providers,
             tickets,
             prompt: RwLock::new(prompt),
@@ -494,6 +495,38 @@ impl AgentLoop {
             perm_modes: Mutex::new(HashMap::new()),
             perm_grants: Mutex::new(HashMap::new()),
             watchdog_last: Mutex::new(HashMap::new()),
+            emotion: Mutex::new(crate::emotion::load(&env.paths)),
+            env,
+        }
+    }
+
+    /// 当前情绪（K-21），按时间衰减到此刻。
+    pub fn emotion_state(&self) -> crate::emotion::State {
+        self.emotion.lock().unwrap_or_else(|p| p.into_inner()).decayed(crate::session::frame::now_ms())
+    }
+
+    /// 换气质预设（K-21）；不认识的代码返回 false。整体只读时只改内存。
+    pub fn set_emotion_preset(&self, code: &str) -> bool {
+        if crate::emotion::preset(code).is_none() {
+            return false;
+        }
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.preset = code.to_string();
+        self.save_emotion(&e);
+        true
+    }
+
+    /// 情绪进提示词的开关（K-21，默认开）。整体只读时只改内存。
+    pub fn set_emotion_inject(&self, enabled: bool) {
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.inject = enabled;
+        self.save_emotion(&e);
+    }
+
+    fn save_emotion(&self, e: &crate::emotion::State) {
+        if !self.env.whole_read_only {
+            // 尽力而为：写不进去不影响回合
+            let _ = crate::emotion::save(&self.env.paths, e);
         }
     }
 
@@ -896,6 +929,38 @@ impl AgentLoop {
         let mut stall_retries = 0u32;
         // 主动想起：第 1 步定下，整轮冻结在包尾的 hmm-chain 段
         let mut recall_block: Option<String> = None;
+        // 情绪（K-21）：
+        // - 普通用户回合：用用户这句话演化状态（同电脑端 always-on-intent 的只读观察），再按使用者 / 群主 12-15 的决定分级注入
+        //   （L0 静默平态不注入、L1 微澜一两句、L2 张力·重逢给行为投影；电脑端普通对话不注入，这里有意不同）；
+        // - 自主回合对应电脑端的主动搭话：挑一种情绪（同电脑端），气质说明 + 这次的姿态。
+        // 都是瞬态：只拼进这一轮请求的包尾（不落帧、不进历史和索引），整轮各步一样，不进 system（保住前缀缓存）；
+        // 合计 ≤ 200 token，带护栏一句，开关关着就不放。
+        let emotion_cue: Option<String> = {
+            let now = crate::session::frame::now_ms();
+            let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+            match input.origin {
+                Origin::User => {
+                    // 久别重逢：距上一个用户回合（上次演化）至少 12 小时
+                    let reunion = e.updated_at_ms != 0 && now.saturating_sub(e.updated_at_ms) >= crate::emotion::REUNION_GAP_MS;
+                    if let Some(t) = input.user_text.as_deref().filter(|t| crate::echo::content_class::classify(t) == crate::echo::content_class::TextClass::Dialogue)
+                        && e.observe_turn(t, "", now)
+                    {
+                        self.save_emotion(&e);
+                    }
+                    // 分级注入（群主 12-15）：L0 不注入，L1 一两句，L2 行为投影；瞬态，只在这一轮的包尾里
+                    crate::emotion::conversation_cue(&e.decayed(now), reunion)
+                }
+                Origin::Autonomy => {
+                    // 抽样用的随机数取自当下的毫秒（不需要密码学随机）
+                    let roll = (now % 10_007) as f64 / 10_007.0;
+                    let pick = e.pick_for_autonomy(roll);
+                    e.record_emitted(crate::emotion::AUTONOMY_RULE_KEY, pick.emotion, now);
+                    self.save_emotion(&e);
+                    e.compose(&pick, crate::emotion::Scene::Autonomy)
+                }
+                Origin::Resume => None,
+            }
+        };
         // 并发工具的批次号（每回合内从 1 递增）
         let mut tool_batches = 0u32;
         let mut near_limit_notified = false;
@@ -1001,6 +1066,7 @@ impl AgentLoop {
             let focus_tokens = focus_text.as_deref().map(|t| super::context::estimate_tokens(&format!("===== {} =====\n{t}", super::focus::TITLE))).unwrap_or(0);
             let fixed_sections = StepSections {
                 focus: focus_text,
+                emotion: emotion_cue.clone(),
                 hmm_chain: recall_block.clone(),
                 questions: None,
                 providers,
@@ -1599,7 +1665,7 @@ impl AgentLoop {
         match verdict {
             Verdict::Allow { .. } => {}
             Verdict::Deny { code, reason, .. } => return (ToolOutput::fail(format!("{code}：{reason}")), ToolPhase::Denied, ms(t0)),
-            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, io, cancel).await {
+            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, suspect, io, cancel).await {
                 Ok(()) => {
                     approved = true;
                     io.phase(Phase::RunningTool { step, tool: c.name.clone() });
@@ -1636,7 +1702,9 @@ impl AgentLoop {
     }
 
     /// 弹窗审批：用户批准后核销界面签好的票据（动作 = 工具名，范围 = 参数，等级 = 这次要求的等级）。
-    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
+    /// `suspect`：上次中断时同样参数的写操作结果不明（H-08），审批卡带上原因，也不记「本会话允许同类」。
+    #[allow(clippy::too_many_arguments)]
+    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, suspect: bool, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
         let request_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let ask = ApprovalAsk {
             request_id: request_id.clone(),
@@ -1646,6 +1714,8 @@ impl AgentLoop {
             args_preview: args_preview(&c.args),
             scope_hash: scope_hash(&c.args),
             expires_in_sec: APPROVAL_EXPIRES_SEC,
+            reason_code: suspect.then_some(REASON_EXEC_DUPLICATE_SUSPECT),
+            reason: suspect.then(|| REASON_EXEC_DUPLICATE_SUSPECT_TEXT.to_string()),
         };
         io.phase(Phase::WaitingApproval { request_id });
         let reply = tokio::select! {
@@ -1663,8 +1733,9 @@ impl AgentLoop {
                 let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
                 r.map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))?;
                 let category = ActionCategory::of(level);
-                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」
-                if category.grantable() {
+                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」；
+                // 带原因的审批（防重复写入）界面不给这个选项，万一回来了也只当「允许一次」
+                if category.grantable() && !suspect {
                     self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).entry(sid.to_string()).or_default().insert(category);
                     let _ = self.append(sid, FrameType::Event, json!({"kind": "permission-grant", "category": category.as_str(), "tool": c.name}));
                 }

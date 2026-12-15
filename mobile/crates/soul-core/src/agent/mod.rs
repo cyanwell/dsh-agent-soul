@@ -33,6 +33,8 @@ pub mod watchdog;
 pub mod window;
 
 pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, StepProfile, ToolCallReq};
-pub use io::{ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, RecallNote, ToolNote, ToolPhase, TurnIo};
+pub use io::{
+    ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, REASON_EXEC_DUPLICATE_SUSPECT, REASON_EXEC_DUPLICATE_SUSPECT_TEXT, RecallNote, ToolNote, ToolPhase, TurnIo,
+};
 pub use run::{AgentLoop, ContextSample, LoopConfig, LoopStats, Outcome, RecallConfig, StallConfig, SystemPrompt, TurnInput, TurnResult};
 pub use turn::{Pending, PendingKind, Resolution};

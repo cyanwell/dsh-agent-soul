@@ -84,6 +84,11 @@ pub struct Check {
 }
 
 fn sanitize_sample(text: &str) -> String {
+    sanitize_text(text, MAX_SAMPLE_CHARS)
+}
+
+/// 样例脱敏（盲区、可逆自净共用）：压空白、去密钥、本机路径、邮箱、长数字，截到 `max` 字。
+pub(crate) fn sanitize_text(text: &str, max: usize) -> String {
     let s = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let s = SECRET.replace_all(&s, "<REDACTED>");
     let s = WIN_PATH.replace_all(&s, "<path>");
@@ -91,8 +96,8 @@ fn sanitize_sample(text: &str) -> String {
     let s = EMAIL.replace_all(&s, "<email>");
     let s = LONG_NUM.replace_all(&s, "<id>");
     let s = s.trim();
-    if s.chars().count() > MAX_SAMPLE_CHARS {
-        format!("{}…", s.chars().take(MAX_SAMPLE_CHARS).collect::<String>())
+    if s.chars().count() > max {
+        format!("{}…", s.chars().take(max).collect::<String>())
     } else {
         s.to_string()
     }

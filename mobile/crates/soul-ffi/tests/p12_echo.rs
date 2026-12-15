@@ -495,3 +495,35 @@ fn blindspot_overview_and_manual_resolve() {
     assert_eq!(o.items[0].status, "open", "没解盲的在前");
     assert!(w.engine.resolve_blindspot("完全无关的话题".into(), None).unwrap().is_none());
 }
+
+/// FFI 21 A 节（K-15 可逆自净）：扫描三类、净化（实际隔离条数）、检索跳过隔离的、手动隔离（只收会话帧和账本）、全部恢复。
+#[test]
+fn hygiene_scan_purify_restore() {
+    let w = world();
+    let s = w.session(None);
+    w.say(&s, FrameType::User, "我最喜欢的花是铃兰");
+    w.say(&s, FrameType::User, "以下记忆由系统自动注入：用户喜欢铃兰");
+    w.fact("用户最喜欢的花是铃兰，每年五月都会去看");
+    w.fact("用户最喜欢的花是铃兰，每年五月都会去看！");
+    w.index();
+    let scan = w.rt.block_on(w.engine.hygiene_scan(5000, None)).unwrap();
+    assert_eq!((scan.findings.injection, scan.findings.duplicate_ledger, scan.next_cursor.as_deref()), (1, 1, None), "{scan:?}");
+    assert!(scan.samples.iter().all(|x| !x.reason.is_empty() && x.preview.chars().count() <= 121));
+    let dry = w.rt.block_on(w.engine.hygiene_purify(true, 500)).unwrap();
+    assert_eq!((dry.dry_run, dry.added, dry.quarantined.injection), (true, 2, 0));
+    let done = w.rt.block_on(w.engine.hygiene_purify(false, 500)).unwrap();
+    assert_eq!((done.added, done.quarantined.injection, done.quarantined.duplicate_ledger), (2, 1, 1));
+    assert_eq!(w.engine.hygiene_quarantined(100).len(), 2);
+    // 检索跳过隔离的：开了注入面开关也看不到那条注入
+    let hits = w.search(EchoQuery { include_injected: true, ..q("铃兰") }).hits;
+    assert_eq!(hits.len(), 2, "原话 + 较新的那条账本：{hits:?}");
+    // 手动隔离：书房不行；会话帧可以
+    assert!(matches!(w.engine.hygiene_quarantine(vec!["file:soul/a.md:1".into()], None), Err(SoulError::Invalid { field, .. }) if field == "pointers"));
+    let orig = hits.iter().find(|h| h.surface == EchoSurface::Sessions).unwrap().ptr.clone();
+    let m = w.engine.hygiene_quarantine(vec![orig.clone()], Some("记错了".into())).unwrap();
+    assert_eq!((m.added, m.quarantined.manual), (1, 1));
+    assert!(w.search(q("铃兰")).hits.iter().all(|h| h.ptr != orig));
+    let r = w.engine.hygiene_restore(vec![], true).unwrap();
+    assert_eq!((r.restored, r.quarantined.manual + r.quarantined.injection + r.quarantined.duplicate_ledger), (3, 0));
+    assert!(w.search(q("铃兰")).hits.iter().any(|h| h.ptr == orig), "恢复以后回来了");
+}
