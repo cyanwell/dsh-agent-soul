@@ -1547,7 +1547,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 | `emotionPresets(): List<EmotionPresetInfo>` | 同步 | — | 5 档：`balanced` / `lively` / `gentle` / `tsundere` / `calm`，文字由内核给 |
 | `setEmotionPreset(code: String)` | 同步 | 抛 | 立即生效；不认识的报 `Invalid(field = code)`；整体只读报 `ReadOnly` |
 | `setEmotionInject(enabled: Boolean)` | 同步 | 抛 | 情绪进提示词的开关，默认开；整体只读报 `ReadOnly` |
-| `setEmotionPublicScene(public: Boolean)` | 同步 | 抛 | 公开场景标志，默认关；整体只读报 `ReadOnly` |
+| `setEmotionPublicScene(enabled: Boolean)` | 同步 | 抛 | 公开场景标志，默认关；整体只读报 `ReadOnly`。参数原来叫 `public`，是 ArkTS 保留字、鸿蒙绑定编不过，已改名 |
 | `TurnSummary.emotion: EmotionStateView? = null` | | | 用户回合结束时附上；自主、续跑回合为 null |
 
 - `EmotionStateView`：

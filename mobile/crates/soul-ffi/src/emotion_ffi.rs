@@ -131,10 +131,11 @@ impl SoulEngine {
 
     /// 公开场景标志（Safe-Projection，MORPH Affect V4）：打开时 Desire 置 0、Affection 降级为泛用社交信赖，注入的侧写也跟着收敛。
     /// 手机本机默认关（私密受控场景）；以后接群聊或远程共享时用。整体只读报 `ReadOnly`。
-    pub fn set_emotion_public_scene(&self, public: bool) -> Result<(), SoulError> {
+    /// 参数不能叫 `public`：ArkTS 保留字，鸿蒙绑定编不过（p17 守卫拦）。
+    pub fn set_emotion_public_scene(&self, enabled: bool) -> Result<(), SoulError> {
         self.inner.alive()?;
         self.inner.writable()?;
-        self.inner.agent.set_emotion_public_scene(public);
+        self.inner.agent.set_emotion_public_scene(enabled);
         Ok(())
     }
 }
