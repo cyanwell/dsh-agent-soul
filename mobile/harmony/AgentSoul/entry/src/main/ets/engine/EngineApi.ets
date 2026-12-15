@@ -713,6 +713,10 @@ export interface EchoQueryInput {
   fresh?: boolean;
   /** 每条命中带上白盒归因（FFI 19 §1.19 B），默认 false。 */
   explain?: boolean;
+  /** 也查注入面（续接、继续执行、自主唤醒、系统注入块），FFI 20 §1.20 C，默认 false。 */
+  includeInjected?: boolean;
+  /** 也查二手转录（跨会话群聊、私聊的合帧转录），默认 false。 */
+  includeTranscripts?: boolean;
 }
 
 /** 一条检索命中（对应 EchoHit）。 */
@@ -739,6 +743,8 @@ export interface EchoHitItem {
   origin?: string;
   /** 白盒归因（FFI 19，查询带 explain 时才有）。 */
   explain?: EchoWhyInfo;
+  /** 内容面（FFI 20）：dialogue / injection / secondhand_transcript；假引擎不填。 */
+  contentClass?: string;
 }
 
 /** 检索结果（对应 EchoResult），分数降序、时间升序。 */

@@ -1635,7 +1635,10 @@ function echoQueryOf(q: EchoQueryInput): EchoQuery {
     limit: q.limit !== undefined ? u32(q.limit) : ECHO_DEFAULT_LIMIT,
     fresh: q.fresh !== undefined ? q.fresh : true,
     // 白盒归因（FFI 19 §1.19 B）：ArkTS 里是必填，Rust 的默认值到不了这边
-    explain: q.explain === true
+    explain: q.explain === true,
+    // 内容面（FFI 20 §1.20 C）：同上，ArkTS 里必填
+    includeInjected: q.includeInjected === true,
+    includeTranscripts: q.includeTranscripts === true
   };
   return x;
 }
@@ -1654,7 +1657,8 @@ function echoHitItem(h: EchoHit): EchoHitItem {
     score: h.score,
     archived: h.archived,
     origin: h.origin,
-    explain: h.explain !== undefined ? echoWhy(h.explain) : undefined
+    explain: h.explain !== undefined ? echoWhy(h.explain) : undefined,
+    contentClass: h.contentClass
   };
   return x;
 }

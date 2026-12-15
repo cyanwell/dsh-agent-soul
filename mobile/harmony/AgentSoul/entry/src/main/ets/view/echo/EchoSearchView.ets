@@ -122,6 +122,20 @@ function docTitle(ptr: string): string {
 }
 
 /** 结果的来源：会话标题、账本第几行、书房文件。 */
+/** 命中的内容面（FFI 20）：dialogue 不打标签，injection「系统注入」，secondhand_transcript「转录」，认不出的原样。 */
+function contentClassLabel(c?: string): string | undefined {
+  if (c === undefined || c === '' || c === 'dialogue') {
+    return undefined;
+  }
+  if (c === 'injection') {
+    return '系统注入';
+  }
+  if (c === 'secondhand_transcript') {
+    return '转录';
+  }
+  return c;
+}
+
 /** 高亮用的词：有归因时用内核切的命中词（§1.19 B），否则用查询原文。 */
 function hitQuery(h: EchoHitItem, query: string): string {
   const e = h.explain;
@@ -279,6 +293,9 @@ class EchoRequest {
   since: string = '';
   until: string = '';
   limit: number = ECHO_DEFAULT_LIMIT;
+  /** 也查注入面 / 二手转录（FFI 20 §1.20 C），默认不查。 */
+  includeInjected: boolean = false;
+  includeTranscripts: boolean = false;
 
   copyWith(limit: number): EchoRequest {
     const r = new EchoRequest();
@@ -288,6 +305,8 @@ class EchoRequest {
     r.since = this.since;
     r.until = this.until;
     r.limit = limit;
+    r.includeInjected = this.includeInjected;
+    r.includeTranscripts = this.includeTranscripts;
     return r;
   }
 
@@ -301,7 +320,9 @@ class EchoRequest {
       limit: this.limit,
       fresh: true,
       // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
-      explain: true
+      explain: true,
+      includeInjected: this.includeInjected,
+      includeTranscripts: this.includeTranscripts
     };
     return q;
   }
@@ -336,6 +357,9 @@ export struct EchoSearchView {
   @State text: string = '';
   @State surfaces: EchoSurfaceKind[] = [];
   @State mode: SearchModeKind = SearchModeKind.All;
+  /** 也查注入面 / 二手转录（FFI 20 §1.20 C）。 */
+  @State includeInjected: boolean = false;
+  @State includeTranscripts: boolean = false;
   @State since: string = '';
   @State until: string = '';
   /** 本地查出来的日期错误（没发请求）。 */
@@ -431,6 +455,8 @@ export struct EchoSearchView {
     r.since = since;
     r.until = until;
     r.limit = limit;
+    r.includeInjected = this.includeInjected;
+    r.includeTranscripts = this.includeTranscripts;
     return r;
   }
 
@@ -659,6 +685,30 @@ export struct EchoSearchView {
           chipId: 'echo_mode_any',
           onTap: () => {
             this.mode = SearchModeKind.Any;
+            this.rerun();
+          }
+        })
+      }
+      .width('100%')
+
+      // 内容面（FFI 20 §1.20 C）：默认屏蔽注入块和二手转录，免得检索被系统文字、别处转来的聊天淹没
+      this.caption('也查这些')
+      Flex({ wrap: FlexWrap.Wrap }) {
+        MemChip({
+          label: '系统注入',
+          selected: this.includeInjected,
+          chipId: 'echo_include_injected',
+          onTap: () => {
+            this.includeInjected = !this.includeInjected;
+            this.rerun();
+          }
+        })
+        MemChip({
+          label: '二手转录',
+          selected: this.includeTranscripts,
+          chipId: 'echo_include_transcripts',
+          onTap: () => {
+            this.includeTranscripts = !this.includeTranscripts;
             this.rerun();
           }
         })
@@ -969,13 +1019,17 @@ export struct EchoSearchView {
       .maxLines(6)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .width('100%')
-      if (h.archived || h.origin !== undefined) {
+      if (h.archived || h.origin !== undefined || contentClassLabel(h.contentClass) !== undefined) {
         Flex({ wrap: FlexWrap.Wrap }) {
           if (h.archived) {
             MemBadge({ text: '已归档', badgeColor: this.p.warn, badgeId: `echo_hit_archived_${i}` })
           }
           if (h.origin !== undefined) {
             MemBadge({ text: h.origin ?? '', badgeColor: this.p.info, badgeId: `echo_hit_origin_${i}` })
+          }
+          // 内容面（FFI 20）：开了「也查这些」才会出现
+          if (contentClassLabel(h.contentClass) !== undefined) {
+            MemBadge({ text: contentClassLabel(h.contentClass) ?? '', badgeColor: this.p.info, badgeId: `echo_class_${i}` })
           }
         }
         .width('100%')
