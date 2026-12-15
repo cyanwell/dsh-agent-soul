@@ -771,7 +771,7 @@ pub struct ErrorView {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TurnSummary {
     pub turn_id: String,
     pub outcome: TurnOutcome,
@@ -779,6 +779,9 @@ pub struct TurnSummary {
     pub usage: UsageView,
     pub error: Option<ErrorView>,
     pub last_ptr: Option<String>,
+    /// 用户回合结束时演化后的情绪（FFI 21 B）；自主、续跑回合为 null。
+    #[uniffi(default = None)]
+    pub emotion: Option<crate::emotion_ffi::EmotionStateView>,
 }
 
 // —— 自检、心跳、提醒 ——

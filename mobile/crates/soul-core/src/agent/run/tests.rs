@@ -1269,6 +1269,28 @@ async fn focus_state_enters_tail_and_persists() {
     assert!(last["segments"]["s1_focusState"].as_u64().unwrap() > 0, "{last}");
 }
 
+/// K-21 情绪（同电脑端 always-on-intent）：普通用户回合只用用户的话演化状态、包尾不放情绪；
+/// 自主回合（对应电脑端的主动搭话）包尾里有气质说明和这次挑中的情绪姿态，整轮不变。
+#[tokio::test]
+async fn emotion_observed_on_user_turns_and_cued_on_autonomy() {
+    let h = harness(ScriptedLlm::new([Script::text("好"), Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("嗯")]));
+    h.lp.run(TurnInput::user(&h.sid, "哈哈太好了，终于搞定了"), &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    assert!(!reqs[0].tail.as_deref().unwrap_or("").contains("STATE-MACHINE SELECTED EMOTION"), "普通回合不注入");
+    let st = h.lp.emotion_state();
+    assert_eq!(st.dominant, "happy");
+    assert!(st.valence > 0.3, "{st:?}");
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "【自主】静默 25 分钟，阈值 15 分钟。") }, &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let (t1, t2) = (reqs[1].tail.clone().unwrap(), reqs[2].tail.clone().unwrap());
+    assert!(t1.contains("情绪姿态（自主时间）") && t1.contains("[CALIBRATED EMOTION ENGINE PROFILE") && t1.contains("\"selectedEmotion\""), "{t1}");
+    let cue = |t: &str| t.split("[STATE-MACHINE").nth(1).map(|s| s.lines().nth(1).unwrap_or("").to_string());
+    assert_eq!(cue(&t1), cue(&t2), "整轮冻结");
+    // 换气质：落盘，下一次自主回合的气质说明跟着变
+    assert!(h.lp.set_emotion_preset("calm") && !h.lp.set_emotion_preset("nope"));
+    assert_eq!(crate::emotion::load(&h.lp.env.paths).preset, "calm");
+}
+
 /// K-05：每一步在会话目录的 compile-manifests.jsonl 追加一行，零正文（对话、工具输出都不在里面），步号连着。
 #[tokio::test]
 async fn compile_manifest_one_line_per_step_without_text() {

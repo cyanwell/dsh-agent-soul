@@ -44,6 +44,39 @@ pub fn label(e: &str) -> &'static str {
     EMOTIONS.iter().find(|x| x.0 == e).map(|x| x.1).unwrap_or("平静")
 }
 
+/// 语用簇和姿态（同电脑端 `EMOTION_META`）：（代码，簇，姿态）。
+const META: &[(&str, &str, &str)] = &[
+    ("neutral", "C_WARM", "平淡简洁陈述，极克制，点到即止"),
+    ("warm", "C_WARM", "用陈述句温和接住当下，自然松弛，不反问"),
+    ("tease", "C_TEASE", "熟人间的机灵调侃与善意打趣，带明显反差与促狭感，不端着"),
+    ("pout", "C_TEASE", "带点灵动小吐槽或嘴硬关切，鲜活有反差，点到即止绝不说教催睡"),
+    ("curious", "C_CURIOUS", "围绕当前画面随口抛一个鲜活轻问句，把话头递出去"),
+    ("happy", "C_CURIOUS", "语调明快上扬，带由衷兴致或眼前一亮的小赞叹，鲜活不油腻"),
+    ("think", "C_ANALYTIC", "冷静专业直指技术排查切入点，干脆利落，零闲聊废话"),
+    ("shock", "C_ANALYTIC", "利落点出突发高压或异常风险并立刻给可执行动作，不拖泥带水"),
+    ("shy", "C_SOFT_QUIET", "嘴上轻描淡写却默默在乎的小反差感，短促克制不黏糊"),
+    ("sleepy", "C_SOFT_QUIET", "极简轻声、留白感强，不打扰不追问也绝不催睡"),
+];
+
+fn meta(e: &str) -> (&'static str, &'static str) {
+    META.iter().find(|x| x.0 == e).map(|x| (x.1, x.2)).unwrap_or(("C_WARM", "平淡简洁陈述，极克制，点到即止"))
+}
+
+/// 反复抑制系数（电脑端 profile 默认 `antiRepeatDecay = 0.12`）。
+const ANTI_REPEAT_DECAY: f64 = 0.12;
+/// 自主回合在电脑端「规则 / 领域」里对应的键（手机只有这一种主动场景，领域按电脑端的 life / mixed）。
+pub const AUTONOMY_RULE_KEY: &str = "domain:mixed";
+
+/// 为一次主动事件挑中的情绪（同电脑端 `selectEmotionForEvent` 的返回）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pick {
+    pub emotion: &'static str,
+    pub zh: &'static str,
+    pub cluster: &'static str,
+    pub posture: &'static str,
+    pub expression_intensity: f64,
+}
+
 /// 气质预设：（代码，中文，说明，基础触发阈值，表达幅度，arousal 衰减秒，valence 衰减秒，灵敏度 [happy, tease, warm, think, curious, shock, shy, pout, sleepy]）。
 pub struct Preset {
     pub code: &'static str,
@@ -198,6 +231,12 @@ pub struct State {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub timeline: Vec<Point>,
+    /// 最近发出的情绪（最多 10 个，主动事件的反复抑制用）。
+    #[serde(default)]
+    pub recent: Vec<String>,
+    /// 每个规则键上次发出的情绪。
+    #[serde(default)]
+    pub last_by_rule: std::collections::BTreeMap<String, String>,
 }
 
 fn default_preset() -> String {
@@ -224,8 +263,141 @@ impl Default for State {
             last_reason: String::new(),
             updated_at_ms: 0,
             timeline: Vec::new(),
+            recent: Vec::new(),
+            last_by_rule: std::collections::BTreeMap::new(),
         }
     }
+}
+
+/// 生活 / 混合领域的兜底情绪池（同电脑端 `buildDynamicFallbackPool` 的非紧急、非任务分支）：
+/// 从四个正交语用簇里各取灵敏度高的代表，留前三，权重按灵敏度归一。
+fn fallback_pool(p: &Preset) -> Vec<(&'static str, f64)> {
+    let s = |e: &str| p.sensitivity(e);
+    let mut c = vec![
+        (if s("tease") >= s("pout") { "tease" } else { "pout" }, s("tease").max(s("pout"))),
+        (if s("happy") >= s("curious") { "happy" } else { "curious" }, s("happy").max(s("curious"))),
+        (if s("shy") >= s("sleepy") { "shy" } else { "sleepy" }, s("shy").max(s("sleepy"))),
+        ("warm", s("warm")),
+    ];
+    c.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    c.truncate(3);
+    let sum: f64 = c.iter().map(|x| x.1).sum::<f64>().max(f64::MIN_POSITIVE);
+    c.into_iter().map(|(e, sc)| (e, ((sc / sum) * 100.0).round() / 100.0)).collect()
+}
+
+impl State {
+    /// 为自主回合挑一种情绪（同电脑端 `selectEmotionForEvent`：兜底池 + 灵敏度 + 双轴反复抑制，按权重抽样）。
+    /// `roll` 是 [0, 1) 的随机数（测试里固定它）。
+    pub fn pick_for_autonomy(&self, roll: f64) -> Pick {
+        let p = self.preset();
+        let pool = fallback_pool(p);
+        let recent2: Vec<&str> = self.recent.iter().rev().take(2).map(String::as_str).collect();
+        let rule_last = self.last_by_rule.get(AUTONOMY_RULE_KEY).map(String::as_str);
+        let scored: Vec<(&'static str, f64)> = pool
+            .iter()
+            .map(|(e, w)| {
+                let mut eff = w.max(0.05);
+                let sens = p.sensitivity(e);
+                if sens > 0.0 {
+                    eff *= sens.powf(0.55);
+                }
+                if recent2.contains(e) {
+                    eff *= ANTI_REPEAT_DECAY;
+                }
+                if rule_last == Some(*e) && pool.len() > 1 {
+                    eff *= ANTI_REPEAT_DECAY * 0.75;
+                }
+                (*e, eff.max(0.005))
+            })
+            .collect();
+        let total: f64 = scored.iter().map(|x| x.1).sum::<f64>().max(f64::MIN_POSITIVE);
+        let mut r = roll.clamp(0.0, 0.999_999) * total;
+        let mut chosen = scored.last().map(|x| x.0).unwrap_or("neutral");
+        for (e, eff) in &scored {
+            r -= eff;
+            if r <= 0.0 {
+                chosen = e;
+                break;
+            }
+        }
+        let (cluster, posture) = meta(chosen);
+        let amp = p.amp.clamp(0.65, 1.35);
+        let intensity = ((p.sensitivity(chosen) * amp * 0.68).clamp(0.45, 1.5) * 100.0).round() / 100.0;
+        Pick { emotion: emotion_code(chosen).unwrap_or("neutral"), zh: label(chosen), cluster, posture, expression_intensity: intensity }
+    }
+
+    /// 记下一次发出的情绪（同电脑端 `recordEmittedEmotion`）：进反复抑制的记录，并把状态往它的锚点拉（增益 0.6）。
+    pub fn record_emitted(&mut self, rule_key: &str, emotion: &str, now_ms: u64) {
+        let clean = emotion_code(emotion).unwrap_or("neutral");
+        self.recent.push(clean.into());
+        let extra = self.recent.len().saturating_sub(10);
+        self.recent.drain(..extra);
+        self.last_by_rule.insert(rule_key.into(), clean.into());
+        let d = self.decayed(now_ms);
+        let (av, aa) = anchor(clean);
+        let amp = self.preset().amp.clamp(0.65, 1.35);
+        let gain = 0.6;
+        let v = round3((d.valence * (1.0 - gain) + av * gain).clamp(-1.0, 1.0));
+        let ar = round3((d.arousal * (1.0 - gain) + aa * gain).clamp(0.0, 1.0));
+        let inten = round3(((v * v * 0.6 + ar * ar * 0.4).sqrt() * amp).max(0.35).clamp(0.0, 1.0));
+        self.dominant = clean.into();
+        self.valence = v;
+        self.arousal = ar;
+        self.intensity = inten;
+        self.last_reason = format!("自主回合触发「{}」", label(clean));
+        self.updated_at_ms = now_ms;
+        self.timeline.push(Point { at_ms: now_ms, emotion: clean.into(), valence: v, arousal: ar, intensity: inten });
+        let extra = self.timeline.len().saturating_sub(MAX_TIMELINE);
+        self.timeline.drain(..extra);
+    }
+
+    /// 气质档案的静态说明（同电脑端 `compileJudgingStaticBlock` 的格式；最后一行的「15~28 字短句」是电脑端主动搭话短消息的要求，
+    /// 手机自主回合不是写短消息，改成按姿态说话）。
+    pub fn static_block(&self) -> String {
+        let p = self.preset();
+        let mut entries: Vec<(&str, f64)> = SENS_ORDER.iter().map(|e| (*e, p.sensitivity(e))).collect();
+        entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let fmt = |(k, v): &(&str, f64)| format!("{k}({}:{}x)", label(k), trim_num(*v));
+        let top: Vec<String> = entries.iter().filter(|x| x.1 >= 1.20).take(5).map(fmt).collect();
+        let low: Vec<String> = entries.iter().filter(|x| x.1 <= 0.78).map(fmt).collect();
+        let top = if top.is_empty() { "均衡自然".to_string() } else { top.join("、") };
+        let low = if low.is_empty() { "无明显收敛项".to_string() } else { low.join("、") };
+        [
+            "[CALIBRATED EMOTION ENGINE PROFILE (ACTIVE TEMPERAMENT ANCHOR)]".to_string(),
+            format!(
+                "- 当前人格情绪档案：{}（{}：{}）| 基础门槛={} | 表达张力={}x | 工程门槛={}",
+                p.code,
+                p.label,
+                p.description,
+                trim_num(p.base_threshold),
+                trim_num(p.amp),
+                trim_num(ENGINEERING_THRESHOLD)
+            ),
+            format!("- 高灵敏度优势情绪（优先自然展现其辨识度与性格色彩）：{top}"),
+            format!("- 低灵敏度收敛情绪（减少温吞套话）：{low}"),
+            "- 表达纪律：严格按本轮 `selectedEmotion`、`expressionIntensity` 与 `pragmaticPosture` 的姿态说话，绝不自报情绪名、绝不催睡说教、工程紧急告警保持干脆利落。".to_string(),
+        ]
+        .join("\n")
+    }
+}
+
+/// 数字照 JS 的写法（1.0 写成 1，0.4 写成 0.4）。
+fn trim_num(x: f64) -> String {
+    let s = format!("{}", (x * 100.0).round() / 100.0);
+    s.trim_end_matches(".0").to_string()
+}
+
+/// 这次挑中的情绪（同电脑端 `compileJudgingEmotionCue` 的格式；字段顺序照抄；最后一句的 outreach / shortMessage 是电脑端主动搭话
+/// JSON 的要求，手机自主回合改成「跟用户说话时」）。
+pub fn cue_block(pick: &Pick) -> String {
+    format!(
+        "[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]\n{{\"selectedEmotion\":\"{}\",\"emotionZh\":\"{}\",\"pragmaticCluster\":\"{}\",\"expressionIntensity\":{},\"pragmaticPosture\":\"{}\"}}\nIf you speak to the user in this autonomous turn, embody pragmaticPosture & expressionIntensity without naming the emotion.",
+        pick.emotion,
+        pick.zh,
+        pick.cluster,
+        trim_num(pick.expression_intensity),
+        pick.posture
+    )
 }
 
 impl State {
@@ -335,6 +507,28 @@ mod tests {
         assert_eq!(evaluate("<runtime_tail>噪音", p), Eval::Noise);
         // 工程语境阈值高：只有「分析」这种 0.40 的词过不了 0.65
         assert_eq!(evaluate("分析一下 cargo test 为什么挂", p), Eval::Active { emotion: "neutral", inline: false });
+    }
+
+    #[test]
+    fn autonomy_pick_anti_repeat_and_blocks() {
+        let mut s = State::default();
+        // 均衡预设的兜底池：tease / happy / shy（灵敏度都是 1，按电脑端的排序取前三），权重各 0.33
+        let pool = fallback_pool(&PRESETS[0]);
+        assert_eq!(pool.iter().map(|x| x.0).collect::<Vec<_>>(), ["tease", "happy", "shy"]);
+        let first = s.pick_for_autonomy(0.0);
+        assert_eq!(first.emotion, "tease");
+        s.record_emitted(AUTONOMY_RULE_KEY, first.emotion, 1_000);
+        assert_eq!((s.dominant.as_str(), s.recent.len()), ("tease", 1));
+        // 刚发过的被压低（×0.12，同规则上次再 ×0.09）：原来落在它那三分之一里的 roll 现在落到下一个
+        assert_eq!(s.pick_for_autonomy(0.3).emotion, "happy");
+        // 傲娇预设：高灵敏度一栏列出 tease、pout、shy
+        let t = State { preset: "tsundere".into(), ..State::default() };
+        let block = t.static_block();
+        assert!(block.starts_with("[CALIBRATED EMOTION ENGINE PROFILE (ACTIVE TEMPERAMENT ANCHOR)]\n- 当前人格情绪档案：tsundere（灵动傲娇："), "{block}");
+        assert!(block.contains("tease(调侃坏笑:1.38x)") && block.contains("表达张力=1.08x"), "{block}");
+        let cue = cue_block(&first);
+        assert!(cue.starts_with("[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]\n{\"selectedEmotion\":\"tease\",\"emotionZh\":\"调侃坏笑\",\"pragmaticCluster\":\"C_TEASE\""), "{cue}");
+        assert!(!cue.contains("shortMessage"));
     }
 
     #[test]

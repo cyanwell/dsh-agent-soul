@@ -1,0 +1,96 @@
+//! 情绪状态（FFI 21 B 节，内核 K-21 `soul_core::emotion`）。界面：灵境的情绪「底色」和「性格」设置。
+//!
+//! 进提示词的规则同电脑端 always-on-intent：普通用户回合不注入；自主回合（对应电脑端的主动搭话判断）在包尾放气质说明和这次的情绪姿态。
+//! 换了气质预设，下一次自主回合的提示词就跟着变。
+
+use chrono::{DateTime, Local, SecondsFormat};
+
+use crate::engine::SoulEngine;
+use crate::error::SoulError;
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct EmotionPoint {
+    /// 本地时区 ISO 8601。
+    pub at: String,
+    pub valence: f64,
+    pub arousal: f64,
+    pub dominant: String,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct EmotionStateView {
+    /// -1..1。
+    pub valence: f64,
+    /// 0..1。
+    pub arousal: f64,
+    /// 0..1。
+    pub intensity: f64,
+    /// `neutral` / `happy` / `tease` / `warm` / `think` / `curious` / `shock` / `shy` / `pout` / `sleepy`。
+    pub dominant: String,
+    /// 中文，如「温柔关切」。
+    pub dominant_label: String,
+    /// 当前气质预设的代码。
+    pub preset: String,
+    /// 还没演化过为 null。
+    pub updated_at: Option<String>,
+    /// 最近 ≤ 24 个点，旧的在前。
+    pub timeline: Vec<EmotionPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EmotionPresetInfo {
+    /// `balanced` / `lively` / `gentle` / `tsundere` / `calm`。
+    pub code: String,
+    pub label: String,
+    pub description: String,
+    pub current: bool,
+}
+
+fn iso(ms: u64) -> Option<String> {
+    (ms > 0).then(|| DateTime::from_timestamp_millis(ms as i64).map(|d| d.with_timezone(&Local).to_rfc3339_opts(SecondsFormat::Millis, false))).flatten()
+}
+
+pub(crate) fn view(s: &soul_core::emotion::State) -> EmotionStateView {
+    EmotionStateView {
+        valence: s.valence,
+        arousal: s.arousal,
+        intensity: s.intensity,
+        dominant: s.dominant.clone(),
+        dominant_label: soul_core::emotion::label(&s.dominant).into(),
+        preset: s.preset.clone(),
+        updated_at: iso(s.updated_at_ms),
+        timeline: s
+            .timeline
+            .iter()
+            .map(|p| EmotionPoint { at: iso(p.at_ms).unwrap_or_default(), valence: p.valence, arousal: p.arousal, dominant: p.emotion.clone() })
+            .collect(),
+    }
+}
+
+#[uniffi::export]
+impl SoulEngine {
+    /// 当前情绪，读的时候按时间做衰减。
+    pub fn emotion_state(&self) -> EmotionStateView {
+        view(&self.inner.agent.emotion_state())
+    }
+
+    /// 5 档气质预设和界面文字（文字由内核给）。
+    pub fn emotion_presets(&self) -> Vec<EmotionPresetInfo> {
+        let cur = self.inner.agent.emotion_state().preset;
+        soul_core::emotion::PRESETS
+            .iter()
+            .map(|p| EmotionPresetInfo { code: p.code.into(), label: p.label.into(), description: p.description.into(), current: p.code == cur })
+            .collect()
+    }
+
+    /// 换气质预设，立即生效：下一次自主回合的提示词跟着变，之后的情绪演化按新的灵敏度和衰减。
+    /// 不认识的代码报 `Invalid(field = code)`；整体只读报 `ReadOnly`。
+    pub fn set_emotion_preset(&self, code: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
+        self.inner.writable()?;
+        if !self.inner.agent.set_emotion_preset(code.trim()) {
+            return Err(SoulError::invalid("INVALID_INPUT", "code", format!("没有这个气质预设：{code}")));
+        }
+        Ok(())
+    }
+}

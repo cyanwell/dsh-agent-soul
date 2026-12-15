@@ -300,6 +300,10 @@ impl SoulEngine {
             };
             lock(&turns).remove(&turn_id);
             lock(&cache).take();
+            // 用户回合结束时附上演化后的情绪（FFI 21 B），界面不用再拉一次；自主、续跑回合为 None
+            if origin == Origin::User {
+                task.set_emotion(crate::emotion_ffi::view(&agent.emotion_state()));
+            }
             task.finish(outcome, steps, error);
             flusher.abort();
             // T-36：工具登记的回合后动作（soul_compact 的规则压缩）。放在增量索引之前，索引能收进新的检查点帧

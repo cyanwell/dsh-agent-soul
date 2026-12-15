@@ -416,6 +416,8 @@ pub struct AgentLoop {
     guard_breaks: AtomicU64,
     stall_breaks: AtomicU64,
     recall_pushes: AtomicU64,
+    /// 情绪状态（K-21）：引擎里一份，整体只读时只在内存里演化。
+    emotion: Mutex<crate::emotion::State>,
     /// 会话的权限档位（H-02）：只在内存里，持久化归调用方（FFI 开会话时设回来）。没设过的用 `LoopConfig::permission_mode`。
     perm_modes: Mutex<HashMap<String, PermissionMode>>,
     /// 「本会话允许同类」（H-02）：只在内存里；换档、清空或重开引擎就没了。
@@ -478,7 +480,6 @@ impl AgentLoop {
             sessions,
             llm,
             tools,
-            env,
             providers,
             tickets,
             prompt: RwLock::new(prompt),
@@ -493,6 +494,31 @@ impl AgentLoop {
             perm_modes: Mutex::new(HashMap::new()),
             perm_grants: Mutex::new(HashMap::new()),
             watchdog_last: Mutex::new(HashMap::new()),
+            emotion: Mutex::new(crate::emotion::load(&env.paths)),
+            env,
+        }
+    }
+
+    /// 当前情绪（K-21），按时间衰减到此刻。
+    pub fn emotion_state(&self) -> crate::emotion::State {
+        self.emotion.lock().unwrap_or_else(|p| p.into_inner()).decayed(crate::session::frame::now_ms())
+    }
+
+    /// 换气质预设（K-21）；不认识的代码返回 false。整体只读时只改内存。
+    pub fn set_emotion_preset(&self, code: &str) -> bool {
+        if crate::emotion::preset(code).is_none() {
+            return false;
+        }
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.preset = code.to_string();
+        self.save_emotion(&e);
+        true
+    }
+
+    fn save_emotion(&self, e: &crate::emotion::State) {
+        if !self.env.whole_read_only {
+            // 尽力而为：写不进去不影响回合
+            let _ = crate::emotion::save(&self.env.paths, e);
         }
     }
 
@@ -895,6 +921,31 @@ impl AgentLoop {
         let mut stall_retries = 0u32;
         // 主动想起：第 1 步定下，整轮冻结在包尾的 hmm-chain 段
         let mut recall_block: Option<String> = None;
+        // 情绪（K-21，同电脑端 always-on-intent）：普通用户回合只用用户这句话演化状态、不注入（电脑端「只读情绪观察」）；
+        // 自主回合对应电脑端的主动搭话：挑一种情绪，静态气质说明 + 这次的姿态整轮冻结在包尾（不放 system，不破坏前缀缓存）
+        let emotion_cue: Option<String> = {
+            let now = crate::session::frame::now_ms();
+            let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+            match input.origin {
+                Origin::User => {
+                    if let Some(t) = input.user_text.as_deref().filter(|t| crate::echo::content_class::classify(t) == crate::echo::content_class::TextClass::Dialogue)
+                        && e.observe_turn(t, "", now)
+                    {
+                        self.save_emotion(&e);
+                    }
+                    None
+                }
+                Origin::Autonomy => {
+                    // 抽样用的随机数取自当下的毫秒（不需要密码学随机）
+                    let roll = (now % 10_007) as f64 / 10_007.0;
+                    let pick = e.pick_for_autonomy(roll);
+                    e.record_emitted(crate::emotion::AUTONOMY_RULE_KEY, pick.emotion, now);
+                    self.save_emotion(&e);
+                    Some(format!("{}\n\n{}", e.static_block(), crate::emotion::cue_block(&pick)))
+                }
+                Origin::Resume => None,
+            }
+        };
         // 并发工具的批次号（每回合内从 1 递增）
         let mut tool_batches = 0u32;
         let mut near_limit_notified = false;
@@ -1000,6 +1051,7 @@ impl AgentLoop {
             let focus_tokens = focus_text.as_deref().map(|t| super::context::estimate_tokens(&format!("===== {} =====\n{t}", super::focus::TITLE))).unwrap_or(0);
             let fixed_sections = StepSections {
                 focus: focus_text,
+                emotion: emotion_cue.clone(),
                 hmm_chain: recall_block.clone(),
                 questions: None,
                 providers,
