@@ -83,7 +83,17 @@ pub struct ApprovalAsk {
     pub args_preview: String,
     pub scope_hash: String,
     pub expires_in_sec: u32,
+    /// 为什么要问（FFI 21 `ApprovalRequest.reasonCode`）：只有平时不问、这次特意升级成审批时才有。
+    /// 这一版只有 [`REASON_EXEC_DUPLICATE_SUSPECT`]。有它时界面不给「本会话允许同类」。
+    pub reason_code: Option<&'static str>,
+    /// 给人看的说明（`ApprovalRequest.reason`），界面原样显示。
+    pub reason: Option<String>,
 }
+
+/// 审批原因：上次中断时同样参数的写操作结果不明，可能已经执行过（H-08）。
+pub const REASON_EXEC_DUPLICATE_SUSPECT: &str = "EXEC_DUPLICATE_SUSPECT";
+/// [`REASON_EXEC_DUPLICATE_SUSPECT`] 的说明文字。
+pub const REASON_EXEC_DUPLICATE_SUSPECT_TEXT: &str = "上次回合中断时，同样参数的这个操作可能已经执行过，结果不明。再执行一次可能会重复写入，确认要执行吗？";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalReply {

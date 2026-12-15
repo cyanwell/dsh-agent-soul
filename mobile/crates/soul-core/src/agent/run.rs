@@ -44,7 +44,7 @@ use super::context::{
 };
 use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold_stats};
 use super::guard::{GuardVerdict, ProcessGuard};
-use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
+use super::io::{ApprovalAsk, ApprovalReply, Phase, REASON_EXEC_DUPLICATE_SUSPECT, REASON_EXEC_DUPLICATE_SUSPECT_TEXT, ToolNote, ToolPhase, TurnIo};
 use super::recall::{self, Recaller};
 use super::runtime_tail::{TailSection, js_trim};
 use super::stall::{StallDetector, StallVerdict};
@@ -1599,7 +1599,7 @@ impl AgentLoop {
         match verdict {
             Verdict::Allow { .. } => {}
             Verdict::Deny { code, reason, .. } => return (ToolOutput::fail(format!("{code}：{reason}")), ToolPhase::Denied, ms(t0)),
-            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, io, cancel).await {
+            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, suspect, io, cancel).await {
                 Ok(()) => {
                     approved = true;
                     io.phase(Phase::RunningTool { step, tool: c.name.clone() });
@@ -1636,7 +1636,9 @@ impl AgentLoop {
     }
 
     /// 弹窗审批：用户批准后核销界面签好的票据（动作 = 工具名，范围 = 参数，等级 = 这次要求的等级）。
-    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
+    /// `suspect`：上次中断时同样参数的写操作结果不明（H-08），审批卡带上原因，也不记「本会话允许同类」。
+    #[allow(clippy::too_many_arguments)]
+    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, suspect: bool, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
         let request_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let ask = ApprovalAsk {
             request_id: request_id.clone(),
@@ -1646,6 +1648,8 @@ impl AgentLoop {
             args_preview: args_preview(&c.args),
             scope_hash: scope_hash(&c.args),
             expires_in_sec: APPROVAL_EXPIRES_SEC,
+            reason_code: suspect.then_some(REASON_EXEC_DUPLICATE_SUSPECT),
+            reason: suspect.then(|| REASON_EXEC_DUPLICATE_SUSPECT_TEXT.to_string()),
         };
         io.phase(Phase::WaitingApproval { request_id });
         let reply = tokio::select! {
@@ -1663,8 +1667,9 @@ impl AgentLoop {
                 let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
                 r.map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))?;
                 let category = ActionCategory::of(level);
-                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」
-                if category.grantable() {
+                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」；
+                // 带原因的审批（防重复写入）界面不给这个选项，万一回来了也只当「允许一次」
+                if category.grantable() && !suspect {
                     self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).entry(sid.to_string()).or_default().insert(category);
                     let _ = self.append(sid, FrameType::Event, json!({"kind": "permission-grant", "category": category.as_str(), "tool": c.name}));
                 }

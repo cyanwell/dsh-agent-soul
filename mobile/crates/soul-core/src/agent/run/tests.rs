@@ -435,16 +435,29 @@ async fn exec_journal_unknown_write_needs_confirmation() {
     let result_of = |h: &H, id: &str| frames(h).into_iter().find(|f| f.kind == "tool_result" && f.str_field("callId") == Some(id)).unwrap().str_field("content").unwrap().to_string();
     let ah = exec_journal::args_hash(&args);
 
-    // 用户批准：问了一次（默认档本来不问改动），执行了，可疑标记清掉
+    // 用户批准：问了一次（默认档本来不问改动），审批卡带原因，执行了，可疑标记清掉。
+    // 界面回了「本会话允许同类」也只当允许一次，不记同类许可
     let (h, dir) = setup(redo());
-    let ok = io(&h);
+    let mut ok = io(&h);
+    ok.for_session = true;
     h.lp.run(resume(&h), &ok, &CancellationToken::new()).await;
     let k1 = result_of(&h, "k1");
     assert!(k1.starts_with("[失败]") && k1.contains("结果不明"), "{k1}");
-    assert_eq!(ok.approvals.lock().unwrap().iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    let asks = ok.approvals.lock().unwrap().clone();
+    assert_eq!(asks.iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    assert_eq!((asks[0].reason_code, asks[0].reason.as_deref()), (Some(REASON_EXEC_DUPLICATE_SUSPECT), Some(REASON_EXEC_DUPLICATE_SUSPECT_TEXT)));
+    assert!(!frames(&h).iter().any(|f| f.kind == "event" && f.str_field("kind") == Some("permission-grant")), "可疑审批不记同类许可");
     assert!(!result_of(&h, "k2").contains("[失败]"), "{}", result_of(&h, "k2"));
     assert!(!exec_journal::is_suspect(&dir, "write_file", &ah));
     assert_eq!(exec_journal::phases(&dir).get("k2"), Some(&"done"));
+
+    // 普通审批不带原因（default 档问改动）
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("n1", "write_file", json!({"path": "n.md", "content": "1"}))]), Script::text("好")]));
+    h.lp.set_permission_mode(&h.sid, Some(PermissionMode::Default));
+    let plain = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "写"), &plain, &CancellationToken::new()).await;
+    let a = plain.approvals.lock().unwrap()[0].clone();
+    assert_eq!((a.reason_code, a.reason), (None, None));
 
     // 用户拒绝：没执行，照样可疑
     let (h, dir) = setup(redo());
