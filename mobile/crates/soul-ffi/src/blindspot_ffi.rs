@@ -57,13 +57,13 @@ impl SoulEngine {
         BlindspotOverview { open_count: open as u32, resolved_count: resolved as u32, total_count: (open + resolved) as u32, items: items.into_iter().map(view).collect() }
     }
 
-    /// 人工解盲。`topic` 可以是原样主题，也可以是一句话；`ptr` 是补上这条记忆的门牌（比如刚写的账本行）。
+    /// 人工解盲。`topic` 可以是原样主题，也可以是一句话；`source_ptr` 是补上这条记忆的门牌（参数不能叫 `ptr`：UniFFI 保留名）（比如刚写的账本行）。
     /// 找不到返回 None；整体只读报 `ReadOnly`。
-    #[uniffi::method(default(ptr = None))]
-    pub fn resolve_blindspot(&self, topic: String, ptr: Option<String>) -> Result<Option<BlindspotView>, SoulError> {
+    #[uniffi::method(default(source_ptr = None))]
+    pub fn resolve_blindspot(&self, topic: String, source_ptr: Option<String>) -> Result<Option<BlindspotView>, SoulError> {
         self.inner.alive()?;
         self.inner.writable()?;
         let mut store = Store::open(&self.inner.paths, true);
-        Ok(store.resolve(&topic, ptr.as_deref(), &soul_core::clock::now_local_iso()).map(view))
+        Ok(store.resolve(&topic, source_ptr.as_deref(), &soul_core::clock::now_local_iso()).map(view))
     }
 }

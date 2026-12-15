@@ -209,7 +209,7 @@ fn prune_files(list: Vec<ActiveFile>) -> Vec<ActiveFile> {
     }
     // 置顶的先占位；其余写优先于读，再按最近
     let (mut pinned, mut rest): (Vec<_>, Vec<_>) = by_path.into_iter().partition(|f| f.pinned);
-    pinned.sort_by(|a, b| b.touched_at.cmp(&a.touched_at));
+    pinned.sort_by_key(|f| std::cmp::Reverse(f.touched_at));
     rest.sort_by(|a, b| (b.op == "write").cmp(&(a.op == "write")).then(b.touched_at.cmp(&a.touched_at)));
     rest.truncate(MAX_ACTIVE_FILES.saturating_sub(pinned.len()));
     pinned.into_iter().chain(rest).collect()
