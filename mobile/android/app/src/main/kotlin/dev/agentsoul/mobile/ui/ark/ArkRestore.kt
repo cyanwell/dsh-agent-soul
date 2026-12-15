@@ -247,6 +247,24 @@ class ArkRestoreVm(app: Application) : EngineVm(app) {
     /** 重启没成功时再试一次。 */
     fun retryRestart() = io { _ -> restartNow() }
 
+    private val _backupDeleted = MutableStateFlow(false)
+    /** 还原前挪出去的旧数据已经删掉了。 */
+    val backupDeleted: StateFlow<Boolean> = _backupDeleted.asStateFlow()
+
+    /**
+     * 删掉还原前挪出去的旧数据（用户在确认框里点了才调）。手机上用户看不到 filesDir，不给这个按钮就删不掉，空间一直占着。
+     * 三道保护：引擎已经用新数据重开；目录名带 `.before-restore-`；目录就在数据根旁边（filesDir 下一层），别处的一概不删。
+     */
+    fun deleteBackup(path: String) = io { _ ->
+        if (_restart.value !is ArkRestart.Done) {
+            Toasts.show("引擎还没用新数据重开，先不删")
+            return@io
+        }
+        val done = deleteRestoreBackup(path, getApplication<Application>().filesDir)
+        _backupDeleted.value = done
+        Toasts.show(if (done) "旧数据的备份已删掉" else "没删：这不是还原留下的备份目录，或者没删干净")
+    }
+
     /** 不还原了：删掉复制的那份，清掉报告。 */
     fun clear() = io { _ ->
         dropStaged()
@@ -330,7 +348,8 @@ fun ArkRestoreSection(ledgerName: String, modifier: Modifier = Modifier, vm: Ark
             if (dryRun == null) Text("先演练一遍，看过会写什么，才能确认还原。", style = Soul.type.micro)
         }
         dryRun?.let { d -> if (result == null) DryRunView(d) }
-        result?.let { r -> ResultView(r, restart, onRetryRestart = vm::retryRestart) }
+        val backupDeleted by vm.backupDeleted.collectAsStateWithLifecycle()
+        result?.let { r -> ResultView(r, restart, backupDeleted, onRetryRestart = vm::retryRestart, onDeleteBackup = vm::deleteBackup) }
     }
 
     val v = verify
@@ -444,9 +463,16 @@ private fun DryRunView(d: ArkRestoreReport) {
 
 /** 真还原之后的结果。要重启时写清楚怎么做、备份在哪。 */
 @Composable
-private fun ResultView(r: ArkRestoreReport, restart: ArkRestart?, onRetryRestart: () -> Unit) {
+private fun ResultView(
+    r: ArkRestoreReport,
+    restart: ArkRestart?,
+    backupDeleted: Boolean,
+    onRetryRestart: () -> Unit,
+    onDeleteBackup: (String) -> Unit,
+) {
     val p = Soul.palette
     val clipboard = LocalClipboardManager.current
+    var askDelete by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().testTag("ark_result"), verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
         Hairline()
         if (r.restartRequired) {
@@ -474,13 +500,58 @@ private fun ResultView(r: ArkRestoreReport, restart: ArkRestart?, onRetryRestart
             Text("已并进 ${r.importedRows} 行，跳过 ${r.skippedRows} 行。不用重启。", style = Soul.type.subtitle.copy(color = p.ok))
         }
         r.backupPath?.takeIf { it.isNotBlank() }?.let { path ->
-            Text("旧数据的备份目录（不会自动删）：", style = Soul.type.caption)
-            SelectionContainer { Text(path, style = Soul.type.mono, modifier = Modifier.testTag("ark_backup_path")) }
-            TextButton(onClick = {
-                clipboard.setText(AnnotatedString(path))
-                Toasts.show("已复制备份目录")
-            }) { Text("复制") }
+            if (backupDeleted) {
+                Text("旧数据的备份已经删掉了。", style = Soul.type.caption, modifier = Modifier.testTag("ark_backup_deleted"))
+            } else {
+                Text("旧数据的备份目录（不会自动删）：", style = Soul.type.caption)
+                SelectionContainer { Text(path, style = Soul.type.mono, modifier = Modifier.testTag("ark_backup_path")) }
+                Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(path))
+                        Toasts.show("已复制备份目录")
+                    }) { Text("复制") }
+                    // 只在引擎已经用新数据重开以后给：确认没问题了再删
+                    if (restart is ArkRestart.Done) {
+                        TextButton(onClick = { askDelete = true }, modifier = Modifier.testTag("ark_backup_delete")) {
+                            Text("删掉这份备份", color = p.err)
+                        }
+                    }
+                }
+            }
+            if (askDelete) {
+                AlertDialog(
+                    onDismissRequest = { askDelete = false },
+                    title = { Text("删掉还原前的旧数据？") },
+                    text = {
+                        Text(
+                            "这份备份是还原前手机上的书房、账本和会话。删了就找不回来；先在对话、记忆里看看还原来的数据对不对，确认没问题再删。",
+                            style = Soul.type.body,
+                        )
+                    },
+                    dismissButton = { TextButton(onClick = { askDelete = false }) { Text("先留着") } },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            askDelete = false
+                            onDeleteBackup(path)
+                        }, modifier = Modifier.testTag("ark_backup_confirm_ok")) { Text("删掉", color = p.err) }
+                    },
+                )
+            }
         }
         r.problems.take(20).forEach { Text("· $it", style = Soul.type.caption.copy(color = p.warn)) }
     }
+}
+
+/** 还原前的旧数据挪去的目录名里带的标记（内核 restore.rs 的 BACKUP_INFIX，目录名是「<数据根>.before-restore-<时间>」）。 */
+private const val BACKUP_MARK = ".before-restore-"
+
+/**
+ * 删掉方舟还原前挪出去的旧数据目录：只删 [home] 下一层、名字带 `.before-restore-` 的目录，别的一概拒绝。
+ * 删成了返回 true；拒绝或者没删干净返回 false。方舟页传 filesDir（数据根 filesDir/agentsoul 的上一层），
+ * 而且只在引擎用新数据重开以后才调；EngineRestartTest 直接调它验证这几条规则。
+ */
+internal fun deleteRestoreBackup(path: String, home: File): Boolean {
+    val dir = File(path).canonicalFile
+    if (!dir.isDirectory || !dir.name.contains(BACKUP_MARK) || dir.parentFile != home.canonicalFile) return false
+    return dir.deleteRecursively()
 }
