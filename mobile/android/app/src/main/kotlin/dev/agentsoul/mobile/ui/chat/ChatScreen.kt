@@ -124,6 +124,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     var modelSheet by remember { mutableStateOf(false) }
     /** 换气时间轴弹层（U-24）。 */
     var timeline by remember { mutableStateOf(false) }
+    /** 聚焦弹层（FFI 20 §1.20 A）。 */
+    var focus by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val p = Soul.palette
@@ -264,7 +266,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             }
             // 刚回溯过（U-24）：给「撤销」
             ui.rewound?.takeIf { it.sessionId == ui.current }?.let { d -> RewoundStrip(d, onUndo = { vm.undoRewind() }, onDismiss = { vm.dismissRewound() }) }
-            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats, onTimeline = { timeline = true }) }
+            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats, onTimeline = { timeline = true }, onFocus = { focus = true }) }
             Composer(
                 input = input,
                 onInput = { input = it },
@@ -319,6 +321,11 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             ledgerName = ui.ledgerName,
             onOpenSession = { sid, seq -> vm.openAt(sid, seq) },
         )
+    }
+
+    // 聚焦 · 目标和约束（FFI 20 §1.20 A）：肺活量条展开后打开
+    if (focus) {
+        ui.current?.let { sid -> FocusSheet(sessionId = sid, vm = vm, onDismiss = { focus = false }) }
     }
 
     // 换气时间轴 · 检查点时间旅行（U-24）：肺活量条展开后点「时间轴」打开

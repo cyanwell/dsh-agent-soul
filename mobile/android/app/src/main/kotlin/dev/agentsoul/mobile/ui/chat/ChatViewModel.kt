@@ -802,6 +802,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+    // —— 聚焦态置顶（K-04，FFI 20 §1.20 A）：弹层自己拿结果画，错误用 focusError 说人话 ——
+
+    suspend fun focusState(sid: String): TtResult<dev.agentsoul.mobile.core.FocusStateView> = focusCall { it.focusState(sid) }
+
+    suspend fun focusPin(sid: String, input: dev.agentsoul.mobile.core.FocusPinInput): TtResult<dev.agentsoul.mobile.core.FocusStateView> =
+        focusCall { it.focusPin(sid, input) }
+
+    suspend fun focusUnpin(sid: String, pinId: String): TtResult<dev.agentsoul.mobile.core.FocusStateView> = focusCall { it.focusUnpin(sid, pinId) }
+
+    private suspend fun <T> focusCall(block: (SoulEngine) -> T): TtResult<T> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            TtResult(block(holder.engine()), null, stale = false)
+        } catch (e: SoulException) {
+            TtResult(null, focusError(e), stale = false)
+        }
+    }
+
     // —— 检查点时间旅行（U-24，UI-CONTRACT §1.19 A）——
     // 时间轴弹层自己拿结果画；出错时返回 TtResult.error（中文），不写进 ui.error，免得和对话页的错误条混在一起。
 

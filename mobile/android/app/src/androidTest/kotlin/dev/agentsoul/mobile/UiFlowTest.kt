@@ -1314,7 +1314,31 @@ class UiFlowTest {
         waitTag("echo_why_0", 20_000)
         rule.onNodeWithTag("echo_why_0").performScrollTo().performClick()
         waitTag("echo_explain_0")
-        assertTrue("算式里要有「词面」：${textOf("echo_formula_0")}", textOf("echo_formula_0")?.contains("词面") == true)
+        // 命中卡整张可点，里面的文字在合并树里并进了卡片：算式那一行按未合并的树取
+        val formula = rule.onAllNodes(hasTestTag("echo_formula_0"), useUnmergedTree = true).fetchSemanticsNodes().firstOrNull()?.config?.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }
+        assertTrue("算式里要有「词面」：$formula", formula?.contains("词面") == true)
+    }
+
+    /** FFI 20 §1.20 A 聚焦态：从肺活量条打开聚焦弹层，加一条便签再删掉（新会话，不改持久设置）。 */
+    @Test
+    fun p_focusSheetPinsNote() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_chat").performClick()
+        rule.onNodeWithTag("chat_new_session").performClick()
+        llm.text("好的")
+        send("这一轮只改文档")
+        waitText("好的")
+        waitTurnEnded()
+        rule.onNodeWithTag("lung_toggle").performClick()
+        rule.onNodeWithTag("lung_focus").performClick()
+        waitTag("focus_sheet")
+        waitTag("focus_note_new")
+        rule.onNodeWithTag("focus_note_new").performScrollTo().performTextInput("别动 main 分支")
+        rule.onNodeWithTag("focus_note_add").performScrollTo().performClick()
+        waitTag("focus_note_0")
+        waitText("别动 main 分支")
+        rule.onNodeWithTag("focus_note_del_0").performScrollTo().performClick()
+        rule.waitUntil(10_000) { !exists("focus_note_0") }
     }
 
     /** 等某个 tag 出现；等不到就把对话页上的错误、队列提示带进失败信息，方便看是哪里挡住了。 */
