@@ -123,7 +123,11 @@ class EngineRestartTest {
             File(export.path).copyTo(staged, overwrite = true)
 
             val dry = first.arkRestore(staged.absolutePath, true)
-            assertTrue("演练应认出手机导出包、要求重启：$dry", dry.restartRequired)
+            // 演练只认包、不动数据，也不要求重启（内核契约：soul-ffi tests/p15_ark.rs 断言 dry_run 时 restart_required = false）
+            assertEquals("演练应认出手机导出包：$dry", dev.agentsoul.mobile.core.BundleKind.MOBILE_EXPORT, dry.kind)
+            assertTrue("应是演练：$dry", dry.dryRun)
+            assertTrue("演练应报出会还原多少文件：$dry", dry.restoredFiles > 0u)
+            assertNull("演练不该挪出备份：$dry", dry.backupPath)
             assertEquals("还没还原，不该有备份", emptyList<File>(), backups(home))
             val r = first.arkRestore(staged.absolutePath, false)
             assertTrue("还原应要求重启：$r", r.restartRequired)
