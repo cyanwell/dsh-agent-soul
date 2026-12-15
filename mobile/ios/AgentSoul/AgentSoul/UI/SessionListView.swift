@@ -3,6 +3,7 @@ import SwiftUI
 /// 会话列表：新建、切换、重命名（只改本机显示名）、删除（要输入会话名确认，删了找不回来）。
 /// 搜索框（同安卓会话抽屉）：先按标题、ID 筛；输入 2 个字起，下面再列「正文里提到的」（FFI 17 searchSessions，停 400ms 再查）。
 /// 点正文命中：打开那个会话，往前翻到命中的那一帧并滚过去。
+/// 超过 10 条时其余收进「展开更多（N）」，每行右侧有相对时间（U-07，规则在 SessionListRules）。
 @MainActor
 struct SessionListView: View {
     @ObservedObject var model: ChatModel
@@ -19,6 +20,8 @@ struct SessionListView: View {
     @State private var deleteError: String? = nil
     @State private var showDeleteError = false
     @State private var query = ""
+    /// 超过 10 条时是否全部展开（默认折叠，U-07）。
+    @State private var showAll = false
     /// 正文检索的结果；nil = 还在查（或者没到字数）。
     @State private var bodyResult: ChatBodySearch? = nil
 
@@ -72,12 +75,14 @@ struct SessionListView: View {
                 }
                 Section {
                     let list = matched
+                    let searching = !trimmedQuery.isEmpty
                     if list.isEmpty {
                         Text(emptyText)
                             .font(.footnote)
                             .foregroundStyle(p.textMuted)
                     }
-                    ForEach(list) { s in
+                    let shown = SessionListRules.visibleCount(total: list.count, showAll: showAll, searching: searching)
+                    ForEach(list.prefix(shown)) { s in
                         Button {
                             Task { await model.open(s.id) }
                             dismiss()
@@ -95,6 +100,15 @@ struct SessionListView: View {
                             Button("删除会话…", role: .destructive) { beginDelete(s) }
                         }
                         .accessibilityIdentifier("session_row_\(s.id)")
+                    }
+                    // 超过 10 条：其余收进「展开更多」（U-07，同电脑端左栏）；搜索时全部列出
+                    if SessionListRules.hasFoldToggle(total: list.count, searching: searching) {
+                        Button(SessionListRules.foldLabel(total: list.count, showAll: showAll)) {
+                            showAll.toggle()
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(p.accentPrimary)
+                        .accessibilityIdentifier("sessions_fold")
                     }
                 } header: {
                     Text(trimmedQuery.isEmpty ? "最近会话" : "标题、ID 里对上的")
@@ -259,10 +273,18 @@ struct SessionRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.body)
-                .foregroundStyle(current ? p.accentPrimary : p.textPrimary)
-                .lineLimit(1)
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(current ? p.accentPrimary : p.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                // 低饱和相对时间（U-07）：刚刚 / 5m / 7h / 2d
+                Text(SessionListRules.relativeTime(session.updatedAt, nowMs: SessionListRules.nowMs()))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(p.textMuted)
+                    .accessibilityIdentifier("session_when_\(session.id)")
+            }
             Text(subtitle)
                 .font(.caption)
                 .foregroundStyle(p.textMuted)

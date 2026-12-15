@@ -69,6 +69,12 @@ import {
 import { PendingPic, decodeImage, pickImageUris, readPickedImage } from '../common/chat/Images';
 import { ChatOpenRequest, parseChatOpen } from '../common/chat/ChatJump';
 import {
+  sessionFoldLabel,
+  sessionHasFoldToggle,
+  sessionRelativeTime,
+  sessionVisibleCount
+} from '../common/chat/SessionListRules';
+import {
   RecallMark,
   anchorLooseRecalls,
   anchorTurnRecalls,
@@ -263,6 +269,8 @@ export struct ChatView {
   @State modelPanelOn: boolean = false;
   // —— 会话列表的检索（F02） ——
   @State sessionQuery: string = '';
+  /** 会话超过 10 条时是否全部展开（默认折叠，U-07）。 */
+  @State sessionsShowAll: boolean = false;
 
   private engine: EngineApi = getEngine();
   private scroller: Scroller = new Scroller();
@@ -681,6 +689,12 @@ export struct ChatView {
     }
     return this.sessions.filter((s: SessionItem) =>
       sessionTitle(s).toLowerCase().includes(q) || s.id.toLowerCase().includes(q));
+  }
+
+  /** 会话列表实际显示的几条：超过 10 条时默认只列前 10 条（U-07）。 */
+  shownSessions(): SessionItem[] {
+    const all = this.filteredSessions();
+    return all.slice(0, sessionVisibleCount(all.length, this.sessionsShowAll, this.sessionQuery.trim().length > 0));
   }
 
   /** 检索词够长了：会话列表下面再查正文。 */
@@ -1801,11 +1815,21 @@ export struct ChatView {
     Column({ space: 6 }) {
       Row({ space: 6 }) {
         Column({ space: 2 }) {
-          Text(sessionTitle(s))
-            .fontSize(15)
-            .fontColor(s.id === this.currentId ? this.p.accentPrimary : this.p.textPrimary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 6 }) {
+            Text(sessionTitle(s))
+              .fontSize(15)
+              .fontColor(s.id === this.currentId ? this.p.accentPrimary : this.p.textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            // 低饱和相对时间（U-07）：刚刚 / 5m / 7h / 2d
+            Text(sessionRelativeTime(s.updatedAt, Date.now()))
+              .fontSize(12)
+              .fontFamily('monospace')
+              .fontColor(this.p.textMuted)
+              .id(`session_when_${s.id}`)
+          }
+          .width('100%')
           Text(this.sessionMetaLine(s))
             .fontSize(12)
             .fontColor(this.p.textMuted)
@@ -1936,11 +1960,24 @@ export struct ChatView {
               .fontColor(this.p.textMuted)
           }
         }
-        ForEach(this.filteredSessions(), (s: SessionItem) => {
+        ForEach(this.shownSessions(), (s: SessionItem) => {
           ListItem() {
             this.sessionRow(s)
           }
         }, (s: SessionItem) => this.sessionKey(s))
+        // 超过 10 条：其余收进「展开更多」（U-07，同电脑端左栏）；搜索时全部列出
+        if (sessionHasFoldToggle(this.filteredSessions().length, this.sessionQuery.trim().length > 0)) {
+          ListItem() {
+            Text(sessionFoldLabel(this.filteredSessions().length, this.sessionsShowAll))
+              .fontSize(13)
+              .fontColor(this.p.accentPrimary)
+              .padding({ top: 6, bottom: 6 })
+              .onClick(() => {
+                this.sessionsShowAll = !this.sessionsShowAll;
+              })
+              .id('sessions_fold')
+          }
+        }
         if (this.bodySearchOn()) {
           ListItem() {
             SessionBodySearch({
