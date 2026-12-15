@@ -1221,6 +1221,63 @@ class UiFlowTest {
         waitText("内容还少，不用换气")
     }
 
+    /**
+     * U-24 检查点时间旅行（§1.19 A）：打书签 → 再说一轮 → 回溯到书签（两步确认）→ 对话里出分隔线、跳过的帧画灰 → 撤销。
+     * U-20 白盒归因（§1.19 B）：检索刚才那句话，点「为什么命中」看到算式。
+     * 新开会话做，不改任何持久设置。
+     */
+    @Test
+    fun o_checkpointTimelineRewindAndEchoExplain() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_chat").performClick()
+        rule.onNodeWithTag("chat_new_session").performClick()
+        llm.text("回一")
+        send("灯塔第一句")
+        waitText("回一")
+        waitTurnEnded()
+        // 打书签
+        rule.onNodeWithTag("lung_toggle").performClick()
+        rule.onNodeWithTag("lung_timeline").performScrollTo().performClick()
+        waitTag("timeline_sheet")
+        rule.onNodeWithTag("timeline_label").performTextInput("定稿前")
+        rule.onNodeWithTag("timeline_bookmark").performClick()
+        waitText("已打书签")
+        rule.onNodeWithTag("timeline_close").performClick()
+        rule.waitUntil(5_000) { !exists("timeline_sheet") }
+        // 再说一轮
+        llm.text("回二")
+        send("灯塔第二句")
+        waitText("回二")
+        waitTurnEnded()
+        // 回溯到书签：先预览，确认后执行
+        rule.onNodeWithTag("lung_timeline").performScrollTo().performClick()
+        waitTag("timeline_sheet")
+        val rewindBtn = SemanticsMatcher("回溯按钮") { n -> n.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("timeline_rewind_cp_") == true }
+        rule.waitUntil(10_000) { rule.onAllNodes(rewindBtn).fetchSemanticsNodes().isNotEmpty() }
+        rule.onAllNodes(rewindBtn).onFirst().performScrollTo().performClick()
+        waitTag("rewind_confirm_ok")
+        rule.onNodeWithTag("rewind_confirm_ok").performClick()
+        waitTag("rewound_strip")
+        waitTag("rewind_divider")
+        val away = SemanticsMatcher("画灰的帧") { n -> n.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("rewound_away_") == true }
+        rule.waitUntil(10_000) { rule.onAllNodes(away, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        // 撤销：回到回溯前，撤销条消失
+        rule.onNodeWithTag("rewind_undo").performClick()
+        waitText("已撤销回溯")
+        rule.waitUntil(10_000) { !exists("rewound_strip") }
+        // 白盒归因：检索刚才那句话
+        rule.onNodeWithTag("tab_memory").performClick()
+        waitTag("tab_echo")
+        rule.onNodeWithTag("tab_echo").performClick()
+        waitTag("echo_query")
+        rule.onNodeWithTag("echo_query").performTextReplacement("灯塔第一句")
+        rule.onNodeWithTag("echo_search").performClick()
+        waitTag("echo_why_0", 20_000)
+        rule.onNodeWithTag("echo_why_0").performScrollTo().performClick()
+        waitTag("echo_explain_0")
+        assertTrue("算式里要有「词面」：${textOf("echo_formula_0")}", textOf("echo_formula_0")?.contains("词面") == true)
+    }
+
     /** 等某个 tag 出现；等不到就把对话页上的错误、队列提示带进失败信息，方便看是哪里挡住了。 */
     private fun waitTagOrExplain(tag: String, ms: Long = 15_000) {
         try {

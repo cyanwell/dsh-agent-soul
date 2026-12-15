@@ -65,6 +65,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -121,6 +122,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     val stepCap by sessionStore.stepCap.collectAsStateWithLifecycle()
     // 会话级模型弹层（A31）
     var modelSheet by remember { mutableStateOf(false) }
+    /** 换气时间轴弹层（U-24）。 */
+    var timeline by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val p = Soul.palette
@@ -259,7 +262,9 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             val lungStats by androidx.compose.runtime.produceState<dev.agentsoul.mobile.core.ContextStats?>(null, ui.current, ui.vitals?.estimatedTokens) {
                 value = ui.current?.let { vm.stats(it) }
             }
-            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats) }
+            // 刚回溯过（U-24）：给「撤销」
+            ui.rewound?.takeIf { it.sessionId == ui.current }?.let { d -> RewoundStrip(d, onUndo = { vm.undoRewind() }, onDismiss = { vm.dismissRewound() }) }
+            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats, onTimeline = { timeline = true }) }
             Composer(
                 input = input,
                 onInput = { input = it },
@@ -314,6 +319,13 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             ledgerName = ui.ledgerName,
             onOpenSession = { sid, seq -> vm.openAt(sid, seq) },
         )
+    }
+
+    // 换气时间轴 · 检查点时间旅行（U-24）：肺活量条展开后点「时间轴」打开
+    if (timeline) {
+        ui.current?.let { sid ->
+            CheckpointTimelineSheet(sessionId = sid, vm = vm, busy = running || ui.compacting, onDismiss = { timeline = false })
+        }
     }
 
     // 会话级模型（A31）：点输入框下面的模型 chip 打开
@@ -570,7 +582,13 @@ private fun MessageList(
                 }
             }
             items(items, key = { it.key }) { item ->
-                Box(if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier) {
+                // 被回溯跳过的帧（U-24，FrameView.rewoundAway）：照常显示、画灰，原话不删
+                val away = when (item) {
+                    is ChatItem.Single -> item.frame.rewoundAway
+                    is ChatItem.Tools -> item.away
+                }
+                val base = if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier
+                Box(if (away) base.alpha(0.45f).testTag("rewound_away_${item.key}") else base) {
                     when (item) {
                         is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText, open = toolOpen[item.key] ?: false, onOpenChange = { toolOpen[item.key] = it })
                         is ChatItem.Single -> {
@@ -641,6 +659,7 @@ private fun FrameRow(f: FrameView, onImage: (FrameView, Int) -> Unit, onQuote: (
         "assistant" -> AssistantBlock(text = f.text, streaming = false, time = time, reasoning = f.reasoning.orEmpty(), onQuote = onQuote)
         "error" -> NoticeCard("出错了", f.text, NoticeKind.Error)
         "summary" -> CheckpointCard(f)
+        "rewind" -> f.rewind?.let { RewindDivider(it.label, it.hiddenFrames.toLong()) }
         "event" -> NoticeCard(
             when (f.subKind) {
                 "step-limit" -> "步数到了本轮上限"

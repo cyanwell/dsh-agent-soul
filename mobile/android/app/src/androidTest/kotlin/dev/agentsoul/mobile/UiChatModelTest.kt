@@ -126,6 +126,29 @@ class UiChatModelTest {
         assertEquals(ToolStatus.Done, (items[3] as ChatItem.Tools).calls.single().status)
     }
 
+    /** U-24：被回溯跳过的帧照常分组、带上标记（界面画灰）；回溯控制帧有 RewindMark 才显示成分隔线。 */
+    @Test
+    fun rewoundFramesAndRewindDivider() {
+        val mark = dev.agentsoul.mobile.core.RewindMark("cp_1", "定稿前", 3u, "cp_2")
+        val items = groupFrames(
+            listOf(
+                f(2, "user", "第一句"),
+                f(3, "assistant", "回一"),
+                f(4, "user", "第二句").copy(rewoundAway = true),
+                f(5, "tool_call", "{q}", "echo_search").copy(rewoundAway = true),
+                f(6, "tool_result", "找到", "echo_search").copy(rewoundAway = true),
+                f(7, "rewind").copy(rewind = mark),
+                f(8, "rewind"),
+                f(9, "user", "重来"),
+            ),
+        )
+        assertEquals(listOf("f2", "f3", "f4", "t5", "f7", "f9"), items.map { it.key })
+        assertEquals(true, (items[2] as ChatItem.Single).frame.rewoundAway)
+        assertEquals(true, (items[3] as ChatItem.Tools).away)
+        assertEquals(false, (items[1] as ChatItem.Single).frame.rewoundAway)
+        assertEquals("回溯到「定稿前」（跳过 3 帧）", dev.agentsoul.mobile.ui.chat.TimelineText.rewindDivider(mark.label, mark.hiddenFrames.toLong()))
+    }
+
     private fun s(id: String, updated: Long, title: String? = null) =
         dev.agentsoul.mobile.core.SessionSummary(id, "00000000-0000-0000-0000-000000000000", title, 0u, updated.toULong(), 1u, false, false, null)
 
