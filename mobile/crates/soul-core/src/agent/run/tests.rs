@@ -1236,6 +1236,20 @@ async fn long_session_reads_only_the_tail() {
     assert_eq!(h.llm.requests()[3].messages[1], json!({"role": "assistant", "content": "第 159 句"}));
 }
 
+/// K-05：每一步在会话目录的 compile-manifests.jsonl 追加一行，零正文（对话、工具输出都不在里面），步号连着。
+#[tokio::test]
+async fn compile_manifest_one_line_per_step_without_text() {
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("紫藤花开了")]));
+    let r = h.lp.run(TurnInput::user(&h.sid, "院子里的紫藤开了吗"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps), (Outcome::Completed, 2));
+    let path = h.lp.sessions.dir(&h.sid).unwrap().join(crate::agent::manifest::FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.iter().map(|l| l["step"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2]);
+    assert!(lines.iter().all(|l| l["version"] == "ccp-manifest/1.0" && l["segments"]["total"].as_u64().unwrap() > 0));
+    assert!(!text.contains("紫藤"), "零正文：{text}");
+}
+
 /// K-20：活跃窗口从最后一个压缩检查点起整段读，不再先截 160 帧（电脑端 v4.1 去掉了固定硬滑窗）：
 /// 没换过气的几百帧会话从头都在；检查点早于最后 160 帧时检查点和它之后的帧都在，它覆盖掉的旧帧不在。
 #[tokio::test]

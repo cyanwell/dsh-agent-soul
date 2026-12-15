@@ -861,6 +861,8 @@ impl AgentLoop {
         let (persona_tokens, manual_tokens, index_tokens) =
             (estimate_tokens(js_trim(&prompt.persona)), estimate_tokens(js_trim(&manual)), estimate_tokens(js_trim(&prompt.index)));
         let (persona_hash, manual_hash, index_hash) = (short_hash(&prompt.persona), short_hash(&manual), short_hash(&prompt.index));
+        // 编译清单（K-05）里记的系统前缀哈希
+        let system_prefix_hash = short_hash(&format!("{persona_hash}{manual_hash}{index_hash}"));
         // 换气停滞检测：每个回合一个判定器（关掉就完全不起作用）
         let mut stall = cfg.stall.enabled.then(|| StallDetector::new(&cfg.stall));
         let mut stall_retries = 0u32;
@@ -1208,6 +1210,25 @@ impl AgentLoop {
                         s.cache_hit_ratio = Some(u.cached_tokens as f64 / u.prompt_tokens as f64);
                     }
                 }
+            }
+            // 上下文编译清单（K-05）：零正文，每一步一行；整体只读不写
+            if !self.env.whole_read_only
+                && let Some(s) = acc.sample.as_ref()
+                && let Ok(dir) = self.sessions.dir(sid)
+            {
+                let m = super::manifest::StepManifest {
+                    session_id: sid,
+                    step,
+                    profile_key: &profile_key,
+                    protocol: &protocol,
+                    sample: s,
+                    usage: reply.usage.as_ref(),
+                    system_prefix_hash: &system_prefix_hash,
+                    at: crate::clock::now_local_iso(),
+                    manifest_id: format!("mf_{}_{step}", now_ms()),
+                };
+                // 尽力而为：诊断遥测写不进去（盘满之类）不影响回合
+                let _ = super::manifest::append(&dir, &super::manifest::record(&m));
             }
             io.usage(acc.usage, acc.calls);
 

@@ -74,6 +74,11 @@ pub const RULES: &[Rule] = &[
     // 会话权限档（FFI 19 H-02）：跟着会话目录归档、删除
     r("sessions/*/permission.json", Authority, Some(Echo)),
     r("sessions-archive/*/permission.json", Authority, Some(Echo)),
+    // 上下文编译清单（K-05）：零正文的诊断遥测，满 2 MB 滚动保留一份 .1；丢了不影响任何东西
+    r("sessions/*/compile-manifests.jsonl", Runtime, None),
+    r("sessions/*/compile-manifests.jsonl.1", Runtime, None),
+    r("sessions-archive/*/compile-manifests.jsonl", Runtime, None),
+    r("sessions-archive/*/compile-manifests.jsonl.1", Runtime, None),
     r("sessions-archive/*/index.jsonl", Derived, Some(Echo)),
     r("sessions/_meta.jsonl", Derived, Some(Echo)),
     r("sessions-trash/**", Runtime, None),
