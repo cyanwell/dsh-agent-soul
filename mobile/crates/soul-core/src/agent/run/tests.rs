@@ -1236,6 +1236,25 @@ async fn long_session_reads_only_the_tail() {
     assert_eq!(h.llm.requests()[3].messages[1], json!({"role": "assistant", "content": "第 159 句"}));
 }
 
+/// K-04：用户说了硬约束、读了文件以后，下一步的包尾最前面多一段 FocusState（目标、约束、活跃文件），
+/// 落在会话目录的 focus.json；编译清单的 S1 记上这一段的 token。
+#[tokio::test]
+async fn focus_state_enters_tail_and_persists() {
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("c1", "read_file", json!({"path": "notes/a.md"}))]), Script::text("看完了")]));
+    h.lp.run(TurnInput::user(&h.sid, "帮我看看 notes 里的笔记，禁止改动任何文件"), &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let tail1 = reqs[0].tail.clone().unwrap_or_default();
+    let tail2 = reqs[1].tail.clone().unwrap();
+    assert!(tail1.contains(crate::agent::focus::TITLE), "第 1 步已经有约束：{tail1}");
+    assert!(tail2.contains("约束[hard_constraint]") && tail2.contains("R:notes/a.md"), "{tail2}");
+    let dir = h.lp.sessions.dir(&h.sid).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(crate::agent::focus::FILE)).unwrap()).unwrap();
+    assert_eq!(saved["activeFiles"][0]["path"], "notes/a.md");
+    let manifest = std::fs::read_to_string(dir.join(crate::agent::manifest::FILE)).unwrap();
+    let last: Value = serde_json::from_str(manifest.lines().last().unwrap()).unwrap();
+    assert!(last["segments"]["s1_focusState"].as_u64().unwrap() > 0, "{last}");
+}
+
 /// K-05：每一步在会话目录的 compile-manifests.jsonl 追加一行，零正文（对话、工具输出都不在里面），步号连着。
 #[tokio::test]
 async fn compile_manifest_one_line_per_step_without_text() {

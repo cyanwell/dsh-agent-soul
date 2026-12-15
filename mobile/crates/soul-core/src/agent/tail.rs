@@ -87,10 +87,12 @@ pub async fn collect_sections(providers: &[Arc<dyn TailProvider>], query: &TailQ
 }
 
 /// 一步的包尾固定段（不参与裁剪），顺序同仓库 `stepTailSections`：
-/// hmm-chain → questions → 提供者段 → runtime-context → 一次性附注 → steer。
+/// focus-state（K-04，电脑端 CCP 的 S1 在记忆段之前）→ hmm-chain → questions → 提供者段 → runtime-context → 一次性附注 → steer。
 /// runtime-state 在最前、material 和 alerts 在最后，由 [`super::budget::assemble`] 接上。
 #[derive(Debug, Clone, Default)]
 pub struct StepSections {
+    /// FocusState 渲染出的正文（段头由这里加）。
+    pub focus: Option<String>,
     pub hmm_chain: Option<String>,
     pub questions: Option<String>,
     pub providers: Vec<TailSection>,
@@ -113,6 +115,9 @@ pub fn steer_note(count: usize) -> Option<TailSection> {
 impl StepSections {
     pub fn into_sections(self) -> Vec<TailSection> {
         let mut v = Vec::new();
+        if let Some(t) = self.focus.filter(|t| !js_trim(t).is_empty()) {
+            v.push(TailSection::new("focus-state", super::focus::TITLE, t));
+        }
         if let Some(t) = self.hmm_chain.filter(|t| !js_trim(t).is_empty()) {
             v.push(TailSection::new("hmm-chain", "", t));
         }
@@ -185,6 +190,7 @@ mod tests {
     #[test]
     fn section_order_snapshot() {
         let fixed = StepSections {
+            focus: Some("- 目标：焦".into()),
             hmm_chain: Some("链".into()),
             questions: Some("问".into()),
             providers: vec![TailSection::new("p1", "", "甲"), TailSection::new("p2", "卡", "乙")],
@@ -203,9 +209,9 @@ mod tests {
         });
         let t = a.tail.unwrap();
         let ids: Vec<&str> = t.sections.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["runtime-state", "hmm-chain", "questions", "p1", "p2", "runtime-context", "note", "steer", "material", "alerts"]);
+        assert_eq!(ids, ["runtime-state", "focus-state", "hmm-chain", "questions", "p1", "p2", "runtime-context", "note", "steer", "material", "alerts"]);
         let expected = format!(
-            "{}\n{}\n\n===== 本轮时空与运行态 =====\n时\n\n链\n\n问\n\n甲\n\n===== 卡 =====\n乙\n\n===== 本轮运行时上下文 =====\n境\n\n注\n\n===== 插话纠偏 =====\n{}\n\n===== 本轮背景素材 =====\n料\n\n警\n{}",
+            "{}\n{}\n\n===== 本轮时空与运行态 =====\n时\n\n===== 当前任务聚焦态（FocusState） =====\n- 目标：焦\n\n链\n\n问\n\n甲\n\n===== 卡 =====\n乙\n\n===== 本轮运行时上下文 =====\n境\n\n注\n\n===== 插话纠偏 =====\n{}\n\n===== 本轮背景素材 =====\n料\n\n警\n{}",
             super::super::runtime_tail::OPEN,
             super::super::runtime_tail::PREAMBLE,
             steer_note(1).unwrap().text,
