@@ -53,6 +53,34 @@ final class SoulthemeAuditTests: XCTestCase {
         XCTAssertTrue(r.ignored.contains { $0.contains("渐变") })
     }
 
+    /// U-39：colorScheme 写错拦下、大小写照认、没写按画布亮度推断。
+    func testColorSchemeInvalidIsRejectedButMissingIsInferred() throws {
+        let src = try XCTUnwrap(try fixtures().first { $0.name == "light-ok" }).text
+        let auto = src.replacingOccurrences(of: "\"colorScheme\": \"light\"", with: "\"colorScheme\": \"auto\"")
+        XCTAssertEqual(SoulthemeAudit.audit(auto, builtinIds: []).blockers.map(\.code), ["MOBILE_COLOR_SCHEME_INVALID"])
+        let upper = src.replacingOccurrences(of: "\"colorScheme\": \"light\"", with: "\"colorScheme\": \" Light \"")
+        XCTAssertEqual(SoulthemeAudit.audit(upper, builtinIds: []).theme?.isLight, true)
+        let missing = src.replacingOccurrences(of: "\"colorScheme\": \"light\",", with: "")
+        XCTAssertFalse(missing.contains("colorScheme"))
+        let r = SoulthemeAudit.audit(missing, builtinIds: [])
+        XCTAssertTrue(r.ok, "\(r.blockers)")
+        XCTAssertEqual(r.theme?.isLight, true)
+        let dark = try XCTUnwrap(try fixtures().first { $0.name == "abyssal-biolume" }).text
+        let darkMissing = dark.replacingOccurrences(of: #""colorScheme":\s*"dark",?"#, with: "", options: .regularExpression)
+        XCTAssertEqual(SoulthemeAudit.audit(darkMissing, builtinIds: []).theme?.isLight, false)
+    }
+
+    /// U-38：v1.2 的 shell_profile 照收，列为已忽略。
+    func testShellProfileIsAcceptedAndListedAsIgnored() throws {
+        let src = try XCTUnwrap(try fixtures().first { $0.name == "light-ok" }).text
+        guard let brace = src.firstIndex(of: "{") else { return XCTFail("清单不是对象") }
+        var v12 = src
+        v12.replaceSubrange(brace...brace, with: "{\"shell_profile\": \"tide-arc\", ")
+        let r = SoulthemeAudit.audit(v12, builtinIds: [])
+        XCTAssertTrue(r.ok, "\(r.blockers)")
+        XCTAssertTrue(r.ignored.contains { $0.contains("shell_profile") }, "\(r.ignored)")
+    }
+
     func testBuiltInSamplePassesAndRoundTrips() throws {
         let r = SoulthemeAudit.audit(sampleSoultheme, builtinIds: ["abyssal-biolume"])
         XCTAssertTrue(r.ok, "\(r.blockers)")
