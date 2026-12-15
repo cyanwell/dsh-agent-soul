@@ -100,6 +100,8 @@ fun LungBar(
     stats: ContextStats? = null,
     /** 展开后的「换气时间轴」入口（U-24）；null 不显示。 */
     onTimeline: (() -> Unit)? = null,
+    /** 展开后的「聚焦 · 目标和约束」入口（FFI 20 §1.20 A）；null 不显示。 */
+    onFocus: (() -> Unit)? = null,
 ) {
     val p = Soul.palette
     val (color, speed, label) = levelLook(v.level, p)
@@ -193,6 +195,10 @@ fun LungBar(
                 // 换气时间轴 · 检查点时间旅行（U-24）
                 onTimeline?.let { go ->
                     androidx.compose.material3.TextButton(onClick = go, modifier = Modifier.testTag("lung_timeline")) { Text("换气时间轴 · 书签和回溯") }
+                }
+                // 聚焦态置顶（K-04，FFI 20 §1.20 A）
+                onFocus?.let { go ->
+                    androidx.compose.material3.TextButton(onClick = go, modifier = Modifier.testTag("lung_focus")) { Text("聚焦 · 目标和约束") }
                 }
                 Text(
                     "水位线：温和 ${(v.watermarkWarn * 100).roundToInt()}% · 预警 ${(v.watermarkAlert * 100).roundToInt()}% · 紧急 ${(v.watermarkEmergency * 100).roundToInt()}% · 每步预算 ${compactTokens(v.budgetTokens)}",
