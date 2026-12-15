@@ -1126,40 +1126,50 @@ private suspend fun androidx.compose.foundation.lazy.LazyListState.scrollToEnd(t
 /** 工具完整原文：一页 16000 字，「继续读」往后翻，「复制已读部分」（电脑端「拉取完整输出 / 复制输出」，tool_group.rs:288-502）。 */
 @Composable
 private fun ToolFullTextDialog(sid: String, seq: ULong, vm: ChatViewModel, onClose: () -> Unit) {
-    var text by remember(seq) { mutableStateOf("") }
-    var next by remember(seq) { mutableStateOf<ULong?>(0uL) }
-    var total by remember(seq) { mutableStateOf<ULong?>(null) }
-    var title by remember(seq) { mutableStateOf("工具原文") }
-    var loading by remember(seq) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    var text by remember(sid, seq) { mutableStateOf("") }
+    var next by remember(sid, seq) { mutableStateOf<ULong?>(0uL) }
+    var total by remember(sid, seq) { mutableStateOf<ULong?>(null) }
+    var title by remember(sid, seq) { mutableStateOf("工具原文") }
+    var error by remember(sid, seq) { mutableStateOf<String?>(null) }
+    // 要读的那一页（偏移）；null = 没在读。读取跟着它走：弹层离开组合再回来会从头重读，不会停在「读取中」
+    var pending by remember(sid, seq) { mutableStateOf<ULong?>(0uL) }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-    fun more() {
-        val off = next ?: return
-        loading = true
-        scope.launch {
-            vm.toolLog(sid, seq, off)?.let { s ->
-                text += s.text
-                next = s.nextOffset
-                total = s.totalChars
-                title = (if (s.kind == "tool_call") "入参" else "输出") + (s.toolName?.let { " · $it" } ?: "")
-            } ?: run { next = null }
-            loading = false
+    LaunchedEffect(sid, seq, pending) {
+        val off = pending ?: return@LaunchedEffect
+        val r = vm.toolLog(sid, seq, off)
+        val s = r.value
+        if (s != null) {
+            text += s.text
+            next = s.nextOffset
+            total = s.totalChars
+            title = (if (s.kind == "tool_call") "入参" else "输出") + (s.toolName?.let { " · $it" } ?: "")
+            error = null
+        } else {
+            // 读失败：错误留在弹层里，偏移不动，「重试」接着读这一页
+            error = r.error ?: "没读出来"
         }
+        pending = null
     }
-    LaunchedEffect(seq) { more() }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("$title（${total?.let { "共 $it 字" } ?: "读取中"}）") },
+        title = { Text("$title（${total?.let { "共 $it 字" } ?: if (error != null) "没读出来" else "读取中"}）") },
         text = {
-            Text(
-                text.ifEmpty { "读取中……" },
-                style = Soul.type.mono,
-                modifier = Modifier.heightIn(max = 420.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()).testTag("tool_full_text_body"),
-            )
+            Column {
+                error?.let { Text(it, style = Soul.type.caption.copy(color = Soul.palette.err), modifier = Modifier.testTag("tool_full_text_error")) }
+                Text(
+                    text.ifEmpty { if (error != null) "" else "读取中……" },
+                    style = Soul.type.mono,
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()).testTag("tool_full_text_body"),
+                )
+            }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (next != null && text.isNotEmpty()) TextButton(onClick = { more() }, enabled = !loading, modifier = Modifier.testTag("tool_full_text_more")) { Text("继续读") }
+                if (error != null && next != null) {
+                    TextButton(onClick = { pending = next }, enabled = pending == null, modifier = Modifier.testTag("tool_full_text_retry")) { Text("重试") }
+                } else if (next != null && text.isNotEmpty()) {
+                    TextButton(onClick = { pending = next }, enabled = pending == null, modifier = Modifier.testTag("tool_full_text_more")) { Text("继续读") }
+                }
                 TextButton(onClick = {
                     clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
                     dev.agentsoul.mobile.ui.components.Toasts.show("已复制 ${text.length} 字")

@@ -793,14 +793,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         open(engine, next)
     }
 
-    /** 工具原文分页回读（UI-CONTRACT §1.12）：一次最多 16000 字，按字符计。读不到返回 null，原因进 error。 */
-    suspend fun toolLog(sid: String, seq: ULong, offset: ULong): dev.agentsoul.mobile.core.ToolLogSlice? =
+    /**
+     * 工具原文分页回读（UI-CONTRACT §1.12）：一次最多 16000 字，按字符计。
+     * 读不到时原因放在结果里由弹层自己显示（不写进对话页的 error：回合收尾会把它清掉，弹层就看不到了）。
+     */
+    suspend fun toolLog(sid: String, seq: ULong, offset: ULong): TtResult<dev.agentsoul.mobile.core.ToolLogSlice> =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             try {
-                holder.engine().toolLogSlice(sid, seq, offset, 16_000u)
+                TtResult(holder.engine().toolLogSlice(sid, seq, offset, 16_000u), null, stale = false)
             } catch (e: SoulException) {
-                _ui.update { it.copy(error = describe(e)) }
-                null
+                TtResult(null, describe(e), stale = false)
             }
         }
 
