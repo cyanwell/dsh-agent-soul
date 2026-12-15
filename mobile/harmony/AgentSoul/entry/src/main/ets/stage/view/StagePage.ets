@@ -27,6 +27,7 @@ import { StageWhisperState } from '../logic/StageWhisper';
 import { persistLowPower, stageMotionMode } from './StageAssets';
 import { SoulStage } from './SoulStage';
 import { StageWhisperBubble } from './StageWhisperBubble';
+import { PersonalitySection } from '../../view/ffi21/Ffi21Views';
 
 /** 灵境页的遥测数据（安卓 StageTelemetry；只取鸿蒙引擎有的）。 */
 class StageTelemetry {
@@ -351,6 +352,8 @@ export struct StagePage {
         if (this.tel !== null) {
           this.telemetry(this.tel as StageTelemetry)
         }
+        // 性格（FFI 21 §1.21 B）：气质预设和当前情绪，打开时拉一次
+        PersonalitySection()
       }
       .padding(16)
       .width('100%')

@@ -179,7 +179,12 @@ import {
   UserInput,
   WindowSource,
   memoryKeyCipher,
-  uniffiLoad
+  uniffiLoad,
+  EmotionPresetInfo,
+  EmotionStateView,
+  HygieneCounts,
+  HygieneEntry,
+  HygieneSample
 } from '@agentsoul/soulcore';
 import {
   AboutInfo,
@@ -344,8 +349,16 @@ import {
   FocusNoteItem,
   FocusPinRequest,
   FocusPinWhat,
-  FocusStepItem
+  FocusStepItem,
+  EmotionInfo,
+  EmotionPresetItem,
+  HygieneEntryItem,
+  HygieneSampleItem,
+  HygieneScanInfo,
+  HygieneTally
 } from './EngineApi';
+import { StageMood } from '../stage/logic/StageMood';
+import { EmotionTint } from '../stage/logic/EmotionTint';
 import {
   noteTurnStarted,
   publishAttention,
@@ -1169,7 +1182,8 @@ function toUpdate(ev: TurnEvent): TurnUpdate | null {
           tool: ev.request.tool,
           level: levelText(ev.request.level),
           argsPreview: ev.request.argsPreview,
-          expiresInSec: ev.request.expiresInSec
+          expiresInSec: ev.request.expiresInSec,
+          reason: optText(ev.request.reason)
         }
       };
       return u;
@@ -1691,6 +1705,23 @@ function optText(s: string | null | undefined): string | undefined {
 }
 
 /** u32 参数：小数向下取整，负数、NaN 当 0，超了按上限（绑定直接把 number 交给原生层，不替我们夹）。 */
+function hygieneTally(c: HygieneCounts): HygieneTally {
+  const x: HygieneTally = { injection: c.injection, secondhandTranscript: c.secondhandTranscript, duplicateLedger: c.duplicateLedger, manual: c.manual };
+  return x;
+}
+
+function emotionInfo(s: EmotionStateView): EmotionInfo {
+  const x: EmotionInfo = {
+    valence: s.valence,
+    arousal: s.arousal,
+    intensity: s.intensity,
+    dominant: s.dominant,
+    dominantLabel: s.dominantLabel,
+    preset: s.preset
+  };
+  return x;
+}
+
 function u32(n: number): number {
   if (!Number.isFinite(n) || n <= 0) {
     return 0;
@@ -2680,6 +2711,12 @@ export class LiveEngine implements EngineApi {
         if (ev.tag === 'Finished') {
           done = true;
           reportTurnEnded(turnId, turnEnd(ev.summary), ev.summary.steps, sessionId, origin);
+          // 回合结束时内核顺带给的情绪（FFI 21 §1.21 B），更新灵境底色
+          const emo = ev.summary.emotion;
+          if (emo !== undefined) {
+            const tint: EmotionTint = { valence: emo.valence, arousal: emo.arousal, dominant: emo.dominant };
+            StageMood.setEmotion(tint);
+          }
         }
       }
       // 回合已经结束且全部取完：nextBatch 会立即返回空列表
@@ -2796,6 +2833,78 @@ export class LiveEngine implements EngineApi {
 
   async setRemoteSyncInterval(secs: number): Promise<void> {
     return this.wrap<void>(() => this.engine.setRemoteSyncInterval(u32(secs)));
+  }
+
+  // —— FFI 21（§1.21）：扫描、净化是异步的，其余同步、会抛 ——
+
+  async hygieneScan(limit: number): Promise<HygieneScanInfo | null> {
+    try {
+      const s = await this.engine.hygieneScan(u32(limit), undefined);
+      const x: HygieneScanInfo = {
+        scannedUnits: s.scannedUnits,
+        findings: hygieneTally(s.findings),
+        quarantined: hygieneTally(s.quarantined),
+        samples: s.samples.map((p: HygieneSample) => {
+          const y: HygieneSampleItem = { pointer: p.pointer, kind: p.kind, reason: p.reason, preview: p.preview };
+          return y;
+        }),
+        nextCursor: s.nextCursor
+      };
+      return x;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async hygienePurify(limit: number): Promise<number> {
+    try {
+      const r = await this.engine.hygienePurify(false, u32(limit));
+      return r.added;
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async hygieneQuarantined(limit: number): Promise<HygieneEntryItem[]> {
+    try {
+      return this.engine.hygieneQuarantined(u32(limit)).map((h: HygieneEntry) => {
+        const y: HygieneEntryItem = { pointer: h.pointer, kind: h.kind, reason: h.reason, quarantinedAt: h.quarantinedAt };
+        return y;
+      });
+    } catch (e) {
+      return [];
+    }
+  }
+
+  async hygieneQuarantine(pointers: string[]): Promise<number> {
+    return this.wrap<number>(() => this.engine.hygieneQuarantine(pointers, undefined).added);
+  }
+
+  async hygieneRestore(pointers: string[], all: boolean): Promise<number> {
+    return this.wrap<number>(() => this.engine.hygieneRestore(pointers, all).restored);
+  }
+
+  async emotionState(): Promise<EmotionInfo | null> {
+    try {
+      return emotionInfo(this.engine.emotionState());
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async emotionPresets(): Promise<EmotionPresetItem[]> {
+    try {
+      return this.engine.emotionPresets().map((p: EmotionPresetInfo) => {
+        const y: EmotionPresetItem = { code: p.code, label: p.label, description: p.description, current: p.current };
+        return y;
+      });
+    } catch (e) {
+      return [];
+    }
+  }
+
+  async setEmotionPreset(code: string): Promise<void> {
+    return this.wrap<void>(() => this.engine.setEmotionPreset(code));
   }
 
   // —— 检查点时间旅行（FFI 19，§1.19 A）：绑定里都是同步、会抛 ——

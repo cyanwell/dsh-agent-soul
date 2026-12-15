@@ -242,7 +242,8 @@ final class LedgerModel: ObservableObject {
 /// 记忆页的两个页签：账本、检索（同安卓 MemoryScreen 的页签；体检、体征在设置里）。
 enum MemoryTab: Hashable {
     /// blindspots：我不确定的事（K-14 盲区，FFI 20 §1.20 B）。
-    case ledger, echo, blindspots
+    /// hygiene：整理记忆（K-15 可逆自净，FFI 21 §1.21 A）。
+    case ledger, echo, blindspots, hygiene
 }
 
 /// 底栏「记忆」：账本（统计、筛选、写一条、列表）和检索（会话、账本、书房）。
@@ -282,6 +283,8 @@ struct MemoryContent: View {
                     EchoSearchPanel(model: echo, ledgerName: ledger.name, onOpenSession: openSession)
                 case .blindspots:
                     BlindspotsView(engine: app.engine, ledgerName: ledger.name)
+                case .hygiene:
+                    HygieneView(engine: app.engine)
                 }
             }
             .navigationTitle(ledger.name)
@@ -292,9 +295,10 @@ struct MemoryContent: View {
                         Text(ledger.name).tag(MemoryTab.ledger)
                         Text("检索").tag(MemoryTab.echo)
                         Text("盲区").tag(MemoryTab.blindspots)
+                        Text("整理").tag(MemoryTab.hygiene)
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 320)
+                    .frame(maxWidth: 340)
                     .accessibilityIdentifier("memory_tabs")
                 }
             }

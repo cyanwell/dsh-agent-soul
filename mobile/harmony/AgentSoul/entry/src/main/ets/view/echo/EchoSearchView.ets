@@ -18,6 +18,7 @@ import {
   describeError
 } from '../../engine/EngineApi';
 import { getEngine } from '../../engine/EngineHolder';
+import promptAction from '@ohos.promptAction';
 import { DEFAULT_LEDGER_NAME, ledgerTypeLabel } from '../../common/Logic';
 import { Palette, paletteFor } from '../../common/Theme';
 import { mixColor } from '../Widgets';
@@ -481,6 +482,36 @@ export struct EchoSearchView {
     if (r !== null) {
       this.launch(r);
     }
+  }
+
+  /** 「别再用这条」（FFI 21 §1.21 A）：手动隔离这个门牌，原话不删，记忆页「整理」里能恢复；隔离完按原条件重查。 */
+  confirmQuarantine(ptr: string): void {
+    AlertDialog.show({
+      title: '别再用这条？',
+      message: '以后检索、主动想起、模型查资料都不再用它；原话一个字不删，在记忆页「整理」里随时能恢复。',
+      autoCancel: true,
+      primaryButton: {
+        value: '算了',
+        action: () => {
+        }
+      },
+      secondaryButton: {
+        value: '别再用',
+        action: () => {
+          this.quarantine(ptr);
+        }
+      }
+    });
+  }
+
+  async quarantine(ptr: string): Promise<void> {
+    try {
+      const n = await this.engine.hygieneQuarantine([ptr]);
+      promptAction.showToast({ message: n > 0 ? '以后不再用这条了，可以在「整理」里恢复' : '这条已经隔离过了' });
+    } catch (e) {
+      promptAction.showToast({ message: describeError(e as Error) });
+    }
+    this.retry();
   }
 
   retry(): void {
@@ -1047,6 +1078,17 @@ export struct EchoSearchView {
         if (this.whyOpen.includes(i)) {
           this.explainDrawer(h.explain as EchoWhyInfo, h.score, surfaceColor(h.surface, this.p), i)
         }
+      }
+      // 书房的文档不归记忆隔离管
+      if (h.surface !== EchoSurfaceKind.Docs) {
+        Text('别再用这条')
+          .fontSize(12)
+          .fontColor(this.p.textMuted)
+          .padding({ top: 2, bottom: 2 })
+          .onClick(() => {
+            this.confirmQuarantine(h.ptr);
+          })
+          .id(`echo_quarantine_${i}`)
       }
     }
     .alignItems(HorizontalAlign.Start)

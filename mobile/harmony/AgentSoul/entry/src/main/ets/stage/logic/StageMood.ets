@@ -19,6 +19,7 @@
  *   resetForTest(clock) 照样能换假时钟（纳秒）。
  */
 import systemDateTime from '@ohos.systemDateTime';
+import { EmotionTint, applyEmotionBase } from './EmotionTint';
 import {
   AffectiveDirector,
   AffectiveDirective,
@@ -253,6 +254,8 @@ export class StageMood {
   static clock: () => number = defaultClock;
 
   private static director: AffectiveDirector = new AffectiveDirector();
+  private static tint: EmotionTint | null = null;
+  private static zen: boolean = false;
   private static lastNanos: number = NO_TIME;
   private static seq: number = 0;
   /** 上一条发出的指令的姿态：回复轻语沿用它，不换姿态。 */
@@ -269,9 +272,20 @@ export class StageMood {
    */
   static modulation(): AffectiveModulation {
     StageMood.catchUp();
-    const m = StageMood.director.currentModulation();
+    // 内核情绪当底色（FFI 21 §1.21 B）：静谧时不叠，和导演的静谧一致
+    const m = applyEmotionBase(StageMood.director.currentModulation(), StageMood.zen ? null : StageMood.tint);
     StageMood.finishEntry();
     return m;
+  }
+
+  /** 更新情绪底色：回合结束后、打开灵境页时 emotionState() 拉的。 */
+  static setEmotion(t: EmotionTint | null): void {
+    StageMood.tint = t;
+  }
+
+  /** 当前的情绪底色（静谧时为 null）。 */
+  static emotionTint(): EmotionTint | null {
+    return StageMood.zen ? null : StageMood.tint;
   }
 
   /** 推进到当前时刻（舞台每帧调）。 */
@@ -287,6 +301,7 @@ export class StageMood {
 
   static setZen(zen: boolean): void {
     StageMood.catchUp();
+    StageMood.zen = zen;
     StageMood.act((d: AffectiveDirector) => d.setZenMode(zen));
     StageMood.finishEntry();
   }
@@ -476,6 +491,8 @@ export class StageMood {
     StageMood.track = null;
     StageMood.lastFinishedId = null;
     StageMood.outbox = [];
+    StageMood.tint = null;
+    StageMood.zen = false;
     StageMood.state.publish(AffectiveState.Idle);
     StageMood.ttsSpeaking.publish(false);
   }

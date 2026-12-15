@@ -151,7 +151,11 @@ import {
   phaseOf,
   validateAutonomyConfig,
   validateHuanqiConfig,
-  validatePrices
+  validatePrices,
+  EmotionInfo,
+  EmotionPresetItem,
+  HygieneEntryItem,
+  HygieneScanInfo
 } from './EngineApi';
 import {
   lastDoctorReport,
@@ -1466,7 +1470,8 @@ export class FakeEngine implements EngineApi {
       tool: 'patch_file',
       level: 'L2',
       argsPreview: '{"path":"workspace/notes.md","note":"演示"}',
-      expiresInSec: 300
+      expiresInSec: 300,
+      reason: '要改工作区里的文件（演示）'
     };
     control.pendingApproval = ap;
     const w2: TurnUpdate = { kind: UpdateKind.Phase, phase: phaseOf(PhaseKind.WaitingApproval, 0, '') };
@@ -1773,7 +1778,78 @@ export class FakeEngine implements EngineApi {
 
   async setRemoteSyncInterval(secs: number): Promise<void> {
     throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
-  }  // —— 检索与门牌（FFI 17）：在内存里的会话帧、账本、一篇演示笔记上做子串匹配 ——
+  }
+
+  // —— FFI 21（§1.21）：假引擎扫不出东西；手动隔离、恢复、气质预设记在内存里 ——
+
+  private quarantinedItems: HygieneEntryItem[] = [];
+  private emotionPresetCode: string = 'balanced';
+
+  async hygieneScan(limit: number): Promise<HygieneScanInfo | null> {
+    const manual = this.quarantinedItems.length;
+    const x: HygieneScanInfo = {
+      scannedUnits: 0,
+      findings: { injection: 0, secondhandTranscript: 0, duplicateLedger: 0, manual: 0 },
+      quarantined: { injection: 0, secondhandTranscript: 0, duplicateLedger: 0, manual: manual },
+      samples: []
+    };
+    return x;
+  }
+
+  async hygienePurify(limit: number): Promise<number> {
+    return 0;
+  }
+
+  async hygieneQuarantined(limit: number): Promise<HygieneEntryItem[]> {
+    return this.quarantinedItems.slice(0, Math.max(1, limit));
+  }
+
+  async hygieneQuarantine(pointers: string[]): Promise<number> {
+    if (pointers.length === 0) {
+      throw new EngineError('要给至少一个门牌', 'INVALID_INPUT', 'pointers');
+    }
+    let added = 0;
+    for (const p of pointers) {
+      if (this.quarantinedItems.some((e: HygieneEntryItem) => e.pointer === p)) {
+        continue;
+      }
+      const e: HygieneEntryItem = { pointer: p, kind: 'manual', reason: '你说别再用这条', quarantinedAt: new Date().toISOString() };
+      this.quarantinedItems.unshift(e);
+      added++;
+    }
+    return added;
+  }
+
+  async hygieneRestore(pointers: string[], all: boolean): Promise<number> {
+    const before = this.quarantinedItems.length;
+    this.quarantinedItems = all ? [] : this.quarantinedItems.filter((e: HygieneEntryItem) => !pointers.includes(e.pointer));
+    return before - this.quarantinedItems.length;
+  }
+
+  async emotionState(): Promise<EmotionInfo | null> {
+    const x: EmotionInfo = { valence: 0.2, arousal: 0.3, intensity: 0.25, dominant: 'warm', dominantLabel: '温柔关切', preset: this.emotionPresetCode };
+    return x;
+  }
+
+  async emotionPresets(): Promise<EmotionPresetItem[]> {
+    const all: string[][] = [
+      ['balanced', '均衡', '起伏适中'],
+      ['lively', '活泼', '情绪来得快、表现得明显'],
+      ['gentle', '温柔', '起伏平缓，偏暖'],
+      ['tsundere', '傲娇', '嘴硬心软'],
+      ['calm', '沉静', '不太外露']
+    ];
+    return all.map((a: string[]) => {
+      const x: EmotionPresetItem = { code: a[0], label: a[1], description: a[2], current: a[0] === this.emotionPresetCode };
+      return x;
+    });
+  }
+
+  async setEmotionPreset(code: string): Promise<void> {
+    this.emotionPresetCode = code;
+  }
+
+  // —— 检索与门牌（FFI 17）：在内存里的会话帧、账本、一篇演示笔记上做子串匹配 ——
 
   /** 给一段文字打分：整串命中 1；否则按命中词的比例（All 要全中，Any 要 ≥ 0.34）。0 = 没命中。 */
   private matchScore(text: string, whole: string, terms: string[], mode: SearchModeKind): number {

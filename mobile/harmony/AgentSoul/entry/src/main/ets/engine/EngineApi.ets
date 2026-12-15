@@ -234,6 +234,75 @@ export function slotsTotal(s: ContextSlotsInfo): number {
   return slotsPrefix(s) + (s.body ?? 0) + (s.tail ?? 0);
 }
 
+// —— FFI 21（契约 §1.21）：可逆自净（A）、情绪状态（B）。C（审批原因）是 ApprovalPrompt.reason ——
+
+/** 各类条数（对应 HygieneCounts）。 */
+export interface HygieneTally {
+  injection: number;
+  secondhandTranscript: number;
+  duplicateLedger: number;
+  /** 手动隔离的（手机独有）。 */
+  manual: number;
+}
+
+/** 扫描样例（对应 HygieneSample）。 */
+export interface HygieneSampleItem {
+  pointer: string;
+  /** injection / secondhand_transcript / duplicate_ledger。 */
+  kind: string;
+  /** 中文说明，原样显示。 */
+  reason: string;
+  /** 已脱敏，≤ 120 字。 */
+  preview: string;
+}
+
+/** 一页扫描（对应 HygieneScan）。 */
+export interface HygieneScanInfo {
+  scannedUnits: number;
+  findings: HygieneTally;
+  quarantined: HygieneTally;
+  samples: HygieneSampleItem[];
+  /** 没有表示扫完了。 */
+  nextCursor?: string;
+}
+
+/** 已隔离的一条（对应 HygieneEntry）。 */
+export interface HygieneEntryItem {
+  pointer: string;
+  /** 另有 manual。 */
+  kind: string;
+  reason: string;
+  quarantinedAt: string;
+}
+
+/** 当前情绪（对应 EmotionStateView），读的时候按时间衰减过。 */
+export interface EmotionInfo {
+  /** -1..1 */
+  valence: number;
+  /** 0..1 */
+  arousal: number;
+  intensity: number;
+  /** neutral / happy / tease / warm / think / curious / shock / shy / pout / sleepy */
+  dominant: string;
+  /** 中文，比如「温柔关切」。 */
+  dominantLabel: string;
+  preset: string;
+}
+
+/** 气质预设（对应 EmotionPresetInfo），文字由内核给。 */
+export interface EmotionPresetItem {
+  /** balanced / lively / gentle / tsundere / calm */
+  code: string;
+  label: string;
+  description: string;
+  current: boolean;
+}
+
+/** 扫描出来的三类合计（手动隔离不在扫描结果里）。 */
+export function hygieneScanned(c: HygieneTally): number {
+  return c.injection + c.secondhandTranscript + c.duplicateLedger;
+}
+
 // —— FFI 20（契约 §1.20）：聚焦态置顶（A）、盲区（B）、编译清单（D） ——
 
 export interface FocusGoalItem {
@@ -1610,6 +1679,8 @@ export interface ApprovalPrompt {
   level: string;
   argsPreview: string;
   expiresInSec: number;
+  /** 为什么要批准（FFI 21 §1.21 C）：内核按风险说一句中文；旧内核没有。 */
+  reason?: string;
 }
 
 export enum EndKind {
@@ -2369,6 +2440,25 @@ export interface EngineApi {
   remoteSyncInterval(): Promise<number>;
   /** 设定时同步间隔：0 或 10..3600，其余报 field = secs。 */
   setRemoteSyncInterval(secs: number): Promise<void>;
+
+  // —— FFI 21（§1.21）：可逆自净、情绪状态 ——
+
+  /** 只读扫描一页；引擎关着或出错给 null。 */
+  hygieneScan(limit: number): Promise<HygieneScanInfo | null>;
+  /** 把扫出来的记进隔离（零删除、可恢复），返回这次实际新隔离的条数。 */
+  hygienePurify(limit: number): Promise<number>;
+  /** 已隔离的条目，新的在前；出错给空的。 */
+  hygieneQuarantined(limit: number): Promise<HygieneEntryItem[]>;
+  /** 手动隔离（检索结果的「别再用这条」）；只收会话帧和账本的门牌，返回新隔离的条数。 */
+  hygieneQuarantine(pointers: string[]): Promise<number>;
+  /** 恢复：all = true 时忽略 pointers 全部恢复。返回恢复的条数。 */
+  hygieneRestore(pointers: string[], all: boolean): Promise<number>;
+  /** 当前情绪；出错给 null。 */
+  emotionState(): Promise<EmotionInfo | null>;
+  /** 五档气质预设；出错给空的。 */
+  emotionPresets(): Promise<EmotionPresetItem[]>;
+  /** 换气质预设，下一轮提示词就跟着变。 */
+  setEmotionPreset(code: string): Promise<void>;
   // —— 会话级模型（FFI 17） ——
 
   /**

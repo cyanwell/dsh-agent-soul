@@ -176,9 +176,24 @@ enum StageMood {
         lock.lock()
         defer { lock.unlock() }
         catchUp()
-        let m = director.currentModulation()
+        // 内核情绪当底色（FFI 21 §1.21 B）：静谧时不叠，和导演的静谧一致
+        let m = EmotionBase.apply(director.currentModulation(), zen ? nil : tint)
         finishEntry()
         return m
+    }
+
+    /// 更新情绪底色：回合结束后、打开灵境页时 emotionState() 拉的。
+    static func setEmotion(_ t: EmotionTint?) {
+        lock.lock()
+        defer { lock.unlock() }
+        tint = t
+    }
+
+    /// 当前的情绪底色（静谧时为 nil）。
+    static var emotionTint: EmotionTint? {
+        lock.lock()
+        defer { lock.unlock() }
+        return zen ? nil : tint
     }
 
     /// 推进到当前时刻（舞台每帧调）。
@@ -198,6 +213,7 @@ enum StageMood {
         lock.lock()
         defer { lock.unlock() }
         catchUp()
+        self.zen = zen
         act { $0.setZenMode(zen) }
         finishEntry()
     }
@@ -228,6 +244,8 @@ enum StageMood {
     private static let askReason = "收到待拍板的确认问题，请查看并决定"
 
     private static var director = AffectiveDirector()
+    private static var tint: EmotionTint? = nil
+    private static var zen = false
     private static var lastNanos: Int64 = noTime
     private static var seq = 0
 
@@ -408,6 +426,8 @@ enum StageMood {
         defer { lock.unlock() }
         clock = newClock ?? defaultClock
         director = AffectiveDirector()
+        tint = nil
+        zen = false
         lastNanos = noTime
         seq = 0
         lastAction = .idle

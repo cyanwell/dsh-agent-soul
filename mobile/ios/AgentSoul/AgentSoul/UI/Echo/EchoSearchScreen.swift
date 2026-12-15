@@ -470,6 +470,9 @@ struct EchoSearchPanel: View {
     @State private var showKinds = false
     /// 展开了归因抽屉的命中（按名次下标，U-20）。
     @State private var whyOpen: Set<Int> = []
+    /// 「别再用这条」要确认的那一条（FFI 21 手动隔离）。
+    @State private var quarantineTarget: EchoSearchHit? = nil
+    @State private var showQuarantine = false
 
     init(model: EchoSearchModel, ledgerName: String, onOpenSession: ((_ sessionId: String, _ seq: UInt64?) -> Void)? = nil) {
         _model = ObservedObject(wrappedValue: model)
@@ -525,6 +528,19 @@ struct EchoSearchPanel: View {
         .scrollDismissesKeyboard(.interactively)
         .background(p.surface0)
         .accessibilityIdentifier("echo_page")
+        .alert("别再用这条？", isPresented: $showQuarantine, presenting: quarantineTarget) { h in
+            Button("别再用") {
+                Task {
+                    let added = (try? await app.engine.hygieneQuarantine(pointers: [h.ptr])) ?? 0
+                    _ = added
+                    model.retry()
+                }
+            }
+            .accessibilityIdentifier("echo_quarantine_ok")
+            Button("算了", role: .cancel) {}
+        } message: { _ in
+            Text("以后检索、主动想起、模型查资料都跳过它。原话不删，到「记忆 → 整理」随时能恢复。")
+        }
         .sheet(item: $opened) { target in
             EchoOpenSheet(pointer: target.ptr, onOpenSession: jump)
                 .environmentObject(app)
@@ -914,6 +930,17 @@ struct EchoSearchPanel: View {
                 .font(.caption)
                 .buttonStyle(.borderless)
                 .accessibilityIdentifier("echo_why_\(i)")
+                // 别再用这条（FFI 21 §1.21 A 手动隔离）：只对会话帧和账本，书房文件不行；先确认
+                if h.surface != .docs {
+                    Button("别再用这条") {
+                        quarantineTarget = h
+                        showQuarantine = true
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                    .foregroundColor(p.textMuted)
+                    .accessibilityIdentifier("echo_quarantine_\(i)")
+                }
                 if whyOpen.contains(i) {
                     explainDrawer(i, e, score: h.score, color: MemEcho.surfaceColor(h.surface, p))
                 }

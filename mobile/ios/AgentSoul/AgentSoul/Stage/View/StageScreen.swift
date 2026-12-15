@@ -41,6 +41,9 @@ struct StageScreen: View {
                         if let t = tel {
                             telemetry(t)
                         }
+                        // 性格和情绪底色（FFI 21 §1.21 B）：UI/Ffi21/Ffi21Views.swift
+                        PersonalitySection(engine: app.engine)
+                            .id(bus.generation)
                     }
                     .padding(16)
                 }

@@ -1532,7 +1532,8 @@ export struct ChatView {
   showApproval(a: ApprovalPrompt): void {
     AlertDialog.show({
       title: `需要你批准（${a.level}）`,
-      message: `工具：${a.tool}\n${a.argsPreview}\n${a.expiresInSec} 秒内有效；批准一次只对这一次调用有效。`,
+      // 原因（FFI 21 §1.21 C）放在最前面：先说为什么要批准，再说是哪个工具
+      message: (a.reason !== undefined && a.reason.length > 0 ? `${a.reason}\n\n` : '') + `工具：${a.tool}\n${a.argsPreview}\n${a.expiresInSec} 秒内有效；批准一次只对这一次调用有效。`,
       autoCancel: false,
       primaryButton: {
         value: '批准',

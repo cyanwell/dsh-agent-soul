@@ -769,6 +769,12 @@ final class ChatModel: ObservableObject {
             refreshVitalsSoon()
         case let .finished(end):
             stageEnd = end
+            // 回合结束后拉一次内核情绪（FFI 21 §1.21 B），给灵境当底色；拿不到（假引擎）就不动
+            Task { [engine] in
+                if let e = await engine.emotionState() {
+                    StageMood.setEmotion(EmotionTint(valence: e.valence, arousal: e.arousal, dominant: e.dominant))
+                }
+            }
             if end == .stepLimit {
                 // 步数到顶不当错误说：给「继续执行」横幅（步数随总线的 turnEnded 补上）
                 noteStepLimit(sessionId: sid, turnId: turnId, steps: nil)
