@@ -778,6 +778,8 @@ private fun SessionDrawer(
     val meta by store.state.collectAsStateWithLifecycle()
     var q by rememberSaveable { mutableStateOf("") }
     var showArchived by rememberSaveable { mutableStateOf(false) }
+    /** 超过 10 条时是否全部展开（默认折叠，U-07）。 */
+    var showAll by rememberSaveable { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<SessionSummary?>(null) }
     val list = SessionPrefs.order(
         (if (showArchived) archived else sessions).filter { s ->
@@ -849,8 +851,11 @@ private fun SessionDrawer(
                 style = Soul.type.caption,
             )
         }
+        // 超过 10 条：其余收进「展开更多」（U-07，同电脑端左栏）；搜索时全部列出
+        val searching = q.isNotBlank()
+        val shown = SessionListRules.visibleCount(list.size, showAll, searching)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            list.forEachIndexed { i, s ->
+            list.take(shown).forEachIndexed { i, s ->
                 val pinned = s.sessionId in meta.pinned
                 if (hasPinned && (i == 0 || (!pinned && list[i - 1].sessionId in meta.pinned))) {
                     item(key = "hdr-$i") {
@@ -859,6 +864,13 @@ private fun SessionDrawer(
                 }
                 item(key = s.sessionId) {
                     SessionRow(s, meta, selected = s.sessionId == current, onSelect, onArchive, onRestore, onDelete, store, onRename = { renaming = s })
+                }
+            }
+            if (SessionListRules.hasFoldToggle(list.size, searching)) {
+                item(key = "fold") {
+                    TextButton(onClick = { showAll = !showAll }, modifier = Modifier.testTag("sessions_fold")) {
+                        Text(SessionListRules.foldLabel(list.size, showAll), style = Soul.type.caption.copy(color = p.accentPrimary))
+                    }
                 }
             }
             // 标题匹配下面：正文里提到的（活跃、归档都搜，归档的带徽章）
@@ -956,6 +968,12 @@ private fun SessionRow(
                     )
                 }
             }
+            // 低饱和相对时间（U-07）：刚刚 / 5m / 7h / 2d
+            Text(
+                SessionListRules.relativeTime(s.updatedAt.toLong(), System.currentTimeMillis()),
+                style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace, color = p.textMuted),
+                modifier = Modifier.padding(end = 8.dp).testTag("session_when_${s.sessionId}"),
+            )
             if (starred) Dot(p.accentHighlight, size = 7.dp, modifier = Modifier.padding(end = 8.dp).testTag("session_star_${s.sessionId}"))
             if (s.activeTurn != null) {
                 val a by motionPulse(3f)
