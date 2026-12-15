@@ -65,6 +65,7 @@ fn provider(id: &str, base: &str, model: &str) -> ProviderInput {
         api_key: None,
         temperature: None,
         auth_style: None,
+        context_window: None,
     }
 }
 

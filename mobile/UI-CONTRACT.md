@@ -1307,16 +1307,22 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 
 #### F. 上下文窗设置（H-13，形状照 dshgo §2，内核由 dshgo 在 soul-llm 做）
 
-- `ProbedModel` 加 `contextWindow: ULong? = null`：探测时顺带取上游的窗口。
+- `ProbeResult` 加 `contextWindows: List<ProbedWindow> = []`，`ProbedWindow { model: String, contextWindow: ULong }`：探测时顺带取上游的窗口（草案写的 `ProbedModel` 在 FFI 里没有，探测结果的模型列表是 `List<String>`，所以另列一张表）。
+  - 探测成功就由引擎记下，界面不用另存：带了 `provider` 且地址和它存的一致，直接记到它名下；没带（新建供应商时），先放在内存里，随后 `saveProvider` 保存同一地址时记到新供应商名下。整体只读时不记。
+  - 删供应商时连同它的上游窗口一起删。
 - **`WindowSource` 加 `Upstream`**。⚠ 这是加枚举值：三端对 `WindowSource` 的穷举 `when` / `switch` 要补一支。
   - 优先级：用户覆盖 > 只写模型名的覆盖 > 供应商级 > 上游 > 预设 > 默认。
-  - dshgo 草案里写的是「用户 > 上游 > 预设」，加上另外两项以后排成上面这样，请 dshgo 确认。
+  - dshgo 草案里写的是「用户 > 上游 > 预设」，加上另外两项以后排成上面这样，dshgo 已按这个顺序实现（`soul-llm/src/model_profile.rs` 模块说明）。不合法的窗口逐级落下。
 - `ProviderInput` 加 `contextWindow: ULong? = null`；`ProviderView` 加 `contextWindow: ULong? = null`。
+  - 范围同模型覆写的窗口，越界报 `Invalid(field = contextWindow)`；改供应商时不填就是清掉（同 `temperature`）。
+  - `saveProvider` 只管自定义供应商，所以供应商级窗口只有自定义供应商能设；预设供应商用模型覆写。
+  - 窗口来源记 `User`。
 - 只写模型名的覆盖：
-  - `globalModelOverrides(): List<GlobalModelOverride>`；
-  - `setGlobalModelOverride(model: String, override: ModelOverride?)`，传 null 删除；
-  - `GlobalModelOverride { model: String, override: ModelOverride }`；
-  - 校验沿用 `validate_override`。
+  - `globalModelOverrides(): List<ModelOverride>`：按模型名排序，每项的 `provider` 是空串；
+  - `setGlobalModelOverride(model: String, value: ModelOverride? = null)`：传 null 或全部字段为空就删除；`value` 里的 `provider`、`model` 不看，以参数 `model` 为准；
+  - 实现时没有另立 `GlobalModelOverride` 记录：参数名 `override` 在 Rust 里是保留字，直接复用 `ModelOverride` 更省；
+  - 校验沿用 `validate_override`；窗口来源记 `User`。
+- 除窗口外的字段（思考挡位、输出上限等），「供应商 + 模型」和「只写模型名」两层覆写逐字段合并，请求和界面用同一个结果。
 - 电脑端的全局 `llm.contextWindow` 不做：和 `context.maxTokens` 重复。
 
 #### 版本与数量
@@ -1326,7 +1332,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - A 节 5 个；
   - D 节 1 个（`remoteSetMode`）；
   - E 节 6 个（`permissionModes`、`sessionPermission`、`setSessionPermissionMode`、`clearSessionGrants`、`defaultPermissionMode`、`setDefaultPermissionMode`）；
-  - F 节 2 个。
+  - F 节 2 个（`globalModelOverrides`、`setGlobalModelOverride`）。
   - 合计 14 个。
 - TurnHandle 新增 1 个（`approveForSession`）。
 - 破坏性变化只有一处：`WindowSource.Upstream`（F 节）。其余都是只加字段（带默认值）和只加方法。

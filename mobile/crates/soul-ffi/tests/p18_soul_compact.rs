@@ -59,6 +59,7 @@ fn soul_compact_registers_in_turn_and_compacts_after_it() {
             api_key: None,
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();

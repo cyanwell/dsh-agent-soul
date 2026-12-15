@@ -463,6 +463,9 @@ pub struct ProviderView {
     /// 配的鉴权写法（FFI 17）：`auto`（按协议默认）/ `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`。
     #[uniffi(default = "auto")]
     pub auth_style: String,
+    /// 供应商级默认窗口（FFI 19 §1.19 F）：这个供应商下没有更具体覆写的模型都用它；None 表示没设。
+    #[uniffi(default = None)]
+    pub context_window: Option<u64>,
 }
 
 /// 保存自定义供应商（预设不能用它改；给预设存 key 用 `set_api_key`）。
@@ -482,6 +485,9 @@ pub struct ProviderInput {
     /// 鉴权写法（FFI 17）：`auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`；不填按协议默认。
     #[uniffi(default = None)]
     pub auth_style: Option<String>,
+    /// 供应商级默认窗口（FFI 19 §1.19 F），范围同模型覆写的窗口；不填表示不设（改的时候不填就清掉）。
+    #[uniffi(default = None)]
+    pub context_window: Option<u64>,
 }
 
 /// 选定默认供应商和模型（P2 新增，§5.3 里没有的接口）。
@@ -511,6 +517,16 @@ pub struct ProbeResult {
     pub error: Option<String>,
     pub detail: Option<String>,
     pub hint: Option<String>,
+    /// 上游模型列表顺带给了窗口的模型（FFI 19 §1.19 F，来源 Upstream）。探测成功会记下来，之后算窗口时用。
+    #[uniffi(default = [])]
+    pub context_windows: Vec<ProbedWindow>,
+}
+
+/// 探测到的一个模型的上游窗口。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProbedWindow {
+    pub model: String,
+    pub context_window: u64,
 }
 
 /// 「测试连接」成功的结果。失败一律是 `SoulError`（网络失败带 `SendPhase`）。
