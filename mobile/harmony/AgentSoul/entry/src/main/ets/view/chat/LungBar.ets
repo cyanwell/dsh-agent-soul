@@ -3,7 +3,7 @@
 // 点条子展开明细（估算 / 窗口、来源、帧数、水位线、每步预算）。
 // 「换气」：点一下是纯规则版（不联网、毫秒级）；长按是「用模型提炼检查点」（要联网，最长约 25 秒）。到了预警水位（canCompact）按钮高亮。
 // 刷新时机由对话页按契约管（回合结束后、Usage 更新时、切会话、选模型后），这里只画。
-import { ContextSlotsInfo, ContextVitalsInfo, EMPTY_SLOTS, slotsPrefix, slotsTotal } from '../../engine/EngineApi';
+import { ContextSlotsInfo, ContextVitalsInfo, EMPTY_SLOTS, WatchdogInfo, slotsPrefix, slotsTotal } from '../../engine/EngineApi';
 import {
   EMPTY_VITALS,
   clampRatio,
@@ -28,6 +28,8 @@ export struct LungBar {
   @Prop stats: ContextSlotsInfo = EMPTY_SLOTS;
   @State open: boolean = false;
   onCompact: (useModel: boolean) => void = (useModel: boolean) => {};
+  /** 展开后的「换气时间轴」入口（U-24）。 */
+  onTimeline: () => void = () => {};
 
   get p(): Palette {
     return paletteFor(this.isDark, this.themeId);
@@ -181,6 +183,25 @@ export struct LungBar {
               .fontColor(this.stats.breakReason !== undefined ? this.p.warn : this.p.textMuted)
               .id('six_slots_break')
           }
+          // FFI 19 体征（U-23，§1.19 C）：前缀缓存锁死区、步级遮蔽、行为监督；没有数据的一项不显示
+          if (this.stats.prefixCacheBoundary !== undefined) {
+            Text(`前缀缓存锁到第 ${this.stats.prefixCacheBoundary} 条消息（开头的系统提示和检查点块）`)
+              .fontSize(11)
+              .fontColor(this.p.textMuted)
+              .id('lung_cache_boundary')
+          }
+          if ((this.stats.stepMaskedResults ?? 0) > 0) {
+            Text(`步级遮蔽：上一次请求遮了 ${this.stats.stepMaskedResults} 条旧工具结果，省下约 ${tok(this.stats.stepMaskSavedTokens)}`)
+              .fontSize(11)
+              .fontColor(this.p.textMuted)
+              .id('lung_step_mask')
+          }
+          if (this.stats.watchdog !== undefined) {
+            Text(watchdogLine(this.stats.watchdog as WatchdogInfo))
+              .fontSize(11)
+              .fontColor((this.stats.watchdog as WatchdogInfo).lastSignal !== undefined ? this.p.warn : this.p.textMuted)
+              .id('lung_watchdog')
+          }
           Text('点「换气」按规则整理（不联网）；长按「换气」用模型提炼检查点（要联网，最长约 25 秒）。')
             .fontSize(11)
             .fontColor(this.p.textMuted)
@@ -211,6 +232,15 @@ export struct LungBar {
               })
               .id('lung_compact_model')
           }
+          // 换气时间轴 · 检查点时间旅行（U-24）
+          Text('换气时间轴 · 书签和回溯')
+            .fontSize(12)
+            .fontColor(this.p.accentPrimary)
+            .padding({ top: 2, bottom: 2 })
+            .onClick(() => {
+              this.onTimeline();
+            })
+            .id('lung_timeline')
           if (this.busy) {
             Text('有回合在跑，等它结束再换气。')
               .fontSize(11)
@@ -267,4 +297,25 @@ function breakLabel(code: string): string {
     default:
       return code;
   }
+}
+
+/** 行为监督一行（H-01，§1.19 C），同安卓 watchdogLine。 */
+function watchdogLine(w: WatchdogInfo): string {
+  if (!w.enabled) {
+    return '行为监督：关着';
+  }
+  let signal: string | undefined = w.lastSignal;
+  if (signal === 'error_loop') {
+    signal = '反复出错';
+  } else if (signal === 'no_progress') {
+    signal = '没有进展';
+  }
+  let s = `行为监督：已提醒 ${w.nudgeCount}/${w.maxNudges} 次 · 无进展 ${w.noProgressSteps} 步`;
+  if (signal !== undefined) {
+    s += ` · 最近信号：${signal}`;
+  }
+  if (w.lastSummary !== undefined && w.lastSummary.length > 0) {
+    s += `（${w.lastSummary}）`;
+  }
+  return s;
 }

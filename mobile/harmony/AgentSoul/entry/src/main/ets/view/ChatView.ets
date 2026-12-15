@@ -50,7 +50,9 @@ import {
   checkMaxSteps,
   describeError,
   endOf,
-  phaseOf
+  phaseOf,
+  RewindNoteInfo,
+  RewindOutcomeInfo
 } from '../engine/EngineApi';
 import { onTurnEnded, onTurnStarted } from '../engine/EngineBus';
 import { getEngine } from '../engine/EngineHolder';
@@ -103,6 +105,8 @@ import {
 import { Collapsible, ErrorLine, ToolGroup } from './Widgets';
 import { FrameThumb, ImageViewer, PicThumb } from './chat/ChatImages';
 import { LungBar } from './chat/LungBar';
+import { CheckpointTimeline } from './chat/CheckpointTimeline';
+import { rewindDividerText, timelineError } from '../common/chat/TimelineText';
 import { MarkdownView } from './chat/MarkdownView';
 import { RecallCard } from './chat/RecallCard';
 import { SessionModelPanel } from './chat/SessionModelPanel';
@@ -271,6 +275,14 @@ export struct ChatView {
   @State sessionQuery: string = '';
   /** 会话超过 10 条时是否全部展开（默认折叠，U-07）。 */
   @State sessionsShowAll: boolean = false;
+  // —— 检查点时间旅行（U-24） ——
+  @State timelineOn: boolean = false;
+  /** 刚做完的一次回溯：底部给「撤销」；发了新消息、换了会话、撤销过就收起。 */
+  @State rewoundOn: boolean = false;
+  @State rewoundTitle: string = '';
+  @State rewoundHidden: number = 0;
+  private rewoundSid: string = '';
+  private rewoundSafety: string = '';
 
   private engine: EngineApi = getEngine();
   private scroller: Scroller = new Scroller();
@@ -518,6 +530,7 @@ export struct ChatView {
       this.vitalsOn = false;
       // 到顶横幅、会话模型都跟着会话走：换了会话先收起（会话模型随后由 refreshHarness 重读）
       this.limitOn = false;
+      this.rewoundOn = false;
       this.setSessionModelState(null);
     }
     await this.loadFrames(false);
@@ -825,6 +838,8 @@ export struct ChatView {
       if (this.limitSid === sessionId) {
         this.limitOn = false;
       }
+      // 发了新消息：回溯的「撤销」条收起（撤销仍可以在时间轴里对保护点再回溯）
+      this.rewoundOn = false;
       this.adopt(token, c);
     } catch (e) {
       const err = e as Error;
@@ -1656,7 +1671,104 @@ export struct ChatView {
       Collapsible({ title: `检查点 · 上下文换气整理（${f.text.length} 字）`, body: f.text })
     } else if (f.kind === 'event') {
       this.notice(eventLabel(f.subKind), f.text, this.p.info)
+    } else if (f.kind === 'rewind' && f.rewind !== undefined) {
+      this.rewindDivider(rewindDividerText((f.rewind as RewindNoteInfo).label, (f.rewind as RewindNoteInfo).hiddenFrames))
     }
+  }
+
+  /** 对话里的回溯分隔线（U-24，kind = rewind 的控制帧）。 */
+  @Builder
+  rewindDivider(text: string) {
+    Row({ space: 8 }) {
+      Divider().layoutWeight(1).color(this.p.warn).opacity(0.5)
+      Text(text)
+        .fontSize(11)
+        .fontColor(this.p.warn)
+      Divider().layoutWeight(1).color(this.p.warn).opacity(0.5)
+    }
+    .width('100%')
+    .padding({ top: 6, bottom: 6 })
+    .id('rewind_divider')
+  }
+
+  /** 回溯成功（时间轴弹层交回来）：关弹层、记下撤销要用的保护点、重读帧和水位。 */
+  async didRewind(title: string, r: RewindOutcomeInfo, hidden: number): Promise<void> {
+    const sid = this.currentId;
+    this.timelineOn = false;
+    this.rewoundSid = sid;
+    this.rewoundSafety = r.safetyCheckpointId;
+    this.rewoundTitle = title;
+    this.rewoundHidden = hidden;
+    this.rewoundOn = true;
+    promptAction.showToast({ message: `已回溯到「${title}」，跳过 ${hidden} 帧`, duration: 3000 });
+    if (sid === this.currentId) {
+      await this.loadFrames(true);
+      await this.refreshHarness();
+    }
+  }
+
+  /** 撤销刚才那次回溯：对它自动打的保护点再回溯一次（用户已经点了「撤销」，不再二次确认）。 */
+  async undoRewind(): Promise<void> {
+    const sid = this.rewoundSid;
+    if (!this.rewoundOn || sid.length === 0) {
+      return;
+    }
+    try {
+      const t = await this.engine.rewindPreview(sid, this.rewoundSafety);
+      await this.engine.rewindToCheckpoint(sid, t.checkpointId, t.confirmToken);
+      this.rewoundOn = false;
+      promptAction.showToast({ message: '已撤销回溯，回到回溯前的对话', duration: 3000 });
+      if (sid === this.currentId) {
+        await this.loadFrames(true);
+        await this.refreshHarness();
+      }
+    } catch (e) {
+      promptAction.showToast({ message: `没能撤销：${timelineError(e as Error)}`, duration: 3000 });
+    }
+  }
+
+  /** 换气时间轴弹层（U-24）。 */
+  @Builder
+  timelineSheet() {
+    CheckpointTimeline({
+      sessionId: this.currentId,
+      busy: this.liveOn || this.compacting,
+      onRewound: (title: string, r: RewindOutcomeInfo, hidden: number) => {
+        this.didRewind(title, r, hidden);
+      },
+      onClose: () => {
+        this.timelineOn = false;
+      }
+    })
+  }
+
+  /** 对话页底部：刚回溯过，给「撤销」。 */
+  @Builder
+  rewoundStrip() {
+    Row({ space: 8 }) {
+      Text(`已回溯到「${this.rewoundTitle}」，跳过 ${this.rewoundHidden} 帧（原话还在）`)
+        .fontSize(12)
+        .fontColor(this.p.textPrimary)
+        .maxLines(2)
+        .layoutWeight(1)
+      Button('撤销')
+        .plainButton(this.p)
+        .onClick(() => {
+          this.undoRewind();
+        })
+        .id('rewind_undo')
+      Text('知道了')
+        .fontSize(12)
+        .fontColor(this.p.textSecondary)
+        .onClick(() => {
+          this.rewoundOn = false;
+        })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+    .backgroundColor(this.p.surface2)
+    .border({ width: { left: 3 }, color: this.p.warn })
+    .id('rewound_strip')
   }
 
   @Builder
@@ -2112,6 +2224,10 @@ export struct ChatView {
             busy: this.liveOn,
             onCompact: (useModel: boolean) => {
               this.compact(useModel);
+            },
+            // 换气时间轴 · 检查点时间旅行（U-24）
+            onTimeline: () => {
+              this.timelineOn = true;
             }
           })
         }
@@ -2182,7 +2298,9 @@ export struct ChatView {
             ListItem() {
               this.itemView(it)
             }
-          }, (it: ChatItem) => it.key)
+            // 被回溯跳过的帧（U-24）：照常显示、画灰，原话不删
+            .opacity(it.away === true ? 0.45 : 1)
+          }, (it: ChatItem) => `${it.key}|${it.away === true}`)
           if (this.liveOn) {
             ListItem() {
               this.liveView()
@@ -2222,6 +2340,10 @@ export struct ChatView {
             .width('100%')
             .padding({ left: 12, right: 12 })
             .id('chat_phase')
+        }
+        // 刚回溯过（U-24）：给「撤销」
+        if (this.rewoundOn && this.rewoundSid === this.currentId) {
+          this.rewoundStrip()
         }
         ErrorLine({
           text: this.error,
@@ -2298,6 +2420,10 @@ export struct ChatView {
 
       if (this.showSessions) {
         this.sessionsPanel()
+      }
+      // 换气时间轴 · 检查点时间旅行（U-24）：盖在对话页上面，「关闭」收起
+      if (this.timelineOn && this.currentId.length > 0) {
+        this.timelineSheet()
       }
       if (this.askOn) {
         this.askPanel()

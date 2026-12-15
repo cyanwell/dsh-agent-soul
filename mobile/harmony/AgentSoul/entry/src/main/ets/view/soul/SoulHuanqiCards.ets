@@ -1,6 +1,6 @@
 // 设置 → 灵魂机制 →「换气与上下文压缩」卡和「主动想起」卡（照安卓 settings/HuanqiCard.kt 和 Settings.kt 的「主动想起」卡；
 // 契约 §1.12、§1.17 B）。两张卡共用一份换气设置（HuanqiSettings，整份读、整份存，下一个回合生效）：
-// - 换气卡：常用开关直接给，水位线和比例在「高级微调」里；保存时只把卡上那 10 项换成编辑值，其余字段（FFI 17 的主动想起、步数上限、
+// - 换气卡：常用开关直接给，水位线和比例在「高级微调」里；保存时只把卡上那 11 项换成编辑值，其余字段（FFI 17 的主动想起、步数上限、
 //   停滞检测等）用最近一次存下的；「恢复推荐默认」也只恢复卡上那几项。越界时引擎点名字段，错误落到那一项。
 // - 主动想起卡：开关 recall_switch 点了就把当前设置的 recallEnabled 改掉、整包保存；提示「主动想起已打开，下一轮生效」/「主动想起已关闭」。
 //   换气卡上没保存的改动不受影响。
@@ -17,7 +17,7 @@ import {
 import { getEngine } from '../../engine/EngineHolder';
 import { Palette, paletteFor } from '../../common/Theme';
 
-/** 把卡上那 10 项从 from 拷到 base 的副本上；其余字段取 base 的。 */
+/** 把卡上那 11 项从 from 拷到 base 的副本上；其余字段取 base 的。 */
 function withCardFields(base: HuanqiConfig, from: HuanqiConfig): HuanqiConfig {
   const c = copyHuanqiConfig(base);
   c.autoCompact = from.autoCompact;
@@ -30,10 +30,11 @@ function withCardFields(base: HuanqiConfig, from: HuanqiConfig): HuanqiConfig {
   c.contextMaxTokens = from.contextMaxTokens;
   c.turnFold = from.turnFold;
   c.processGuard = from.processGuard;
+  c.watchdogEnabled = from.watchdogEnabled;
   return c;
 }
 
-/** 卡上那 10 项一样不一样。 */
+/** 卡上那 11 项一样不一样。 */
 function sameCard(a: HuanqiConfig, b: HuanqiConfig): boolean {
   return a.autoCompact === b.autoCompact &&
     a.watermarkWarn === b.watermarkWarn &&
@@ -44,7 +45,8 @@ function sameCard(a: HuanqiConfig, b: HuanqiConfig): boolean {
     a.keepTailFrames === b.keepTailFrames &&
     a.contextMaxTokens === b.contextMaxTokens &&
     a.turnFold === b.turnFold &&
-    a.processGuard === b.processGuard;
+    a.processGuard === b.processGuard &&
+    a.watchdogEnabled === b.watchdogEnabled;
 }
 
 /** 非负整数；写错返回 -1。 */
@@ -70,7 +72,7 @@ export struct SoulHuanqiCards {
   @State loaded: boolean = false;
   /** 最近一次存下的（引擎规整过的）。 */
   @State saved: HuanqiConfig = defaultHuanqiConfig();
-  /** 换气卡上编辑中的值（只有卡上那 10 项有意义）。 */
+  /** 换气卡上编辑中的值（只有卡上那 11 项有意义）。 */
   @State draft: HuanqiConfig = defaultHuanqiConfig();
   /** 两个整数输入框的原文（写错时先留着，保存时再报）。 */
   @State maxTokensText: string = '';
@@ -223,6 +225,9 @@ export struct SoulHuanqiCards {
     if (key === 'turnFold') {
       return this.draft.turnFold;
     }
+    if (key === 'watchdogEnabled') {
+      return this.draft.watchdogEnabled;
+    }
     return this.draft.processGuard;
   }
 
@@ -232,6 +237,8 @@ export struct SoulHuanqiCards {
       c.autoCompact = v;
     } else if (key === 'turnFold') {
       c.turnFold = v;
+    } else if (key === 'watchdogEnabled') {
+      c.watchdogEnabled = v;
     } else {
       c.processGuard = v;
     }
@@ -371,6 +378,8 @@ export struct SoulHuanqiCards {
       this.toggleRow('回合中自动换气', '水位到了自动压缩，上下文超长时自愈', 'autoCompact', 'huanqi_auto')
       this.toggleRow('过往回合工具结果折叠', '旧回合的工具结果只给模型摘要和门牌，要原文时它会自己回读；对话记录不变', 'turnFold', 'huanqi_fold')
       this.toggleRow('过程熔断', '思考里出现大段复读时当场掐断这一步', 'processGuard', 'huanqi_guard')
+      // 行为监督（H-01，FFI 19 §1.19 C）：阈值用内核默认，不开放
+      this.toggleRow('行为监督', '反复出错或一直没有进展时，提醒模型换个做法；提醒次数有上限', 'watchdogEnabled', 'huanqi_watchdog')
       this.numRow('上下文上限（token；0 = 只按模型窗口算，否则 2000～1000000）', 'contextMaxTokens', 'huanqi_max')
       Button(this.advanced ? '收起高级微调' : '高级微调')
         .fontSize(13)
