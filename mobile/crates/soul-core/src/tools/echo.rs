@@ -179,8 +179,11 @@ impl Tool for SoulEchoSearch {
             let total = filtered.len();
             // CRAG 弃权门控（K-13）：证据不够时宁缺毋滥，不把噪音推给模型（同电脑端 echo-hybrid-search 弃权时 results 为空）
             let gate = ngram::gate(query, &filtered, None);
+            // 元认知盲区（K-14）：弃权就登记，同一主题再弃权给一句「别编」；高置信命中解盲
+            let advisory = crate::echo::blindspot::observe(paths, !ctx.env.whole_read_only, query, &gate, filtered.first().map(|h| h.ptr.as_str()));
             if total > 0 && gate.verdict == crate::echo::crag::Verdict::Abstain {
                 return with(json!({
+                    "blindspot": advisory,
                     "indexReady": true,
                     "total": 0,
                     "suppressed": total,
@@ -231,7 +234,10 @@ impl Tool for SoulEchoSearch {
                 .collect();
             let exhausted = total <= limit;
             let note = if total == 0 {
-                "没有命中（索引由心跳增量更新，最新几句可能还没进索引）。".to_string()
+                match &advisory {
+                    Some(a) => format!("没有命中（索引由心跳增量更新，最新几句可能还没进索引）。{a}"),
+                    None => "没有命中（索引由心跳增量更新，最新几句可能还没进索引）。".to_string(),
+                }
             } else if exhausted {
                 "全部命中都在这里了（就这份索引而言）。会话帧原文用 tool_log_read 读门牌。".to_string()
             } else {
