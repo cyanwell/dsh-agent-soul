@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>实时语音 · 插件面板</title>
+<style>
+  :root{--bg:#14161c;--panel:#1c1f27;--line:#2c313d;--text:#dfe3ea;--muted:#8b93a3;
+        --accent:#9b8cff;--ok:#4ec9a0;--warn:#e0b355;--err:#e2686a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--text);
+       font:14px/1.65 -apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif}
+  h1{font-size:17px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:12.5px;margin-bottom:18px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+        padding:14px 16px;margin-bottom:14px}
+  .card h2{font-size:12px;margin:0 0 10px;color:var(--muted);letter-spacing:.5px}
+  .row{display:flex;align-items:center;gap:10px;padding:5px 0;flex-wrap:wrap}
+  .k{color:var(--muted);min-width:96px;font-size:13px}
+  .v{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:6px}
+  .dot.ok{background:var(--ok)} .dot.warn{background:var(--warn)} .dot.err{background:var(--err)}
+  button{background:#262b36;color:var(--text);border:1px solid var(--line);
+         border-radius:7px;padding:7px 14px;cursor:pointer;font-size:13px}
+  button:hover{border-color:var(--accent);color:#fff}
+  button.rec{background:#3a1f22;border-color:#6d3237}
+  button.rec.on{background:#7a2c31;border-color:var(--err)}
+  textarea{width:100%;min-height:72px;background:#101218;color:var(--text);
+           border:1px solid var(--line);border-radius:8px;padding:10px;font-size:13px;
+           resize:vertical;font-family:inherit}
+  .meter{display:flex;gap:3px;align-items:flex-end;height:22px}
+  .meter i{width:6px;background:#333a47;border-radius:2px;transition:height .07s}
+  .meter i.on{background:var(--accent)}
+  .log{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted);
+       max-height:180px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;
+       background:#101218;border-radius:8px;padding:10px}
+  .hint{color:var(--muted);font-size:12px;margin-top:8px}
+  .seg{display:inline-block;background:#262b36;border-radius:6px;padding:3px 9px;
+       margin:3px 4px 3px 0;font-size:12.5px}
+</style>
+</head>
+<body>
+  <h1>实时语音</h1>
+  <div class="sub">说话 → ASR 转写 → 逐句合成播报。本面板只调试音频链路，不替你发回合。</div>
+
+  <div class="card">
+    <h2>就绪状态</h2>
+    <div class="row"><span class="k">ASR</span><span class="v" id="s-asr">…</span></div>
+    <div class="row"><span class="k">TTS</span><span class="v" id="s-tts">…</span></div>
+    <div class="row"><span class="k">VAD</span><span class="v" id="s-vad">…</span></div>
+    <div class="row"><button id="btn-refresh">刷新状态</button></div>
+  </div>
+
+  <div class="card">
+    <h2>录音识别</h2>
+    <div class="row">
+      <button id="btn-rec" class="rec">● 开始录音</button>
+      <span class="meter" id="meter"></span>
+      <span class="v" id="rec-info"></span>
+    </div>
+    <div class="hint">说完停顿约 1 秒自动断句；也可点「停止」立即截句。</div>
+    <textarea id="asr-out" placeholder="识别结果会出现在这里"></textarea>
+  </div>
+
+  <div class="card">
+    <h2>合成试听</h2>
+    <textarea id="tts-in" placeholder="输入要朗读的文本"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button id="btn-seg">切句</button>
+      <button id="btn-say">逐句朗读</button>
+      <button id="btn-stop">停止</button>
+    </div>
+    <div id="seg-box" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <h2>日志</h2>
+    <div class="log" id="log"></div>
+  </div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

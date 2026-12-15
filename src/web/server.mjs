@@ -28,6 +28,7 @@ import { qqView } from '../adapters/qq/tools.mjs';
 import { createRuntimeStatusCollector, buildControlView } from './runtime-status.mjs';
 // ★ 2026-11-11：概览页的迷你趋势（进程内环形缓冲）。只采样、不落盘 —— 重启清零是真话。
 import { recordOverview, getSeries } from './series.mjs';
+import { handleVmHttp } from '../vm/http.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -3338,6 +3339,13 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       }
 
       // —— 会话列表（?archived=1 时列已归档会话；常规列表补齐桌宠陪伴会话与后台委派满血会话的角色与可读标题，并在新建/追加后零延迟失效缓存） ——
+      if (await handleVmHttp(req, res, {
+        pathname: p,
+        dataDir: (config && config.dataDir) || (store && store.dataDir) || '',
+        readBody,
+        json,
+      })) return;
+
       if (p === '/api/sessions' && req.method === 'GET') {
         if (url.searchParams.get('archived') === '1') {
           const archived = typeof store.listArchived === 'function' ? store.listArchived() : [];

@@ -1,0 +1,17 @@
+{
+  "id": "live-voice",
+  "name": "实时语音（按住说话 · 流式分句播报）",
+  "version": "1.0.0",
+  "description": "AgentSoul v4 实时语音插件：浏览器端 VAD 断句录音 → 服务端 ASR 转写 → 宿主回合 → 分句 TTS 播报。零个人硬编码，引擎与凭据全部走配置。",
+  "category": "voice",
+  "main": "index.mjs",
+  "capabilities": ["routes", "mcp", "services"],
+  "meta": {
+    "license": "MIT",
+    "ui": {
+      "nativePanel": "live-voice",
+      "webUrl": "/api/p/live-voice/ui",
+      "navLabel": "实时语音"
+    }
+  }
+}
