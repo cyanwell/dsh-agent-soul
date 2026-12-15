@@ -87,6 +87,10 @@ data class EchoForm(
     val range: EchoRange = EchoRange.ANY,
     /** 只查当前会话（宿主页面给了当前会话才有这一项）。 */
     val onlySession: Boolean = false,
+    /** 也查注入面（续接、继续执行、自主唤醒、系统注入块），FFI 20 §1.20 C；默认不查。 */
+    val includeInjected: Boolean = false,
+    /** 也查二手转录（跨会话群聊、私聊的合帧转录）；默认不查。 */
+    val includeTranscripts: Boolean = false,
 )
 
 /** 发出去的一次检索：关键词、条件、限定的会话、条数。重试、换条件重查都从它来。 */
@@ -122,6 +126,9 @@ private fun EchoRequest.toQuery(): EchoQuery = EchoQuery(
     fresh = true,
     // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
     explain = true,
+    // 内容面（FFI 20 §1.20 C）：高级里的两个勾选项
+    includeInjected = form.includeInjected,
+    includeTranscripts = form.includeTranscripts,
 )
 
 /**
@@ -316,6 +323,24 @@ fun EchoSearchPanel(
                     }
                 }
                 if (form.range != EchoRange.ANY) Text("书房里的文件没有时间，不受时间范围影响。", style = Soul.type.micro)
+
+                // 内容面（FFI 20 §1.20 C）：默认屏蔽注入块和二手转录，免得检索被系统文字、别处转来的聊天淹没
+                Text("也查这些", style = Soul.type.caption)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
+                    SoulChip(
+                        "系统注入",
+                        selected = form.includeInjected,
+                        onClick = { change { it.copy(includeInjected = !it.includeInjected) } },
+                        modifier = Modifier.testTag("echo_include_injected"),
+                    )
+                    SoulChip(
+                        "二手转录",
+                        selected = form.includeTranscripts,
+                        onClick = { change { it.copy(includeTranscripts = !it.includeTranscripts) } },
+                        modifier = Modifier.testTag("echo_include_transcripts"),
+                    )
+                }
+                Text("系统注入：续接、继续执行、自主唤醒这类不是谁说的话；二手转录：从别的群聊、私聊合帧转进来的记录。默认都不查。", style = Soul.type.micro)
             }
         }
 
@@ -497,9 +522,11 @@ private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpe
             maxLines = 6,
             overflow = TextOverflow.Ellipsis,
         )
-        if (h.archived || h.origin != null) {
+        if (h.archived || h.origin != null || contentClassLabel(h.contentClass) != null) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s), verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
                 if (h.archived) SemanticBadge("已归档", p.warn)
+                // 内容面（FFI 20）：开了「也查这些」才会出现
+                contentClassLabel(h.contentClass)?.let { SemanticBadge(it, p.info, modifier = Modifier.testTag("echo_class_$i")) }
                 // 记忆同步进来的条目：引擎已经写成「来自 <电脑名>」
                 h.origin?.let { SemanticBadge(it, p.info) }
             }

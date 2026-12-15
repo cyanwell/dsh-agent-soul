@@ -29,6 +29,14 @@ class EchoExplainTextTest {
     }
 
     @Test
+    fun contentClass() {
+        assertNull(contentClassLabel("dialogue"))
+        assertEquals("系统注入", contentClassLabel("injection"))
+        assertEquals("转录", contentClassLabel("secondhand_transcript"))
+        assertEquals("future", contentClassLabel("future"))
+    }
+
+    @Test
     fun temporalWindow() {
         assertNull(EchoExplainText.temporalWindow(null, null, listOf("上周")))
         // 2026-12-01 00:00 UTC、2026-12-08 00:00 UTC

@@ -184,7 +184,7 @@ fun RemoteConnectScreen(onConnected: () -> Unit = {}, onOpenPairing: () -> Unit 
                 Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable { advanced = !advanced }.testTag("remote_advanced"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("高级：证书指纹、鉴权", style = Soul.type.body.copy(fontWeight = FontWeight.Medium), modifier = Modifier.weight(1f))
+                Text("高级：证书指纹、鉴权、定时同步", style = Soul.type.body.copy(fontWeight = FontWeight.Medium), modifier = Modifier.weight(1f))
                 Icon(if (advanced) SoulIcons.ChevronDown else SoulIcons.ChevronRight, contentDescription = if (advanced) "收起高级设置" else "展开高级设置", tint = p.textMuted)
             }
             if (advanced) {
@@ -206,6 +206,8 @@ fun RemoteConnectScreen(onConnected: () -> Unit = {}, onOpenPairing: () -> Unit 
                     },
                     onClearToken = { store.setToken(null) { Toasts.show("专用凭证已清掉") } },
                 )
+                // 定时同步间隔（FFI 20 §1.20 E）
+                RemoteSyncIntervalRow()
             }
             Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalAlignment = Alignment.CenterVertically) {
                 Button(

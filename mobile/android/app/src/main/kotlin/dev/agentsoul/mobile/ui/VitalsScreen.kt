@@ -38,10 +38,21 @@ class VitalsVm(app: Application) : EngineVm(app) {
     private val _v = MutableStateFlow<VitalsView?>(null)
     val vitals: StateFlow<VitalsView?> = _v.asStateFlow()
 
+    /** 最近会话的编译清单（FFI 20 §1.20 D），最新的在前；读不到给空。 */
+    private val _manifests = MutableStateFlow<List<dev.agentsoul.mobile.core.CompileManifestView>>(emptyList())
+    val manifests: StateFlow<List<dev.agentsoul.mobile.core.CompileManifestView>> = _manifests.asStateFlow()
+
     /** 取一次（不轮询）。带上最近更新的那个活动会话，好显示它的水位。 */
     fun refresh() = io { e ->
         val sid = e.listSessions(SessionFilter(archived = false)).maxByOrNull { it.updatedAt }?.sessionId
         _v.value = e.vitals(sid)
+        _manifests.value = sid?.let { s ->
+            try {
+                e.compileManifests(s, 20u)
+            } catch (x: dev.agentsoul.mobile.core.SoulException) {
+                emptyList()
+            }
+        } ?: emptyList()
     }
 }
 
@@ -53,6 +64,7 @@ class VitalsVm(app: Application) : EngineVm(app) {
 @Composable
 fun VitalsScreen(vm: VitalsVm = viewModel()) {
     val v by vm.vitals.collectAsStateWithLifecycle()
+    val manifests by vm.manifests.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
     val p = Soul.palette
@@ -78,6 +90,8 @@ fun VitalsScreen(vm: VitalsVm = viewModel()) {
                 Text("估算 ${compactTokens(c.estimatedTokens)} / 窗口 ${compactTokens(c.windowTokens)} · 每步预算 ${compactTokens(c.budgetTokens)}", style = Soul.type.caption)
             }
         }
+        // 这一步的上下文怎么拼的（K-05，FFI 20 §1.20 D）
+        dev.agentsoul.mobile.ui.harness.CompileManifestCard(manifests)
         SoulCard(Modifier.fillMaxWidth().testTag("vitals_huanqi")) {
             CardTitle("换气与熔断（本次打开以来）")
             Line("自动压缩", "${x.autoCompactions} 次", p.accentPrimary)
