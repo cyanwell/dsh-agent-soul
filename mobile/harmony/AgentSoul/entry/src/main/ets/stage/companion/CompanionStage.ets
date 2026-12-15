@@ -25,7 +25,14 @@ import { StagePrefs, persistStagePrefs } from '../logic/StagePrefs';
 import { AffectiveState, StageCue, StageMood, affectiveStateLabelZh } from '../logic/StageMood';
 import { SoulStage } from '../view/SoulStage';
 import { StageSlot, screenSizeVp } from '../view/StagePage';
-import { loadStageAvatar, stageAvatarAssetFor, stageAvatarPeek, stageMotionMode } from '../view/StageAssets';
+import {
+  LOW_POWER_KEY,
+  loadStageAvatar,
+  persistLowPower,
+  stageAvatarAssetFor,
+  stageAvatarPeek,
+  stageMotionMode
+} from '../view/StageAssets';
 import { motionTweenMs, withAlpha } from '../view/StageWhisperBubble';
 
 const AVATAR_VP: number = 36;
@@ -34,6 +41,7 @@ const PULSE_HALF_MS: number = 600;
 
 // 先登记两个偏好键再让下面的 @StorageLink 去绑（PersistentStorage 要先于第一次读）
 persistStagePrefs();
+persistLowPower();
 
 /** 情绪的点缀色（徽章、头像描边）。鸿蒙调色板没有 accentWarm，用 warn 和 err 各半。 */
 export function companionTint(m: AffectiveState, p: Palette): string {
@@ -66,6 +74,8 @@ export struct CompanionStage {
   @StorageLink('companion_expanded') expandedPref: boolean = false;
   /** App 回到前台时重读动效档。 */
   @StorageProp('busAppVisible') @Watch('onAppShown') appShown: boolean = true;
+  /** 低功耗（U-05，LOW_POWER_KEY）：一变就重读动效档。 */
+  @StorageProp('lowPower') @Watch('onAppShown') lowPower: boolean = false;
   @State mood: AffectiveState = AffectiveState.Idle;
   @State motion: MotionMode = MotionMode.Full;
   @State imeVp: number = 0;
@@ -607,5 +617,47 @@ export struct CompanionSettingCard {
     .backgroundColor(this.p.surface1)
     .borderRadius(this.p.cardRadius)
     .id('companion_setting_card')
+  }
+}
+
+/**
+ * 外观页里的开关「低功耗」（U-05，默认关）：灵境和伴随条按动效「关闭」处理、静止不刷新。
+ * 和伴随灵境开关放在一起，设置页只加一行调用。
+ */
+@Component
+export struct LowPowerSettingCard {
+  @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
+  @StorageLink('lowPower') lowPower: boolean = false;
+
+  get p(): Palette {
+    return paletteFor(this.isDark, this.themeId);
+  }
+
+  build() {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        Text('低功耗')
+          .fontSize(15)
+          .fontColor(this.p.textPrimary)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.lowPower })
+          .selectedColor(this.p.accentPrimary)
+          .onChange((on: boolean) => {
+            AppStorage.setOrCreate<boolean>(LOW_POWER_KEY, on);
+          })
+          .id('appearance_low_power')
+      }
+      .width('100%')
+      Text('打开后灵境和伴随条停在静止姿态、不再呼吸和刷新，省电也更安静。原来的动效设置照旧保存，关掉低功耗就回到原来的样子。')
+        .fontSize(12)
+        .fontColor(this.p.textMuted)
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(12)
+    .backgroundColor(this.p.surface1)
+    .borderRadius(this.p.cardRadius)
+    .id('low_power_setting_card')
   }
 }

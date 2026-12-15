@@ -511,7 +511,7 @@ struct SoulStageView: View {
 
     @StateObject private var holder: SoulStageHolder
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.soulStill) private var reduceMotion
     @State private var visible = false
 
     init(

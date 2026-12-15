@@ -44,7 +44,7 @@ private func companionScreenBounds() -> CGRect {
 struct CompanionStageView: View {
     @ObservedObject private var prefs = StagePrefs.shared
     @Environment(\.palette) private var p
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.soulStill) private var reduceMotion
     @State private var mood: AffectiveState = StageMood.state.value
     @State private var full = false
     /// 这一行正在显示的轻语；每句单独计时，新的一句顶掉旧的。
@@ -288,7 +288,7 @@ private struct CompanionAvatar: View {
     let themeId: String
     let mood: AffectiveState
     @Environment(\.palette) private var p
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.soulStill) private var reduceMotion
     @State private var image: CGImage? = nil
 
     var body: some View {
@@ -356,7 +356,7 @@ private struct CompanionWhisperText: View {
     let maxLines: Int
     let pill: Bool
     @Environment(\.palette) private var p
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.soulStill) private var reduceMotion
 
     var body: some View {
         let anim: Animation? = reduceMotion
@@ -431,7 +431,7 @@ private struct CompanionIconButton: View {
 /// 宽度在 45%～80% 之间呼吸（motion_pulse 5.2），透明度跟着变。动效关闭时恒定，光丝静止。
 private struct CompanionSpeakingStrip: View {
     @Environment(\.palette) private var p
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.soulStill) private var reduceMotion
 
     var body: some View {
         GeometryReader { geo in

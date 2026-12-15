@@ -107,6 +107,8 @@ struct SettingsScreen: View {
                     .accessibilityIdentifier("open_appearance")
                     // 对话页显示伴随灵境（D17）：开关组件在 Stage/Companion/CompanionStageView.swift
                     CompanionSettingCard()
+                    // 低功耗（U-05）：开关在 UI/LowPower.swift
+                    LowPowerSettingRow()
                 } header: {
                     Text("外观")
                 }

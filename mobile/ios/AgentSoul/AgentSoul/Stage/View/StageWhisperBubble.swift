@@ -14,7 +14,7 @@ import UIKit
 struct StageWhisperBubble: View {
     @ObservedObject var state: StageWhisperState
     @Environment(\.palette) private var p
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.soulStill) private var reduceMotion
 
     private static let enterSec: Double = 0.24
     private static let exitSec: Double = 0.35

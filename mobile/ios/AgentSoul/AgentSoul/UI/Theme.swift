@@ -219,6 +219,7 @@ private struct SoulThemed: ViewModifier {
 
 extension View {
     func soulThemed() -> some View {
-        modifier(SoulThemed())
+        // 低功耗 / 减弱动态效果 → soulStill（U-05，见 LowPower.swift）
+        modifier(SoulThemed()).modifier(SoulStillInjector())
     }
 }

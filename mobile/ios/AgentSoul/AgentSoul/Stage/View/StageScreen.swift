@@ -171,7 +171,7 @@ private struct StageReading: View {
 @MainActor
 struct StageSlot: View {
     @Environment(\.palette) private var p
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.soulStill) private var reduceMotion
     @StateObject private var whisper = StageWhisperState()
 
     var body: some View {

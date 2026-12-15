@@ -24,7 +24,7 @@ import { mixColor } from '../../view/Widgets';
 import { CompanionPolicy, MotionMode } from '../logic/CompanionPolicy';
 import { AffectiveState, StageMood, affectiveStateLabelZh } from '../logic/StageMood';
 import { StageWhisperState } from '../logic/StageWhisper';
-import { stageMotionMode } from './StageAssets';
+import { persistLowPower, stageMotionMode } from './StageAssets';
 import { SoulStage } from './SoulStage';
 import { StageWhisperBubble } from './StageWhisperBubble';
 
@@ -80,6 +80,9 @@ export function screenSizeVp(): number[] {
   }
 }
 
+// 低功耗键（U-05）先登记再让 StageSlot 的 @StorageProp 去绑
+persistLowPower();
+
 /**
  * 舞台槽（安卓 StageSlot）：SoulStage + 上方的轻语气泡，点按和情绪指令的轻语都显示在这里。
  * 灵境页和伴随条的「全屏」弹层都用它；同时在台上时用 slotKey / slotStageKey / slotWhisperKey 区分组件 id。
@@ -90,6 +93,8 @@ export struct StageSlot {
   @StorageProp('themeId') themeId: string = '';
   /** App 回到前台时重读一次动效档（系统设置可能改过）。 */
   @StorageProp('busAppVisible') @Watch('onAppShown') appShown: boolean = true;
+  /** 低功耗（U-05，LOW_POWER_KEY）：一变就重读动效档。 */
+  @StorageProp('lowPower') @Watch('onAppShown') lowPower: boolean = false;
   @Prop slotKey: string = 'stage_slot';
   @Prop slotStageKey: string = 'soul_stage';
   @Prop slotWhisperKey: string = 'stage_whisper';

@@ -224,8 +224,23 @@ export function systemAnimationsOff(ctx: common.Context): boolean {
   }
 }
 
-/** 实际生效的动效档：App 偏好优先，否则系统关了动画就是 Off，再否则 Full。 */
+/**
+ * 低功耗（U-05，照电脑端 3.1.0 纯白极简低功耗；安卓 ThemePrefs.lowPower、iOS LowPowerPrefs 是同一件事）：
+ * 开着时动效一律按 Off，灵境和伴随条静止、不再空转刷新。只是盖在上面的一层，不改 motionMode 本身。
+ * AppStorage 键，PersistentStorage 落盘，默认 false。
+ */
+export const LOW_POWER_KEY: string = 'lowPower';
+
+/** 登记低功耗键（PersistentStorage 要先于第一次读；重复登记无害）。 */
+export function persistLowPower(): void {
+  PersistentStorage.persistProp(LOW_POWER_KEY, false);
+}
+
+/** 实际生效的动效档：低功耗时一律 Off；否则 App 偏好优先，再否则系统关了动画就是 Off，最后 Full。 */
 export function stageMotionMode(ctx: common.Context): MotionMode {
+  if (AppStorage.get<boolean>(LOW_POWER_KEY) === true) {
+    return MotionMode.Off;
+  }
   const pref = AppStorage.get<string>(STAGE_MOTION_PREF_KEY);
   if (pref === 'Full') {
     return MotionMode.Full;
