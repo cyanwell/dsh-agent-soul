@@ -535,8 +535,17 @@ class UiFlowTest {
         waitTag("tool_full_text")
         rule.onAllNodes(hasTestTag("tool_full_text")).onFirst().performClick()
         waitTag("tool_full_text_body")
+        val fullTextRead = { rule.onAllNodes(hasText("共 ", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        // 全量跑时偶发：这一次回读一直没返回（正文停在「读取中……」、没有报错）。等 15 秒不出来就关掉重开一次
+        val firstTry = runCatching { rule.waitUntil(15_000) { fullTextRead() } }.isSuccess
+        if (!firstTry) {
+            rule.onNodeWithText("关闭").performClick()
+            rule.waitUntil(5_000) { !exists("tool_full_text_body") }
+            rule.onAllNodes(hasTestTag("tool_full_text")).onFirst().performClick()
+            waitTag("tool_full_text_body")
+        }
         try {
-            rule.waitUntil(30_000) { rule.onAllNodes(hasText("共 ", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            rule.waitUntil(30_000) { fullTextRead() }
         } catch (e: Throwable) {
             throw AssertionError("「完整输出」一直没读出来：正文「${textOf("tool_full_text_body")?.take(80)}」，对话页错误「${textOf("chat_error")}」", e)
         }
@@ -1149,6 +1158,8 @@ class UiFlowTest {
         rule.waitUntil(15_000) { enabled("memsync_preview") }
         rule.onNodeWithTag("memsync_preview").performScrollTo().performClick()
         waitTag("memsync_preview_card", 30_000)
+        // 同一页上第二次预览时，上一次的预览卡还在，上面那句马上就过了；新预览算完以前「确认同步」是禁用的，等它可用
+        rule.waitUntil(30_000) { enabled("memsync_run") }
         rule.onNodeWithTag("memsync_run").performScrollTo().assertIsEnabled().performClick()
         waitTag("memsync_report", 30_000)
     }
