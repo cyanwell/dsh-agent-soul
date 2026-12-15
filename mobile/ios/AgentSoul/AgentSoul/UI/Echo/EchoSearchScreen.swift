@@ -261,6 +261,9 @@ struct MemEchoForm: Equatable {
     var surfaces: [EchoScope] = []
     var mode: EchoMatch = .allTerms
     var range: MemEchoRange = .any
+    /// 也查注入面 / 二手转录（FFI 20 §1.20 C），默认不查。
+    var includeInjected = false
+    var includeTranscripts = false
     /// 「自己选日期」的起止（本地日期，含首尾两天）；nil = 这一头不限。
     var since: Date? = nil
     var until: Date? = nil
@@ -305,7 +308,9 @@ struct MemEchoAsk: Equatable {
             limit: limit,
             fresh: true,
             // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
-            explain: true
+            explain: true,
+            includeInjected: form.includeInjected,
+            includeTranscripts: form.includeTranscripts
         )
     }
 }
@@ -589,6 +594,20 @@ struct EchoSearchPanel: View {
                 }
                 MemChip(title: "部分命中也算", selected: model.form.mode == .anyTerm, id: "echo_mode_any") {
                     model.update { $0.mode = .anyTerm }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+
+        // 内容面（FFI 20 §1.20 C）：默认屏蔽注入块和二手转录，免得检索被系统文字、别处转来的聊天淹没
+        VStack(alignment: .leading, spacing: 6) {
+            MemCaption(text: "也查这些")
+            MemFlowLayout {
+                MemChip(title: "系统注入", selected: model.form.includeInjected, id: "echo_include_injected") {
+                    model.update { $0.includeInjected.toggle() }
+                }
+                MemChip(title: "二手转录", selected: model.form.includeTranscripts, id: "echo_include_transcripts") {
+                    model.update { $0.includeTranscripts.toggle() }
                 }
             }
         }
@@ -965,11 +984,13 @@ struct EchoSearchPanel: View {
                     .foregroundStyle(p.textPrimary)
                     .lineLimit(6)
                     .multilineTextAlignment(.leading)
-                if h.archived || h.origin != nil {
+                if h.archived || h.origin != nil || EchoExplainText.contentClassLabel(h.contentClass) != nil {
                     HStack(spacing: 6) {
                         if h.archived { MemBadge(text: "已归档", color: p.textSecondary) }
                         // 记忆同步进来的条目：引擎已经写成「来自 <电脑名>」
                         if let o = h.origin { MemBadge(text: o, color: p.info) }
+                        // 内容面（FFI 20）：开了「也查这些」才会出现
+                        if let c = EchoExplainText.contentClassLabel(h.contentClass) { MemBadge(text: c, color: p.info) }
                     }
                 }
             }

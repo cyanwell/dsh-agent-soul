@@ -603,7 +603,9 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             kinds: r.kinds,
             limit: r.limit,
             fresh: r.fresh,
-            explain: r.explain
+            explain: r.explain,
+            includeInjected: r.includeInjected,
+            includeTranscripts: r.includeTranscripts
         )
     }
 
@@ -612,7 +614,8 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             ptr: h.ptr, surface: LiveEngine.scope(h.surface),
             sessionId: h.sessionId, sessionTitle: h.sessionTitle, seq: h.seq, row: h.row,
             kind: h.kind, t: h.t, snippet: h.snippet, score: h.score, archived: h.archived, origin: h.origin,
-            explain: h.explain.map(LiveEngine.echoWhy)
+            explain: h.explain.map(LiveEngine.echoWhy),
+            contentClass: h.contentClass
         )
     }
 
@@ -1419,6 +1422,88 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             let v = try engine.setHuanqiSettings(settings: s)
             return LiveEngine.huanqiPrefs(v)
         }
+    }
+
+    // —— FFI 20（§1.20）——
+
+    static func focusInfo(_ s: FocusStateView) -> FocusInfo {
+        FocusInfo(
+            goal: s.goal.map { FocusGoalItem(pinId: $0.pinId, text: $0.text, source: $0.source, pinned: $0.pinned) },
+            constraints: s.constraints.map { FocusConstraintItem(pinId: $0.pinId, text: $0.text, source: $0.source, reference: $0.reference, pinned: $0.pinned) },
+            activeFiles: s.activeFiles.map { FocusFileItem(pinId: $0.pinId, path: $0.path, op: $0.op, pinned: $0.pinned, touchedAt: $0.touchedAt) },
+            currentStep: s.currentStep.map { FocusStepItem(title: $0.title, status: $0.status, completed: $0.completed, total: $0.total) },
+            notes: s.notes.map { FocusNoteItem(pinId: $0.pinId, text: $0.text) },
+            updatedAt: s.updatedAt, renderTokens: s.renderTokens, truncated: s.truncated
+        )
+    }
+
+    static func focusKind(_ k: FocusPinWhat) -> FocusPinKind {
+        switch k {
+        case .goal: return .goal
+        case .constraint: return .constraint
+        case .file: return .file
+        case .note: return .note
+        }
+    }
+
+    static func blindspotItem(_ b: BlindspotView) -> BlindspotItem {
+        BlindspotItem(
+            topic: b.topic, status: b.status, abstainCount: b.abstainCount, lastReason: b.lastReason,
+            firstSeenAt: b.firstSeenAt, lastAbstainAt: b.lastAbstainAt, resolvedAt: b.resolvedAt, resolvedByPtr: b.resolvedByPtr,
+            samples: b.samples
+        )
+    }
+
+    static func compileStep(_ m: CompileManifestView) -> CompileStep {
+        CompileStep(
+            manifestId: m.manifestId, step: m.step, anchorSeq: m.anchorSeq, at: m.at, model: m.model,
+            staticCore: m.staticCore, focusState: m.focusState, compiledMemory: m.compiledMemory, hotDialog: m.hotDialog,
+            currentInput: m.currentInput, total: m.total, budget: m.budget,
+            prefixStable: m.prefixStable, prefixMatchRatio: m.prefixMatchRatio, breakReason: m.breakReason,
+            cacheReadTokens: m.cacheReadTokens, cacheWriteTokens: m.cacheWriteTokens,
+            trimmedRounds: m.trimmedRounds, trimmedMaterials: m.trimmedMaterials,
+            stepMaskedResults: m.stepMaskedResults, stepMaskSavedTokens: m.stepMaskSavedTokens
+        )
+    }
+
+    func focusState(sessionId: String) async throws -> FocusInfo {
+        try await io { [engine] () throws -> FocusInfo in try LiveEngine.focusInfo(engine.focusState(sessionId: sessionId)) }
+    }
+
+    func focusPin(sessionId: String, _ request: FocusPinRequest) async throws -> FocusInfo {
+        let input = FocusPinInput(kind: LiveEngine.focusKind(request.kind), id: request.id, text: request.text, path: request.path)
+        return try await io { [engine] () throws -> FocusInfo in try LiveEngine.focusInfo(engine.focusPin(sessionId: sessionId, input: input)) }
+    }
+
+    func focusUnpin(sessionId: String, pinId: String) async throws -> FocusInfo {
+        try await io { [engine] () throws -> FocusInfo in try LiveEngine.focusInfo(engine.focusUnpin(sessionId: sessionId, pinId: pinId)) }
+    }
+
+    func blindspots(limit: UInt32) async -> BlindspotSummary? {
+        try? await io { [engine] () throws -> BlindspotSummary in
+            let o = engine.blindspots(limit: limit)
+            return BlindspotSummary(openCount: o.openCount, resolvedCount: o.resolvedCount, totalCount: o.totalCount, items: o.items.map(LiveEngine.blindspotItem))
+        }
+    }
+
+    func resolveBlindspot(topic: String, sourcePtr: String?) async throws -> BlindspotItem? {
+        try await io { [engine] () throws -> BlindspotItem? in
+            try engine.resolveBlindspot(topic: topic, sourcePtr: sourcePtr).map(LiveEngine.blindspotItem)
+        }
+    }
+
+    func compileManifests(sessionId: String, limit: UInt32) async throws -> [CompileStep] {
+        try await io { [engine] () throws -> [CompileStep] in
+            try engine.compileManifests(sessionId: sessionId, limit: limit).map(LiveEngine.compileStep)
+        }
+    }
+
+    func remoteSyncInterval() async -> UInt32 {
+        await ioValue { [engine] () -> UInt32 in engine.remoteSyncInterval() }
+    }
+
+    func setRemoteSyncInterval(_ secs: UInt32) async throws {
+        try await io { [engine] () throws -> Void in try engine.setRemoteSyncInterval(secs: secs) }
     }
 
     // —— 检查点时间旅行（FFI 19，§1.19 A）：绑定里都是同步、会抛 ——

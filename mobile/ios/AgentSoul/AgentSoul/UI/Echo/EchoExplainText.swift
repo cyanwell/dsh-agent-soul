@@ -3,6 +3,16 @@ import Foundation
 /// 检索白盒归因（U-20，UI-CONTRACT §1.19 B）的纯文字规则；照安卓 ui/echo/EchoExplainText.kt，单测用例相同。
 /// 手机的检索只有一路：n-gram 词面，加上时间加分。没有向量、精排、2-hop，抽屉里不造这几路的数。
 enum EchoExplainText {
+    /// 命中的内容面（FFI 20 §1.20 C）：dialogue 不打标签，injection「系统注入」，secondhand_transcript「转录」，认不出的原样。
+    static func contentClassLabel(_ c: String) -> String? {
+        switch c {
+        case "", "dialogue": return nil
+        case "injection": return "系统注入"
+        case "secondhand_transcript": return "转录"
+        default: return c
+        }
+    }
+
     /// 分数保留两位。
     static func score(_ x: Double) -> String { String(format: "%.2f", x) }
 

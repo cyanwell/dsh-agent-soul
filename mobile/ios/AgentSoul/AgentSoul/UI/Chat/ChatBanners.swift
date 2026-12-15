@@ -78,6 +78,9 @@ struct ChatLungBar: View {
     var stats: ContextSlots? = nil
     /// 展开后的「换气时间轴」入口（U-24）；nil 不显示。
     var onTimeline: (() -> Void)? = nil
+    /// 展开后的「聚焦 · 目标和约束」「这一步怎么拼的」入口（FFI 20 §1.20 A、D）；nil 不显示。
+    var onFocus: (() -> Void)? = nil
+    var onCompile: (() -> Void)? = nil
     @State private var expanded = false
     @State private var confirming = false
 
@@ -281,6 +284,16 @@ struct ChatLungBar: View {
                         Button("换气时间轴 · 书签和回溯", action: go)
                             .font(.caption)
                             .accessibilityIdentifier("lung_timeline")
+                    }
+                    if let go = onFocus {
+                        Button("聚焦 · 目标和约束", action: go)
+                            .font(.caption)
+                            .accessibilityIdentifier("lung_focus")
+                    }
+                    if let go = onCompile {
+                        Button("这一步的上下文怎么拼的", action: go)
+                            .font(.caption)
+                            .accessibilityIdentifier("lung_compile")
                     }
                 }
                 .font(.caption2)
