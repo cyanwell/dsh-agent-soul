@@ -2,13 +2,16 @@ package dev.agentsoul.mobile.ui.echo
 
 import android.app.Application
 import android.os.SystemClock
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -20,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -116,6 +120,8 @@ private fun EchoRequest.toQuery(): EchoQuery = EchoQuery(
     kinds = emptyList(),
     limit = limit,
     fresh = true,
+    // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
+    explain = true,
 )
 
 /**
@@ -392,6 +398,24 @@ private fun StatsLine(ui: EchoSearchUi) {
         style = Soul.type.caption,
         modifier = Modifier.testTag("echo_stats"),
     )
+    // 白盒（U-20）：查询里解析出的时间窗；CRAG 裁决（这一版内核恒为 null，有了才显示）
+    r.temporal?.let { t ->
+        EchoExplainText.temporalWindow(t.startMs, t.endMs, t.phrases)?.let {
+            Text(it, style = Soul.type.caption.copy(color = Soul.palette.accentSecondary), modifier = Modifier.testTag("echo_temporal"))
+        }
+    }
+    EchoExplainText.verdictLabel(r.verdict)?.let { v ->
+        val p = Soul.palette
+        val c = when (r.verdict) {
+            "correct" -> p.ok
+            "incorrect" -> p.err
+            else -> p.warn
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s), modifier = Modifier.testTag("echo_verdict")) {
+            SemanticBadge("裁决", c)
+            Text(v + (r.verdictReason?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: ""), style = Soul.type.caption)
+        }
+    }
 }
 
 /** 空结果：说清楚可能的原因，给能直接点的放宽办法。 */
@@ -465,7 +489,8 @@ private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpe
         Text(
             highlightSnippet(
                 h.snippet,
-                query,
+                // 有归因时按内核切的词高亮（§1.19 B：不要自己再切一遍）
+                h.explain?.matchedTermList?.takeIf { it.isNotEmpty() }?.joinToString(" ") ?: query,
                 SpanStyle(color = p.textPrimary, background = color.copy(alpha = if (p.isLight) 0.22f else 0.30f), fontWeight = FontWeight.Bold),
             ),
             style = Soul.type.body,
@@ -479,5 +504,39 @@ private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpe
                 h.origin?.let { SemanticBadge(it, p.info) }
             }
         }
+        // 白盒归因抽屉（U-20）：为什么命中、各项分数怎么加出来的
+        h.explain?.let { e ->
+            var why by rememberSaveable("why$i") { mutableStateOf(false) }
+            TextButton(onClick = { why = !why }, modifier = Modifier.testTag("echo_why_$i")) { Text(if (why) "收起归因" else "为什么命中") }
+            if (why) ExplainDrawer(i, e, h.score, color)
+        }
+    }
+}
+
+/** 白盒归因抽屉：匹配方式、命中 / 没中的词、分数算式、时间加分的原因、名次和走了哪几路。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExplainDrawer(i: Int, e: dev.agentsoul.mobile.core.EchoExplain, score: Double, color: androidx.compose.ui.graphics.Color) {
+    val p = Soul.palette
+    val t = Soul.type.caption
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(color.copy(alpha = if (p.isLight) 0.06f else 0.10f))
+            .padding(SoulSpacing.m)
+            .testTag("echo_explain_$i"),
+        verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs),
+    ) {
+        Text("第 ${e.rank} 名 · ${EchoExplainText.matchLine(e.matchKind, e.matchedTerms.toLong(), e.totalTerms.toLong())}", style = t.copy(color = p.textPrimary))
+        if (e.matchedTermList.isNotEmpty()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.xs), verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
+                e.matchedTermList.forEach { SemanticBadge(it, p.ok) }
+                val miss = EchoExplainText.missed(e.matchedTerms.toLong(), e.totalTerms.toLong())
+                if (miss > 0) SemanticBadge("没中 $miss 个", p.textMuted)
+            }
+        }
+        Text(EchoExplainText.formula(e.lexicalScore, e.temporalBoost, score), style = t.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), modifier = Modifier.testTag("echo_formula_$i"))
+        EchoExplainText.temporalReason(e.temporalReason)?.let { Text("时间：$it", style = t) }
+        Text("检索路数：${EchoExplainText.channels(e.channels)}（手机只有词面一路，没有向量和精排）", style = Soul.type.micro)
     }
 }

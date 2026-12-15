@@ -98,6 +98,8 @@ fun LungBar(
     modifier: Modifier = Modifier,
     /** 最近一次请求的上下文统计（FFI 17 contextStats）：有六槽数据时，填充分成三段，并显示缓存命中（U-01，电脑端 3.0 的三段式肺活量）。 */
     stats: ContextStats? = null,
+    /** 展开后的「换气时间轴」入口（U-24）；null 不显示。 */
+    onTimeline: (() -> Unit)? = null,
 ) {
     val p = Soul.palette
     val (color, speed, label) = levelLook(v.level, p)
@@ -180,7 +182,17 @@ fun LungBar(
                         modifier = Modifier.testTag("lung_parts"),
                     )
                 }
+                // FFI 19 体征（U-23，§1.19 C）：前缀缓存锁死区、步级遮蔽、行为监督；没有数据的一项不显示
+                stats?.prefixCacheBoundary?.let { Text("前缀缓存锁到第 $it 条消息（开头的系统提示和检查点块）", style = t, modifier = Modifier.testTag("lung_cache_boundary")) }
+                stats?.takeIf { it.stepMaskedResults > 0u }?.let { s ->
+                    Text("步级遮蔽：上一次请求遮了 ${s.stepMaskedResults} 条旧工具结果，省下约 ${compactTokens(s.stepMaskSavedTokens)}", style = t, modifier = Modifier.testTag("lung_step_mask"))
+                }
+                stats?.watchdog?.let { w -> Text(watchdogLine(w), style = t.copy(color = if (w.lastSignal != null) p.warn else t.color), modifier = Modifier.testTag("lung_watchdog")) }
                 Text("点「换气」按规则整理（不联网）；长按「换气」用模型提炼检查点（要联网，最长约 25 秒）。", style = t)
+                // 换气时间轴 · 检查点时间旅行（U-24）
+                onTimeline?.let { go ->
+                    androidx.compose.material3.TextButton(onClick = go, modifier = Modifier.testTag("lung_timeline")) { Text("换气时间轴 · 书签和回溯") }
+                }
                 Text(
                     "水位线：温和 ${(v.watermarkWarn * 100).roundToInt()}% · 预警 ${(v.watermarkAlert * 100).roundToInt()}% · 紧急 ${(v.watermarkEmergency * 100).roundToInt()}% · 每步预算 ${compactTokens(v.budgetTokens)}",
                     style = t,
@@ -188,6 +200,20 @@ fun LungBar(
             }
         }
     }
+}
+
+/** 行为监督一行（H-01，§1.19 C）：开关、提醒次数、无进展步数、最近的信号和摘要。 */
+internal fun watchdogLine(w: dev.agentsoul.mobile.core.WatchdogVitals): String {
+    if (!w.enabled) return "行为监督：关着"
+    val signal = when (w.lastSignal) {
+        "error_loop" -> "反复出错"
+        "no_progress" -> "没有进展"
+        null -> null
+        else -> w.lastSignal
+    }
+    return "行为监督：已提醒 ${w.nudgeCount}/${w.maxNudges} 次 · 无进展 ${w.noProgressSteps} 步" +
+        (signal?.let { " · 最近信号：$it" } ?: "") +
+        (w.lastSummary?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
 }
 
 /** 肺活量三段的权重（按 token）：固定前缀 = 人格 + 手册 + 索引 + 工具，正文，包尾。六槽一项都没有时返回 null。 */
