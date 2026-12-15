@@ -41,7 +41,8 @@ fn heartbeat_runs_s1_to_s7_and_feeds_inbox() {
     let o = rt.block_on(engine.heartbeat(HeartbeatTrigger::Periodic, None));
     assert!(o.ran && o.skipped.is_none(), "{o:?}");
     let steps: Vec<&str> = o.steps.iter().map(|s| s.step.as_str()).filter(|s| s.starts_with('S')).collect();
-    assert_eq!(steps, ["S1", "S2", "S3", "S4", "S5", "S6", "S7"]);
+    // S2h 是记忆自净定期扫描（★ 手机独有，只读，只给提示）
+    assert_eq!(steps, ["S1", "S2", "S2h", "S3", "S4", "S5", "S6", "S7"]);
     assert!(o.steps.iter().all(|s| s.status != CheckStatus::Error), "{:?}", o.steps);
     let again = rt.block_on(engine.heartbeat(HeartbeatTrigger::Foreground, None));
     assert!(!again.ran && again.skipped.is_some(), "10 分钟内回到前台不重跑");
