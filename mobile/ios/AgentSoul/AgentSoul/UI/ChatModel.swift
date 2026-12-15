@@ -289,13 +289,21 @@ final class ChatModel: ObservableObject {
     }
 
     /// keepLoaded：同一个会话刷新时，保留已经往前翻过的历史（最多 2000 帧）；换会话从最近 100 帧开始。
+    /// 刷新只补末尾新落的帧，不往前多拿：以已加载的最早一帧为界（原来每刷一次多拿 20 帧，页面反复出现几次，
+    /// 更早的历史就不知不觉全加载了，「加载更早」也跟着没了）。
     private func reloadFrames(_ sid: String, keepLoaded: Bool) async {
         guard currentId == sid else { return }
+        let oldest = keepLoaded ? frames.first?.seq : nil
         let want = keepLoaded ? min(Self.maxFrames, max(Int(Self.pageSize), frames.count + 20)) : Int(Self.pageSize)
         do {
             let batch = try await engine.frames(sessionId: sid, beforeSeq: nil, limit: UInt32(want))
             guard currentId == sid else { return }
-            setFrames(batch.frames, hasMore: batch.hasMore)
+            if let o = oldest {
+                let kept = batch.frames.filter { $0.seq >= o }
+                setFrames(kept, hasMore: batch.hasMore || kept.count < batch.frames.count)
+            } else {
+                setFrames(batch.frames, hasMore: batch.hasMore)
+            }
         } catch {
             if currentId == sid { self.error = describeError(error) }
         }
