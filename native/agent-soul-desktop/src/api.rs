@@ -520,6 +520,10 @@ pub enum ApiExtEvent {
 
     // ── 10. v2.2 原生融合智能体团队 (/api/team/*) 与原生认知哨兵 (/api/cognitive/*) ──
     TeamOverview(Result<TeamOverviewResponse, String>),
+    ChatRoomsList(Result<serde_json::Value, String>),
+    ChatRoomDiscoveredAgents(Result<serde_json::Value, String>),
+    ChatRoomDetail(Result<serde_json::Value, String>),
+    ChatRoomAction(String, Result<serde_json::Value, String>),
     TeamInstances(Result<TeamInstancesResponse, String>),
     TeamDetail {
         kind: String,
@@ -4737,6 +4741,302 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::TeamOverview(res));
+        });
+    }
+
+    pub fn fetch_chat_room_discovered_agents(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                "/api/p/soul-swarm/chat-rooms/discover-agents",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomDiscoveredAgents(res));
+        });
+    }
+
+    pub fn fetch_chat_rooms(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                "/api/p/soul-swarm/chat-rooms",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomsList(res));
+        });
+    }
+
+    pub fn create_chat_room(&self, body: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                "/api/p/soul-swarm/chat-rooms",
+                serde_json::to_vec(&body).ok(),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomAction("create".to_string(), res));
+        });
+    }
+
+    pub fn fetch_chat_room_detail(&self, room_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomDetail(res));
+        });
+    }
+
+    pub fn post_chat_room_message(&self, room_id: String, body: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}/messages", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                serde_json::to_vec(&body).ok(),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomAction("send".to_string(), res));
+        });
+    }
+
+    pub fn control_chat_room(&self, room_id: String, body: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let label = body
+            .get("action")
+            .and_then(|s| s.as_str())
+            .unwrap_or("control")
+            .to_string();
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}/control", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                serde_json::to_vec(&body).ok(),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomAction(label, res));
+        });
+    }
+
+    pub fn add_chat_room_member(&self, room_id: String, body: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}/members", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                serde_json::to_vec(&body).ok(),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomAction("add_member".to_string(), res));
+        });
+    }
+
+    pub fn pin_chat_room(&self, room_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}/pin", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomAction("pin".to_string(), res));
+        });
+    }
+
+    pub fn delete_chat_room(&self, room_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::DELETE,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ChatRoomAction("delete".to_string(), res));
+        });
+    }
+
+    pub fn install_antigravity_hook(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                "/api/p/soul-swarm/chat-rooms/hosts/antigravity/install-hook",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ChatRoomAction("install_hook".to_string(), res),
+            );
+        });
+    }
+
+    pub fn update_chat_room_settings(&self, room_id: String, body: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}/settings", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                serde_json::to_vec(&body).ok(),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ChatRoomAction("update_settings".to_string(), res),
+            );
+        });
+    }
+
+    pub fn rename_chat_room_member(&self, room_id: String, member_id: String, display_name: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::json!({ "displayName": display_name });
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/p/soul-swarm/chat-rooms/{}/members/{}/rename",
+                encode_segment(&room_id),
+                encode_segment(&member_id)
+            );
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                serde_json::to_vec(&body).ok(),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ChatRoomAction("rename_member".to_string(), res),
+            );
+        });
+    }
+
+    pub fn send_chat_room_file(&self, room_id: String, body: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/p/soul-swarm/chat-rooms/{}/files", encode_segment(&room_id));
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                serde_json::to_vec(&body).ok(),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ChatRoomAction("send_file".to_string(), res),
+            );
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn pick_and_send_chat_room_file(&self, room_id: String, note_text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let handle = self.rt.handle().clone();
+        std::thread::spawn(move || {
+            let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '选择要发进群聊室的文件'; $d.Filter = '所有文件 (*.*)|*.*|文档 (*.md;*.txt;*.docx;*.doc;*.pdf)|*.md;*.txt;*.docx;*.doc;*.pdf'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.FileName }"#;
+            if let Ok(out) = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .output()
+            {
+                let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !chosen.is_empty() {
+                    let body = serde_json::json!({
+                        "sourcePath": chosen,
+                        "text": note_text,
+                        "autoWake": true
+                    });
+                    handle.spawn(async move {
+                        let ep = format!("/api/p/soul-swarm/chat-rooms/{}/files", encode_segment(&room_id));
+                        let res = request_json_lenient::<serde_json::Value>(
+                            &cfg,
+                            Method::POST,
+                            &ep,
+                            serde_json::to_vec(&body).ok(),
+                            Duration::from_secs(12),
+                        )
+                        .await;
+                        send_ext(
+                            &tx_ext,
+                            &repaint,
+                            ApiExtEvent::ChatRoomAction("send_file".to_string(), res),
+                        );
+                    });
+                }
+            }
         });
     }
 

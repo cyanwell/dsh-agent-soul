@@ -424,19 +424,21 @@ impl MemoryViewTab {
     }
 }
 
-/// 团队主域页内双切：Swarm + Committee 统一指挥台 | 委员会审议详情
+/// 团队主域页内三切：Swarm + Committee 统一指挥台 | 群聊室 | 委员会审议详情
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TeamViewTab {
     Unified,
+    ChatRoom,
     Committee,
 }
 
 impl TeamViewTab {
-    pub(crate) const ALL: [Self; 2] = [Self::Unified, Self::Committee];
+    pub(crate) const ALL: [Self; 3] = [Self::Unified, Self::ChatRoom, Self::Committee];
 
     pub(crate) fn label_zh(self) -> &'static str {
         match self {
             Self::Unified => "团队指挥台",
+            Self::ChatRoom => "群聊室",
             Self::Committee => "委员会审议详情",
         }
     }
@@ -444,6 +446,7 @@ impl TeamViewTab {
     fn icon(self) -> IconKind {
         match self {
             Self::Unified => IconKind::FederationMesh,
+            Self::ChatRoom => IconKind::CommitteeGroup,
             Self::Committee => IconKind::CommitteeGroup,
         }
     }
@@ -452,6 +455,7 @@ impl TeamViewTab {
         let tp = active_palette();
         match self {
             Self::Unified => tp.accent_secondary,
+            Self::ChatRoom => tp.accent_primary,
             Self::Committee => tp.seal_red,
         }
     }
@@ -2844,6 +2848,13 @@ impl AgentSoulApp {
                     self.api.fetch_team_detail(k, id);
                 }
             }
+            TeamViewTab::ChatRoom => {
+                self.panels.chat_room.loaded = true;
+                self.api.fetch_chat_rooms();
+                if let Some(rid) = self.panels.chat_room.selected_room_id.clone() {
+                    self.api.fetch_chat_room_detail(rid);
+                }
+            }
             TeamViewTab::Committee => {
                 self.panels.committee_loaded = true;
                 self.api.fetch_committee_overview();
@@ -4376,6 +4387,20 @@ impl AgentSoulApp {
                     self.api.fetch_dejavu_seeds();
                     self.api.fetch_dejavu_events(80);
                 }
+                ApiExtEvent::ChatRoomsList(ref res) => {
+                    self.panels.chat_room.on_rooms_list(res.clone(), &self.api);
+                }
+                ApiExtEvent::ChatRoomDiscoveredAgents(ref res) => {
+                    self.panels.chat_room.on_discovered_agents(res.clone());
+                }
+                ApiExtEvent::ChatRoomDetail(ref res) => {
+                    self.panels.chat_room.on_room_detail(res.clone());
+                }
+                ApiExtEvent::ChatRoomAction(ref label, ref res) => {
+                    self.panels
+                        .chat_room
+                        .on_room_action(label.clone(), res.clone(), &self.api);
+                }
                 ApiExtEvent::TeamSteered {
                     kind,
                     id,
@@ -4959,6 +4984,12 @@ impl AgentSoulApp {
                         if let Some((k, id)) = self.panels.team_selected.clone() {
                             self.api.fetch_team_detail(k, id);
                         }
+                    }
+                }
+                TeamViewTab::ChatRoom => {
+                    self.api.fetch_chat_rooms();
+                    if let Some(rid) = self.panels.chat_room.selected_room_id.clone() {
+                        self.api.fetch_chat_room_detail(rid);
                     }
                 }
                 TeamViewTab::Committee => {
@@ -10920,6 +10951,14 @@ impl eframe::App for AgentSoulApp {
                         match self.team_view_tab {
                             TeamViewTab::Unified => {
                                 render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                            }
+                            TeamViewTab::ChatRoom => {
+                                panels::render_chat_room_panel(
+                                    ui,
+                                    &self.api,
+                                    &mut self.panels.chat_room,
+                                    self.elapsed,
+                                )
                             }
                             TeamViewTab::Committee => {
                                 render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed)

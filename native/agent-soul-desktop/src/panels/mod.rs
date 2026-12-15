@@ -1,3 +1,4 @@
+mod chat_room_panel;
 mod cognitive_panel;
 mod committee_panel;
 mod dejavu_panel;
@@ -11,6 +12,7 @@ mod team_panel;
 mod vital_panel;
 
 #[allow(unused_imports)]
+pub use chat_room_panel::{render_chat_room_panel, ChatRoomPanelState};
 pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_actions};
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
@@ -1758,6 +1760,7 @@ pub struct PanelsState {
     pub sub_tab_springs: crate::ui_motion::SpringPool,
 
     pub team_loaded: bool,
+    pub chat_room: ChatRoomPanelState,
     pub team_auto_refresh: bool,
     pub team_filter: TeamKindFilter,
     pub team_search: String,
@@ -1996,6 +1999,7 @@ impl Default for PanelsState {
             sub_tab_springs: crate::ui_motion::SpringPool::new(),
 
             team_loaded: false,
+            chat_room: ChatRoomPanelState::default(),
             team_auto_refresh: true,
             team_filter: TeamKindFilter::All,
             team_search: String::new(),

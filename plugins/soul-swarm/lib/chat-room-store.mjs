@@ -85,6 +85,9 @@ export class ChatRoomStore {
         turn_limit INTEGER,
         turns_consumed INTEGER NOT NULL DEFAULT 0,
         turns_reserved INTEGER NOT NULL DEFAULT 0,
+        burst_limit INTEGER NOT NULL DEFAULT 4,
+        burst_used INTEGER NOT NULL DEFAULT 0,
+        model_tier TEXT NOT NULL DEFAULT 'cheap',
         unlimited_confirmed INTEGER NOT NULL DEFAULT 0,
         schedule_policy TEXT NOT NULL DEFAULT 'round_robin',
         max_consecutive_directed INTEGER NOT NULL DEFAULT 1,
@@ -96,6 +99,7 @@ export class ChatRoomStore {
         active_base_content_hash TEXT,
         active_source_artifact_hash TEXT,
         last_seq INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
         pause_reason TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -104,6 +108,7 @@ export class ChatRoomStore {
       CREATE TABLE IF NOT EXISTS room_members (
         room_id TEXT NOT NULL,
         member_id TEXT NOT NULL,
+        display_name TEXT NOT NULL DEFAULT '',
         member_instance_id TEXT NOT NULL,
         host TEXT NOT NULL DEFAULT 'external',
         execution_mode TEXT NOT NULL DEFAULT 'manual',
@@ -155,6 +160,8 @@ export class ChatRoomStore {
         kind TEXT NOT NULL DEFAULT 'post',
         channel TEXT NOT NULL DEFAULT 'general',
         text TEXT NOT NULL,
+        thinking TEXT,
+        attachments_json TEXT NOT NULL DEFAULT '[]',
         mentions_json TEXT NOT NULL DEFAULT '[]',
         candidate_artifact_id TEXT,
         base_content_hash TEXT,
@@ -193,6 +200,15 @@ export class ChatRoomStore {
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
     `);
+    // 兼容旧库自动补列
+    try { this.db.exec('ALTER TABLE rooms ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;'); } catch {}
+    try { this.db.exec('ALTER TABLE rooms ADD COLUMN burst_limit INTEGER NOT NULL DEFAULT 4;'); } catch {}
+    try { this.db.exec('ALTER TABLE rooms ADD COLUMN burst_used INTEGER NOT NULL DEFAULT 0;'); } catch {}
+    try { this.db.exec("ALTER TABLE rooms ADD COLUMN model_tier TEXT NOT NULL DEFAULT 'cheap';"); } catch {}
+    try { this.db.exec("ALTER TABLE room_members ADD COLUMN display_name TEXT NOT NULL DEFAULT '';"); } catch {}
+    try { this.db.exec('ALTER TABLE room_messages ADD COLUMN thinking TEXT;'); } catch {}
+    try { this.db.exec("ALTER TABLE room_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';"); } catch {}
+    try { this.db.exec("ALTER TABLE room_turns ADD COLUMN budget_state TEXT NOT NULL DEFAULT 'reserved';"); } catch {}
   }
 
   /**
@@ -220,6 +236,7 @@ export class ChatRoomStore {
     owner = 'owner',
     memberLimit = 8,
     sharedTurnLimit = 8,
+    burstLimit = 0,
     unlimitedConfirmed = false,
     schedulePolicy = 'round_robin',
     maxConsecutiveDirected = 1,
@@ -237,6 +254,7 @@ export class ChatRoomStore {
     const turnLimit = isUnlimited
       ? null
       : Math.max(MIN_SHARED_TURN_LIMIT, Number(sharedTurnLimit) || 8);
+    const safeBurstLimit = Number(burstLimit) > 0 ? Math.max(1, Number(burstLimit)) : 0;
 
     const ts = nowIso();
     return this.runInTransaction(() => {
@@ -245,10 +263,10 @@ export class ChatRoomStore {
           INSERT INTO rooms (
             room_id, title, owner, room_state, room_revision, membership_revision,
             topic_version, context_epoch, member_limit, turn_limit,
-            turns_consumed, turns_reserved, unlimited_confirmed,
+            turns_consumed, turns_reserved, burst_limit, burst_used, unlimited_confirmed,
             schedule_policy, max_consecutive_directed, consecutive_directed_count,
             review_policy_json, last_seq, created_at, updated_at
-          ) VALUES (?, ?, ?, 'active', 1, 1, 1, 1, ?, ?, 0, 0, ?, ?, ?, 0, ?, 0, ?, ?)
+          ) VALUES (?, ?, ?, 'active', 1, 1, 1, 1, ?, ?, 0, 0, ?, 0, ?, ?, ?, 0, ?, 0, ?, ?)
         `)
         .run(
           roomId,
@@ -256,6 +274,7 @@ export class ChatRoomStore {
           owner,
           Math.max(2, Number(memberLimit) || 8),
           turnLimit,
+          safeBurstLimit,
           isUnlimited ? 1 : 0,
           policy,
           Math.max(1, Number(maxConsecutiveDirected) || 1),
@@ -284,6 +303,9 @@ export class ChatRoomStore {
       unlimited: row.turn_limit === null,
       turnsConsumed: row.turns_consumed,
       turnsReserved: row.turns_reserved,
+      burstLimit: Number(row.burst_limit) > 0 ? Number(row.burst_limit) : 0,
+      burstUsed: Number(row.burst_used) || 0,
+      modelTier: row.model_tier === 'work' ? 'work' : 'cheap',
       schedulePolicy: row.schedule_policy,
       maxConsecutiveDirected: row.max_consecutive_directed,
       consecutiveDirectedCount: row.consecutive_directed_count,
@@ -294,6 +316,7 @@ export class ChatRoomStore {
       activeBaseContentHash: row.active_base_content_hash || null,
       activeSourceArtifactHash: row.active_source_artifact_hash || null,
       lastSeq: row.last_seq,
+      pinned: Boolean(row.pinned),
       pauseReason: row.pause_reason || null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -310,6 +333,7 @@ export class ChatRoomStore {
       .map((r) => ({
         roomId: r.room_id,
         memberId: r.member_id,
+        displayName: (r.display_name && String(r.display_name).trim()) || r.member_id,
         memberInstanceId: r.member_instance_id,
         host: r.host,
         executionMode: r.execution_mode,
@@ -325,6 +349,7 @@ export class ChatRoomStore {
 
   addMember(roomId, {
     memberId,
+    displayName = '',
     memberInstanceId,
     host = 'external',
     executionMode = 'manual',
@@ -350,16 +375,18 @@ export class ChatRoomStore {
         .get(roomId).m;
 
       const instanceId = memberInstanceId || `${host}:${memberId}`;
+      const cleanDisplay = String(displayName || '').trim() || memberId;
       this.db
         .prepare(`
           INSERT INTO room_members (
-            room_id, member_id, member_instance_id, host, execution_mode,
+            room_id, member_id, display_name, member_instance_id, host, execution_mode,
             model_profile_ref, role, status, last_read_seq, join_order, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
         `)
         .run(
           roomId,
           memberId,
+          cleanDisplay,
           instanceId,
           host,
           executionMode,
@@ -489,6 +516,22 @@ export class ChatRoomStore {
         };
       }
 
+      // 校验单次回合上限（主人发一句后，AI 最多连续自动聊 burstLimit 轮，用满后等主人再发一句自动清零）
+      if (room.burstLimit > 0 && room.burstUsed >= room.burstLimit) {
+        return {
+          ok: false,
+          code: 'BURST_LIMIT_REACHED',
+          error: `本轮单次回合已用满 (${room.burstUsed}/${room.burstLimit})，请主人发言后继续`,
+          budget: {
+            turnLimit: room.turnLimit,
+            turnsConsumed: room.turnsConsumed,
+            turnsReserved: room.turnsReserved,
+            burstLimit: room.burstLimit,
+            burstUsed: room.burstUsed,
+          },
+        };
+      }
+
       const activeMembers = this.listMembers(roomId).filter((m) => m.status === 'active');
       if (activeMembers.length === 0) {
         return { ok: false, code: 'NO_ACTIVE_MEMBERS' };
@@ -570,6 +613,7 @@ export class ChatRoomStore {
         .prepare(`
           UPDATE rooms
           SET turns_reserved = turns_reserved + 1,
+              burst_used = burst_used + 1,
               next_speaker_member_id = NULL,
               consecutive_directed_count = ?,
               round_robin_cursor = ?,
@@ -726,6 +770,8 @@ export class ChatRoomStore {
     generation = 1,
     memberId,
     text,
+    thinking = null,
+    attachments = [],
     kind = 'post',
     channel = 'general',
     mentions = [],
@@ -756,6 +802,13 @@ export class ChatRoomStore {
       if (!room) return { ok: false, code: 'ROOM_NOT_FOUND', error: `房间不存在: ${roomId}` };
       if (room.roomState === 'closed') {
         return { ok: false, code: 'ROOM_CLOSED', error: '房间已关闭，禁止提交新消息' };
+      }
+      if (isOwnerMessage && !room.unlimited && room.turnsConsumed + room.turnsReserved >= room.turnLimit) {
+        return {
+          ok: false,
+          code: 'TURN_LIMIT_EXHAUSTED',
+          error: `总回合上限已用满 (${room.turnsConsumed}/${room.turnLimit})，请先在「编辑」中增加总回合上限`,
+        };
       }
       if (!isOwnerMessage && !turnId) {
         return { ok: false, code: 'TURN_ID_REQUIRED', error: '非主人正式发言必须携带有效 turnId' };
@@ -844,15 +897,16 @@ export class ChatRoomStore {
         ? [...new Set(mentions.map((m) => String(m).trim()).filter(Boolean))]
         : [];
       const cleanBlockerOps = Array.isArray(blockerOps) ? blockerOps : [];
+      const cleanAttachments = Array.isArray(attachments) ? attachments : [];
 
       this.db
         .prepare(`
           INSERT INTO room_messages (
             room_id, room_seq, turn_id, generation, member_id, kind, channel,
-            text, mentions_json, candidate_artifact_id, base_content_hash,
+            text, thinking, attachments_json, mentions_json, candidate_artifact_id, base_content_hash,
             source_artifact_hash, review_disposition, blocker_ops_json,
             payload_hash, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           roomId,
@@ -863,6 +917,8 @@ export class ChatRoomStore {
           kind,
           channel,
           String(text ?? ''),
+          thinking ? String(thinking) : null,
+          JSON.stringify(cleanAttachments),
           JSON.stringify(cleanMentions),
           nextArtifactId,
           nextBaseHash,
@@ -889,14 +945,36 @@ export class ChatRoomStore {
           .run(roomId, String(op.blockerId), nextArtifactId, status, memberId, String(op.summary || ''), ts);
       }
 
-      // 合并点名意向：仅记录首个有效非本人 @mention 作为 nextSpeakerMemberId
+      // 合并点名意向：支持 @memberId 或 @displayName（群昵称）精准映射
       let nextSpeaker = room.nextSpeakerMemberId;
-      const activeIds = new Set(
-        this.listMembers(roomId)
-          .filter((m) => m.status === 'active')
-          .map((m) => m.memberId),
-      );
-      const firstMention = cleanMentions.find((m) => m !== memberId && activeIds.has(m));
+      const activeMembers = this.listMembers(roomId).filter((m) => m.status === 'active');
+      const resolveMentionTarget = (raw) => {
+        const key = String(raw || '').trim();
+        if (!key) return null;
+        const byId = activeMembers.find((m) => m.memberId === key);
+        if (byId) return byId.memberId;
+        const byName = activeMembers.find((m) => m.displayName === key);
+        return byName ? byName.memberId : null;
+      };
+      let firstMention = null;
+      for (const raw of cleanMentions) {
+        const resolved = resolveMentionTarget(raw);
+        if (resolved && resolved !== memberId) {
+          firstMention = resolved;
+          break;
+        }
+      }
+      if (!firstMention) {
+        // 兼容中文 @群昵称（例如 "@蓝汐 你好"、"@哈基猫 看看"）
+        const txt = String(text ?? '');
+        for (const m of activeMembers) {
+          if (m.memberId === memberId) continue;
+          if (m.displayName && txt.includes(`@${m.displayName}`)) {
+            firstMention = m.memberId;
+            break;
+          }
+        }
+      }
       if (firstMention) {
         nextSpeaker = firstMention;
       }
@@ -909,10 +987,11 @@ export class ChatRoomStore {
               active_base_content_hash = ?,
               active_source_artifact_hash = ?,
               next_speaker_member_id = ?,
+              burst_used = CASE WHEN ? = 1 THEN 0 ELSE burst_used END,
               updated_at = ?
           WHERE room_id = ?
         `)
-        .run(roomSeq, nextArtifactId, nextBaseHash, nextSourceHash, nextSpeaker, ts, roomId);
+        .run(roomSeq, nextArtifactId, nextBaseHash, nextSourceHash, nextSpeaker, isOwnerMessage ? 1 : 0, ts, roomId);
 
       // 测试/故障注入钩子：若抛出异常，整个事务自动 ROLLBACK，无任何可见消息
       if (typeof beforeCommitHook === 'function') {
@@ -935,6 +1014,8 @@ export class ChatRoomStore {
           kind,
           channel,
           text: String(text ?? ''),
+          thinking: thinking ? String(thinking) : null,
+          attachments: cleanAttachments,
           mentions: cleanMentions,
           candidateArtifactId: nextArtifactId,
           baseContentHash: nextBaseHash,
@@ -1160,6 +1241,8 @@ export class ChatRoomStore {
       kind: r.kind,
       channel: r.channel,
       text: r.text,
+      thinking: r.thinking || null,
+      attachments: safeJsonParse(r.attachments_json, []),
       mentions: safeJsonParse(r.mentions_json, []),
       turnId: r.turn_id || null,
       generation: r.generation ?? null,
@@ -1237,6 +1320,82 @@ export class ChatRoomStore {
    * 可选、可重建的脱敏 board.jsonl 导出。
    * 导出失败绝不影响事务库，且可随时从事务库全量重建。
    */
+  updateRoomSettings(roomId, { title = null, turnLimit = undefined, burstLimit = undefined, modelTier = undefined } = {}) {
+    const ts = nowIso();
+    return this.runInTransaction(() => {
+      const room = this.getRoom(roomId);
+      if (!room) return { ok: false, code: 'ROOM_NOT_FOUND', error: `房间不存在: ${roomId}` };
+      const nextTitle = title !== null && String(title).trim() ? String(title).trim().slice(0, 80) : room.title;
+      let nextTurnLimit = room.turnLimit;
+      if (turnLimit !== undefined && turnLimit !== null && turnLimit !== '') {
+        nextTurnLimit = Math.max(MIN_SHARED_TURN_LIMIT, Number(turnLimit) || room.turnLimit || 8);
+      }
+      let nextBurstLimit = room.burstLimit;
+      if (burstLimit !== undefined && burstLimit !== null && burstLimit !== '') {
+        nextBurstLimit = Math.max(1, Number(burstLimit) || room.burstLimit || 4);
+      }
+      const nextModelTier = modelTier === 'work' ? 'work' : (modelTier === 'cheap' ? 'cheap' : room.modelTier);
+      // 如果原房间因总回合耗尽暂停，加额后自动恢复 active
+      const shouldUnpause =
+        room.roomState === 'paused' &&
+        room.pauseReason === 'turn_limit_reached' &&
+        (nextTurnLimit === null || room.turnsConsumed + room.turnsReserved < nextTurnLimit);
+      this.db
+        .prepare(`
+          UPDATE rooms
+          SET title = ?,
+              turn_limit = ?,
+              burst_limit = ?,
+              model_tier = ?,
+              room_state = CASE WHEN ? = 1 THEN 'active' ELSE room_state END,
+              pause_reason = CASE WHEN ? = 1 THEN NULL ELSE pause_reason END,
+              room_revision = room_revision + 1,
+              updated_at = ?
+          WHERE room_id = ?
+        `)
+        .run(nextTitle, nextTurnLimit, nextBurstLimit, nextModelTier, shouldUnpause ? 1 : 0, shouldUnpause ? 1 : 0, ts, roomId);
+      return { ok: true, room: this.getRoom(roomId) };
+    });
+  }
+
+  renameMember(roomId, memberId, displayName) {
+    const clean = String(displayName || '').trim().slice(0, 32);
+    if (!clean) return { ok: false, code: 'EMPTY_NAME', error: '成员名称不能为空' };
+    const ts = nowIso();
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare('SELECT 1 FROM room_members WHERE room_id = ? AND member_id = ?')
+        .get(roomId, memberId);
+      if (!existing) return { ok: false, code: 'MEMBER_NOT_FOUND', error: `成员不存在: ${memberId}` };
+      this.db
+        .prepare('UPDATE room_members SET display_name = ?, updated_at = ? WHERE room_id = ? AND member_id = ?')
+        .run(clean, ts, roomId, memberId);
+      return { ok: true, memberId, displayName: clean };
+    });
+  }
+
+  togglePinRoom(roomId) {
+    const ts = nowIso();
+    return this.runInTransaction(() => {
+      const room = this.getRoom(roomId);
+      if (!room) return { ok: false, code: 'ROOM_NOT_FOUND', error: `房间不存在: ${roomId}` };
+      const nextPinned = room.pinned ? 0 : 1;
+      this.db
+        .prepare('UPDATE rooms SET pinned = ?, updated_at = ? WHERE room_id = ?')
+        .run(nextPinned, ts, roomId);
+      return { ok: true, pinned: Boolean(nextPinned), room: this.getRoom(roomId) };
+    });
+  }
+
+  deleteRoom(roomId) {
+    return this.runInTransaction(() => {
+      const room = this.getRoom(roomId);
+      if (!room) return { ok: false, code: 'ROOM_NOT_FOUND', error: `房间不存在: ${roomId}` };
+      this.db.prepare('DELETE FROM rooms WHERE room_id = ?').run(roomId);
+      return { ok: true, deletedRoomId: roomId };
+    });
+  }
+
   exportBoardJsonl(roomId, targetPath, { writeFileFn = null } = {}) {
     const rows = this.db
       .prepare('SELECT * FROM room_messages WHERE room_id = ? ORDER BY room_seq ASC')
@@ -1248,6 +1407,8 @@ export class ChatRoomStore {
       kind: r.kind,
       channel: r.channel,
       text: r.text,
+      thinking: r.thinking || null,
+      attachments: safeJsonParse(r.attachments_json, []),
       mentions: safeJsonParse(r.mentions_json, []),
       turnId: r.turn_id || null,
       generation: r.generation ?? null,
