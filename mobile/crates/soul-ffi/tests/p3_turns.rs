@@ -192,6 +192,37 @@ fn mock_llm_turn_offline() {
     assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
 }
 
+/// FFI 20 A 节：置顶目标、约束、文件、便签以后，下一回合的包尾里有置顶行；pinId 原样传回去取消置顶；越界报错不写入。
+#[test]
+fn focus_pin_enters_next_turn() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    let e = &w.engine;
+    let empty = e.focus_state(w.sid.clone()).unwrap();
+    assert!(empty.goal.is_none() && empty.notes.is_empty() && empty.render_tokens == 0);
+    let pin = |kind, text: Option<&str>, path: Option<&str>| FocusPinInput { kind, id: None, text: text.map(str::to_string), path: path.map(str::to_string) };
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::Goal, Some("整理花园笔记"), None)).unwrap();
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::Constraint, Some("不要删除原始笔记"), None)).unwrap();
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::File, None, Some("notes/a.md"))).unwrap();
+    let v = e.focus_pin(w.sid.clone(), pin(FocusPinKind::Note, Some("周五前交初稿"), None)).unwrap();
+    assert_eq!(v.goal.as_ref().map(|g| (g.pin_id.as_str(), g.source.as_str(), g.pinned)), Some(("goal", "manual", true)));
+    assert_eq!((v.constraints.len(), v.active_files[0].pin_id.as_str(), v.notes.len()), (1, "file:notes/a.md", 1));
+    assert!(v.render_tokens > 0 && !v.truncated);
+    assert!(matches!(e.focus_pin(w.sid.clone(), pin(FocusPinKind::Note, Some(&"长".repeat(201)), None)), Err(SoulError::Invalid { code, .. }) if code == "FOCUS_PIN_LIMIT"));
+    assert!(matches!(e.focus_pin(w.sid.clone(), pin(FocusPinKind::File, None, Some("../etc"))), Err(SoulError::Invalid { field, .. }) if field == "path"));
+    assert!(matches!(e.focus_state("s_0123456789abcdef".into()), Err(SoulError::NotFound { .. })));
+    // 下一回合的包尾里有置顶行
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("开始吧"), o).unwrap();
+    rec.finished();
+    let body = w.mock.bodies().last().unwrap().to_string();
+    assert!(body.contains("目标[置顶]：整理花园笔记") && body.contains("约束[置顶]：不要删除原始笔记") && body.contains("置顶锚点["), "{body}");
+    // 取消置顶：用给的 pinId
+    let note = e.focus_state(w.sid.clone()).unwrap().notes[0].pin_id.clone();
+    let v = e.focus_unpin(w.sid.clone(), note).unwrap();
+    let v2 = e.focus_unpin(w.sid.clone(), "goal".into()).unwrap();
+    assert!(v.notes.is_empty() && !v2.goal.unwrap().pinned);
+}
+
 /// FFI 20 D 节：回合跑完，编译清单读得出来，最新的在前，带回合锚点；limit 夹值；会话不存在报 NotFound。
 #[test]
 fn compile_manifests_after_turn() {
