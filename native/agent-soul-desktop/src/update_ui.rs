@@ -999,14 +999,14 @@ fn resolve_sha256_badge_text(
 }
 
 /// Windows 下安全拉起已校验的 `.exe` 更新安装器：
-/// 1. 优先直接 `Command::new(path).args(["/SILENT", "/CLOSEAPPLICATIONS"]).spawn()`；
+/// 1. 优先直接 `Command::new(path).args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTART"]).spawn()`；
 /// 2. 若返回 `os error 740`（`ERROR_ELEVATION_REQUIRED`），回退 Win32 `ShellExecuteW` (`runas`) 发起 UAC 提权，
 ///    直接传递规范路径与参数，零 PowerShell/cmd 字符串拼接；
 /// 3. 任何失败都向上返回可读错误，禁止静默吞错导致窗口白关。
 #[cfg(target_os = "windows")]
 fn spawn_windows_installer(path: &str) -> Result<(), String> {
     const ERROR_ELEVATION_REQUIRED: i32 = 740;
-    let args = ["/SILENT", "/CLOSEAPPLICATIONS"];
+    let args = ["/SILENT", "/CLOSEAPPLICATIONS", "/RESTART"];
     match std::process::Command::new(path).args(args).spawn() {
         Ok(_) => Ok(()),
         Err(err) if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) => {
@@ -1021,7 +1021,7 @@ fn spawn_windows_installer(path: &str) -> Result<(), String> {
 
             let op_w = to_wide_nul(OsStr::new("runas"));
             let file_w = to_wide_nul(OsStr::new(path));
-            let params_w = to_wide_nul(OsStr::new("/SILENT /CLOSEAPPLICATIONS"));
+            let params_w = to_wide_nul(OsStr::new("/SILENT /CLOSEAPPLICATIONS /RESTART"));
             let dir_w = std::path::Path::new(path)
                 .parent()
                 .map(|p| to_wide_nul(p.as_os_str()));
