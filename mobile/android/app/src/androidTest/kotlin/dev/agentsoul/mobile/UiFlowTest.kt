@@ -1237,7 +1237,7 @@ class UiFlowTest {
         waitTurnEnded()
         // 打书签
         rule.onNodeWithTag("lung_toggle").performClick()
-        rule.onNodeWithTag("lung_timeline").performScrollTo().performClick()
+        rule.onNodeWithTag("lung_timeline").performClick()
         waitTag("timeline_sheet")
         rule.onNodeWithTag("timeline_label").performTextInput("定稿前")
         rule.onNodeWithTag("timeline_bookmark").performClick()
@@ -1250,7 +1250,7 @@ class UiFlowTest {
         waitText("回二")
         waitTurnEnded()
         // 回溯到书签：先预览，确认后执行
-        rule.onNodeWithTag("lung_timeline").performScrollTo().performClick()
+        rule.onNodeWithTag("lung_timeline").performClick()
         waitTag("timeline_sheet")
         val rewindBtn = SemanticsMatcher("回溯按钮") { n -> n.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("timeline_rewind_cp_") == true }
         rule.waitUntil(10_000) { rule.onAllNodes(rewindBtn).fetchSemanticsNodes().isNotEmpty() }
