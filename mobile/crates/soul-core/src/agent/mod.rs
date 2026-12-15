@@ -17,6 +17,7 @@
 pub mod backend;
 pub mod budget;
 pub mod context;
+pub mod exec_journal;
 pub mod fold;
 pub mod guard;
 pub mod io;

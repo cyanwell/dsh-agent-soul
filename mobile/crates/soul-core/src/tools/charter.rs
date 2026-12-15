@@ -215,6 +215,10 @@ impl Tool for SoulGuard {
     fn read_only_ok(&self, _: &Value) -> bool {
         true
     }
+    /// 配了判官时模糊层会问模型（联网）；判定本身不写东西，重放无害。
+    fn effect(&self, _: &Value) -> Option<super::effect::ToolEffect> {
+        Some(super::effect::ToolEffect::new(&[super::effect::Effect::Read, super::effect::Effect::Network], true, true))
+    }
     fn run<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx<'a>) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let Some(text) = arg_str(args, "text").filter(|t| !t.trim().is_empty()) else {
