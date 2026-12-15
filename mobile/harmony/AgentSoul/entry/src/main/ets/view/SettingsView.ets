@@ -6,6 +6,7 @@
 import { AboutInfo, EngineApi } from '../engine/EngineApi';
 import { getEngine } from '../engine/EngineHolder';
 import { ABYSSAL, ALL_PALETTES, CELADON, Palette, paletteFor, THEME_ID_KEY } from '../common/Theme';
+import { CommunityThemeSection } from './theme/CommunityThemeSection';
 import { ArkPage } from './ArkPage';
 import { DoctorPage } from './doctor/DoctorPage';
 import { NotifyPage } from './NotifyPage';
@@ -190,6 +191,8 @@ struct ThemePage {
           ForEach(ALL_PALETTES, (t: Palette) => {
             this.row(t.id, t.name, t.isLight ? '浅色' : '深色', t)
           }, (t: Palette) => t.id)
+          // 导入的社区主题（U-14）：view/theme/CommunityThemeSection.ets
+          CommunityThemeSection()
         }
         .alignItems(HorizontalAlign.Start)
         .padding(16)

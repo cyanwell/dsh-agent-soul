@@ -160,6 +160,8 @@ struct ThemePickerScreen: View {
             } header: {
                 Text("旗舰十二曜")
             }
+            // 导入的社区主题（U-14）：Theme/CommunityThemes.swift
+            CommunityThemeSection()
         }
         .scrollContentBackground(.hidden)
         .background(p.surface0)

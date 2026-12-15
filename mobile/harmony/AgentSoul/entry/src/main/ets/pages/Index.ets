@@ -9,6 +9,7 @@ import { AppStatus, describeError } from '../engine/EngineApi';
 import { engineOpenError, getEngine, restartEngine, retryOpen } from '../engine/EngineHolder';
 import { TITLES_KEY } from '../common/SessionTitles';
 import { Palette, paletteFor, THEME_ID_KEY } from '../common/Theme';
+import { CommunityThemes } from '../common/theme/CommunityThemes';
 import { reportFacts } from '../common/platform/PlatformFacts';
 import { NOTIFY_ASKED_KEY } from '../common/platform/SystemNotice';
 import { MainTabs } from '../view/MainTabs';
@@ -52,6 +53,8 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    // 导入的社区主题（U-14）：读盘、登记色板，主题选的是社区主题时第一帧就用得上
+    CommunityThemes.get().load(getContext(this));
     this.startupError = engineOpenError();
     if (this.startupError.length === 0) {
       this.refresh();
