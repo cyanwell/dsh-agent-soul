@@ -237,6 +237,94 @@ pub struct State {
     /// 每个规则键上次发出的情绪。
     #[serde(default)]
     pub last_by_rule: std::collections::BTreeMap<String, String>,
+    /// 情绪进提示词的开关（使用者 12-15 定「先全注入」，默认开；关掉以后只演化状态、不注入）。
+    #[serde(default = "default_inject")]
+    pub inject: bool,
+}
+
+fn default_inject() -> bool {
+    true
+}
+
+/// 情绪段在包尾里两段合计的上限（主会话定）。
+pub const INJECT_MAX_TOKENS: u64 = 200;
+
+/// 护栏（群主定，注入时必带）。
+pub const GUARD: &str = "遇代码、核查或排障时，情绪只留在称呼与收尾留白，绝不稀释事实与结论密度。";
+
+/// 普通对话的注入分级（群主 12-15 的示意：L0 静默平态 / L1 微澜轻漾 / L2 张力·重逢），阈值用现有的 V/A 状态定：
+/// - L0：|valence| < 0.20、arousal < 0.35、不是久别重逢 → 不注入，零开销；
+/// - L2：|valence| ≥ 0.45，或 arousal ≥ 0.60，或 intensity ≥ 0.60，或久别重逢（距上一个用户回合 ≥ 12 小时）→ 行为投影；
+/// - 其余 L1：轻量的一两句。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    L0,
+    L1,
+    L2,
+}
+
+pub const L0_VALENCE: f64 = 0.20;
+pub const L0_AROUSAL: f64 = 0.35;
+pub const L2_VALENCE: f64 = 0.45;
+pub const L2_AROUSAL: f64 = 0.60;
+pub const L2_INTENSITY: f64 = 0.60;
+/// 久别重逢：距上一个用户回合至少这么久（毫秒）。
+pub const REUNION_GAP_MS: u64 = 12 * 3600 * 1000;
+
+pub fn level(s: &State, reunion: bool) -> Level {
+    if reunion || s.valence.abs() >= L2_VALENCE || s.arousal >= L2_AROUSAL || s.intensity >= L2_INTENSITY {
+        Level::L2
+    } else if s.valence.abs() < L0_VALENCE && s.arousal < L0_AROUSAL {
+        Level::L0
+    } else {
+        Level::L1
+    }
+}
+
+/// 行为投影：把情绪翻译成怎么说话。
+fn projection(e: &str) -> &'static str {
+    match e {
+        "happy" => "兴致足，可以多聊两句，语气上扬一点",
+        "curious" => "可以主动追问一句，把话头递回去",
+        "warm" => "先接住对方的情绪，再说事",
+        "tease" => "可以轻轻打趣一句，但不越界",
+        "pout" => "可以小小吐槽一句，再回到正事",
+        "think" => "收起闲聊，直奔要点",
+        "shock" => "先说清楚风险和马上能做的动作",
+        "shy" => "短句，点到为止",
+        "sleepy" => "放慢、留白，不追问",
+        _ => "平常心，照常说",
+    }
+}
+
+/// 普通对话这一轮的情绪段（按 [`level`] 分级；L0 和开关关着时 None）。合计 ≤ [`INJECT_MAX_TOKENS`]。
+pub fn conversation_cue(s: &State, reunion: bool) -> Option<String> {
+    if !s.inject {
+        return None;
+    }
+    let e = emotion_code(&s.dominant).unwrap_or("neutral");
+    let text = match level(s, reunion) {
+        Level::L0 => return None,
+        Level::L1 => format!("情绪·微澜：此刻偏「{}」，语气上带一点就好。{GUARD}", label(e)),
+        Level::L2 => {
+            let mut lines = vec![format!("情绪·张力：此刻明显偏「{}」（强度 {}，性格：{}）。", label(e), trim_num(s.intensity), s.preset().label)];
+            if reunion {
+                lines.push("- 久别重逢：先自然地打个招呼，接上上次的话头。".into());
+            }
+            lines.push(format!("- 行为投影：{}；{}。", projection(e), meta(e).1));
+            lines.push(format!("- {GUARD}"));
+            lines.join("\n")
+        }
+    };
+    let cap = |t: String| (crate::agent::context::estimate_tokens(&t) <= INJECT_MAX_TOKENS).then_some(t);
+    cap(text)
+}
+
+/// 注入的场景：普通对话（使用者定的，电脑端没有）、自主回合（对应电脑端主动搭话的判断提示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scene {
+    Conversation,
+    Autonomy,
 }
 
 fn default_preset() -> String {
@@ -265,6 +353,7 @@ impl Default for State {
             timeline: Vec::new(),
             recent: Vec::new(),
             last_by_rule: std::collections::BTreeMap::new(),
+            inject: true,
         }
     }
 }
@@ -354,6 +443,11 @@ impl State {
     /// 气质档案的静态说明（同电脑端 `compileJudgingStaticBlock` 的格式；最后一行的「15~28 字短句」是电脑端主动搭话短消息的要求，
     /// 手机自主回合不是写短消息，改成按姿态说话）。
     pub fn static_block(&self) -> String {
+        self.static_lines().join("\n")
+    }
+
+    /// 气质说明的各行：标题、档案、高灵敏度、低灵敏度、表达纪律。
+    fn static_lines(&self) -> Vec<String> {
         let p = self.preset();
         let mut entries: Vec<(&str, f64)> = SENS_ORDER.iter().map(|e| (*e, p.sensitivity(e))).collect();
         entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -377,7 +471,46 @@ impl State {
             format!("- 低灵敏度收敛情绪（减少温吞套话）：{low}"),
             "- 表达纪律：严格按本轮 `selectedEmotion`、`expressionIntensity` 与 `pragmaticPosture` 的姿态说话，绝不自报情绪名、绝不催睡说教、工程紧急告警保持干脆利落。".to_string(),
         ]
-        .join("\n")
+        .to_vec()
+    }
+
+    /// 普通对话用的「这次的情绪」：就是当前的主导情绪（普通回合不重新抽样，状态已经按用户这句话演化过）。
+    pub fn current_pick(&self) -> Pick {
+        let e = emotion_code(&self.dominant).unwrap_or("neutral");
+        let (cluster, posture) = meta(e);
+        let p = self.preset();
+        let intensity = ((p.sensitivity(e) * p.amp.clamp(0.65, 1.35) * 0.68).clamp(0.45, 1.5) * 100.0).round() / 100.0;
+        Pick { emotion: e, zh: label(e), cluster, posture, expression_intensity: intensity }
+    }
+
+    /// 拼成包尾里的情绪段：气质说明 + 这次的情绪，两段合计不超过 [`INJECT_MAX_TOKENS`]。
+    /// 超了先去掉气质说明里的高 / 低灵敏度两行，还超就只留这次的情绪。开关关着返回 None。
+    pub fn compose(&self, pick: &Pick, scene: Scene) -> Option<String> {
+        if !self.inject {
+            return None;
+        }
+        let cue = format!("{}\n{GUARD}", cue_block_for(pick, scene));
+        let tokens = |s: &str| crate::agent::context::estimate_tokens(s);
+        let mut lines = self.static_lines();
+        loop {
+            let text = format!("{}\n\n{cue}", lines.join("\n"));
+            if tokens(&text) <= INJECT_MAX_TOKENS {
+                return Some(text);
+            }
+            // 依次去掉：低灵敏度、高灵敏度；再把档案缩成一行短的、去掉表达纪律（这次情绪段的最后一句已经说了不报情绪名）；
+            // 还超就只留这次的情绪
+            if let Some(i) = lines.iter().rposition(|l| l.starts_with("- 低灵敏度") || l.starts_with("- 高灵敏度")) {
+                lines.remove(i);
+                continue;
+            }
+            let p = self.preset();
+            let short = vec![lines[0].clone(), format!("- 当前人格情绪档案：{}（{}）| 表达张力={}x", p.code, p.label, trim_num(p.amp))];
+            if lines != short {
+                lines = short;
+                continue;
+            }
+            return Some(cue).filter(|c| tokens(c) <= INJECT_MAX_TOKENS);
+        }
     }
 }
 
@@ -390,8 +523,17 @@ fn trim_num(x: f64) -> String {
 /// 这次挑中的情绪（同电脑端 `compileJudgingEmotionCue` 的格式；字段顺序照抄；最后一句的 outreach / shortMessage 是电脑端主动搭话
 /// JSON 的要求，手机自主回合改成「跟用户说话时」）。
 pub fn cue_block(pick: &Pick) -> String {
+    cue_block_for(pick, Scene::Autonomy)
+}
+
+/// 同 [`cue_block`]，最后一句按场景：自主回合「跟用户说话时」；普通对话「这一轮跟用户说话时」（使用者 12-15 定普通对话也注入）。
+pub fn cue_block_for(pick: &Pick, scene: Scene) -> String {
+    let tail = match scene {
+        Scene::Autonomy => "If you speak to the user in this autonomous turn, embody pragmaticPosture & expressionIntensity without naming the emotion.",
+        Scene::Conversation => "这一轮跟用户说话时按 pragmaticPosture 与 expressionIntensity 的姿态说，不要说出情绪名。",
+    };
     format!(
-        "[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]\n{{\"selectedEmotion\":\"{}\",\"emotionZh\":\"{}\",\"pragmaticCluster\":\"{}\",\"expressionIntensity\":{},\"pragmaticPosture\":\"{}\"}}\nIf you speak to the user in this autonomous turn, embody pragmaticPosture & expressionIntensity without naming the emotion.",
+        "[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]\n{{\"selectedEmotion\":\"{}\",\"emotionZh\":\"{}\",\"pragmaticCluster\":\"{}\",\"expressionIntensity\":{},\"pragmaticPosture\":\"{}\"}}\n{tail}",
         pick.emotion,
         pick.zh,
         pick.cluster,

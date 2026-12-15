@@ -1,7 +1,8 @@
 //! 情绪状态（FFI 21 B 节，内核 K-21 `soul_core::emotion`）。界面：灵境的情绪「底色」和「性格」设置。
 //!
-//! 进提示词的规则同电脑端 always-on-intent：普通用户回合不注入；自主回合（对应电脑端的主动搭话判断）在包尾放气质说明和这次的情绪姿态。
-//! 换了气质预设，下一次自主回合的提示词就跟着变。
+//! 进提示词（使用者 12-15 定「先全注入」）：普通用户回合和自主回合都在包尾放气质说明 + 情绪姿态，两段合计 ≤ 200 token，
+//! 开关 `set_emotion_inject` 默认开。电脑端普通对话不注入（只在主动搭话判断里注入），这里是有意不同。
+//! 换了气质预设，下一轮的提示词就跟着变。
 
 use chrono::{DateTime, Local, SecondsFormat};
 
@@ -35,6 +36,9 @@ pub struct EmotionStateView {
     pub updated_at: Option<String>,
     /// 最近 ≤ 24 个点，旧的在前。
     pub timeline: Vec<EmotionPoint>,
+    /// 情绪进提示词的开关（默认开）。
+    #[uniffi(default = true)]
+    pub inject_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -64,6 +68,7 @@ pub(crate) fn view(s: &soul_core::emotion::State) -> EmotionStateView {
             .iter()
             .map(|p| EmotionPoint { at: iso(p.at_ms).unwrap_or_default(), valence: p.valence, arousal: p.arousal, dominant: p.emotion.clone() })
             .collect(),
+        inject_enabled: s.inject,
     }
 }
 
@@ -91,6 +96,15 @@ impl SoulEngine {
         if !self.inner.agent.set_emotion_preset(code.trim()) {
             return Err(SoulError::invalid("INVALID_INPUT", "code", format!("没有这个气质预设：{code}")));
         }
+        Ok(())
+    }
+
+    /// 情绪进提示词的开关（默认开；使用者 12-15 定「先全注入」，留这个开关以后不想要能关）。
+    /// 关掉以后情绪照样演化、照样给界面当底色，只是包尾不放情绪段；从下一个回合起生效。整体只读报 `ReadOnly`。
+    pub fn set_emotion_inject(&self, enabled: bool) -> Result<(), SoulError> {
+        self.inner.alive()?;
+        self.inner.writable()?;
+        self.inner.agent.set_emotion_inject(enabled);
         Ok(())
     }
 }

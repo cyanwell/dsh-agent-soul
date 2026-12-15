@@ -93,7 +93,7 @@ pub async fn collect_sections(providers: &[Arc<dyn TailProvider>], query: &TailQ
 pub struct StepSections {
     /// FocusState 渲染出的正文（段头由这里加）。
     pub focus: Option<String>,
-    /// 自主回合的情绪姿态（K-21；普通用户回合为 None）。
+    /// 情绪姿态（K-21；普通用户回合和自主回合都有，开关关掉或续跑回合为 None）。
     pub emotion: Option<String>,
     pub hmm_chain: Option<String>,
     pub questions: Option<String>,
@@ -121,7 +121,7 @@ impl StepSections {
             v.push(TailSection::new("focus-state", super::focus::TITLE, t));
         }
         if let Some(t) = self.emotion.filter(|t| !js_trim(t).is_empty()) {
-            v.push(TailSection::new("emotion-cue", "情绪姿态（自主时间）", t));
+            v.push(TailSection::new("emotion-cue", "情绪姿态", t));
         }
         if let Some(t) = self.hmm_chain.filter(|t| !js_trim(t).is_empty()) {
             v.push(TailSection::new("hmm-chain", "", t));

@@ -211,6 +211,15 @@ fn emotion_state_and_presets() {
     e.set_emotion_preset("gentle".into()).unwrap();
     assert_eq!(e.emotion_state().preset, "gentle");
     assert!(matches!(e.set_emotion_preset("nope".into()), Err(SoulError::Invalid { field, .. }) if field == "code"));
+    // 情绪进提示词：默认开，这一轮的请求包尾里有情绪段；关掉以后下一轮没有
+    assert!(e.emotion_state().inject_enabled);
+    assert!(w.mock.bodies()[0].to_string().contains("情绪姿态"));
+    e.set_emotion_inject(false).unwrap();
+    assert!(!e.emotion_state().inject_enabled);
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("再聊一句"), o).unwrap();
+    rec.finished();
+    assert!(!w.mock.bodies().last().unwrap().to_string().contains("情绪姿态"));
 }
 
 /// FFI 20 A 节：置顶目标、约束、文件、便签以后，下一回合的包尾里有置顶行；pinId 原样传回去取消置顶；越界报错不写入。

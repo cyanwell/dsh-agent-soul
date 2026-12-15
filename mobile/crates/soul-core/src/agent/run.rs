@@ -516,6 +516,13 @@ impl AgentLoop {
         true
     }
 
+    /// 情绪进提示词的开关（K-21，默认开）。整体只读时只改内存。
+    pub fn set_emotion_inject(&self, enabled: bool) {
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.inject = enabled;
+        self.save_emotion(&e);
+    }
+
     fn save_emotion(&self, e: &crate::emotion::State) {
         if !self.env.whole_read_only {
             // 尽力而为：写不进去不影响回合
@@ -922,19 +929,26 @@ impl AgentLoop {
         let mut stall_retries = 0u32;
         // 主动想起：第 1 步定下，整轮冻结在包尾的 hmm-chain 段
         let mut recall_block: Option<String> = None;
-        // 情绪（K-21，同电脑端 always-on-intent）：普通用户回合只用用户这句话演化状态、不注入（电脑端「只读情绪观察」）；
-        // 自主回合对应电脑端的主动搭话：挑一种情绪，静态气质说明 + 这次的姿态整轮冻结在包尾（不放 system，不破坏前缀缓存）
+        // 情绪（K-21）：
+        // - 普通用户回合：用用户这句话演化状态（同电脑端 always-on-intent 的只读观察），再按使用者 / 群主 12-15 的决定分级注入
+        //   （L0 静默平态不注入、L1 微澜一两句、L2 张力·重逢给行为投影；电脑端普通对话不注入，这里有意不同）；
+        // - 自主回合对应电脑端的主动搭话：挑一种情绪（同电脑端），气质说明 + 这次的姿态。
+        // 都是瞬态：只拼进这一轮请求的包尾（不落帧、不进历史和索引），整轮各步一样，不进 system（保住前缀缓存）；
+        // 合计 ≤ 200 token，带护栏一句，开关关着就不放。
         let emotion_cue: Option<String> = {
             let now = crate::session::frame::now_ms();
             let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
             match input.origin {
                 Origin::User => {
+                    // 久别重逢：距上一个用户回合（上次演化）至少 12 小时
+                    let reunion = e.updated_at_ms != 0 && now.saturating_sub(e.updated_at_ms) >= crate::emotion::REUNION_GAP_MS;
                     if let Some(t) = input.user_text.as_deref().filter(|t| crate::echo::content_class::classify(t) == crate::echo::content_class::TextClass::Dialogue)
                         && e.observe_turn(t, "", now)
                     {
                         self.save_emotion(&e);
                     }
-                    None
+                    // 分级注入（群主 12-15）：L0 不注入，L1 一两句，L2 行为投影；瞬态，只在这一轮的包尾里
+                    crate::emotion::conversation_cue(&e.decayed(now), reunion)
                 }
                 Origin::Autonomy => {
                     // 抽样用的随机数取自当下的毫秒（不需要密码学随机）
@@ -942,7 +956,7 @@ impl AgentLoop {
                     let pick = e.pick_for_autonomy(roll);
                     e.record_emitted(crate::emotion::AUTONOMY_RULE_KEY, pick.emotion, now);
                     self.save_emotion(&e);
-                    Some(format!("{}\n\n{}", e.static_block(), crate::emotion::cue_block(&pick)))
+                    e.compose(&pick, crate::emotion::Scene::Autonomy)
                 }
                 Origin::Resume => None,
             }
