@@ -99,8 +99,10 @@ export function capabilityView({
   const AURABOT_WHY = {
     'disabled': '已在配置中关闭（config.aurabot.enabled = false），改回 true 并重启即可启用',
     'managed': '托管预检模式下跳过加载',
-    'failed': '内建 Aurabot Native 挂载失败（请查看启动日志或 /aurabot 页面）',
-    'loading': '内建 Aurabot Native 正在启动',
+    'readonly': '只读模式（AGENT_SOUL_READONLY=1）下跳过副作用挂载',
+    'unavailable': 'Rust 微内核（agent-soul-kernel）暂未就绪，AuraBot 处于待命降级态',
+    'failed': '内建 Pure-Rust AuraBot 挂载失败（请查看启动日志或 /aurabot 页面）',
+    'loading': '内建 Pure-Rust AuraBot 正在启动',
   };
 
   const f = (id, name, needs, available, why, extra = null) => ({

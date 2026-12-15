@@ -106,7 +106,7 @@ export function listSessionFiles(sourceRoot) {
       if (!SESSION_FILE_RE.test(en.name)) continue;
       const file = path.join(dir, en.name);
       const sid = path.basename(path.dirname(file));
-      const ver = Number((en.name.match(/\.v([34])\./) || [])[1] || 0);
+      const ver = Number((en.name.match(/\.v([0-9]+)\./) || [])[1] || 0);
       files.push({ file, sid, ver });
     }
   }
@@ -253,7 +253,7 @@ export function runLiveSync(options) {
     const sourcePathPosix = String(sourceRoot).replace(/\\/g, '/');
     const prior = peekPriorTail(dbPath, sourcePathPosix);
     const raw = listSessionFiles(sourceRoot);
-    if (!raw.length) fail('E_NO_SESSIONS', 'no session.v[34].jsonl.zstd under ' + sourceRoot, 4);
+    if (!raw.length) fail('E_NO_SESSIONS', 'no session[.vN].jsonl.zstd under ' + sourceRoot, 4);
     const resolved = resolveSessionVersions(raw);
     if (resolved.ambiguous.length) {
       fail('E_AMBIGUOUS_SESSION', resolved.ambiguous.length + ' 个会话有同版本多文件，没有任何结构性判据能分出谁是真的：'
@@ -296,7 +296,7 @@ export function runLiveSync(options) {
       //   原来这里直接拿清单去构建 —— 于是本机 6 个 v3/v4 双文件会话把整批拒了，
       //   而同样的数据走「自动列清单」那条路是能过的。**两条路不同结论 = 最难查的那类 bug。**
       const rawRows = readManifestRows(manifestPath);
-      const withVer = rawRows.rows.map((r) => ({ file: r.file, sid: r.sid, ws: r.ws, ver: Number((path.basename(r.file).match(/\.v([34])\./) || [])[1] || 0) }));
+      const withVer = rawRows.rows.map((r) => ({ file: r.file, sid: r.sid, ws: r.ws, ver: Number((path.basename(r.file).match(/\.v([0-9]+)\./) || [])[1] || 0) }));
       const pick = resolveSessionVersions(withVer);
       if (pick.ambiguous.length) {
         fail('E_AMBIGUOUS_SESSION', pick.ambiguous.length + ' 个会话有同版本多文件：' + pick.ambiguous.slice(0, 5).map((x) => x.sid).join(', '), 3, { ambiguous: pick.ambiguous.slice(0, 20) });
@@ -316,7 +316,7 @@ export function runLiveSync(options) {
       //   而同一个根走外部清单那条路（上方 279-296）是会去重的。
       //   ★ 判据：`diskFiles` 已经在本函数开头解析过（含 v3/v4 择优 + 歧义拒绝），
       //     这里就该用它 —— 两条路必须同一个结论。
-      if (!diskFiles.length) fail('E_NO_SESSIONS', 'no session.v[34].jsonl.zstd under ' + sourceRoot, 4);
+      if (!diskFiles.length) fail('E_NO_SESSIONS', 'no session[.vN].jsonl.zstd under ' + sourceRoot, 4);
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-live-manifest-'));
       manifestPath = path.join(tmpRoot, 'files.jsonl');
       manifestInfo = writeManifest(diskFiles, manifestPath);

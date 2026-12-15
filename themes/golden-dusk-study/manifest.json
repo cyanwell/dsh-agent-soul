@@ -1,0 +1,95 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "golden-dusk-study",
+  "codeNum": "10",
+  "name": "暖暮书斋 · Dusk",
+  "shortLabel": "暖暮",
+  "subtitle": "落日暖烟紫红 · 橘金逆光琥珀 · 暖金声波陪伴书斋",
+  "description": "黄昏电车与暖暮书斋皮肤：暖烟紫红磨砂玻璃、暖霞白高对比文字、落日橘金琥珀与暮云薰衣紫。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "golden_dusk_study"
+  ],
+  "tags": [
+    "dark",
+    "warm",
+    "dusk",
+    "study"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#16111D",
+      "canvas": "#16111D",
+      "card": "#1F1829",
+      "elevated": "#292036",
+      "input": "#191322",
+      "code": "#181220",
+      "glass": "rgba(31, 24, 41, 0.72)",
+      "glassStrong": "rgba(37, 28, 49, 0.86)"
+    },
+    "text": {
+      "primary": "#FDF4EC",
+      "secondary": "#D5C2D1",
+      "muted": "#A38FA8",
+      "code": "#FBECE1"
+    },
+    "accent": {
+      "primary": "#F49B60",
+      "secondary": "#C4A1F5",
+      "highlight": "#FFB87A",
+      "warm": "#F7B26A",
+      "gradient": "linear-gradient(135deg, #F49B60 0%, #C4A1F5 100%)",
+      "glow": "rgba(244, 155, 96, 0.44)"
+    },
+    "semantic": {
+      "ok": "#5CE0B8",
+      "warn": "#F7BA58",
+      "err": "#FF8C8C",
+      "info": "#82BEFF"
+    },
+    "border": {
+      "subtle": "rgba(72, 55, 89, 0.56)",
+      "default": "#483759",
+      "glow": "rgba(244, 155, 96, 0.54)",
+      "specular": "#FFE6CF"
+    },
+    "decor": {
+      "seal": "#F09458",
+      "bookmarkPrimary": "#F49B60",
+      "bookmarkSecondary": "#C4A1F5",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "glass",
+    "radiusPx": 16,
+    "glassBlurPx": 18,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.032,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": null,
+    "fallbackAsset": "/assets/bg-yanqing-sanctum.jpg",
+    "opacity": 0.42,
+    "scrim": "linear-gradient(180deg, rgba(22, 17, 29, 0.44), rgba(22, 17, 29, 0.68) 45%, rgba(22, 17, 29, 0.88))",
+    "ambient": "radial-gradient(circle at 22% 18%, rgba(244, 155, 96, 0.16), transparent 48%), radial-gradient(circle at 80% 76%, rgba(196, 161, 245, 0.14), transparent 52%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

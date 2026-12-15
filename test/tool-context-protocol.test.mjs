@@ -210,11 +210,20 @@ test('1. tool: 门牌编解码严格校验防穿越 + 真实 Rust Kernel Domain 
 test('2. ToolRegistry 一步到位强校验 + 11 类模板 + 动态长度阈值 + 单调哨兵守卫 + tool_log_read', async () => {
   const reg = new ToolRegistry();
 
-  // 缺 digest / 非法 kind / custom 缺 extract / lifecycle 缺 key / targetArgs 非数组均硬报错
+  // 显式非法 digest / 非法 kind / custom 缺 extract / lifecycle 缺 key / targetArgs 非数组均硬报错；
+  // 未声明 digest（undefined）时 ToolRegistry.register 自动兜底为安全默认 auto 摘要契约（兼容传统/HPA 插件）
   assert.throws(
-    () => reg.register({ name: 'bad_missing', handler: () => 'x' }),
+    () => reg.register({ name: 'bad_null', handler: () => 'x', digest: null }),
     (e) => e.code === TOOL_DIGEST_CONTRACT_ERROR
   );
+  assert.throws(
+    () => validateDigestSpec('bad_missing', undefined),
+    (e) => e.code === TOOL_DIGEST_CONTRACT_ERROR
+  );
+  const disposeLegacy = reg.register({ name: 'legacy_auto_fallback', handler: () => 'x' });
+  assert.equal(reg.tools.get('legacy_auto_fallback')?.digest?.kind, 'auto');
+  assert.equal(reg.tools.get('legacy_auto_fallback')?.digest?.foldPolicy, 'turn-end');
+  disposeLegacy();
   assert.throws(
     () => validateDigestSpec('bad_kind', { kind: 'magic', targetArgs: [] }),
     (e) => e.code === TOOL_DIGEST_CONTRACT_ERROR

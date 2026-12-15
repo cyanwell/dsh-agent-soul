@@ -118,7 +118,9 @@ export function createEventDecider (opts = {}) {
   }
 
   function frameIndex () {
-    if (!store || typeof store.readAll !== 'function') return null
+    if (!store) return null
+    if (typeof store.getIndex === 'function') return store.getIndex()
+    if (typeof store.readAll !== 'function') return null
     const rows = store.readAll()
     const m = new Map()
     for (const r of Array.isArray(rows) ? rows : []) {

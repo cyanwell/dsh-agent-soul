@@ -1,0 +1,1214 @@
+//! `workspace/left_rail.rs` —— Antigravity 级克制清晰左栏会话树。
+//!
+//! 核心能力：
+//! - 默认会话区仅展示 AgentSoul 原生会话（`is_native == true`），告别外部同步会话刷屏；
+//! - 列表下方提供清晰克制的单击入口 `🌐 外部平台会话 (N) ▸/▾`（默认收起），展开后带平台短标签（AGY / AuraBot / DSH 等）浏览；
+//! - 原生区与外部区均支持默认前 10 条折叠 + `展开更多 (M)` / `收起`；
+//! - 每条会话极简单行排版（状态点 + 按像素宽度精准截断标题 + hover 完整 tooltip + 右侧低饱和相对时间 `刚刚/5m/7h/2d`）；
+//! - 置顶 / 重命名 / 归档 / 恢复 / 删除全链路持久化至后端 `PATCH /api/sessions/:id` 等接口。
+
+use crate::api::ApiHub;
+use crate::chat_panel::{SessionRowAction, SessionSortMode};
+use crate::models::SessionMeta;
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
+use crate::ui_kit::{
+    action_pill_button, interactive_chip, mono_meta, paint_themed_control_surface, semantic_badge,
+    ControlRole, IconKind,
+};
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
+    Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
+};
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_VISIBLE_LIMIT: usize = 10;
+
+/// 左栏操作回传动作，由 `workspace/mod.rs` 统一调度状态与后端持久化。
+#[derive(Debug, Clone)]
+pub enum LeftRailAction {
+    CreateSession,
+    SelectActiveSession(String),
+    SelectArchivedSession(SessionMeta),
+    SwitchArchiveMode(bool),
+    RenameSession { id: String, title: String },
+    TogglePinSession { id: String, pinned: bool },
+    SessionRowCmd { id: String, action: SessionRowAction },
+    #[allow(dead_code)]
+    OpenHubTarget(String),
+}
+
+/// 左栏分组、折叠抽屉与重命名 UI 状态。
+#[derive(Debug, Default, Clone)]
+pub struct LeftRailUiState {
+    pub pinned_ids: HashSet<String>,
+    pub starred_ids: HashSet<String>,
+    pub custom_titles: HashMap<String, String>,
+    pub renaming_id: Option<String>,
+    pub rename_draft: String,
+    pub menu_id: Option<String>,
+    pub menu_pos: Option<Pos2>,
+    /// ★ FIX2(sess-menu-close)：打开菜单的那一帧跳过「点在外面」关闭判定。
+    pub menu_skip_close_frame: bool,
+    /// 原生会话超过 10 条时是否展开全部（默认 false 折叠）。
+    pub native_expanded: bool,
+    /// 外部平台会话抽屉展开态（默认 false 收起，单击展开）。
+    pub external_drawer_open: bool,
+    /// 外部平台会话超过 10 条时是否展开全部（默认 false 折叠）。
+    pub external_expanded: bool,
+}
+
+impl LeftRailUiState {
+    pub fn is_pinned(&self, meta: &SessionMeta) -> bool {
+        meta.pinned || self.pinned_ids.contains(&meta.id)
+    }
+
+    pub fn effective_title(&self, meta: &SessionMeta) -> String {
+        if let Some(custom) = self.custom_titles.get(&meta.id) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(t) = meta.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_placeholder_title(t, &meta.id) {
+                return t.to_string();
+            }
+        }
+        if !meta.resolved_is_native() {
+            let clean = strip_external_prefix(&meta.id);
+            if !clean.is_empty() {
+                return clean.chars().take(18).collect();
+            }
+        }
+        "新对话".to_string()
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_pin(&mut self, id: &str) -> bool {
+        if self.pinned_ids.remove(id) {
+            false
+        } else {
+            self.pinned_ids.insert(id.to_string());
+            true
+        }
+    }
+
+    pub fn toggle_star(&mut self, id: &str) {
+        if !self.starred_ids.remove(id) {
+            self.starred_ids.insert(id.to_string());
+        }
+    }
+}
+
+pub fn short_session_id(id: &str) -> String {
+    id.chars().take(10).collect()
+}
+
+pub fn is_placeholder_title(title: &str, session_id: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "新会话"
+            | "新建会话"
+            | "新对话"
+            | "未命名"
+            | "未命名会话"
+            | "untitled"
+            | "untitled chat"
+            | "new chat"
+            | "new session"
+            | "default"
+    ) {
+        return true;
+    }
+    let sid_low = session_id.trim().to_ascii_lowercase();
+    if !sid_low.is_empty() && (low == sid_low || (low.len() >= 6 && sid_low.starts_with(&low))) {
+        return true;
+    }
+    if t.starts_with("会话 ") || t.starts_with("对话 ") {
+        let rest = t.split_whitespace().nth(1).unwrap_or("");
+        if rest.len() >= 4
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_external_prefix(id: &str) -> &str {
+    let trimmed = id.trim();
+    for p in [
+        "agy-", "agy_", "antigravity-", "ab-", "ab_", "aurabot-", "qq-", "qq_", "dsh-", "dsh_",
+        "wb-", "wb_", "workbuddy-", "claude-", "cc-", "codex-", "cursor-", "gemini-", "ext-",
+    ] {
+        if trimmed.len() > p.len() && trimmed[..p.len()].eq_ignore_ascii_case(p) {
+            return &trimmed[p.len()..];
+        }
+    }
+    trimmed
+}
+
+/// 格式化低饱和相对时间（`刚刚 / 5m / 7h / 2d / 3mo`）。
+pub fn format_relative_time(ts_ms: Option<f64>) -> String {
+    let Some(ms) = ts_ms.filter(|v| v.is_finite() && *v > 0.0) else {
+        return String::new();
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(ms);
+    let diff_sec = ((now_ms - ms) / 1000.0).max(0.0) as u64;
+    if diff_sec < 60 {
+        "刚刚".to_string()
+    } else if diff_sec < 3600 {
+        format!("{}m", diff_sec / 60)
+    } else if diff_sec < 86_400 {
+        format!("{}h", diff_sec / 3600)
+    } else if diff_sec < 86_400 * 30 {
+        format!("{}d", diff_sec / 86_400)
+    } else if diff_sec < 86_400 * 365 {
+        format!("{}mo", diff_sec / (86_400 * 30))
+    } else {
+        format!("{}y", diff_sec / (86_400 * 365))
+    }
+}
+
+/// 按真实像素宽度精准截断单行文字并补省略号，杜绝溢出与右栏时间相撞。
+fn truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    if max_width <= 24.0 || text.is_empty() {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text.to_string();
+    }
+    let ell_w = painter
+        .layout_no_wrap("…".to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let budget = (max_width - ell_w).max(12.0);
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let cand: String = chars[..mid].iter().collect();
+        let w = painter
+            .layout_no_wrap(cand, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        let mut out: String = chars[..lo].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 渲染左栏会话树（默认仅原生会话 + 折叠更多 + 外部平台会话单击抽屉）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_left_rail(
+    ui: &mut Ui,
+    api: &ApiHub,
+    sessions: &[SessionMeta],
+    archived_sessions: &[SessionMeta],
+    show_archived: bool,
+    selected_session_id: Option<&str>,
+    viewing_archived_id: Option<&str>,
+    streaming_session_ids: &HashSet<String>,
+    session_filter: &mut String,
+    session_sort: &mut SessionSortMode,
+    sessions_loading: bool,
+    sessions_error: Option<&str>,
+    create_busy: bool,
+    rail_state: &mut LeftRailUiState,
+    elapsed: f32,
+) -> Vec<LeftRailAction> {
+    let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
+    let mut actions = Vec::new();
+
+    // 1. 顶部新建会话 CTA + 归档切换 + 刷新
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let new_lbl = if create_busy { "创建中..." } else { "+ 新会话" };
+        let new_font = FontId::new(type_scale::CAPTION, crate::theme::font_family_bold());
+        let new_fg = if cur_theme == ThemeId::ObsidianPrism || is_editorial {
+            tp.accent_primary
+        } else {
+            tp.text_primary
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(new_lbl.to_string(), new_font, new_fg);
+        let btn_w = (galley.size().x + 22.0).max(84.0).ceil();
+        let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(btn_w, 28.0), Sense::click());
+        if btn_resp.hovered() && !create_busy {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if ui.is_rect_visible(btn_rect) {
+            paint_themed_control_surface(
+                ui.painter(),
+                btn_rect,
+                &tp,
+                ControlRole::PrimaryCta,
+                tp.accent_primary,
+                !create_busy,
+                btn_resp.hovered(),
+                None,
+            );
+            let tpos = pos2(
+                btn_rect.center().x - galley.size().x * 0.5,
+                btn_rect.center().y - galley.size().y * 0.5 - 0.5,
+            );
+            ui.painter().galley(tpos, galley, new_fg);
+        }
+        if btn_resp.clicked() && !create_busy {
+            actions.push(LeftRailAction::CreateSession);
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                "",
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .on_hover_text("刷新会话列表")
+            .clicked()
+            {
+                api.fetch_sessions();
+                if show_archived {
+                    api.fetch_archived_sessions();
+                }
+            }
+
+            let arch_lbl = if show_archived { "返回" } else { "归档" };
+            if interactive_chip(ui, &tp, arch_lbl, show_archived, tp.semantic_warn)
+                .on_hover_text(if show_archived {
+                    "返回原生对话列表"
+                } else {
+                    "查看已归档会话（支持只读浏览与恢复）"
+                })
+                .clicked()
+            {
+                actions.push(LeftRailAction::SwitchArchiveMode(!show_archived));
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    // 2. 轻量搜索框
+    let search_slot = ui.painter().add(Shape::Noop);
+    let search_inner = Frame::NONE
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.add_sized(
+                vec2((ui.available_width() - 2.0).max(100.0), 20.0),
+                TextEdit::singleline(session_filter)
+                    .hint_text("搜索对话标题或 ID...")
+                    .frame(false),
+            );
+        });
+    let mut search_st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer {
+            0.0
+        } else if is_editorial {
+            4.0
+        } else {
+            9.0
+        }),
+        Some(palette::with_alpha(
+            tp.bg_input,
+            if tp.is_light { 236 } else { 196 },
+        )),
+        None,
+        None,
+        false,
+        None,
+    );
+    search_st.shadow_blur = 0.0;
+    search_st.shadow_color = Color32::TRANSPARENT;
+    search_st.blur_layer = BlurSourceLayer::None;
+    soul_gfx::paint_sdf_surface_into_slot(
+        ui.painter(),
+        search_slot,
+        search_inner.response.rect,
+        &search_st,
+    );
+    ui.add_space(6.0);
+
+    // 3. 精简排序条（默认原生视图无需冗余「仅 v4」按钮）
+    if !show_archived {
+        if *session_sort == SessionSortMode::V4Only {
+            *session_sort = SessionSortMode::ByTime;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (mode, lbl) in [(SessionSortMode::ByTime, "最近"), (SessionSortMode::ByTitle, "标题")] {
+                let active = *session_sort == mode;
+                if interactive_chip(ui, &tp, lbl, active, tp.accent_secondary).clicked() {
+                    *session_sort = mode;
+                }
+            }
+            let native_total = sessions.iter().filter(|s| s.resolved_is_native()).count();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(mono_meta(
+                    &format!("{native_total} 对话"),
+                    type_scale::MICRO,
+                    tp.text_muted,
+                ));
+            });
+        });
+        ui.add_space(5.0);
+    } else {
+        ui.horizontal(|ui| {
+            semantic_badge(
+                ui,
+                &tp,
+                &format!("归档箱 · {} 条", archived_sessions.len()),
+                tp.semantic_warn,
+            );
+        });
+        ui.add_space(5.0);
+    }
+
+    if let Some(err) = sessions_error {
+        ui.label(
+            RichText::new(format!("加载异常: {err}"))
+                .size(type_scale::MICRO)
+                .color(tp.semantic_err),
+        );
+        ui.add_space(4.0);
+    }
+
+    // 4. 过滤、分区与排序
+    let q = session_filter.trim().to_lowercase();
+    let matches_query = |s: &SessionMeta, rail: &LeftRailUiState| -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        let title = rail.effective_title(s).to_lowercase();
+        let tag = s.resolved_source_tag().unwrap_or("").to_lowercase();
+        title.contains(&q) || s.id.to_lowercase().contains(&q) || (!tag.is_empty() && tag.contains(&q))
+    };
+
+    let sort_vec = |vec: &mut Vec<&SessionMeta>, rail: &LeftRailUiState| {
+        vec.sort_by(|a, b| {
+            let pa = rail.is_pinned(a);
+            let pb = rail.is_pinned(b);
+            if pa != pb {
+                return pb.cmp(&pa);
+            }
+            let sa = rail.starred_ids.contains(&a.id);
+            let sb = rail.starred_ids.contains(&b.id);
+            if sa != sb {
+                return sb.cmp(&sa);
+            }
+            match *session_sort {
+                SessionSortMode::ByTitle => rail
+                    .effective_title(a)
+                    .cmp(&rail.effective_title(b)),
+                SessionSortMode::ByTime | SessionSortMode::V4Only => {
+                    let ta = a.activity_ts_ms().unwrap_or(0.0);
+                    let tb = b.activity_ts_ms().unwrap_or(0.0);
+                    tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+                }
+            }
+        });
+    };
+
+    let list_h = ui.available_height().max(120.0);
+
+    ScrollArea::vertical()
+        .id_salt("workspace_left_rail_scroll")
+        .max_height(list_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if show_archived {
+                let mut arch_vis: Vec<&SessionMeta> = archived_sessions
+                    .iter()
+                    .filter(|s| matches_query(s, rail_state))
+                    .collect();
+                sort_vec(&mut arch_vis, rail_state);
+                if sessions_loading && arch_vis.is_empty() {
+                    ui.label(
+                        RichText::new("正在载入归档会话...")
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_muted),
+                    );
+                    return;
+                }
+                if arch_vis.is_empty() {
+                    ui.label(
+                        RichText::new("归档箱暂无匹配会话")
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_muted),
+                    );
+                    return;
+                }
+                for meta in arch_vis {
+                    render_session_row(
+                        ui,
+                        meta,
+                        true,
+                        !meta.resolved_is_native(),
+                        viewing_archived_id == Some(meta.id.as_str()),
+                        false,
+                        rail_state,
+                        &tp,
+                        cur_theme,
+                        is_editorial,
+                        elapsed,
+                        &mut actions,
+                    );
+                }
+                return;
+            }
+
+            let all_native: Vec<&SessionMeta> =
+                sessions.iter().filter(|s| s.resolved_is_native()).collect();
+            let all_external: Vec<&SessionMeta> =
+                sessions.iter().filter(|s| !s.resolved_is_native()).collect();
+
+            let mut native_vis: Vec<&SessionMeta> = all_native
+                .iter()
+                .copied()
+                .filter(|s| matches_query(s, rail_state))
+                .collect();
+            let mut external_vis: Vec<&SessionMeta> = all_external
+                .iter()
+                .copied()
+                .filter(|s| matches_query(s, rail_state))
+                .collect();
+            sort_vec(&mut native_vis, rail_state);
+            sort_vec(&mut external_vis, rail_state);
+
+            if sessions_loading && sessions.is_empty() {
+                ui.label(
+                    RichText::new("正在载入会话列表...")
+                        .size(type_scale::CAPTION)
+                        .color(tp.text_muted),
+                );
+                return;
+            }
+
+            // ── A. 默认原生对话区 ──
+            if native_vis.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if q.is_empty() {
+                        "暂无原生对话，点击「+ 新会话」开启"
+                    } else {
+                        "原生对话中无匹配项"
+                    })
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_muted),
+                );
+                ui.add_space(6.0);
+            } else {
+                let pinned_native: Vec<&SessionMeta> = native_vis
+                    .iter()
+                    .copied()
+                    .filter(|m| rail_state.is_pinned(m))
+                    .collect();
+                let regular_native: Vec<&SessionMeta> = native_vis
+                    .iter()
+                    .copied()
+                    .filter(|m| !rail_state.is_pinned(m))
+                    .collect();
+
+                if !pinned_native.is_empty() {
+                    ui.label(mono_meta("置顶", type_scale::MICRO, tp.accent_highlight));
+                    ui.add_space(2.0);
+                    for meta in &pinned_native {
+                        render_session_row(
+                            ui,
+                            meta,
+                            false,
+                            false,
+                            selected_session_id == Some(meta.id.as_str()),
+                            streaming_session_ids.contains(&meta.id),
+                            rail_state,
+                            &tp,
+                            cur_theme,
+                            is_editorial,
+                            elapsed,
+                            &mut actions,
+                        );
+                    }
+                    if !regular_native.is_empty() {
+                        ui.add_space(5.0);
+                        ui.label(mono_meta("最近", type_scale::MICRO, tp.text_muted));
+                        ui.add_space(2.0);
+                    }
+                }
+
+                let show_limit = if rail_state.native_expanded || !q.is_empty() {
+                    regular_native.len()
+                } else {
+                    DEFAULT_VISIBLE_LIMIT.min(regular_native.len())
+                };
+                for meta in &regular_native[..show_limit] {
+                    render_session_row(
+                        ui,
+                        meta,
+                        false,
+                        false,
+                        selected_session_id == Some(meta.id.as_str()),
+                        streaming_session_ids.contains(&meta.id),
+                        rail_state,
+                        &tp,
+                        cur_theme,
+                        is_editorial,
+                        elapsed,
+                        &mut actions,
+                    );
+                }
+
+                if q.is_empty() && regular_native.len() > DEFAULT_VISIBLE_LIMIT {
+                    let hidden = regular_native.len() - DEFAULT_VISIBLE_LIMIT;
+                    let more_lbl = if rail_state.native_expanded {
+                        "收起更早对话".to_string()
+                    } else {
+                        format!("展开更多 ({hidden})")
+                    };
+                    if render_expand_more_button(ui, &tp, &more_lbl) {
+                        rail_state.native_expanded = !rail_state.native_expanded;
+                    }
+                }
+            }
+
+            // ── B. 外部平台会话单击折叠抽屉（默认收起） ──
+            if !all_external.is_empty() {
+                ui.add_space(8.0);
+                let sep_rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        pos2(sep_rect.left() + 4.0, sep_rect.top()),
+                        pos2(sep_rect.right() - 4.0, sep_rect.top()),
+                    ],
+                    Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 145)),
+                );
+                ui.add_space(7.0);
+
+                let drawer_lbl = if !q.is_empty() {
+                    format!(
+                        "外部平台会话 (命中 {} / {})",
+                        external_vis.len(),
+                        all_external.len()
+                    )
+                } else {
+                    format!("外部平台会话 ({})", all_external.len())
+                };
+                if render_external_drawer_toggle(
+                    ui,
+                    &tp,
+                    &drawer_lbl,
+                    rail_state.external_drawer_open,
+                ) {
+                    rail_state.external_drawer_open = !rail_state.external_drawer_open;
+                }
+
+                if rail_state.external_drawer_open {
+                    ui.add_space(4.0);
+                    if external_vis.is_empty() {
+                        ui.label(
+                            RichText::new("无匹配的外部平台会话")
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
+                    } else {
+                        let ext_limit = if rail_state.external_expanded || !q.is_empty() {
+                            external_vis.len()
+                        } else {
+                            DEFAULT_VISIBLE_LIMIT.min(external_vis.len())
+                        };
+                        for meta in &external_vis[..ext_limit] {
+                            render_session_row(
+                                ui,
+                                meta,
+                                false,
+                                true,
+                                selected_session_id == Some(meta.id.as_str()),
+                                streaming_session_ids.contains(&meta.id),
+                                rail_state,
+                                &tp,
+                                cur_theme,
+                                is_editorial,
+                                elapsed,
+                                &mut actions,
+                            );
+                        }
+                        if q.is_empty() && external_vis.len() > DEFAULT_VISIBLE_LIMIT {
+                            let ext_hidden = external_vis.len() - DEFAULT_VISIBLE_LIMIT;
+                            let lbl = if rail_state.external_expanded {
+                                "收起外部会话".to_string()
+                            } else {
+                                format!("展开更多 ({ext_hidden})")
+                            };
+                            if render_expand_more_button(ui, &tp, &lbl) {
+                                rail_state.external_expanded = !rail_state.external_expanded;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    // 5. 会话行上下文弹出菜单（置顶 / 星标 / 重命名 / 归档 / 恢复 / 删除）
+    if let (Some(mid), Some(mpos)) = (rail_state.menu_id.clone(), rail_state.menu_pos) {
+        let mut close_menu = false;
+        let screen = ui.ctx().screen_rect();
+        let clamped_pos = pos2(
+            mpos.x.min(screen.right() - 156.0).max(8.0),
+            mpos.y.min(screen.bottom() - 190.0).max(8.0),
+        );
+        let area_resp = egui::Area::new(Id::new("workspace_session_ctx_menu"))
+            .order(Order::Tooltip)
+            .fixed_pos(clamped_pos)
+            .show(ui.ctx(), |ui| {
+                let menu_slot = ui.painter().add(Shape::Noop);
+                let menu_inner = Frame::NONE.inner_margin(Margin::same(6)).show(ui, |ui| {
+                    ui.set_width(138.0);
+                    let meta_ref = sessions.iter().find(|s| s.id == mid);
+                    let is_p = meta_ref
+                        .map(|m| rail_state.is_pinned(m))
+                        .unwrap_or_else(|| rail_state.pinned_ids.contains(&mid));
+                    let is_s = rail_state.starred_ids.contains(&mid);
+                    let mut menu_btn = |lbl: &str, col: Color32| {
+                        ui.add_sized(
+                            vec2(126.0, 26.0),
+                            egui::Button::new(
+                                RichText::new(lbl).size(type_scale::CAPTION).color(col),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 6 })),
+                        )
+                        .clicked()
+                    };
+
+                    if !show_archived {
+                        if menu_btn(if is_p { "取消置顶" } else { "置顶会话" }, tp.text_primary) {
+                            let next_pin = !is_p;
+                            if next_pin {
+                                rail_state.pinned_ids.insert(mid.clone());
+                            } else {
+                                rail_state.pinned_ids.remove(&mid);
+                            }
+                            actions.push(LeftRailAction::TogglePinSession {
+                                id: mid.clone(),
+                                pinned: next_pin,
+                            });
+                            close_menu = true;
+                        }
+                        if menu_btn(if is_s { "取消星标" } else { "加入星标" }, tp.accent_highlight)
+                        {
+                            rail_state.toggle_star(&mid);
+                            close_menu = true;
+                        }
+                        if menu_btn("重命名", tp.accent_secondary) {
+                            let cur = meta_ref
+                                .map(|s| rail_state.effective_title(s))
+                                .unwrap_or_default();
+                            rail_state.renaming_id = Some(mid.clone());
+                            rail_state.rename_draft = cur;
+                            close_menu = true;
+                        }
+                        if menu_btn("归档会话", tp.semantic_warn) {
+                            actions.push(LeftRailAction::SessionRowCmd {
+                                id: mid.clone(),
+                                action: SessionRowAction::Archive,
+                            });
+                            close_menu = true;
+                        }
+                    } else if menu_btn("恢复会话", tp.semantic_ok) {
+                        actions.push(LeftRailAction::SessionRowCmd {
+                            id: mid.clone(),
+                            action: SessionRowAction::Restore,
+                        });
+                        close_menu = true;
+                    }
+
+                    if menu_btn("删除会话", tp.semantic_err) {
+                        actions.push(LeftRailAction::SessionRowCmd {
+                            id: mid.clone(),
+                            action: SessionRowAction::Delete,
+                        });
+                        close_menu = true;
+                    }
+                });
+                let menu_st = SdfSurfaceStyle::from_theme(
+                    &tp,
+                    None,
+                    Some(tp.bg_glass_strong),
+                    Some(tp.accent_primary),
+                    None,
+                    true,
+                    None,
+                );
+                soul_gfx::paint_sdf_surface_into_slot(
+                    ui.painter(),
+                    menu_slot,
+                    menu_inner.response.rect,
+                    &menu_st,
+                );
+            });
+
+        let skip_this_frame = rail_state.menu_skip_close_frame;
+        if skip_this_frame {
+            rail_state.menu_skip_close_frame = false;
+        }
+        let clicked_outside = !skip_this_frame
+            && ui.ctx().input(|i| i.pointer.any_click())
+            && !area_resp.response.contains_pointer();
+
+        if close_menu || clicked_outside || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+            rail_state.menu_id = None;
+            rail_state.menu_pos = None;
+            rail_state.menu_skip_close_frame = false;
+        }
+    }
+
+    actions
+}
+
+fn render_expand_more_button(ui: &mut Ui, tp: &crate::theme::ThemePalette, label: &str) -> bool {
+    let w = ui.available_width().max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            palette::with_alpha(tp.surface_2, 165)
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(if tp.use_chamfer { 2 } else { 7 }),
+            fill,
+        );
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(if tp.use_chamfer { 2 } else { 7 }),
+            Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 150)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(type_scale::MICRO),
+            if resp.hovered() {
+                tp.text_primary
+            } else {
+                tp.text_muted
+            },
+        );
+    }
+    ui.add_space(3.0);
+    resp.clicked()
+}
+
+fn render_external_drawer_toggle(
+    ui: &mut Ui,
+    tp: &crate::theme::ThemePalette,
+    label: &str,
+    open: bool,
+) -> bool {
+    let w = ui.available_width().max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let fill = if open || resp.hovered() {
+            palette::mix_color(tp.surface_2, tp.accent_secondary, 0.10, 185)
+        } else {
+            palette::with_alpha(tp.surface_1, 128)
+        };
+        let border = if open || resp.hovered() {
+            palette::with_alpha(tp.accent_secondary, 130)
+        } else {
+            palette::with_alpha(tp.hairline, 130)
+        };
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(if tp.use_chamfer { 2 } else { 8 }),
+            fill,
+        );
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(if tp.use_chamfer { 2 } else { 8 }),
+            Stroke::new(0.85_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let fg = if open || resp.hovered() {
+            tp.text_primary
+        } else {
+            tp.text_secondary
+        };
+        // 左侧纯矢量地球网格图标（零豆腐块）
+        let ic = pos2(rect.left() + 14.0, rect.center().y);
+        let ir = 5.0_f32;
+        let icon_col = if open { tp.accent_secondary } else { tp.text_muted };
+        ui.painter().circle_stroke(ic, ir, Stroke::new(1.05_f32, icon_col));
+        ui.painter().line_segment(
+            [pos2(ic.x - ir, ic.y), pos2(ic.x + ir, ic.y)],
+            Stroke::new(0.85_f32, icon_col),
+        );
+        ui.painter().line_segment(
+            [pos2(ic.x, ic.y - ir), pos2(ic.x, ic.y + ir)],
+            Stroke::new(0.85_f32, icon_col),
+        );
+
+        let lbl_font = FontId::proportional(type_scale::MICRO);
+        let clipped = truncate_to_width(ui.painter(), label, &lbl_font, (w - 44.0).max(40.0));
+        ui.painter().text(
+            pos2(rect.left() + 25.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            clipped,
+            lbl_font,
+            fg,
+        );
+
+        // 右侧纯矢量展开/收起尖角（零豆腐块）
+        let ac = pos2(rect.right() - 12.0, rect.center().y);
+        let arrow_pts = if open {
+            vec![
+                pos2(ac.x - 3.5, ac.y - 1.8),
+                pos2(ac.x, ac.y + 2.2),
+                pos2(ac.x + 3.5, ac.y - 1.8),
+            ]
+        } else {
+            vec![
+                pos2(ac.x - 1.8, ac.y - 3.5),
+                pos2(ac.x + 2.2, ac.y),
+                pos2(ac.x - 1.8, ac.y + 3.5),
+            ]
+        };
+        ui.painter()
+            .add(Shape::line(arrow_pts, Stroke::new(1.3_f32, tp.text_muted)));
+    }
+    resp.clicked()
+}
+
+/// 渲染单条极简会话行（单行标题 + 相对时间 + 悬停三点菜单 + 完整 tooltip）。
+#[allow(clippy::too_many_arguments)]
+fn render_session_row(
+    ui: &mut Ui,
+    meta: &SessionMeta,
+    show_archived: bool,
+    show_source_tag: bool,
+    is_selected: bool,
+    is_streaming_bg: bool,
+    rail_state: &mut LeftRailUiState,
+    tp: &crate::theme::ThemePalette,
+    cur_theme: ThemeId,
+    is_editorial: bool,
+    elapsed: f32,
+    actions: &mut Vec<LeftRailAction>,
+) {
+    let is_pinned = rail_state.is_pinned(meta);
+    let is_starred = rail_state.starred_ids.contains(&meta.id);
+
+    // 内联重命名模式
+    if rail_state.renaming_id.as_deref() == Some(meta.id.as_str()) {
+        Frame::NONE
+            .fill(tp.surface_2)
+            .stroke(Stroke::new(1.0_f32, tp.accent_primary))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                let te = ui.add(
+                    TextEdit::singleline(&mut rail_state.rename_draft)
+                        .desired_width(ui.available_width()),
+                );
+                if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    let clean = rail_state.rename_draft.trim().to_string();
+                    if !clean.is_empty() {
+                        rail_state.custom_titles.insert(meta.id.clone(), clean.clone());
+                        actions.push(LeftRailAction::RenameSession {
+                            id: meta.id.clone(),
+                            title: clean,
+                        });
+                    }
+                    rail_state.renaming_id = None;
+                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    rail_state.renaming_id = None;
+                }
+            });
+        ui.add_space(2.0);
+        return;
+    }
+
+    let title = rail_state.effective_title(meta);
+    let rel_time = format_relative_time(meta.activity_ts_ms());
+    let row_w = ui.available_width().max(110.0);
+    let row_h = 33.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let accent = if show_archived {
+        tp.semantic_warn
+    } else {
+        tp.accent_primary
+    };
+
+    // 背景与选中态（完全遵循当前七曜主题色 token）
+    if is_editorial {
+        if is_selected {
+            let fill = palette::mix_color(tp.surface_2, accent, 0.11, 232);
+            ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.left_top(), vec2(3.0, row_h)),
+                CornerRadius::ZERO,
+                accent,
+            );
+        } else if resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(3),
+                palette::with_alpha(tp.surface_2, 148),
+            );
+        }
+    } else if cur_theme == ThemeId::ObsidianPrism {
+        if is_selected || resp.hovered() {
+            let fill = if is_selected {
+                palette::mix_color(tp.surface_1, accent, 0.14, 218)
+            } else {
+                palette::mix_color(tp.surface_1, accent, 0.05, 138)
+            };
+            let mut st = SdfSurfaceStyle::from_theme(
+                tp,
+                None,
+                Some(fill),
+                Some(accent),
+                if is_selected { Some(accent) } else { None },
+                is_selected,
+                None,
+            );
+            st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: [0.0, 5.0, 0.0, 0.0],
+            };
+            st.border_width = if is_selected { 0.85 } else { 0.0 };
+            st.border_color = palette::with_alpha(accent, if is_selected { 128 } else { 0 });
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            st.blur_layer = BlurSourceLayer::None;
+            soul_gfx::paint_sdf_surface(ui.painter(), rect, &st);
+        }
+    } else if is_selected || resp.hovered() {
+        let fill = if is_selected {
+            palette::mix_color(tp.surface_2, accent, 0.18, 206)
+        } else {
+            palette::with_alpha(tp.surface_2, 118)
+        };
+        let mut st = SdfSurfaceStyle::from_theme(
+            tp,
+            Some(if tp.use_chamfer { 0.0 } else { 8.0 }),
+            Some(fill),
+            Some(accent),
+            if is_selected { Some(accent) } else { None },
+            is_selected,
+            None,
+        );
+        st.border_width = if is_selected { 0.85 } else { 0.0 };
+        st.border_color = palette::with_alpha(accent, if is_selected { 140 } else { 0 });
+        st.shadow_blur = 0.0;
+        st.shadow_color = Color32::TRANSPARENT;
+        st.blur_layer = BlurSourceLayer::None;
+        soul_gfx::paint_sdf_surface(ui.painter(), rect, &st);
+    }
+
+    // 左侧状态点（运行绿点 / 置顶色点 / 选中圆点 / 星标点）
+    let cy = rect.center().y;
+    let mut cursor_x = rect.left() + 9.0;
+    if is_streaming_bg {
+        let pulse = 0.5 + 0.5 * (elapsed * 4.5).sin();
+        let dc = pos2(cursor_x + 3.0, cy);
+        ui.painter().circle_filled(
+            dc,
+            4.8 + pulse * 1.4,
+            palette::with_alpha(tp.semantic_ok, 75),
+        );
+        ui.painter().circle_filled(dc, 2.7, tp.semantic_ok);
+        cursor_x += 12.0;
+    } else if is_pinned {
+        let dc = pos2(cursor_x + 2.5, cy);
+        ui.painter().circle_filled(dc, 2.7, tp.accent_highlight);
+        cursor_x += 10.0;
+    } else if is_selected {
+        let dc = pos2(cursor_x + 2.5, cy);
+        ui.painter().circle_filled(dc, 2.5, accent);
+        cursor_x += 10.0;
+    } else if is_starred {
+        let dc = pos2(cursor_x + 2.5, cy);
+        ui.painter()
+            .circle_filled(dc, 2.3, palette::with_alpha(tp.accent_highlight, 190));
+        cursor_x += 10.0;
+    }
+
+    // 外部平台紧凑短标签（仅在外部抽屉/归档外部条目中渲染）
+    if show_source_tag {
+        if let Some(tag) = meta.resolved_source_tag() {
+            let tag_font = FontId::monospace(type_scale::MICRO);
+            let tag_galley = ui
+                .painter()
+                .layout_no_wrap(tag.to_string(), tag_font, tp.text_muted);
+            let tag_w = (tag_galley.size().x + 8.0).ceil();
+            let tag_rect = Rect::from_min_size(pos2(cursor_x, cy - 8.5), vec2(tag_w, 17.0));
+            ui.painter().rect_filled(
+                tag_rect,
+                CornerRadius::same(4),
+                palette::with_alpha(tp.surface_2, 190),
+            );
+            ui.painter().rect_stroke(
+                tag_rect,
+                CornerRadius::same(4),
+                Stroke::new(0.7_f32, palette::with_alpha(tp.hairline, 160)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                pos2(
+                    tag_rect.center().x - tag_galley.size().x * 0.5,
+                    tag_rect.center().y - tag_galley.size().y * 0.5,
+                ),
+                tag_galley,
+                tp.text_muted,
+            );
+            cursor_x += tag_w + 5.0;
+        }
+    }
+
+    // 右侧区域：非悬停显示相对时间，悬停显示三点菜单钮
+    let menu_btn_rect = Rect::from_min_size(pos2(rect.right() - 25.0, cy - 10.0), vec2(20.0, 20.0));
+    let menu_resp = ui.interact(
+        menu_btn_rect,
+        Id::new("sess_menu_btn").with(&meta.id),
+        Sense::hover(),
+    );
+    let show_menu_dots = resp.hovered() || menu_resp.hovered();
+    let time_font = FontId::monospace(type_scale::MICRO);
+    let right_reserved = if show_menu_dots {
+        28.0_f32
+    } else if !rel_time.is_empty() {
+        let tw = ui
+            .painter()
+            .layout_no_wrap(rel_time.clone(), time_font.clone(), tp.text_muted)
+            .size()
+            .x;
+        (tw + 14.0).max(26.0)
+    } else {
+        12.0_f32
+    };
+
+    // 单行标题（按像素宽度精准截断，永不溢出）
+    let title_max_w = (rect.right() - right_reserved - cursor_x).max(24.0);
+    let title_font = if is_selected {
+        FontId::new(type_scale::CAPTION, crate::theme::font_family_bold())
+    } else {
+        FontId::proportional(type_scale::CAPTION)
+    };
+    let title_clip = truncate_to_width(ui.painter(), &title, &title_font, title_max_w);
+    ui.painter().text(
+        pos2(cursor_x, cy),
+        Align2::LEFT_CENTER,
+        title_clip,
+        title_font,
+        if is_selected {
+            tp.text_primary
+        } else {
+            tp.text_secondary
+        },
+    );
+
+    if show_menu_dots {
+        let dot_col = if menu_resp.hovered() {
+            tp.text_primary
+        } else {
+            tp.text_muted
+        };
+        let cx = menu_btn_rect.center().x;
+        for dx in [-4.0_f32, 0.0, 4.0] {
+            ui.painter().circle_filled(pos2(cx + dx, cy), 1.3, dot_col);
+        }
+    } else if !rel_time.is_empty() {
+        ui.painter().text(
+            pos2(rect.right() - 8.0, cy),
+            Align2::RIGHT_CENTER,
+            &rel_time,
+            time_font,
+            if is_streaming_bg {
+                tp.semantic_ok
+            } else {
+                palette::with_alpha(tp.text_muted, 200)
+            },
+        );
+    }
+
+    // 完整 Tooltip（悬停展示完整标题 + 来源 + ID）
+    let src_desc = meta.resolved_source_tag().unwrap_or("AgentSoul 原生");
+    let tip = if is_streaming_bg {
+        format!("{title}\n来源: {src_desc} · 运行中\nID: {}", meta.id)
+    } else if !rel_time.is_empty() {
+        format!("{title}\n来源: {src_desc} · 更新: {rel_time}\nID: {}", meta.id)
+    } else {
+        format!("{title}\n来源: {src_desc}\nID: {}", meta.id)
+    };
+    let resp = resp.on_hover_text(tip);
+
+    let menu_hit = resp
+        .interact_pointer_pos()
+        .map(|p| menu_btn_rect.contains(p))
+        .unwrap_or(false);
+
+    if resp.secondary_clicked() {
+        rail_state.menu_id = Some(meta.id.clone());
+        rail_state.menu_pos = resp.interact_pointer_pos();
+        rail_state.menu_skip_close_frame = true;
+    } else if resp.clicked() && menu_hit {
+        rail_state.menu_id = Some(meta.id.clone());
+        rail_state.menu_pos = Some(pos2(menu_btn_rect.right() + 4.0, menu_btn_rect.top()));
+        rail_state.menu_skip_close_frame = true;
+    } else if resp.clicked() {
+        if show_archived {
+            actions.push(LeftRailAction::SelectArchivedSession(meta.clone()));
+        } else {
+            actions.push(LeftRailAction::SelectActiveSession(meta.id.clone()));
+        }
+    }
+    ui.add_space(2.0);
+}

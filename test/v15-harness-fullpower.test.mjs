@@ -335,13 +335,15 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
     let maxConcurrent = 0;
     let batchStart = 0;
     let batchEnd = 0;
+    let sumToolDurationsMs = 0;
     tools.register({
       name: 'read_file',
       description: '模拟异步只读',
       parameters: { type: 'object', properties: { path: { type: 'string' }, delayMs: { type: 'integer' } } },
       digest: { kind: 'file-read', targetArgs: ['path'], foldPolicy: 'turn-end' },
       handler: async ({ path: p, delayMs }) => {
-        if (!batchStart) batchStart = Date.now();
+        const t0 = Date.now();
+        if (!batchStart) batchStart = t0;
         inFlight++;
         if (inFlight > maxConcurrent) maxConcurrent = inFlight;
         try {
@@ -349,7 +351,9 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
           return 'content-of-' + p;
         } finally {
           inFlight--;
-          batchEnd = Date.now();
+          const t1 = Date.now();
+          sumToolDurationsMs += Math.max(0, t1 - t0);
+          batchEnd = Math.max(batchEnd, t1);
         }
       },
     });
@@ -394,8 +398,11 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
 
     assert.equal(res.text, '并发读取完毕');
     assert.equal(maxConcurrent, 3, `期望 3 个只读工具真正并发执行（maxConcurrent=3），实际 ${maxConcurrent}`);
-    // 3 个工具串行至少 510ms（180+160+170）；真并发批窗口约 180ms（在全量并行测试高负载下仍严格 < 450ms）
-    assert.ok(batchElapsed > 0 && batchElapsed < 450, `期望只读并发批耗时 < 450ms（串行需 >=510ms），实际 ${batchElapsed}ms`);
+    // 真并发证明：批总耗时必须显著小于 3 个工具各自耗时之和（抗全仓高负载 CPU 抖动）
+    assert.ok(
+      batchElapsed > 0 && batchElapsed < sumToolDurationsMs * 0.75,
+      `期望只读并发批耗时 (${batchElapsed}ms) 显著小于串行耗时之和 (${sumToolDurationsMs}ms)`
+    );
 
     const frames = store.recent(sid, 50);
     const callFrames = frames.filter((f) => f.type === FRAME.TOOL_CALL);

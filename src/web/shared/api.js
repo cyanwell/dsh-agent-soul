@@ -139,6 +139,10 @@ export function apiPost(url, body = {}, opts = {}) {
   return apiFetch(url, { ...opts, method: 'POST', body });
 }
 
+export function apiPatch(url, body = {}, opts = {}) {
+  return apiFetch(url, { ...opts, method: 'PATCH', body });
+}
+
 export function apiDelete(url, opts = {}) {
   return apiFetch(url, { ...opts, method: 'DELETE' });
 }

@@ -368,7 +368,8 @@ test('v1.5.0 [3]: migration v11 accepts verified legacy pre-sanitization digest 
 
     const res = migrate(db);
     assert.equal(res.current, SCHEMA_VERSION);
-    assert.deepEqual(res.applied.map((a) => a.version), [12, 13, 14]);
+    const expectedFrom12 = MIGRATIONS.filter((m) => m.version >= 12).map((m) => m.version);
+    assert.deepEqual(res.applied.map((a) => a.version), expectedFrom12);
 
     // Subsequent migrate() is a clean no-op
     const res2 = migrate(db);
@@ -489,7 +490,7 @@ test('v1.5.0 [6]: rust-dualcore-turbo.test.mjs unifies findKernelBinary and gate
   assert.ok(src.includes('findKernelBinary({ root: REPO_ROOT })'));
   assert.ok(src.includes("process.env.AGENT_SOUL_ALLOW_RUST_SKIP === '1'"));
   assert.ok(src.includes('assert.fail('));
-  assert.ok(src.includes("'0.4.0'"));
+  assert.ok(src.includes('hl.version') && src.includes('Cargo.toml'));
   assert.ok(src.includes("'fs-sweep'"));
 });
 

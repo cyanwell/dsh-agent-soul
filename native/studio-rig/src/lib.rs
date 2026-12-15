@@ -15,23 +15,30 @@
 //! - [`decompose`]：Phase 2 单图自动拆层与端云协同亚像素配准引擎；
 //! - [`raster`]：纯 Rust CPU 软光栅渲染器（Alpha Coverage 柔边遮罩）与循环动画 GIF 导出器；
 //! - [`plugins`]：零重启热加载插件适配平台（`semantic_pack` / `rig_preset` / `exporter` / `decomposer`）；
-//! - [`gl_renderer`]（`feature = "gl-renderer"`）：基于 `glow` 的 Alpha-Coverage OpenGL 实时渲染器。
+//! - [`dynamics`]：SoulRig v4 二阶弹簧阻尼器（t3ssel8r `SecondOrderDynamics`）、1D Simplex fBm 生命噪声与手势过渡器；
+//! - [`skinning`]：纯 Rust 2D 余切拉普拉斯调和权重求解器与 2D 对偶复数蒙皮（Dual-Complex Skinning）；
+//! - [`ik`]：2-Bone Analytical Soft-IK（指数软限幅零 Pop + 极向锁定）与多节柔性链 FABRIK 求解器；
+//! - [`gl_renderer`]（`feature = "gl-renderer"`）：基于 `glow` 的 Alpha-Coverage OpenGL 3.3 Mipmap + 环境光融合实时渲染器。
 
 pub mod autorig;
 pub mod behavior;
 pub mod container;
 pub mod decompose;
+pub mod dynamics;
 pub mod eval;
 #[cfg(feature = "gl-renderer")]
 pub mod gl_renderer;
+pub mod ik;
 pub mod ir;
 pub mod mesh;
 pub mod motion;
+pub mod multiview;
 pub mod physics;
 pub mod plugins;
 pub mod psd;
 pub mod raster;
 pub mod semantic;
+pub mod skinning;
 
 use thiserror::Error;
 
@@ -108,4 +115,13 @@ pub fn decompose_image_and_auto_rig(
     plugins: Option<&plugins::RigPluginHost>,
 ) -> Result<decompose::DecomposeOutput> {
     decompose::decompose_image_with_inpaint(image_bytes, cloud, options, plugins)
+}
+
+/// 便捷一键入口：将三视图设定图自动切分、侧面 3D 校准、背面真实纹理融合并产出 60–90 层 SoulRig v5。
+pub fn decompose_turnaround_and_auto_rig(
+    turnaround_image_bytes: &[u8],
+    options: &multiview::TurnaroundBuildOptions,
+    plugins: Option<&plugins::RigPluginHost>,
+) -> Result<multiview::TurnaroundBuildOutput> {
+    multiview::decompose_turnaround_v5(turnaround_image_bytes, options, plugins)
 }

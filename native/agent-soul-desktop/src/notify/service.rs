@@ -113,12 +113,14 @@ impl Default for NotifyOptions {
 /// 界面线程发给后台服务的请求。
 ///
 /// ★ 不派生 Debug：`SaveConfig` 可能带着刚输入的 API 密钥，避免被意外打印。
+#[allow(dead_code)]
 #[derive(Clone)]
 pub enum NotifyCommand {
     FetchConfig,
-    /// 部分更新（只含改动字段，可带 `tts.api.key`）。
+    /// 部分更新（只含改动字段，可带 `tts.api.key` 或 `tts.breezeblue.key`）。
     SaveConfig(Value),
     FetchVoices,
+    RefreshVoices,
     FetchPhrases,
     /// `engine` / `voice` / `rate` 为 `None` 时不发、由内核用已保存的配置；
     /// `voice` 为 `Some("")` 时照发空串（本机引擎的「系统默认语音」）。
@@ -128,6 +130,15 @@ pub enum NotifyCommand {
         engine: Option<String>,
         voice: Option<String>,
         rate: Option<i32>,
+    },
+    /// 携带多引擎草稿扩展参数的新增常用语音。
+    AddPhraseEx {
+        text: String,
+        name: Option<String>,
+        engine: Option<String>,
+        voice: Option<String>,
+        rate: Option<i32>,
+        extra: Map<String, Value>,
     },
     UpdatePhrase {
         id: String,
@@ -147,6 +158,15 @@ pub enum NotifyCommand {
         engine: Option<String>,
         voice: Option<String>,
         rate: Option<i32>,
+        volume: u32,
+    },
+    /// 携带多引擎草稿扩展参数的即时试听（BreezeBlue / Edge / Local / 在线 API）。
+    PreviewTtsEx {
+        text: String,
+        engine: Option<String>,
+        voice: Option<String>,
+        rate: Option<i32>,
+        extra: Map<String, Value>,
         volume: u32,
     },
     PlayPhrase {
@@ -570,14 +590,19 @@ async fn run_api_command(
             };
             inner.emit_ui(NotifyUiEvent::ConfigSaved(res));
         }
-        NotifyCommand::FetchVoices => {
+        NotifyCommand::FetchVoices | NotifyCommand::RefreshVoices => {
+            let path = if matches!(cmd, NotifyCommand::RefreshVoices) {
+                "/api/notify/voices?refresh=1"
+            } else {
+                "/api/notify/voices"
+            };
             let res = api_json(
                 inner,
                 Method::GET,
-                "/api/notify/voices",
+                path,
                 None,
                 T_API,
-                "读取本机语音列表",
+                "读取语音列表",
             )
             .await
             .map(|v| NotifyVoices::from_value(&v));
@@ -591,25 +616,17 @@ async fn run_api_command(
             voice,
             rate,
         } => {
-            let mut body = Map::new();
-            body.insert("text".into(), json!(text.trim()));
-            insert_non_empty(&mut body, "name", name);
-            insert_synth_params(&mut body, engine, voice, rate);
-            let res = api_json(
-                inner,
-                Method::POST,
-                "/api/notify/phrases",
-                Some(Value::Object(body)),
-                T_SYNTH,
-                "合成并加入常用语音",
-            )
-            .await
-            .map(|v| NotifyPhrase::from_response(&v));
-            let ok = res.is_ok();
-            inner.emit_ui(NotifyUiEvent::PhraseAdded(res));
-            if ok {
-                fetch_phrases(inner).await;
-            }
+            run_add_phrase(inner, text, name, engine, voice, rate, Map::new()).await;
+        }
+        NotifyCommand::AddPhraseEx {
+            text,
+            name,
+            engine,
+            voice,
+            rate,
+            extra,
+        } => {
+            run_add_phrase(inner, text, name, engine, voice, rate, extra).await;
         }
         NotifyCommand::UpdatePhrase { id, name, pinned } => {
             if !valid_audio_id(&id) {
@@ -678,34 +695,17 @@ async fn run_api_command(
             rate,
             volume,
         } => {
-            let label = "语音播报试听".to_string();
-            let mut body = Map::new();
-            body.insert("text".into(), json!(text.trim()));
-            insert_synth_params(&mut body, engine, voice, rate);
-            match api_json(
-                inner,
-                Method::POST,
-                "/api/notify/tts",
-                Some(Value::Object(body)),
-                T_SYNTH,
-                "合成试听语音",
-            )
-            .await
-            {
-                Ok(v) => match NotifyTtsResult::from_value(&v) {
-                    Some(r) => {
-                        let _ = play_tx.send(PlayJob::preview(r.url, volume, label));
-                    }
-                    None => inner.emit_ui(NotifyUiEvent::Played {
-                        label,
-                        result: Err("合成试听语音失败：内核没有返回音频地址".to_string()),
-                    }),
-                },
-                Err(e) => inner.emit_ui(NotifyUiEvent::Played {
-                    label,
-                    result: Err(e),
-                }),
-            }
+            run_preview_tts(inner, play_tx, text, engine, voice, rate, Map::new(), volume).await;
+        }
+        NotifyCommand::PreviewTtsEx {
+            text,
+            engine,
+            voice,
+            rate,
+            extra,
+            volume,
+        } => {
+            run_preview_tts(inner, play_tx, text, engine, voice, rate, extra, volume).await;
         }
         NotifyCommand::SendTest { kind } => {
             let res = api_json(
@@ -723,6 +723,76 @@ async fn run_api_command(
         NotifyCommand::PreviewChime { .. }
         | NotifyCommand::PlayPhrase { .. }
         | NotifyCommand::ReconnectNow => {}
+    }
+}
+
+async fn run_add_phrase(
+    inner: &Inner,
+    text: String,
+    name: Option<String>,
+    engine: Option<String>,
+    voice: Option<String>,
+    rate: Option<i32>,
+    extra: Map<String, Value>,
+) {
+    let mut body = extra;
+    body.insert("text".into(), json!(text.trim()));
+    insert_non_empty(&mut body, "name", name);
+    insert_synth_params(&mut body, engine, voice, rate);
+    let res = api_json(
+        inner,
+        Method::POST,
+        "/api/notify/phrases",
+        Some(Value::Object(body)),
+        T_SYNTH,
+        "合成并加入常用语音",
+    )
+    .await
+    .map(|v| NotifyPhrase::from_response(&v));
+    let ok = res.is_ok();
+    inner.emit_ui(NotifyUiEvent::PhraseAdded(res));
+    if ok {
+        fetch_phrases(inner).await;
+    }
+}
+
+async fn run_preview_tts(
+    inner: &Inner,
+    play_tx: &mpsc::UnboundedSender<PlayJob>,
+    text: String,
+    engine: Option<String>,
+    voice: Option<String>,
+    rate: Option<i32>,
+    extra: Map<String, Value>,
+    volume: u32,
+) {
+    let label = "语音播报试听".to_string();
+    let mut body = extra;
+    body.insert("text".into(), json!(text.trim()));
+    insert_synth_params(&mut body, engine, voice, rate);
+    match api_json(
+        inner,
+        Method::POST,
+        "/api/notify/tts",
+        Some(Value::Object(body)),
+        T_SYNTH,
+        "合成试听语音",
+    )
+    .await
+    {
+        Ok(v) => match NotifyTtsResult::from_value(&v) {
+            Some(r) => {
+                let _ = play_tx.send(PlayJob::preview(r.url, volume, label));
+            }
+            None => inner.emit_ui(NotifyUiEvent::Played {
+                label,
+                result: Err("合成试听语音失败：内核没有返回音频地址".to_string()),
+            }),
+        },
+        Err(e) => inner.emit_ui(NotifyUiEvent::Played {
+            label,
+            result: Err(e),
+        }),
     }
 }
 

@@ -1,0 +1,2995 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · 4-Tab 主题中心与五维视觉工坊</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  .tc-page {
+    padding-bottom: 112px;
+  }
+
+  /* ── 1. 顶部沉浸式画廊 Hero 舞台 ───────────────────────────────────────── */
+  .tc-hero {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1.38fr) minmax(290px, 0.92fr);
+    gap: 20px;
+    padding: 22px 24px;
+    margin-bottom: 18px;
+    border-radius: var(--radius-lg);
+    background:
+      radial-gradient(620px 260px at 8% 0%, var(--card-spotlight), transparent 68%),
+      radial-gradient(520px 240px at 94% 100%, var(--card-spotlight-2), transparent 68%),
+      var(--bg-surface-strong);
+    border: var(--surface-border-width, 1px) solid var(--border-glow);
+    box-shadow: var(--shadow-elevated);
+    overflow: hidden;
+  }
+
+  .tc-hero::before {
+    content: '';
+    position: absolute;
+    left: 22px;
+    right: 22px;
+    top: 0;
+    height: 1.5px;
+    background: var(--glass-top-edge);
+    pointer-events: none;
+  }
+
+  .tc-hero-main {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .tc-hero-kicker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent-ice);
+  }
+
+  .tc-hero-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+
+  .tc-hero-title {
+    margin: 0;
+    font-family: var(--font-display, var(--font-sans));
+    font-size: 28px;
+    font-weight: 680;
+    letter-spacing: 0.015em;
+    line-height: 1.18;
+    color: var(--text-primary);
+  }
+
+  .tc-hero-id {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .tc-hero-sub {
+    margin: 6px 0 0;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+    max-width: 640px;
+  }
+
+  .tc-hero-pills {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .tc-spectrum-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .tc-spec-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px 4px 5px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: border-color 150ms var(--ease-out), transform 160ms var(--ease-spring), color 150ms var(--ease-out);
+  }
+
+  .tc-spec-chip:hover {
+    border-color: var(--border-glow);
+    color: var(--text-primary);
+    transform: translateY(-1px);
+  }
+
+  .tc-spec-dot {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    flex: none;
+  }
+
+  .tc-hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+  }
+
+  /* 右侧立绘联动卡 */
+  .tc-companion-box {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 15px 16px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .tc-comp-aura {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.42;
+    background:
+      radial-gradient(240px 180px at 88% 18%, rgba(var(--companion-aura-rgb, 118, 169, 250), 0.34), transparent 70%),
+      radial-gradient(200px 150px at 14% 92%, rgba(var(--companion-secondary-rgb, 167, 139, 250), 0.26), transparent 68%);
+  }
+
+  .tc-comp-top {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .tc-comp-avatar {
+    width: 60px;
+    height: 60px;
+    border-radius: 14px;
+    border: 1px solid var(--border-glow);
+    background:
+      radial-gradient(circle at 50% 30%, rgba(var(--companion-aura-rgb, 118, 169, 250), 0.32), transparent 72%),
+      var(--bg-elevated);
+    overflow: hidden;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: var(--shadow-glow-ice);
+  }
+
+  .tc-comp-avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    object-position: center bottom;
+  }
+
+  .tc-comp-quote {
+    position: relative;
+    z-index: 1;
+    margin: 0;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: var(--bg-input);
+    border-left: 2.5px solid var(--accent-ice);
+    font-size: 12px;
+    line-height: 1.56;
+    color: var(--text-secondary);
+  }
+
+  .tc-comp-foot {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tc-aura-triad {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .tc-aura-triad i {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+  }
+
+  /* ── 2. 4-Tab 主题中心主切换轨 ─────────────────────────────────────────── */
+  .tc-main-tabs-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+
+  .tc-tab-panel {
+    display: none;
+  }
+  .tc-tab-panel.active {
+    display: block;
+  }
+
+  .tc-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+
+  .tc-filter-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .tc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 31px;
+    padding: 0 12px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), color 150ms var(--ease-out), transform 160ms var(--ease-spring);
+  }
+
+  .tc-chip:hover {
+    border-color: var(--border-glow);
+    color: var(--text-primary);
+  }
+
+  .tc-chip.active {
+    background: var(--bg-active);
+    border-color: var(--accent-ice);
+    color: var(--text-primary);
+    box-shadow: 0 0 0 1px var(--border-glow);
+  }
+
+  .tc-chip .cnt {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .tc-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tc-search {
+    width: 220px;
+    height: 32px;
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+
+  .tc-surface-select {
+    width: auto;
+    min-width: 126px;
+    height: 32px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  /* ── 3. 响应式真实微缩预览卡片墙 ───────────────────────────────────────── */
+  .tc-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 16px;
+  }
+
+  /* ── 3.5 P3R 九角色 18×4K 黄金双栏速切舞台（28% 列表 + 72% LIVE STAGE PREVIEW） ── */
+  .p3r-showcase {
+    position: relative;
+    margin-bottom: 20px;
+    padding: 16px 18px 18px;
+    border-radius: var(--radius-lg);
+    background:
+      radial-gradient(520px 220px at 8% 0%, rgba(73, 230, 255, 0.12), transparent 68%),
+      radial-gradient(460px 220px at 94% 100%, rgba(154, 133, 255, 0.10), transparent 68%),
+      var(--bg-surface-strong);
+    border: 1px solid var(--border-glow);
+    box-shadow: var(--shadow-elevated);
+    overflow: hidden;
+  }
+  .p3r-showcase:focus-within {
+    box-shadow: 0 0 0 1px var(--accent-ice), var(--shadow-elevated);
+  }
+  .p3r-showcase-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .p3r-showcase-title-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .p3r-showcase-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 680;
+    letter-spacing: 0.015em;
+    color: var(--text-primary);
+  }
+  .p3r-kbd-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+  .p3r-style-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+  .p3r-style-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 550;
+    padding: 5px 12px;
+    border-radius: var(--radius-pill);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 160ms var(--ease-out), color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
+  }
+  .p3r-style-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .p3r-style-btn.active {
+    color: var(--text-primary);
+    background: linear-gradient(135deg, rgba(73, 230, 255, 0.24), rgba(154, 133, 255, 0.24));
+    box-shadow: inset 0 0 0 1px var(--border-glow);
+  }
+  [data-color-scheme="light"] .p3r-style-btn.active,
+  [data-theme="paper"] .p3r-style-btn.active,
+  [data-theme="light"] .p3r-style-btn.active {
+    background: #FFFFFF;
+    color: var(--accent-ice);
+    box-shadow: 0 2px 8px rgba(22, 32, 51, 0.10), inset 0 0 0 1px rgba(37, 99, 235, 0.28);
+  }
+
+  .p3r-golden-split {
+    display: grid;
+    grid-template-columns: minmax(236px, 28%) minmax(0, 72%);
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  /* 左 28%：九角色紧凑列表 */
+  .p3r-roster-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+  .p3r-roster-item {
+    position: relative;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 10px 7px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    text-align: left;
+    cursor: pointer;
+    overflow: hidden;
+    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), transform 150ms var(--ease-spring), color 150ms var(--ease-out);
+  }
+  .p3r-roster-item::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 4px;
+    bottom: 4px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--p3r-accent, var(--accent-ice));
+    opacity: 0.55;
+    transition: opacity 150ms var(--ease-out), top 150ms var(--ease-out), bottom 150ms var(--ease-out);
+  }
+  .p3r-roster-item:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: var(--border-glow);
+  }
+  .p3r-roster-item.selected {
+    color: var(--text-primary);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--p3r-accent, #49E6FF) 18%, var(--bg-surface-strong)), var(--bg-surface-strong));
+    border-color: var(--p3r-accent, var(--accent-ice));
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--p3r-accent, #49E6FF) 20%, transparent);
+  }
+  .p3r-roster-item.selected::before {
+    opacity: 1;
+    top: 0;
+    bottom: 0;
+  }
+  .p3r-roster-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--p3r-accent, var(--accent-ice));
+    min-width: 20px;
+  }
+  .p3r-roster-meta {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .p3r-roster-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .p3r-roster-en {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .p3r-roster-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+  .p3r-roster-scheme {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .p3r-roster-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    flex: none;
+  }
+  .p3r-roster-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+  }
+
+  /* 右 72%：LIVE STAGE PREVIEW 实时大舞台 */
+  .p3r-live-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-width: 0;
+    padding: 13px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+  .p3r-live-hud {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .p3r-live-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.1em;
+    color: var(--accent-ice);
+  }
+  .p3r-live-viewport {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    min-height: 300px;
+    max-height: 440px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border-glow);
+    background-color: var(--bg-void);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 240ms var(--ease-out), border-color 220ms var(--ease-out);
+  }
+  .p3r-live-viewport::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 28px;
+    height: 28px;
+    background: linear-gradient(225deg, var(--p3r-accent, #49E6FF) 0%, var(--p3r-accent, #49E6FF) 42%, transparent 45%);
+    opacity: 0.85;
+    pointer-events: none;
+    z-index: 4;
+  }
+  .p3r-live-img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    position: relative;
+    z-index: 2;
+    animation: p3rWipeIn 240ms var(--ease-out) both;
+  }
+  .p3r-live-img.mode-allout {
+    object-fit: cover;
+    object-position: center center;
+  }
+  .p3r-live-img.mode-portrait {
+    object-fit: contain;
+    object-position: center bottom;
+    padding: 8px 16px 0;
+    filter: drop-shadow(0 12px 28px rgba(0, 0, 0, 0.28));
+  }
+  @keyframes p3rWipeIn {
+    from { opacity: 0.35; transform: scale(1.018); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  .p3r-portrait-backdrop-art {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 18px 22px;
+    overflow: hidden;
+  }
+  .p3r-portrait-watermark {
+    font-family: var(--font-mono);
+    font-size: 64px;
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.04em;
+    opacity: 0.14;
+    user-select: none;
+  }
+  .p3r-live-overlay-top {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    right: 36px;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    pointer-events: none;
+  }
+  .p3r-live-chip {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(6, 10, 22, 0.72);
+    color: #F4F8FF;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+  .p3r-live-overlay-bot {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 3;
+    padding: 24px 14px 11px;
+    background: linear-gradient(180deg, transparent 0%, rgba(5, 8, 18, 0.80) 100%);
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    pointer-events: none;
+  }
+  .p3r-live-overlay-bot > * {
+    pointer-events: auto;
+  }
+  .p3r-live-char-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    color: #FFFFFF;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  }
+  .p3r-live-char-arcana {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: rgba(238, 243, 255, 0.86);
+    margin-top: 2px;
+  }
+  .p3r-live-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .p3r-live-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .p3r-live-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .tc-section-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 6px 0 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .tc-card {
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: transform 220ms var(--ease-spring), border-color 200ms var(--ease-out), box-shadow 220ms var(--ease-out);
+  }
+
+  .tc-card:hover {
+    transform: translateY(-3px);
+  }
+
+  .tc-card.is-active {
+    border-color: var(--accent-ice);
+    box-shadow: 0 0 0 1px var(--accent-ice), var(--shadow-elevated);
+  }
+
+  .tc-card.is-previewing {
+    border-color: var(--status-warn);
+    box-shadow: 0 0 0 1.5px var(--status-warn), var(--shadow-elevated);
+  }
+
+  .tc-mini-stage {
+    position: relative;
+    height: 176px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    cursor: pointer;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .tc-mini-bg {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .tc-mini-bg-img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: cover;
+    object-position: center center;
+    pointer-events: none;
+    transition: transform 420ms var(--ease-out);
+  }
+
+  .tc-mini-bg-img.is-portrait {
+    object-fit: cover;
+    object-position: center top;
+  }
+
+  .tc-card:hover .tc-mini-bg-img {
+    transform: scale(1.035);
+  }
+
+  .tc-mini-scrim {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .tc-mini-badges {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .tc-mini-code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  .tc-mini-right-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .tc-mini-tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  .tc-mini-ui {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 10px;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+
+  .tc-mini-ui.craft-chamfer {
+    border-radius: 2px !important;
+    clip-path: polygon(9px 0%, 100% 0%, 100% calc(100% - 9px), calc(100% - 9px) 100%, 0% 100%, 0% 9px);
+  }
+
+  .tc-mini-ui.craft-double-rim {
+    box-shadow: inset 0 0 0 3px transparent, inset 0 0 0 4px rgba(255, 255, 255, 0.16);
+  }
+
+  .tc-mini-ui.craft-bookmark {
+    border-top-left-radius: 2px !important;
+    border-bottom-left-radius: 2px !important;
+  }
+
+  .tc-mini-ui.iridescent::after {
+    content: '';
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    top: 0;
+    height: 1.5px;
+    background: linear-gradient(90deg, transparent, #7AD7FF, #C084FC, #F48FD4, #FCD34D, transparent);
+    background-size: 200% 100%;
+    animation: as-iridescent-flow 5.5s ease-in-out infinite;
+  }
+
+  .tc-mini-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .tc-mini-win-dots {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .tc-mini-win-dots span {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+
+  .tc-mini-nav-pills {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .tc-mini-nav-pills span {
+    width: 18px;
+    height: 5px;
+    border-radius: 999px;
+    display: inline-block;
+  }
+
+  .tc-mini-body {
+    display: grid;
+    grid-template-columns: 1.35fr 0.9fr;
+    gap: 7px;
+  }
+
+  .tc-mini-panel {
+    padding: 7px 8px;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .tc-mini-line {
+    height: 5px;
+    border-radius: 999px;
+  }
+
+  .tc-mini-layers {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 3px;
+    margin-top: 2px;
+  }
+
+  .tc-mini-layers i {
+    height: 4px;
+    border-radius: 999px;
+    display: block;
+  }
+
+  .tc-mini-cta {
+    height: 16px;
+    border-radius: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 600;
+    color: #FFFFFF;
+    letter-spacing: 0.04em;
+  }
+
+  .tc-card-body {
+    padding: 14px 15px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1 1 auto;
+  }
+
+  .tc-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .tc-card-name {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 650;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .tc-card-sub {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    min-height: 37px;
+  }
+
+  .tc-card-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tc-palette-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .tc-palette-dots i {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  }
+
+  .tc-card-tags {
+    display: inline-flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .tc-card-tag {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--bg-hover);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .tc-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .tc-card-actions .spacer {
+    flex: 1;
+  }
+
+  /* ── 4. Tab 3：五维可视化调色工坊 ──────────────────────────────────────── */
+  .tc-studio-layout {
+    display: grid;
+    grid-template-columns: minmax(320px, 1.05fr) minmax(300px, 0.95fr);
+    gap: 16px;
+    align-items: start;
+  }
+
+  .tc-remix-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .tc-remix-sec:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .tc-remix-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .tc-remix-val {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--accent-ice);
+  }
+
+  .tc-color-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .tc-color-swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+    transition: transform 150ms var(--ease-spring), border-color 150ms var(--ease-out);
+  }
+
+  .tc-color-swatch:hover { transform: scale(1.12); }
+  .tc-color-swatch.active { border-color: var(--text-primary); transform: scale(1.14); }
+
+  .tc-color-picker {
+    width: 32px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .tc-craft-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .tc-craft-opt {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    padding: 8px 4px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), color 150ms var(--ease-out);
+  }
+
+  .tc-craft-opt:hover { border-color: var(--border-glow); color: var(--text-primary); }
+  .tc-craft-opt.active { border-color: var(--accent-ice); background: var(--bg-active); color: var(--text-primary); }
+
+  .tc-craft-glyph {
+    width: 26px;
+    height: 18px;
+    border: 1.5px solid currentColor;
+    border-radius: 5px;
+    position: relative;
+  }
+  .tc-craft-glyph.g-liquid-glass { border-radius: 9px; box-shadow: inset 0 0 6px currentColor; }
+  .tc-craft-glyph.g-double-rim::after { content: ''; position: absolute; inset: 2px; border: 1px solid currentColor; border-radius: 2px; opacity: 0.65; }
+  .tc-craft-glyph.g-chamfer { border-radius: 0; clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px); }
+  .tc-craft-glyph.g-paper { border-style: dashed; }
+  .tc-craft-glyph.g-bookmark { border-left-width: 4px; border-top-left-radius: 1px; border-bottom-left-radius: 1px; }
+
+  .tc-range { width: 100%; accent-color: var(--accent-ice); cursor: pointer; }
+
+  .tc-motion-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .tc-motion-opt {
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: all 150ms var(--ease-out);
+  }
+  .tc-motion-opt:hover { border-color: var(--border-glow); color: var(--text-primary); }
+  .tc-motion-opt.active { background: var(--bg-active); border-color: var(--accent-ice); color: var(--text-primary); font-weight: 600; }
+
+  .tc-save-as-box {
+    padding: 13px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* ── 5. Tab 4：导入导出与 PR 投稿 ──────────────────────────────────────── */
+  .tc-iopr-layout {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+
+  .tc-dropzone {
+    padding: 20px;
+    border-radius: var(--radius-md);
+    border: 1.5px dashed var(--border-glow);
+    background: var(--bg-hover);
+    text-align: center;
+    cursor: pointer;
+    transition: background 160ms var(--ease-out), border-color 160ms var(--ease-out);
+  }
+  .tc-dropzone.over { background: var(--bg-active); border-color: var(--accent-ice); }
+
+  .tc-import-preview {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    display: none;
+  }
+  .tc-import-preview.show { display: block; }
+
+  .tc-pr-log {
+    margin-top: 10px;
+    padding: 11px 13px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    line-height: 1.6;
+    display: none;
+  }
+  .tc-pr-log.show { display: block; }
+
+  /* ── 6. 底部实时试穿浮条 (Live Preview Dock) ───────────────────────────── */
+  .tc-preview-dock {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translate(-50%, 140%);
+    opacity: 0;
+    pointer-events: none;
+    z-index: calc(var(--z-drawer) + 12);
+    width: min(860px, calc(100vw - 24px));
+    padding: 12px 16px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface-strong);
+    backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(160%);
+    -webkit-backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(160%);
+    border: 1px solid var(--status-warn-border);
+    box-shadow: var(--shadow-elevated), 0 0 28px rgba(245, 184, 65, 0.16);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    transition: transform 280ms var(--ease-spring), opacity 200ms var(--ease-out);
+  }
+
+  .tc-preview-dock.show {
+    transform: translate(-50%, 0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .tc-dock-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .tc-dock-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+  .tc-dock-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+  .tc-dock-kbd {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 5px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-primary);
+  }
+
+  @media (max-width: 980px) {
+    .tc-hero, .tc-studio-layout, .tc-iopr-layout, .p3r-golden-split {
+      grid-template-columns: 1fr;
+    }
+    .p3r-roster-list {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+  }
+
+  @media (max-width: 680px) {
+    .tc-grid { grid-template-columns: 1fr; }
+    .tc-craft-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .tc-search { width: 100%; }
+    .p3r-roster-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .p3r-live-viewport { min-height: 220px; }
+  }
+</style>
+</head>
+<body>
+<div class="as-page tc-page">
+  <!-- 顶部当前主题 Hero 与灵境舞台联动 -->
+  <section class="tc-hero" id="tcHero">
+    <div class="tc-hero-main">
+      <div>
+        <div class="tc-hero-kicker">
+          <span id="heroKickerCode">ARCHIVE № 01</span>
+          <span class="as-pill ok" id="heroStatePill">● 当前生效</span>
+          <span class="as-pill info" id="heroWcagPill">WCAG AAA</span>
+          <span class="as-pill" id="heroCountPill">20 套主题</span>
+        </div>
+        <div class="tc-hero-title-row">
+          <h1 class="tc-hero-title" id="heroName">深渊微光</h1>
+          <span class="tc-hero-id" id="heroId">abyssal-biolume</span>
+        </div>
+        <p class="tc-hero-sub" id="heroSub">正在从服务端加载全量 20 套主题与双端共享视觉令牌…</p>
+      </div>
+
+      <div class="tc-hero-pills" id="heroMetaPills"></div>
+
+      <div>
+        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">六层星轨光谱标本（点击复制色值）：</div>
+        <div class="tc-spectrum-strip" id="heroSpectrum"></div>
+      </div>
+
+      <div class="tc-hero-actions">
+        <button type="button" class="as-btn as-btn-primary" id="btnGoStudio">✦ 进入五维调色工坊</button>
+        <button type="button" class="as-btn" id="btnGoStore">社区在线商店</button>
+        <button type="button" class="as-btn as-btn-ghost" id="btnGoIoPr">导入导出 / PR 投稿</button>
+        <button type="button" class="as-btn as-btn-ghost" id="btnRefreshThemes">刷新同步</button>
+      </div>
+    </div>
+
+    <aside class="tc-companion-box" aria-label="立绘与灵境舞台联动">
+      <div class="tc-comp-aura"></div>
+      <div class="tc-comp-top">
+        <div class="tc-comp-avatar" id="heroCompAvatar">
+          <span style="font-size:22px;opacity:0.85">✦</span>
+        </div>
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong style="font-size:13.5px;color:var(--text-primary)" id="heroCompTitle">灵境舞台与双端同步</strong>
+            <span class="as-pill violet" id="heroCompMotif">butterfly</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px" id="heroCompAvatarMeta">
+            切换主题自动落盘 POST /api/themes/active，与 Rust 桌面端实时互通
+          </div>
+        </div>
+      </div>
+      <blockquote class="tc-comp-quote" id="heroCompQuote">
+        月光刚好，今天也一起稳稳推进吧 ✦
+      </blockquote>
+      <div class="tc-comp-foot">
+        <div class="tc-aura-triad" id="heroAuraTriad">
+          <span>舞台光晕：</span>
+          <i></i><i></i><i></i>
+        </div>
+        <a class="as-btn as-btn-sm as-btn-ghost" href="/lumen" style="text-decoration:none">前往灵境舞台 →</a>
+      </div>
+    </aside>
+  </section>
+
+  <!-- 4-Tab 主题中心导航栏（对齐 Rust 桌面端） -->
+  <div class="tc-main-tabs-bar">
+    <div class="as-tabs" id="tcMainTabs" role="tablist" aria-label="主题中心四大分区">
+      <button type="button" class="as-tab active" data-main-tab="gallery" role="tab" aria-selected="true">1 · 本地主题画廊</button>
+      <button type="button" class="as-tab" data-main-tab="store" role="tab" aria-selected="false">2 · 社区在线商店</button>
+      <button type="button" class="as-tab" data-main-tab="studio" role="tab" aria-selected="false">3 · 五维可视化调色工坊</button>
+      <button type="button" class="as-tab" data-main-tab="iopr" role="tab" aria-selected="false">4 · 导入导出与 PR 投稿</button>
+    </div>
+    <span class="as-pill info" id="tcSyncBadge">双端互通 · /api/themes/active</span>
+  </div>
+
+  <!-- ═══ Tab 1: 本地主题画廊 ═══ -->
+  <section class="tc-tab-panel active" id="panel-gallery">
+    <div class="tc-toolbar">
+      <div class="tc-filter-group" id="tcCatFilters" role="tablist" aria-label="主题分类筛选"></div>
+      <div class="tc-toolbar-right">
+        <select class="as-select tc-surface-select" id="tcSurfaceFilter" aria-label="表面材质筛选">
+          <option value="all">全部表面工艺</option>
+          <option value="glass">墨曜玻璃 (glass)</option>
+          <option value="liquid-glass">光学液璃 (liquid-glass)</option>
+          <option value="double-rim">双檐镶边 (double-rim)</option>
+          <option value="chamfer">切角工业 (chamfer)</option>
+          <option value="paper">宣纸手作 (paper)</option>
+          <option value="bookmark">藏书票签 (bookmark)</option>
+        </select>
+        <input type="search" class="as-input tc-search" id="tcSearch" placeholder="搜索名称、编号、标签、角色…" autocomplete="off">
+      </div>
+    </div>
+
+    <!-- P3R 九角色 18×4K 黄金双栏速切舞台（消除重复铺排） -->
+    <section class="p3r-showcase" id="p3rDualShowcase" tabindex="0" aria-label="P3R 九角色 18×4K 双画风黄金双栏速切"></section>
+
+    <div class="tc-section-label" id="tcGridSectionLabel" style="display:none"></div>
+
+    <div class="tc-grid" id="tcGrid">
+      <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
+      <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
+      <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
+    </div>
+  </section>
+
+  <!-- ═══ Tab 2: 社区在线商店 ═══ -->
+  <section class="tc-tab-panel" id="panel-store">
+    <div class="as-card" style="margin-bottom:14px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:15px">AgentSoul 社区在线主题商店</strong>
+            <span class="as-pill info" id="storeSourcePill">未加载</span>
+          </div>
+          <div id="storeNote" style="font-size:12px;color:var(--text-secondary);margin-top:4px">
+            直连 <code>GET /api/themes/store</code>，自动校验白名单域名、WCAG 2.1 AA+、体积 ≤ 2MB 与隐私零泄露门禁后原子安装。
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <select class="as-select tc-surface-select" id="storeFilterSelect" aria-label="商店筛选">
+            <option value="all">全部商店主题</option>
+            <option value="installable">可安装社区主题</option>
+            <option value="installed">已安装</option>
+            <option value="official">内置官方</option>
+          </select>
+          <input type="search" class="as-input tc-search" id="storeSearch" placeholder="搜索社区主题、作者、标签…" autocomplete="off">
+          <button type="button" class="as-btn as-btn-ghost" id="btnRefreshStore">强制刷新清单</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="tc-grid" id="storeGrid">
+      <div class="as-card" style="grid-column:1/-1"><div class="as-empty">切换到社区商店后自动拉取主题清单…</div></div>
+    </div>
+  </section>
+
+  <!-- ═══ Tab 3: 五维可视化调色工坊 ═══ -->
+  <section class="tc-tab-panel" id="panel-studio">
+    <div class="tc-studio-layout">
+      <!-- 左侧五维参数控制卡 -->
+      <div class="as-card" style="display:flex;flex-direction:column;gap:14px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div>
+            <strong style="font-size:15px">五维参数覆盖控制</strong>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px" id="remixBaseLabel">基于当前主题实时试穿</div>
+          </div>
+          <select class="as-select" id="studioBaseThemeSelect" style="width:auto;min-width:180px" aria-label="选择调色底版主题"></select>
+        </div>
+
+        <div class="tc-remix-sec">
+          <div class="tc-remix-label">
+            <span>1 · 主强调色 (Accent Color)</span>
+            <span class="tc-remix-val" id="valAccent">主题原色</span>
+          </div>
+          <div class="tc-color-row" id="remixAccentSwatches">
+            <input type="color" class="tc-color-picker" id="remixColorPicker" value="#76A9FA" title="自定义任意强调色">
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" id="btnResetAccent">还原原色</button>
+          </div>
+        </div>
+
+        <div class="tc-remix-sec">
+          <div class="tc-remix-label">
+            <span>2 · 表面几何材质 (Surface Style)</span>
+            <span class="tc-remix-val" id="valSurface">glass</span>
+          </div>
+          <div class="tc-craft-grid" id="remixSurfaceGrid"></div>
+        </div>
+
+        <div class="tc-remix-sec">
+          <div class="tc-remix-label">
+            <span>3 · 壁纸浓度 (Wallpaper Opacity)</span>
+            <span class="tc-remix-val" id="valWallpaper">76%</span>
+          </div>
+          <input type="range" class="tc-range" id="rngWallpaper" min="0" max="100" step="2" value="76">
+        </div>
+
+        <div class="tc-remix-sec">
+          <div class="tc-remix-label">
+            <span>4 · 玻璃磨砂模糊度 (Glass Blur)</span>
+            <span class="tc-remix-val" id="valBlur">16px</span>
+          </div>
+          <input type="range" class="tc-range" id="rngBlur" min="0" max="28" step="1" value="16">
+        </div>
+
+        <div class="tc-remix-sec">
+          <div class="tc-remix-label">
+            <span>5 · 动效与静谧节律 (Motion Mode)</span>
+            <span class="tc-remix-val" id="valMotion">normal</span>
+          </div>
+          <div class="tc-motion-row" id="remixMotionRow"></div>
+        </div>
+
+        <div class="tc-remix-sec">
+          <div class="tc-remix-label">
+            <span>附加 · 字号缩放比例 (Typography Scale)</span>
+            <span class="tc-remix-val" id="valFontScale">100%</span>
+          </div>
+          <input type="range" class="tc-range" id="rngFontScale" min="88" max="116" step="2" value="100">
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:4px">
+          <button type="button" class="as-btn as-btn-ghost" id="btnResetRemix">清空全部微调</button>
+          <button type="button" class="as-btn as-btn-primary" id="btnApplyRemix">同步落盘并应用到双端</button>
+        </div>
+      </div>
+
+      <!-- 右侧实时微缩预览与另存为独立主题 -->
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="as-card" style="padding:0;overflow:hidden">
+          <div id="studioLivePreviewMount"></div>
+          <div style="padding:14px 16px;display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:14px">实时渲染预览</strong>
+              <span class="as-pill ok" id="studioLiveWcag">WCAG AAA</span>
+            </div>
+            <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">
+              左侧任意调整都会立即热预览当前页面；点击「同步落盘并应用到双端」将调用 <code>POST /api/themes/active</code>，与 Rust 桌面端共享同一主题状态。
+            </div>
+          </div>
+        </div>
+
+        <div class="as-card">
+          <div class="tc-save-as-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <strong style="font-size:13px;color:var(--text-primary)">另存为独立自定义主题（可导出或发起 PR）</strong>
+              <span class="as-pill violet" style="font-size:11px">agentsoul.theme/v1</span>
+            </div>
+            <input type="text" class="as-input" id="inpCustomName" placeholder="新主题名称，例如：深夜星猫 · 液璃版" maxlength="36">
+            <input type="text" class="as-input" id="inpCustomSub" placeholder="一句话描述（可选）" maxlength="80">
+            <button type="button" class="as-btn as-btn-primary" id="btnSaveAsCustom">保存为我的自定义主题</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ Tab 4: 导入导出与 PR 投稿 ═══ -->
+  <section class="tc-tab-panel" id="panel-iopr">
+    <div class="tc-iopr-layout">
+      <!-- 左栏：导入与导出 .soultheme -->
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <div class="as-card">
+          <div class="as-card-header">
+            <h2 class="as-card-title">导入主题包 (.soultheme / .agentsoul-theme.json)</h2>
+            <span class="as-pill info">POST /api/themes/import</span>
+          </div>
+          <div class="tc-dropzone" id="importDropzone">
+            <div style="font-size:13.5px;font-weight:600;color:var(--text-primary)">拖入 <code>.soultheme</code> 或 <code>.agentsoul-theme.json</code>，或点击选择文件</div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">支持单文件内联壁纸资源包或纯 Manifest JSON，自动校验 WCAG 与图片魔数</div>
+            <input type="file" id="importFileInput" accept=".soultheme,.json,.agentsoul-theme.json,application/json" style="display:none">
+          </div>
+          <div style="margin-top:12px">
+            <label class="as-label" for="importJsonText">或直接粘贴主题 JSON 内容：</label>
+            <textarea class="as-textarea as-mono" id="importJsonText" style="margin-top:6px;min-height:130px;font-size:11.5px" placeholder='{"manifest":{"schema":"agentsoul.theme/v1","id":"my-theme",...}}'></textarea>
+          </div>
+          <div class="tc-import-preview" id="importPreviewBox"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+            <button type="button" class="as-btn as-btn-ghost" id="btnClearImport">清空</button>
+            <button type="button" class="as-btn as-btn-primary" id="btnConfirmImport">校验并导入到本地</button>
+          </div>
+        </div>
+
+        <div class="as-card">
+          <div class="as-card-header">
+            <h2 class="as-card-title">导出主题包</h2>
+            <span class="as-pill ok">跨设备便携分享</span>
+          </div>
+          <div class="as-field">
+            <label class="as-label" for="exportSelectTheme">选择要导出的主题</label>
+            <select class="as-select" id="exportSelectTheme"></select>
+          </div>
+          <label style="display:flex;align-items:flex-start;gap:9px;margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--bg-elevated);border:1px solid var(--border-subtle);cursor:pointer">
+            <input type="checkbox" id="chkExportInlineAssets" checked style="margin-top:2px;accent-color:var(--accent-ice)">
+            <span style="font-size:12.5px;line-height:1.5">
+              <strong style="color:var(--text-primary);display:block">内联壁纸与预览资源 (inlineAssets=1)</strong>
+              <span style="color:var(--text-muted);font-size:11.5px">打包为单文件，发送到另一台 AgentSoul 设备可直接完整还原</span>
+            </span>
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+            <button type="button" class="as-btn as-btn-primary" id="btnExportSoultheme">导出 .soultheme</button>
+            <button type="button" class="as-btn as-btn-ghost" id="btnExportJson">导出 .agentsoul-theme.json</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右栏：社区主题 PR 投稿 -->
+      <div class="as-card" style="display:flex;flex-direction:column;gap:12px">
+        <div class="as-card-header" style="margin-bottom:0">
+          <h2 class="as-card-title">向社区发起主题 PR</h2>
+          <span class="as-pill info" id="prGhStatusPill">探测 gh CLI…</span>
+        </div>
+        <div id="prGhStatusNote" style="font-size:12px;color:var(--text-secondary);line-height:1.6">
+          通过 <code>POST /api/github/theme-pr</code> 发起社区主题投稿。服务端会强制执行三大门禁：WCAG 2.1 AA+ 对比度、主题包总体积 ≤ 2MB、以及 privacy-guard 零凭据/零本机路径泄漏检查。
+        </div>
+
+        <div class="as-field">
+          <label class="as-label" for="prSelectTheme">选择投稿主题（推荐在「五维调色工坊」另存自定义主题后投稿）</label>
+          <select class="as-select" id="prSelectTheme"></select>
+        </div>
+
+        <div class="as-field">
+          <label class="as-label" for="prSummary">PR 简介说明（可选，已自动过隐私脱敏）</label>
+          <textarea class="as-textarea" id="prSummary" rows="3" placeholder="介绍配色灵感、适用场景与视觉亮点…"></textarea>
+        </div>
+
+        <label style="display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--text-secondary);cursor:pointer">
+          <input type="checkbox" id="chkPrAllowBuiltin">
+          允许用内置主题做 Dry-Run 门禁演练（正式 PR 仅接受自定义主题）
+        </label>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="as-btn" id="btnPrDryRun">1 · 运行门禁预检 (Dry-Run)</button>
+          <button type="button" class="as-btn as-btn-primary" id="btnPrSubmit">2 · 一键发起主题 PR</button>
+          <button type="button" class="as-btn as-btn-ghost" id="btnPrRefreshGh">刷新 gh 状态</button>
+        </div>
+
+        <div class="tc-pr-log" id="prResultBox"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- 底部实时试穿浮条 (Live Preview Dock) -->
+<div class="tc-preview-dock" id="tcPreviewDock" role="region" aria-label="主题实时试穿控制条">
+  <div class="tc-dock-info">
+    <span class="as-dot warn pulse"></span>
+    <div style="min-width:0">
+      <div class="tc-dock-title" id="dockTitle">正在实时试穿「—」</div>
+      <div class="tc-dock-sub" id="dockSub">全站已热切换 · 按 <span class="tc-dock-kbd">Esc</span> 可无损还原</div>
+    </div>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <button type="button" class="as-btn as-btn-ghost" id="btnDockCancel">取消并还原</button>
+    <button type="button" class="as-btn" id="btnDockRemix">微调参数</button>
+    <button type="button" class="as-btn as-btn-primary" id="btnDockApply">确认应用并保存</button>
+  </div>
+</div>
+
+<script type="module">
+import { initShell, toast, themeEngine } from '/shared/shell.js';
+import { classifyThemeGroup, P3R_NEGATIVE_SPACE_BG_MAP, isNegativeSpacePortraitBackdrop } from '/shared/theme-engine.js';
+import { apiGet, apiPost, escapeHtml, copyText, formatBytes } from '/shared/api.js';
+
+initShell({
+  active: 'themes',
+  title: 'AgentSoul · 4-Tab 主题中心',
+  subtitle: '20 套主题画廊 · 社区商店 · 五维调色工坊 · 导入导出与 PR 投稿',
+});
+
+const $ = (id) => document.getElementById(id);
+
+const SURFACE_META = {
+  glass:          { label: '墨曜玻璃', short: '玻璃' },
+  'liquid-glass': { label: '光学液璃', short: '液璃' },
+  'double-rim':   { label: '双檐镶边', short: '双檐' },
+  chamfer:        { label: '切角工业', short: '切角' },
+  paper:          { label: '宣纸手作', short: '宣纸' },
+  bookmark:       { label: '藏书票签', short: '书签' },
+};
+
+const MOTION_META = {
+  rich:    { label: '华丽' },
+  normal:  { label: '标准' },
+  reduced: { label: '减弱' },
+  zen:     { label: 'Zen 静谧' },
+};
+
+const PRESET_ACCENTS = [
+  '#76A9FA', '#7AD7FF', '#F48FD4', '#A78BFA',
+  '#4FD1C5', '#38BDF8', '#F59E0B', '#B44434',
+];
+
+const MAIN_TABS = new Set(['gallery', 'store', 'studio', 'iopr']);
+
+// P3R 九姐妹官方序列表（与桌面端 100% 同序同色同构）
+const P3R_ROSTER_SPECS = Object.freeze([
+  { id: 'p3r-gemini',   cast: 'gemini',   num: '01', name: '哈基米',   en: 'GEMINI',   arcana: 'ARCANA XVII · THE STAR',      accent: '#FF6BB5', negBg: '#27126B', scheme: 'dark' },
+  { id: 'p3r-deepseek', cast: 'deepseek', num: '02', name: '鲸禾',     en: 'DEEPSEEK', arcana: 'ARCANA IX · THE HERMIT',      accent: '#38DCFF', negBg: '#0A3EB8', scheme: 'dark' },
+  { id: 'p3r-gpt',      cast: 'gpt',      num: '03', name: '白龙前辈', en: 'GPT',      arcana: 'ARCANA XI · JUSTICE',         accent: '#384AD4', negBg: '#C2D1ED', scheme: 'light' },
+  { id: 'p3r-claude',   cast: 'claude',   num: '04', name: '小C',      en: 'CLAUDE',   arcana: 'ARCANA I · THE MAGICIAN',     accent: '#FF9B42', negBg: '#D94D17', scheme: 'dark' },
+  { id: 'p3r-kimi',     cast: 'kimi',     num: '05', name: '月之暗面', en: 'KIMI',     arcana: 'ARCANA XVIII · THE MOON',     accent: '#A8C4FF', negBg: '#17192B', scheme: 'dark' },
+  { id: 'p3r-qwen',     cast: 'qwen',     num: '06', name: '千问',     en: 'QWEN',     arcana: 'ARCANA II · THE PRIESTESS',   accent: '#2B45C7', negBg: '#E5EAFB', scheme: 'light' },
+  { id: 'p3r-minimax',  cast: 'minimax',  num: '07', name: '海螺娘',   en: 'MINIMAX',  arcana: 'ARCANA III · THE EMPRESS',    accent: '#FF8F7D', negBg: '#F66D60', scheme: 'dark' },
+  { id: 'p3r-grok',     cast: 'grok',     num: '08', name: 'Ani',      en: 'GROK',     arcana: 'ARCANA 0 · THE FOOL',         accent: '#FF5C82', negBg: '#A10B2A', scheme: 'dark' },
+  { id: 'p3r-glm',      cast: 'glm',      num: '09', name: 'Z狐娘',    en: 'GLM',      arcana: 'ARCANA VII · THE CHARIOT',    accent: '#49E6FF', negBg: '#262C34', scheme: 'dark' },
+]);
+
+const UI = {
+  mainTab: 'gallery',
+  category: 'all',
+  surfaceFilter: 'all',
+  search: '',
+  p3rSelectedId: 'p3r-deepseek',
+  p3rStyle: 'allout', // 'allout' (16:9 总攻击风) | 'portrait' (2:3 负空间立绘)
+  p3rCollapsed: false,
+  avatars: [],
+  remixBaseId: null,
+  remixDraft: {},
+  parsedImportBundle: null,
+  storeLoaded: false,
+  storeData: null,
+  storeFilter: 'all',
+  storeSearch: '',
+  ghStatus: null,
+};
+
+function switchMainTab(tab, updateHash = true) {
+  const next = MAIN_TABS.has(tab) ? tab : 'gallery';
+  UI.mainTab = next;
+  document.querySelectorAll('#tcMainTabs .as-tab').forEach((b) => {
+    const on = b.dataset.mainTab === next;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('.tc-tab-panel').forEach((p) => {
+    p.classList.toggle('active', p.id === `panel-${next}`);
+  });
+  if (updateHash && location.hash !== `#${next}`) {
+    history.replaceState(null, '', `#${next}`);
+  }
+  if (next === 'store' && !UI.storeLoaded) loadStore(false);
+  if (next === 'studio') renderStudioControls();
+  if (next === 'iopr') {
+    populateIoPrSelects();
+    loadGhStatus();
+  }
+}
+
+async function loadAvatars() {
+  try {
+    const res = await apiGet('/api/avatars', { timeoutMs: 4000 });
+    if (res && Array.isArray(res.avatars)) {
+      UI.avatars = res.avatars;
+      renderHero();
+    }
+  } catch {}
+}
+
+function getFilteredThemes() {
+  const all = themeEngine.list();
+  const q = UI.search.trim().toLowerCase();
+  return all.filter((t) => {
+    const scheme = (t.meta && t.meta.colorScheme) || 'dark';
+    const grp = classifyThemeGroup(t);
+    if (UI.category === 'flagship' && grp !== 'flagship') return false;
+    if (UI.category === 'p3r-character' && grp !== 'p3r-character') return false;
+    if (UI.category === 'community' && grp !== 'community') return false;
+    if (UI.category === 'dark' && scheme !== 'dark') return false;
+    if (UI.category === 'light' && scheme !== 'light') return false;
+
+    const surf = (t.surface && t.surface.style) || 'glass';
+    if (UI.surfaceFilter !== 'all' && surf !== UI.surfaceFilter) return false;
+
+    if (q) {
+      const hay = [
+        t.id,
+        t.meta && t.meta.codeNum,
+        t.meta && t.meta.name,
+        t.meta && t.meta.shortLabel,
+        t.meta && t.meta.subtitle,
+        t.meta && t.meta.characterId,
+        surf,
+        ...(Array.isArray(t.meta && t.meta.tags) ? t.meta.tags : []),
+        ...(Array.isArray(t.meta && t.meta.aliases) ? t.meta.aliases : []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderCategoryChips() {
+  const all = themeEngine.list();
+  const countOf = (fn) => all.filter(fn).length;
+  const defs = [
+    { id: 'all',           label: '全部主题',     count: all.length },
+    { id: 'flagship',      label: '旗舰主题',     count: countOf((t) => classifyThemeGroup(t) === 'flagship') },
+    { id: 'p3r-character', label: 'P3R 角色主题', count: countOf((t) => classifyThemeGroup(t) === 'p3r-character') },
+    { id: 'community',     label: '社区导入',     count: countOf((t) => classifyThemeGroup(t) === 'community') },
+    { id: 'dark',          label: '深色静谧',     count: countOf((t) => (t.meta && t.meta.colorScheme) !== 'light') },
+    { id: 'light',         label: '浅色书房',     count: countOf((t) => (t.meta && t.meta.colorScheme) === 'light') },
+  ];
+  $('tcCatFilters').innerHTML = defs
+    .map(
+      (d) => `<button type="button" class="tc-chip${UI.category === d.id ? ' active' : ''}" data-cat="${d.id}" role="tab" aria-selected="${UI.category === d.id}">
+        <span>${d.label}</span><span class="cnt">${d.count}</span>
+      </button>`
+    )
+    .join('');
+}
+
+function renderHero() {
+  const act = themeEngine.getActive();
+  const t = act.theme;
+  const all = themeEngine.list();
+  const wcag = themeEngine.getWcag(t);
+  const code = (t.meta && t.meta.codeNum) || '00';
+  const grp = classifyThemeGroup(t);
+  const grpLabel = grp === 'p3r-character' ? 'P3R AI-CHAN' : (grp === 'community' ? 'COMMUNITY' : 'FLAGSHIP');
+
+  $('heroKickerCode').textContent = `ARCHIVE № ${code} · ${grpLabel}`;
+  const stPill = $('heroStatePill');
+  if (act.previewing) {
+    stPill.className = 'as-pill warn';
+    stPill.textContent = '✦ 正在实时试穿';
+  } else {
+    stPill.className = 'as-pill ok';
+    stPill.textContent = '● 当前生效';
+  }
+  $('heroWcagPill').textContent = `WCAG ${wcag.grade} · ${wcag.ratio}:1`;
+  $('heroCountPill').textContent = `${all.length} 套可用${act.serverAvailable ? '' : ' · 离线内置'}`;
+  $('heroName').textContent = (t.meta && t.meta.name) || t.id;
+  $('heroId').textContent = t.id;
+  $('heroSub').textContent = (t.meta && t.meta.subtitle) || '';
+
+  const ovKeys = Object.keys(act.overrides || {});
+  const surfLabel = (SURFACE_META[act.surfaceStyle] && SURFACE_META[act.surfaceStyle].label) || act.surfaceStyle;
+  const motLabel = (MOTION_META[act.motionMode] && MOTION_META[act.motionMode].label) || act.motionMode;
+  $('heroMetaPills').innerHTML = [
+    `<span class="as-pill">${act.colorScheme === 'light' ? '☀ 浅色极性' : '☾ 暗夜极性'}</span>`,
+    `<span class="as-pill info">◇ ${escapeHtml(surfLabel)}</span>`,
+    `<span class="as-pill">${act.motionMode === 'zen' ? '◎ Zen 静谧' : `◈ ${escapeHtml(motLabel)}动效`}</span>`,
+    act.iridescent ? '<span class="as-pill violet">✦ 极光镭射扫光</span>' : '',
+    ovKeys.length ? `<span class="as-pill warn">已混搭 ${ovKeys.length} 项微调</span>` : '',
+  ].filter(Boolean).join('');
+
+  const layers = (t.palette && t.palette.layers) || {};
+  const specs = [
+    { k: 'ECHO', c: (act.overrides && act.overrides.accentColor) || layers.echo || '#76A9FA' },
+    { k: 'VITAL', c: layers.vital || '#3DD9B3' },
+    { k: 'CAP', c: layers.capability || '#A78BFA' },
+    { k: 'ARCH', c: layers.archive || '#C4D4FF' },
+    { k: 'OPS', c: layers.ops || '#34D399' },
+    { k: 'EVT', c: layers.events || '#C084FC' },
+  ];
+  $('heroSpectrum').innerHTML = specs
+    .map(
+      (s) => `<button type="button" class="tc-spec-chip" data-copy-color="${escapeHtml(s.c)}" title="点击复制 ${escapeHtml(s.c)}">
+        <span class="tc-spec-dot" style="background:${escapeHtml(s.c)}"></span>
+        <span>${s.k}</span>
+        <span style="opacity:0.72">${escapeHtml(s.c)}</span>
+      </button>`
+    )
+    .join('');
+
+  const cp = t.companion || {};
+  const motif = cp.badgeMotif || 'butterfly';
+  $('heroCompMotif').textContent = motif === 'starcat' ? '✦ starcat · 星语猫娘' : motif;
+  const avId = cp.avatarId || 'default';
+  const matchedAv = UI.avatars.find((a) => a && a.id === avId) || UI.avatars[0] || null;
+  const avBox = $('heroCompAvatar');
+  const previewUrl = matchedAv && (matchedAv.previewUrl || (matchedAv.layers && matchedAv.layers.base));
+  if (previewUrl) {
+    avBox.innerHTML = `<img src="${escapeHtml(previewUrl)}" alt="${escapeHtml(matchedAv.name || avId)}" loading="lazy" decoding="async">`;
+    $('heroCompAvatarMeta').textContent = `关联立绘：${matchedAv.name || avId} · 双端主题状态共享`;
+  } else {
+    avBox.innerHTML = `<span style="font-size:24px">${motif === 'starcat' ? '🐱' : '✦'}</span>`;
+    $('heroCompAvatarMeta').textContent = `关联立绘 ID：${avId} · 与 Rust 桌面端自动同步`;
+  }
+  const lines = Array.isArray(cp.greetingLines) && cp.greetingLines.length
+    ? cp.greetingLines
+    : ['灵境与对话舞台将自动同步当前主题配色 ✦'];
+  $('heroCompQuote').textContent = lines[0];
+
+  const rgbCss = (arr, fb) => (Array.isArray(arr) && arr.length >= 3 ? `rgb(${arr[0]},${arr[1]},${arr[2]})` : fb);
+  $('heroAuraTriad').innerHTML = `
+    <span>舞台光晕：</span>
+    <i style="background:${rgbCss(cp.stageAuraRgb, 'var(--accent-ice)')}" title="主光环色"></i>
+    <i style="background:${rgbCss(cp.stageSecondaryRgb, 'var(--accent-violet)')}" title="辅光环色"></i>
+    <i style="background:${rgbCss(cp.stageGoldRgb, 'var(--status-warn)')}" title="点缀星金"></i>
+  `;
+}
+
+function buildMiniStageHtml(t, isAct, isPrev, overrideAccent = null, overrideCraft = null) {
+  const ps = (t.palette && t.palette.surface) || {};
+  const pt = (t.palette && t.palette.text) || {};
+  const pa = (t.palette && t.palette.accent) || {};
+  const pb = (t.palette && t.palette.border) || {};
+  const pl = (t.palette && t.palette.layers) || {};
+  const sf = t.surface || {};
+  const bd = t.backdrop || {};
+  const isLight = (t.meta && t.meta.colorScheme) === 'light';
+
+  const bgVoid = ps.void || (isLight ? '#F3EFE6' : '#070A12');
+  const bgCanvas = ps.canvas || (isLight ? '#FAF7F0' : '#0B101D');
+  const bgCard = ps.surface || (isLight ? 'rgba(255,253,248,0.92)' : 'rgba(15,22,38,0.78)');
+  const bgElev = ps.elevated || (isLight ? 'rgba(246,241,232,0.96)' : 'rgba(24,34,58,0.85)');
+  const txt1 = pt.primary || (isLight ? '#131C2E' : '#EEF3FF');
+  const txt2 = pt.secondary || (isLight ? '#3B4960' : '#A6B4D0');
+  const acc1 = overrideAccent || pa.primary || (isLight ? '#1D4ED8' : '#76A9FA');
+  const acc2 = pa.secondary || (isLight ? '#6D28D9' : '#A78BFA');
+  const grad = overrideAccent ? `linear-gradient(135deg, ${acc1}, ${acc2})` : (pa.gradient || `linear-gradient(135deg, ${acc1}, ${acc2})`);
+  const borderCol = pb.default || (isLight ? 'rgba(22,32,51,0.18)' : 'rgba(148,179,255,0.22)');
+
+  const assetUrl = themeEngine.resolveAssetUrl(t);
+  const ambientBg = Array.isArray(bd.ambientGradients) && bd.ambientGradients.length
+    ? `${bd.ambientGradients.join(', ')}, linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`
+    : (typeof bd.ambient === 'string' && bd.ambient.trim()
+      ? `${bd.ambient.trim()}, linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`
+      : `radial-gradient(circle at 18% 12%, ${acc1}33, transparent 58%), radial-gradient(circle at 86% 20%, ${acc2}2d, transparent 58%), linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`);
+
+  const craft = overrideCraft || sf.style || 'glass';
+  const rad = Math.min(12, Math.max(2, Number(sf.radiusMd ?? 10)));
+  const isIrid = Boolean((t.motion && t.motion.iridescentSweep) || t.id === 'gemini-starcat');
+  const wcag = themeEngine.getWcag(t);
+  const code = (t.meta && t.meta.codeNum) || '—';
+  const craftShort = (SURFACE_META[craft] && SURFACE_META[craft].short) || craft;
+
+  const badgeBg = isLight ? 'rgba(255,253,248,0.86)' : 'rgba(7,10,18,0.68)';
+  const uiBorderLeft = craft === 'bookmark' ? `border-left:3.5px solid ${acc1};` : '';
+  const layerCols = [
+    overrideAccent || pl.echo || acc1,
+    pl.vital || '#3DD9B3',
+    pl.capability || acc2,
+    pl.archive || txt2,
+    pl.ops || '#34D399',
+    pl.events || acc2,
+  ];
+
+  const statusBadge = isPrev
+    ? `<span class="tc-mini-tag" style="background:rgba(245,184,65,0.22);color:#FCD34D;border:1px solid rgba(245,184,65,0.55)">✦ 试穿中</span>`
+    : isAct
+      ? `<span class="tc-mini-tag" style="background:${acc1}28;color:${txt1};border:1px solid ${acc1}80">✓ 当前生效</span>`
+      : '';
+
+  const isPortraitWallpaper = Boolean(
+    classifyThemeGroup(t) === 'p3r-character'
+    || String(t.id || '').startsWith('p3r-')
+    || (Array.isArray(t.meta && t.meta.tags) && t.meta.tags.some((tg) => /^(?:p3r|portrait|character|立绘)$/i.test(String(tg))))
+    || (bd.position && /top/i.test(String(bd.position)))
+    || (assetUrl && /(?:p3r|portrait)/i.test(String(assetUrl)))
+  );
+  const bgPosInline = bd.position ? `;object-position:${escapeHtml(String(bd.position))}` : '';
+
+  return `
+    <div class="tc-mini-stage" data-card-preview="${escapeHtml(t.id)}" style="background:${escapeHtml(ambientBg)}" title="点击立即全站试穿「${escapeHtml((t.meta && t.meta.name) || t.id)}」">
+      ${assetUrl ? `<div class="tc-mini-bg"><img class="tc-mini-bg-img${isPortraitWallpaper ? ' is-portrait' : ''}" src="${escapeHtml(assetUrl)}" alt="" loading="lazy" decoding="async" style="opacity:${isLight ? 0.14 : 0.42}${bgPosInline}"></div>` : ''}
+      <div class="tc-mini-scrim" style="background:${isLight ? 'linear-gradient(180deg, rgba(255,253,248,0.12), rgba(250,247,240,0.45))' : 'linear-gradient(180deg, rgba(6,9,18,0.20), rgba(6,9,18,0.58))'}"></div>
+
+      <div class="tc-mini-badges">
+        <span class="tc-mini-code" style="background:${badgeBg};color:${txt1};border:1px solid ${borderCol}">№ ${escapeHtml(code)}</span>
+        <div class="tc-mini-right-tags">
+          ${statusBadge}
+          <span class="tc-mini-tag" style="background:${badgeBg};color:${txt2};border:1px solid ${borderCol}">${escapeHtml(craftShort)}</span>
+          <span class="tc-mini-tag" style="background:${badgeBg};color:${txt1};border:1px solid ${borderCol}">${escapeHtml(wcag.grade)}</span>
+        </div>
+      </div>
+
+      <div class="tc-mini-ui craft-${escapeHtml(craft)}${isIrid ? ' iridescent' : ''}" style="background:${escapeHtml(bgCard)};border:1px solid ${escapeHtml(borderCol)};border-radius:${rad}px;${uiBorderLeft}">
+        <div class="tc-mini-bar">
+          <span class="tc-mini-win-dots">
+            <span style="background:${escapeHtml(acc1)}"></span>
+            <span style="background:${escapeHtml(acc2)}"></span>
+            <span style="background:${escapeHtml(layerCols[1])}"></span>
+          </span>
+          <span class="tc-mini-nav-pills">
+            <span style="background:${escapeHtml(acc1)};width:26px"></span>
+            <span style="background:${escapeHtml(txt2)};opacity:0.35"></span>
+            <span style="background:${escapeHtml(txt2)};opacity:0.35"></span>
+          </span>
+        </div>
+        <div class="tc-mini-body">
+          <div class="tc-mini-panel" style="background:${escapeHtml(bgElev)};border:1px solid ${escapeHtml(borderCol)}">
+            <div class="tc-mini-line" style="width:62%;background:${escapeHtml(txt1)};opacity:0.86"></div>
+            <div class="tc-mini-line" style="width:86%;background:${escapeHtml(txt2)};opacity:0.42"></div>
+            <div class="tc-mini-layers">
+              ${layerCols.map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}
+            </div>
+          </div>
+          <div class="tc-mini-panel" style="background:${escapeHtml(bgElev)};border:1px solid ${escapeHtml(borderCol)};justify-content:space-between">
+            <div class="tc-mini-line" style="width:74%;background:${escapeHtml(txt2)};opacity:0.46"></div>
+            <div class="tc-mini-cta" style="background:${escapeHtml(grad)}">SOUL</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function getVisibleP3rRoster() {
+  const all = themeEngine.list();
+  const byId = new Map(all.map((t) => [t.id, t]));
+  const filteredSet = new Set(getFilteredThemes().map((t) => t.id));
+  const out = [];
+  for (const spec of P3R_ROSTER_SPECS) {
+    const theme = byId.get(spec.id);
+    if (!theme) continue;
+    if (!filteredSet.has(spec.id)) continue;
+    out.push({ spec, theme });
+  }
+  return out;
+}
+
+function buildP3rOverrides(spec, styleMode) {
+  const suffix = styleMode === 'portrait' ? 's1' : 's2';
+  return {
+    p3rCastId: spec.cast,
+    p3rWallpaperSlug: `${spec.cast}_${suffix}`,
+  };
+}
+
+function renderP3rDualShowcase() {
+  const host = $('p3rDualShowcase');
+  if (!host) return;
+
+  const allowPanel = UI.category !== 'flagship' && UI.category !== 'community';
+  const roster = allowPanel ? getVisibleP3rRoster() : [];
+  if (!roster.length) {
+    host.style.display = 'none';
+    host.innerHTML = '';
+    return;
+  }
+
+  host.style.display = 'block';
+  if (!roster.some((r) => r.spec.id === UI.p3rSelectedId)) {
+    const actId = themeEngine.getActive().activeThemeId;
+    const matchedAct = roster.find((r) => r.spec.id === actId);
+    UI.p3rSelectedId = matchedAct ? matchedAct.spec.id : roster[0].spec.id;
+  }
+
+  const current = roster.find((r) => r.spec.id === UI.p3rSelectedId) || roster[0];
+  const { spec, theme } = current;
+  const act = themeEngine.getActive();
+  const savedId = act.savedState.activeThemeId;
+  const isSavedActive = theme.id === savedId;
+  const isPreviewingThis = act.previewing && theme.id === act.activeThemeId;
+  const isPortrait = UI.p3rStyle === 'portrait';
+
+  const pa = (theme.palette && theme.palette.accent) || {};
+  const ps = (theme.palette && theme.palette.surface) || {};
+  const psem = (theme.palette && theme.palette.semantic) || {};
+  const accent = pa.primary || spec.accent || '#49E6FF';
+  const negBg = P3R_NEGATIVE_SPACE_BG_MAP[theme.id] || spec.negBg || ps.void || '#0A3EB8';
+  const wcag = themeEngine.getWcag(theme);
+  const swatchColors = [
+    isPortrait ? negBg : (ps.void || '#070A12'),
+    accent,
+    pa.secondary || '#9A85FF',
+    psem.ok || '#3BE8B0',
+    psem.warn || '#FFBE55',
+  ];
+
+  // 负空间立绘优先检查主题是否自带 portraitUrl，否则以原生纯色铺底 + contain 绝不切头呈现角色原画
+  const rawPortraitUrl = (theme.assets && theme.assets.portraitUrl)
+    || (theme.backdrop && theme.backdrop.portraitUrl)
+    || '';
+  const alloutUrl = themeEngine.resolveAssetUrl(theme);
+  const stageImgUrl = isPortrait ? (rawPortraitUrl || alloutUrl) : alloutUrl;
+  const isLightNegBg = spec.scheme === 'light';
+  const watermarkCol = isLightNegBg ? 'rgba(16, 25, 53, 0.22)' : 'rgba(255, 255, 255, 0.22)';
+  const statusPill = isPreviewingThis
+    ? '<span class="as-pill warn">✦ 试穿中</span>'
+    : isSavedActive
+      ? '<span class="as-pill ok">● 当前生效</span>'
+      : '<span class="as-pill">待应用</span>';
+  const ovSlug = `${spec.cast}_${isPortrait ? 's1' : 's2'}`;
+
+  const rosterHtml = roster.map(({ spec: sp, theme: th }) => {
+    const sel = sp.id === spec.id;
+    const isActItem = th.id === savedId;
+    const isPrevItem = act.previewing && th.id === act.activeThemeId;
+    const itemAcc = (th.palette && th.palette.accent && th.palette.accent.primary) || sp.accent;
+    const dotHtml = isPrevItem
+      ? '<span class="p3r-roster-dot" style="background:var(--status-warn)" title="试穿中"></span>'
+      : isActItem
+        ? '<span class="p3r-roster-dot" style="background:var(--status-ok)" title="当前生效"></span>'
+        : '';
+    return `
+      <button type="button" class="p3r-roster-item${sel ? ' selected' : ''}" data-p3r-select="${escapeHtml(sp.id)}" style="--p3r-accent:${escapeHtml(itemAcc)}" aria-selected="${sel ? 'true' : 'false'}">
+        <span class="p3r-roster-num">${escapeHtml(sp.num)}</span>
+        <span class="p3r-roster-meta">
+          <span class="p3r-roster-name">${escapeHtml(sp.name)}</span>
+          <span class="p3r-roster-en">${escapeHtml(sp.en)}</span>
+        </span>
+        <span class="p3r-roster-right">
+          ${dotHtml}
+          <span class="p3r-roster-scheme" title="${sp.scheme === 'light' ? '高调浅色' : '暗夜战术'}">${sp.scheme === 'light' ? '☀' : '☾'}</span>
+          <span class="p3r-roster-swatch" style="background:${escapeHtml(isPortrait ? (P3R_NEGATIVE_SPACE_BG_MAP[sp.id] || sp.negBg) : itemAcc)}"></span>
+        </span>
+      </button>
+    `;
+  }).join('');
+
+  const collapseBtn = UI.category === 'all'
+    ? `<button type="button" class="as-btn as-btn-ghost as-btn-sm" data-p3r-action="toggle-collapse">${UI.p3rCollapsed ? '展开双栏舞台' : '收起'}</button>`
+    : '';
+
+  host.innerHTML = `
+    <div class="p3r-showcase-head">
+      <div class="p3r-showcase-title-group">
+        <h2 class="p3r-showcase-title">✦ P3R 九角色 · 18×4K 黄金双栏速切</h2>
+        <span class="as-pill violet">9 位 AI 娘 × 2 画风</span>
+        <span class="p3r-kbd-hint">↑↓ 切角色 · Tab 切画风 · Enter 试穿</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <div class="p3r-style-switch" role="tablist" aria-label="P3R 双画风切换">
+          <button type="button" class="p3r-style-btn${!isPortrait ? ' active' : ''}" data-p3r-style="allout" role="tab" aria-selected="${!isPortrait}">16:9 总攻击风</button>
+          <button type="button" class="p3r-style-btn${isPortrait ? ' active' : ''}" data-p3r-style="portrait" role="tab" aria-selected="${isPortrait}">2:3 负空间立绘</button>
+        </div>
+        ${collapseBtn}
+      </div>
+    </div>
+
+    ${UI.p3rCollapsed && UI.category === 'all' ? '' : `
+      <div class="p3r-golden-split">
+        <div class="p3r-roster-list" role="listbox" aria-label="P3R 九角色列表">${rosterHtml}</div>
+        <div class="p3r-live-pane" style="--p3r-accent:${escapeHtml(accent)}">
+          <div class="p3r-live-hud">
+            <div class="p3r-live-kicker">
+              <span class="as-dot ok pulse"></span>
+              <span>LIVE STAGE PREVIEW</span>
+              <span class="as-pill info" style="font-size:11px">${isPortrait ? '2:3 负空间纯色铺底 · CONTAIN' : '16:9 ALL-OUT ATTACK'}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${statusPill}
+              <span class="as-pill" style="font-family:var(--font-mono);font-size:11px">${escapeHtml(ovSlug)}</span>
+            </div>
+          </div>
+
+          <div class="p3r-live-viewport" style="background-color:${escapeHtml(isPortrait ? negBg : (ps.void || '#050C1F'))};border-color:${escapeHtml(accent)}88">
+            ${isPortrait ? `
+              <div class="p3r-portrait-backdrop-art" style="background:radial-gradient(circle at 14% 50%, ${escapeHtml(accent)}33, transparent 48%), radial-gradient(circle at 86% 50%, ${escapeHtml(accent)}29, transparent 48%)">
+                <span class="p3r-portrait-watermark" style="color:${watermarkCol}">${escapeHtml(spec.num)}</span>
+                <span class="p3r-portrait-watermark" style="color:${watermarkCol}">${escapeHtml(spec.en)}</span>
+              </div>
+            ` : ''}
+            ${stageImgUrl ? `<img class="p3r-live-img ${isPortrait ? 'mode-portrait' : 'mode-allout'}" src="${escapeHtml(stageImgUrl)}" alt="${escapeHtml((theme.meta && theme.meta.name) || spec.name)}" decoding="async">` : ''}
+            <div class="p3r-live-overlay-top">
+              <span class="p3r-live-chip">№ ${escapeHtml(spec.num)} · ${escapeHtml(spec.en)} · ${spec.scheme === 'light' ? '☀ 高调浅色' : '☾ 暗夜战术'}</span>
+              ${isPortrait
+                ? `<button type="button" class="p3r-live-chip" data-p3r-copy="${escapeHtml(negBg)}" title="点击复制原生负空间纯色 ${escapeHtml(negBg)}" style="cursor:pointer"><span style="width:10px;height:10px;border-radius:50%;background:${escapeHtml(negBg)};border:1px solid rgba(255,255,255,0.45)"></span>原生纯色 ${escapeHtml(negBg)}</button>`
+                : `<span class="p3r-live-chip">3840×2160 · 16:9</span>`}
+            </div>
+            <div class="p3r-live-overlay-bot">
+              <div>
+                <h3 class="p3r-live-char-title">${escapeHtml((theme.meta && theme.meta.name) || `P3R ${spec.name}`)}</h3>
+                <div class="p3r-live-char-arcana">${escapeHtml(spec.arcana)}</div>
+              </div>
+              <div class="tc-palette-dots" title="角色核心色板">
+                ${swatchColors.map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="p3r-live-foot">
+            <div class="p3r-live-meta">
+              <span class="as-pill ok" style="font-size:11px">WCAG ${escapeHtml(wcag.grade)} · ${wcag.ratio}:1</span>
+              <span style="font-size:12px;color:var(--text-secondary)">${escapeHtml((theme.meta && theme.meta.subtitle) || spec.arcana)}</span>
+            </div>
+            <div class="p3r-live-actions">
+              <button type="button" class="as-btn as-btn-sm ${isPreviewingThis ? 'as-btn-ghost' : ''}" data-p3r-action="preview" data-id="${escapeHtml(theme.id)}">${isPreviewingThis ? '退出试穿' : '实时试穿'}</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-primary" data-p3r-action="apply" data-id="${escapeHtml(theme.id)}">立即应用并同步</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-p3r-action="remix" data-id="${escapeHtml(theme.id)}">五维调色</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `}
+  `;
+}
+
+function renderGrid() {
+  renderP3rDualShowcase();
+
+  const allFiltered = getFilteredThemes();
+  const grid = $('tcGrid');
+  const secLabel = $('tcGridSectionLabel');
+
+  // 彻底消除 P3R 卡片在网格中的重复铺排：P3R 角色统一由上方黄金双栏舞台承载
+  const list = allFiltered.filter((t) => classifyThemeGroup(t) !== 'p3r-character');
+
+  if (UI.category === 'p3r-character') {
+    if (secLabel) secLabel.style.display = 'none';
+    grid.style.display = 'none';
+    grid.innerHTML = '';
+    return;
+  }
+
+  grid.style.display = 'grid';
+  if (secLabel) {
+    const p3rShown = getVisibleP3rRoster().length > 0 && UI.category !== 'flagship' && UI.category !== 'community';
+    if (p3rShown && list.length) {
+      secLabel.style.display = 'flex';
+      secLabel.innerHTML = `<span>旗舰与社区主题墙 (${list.length})</span><span style="font-size:11.5px;color:var(--text-muted);font-weight:400">P3R 九角色已聚合至上方黄金双栏速切，无重复铺排</span>`;
+    } else {
+      secLabel.style.display = 'none';
+    }
+  }
+
+  const act = themeEngine.getActive();
+  const savedId = act.savedState.activeThemeId;
+
+  if (!list.length) {
+    if (getVisibleP3rRoster().length > 0) {
+      grid.style.display = 'none';
+      grid.innerHTML = '';
+      return;
+    }
+    grid.innerHTML = `<div class="as-card" style="grid-column:1/-1"><div class="as-empty">
+      <strong>没有匹配的主题</strong>
+      <div style="font-size:12px">试试清空搜索词或切换分组 / 表面工艺筛选</div>
+    </div></div>`;
+    return;
+  }
+
+  grid.innerHTML = list.map((t) => {
+    const isSavedActive = t.id === savedId;
+    const isPreviewingThis = act.previewing && t.id === act.activeThemeId;
+    const pa = (t.palette && t.palette.accent) || {};
+    const ps = (t.palette && t.palette.surface) || {};
+    const psem = (t.palette && t.palette.semantic) || {};
+    const swatchColors = [
+      ps.void || '#070A12',
+      pa.primary || '#76A9FA',
+      pa.secondary || '#A78BFA',
+      psem.ok || '#3DD9B3',
+      psem.warn || '#F5B841',
+    ];
+    const tags = (Array.isArray(t.meta && t.meta.tags) ? t.meta.tags : []).slice(0, 3);
+    const isLight = (t.meta && t.meta.colorScheme) === 'light';
+    const grp = classifyThemeGroup(t);
+    const grpBadge = grp === 'p3r-character'
+      ? '<span class="as-pill violet" style="font-size:11px;padding:1px 6px">P3R 角色</span>'
+      : grp === 'community'
+        ? '<span class="as-pill info" style="font-size:11px;padding:1px 6px">社区导入</span>'
+        : '';
+
+    return `
+      <article class="as-card tc-card${isSavedActive ? ' is-active' : ''}${isPreviewingThis ? ' is-previewing' : ''}" data-theme-card="${escapeHtml(t.id)}">
+        ${buildMiniStageHtml(t, isSavedActive, isPreviewingThis)}
+        <div class="tc-card-body">
+          <div class="tc-card-head">
+            <h2 class="tc-card-name">
+              <span>${escapeHtml((t.meta && t.meta.name) || t.id)}</span>
+              ${grpBadge}
+            </h2>
+            <span class="as-pill" style="font-size:11px;padding:1px 7px">${isLight ? '☀ 浅色' : '☾ 暗夜'}</span>
+          </div>
+          <p class="tc-card-sub">${escapeHtml((t.meta && t.meta.subtitle) || 'AgentSoul 声明式视觉主题')}</p>
+          <div class="tc-card-meta-row">
+            <div class="tc-palette-dots" title="核心色板">
+              ${swatchColors.map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}
+            </div>
+            <div class="tc-card-tags">
+              ${tags.map((tg) => `<span class="tc-card-tag">${escapeHtml(tg)}</span>`).join('')}
+            </div>
+          </div>
+          <div class="tc-card-actions">
+            <button type="button" class="as-btn as-btn-sm ${isPreviewingThis ? 'as-btn-ghost' : ''}" data-act="preview" data-id="${escapeHtml(t.id)}">
+              ${isPreviewingThis ? '退出试穿' : '实时试穿'}
+            </button>
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-act="apply" data-id="${escapeHtml(t.id)}" ${isSavedActive && !act.previewing ? 'disabled' : ''}>
+              ${isSavedActive && !act.previewing ? '已生效' : '立即应用'}
+            </button>
+            <span class="spacer"></span>
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="remix" data-id="${escapeHtml(t.id)}" title="进入五维调色工坊">调色</button>
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="export" data-id="${escapeHtml(t.id)}" title="导出 .soultheme">导出</button>
+            ${!t.builtin ? `<button type="button" class="as-btn as-btn-sm as-btn-danger" data-act="delete" data-id="${escapeHtml(t.id)}" title="删除自定义主题">删</button>` : ''}
+          </div>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+// ── Tab 2: 社区在线商店逻辑 ───────────────────────────────────────────────────
+async function loadStore(force = false) {
+  const grid = $('storeGrid');
+  const pill = $('storeSourcePill');
+  const note = $('storeNote');
+  pill.className = 'as-pill info';
+  pill.textContent = '拉取商店清单…';
+  grid.innerHTML = '<div class="as-card" style="grid-column:1/-1"><div class="as-empty">正在拉取社区在线主题清单…</div></div>';
+  try {
+    const res = await apiGet(`/api/themes/store${force ? '?force=1' : ''}`, { timeoutMs: 12000 });
+    UI.storeLoaded = true;
+    UI.storeData = res;
+    if (!res || res.ok === false) {
+      pill.className = 'as-pill bad';
+      pill.textContent = '拉取失败';
+      note.textContent = (res && res.error) || '社区商店清单暂不可用';
+      grid.innerHTML = `<div class="as-card" style="grid-column:1/-1"><div class="as-empty error">${escapeHtml((res && res.error) || '无法拉取社区主题清单')}</div></div>`;
+      return;
+    }
+    pill.className = res.stale ? 'as-pill warn' : 'as-pill ok';
+    pill.textContent = `${res.source || 'store'} · ${res.count ?? (res.themes || []).length} 套`;
+    note.textContent = res.warning
+      ? res.warning
+      : `已连接 ${res.repo || 'AgentSoul 主题仓库'} · 所有安装自动执行白名单域名、WCAG 2.1 AA+、≤2MB 与隐私门禁校验。`;
+    renderStoreGrid();
+  } catch (err) {
+    pill.className = 'as-pill bad';
+    pill.textContent = '请求异常';
+    grid.innerHTML = `<div class="as-card" style="grid-column:1/-1"><div class="as-empty error">${escapeHtml(err.message || String(err))}</div></div>`;
+  }
+}
+
+function renderStoreGrid() {
+  const grid = $('storeGrid');
+  const items = (UI.storeData && Array.isArray(UI.storeData.themes)) ? UI.storeData.themes : [];
+  const q = UI.storeSearch.trim().toLowerCase();
+  const filtered = items.filter((it) => {
+    const isOfficial = Boolean(it.official || it.builtin);
+    const isInstalled = Boolean(it.installed || isOfficial);
+    if (UI.storeFilter === 'installable' && (isOfficial || it.installed)) return false;
+    if (UI.storeFilter === 'installed' && !isInstalled) return false;
+    if (UI.storeFilter === 'official' && !isOfficial) return false;
+    if (q) {
+      const hay = [it.id, it.name, it.description, it.author, ...(Array.isArray(it.tags) ? it.tags : [])]
+        .filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    grid.innerHTML = '<div class="as-card" style="grid-column:1/-1"><div class="as-empty">当前筛选条件下暂无社区主题</div></div>';
+    return;
+  }
+
+  const localById = new Map(themeEngine.list().map((t) => [t.id, t]));
+  grid.innerHTML = filtered.map((it) => {
+    const isOfficial = Boolean(it.official || it.builtin);
+    const isInstalled = Boolean(it.installed || localById.has(it.id));
+    const sw = Array.isArray(it.swatches) && it.swatches.length ? it.swatches : ['#0B101D', '#76A9FA', '#A78BFA', '#3DD9B3'];
+    const sizeTxt = Number.isFinite(Number(it.sizeBytes)) ? formatBytes(Number(it.sizeBytes)) : '轻量包';
+    const tags = (Array.isArray(it.tags) ? it.tags : []).slice(0, 4);
+    const statusPill = isOfficial
+      ? '<span class="as-pill ok">官方内置</span>'
+      : isInstalled
+        ? '<span class="as-pill info">已安装</span>'
+        : '<span class="as-pill violet">可一键安装</span>';
+
+    return `
+      <article class="as-card tc-card">
+        <div style="height:86px;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;background:radial-gradient(circle at 15% 20%, ${escapeHtml(sw[1] || '#76A9FA')}44, transparent 62%),radial-gradient(circle at 88% 25%, ${escapeHtml(sw[2] || '#A78BFA')}3d, transparent 58%),linear-gradient(135deg, ${escapeHtml(sw[0] || '#0B101D')}, #0F172A);border-bottom:1px solid var(--border-subtle)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <span class="as-mono" style="font-size:11px;color:#EEF3FF;background:rgba(7,10,18,0.56);padding:2px 8px;border-radius:999px">${escapeHtml(it.id)}</span>
+            ${statusPill}
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="tc-palette-dots">${sw.slice(0, 5).map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}</div>
+            <span class="as-mono" style="font-size:11px;color:#EEF3FF;opacity:0.86">${escapeHtml(sizeTxt)}</span>
+          </div>
+        </div>
+        <div class="tc-card-body">
+          <div class="tc-card-head">
+            <h2 class="tc-card-name">${escapeHtml(it.name || it.id)}</h2>
+            <span class="as-pill" style="font-size:11px">${escapeHtml(it.colorScheme === 'light' ? '浅色' : '暗夜')}</span>
+          </div>
+          <p class="tc-card-sub">${escapeHtml(it.description || it.subtitle || '社区贡献主题包')}</p>
+          <div class="tc-card-meta-row">
+            <span style="font-size:11.5px;color:var(--text-muted)">作者：${escapeHtml(it.author || 'AgentSoul 社区')}</span>
+            <div class="tc-card-tags">${tags.map((tg) => `<span class="tc-card-tag">${escapeHtml(tg)}</span>`).join('')}</div>
+          </div>
+          <div class="tc-card-actions">
+            ${isOfficial || isInstalled
+              ? `<button type="button" class="as-btn as-btn-sm as-btn-primary" data-store-apply="${escapeHtml(it.id)}">立即应用</button>`
+              : `<button type="button" class="as-btn as-btn-sm as-btn-primary" data-store-install="${escapeHtml(it.id)}" data-manifest-url="${escapeHtml(it.manifestUrl || '')}">一键安装</button>`}
+            ${!isOfficial && isInstalled
+              ? `<button type="button" class="as-btn as-btn-sm as-btn-danger" data-store-uninstall="${escapeHtml(it.id)}">卸载</button>`
+              : ''}
+            <span class="spacer"></span>
+            ${it.wcagGrade ? `<span class="as-pill ok" style="font-size:11px">WCAG ${escapeHtml(it.wcagGrade)}</span>` : ''}
+          </div>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+// ── Tab 3: 五维可视化调色工坊逻辑 ─────────────────────────────────────────────
+function renderStudioControls() {
+  const all = themeEngine.list();
+  const act = themeEngine.getActive();
+  if (!UI.remixBaseId) {
+    UI.remixBaseId = act.activeThemeId;
+    UI.remixDraft = { ...act.overrides };
+  }
+  const sel = $('studioBaseThemeSelect');
+  sel.innerHTML = all.map((t) => `<option value="${escapeHtml(t.id)}"${t.id === UI.remixBaseId ? ' selected' : ''}>${escapeHtml((t.meta && t.meta.name) || t.id)} (${escapeHtml(t.id)})</option>`).join('');
+
+  const baseTheme = themeEngine.findTheme(UI.remixBaseId);
+  const ov = UI.remixDraft;
+  $('remixBaseLabel').textContent = `当前底版：${(baseTheme.meta && baseTheme.meta.name) || baseTheme.id}`;
+
+  const curAccent = ov.accentColor || '';
+  const nativeAcc = (baseTheme.palette && baseTheme.palette.accent && baseTheme.palette.accent.primary) || '#76A9FA';
+  $('valAccent').textContent = curAccent || `原色 (${nativeAcc})`;
+  $('remixColorPicker').value = /^#[0-9a-f]{6}$/i.test(curAccent || nativeAcc) ? (curAccent || nativeAcc) : '#76A9FA';
+
+  const row = $('remixAccentSwatches');
+  const picker = $('remixColorPicker');
+  const resetBtn = $('btnResetAccent');
+  row.querySelectorAll('.tc-color-swatch').forEach((n) => n.remove());
+  for (const hex of PRESET_ACCENTS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `tc-color-swatch${curAccent.toUpperCase() === hex.toUpperCase() ? ' active' : ''}`;
+    b.style.background = hex;
+    b.title = hex;
+    b.dataset.accentHex = hex;
+    row.insertBefore(b, picker);
+  }
+  resetBtn.disabled = !curAccent;
+
+  const curSurf = ov.surfaceStyle || (baseTheme.surface && baseTheme.surface.style) || 'glass';
+  $('valSurface').textContent = (SURFACE_META[curSurf] && SURFACE_META[curSurf].label) || curSurf;
+  $('remixSurfaceGrid').innerHTML = Object.entries(SURFACE_META)
+    .map(([k, m]) => `<button type="button" class="tc-craft-opt${curSurf === k ? ' active' : ''}" data-craft="${k}"><span class="tc-craft-glyph g-${k}"></span><span>${m.short}</span></button>`)
+    .join('');
+
+  const wp = ov.wallpaperOpacity !== undefined ? ov.wallpaperOpacity : Number((baseTheme.backdrop && baseTheme.backdrop.opacity) ?? 0.72);
+  const wpPct = Math.round(wp * 100);
+  $('rngWallpaper').value = String(wpPct);
+  $('valWallpaper').textContent = `${wpPct}%`;
+
+  const blur = ov.glassBlurPx !== undefined ? ov.glassBlurPx : Number((baseTheme.surface && baseTheme.surface.glassBlurPx) ?? 16);
+  $('rngBlur').value = String(blur);
+  $('valBlur').textContent = `${blur}px`;
+
+  const mot = ov.motionMode || (baseTheme.motion && baseTheme.motion.defaultMode) || 'normal';
+  $('valMotion').textContent = (MOTION_META[mot] && MOTION_META[mot].label) || mot;
+  $('remixMotionRow').innerHTML = Object.entries(MOTION_META)
+    .map(([k, m]) => `<button type="button" class="tc-motion-opt${mot === k ? ' active' : ''}" data-mot="${k}">${m.label}</button>`)
+    .join('');
+
+  const fs = ov.fontScale !== undefined ? ov.fontScale : Number((baseTheme.typography && baseTheme.typography.scale) ?? 1);
+  const fsPct = Math.round(fs * 100);
+  $('rngFontScale').value = String(fsPct);
+  $('valFontScale').textContent = `${fsPct}%`;
+
+  const wcag = themeEngine.getWcag(baseTheme);
+  $('studioLiveWcag').textContent = `WCAG ${wcag.grade} · ${wcag.ratio}:1`;
+  $('studioLivePreviewMount').innerHTML = buildMiniStageHtml(baseTheme, false, true, curAccent || null, curSurf);
+}
+
+function applyRemixLivePreview() {
+  const baseId = UI.remixBaseId || themeEngine.getActive().activeThemeId;
+  themeEngine.previewTheme(baseId, UI.remixDraft);
+  renderStudioControls();
+}
+
+function buildCustomManifestFromRemix(name, subtitle) {
+  const base = themeEngine.findTheme(UI.remixBaseId || themeEngine.getActive().activeThemeId);
+  const ov = UI.remixDraft;
+  const clone = JSON.parse(JSON.stringify(base));
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 20);
+  const suffix = Date.now().toString(36).slice(-5);
+  clone.id = `custom-${slug || 'remix'}-${suffix}`;
+  clone.builtin = false;
+  clone.schema = 'agentsoul.theme/v1';
+  clone.meta = {
+    ...(clone.meta || {}),
+    codeNum: String(themeEngine.list().length + 1).padStart(2, '0'),
+    name: name.trim(),
+    shortLabel: name.trim().slice(0, 4),
+    subtitle: (subtitle || '').trim() || `基于「${(base.meta && base.meta.name) || base.id}」的五维调色自定义主题`,
+    category: 'custom',
+    tags: Array.from(new Set([...(Array.isArray(clone.meta && clone.meta.tags) ? clone.meta.tags.slice(0, 2) : []), '自定义混搭'])),
+  };
+  if (ov.accentColor) {
+    clone.palette.accent.primary = ov.accentColor;
+    clone.palette.accent.gradient = `linear-gradient(135deg, ${ov.accentColor} 0%, ${clone.palette.accent.secondary || '#A78BFA'} 100%)`;
+    clone.palette.layers.echo = ov.accentColor;
+    if (clone.palette.onyx) clone.palette.onyx.primary = ov.accentColor;
+  }
+  if (ov.surfaceStyle) clone.surface.style = ov.surfaceStyle;
+  if (ov.wallpaperOpacity !== undefined) {
+    clone.backdrop.opacity = ov.wallpaperOpacity;
+    clone.backdrop.stageOpacity = Math.round(ov.wallpaperOpacity * 0.56 * 100) / 100;
+  }
+  if (ov.glassBlurPx !== undefined) clone.surface.glassBlurPx = ov.glassBlurPx;
+  if (ov.motionMode) clone.motion.defaultMode = ov.motionMode;
+  if (ov.fontScale !== undefined) clone.typography.scale = ov.fontScale;
+  return clone;
+}
+
+// ── Tab 4: 导入导出与 PR 投稿逻辑 ─────────────────────────────────────────────
+function populateIoPrSelects() {
+  const all = themeEngine.list();
+  const actId = themeEngine.getActive().activeThemeId;
+  const expSel = $('exportSelectTheme');
+  if (expSel) {
+    expSel.innerHTML = all.map((t) => `<option value="${escapeHtml(t.id)}"${t.id === actId ? ' selected' : ''}>${escapeHtml((t.meta && t.meta.name) || t.id)} (${escapeHtml(t.id)})</option>`).join('');
+  }
+  const prSel = $('prSelectTheme');
+  if (prSel) {
+    const customs = all.filter((t) => !t.builtin);
+    const list = customs.length ? [...customs, ...all.filter((t) => t.builtin)] : all;
+    prSel.innerHTML = list.map((t) => `<option value="${escapeHtml(t.id)}">${t.builtin ? '[内置] ' : '[自定义] '}${escapeHtml((t.meta && t.meta.name) || t.id)} (${escapeHtml(t.id)})</option>`).join('');
+  }
+}
+
+function inspectImportText(rawText) {
+  const box = $('importPreviewBox');
+  const txt = String(rawText || '').trim();
+  if (!txt) {
+    UI.parsedImportBundle = null;
+    box.classList.remove('show');
+    return;
+  }
+  try {
+    const parsed = JSON.parse(txt);
+    const manifest = parsed && parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : parsed;
+    if (!manifest || typeof manifest !== 'object' || !manifest.id || !(manifest.meta && manifest.meta.name || manifest.name)) {
+      throw new Error('缺少必需字段 id 或 name');
+    }
+    UI.parsedImportBundle = parsed && parsed.manifest ? parsed : { manifest };
+    const wcag = themeEngine.getWcag(manifest);
+    const assetCount = parsed && parsed.assets && typeof parsed.assets === 'object' ? Object.keys(parsed.assets).length : 0;
+    const dispName = (manifest.meta && manifest.meta.name) || manifest.name;
+    box.className = 'tc-import-preview show';
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <strong style="color:var(--status-ok)">✓ 校验通过：${escapeHtml(dispName)}</strong>
+        <span class="as-pill info">ID: ${escapeHtml(manifest.id)}</span>
+      </div>
+      <div style="margin-top:6px;color:var(--text-secondary)">
+        对比度：${wcag.ratio}:1 (${wcag.grade}) · 内联资源：${assetCount} 项
+      </div>
+    `;
+  } catch (err) {
+    UI.parsedImportBundle = null;
+    box.className = 'tc-import-preview show';
+    box.innerHTML = `<span style="color:var(--status-bad)">✗ JSON 解析或校验失败：${escapeHtml(err.message || String(err))}</span>`;
+  }
+}
+
+async function loadGhStatus() {
+  const pill = $('prGhStatusPill');
+  const note = $('prGhStatusNote');
+  pill.className = 'as-pill info';
+  pill.textContent = '探测 gh…';
+  const st = await apiGet('/api/github/status', { timeoutMs: 8000 });
+  UI.ghStatus = st;
+  if (!st || st.ok === false) {
+    pill.className = 'as-pill warn';
+    pill.textContent = 'Web 降级模式';
+    return;
+  }
+  if (st.installed && st.authenticated) {
+    pill.className = 'as-pill ok';
+    pill.textContent = `gh 已登录 · ${st.account || 'OK'}`;
+    note.innerHTML = `已登录 GitHub CLI（目标仓库 <code>${escapeHtml(st.repo || 'v4main')}</code>），点击一键发起 PR 将直接创建分支并提交主题 PR。`;
+  } else if (st.installed) {
+    pill.className = 'as-pill warn';
+    pill.textContent = 'gh 未登录 · Web 降级';
+    note.textContent = '本机已安装 gh CLI 但尚未完成 OAuth 登录；仍可运行门禁预检并生成 Web PR 投稿指引。';
+  } else {
+    pill.className = 'as-pill info';
+    pill.textContent = '未装 gh · Web 降级';
+    note.textContent = '未检测到 gh CLI；运行门禁预检与投稿将自动降级为安全的浏览器 PR 预填指引。';
+  }
+}
+
+async function submitThemePr(dryRun) {
+  const themeId = $('prSelectTheme').value;
+  if (!themeId) {
+    toast('请先选择要投稿的主题', 'warn');
+    return;
+  }
+  const box = $('prResultBox');
+  const btn = dryRun ? $('btnPrDryRun') : $('btnPrSubmit');
+  btn.disabled = true;
+  box.className = 'tc-pr-log show';
+  box.textContent = dryRun ? '正在执行 WCAG / 2MB / 隐私门禁预检…' : '正在校验门禁并发起社区主题 PR…';
+  try {
+    const res = await apiPost('/api/github/theme-pr', {
+      themeId,
+      summary: String($('prSummary').value || '').trim(),
+      dryRun,
+      allowBuiltinPreview: Boolean($('chkPrAllowBuiltin').checked),
+    }, { timeoutMs: 30000 });
+
+    if (!res || res.ok === false) {
+      const errs = Array.isArray(res && res.errors) ? res.errors.join('；') : ((res && res.error) || '校验未通过');
+      box.innerHTML = `<strong style="color:var(--status-bad)">✗ 门禁未通过：</strong><div style="margin-top:4px;color:var(--text-secondary)">${escapeHtml(errs)}</div>`;
+      toast('主题 PR 门禁未通过', 'bad');
+      return;
+    }
+
+    const prUrl = res.prUrl || res.compareUrl || res.prefillUrl || '';
+    box.innerHTML = `
+      <strong style="color:var(--status-ok)">✓ ${dryRun ? '门禁预检全部通过 (Dry-Run)' : (res.mode === 'gh-cli' ? '主题 PR 已创建成功' : '已生成脱敏投稿指引')}</strong>
+      <div style="margin-top:6px;color:var(--text-secondary)">${escapeHtml(res.hint || res.message || `主题 ${themeId} 已通过 WCAG / 2MB / 隐私门禁检查。`)}</div>
+      ${prUrl ? `<div style="margin-top:8px"><a class="as-btn as-btn-sm as-btn-primary" href="${escapeHtml(prUrl)}" target="_blank" rel="noopener">打开 GitHub PR 页面 ↗</a></div>` : ''}
+    `;
+    toast(dryRun ? '门禁预检通过' : '主题 PR 流程完成', 'ok');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderPreviewDock() {
+  const act = themeEngine.getActive();
+  const dock = $('tcPreviewDock');
+  if (!act.previewing) {
+    dock.classList.remove('show');
+    return;
+  }
+  dock.classList.add('show');
+  const ovCount = Object.keys(act.overrides || {}).length;
+  $('dockTitle').textContent = `正在全站实时试穿「${(act.theme.meta && act.theme.meta.name) || act.activeThemeId}」${ovCount ? ` · 含 ${ovCount} 项五维微调` : ''}`;
+  $('dockSub').innerHTML = `仅当前窗口热预览，尚未写入持久化配置 · 按 <span class="tc-dock-kbd">Esc</span> 无损还原为「${escapeHtml((themeEngine.findTheme(act.savedState.activeThemeId).meta || {}).name || act.savedState.activeThemeId)}」`;
+}
+
+function renderAll() {
+  renderCategoryChips();
+  renderHero();
+  renderGrid();
+  renderPreviewDock();
+  if (UI.mainTab === 'studio') renderStudioControls();
+  if (UI.mainTab === 'iopr') populateIoPrSelects();
+}
+
+// ── 事件绑定 ────────────────────────────────────────────────────────────────
+$('tcMainTabs').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-main-tab]');
+  if (b) switchMainTab(b.dataset.mainTab, true);
+});
+window.addEventListener('hashchange', () => {
+  const h = location.hash.replace(/^#/, '');
+  if (MAIN_TABS.has(h)) switchMainTab(h, false);
+});
+
+$('btnGoStudio').addEventListener('click', () => {
+  const act = themeEngine.getActive();
+  UI.remixBaseId = act.activeThemeId;
+  UI.remixDraft = { ...act.overrides };
+  switchMainTab('studio', true);
+});
+$('btnGoStore').addEventListener('click', () => switchMainTab('store', true));
+$('btnGoIoPr').addEventListener('click', () => switchMainTab('iopr', true));
+$('btnRefreshThemes').addEventListener('click', async () => {
+  const r = await themeEngine.refresh();
+  renderAll();
+  toast(r.ok ? `已从服务端同步 ${r.themes.length} 套主题` : '主题服务暂不可达，已使用离线内置清单', r.ok ? 'ok' : 'warn', 2200);
+});
+
+$('tcCatFilters').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-cat]');
+  if (!btn) return;
+  UI.category = btn.dataset.cat || 'all';
+  renderCategoryChips();
+  renderGrid();
+});
+$('tcSurfaceFilter').addEventListener('change', (e) => { UI.surfaceFilter = e.target.value || 'all'; renderGrid(); });
+$('tcSearch').addEventListener('input', (e) => { UI.search = e.target.value || ''; renderGrid(); });
+
+$('heroSpectrum').addEventListener('click', async (e) => {
+  const chip = e.target.closest('button[data-copy-color]');
+  if (!chip) return;
+  const ok = await copyText(chip.dataset.copyColor);
+  toast(ok ? `已复制色值 ${chip.dataset.copyColor}` : '复制失败', ok ? 'ok' : 'warn', 1800);
+});
+
+// P3R 黄金双栏交互 + ↑↓ / Tab 键盘快切
+$('p3rDualShowcase').addEventListener('click', async (e) => {
+  const copyBtn = e.target.closest('button[data-p3r-copy]');
+  if (copyBtn) {
+    const ok = await copyText(copyBtn.dataset.p3rCopy);
+    toast(ok ? `已复制原生负空间底色 ${copyBtn.dataset.p3rCopy}` : '复制失败', ok ? 'ok' : 'warn', 1800);
+    return;
+  }
+  const styleBtn = e.target.closest('button[data-p3r-style]');
+  if (styleBtn) {
+    const nextStyle = styleBtn.dataset.p3rStyle === 'portrait' ? 'portrait' : 'allout';
+    if (UI.p3rStyle !== nextStyle) {
+      UI.p3rStyle = nextStyle;
+      renderP3rDualShowcase();
+    }
+    return;
+  }
+  const selectBtn = e.target.closest('button[data-p3r-select]');
+  if (selectBtn) {
+    UI.p3rSelectedId = selectBtn.dataset.p3rSelect;
+    renderP3rDualShowcase();
+    return;
+  }
+  const actBtn = e.target.closest('button[data-p3r-action]');
+  if (!actBtn) return;
+  const action = actBtn.dataset.p3rAction;
+  if (action === 'toggle-collapse') {
+    UI.p3rCollapsed = !UI.p3rCollapsed;
+    renderP3rDualShowcase();
+    return;
+  }
+  const id = actBtn.dataset.id;
+  const spec = P3R_ROSTER_SPECS.find((s) => s.id === id) || P3R_ROSTER_SPECS[0];
+  const target = themeEngine.findTheme(id);
+  const ov = buildP3rOverrides(spec, UI.p3rStyle);
+  if (action === 'preview') {
+    const cur = themeEngine.getActive();
+    if (cur.previewing && cur.activeThemeId === id) {
+      themeEngine.cancelPreview();
+      toast('已还原为生效主题', 'info', 1800);
+    } else {
+      themeEngine.previewTheme(id, ov);
+      toast(`正在试穿「${(target.meta && target.meta.name) || id}」(${UI.p3rStyle === 'portrait' ? '2:3 负空间立绘' : '16:9 总攻击风'})，按 Esc 还原`, 'info', 2400);
+    }
+  } else if (action === 'apply') {
+    const res = await themeEngine.applyTheme(id, ov, { persist: true });
+    toast(
+      res.persisted
+        ? `已应用并双端同步「${(target.meta && target.meta.name) || id}」(${ov.p3rWallpaperSlug})`
+        : `已在本地应用「${(target.meta && target.meta.name) || id}」`,
+      res.persisted ? 'ok' : 'warn',
+      2600
+    );
+  } else if (action === 'remix') {
+    UI.remixBaseId = id;
+    UI.remixDraft = { ...ov };
+    themeEngine.previewTheme(id, UI.remixDraft);
+    switchMainTab('studio', true);
+  }
+});
+
+$('p3rDualShowcase').addEventListener('dblclick', (e) => {
+  const selectBtn = e.target.closest('button[data-p3r-select]');
+  if (!selectBtn) return;
+  const id = selectBtn.dataset.p3rSelect;
+  const spec = P3R_ROSTER_SPECS.find((s) => s.id === id);
+  if (!spec) return;
+  const ov = buildP3rOverrides(spec, UI.p3rStyle);
+  themeEngine.previewTheme(id, ov);
+  toast(`已进入实时试穿「P3R ${spec.name}」`, 'info', 2000);
+});
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (UI.mainTab !== 'gallery') return;
+  const openModal = document.querySelector('.as-modal-backdrop.open');
+  if (openModal) return;
+  const activeTag = document.activeElement && document.activeElement.tagName;
+  if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || (document.activeElement && document.activeElement.isContentEditable)) {
+    return;
+  }
+  const host = $('p3rDualShowcase');
+  if (!host || host.style.display === 'none' || UI.p3rCollapsed) return;
+  const roster = getVisibleP3rRoster();
+  if (!roster.length) return;
+
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    const curIdx = Math.max(0, roster.findIndex((r) => r.spec.id === UI.p3rSelectedId));
+    const delta = ev.key === 'ArrowDown' ? 1 : -1;
+    const nextIdx = (curIdx + delta + roster.length) % roster.length;
+    UI.p3rSelectedId = roster[nextIdx].spec.id;
+    renderP3rDualShowcase();
+    const nextBtn = host.querySelector(`button[data-p3r-select="${CSS.escape(UI.p3rSelectedId)}"]`);
+    if (nextBtn) nextBtn.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+
+  if (ev.key === 'Tab') {
+    const inShowcase = host.contains(document.activeElement) || UI.category === 'p3r-character';
+    if (!inShowcase) return;
+    ev.preventDefault();
+    UI.p3rStyle = UI.p3rStyle === 'allout' ? 'portrait' : 'allout';
+    renderP3rDualShowcase();
+    toast(UI.p3rStyle === 'portrait' ? '已切至 2:3 负空间立绘画风' : '已切至 16:9 总攻击画风', 'info', 1400);
+    return;
+  }
+
+  if (ev.key === 'Enter' && host.contains(document.activeElement) && document.activeElement.tagName !== 'BUTTON') {
+    const spec = P3R_ROSTER_SPECS.find((s) => s.id === UI.p3rSelectedId);
+    if (!spec) return;
+    ev.preventDefault();
+    themeEngine.previewTheme(spec.id, buildP3rOverrides(spec, UI.p3rStyle));
+    toast(`正在实时试穿「P3R ${spec.name}」`, 'info', 2000);
+  }
+});
+
+$('tcGrid').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-act]');
+  if (btn) {
+    const act = btn.dataset.act;
+    const id = btn.dataset.id;
+    const target = themeEngine.findTheme(id);
+    if (act === 'preview') {
+      const cur = themeEngine.getActive();
+      if (cur.previewing && cur.activeThemeId === id) {
+        themeEngine.cancelPreview();
+        toast('已还原为生效主题', 'info', 1800);
+      } else {
+        themeEngine.previewTheme(id, {});
+        toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 可还原`, 'info', 2400);
+      }
+    } else if (act === 'apply') {
+      const cur = themeEngine.getActive();
+      const ov = cur.previewing && cur.activeThemeId === id ? cur.overrides : {};
+      const res = await themeEngine.applyTheme(id, ov, { persist: true });
+      toast(
+        res.persisted
+          ? `已应用并双端同步主题「${(target.meta && target.meta.name) || id}」`
+          : `已在本地应用「${(target.meta && target.meta.name) || id}」`,
+        res.persisted ? 'ok' : 'warn',
+        2600
+      );
+    } else if (act === 'remix') {
+      UI.remixBaseId = id;
+      UI.remixDraft = id === themeEngine.getActive().activeThemeId ? { ...themeEngine.getActive().overrides } : {};
+      themeEngine.previewTheme(id, UI.remixDraft);
+      switchMainTab('studio', true);
+    } else if (act === 'export') {
+      const res = await themeEngine.exportTheme(id, true, '.soultheme');
+      toast(`已导出主题包 ${res.filename}`, 'ok', 2200);
+    } else if (act === 'delete') {
+      if (!window.confirm(`确定删除自定义主题「${(target.meta && target.meta.name) || id}」吗？此操作不可撤销。`)) return;
+      const res = await themeEngine.deleteTheme(id);
+      if (res.ok) { toast('已删除自定义主题', 'ok', 2200); renderAll(); }
+      else toast(res.error || '删除失败', 'bad', 3000);
+    }
+    return;
+  }
+  const stage = e.target.closest('[data-card-preview]');
+  if (stage) {
+    const id = stage.dataset.cardPreview;
+    const target = themeEngine.findTheme(id);
+    themeEngine.previewTheme(id, {});
+    toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 还原`, 'info', 2200);
+  }
+});
+
+// 社区商店交互
+$('storeFilterSelect').addEventListener('change', (e) => { UI.storeFilter = e.target.value || 'all'; renderStoreGrid(); });
+$('storeSearch').addEventListener('input', (e) => { UI.storeSearch = e.target.value || ''; renderStoreGrid(); });
+$('btnRefreshStore').addEventListener('click', () => loadStore(true));
+$('storeGrid').addEventListener('click', async (e) => {
+  const ins = e.target.closest('button[data-store-install]');
+  if (ins) {
+    const id = ins.dataset.storeInstall;
+    const manifestUrl = ins.dataset.manifestUrl || undefined;
+    ins.disabled = true;
+    ins.textContent = '安装校验中…';
+    try {
+      const res = await apiPost('/api/themes/store/install', { id, ...(manifestUrl ? { manifestUrl } : {}), activate: false }, { timeoutMs: 25000 });
+      if (res && res.ok !== false) {
+        toast(`已通过门禁并安装主题「${id}」`, 'ok');
+        await themeEngine.refresh();
+        renderAll();
+        await loadStore(false);
+      } else {
+        toast((res && res.error) || '安装失败', 'bad', 3600);
+      }
+    } finally {
+      ins.disabled = false;
+    }
+    return;
+  }
+  const app = e.target.closest('button[data-store-apply]');
+  if (app) {
+    const id = app.dataset.storeApply;
+    const res = await themeEngine.applyTheme(id, {}, { persist: true });
+    toast(res.persisted ? `已应用并同步主题「${id}」` : `已在本地应用「${id}」`, res.persisted ? 'ok' : 'warn');
+    return;
+  }
+  const uni = e.target.closest('button[data-store-uninstall]');
+  if (uni) {
+    const id = uni.dataset.storeUninstall;
+    if (!window.confirm(`确定卸载社区主题「${id}」吗？`)) return;
+    uni.disabled = true;
+    const res = await apiPost('/api/themes/store/uninstall', { id }, { timeoutMs: 12000 });
+    if (res && res.ok !== false) {
+      toast(`已卸载主题「${id}」`, 'ok');
+      await themeEngine.refresh();
+      renderAll();
+      await loadStore(false);
+    } else {
+      toast((res && res.error) || '卸载失败', 'bad');
+      uni.disabled = false;
+    }
+  }
+});
+
+// Tab 3 五维调色工坊交互
+$('studioBaseThemeSelect').addEventListener('change', (e) => {
+  UI.remixBaseId = e.target.value;
+  UI.remixDraft = {};
+  applyRemixLivePreview();
+});
+$('remixAccentSwatches').addEventListener('click', (e) => {
+  const sw = e.target.closest('button[data-accent-hex]');
+  if (!sw) return;
+  UI.remixDraft.accentColor = sw.dataset.accentHex;
+  applyRemixLivePreview();
+});
+$('remixColorPicker').addEventListener('input', (e) => { UI.remixDraft.accentColor = e.target.value; applyRemixLivePreview(); });
+$('btnResetAccent').addEventListener('click', () => { delete UI.remixDraft.accentColor; applyRemixLivePreview(); });
+$('remixSurfaceGrid').addEventListener('click', (e) => {
+  const opt = e.target.closest('button[data-craft]');
+  if (!opt) return;
+  UI.remixDraft.surfaceStyle = opt.dataset.craft;
+  applyRemixLivePreview();
+});
+$('rngWallpaper').addEventListener('input', (e) => { UI.remixDraft.wallpaperOpacity = Math.round(Number(e.target.value)) / 100; applyRemixLivePreview(); });
+$('rngBlur').addEventListener('input', (e) => { UI.remixDraft.glassBlurPx = Math.round(Number(e.target.value)); applyRemixLivePreview(); });
+$('remixMotionRow').addEventListener('click', (e) => {
+  const opt = e.target.closest('button[data-mot]');
+  if (!opt) return;
+  UI.remixDraft.motionMode = opt.dataset.mot;
+  applyRemixLivePreview();
+});
+$('rngFontScale').addEventListener('input', (e) => { UI.remixDraft.fontScale = Math.round(Number(e.target.value)) / 100; applyRemixLivePreview(); });
+$('btnResetRemix').addEventListener('click', () => {
+  UI.remixDraft = {};
+  applyRemixLivePreview();
+  toast('已清空五维微调参数', 'info', 1800);
+});
+$('btnApplyRemix').addEventListener('click', async () => {
+  const baseId = UI.remixBaseId || themeEngine.getActive().activeThemeId;
+  const res = await themeEngine.applyTheme(baseId, UI.remixDraft, { persist: true });
+  toast(res.persisted ? '主题与五维微调已永久落盘并同步双端' : '已在本地应用五维微调', res.persisted ? 'ok' : 'warn', 2400);
+});
+$('btnSaveAsCustom').addEventListener('click', async () => {
+  const name = $('inpCustomName').value.trim();
+  if (!name) {
+    toast('请先给自定义主题起个名字', 'warn', 2200);
+    $('inpCustomName').focus();
+    return;
+  }
+  const manifest = buildCustomManifestFromRemix(name, $('inpCustomSub').value);
+  const res = await themeEngine.importBundle({ manifest });
+  if (res.ok || res.offlineLoaded) {
+    $('inpCustomName').value = '';
+    $('inpCustomSub').value = '';
+    await themeEngine.applyTheme(manifest.id, {}, { persist: res.ok });
+    toast(res.ok ? `已保存并启用自定义主题「${name}」` : res.error, res.ok ? 'ok' : 'warn', 3000);
+    renderAll();
+  } else {
+    toast(res.error || '保存自定义主题失败', 'bad', 3200);
+  }
+});
+
+// Tab 4 导入导出 & PR 投稿交互
+$('importDropzone').addEventListener('click', () => $('importFileInput').click());
+$('importDropzone').addEventListener('dragover', (e) => { e.preventDefault(); $('importDropzone').classList.add('over'); });
+$('importDropzone').addEventListener('dragleave', () => $('importDropzone').classList.remove('over'));
+$('importDropzone').addEventListener('drop', (e) => {
+  e.preventDefault();
+  $('importDropzone').classList.remove('over');
+  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (file) file.text().then((txt) => { $('importJsonText').value = txt; inspectImportText(txt); });
+});
+$('importFileInput').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (file) file.text().then((txt) => { $('importJsonText').value = txt; inspectImportText(txt); });
+  e.target.value = '';
+});
+$('importJsonText').addEventListener('input', (e) => inspectImportText(e.target.value));
+$('btnClearImport').addEventListener('click', () => {
+  $('importJsonText').value = '';
+  inspectImportText('');
+});
+$('btnConfirmImport').addEventListener('click', async () => {
+  if (!UI.parsedImportBundle) inspectImportText($('importJsonText').value);
+  if (!UI.parsedImportBundle) {
+    toast('请先选择或粘贴合法的主题 JSON / .soultheme', 'warn', 2400);
+    return;
+  }
+  const res = await themeEngine.importBundle(UI.parsedImportBundle);
+  if (res.ok || res.offlineLoaded) {
+    if (res.theme && res.theme.id) themeEngine.previewTheme(res.theme.id, {});
+    toast(res.ok ? '主题包导入成功，已进入实时试穿' : res.error, res.ok ? 'ok' : 'warn', 3200);
+    renderAll();
+    populateIoPrSelects();
+  } else {
+    toast(res.error || '导入主题包失败', 'bad', 3200);
+  }
+});
+$('btnExportSoultheme').addEventListener('click', async () => {
+  const id = $('exportSelectTheme').value || themeEngine.getActive().activeThemeId;
+  const res = await themeEngine.exportTheme(id, $('chkExportInlineAssets').checked, '.soultheme');
+  toast(`已下载 ${res.filename}`, 'ok', 2200);
+});
+$('btnExportJson').addEventListener('click', async () => {
+  const id = $('exportSelectTheme').value || themeEngine.getActive().activeThemeId;
+  const res = await themeEngine.exportTheme(id, $('chkExportInlineAssets').checked, '.agentsoul-theme.json');
+  toast(`已下载 ${res.filename}`, 'ok', 2200);
+});
+
+$('btnPrDryRun').addEventListener('click', () => submitThemePr(true));
+$('btnPrSubmit').addEventListener('click', () => submitThemePr(false));
+$('btnPrRefreshGh').addEventListener('click', () => loadGhStatus());
+
+// 底部试穿浮条
+$('btnDockCancel').addEventListener('click', () => {
+  themeEngine.cancelPreview();
+  toast('已无损还原为原生效主题', 'info', 1800);
+});
+$('btnDockRemix').addEventListener('click', () => {
+  const act = themeEngine.getActive();
+  UI.remixBaseId = act.activeThemeId;
+  UI.remixDraft = { ...act.overrides };
+  switchMainTab('studio', true);
+});
+$('btnDockApply').addEventListener('click', async () => {
+  const cur = themeEngine.getActive();
+  const res = await themeEngine.applyTheme(cur.activeThemeId, cur.overrides, { persist: true });
+  toast(res.persisted ? `已正式应用并同步「${cur.theme.meta.name}」` : `已在本地应用「${cur.theme.meta.name}」`, res.persisted ? 'ok' : 'warn', 2400);
+});
+
+window.addEventListener('as-theme-change', () => renderAll());
+
+const initHash = location.hash.replace(/^#/, '');
+if (MAIN_TABS.has(initHash)) switchMainTab(initHash, false);
+
+renderAll();
+themeEngine.init().then(() => {
+  const act = themeEngine.getActive();
+  if (act && act.activeThemeId && act.activeThemeId.startsWith('p3r-') && act.activeThemeId !== 'p3r-reload') {
+    UI.p3rSelectedId = act.activeThemeId;
+  }
+  if (act && isNegativeSpacePortraitBackdrop(act.theme, themeEngine.resolveAssetUrl(act.theme), act.overrides)) {
+    UI.p3rStyle = 'portrait';
+  }
+  renderAll();
+}).catch(renderAll);
+loadAvatars();
+</script>
+<script src="/notify-client.js" defer></script>
+</body>
+</html>

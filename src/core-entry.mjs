@@ -5,6 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { createSyncRuntime } from './sync/core.mjs';
 import { readDshSession, readDshSessionAsync, readDshSessionTail, toFrames } from './migrate/dsh.mjs';
 import { ControlHub } from './control/hub.mjs';
@@ -19,8 +20,35 @@ const APP_VERSION = (() => {
     return JSON.parse(fs.readFileSync(u, 'utf8')).version;
   } catch { return 'unknown'; }
 })();
+
+// ★ CLI 帮助 / 版本快速返回：不读配置、不抢单实例锁、不起 HTTP 服务
+{
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs.includes('--help') || cliArgs.includes('-h')) {
+    console.log([
+      `AgentSoul Core v${APP_VERSION}`,
+      '',
+      'Usage:',
+      '  node src/index.mjs [options]',
+      '  node src/core-entry.mjs [options]',
+      '',
+      'Options:',
+      '  -h, --help      Show this help message and exit',
+      '  -v, --version   Print version and exit',
+      '',
+      'Environment:',
+      '  AGENT_SOUL_HOME       Data & config root directory',
+      '  AGENT_SOUL_PORT       HTTP server port (default from config.json)',
+      '  AGENT_SOUL_READONLY   Set to 1 to start in read-only mode',
+    ].join('\n'));
+    process.exit(0);
+  }
+  if (cliArgs.includes('--version') || cliArgs.includes('-v')) {
+    console.log(`agent-soul ${APP_VERSION}`);
+    process.exit(0);
+  }
+}
 import { readonlyEnabled, syncDisabled, classifyHttp, rejection } from './security/write-manifest.mjs';
-import { configureGlobalGrantedReadPathRegistry, checkShellCommandSensitiveLeak } from './security/granted-read-paths.mjs';
 import { installParentWatchdog } from './util/parent-watchdog.mjs';
 import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } from './util/core-guard.mjs';
 import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './util/core-identity.mjs';
@@ -34,7 +62,7 @@ import { SessionStore } from './session/store.mjs';
 import { ToolRegistry } from './tools/registry.mjs';
 import { LlmClient, isKeylessProfile } from './llm/client.mjs';
 import { AgentLoop } from './agent/loop.mjs';
-import { createServer } from './web/server.mjs';
+import { createServer, RESTART_EXIT_CODE } from './web/server.mjs';
 // ★ 2026-11-22：外层鉴权闸要用 createAuth + needsAuth（见 :1106 那一段的长注释）
 import { createAuth, needsAuth } from './web/auth.mjs';
 import { hostAllowed, rejectHost } from './web/host-guard.mjs';
@@ -54,14 +82,14 @@ import { EventBus } from './events/bus.mjs';
 import { Scheduler } from './events/scheduler.mjs';
 import { PersonaLayer } from './persona/layer.mjs';
 import { HuanqiDetector, STALL, createAmphibiousHuanqiIntervener, handleHarnessCompactApi } from './organs/huanqi.mjs';
-import { isAurabotQqConnectPath, handleAurabotQqConnectApi, hydrateOneBotTokenFromConfig, syncQqRuntimeFromConfig } from './aurabot/qq-connect.mjs';
+import { isAurabotQqConnectPath, handleAurabotQqConnectApi, hydrateOneBotTokenFromConfig, syncQqRuntimeFromConfig, syncCoreTransportFromAurabotConfig } from './aurabot/qq-connect.mjs';
 import { Autonomy } from './organs/autonomy.mjs';
 // ★ 2026-11-10 D 切片：自主的「投给谁、投到没有」从本文件搬到这里 —— 它需要 control hub，
 //   而本文件只负责接线（顺序见下面「自主投递」那一段）。
 import { createHostAutonomy, pickHostActivity } from './organs/autonomy-host.mjs';
 // ★ 2026-11-11：目标「留空 = 跟随《墨》当前 lead」。解析**不做在这里** ——
 //   它复用 DSH 心跳的判定结果（/heartbeat/auto 的 primarySessionId），本文件只负责把它挂上。
-import { createLeadTargetResolver } from './organs/lead-target.mjs';
+import { createLeadTargetResolver, scanSessionsDirForLead } from './organs/lead-target.mjs';
 import { openMetaStore } from './db/index.mjs';
 import { openExternalReadonly } from './db/engine.mjs';
 import { indexDbPath } from './db/meta-path.mjs';
@@ -69,6 +97,8 @@ import { readEchoSourceStatusNonBlocking, disposeEchoAuthorityWorkers } from './
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from './organs/ledger-service.mjs';
 import { isJsonlRetired } from './db/ledger-migration.mjs';
 import { createEchoGraphHmmTracker } from './db/echo-graph-hmm.mjs';
+import { createEchoMemoryKernel } from './memory/echo-kernel.mjs';
+import { createEchoEmbedderManager } from './memory/echo-embedder-manager.mjs';
 import { bootstrapDataRoot } from './portable.mjs';
 // ★ 2026-11-10 E/F 切片：定点清理（只能走宿主 pruner）· 回声哨兵（真只读探测）
 import { createTargetedCleanup } from './organs/cleanup.mjs';
@@ -100,17 +130,18 @@ import { handleSearchEndpoint, searchView, dropStore as dropSearchStore } from '
 import { handleHuanqiAnalyze, huanqiView } from './adapters/huanqi-http.mjs';
 // ★ 2026-11-12：aurabot 的状态口（③ 面板的数据源）。只读 + 白名单脱敏。
 import { handleAurabotStatus, aurabotView } from './adapters/aurabot-http.mjs';
-// ★★ 2026-11-12：aurabot 整个插件搬进 v4。
-//   src/aurabot/ 是它的完整源码副本（85 文件 / 1363KB），一行没改；
-//   适配层把 cordis 的 ctx 换成我们的（9 个能力），57 个 route 就全注册了。
-import { mountAurabot, handleAurabotApi, handleAurabotStatic, formatAurabotStatus } from './aurabot/adapter/mount.mjs';
-import { createKernelClient } from './native/kernel-client.mjs';
+// ★★ Pure-Rust AuraBot 协调器（旧版 JS host.js 已彻底退役；引擎由 agent-soul-kernel 内置 Rust 模块驱动）
+import { createRustAurabotCoordinator } from './aurabot/adapter/mount.mjs';
+import { createKernelClient, resolveAurabotDataDir } from './native/kernel-client.mjs';
 import { createDshTurboController } from './native/dsh-turbo.mjs';
 import { isDshTurboPath, handleDshTurboApi } from './native/dsh-turbo-http.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './web/avatars.mjs';
 import { createPluginHost } from './kernel/plugin-host.mjs';
 import { isPluginsPath, handlePluginsApi, hasPluginRoute, dispatchPluginRoute, bindPluginHost } from './kernel/plugins-http.mjs';
 import { createBuiltinPluginDescriptors, createFirstClassRepoPluginDescriptors } from './plugins/index.mjs';
+import { createTeamHub } from './team/team-hub.mjs';
+import { disposeTeamSse } from './team/team-http.mjs';
+import { createCognitiveHub } from './cognitive/cognitive-hub.mjs';
 import { registerCoderTools } from './harness/coder-tools.mjs';
 import { createMcpClientHub } from './harness/mcp-client-hub.mjs';
 import { createHarnessRuntime } from './harness/session-runtime.mjs';
@@ -123,10 +154,7 @@ import { createFederationMesh } from './federation/mesh.mjs';
 import { createSessionRouter } from './federation/session-router.mjs';
 import { isFederationPath, handleFederationApi } from './federation/http.mjs';
 import { createHmmActiveDispatcher } from './organs/hmm-active-dispatcher.mjs';
-import { setMcpToolDeps } from './adapters/mcp-tools.mjs';
-import { configureGlobalSessionWatcher } from './companion/session-watcher.mjs';
-import { configureGlobalDelegationWorker } from './companion/delegation-worker.mjs';
-import { configureGlobalCompanionBus } from './companion/bus.mjs';
+import { setMcpToolDeps, setAurabotGlobalTools } from './adapters/mcp-tools.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -159,6 +187,25 @@ if (!launchIdentityResult.ok) {
 }
 const launchIdentity = launchIdentityResult.identity;
 const managedPreflight = process.env.AGENT_SOUL_PREFLIGHT === '1';
+// ★ 零丢配置护栏（v2.6.0）：若从发行版布局 <installRoot>/app/<ver>/src/ 直接启动且外部未设置 AGENT_SOUL_HOME，
+//   自动上退两级定位真实安装根目录，确保 config.json / config.local.json / data/ / runtime/SecretStore.exe
+//   永远落在安装根，绝不误读空配置或把用户配置写进随升级替换的 app/<ver>/ 目录。
+if (!managedPreflight && !process.env.AGENT_SOUL_HOME) {
+  try {
+    const parentDir = path.dirname(ROOT);
+    if (path.basename(parentDir).toLowerCase() === 'app') {
+      const candidateHome = path.dirname(parentDir);
+      if (
+        fs.existsSync(path.join(parentDir, 'current.txt')) ||
+        fs.existsSync(path.join(candidateHome, 'config.json')) ||
+        fs.existsSync(path.join(candidateHome, 'AgentSoulNative.exe')) ||
+        fs.existsSync(path.join(candidateHome, 'AgentSoul.exe'))
+      ) {
+        process.env.AGENT_SOUL_HOME = candidateHome;
+      }
+    }
+  } catch { /* ignore */ }
+}
 let config;
 let syncRootPolicy;
 try {
@@ -193,6 +240,10 @@ try {
 } catch (error) {
   console.error('  首启种子失败：' + String((error && error.message) || error));
 }
+// ★ 单一真相源目录：在 Rust Kernel 启动与 Node AuraBot 挂载之前就锁定唯一规范目录并写入环境变量，
+//   彻底消除 Rust 读 `<dataDir>/aurabot` 而 Node 写 `~/.dsh/plugins-data/aurabot` 导致的重启回档！
+const canonicalAurabotDir = resolveAurabotDataDir(config.dataDir);
+process.env.AURABOT_DATA_DIR = canonicalAurabotDir;
 const store = new SessionStore(config.dataDir);
 const kernel = createKernelClient({
   appRoot: config.appRoot || ROOT,
@@ -311,13 +362,6 @@ globalThis.__vitals = () => {
 //   ★ 为什么用 globalThis 而不是直接传 control：control 在本文件第 250 行才创建，
 //     而 builtin 在 34 行就要注册。用闭包延迟取，调用那一刻才去读。
 
-// ★ Phase 2：会话级外部只读白名单注册表（严禁写权限；把 config.dataDir 纳入敏感目录彻底防鉴权绕过）
-const grantedReadPaths = configureGlobalGrantedReadPathRegistry({
-  sensitiveDirs: config.dataDir ? [config.dataDir] : [],
-});
-const checkGrantedReadPath = (sid, p) => grantedReadPaths.isAllowedForRead(sid, p);
-globalThis.__grantedReadPaths = grantedReadPaths;
-
 registerBuiltins(tools, {
   workspace,
   // ★★ 2026-11-10 第九轮（入口/出口安全修正）：notify 的**出口策略**已收口到
@@ -330,14 +374,12 @@ registerBuiltins(tools, {
   //   · 台账      → 只用脱敏字段（block 也留痕，但留的是脱敏标题）。
   //   ★ 拼接点只有一个（在 deliverPanelNotice 里）。这里**不许**再往通知里拼原文。
   notify: notifyLead,
-  checkGrantedReadPath,
 });
 
 // ★ v1.4.0：注册原生工业级编程工具 + MCP Client Hub + 多会话并行/Steer/Abort 编排器
 const disposeCoderTools = registerCoderTools(tools, {
   workspace,
   log: (m) => { if (!config.quiet) console.log('  [编码工具] ' + m); },
-  checkGrantedReadPath,
 });
 const mcpClientHub = createMcpClientHub({
   toolRegistry: tools,
@@ -349,9 +391,6 @@ const harnessRuntime = createHarnessRuntime({
   loop,
   tools,
   mcpHub: mcpClientHub,
-  grantedReadPaths,
-  questionStore,
-  config,
   log: (m) => { if (!config.quiet) console.log('  [Harness] ' + m); },
 });
 globalThis.__mcpClientHub = mcpClientHub;
@@ -367,17 +406,13 @@ initPowertools({
   log: (m) => { if (!config.quiet) console.log('  [Powertools] ' + m); },
 });
 
-// ★ 一个示范守卫：拒绝在工作区外写文件与敏感凭证壳读取（单调守卫，只否决）
+// ★ 一个示范守卫：拒绝在工作区外写文件（单调守卫，只否决）
 tools.guard((exec) => {
   if (exec.name === 'run_shell') {
     const cmd = String(exec.args && exec.args.command || '');
     // 明显危险的三类，直接否决
     if (/\bformat\b|\brd\s+\/s|\bdel\s+\/f\s+\/s\s+\/q\s+[A-Za-z]:\\/i.test(cmd)) {
       return '守卫拒绝：这条命令像格式化/批量删除磁盘，不在允许范围';
-    }
-    const leak = checkShellCommandSensitiveLeak(cmd, grantedReadPaths.getSensitiveDirs());
-    if (leak.blocked) {
-      return '守卫拒绝：' + leak.reason;
     }
   }
   return undefined;   // 不表态 = 不否决
@@ -431,11 +466,18 @@ loop.__huanqiByRound = huanqiByRound;
 loop.organs.push({
   name: 'huanqi',
   beforeCall: (obs) => {
-    if (!huanqiByRound.has(obs.sessionId)) huanqiByRound.set(obs.sessionId, new HuanqiDetector({
-      stallThreshold: (config.organs && config.organs.huanqi && config.organs.huanqi.stallThreshold) || 3,
-    }));
+    const hqCfg = (config.organs && config.organs.huanqi) || {};
+    if (hqCfg.enabled === false) return;
+    if (!huanqiByRound.has(obs.sessionId)) {
+      huanqiByRound.set(obs.sessionId, new HuanqiDetector({
+        stallThreshold: Number(hqCfg.stallThreshold) || 3,
+        containmentMin: Number.isFinite(Number(hqCfg.containmentMin)) ? Number(hqCfg.containmentMin) : 0.85,
+      }));
+    }
   },
   afterCall: (obs) => {
+    const hqCfg = (config.organs && config.organs.huanqi) || {};
+    if (hqCfg.enabled === false) return undefined;
     const d = huanqiByRound.get(obs.sessionId);
     if (!d) return undefined;
     const v = d.observe({ hasOutput: obs.hasOutput, reasoning: obs.reasoning });
@@ -448,6 +490,8 @@ loop.organs.push({
   },
   // ★ 回合要「自然结束」时再看一眼：这一轮真的是完成，还是废轮？
   endTurn: (obs) => {
+    const hqCfg = (config.organs && config.organs.huanqi) || {};
+    if (hqCfg.enabled === false) return undefined;
     const d = huanqiByRound.get(obs.sessionId);
     const v = obs.huanqi;
     if (!v || !v.stalled) return undefined;
@@ -647,12 +691,16 @@ if (!eventsOutbox) {
  * ★ 只投 pass / ask / unchecked —— block 走 onBlocked（写回执给她），不叫醒 lead。
  * ★ 失败不抛：上报链不能因为 lead 不在就把事件层搞崩，但**必须留痕**。
  */
-let aurabotIngressReceiver = null;
 const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
-const aurabotWillMount = !managedPreflight && !readonlyEnabled() && aurabotEnabled;
-let aurabotState = managedPreflight ? 'managed' : (readonlyEnabled() ? 'readonly' : (!aurabotEnabled ? 'disabled' : 'loading'));
-let aurabotError = '';
-let aurabotMode = null;
+const aurabotCoordinator = createRustAurabotCoordinator({
+  config,
+  kernel,
+  getOutbox: () => outbox,
+  getEgressMode: () => (config.events && config.events.egress && config.events.egress.mode) || 'off',
+  managedPreflight,
+  readonly: () => readonlyEnabled(),
+});
+const getAurabotStatusSnapshot = () => aurabotCoordinator.getStatus();
 
 async function deliverToLead ({ rec, verdict, why }) {
   const tag = '  [上报] '
@@ -693,12 +741,10 @@ function buildEventsIngress() {
   control,
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
   transport: makeWsTransport({ log: (m) => { if (!config.quiet) console.log('  ' + m); } }),
-  onAurabotEvent: aurabotWillMount
-    ? (event, meta) => (aurabotIngressReceiver ? aurabotIngressReceiver(event, meta) : false)
-    : null,
-  // QQ social replies belong to Aurabot when mounted; if explicitly disabled or mount failed, unblock delivery dynamically.
+  onAurabotEvent: null,
+  // QQ social replies belong to Pure-Rust AuraBot when ready; if explicitly disabled or kernel unavailable, unblock delivery dynamically.
   wakeDeliveryBlockedReason: () => (
-    aurabotWillMount && aurabotState !== 'failed'
+    aurabotCoordinator.isReady()
       ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行'
       : ''
   ),
@@ -799,11 +845,9 @@ const leadTarget = createLeadTargetResolver({
   //     说明中间那一层（store.list 的 id）和测试假设不一样。
   sessionsProvider: () => {
     try {
-      // ★ 用文件顶部已经 import 的 fs / path —— **ESM 里没有 require**
-      //   （今天在 db-sync.mjs 上刚踩过一模一样的一脚）
-      const root = path.join(config.dataDir || 'data', 'sessions')
-      return fs.readdirSync(root).map((name) => ({ id: name }))
-    } catch { return [] }
+      const root = path.join(config.dataDir || 'data', 'sessions');
+      return scanSessionsDirForLead(root);
+    } catch { return []; }
   },
   // ★★★ 2026-11-13 修：这里是**唯一**没走 devFileOr 的硬编码（别处 2026-11-10 都改过了）。
   //   后果：分发版装到新用户机上，ledgerFile 指向 '<SoulWorkspace>/02-墨.jsonl' ——
@@ -1010,8 +1054,10 @@ sched.rule({
       //     而换气要的是「低频扫全部活跃会话」（扫一次几十秒），单独起规则反而更容易
       //     和 autonomy 撞在同一个 tick 上。这里加一道时间闸，30 分钟才真跑一次。
       //   ★ dryRun 默认 true —— 只诊断不动手。要真清，仍走手动 /api/huanqi/auto。
-      const HUANQI_EVERY = 30 * 60 * 1000;
-      if (!globalThis.__lastHuanqiAutoAt || Date.now() - globalThis.__lastHuanqiAutoAt >= HUANQI_EVERY) {
+      const hqEnabled = !(config.organs && config.organs.huanqi && config.organs.huanqi.enabled === false);
+      const patrolMins = Math.max(5, Math.min(1440, Number(config.organs && config.organs.huanqi && config.organs.huanqi.autoPatrolMinutes) || 30));
+      const HUANQI_EVERY = patrolMins * 60 * 1000;
+      if (hqEnabled && (!globalThis.__lastHuanqiAutoAt || Date.now() - globalThis.__lastHuanqiAutoAt >= HUANQI_EVERY)) {
         globalThis.__lastHuanqiAutoAt = Date.now();
         try {
           // ★ 2026-11-13：dryRun 传 false —— 但真正的闸在 autoHuanqi 里：
@@ -1084,6 +1130,12 @@ function warmWindowMatrix() {
   }, 12000).unref();
 }
 warmWindowMatrix();
+const echoEmbedderManager = createEchoEmbedderManager({
+  dataDir: config.dataDir,
+  modelsRoot: (config.memory && config.memory.modelsRoot) || null,
+  resolveDbPath: () => echoLiveCfg.dbPath || indexDbPath(config),
+});
+globalThis.__echoEmbedderManager = echoEmbedderManager;
 const echoLive = createEchoLive({
     // 让器官在跑子进程期间把阶段名切成 echo-live —— 否则那一段阻塞会被记成 running。
     setPhase: (name) => { try { if (loopProbe && loopProbe.setPhase) loopProbe.setPhase(name); } catch { /* ignore */ } },
@@ -1100,6 +1152,8 @@ const echoLive = createEchoLive({
   // 2026-11-27: second vector layer (sentence windows). Runs after the long-text
   // vector stage so the sharper "which sentence said it" layer never lags behind.
   windowVectorizeScriptPath: path.join(ROOT, 'tools', 'echo-window-vectorize.mjs'),
+  embedderManager: echoEmbedderManager,
+  modelsRoot: (config.memory && config.memory.modelsRoot) || null,
   intervalSec: echoLiveCfg.intervalSec,
   // ★ 2026-12-02：图记忆库。与主库同目录、独立文件 ——
   //   实测在主库（12 GB 活库，两个常驻写者）上批量写图会一直 database is locked。
@@ -1182,6 +1236,35 @@ const federationMesh = createFederationMesh({
   control,
   maxHops: Number(config.federation && config.federation.maxHops) || 3,
   harnessesProvider: () => getHarnessesOverview({ controlHub: control, config, port: config.port, host: config.host }),
+  localPeersProvider: () => {
+    const now = new Date().toISOString();
+    const out = [
+      {
+        id: 'native',
+        platform: 'native',
+        label: 'AgentSoul Native',
+        status: store ? 'online' : 'offline',
+        transport: 'local',
+        workspace: config && config.workspace ? String(config.workspace) : null,
+        capabilities: ['native', 'harness', 'sessionDeliver', 'federation', 'memory', 'echo', 'tools'],
+        installed: true,
+        lastSeenAt: now,
+      },
+    ];
+    if (aurabotEnabled) {
+      out.push({
+        id: 'aurabot',
+        platform: 'aurabot',
+        label: 'Aurabot (QQ · Rust)',
+        status: aurabotCoordinator.isReady() ? 'online' : 'standby',
+        transport: 'local',
+        capabilities: ['qq', 'qqSend', 'events', 'federation'],
+        installed: true,
+        lastSeenAt: now,
+      });
+    }
+    return out;
+  },
   onMessage: (env) => {
     try { bus.emit('federation:message', env).catch(() => {}); } catch {}
   },
@@ -1195,6 +1278,9 @@ const sessionRouter = createSessionRouter({
   store,
   harnessRuntime,
   loop,
+  kernel,
+  outboxProvider: () => aurabotCoordinator.getOutbox(),
+  aurabotProvider: () => aurabotCoordinator.getService(),
   readonly: () => readonlyEnabled(),
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
@@ -1219,15 +1305,20 @@ const peerWatchdogPlugin = createPeerWatchdogPlugin({
   },
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
-// ★ 一等原生插件（soul-swarm / agent-committee / dejavu）：
-//   随发行版分发的目录式插件，免手工安装到 dataDir/plugins。
-//   若用户目录已有同 id 副本则自动避让，零双实例冲突。
-const firstClassRepoPlugins = (!isSafeReadonlyOrManaged
-  && !(config.plugins && config.plugins.enabled === false))
+const resolvedUserPluginsDir = isSafeReadonlyOrManaged
+  ? null
+  : ((config.plugins && config.plugins.userDir)
+    ? resolvePath(config.plugins.userDir)
+    : (config.dataDir ? path.join(config.dataDir, 'plugins') : null));
+// ★ v2.2.5：将 soul-swarm / agent-committee / dejavu 纳入一等原生能力（免手工安装到 dataDir/plugins；
+//   若用户目录已有同 id 副本则自动避让，零双实例冲突，且保留全部 /api/p/* 兼容路由）
+// ★ v2.6：AGENT_SOUL_READONLY=1（非 managedPreflight）下允许一等仓库插件以 readonly:true 挂载其只读 UI 与只读 GET 接口，
+//   彻底避免 /committee 与 /dejavu 在只读模式下 404，同时严禁一切写操作与后台写库。
+const isReadonlyOnly = !managedPreflight && readonlyEnabled();
+const firstClassRepoPlugins = (!managedPreflight && !(config.plugins && config.plugins.firstClassNative === false))
   ? createFirstClassRepoPluginDescriptors({
-      userPluginsDir: (config.plugins && config.plugins.userDir)
-        ? resolvePath(config.plugins.userDir)
-        : (config.dataDir ? path.join(config.dataDir, 'plugins') : null),
+      userPluginsDir: resolvedUserPluginsDir,
+      readonly: isReadonlyOnly,
     })
   : [];
 const builtinPlugins = createBuiltinPluginDescriptors({
@@ -1236,27 +1327,9 @@ const builtinPlugins = createBuiltinPluginDescriptors({
   peerWatchdogPlugin,
   extraPlugins: firstClassRepoPlugins,
 });
-// ★ Live2D 桌宠统一开放总线（PluginHost 共享服务 ctx.services.companion + HTTP /api/companion/bus/* + 统一 Soul MCP soul_companion_bus）
-const companionWatcher = configureGlobalSessionWatcher({ config, llm, store, control });
-const companionDelegationWorker = configureGlobalDelegationWorker({
-  config,
-  store,
-  harnessRuntime,
-  watcher: companionWatcher,
-  grantedReadPaths,
-});
-const companionBus = configureGlobalCompanionBus({
-  config,
-  store,
-  loop,
-  harnessRuntime,
-  watcher: companionWatcher,
-  delegationWorker: companionDelegationWorker,
-  log: (m) => { if (!config.quiet) console.log('  ' + m); },
-});
-globalThis.__companionBus = companionBus;
 const pluginHost = createPluginHost({
-  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  dataDir: managedPreflight ? null : config.dataDir,
+  readonly: isSafeReadonlyOrManaged,
   userPluginsDir: isSafeReadonlyOrManaged
     ? null
     : ((config.plugins && config.plugins.userDir) ? resolvePath(config.plugins.userDir) : null),
@@ -1273,7 +1346,6 @@ const pluginHost = createPluginHost({
     federationMesh,
     harnessRuntime,
     mcpClientHub,
-    companion: companionBus,
   },
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
@@ -1286,26 +1358,33 @@ if (!(config.plugins && config.plugins.enabled === false)) {
   });
 }
 
-// ── HPA 新宿主：接管 /api/p/* 的插件路由 ──
-// ★ 通用接线：只依赖 builtinPlugins —— 它已经聚合了全部内置插件
-//   （含 firstClassRepoPlugins 里的一等原生插件），所以接线本身不需要知道
-//   有几个插件、是哪个版本，dev 和 v4main 都能直接跑。
-// ★ 回退开关：AGENTSOUL_HPA=off 即完全走旧路径。
+// ── HPA 新宿主（A 档影子）：只观测，不接管 /api/p/* 路由 ──
+// ★ 通用接线：只依赖 builtinPlugins / pluginHost，不引用任何版本特有变量
+//   （v4main 有 firstClassRepoPlugins、dev 没有，所以这里不能碰它）。
+// ★ 回退开关：AGENTSOUL_HPA=off 即完全走旧路径；plugins.enabled=false 时同样不建。
+// ★ 旧 host 已托管的插件只登记不激活、被停用的整个跳过（见 bootShadowRuntime），
+//   否则同一插件会被激活两次，插件页停用后 HPA 那份还在跑。
 // ★ 任何异常都只降级、不影响核心服务。
 let hpaRuntime = null;
-if (String(process.env.AGENTSOUL_HPA || '').toLowerCase() !== 'off') {
+if (!(config.plugins && config.plugins.enabled === false)
+  && String(process.env.AGENTSOUL_HPA || '').toLowerCase() !== 'off') {
   try {
-    const { createHpaRuntime, loadBuiltins } = await import('./kernel/hpa-bootstrap.mjs');
-    hpaRuntime = createHpaRuntime({
+    const { bootShadowRuntime } = await import('./kernel/hpa-bootstrap.mjs');
+    const shadow = await bootShadowRuntime({
+      config,
+      pluginHost,
+      builtinPlugins,
       logger: (pid, msg) => {
         if (!config.quiet) console.log('  [插件/hpa] ' + (pid || 'host') + ': ' + String(msg).slice(0, 200));
       },
     });
-    const hpaLoad = await loadBuiltins(hpaRuntime, builtinPlugins);
-    globalThis.__hpaRuntime = hpaRuntime;
-    if (!config.quiet) {
-      console.log('  [插件/hpa] 已接管 /api/p 插件路由：'
+    hpaRuntime = shadow ? shadow.rt : null;
+    const hpaLoad = shadow ? shadow.load : { loaded: [], failed: [], skipped: [] };
+    if (hpaRuntime) globalThis.__hpaRuntime = hpaRuntime;
+    if (!config.quiet && shadow) {
+      console.log('  [插件/hpa] 影子运行时（只观测）：'
         + hpaLoad.loaded.map((p) => p.id + '(' + p.state + ')').join(', ')
+        + (hpaLoad.skipped.length ? ' | 已停用跳过 ' + hpaLoad.skipped.length : '')
         + (hpaLoad.failed.length ? ' | 装载失败 ' + hpaLoad.failed.length : ''));
       // ★ 失败详情必须打出来，否则「装载失败 N」等于没说
       for (const f of hpaLoad.failed) {
@@ -1406,7 +1485,19 @@ const hmmDispatcher = createHmmActiveDispatcher({
 });
 globalThis.__hmmActiveDispatcher = hmmDispatcher;
 loop.__hmmDispatcher = hmmDispatcher;
-try { setMcpToolDeps({ hmmDispatcher, companionBus }); } catch { /* ignore */ }
+try { setMcpToolDeps({ hmmDispatcher, embedderManager: echoEmbedderManager }); } catch { /* ignore */ }
+
+// ★ v3.0：统一 ECHO 神经记忆总线（L0 脊髓反射 + L1 四路 RRF/CRAG + L2 ONNX 精排 + 微观适应度闭环 + Darwin-ECHO）
+const echoKernel = createEchoMemoryKernel({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  readonly: isSafeReadonlyOrManaged,
+  modelsRoot: config?.memory?.modelsRoot || (config.dataDir ? path.join(path.dirname(config.dataDir), 'models') : null),
+  config,
+  resolveMetaPath: () => metaDbFile,
+  embedderManager: echoEmbedderManager,
+});
+globalThis.__echoKernel = echoKernel;
+loop.__echoKernel = echoKernel;
 loop.__hmmObserver = async ({ sessionId, text, milestone = false }) => {
   if (!metaDbFile || !fs.existsSync(metaDbFile)) return null;
   const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(metaDbFile), 'echo-graph.db');
@@ -1450,15 +1541,140 @@ if (!(config.harness && config.harness.bridgeSoulTools === false)) {
   }
 }
 
+// ★ v2.2.5：原生一等「智能体团队内核（Swarm × Committee）」与「认知哨兵内核（DejaVu 3.0 × HMM）」
+const teamHub = createTeamHub({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  pluginHost,
+  controlHub: control,
+  harnessRuntime,
+  store,
+  bus,
+  readonly: isSafeReadonlyOrManaged,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+const cognitiveHub = createCognitiveHub({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  config,
+  pluginHost,
+  hmmTracker,
+  hmmDispatcher,
+  metaDbPath: metaDbFile,
+  readonly: isSafeReadonlyOrManaged,
+  bus,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+globalThis.__teamHub = teamHub;
+globalThis.__cognitiveHub = cognitiveHub;
+
+function reloadNodeAurabotConfigFromDisk(cleanRoute = '') {
+  const routeKey = String(cleanRoute || '').trim().toLowerCase();
+  if (!routeKey || routeKey === 'config' || routeKey === 'save' || routeKey === 'reload') {
+    try {
+      syncCoreTransportFromAurabotConfig({
+        aurabotDataDir: canonicalAurabotDir,
+        config,
+        env: process.env,
+        onReloadOutbox: reloadOutboxForQqConnect,
+        onReloadIngress: reloadEventsIngressForQqConnect,
+      });
+    } catch { /* 热同步异常绝不炸配置写路由 */ }
+  }
+}
+
+/**
+ * 打通 aurabotqq 与 aurabot 单一真相源：仅同步非密钥端点（onebot.httpUrl / wsUrl，以及 snowluma 留空端点与 botQq），
+ * 严守零明文密钥铁律（绝不传 token，绝不写明文凭据到 AgentSoul 根 config.json）。
+ */
+async function syncAurabotConfigForQqConnect({ httpUrl = '', wsUrl = '', botQq = '' } = {}) {
+  const cleanHttp = String(httpUrl || '').trim();
+  const cleanWs = String(wsUrl || '').trim();
+  const cleanBotQq = String(botQq || '').replace(/\D+/g, '');
+  if (!cleanHttp && !cleanWs) return { ok: true, skipped: true };
+
+  if (kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.aurabotApiWithStatus === 'function') {
+    const curRes = await kernel.aurabotApiWithStatus('GET', 'config', null, 2500).catch(() => null);
+    const curCfg = (curRes && curRes.ok && curRes.body && curRes.body.config) || {};
+    const patch = {
+      onebot: {
+        ...(cleanHttp ? { httpUrl: cleanHttp } : {}),
+        ...(cleanWs ? { wsUrl: cleanWs } : {}),
+      },
+    };
+    const gw = String(curCfg.gateway || 'snowluma').toLowerCase();
+    const curSl = (curCfg.snowluma && typeof curCfg.snowluma === 'object') ? curCfg.snowluma : {};
+    if (gw === 'snowluma') {
+      const slPatch = {};
+      if (cleanHttp && !String(curSl.httpUrl || '').trim()) slPatch.httpUrl = cleanHttp;
+      if (cleanWs && !String(curSl.wsUrl || '').trim()) slPatch.wsUrl = cleanWs;
+      if (Object.keys(slPatch).length > 0) patch.snowluma = slPatch;
+    }
+    if (cleanBotQq && !String(curCfg.botQq || curCfg.botQQ || '').trim()) {
+      patch.botQq = cleanBotQq;
+    }
+    const saveRes = await kernel.aurabotApiWithStatus('POST', 'config', patch, 4000).catch(() => null);
+    if (saveRes && saveRes.ok && saveRes.body && saveRes.body.ok !== false) {
+      reloadNodeAurabotConfigFromDisk();
+      return { ok: true, engine: 'rust', configPath: saveRes.body.configPath || path.join(canonicalAurabotDir, 'config.json') };
+    }
+    return { ok: false, error: (saveRes && saveRes.error) || 'Rust AuraBot 端点同步失败' };
+  }
+
+  // Rust Kernel 尚未就绪时，直接原子更新规范目录中的 aurabot/config.json（只改非密钥字段）
+  try {
+    const abCfgPath = path.join(canonicalAurabotDir, 'config.json');
+    let disk = {};
+    if (fs.existsSync(abCfgPath)) {
+      disk = JSON.parse(fs.readFileSync(abCfgPath, 'utf8').replace(/^\uFEFF/, '')) || {};
+    }
+    const nextOnebot = {
+      ...(disk.onebot && typeof disk.onebot === 'object' ? disk.onebot : {}),
+      ...(cleanHttp ? { httpUrl: cleanHttp } : {}),
+      ...(cleanWs ? { wsUrl: cleanWs } : {}),
+    };
+    const nextDisk = { ...disk, onebot: nextOnebot };
+    const gw = String(disk.gateway || 'snowluma').toLowerCase();
+    if (gw === 'snowluma') {
+      const sl = (disk.snowluma && typeof disk.snowluma === 'object') ? { ...disk.snowluma } : {};
+      if (cleanHttp && !String(sl.httpUrl || '').trim()) sl.httpUrl = cleanHttp;
+      if (cleanWs && !String(sl.wsUrl || '').trim()) sl.wsUrl = cleanWs;
+      nextDisk.snowluma = sl;
+    }
+    if (cleanBotQq && !String(disk.botQq || disk.botQQ || '').trim()) {
+      nextDisk.botQQ = cleanBotQq;
+    }
+    fs.mkdirSync(canonicalAurabotDir, { recursive: true });
+    const tmp = `${abCfgPath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(nextDisk, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, abCfgPath);
+    reloadNodeAurabotConfigFromDisk();
+    return { ok: true, engine: 'disk', configPath: abCfgPath };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+}
+
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
   control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
-  ledgerService, hmmTracker, grantedReadPaths,
-  delegationWorker: companionDelegationWorker,
-  companionBus,
-  aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
+  ledgerService, hmmTracker, hmmDispatcher, echoKernel, teamHub, cognitiveHub,
+  aurabotStatus: () => getAurabotStatusSnapshot(),
+  onAurabotDiskChanged: (routeName) => reloadNodeAurabotConfigFromDisk(routeName),
+  qqConnectDeps: {
+    configPath: path.join(appRoot(), 'config.json'),
+    aurabotDataDir: canonicalAurabotDir,
+    kernel,
+    getEventsIngress: () => eventsIngress,
+    getOutbox: () => outbox,
+    onReloadOutbox: reloadOutboxForQqConnect,
+    onReloadIngress: reloadEventsIngressForQqConnect,
+    onSyncAurabotConfig: syncAurabotConfigForQqConnect,
+  },
+  onRestartCore: ({ reason, exitCode } = {}) => shutdown(reason || 'restart-core', {
+    exitCode: Number.isInteger(exitCode) ? exitCode : RESTART_EXIT_CODE,
+    spawnRestart: true,
+  }),
 });
 
 // ── POST /api/shutdown（2026-11-09 · M0 壳集成）──────────────────────────────
@@ -1525,36 +1741,17 @@ function handleShutdownEndpoint(req, res) {
 // 包一层：先看是不是 /api/shutdown，不是就交给原监听器（server.mjs 的路由）。
 // ★ 不 removeAllListeners 之后再 listen —— 顺序必须是「先取出来、再重挂」，
 //   取下和重挂之间不许有 await（这里是同步段，不会有请求插进来）。
-// ★★ 2026-11-12：把 aurabot 插件挂起来。
-//   顺序：必须在路由包装之前 —— handleAurabotApi 要在包装层里被调用。
-//   用 try 包死：aurabot 起不来不该让 v4 起不来（它是新增能力，不是命脉）。
-let aurabot = null;
-let aurabotParts = null;   // 内置 Aurabot 运行时与桥接部件 —— 面板与退出流程要能看到/收尾
+// Pure-Rust AuraBot 协调器就绪日志（零旧版 JS 宿主加载）
 if (managedPreflight) {
-  console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
+  console.log('  managed TEMP: Pure-Rust Aurabot skipped (no QQ/SnowLuma side effects)');
 } else if (readonlyEnabled()) {
-  console.log('  只读模式（AGENT_SOUL_READONLY=1）：跳过 Aurabot 挂载（无 QQ/SnowLuma/磁盘日志副作用）');
+  console.log('  只读模式（AGENT_SOUL_READONLY=1）：跳过 Aurabot 副作用挂载');
 } else if (!aurabotEnabled) {
   console.log('  aurabot 已在配置中关闭（config.aurabot.enabled = false）—— 核心服务照常运行');
+} else if (aurabotCoordinator.isReady()) {
+  console.log('  aurabot 已就绪(rust)：由 agent-soul-kernel 内置 Pure-Rust 引擎驱动');
 } else {
-  try {
-    const mounted = await mountAurabot({
-      config, control, llm,
-      outbox, getOutbox: () => outbox,
-      egressMode: _egress.mode, getEgressMode: () => (config.events && config.events.egress && config.events.egress.mode) || 'off',
-      store, loop, tools,
-    });
-    aurabot = mounted.aurabot;
-    aurabotParts = mounted.parts;
-    aurabotMode = mounted.parts && mounted.parts.mode;
-    aurabotIngressReceiver = mounted.ingressReceiver;
-    globalThis.__bridgeV2 = aurabotParts;
-    aurabotState = 'mounted';
-  } catch (e) {
-    aurabotState = 'failed';
-    aurabotError = String((e && e.message) || e).slice(0, 200);
-    console.log('  aurabot 挂载失败（不影响 v4，已清理半挂载资源并解除事件投递拦截）：' + aurabotError);
-  }
+  console.log('  aurabot 待命(rust)：Rust 微内核暂未就绪，核心服务照常运行');
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1640,9 +1837,10 @@ server.on('request', (req, res) => {
     }
     if (req.method === 'GET' && p0 === '/api/capabilities') {
       try {
+        const abSnap = getAurabotStatusSnapshot();
         const body = JSON.stringify(capabilityView({
           llm, config, root: ROOT, index: indexAutoSync, kernel, control,
-          aurabotLoaded: Boolean(aurabot), aurabotState,
+          aurabotLoaded: Boolean(abSnap.ready), aurabotState: abSnap.state,
           chatStarted: mobileChat ? Boolean(mobileChat.started) : null,
           dbPath: indexDbPath(config),
         }));
@@ -1712,11 +1910,13 @@ server.on('request', (req, res) => {
       Promise.resolve(handleAurabotQqConnectApi(req, res, p0, {
         config,
         configPath: path.join(appRoot(), 'config.json'),
+        aurabotDataDir: canonicalAurabotDir,
+        kernel,
         getEventsIngress: () => eventsIngress,
         getOutbox: () => outbox,
-        getAurabot: () => aurabot,
         onReloadOutbox: reloadOutboxForQqConnect,
         onReloadIngress: reloadEventsIngressForQqConnect,
+        onSyncAurabotConfig: syncAurabotConfigForQqConnect,
       })).catch(() => { try { res.destroy(); } catch {} });
       return;
     }
@@ -1770,24 +1970,74 @@ server.on('request', (req, res) => {
         .catch((e) => { try { res.destroy() } catch (e2) {} });
       return;
     }
-    if (handleAurabotStatic(req, res, {
-      webDir: path.join(HERE, 'web'),
-      aurabotDir: path.join(HERE, 'aurabot'),
-    })) return;
-    if (aurabot && handleAurabotApi(req, res, {
-      routes: aurabot.routes,
-      log: (m) => { if (!config.quiet) console.log(m) },
-      qqConnectHandler: (rq, rs, mapped) => handleAurabotQqConnectApi(rq, rs, mapped, {
-        config,
-        configPath: path.join(appRoot(), 'config.json'),
-        getEventsIngress: () => eventsIngress,
-        getOutbox: () => outbox,
-        getAurabot: () => aurabot,
-        onReloadOutbox: reloadOutboxForQqConnect,
-        onReloadIngress: reloadEventsIngressForQqConnect,
-      }),
-    })) return;
-    if (handleAurabotStatus(req, res, {})) return;
+    // ★ 向后兼容透传：任何遗留对 /aurabot/api/* 的调用统一转发到 Rust Kernel /kernel/aurabot/api/*；
+    //   写盘成功后同步刷新 Core 传输层（eventsIngress / outbox / qqRuntime）。
+    if (p0.startsWith('/aurabot/api/')) {
+      const subPathRaw = p0.slice('/aurabot/api/'.length);
+      if (subPathRaw === 'qq-probe' || subPathRaw === 'qq-connect') {
+        const mapped = '/api/aurabot/' + subPathRaw;
+        Promise.resolve(handleAurabotQqConnectApi(req, res, mapped, {
+          config,
+          configPath: path.join(appRoot(), 'config.json'),
+          aurabotDataDir: canonicalAurabotDir,
+          kernel,
+          getEventsIngress: () => eventsIngress,
+          getOutbox: () => outbox,
+          onReloadOutbox: reloadOutboxForQqConnect,
+          onReloadIngress: reloadEventsIngressForQqConnect,
+          onSyncAurabotConfig: syncAurabotConfigForQqConnect,
+        })).catch(() => { try { res.destroy(); } catch {} });
+        return;
+      }
+      const sendOut = (code, obj) => {
+        if (res.writableEnded || res.headersSent) return;
+        const rawOut = JSON.stringify(obj);
+        try {
+          res.writeHead(code, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(rawOut),
+            'Cache-Control': 'no-store',
+          });
+          res.end(rawOut);
+        } catch {}
+      };
+      if (!kernel || typeof kernel.isReady !== 'function' || !kernel.isReady() || typeof kernel.aurabotApiWithStatus !== 'function') {
+        sendOut(503, { ok: false, available: false, error: 'Rust 微内核尚未就绪' });
+        return;
+      }
+      const sub = subPathRaw + (u0 && u0.search ? u0.search : '');
+      const m = String(req.method || 'GET').toUpperCase();
+      const chunks = [];
+      let total = 0;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total <= 2 * 1024 * 1024) chunks.push(c);
+      });
+      req.on('end', () => {
+        let parsedBody = null;
+        if (m === 'POST' || m === 'PUT' || m === 'PATCH') {
+          const rawStr = Buffer.concat(chunks).toString('utf8');
+          if (rawStr.trim()) {
+            try { parsedBody = JSON.parse(rawStr); } catch { return sendOut(400, { ok: false, error: '请求体 JSON 解析失败' }); }
+          } else {
+            parsedBody = {};
+          }
+        }
+        kernel.aurabotApiWithStatus(m, sub, parsedBody, 8000)
+          .then((r) => {
+            if (!r || !r.statusCode) {
+              return sendOut(502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由无响应' });
+            }
+            if ((m === 'POST' || m === 'PUT' || m === 'PATCH') && r.statusCode >= 200 && r.statusCode < 300 && r.body && r.body.ok !== false) {
+              reloadNodeAurabotConfigFromDisk(subPathRaw);
+            }
+            sendOut(r.statusCode, r.body != null ? r.body : { ok: r.statusCode < 400 });
+          })
+          .catch((e) => sendOut(502, { ok: false, error: String((e && e.message) || e) }));
+      });
+      return;
+    }
+    if (handleAurabotStatus(req, res, { dir: canonicalAurabotDir })) return;
   } catch {
     // 端点自己出错不许把正常路由带下去；落到下面照常处理（会被当未知路由 404）
   }
@@ -2092,9 +2342,8 @@ server.listen(config.port, config.host, () => {
   // ★ 手机通道：**第二个监听**，绑 0.0.0.0（主 server 绑 127.0.0.1，手机连不上）。
   //   单独一个端口、不带认证 —— 所以它只读最近的对话 + 能发消息，
   //   **不给文件访问、不给命令执行**。关掉它：config.chat.enabled = false。
-  import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({
-    store, loop, config, harnessRuntime, questionStore, ledgerService, log: console.log,
-  }))
+  //   ★ 2.6 记忆同步：把《墨》账本服务一起注入（/api/memory/*，默认关，见 src/chat/README.md「记忆同步」）。
+  import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({ store, loop, config, ledgerService, log: console.log }))
     .then((r) => {
       mobileChat = r;   // ★ 退出时要把这个监听也关掉（它绑的是另一个端口）
       if (r && r.started) {
@@ -2197,8 +2446,10 @@ function recordShutdown(reason, graceful, t0, extra) {
   return rec;
 }
 
-/** 完整关闭流程（可 await）；SIGINT / SIGTERM 走这条 */
-async function shutdown(reason) {
+/** 完整关闭流程（可 await）；SIGINT / SIGTERM / shutdown / restart-core 走这条 */
+async function shutdown(reason, opts = {}) {
+  const exitCode = Number.isInteger(opts && opts.exitCode) ? opts.exitCode : 0;
+  const spawnRestart = Boolean(opts && opts.spawnRestart === true);
   if (shuttingDown) {
     if (!config.quiet) console.log('\n（已经在关闭中，' + reason + ' 忽略）');
     return;
@@ -2210,17 +2461,39 @@ async function shutdown(reason) {
   //   盲改超时值只会把「5 秒强退」变成「10 秒强退」，cacheDirty 照旧。先量，再改。
   const stages = {};
   const mark = (k) => { stages[k] = Date.now() - t0; };
-  if (!config.quiet) console.log('\n关闭中…（' + reason + '，最多等 ' + SHUTDOWN_TIMEOUT_MS + 'ms）');
+  if (!config.quiet) console.log('\n' + (spawnRestart ? '重启中…' : '关闭中…') + '（' + reason + '，最多等 ' + SHUTDOWN_TIMEOUT_MS + 'ms）');
+
+  const triggerRestartRespawnIfNeeded = () => {
+    if (!spawnRestart) return;
+    // 若由外部守护进程（如 agent-soul-desktop / kernel）显式声明托管，交由守护进程按退出码 75 拉起
+    if (process.env.AGENT_SOUL_SUPERVISED === '1') return;
+    try {
+      const child = spawn(process.execPath, process.argv.slice(1), {
+        cwd: process.cwd(),
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          AGENT_SOUL_RESTARTED_FROM_PID: String(process.pid),
+        },
+      });
+      child.unref();
+    } catch (e) {
+      if (!config.quiet) console.error('  [重启] 拉起新 Core 进程失败：' + String((e && e.message) || e).slice(0, 120));
+    }
+  };
 
   // ★ 超时保底：到点就自己收尾。★ 它必须能在「什么都没关掉」的状态下
   //   也把缓存写下去 —— 所以走的是同一个 recordShutdown，不是另开一条路。
   const hardTimer = setTimeout(() => {
     httpDrained = false;
-    const rec = recordShutdown(reason + ':timeout', false, t0, { forced: true, httpDrained: false, stages });
+    const rec = recordShutdown(reason + ':timeout', false, t0, { forced: true, httpDrained: false, stages, exitCode, restarting: spawnRestart });
     if (!config.quiet && rec) {
       console.error('  强退（等满 ' + SHUTDOWN_TIMEOUT_MS + 'ms）· 索引缓存 ' + (rec.cacheSaved ? '已落盘' : '未落盘'));
     }
-    process.exit(0);   // ★ 0：这是「有人让我停」，不是崩溃
+    triggerRestartRespawnIfNeeded();
+    process.exit(exitCode);
   }, SHUTDOWN_TIMEOUT_MS);
   hardTimer.unref?.();   // ★ 不许它成为「进程不退」的理由
 
@@ -2249,13 +2522,19 @@ async function shutdown(reason) {
   // ★ ECHO 增量：先把子进程杀掉，再往下走。它的游标在库里、不在内存里，
   //   所以被杀最多丢一轮，下一轮从上一代已提交的位置继续，**不会重读全量**。
   try { echoLive.stop('shutdown'); } catch {}
+  try { echoEmbedderManager.close(); } catch {}
   try { disposeEchoAuthorityWorkers(); } catch {}
   try { if (ledgerService && typeof ledgerService.close === 'function') ledgerService.close(); } catch {}
   try { if (leadMetaStore) leadMetaStore.close(); } catch {}
   try { if (watchdog && watchdog.stop) watchdog.stop(); } catch {}
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。
   try { if (indexAutoSync) indexAutoSync.stop(); } catch {}
-  try { if (aurabot && typeof aurabot.dispose === 'function') aurabot.dispose(); } catch {}
+  try { setAurabotGlobalTools(null); } catch {}
+  try { if (sessionRouter && typeof sessionRouter.setAurabotProvider === 'function') sessionRouter.setAurabotProvider(null); } catch {}
+  try { if (aurabotCoordinator && typeof aurabotCoordinator.dispose === 'function') aurabotCoordinator.dispose(); } catch {}
+  try { disposeTeamSse(); } catch {}
+  try { if (teamHub && typeof teamHub.dispose === 'function') await teamHub.dispose(); } catch {}
+  try { if (cognitiveHub && typeof cognitiveHub.dispose === 'function') cognitiveHub.dispose(); } catch {}
   try { await pluginHost.disposeAll(); } catch {}
   try { await mcpClientHub.disposeAll(); } catch {}
   try { if (soulToolsBridge) soulToolsBridge.dispose(); } catch {}
@@ -2263,6 +2542,7 @@ async function shutdown(reason) {
   try { disposeCoderTools(); } catch {}
   try { if (dshTurbo && dshTurbo.isAvailable()) await dshTurbo.stopProxy(1200); } catch {}
   try { if (dshTurbo) dshTurbo.dispose(); } catch {}
+  try { if (echoKernel && typeof echoKernel.close === 'function') echoKernel.close(); } catch {}
   try { jobManager.killAll('shutdown'); } catch {}
   try { await kernel.stop(); } catch {}
   mark('stopTimers');
@@ -2302,13 +2582,14 @@ async function shutdown(reason) {
   } catch {}
 
   // ③④ 冲缓存 + 写日志（同步，不会被上面任何超时打断）
-  const rec = recordShutdown(reason, true, t0, { httpDrained, stages });
+  const rec = recordShutdown(reason, true, t0, { httpDrained, stages, exitCode, restarting: spawnRestart });
   clearTimeout(hardTimer);
   if (!config.quiet && rec) {
     console.log('  已退出 ' + rec.ms + 'ms · 索引 ' + (rec.cacheSaved ? '缓存已落盘' : '缓存未落盘')
       + '（' + rec.cacheRows + ' 行）· 日志 ' + path.join(config.dataDir, 'shutdown.log'));
   }
-  process.exit(0);
+  triggerRestartRespawnIfNeeded();
+  process.exit(exitCode);
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

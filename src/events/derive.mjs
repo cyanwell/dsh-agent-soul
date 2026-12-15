@@ -44,7 +44,11 @@ export function framesFromEnvelopes (rows) {
     // ★ at 只收毫秒数字（coalesce 的硬要求），所以解析放在这里 —— 只有这一处把 ISO 变成数字。
     const at = Date.parse(env.created_at)
     if (!Number.isFinite(at)) { skipped.badAt++; continue }
-    frames.push({ id, chatId, at })
+    // 被 @ 的帧带上 isMention，coalesce 的被 @ 上限要靠它。判定口径与 wake.mjs 相同；
+    // 没被 @ 的帧不加这个字段，帧的形状保持 { id, chatId, at }。
+    const frame = { id, chatId, at }
+    if (env.isMention === true || (env.payload && env.payload.mentioned === true)) frame.isMention = true
+    frames.push(frame)
   }
   // ★ 同毫秒要有确定次序（用 id 兜底）：否则同一条账在两次重启后可能推出不同的
   //   frameIds 顺序 → 事件 id 变 → 账里多出一条「看起来是新事件」的重影。

@@ -73,7 +73,7 @@ test('路由：配置读写、鉴权、校验失败 400 且一个字都不写、
     assert.equal(r.json.events.done.includeFederation, false, '第二轮新增：联邦投递的回合做完默认不响');
     assert.deepEqual(r.json.events.attention.sound, { mode: 'chime', text: '需要你来处理一下', phraseId: null });
     assert.equal(r.json.tts.engine, 'local');
-    assert.deepEqual(r.json.tts.local, { voice: '', rate: 0 });
+    assert.deepEqual(r.json.tts.local, { voice: '', rate: 0, volume: 100 });
     assert.equal(r.json.tts.api.model, 'tts-1');
     assert.equal(r.json.tts.api.voice, 'alloy');
     assert.equal(r.json.tts.api.format, 'wav');
@@ -111,11 +111,11 @@ test('路由：配置读写、鉴权、校验失败 400 且一个字都不写、
       [{ events: { attention: { minTurnSec: 2.5 } } }, /整数/],
       [{ events: { done: { includeFederation: 'yes' } } }, /true 或 false/],
       [{ events: { done: { includeFederation: 1 } } }, /true 或 false/],
-      [{ tts: { engine: 'cloud' } }, /local（本机）或 api（接口）/],
+      [{ tts: { engine: 'cloud' } }, /local（本机）、edge（Edge 神经语音）、breezeblue（BreezeBlue）或 api（在线接口）/],
       [{ tts: { local: { rate: 11 } } }, /语速/],
       [{ tts: { api: { baseUrl: 'ftp://x.example.com' } } }, /http/],
       [{ tts: { api: { baseUrl: 'https://user:pass@api.example.com' } } }, /不要带账号密码/],
-      [{ tts: { api: { format: 'mp3' } } }, /只支持 wav/],
+      [{ tts: { api: { format: 'midi' } } }, /wav、mp3 或 auto（自动兼容）/],
       [{ tts: { api: { key: 'has space inside' } } }, /不能有空格/],
       [{ nope: 1, playOn: 'web' }, /没有这个配置项：nope/],
       [[1, 2], /JSON 对象/],

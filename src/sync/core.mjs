@@ -30,14 +30,35 @@ export function createSyncRuntime(options) {
     finally { if (timer) clearTimer(timer); }
   }
 
-// ── 水位 ─────────────────────────────────────────────
+// ── 水位（带 mtime:size 内存缓存，空轮次零重读零重写 341KB JSON） ─────────────────────
+let cachedStateSig = '';
+let cachedStateObj = null;
+function stateFileSig() {
+  try {
+    const st = fs.statSync(statePath);
+    return st.size + ':' + Math.round(st.mtimeMs);
+  } catch { return ''; }
+}
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return { sessions: {}, at: null }; }
+  try {
+    const sig = stateFileSig();
+    if (sig && cachedStateObj && sig === cachedStateSig) return cachedStateObj;
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    cachedStateObj = parsed;
+    cachedStateSig = sig;
+    return parsed;
+  } catch {
+    cachedStateObj = null;
+    cachedStateSig = '';
+    return { sessions: {}, at: null };
+  }
 }
 function saveState(s) {
   if (dryRun) return;
   fs.mkdirSync(path.dirname(statePath), { recursive: true });
   fs.writeFileSync(statePath, JSON.stringify(s, null, 2), 'utf8');
+  cachedStateObj = s;
+  cachedStateSig = stateFileSig();
 }
 
 // ── 2026-12-02 复核修：逐文件记账，水位只在「没有积压」时推进 ──────────────
@@ -524,7 +545,7 @@ async function roundAsync(opts) {
     };
     if (found.rootError) { warnRoot(found.rootError); return { aborted: false, unreadable: true, files: 0, wrote: 0, touched: 0, skipped: 0, yields: pacer.yields, maxBlockMs: pacer.maxBlockMs }; }
     if (found.aborted) return done(true, 'find', { wrote: 0, touched: 0, skipped: 0 });
-    adoptRoot(state);
+    let stateDirty = adoptRoot(state);
 
     if (since) {
       const t = clock.create(since).getTime();
@@ -549,15 +570,19 @@ async function roundAsync(opts) {
       if (r.aborted) return done(true, 'one:' + (r.why || '?'), { wrote: totalWrote, touched, skipped });
       if (r.skip) {
         skipped++;
-        if (!r.ioError && startedAt - f.mtime >= STABLE_MS) markDone(state, f); else unsettled++;
+        if (!r.ioError && startedAt - f.mtime >= STABLE_MS) { markDone(state, f); stateDirty = true; } else unsettled++;
         if (notes.length < 12) notes.push('  ! ' + String(f.id).slice(0, 28) + '  ' + String(r.skip).slice(0, 80));
         continue;
       }
       markDone(state, f);
+      stateDirty = true;
       if (r.wrote > 0) { totalWrote += r.wrote; touched++; notes.push('  + ' + r.id.slice(0, 28) + '  ' + r.wrote + ' 帧（累计 ' + r.maxSeq + '）'); }
     }
-    if (pending <= MAX_PER_ROUND && unsettled === 0) state.at = clock.create().toISOString();
-    saveState(state);
+    if (pending <= MAX_PER_ROUND && unsettled === 0 && (stateDirty || !state.at)) {
+      state.at = clock.create().toISOString();
+      stateDirty = true;
+    }
+    if (stateDirty) saveState(state);
 
     const stamp = clock.create().toLocaleTimeString('zh-CN', { hour12: false });
     if (totalWrote > 0 || !watch) {

@@ -12,7 +12,9 @@ import path from 'node:path';
 
 export const PLAY_ON = Object.freeze(['auto', 'native', 'web', 'both']);
 export const SOUND_MODES = Object.freeze(['chime', 'tts', 'phrase']);
-export const ENGINES = Object.freeze(['local', 'api']);
+export const ENGINES = Object.freeze(['local', 'edge', 'breezeblue', 'api']);
+export const API_FORMATS = Object.freeze(['wav', 'mp3', 'auto']);
+export const API_PROVIDERS = Object.freeze(['openai', 'fish', 'cosyvoice', 'gptsovits', 'doubao']);
 export const EVENT_KINDS = Object.freeze(['attention', 'done']);
 export const TEXT_MAX = 500;
 export const PHRASE_ID_RE = /^[0-9a-f]{16}$/;
@@ -31,8 +33,18 @@ export function defaultSettings() {
     },
     tts: {
       engine: 'local',
-      local: { voice: '', rate: 0 },
-      api: { baseUrl: '', model: 'tts-1', voice: 'alloy', format: 'wav' },
+      local: { voice: '', rate: 0, volume: 100 },
+      edge: { voice: 'zh-CN-XiaoxiaoNeural', rate: 0, pitch: 0 },
+      breezeblue: {
+        baseUrl: 'https://api.breeze.blue/v1',
+        voiceId: '',
+        voiceIdEn: '',
+        voiceIdJa: '',
+        stability: 0.5,
+        similarityBoost: 0.78,
+        cleanMarkdown: true,
+      },
+      api: { provider: 'openai', baseUrl: '', model: 'tts-1', voice: 'alloy', format: 'wav' },
     },
     cache: { maxEntries: 200, maxMB: 50 },
   };
@@ -72,6 +84,14 @@ function boolLeaf(label) {
 }
 function intLeaf(label, lo, hi, unit = '') {
   return (v) => (isInt(v, lo, hi) ? ok(v) : bad(label + '要是 ' + lo + ' 到 ' + hi + (unit ? ' ' + unit : '') + ' 之间的整数'));
+}
+function floatLeaf(label, lo, hi) {
+  return (v) => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) {
+      return bad(label + '要是 ' + lo + ' 到 ' + hi + ' 之间的数字');
+    }
+    return ok(Math.round(v * 100) / 100);
+  };
 }
 function enumLeaf(label, list, hint) {
   return (v) => (list.includes(v) ? ok(v) : bad(label + '只能是 ' + (hint || list.join('、'))));
@@ -116,9 +136,27 @@ const LEAVES = new Map([
   ['events.done.sound.mode', soundMode],
   ['events.done.sound.text', soundText],
   ['events.done.sound.phraseId', phraseIdLeaf],
-  ['tts.engine', enumLeaf('语音合成引擎', ENGINES, 'local（本机）或 api（接口）')],
+  ['tts.engine', enumLeaf('语音合成引擎', ENGINES, 'local（本机）、edge（Edge 神经语音）、breezeblue（BreezeBlue）或 api（在线接口）')],
   ['tts.local.voice', shortText('本机语音名', { max: 200 })],
   ['tts.local.rate', intLeaf('语速', -10, 10)],
+  ['tts.local.volume', intLeaf('本机合成音量', 0, 100)],
+  ['tts.edge.voice', shortText('Edge 神经音色', { min: 1, max: 120 })],
+  ['tts.edge.rate', intLeaf('Edge 语速', -10, 10)],
+  ['tts.edge.pitch', intLeaf('Edge 音调', -50, 50, 'Hz')],
+  ['tts.breezeblue.baseUrl', (v) => {
+    if (typeof v !== 'string') return bad('BreezeBlue 接口地址要是字符串');
+    const s = v.trim();
+    if (s.length > 500) return bad('BreezeBlue 接口地址太长（最多 500 个字符）');
+    const p = baseUrlProblem(s);
+    return p ? bad(p) : ok(s || 'https://api.breeze.blue/v1');
+  }],
+  ['tts.breezeblue.voiceId', shortText('BreezeBlue 主音色 ID', { max: 160 })],
+  ['tts.breezeblue.voiceIdEn', shortText('BreezeBlue 英文音色 ID', { max: 160 })],
+  ['tts.breezeblue.voiceIdJa', shortText('BreezeBlue 日文音色 ID', { max: 160 })],
+  ['tts.breezeblue.stability', floatLeaf('BreezeBlue 稳定性', 0, 1)],
+  ['tts.breezeblue.similarityBoost', floatLeaf('BreezeBlue 相似度', 0, 1)],
+  ['tts.breezeblue.cleanMarkdown', boolLeaf('朗读前清洗 Markdown 与网址')],
+  ['tts.api.provider', enumLeaf('在线 API 协议模板', API_PROVIDERS, 'openai、fish、cosyvoice、gptsovits 或 doubao')],
   ['tts.api.baseUrl', (v) => {
     if (typeof v !== 'string') return bad('语音接口地址要是字符串');
     const s = v.trim();
@@ -128,17 +166,18 @@ const LEAVES = new Map([
   }],
   ['tts.api.model', shortText('语音模型名', { min: 1, max: 100 })],
   ['tts.api.voice', shortText('接口音色', { min: 1, max: 100 })],
-  ['tts.api.format', (v) => (v === 'wav' ? ok('wav') : bad('音频格式目前只支持 wav'))],
+  ['tts.api.format', enumLeaf('音频格式', API_FORMATS, 'wav、mp3 或 auto（自动兼容）')],
   ['cache.maxEntries', intLeaf('缓存条数上限', 1, 10000)],
   ['cache.maxMB', intLeaf('缓存大小上限', 1, 2048, 'MB')],
 ]);
 const BRANCHES = new Set([
   'events', 'events.attention', 'events.done', 'events.attention.sound', 'events.done.sound',
-  'tts', 'tts.local', 'tts.api', 'cache',
+  'tts', 'tts.local', 'tts.edge', 'tts.breezeblue', 'tts.api', 'cache',
 ]);
 // GET 回显、但不由 POST 写的只读字段：客户端把整份配置原样 POST 回来也不报错
-const READ_ONLY = new Set(['tts.api.hasKey', 'tts.api.keySource']);
+const READ_ONLY = new Set(['tts.api.hasKey', 'tts.api.keySource', 'tts.breezeblue.hasKey', 'tts.breezeblue.keySource']);
 const KEY_PATH = 'tts.api.key';
+const BREEZEBLUE_KEY_PATH = 'tts.breezeblue.key';
 
 function setIn(obj, dotted, value) {
   const ks = dotted.split('.');
@@ -158,19 +197,25 @@ export function applyPatch(current, patch, { phraseExists = () => true } = {}) {
   const err = (field, message) => errors.push({ field, message });
   const next = structuredClone(current);
   let key;
+  let breezeBlueKey;
   if (!isObj(patch)) {
-    return { ok: false, next: current, errors: [{ field: '(body)', message: '请求体要是一个 JSON 对象' }], key };
+    return { ok: false, next: current, errors: [{ field: '(body)', message: '请求体要是一个 JSON 对象' }], key, breezeBlueKey };
   }
   const walk = (node, prefix) => {
     for (const [k, v] of Object.entries(node)) {
       const p = prefix ? prefix + '.' + k : k;
-      if (p === KEY_PATH) {
+      if (p === KEY_PATH || p === BREEZEBLUE_KEY_PATH) {
         if (typeof v !== 'string') { err(p, 'API 密钥要是字符串（传空字符串表示清除）'); continue; }
         const s = v.trim();
-        if (!s) { key = ''; continue; }
+        if (!s) {
+          if (p === BREEZEBLUE_KEY_PATH) breezeBlueKey = '';
+          else key = '';
+          continue;
+        }
         if (/[\s\u0000-\u001f\u007f]/.test(s)) { err(p, 'API 密钥里不能有空格、换行或控制字符'); continue; }
         if (s.length > 1024) { err(p, 'API 密钥太长（超过 1024 个字符）'); continue; }
-        key = s;
+        if (p === BREEZEBLUE_KEY_PATH) breezeBlueKey = s;
+        else key = s;
         continue;
       }
       if (READ_ONLY.has(p)) continue;
@@ -200,7 +245,7 @@ export function applyPatch(current, patch, { phraseExists = () => true } = {}) {
       else if (!phraseExists(snd.phraseId)) err(at + 'phraseId', '常用语音库里没有这一条（' + snd.phraseId + '）');
     }
   }
-  return { ok: errors.length === 0, next: errors.length ? current : next, errors, key };
+  return { ok: errors.length === 0, next: errors.length ? current : next, errors, key, breezeBlueKey };
 }
 
 /**
@@ -230,10 +275,14 @@ export function sanitizeLoaded(raw) {
 }
 
 /** GET /api/notify/config 的形状：配置 + 密钥只给「有没有」和「从哪来」。 */
-export function publicConfig(settings, { hasKey = false, keySource = 'none' } = {}) {
+export function publicConfig(settings, { hasKey = false, keySource = 'none', breezeBlueHasKey = false, breezeBlueKeySource = 'none' } = {}) {
   const c = structuredClone(settings);
   c.tts.api.hasKey = Boolean(hasKey);
   c.tts.api.keySource = keySource;
+  if (c.tts.breezeblue) {
+    c.tts.breezeblue.hasKey = Boolean(breezeBlueHasKey);
+    c.tts.breezeblue.keySource = breezeBlueKeySource;
+  }
   return c;
 }
 

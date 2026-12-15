@@ -11,6 +11,7 @@ import { openMetaStore } from '../src/db/index.mjs';
 import { registerEchoVectorModel, putEchoSourceVectors } from '../src/db/echo-vectors.mjs';
 import { createBgeEmbedder, buildModelFingerprint, DEFAULT_MODEL_DIR } from './echo-embed.mjs';
 import { isInjectedText, injectedSqlWhere } from '../src/db/echo-windows.mjs';
+import { openVectorsStoreForMetaDb } from '../src/db/vectors-store.mjs';
 
 const args = process.argv.slice(2);
 const argOf = (flag) => { const a = args.find((x) => x.startsWith(flag + '=')); return a ? a.slice(flag.length + 1) : null; };
@@ -84,13 +85,16 @@ const spec = {
 const store = openMetaStore({ path: dbArg, mode: 'readwrite' });
 store.migrate();
 const db = store.db;
-const reg = registerEchoVectorModel(db, spec);
-console.log('modelKey=' + reg.modelKey);
+const vecStore = openVectorsStoreForMetaDb(db, { readOnly: false });
+const vecDb = vecStore ? vecStore.db : db;
+const vecOpts = vecStore ? { vectorDb: vecDb } : {};
+const reg = registerEchoVectorModel(db, spec, vecOpts);
+console.log('modelKey=' + reg.modelKey + ' store=' + (vecStore ? 'vectors.sqlite' : 'meta.sqlite'));
 
 const srcRow = db.prepare('SELECT echo_source_id, words_count FROM echo_index_sources').get();
 const sid = srcRow.echo_source_id;
 const total = Number(srcRow.words_count);
-const have = Number(db.prepare('SELECT COUNT(*) AS n FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').get(sid, reg.modelKey).n);
+const have = Number(vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').get(sid, reg.modelKey).n);
 console.log('source=' + sid + ' words=' + total + ' vectorsAlready=' + have);
 
 const t0 = Date.now();
@@ -104,7 +108,7 @@ let embedCalls = 0, cacheHits = 0, skippedInjected = 0;
 const BATCH = 128;
 const SCAN = 512;   // 每轮从 DB 取的原始行数（要大于 BATCH，因为会过滤掉一些）
 let written = have;
-let cursor = Number(db.prepare('SELECT COALESCE(MAX(word_ord), -1) AS m FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').get(sid, reg.modelKey).m);
+let cursor = Number(vecDb.prepare('SELECT COALESCE(MAX(word_ord), -1) AS m FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').get(sid, reg.modelKey).m);
 const expectTotal = skipInjected
   ? Number(db.prepare('SELECT COUNT(*) AS n FROM echo_words WHERE echo_source_id=? AND NOT (' + injectedSqlWhere('text') + ')').get(sid).n)
   : total;
@@ -131,7 +135,7 @@ for (;;) {
       embedCalls += miss.length;
       miss.forEach((b, k) => vecCache.set(b.content_hash, vecs[k].vector));
     }
-    putEchoSourceVectors(db, sid, spec, batch.map((b) => ({ wordOrd: b.word_ord, contentHash: b.content_hash, vector: vecCache.get(b.content_hash) })), { mode: 'upsert' });
+    putEchoSourceVectors(db, sid, spec, batch.map((b) => ({ wordOrd: b.word_ord, contentHash: b.content_hash, vector: vecCache.get(b.content_hash) })), { mode: 'upsert', ...vecOpts });
     written += batch.length;
   }
   if (written % 2048 < BATCH + SCAN) {
@@ -142,6 +146,7 @@ for (;;) {
   }
 }
 const ms = Date.now() - tStart;
-const final = Number(db.prepare('SELECT COUNT(*) AS n FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').get(sid, reg.modelKey).n);
-console.log(JSON.stringify({ ms, vectors: final, expected: expectTotal, complete: final === expectTotal, skipInjected, scanned, skippedInjected, embedCalls, cacheHits, uniqueCached: vecCache.size }));
+const final = Number(vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').get(sid, reg.modelKey).n);
+console.log(JSON.stringify({ ms, store: vecStore ? 'vectors.sqlite' : 'meta.sqlite', vectors: final, expected: expectTotal, complete: final === expectTotal, skipInjected, scanned, skippedInjected, embedCalls, cacheHits, uniqueCached: vecCache.size }));
+if (vecStore) vecStore.close();
 store.close();

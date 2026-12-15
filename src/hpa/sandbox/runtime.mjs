@@ -179,7 +179,7 @@ export function createRuntime({ post }) {
     }
 
     if (op === OPS.DEACTIVATE) {
-      let result = null;
+      let result = undefined;
       if (plugin && typeof plugin.deactivate === 'function') {
         try { result = await plugin.deactivate(); } catch (e) {
           for (const fn of disposers.reverse()) { try { fn(); } catch { /* 忽略 */ } }
@@ -191,7 +191,7 @@ export function createRuntime({ post }) {
       disposers = [];
       tools.clear();
       routes.clear();
-      return result === undefined ? null : result;
+      return result === undefined ? { ok: true } : result;
     }
 
     throw new Error('未知操作：' + op);

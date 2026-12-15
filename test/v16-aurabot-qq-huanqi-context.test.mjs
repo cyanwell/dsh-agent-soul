@@ -286,7 +286,8 @@ test('2. QQ 一键打通连接：原子更新 config.json + 热重连 + 只读�
     assert.equal(saved.events.egress.onebot.httpUrl, httpMock.url);
     assert.equal(saved.events.egress.onebot.tokenEnv, 'TEST_ONEBOT_TOKEN_ENV');
     assert.equal(saved.aurabot.enabled, true);
-    assert.equal(saved.aurabot.runtime, 'native');
+    assert.equal(saved.aurabot.runtime, 'rust');
+    assert.equal(saved.aurabot.engine, 'rust');
 
     assert.equal(outboxReloaded.httpUrl, httpMock.url);
     assert.equal(ingressReloaded.wsUrl, wsMock.wsUrl);
@@ -804,8 +805,8 @@ test('9. migration v12 白名单接受合法历史校验和且仍严格拒绝任
 
     const st2 = openMetaStore({ path: dbPath, mode: 'readwrite', migrateOnOpen: false });
     const migOk = st2.migrate();
-    assert.equal(migOk.current, 14);
-    assert.equal(st2.state.current, 14);
+    assert.ok(migOk.current >= 15);
+    assert.equal(st2.state.current, migOk.current);
     assert.equal(st2.state.ready, true);
 
     // 篡改库中 v12 校验和 → migrate() 必须抛 MIGRATION_CHECKSUM_MISMATCH

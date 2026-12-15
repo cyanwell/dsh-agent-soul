@@ -18,11 +18,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   applyPatch, loadSettings, saveSettings, publicConfig, cleanText, textLength,
-  writeJsonAtomic, TEXT_MAX, EVENT_KINDS, ENGINES,
+  writeJsonAtomic, baseUrlProblem, TEXT_MAX, EVENT_KINDS, ENGINES, API_FORMATS, API_PROVIDERS,
 } from './settings.mjs';
-import { createKeyStore } from './secret.mjs';
+import { createKeyStore, BREEZEBLUE_KEY_PROVIDER, BREEZEBLUE_KEY_ENV } from './secret.mjs';
 import { createLocalTts } from './tts-local.mjs';
-import { synthApi, apiHostOf } from './tts-api.mjs';
+import { createEdgeTts, EDGE_VOICES, EDGE_DEFAULT_VOICE } from './tts-edge.mjs';
+import { synthBreezeBlue, BREEZEBLUE_DEFAULT_BASE_URL } from './tts-breezeblue.mjs';
+import { synthApi, apiHostOf, API_PROVIDER_PRESETS } from './tts-api.mjs';
 import { createAudioCache, cacheIdOf, phraseView, AUDIO_ID_RE } from './cache.mjs';
 import { createEventHub } from './events.mjs';
 import { chimeWav, chimeUrl, CHIME_KINDS } from './chime.mjs';
@@ -100,7 +102,7 @@ function needText(v) {
 }
 function optEngine(v) {
   if (v === undefined || v === null || v === '') return undefined;
-  if (!ENGINES.includes(v)) throw httpError(400, 'BAD_ENGINE', 'engine 只能是 local（本机）或 api（接口）');
+  if (!ENGINES.includes(v)) throw httpError(400, 'BAD_ENGINE', 'engine 只能是 local（本机）、edge（Edge 神经语音）、breezeblue（BreezeBlue）或 api（接口）');
   return v;
 }
 function optVoice(v) {
@@ -112,6 +114,44 @@ function optRate(v) {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== 'number' || !Number.isInteger(v) || v < -10 || v > 10) throw httpError(400, 'BAD_RATE', 'rate（语速）要是 -10 到 10 之间的整数');
   return v;
+}
+function optPitch(v) {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < -50 || v > 50) throw httpError(400, 'BAD_PITCH', 'pitch（音调）要是 -50 到 50 之间的整数（Hz）');
+  return v;
+}
+function optLocalVolume(v) {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 100) throw httpError(400, 'BAD_VOLUME', 'volume 要是 0 到 100 之间的整数');
+  return v;
+}
+function optProvider(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (!API_PROVIDERS.includes(v)) throw httpError(400, 'BAD_PROVIDER', 'provider 只能是 ' + API_PROVIDERS.join('、'));
+  return v;
+}
+function optFormat(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (!API_FORMATS.includes(v)) throw httpError(400, 'BAD_FORMAT', 'format 只能是 wav、mp3 或 auto');
+  return v;
+}
+function optBaseUrl(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v !== 'string' || v.trim().length > 500) throw httpError(400, 'BAD_URL', 'baseUrl 太长或不是字符串');
+  const s = v.trim();
+  const prob = baseUrlProblem(s);
+  if (prob) throw httpError(400, 'BAD_URL', prob);
+  return s;
+}
+function optShortStr(v, field, max = 160) {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string' || v.length > max || CTRL_RE.test(v)) throw httpError(400, 'BAD_FIELD', field + ' 格式不合法');
+  return v.trim();
+}
+function optUnitFloat(v, field) {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) throw httpError(400, 'BAD_FIELD', field + ' 要是 0 到 1 之间的数字');
+  return Math.round(v * 100) / 100;
 }
 function optName(v) {
   if (v === undefined || v === null) return undefined;
@@ -133,7 +173,9 @@ export function createNotifyService({
   readonly = false,
   log = () => {},
   keyStore = null,
+  breezeBlueKeyStore = null,
   localTts = null,
+  edgeTts = null,
   apiFetch = globalThis.fetch,
   apiTimeoutMs = 20000,
   eventTtsTimeoutMs = 15000,
@@ -149,37 +191,117 @@ export function createNotifyService({
   if (settingsError) log(settingsError);
 
   const keys = keyStore || createKeyStore({ root: root || dataDir });
+  const breezeBlueKeys = breezeBlueKeyStore || createKeyStore({
+    root: root || dataDir,
+    provider: BREEZEBLUE_KEY_PROVIDER,
+    envVar: BREEZEBLUE_KEY_ENV,
+  });
   const local = localTts || createLocalTts();
+  const edge = edgeTts || createEdgeTts();
 
-  /**
-   * 一次合成的计划：缓存键的各段 + 真正去合成的函数。参数在这一刻定死（之后改配置不影响这一次）。
-   * rate：只对本机引擎有意义；不给就用配置里的（原生端的设置页先改草稿、后保存，试听要能带上草稿里的语速）。
-   * voice：undefined = 用配置里的；'' = 本机引擎的「系统默认」（**不是**「用已保存的语音」——
-   *   原生端试听草稿时语音选了「系统默认」，就明确传空字符串）。接口引擎没有「系统默认」，空字符串 400。
-   */
-  function ttsPlan({ text, engine, voice, rate: rateIn }) {
+  function ttsPlan({
+    text, engine, voice, rate: rateIn, pitch: pitchIn, volume: volIn,
+    provider: providerIn, baseUrl: baseUrlIn, model: modelIn, format: formatIn,
+    voiceIdEn: voiceIdEnIn, voiceIdJa: voiceIdJaIn,
+    stability: stabilityIn, similarityBoost: simIn, cleanMarkdown: cleanMdIn,
+  }) {
     const eng = engine || settings.tts.engine;
     if (eng === 'local') {
       const v = voice !== undefined ? voice : settings.tts.local.voice;
       const rate = rateIn !== undefined ? rateIn : settings.tts.local.rate;
+      const volume = volIn !== undefined ? volIn : (settings.tts.local.volume ?? 100);
       return {
-        parts: { engine: 'local', voice: v, rate: String(rate), model: '', host: '', text },
+        parts: { engine: 'local', voice: v, rate: `${rate}@v${volume}`, model: '', host: '', text },
         synth: async () => {
           if (!local.available()) throw httpError(503, 'TTS_UNAVAILABLE', '本机语音合成只支持 Windows');
-          return local.synth({ text, voice: v, rate });
+          return local.synth({ text, voice: v, rate, volume });
         },
       };
     }
+
+    if (eng === 'edge') {
+      const eCfg = settings.tts.edge || { voice: EDGE_DEFAULT_VOICE, rate: 0, pitch: 0 };
+      const v = (voice !== undefined && voice !== '') ? voice : (eCfg.voice || EDGE_DEFAULT_VOICE);
+      const rate = rateIn !== undefined ? rateIn : (eCfg.rate ?? 0);
+      const pitch = pitchIn !== undefined ? pitchIn : (eCfg.pitch ?? 0);
+      return {
+        parts: { engine: 'edge', voice: v, rate: `${rate}|p${pitch}`, model: 'edge-neural', host: 'speech.platform.bing.com', text },
+        synth: async () => edge.synth({ text, voice: v, rate, pitch, timeoutMs: apiTimeoutMs }),
+      };
+    }
+
+    if (eng === 'breezeblue') {
+      const bCfg = settings.tts.breezeblue || {
+        baseUrl: BREEZEBLUE_DEFAULT_BASE_URL,
+        voiceId: '',
+        voiceIdEn: '',
+        voiceIdJa: '',
+        stability: 0.5,
+        similarityBoost: 0.78,
+        cleanMarkdown: true,
+      };
+      const baseUrl = baseUrlIn || bCfg.baseUrl || BREEZEBLUE_DEFAULT_BASE_URL;
+      const voiceId = (voice !== undefined && voice !== '') ? voice : bCfg.voiceId;
+      const voiceIdEn = voiceIdEnIn !== undefined ? voiceIdEnIn : bCfg.voiceIdEn;
+      const voiceIdJa = voiceIdJaIn !== undefined ? voiceIdJaIn : bCfg.voiceIdJa;
+      const stability = stabilityIn !== undefined ? stabilityIn : bCfg.stability;
+      const similarityBoost = simIn !== undefined ? simIn : bCfg.similarityBoost;
+      const cleanMarkdown = cleanMdIn !== undefined ? Boolean(cleanMdIn) : (bCfg.cleanMarkdown !== false);
+      const host = apiHostOf(baseUrl);
+      const savedHost = apiHostOf(bCfg.baseUrl || BREEZEBLUE_DEFAULT_BASE_URL);
+      return {
+        parts: {
+          engine: 'breezeblue',
+          voice: [voiceId, voiceIdEn, voiceIdJa].filter(Boolean).join(','),
+          rate: `${stability}|${similarityBoost}`,
+          model: cleanMarkdown ? 'bb-clean' : 'bb-raw',
+          host,
+          text,
+        },
+        synth: async () => {
+          if (!voiceId && !voiceIdEn && !voiceIdJa) {
+            throw httpError(400, 'TTS_NOT_CONFIGURED', '请先填写 BreezeBlue 主音色 ID（voiceId）');
+          }
+          let key = '';
+          // 安全隔离：只有请求 host 与已保存配置的 host 一致时才读取已存 DPAPI 密钥，防草稿地址外泄密钥
+          if (!baseUrlIn || !savedHost || host === savedHost) {
+            try { key = await breezeBlueKeys.get(); } catch (e) { throw httpError(500, 'TTS_KEY', msgOf(e)); }
+          }
+          return synthBreezeBlue({
+            baseUrl,
+            voiceId,
+            voiceIdEn,
+            voiceIdJa,
+            stability,
+            similarityBoost,
+            cleanMarkdown,
+            text,
+            key,
+            timeoutMs: apiTimeoutMs,
+            fetchImpl: apiFetch,
+          });
+        },
+      };
+    }
+
     const a = { ...settings.tts.api };
     if (voice === '') throw httpError(400, 'BAD_VOICE', '接口引擎要指定音色：voice 不能是空字符串（不传 voice 才用设置里的音色）');
+    const provider = providerIn || a.provider || 'openai';
+    const baseUrl = baseUrlIn !== undefined ? baseUrlIn : a.baseUrl;
+    const model = modelIn !== undefined ? modelIn : a.model;
+    const format = formatIn || a.format || 'wav';
     const v = voice !== undefined ? voice : a.voice;
+    const host = apiHostOf(baseUrl);
+    const savedHost = apiHostOf(a.baseUrl);
     return {
-      parts: { engine: 'api', voice: v, rate: '', model: a.model, host: apiHostOf(a.baseUrl), text },
+      parts: { engine: 'api', voice: v, rate: `${provider}:${format}`, model, host, text },
       synth: async () => {
-        if (!a.baseUrl) throw httpError(400, 'TTS_NOT_CONFIGURED', '还没填语音接口地址（设置页「语音合成 → 接口」）');
+        if (!baseUrl) throw httpError(400, 'TTS_NOT_CONFIGURED', '还没填语音接口地址（设置页「语音合成 → 在线 API」）');
         let key = '';
-        try { key = await keys.get(); } catch (e) { throw httpError(500, 'TTS_KEY', msgOf(e)); }
-        return synthApi({ baseUrl: a.baseUrl, model: a.model, voice: v, text, key, timeoutMs: apiTimeoutMs, fetchImpl: apiFetch });
+        if (!baseUrlIn || (savedHost && host === savedHost)) {
+          try { key = await keys.get(); } catch (e) { throw httpError(500, 'TTS_KEY', msgOf(e)); }
+        }
+        return synthApi({ provider, baseUrl, model, voice: v, format, text, key, timeoutMs: apiTimeoutMs, fetchImpl: apiFetch });
       },
     };
   }
@@ -206,8 +328,8 @@ export function createNotifyService({
   });
 
   /** 合成（或命中缓存）。命中时不需要引擎可用 —— 离线也能放已经合成过的。 */
-  function synthesize({ text, engine, voice, rate, pin = false, name } = {}) {
-    const plan = ttsPlan({ text, engine, voice, rate });
+  function synthesize({ pin = false, name, ...planParams } = {}) {
+    const plan = ttsPlan(planParams);
     return cache.getOrCreate(plan.parts, plan.synth, { pin, name });
   }
 
@@ -262,6 +384,7 @@ export function createNotifyService({
     const eng = settings.tts.engine;
     if (eng === 'local' && !local.available()) return;
     if (eng === 'api' && !settings.tts.api.baseUrl) return;
+    if (eng === 'breezeblue' && !(settings.tts.breezeblue && settings.tts.breezeblue.voiceId)) return;
     for (const kind of EVENT_KINDS) {
       const snd = settings.events[kind].sound;
       if (snd.mode !== 'tts' || !snd.text) continue;
@@ -273,7 +396,14 @@ export function createNotifyService({
   function keyInfo() {
     let src = 'none';
     try { src = keys.source(); } catch { src = 'none'; }
-    return { hasKey: src !== 'none', keySource: src };
+    let bbSrc = 'none';
+    try { bbSrc = breezeBlueKeys.source(); } catch { bbSrc = 'none'; }
+    return {
+      hasKey: src !== 'none',
+      keySource: src,
+      breezeBlueHasKey: bbSrc !== 'none',
+      breezeBlueKeySource: bbSrc,
+    };
   }
 
   // ═══════════════ 对外方法 ═══════════════
@@ -306,6 +436,14 @@ export function createNotifyService({
         return { status: 500, body: { ok: false, error: msgOf(e), errors: [{ field: 'tts.api.key', message: msgOf(e) }] } };
       }
     }
+    if (r.breezeBlueKey !== undefined) {
+      try {
+        if (r.breezeBlueKey === '') await breezeBlueKeys.clear();
+        else await breezeBlueKeys.set(r.breezeBlueKey);
+      } catch (e) {
+        return { status: 500, body: { ok: false, error: msgOf(e), errors: [{ field: 'tts.breezeblue.key', message: msgOf(e) }] } };
+      }
+    }
     const prev = settings;
     try {
       await saveSettings(settingsFile, r.next);
@@ -318,16 +456,34 @@ export function createNotifyService({
     return { status: 200, body: getConfig() };
   }
 
-  /** POST /api/notify/tts */
+  function parseSynthBody(body = {}) {
+    return {
+      text: needText(body.text),
+      engine: optEngine(body.engine),
+      voice: optVoice(body.voice !== undefined ? body.voice : body.voiceId),
+      rate: optRate(body.rate),
+      pitch: optPitch(body.pitch),
+      volume: optLocalVolume(body.localVolume !== undefined ? body.localVolume : body.volume),
+      provider: optProvider(body.provider),
+      baseUrl: optBaseUrl(body.baseUrl),
+      model: optShortStr(body.model, 'model', 100),
+      format: optFormat(body.format),
+      voiceIdEn: optShortStr(body.voiceIdEn, 'voiceIdEn', 160),
+      voiceIdJa: optShortStr(body.voiceIdJa, 'voiceIdJa', 160),
+      stability: optUnitFloat(body.stability, 'stability'),
+      similarityBoost: optUnitFloat(body.similarityBoost, 'similarityBoost'),
+      cleanMarkdown: body.cleanMarkdown === undefined ? undefined : Boolean(body.cleanMarkdown),
+    };
+  }
+
+  /** POST /api/notify/tts & POST /api/tts/speak */
   async function tts(body = {}) {
-    const text = needText(body.text);
-    const engine = optEngine(body.engine);
-    const voice = optVoice(body.voice);
-    const rate = optRate(body.rate);
+    const params = parseSynthBody(body);
     const save = body.save === true;
     const name = save ? optName(body.name) : undefined;
-    const { entry, cached } = await synthesize({ text, engine, voice, rate, pin: save, name });
+    const { entry, cached } = await synthesize({ ...params, pin: save, name });
     return {
+      ok: true,
       id: entry.id,
       cached,
       bytes: entry.bytes,
@@ -344,12 +500,9 @@ export function createNotifyService({
   }
 
   async function addPhrase(body = {}) {
-    const text = needText(body.text);
+    const params = parseSynthBody(body);
     const name = optName(body.name);
-    const engine = optEngine(body.engine);
-    const voice = optVoice(body.voice);
-    const rate = optRate(body.rate);
-    const { entry, cached } = await synthesize({ text, engine, voice, rate, pin: true, name });
+    const { entry, cached } = await synthesize({ ...params, pin: true, name });
     return { ...phraseView(entry), cached };
   }
 
@@ -377,8 +530,15 @@ export function createNotifyService({
     return { ok: true, id, referencedBy };
   }
 
-  function voices(opts) {
-    return local.voices(opts);
+  async function voices(opts) {
+    const loc = await local.voices(opts);
+    return {
+      ...loc,
+      edgeAvailable: edge.available(),
+      edge: edge.voices(),
+      apiPresets: API_PROVIDER_PRESETS.map((p) => ({ ...p })),
+      breezeBlueDefaultBaseUrl: BREEZEBLUE_DEFAULT_BASE_URL,
+    };
   }
 
   function chime(kind) {
@@ -455,7 +615,13 @@ export function createNotifyService({
       tts: {
         engine: settings.tts.engine,
         localAvailable: local.available(),
+        edgeAvailable: edge.available(),
+        breezeBlueConfigured: Boolean(settings.tts.breezeblue && settings.tts.breezeblue.voiceId),
+        breezeBlueHasKey: ki.breezeBlueHasKey,
+        breezeBlueKeySource: ki.breezeBlueKeySource,
         apiConfigured: Boolean(settings.tts.api.baseUrl),
+        apiProvider: settings.tts.api.provider || 'openai',
+        apiFormat: settings.tts.api.format || 'wav',
         hasKey: ki.hasKey,
         keySource: ki.keySource,
         keyBackend,

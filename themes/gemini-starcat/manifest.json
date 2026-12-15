@@ -1,0 +1,97 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "gemini-starcat",
+  "codeNum": "11",
+  "name": "Gemini 星语猫娘 · Starcat",
+  "shortLabel": "星语猫娘",
+  "subtitle": "深午夜蓝星穹 · 异色瞳星辉金×蔷薇粉 · 极光镭射双细线",
+  "description": "旗舰联动主题：深午夜蓝基底融合淡紫蓝至柔粉星云渐变，搭配异色瞳双核强调（星辉琥珀金 × 蔷薇星粉）、双细线折射框与极光镭射扫光。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "gemini_starcat",
+    "starcat"
+  ],
+  "tags": [
+    "dark",
+    "flagship",
+    "double-rim",
+    "aurora",
+    "starcat"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#060918",
+      "canvas": "#060918",
+      "card": "#0B1024",
+      "elevated": "#131B3A",
+      "input": "#080D20",
+      "code": "#070B1C",
+      "glass": "rgba(11, 16, 36, 0.72)",
+      "glassStrong": "rgba(15, 22, 48, 0.88)"
+    },
+    "text": {
+      "primary": "#F3F5FF",
+      "secondary": "#B8C3E6",
+      "muted": "#8795C2",
+      "code": "#E6ECFF"
+    },
+    "accent": {
+      "primary": "#F6C86E",
+      "secondary": "#F59AC2",
+      "highlight": "#C7A6FF",
+      "warm": "#F6C86E",
+      "gradient": "linear-gradient(135deg, #9BB6FF 0%, #C7A6FF 52%, #F5A9CB 100%)",
+      "glow": "rgba(199, 166, 255, 0.44)"
+    },
+    "semantic": {
+      "ok": "#5CE6C8",
+      "warn": "#F6C86E",
+      "err": "#FF8AA8",
+      "info": "#9BB6FF"
+    },
+    "border": {
+      "subtle": "rgba(155, 182, 255, 0.16)",
+      "default": "#2A345C",
+      "glow": "rgba(245, 154, 194, 0.52)",
+      "specular": "#F6ECFF"
+    },
+    "decor": {
+      "seal": "#F59AC2",
+      "bookmarkPrimary": "#F6C86E",
+      "bookmarkSecondary": "#F59AC2",
+      "doubleRim": "rgba(199, 166, 255, 0.52)",
+      "auroraSweep": "linear-gradient(115deg, rgba(155, 182, 255, 0.24) 0%, rgba(199, 166, 255, 0.30) 48%, rgba(245, 169, 203, 0.26) 100%)"
+    }
+  },
+  "surface": {
+    "style": "double-rim",
+    "radiusPx": 16,
+    "glassBlurPx": 20,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 3,
+    "noiseAmount": 0.03,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-nebula-ink.jpg",
+    "opacity": 0.44,
+    "scrim": "linear-gradient(180deg, rgba(6, 9, 24, 0.42), rgba(6, 9, 24, 0.66) 45%, rgba(6, 9, 24, 0.88))",
+    "ambient": "radial-gradient(circle at 18% 18%, rgba(155, 182, 255, 0.18), transparent 46%), radial-gradient(circle at 52% 28%, rgba(199, 166, 255, 0.16), transparent 50%), radial-gradient(circle at 82% 76%, rgba(245, 169, 203, 0.16), transparent 50%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": true
+  },
+  "companion": {
+    "avatarId": "gemini-starcat",
+    "stageMode": "live2d"
+  },
+  "preview": null
+}

@@ -19,6 +19,8 @@ import { runPowerShell, parseEnvelope } from './powershell.mjs';
 
 export const TTS_KEY_PROVIDER = 'notify-tts';
 export const TTS_KEY_ENV = 'AGENT_SOUL_TTS_KEY';
+export const BREEZEBLUE_KEY_PROVIDER = 'notify-tts-breezeblue';
+export const BREEZEBLUE_KEY_ENV = 'AGENT_SOUL_BREEZEBLUE_KEY';
 const ENTROPY_PREFIX = 'AgentSoul/SecretStore/v1/';
 
 // ★ 固定脚本：密钥、文件路径都从 stdin 的 JSON 里来。
@@ -91,6 +93,7 @@ function runSecretStoreExe(exe, argv, stdinText, timeoutMs = 15000) {
 export function createKeyStore({
   root,
   provider = TTS_KEY_PROVIDER,
+  envVar = TTS_KEY_ENV,
   env = process.env,
   platform = process.platform,
   exePath,
@@ -102,7 +105,7 @@ export function createKeyStore({
   let memo = null;   // { value }：解开过一次就记在内存里（只在内存）
 
   const envValue = () => {
-    const v = env && env[TTS_KEY_ENV];
+    const v = env && envVar && env[envVar];
     return typeof v === 'string' && v.trim() ? v.trim() : '';
   };
   const exeOk = () => { try { return Boolean(exe) && fs.statSync(exe).isFile(); } catch { return false; } };
@@ -122,7 +125,7 @@ export function createKeyStore({
     const r = await runPs({
       script: DPAPI_SCRIPT,
       stdin: JSON.stringify({ op, file, entropy: ENTROPY_PREFIX + provider, ...extra }),
-      timeoutMs: 20000,
+      timeoutMs: 35000,
     });
     return parseEnvelope(r);
   }
@@ -139,7 +142,7 @@ export function createKeyStore({
       memo = { value: String(r.out || '').replace(/\r?\n$/, '') };
       return memo.value;
     }
-    if (platform !== 'win32') throw new Error('这台机器没有 DPAPI，解不开已保存的密钥（可改用环境变量 ' + TTS_KEY_ENV + '）');
+    if (platform !== 'win32') throw new Error('这台机器没有 DPAPI，解不开已保存的密钥（可改用环境变量 ' + envVar + '）');
     const env2 = await viaPs('get');
     if (!env2.ok) throw new Error('读不出语音接口密钥（DPAPI）：' + env2.error);
     memo = { value: env2.data.toString('utf8') };
@@ -156,7 +159,7 @@ export function createKeyStore({
       const r = await viaPs('set', { secret: v });
       if (!r.ok) throw new Error('密钥没存进去（DPAPI）：' + r.error);
     } else {
-      throw new Error('这台机器没有 DPAPI，不能加密保存密钥（不会退回明文）；可以改用环境变量 ' + TTS_KEY_ENV);
+      throw new Error('这台机器没有 DPAPI，不能加密保存密钥（不会退回明文）；可以改用环境变量 ' + envVar);
     }
     memo = { value: v };
   }

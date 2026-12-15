@@ -240,7 +240,7 @@ test('1. Antigravity 真实投递 + 找不到会话 ID 时在指定工作区自�
     });
     mesh.setSessionRouter(router);
 
-    // 1a. 指定健康会话 ID → 直投成功，不自愈
+    // 1a. 指定健康会话 ID → UpdateConversation 仅改 annotations 不支持 prompt，直接走 CreateConversation 承接投递
     const rDirect = await router.deliverToHostSession({
       host: 'antigravity',
       workspace: '/workspaces/agy-comm',
@@ -251,9 +251,11 @@ test('1. Antigravity 真实投递 + 找不到会话 ID 时在指定工作区自�
     });
     assert.equal(rDirect.ok, true);
     assert.equal(rDirect.delivered, true);
-    assert.equal(rDirect.healed, false);
-    assert.equal(rDirect.resolvedSessionId, 'conv-alive-01');
-    assert.equal(conversations.get('conv-alive-01').messages.length, 1);
+    assert.equal(rDirect.healed, true);
+    assert.equal(rDirect.resolvedSessionId, 'conv-healed-1');
+    assert.equal(apiLog.some((x) => x.method === 'UpdateConversation'), false);
+    assert.ok(conversations.has('conv-healed-1'));
+    assert.match(conversations.get('conv-healed-1').messages[0][0].text, /请核对 v16 路由联调清单/);
 
     // 1b. 指定不存在的会话 ID → 404 → 自动在指定工作区 / projectId 调 CreateConversation 自愈拉起新会话！
     const rHealed = await router.deliverToHostSession({
@@ -270,25 +272,25 @@ test('1. Antigravity 真实投递 + 找不到会话 ID 时在指定工作区自�
     assert.equal(rHealed.healed, true);
     assert.equal(rHealed.healAction, 'created-in-workspace');
     assert.equal(rHealed.originalSessionId, 'conv-missing-404');
-    assert.equal(rHealed.resolvedSessionId, 'conv-healed-1');
+    assert.equal(rHealed.resolvedSessionId, 'conv-healed-2');
     assert.equal(rHealed.projectId, 'proj-alpha');
     assert.equal(rHealed.workspace, '/workspaces/agy-comm');
-    assert.ok(conversations.has('conv-healed-1'));
-    assert.match(conversations.get('conv-healed-1').messages[0][0].text, /conv-missing-404/);
-    assert.match(conversations.get('conv-healed-1').messages[0][0].text, /发布检查/);
+    assert.ok(conversations.has('conv-healed-2'));
+    assert.match(conversations.get('conv-healed-2').messages[0][0].text, /conv-missing-404/);
+    assert.match(conversations.get('conv-healed-2').messages[0][0].text, /发布检查/);
 
-    // 1c. 路由映射已自动刷新 → 下次发往同一工作区不传 sessionId 时直接复用健康会话 conv-healed-1（不再重建！）
+    // 1c. 路由映射已自动刷新 → 下次发往同一工作区不传 sessionId 时自动定位上次健康会话 conv-healed-2 并经 CreateConversation 投递
     const rReuse = await router.deliverToHostSession({
       host: 'antigravity',
       workspace: '/workspaces/agy-comm',
-      message: '第二条跟进消息，应复用已自愈的健康会话。',
+      message: '第二条跟进消息，应沿用已刷新的路由上下文。',
       from: 'dsh',
     });
     assert.equal(rReuse.ok, true);
     assert.equal(rReuse.delivered, true);
-    assert.equal(rReuse.healed, false);
-    assert.equal(rReuse.resolvedSessionId, 'conv-healed-1');
-    assert.equal(conversations.get('conv-healed-1').messages.length, 2);
+    assert.equal(rReuse.originalSessionId, 'conv-healed-2');
+    assert.equal(rReuse.resolvedSessionId, 'conv-healed-3');
+    assert.equal(apiLog.some((x) => x.method === 'UpdateConversation'), false);
 
     // 1d. LS 尚未就绪（无 lsAddress/csrfToken）→ 诚实回传 stage='ls_unavailable'，绝不伪造成功
     const noLsRes = await deliverAgySession(

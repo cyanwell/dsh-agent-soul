@@ -19,9 +19,7 @@
 //        · 包尾不再并进任何一条历史 user，也不再拼进 system —— 只在请求最后出现一次，下一次重新生成。
 
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { FRAME, ATTACHMENT_ID_RE, sanitizeAttachmentRef } from '../session/frame.mjs';
+import { FRAME } from '../session/frame.mjs';
 import { estimateTokens, frameTokens } from './context-budget.mjs';
 import { buildRuntimeTail, normalizeTailSections } from './runtime-tail.mjs';
 import {
@@ -40,6 +38,12 @@ import {
   CHECKPOINT_TIMELINE_FORMAT,
 } from './checkpoint-timeline.mjs';
 import { syncSessionThreadsSync, saveThreadSidecar } from './session-threads.mjs';
+import {
+  DEFAULT_STEP_MASK_CONFIG,
+  mapCurrentTurnToolWaves,
+  tryStepMaskToolResult,
+} from '../memory/huanqi/step-masker.mjs';
+import { computeWorkingSetBreakdown } from '../memory/huanqi/working-set.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -66,6 +70,9 @@ export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
   compactWatermarkRatio: 0.72,
   maxTokens: 40000,
   minHistoryTurns: 1,
+  stepMaskEnabled: DEFAULT_STEP_MASK_CONFIG.enabled,
+  stepMaskKeepSteps: DEFAULT_STEP_MASK_CONFIG.keepRecentSteps,
+  stepMaskMinChars: DEFAULT_STEP_MASK_CONFIG.minMaskChars,
 });
 
 const INJECT_NOISE_RE = /^(?:Current runtime context|Current DeepSeek Harness|Image-gen workbench canvas|【此刻】|【本轮背景素材】|=====|>\s*⛬)/i;
@@ -281,8 +288,35 @@ export function projectTurnFoldFrames(frames, opts = {}) {
   let savedChars = 0;
   let activeLifecycleLocks = 0;
   let supersededCount = 0;
+  let stepMaskedCount = 0;
+  let stepMaskedSavedChars = 0;
+  const stepMaskedItems = [];
   const foldedPtrs = [];
   const activeLockKeysSeen = new Set();
+
+  // ★ 换气 v3.0 Stage 1：Cache-Aware 步级无损观察遮蔽
+  // 仅当当前回合累计工具观察字符数超过 pressureChars（默认 96KB ≈ 43K tokens）压力线时，才对超过最近 3 步的旧只读大观察
+  // 启用步级无损指针遮蔽；低水位下严格保持 100% 逐字节 append-only，保护 95%-99% Prompt Prefix KV Cache 零击穿。
+  const { waveByIdx: currentTurnWaves } = mapCurrentTurnToolWaves(list, currentTurnId);
+  const stepMaskCfg = {
+    enabled: opts.stepMaskEnabled !== false,
+    keepRecentSteps: opts.stepMaskKeepSteps ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskKeepSteps,
+    minMaskChars: opts.stepMaskMinChars ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskMinChars,
+    pressureChars: opts.stepMaskPressureChars ?? DEFAULT_STEP_MASK_CONFIG.pressureChars,
+  };
+  let currentTurnToolChars = 0;
+  if (stepMaskCfg.enabled && currentTurnWaves.size > 0) {
+    for (const waveIdx of currentTurnWaves.keys()) {
+      const wf = list[waveIdx];
+      if (!wf) continue;
+      const memRaw = getActiveRawOutput && wf.callId ? getActiveRawOutput(wf.callId) : null;
+      const rawText = memRaw !== null && memRaw !== undefined
+        ? String(memRaw)
+        : (typeof wf.inlineContent === 'string' ? wf.inlineContent : String(wf.content ?? wf.pointerText ?? ''));
+      currentTurnToolChars += rawText.length;
+    }
+  }
+  const stepMaskPressureActive = stepMaskCfg.enabled && currentTurnToolChars >= Math.max(0, Number(stepMaskCfg.pressureChars) || 0);
 
   const out = list.map((f, idx) => {
     if (!f) return f;
@@ -338,12 +372,57 @@ export function projectTurnFoldFrames(frames, opts = {}) {
 
     if (f.type !== FRAME.TOOL_RESULT) return f;
 
-    // 1. 当前回合（除显式 immediate 外）：展开完整原文（超 32KB 做确定性封顶）
+    // 1. 当前回合（除显式 immediate 外）：
+    //    - 最近 stepMaskKeepSteps 步（默认 3 步）及报错/写操作/活跃锁：保留完整原文（超 32KB 做确定性封顶）；
+    //    - 超过 3 步的旧只读大观察：触发换气 v3.0 Stage 1 步级无损指针遮蔽（零 LLM 成本、不破前缀纪元、随时可按门牌回页）
     if (isCurrentTurn && f.foldPolicy !== 'immediate') {
       const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
       const rawText = memRaw !== null && memRaw !== undefined
         ? String(memRaw)
         : (typeof f.inlineContent === 'string' ? f.inlineContent : String(f.content ?? f.pointerText ?? ''));
+
+      const waveInfo = currentTurnWaves.get(idx);
+      if (waveInfo && stepMaskPressureActive) {
+        const pairedArgs = (f.callId && callArgsByCallId.get(f.callId)) || {};
+        const maskRes = tryStepMaskToolResult({
+          frame: f,
+          rawText,
+          wavesFromLatest: waveInfo.wavesFromLatest,
+          sessionId,
+          pairedArgs,
+          isFailed: isToolFrameFailed(f),
+          isLifecycleActive: lcActive,
+          config: stepMaskCfg,
+        });
+        if (maskRes.masked) {
+          foldedCount += 1;
+          stepMaskedCount += 1;
+          savedChars += maskRes.savedChars;
+          stepMaskedSavedChars += maskRes.savedChars;
+          if (maskRes.ptr) foldedPtrs.push(maskRes.ptr);
+          stepMaskedItems.push({
+            callId: f.callId || null,
+            seq: f.seq ?? null,
+            toolName: f.name || 'tool',
+            ptr: maskRes.ptr,
+            origChars: maskRes.origChars,
+            foldedChars: maskRes.foldedChars,
+            savedTokens: maskRes.savedTokens,
+            wavesFromLatest: maskRes.wavesFromLatest,
+            summary: maskRes.summary,
+          });
+          return {
+            ...f,
+            content: maskRes.pointerText,
+            __projectedContent: maskRes.pointerText,
+            __folded: true,
+            __stepMasked: true,
+            __origChars: maskRes.origChars,
+            __ptr: maskRes.ptr,
+          };
+        }
+      }
+
       if (rawText.length > maxChars) {
         const r = capGiantToolResultFrame({ ...f, content: rawText }, opts);
         if (r.capped) {
@@ -498,6 +577,10 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     foldedPtrs,
     activeLifecycleLocks,
     supersededCount,
+    stepMaskedCount,
+    stepMaskedSavedChars,
+    stepMaskedSavedTokens: Math.ceil(stepMaskedSavedChars / 2.2),
+    stepMaskedItems,
   };
 }
 
@@ -836,56 +919,10 @@ const DIALOG_FRAME_TYPES = new Set([
   SUMMARY_FRAME_TYPE,
 ]);
 
-export const DELEGATED_TASK_CLOSED_EVENT = 'delegated_task_closed';
-export const COMPANION_BUS_NOTE_EVENT = 'companion_bus_note';
-export const DEFAULT_MAX_ACTIVE_IMAGES = 4;
-export const MAX_PROJECTED_BUS_NOTES_PER_USER = 4;
-export const MAX_BUS_NOTE_CHARS = 120;
-
-function isProjectedClosedEvent(frame) {
-  return Boolean(
-    frame
-    && frame.type === FRAME.EVENT
-    && frame.eventType === DELEGATED_TASK_CLOSED_EVENT
-    && frame.projectedIntoNextUser === true
-    && typeof frame.projectedNote === 'string'
-    && frame.projectedNote.trim().length > 0
-  );
-}
-
-function isProjectedBusNoteEvent(frame) {
-  return Boolean(
-    frame
-    && frame.type === FRAME.EVENT
-    && frame.eventType === COMPANION_BUS_NOTE_EVENT
-    && frame.projectedIntoNextUser === true
-    && typeof frame.projectedNote === 'string'
-    && frame.projectedNote.trim().length > 0
-  );
-}
-
-function clipBusProjectedNote(raw) {
-  const s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
-  if (!s) return '';
-  if (s.length <= MAX_BUS_NOTE_CHARS) return s;
-  return s.slice(0, MAX_BUS_NOTE_CHARS - 1) + '…';
-}
-
-function isDialogEligibleFrame(frame) {
-  return Boolean(
-    frame && (
-      DIALOG_FRAME_TYPES.has(frame.type)
-      || isProjectedClosedEvent(frame)
-      || isProjectedBusNoteEvent(frame)
-    )
-  );
-}
-
 /**
  * 选出从最近检查点 summary 帧开始的活跃窗口帧。
  * - 支持 append-only 检查点格式（带有 coveredToSeq：把检查点放在首部，后接 seq > coveredToSeq 的全部热尾与后续新帧）；
  * - 兼容内联老式 summary 帧（无 coveredToSeq：从该 summary 帧位置往后全部保留）。
- * - 显式放行 `FRAME.EVENT(eventType='delegated_task_closed'|'companion_bus_note', projectedIntoNextUser=true)`，遵守 `seq > coveredToSeq` 且绝不触发 summary 截断。
  * - 保证返回窗口不以孤立的 TOOL_RESULT 开头（防 API 400）。
  */
 export function selectActiveWindowFrames(frames) {
@@ -906,7 +943,7 @@ export function selectActiveWindowFrames(frames) {
   let skippedBeforeCheckpoint = 0;
 
   if (lastSummaryIdx < 0) {
-    selected = list.filter(isDialogEligibleFrame);
+    selected = list.filter((f) => DIALOG_FRAME_TYPES.has(f.type));
   } else {
     checkpoint = list[lastSummaryIdx];
     const coveredToSeq = Number(checkpoint.coveredToSeq);
@@ -919,10 +956,10 @@ export function selectActiveWindowFrames(frames) {
           continue;
         }
         if (Number.isFinite(Number(f.seq)) && Number(f.seq) <= coveredToSeq) {
-          if (isDialogEligibleFrame(f)) skippedBeforeCheckpoint += 1;
+          if (DIALOG_FRAME_TYPES.has(f.type)) skippedBeforeCheckpoint += 1;
           continue;
         }
-        if (isDialogEligibleFrame(f)) after.push(f);
+        if (DIALOG_FRAME_TYPES.has(f.type)) after.push(f);
       }
       // 剔除开头可能残留的孤立 TOOL_RESULT（无对应前置 TOOL_CALL）
       while (after.length && after[0].type === FRAME.TOOL_RESULT) {
@@ -930,8 +967,8 @@ export function selectActiveWindowFrames(frames) {
       }
       selected = [checkpoint, ...after];
     } else {
-      skippedBeforeCheckpoint = list.slice(0, lastSummaryIdx).filter(isDialogEligibleFrame).length;
-      const after = list.slice(lastSummaryIdx + 1).filter(isDialogEligibleFrame);
+      skippedBeforeCheckpoint = list.slice(0, lastSummaryIdx).filter((f) => DIALOG_FRAME_TYPES.has(f.type)).length;
+      const after = list.slice(lastSummaryIdx + 1).filter((f) => DIALOG_FRAME_TYPES.has(f.type));
       while (after.length && after[0].type === FRAME.TOOL_RESULT) {
         after.shift();
       }
@@ -1109,6 +1146,9 @@ function findSafeCutIndex(activeFrames, targetCut, minTail) {
  * @param {boolean} [opts.force=false]
  * @param {boolean} [opts.dryRun=false]
  */
+export const DEFAULT_MIN_COMPACT_TOKENS = 2000;
+export const DEFAULT_MIN_SAVED_TOKENS = 1000;
+
 function planNativeCompaction({
   store,
   sessionId,
@@ -1118,6 +1158,9 @@ function planNativeCompaction({
   maxFrames = 400,
   force = false,
   dryRun = false,
+  budgetTokens = undefined,
+  minCompactTokens = undefined,
+  minSavedTokens = undefined,
 } = {}) {
   const sid = String(sessionId || '').trim();
   if (!store || !sid) {
@@ -1187,6 +1230,37 @@ function planNativeCompaction({
 
   const toCompact = active.slice(0, cut);
   const tailKept = active.slice(cut);
+  const toCompactTokens = toCompact.reduce((acc, f) => acc + frameTokens(f), 0);
+  const normReason = String(reason || 'manual');
+  const autoGuard = !force && !dryRun && normReason === 'watermark';
+  const bTok = Number(budgetTokens);
+  const hasTinyBudget = Number.isFinite(bTok) && bTok > 0 && bTok < 16000;
+  const defaultMinCompact = hasTinyBudget ? Math.min(DEFAULT_MIN_COMPACT_TOKENS, Math.floor(bTok * 0.30)) : DEFAULT_MIN_COMPACT_TOKENS;
+  const defaultMinSaved = hasTinyBudget ? Math.min(DEFAULT_MIN_SAVED_TOKENS, Math.floor(bTok * 0.15)) : DEFAULT_MIN_SAVED_TOKENS;
+  const effMinCompactTokens = Number.isFinite(Number(minCompactTokens))
+    ? Math.max(0, Math.floor(Number(minCompactTokens)))
+    : (autoGuard ? defaultMinCompact : 0);
+  const effMinSavedTokens = Number.isFinite(Number(minSavedTokens))
+    ? Math.max(0, Math.floor(Number(minSavedTokens)))
+    : (autoGuard ? defaultMinSaved : 0);
+
+  if (!force && !dryRun && effMinCompactTokens > 0 && toCompactTokens < effMinCompactTokens) {
+    return {
+      done: true,
+      result: {
+        ok: true,
+        compacted: false,
+        dryRun: false,
+        sessionId: sid,
+        reason: normReason,
+        skippedReason: 'low-savings',
+        activeFrames: totalActive,
+        keepTailFrames: keepTail,
+        toCompactTokens,
+        savedTokens: 0,
+      },
+    };
+  }
 
   const firstFrame = toCompact[0];
   const lastFrame = toCompact[toCompact.length - 1];
@@ -1207,13 +1281,16 @@ function planNativeCompaction({
     active,
     toCompact,
     tailKept,
+    toCompactTokens,
     coveredFromSeq,
     coveredToSeq,
     tailStartSeq,
     beforeTokens: active.reduce((acc, f) => acc + frameTokens(f), 0),
     tailTokens: tailKept.reduce((acc, f) => acc + frameTokens(f), 0),
-    reason: String(reason || 'manual'),
+    reason: normReason,
+    force: Boolean(force),
     dryRun: Boolean(dryRun),
+    minSavedTokens: effMinSavedTokens,
   };
 }
 
@@ -1256,6 +1333,24 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       telemetry,
       preview: summaryText.slice(0, 1600),
       fullText: summaryText,
+    };
+  }
+
+  if (!plan.dryRun && !plan.force && Number(plan.minSavedTokens) > 0 && savedTokens < Number(plan.minSavedTokens)) {
+    return {
+      ok: true,
+      compacted: false,
+      dryRun: false,
+      sessionId: plan.sid,
+      reason: plan.reason,
+      skippedReason: 'low-savings',
+      format: CHECKPOINT_TIMELINE_FORMAT,
+      beforeTokens: plan.beforeTokens,
+      afterTokens,
+      savedTokens,
+      toCompactTokens: plan.toCompactTokens,
+      ptr,
+      telemetry,
     };
   }
 
@@ -1336,9 +1431,12 @@ export function compactNativeSession({
   maxFrames = 400,
   force = false,
   dryRun = false,
+  budgetTokens = undefined,
+  minCompactTokens = undefined,
+  minSavedTokens = undefined,
   checkpointOpts = {},
 } = {}) {
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun });
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
   if (plan.done) return plan.result;
 
   const now = new Date();
@@ -1382,12 +1480,15 @@ export async function compactNativeSessionAsync({
   maxFrames = 400,
   force = false,
   dryRun = false,
+  budgetTokens = undefined,
+  minCompactTokens = undefined,
+  minSavedTokens = undefined,
   llm = null,
   cachedMessages = null,
   callOpts = {},
   checkpointOpts = {},
 } = {}) {
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun });
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
   if (plan.done) return plan.result;
 
   const now = new Date();
@@ -1497,128 +1598,16 @@ function prependToLastOrPushUser(msgs, text) {
   pushMergedUserMessage(msgs, txt);
 }
 
-function normalizeHydratedImageResult(resolved, fallbackMime) {
-  const defaultMime = String(fallbackMime || 'image/png').trim() || 'image/png';
-  if (!resolved) return { ok: false, reason: 'missing_or_expired' };
-  if (Buffer.isBuffer(resolved) || resolved instanceof Uint8Array) {
-    const buf = Buffer.isBuffer(resolved) ? resolved : Buffer.from(resolved);
-    if (!buf.length) return { ok: false, reason: 'empty_blob' };
-    return {
-      ok: true,
-      block: { type: 'image_url', image_url: { url: `data:${defaultMime};base64,${buf.toString('base64')}` } },
-    };
-  }
-  if (typeof resolved === 'string') {
-    const s = resolved.trim();
-    if (!s) return { ok: false, reason: 'empty_blob' };
-    const url = /^data:[^;]+;base64,.+/i.test(s) ? s : `data:${defaultMime};base64,${s}`;
-    return { ok: true, block: { type: 'image_url', image_url: { url } } };
-  }
-  if (typeof resolved !== 'object') return { ok: false, reason: 'invalid_resolver_result' };
-  if (resolved.ok === false) {
-    return { ok: false, reason: String(resolved.reason || 'missing_or_expired') };
-  }
-  if (resolved.type === 'image_url') {
-    const url = typeof resolved.image_url === 'string'
-      ? resolved.image_url.trim()
-      : (resolved.image_url && typeof resolved.image_url.url === 'string' ? resolved.image_url.url.trim() : '');
-    if (url) return { ok: true, block: { type: 'image_url', image_url: { url } } };
-    return { ok: false, reason: 'invalid_image_url' };
-  }
-  const directUrl = typeof resolved.dataUrl === 'string'
-    ? resolved.dataUrl.trim()
-    : (typeof resolved.url === 'string' ? resolved.url.trim() : '');
-  if (directUrl) {
-    return { ok: true, block: { type: 'image_url', image_url: { url: directUrl } } };
-  }
-  const mime = String(resolved.mime || resolved.mediaType || resolved.mimeType || defaultMime).trim() || defaultMime;
-  if (Buffer.isBuffer(resolved.buffer) || resolved.buffer instanceof Uint8Array) {
-    const buf = Buffer.isBuffer(resolved.buffer) ? resolved.buffer : Buffer.from(resolved.buffer);
-    if (!buf.length) return { ok: false, reason: 'empty_blob' };
-    return {
-      ok: true,
-      block: { type: 'image_url', image_url: { url: `data:${mime};base64,${buf.toString('base64')}` } },
-    };
-  }
-  const b64 = typeof resolved.dataBase64 === 'string'
-    ? resolved.dataBase64.trim()
-    : (typeof resolved.base64 === 'string'
-      ? resolved.base64.trim()
-      : (typeof resolved.data === 'string' ? resolved.data.trim() : ''));
-  if (b64) {
-    return {
-      ok: true,
-      block: { type: 'image_url', image_url: { url: `data:${mime};base64,${b64}` } },
-    };
-  }
-  return { ok: false, reason: String(resolved.reason || 'missing_or_expired') };
-}
-
-function resolveImageAttachmentBlock(ref, frame, { attachmentResolver, attachmentsDir }) {
-  if (!ref || !ATTACHMENT_ID_RE.test(ref.id)) {
-    return { ok: false, reason: 'invalid_ref' };
-  }
-  if (typeof attachmentResolver === 'function') {
-    try {
-      const resolved = attachmentResolver(ref, frame);
-      return normalizeHydratedImageResult(resolved, ref.mime);
-    } catch {
-      return { ok: false, reason: 'resolver_error' };
-    }
-  }
-  const dirStr = typeof attachmentsDir === 'string' ? attachmentsDir.trim() : '';
-  if (dirStr) {
-    const binPath = path.join(dirStr, `${ref.id}.bin`);
-    try {
-      const buf = fs.readFileSync(binPath);
-      if (!buf.length) return { ok: false, reason: 'empty_blob' };
-      return {
-        ok: true,
-        block: {
-          type: 'image_url',
-          image_url: { url: `data:${ref.mime};base64,${buf.toString('base64')}` },
-        },
-      };
-    } catch (err) {
-      const code = err && err.code;
-      return { ok: false, reason: code === 'ENOENT' ? 'blob_missing_on_disk' : 'blob_unreadable' };
-    }
-  }
-  return { ok: false, reason: 'no_resolver_or_dir' };
-}
-
-function formatImageDegradedPlaceholder(ref) {
-  return `[图片附件未水合/已过期: ${ref.id} (${ref.mime}, ${ref.bytes}B)]`;
-}
-
-/**
- * 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user）：
- * - 检查点单调图像水合：按活跃窗口内时间顺序最多水合 `maxActiveImages`（默认 4）张 `kind==='image'` 附件，
- *   绝不回溯删除或改写前序轮次已水合的图片（保第 2..N 轮 `prefixStable === true`）；
- *   超限或磁盘文件已清理/不可读时仅在本条 USER 文本尾追加确定性占位提示，绝不抛错。
- * - 0-LLM 关窗/总线事件投影：`FRAME.EVENT(delegated_task_closed|companion_bus_note, projectedIntoNextUser=true)`
- *   暂存 `projectedNote`，仅在遇到下一条真实 `FRAME.USER` 时前置并入；尚无后续 `FRAME.USER` 时绝不产生悬尾 user 消息。
- * - 同时保留 v2.1.0 PR #45 的内联 `f.images` 最新图恢复与 `dejavu-continuity` 初始化帧投影。
- */
-export function framesToDialogWithMeta(frames, {
-  latestImages = null,
-  anchorUserSeq = null,
-  attachmentResolver = null,
-  attachmentsDir = null,
-  maxActiveImages = DEFAULT_MAX_ACTIVE_IMAGES,
-  turnThinkingMap = null,
-} = {}) {
+/** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
+export function framesToDialogWithMeta(frames, { latestImages = null, anchorUserSeq = null, turnThinkingMap = null } = {}) {
   const list = Array.isArray(frames) ? frames : [];
   const msgs = [];
   let anchorUserIndex = -1;
   const targetSeq = Number.isFinite(Number(anchorUserSeq)) ? Number(anchorUserSeq) : null;
   const hasLatestImages = Array.isArray(latestImages) && latestImages.length > 0;
-  const imageLimit = (maxActiveImages !== null && maxActiveImages !== undefined && Number.isFinite(Number(maxActiveImages)))
-    ? Math.max(0, Math.floor(Number(maxActiveImages)))
-    : DEFAULT_MAX_ACTIVE_IMAGES;
 
-  // 仅保留最新一条带内联图 user 帧的全部图片（按数组下标定位，避免 seq 缺失时误判）；
-  // 当本轮显式传入 latestImages 时，丢弃历史帧里残留的旧内联图，只让本轮最新图片进入上下文。
+  // 仅保留最新一条带图 user 帧的全部图片（按数组下标定位，避免 seq 缺失时误判）；
+  // 当本轮显式传入 latestImages 时，丢弃历史帧里残留的旧图，只让本轮最新图片进入上下文。
   let lastImgIndex = -1;
   if (!hasLatestImages) {
     for (let i = list.length - 1; i >= 0; i--) {
@@ -1635,99 +1624,31 @@ export function framesToDialogWithMeta(frames, {
     }
   }
 
-  let pendingClosureNotes = [];
-  let pendingBusNotes = [];
-  let hydratedImageCount = 0;
-  const degradedAttachments = [];
-
   for (let idx = 0; idx < list.length; idx++) {
     const f = list[idx];
     if (!f) continue;
-
-    if (isProjectedClosedEvent(f)) {
-      pendingClosureNotes.push(f.projectedNote.trim());
-      continue;
-    }
-
-    if (isProjectedBusNoteEvent(f)) {
-      const clipped = clipBusProjectedNote(f.projectedNote);
-      if (clipped) pendingBusNotes.push(clipped);
-      continue;
-    }
-
     switch (f.type) {
       case FRAME.USER: {
-        const userText = String(f.text || '');
-        const closurePrefix = pendingClosureNotes.length
-          ? `[后台委派任务结案摘要]\n${pendingClosureNotes.join('\n')}`
-          : '';
-        pendingClosureNotes = [];
-
-        let busNotesPrefix = '';
-        if (pendingBusNotes.length) {
-          const totalBus = pendingBusNotes.length;
-          const keptBus = pendingBusNotes.slice(-MAX_PROJECTED_BUS_NOTES_PER_USER);
-          const foldedBusCount = totalBus - keptBus.length;
-          const lines = keptBus.map((n) => `- ${n}`);
-          if (foldedBusCount > 0) {
-            lines.unshift(`- （另有 ${foldedBusCount} 条较早的外部推送简记已自动折叠）`);
-          }
-          busNotesPrefix = `[桌宠近期外部推送记录]\n${lines.join('\n')}`;
-        }
-        pendingBusNotes = [];
-
-        const rawAtts = Array.isArray(f.attachments) ? f.attachments : [];
-        const imgsForFrame = [];
-        const fallbackNotes = [];
-
-        for (const rawAtt of rawAtts) {
-          const ref = sanitizeAttachmentRef(rawAtt);
-          if (!ref) {
-            if (rawAtt && typeof rawAtt === 'object' && String(rawAtt.kind || '').trim().toLowerCase() === 'image') {
-              fallbackNotes.push('[图片附件未水合/已过期: invalid]');
-              degradedAttachments.push({ id: null, reason: 'invalid_ref' });
-            }
-            continue;
-          }
-          if (ref.kind !== 'image') {
-            const label = ref.filename ? `${ref.filename} · ${ref.id}` : ref.id;
-            fallbackNotes.push(`[文件附件引用: ${label} (${ref.mime}, ${ref.bytes}B)]`);
-            continue;
-          }
-          if (hydratedImageCount >= imageLimit) {
-            fallbackNotes.push(formatImageDegradedPlaceholder(ref));
-            degradedAttachments.push({ id: ref.id, reason: 'active_cap_reached' });
-            continue;
-          }
-          const resolved = resolveImageAttachmentBlock(ref, f, { attachmentResolver, attachmentsDir });
-          if (resolved.ok && resolved.block) {
-            imgsForFrame.push(resolved.block);
-            hydratedImageCount += 1;
-          } else {
-            fallbackNotes.push(formatImageDegradedPlaceholder(ref));
-            degradedAttachments.push({ id: ref.id, reason: resolved.reason || 'missing_or_expired' });
-          }
-        }
-
+        let keepImgs = null;
         if (idx === lastImgIndex && Array.isArray(f.images) && f.images.length) {
+          const restored = [];
           for (const im of f.images) {
             if (!im || typeof im !== 'object') continue;
             if (im.type === 'image_url' && im.image_url) {
-              imgsForFrame.push({ type: 'image_url', image_url: im.image_url });
+              restored.push({ type: 'image_url', image_url: im.image_url });
             } else if (im.data) {
-              imgsForFrame.push({
+              restored.push({
                 type: 'image',
                 mediaType: String(im.mediaType || im.media_type || 'image/png'),
                 data: String(im.data),
               });
             } else if (im.url) {
-              imgsForFrame.push({ type: 'image_url', image_url: { url: String(im.url) } });
+              restored.push({ type: 'image_url', image_url: { url: String(im.url) } });
             }
           }
+          if (restored.length) keepImgs = restored;
         }
-
-        const combinedText = [closurePrefix, busNotesPrefix, userText, ...fallbackNotes].filter(Boolean).join('\n\n');
-        pushMergedUserMessage(msgs, combinedText, imgsForFrame.length ? imgsForFrame : null);
+        pushMergedUserMessage(msgs, f.text || '', keepImgs);
         if (targetSeq !== null && Number(f.seq) === targetSeq) {
           anchorUserIndex = msgs.length - 1;
         }
@@ -1794,8 +1715,6 @@ export function framesToDialogWithMeta(frames, {
     }
   }
 
-  const danglingClosureNotesCount = pendingClosureNotes.length;
-
   if (hasLatestImages && msgs.length) {
     let imgIdx = (anchorUserIndex >= 0 && msgs[anchorUserIndex] && msgs[anchorUserIndex].role === 'user')
       ? anchorUserIndex
@@ -1823,18 +1742,12 @@ export function framesToDialogWithMeta(frames, {
     if (m && Object.prototype.hasOwnProperty.call(m, '__turnId')) delete m.__turnId;
   }
 
-  return {
-    messages: msgs,
-    anchorUserIndex,
-    hydratedImageCount,
-    degradedAttachments,
-    danglingClosureNotesCount,
-  };
+  return { messages: msgs, anchorUserIndex };
 }
 
 /** 将历史帧序列转为消息数组（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
-export function framesToDialogMessages(frames, opts = {}) {
-  return framesToDialogWithMeta(frames, opts).messages;
+export function framesToDialogMessages(frames, { latestImages = null } = {}) {
+  return framesToDialogWithMeta(frames, { latestImages }).messages;
 }
 
 function attachBlocksToUserMessage(msg, matBlock, tailBlock) {
@@ -2178,9 +2091,6 @@ export function prepareHarnessContext({
   ephemeralTail = '',
   anchorUserSeq = null,
   latestImages = null,
-  attachmentResolver = null,
-  attachmentsDir = null,
-  maxActiveImages = DEFAULT_MAX_ACTIVE_IMAGES,
   ephemeralSystemAlerts = '',
   tailSections = [],
   runtimeTail = true,
@@ -2216,12 +2126,6 @@ export function prepareHarnessContext({
   const effectiveCacheMode = prefixCacheMode === 'sliding-fold'
     ? 'sliding-fold'
     : (prefixCacheMode === 'sticky-epoch' ? 'sticky-epoch' : 'turn-fold');
-  // ★ 自动推导暂存附件目录：<dataDir>/attachments（store.root 为 <dataDir>/sessions），保证 loop.mjs 零改动即可端到端水合
-  const effectiveAttachmentsDir = (typeof attachmentsDir === 'string' && attachmentsDir.trim())
-    ? attachmentsDir.trim()
-    : (store && typeof store.root === 'string' && store.root.trim()
-      ? path.join(path.dirname(store.root), 'attachments')
-      : null);
 
   const loadAndProject = () => {
     const raw = (store && typeof store.recent === 'function')
@@ -2254,9 +2158,6 @@ export function prepareHarnessContext({
     const dialogMeta = framesToDialogWithMeta(projected.frames, {
       latestImages,
       anchorUserSeq,
-      attachmentResolver,
-      attachmentsDir: effectiveAttachmentsDir,
-      maxActiveImages,
       turnThinkingMap: turnThinkingMap && turnThinkingMap.size > 0 ? turnThinkingMap : null,
     });
     const assembled = assembleSixSlotMessages({
@@ -2281,14 +2182,18 @@ export function prepareHarnessContext({
   let compacted = null;
 
   // 水位线超限自动触发整段检查点压缩（切换新 epoch，不破坏原帧，只追加 summary + event）
+  // 护栏：仅当历史帧体量足够大（>= max(4000, 15% 预算)）才触发，绝不因固定系统提示词占高比例而空压历史
   const activeCount = pass.win.frames.length;
   const tailKeep = Math.max(2, Math.floor(Number(keepTailFrames) || DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames));
+  const historyTokens = Number(pass.assembled?.slotTokens?.history || 0) + Number(pass.assembled?.slotTokens?.input || 0);
+  const minHistoryForAutoCompact = Math.min(Math.floor(budget * 0.45), Math.max(4000, Math.floor(budget * 0.15)));
   if (
     autoCompact
     && !readonly
     && store
     && sid
     && pass.assembled.watermarkRatio >= watermark
+    && historyTokens >= minHistoryForAutoCompact
     && activeCount > tailKeep
   ) {
     const cRes = compactNativeSession({
@@ -2298,6 +2203,7 @@ export function prepareHarnessContext({
       keepTailFrames: tailKeep,
       ratio: compactRatio,
       maxFrames: Math.max(fetchLimit, 400),
+      budgetTokens: budget,
       checkpointOpts,
     });
     if (cRes && cRes.ok && cRes.compacted) {
@@ -2314,6 +2220,30 @@ export function prepareHarnessContext({
     ? computePrefixFingerprint(pass.assembled.messages, tools)
     : null;
 
+  const stepMaskedObj = {
+    count: pass.folded.stepMaskedCount || 0,
+    savedChars: pass.folded.stepMaskedSavedChars || 0,
+    savedTokens: pass.folded.stepMaskedSavedTokens || 0,
+    items: Array.isArray(pass.folded.stepMaskedItems) ? pass.folded.stepMaskedItems : [],
+  };
+  const foldedToolsObj = {
+    count: pass.folded.foldedCount,
+    virtualFoldedCount: pass.folded.virtualFoldedCount || 0,
+    savedChars: pass.folded.savedChars,
+    savedTokens: pass.folded.savedTokens,
+    ptrs: pass.folded.foldedPtrs,
+    activeLifecycleLocks: pass.folded.activeLifecycleLocks || 0,
+    supersededCount: pass.folded.supersededCount || 0,
+    stepMaskedCount: stepMaskedObj.count,
+  };
+  const workingSet = computeWorkingSetBreakdown({
+    slotTokens: pass.assembled.slotTokens,
+    totalTokens: pass.assembled.totalTokens,
+    budgetTokens: budget,
+    foldedTools: foldedToolsObj,
+    stepMasked: stepMaskedObj,
+  });
+
   return {
     messages: pass.assembled.messages,
     frames: pass.folded.frames,
@@ -2322,18 +2252,9 @@ export function prepareHarnessContext({
     skippedBeforeCheckpoint: pass.win.skippedBeforeCheckpoint,
     prefixCacheMode: effectiveCacheMode,
     anchorUserIndex: pass.dialogMeta.anchorUserIndex,
-    hydratedImageCount: pass.dialogMeta.hydratedImageCount,
-    degradedAttachments: pass.dialogMeta.degradedAttachments,
-    danglingClosureNotesCount: pass.dialogMeta.danglingClosureNotesCount,
-    foldedTools: {
-      count: pass.folded.foldedCount,
-      virtualFoldedCount: pass.folded.virtualFoldedCount || 0,
-      savedChars: pass.folded.savedChars,
-      savedTokens: pass.folded.savedTokens,
-      ptrs: pass.folded.foldedPtrs,
-      activeLifecycleLocks: pass.folded.activeLifecycleLocks || 0,
-      supersededCount: pass.folded.supersededCount || 0,
-    },
+    foldedTools: foldedToolsObj,
+    stepMasked: stepMaskedObj,
+    workingSet,
     compacted,
     keptTokens: pass.assembled.slotTokens.history + pass.assembled.slotTokens.input,
     totalTokens: pass.assembled.totalTokens,

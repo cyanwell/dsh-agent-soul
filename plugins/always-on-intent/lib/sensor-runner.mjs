@@ -15,6 +15,8 @@ export function createDropInSensorRunner({
 } = {}) {
   const activeHandles = [];
   const stateDir = sensorsDir ? path.join(sensorsDir, '.state') : '';
+  // dispose 之后 reload 一律不再拉起外挂探针（插件停用后残留的路由/回调不能把轮询重新挂上）
+  let disposed = false;
 
   function stopAll() {
     while (activeHandles.length) {
@@ -61,6 +63,7 @@ export function createDropInSensorRunner({
 
   function reload(loadedModules = []) {
     stopAll();
+    if (disposed) return 0;
     for (const item of loadedModules || []) {
       const { desc, mod } = item || {};
       if (!desc || !mod || !desc.available || !desc.enabled) continue;
@@ -119,6 +122,7 @@ export function createDropInSensorRunner({
   }
 
   function dispose() {
+    disposed = true;
     stopAll();
   }
 

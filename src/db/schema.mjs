@@ -30,7 +30,8 @@ import { ftsRowFor } from './search.mjs';
 // v12（2026-11-18）：句子级窗口向量 —— 第二套向量层，与 v10 的长文本向量并存。
 // v13：ECHO word dialogue/injection/other 分类；仅新增列与回填，不改历史导入文本。
 // v14：ECHO sentence-window mutation revisions; derived-cache invalidation only.
-export const SCHEMA_VERSION = 14;
+// v15（ECHO P0）：《墨》只追加旁路双时态废止链 mo_ledger_supersede（绝不触碰 mo_ledger 及 MO_APPEND_ONLY 触发器）。
+export const SCHEMA_VERSION = 15;
 
 export const BOOTSTRAP_SQL = [
   'CREATE TABLE IF NOT EXISTS schema_migrations (',
@@ -752,6 +753,22 @@ export function echoSourceIdFor(sourcePath, sourceVersion) {
     .slice(0, 32);
 }
 
+const MIGRATION_015_SQL = [
+  '-- v15（ECHO P0）：《墨》只追加旁路双时态废止链（严守 MO_APPEND_ONLY，绝不改删 mo_ledger 行）。',
+  'CREATE TABLE IF NOT EXISTS mo_ledger_supersede (',
+  '  id INTEGER PRIMARY KEY AUTOINCREMENT,',
+  '  old_mo_id INTEGER NOT NULL,',
+  '  new_mo_id INTEGER,',
+  "  reason TEXT NOT NULL DEFAULT '',",
+  '  valid_until TEXT NOT NULL,',
+  '  created_at TEXT NOT NULL',
+  ');',
+  'CREATE INDEX IF NOT EXISTS idx_mo_supersede_old ON mo_ledger_supersede(old_mo_id);',
+  'CREATE INDEX IF NOT EXISTS idx_mo_supersede_new ON mo_ledger_supersede(new_mo_id);',
+  "CREATE TRIGGER IF NOT EXISTS mo_ledger_supersede_no_update BEFORE UPDATE ON mo_ledger_supersede BEGIN SELECT RAISE(ABORT, 'MO_SUPERSEDE_APPEND_ONLY'); END;",
+  "CREATE TRIGGER IF NOT EXISTS mo_ledger_supersede_no_delete BEFORE DELETE ON mo_ledger_supersede BEGIN SELECT RAISE(ABORT, 'MO_SUPERSEDE_APPEND_ONLY'); END;",
+].join('\n');
+
 export const MIGRATIONS = Object.freeze([
   Object.freeze({ version: 1, name: 'core-metadata', sql: MIGRATION_001_SQL }),
   Object.freeze({ version: 2, name: 'relocatable-ptr-and-db-guards', sql: MIGRATION_002_SQL }),
@@ -785,6 +802,7 @@ export const MIGRATIONS = Object.freeze([
   }),
   Object.freeze({ version: 13, name: 'echo-word-content-class', sql: MIGRATION_013_SQL, after: backfillEchoContentClass }),
   Object.freeze({ version: 14, name: 'echo-window-mutation-state', sql: MIGRATION_014_SQL }),
+  Object.freeze({ version: 15, name: 'mo-ledger-supersede-bitemporal', sql: MIGRATION_015_SQL }),
 ]);
 
 export function checksum(text) {

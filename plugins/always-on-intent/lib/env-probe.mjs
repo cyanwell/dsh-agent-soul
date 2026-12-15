@@ -189,8 +189,46 @@ function normalizeDropInDescriptor(raw, filePath, mode) {
 }
 
 /**
+ * 从启停状态里找「这个 .mjs 文件对应的已停用条目」。
+ * sensorKey 写在脚本的 meta 里，不 import 拿不到，所以停用时按文件名记一份（fileName）；
+ * 旧版状态没记文件名的，按「文件名即 sensorKey」的默认约定兜底。
+ */
+function findDisabledDropInByFile(registryState, fileName) {
+  const fileKey = path.basename(fileName, path.extname(fileName)).toLowerCase();
+  for (const [sensorKey, st] of Object.entries(registryState || {})) {
+    if (!st || st.enabled !== false) continue;
+    if (st.fileName ? st.fileName === fileName : sensorKey === fileKey) return { sensorKey, st };
+  }
+  return null;
+}
+
+/** 已停用、未加载的脚本探针占位描述（只用停用时记下的展示信息，保证面板里还能看到并重新启用） */
+function buildDisabledDropInDescriptor(sensorKey, st, filePath) {
+  const strList = (v, max) => (Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean).slice(0, max) : []);
+  return {
+    sensorKey,
+    label: String(st.label || sensorKey).trim().slice(0, 48),
+    available: false,
+    enabledByDefault: true,
+    origin: 'user_dropin',
+    mode: 'mjs',
+    fileName: path.basename(filePath),
+    filePath,
+    domain: ['task', 'life', 'mixed'].includes(st.domain) ? st.domain : 'mixed',
+    privacyNote: '已停用：脚本未加载',
+    supportedTriggerKinds: strList(st.supportedTriggerKinds, 24),
+    supportedTags: strList(st.supportedTags, 12),
+    liveSample: '已停用（脚本未加载、未执行 probe）',
+    pollIntervalMs: null,
+    enabled: false,
+    hardwareAvailable: false,
+  };
+}
+
+/**
  * Scan `<sensorsDir>` for user drop-in `*.json` manifests and `*.mjs` sensor modules.
  * Every file is strictly isolated with try/catch so one broken user script never breaks the plugin.
+ * ★ 已停用的 `*.mjs` 探针既不 import（import 即执行脚本顶层代码）也不跑 probe()。
  */
 export async function scanDropInSensors({
   sensorsDir = '',
@@ -201,14 +239,15 @@ export async function scanDropInSensors({
   const descriptors = [];
   const loadedModules = [];
   const loadErrors = [];
+  let registryChanged = false;
 
   if (!sensorsDir) {
-    return { descriptors, loadedModules, loadErrors };
+    return { descriptors, loadedModules, loadErrors, registryChanged };
   }
   try {
     fs.mkdirSync(sensorsDir, { recursive: true });
   } catch {
-    return { descriptors, loadedModules, loadErrors };
+    return { descriptors, loadedModules, loadErrors, registryChanged };
   }
 
   let files = [];
@@ -220,7 +259,7 @@ export async function scanDropInSensors({
       .sort((a, b) => a.localeCompare(b));
   } catch (e) {
     loadErrors.push({ file: sensorsDir, error: String(e?.message || e) });
-    return { descriptors, loadedModules, loadErrors };
+    return { descriptors, loadedModules, loadErrors, registryChanged };
   }
 
   const seenKeys = new Set();
@@ -242,6 +281,17 @@ export async function scanDropInSensors({
         desc.available = Boolean(desc.available && desc.enabled);
         descriptors.push(desc);
       } else if (ext === '.mjs') {
+        // ★ 先查启停状态再 import：已停用的脚本一行都不执行
+        const disabledHit = findDisabledDropInByFile(registryState, name);
+        if (disabledHit) {
+          if (seenKeys.has(disabledHit.sensorKey)) {
+            throw new Error(`sensorKey 重复：${disabledHit.sensorKey}`);
+          }
+          seenKeys.add(disabledHit.sensorKey);
+          descriptors.push(buildDisabledDropInDescriptor(disabledHit.sensorKey, disabledHit.st, fullPath));
+          continue;
+        }
+
         const st = fs.statSync(fullPath);
         const url = `${pathToFileURL(fullPath).href}?m=${Math.floor(st.mtimeMs)}`;
         const mod = await import(url);
@@ -254,6 +304,22 @@ export async function scanDropInSensors({
 
         const enabledOverride = registryState[desc.sensorKey]?.enabled;
         desc.enabled = typeof enabledOverride === 'boolean' ? enabledOverride : desc.enabledByDefault;
+
+        if (!desc.enabled) {
+          // 停用（或默认不启用）：不跑 probe()、不交给 runner。
+          // 旧版状态没记文件名、sensorKey 又和文件名不同时，这次只能先 import 才认得出来；
+          // 补记文件名，下次扫描起就不再 import。
+          const cur = registryState[desc.sensorKey];
+          if (cur && cur.enabled === false && cur.fileName !== name) {
+            Object.assign(cur, pickDropInDisplayMeta(desc));
+            registryChanged = true;
+          }
+          desc.hardwareAvailable = false;
+          desc.available = false;
+          desc.liveSample = '已停用（未执行 probe）';
+          descriptors.push(desc);
+          continue;
+        }
 
         let hwAvailable = desc.available;
         if (typeof mod.probe === 'function') {
@@ -283,7 +349,19 @@ export async function scanDropInSensors({
     }
   }
 
-  return { descriptors, loadedModules, loadErrors };
+  return { descriptors, loadedModules, loadErrors, registryChanged };
+}
+
+/** 停用时随状态一起记下的展示信息（文件名用于下次扫描免 import 认出它） */
+function pickDropInDisplayMeta(desc) {
+  if (!desc || !desc.fileName) return {};
+  return {
+    fileName: desc.fileName,
+    label: desc.label,
+    domain: desc.domain,
+    supportedTriggerKinds: Array.isArray(desc.supportedTriggerKinds) ? [...desc.supportedTriggerKinds] : [],
+    supportedTags: Array.isArray(desc.supportedTags) ? [...desc.supportedTags] : [],
+  };
 }
 
 /** Classify real detected software ecosystem + drop-in sensors into EnvironmentCatalog. */
@@ -491,6 +569,7 @@ export function createEnvProbe({ dataDir = '', pluginDataDir = '', builtinSensor
       log,
     });
     loadedModules = dropIn.loadedModules;
+    if (dropIn.registryChanged) saveRegistryState();
 
     cached = buildEnvironmentCatalogFromSnapshot({
       gpu,
@@ -524,7 +603,16 @@ export function createEnvProbe({ dataDir = '', pluginDataDir = '', builtinSensor
     if (!SENSOR_KEY_RE.test(key)) {
       throw new Error(`无效 sensorKey：${sensorKey}`);
     }
-    registryState[key] = { enabled: Boolean(enabled), updatedAt: new Date().toISOString() };
+    // 外挂脚本探针连同文件名与展示信息一起记：停用后下次扫描按文件名认出它，不再 import
+    const known = ((cached && cached.availableSensors) || []).find(
+      (s) => s && s.sensorKey === key && s.origin === 'user_dropin'
+    );
+    registryState[key] = {
+      ...(registryState[key] || {}),
+      ...pickDropInDisplayMeta(known),
+      enabled: Boolean(enabled),
+      updatedAt: new Date().toISOString(),
+    };
     saveRegistryState();
     return await probe(true);
   }

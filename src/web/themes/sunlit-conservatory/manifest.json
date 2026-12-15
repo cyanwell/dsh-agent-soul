@@ -1,0 +1,95 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "sunlit-conservatory",
+  "codeNum": "08",
+  "name": "白昼温室 · Sunlit",
+  "shortLabel": "温室",
+  "subtitle": "暖奶油活页纸 · 燕尾彩色书签 · 鼠尾草绿日光花房",
+  "description": "日光花房建筑手账皮肤：暖奶油活页纸、浓咖墨正文、深鼠尾草绿主色与赤陶橙燕尾书签。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "light",
+  "aliases": [
+    "sunlit_conservatory"
+  ],
+  "tags": [
+    "light",
+    "bookmark",
+    "journal",
+    "botanical"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#F7F3EB",
+      "canvas": "#F7F3EB",
+      "card": "#FCF9F3",
+      "elevated": "#EDE8DE",
+      "input": "#FFFDF9",
+      "code": "#ECE6DB",
+      "glass": "rgba(252, 249, 243, 0.94)",
+      "glassStrong": "rgba(254, 252, 248, 0.98)"
+    },
+    "text": {
+      "primary": "#29241E",
+      "secondary": "#4E453B",
+      "muted": "#685D51",
+      "code": "#26211B"
+    },
+    "accent": {
+      "primary": "#245F4A",
+      "secondary": "#6E4726",
+      "highlight": "#1E5C46",
+      "warm": "#854616",
+      "gradient": "linear-gradient(135deg, #245F4A 0%, #4D8B71 100%)",
+      "glow": "rgba(36, 95, 74, 0.24)"
+    },
+    "semantic": {
+      "ok": "#1F6347",
+      "warn": "#84480A",
+      "err": "#9A2D22",
+      "info": "#254F73"
+    },
+    "border": {
+      "subtle": "rgba(212, 204, 190, 0.56)",
+      "default": "#D4CCBE",
+      "glow": "rgba(62, 117, 94, 0.48)",
+      "specular": "#FFFFFF"
+    },
+    "decor": {
+      "seal": "#C46A45",
+      "bookmarkPrimary": "#C46A45",
+      "bookmarkSecondary": "#4D8B71",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "bookmark",
+    "radiusPx": 12,
+    "glassBlurPx": 6,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.034,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.22,
+    "scrim": "linear-gradient(180deg, rgba(247, 243, 235, 0.56), rgba(247, 243, 235, 0.80))",
+    "ambient": "radial-gradient(circle at 22% 16%, rgba(77, 139, 113, 0.09), transparent 46%), radial-gradient(circle at 82% 76%, rgba(196, 106, 69, 0.07), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "reduced",
+    "sheen": false,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

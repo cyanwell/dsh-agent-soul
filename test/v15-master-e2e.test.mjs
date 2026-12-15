@@ -217,6 +217,6 @@ test('v1.5.0 总装端到端：SQLite《墨》首装种子 + 受控写 + 双向�
       const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} r(); }, 4000);
       child.once('exit', () => { clearTimeout(t); r(); });
     });
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+    try { fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });

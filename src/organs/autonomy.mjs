@@ -442,6 +442,121 @@ export class Autonomy {
     this.leadTargetProvider = null;
     // 解析结果有效期（null = 用 lead-target 的默认值）
     this.leadTargetTtlMs = null;
+    // 空闲检查定时器句柄（仅在 enabled=true 且启动时活跃，reconfigure 时动态启停，防止重复定时器泄漏）
+    this._idleTimer = null;
+    this._idleCheckFn = null;
+    this._idleCheckIntervalMs = 60 * 1000;
+  }
+
+  /** 启动或重建空闲检查定时器（防重复定时器泄漏）。 */
+  startIdleTimer(checkFn = null, intervalMs = null) {
+    if (typeof checkFn === 'function') this._idleCheckFn = checkFn;
+    if (Number.isFinite(Number(intervalMs)) && Number(intervalMs) >= 1000) {
+      this._idleCheckIntervalMs = Math.floor(Number(intervalMs));
+    }
+    this.stopIdleTimer();
+    if (!this.config.enabled) return false;
+    const fn = typeof this._idleCheckFn === 'function'
+      ? this._idleCheckFn
+      : () => { try { this.check(); } catch {} };
+    const timer = setInterval(fn, this._idleCheckIntervalMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    this._idleTimer = timer;
+    return true;
+  }
+
+  /** 停止空闲检查定时器并释放句柄。 */
+  stopIdleTimer() {
+    if (this._idleTimer) {
+      try { clearInterval(this._idleTimer); } catch {}
+      this._idleTimer = null;
+    }
+  }
+
+  /** 当前空闲检查定时器是否处于运行态。 */
+  isIdleTimerRunning() {
+    return Boolean(this._idleTimer);
+  }
+
+  /**
+   * 原子热更新自主配置（总开关、静默阈值、预热期、每日预算、安静时段、目标会话等），
+   * 并根据 enabled 状态动态启动或停止空闲检查定时器（绝不产生重复定时器泄漏）。
+   * 兼容直接传入 autonomy 配置段或完整 config（含 config.autonomy）。
+   */
+  reconfigure(nextCfg = {}) {
+    const src = (nextCfg && typeof nextCfg === 'object' && nextCfg.autonomy && typeof nextCfg.autonomy === 'object' && !Array.isArray(nextCfg.autonomy))
+      ? nextCfg.autonomy
+      : (nextCfg && typeof nextCfg === 'object' ? nextCfg : {});
+    const raw = { ...src };
+    if (raw.session != null && String(raw.session).trim()) {
+      this.legacySession = String(raw.session).trim();
+    }
+    delete raw.session;
+
+    const merged = {
+      ...DEFAULT_AUTONOMY,
+      ...(this.config || {}),
+      ...raw,
+      // 跨宿主安全红线始终锁定，不允许热更新弱化
+      hostMutationPolicy: HOST_MUTATION_POLICIES.includes(raw.hostMutationPolicy)
+        ? raw.hostMutationPolicy
+        : (HOST_MUTATION_POLICIES.includes(this.config?.hostMutationPolicy) ? this.config.hostMutationPolicy : HOST_MUTATION_POLICY),
+      allowAutonomousHostCodeEdit: false,
+      allowAutonomousHostRestart: false,
+    };
+
+    if (merged.idleThresholdMinutes != null) {
+      const n = Number(merged.idleThresholdMinutes);
+      merged.idleThresholdMinutes = Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_AUTONOMY.idleThresholdMinutes;
+    }
+    if (merged.warmupMinutes != null) {
+      const n = Number(merged.warmupMinutes);
+      merged.warmupMinutes = Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_AUTONOMY.warmupMinutes;
+    }
+    if (merged.maxRunsPerDay != null) {
+      const n = Number(merged.maxRunsPerDay);
+      merged.maxRunsPerDay = Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_AUTONOMY.maxRunsPerDay;
+    }
+    if (merged.quietHours !== null && merged.quietHours !== undefined) {
+      if (Array.isArray(merged.quietHours) && merged.quietHours.length === 2
+        && Number.isFinite(Number(merged.quietHours[0])) && Number.isFinite(Number(merged.quietHours[1]))) {
+        merged.quietHours = [Math.floor(Number(merged.quietHours[0])), Math.floor(Number(merged.quietHours[1]))];
+      } else {
+        merged.quietHours = null;
+      }
+    } else {
+      merged.quietHours = null;
+    }
+    merged.enabled = Boolean(merged.enabled);
+
+    const nextIntervalMs = Number.isFinite(Number(raw.checkIntervalMs)) && Number(raw.checkIntervalMs) >= 1000
+      ? Math.floor(Number(raw.checkIntervalMs))
+      : this._idleCheckIntervalMs;
+    const intervalChanged = nextIntervalMs !== this._idleCheckIntervalMs;
+    this._idleCheckIntervalMs = nextIntervalMs;
+
+    this.config = merged;
+    this.configAtMs = Date.now();
+
+    if (this.config.enabled) {
+      if (!this._idleTimer || intervalChanged) {
+        this.startIdleTimer(this._idleCheckFn, this._idleCheckIntervalMs);
+      }
+    } else {
+      this.stopIdleTimer();
+    }
+
+    return {
+      ok: true,
+      enabled: this.config.enabled,
+      timerRunning: Boolean(this._idleTimer),
+      config: { ...this.config },
+    };
+  }
+
+  /** 释放自主器官持有的定时器资源。 */
+  dispose() {
+    this.stopIdleTimer();
   }
 
   #load() {

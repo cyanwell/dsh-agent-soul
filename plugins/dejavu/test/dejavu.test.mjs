@@ -32,6 +32,7 @@ import {
   createDejaVuContinuity,
 } from '../lib/continuity.mjs';
 import { createDejaVuHttpHandler } from '../lib/http.mjs';
+import { createDejaVuWorker } from '../lib/worker.mjs';
 import { activate } from '../index.mjs';
 
 function makeTmpDir(prefix = 'dejavu-test-') {
@@ -277,6 +278,129 @@ test('engine recall: vector hit, z-score pass, same-turn dedup & same-session co
     const cooled = await engine.recall({ text: '阳台植物水培薄荷再观察几天看看叶子颜色变化吧', sessionId: 'sess-1', dryRun: false });
     assert.equal(cooled.hit, false);
     assert.equal(cooled.reason, 'cooldown_same_session');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-5 engine recall: breaks Samuelson deadlock for N = 1, 4, 8 active cards while blocking low/flat matches', async () => {
+  const queryText = '我最近在阳台种的水培薄荷长得特别快，是不是要换水了？';
+  const lowMatchQuery = '今天下午想去城南公园散散步看看落日和晚霞顺便拍点风景照片。';
+
+  // N = 0 -> cards_insufficient
+  {
+    const dir = makeTmpDir('dejavu-n0-');
+    const dbPath = path.join(dir, 'dejavu.db');
+    try {
+      const db = openSqlite(dbPath, { mode: 'readwrite' });
+      ensureDejaVuSchema(db);
+      db.close();
+      const engine = createDejaVuEngine({ dbPath, embedder: mockEmbedder });
+      const r = await engine.recall({ text: queryText, sessionId: 's-n0', dryRun: true });
+      assert.equal(r.hit, false);
+      assert.equal(r.reason, 'cards_insufficient');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // N = 1, 4, 8: strong match MUST trigger; low match MUST NOT trigger
+  for (const cardCount of [1, 4, 8]) {
+    const dir = makeTmpDir(`dejavu-n${cardCount}-`);
+    const dbPath = path.join(dir, 'dejavu.db');
+    try {
+      const db = openSqlite(dbPath, { mode: 'readwrite' });
+      ensureDejaVuSchema(db);
+      upsertCard(db, {
+        cardId: 'bc:mint',
+        topic: '阳台水培薄荷',
+        scope: '阳台水培薄荷',
+        currentText: '已发芽准备补光',
+        vec: unitVec(1),
+      });
+      for (let i = 2; i <= cardCount; i++) {
+        upsertCard(db, {
+          cardId: `bc:other-${i}`,
+          topic: `其他话题${i}`,
+          scope: `其他话题${i}`,
+          currentText: `说明${i}`,
+          vec: unitVec(i),
+        });
+      }
+      db.close();
+
+      const engine = createDejaVuEngine({ dbPath, embedder: mockEmbedder });
+      await engine.warm();
+
+      const hitRes = await engine.recall({ text: queryText, sessionId: `s-${cardCount}`, dryRun: true });
+      assert.equal(hitRes.hit, true, `N=${cardCount} 强匹配必须触发（实际 reason=${hitRes.reason}）`);
+      assert.equal(hitRes.cardId, 'bc:mint');
+
+      const missRes = await engine.recall({ text: lowMatchQuery, sessionId: `s-${cardCount}`, dryRun: true });
+      assert.equal(missRes.hit, false, `N=${cardCount} 低匹配绝不能误触发`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // N = 4 平坦高相似（gap12 < 0.05）不得误触发
+  {
+    const dir = makeTmpDir('dejavu-n4-flat-');
+    const dbPath = path.join(dir, 'dejavu.db');
+    try {
+      const db = openSqlite(dbPath, { mode: 'readwrite' });
+      ensureDejaVuSchema(db);
+      for (let i = 1; i <= 4; i++) {
+        upsertCard(db, {
+          cardId: `bc:flat-${i}`,
+          topic: `薄荷分身${i}`,
+          scope: `薄荷分身${i}`,
+          currentText: `内容${i}`,
+          vec: unitVec(1),
+        });
+      }
+      db.close();
+      const engine = createDejaVuEngine({ dbPath, embedder: mockEmbedder });
+      await engine.warm();
+      const flatRes = await engine.recall({ text: queryText, sessionId: 's-flat', dryRun: true });
+      assert.equal(flatRes.hit, false, '4 张完全同向无区分度卡片不应误触发');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('P0-5 worker cold start: backtracks last 200 rows instead of skipping entire history', async () => {
+  const dir = makeTmpDir('dejavu-coldstart-');
+  const metaPath = path.join(dir, 'meta.sqlite');
+  const dbPath = path.join(dir, 'dejavu.db');
+  try {
+    const mDb = openSqlite(metaPath, { mode: 'readwrite' });
+    mDb.exec(`
+      CREATE TABLE echo_index_sources (echo_source_id INTEGER PRIMARY KEY, namespace TEXT);
+      CREATE TABLE echo_words (
+        echo_source_id INTEGER, session TEXT, seq INTEGER, t TEXT, role TEXT, content_class TEXT, text TEXT
+      );
+    `);
+    mDb.prepare('INSERT INTO echo_index_sources (echo_source_id, namespace) VALUES (1, ?)').run('log');
+    const ins = mDb.prepare('INSERT INTO echo_words VALUES (?, ?, ?, ?, ?, ?, ?)');
+    for (let i = 1; i <= 260; i++) {
+      ins.run(1, `sess-${Math.floor(i / 4)}`, i, '2026-12-01T00:00:00.000Z', 'user', 'dialogue', `第 ${i} 条历史测试对话内容水培薄荷`);
+    }
+    mDb.close();
+
+    const engine = createDejaVuEngine({ dbPath, embedder: mockEmbedder });
+    // llm 未就绪时应将游标回溯到 maxRowid - 200 (= 60) 而非直接跳到 260
+    const worker = createDejaVuWorker({ metaPath, dbPath, engine, llm: null });
+    const r = await worker.runOnce('cold-start-test');
+    assert.equal(r.ok, true);
+    assert.equal(r.code, 'WATERMARK_INITIALIZED');
+    assert.equal(r.watermarkRowid, 60);
+    assert.equal(r.seedWindow, 200);
+
+    const gDb = openSqlite(dbPath, { mode: 'readonly' });
+    assert.equal(getStateMark(gDb, 'dejavu_word_rowid'), 60);
+    gDb.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

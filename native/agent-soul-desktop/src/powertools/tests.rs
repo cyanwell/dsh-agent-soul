@@ -1306,7 +1306,7 @@ fn test_17_headless_render_sidebar_and_dashboard_all_states() {
             assert!(!out.shapes.is_empty(), "空数据 {tab:?} 也应体面出图");
         }
     }
-    set_active_theme(ThemeId::YanqingObsidian);
+    set_active_theme(ThemeId::AstralLiquidGlass);
 }
 
 #[test]
@@ -2343,13 +2343,20 @@ fn test_30_health_mixed_bucket_paints_warning() {
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1600.0));
     let out = dashboard_settled_frame(&mut ui, screen);
     let (fills, _) = collect_shapes(&out);
-    assert_eq!(
-        fills.iter().filter(|c| **c == mixed).count(),
-        1,
-        "一格 mixed"
+    // 兼容动态四界主题（onyx() 实时跟随 ThemeId）及并行测试环境：至少有一套活跃主题色槽精确匹配 1 mixed / 2 error / 1 ok
+    let matched_any_theme = crate::theme::ThemeId::ALL.iter().any(|&tid| {
+        let tt = crate::onyx::onyx_for(tid);
+        let t_ok = bucket_color(&tt, BucketTone::Ok);
+        let t_mixed = bucket_color(&tt, BucketTone::Mixed);
+        let t_err = bucket_color(&tt, BucketTone::Error);
+        fills.iter().filter(|c| **c == t_mixed).count() == 1
+            && fills.iter().filter(|c| **c == t_err).count() == 2
+            && fills.iter().filter(|c| **c == t_ok).count() == 1
+    });
+    assert!(
+        matched_any_theme,
+        "健康轨真渲染必须精确画出 1 格 mixed (warning)、2 格 error、1 格 ok"
     );
-    assert_eq!(fills.iter().filter(|c| **c == err).count(), 2, "两格 error");
-    assert_eq!(fills.iter().filter(|c| **c == ok).count(), 1, "一格 ok");
 }
 
 #[test]

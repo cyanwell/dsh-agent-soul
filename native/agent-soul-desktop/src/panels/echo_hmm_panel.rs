@@ -50,7 +50,7 @@ pub(super) fn render_echo_hmm_subtab(
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("会话 ID:").size(11.5).color(tp.text_muted));
+                        ui.label(RichText::new("会话 ID:").size(11.0).color(tp.text_muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.hmm_session_id)
                                 .hint_text("如 desktop-live")
@@ -98,7 +98,7 @@ pub(super) fn render_echo_hmm_subtab(
                             ui,
                             Some(IconKind::RefreshSync),
                             "重置权重",
-                            palette::AMBER,
+                            crate::theme::active_palette().semantic_warn,
                             false,
                             elapsed,
                         )
@@ -155,9 +155,9 @@ pub(super) fn render_echo_hmm_subtab(
                 let continuity = obs.map(|o| o.continuity).unwrap_or(0.0);
                 let shifted = obs.map(|o| o.topic_shifted).unwrap_or(false);
                 let cont_col = if shifted {
-                    palette::AMBER
+                    crate::theme::active_palette().semantic_warn
                 } else if continuity >= 0.4 {
-                    palette::NEON_CYAN
+                    crate::theme::active_palette().semantic_ok
                 } else {
                     tp.accent_secondary
                 };
@@ -191,18 +191,15 @@ pub(super) fn render_echo_hmm_subtab(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("实时话题连贯度")
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!(
+                                crate::ui_kit::bold_text(format!(
                                     "{:.0}%",
                                     (continuity * 100.0).clamp(0.0, 100.0)
-                                ))
-                                .size(14.0)
-                                .strong()
-                                .color(cont_col),
+                                ), 14.0, cont_col),
                             );
                         });
                     });
@@ -225,12 +222,12 @@ pub(super) fn render_echo_hmm_subtab(
                             render_chip_badge(
                                 ui,
                                 &format!("活跃节点 {}", o.active_node_count),
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                             );
                             render_chip_badge(
                                 ui,
                                 &format!("已回收 {}", o.reclaimed),
-                                palette::AMBER,
+                                crate::theme::active_palette().semantic_warn,
                             );
                             if let Some(ms) = o.ms {
                                 render_chip_badge(ui, &format!("{ms}ms"), tp.text_muted);
@@ -243,7 +240,7 @@ pub(super) fn render_echo_hmm_subtab(
                                     RichText::new("提取词项:").size(11.0).color(tp.text_muted),
                                 );
                                 for t in o.terms.iter().take(8) {
-                                    render_chip_badge(ui, t, palette::AURORA_TEAL);
+                                    render_chip_badge(ui, t, crate::theme::active_palette().accent_highlight);
                                 }
                             });
                         }
@@ -257,13 +254,13 @@ pub(super) fn render_echo_hmm_subtab(
                                     .and_then(|c| c.min_turns_for_push)
                                     .unwrap_or(2)
                             ))
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_secondary),
                         );
                     } else {
                         ui.label(
                             RichText::new("等待同步 /api/echo/hmm/state 或在左侧喂入观测文本…")
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -272,10 +269,10 @@ pub(super) fn render_echo_hmm_subtab(
 
             if let Some(err) = state.hmm_error.as_deref() {
                 ui.add_space(8.0);
-                themed_glass_card(ui, Some(palette::SOFT_RED), |ui| {
+                themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
                     ui.horizontal(|ui| {
-                        render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
-                        ui.label(RichText::new(err).size(12.0).color(palette::SOFT_RED));
+                        render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
+                        ui.label(RichText::new(err).size(12.5).color(crate::theme::active_palette().semantic_err));
                     });
                 });
             }
@@ -339,7 +336,7 @@ pub(super) fn render_echo_hmm_subtab(
                             RichText::new(
                                 "暂无候选激活节点，连续喂入同话题观测后将展示图扩散热度。",
                             )
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_muted),
                         );
                     } else {
@@ -348,7 +345,7 @@ pub(super) fn render_echo_hmm_subtab(
                                 (c.ephemeral_weight / push_threshold.max(0.1)).clamp(0.0, 1.0)
                                     as f32;
                             let col = if c.ephemeral_weight >= push_threshold {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             } else {
                                 tp.accent_secondary
                             };
@@ -378,12 +375,12 @@ pub(super) fn render_echo_hmm_subtab(
                     }
                 });
 
-                themed_glass_card(&mut cols[1], Some(palette::AURORA_TEAL), |ui| {
+                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().accent_highlight), |ui| {
                     render_section_title(
                         ui,
                         IconKind::FederationMesh,
                         &format!("活跃 HMM 会话态 ({})", sessions.len()),
-                        palette::AURORA_TEAL,
+                        crate::theme::active_palette().accent_highlight,
                         elapsed,
                     );
                     ui.add_space(8.0);
@@ -392,7 +389,7 @@ pub(super) fn render_echo_hmm_subtab(
                             RichText::new(
                                 "当前没有驻留中的 HMM 会话，喂入第一轮观测后将自动创建。",
                             )
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_muted),
                         );
                     } else {
@@ -411,14 +408,14 @@ pub(super) fn render_echo_hmm_subtab(
                             Frame::NONE
                                 .fill(palette::mix_color(
                                     tp.bg_input,
-                                    palette::AURORA_TEAL,
+                                    crate::theme::active_palette().accent_highlight,
                                     if is_cur { 0.12 } else { 0.02 },
                                     210,
                                 ))
                                 .stroke(Stroke::new(
                                     1.0_f32,
                                     if is_cur {
-                                        palette::with_alpha(palette::AURORA_TEAL, 145)
+                                        palette::with_alpha(crate::theme::active_palette().accent_highlight, 145)
                                     } else {
                                         palette::with_alpha(tp.border_glass, 120)
                                     },
@@ -428,11 +425,7 @@ pub(super) fn render_echo_hmm_subtab(
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
-                                            RichText::new(&sess.session_id)
-                                                .monospace()
-                                                .strong()
-                                                .size(12.0)
-                                                .color(tp.text_primary),
+                                            crate::ui_kit::mono_meta(&sess.session_id, 12.5, tp.text_primary),
                                         );
                                         render_chip_badge(
                                             ui,
@@ -456,7 +449,7 @@ pub(super) fn render_echo_hmm_subtab(
                                                     ui,
                                                     Some(IconKind::ChevronRight),
                                                     if is_cur { "当前" } else { "观察" },
-                                                    palette::AURORA_TEAL,
+                                                    crate::theme::active_palette().accent_highlight,
                                                     is_cur,
                                                     elapsed,
                                                 )
@@ -479,7 +472,7 @@ pub(super) fn render_echo_hmm_subtab(
                                                 sess.total_acks
                                             ))
                                             .monospace()
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(tp.accent_primary),
                                         );
                                     }
@@ -525,22 +518,22 @@ fn render_hmm_candidates_queue_card(
     let mut decide_req: Option<(String, &'static str)> = None;
     let mut open_ptr_req: Option<String> = None;
 
-    themed_glass_card(ui, Some(palette::AURORA_TEAL), |ui| {
+    themed_glass_card(ui, Some(crate::theme::active_palette().accent_highlight), |ui| {
         ui.horizontal_wrapped(|ui| {
             render_section_title(
                 ui,
                 IconKind::InkLedger,
                 "候选《墨》一键审核队列 (/api/echo/hmm/candidates)",
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
                 elapsed,
             );
             render_chip_badge(
                 ui,
                 &format!("待审核 {pending_cnt}"),
                 if pending_cnt > 0 {
-                    palette::AMBER
+                    crate::theme::active_palette().semantic_warn
                 } else {
-                    palette::NEON_CYAN
+                    crate::theme::active_palette().semantic_ok
                 },
             );
             if filter_chip(
@@ -548,7 +541,7 @@ fn render_hmm_candidates_queue_card(
                 "仅看待审核",
                 Some(pending_cnt as u64),
                 !state.hmm_candidate_show_all,
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
                 elapsed,
             )
             .clicked()
@@ -596,11 +589,11 @@ fn render_hmm_candidates_queue_card(
             ui.add_space(7.0);
             let is_promise_guard = dec.code.as_deref() == Some("PROMISE_HUMAN_REQUIRED");
             let col = if dec.ok {
-                palette::NEON_CYAN
+                crate::theme::active_palette().semantic_ok
             } else if is_promise_guard {
-                palette::SOFT_RED
+                crate::theme::active_palette().semantic_err
             } else {
-                palette::AMBER
+                crate::theme::active_palette().semantic_warn
             };
             Frame::NONE
                 .fill(palette::mix_color(tp.bg_input, col, 0.14, 228))
@@ -643,14 +636,14 @@ fn render_hmm_candidates_queue_card(
                                         "候选《墨》审核已生效".to_string()
                                     }
                                 });
-                            ui.label(RichText::new(row_tag).size(12.0).color(palette::NEON_CYAN));
+                            ui.label(RichText::new(row_tag).size(12.5).color(crate::theme::active_palette().semantic_ok));
                         } else {
                             let msg = dec
                                 .error
                                 .as_deref()
                                 .or(dec.reason.as_deref())
                                 .unwrap_or("审核决策被后端安全策略拒绝");
-                            ui.label(RichText::new(msg).size(12.0).strong().color(col));
+                            ui.label(crate::ui_kit::bold_text(msg, 12.5, col));
                         }
                     });
                 });
@@ -660,8 +653,8 @@ fn render_hmm_candidates_queue_card(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("候选《墨》队列异常: {err}"))
-                    .size(11.5)
-                    .color(palette::SOFT_RED),
+                    .size(11.0)
+                    .color(crate::theme::active_palette().semantic_err),
             );
         }
 
@@ -687,7 +680,7 @@ fn render_hmm_candidates_queue_card(
                 } else {
                     "当前暂无待审核候选《墨》；HMM 在跨轮/跨平台高置信收敛后会自动提炼候选条目送入此审核队列。"
                 },
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
                 elapsed,
             );
             return;
@@ -707,29 +700,29 @@ fn render_hmm_candidates_queue_card(
                             ui,
                             &format!("置信度 {pct:.0}%"),
                             if conf >= 0.85 {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             } else {
                                 tp.accent_secondary
                             },
                         );
                     }
                     if cand.cross_platform {
-                        render_chip_badge(ui, "跨平台汇聚", palette::ROSE_GOLD);
+                        render_chip_badge(ui, "跨平台汇聚", crate::theme::active_palette().seal_red);
                     }
                     let st_lbl = match cand.status.as_str() {
-                        "accepted" => ("已采纳落库", palette::NEON_CYAN),
+                        "accepted" => ("已采纳落库", crate::theme::active_palette().semantic_ok),
                         "dismissed" => ("已搁置忽略", tp.text_muted),
-                        _ => ("待审核 pending", palette::AMBER),
+                        _ => ("待审核 pending", crate::theme::active_palette().semantic_warn),
                     };
                     render_chip_badge(ui, st_lbl.0, st_lbl.1);
                     if let Some(rid) = cand.ledger_row_id {
-                        render_chip_badge(ui, &format!("墨:{rid}"), palette::AURORA_TEAL);
+                        render_chip_badge(ui, &format!("墨:{rid}"), crate::theme::active_palette().accent_highlight);
                     }
                     if !cand.session_id.is_empty() {
                         ui.label(
                             RichText::new(format!("会话 {}", cand.session_id))
                                 .monospace()
-                                .size(10.5)
+                                .size(11.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -757,7 +750,7 @@ fn render_hmm_candidates_queue_card(
                                 } else {
                                     "一键采纳落库"
                                 },
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                                 !is_busy_this,
                                 elapsed,
                             )
@@ -790,18 +783,18 @@ fn render_hmm_candidates_queue_card(
                 });
 
                 ui.add_space(5.0);
-                ui.label(RichText::new(&cand.text).size(12.8).color(tp.text_primary));
+                ui.label(RichText::new(&cand.text).size(12.5).color(tp.text_primary));
 
                 if cand.r#type == "promise" && is_pending {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        render_inline_icon(ui, IconKind::Lock, 12.5, palette::SOFT_RED, elapsed);
+                        render_inline_icon(ui, IconKind::Lock, 12.5, crate::theme::active_palette().semantic_err, elapsed);
                         ui.label(
                             RichText::new(
                                 "安全红线提示: promise 类型受人签双闸硬保护，后端决策接口将拒绝自动落库。",
                             )
                             .size(11.0)
-                            .color(palette::SOFT_RED),
+                            .color(crate::theme::active_palette().semantic_err),
                         );
                     });
                 }
@@ -813,15 +806,15 @@ fn render_hmm_candidates_queue_card(
                         ui.label(
                             RichText::new(format!("primary_ptr: {ptr}"))
                                 .monospace()
-                                .size(10.5)
-                                .color(palette::NEON_CYAN),
+                                .size(11.0)
+                                .color(crate::theme::active_palette().semantic_ok),
                         );
                     }
                     if let Some(feel) = cand.feel.as_deref().filter(|s| !s.trim().is_empty()) {
                         ui.label(
                             RichText::new(format!("感受: {feel}"))
-                                .size(10.5)
-                                .color(palette::ROSE_GOLD),
+                                .size(11.0)
+                                .color(crate::theme::active_palette().seal_red),
                         );
                     }
                     for term in cand.source_terms.iter().take(6) {
@@ -899,11 +892,7 @@ fn render_hmm_session_windows_board(
                 ui.horizontal_wrapped(|ui| {
                     render_hmm_phase_glow_badge(ui, win.phase, elapsed);
                     ui.label(
-                        RichText::new(&win.session_id)
-                            .monospace()
-                            .strong()
-                            .size(13.0)
-                            .color(tp.text_primary),
+                        crate::ui_kit::mono_meta(&win.session_id, 12.5, tp.text_primary),
                     );
                     render_chip_badge(
                         ui,
@@ -946,7 +935,7 @@ fn render_hmm_session_windows_board(
                                 ui,
                                 Some(IconKind::Layers),
                                 "展开一手原文",
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                                 false,
                                 elapsed,
                             )
@@ -972,10 +961,7 @@ fn render_hmm_session_windows_board(
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("当前已装载 activeChain")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(palette::NEON_CYAN),
+                                    crate::ui_kit::bold_text("当前已装载 activeChain", 11.0, crate::theme::active_palette().semantic_ok),
                                 );
                                 if let Some(w) = win.active_weight {
                                     render_chip_badge(
@@ -1001,7 +987,7 @@ fn render_hmm_session_windows_board(
                                     ui.add_space(3.0);
                                     ui.label(
                                         RichText::new(truncate_chars(snip, 120))
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(tp.text_primary),
                                     );
                                 }
@@ -1025,7 +1011,7 @@ fn render_hmm_session_windows_board(
                                                 st.ptr.as_deref().unwrap_or(&st.node_id)
                                             );
                                             let sc = if st.kind == "seed" {
-                                                palette::NEON_CYAN
+                                                crate::theme::active_palette().semantic_ok
                                             } else {
                                                 tp.accent_secondary
                                             };
@@ -1038,7 +1024,7 @@ fn render_hmm_session_windows_board(
                                         RichText::new(
                                             "已锁定单锚点链，下轮脉冲到达时自动展开多跳轨迹。",
                                         )
-                                        .size(10.5)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                 }
@@ -1064,8 +1050,8 @@ fn render_hmm_session_windows_board(
                                             .collect::<Vec<_>>()
                                             .join(" · ")
                                     ))
-                                    .size(10.5)
-                                    .color(palette::AURORA_TEAL),
+                                    .size(11.0)
+                                    .color(crate::theme::active_palette().accent_highlight),
                                 );
                             }
                         });
@@ -1078,10 +1064,7 @@ fn render_hmm_session_windows_board(
                         .show(&mut cols[1], |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.label(
-                                RichText::new(format!("最近投递历史 ({} 条)", win.history.len()))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(tp.accent_secondary),
+                                crate::ui_kit::bold_text(format!("最近投递历史 ({} 条)", win.history.len()), 11.0, tp.accent_secondary),
                             );
                             ui.add_space(5.0);
                             if win.history.is_empty() {
@@ -1107,14 +1090,14 @@ fn render_hmm_session_windows_board(
                                             ui.label(
                                                 RichText::new(truncate_chars(p, 26))
                                                     .monospace()
-                                                    .size(10.5)
-                                                    .color(palette::NEON_CYAN),
+                                                    .size(11.0)
+                                                    .color(crate::theme::active_palette().semantic_ok),
                                             );
                                         } else if let Some(nid) = rec.node_id.as_deref() {
                                             ui.label(
                                                 RichText::new(nid)
                                                     .monospace()
-                                                    .size(10.5)
+                                                    .size(11.0)
                                                     .color(tp.accent_secondary),
                                             );
                                         }
@@ -1128,13 +1111,13 @@ fn render_hmm_session_windows_board(
                                     });
                                     ui.label(
                                         RichText::new(&rec.note)
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(tp.text_secondary),
                                     );
                                     if let Some(snip) = rec.snippet.as_deref() {
                                         ui.label(
                                             RichText::new(truncate_chars(snip, 78))
-                                                .size(10.0)
+                                                .size(11.0)
                                                 .color(tp.text_muted),
                                         );
                                     }
@@ -1170,18 +1153,18 @@ fn render_hmm_top1_push_card(
 ) {
     let tp = active_palette();
     let pulse = 0.5 + 0.5 * (elapsed * 2.4).sin();
-    let glow_accent = palette::mix_color(palette::NEON_CYAN, tp.accent_primary, pulse * 0.45, 255);
+    let glow_accent = palette::mix_color(crate::theme::active_palette().semantic_ok, tp.accent_primary, pulse * 0.45, 255);
 
     themed_glass_card(ui, Some(glow_accent), |ui| {
         ui.horizontal_wrapped(|ui| {
-            render_icon_disc(ui, IconKind::Sparkles, palette::NEON_CYAN, 30.0, elapsed);
+            render_icon_disc(ui, IconKind::Sparkles, crate::theme::active_palette().semantic_ok, 30.0, elapsed);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal_wrapped(|ui| {
                     status_beacon(
                         ui,
                         "Top-1 聚焦主动推送触发",
-                        palette::NEON_CYAN,
+                        crate::theme::active_palette().semantic_ok,
                         true,
                         elapsed,
                     );
@@ -1203,14 +1186,14 @@ fn render_hmm_top1_push_card(
                         pushed.node_id
                     ))
                     .monospace()
-                    .size(11.5)
-                    .color(palette::NEON_CYAN),
+                    .size(11.0)
+                    .color(crate::theme::active_palette().semantic_ok),
                 );
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pushed.acknowledged {
-                    status_beacon(ui, "已采纳", palette::NEON_CYAN, false, elapsed);
+                    status_beacon(ui, "已采纳", crate::theme::active_palette().semantic_ok, false, elapsed);
                 } else if action_pill_button(
                     ui,
                     Some(IconKind::Check),
@@ -1219,7 +1202,7 @@ fn render_hmm_top1_push_card(
                     } else {
                         "显式采纳 (+1)"
                     },
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                     true,
                     elapsed,
                 )
@@ -1259,10 +1242,10 @@ fn render_hmm_top1_push_card(
         ui.add_space(10.0);
 
         Frame::NONE
-            .fill(palette::mix_color(tp.bg_input, palette::NEON_CYAN, 0.08, 224))
+            .fill(palette::mix_color(tp.bg_input, crate::theme::active_palette().semantic_ok, 0.08, 224))
             .stroke(Stroke::new(
                 1.0_f32,
-                palette::with_alpha(palette::NEON_CYAN, 118),
+                palette::with_alpha(crate::theme::active_palette().semantic_ok, 118),
             ))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(12))
@@ -1271,7 +1254,7 @@ fn render_hmm_top1_push_card(
                     .snippet
                     .as_deref()
                     .unwrap_or("(该图节点暂无摘要片段，可点击右上角展开一手原文)");
-                ui.label(RichText::new(txt).size(13.0).color(tp.text_primary));
+                ui.label(RichText::new(txt).size(12.5).color(tp.text_primary));
             });
 
         if !pushed.reasoning_trace.is_empty() {
@@ -1294,7 +1277,7 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
     for (idx, step) in steps.iter().enumerate() {
         let is_last = idx + 1 == steps.len();
         let col = match step.kind.as_str() {
-            "seed" => palette::NEON_CYAN,
+            "seed" => crate::theme::active_palette().semantic_ok,
             "spread-1hop" => tp.accent_secondary,
             _ => tp.accent_primary,
         };
@@ -1326,7 +1309,7 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
             }
             p.circle_filled(node_c, 8.0, palette::with_alpha(col, 42));
             p.circle_filled(node_c, 4.2, col);
-            p.circle_filled(node_c, 1.8, palette::STARLIGHT);
+            p.circle_filled(node_c, 1.8, crate::theme::active_palette().specular_rim);
 
             Frame::NONE
                 .fill(palette::with_alpha(tp.bg_input, 190))
@@ -1340,7 +1323,7 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
                         render_chip_badge(ui, &format!("Turn {}", step.turn), tp.accent_secondary);
                         render_chip_badge(ui, kind_zh, col);
                         if let Some(d) = step.delta {
-                            render_chip_badge(ui, &format!("+{d:.3}"), palette::NEON_CYAN);
+                            render_chip_badge(ui, &format!("+{d:.3}"), crate::theme::active_palette().semantic_ok);
                         }
                         if let Some(edge) = step.via_edge.as_deref() {
                             let ew = step
@@ -1353,7 +1336,7 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
                             ui.label(
                                 RichText::new(ptr)
                                     .monospace()
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(tp.text_secondary),
                             );
                         }
@@ -1362,13 +1345,13 @@ fn render_hmm_reasoning_timeline(ui: &mut Ui, steps: &[HmmTraceStep]) {
                         ui.label(
                             RichText::new(format!("触发词: {}", step.terms.join(" / ")))
                                 .size(11.0)
-                                .color(palette::AURORA_TEAL),
+                                .color(crate::theme::active_palette().accent_highlight),
                         );
                     }
                     if let Some(snip) = step.snippet.as_deref() {
                         ui.label(
                             RichText::new(truncate_chars(snip, 140))
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_primary),
                         );
                     }
@@ -1393,13 +1376,13 @@ pub(super) fn render_echo_index_sync_subtab(
         .id_salt("echo_index_sync_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            themed_glass_card(ui, Some(palette::NEON_CYAN), |ui| {
+            themed_glass_card(ui, Some(crate::theme::active_palette().semantic_ok), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     render_section_title(
                         ui,
                         IconKind::RefreshSync,
                         "ECHO 权威索引与自动增量同步控制台",
-                        palette::NEON_CYAN,
+                        crate::theme::active_palette().semantic_ok,
                         elapsed,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1425,7 +1408,7 @@ pub(super) fn render_echo_index_sync_subtab(
                             } else {
                                 "一键触发增量同步"
                             },
-                            palette::NEON_CYAN,
+                            crate::theme::active_palette().semantic_ok,
                             !state.index_sync_busy,
                             elapsed,
                         )
@@ -1443,9 +1426,9 @@ pub(super) fn render_echo_index_sync_subtab(
                     ui.add_space(8.0);
                     let ok = trig.ok || trig.started;
                     let col = if ok {
-                        palette::NEON_CYAN
+                        crate::theme::active_palette().semantic_ok
                     } else {
-                        palette::AMBER
+                        crate::theme::active_palette().semantic_warn
                     };
                     Frame::NONE
                         .fill(palette::mix_color(tp.bg_input, col, 0.12, 224))
@@ -1466,7 +1449,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                     .or(trig.error.as_deref())
                                     .or(trig.hint.as_deref())
                                     .unwrap_or("已向 Core 发送 POST /api/index/sync");
-                                ui.label(RichText::new(detail).size(11.5).color(tp.text_primary));
+                                ui.label(RichText::new(detail).size(11.0).color(tp.text_primary));
                             });
                         });
                 }
@@ -1475,8 +1458,8 @@ pub(super) fn render_echo_index_sync_subtab(
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!("索引同步异常: {err}"))
-                            .size(11.5)
-                            .color(palette::SOFT_RED),
+                            .size(11.0)
+                            .color(crate::theme::active_palette().semantic_err),
                     );
                 }
             });
@@ -1494,8 +1477,8 @@ pub(super) fn render_echo_index_sync_subtab(
 
             ui.columns(4, |cols| {
                 let (align_val, align_col) = match aligned_opt {
-                    Some(true) => ("FTS 已对齐", palette::NEON_CYAN),
-                    Some(false) => ("待对齐", palette::AMBER),
+                    Some(true) => ("FTS 已对齐", crate::theme::active_palette().semantic_ok),
+                    Some(false) => ("待对齐", crate::theme::active_palette().semantic_warn),
                     None => ("待同步", tp.text_muted),
                 };
                 render_kpi_glass_tile(
@@ -1586,7 +1569,7 @@ pub(super) fn render_echo_index_sync_subtab(
                     "实时增量 echo-live",
                     live_val,
                     &live_sub,
-                    palette::AURORA_TEAL,
+                    crate::theme::active_palette().accent_highlight,
                     elapsed,
                 );
             });
@@ -1610,7 +1593,7 @@ pub(super) fn render_echo_index_sync_subtab(
                         .and_then(|a| a.issue.as_deref())
                         .filter(|s| !s.trim().is_empty())
                     {
-                        render_chip_badge(ui, &format!("告警: {issue}"), palette::AMBER);
+                        render_chip_badge(ui, &format!("告警: {issue}"), crate::theme::active_palette().semantic_warn);
                         ui.add_space(6.0);
                     }
 
@@ -1626,9 +1609,9 @@ pub(super) fn render_echo_index_sync_subtab(
                         for row in source_rows {
                             let is_aligned = row.aligned.unwrap_or(false);
                             let col = if is_aligned {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             } else {
-                                palette::AMBER
+                                crate::theme::active_palette().semantic_warn
                             };
                             let sid = row.source_id.as_deref().unwrap_or("unknown");
                             let ns = row.namespace.as_deref().unwrap_or("main");
@@ -1647,11 +1630,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
-                                            RichText::new(sid)
-                                                .monospace()
-                                                .strong()
-                                                .size(13.0)
-                                                .color(tp.text_primary),
+                                            crate::ui_kit::mono_meta(sid, 12.5, tp.text_primary),
                                         );
                                         render_chip_badge(
                                             ui,
@@ -1665,7 +1644,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                             render_chip_badge(
                                                 ui,
                                                 &format!("代次 G{gen_n}"),
-                                                palette::AURORA_TEAL,
+                                                crate::theme::active_palette().accent_highlight,
                                             );
                                         }
                                         ui.with_layout(
@@ -1705,7 +1684,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                             &row.cursor_seq
                                                 .map(|v| v.to_string())
                                                 .unwrap_or_else(|| "—".into()),
-                                            palette::NEON_CYAN,
+                                            crate::theme::active_palette().semantic_ok,
                                         );
                                     });
                                     ui.add_space(4.0);
@@ -1718,7 +1697,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                                 .or(row.built_at.as_deref())
                                                 .unwrap_or("—")
                                         ))
-                                        .size(10.5)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                 });
@@ -1727,12 +1706,12 @@ pub(super) fn render_echo_index_sync_subtab(
                     }
                 });
 
-                themed_glass_card(&mut cols[1], Some(palette::AURORA_TEAL), |ui| {
+                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().accent_highlight), |ui| {
                     render_section_title(
                         ui,
                         IconKind::VitalPulse,
                         "增量同步遥测与执行日志",
-                        palette::AURORA_TEAL,
+                        crate::theme::active_palette().accent_highlight,
                         elapsed,
                     );
                     ui.add_space(8.0);
@@ -1752,7 +1731,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                 &ss.last_generation
                                     .map(|g| format!("G{g}"))
                                     .unwrap_or_else(|| "—".into()),
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                             );
                             render_mini_stat(
                                 &mut c[1],
@@ -1781,7 +1760,7 @@ pub(super) fn render_echo_index_sync_subtab(
                             render_chip_badge(
                                 ui,
                                 &format!("导入 {}", ss.imported.unwrap_or(0)),
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                             );
                             render_chip_badge(
                                 ui,
@@ -1793,20 +1772,20 @@ pub(super) fn render_echo_index_sync_subtab(
                                 ui,
                                 &format!("失败 {fail}"),
                                 if fail > 0 {
-                                    palette::SOFT_RED
+                                    crate::theme::active_palette().semantic_err
                                 } else {
                                     tp.text_muted
                                 },
                             );
                             if let Some(code) = ss.last_code.as_deref() {
-                                render_chip_badge(ui, code, palette::AURORA_TEAL);
+                                render_chip_badge(ui, code, crate::theme::active_palette().accent_highlight);
                             }
                         });
                         if let Some(at) = ss.last_at.as_deref() {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!("最近增量时间: {at}"))
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                             );
                         }
@@ -1815,10 +1794,7 @@ pub(super) fn render_echo_index_sync_subtab(
                     if let Some(ist) = idx_st {
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("后台全量/增量脚本执行器 (/api/index/status)")
-                                .size(11.5)
-                                .strong()
-                                .color(tp.text_primary),
+                            crate::ui_kit::bold_text("后台全量/增量脚本执行器 (/api/index/status)", 11.0, tp.text_primary),
                         );
                         ui.add_space(4.0);
                         ui.label(
@@ -1856,7 +1832,7 @@ pub(super) fn render_echo_index_sync_subtab(
                                     ui.label(
                                         RichText::new(truncate_chars(sum, 260))
                                             .monospace()
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(tp.text_primary),
                                     );
                                 });
@@ -1866,14 +1842,14 @@ pub(super) fn render_echo_index_sync_subtab(
                             ui.label(
                                 RichText::new(format!("最近错误: {err}"))
                                     .size(11.0)
-                                    .color(palette::SOFT_RED),
+                                    .color(crate::theme::active_palette().semantic_err),
                             );
                         }
                         if let Some(off) = ist.schedule_off_reason.as_deref() {
                             ui.label(
                                 RichText::new(format!("定时关闭说明: {off}"))
-                                    .size(10.5)
-                                    .color(palette::AMBER),
+                                    .size(11.0)
+                                    .color(crate::theme::active_palette().semantic_warn),
                             );
                         }
                     } else if sync_stats.is_none() {
@@ -1881,7 +1857,7 @@ pub(super) fn render_echo_index_sync_subtab(
                             ui,
                             IconKind::RefreshSync,
                             "等待同步 /api/index/status 与 /api/echo-live 遥测数据。",
-                            palette::AURORA_TEAL,
+                            crate::theme::active_palette().accent_highlight,
                             elapsed,
                         );
                     }

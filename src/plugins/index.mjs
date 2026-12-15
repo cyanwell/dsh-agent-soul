@@ -10,7 +10,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_ID_RE } from '../kernel/plugin-host.mjs';
-import { createCompanionWhatToEatPlugin } from './companion-what-to-eat.mjs';
+
+const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
+function resolveDefaultRepoPluginsDir() {
+  const candidates = [
+    path.resolve(HERE_DIR, '..', '..', 'plugins'),
+    // 兼容发行包安装布局 app/<version>/src/plugins -> <installRoot>/plugins
+    path.resolve(HERE_DIR, '..', '..', '..', '..', 'plugins'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return candidates[0];
+}
+const DEFAULT_REPO_PLUGINS_DIR = resolveDefaultRepoPluginsDir();
+export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
+  'soul-swarm',
+  'agent-committee',
+  'dejavu',
+  'always-on-intent',
+]);
 
 /**
  * 将插件模块或描述符标准化为 PluginHost 可直接注册的内置描述符。
@@ -29,12 +48,23 @@ export function normalizePluginDescriptor(raw, defaults = {}) {
 
   if (typeof activate !== 'function' && !entryPath) return null;
 
+  const mergedMeta = { ...meta, ...(defaults.meta || {}) };
+  if (!mergedMeta.ui) {
+    const fallbackUi = (mod.ui && typeof mod.ui === 'object')
+      ? { ...mod.ui }
+      : ((mod.panelUrl || mod.webUrl) ? { webUrl: mod.panelUrl || mod.webUrl } : null);
+    if (fallbackUi) mergedMeta.ui = fallbackUi;
+  }
+
   return {
     id,
     name: String(mod.name || meta.name || defaults.name || id),
     version: String(mod.version || meta.version || defaults.version || '1.0.0'),
     description: String(mod.description || meta.description || defaults.description || ''),
     category: String(mod.category || meta.category || defaults.category || 'core'),
+    ns: String(mod.ns || meta.ns || defaults.ns || 'standard'),
+    spc: String(mod.spc || meta.spc || defaults.spc || '1.0'),
+    isolation: String(mod.isolation || meta.isolation || defaults.isolation || 'worker'),
     enabled: mod.enabled !== undefined ? Boolean(mod.enabled) : (defaults.enabled !== false),
     capabilities: Array.isArray(mod.capabilities)
       ? [...mod.capabilities]
@@ -42,10 +72,13 @@ export function normalizePluginDescriptor(raw, defaults = {}) {
     requires: Array.isArray(mod.requires)
       ? [...mod.requires]
       : (Array.isArray(meta.requires) ? [...meta.requires] : [...(defaults.requires || [])]),
+    optional: Array.isArray(mod.optional)
+      ? [...mod.optional]
+      : (Array.isArray(meta.optional) ? [...meta.optional] : [...(defaults.optional || [])]),
     ...(entryPath ? { entryPath } : {}),
     ...(typeof activate === 'function' ? { activate } : {}),
     ...(typeof mod.deactivate === 'function' ? { deactivate: mod.deactivate } : {}),
-    meta: { ...meta, ...(defaults.meta || {}) },
+    meta: mergedMeta,
   };
 }
 
@@ -65,13 +98,22 @@ export function createSoulEchoTelemetryPlugin() {
     version: '1.0.0',
     description: '零副作用轻量遥测示范插件：提供只读状态路由、诊断工具、只读 MCP 探针与插件事件计数，支持零重启热重载验证',
     category: 'telemetry',
+    ns: 'standard',
+    spc: '1.0',
+    isolation: 'inline',
     enabled: true,
     capabilities: ['tool', 'mcp', 'route', 'service', 'event'],
     requires: [],
+    optional: [],
     meta: {
       builtinDemo: true,
       readOnly: true,
       route: '/api/p/soul-echo-telemetry/status',
+      ui: {
+        nativePanel: 'echo',
+        webUrl: '/echo',
+        navLabel: 'ECHO 遥测',
+      },
     },
 
     activate(ctx) {
@@ -200,10 +242,6 @@ export function createBuiltinPluginDescriptors(deps = {}) {
     pushNormalized(createSoulEchoTelemetryPlugin(), { category: 'telemetry' });
   }
 
-  if (deps.includeWhatToEat !== false) {
-    pushNormalized(createCompanionWhatToEatPlugin(), { category: 'companion' });
-  }
-
   // 预留标准内置插件槽位：由 Lead 按需传入对应模块或工厂函数，避免强耦合未创建文件
   if (deps.dshHarnessPlugin) {
     pushNormalized(deps.dshHarnessPlugin, {
@@ -230,58 +268,32 @@ export function createBuiltinPluginDescriptors(deps = {}) {
   return descriptors;
 }
 
-// ═══════════════════════════════════════════════════════════
-// 一等原生插件（first-class native plugins）
-//
-// ★ 为什么需要：soul-swarm / agent-committee / dejavu 是随发行版分发的
-//   目录式插件（plugins/<id>/index.mjs），不需要用户手工装到 dataDir/plugins。
-//   这一组函数把它们纳入「内置描述符」，让 PluginHost 和 HPA 都能直接装载。
-//
-// ★ 来源：v4main 分支的同名实现（移植到 dev，保持两侧行为一致）。
-// ═══════════════════════════════════════════════════════════
-
-const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
-
-/**
- * 定位「发行版自带的 plugins 目录」。
- * 两处候选：仓库布局 <root>/plugins、安装包布局 <installRoot>/plugins。
- */
-function resolveDefaultRepoPluginsDir() {
-  const candidates = [
-    path.resolve(HERE_DIR, '..', '..', 'plugins'),
-    // 兼容发行包安装布局 app/<version>/src/plugins -> <installRoot>/plugins
-    path.resolve(HERE_DIR, '..', '..', '..', '..', 'plugins'),
-  ];
-  for (const dir of candidates) {
-    if (fs.existsSync(dir)) return dir;
+function compareSemver(a, b) {
+  const pa = String(a || '').trim().replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '').trim().replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
   }
-  return candidates[0];
+  return 0;
 }
 
-const DEFAULT_REPO_PLUGINS_DIR = resolveDefaultRepoPluginsDir();
-
-/** 一等原生插件的 id 白名单 */
-export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
-  'soul-swarm',
-  'agent-committee',
-  'dejavu',
-  'always-on-intent',
-  'acp-harness',
-]);
-
 /**
- * 把发行版自带的一等插件目录转成内置描述符。
- *
- * @param {object} [opts]
- * @param {string} [opts.repoPluginsDir] 仓库插件目录（缺省自动定位）
- * @param {string|null} [opts.userPluginsDir] 用户插件目录（用于避让旧副本）
- * @param {string[]} [opts.ids] 要纳入的插件 id
- * @returns {Array} 描述符数组（每条带 entryPath）
+ * 将仓库内置的一等核心插件（soul-swarm / agent-committee / dejavu / always-on-intent）转换为内置描述符：
+ *   - 无需用户手动复制到 <dataDir>/plugins 即可开箱启用（含全部 /api/p/* 兼容路由与 MCP 工具）；
+ *   - 若用户目录 userPluginsDir 已安装同 id 副本：
+ *     · 若用户副本未声明版本或版本 >= 内置版本，自动让位给用户副本；
+ *     · 若用户副本为明显过期的旧版本（version < 内置版本，如旧版 soul-swarm 0.4.1），
+ *       则优先加载更新的仓库内置版本，避免旧代码遮蔽新 API（同时保留用户 data/ 目录中的运行时数据）。
  */
 export function createFirstClassRepoPluginDescriptors({
   repoPluginsDir = DEFAULT_REPO_PLUGINS_DIR,
   userPluginsDir = null,
   ids = FIRST_CLASS_REPO_PLUGIN_IDS,
+  readonly = false,
 } = {}) {
   const out = [];
   if (!repoPluginsDir || !fs.existsSync(repoPluginsDir)) return out;
@@ -296,96 +308,58 @@ export function createFirstClassRepoPluginDescriptors({
 
     let mf = null;
     try {
-      mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^﻿/, ''));
+      mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
     } catch {
       continue;
     }
     if (!mf || typeof mf !== 'object') continue;
 
-    // 若用户目录已有同 id 插件：仅当用户副本未写 version 或 version >= 仓库内置版本时
-    // 主动避让；旧版残余副本（如历史拷贝的 0.4.1）不得遮蔽更新的一等内置核心。
+    // 若用户目录已有同 id 插件：仅当用户副本未写 version 或 version 严格高于仓库内置版本（>）时主动避让；
+    // 同版本号或更低版本的旧用户副本不得遮蔽官方修复的一等内置核心。
     if (userPluginsDir) {
       const userManifestPath = path.join(userPluginsDir, cleanId, 'plugin.json');
       if (fs.existsSync(userManifestPath)) {
         let userMf = null;
         try {
-          userMf = JSON.parse(fs.readFileSync(userManifestPath, 'utf8').replace(/^﻿/, ''));
-        } catch {
-          userMf = null;
-        }
-        if (userMf && typeof userMf === 'object') {
-          const userVer = String(userMf.version || '');
-          const repoVer = String(mf.version || '');
-          // 用户副本没写 version 或版本 >= 仓库版 → 让给用户副本
-          if (!userVer || (userVer && compareSemverLoose(userVer, repoVer) >= 0)) {
-            continue;
-          }
+          userMf = JSON.parse(fs.readFileSync(userManifestPath, 'utf8').replace(/^\uFEFF/, ''));
+        } catch {}
+        const userVer = userMf && userMf.version ? String(userMf.version).trim() : '';
+        const repoVer = String(mf.version || '1.0.0').trim();
+        if (!userVer || compareSemver(userVer, repoVer) > 0) {
+          continue;
         }
       }
     }
 
-    const entryPath = path.join(pluginDir, 'index.mjs');
+    const mainRel = String(mf.main || 'index.mjs').trim();
+    const entryPath = path.resolve(pluginDir, mainRel);
     if (!fs.existsSync(entryPath)) continue;
 
-    out.push({
+    const requires = Array.isArray(mf.requires) ? mf.requires.map(String) : [];
+    if (cleanId === 'agent-committee' && !requires.includes('soul-swarm')) {
+      requires.push('soul-swarm');
+    }
+
+    const norm = normalizePluginDescriptor({
       id: cleanId,
       name: String(mf.name || cleanId),
-      version: String(mf.version || '0.0.0'),
+      version: String(mf.version || '1.0.0'),
       description: String(mf.description || ''),
-      category: String(mf.category || 'plugin'),
+      category: String(mf.category || (cleanId === 'dejavu' ? 'cognitive' : 'team')),
       enabled: mf.enabled !== false,
-      capabilities: Array.isArray(mf.capabilities) ? [...mf.capabilities] : [],
-      requires: Array.isArray(mf.requires) ? [...mf.requires] : [],
+      capabilities: Array.isArray(mf.capabilities) ? mf.capabilities.map(String) : ['service', 'route', 'mcp'],
+      requires,
       entryPath,
-      meta: { ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}), firstClassNative: true },
+      ...(mf.ui && typeof mf.ui === 'object' ? { ui: mf.ui } : {}),
+      ...(mf.panelUrl ? { panelUrl: mf.panelUrl } : {}),
+      ...(mf.webUrl ? { webUrl: mf.webUrl } : {}),
+      meta: {
+        ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}),
+        firstClassNative: true,
+        ...(readonly ? { readonly: true } : {}),
+      },
     });
+    if (norm) out.push(norm);
   }
-
-  // 自动扫描同目录下的第三方 HPA 插件（支持 plugin.json 或 manifest.json）
-  const seen = new Set(out.map((p) => p.id));
-  try {
-    for (const ent of fs.readdirSync(repoPluginsDir, { withFileTypes: true })) {
-      if (!ent.isDirectory() || ent.name === 'test' || ent.name.startsWith('.')) continue;
-      const pluginDir = path.join(repoPluginsDir, ent.name);
-      const mfPath = fs.existsSync(path.join(pluginDir, 'plugin.json'))
-        ? path.join(pluginDir, 'plugin.json')
-        : path.join(pluginDir, 'manifest.json');
-      if (!fs.existsSync(mfPath)) continue;
-      let mf = null;
-      try { mf = JSON.parse(fs.readFileSync(mfPath, 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
-      if (!mf || typeof mf !== 'object') continue;
-      const cleanId = String(mf.id || ent.name).trim();
-      if (!PLUGIN_ID_RE.test(cleanId) || seen.has(cleanId)) continue;
-      const entryPath = path.join(pluginDir, String(mf.main || 'index.mjs'));
-      if (!fs.existsSync(entryPath)) continue;
-      seen.add(cleanId);
-      out.push({
-        id: cleanId,
-        name: String(mf.name || cleanId),
-        version: String(mf.version || '1.0.0'),
-        description: String(mf.description || ''),
-        category: String(mf.category || 'plugin'),
-        enabled: mf.enabled !== false,
-        capabilities: Array.isArray(mf.capabilities) ? [...mf.capabilities] : ['tool'],
-        requires: Array.isArray(mf.requires) ? [...mf.requires] : [],
-        entryPath,
-        meta: { ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}), externalHpa: true },
-      });
-    }
-  } catch { /* 扫描失败不影响内置核心 */ }
-
   return out;
-}
-
-/** 宽松版语义化比较：只比数字段，拿不准就当相等（0） */
-function compareSemverLoose(a, b) {
-  const pa = String(a).split('.').map((x) => parseInt(x, 10) || 0);
-  const pb = String(b).split('.').map((x) => parseInt(x, 10) || 0);
-  const n = Math.max(pa.length, pb.length);
-  for (let i = 0; i < n; i++) {
-    const x = pa[i] || 0;
-    const y = pb[i] || 0;
-    if (x !== y) return x < y ? -1 : 1;
-  }
-  return 0;
 }

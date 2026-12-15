@@ -27,19 +27,24 @@
 //     （rel_path 不同、内容相同）。表里没有 realpath 列，所以不去重；这是「一门牌一行」的取舍。
 //   - sha256 是**文件字节**的 hash（不是解码后的文本），二进制产物与文本产物走同一条路。
 
-import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { fail, CODES } from './errors.mjs';
 import { toPosix, relToSource, joinSourcePath } from './locator.mjs';
 import { assertId, assertString } from './validate.mjs';
 
 export const ARTIFACT_STATUSES = Object.freeze(['present', 'stale', 'missing']);
 export const ARTIFACT_ACTIONS = Object.freeze(['registered', 'content-changed', 'status-changed', 'metadata-updated']);
+export const ARTIFACT_REVIEW_STATUSES = Object.freeze(['pending', 'approved', 'changes_requested']);
+export const ARTIFACT_REVIEW_DECISIONS = Object.freeze(['proceed', 'comment', 'reject']);
 export const ARTIFACT_TITLE_MAX = 512;
 export const ARTIFACT_PRODUCER_MAX = 256;
 export const ARTIFACT_METADATA_MAX = 8192;
 export const ARTIFACT_PATH_MAX = 4096;
 export const ARTIFACT_LIST_MAX = 500;
+export const ARTIFACT_COMMENTS_MAX = 200;
+export const ARTIFACT_COMMENT_TEXT_MAX = 4000;
+export const ARTIFACT_COMMENT_QUOTE_MAX = 1000;
 
 const KIND_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
@@ -100,14 +105,94 @@ function parseJson(text) {
   try { return JSON.parse(text); } catch (_) { return null; }
 }
 
+function parseCommentsJson(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function getArtifactColumns(db) {
+  try {
+    const rows = db.prepare('PRAGMA table_info(artifacts)').all();
+    return new Set(rows.map((r) => String(r && r.name || '')));
+  } catch (_) {
+    return new Set();
+  }
+}
+
+/**
+ * 幂等增量迁移：为旧库 artifacts 表安全补齐 review_status 与 comments_json 列，绝不丢数据。
+ * 只读连接下若缺列则静默返回现状，读路径自动按默认值回退。
+ */
+export function ensureArtifactReviewColumns(db) {
+  const cols = getArtifactColumns(db);
+  if (cols.size === 0) {
+    return { exists: false, migrated: false, hasReviewStatus: false, hasCommentsJson: false, readonly: false };
+  }
+  let hasReviewStatus = cols.has('review_status');
+  let hasCommentsJson = cols.has('comments_json');
+  let migrated = false;
+  let readonly = false;
+
+  if (!hasReviewStatus) {
+    try {
+      db.exec("ALTER TABLE artifacts ADD COLUMN review_status TEXT NOT NULL DEFAULT 'pending'");
+      hasReviewStatus = true;
+      migrated = true;
+    } catch (err) {
+      const msg = String((err && err.message) || err).toLowerCase();
+      if (msg.includes('readonly') || msg.includes('read-only')) {
+        readonly = true;
+      } else if (msg.includes('duplicate column')) {
+        hasReviewStatus = true;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  if (!hasCommentsJson && !readonly) {
+    try {
+      db.exec("ALTER TABLE artifacts ADD COLUMN comments_json TEXT NOT NULL DEFAULT '[]'");
+      hasCommentsJson = true;
+      migrated = true;
+    } catch (err) {
+      const msg = String((err && err.message) || err).toLowerCase();
+      if (msg.includes('readonly') || msg.includes('read-only')) {
+        readonly = true;
+      } else if (msg.includes('duplicate column')) {
+        hasCommentsJson = true;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  return { exists: true, migrated, hasReviewStatus, hasCommentsJson, readonly };
+}
+
 // ── 路径解析（运行时第一道） ─────────────────────────────────────────────
 //
 // 返回结果对象，不抛异常：register 拿到 !ok 就 fail(code)，verify 拿到 !ok 就报 missing。
 // 这样「文件不在了」在读路径上不是一个异常，而是一个可展示的状态。
 
+const HASH_CHUNK_BYTES = 64 * 1024;
+
 function hashFile(absPath) {
-  const buf = readFileSync(absPath);
-  return { bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex') };
+  const fd = openSync(absPath, 'r');
+  try {
+    const hash = createHash('sha256');
+    const buf = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+    let bytes = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, HASH_CHUNK_BYTES, null);
+      if (n <= 0) break;
+      bytes += n;
+      hash.update(n === HASH_CHUNK_BYTES ? buf : buf.subarray(0, n));
+    }
+    return { bytes, sha256: hash.digest('hex') };
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
 }
 
 export function resolveArtifactPath(sourceRoot, inputPath) {
@@ -185,6 +270,9 @@ export function resolveArtifactPath(sourceRoot, inputPath) {
 
 export function mapArtifact(row) {
   if (!row) return null;
+  const rawReview = typeof row.review_status === 'string' ? row.review_status : 'pending';
+  const reviewStatus = ARTIFACT_REVIEW_STATUSES.includes(rawReview) ? rawReview : 'pending';
+  const comments = parseCommentsJson(row.comments_json);
   return {
     artifactId: row.artifact_id,
     sourceId: row.source_id,
@@ -196,6 +284,9 @@ export function mapArtifact(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     status: row.status,
+    reviewStatus,
+    comments,
+    commentsCount: comments.length,
     bytes: row.bytes,
     sha256: row.sha256,
     metadata: parseJson(row.metadata_json),
@@ -308,6 +399,7 @@ export function registerArtifact(db, record, options) {
   }
 
   const artifactId = artifactIdFor(input.sourceId, resolved.relPath);
+  ensureArtifactReviewColumns(db);
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -532,6 +624,148 @@ export function updateArtifact(db, ref, patch, options) {
   }
 }
 
+// ── 审阅闭环：行内批注与 Proceed / Comment / Reject 状态机 ─────────────────
+
+function normalizeReviewComments(rawComments, { author, decision, now }) {
+  if (rawComments === undefined || rawComments === null) return [];
+  if (!Array.isArray(rawComments)) {
+    fail(CODES.INVALID_INPUT, 'review comments must be an array', { comments: rawComments });
+  }
+  if (rawComments.length > ARTIFACT_COMMENTS_MAX) {
+    fail(CODES.INVALID_INPUT, 'too many review comments in a single request (max ' + ARTIFACT_COMMENTS_MAX + ')', { count: rawComments.length });
+  }
+  const out = [];
+  for (let i = 0; i < rawComments.length; i++) {
+    const item = rawComments[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      fail(CODES.INVALID_INPUT, 'review comment at index ' + i + ' must be an object', { index: i });
+    }
+    const text = assertString(item.text, 'comment.text', { min: 1, max: ARTIFACT_COMMENT_TEXT_MAX });
+    let line = null;
+    if (item.line !== undefined && item.line !== null && item.line !== '') {
+      const n = Number(item.line);
+      if (!Number.isInteger(n) || n < 1 || n > 10000000) {
+        fail(CODES.INVALID_INPUT, 'comment.line must be a positive integer', { index: i, line: item.line });
+      }
+      line = n;
+    }
+    let quote = null;
+    if (item.quote !== undefined && item.quote !== null && String(item.quote).trim() !== '') {
+      quote = assertString(String(item.quote), 'comment.quote', { min: 1, max: ARTIFACT_COMMENT_QUOTE_MAX, trim: false });
+    }
+    const id = 'cmt_' + Date.now().toString(36) + '_' + randomBytes(3).toString('hex');
+    out.push({
+      id,
+      line,
+      quote,
+      text,
+      author,
+      decision,
+      createdAt: now,
+    });
+  }
+  return out;
+}
+
+export function reviewArtifact(db, ref, reviewInput, options) {
+  const o = options || {};
+  const now = o.now || new Date().toISOString();
+  if (!reviewInput || typeof reviewInput !== 'object' || Array.isArray(reviewInput)) {
+    fail(CODES.INVALID_INPUT, 'reviewArtifact requires a review object', { reviewInput });
+  }
+
+  const decision = String(reviewInput.decision || '').trim().toLowerCase();
+  if (!ARTIFACT_REVIEW_DECISIONS.includes(decision)) {
+    fail(CODES.INVALID_INPUT, 'review decision must be one of ' + ARTIFACT_REVIEW_DECISIONS.join('|'), { decision });
+  }
+
+  const author = reviewInput.author === undefined || reviewInput.author === null || String(reviewInput.author).trim() === ''
+    ? 'user'
+    : assertString(String(reviewInput.author), 'review.author', { min: 1, max: 128 });
+
+  const colState = ensureArtifactReviewColumns(db);
+  if (colState.readonly || !colState.hasReviewStatus || !colState.hasCommentsJson) {
+    fail(CODES.READONLY, 'cannot migrate or write review columns on a readonly database', { colState });
+  }
+
+  const existing = readRow(db, ref);
+  if (!existing) fail(CODES.ARTIFACT_NOT_FOUND, 'no artifact for ' + JSON.stringify(ref), { ref });
+
+  const prevReviewStatus = (typeof existing.review_status === 'string' && ARTIFACT_REVIEW_STATUSES.includes(existing.review_status))
+    ? existing.review_status
+    : 'pending';
+  const prevComments = parseCommentsJson(existing.comments_json);
+  const addedComments = normalizeReviewComments(reviewInput.comments, { author, decision, now });
+
+  if (decision === 'comment' && addedComments.length === 0) {
+    fail(CODES.INVALID_INPUT, 'decision "comment" requires at least one non-empty comment', { decision });
+  }
+
+  let nextReviewStatus = prevReviewStatus;
+  if (reviewInput.reviewStatus !== undefined && reviewInput.reviewStatus !== null && String(reviewInput.reviewStatus).trim() !== '') {
+    const explicit = String(reviewInput.reviewStatus).trim().toLowerCase();
+    if (!ARTIFACT_REVIEW_STATUSES.includes(explicit)) {
+      fail(CODES.INVALID_INPUT, 'reviewStatus must be one of ' + ARTIFACT_REVIEW_STATUSES.join('|'), { reviewStatus: explicit });
+    }
+    nextReviewStatus = explicit;
+  } else if (decision === 'proceed') {
+    nextReviewStatus = 'approved';
+  } else if (decision === 'reject') {
+    nextReviewStatus = 'changes_requested';
+  } else if (decision === 'comment') {
+    nextReviewStatus = 'changes_requested';
+  }
+
+  const mergedComments = prevComments.concat(addedComments);
+  const trimmedComments = mergedComments.length > ARTIFACT_COMMENTS_MAX
+    ? mergedComments.slice(mergedComments.length - ARTIFACT_COMMENTS_MAX)
+    : mergedComments;
+  const commentsJson = JSON.stringify(trimmedComments);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('update artifacts set review_status = ?, comments_json = ?, updated_at = ? where artifact_id = ?')
+      .run(nextReviewStatus, commentsJson, now, existing.artifact_id);
+
+    // 复用 v5 append-only 触发器与 CHECK 允许的 metadata-updated 动作记录完整审阅审计事件
+    const eventId = insertEvent(db, {
+      artifactId: existing.artifact_id,
+      action: 'metadata-updated',
+      fromStatus: existing.status,
+      toStatus: existing.status,
+      bytes: existing.bytes,
+      sha256: existing.sha256,
+      detailJson: JSON.stringify({
+        event: 'review',
+        decision,
+        author,
+        fromReviewStatus: prevReviewStatus,
+        toReviewStatus: nextReviewStatus,
+        addedCommentsCount: addedComments.length,
+        totalCommentsCount: trimmedComments.length,
+        comments: addedComments.map((c) => ({ id: c.id, line: c.line, quote: c.quote, text: c.text })),
+      }),
+      createdAt: now,
+    });
+
+    const updatedRow = db.prepare('select * from artifacts where artifact_id = ?').get(existing.artifact_id);
+    db.exec('COMMIT');
+    return {
+      outcome: 'reviewed',
+      artifact: mapArtifact(updatedRow),
+      decision,
+      fromReviewStatus: prevReviewStatus,
+      reviewStatus: nextReviewStatus,
+      addedComments,
+      eventId,
+      eventsAppended: 1,
+    };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (_) { /* 可能已回滚 */ }
+    throw err;
+  }
+}
+
 // ── 校验（只读） ─────────────────────────────────────────────────────────
 //
 // state 是**磁盘的真话**：present / stale / missing。
@@ -611,32 +845,55 @@ export function listArtifacts(db, filter) {
   const f = filter || {};
   const limit = clampLimit(f.limit, 100);
   const offset = typeof f.offset === 'number' && f.offset > 0 ? Math.floor(f.offset) : 0;
-  const sourceId = f.sourceId === undefined || f.sourceId === null ? null : String(f.sourceId);
-  const kind = f.kind === undefined || f.kind === null ? null : String(f.kind);
-  const status = f.status === undefined || f.status === null ? null : String(f.status);
+  const sourceId = f.sourceId === undefined || f.sourceId === null || f.sourceId === '' ? null : String(f.sourceId);
+  const kind = f.kind === undefined || f.kind === null || f.kind === '' ? null : String(f.kind);
+  const status = f.status === undefined || f.status === null || f.status === '' ? null : String(f.status);
+  const sessionId = f.sessionId === undefined || f.sessionId === null || f.sessionId === '' ? null : String(f.sessionId);
+  const reviewStatus = f.reviewStatus === undefined || f.reviewStatus === null || f.reviewStatus === '' ? null : String(f.reviewStatus);
   if (status !== null && ARTIFACT_STATUSES.indexOf(status) === -1) {
     fail(CODES.ARTIFACT_STATUS_INVALID, 'artifact status filter must be one of ' + ARTIFACT_STATUSES.join('|'), { status });
+  }
+  if (reviewStatus !== null && ARTIFACT_REVIEW_STATUSES.indexOf(reviewStatus) === -1) {
+    fail(CODES.INVALID_INPUT, 'artifact reviewStatus filter must be one of ' + ARTIFACT_REVIEW_STATUSES.join('|'), { reviewStatus });
   }
   const prefix = f.prefix === undefined || f.prefix === null ? null : String(f.prefix);
   if (prefix !== null && prefix.indexOf('\\') !== -1) {
     fail(CODES.INVALID_INPUT, 'prefix must use forward slashes (rel paths are stored posix-normalized)', { prefix });
   }
 
-  const where = [
+  const cols = getArtifactColumns(db);
+  const hasReviewCol = cols.has('review_status');
+  if (reviewStatus !== null && !hasReviewCol) {
+    if (reviewStatus !== 'pending') {
+      return { items: [], total: 0, limit, offset };
+    }
+  }
+
+  const whereParts = [
     '(? is null or source_id = ?)',
     '(? is null or kind = ?)',
     '(? is null or status = ?)',
     "(? is null or substr(rel_path, 1, length(?)) = ?)",
-  ].join(' and ');
+    '(? is null or producer_session = ?)',
+  ];
   const args = [
     sourceId, sourceId,
     kind, kind,
     status, status,
     prefix, prefix, prefix,
+    sessionId, sessionId,
   ];
+  if (hasReviewCol) {
+    whereParts.push("(? is null or coalesce(review_status, 'pending') = ?)");
+    args.push(reviewStatus, reviewStatus);
+  }
+  const where = whereParts.join(' and ');
+  const orderSql = f.orderBy === 'updated'
+    ? 'order by updated_at desc, source_id asc, rel_path asc'
+    : 'order by source_id asc, rel_path asc';
 
   const total = db.prepare('select count(*) as n from artifacts where ' + where).get(...args).n;
-  const rows = db.prepare('select * from artifacts where ' + where + ' order by source_id asc, rel_path asc limit ? offset ?')
+  const rows = db.prepare('select * from artifacts where ' + where + ' ' + orderSql + ' limit ? offset ?')
     .all(...args, limit, offset);
   return { items: rows.map(mapArtifact), total, limit, offset };
 }

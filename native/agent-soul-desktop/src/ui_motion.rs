@@ -1,0 +1,884 @@
+//! AgentSoulNative v2.5 统一临界阻尼弹簧与一镜到底动效引擎 (`SpringPool` / `RectSpring`)。
+//!
+//! 特性：
+//! - 二阶阻尼弹簧亚步积分（Semi-Implicit Euler with sub-stepping），`dt` 强制钳制在 `[0.0, 0.05]` 秒；
+//! - 严守 **0% CPU 空闲休眠铁律**：所有弹簧落稳后自动 snap 并停帧；
+//! - 全链路感知 `MotionMode` (`Full / Reduced / Off`)：
+//!   - `Full`：标准 6 档弹簧物理（`SNAPPY_TAB` / `MODAL_POP` / `DRAWER_SLIDE` / `HERO_MORPH` / `THEME_CROSSFADE` / `MICRO_HOVER`）；
+//!   - `Reduced`：`SpatialGeometry` 通道 0ms 瞬切（无晕动症大位移），`OpacityOrColor` 通道 90ms 平滑淡入；
+//!   - `Off`：全通道 0ms 瞬切，`0 repaint` 零额外重绘。
+
+use crate::theme::MotionMode;
+use std::collections::HashMap;
+
+/// 弹簧静止收敛阈值（常规归一化位移）
+pub const SPRING_EPSILON_POS: f32 = 0.002;
+/// 弹簧静止收敛阈值（常规归一化速度）
+pub const SPRING_EPSILON_VEL: f32 = 0.01;
+/// 矩形像素弹簧收敛阈值（位移 px）
+pub const RECT_SPRING_EPSILON_POS: f32 = 0.25;
+/// 矩形像素弹簧收敛阈值（速度 px/s）
+pub const RECT_SPRING_EPSILON_VEL: f32 = 0.80;
+/// 单帧最大允许积分步长（防止切后台唤醒后数值爆炸）
+pub const SPRING_MAX_FRAME_DT: f32 = 0.05;
+/// 亚步积分步长上限（保证高刚度弹簧绝对数值稳定）
+const SPRING_SUBSTEP_DT: f32 = 0.008;
+/// `MotionMode::Reduced` 下透明度/色彩通道的标准 90ms 过渡时长
+pub const REDUCED_FADE_SEC: f32 = 0.09;
+
+/// 动效通道语义标记：决定在 `MotionMode::Reduced` 下的降级策略。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotionChannel {
+    /// 纯透明度 / 色彩过渡：`Reduced` 下走 90ms 淡入；`Off` 下 0ms 瞬切
+    OpacityOrColor,
+    /// 位移 / 缩放 / 宽度几何过渡：`Reduced` 与 `Off` 下均 0ms 瞬切（防晕动症位移）
+    #[default]
+    SpatialGeometry,
+}
+
+/// 集中式布尔值过渡辅助（全仓替代裸 `ctx.animate_bool_with_time`，严格响应 `MotionMode`）。
+/// `MotionMode::Off` 时绝不调用 egui 动画，保证零额外重绘。
+#[inline]
+pub fn animate_bool(ctx: &egui::Context, id: egui::Id, target: bool, full_sec: f32) -> f32 {
+    match crate::theme::active_motion_mode() {
+        MotionMode::Full => ctx.animate_bool_with_time(id, target, full_sec),
+        MotionMode::Reduced => ctx.animate_bool_with_time(id, target, REDUCED_FADE_SEC),
+        MotionMode::Off => {
+            if target {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// 集中式周期呼吸脉冲辅助（`0.0..=1.0`）：
+/// `Full` 正常呼吸，`Reduced` 降速 0.25x，`Off` 返回恒定 `0.68`（静息不请求重绘）。
+#[inline]
+pub fn motion_pulse(elapsed: f64, speed: f64) -> f32 {
+    match crate::theme::active_motion_mode() {
+        MotionMode::Full => (0.5 + 0.5 * (elapsed * speed).sin()) as f32,
+        MotionMode::Reduced => (0.5 + 0.5 * (elapsed * speed * 0.25).sin()) as f32,
+        MotionMode::Off => 0.68,
+    }
+}
+
+/// 二阶弹簧物理参数配置（刚度 `stiffness` 与阻尼比 `damping_ratio`，1.0 = 严格临界阻尼无过冲）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringConfig {
+    pub stiffness: f32,
+    pub damping_ratio: f32,
+}
+
+#[allow(dead_code)]
+impl SpringConfig {
+    /// 顶栏/子页激活滑块、方向切 Tab（~145ms 临界收敛）
+    pub const SNAPPY_TAB: Self = Self {
+        stiffness: 420.0,
+        damping_ratio: 1.0,
+    };
+
+    /// L2 模态弹窗、指令板、皮肤试穿坞入场（~170ms 微润收敛）
+    pub const MODAL_POP: Self = Self {
+        stiffness: 380.0,
+        damping_ratio: 0.90,
+    };
+
+    /// L2 模态弹窗退场（关闭比打开快 ~25%，临界干脆收起）
+    pub const MODAL_CLOSE: Self = Self {
+        stiffness: 520.0,
+        damping_ratio: 1.0,
+    };
+
+    /// 对话左右栏折叠、五维微调抽屉、工具折叠（~195ms 临界收敛）
+    pub const DRAWER_SLIDE: Self = Self {
+        stiffness: 260.0,
+        damping_ratio: 1.0,
+    };
+
+    /// 提案 A 灵境 ↔ 对话右翼 Live2D 共享坐标镜头推移（~275ms 剧场微刹）
+    pub const HERO_MORPH: Self = Self {
+        stiffness: 210.0,
+        damping_ratio: 0.94,
+    };
+
+    /// 8 主题切换全站色彩插值与背景换场（~240ms 临界收敛）
+    pub const THEME_CROSSFADE: Self = Self {
+        stiffness: 220.0,
+        damping_ratio: 1.0,
+    };
+
+    /// 按钮/芯片/卡片悬停与激活微反馈（~110ms 临界收敛）
+    pub const MICRO_HOVER: Self = Self {
+        stiffness: 520.0,
+        damping_ratio: 1.0,
+    };
+
+    // ── 向后兼容旧常量别名 ──
+    pub const SNAPPY: Self = Self::SNAPPY_TAB;
+    pub const SMOOTH: Self = Self::DRAWER_SLIDE;
+    pub const GENTLE: Self = Self::THEME_CROSSFADE;
+    pub const BOUNCY: Self = Self::MODAL_POP;
+
+    #[inline]
+    pub fn damping_coeff(self) -> f32 {
+        let k = self.stiffness.max(1.0);
+        let z = self.damping_ratio.clamp(0.1, 4.0);
+        2.0 * z * k.sqrt()
+    }
+}
+
+impl Default for SpringConfig {
+    fn default() -> Self {
+        Self::DRAWER_SLIDE
+    }
+}
+
+/// 单个命名 `f32` 弹簧的实时物理状态。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringState {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+    pub config: SpringConfig,
+    pub channel: MotionChannel,
+    pub settled: bool,
+}
+
+impl SpringState {
+    pub fn new(initial: f32, target: f32, config: SpringConfig) -> Self {
+        Self::new_with_channel(initial, target, config, MotionChannel::SpatialGeometry)
+    }
+
+    pub fn new_with_channel(
+        initial: f32,
+        target: f32,
+        config: SpringConfig,
+        channel: MotionChannel,
+    ) -> Self {
+        let init = sanitize_f32(initial, 0.0);
+        let tgt = sanitize_f32(target, init);
+        let settled = (init - tgt).abs() <= SPRING_EPSILON_POS;
+        Self {
+            value: if settled { tgt } else { init },
+            velocity: 0.0,
+            target: tgt,
+            config,
+            channel,
+            settled,
+        }
+    }
+
+    /// 仅当位移或速度超过静止阈值时返回 `true`。
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.is_active_eps(SPRING_EPSILON_POS, SPRING_EPSILON_VEL)
+    }
+
+    #[inline]
+    pub fn is_active_eps(&self, eps_pos: f32, eps_vel: f32) -> bool {
+        if self.settled {
+            return false;
+        }
+        (self.value - self.target).abs() > eps_pos || self.velocity.abs() > eps_vel
+    }
+
+    /// 设定新目标值；若目标偏离当前位置超出阈值则自动唤醒弹簧。
+    pub fn set_target(&mut self, target: f32) {
+        self.set_target_eps(target, SPRING_EPSILON_POS, SPRING_EPSILON_VEL);
+    }
+
+    pub fn set_target_eps(&mut self, target: f32, eps_pos: f32, eps_vel: f32) {
+        let tgt = sanitize_f32(target, self.target);
+        self.target = tgt;
+        if (self.value - self.target).abs() > eps_pos || self.velocity.abs() > eps_vel {
+            self.settled = false;
+        } else {
+            self.value = self.target;
+            self.velocity = 0.0;
+            self.settled = true;
+        }
+    }
+
+    /// 瞬移锁定到指定值并立即进入休眠。
+    pub fn snap(&mut self, value: f32) {
+        let v = sanitize_f32(value, 0.0);
+        self.value = v;
+        self.target = v;
+        self.velocity = 0.0;
+        self.settled = true;
+    }
+
+    /// 以钳制步长推进一帧弹簧物理（默认 Full 物理），返回步进后是否仍处于活跃状态。
+    pub fn step(&mut self, raw_dt: f32) -> bool {
+        self.step_eps(raw_dt, SPRING_EPSILON_POS, SPRING_EPSILON_VEL)
+    }
+
+    /// 感知 `MotionMode` 推进一帧弹簧物理。
+    pub fn step_with_mode(&mut self, raw_dt: f32, mode: MotionMode) -> bool {
+        match mode {
+            MotionMode::Off => {
+                self.snap(self.target);
+                false
+            }
+            MotionMode::Reduced => match self.channel {
+                MotionChannel::SpatialGeometry => {
+                    self.snap(self.target);
+                    false
+                }
+                MotionChannel::OpacityOrColor => {
+                    if self.settled {
+                        return false;
+                    }
+                    let dt = sanitize_f32(raw_dt, 0.0).clamp(0.0, SPRING_MAX_FRAME_DT);
+                    if dt <= 0.0 {
+                        return self.is_active();
+                    }
+                    let step_delta = (dt / REDUCED_FADE_SEC).clamp(0.0, 1.0);
+                    let diff = self.target - self.value;
+                    if diff.abs() <= step_delta.max(SPRING_EPSILON_POS) {
+                        self.snap(self.target);
+                        false
+                    } else {
+                        self.value += diff.signum() * step_delta;
+                        self.velocity = 0.0;
+                        true
+                    }
+                }
+            },
+            MotionMode::Full => self.step(raw_dt),
+        }
+    }
+
+    pub fn step_eps(&mut self, raw_dt: f32, eps_pos: f32, eps_vel: f32) -> bool {
+        if self.settled {
+            return false;
+        }
+        let dt = sanitize_f32(raw_dt, 0.0).clamp(0.0, SPRING_MAX_FRAME_DT);
+        if dt <= 0.0 {
+            return self.is_active_eps(eps_pos, eps_vel);
+        }
+
+        let k = self.config.stiffness.clamp(1.0, 2000.0);
+        let c = self.config.damping_coeff();
+
+        let steps = ((dt / SPRING_SUBSTEP_DT).ceil() as usize).clamp(1, 16);
+        let h = dt / steps as f32;
+
+        for _ in 0..steps {
+            let disp = self.target - self.value;
+            let accel = k * disp - c * self.velocity;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+        }
+
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            self.settled = true;
+            return false;
+        }
+
+        if (self.value - self.target).abs() <= eps_pos && self.velocity.abs() <= eps_vel {
+            self.value = self.target;
+            self.velocity = 0.0;
+            self.settled = true;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// 4 通道屏幕矩形弹簧（专供提案 A 灵境 ↔ 对话右翼 Live2D 共享坐标镜头推移）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectSpring {
+    pub x: SpringState,
+    pub y: SpringState,
+    pub w: SpringState,
+    pub h: SpringState,
+}
+
+impl Default for RectSpring {
+    fn default() -> Self {
+        Self::from_rect(egui::Rect::NOTHING, SpringConfig::HERO_MORPH)
+    }
+}
+
+impl RectSpring {
+    pub fn from_rect(rect: egui::Rect, cfg: SpringConfig) -> Self {
+        let (x, y, w, h) = if rect.is_finite() {
+            (rect.min.x, rect.min.y, rect.width().max(0.0), rect.height().max(0.0))
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        Self {
+            x: SpringState::new(x, x, cfg),
+            y: SpringState::new(y, y, cfg),
+            w: SpringState::new(w, w, cfg),
+            h: SpringState::new(h, h, cfg),
+        }
+    }
+
+    pub fn snap(&mut self, rect: egui::Rect) {
+        if !rect.is_finite() {
+            return;
+        }
+        self.x.snap(rect.min.x);
+        self.y.snap(rect.min.y);
+        self.w.snap(rect.width().max(0.0));
+        self.h.snap(rect.height().max(0.0));
+    }
+
+    pub fn set_target(&mut self, target: egui::Rect, cfg: SpringConfig, mode: MotionMode) {
+        if !target.is_finite() {
+            return;
+        }
+        self.x.config = cfg;
+        self.y.config = cfg;
+        self.w.config = cfg;
+        self.h.config = cfg;
+        if matches!(mode, MotionMode::Off | MotionMode::Reduced) {
+            self.snap(target);
+            return;
+        }
+        self.x
+            .set_target_eps(target.min.x, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
+        self.y
+            .set_target_eps(target.min.y, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
+        self.w.set_target_eps(
+            target.width().max(0.0),
+            RECT_SPRING_EPSILON_POS,
+            RECT_SPRING_EPSILON_VEL,
+        );
+        self.h.set_target_eps(
+            target.height().max(0.0),
+            RECT_SPRING_EPSILON_POS,
+            RECT_SPRING_EPSILON_VEL,
+        );
+    }
+
+    /// 推进一帧矩形弹簧，返回是否仍活跃；`Off` / `Reduced` 立即 `snap` 返回 `false`。
+    pub fn step(&mut self, dt: f32, mode: MotionMode) -> bool {
+        if matches!(mode, MotionMode::Off | MotionMode::Reduced) {
+            let tgt = egui::Rect::from_min_size(
+                egui::pos2(self.x.target, self.y.target),
+                egui::vec2(self.w.target.max(0.0), self.h.target.max(0.0)),
+            );
+            self.snap(tgt);
+            return false;
+        }
+        let ax = self
+            .x
+            .step_eps(dt, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
+        let ay = self
+            .y
+            .step_eps(dt, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
+        let aw = self
+            .w
+            .step_eps(dt, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
+        let ah = self
+            .h
+            .step_eps(dt, RECT_SPRING_EPSILON_POS, RECT_SPRING_EPSILON_VEL);
+        let active = ax || ay || aw || ah;
+        if !active {
+            // 全部收敛时精确 snap 目标值，消除残余亚像素误差
+            let tgt = egui::Rect::from_min_size(
+                egui::pos2(self.x.target, self.y.target),
+                egui::vec2(self.w.target.max(0.0), self.h.target.max(0.0)),
+            );
+            self.snap(tgt);
+        }
+        active
+    }
+
+    #[inline]
+    pub fn current_rect(&self) -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::pos2(self.x.value, self.y.value),
+            egui::vec2(self.w.value.max(1.0), self.h.value.max(1.0)),
+        )
+    }
+
+    /// 计算相对 `(from, to)` 的 0.0..=1.0 推移进度，用于同步驱动背景暗纱与 HUD 视差。
+    pub fn progress(&self, from: egui::Rect, to: egui::Rect) -> f32 {
+        let total_dx = to.center().x - from.center().x;
+        let total_dy = to.center().y - from.center().y;
+        let total_dw = to.width() - from.width();
+        let total_dh = to.height() - from.height();
+        let total_dist =
+            (total_dx * total_dx + total_dy * total_dy + total_dw * total_dw + total_dh * total_dh)
+                .sqrt();
+        if total_dist < 1.0 {
+            return 1.0;
+        }
+        let cur = self.current_rect();
+        let cur_dx = cur.center().x - from.center().x;
+        let cur_dy = cur.center().y - from.center().y;
+        let cur_dw = cur.width() - from.width();
+        let cur_dh = cur.height() - from.height();
+        let cur_dist =
+            (cur_dx * cur_dx + cur_dy * cur_dy + cur_dw * cur_dw + cur_dh * cur_dh).sqrt();
+        (cur_dist / total_dist).clamp(0.0, 1.0)
+    }
+}
+
+/// 统一管理全局或面板级命名 `f32` 弹簧的动效池（自动感知全局 `MotionMode`）。
+#[derive(Debug, Default, Clone)]
+pub struct SpringPool {
+    springs: HashMap<String, SpringState>,
+}
+
+#[allow(dead_code)]
+impl SpringPool {
+    pub fn new() -> Self {
+        Self {
+            springs: HashMap::new(),
+        }
+    }
+
+    /// 更新或创建命名弹簧的目标值（默认使用 `SpringConfig::DRAWER_SLIDE`，新建时从 `target` 起步以免首帧闪烁）。
+    pub fn set_target(&mut self, key: impl Into<String>, target: f32) {
+        let key_s = key.into();
+        let mode = crate::theme::active_motion_mode();
+        if let Some(st) = self.springs.get_mut(&key_s) {
+            if mode == MotionMode::Off
+                || (mode == MotionMode::Reduced && st.channel == MotionChannel::SpatialGeometry)
+            {
+                st.snap(target);
+            } else {
+                st.set_target(target);
+            }
+        } else {
+            self.springs.insert(
+                key_s,
+                SpringState::new(target, target, SpringConfig::DRAWER_SLIDE),
+            );
+        }
+    }
+
+    /// 更新或创建带自定义初值与物理参数的命名弹簧（默认 `SpatialGeometry` 通道）。
+    pub fn set_target_with(
+        &mut self,
+        key: impl Into<String>,
+        target: f32,
+        initial: f32,
+        config: SpringConfig,
+    ) {
+        self.set_target_channel(
+            key,
+            target,
+            initial,
+            config,
+            MotionChannel::SpatialGeometry,
+        );
+    }
+
+    /// 更新或创建带明确动效通道的命名弹簧（自动遵循 `MotionMode`）。
+    pub fn set_target_channel(
+        &mut self,
+        key: impl Into<String>,
+        target: f32,
+        initial: f32,
+        config: SpringConfig,
+        channel: MotionChannel,
+    ) {
+        let key_s = key.into();
+        let mode = crate::theme::active_motion_mode();
+        let should_snap = mode == MotionMode::Off
+            || (mode == MotionMode::Reduced && channel == MotionChannel::SpatialGeometry);
+        if let Some(st) = self.springs.get_mut(&key_s) {
+            st.config = config;
+            st.channel = channel;
+            if should_snap {
+                st.snap(target);
+            } else {
+                st.set_target(target);
+            }
+        } else {
+            let mut st = SpringState::new_with_channel(initial, target, config, channel);
+            if should_snap {
+                st.snap(target);
+            }
+            self.springs.insert(key_s, st);
+        }
+    }
+
+    /// 显式重置弹簧初值并向目标值运动（适用于每次 Tab 切入 / 主题换肤重新起步）。
+    pub fn restart_channel(
+        &mut self,
+        key: impl Into<String>,
+        from: f32,
+        to: f32,
+        config: SpringConfig,
+        channel: MotionChannel,
+    ) {
+        let key_s = key.into();
+        let mode = crate::theme::active_motion_mode();
+        let should_snap = mode == MotionMode::Off
+            || (mode == MotionMode::Reduced && channel == MotionChannel::SpatialGeometry);
+        let mut st = SpringState::new_with_channel(from, to, config, channel);
+        if should_snap {
+            st.snap(to);
+        }
+        self.springs.insert(key_s, st);
+    }
+
+    /// 一站式便捷接口：设置目标值并返回当前弹簧实时值（适合在 UI 渲染循环内直接调用）。
+    pub fn animate(
+        &mut self,
+        key: &str,
+        target: f32,
+        initial: f32,
+        config: SpringConfig,
+    ) -> f32 {
+        self.animate_channel(key, target, initial, config, MotionChannel::SpatialGeometry)
+    }
+
+    /// 一站式带语义通道便捷接口：设置目标值并返回当前弹簧实时值。
+    pub fn animate_channel(
+        &mut self,
+        key: &str,
+        target: f32,
+        initial: f32,
+        config: SpringConfig,
+        channel: MotionChannel,
+    ) -> f32 {
+        let mode = crate::theme::active_motion_mode();
+        let should_snap = mode == MotionMode::Off
+            || (mode == MotionMode::Reduced && channel == MotionChannel::SpatialGeometry);
+        if let Some(st) = self.springs.get_mut(key) {
+            st.config = config;
+            st.channel = channel;
+            if should_snap {
+                st.snap(target);
+            } else {
+                st.set_target(target);
+            }
+            st.value
+        } else {
+            let mut st = SpringState::new_with_channel(initial, target, config, channel);
+            if should_snap {
+                st.snap(target);
+            }
+            let val = st.value;
+            self.springs.insert(key.to_string(), st);
+            val
+        }
+    }
+
+    /// 瞬时锁定弹簧值（无过渡动画，立即休眠）。
+    pub fn snap(&mut self, key: impl Into<String>, value: f32) {
+        let key_s = key.into();
+        if let Some(st) = self.springs.get_mut(&key_s) {
+            st.snap(value);
+        } else {
+            self.springs.insert(
+                key_s,
+                SpringState::new(value, value, SpringConfig::DRAWER_SLIDE),
+            );
+        }
+    }
+
+    /// 读取当前弹簧值。
+    pub fn get(&self, key: &str) -> Option<f32> {
+        self.springs.get(key).map(|s| s.value)
+    }
+
+    /// 读取当前弹簧值，不存在时返回 `default`。
+    pub fn get_or(&self, key: &str, default: f32) -> f32 {
+        self.springs.get(key).map(|s| s.value).unwrap_or(default)
+    }
+
+    /// 读取完整状态快照。
+    pub fn state(&self, key: &str) -> Option<SpringState> {
+        self.springs.get(key).copied()
+    }
+
+    /// 当前是否仍有至少一个未收敛的活跃弹簧。
+    pub fn is_active(&self) -> bool {
+        self.springs.values().any(SpringState::is_active)
+    }
+
+    /// 当前未收敛的活跃弹簧数量。
+    pub fn active_count(&self) -> usize {
+        self.springs.values().filter(|s| s.is_active()).count()
+    }
+
+    /// 推进全部弹簧一帧（自动感知全局 `MotionMode`），返回是否仍需要下一帧重绘。
+    pub fn tick(&mut self, raw_dt: f32) -> bool {
+        self.tick_with_mode(raw_dt, crate::theme::active_motion_mode())
+    }
+
+    /// 按显式指定的 `MotionMode` 推进全部弹簧一帧（便于无全局状态依赖的单元测试）。
+    pub fn tick_with_mode(&mut self, raw_dt: f32, mode: MotionMode) -> bool {
+        let dt = sanitize_f32(raw_dt, 0.0).clamp(0.0, SPRING_MAX_FRAME_DT);
+        let mut any_active = false;
+        for st in self.springs.values_mut() {
+            if st.step_with_mode(dt, mode) {
+                any_active = true;
+            }
+        }
+        any_active
+    }
+
+    /// 推进弹簧并在且仅在仍有活跃弹簧时请求 `egui::Context` 重绘（静止或 `MotionMode::Off` 时 0% CPU 休眠）。
+    pub fn tick_and_request_repaint(&mut self, ctx: &egui::Context, raw_dt: f32) -> bool {
+        let active = self.tick(raw_dt);
+        if active {
+            ctx.request_repaint();
+        }
+        active
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.springs.remove(key);
+    }
+
+    pub fn clear(&mut self) {
+        self.springs.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.springs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.springs.is_empty()
+    }
+}
+
+#[inline]
+fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_critically_damped_converges_without_overshoot_and_sleeps() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
+        let mut pool = SpringPool::new();
+        pool.set_target_with("drawer_w", 280.0, 0.0, SpringConfig::SNAPPY);
+        assert!(pool.is_active());
+        assert_eq!(pool.active_count(), 1);
+
+        let mut max_val = 0.0_f32;
+        let mut settled_at = None;
+        for frame in 0..240 {
+            let active = pool.tick_with_mode(1.0 / 60.0, MotionMode::Full);
+            let v = pool.get("drawer_w").unwrap();
+            assert!(v.is_finite());
+            max_val = max_val.max(v);
+            if !active {
+                settled_at = Some(frame);
+                break;
+            }
+        }
+
+        assert!(
+            settled_at.is_some(),
+            "critically damped spring must converge within 4 seconds"
+        );
+        assert!(
+            max_val <= 280.5,
+            "critically damped spring should not meaningfully overshoot target: max_val={max_val}"
+        );
+        assert_eq!(pool.get("drawer_w"), Some(280.0));
+        assert!(!pool.is_active(), "settled spring must go idle (0% CPU)");
+        assert_eq!(pool.active_count(), 0);
+        // 再次 tick 仍然返回 false，绝不无故唤醒
+        assert!(!pool.tick_with_mode(1.0 / 60.0, MotionMode::Full));
+        crate::theme::set_active_theme_overrides(prev);
+    }
+
+    #[test]
+    fn spring_clamps_huge_dt_after_background_resume() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
+        let mut pool = SpringPool::new();
+        pool.set_target_with("panel_alpha", 1.0, 0.0, SpringConfig::SNAPPY);
+        // 模拟切后台 30 秒后唤醒，或传入 NaN/负值
+        let _ = pool.tick_with_mode(30.0, MotionMode::Full);
+        let v1 = pool.get("panel_alpha").unwrap();
+        assert!(v1.is_finite() && (0.0..=1.1).contains(&v1), "v1={v1}");
+
+        let _ = pool.tick_with_mode(f32::NAN, MotionMode::Full);
+        let _ = pool.tick_with_mode(-5.0, MotionMode::Full);
+        let v2 = pool.get("panel_alpha").unwrap();
+        assert!(v2.is_finite(), "NaN/negative dt must not poison spring");
+        crate::theme::set_active_theme_overrides(prev);
+    }
+
+    #[test]
+    fn spring_zero_wakeup_when_already_at_target_or_snapped() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
+        let mut pool = SpringPool::new();
+        pool.set_target("idle_key", 1.0);
+        assert!(!pool.is_active());
+        assert!(!pool.tick_with_mode(0.016, MotionMode::Full));
+
+        pool.set_target_with("snap_key", 100.0, 0.0, SpringConfig::SMOOTH);
+        assert!(pool.is_active());
+        pool.snap("snap_key", 100.0);
+        assert!(!pool.is_active());
+        assert!(!pool.tick_with_mode(0.016, MotionMode::Full));
+        crate::theme::set_active_theme_overrides(prev);
+    }
+
+    #[test]
+    fn rect_spring_converges_cleanly_in_full_and_snaps_in_off_and_reduced() {
+        let from = egui::Rect::from_min_size(egui::pos2(540.0, 60.0), egui::vec2(680.0, 720.0));
+        let to = egui::Rect::from_min_size(egui::pos2(920.0, 96.0), egui::vec2(340.0, 640.0));
+
+        // 1. Full 模式：平滑收敛且最终误差 < 0.25px
+        let mut rs = RectSpring::from_rect(from, SpringConfig::HERO_MORPH);
+        rs.set_target(to, SpringConfig::HERO_MORPH, MotionMode::Full);
+        let mut settled_frames = None;
+        for f in 0..180 {
+            let active = rs.step(1.0 / 60.0, MotionMode::Full);
+            if !active {
+                settled_frames = Some(f);
+                break;
+            }
+        }
+        assert!(settled_frames.is_some(), "RectSpring must settle cleanly");
+        let fin = rs.current_rect();
+        assert!((fin.min.x - to.min.x).abs() <= RECT_SPRING_EPSILON_POS);
+        assert!((fin.min.y - to.min.y).abs() <= RECT_SPRING_EPSILON_POS);
+        assert!((fin.width() - to.width()).abs() <= RECT_SPRING_EPSILON_POS);
+        assert!((fin.height() - to.height()).abs() <= RECT_SPRING_EPSILON_POS);
+        assert!((rs.progress(from, to) - 1.0).abs() < 1e-3);
+
+        // 2. MotionMode::Off & Reduced：零帧瞬切且 step 返回 false（零唤醒）
+        for mode in [MotionMode::Off, MotionMode::Reduced] {
+            let mut rs2 = RectSpring::from_rect(from, SpringConfig::HERO_MORPH);
+            rs2.set_target(to, SpringConfig::HERO_MORPH, mode);
+            assert!(!rs2.step(1.0 / 60.0, mode));
+            assert_eq!(rs2.current_rect(), to);
+        }
+    }
+
+    #[test]
+    fn motion_mode_off_and_reduced_respect_channels_with_zero_wakeup() {
+        let mut pool = SpringPool::new();
+        pool.springs.insert(
+            "geo".into(),
+            SpringState::new_with_channel(
+                0.0,
+                100.0,
+                SpringConfig::DRAWER_SLIDE,
+                MotionChannel::SpatialGeometry,
+            ),
+        );
+        pool.springs.insert(
+            "alpha".into(),
+            SpringState::new_with_channel(
+                0.0,
+                1.0,
+                SpringConfig::THEME_CROSSFADE,
+                MotionChannel::OpacityOrColor,
+            ),
+        );
+
+        // Reduced 模式：geo 立即 snap 到 100.0，alpha 走 90ms 渐进
+        assert!(pool.tick_with_mode(0.016, MotionMode::Reduced));
+        assert_eq!(pool.get("geo"), Some(100.0));
+        let a1 = pool.get("alpha").unwrap();
+        assert!(a1 > 0.1 && a1 < 1.0, "reduced alpha should fade: a1={a1}");
+        for _ in 0..8 {
+            pool.tick_with_mode(0.016, MotionMode::Reduced);
+        }
+        assert_eq!(pool.get("alpha"), Some(1.0));
+        assert!(!pool.tick_with_mode(0.016, MotionMode::Reduced));
+
+        // Off 模式：全部 0ms 瞬切且返回 false
+        pool.springs.insert(
+            "alpha2".into(),
+            SpringState::new_with_channel(
+                0.0,
+                1.0,
+                SpringConfig::MODAL_POP,
+                MotionChannel::OpacityOrColor,
+            ),
+        );
+        assert!(!pool.tick_with_mode(0.016, MotionMode::Off));
+        assert_eq!(pool.get("alpha2"), Some(1.0));
+        assert!(!pool.is_active());
+    }
+
+    #[test]
+    fn headless_egui_animate_bool_in_motion_off_requests_zero_repaint() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut off_ov = prev.clone();
+        off_ov.motion_mode = MotionMode::Off;
+        crate::theme::set_active_theme_overrides(off_ov);
+
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("test_motion_off_zero_repaint");
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut val_frame1 = -1.0_f32;
+        let out1 = ctx.run(raw.clone(), |ctx| {
+            val_frame1 = animate_bool(ctx, id, true, 0.20);
+        });
+        assert_eq!(val_frame1, 1.0);
+
+        let mut val_frame2 = -1.0_f32;
+        let out2 = ctx.run(raw, |ctx| {
+            val_frame2 = animate_bool(ctx, id, false, 0.20);
+        });
+        assert_eq!(val_frame2, 0.0);
+        // 第 2 帧在 MotionMode::Off 下不得安排连续重绘
+        let delay2 = out2
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert_eq!(
+            delay2,
+            std::time::Duration::MAX,
+            "MotionMode::Off must not schedule continuous repaints (out1={:?}, out2={:?})",
+            out1.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay),
+            delay2
+        );
+
+        crate::theme::set_active_theme_overrides(prev);
+    }
+}

@@ -5,7 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { SessionStore } from '../session/store.mjs';
-import { loadConfig, appRoot, devPathOr } from '../config.mjs';
+import { loadConfig, appRoot, devPathOr, personaFilesOf, DEFAULTS } from '../config.mjs';
 import { check as guardCheck, redactText as guardRedact, redactEvidence as guardRedactEvidence, redactBody as guardBody } from '../organs/guard.mjs';
 import { diagnose } from '../organs/diagnose.mjs';
 import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs';
@@ -13,9 +13,11 @@ import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs
 //   它读的是**另一个进程**（QQ 网关 / OneBot 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool } from '../federation/mcp-tools.mjs';
-import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
+import { createBgeEmbedder, createEchoEmbedder, resolveEmbedderModelDir } from '../../tools/echo-embed.mjs';
+import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { openDatabase } from '../db/engine.mjs';
+import { getActiveKernel } from '../native/kernel-client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -306,6 +308,41 @@ function echoEmbedderFor(modelDir) {
   return promise;
 }
 
+function resolveMcpEmbedderManager(cfg) {
+  if (_mcpDeps && _mcpDeps.embedderManager) return _mcpDeps.embedderManager;
+  if (globalThis.__echoEmbedderManager) return globalThis.__echoEmbedderManager;
+  const dataDir = cfg && cfg.dataDir ? cfg.dataDir : null;
+  return dataDir ? getDefaultEmbedderManager(dataDir) : null;
+}
+
+function echoEmbedderForTier(tier, cfg) {
+  const t = String(tier || 'bge-small-zh').trim();
+  if (t !== 'qwen3-0.6b') {
+    const modelDir = (cfg && cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
+    return echoEmbedderFor(modelDir);
+  }
+  const dataDir = cfg && cfg.dataDir ? cfg.dataDir : null;
+  const modelsRoot = (cfg && cfg.memory && cfg.memory.modelsRoot) || null;
+  const resolvedDir = resolveEmbedderModelDir('qwen3-0.6b', { dataDir, modelsRoot });
+  const key = 'tier:qwen3-0.6b:' + String(resolvedDir || 'auto');
+  let promise = echoEmbedderPromises.get(key);
+  if (!promise) {
+    promise = createEchoEmbedder({ tier: 'qwen3-0.6b', modelDir: resolvedDir || undefined, dataDir, modelsRoot });
+    echoEmbedderPromises.set(key, promise);
+    promise.catch(() => { if (echoEmbedderPromises.get(key) === promise) echoEmbedderPromises.delete(key); });
+  }
+  return promise;
+}
+
+async function resolveActiveMcpWindowEmbedder(db, cfg) {
+  const mgr = resolveMcpEmbedderManager(cfg);
+  const tier = mgr && typeof mgr.getEffectiveSearchTier === 'function'
+    ? mgr.getEffectiveSearchTier(db)
+    : 'bge-small-zh';
+  const embedder = await echoEmbedderForTier(tier, cfg);
+  return { embedder, tier };
+}
+
 function echoReaderFor(dbPath, openMetaStore) {
   const key = path.resolve(dbPath);
   let reader = echoReaderStores.get(key);
@@ -364,7 +401,8 @@ async function runEchoTool(name, args) {
   }
   try {
     if (name === 'soul_echo_stats') {
-      const r = st.echoStats();
+      const deep = args && args.deep === true;
+      const r = st.echoStats({ fast: !deep, deep });
       return JSON.stringify(Object.assign({ ok: r.ok === true, db: dbPath, readonly: true }, r), null, 2);
     }
 
@@ -396,9 +434,11 @@ async function runEchoTool(name, args) {
       //     window_search   → 句子窗口：问「哪一句真的说了这件事」，更锐利，带原文字符区间。
       //   ★ model key 不能自己编：走 windowSpecFromFingerprint + 库里查，与 semantic_search 同一套判据。
       let embedder;
+      let activeTier = 'bge-small-zh';
       try {
-        const modelDir = (cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
-        embedder = await echoEmbedderFor(modelDir);
+        const resolved = await resolveActiveMcpWindowEmbedder(st.db, cfg);
+        embedder = resolved.embedder;
+        activeTier = resolved.tier;
       } catch (error) {
         return JSON.stringify({ ok: false, code: 'MODEL_UNAVAILABLE', readonly: true, granularity: 'sentence-window',
           why: ECHO_CODE_TEXT.MODEL_UNAVAILABLE, detail: String((error && error.message) || error).slice(0, 300), results: [] }, null, 2);
@@ -421,7 +461,7 @@ async function runEchoTool(name, args) {
           echoSourceId: args.echoSourceId,
           limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(100, Number(args.limit))) : 10,
         });
-        return JSON.stringify(Object.assign({ ok: true, db: dbPath, readonly: true }, result), null, 2);
+        return JSON.stringify(Object.assign({ ok: true, db: dbPath, readonly: true, embedderTier: activeTier }, result), null, 2);
       } catch (error) {
         const wCode = String((error && error.code) || '');
         if (wCode.startsWith('ECHO_WINDOW_') || wCode === 'INVALID_INPUT') {
@@ -467,6 +507,45 @@ async function runEchoTool(name, args) {
     }
 
 if (name === 'soul_echo_search') {
+      const mode = String((args && args.mode) || 'fts').trim().toLowerCase();
+      if (mode === 'hybrid') {
+        const { echoHybridSearch } = await import('../db/echo-hybrid-search.mjs');
+        const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10;
+        let embedder = null;
+        if (args.enableVector !== false) {
+          try {
+            const hasWindowModel = st.db
+              .prepare("SELECT 1 FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' LIMIT 1")
+              .get();
+            if (hasWindowModel) {
+              const resolved = await resolveActiveMcpWindowEmbedder(st.db, cfg);
+              embedder = resolved.embedder;
+            }
+          } catch {
+            embedder = null;
+          }
+        }
+        const hr = await echoHybridSearch(st.db, String(args.query == null ? '' : args.query), {
+          limit,
+          since: args.since,
+          until: args.until,
+          echoSourceId: args.echoSourceId,
+          includeNonDialogue: args.includeNonDialogue === true,
+          excludeSuperseded: args.excludeSuperseded === true,
+          enableVector: args.enableVector !== false,
+          embedder,
+        });
+        return JSON.stringify(Object.assign({ db: dbPath, readonly: true, mode: 'hybrid' }, hr), null, 2);
+      }
+      if (mode !== 'fts') {
+        return JSON.stringify({
+          ok: false,
+          code: 'INVALID_INPUT',
+          db: dbPath,
+          readonly: true,
+          why: 'mode 仅支持 fts | hybrid',
+        }, null, 2);
+      }
       const r = st.echoSearch(String(args.query == null ? '' : args.query), {
         surface: args.surface,
         limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10,
@@ -749,20 +828,23 @@ export const TOOLS = [
     //   ★ 不合并的理由：帧是「说过的话」，派生索引是「别人建的一份索引」——两份来源不同的数据，
     //     合并查询会让「这条是谁说的、来自哪份索引」变得不可回答。
     description: 'ECHO 派生索引检索（meta.sqlite 的 echo_words / echo_summaries）——只读。'
-      + '语义与 v9 原型同一条：ECHO 同款归一 + AND + 原文子串核实，FTS 只是候选超集。'
-      + '结果是带门牌的命中：log:/v4log:<sid>#seq=<n> 与 idx:<cmp-id>。'
-      + '★ exhausted=false 只表示「没有证明完整」，不等于「后面还有」。'
-      + '★ 索引与 FTS 计数不一致时显式报 ECHO_INDEX_STALE，绝不回一份少命中的结果。',
+      + '默认 mode=fts：语义与 v9 原型同一条（ECHO 同款归一 + AND + 原文子串核实，FTS 只是候选超集）；'
+      + '可选 mode=hybrid：启用 ECHO P0 三路动态权重 RRF（FTS5 + 句窗语义向量 + 《墨》双时态账本）与 CRAG 三态门控（high/ambiguous/abstain），'
+      + '自动标注并压制已被废止的旧《墨》（superseded/supersededBy/validUntil）。'
+      + '结果带门牌：log:/v4log:<sid>#seq=<n>、idx:<cmp-id> 与 墨:<rowId>。'
+      + '★ 索引与 FTS 计数不一致时 fts 模式显式报 ECHO_INDEX_STALE，绝不回一份少命中的结果。',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: '查询串（整串子串语义，大小写不敏感）' },
-        surface: { type: 'string', enum: ['all', 'words', 'summaries'], description: '搜哪一面（默认 all）' },
-        limit: { type: 'integer', description: '每个面最多几条（默认 10，上限 50）' },
+        query: { type: 'string', description: '查询串（fts 模式为整串子串语义；hybrid 模式支持自然语言+精确符号+否定/时态混合查询）' },
+        mode: { type: 'string', enum: ['fts', 'hybrid'], description: '检索模式：默认 fts；hybrid 启用 P0 三路动态 RRF + CRAG 门控 + 《墨》双时态废止链' },
+        surface: { type: 'string', enum: ['all', 'words', 'summaries'], description: '搜哪一面（仅 mode=fts，默认 all）' },
+        limit: { type: 'integer', description: '最多返回几条（默认 10，上限 50）' },
         since: { type: 'string', description: '起始时间 ISO-8601（含）' },
         until: { type: 'string', description: '截止时间 ISO-8601（含）' },
         echoSourceId: { type: 'string', description: '只搜这一个 ECHO 来源（id 见 soul_echo_stats）' },
         includeNonDialogue: { type: 'boolean', description: '可选：true 时包括 injection / other 词行；默认仅搜 dialogue 词行。摘要面不受此开关影响。' },
+        excludeSuperseded: { type: 'boolean', description: '仅 mode=hybrid：true 时彻底隐藏已被废止的旧《墨》；默认 false（保留标注 superseded/supersededBy 但大幅降权下沉）。' },
       },
       required: ['query'],
     },
@@ -819,10 +901,18 @@ export const TOOLS = [
   },
   {
     name: 'soul_echo_stats',
-    description: 'ECHO 派生索引的状态：每个来源（路径/版本/namespace/代次/state/游标）+ words/summaries 与两张 FTS 的计数与对齐，'
-      + '以及构建审计（echo_source_builds 只追加、一代一行）是否自洽。'
+    description: 'ECHO 派生索引的状态：每个来源（路径/版本/namespace/代次/state/游标）+ words/summaries 计数与对齐，'
+      + '以及构建审计是否自洽。默认走毫秒级快速统计（不触发 FTS5 全表扫描）；如需逐源逐行与孤儿 FTS 深度体检，请传 deep: true。'
       + '★ 库没有 v9 表时回 available:false + ECHO_INDEX_MISSING（不抛、不冒充「0 条」）。',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deep: {
+          type: 'boolean',
+          description: '可选：true 时执行完整 FTS 逐源对齐与孤儿行深度校验（GB 级大库可能耗时数十秒）；默认 false 走毫秒级快速统计。',
+        },
+      },
+    },
   },
   {
     name: 'soul_self',
@@ -1019,20 +1109,35 @@ export const TOOLS = [
   },
 ];
 
+/** 运行时可选 Aurabot 全局联动工具适配器（由 core-entry.mjs 注入；非静态核心工具，受 bridge.dshTools 与只读闸门双重控制） */
+let _aurabotGlobalTools = null;
+export function setAurabotGlobalTools(adapter) {
+  _aurabotGlobalTools = adapter && typeof adapter.listMcpTools === 'function' ? adapter : null;
+}
+
 /**
- * 返回当前可暴露的 MCP 工具全集（静态核心 + 热加载插件动态 MCP 工具）。
+ * 返回当前可暴露的 MCP 工具全集（静态核心 + 热加载插件动态 MCP 工具 + Aurabot 全局联动工具）。
  * ★ AGENT_SOUL_READONLY=1 时严格只暴露经 write-manifest 冻结的静态 TOOLS，保证 G1 fail-closed。
  */
 export function getAllTools() {
   if (readonlyEnabled()) return TOOLS;
   const host = globalThis.__pluginHost;
-  if (!host || typeof host.listMcpTools !== 'function') return TOOLS;
   let dyn = [];
-  try { dyn = host.listMcpTools() || []; } catch { dyn = []; }
-  if (!Array.isArray(dyn) || !dyn.length) return TOOLS;
+  if (host && typeof host.listMcpTools === 'function') {
+    try { dyn = host.listMcpTools() || []; } catch { dyn = []; }
+  }
+  let abTools = [];
+  if (_aurabotGlobalTools && typeof _aurabotGlobalTools.listMcpTools === 'function') {
+    try { abTools = _aurabotGlobalTools.listMcpTools() || []; } catch { abTools = []; }
+  }
+  const combined = [
+    ...(Array.isArray(dyn) ? dyn : []),
+    ...(Array.isArray(abTools) ? abTools : []),
+  ];
+  if (!combined.length) return TOOLS;
   const seen = new Set(TOOLS.map((t) => t.name));
   const merged = [...TOOLS];
-  for (const t of dyn) {
+  for (const t of combined) {
     if (!t || !t.name || seen.has(t.name)) continue;
     seen.add(t.name);
     merged.push({
@@ -1228,6 +1333,63 @@ export async function runLedger(args, cfg, sessionId) {
   ).join('\n');
 }
 
+/**
+ * 快速健康计数（P0-1）：严禁同步遍历 s.load(x.id) 读取全量 frames.jsonl 阻塞事件循环。
+ * 与 GET /api/health 同口径：优先读 Rust kernel 内存 status()，其次读已缓存的 listCache / ix / cache，
+ * 保证 2,000+ 会话下耗时 < 20ms。
+ */
+export function computeFastHealth(s, cfg, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const k = o.kernel || (s && s.kernel) || _mcpDeps.kernel || getActiveKernel();
+  let kStat = null;
+  if (k && typeof k.status === 'function') {
+    try { kStat = k.status(); } catch { kStat = null; }
+  }
+  const kernelReady = Boolean(kStat && kStat.ready);
+  const hasKernelSessions = kernelReady && Number.isFinite(kStat.sessions) && kStat.sessions > 0;
+  const hasKernelRows = kernelReady && Number.isFinite(kStat.rows) && kStat.rows >= 0;
+
+  let sessions = 0;
+  if (hasKernelSessions) {
+    sessions = kStat.sessions;
+  } else if (s && Array.isArray(s.listCache) && s.listCache.length > 0) {
+    sessions = s.listCache.length;
+  } else if (s && typeof s.list === 'function') {
+    const list = s.list();
+    sessions = Array.isArray(list) ? list.length : 0;
+  }
+
+  let frames = 0;
+  let framesSource = 'none';
+  if (hasKernelRows && (kStat.rows > 0 || sessions === 0)) {
+    frames = kStat.rows;
+    framesSource = 'kernel';
+  } else if (s && s.ixBuilt && s.ix instanceof Map && s.ix.size > 0) {
+    for (const rows of s.ix.values()) {
+      if (Array.isArray(rows)) frames += rows.length;
+    }
+    framesSource = 'index-memory';
+  } else if (s && s.cache instanceof Map && s.cache.size > 0) {
+    for (const st of s.cache.values()) {
+      if (st && Array.isArray(st.frames)) frames += st.frames.length;
+    }
+    framesSource = 'session-cache';
+  } else if (s && s.ix instanceof Map && s.ix.size > 0) {
+    for (const rows of s.ix.values()) {
+      if (Array.isArray(rows)) frames += rows.length;
+    }
+    framesSource = 'index-memory';
+  }
+
+  return {
+    sessions,
+    frames,
+    framesSource,
+    dataDir: (cfg && cfg.dataDir) || null,
+    ...SERVER_INFO,
+  };
+}
+
 let _mcpDeps = {};
 
 /** 供 Core 注入可选运行依赖（如 hmmDispatcher），用于读类 MCP 回执的无打扰 _hmmChain 增量附着。 */
@@ -1328,9 +1490,99 @@ function attachHmmChainDeltaIfNeeded(name, args, rawResult, ctx = {}) {
  *   两条 MCP 腿（mcp.mjs / mcp-http.mjs）都是 2 参数调用。
  * ★ 硬规矩：拿不到调用者身份**不许抛** —— 退回「最近写过的那条」，并在输出里说清取的是谁。
  */
+let _lastFederationInboxFingerprint = '';
+
+/** 复位无打扰联邦未读提醒指纹（供测试隔离使用）。 */
+export function resetFederationInboxNoticeCache() {
+  _lastFederationInboxFingerprint = '';
+}
+
+/**
+ * 外端 → Antigravity 零打扰未读脉搏（_federationInbox）：
+ *   · 仅对只读 JSON 工具回执生效，且跳过 soul_federation_* 自身避免递归/重复；
+ *   · 0 未读时严格 0 字节不附带；
+ *   · 同一批未读指纹仅提醒 1 次（绝不反复刷屏），有新来信或全部已读清零后再次生效；
+ *   · 内嵌 Harness（带 runtimeTailSink）交包尾不落盘正文。
+ */
+function attachFederationInboxNoticeIfNeeded(name, args, rawResult, ctx = {}) {
+  if (typeof rawResult !== 'string') return rawResult;
+  if (typeof name === 'string' && name.startsWith('soul_federation_')) return rawResult;
+  const trimmed = rawResult.trimStart();
+  if (!trimmed.startsWith('{')) return rawResult;
+
+  let verdict = '';
+  try {
+    verdict = classifyMcpCall(name, args).verdict;
+  } catch {
+    return rawResult;
+  }
+  if (verdict !== 'read') return rawResult;
+
+  const mesh = (ctx && ctx.federationMesh)
+    || _mcpDeps.federationMesh
+    || globalThis.__federationMesh
+    || null;
+  if (!mesh || typeof mesh.readInbox !== 'function') return rawResult;
+
+  const targetPeer = String((ctx && ctx.federationPeer) || 'antigravity').trim().toLowerCase();
+  let inbox = null;
+  try {
+    inbox = mesh.readInbox(targetPeer, { unreadOnly: true, markRead: false, limit: 5 });
+  } catch {
+    return rawResult;
+  }
+  if (!inbox || !inbox.ok || !Array.isArray(inbox.messages) || inbox.unreadCount <= 0) {
+    _lastFederationInboxFingerprint = '';
+    return rawResult;
+  }
+
+  const fingerprint = `${targetPeer}:${inbox.unreadCount}:${inbox.messages.map((m) => m.id).join(',')}`;
+  if (fingerprint === _lastFederationInboxFingerprint) {
+    return rawResult;
+  }
+  _lastFederationInboxFingerprint = fingerprint;
+
+  const latest = inbox.messages[inbox.messages.length - 1];
+  const notice = {
+    peer: targetPeer,
+    unread: inbox.unreadCount,
+    latest: latest ? {
+      id: latest.id,
+      from: latest.fromPeer,
+      kind: latest.kind,
+      title: String(latest.title || '').slice(0, 80),
+      at: latest.createdAt || null,
+    } : null,
+    hint: `有 ${inbox.unreadCount} 条跨端未读来信，可调用 soul_federation_inbox(peer="${targetPeer}") 查收`,
+  };
+
+  if (ctx && typeof ctx.runtimeTailSink === 'function') {
+    try {
+      ctx.runtimeTailSink({
+        id: 'federation-inbox-notice',
+        title: '跨端联邦未读提醒（_federationInbox）',
+        text: JSON.stringify(notice),
+      });
+    } catch {}
+    return rawResult;
+  }
+
+  try {
+    const parsed = JSON.parse(rawResult);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, '_federationInbox')) {
+      return rawResult;
+    }
+    parsed._federationInbox = notice;
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return rawResult;
+  }
+}
+
 export async function callTool(name, args, ctx = {}) {
   const raw = await callToolCore(name, args, ctx);
-  return attachHmmChainDeltaIfNeeded(name, args, raw, ctx);
+  const withHmm = attachHmmChainDeltaIfNeeded(name, args, raw, ctx);
+  return attachFederationInboxNoticeIfNeeded(name, args, withHmm, ctx);
 }
 
 async function callToolCore(name, args, ctx = {}) {
@@ -1345,6 +1597,25 @@ async function callToolCore(name, args, ctx = {}) {
       // MCP 的 content.text 只认字符串；结构由工具自己保证（{ok, ...} → JSON）。
       return JSON.stringify(await qq.run(args || {}), null, 2);
     }
+  }
+
+  // ★★ 2026-12-07（P0-1）：soul_health 在 store() 之前快速分派。
+  //   · 若调用方传入 ctx.store 或 Rust kernel 已就绪，零新建 SessionStore、零遍历 s.load(x.id)，< 1ms 返回；
+  //   · 否则仅复用/打开轻量 store 并走 computeFastHealth（只读内存缓存/清单，绝不读全量 frames.jsonl）。
+  if (name === 'soul_health') {
+    if (ctx && ctx.store) {
+      return JSON.stringify(computeFastHealth(ctx.store, ctx.cfg || ctx.store.__cfg || null, ctx), null, 2);
+    }
+    const fastK = (ctx && ctx.kernel) || _mcpDeps.kernel || getActiveKernel();
+    const fastKStat = fastK && typeof fastK.status === 'function'
+      ? (() => { try { return fastK.status(); } catch { return null; } })()
+      : null;
+    if (fastKStat && fastKStat.ready && Number.isFinite(fastKStat.sessions) && fastKStat.sessions > 0) {
+      const fastCfg = (ctx && ctx.cfg) || (_store && _store.__cfg) || echoConfig();
+      return JSON.stringify(computeFastHealth(_store, fastCfg, { ...ctx, kernel: fastK }), null, 2);
+    }
+    const hs = store();
+    return JSON.stringify(computeFastHealth(hs, (ctx && ctx.cfg) || hs.__cfg, ctx), null, 2);
   }
 
   // ★★ 2026-11-18：ECHO 工具**同样在 store() 之前**分派。
@@ -1565,6 +1836,10 @@ async function callToolCore(name, args, ctx = {}) {
       const res = await pHost.callMcpTool(name, args || {}, ctx);
       return typeof res === 'string' ? res : JSON.stringify(res, null, 2);
     }
+    if (_aurabotGlobalTools && typeof _aurabotGlobalTools.hasTool === 'function' && _aurabotGlobalTools.hasTool(name)) {
+      const res = await _aurabotGlobalTools.callTool(name, args || {}, ctx);
+      return typeof res === 'string' ? res : JSON.stringify(res, null, 2);
+    }
   }
   const s = store();
   const cfg = s.__cfg;
@@ -1637,8 +1912,8 @@ async function callToolCore(name, args, ctx = {}) {
 
   if (name === 'soul_persona') {
     const { PersonaLayer } = await import('../persona/layer.mjs');
-    const p = new PersonaLayer({ budget: (cfg.persona && cfg.persona.budget) || 80000 });
-    const r = p.load((cfg.persona && cfg.persona.files) || [], { root: ROOT });
+    const p = new PersonaLayer({ budget: (cfg.persona && cfg.persona.budget) || DEFAULTS.persona.budget });
+    const r = p.load(personaFilesOf(cfg), { root: ROOT });
     const out = p.render();
     return out.text
       + '\n\n---\n已装 ' + r.loaded + ' 个文件，' + out.used + 'B / 预算 ' + out.budget + 'B'
@@ -2094,12 +2369,6 @@ async function callToolCore(name, args, ctx = {}) {
     const p = new MnemonProbe(dir);
     const m = p.measure();
     return (p.render ? p.render(m) : JSON.stringify(m, null, 2));
-  }
-  if (name === 'soul_health') {
-    const list = s.list();
-    let frames = 0;
-    for (const x of list) { const st = s.load(x.id); if (st) frames += st.frames.length; }
-    return JSON.stringify({ sessions: list.length, frames, dataDir: cfg.dataDir, ...SERVER_INFO }, null, 2);
   }
 
   if (name === 'soul_cleanup') {

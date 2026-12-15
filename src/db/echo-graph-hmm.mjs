@@ -74,9 +74,158 @@ const ZH_STOPWORDS = new Set([
   '时候', '地方', '东西', '事情', '就是', '还是', '或者', '不是', '没有',
   '非常', '比较', '稍微', '继续', '开始', '进行', '关于', '通过', '使用',
   '还有', '好的', '谢谢', '你好', '您好', '话题', '换个', '聊聊', '说说',
-  '讲讲', '顺便', '顺带', '问下', '问一', '一下', '怎么', '如何', '是否',
+  '讲讲', '顺便', '顺带', '问下', '问一', '如何', '是否', '不要', '之后',
+  '之前', '以后', '以前', '可能', '帮忙', '查下',
   '能否', '有没有', '为什么', '怎么样',
 ]);
+
+// 多字功能短语（长度降序排列）：在单字虚词切分前先替换为空格，彻底消灭 '个代'/'为什'/'者米' 等错位碎片
+const ZH_MULTI_STOP_PHRASES = [
+  '为什么', '怎么样', '有没有', '能不能', '是不是', '要不要', '怎么办', '怎么搞', '怎么弄', '查一下', '看一下',
+  '我们', '你们', '他们', '她们', '它们', '这个', '那个', '这些', '那些',
+  '什么', '怎么', '怎样', '如何', '为何', '为啥', '或者', '一下', '一些', '一个', '一样', '一直', '一起', '一般',
+  '可以', '不能', '能够', '应该', '已经', '正在', '不要', '没有', '还是', '之后', '之前', '以后', '以前',
+  '因为', '所以', '如果', '但是', '不过', '然后', '接着', '刚才', '现在', '目前',
+  '今天', '明天', '昨天', '这里', '那里', '哪里', '帮我', '帮忙', '看看', '看下', '查下',
+  '觉得', '认为', '需要', '想要', '知道', '可能', '请问', '麻烦', '不是', '就是', '还有',
+  '非常', '比较', '稍微', '继续', '开始', '进行', '关于', '通过', '使用',
+  '好的', '谢谢', '你好', '您好', '话题', '换个', '聊聊', '说说', '讲讲', '顺便', '顺带', '问下', '是否', '能否',
+];
+const ZH_MULTI_STOP_RE = new RegExp(ZH_MULTI_STOP_PHRASES.join('|'), 'g');
+
+// 高频开发/日常泛词黑名单（在全库文档数 >= 200 的生产大库中过滤，避免高频泛词污染种子召回；小测试库保留以兼容旧单测）
+const ZH_GENERIC_DEV_LIST = [
+  '代码', '文件', '配置', '设置', '日志', '报错', '测试', '问题', '系统', '接口',
+  '数据', '缓存', '服务', '启动', '重启', '界面', '效果', '运行', '结果', '处理',
+  '文档', '项目', '进度', '功能', '方法', '逻辑', '内容', '信息', '情况', '方式',
+  '时间', '状态', '修改', '更新', '检查', '排查', '确认', '优化', '实现', '支持',
+  '默认', '当前', '相关', '部分', '所有', '其他', '里面', '外面', '感觉', '时候',
+  '地方', '事情', '东西', '分析', '解决', '方案', '原因', '异常',
+];
+const ZH_GENERIC_DEV_WORDS = new Set(ZH_GENERIC_DEV_LIST);
+const ZH_GENERIC_STRIP_RE = new RegExp(ZH_GENERIC_DEV_LIST.join('|'), 'g');
+
+// 运行期注入/系统模板标记（绝不进入 HMM 种子检索或作为推送正文）
+const RUNTIME_INJECTION_MARKERS = Object.freeze([
+  'Current runtime context',
+  'MNEMON RUNTIME MEMORY SNAPSHOT',
+  '<runtime_tail>',
+  '<system-reminder>',
+  'background job ',
+  '[Plugin context',
+  '[既视感]',
+  '===== ECHO ',
+]);
+
+const LARGE_CORPUS_THRESHOLD = 200;
+const CORPUS_STATS_TTL_MS = 60 * 1000;
+const MAX_DF_RATIO = 0.03;
+const MAX_DF_ABS = 4000;
+const NOISE_HUB_DEGREE_LIMIT = 40;
+const corpusStatsCache = new WeakMap();
+
+export function isRuntimeInjectionText(text) {
+  const raw = String(text == null ? '' : text);
+  if (!raw) return false;
+  const trimmed = raw.trimStart();
+  const lower = trimmed.slice(0, 1200).toLowerCase();
+  for (const marker of RUNTIME_INJECTION_MARKERS) {
+    if (trimmed.includes(marker) || lower.includes(marker.toLowerCase())) return true;
+  }
+  return false;
+}
+
+export function isShortGreetingOrNoise(text) {
+  const raw = String(text == null ? '' : text).trim();
+  if (!raw) return true;
+  const effective = raw.replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (effective.length >= 6) return false;
+  return extractStrongEntities(raw, { maxEntities: 4 }).length === 0;
+}
+
+function normalizeSessionIdForCompare(sid) {
+  return String(sid == null ? '' : sid).trim().replace(/^(?:agy-|session-)/i, '').toLowerCase();
+}
+
+function getMetaCorpusStats(metaDb, nowMs) {
+  if (!metaDb || typeof metaDb.prepare !== 'function') {
+    return { totalWordCount: 0, hasContentClass: false, hasLen: false };
+  }
+  const cached = corpusStatsCache.get(metaDb);
+  if (cached && (nowMs - cached.at) < CORPUS_STATS_TTL_MS) {
+    return cached;
+  }
+  let totalWordCount = 0;
+  let hasContentClass = false;
+  let hasLen = false;
+  try {
+    const row = metaDb.prepare('SELECT COUNT(*) AS n FROM echo_words').get();
+    totalWordCount = Number(row && row.n) || 0;
+  } catch {}
+  try {
+    const cols = new Set(metaDb.prepare('PRAGMA table_info(echo_words)').all().map((c) => String(c.name)));
+    hasContentClass = cols.has('content_class');
+    hasLen = cols.has('len');
+  } catch {}
+  const stats = { totalWordCount, hasContentClass, hasLen, at: nowMs };
+  corpusStatsCache.set(metaDb, stats);
+  return stats;
+}
+
+function queryTermDfEstimate(metaDb, term, dfCap) {
+  const expr = '"' + String(term).replace(/"/g, '""') + '"';
+  try {
+    const row = metaDb.prepare(
+      'SELECT COUNT(*) AS df FROM (SELECT 1 FROM echo_words_fts WHERE echo_words_fts MATCH ? LIMIT ?)'
+    ).get(expr, dfCap);
+    return Number(row && row.df) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function computeIdfWeight(totalWordCount, df) {
+  const N = Math.max(1, Number(totalWordCount) || 1);
+  const d = Math.max(0, Number(df) || 0);
+  const denom = Math.log(1 + N / 5);
+  if (!Number.isFinite(denom) || denom <= 0) return 1.0;
+  const raw = Math.log(1 + N / (1 + d)) / denom;
+  return Math.min(1.0, Math.max(0.15, raw));
+}
+
+function fetchOutDegrees(graphDb, sid, nodeIds) {
+  const out = new Map();
+  if (!graphDb || typeof graphDb.prepare !== 'function' || !Array.isArray(nodeIds) || nodeIds.length === 0) {
+    return out;
+  }
+  const unique = Array.from(new Set(nodeIds));
+  const ph = unique.map(() => '?').join(',');
+  try {
+    const stmt = graphDb.prepare(
+      'SELECT src, COUNT(*) AS deg FROM ge WHERE sid = ? AND src IN (' + ph + ') GROUP BY src'
+    );
+    const rows = stmt.all.apply(stmt, [sid].concat(unique));
+    for (const r of rows) out.set(String(r.src), Number(r.deg) || 0);
+  } catch {}
+  return out;
+}
+
+function extractStrongEntityTokens(entities) {
+  const out = new Set();
+  for (const ent of entities || []) {
+    const bare = String(ent || '').replace(/^(?:file|sym|id|dom):/, '').toLowerCase();
+    if (!bare) continue;
+    out.add(bare);
+    const leaf = bare.includes('/') ? bare.split('/').pop() : bare;
+    if (leaf) out.add(leaf);
+    const stem = leaf.replace(/\.[a-z0-9]{1,8}$/i, '');
+    if (stem && stem.length >= 2) out.add(stem);
+    for (const part of stem.split(/[-_.]+/)) {
+      if (part.length >= 2 && !EN_STOPWORDS.has(part)) out.add(part);
+    }
+  }
+  return out;
+}
 
 const EN_STOPWORDS = new Set([
   'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'not', 'are',
@@ -127,6 +276,7 @@ export function extractTopicTerms(text, opts = {}) {
   const maxTerms = Number.isFinite(Number(opts.maxTerms)) && Number(opts.maxTerms) > 0
     ? Math.floor(Number(opts.maxTerms))
     : 64;
+  const filterGeneric = Boolean(opts.filterGeneric);
 
   const primary = [];
   const secondary = [];
@@ -134,6 +284,7 @@ export function extractTopicTerms(text, opts = {}) {
 
   const pushUnique = (target, term) => {
     if (!term || seen.has(term)) return;
+    if (filterGeneric && ZH_GENERIC_DEV_WORDS.has(term)) return;
     seen.add(term);
     target.push(term);
   };
@@ -147,26 +298,32 @@ export function extractTopicTerms(text, opts = {}) {
     pushUnique(primary, tok);
   }
 
-  // 2. 中文片段按虚词切块 → 先采主干（步长 2 的不重叠 bigram + 尾 bigram），再补重叠 bigram
+  // 2. 中文片段：先剥除多字功能短语（大库模式同步剥除泛词短语，消灭跨泛词边界碎片如 '置文'/'动日'/'码文'），再按单字虚词切块
   CJK_RUN_RE.lastIndex = 0;
   let cm;
   while ((cm = CJK_RUN_RE.exec(raw)) !== null) {
-    const clauses = cm[0].split(ZH_PARTICLE_SPLIT_RE);
-    for (const clause of clauses) {
-      if (clause.length < 2) continue;
-      const chars = Array.from(clause);
-      if (chars.length < 2) continue;
-      for (let i = 0; i + 1 < chars.length; i += 2) {
-        const bg = chars[i] + chars[i + 1];
-        if (!ZH_STOPWORDS.has(bg)) pushUnique(primary, bg);
-      }
-      if (chars.length % 2 === 1 && chars.length >= 3) {
-        const tailBg = chars[chars.length - 2] + chars[chars.length - 1];
-        if (!ZH_STOPWORDS.has(tailBg)) pushUnique(primary, tailBg);
-      }
-      for (let i = 1; i + 1 < chars.length; i += 2) {
-        const bg = chars[i] + chars[i + 1];
-        if (!ZH_STOPWORDS.has(bg)) pushUnique(secondary, bg);
+    let stripped = cm[0].replace(ZH_MULTI_STOP_RE, ' ');
+    if (filterGeneric) stripped = stripped.replace(ZH_GENERIC_STRIP_RE, ' ');
+    const segments = stripped.split(/\s+/);
+    for (const seg of segments) {
+      if (!seg || seg.length < 2) continue;
+      const clauses = seg.split(ZH_PARTICLE_SPLIT_RE);
+      for (const clause of clauses) {
+        if (clause.length < 2) continue;
+        const chars = Array.from(clause);
+        if (chars.length < 2) continue;
+        for (let i = 0; i + 1 < chars.length; i += 2) {
+          const bg = chars[i] + chars[i + 1];
+          if (!ZH_STOPWORDS.has(bg)) pushUnique(primary, bg);
+        }
+        if (chars.length % 2 === 1 && chars.length >= 3) {
+          const tailBg = chars[chars.length - 2] + chars[chars.length - 1];
+          if (!ZH_STOPWORDS.has(tailBg)) pushUnique(primary, tailBg);
+        }
+        for (let i = 1; i + 1 < chars.length; i += 2) {
+          const bg = chars[i] + chars[i + 1];
+          if (!ZH_STOPWORDS.has(bg)) pushUnique(secondary, bg);
+        }
       }
     }
   }
@@ -209,17 +366,22 @@ export function computeTopicSimilarity(currentTerms, topicBag) {
   };
 }
 
-function queryTermSeeds(metaDb, term, limit, echoSourceId) {
+function queryTermSeeds(metaDb, term, limit, echoSourceId, opts = {}) {
   const expr = '"' + String(term).replace(/"/g, '""') + '"';
+  const hasContentClass = Boolean(opts.hasContentClass);
+  const hasLen = Boolean(opts.hasLen);
+  const minLen = Number.isFinite(Number(opts.minLen)) && Number(opts.minLen) > 0 ? Math.floor(Number(opts.minLen)) : 0;
+  const fetchLimit = Math.max(limit, Math.min(64, limit * 3));
+
+  // 两段极速查询：先纯 FTS5 bm25 取 Top-K，再按主键点查 echo_words 校验 content_class / len / 漏标注入模板（避免大库 FTS5+JOIN 扫全表）
+  let ftsRows = [];
   try {
-    const rows = metaDb.prepare(
+    ftsRows = metaDb.prepare(
       'SELECT f.rowid AS rid, f.echo_source_id AS sid, f.word_ord AS word_ord,' +
       ' f.session AS session, f.seq AS seq, bm25(echo_words_fts) AS bm25' +
       ' FROM echo_words_fts f WHERE echo_words_fts MATCH ?' +
       ' ORDER BY bm25(echo_words_fts) LIMIT ?'
-    ).all(expr, limit);
-    if (!echoSourceId) return rows;
-    return rows.filter((r) => String(r.sid) === echoSourceId);
+    ).all(expr, fetchLimit);
   } catch (e) {
     if (/no such column/i.test(String((e && e.message) || e))) {
       try {
@@ -234,6 +396,61 @@ function queryTermSeeds(metaDb, term, limit, echoSourceId) {
     }
     return [];
   }
+
+  if (echoSourceId) {
+    ftsRows = ftsRows.filter((r) => String(r.sid) === echoSourceId);
+  }
+  if (ftsRows.length === 0) return [];
+
+  // 批量按 (echo_source_id, word_ord) 主键回表点查（O(K) 微秒级）
+  const bySid = new Map();
+  for (const r of ftsRows) {
+    if (r.sid == null || r.word_ord == null) continue;
+    const sid = String(r.sid);
+    if (!bySid.has(sid)) bySid.set(sid, new Set());
+    bySid.get(sid).add(Number(r.word_ord));
+  }
+
+  const wordDetailMap = new Map();
+  const selectCols = 'word_ord, t, substr(text, 1, 1200) AS text_head'
+    + (hasContentClass ? ', content_class' : '')
+    + (hasLen ? ', len' : '');
+  for (const [sid, ordSet] of bySid) {
+    const ords = Array.from(ordSet);
+    if (!ords.length) continue;
+    const ph = ords.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare(
+        'SELECT ' + selectCols + ' FROM echo_words WHERE echo_source_id = ? AND word_ord IN (' + ph + ')'
+      );
+      const rows = stmt.all.apply(stmt, [sid].concat(ords));
+      for (const w of rows) {
+        wordDetailMap.set(sid + '\u0000' + Number(w.word_ord), w);
+      }
+    } catch {}
+  }
+
+  const filtered = [];
+  for (const r of ftsRows) {
+    if (r.sid == null || r.word_ord == null) continue;
+    const sid = String(r.sid);
+    const ord = Number(r.word_ord);
+    const detail = wordDetailMap.get(sid + '\u0000' + ord);
+    if (detail) {
+      if (hasContentClass && detail.content_class && detail.content_class !== 'dialogue') continue;
+      if (minLen > 0 && hasLen && detail.len != null && Number(detail.len) < minLen) continue;
+      if (detail.text_head && isRuntimeInjectionText(detail.text_head)) continue;
+      filtered.push({
+        ...r,
+        text_head: detail.text_head || '',
+        word_t: detail.t || '',
+      });
+    } else {
+      filtered.push(r);
+    }
+    if (filtered.length >= limit) break;
+  }
+  return filtered;
 }
 
 function readNamespaceMap(metaDb) {
@@ -538,6 +755,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
       createdAt: nowMs,
       lastActiveAt: nowMs,
       topicBag: new Map(),      // term -> lastSeenTurn
+      topicStrongEntities: new Set(), // 当前话题周期内命中的强工程实体
+      lastUserTerms: new Set(),       // 最近一轮用户输入词（用于隐式采纳排除假阳性）
+      lastUserEntities: new Set(),    // 最近一轮用户输入强实体（用于隐式采纳排除假阳性）
       weights: new Map(),       // nodeKey -> NodeActivation
       traceArchive: new Map(),  // 近期被回收但仍可能被上游边引用的最小溯源缓存（有界）
       pushedCooldown: new Map(), // nodeKey / ptrKey -> lastPushedTurn
@@ -675,21 +895,94 @@ export function createEchoGraphHmmTracker(opts = {}) {
     session.turn += 1;
     const turn = session.turn;
 
-    const terms = extractTopicTerms(text);
+    const hasMeta = Boolean(metaDb && typeof metaDb.prepare === 'function');
+    const graphHealth = graphDb ? inspectGraphHealth(graphDb) : { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
+    const corpusStats = hasMeta ? getMetaCorpusStats(metaDb, tsNow) : { totalWordCount: 0, hasContentClass: false, hasLen: false };
+    const totalWordCount = corpusStats.totalWordCount;
+    const isLargeCorpus = totalWordCount >= LARGE_CORPUS_THRESHOLD;
+    const curSessionNorm = normalizeSessionIdForCompare(session.sessionId);
+
+    // 第 1 层：运行期注入 / 过短寒暄预过滤（绝不注入噪音种子，也不误切已有话题）
+    const isInjectionInput = isRuntimeInjectionText(text);
+    const isShortNoiseInput = !isInjectionInput && isShortGreetingOrNoise(text);
+    if (isInjectionInput || isShortNoiseInput) {
+      const keepAction = session.activeChain ? 'held' : 'observing';
+      session.windowState = keepAction;
+      return {
+        ok: true,
+        sessionId: session.sessionId,
+        host: session.host,
+        workspace: session.workspace,
+        turn,
+        terms: [],
+        topicEpoch: session.topicEpoch,
+        topicShifted: false,
+        topicSimilarity: 0,
+        subgraphOverlap: 0,
+        reclaimedCount: 0,
+        activeNodeCount: session.weights.size,
+        graphReady: graphHealth.ready,
+        ...(hasMeta ? {} : { degraded: 'meta-unavailable' }),
+        skippedReason: isInjectionInput ? 'runtime-injection' : 'short-or-greeting',
+        windowState: session.windowState,
+        chainAction: keepAction,
+        shouldDeliver: false,
+        stageVersion: session.activeChain ? session.activeChain.stageVersion : 0,
+        updateReason: null,
+        activeChain: snapshotActiveChain(session.activeChain),
+        unloadedChain: null,
+        topCandidates: [],
+        pushed: null,
+        ms: Date.now() - t0,
+      };
+    }
+
+    const turnStrongEntities = extractStrongEntities(text, { maxEntities: 24 });
+    const turnStrongEntityTokenSet = extractStrongEntityTokens(turnStrongEntities);
+    const terms = extractTopicTerms(text, { filterGeneric: isLargeCorpus });
     const queryTerms = terms.slice(0, cfg.maxTermsPerTurn);
 
-    // 1. 从 metaDb 只读提取本轮种子（无库或空词时安全降级）
+    session.lastUserTerms = new Set(terms);
+    session.lastUserEntities = new Set(turnStrongEntities);
+
+    // 第 2 层：从 metaDb 只读提取本轮种子（DF 截断 + IDF 缩放 + dialogue 过滤 + 排除自身会话 + 克隆去重）
     const seedHits = new Map();
-    const hasMeta = Boolean(metaDb && typeof metaDb.prepare === 'function');
+    const termIdfMap = new Map();
     if (hasMeta && queryTerms.length > 0) {
+      const dfCap = isLargeCorpus
+        ? Math.min(MAX_DF_ABS + 1, Math.floor(totalWordCount * MAX_DF_RATIO) + 2)
+        : 0;
+      const seedQueryOpts = {
+        hasContentClass: corpusStats.hasContentClass,
+        hasLen: corpusStats.hasLen,
+        minLen: isLargeCorpus ? 20 : 0,
+      };
+
       for (const term of queryTerms) {
-        const rows = queryTermSeeds(metaDb, term, cfg.seedLimitPerTerm, echoSourceId ? String(echoSourceId) : null);
+        let idfWeight = 1.0;
+        if (isLargeCorpus) {
+          const df = queryTermDfEstimate(metaDb, term, dfCap);
+          if (df > MAX_DF_ABS || (totalWordCount > 0 && (df / totalWordCount) > MAX_DF_RATIO)) {
+            continue;
+          }
+          idfWeight = computeIdfWeight(totalWordCount, df);
+        }
+        termIdfMap.set(term, idfWeight);
+
+        const rows = queryTermSeeds(metaDb, term, cfg.seedLimitPerTerm, echoSourceId ? String(echoSourceId) : null, seedQueryOpts);
         for (const r of rows) {
           if (r.sid === undefined || r.sid === null || r.word_ord === undefined || r.word_ord === null) continue;
+          const rowSession = String(r.session || '');
+          // 绝不自推当前会话自身
+          if (curSessionNorm && rowSession && normalizeSessionIdForCompare(rowSession) === curSessionNorm) {
+            continue;
+          }
           const sid = String(r.sid);
           const wordOrd = Number(r.word_ord);
           const nodeId = 'w:' + wordOrd;
           const key = nodeKeyOf(sid, nodeId);
+          const textHead = r.text_head ? String(r.text_head) : '';
+          const wordTMs = r.word_t ? (Date.parse(r.word_t) || 0) : 0;
           let hit = seedHits.get(key);
           if (!hit) {
             hit = {
@@ -697,23 +990,83 @@ export function createEchoGraphHmmTracker(opts = {}) {
               sid,
               nodeId,
               wordOrd,
-              session: String(r.session || ''),
+              session: rowSession,
               seq: Number(r.seq || 0),
+              textHead,
+              tMs: wordTMs,
               terms: new Set(),
+              idfSum: 0,
+              idfMax: 0,
               bestBm25: Number(r.bm25 || 0),
             };
             seedHits.set(key, hit);
           }
-          hit.terms.add(term);
+          if (!hit.terms.has(term)) {
+            hit.terms.add(term);
+            hit.idfSum += idfWeight;
+            if (idfWeight > hit.idfMax) hit.idfMax = idfWeight;
+          }
           if (Number(r.bm25) < hit.bestBm25) hit.bestBm25 = Number(r.bm25);
         }
+      }
+
+      // 跨会话同文克隆去重：对相同 (seq, 正文前 80 字指纹) 只留最新 1 条，防 3 倍克隆能量刷分
+      if (seedHits.size > 1) {
+        const cloneWinnerByFp = new Map();
+        const duplicateKeys = [];
+        for (const hit of seedHits.values()) {
+          const headTrim = String(hit.textHead || '').trim();
+          if (headTrim.length < 10) continue;
+          const fp = String(hit.seq) + '\u0000' + headTrim.slice(0, 80);
+          const prev = cloneWinnerByFp.get(fp);
+          if (!prev) {
+            cloneWinnerByFp.set(fp, hit);
+          } else {
+            const isNewer = hit.tMs > prev.tMs || (hit.tMs === prev.tMs && hit.wordOrd > prev.wordOrd);
+            const winner = isNewer ? hit : prev;
+            const loser = isNewer ? prev : hit;
+            for (const lt of loser.terms) {
+              if (!winner.terms.has(lt)) {
+                const wIdf = termIdfMap.get(lt) ?? 1.0;
+                winner.terms.add(lt);
+                winner.idfSum += wIdf;
+                if (wIdf > winner.idfMax) winner.idfMax = wIdf;
+              }
+            }
+            if (loser.bestBm25 < winner.bestBm25) winner.bestBm25 = loser.bestBm25;
+            cloneWinnerByFp.set(fp, winner);
+            duplicateKeys.push(loser.key);
+          }
+        }
+        for (const dk of duplicateKeys) seedHits.delete(dk);
+      }
+
+      // 补全同文档多词共现：避免因单词 seedLimitPerTerm 截断漏计该文档实际同时命中的其它本轮有效查询词
+      if (isLargeCorpus && seedHits.size > 0 && termIdfMap.size > 1) {
+        const passedTerms = Array.from(termIdfMap.entries());
+        for (const hit of seedHits.values()) {
+          const headLower = String(hit.textHead || '').toLowerCase();
+          if (!headLower) continue;
+          for (const [qt, qIdf] of passedTerms) {
+            if (hit.terms.has(qt)) continue;
+            if (headLower.includes(qt)) {
+              hit.terms.add(qt);
+              hit.idfSum += qIdf;
+              if (qIdf > hit.idfMax) hit.idfMax = qIdf;
+            }
+          }
+        }
+      }
+
+      // 计算每个种子的连续 IDF 缩放因子（多词命中取最强专有词 idfMax，避免高 IDF 罕见词被同句较常见词拉低）
+      for (const hit of seedHits.values()) {
+        hit.idfScale = isLargeCorpus ? Math.min(1.0, Math.max(0.15, hit.idfMax || 1.0)) : 1.0;
       }
     }
 
     const nsMap = readNamespaceMap(metaDb);
-    const graphHealth = graphDb ? inspectGraphHealth(graphDb) : { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
 
-    // 2. 沿 echo-graph.db 的 ge 边进行 1–2 跳有界预扩展（严格走 (sid, src) 索引，控时 < 30ms）
+    // 第 3 层：沿 echo-graph.db 的 ge 边进行 1–2 跳有界预扩展（ORDER BY weight DESC + 逆度惩罚 + 噪音枢纽跳过 + 斩断 2-hop 回声自激）
     const hop1Steps = [];
     const hop2Steps = [];
     const hop1Targets = new Set();
@@ -736,14 +1089,22 @@ export function createEchoGraphHmmTracker(opts = {}) {
 
       for (const [sid, sHits] of seedsBySid) {
         const seedNodeIds = sHits.map((h) => h.nodeId);
+        const seedOutDeg = fetchOutDegrees(graphDb, sid, seedNodeIds);
+        const eligibleSeedIds = seedNodeIds.filter((nid) => {
+          const deg = seedOutDeg.get(nid) || 0;
+          if (isLargeCorpus && deg > NOISE_HUB_DEGREE_LIMIT && !nid.startsWith('mo:')) return false;
+          return true;
+        });
+        if (eligibleSeedIds.length === 0) continue;
+
         const seedHitByNid = new Map(sHits.map((h) => [h.nodeId, h]));
-        const ph1 = seedNodeIds.map(() => '?').join(',');
+        const ph1 = eligibleSeedIds.map(() => '?').join(',');
         let edges1 = [];
         try {
           const stmt1 = graphDb.prepare(
-            'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph1 + ') LIMIT ?'
+            'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph1 + ') ORDER BY weight DESC LIMIT ?'
           );
-          edges1 = stmt1.all.apply(stmt1, [sid].concat(seedNodeIds, [cfg.hopLimit]));
+          edges1 = stmt1.all.apply(stmt1, [sid].concat(eligibleSeedIds, [cfg.hopLimit]));
         } catch {
           edges1 = [];
         }
@@ -752,6 +1113,10 @@ export function createEchoGraphHmmTracker(opts = {}) {
           const src = String(e.src);
           const parentSeed = seedHitByNid.get(src);
           if (!parentSeed) continue;
+          const deg = seedOutDeg.get(src) || 1;
+          if (isLargeCorpus && deg > NOISE_HUB_DEGREE_LIMIT && !src.startsWith('mo:')) continue;
+          const degPenalty = 1 / Math.sqrt(Math.max(1, deg / 4));
+
           const target = decodeEdgeTarget(sid, e.dst);
           if (!target.nodeId) continue;
           const dstSid = target.sid;
@@ -762,8 +1127,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
           const viaKind = String(e.kind || 'adjacent');
           const kindMul = GRAPH_EDGE_WEIGHTS[viaKind] ?? 0.55;
           const seedTermsArr = Array.from(parentSeed.terms);
-          const seedDelta = cfg.seedBoost * (1 + 0.15 * Math.min(2, seedTermsArr.length - 1));
-          const rawDelta = cfg.hopDecay * ew * kindMul * seedDelta;
+          const seedDelta = cfg.seedBoost * (1 + 0.15 * Math.min(2, seedTermsArr.length - 1)) * (parentSeed.idfScale ?? 1.0);
+          const rawDelta = cfg.hopDecay * ew * kindMul * seedDelta * degPenalty;
           if (rawDelta < 0.005) continue;
 
           const dstKey = nodeKeyOf(dstSid, dst);
@@ -792,19 +1157,27 @@ export function createEchoGraphHmmTracker(opts = {}) {
         }
       }
 
-      // 第 2 跳扩散（跨平台前沿各自走 (sid, src) 索引，受 maxHops 与前沿上限保护）
+      // 第 2 跳扩散（跨平台前沿各自走 (sid, src) 索引，ORDER BY weight DESC + 逆度惩罚 + 斩断回声自激）
       if (cfg.maxHops >= 2 && hop2FrontierBySid.size > 0) {
         for (const [frontierSid, fMap] of hop2FrontierBySid) {
-          const frontierIds = Array.from(fMap.entries())
+          const rawFrontierIds = Array.from(fMap.entries())
             .sort((a, b) => b[1].rawDelta - a[1].rawDelta)
             .slice(0, 60)
             .map(([nid]) => nid);
+          if (rawFrontierIds.length === 0) continue;
+          const frontierOutDeg = fetchOutDegrees(graphDb, frontierSid, rawFrontierIds);
+          const frontierIds = rawFrontierIds.filter((nid) => {
+            const deg = frontierOutDeg.get(nid) || 0;
+            if (isLargeCorpus && deg > NOISE_HUB_DEGREE_LIMIT && !nid.startsWith('mo:')) return false;
+            return true;
+          });
           if (frontierIds.length === 0) continue;
+
           const ph2 = frontierIds.map(() => '?').join(',');
           let edges2 = [];
           try {
             const stmt2 = graphDb.prepare(
-              'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph2 + ') LIMIT ?'
+              'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph2 + ') ORDER BY weight DESC LIMIT ?'
             );
             edges2 = stmt2.all.apply(stmt2, [frontierSid].concat(frontierIds, [cfg.hopLimit]));
           } catch {
@@ -814,17 +1187,23 @@ export function createEchoGraphHmmTracker(opts = {}) {
             const src = String(e.src);
             const parentStep = fMap.get(src);
             if (!parentStep) continue;
+            const deg = frontierOutDeg.get(src) || 1;
+            if (isLargeCorpus && deg > NOISE_HUB_DEGREE_LIMIT && !src.startsWith('mo:')) continue;
+            const degPenalty = 1 / Math.sqrt(Math.max(1, deg / 4));
+
             const target = decodeEdgeTarget(frontierSid, e.dst);
             if (!target.nodeId) continue;
             const dstSid = target.sid;
             const dst = target.nodeId;
             const dstKey = nodeKeyOf(dstSid, dst);
             if (dstKey === parentStep.toKey || dstKey === parentStep.fromKey) continue;
+            // 斩断 2-hop 回声自激：目标已是本轮种子时，严禁 2-hop 回声再叠加分数！
+            if (seedHits.has(dstKey)) continue;
 
             const ew = clampEdgeWeight(e.weight);
             const viaKind = String(e.kind || 'adjacent');
             const kindMul = GRAPH_EDGE_WEIGHTS[viaKind] ?? 0.55;
-            const rawDelta = cfg.hopDecay * ew * kindMul * parentStep.rawDelta;
+            const rawDelta = cfg.hopDecay * ew * kindMul * parentStep.rawDelta * degPenalty;
             if (rawDelta < 0.008) continue;
 
             registerTouched(dstSid, dst);
@@ -847,7 +1226,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
     }
 
-    // 3. HMM 话题连贯度判定（词项重叠度 + 活跃子图重合率）
+    // 3. HMM 话题连贯度判定（词项重叠度 + 活跃子图重合率 < 0.08 触发切换）
     const hadActiveTopic = session.weights.size > 0 && session.topicBag.size > 0;
     const simInfo = computeTopicSimilarity(terms, session.topicBag);
 
@@ -864,7 +1243,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     const topicShifted = hadActiveTopic
       && terms.length > 0
       && simInfo.similarity < cfg.topicShiftThreshold
-      && overlapCount === 0;
+      && subgraphOverlap < 0.08;
 
     // 4. 驻留衰减或话题切换自动卸载旧推理链 + 回收旧临时权重
     let reclaimedCount = 0;
@@ -873,6 +1252,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       session.topicShifts += 1;
       session.topicEpoch += 1;
       session.topicBag.clear();
+      session.topicStrongEntities.clear();
       if (session.activeChain) {
         unloadedChain = {
           chainId: session.activeChain.chainId,
@@ -890,6 +1270,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
       for (const [k, act] of Array.from(session.weights.entries())) {
         act.ephemeralWeight = round6(act.ephemeralWeight * cfg.shiftReclaimFactor);
         act.shiftedOut = true;
+        if (act.matchedTerms instanceof Set) act.matchedTerms.clear();
+        if (act.matchedStrongEntities instanceof Set) act.matchedStrongEntities.clear();
         if (act.ephemeralWeight <= cfg.evictFloor) {
           archiveForTrace(session, k, act);
           session.weights.delete(k);
@@ -910,10 +1292,13 @@ export function createEchoGraphHmmTracker(opts = {}) {
       session.totalReclaimedNodes += reclaimedCount;
     }
 
-    // 更新滑动话题词包（LRU 截断至 maxTopicTerms）
+    // 更新滑动话题词包与强实体集合（LRU 截断至 maxTopicTerms）
     for (const t of terms) {
       if (session.topicBag.has(t)) session.topicBag.delete(t);
       session.topicBag.set(t, turn);
+    }
+    for (const ent of turnStrongEntities) {
+      session.topicStrongEntities.add(ent);
     }
     while (session.topicBag.size > cfg.maxTopicTerms) {
       const oldestTerm = session.topicBag.keys().next().value;
@@ -1015,6 +1400,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
           turnsAccumulated: 0,
           lastActivatedTurn: 0,
           shiftedOut: false,
+          matchedTerms: new Set(),
+          matchedStrongEntities: new Set(),
           traces: [],
         };
         session.weights.set(key, act);
@@ -1024,19 +1411,36 @@ export function createEchoGraphHmmTracker(opts = {}) {
           act.calls = m.calls;
           if (m.tMs) act.tMs = m.tMs;
         }
+        if (!(act.matchedTerms instanceof Set)) act.matchedTerms = new Set();
+        if (!(act.matchedStrongEntities instanceof Set)) act.matchedStrongEntities = new Set();
         act.damping = curDamp;
       }
       return act;
     };
 
+    const recordMatchedTerms = (act, termList) => {
+      if (!act || !Array.isArray(termList)) return;
+      for (const t of termList) {
+        if (!t) continue;
+        act.matchedTerms.add(t);
+        if (turnStrongEntityTokenSet.has(String(t).toLowerCase())) {
+          act.matchedStrongEntities.add(String(t).toLowerCase());
+        }
+      }
+    };
+
     const activatedThisTurn = new Set();
     const turnDeltaByKey = new Map();
 
-    // 6. 注入本轮种子临时权重（受单轮最大增幅 maxTurnDelta 约束，避免首轮密集团簇过早爆阈值）
+    // 6. 注入本轮种子临时权重（受单轮最大增幅 maxTurnDelta + 连续 IDF 缩放约束）
     for (const hit of seedHits.values()) {
       const act = ensureNodeActivation(hit.sid, hit.nodeId, hit);
       const matchedTerms = Array.from(hit.terms);
-      const rawDelta = cfg.seedBoost * (1 + 0.15 * Math.min(2, matchedTerms.length - 1));
+      recordMatchedTerms(act, matchedTerms);
+      const multiTermBonus = isLargeCorpus
+        ? (1 + 0.28 * Math.min(3, matchedTerms.length - 1))
+        : (1 + 0.15 * Math.min(2, matchedTerms.length - 1));
+      const rawDelta = cfg.seedBoost * multiTermBonus * (hit.idfScale ?? 1.0);
       const delta = Math.min(cfg.maxTurnDelta, rawDelta);
       act.ephemeralWeight = round6(Math.min(cfg.maxWeight, act.ephemeralWeight + delta));
       turnDeltaByKey.set(act.key, (turnDeltaByKey.get(act.key) || 0) + delta);
@@ -1065,11 +1469,13 @@ export function createEchoGraphHmmTracker(opts = {}) {
       });
     }
 
-    // 7. 合并 1–2 跳扩散权重（共享同一单轮预算，同一 (from, to) 不跨跳重复计分，并精确记录跨会话/跨平台溯源边）
+    // 7. 合并 1–2 跳扩散权重（共享同一单轮预算，斩断 2-hop 回声自激，并精确记录跨会话/跨平台溯源边）
     const allSpreadSteps = hop1Steps.concat(hop2Steps);
     if (allSpreadSteps.length > 0) {
       const byTarget = new Map();
       for (const st of allSpreadSteps) {
+        // 斩断 2-hop 回声自激（双重护栏）
+        if (st.hop === 2 && seedHits.has(st.toKey)) continue;
         if (!byTarget.has(st.toKey)) byTarget.set(st.toKey, []);
         byTarget.get(st.toKey).push(st);
       }
@@ -1085,6 +1491,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
 
         for (const st of list) {
           if (acceptedEdges >= 3 || budgetLeft <= 0.005) break;
+          if (st.hop === 2 && seedHits.has(toKey)) continue;
           const pairSig = st.fromKey + '\u0000' + st.viaKind;
           if (seenFromThisTurn.has(pairSig)) continue;
           seenFromThisTurn.add(pairSig);
@@ -1095,6 +1502,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           budgetLeft -= applied;
           addedTotal += applied;
           acceptedEdges += 1;
+          recordMatchedTerms(act, st.terms);
 
           const fromAct = session.weights.get(st.fromKey) || session.traceArchive.get(st.fromKey);
           const fromMeta = nodeMeta.get(st.fromKey);
@@ -1241,8 +1649,73 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return p;
     };
 
+    // 第 4 层：推送终审“宁缺毋滥”守卫（大库严格校验多词/强实体、非自身会话、原文长度与真实词面/实体重叠、时效性）
+    const snippetAuditCache = new Map();
+    const verifyPushCandidate = (cand) => {
+      if (!cand) return false;
+      // ② 排除当前会话自身
+      if (curSessionNorm && cand.session && normalizeSessionIdForCompare(cand.session) === curSessionNorm) {
+        return false;
+      }
+      const act = session.weights.get(cand.key);
+      if (!act) return false;
+
+      if (!isLargeCorpus) {
+        if (hasMeta) {
+          let snip = snippetAuditCache.get(cand.key);
+          if (snip === undefined) {
+            const sm = fetchSnippetsForNodes(metaDb, [{ sid: cand.sid, nodeId: cand.nodeId }], cfg.snippetMaxChars);
+            snip = sm.get(cand.key) || '';
+            snippetAuditCache.set(cand.key, snip);
+          }
+          if (snip && isRuntimeInjectionText(snip)) return false;
+        }
+        return true;
+      }
+
+      // ④ 时效性：最近 1 轮内被真实激活，绝不推送沉睡老节点
+      if ((turn - (act.lastActivatedTurn || 0)) > 1) return false;
+
+      // ① 有效命中词项数 >= 2，或命中强专有实体且 >= 1
+      const mTermsCount = act.matchedTerms instanceof Set ? act.matchedTerms.size : 0;
+      const mStrongCount = act.matchedStrongEntities instanceof Set ? act.matchedStrongEntities.size : 0;
+      if (mTermsCount < 2 && !(mTermsCount >= 1 && mStrongCount >= 1)) {
+        return false;
+      }
+
+      // ③ 取回原文 snippet 验证长度 >= 20、非注入模板、且与当前 topicBag / 强实体存在真实重叠
+      if (!hasMeta) return false;
+      let snip = snippetAuditCache.get(cand.key);
+      if (snip === undefined) {
+        const sm = fetchSnippetsForNodes(metaDb, [{ sid: cand.sid, nodeId: cand.nodeId }], cfg.snippetMaxChars);
+        snip = sm.get(cand.key) || '';
+        snippetAuditCache.set(cand.key, snip);
+      }
+      const cleanSnip = String(snip || '').trim();
+      if (cleanSnip.length < 20) return false;
+      if (isRuntimeInjectionText(cleanSnip)) return false;
+
+      const snipEntities = extractStrongEntities(cleanSnip, { maxEntities: 24 });
+      const hasEntityOverlap = snipEntities.some((e) => session.topicStrongEntities.has(e));
+      if (hasEntityOverlap) return true;
+
+      const snipTerms = extractTopicTerms(cleanSnip, { filterGeneric: true, maxTerms: 48 });
+      let termOverlapCount = 0;
+      for (const st of snipTerms) {
+        if (session.topicBag.has(st)) termOverlapCount += 1;
+      }
+      if (termOverlapCount >= 2) return true;
+      if (termOverlapCount >= 1 && mTermsCount >= 2) return true;
+      return false;
+    };
+
     if (!session.activeChain) {
-      const best = ranked.find((c) => c.effectiveWeight >= cfg.pushThreshold && c.turnsAccumulated >= cfg.minTurnsForPush && !c.cooledDown) || null;
+      const best = ranked.find((c) => (
+        c.effectiveWeight >= cfg.pushThreshold
+        && c.turnsAccumulated >= cfg.minTurnsForPush
+        && !c.cooledDown
+        && verifyPushCandidate(c)
+      )) || null;
       if (best) {
         chainAction = 'loaded';
         shouldDeliver = true;
@@ -1273,6 +1746,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         && c.effectiveWeight >= cfg.pushThreshold
         && c.turnsAccumulated >= cfg.minTurnsForPush
         && !c.cooledDown
+        && verifyPushCandidate(c)
       )) || null;
 
       let updateTarget = null;
@@ -1283,14 +1757,17 @@ export function createEchoGraphHmmTracker(opts = {}) {
         } else if (curCand) {
           updateTarget = curCand;
           updateReason = 'explicit-milestone';
-        } else if (ranked.length > 0) {
-          updateTarget = ranked[0];
-          updateReason = 'explicit-milestone-top';
+        } else {
+          const topValid = ranked.find((c) => verifyPushCandidate(c)) || null;
+          if (topValid) {
+            updateTarget = topValid;
+            updateReason = 'explicit-milestone-top';
+          }
         }
       } else if (altBest && altBest.totalScore >= round6(curTotalScore + cfg.chainSwitchMargin)) {
         updateTarget = altBest;
         updateReason = 'stronger-node-promotion';
-      } else if (curCand && !curCand.cooledDown && curWeight >= cfg.pushThreshold && weightDelta >= cfg.milestoneDeltaThreshold) {
+      } else if (curCand && !curCand.cooledDown && curWeight >= cfg.pushThreshold && weightDelta >= cfg.milestoneDeltaThreshold && verifyPushCandidate(curCand)) {
         updateTarget = curCand;
         updateReason = 'weight-milestone-delta';
       }
@@ -1641,16 +2118,18 @@ export function createEchoGraphHmmTracker(opts = {}) {
         }
       }
 
-      // 信号 C：高重叠关键工程实体 / 高区分度主题词
+      // 信号 C：高重叠关键工程实体 / 高区分度主题词（仅使用 chain.snippet 独有词/实体，排除 chain.sourceTerms 与当前用户问句词，杜绝假阳性）
       if (!matchedReason) {
-        const chainTexts = [String(chain.snippet || '')];
-        if (Array.isArray(chain.reasoningTrace)) {
-          for (const st of chain.reasoningTrace) {
-            if (st && st.snippet) chainTexts.push(String(st.snippet));
-          }
-        }
-        const chainCorpus = chainTexts.join('\n');
-        const chainEntities = new Set(extractStrongEntities(chainCorpus, { maxEntities: 24 }));
+        const snippetOnly = String(chain.snippet || '');
+        const excludeTerms = new Set([
+          ...(Array.isArray(chain.sourceTerms) ? chain.sourceTerms : []),
+          ...(session.lastUserTerms instanceof Set ? session.lastUserTerms : []),
+        ]);
+        const excludeEntities = new Set(session.lastUserEntities instanceof Set ? session.lastUserEntities : []);
+
+        const chainEntities = new Set(
+          extractStrongEntities(snippetOnly, { maxEntities: 24 }).filter((e) => !excludeEntities.has(e))
+        );
         const replyEntities = extractStrongEntities(reply, { maxEntities: 24 });
         const sharedEntities = replyEntities.filter((e) => chainEntities.has(e));
 
@@ -1661,16 +2140,17 @@ export function createEchoGraphHmmTracker(opts = {}) {
           matchedReason = 'entity-overlap';
           matchedSignals.push(...sharedEntities.slice(0, 6));
         } else {
-          // 中文场景降级到高区分度主题词高重叠检测
-          const chainTermSet = new Set([
-            ...extractTopicTerms(chainCorpus, { maxTerms: 24 }),
-            ...(Array.isArray(chain.sourceTerms) ? chain.sourceTerms : []),
-          ]);
-          const replyTerms = extractTopicTerms(reply, { maxTerms: 32 });
-          const sim = computeTopicSimilarity(replyTerms, chainTermSet);
-          if (sim.sharedTerms.length >= 3 && sim.overlap >= 0.35) {
-            matchedReason = 'entity-overlap';
-            matchedSignals.push(...sim.sharedTerms.slice(0, 6));
+          // 中文场景降级到高区分度主题词高重叠检测（仅取 snippet 独有非泛词，严禁混入 sourceTerms）
+          const chainTermSet = new Set(
+            extractTopicTerms(snippetOnly, { maxTerms: 24, filterGeneric: true }).filter((t) => !excludeTerms.has(t))
+          );
+          if (chainTermSet.size > 0) {
+            const replyTerms = extractTopicTerms(reply, { maxTerms: 32, filterGeneric: true });
+            const sim = computeTopicSimilarity(replyTerms, chainTermSet);
+            if (sim.sharedTerms.length >= 3 && sim.overlap >= 0.35) {
+              matchedReason = 'entity-overlap';
+              matchedSignals.push(...sim.sharedTerms.slice(0, 6));
+            }
           }
         }
       }
@@ -1784,6 +2264,21 @@ export function createEchoGraphHmmTracker(opts = {}) {
         if (!persistedDamping && dr) persistCode = dr.code || null;
       }
 
+      // 触发软阻尼后自动卸载当前 activeChain，防止被反复无视的错误推理链死驻上下文
+      const tsUnload = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      session.lastUnloadedChain = {
+        chainId: chain.chainId,
+        stageVersion: chain.stageVersion,
+        primaryNodeId: chain.primaryNodeId,
+        primaryPtr: chain.primaryPtr,
+        turnsHeld: chain.turnsHeld,
+        unloadedAtTurn: session.turn,
+        unloadedAt: new Date(tsUnload).toISOString(),
+        reason: 'ignored-damped',
+      };
+      session.activeChain = null;
+      session.windowState = 'unloaded';
+
       return {
         ok: true,
         evaluated: true,
@@ -1791,6 +2286,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         outcome: 'damped',
         adopted: false,
         damped: true,
+        unloaded: true,
         ignoredStreak: nextStreak,
         damping: nextDamp,
         persistedDamping,

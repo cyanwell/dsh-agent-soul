@@ -225,11 +225,11 @@ function insertLiveLead(dbPath, text) {
 }
 
 async function main() {
-  // ── 0. 版本前提：完整库必须走当前 schema v14 ──
-  t('[v14] SCHEMA_VERSION 是 14', SCHEMA_VERSION === 14, SCHEMA_VERSION);
-  t('[v14] 迁移清单 1..14，v8-v14 名称/顺序符合契约',
-    MIGRATIONS.map((m) => m.version).join(',') === '1,2,3,4,5,6,7,8,9,10,11,12,13,14'
-    && MIGRATIONS.slice(7).map((m) => m.name).join(',') === 'mo-import-provenance,echo-derived-index,echo-word-vectors,echo-builds-audit-survives-source,echo-sentence-window-vectors,echo-word-content-class,echo-window-mutation-state',
+  // ── 0. 版本前提：完整库必须走当前 schema v15（v1-v14 原样保持，v15 追加 mo_ledger_supersede）──
+  t('[v15] SCHEMA_VERSION 是 15', SCHEMA_VERSION === 15, SCHEMA_VERSION);
+  t('[v15] 迁移清单 1..15，v8-v15 名称/顺序符合契约',
+    MIGRATIONS.map((m) => m.version).join(',') === '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
+    && MIGRATIONS.slice(7).map((m) => m.name).join(',') === 'mo-import-provenance,echo-derived-index,echo-word-vectors,echo-builds-audit-survives-source,echo-sentence-window-vectors,echo-word-content-class,echo-window-mutation-state,mo-ledger-supersede-bitemporal',
     MIGRATIONS.map((m) => m.version + ':' + m.name).join(', '));
 
   // 以下各测试块各自使用独立 temp SQLite，保留 100% 真实 CLI 子进程调用并受控并发执行（6），

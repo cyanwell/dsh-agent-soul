@@ -486,7 +486,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
             "PANEL_UI_LABELS 包含高风险易乱码字符: {lbl}"
         );
     }
-    assert_eq!(EchoSubTab::ALL.len(), 7);
+    assert_eq!(EchoSubTab::ALL.len(), 8);
     for sub in EchoSubTab::ALL {
         assert!(check_text_no_tofu_symbols(sub.label_zh()));
     }
@@ -496,6 +496,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
     // 预先标记已加载，避免无头测试期间发网络懒加载请求
     state.graph_topology_loaded = true;
     state.hmm_candidates_loaded = true;
+    state.echo_v3.loaded = true;
     state.storage_health_loaded = true;
 
     // 注入核心数据
@@ -717,6 +718,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
     assert_eq!(state.hmm_windows["win-s1"].phase, HmmWindowPhase::Loaded);
 
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let latency_hist = vec![12.0_f32, 16.0, 14.0];
 
     // 在「墨曜蝶影」与「大肥鱼·深海鲸歌」双主题下全量无头渲染验证
@@ -785,7 +787,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
         assert!(!out_fed.shapes.is_empty());
     }
     // 恢复默认主题，避免影响同进程其它单元测试
-    set_active_theme(ThemeId::YanqingObsidian);
+    set_active_theme(ThemeId::AstralLiquidGlass);
 }
 
 #[test]
@@ -793,6 +795,7 @@ fn test_05_panels_source_zero_tofu_symbols() {
     let sources: &[(&str, &str)] = &[
         ("panels/mod.rs", include_str!("mod.rs")),
         ("panels/echo_panel.rs", include_str!("echo_panel.rs")),
+        ("panels/echo_v3_observatory.rs", include_str!("echo_v3_observatory.rs")),
         ("panels/echo_hmm_panel.rs", include_str!("echo_hmm_panel.rs")),
         ("panels/echo_doctor_panel.rs", include_str!("echo_doctor_panel.rs")),
         ("panels/vital_panel.rs", include_str!("vital_panel.rs")),
@@ -800,6 +803,7 @@ fn test_05_panels_source_zero_tofu_symbols() {
         ("panels/federation_panel.rs", include_str!("federation_panel.rs")),
         ("panels/dejavu_panel.rs", include_str!("dejavu_panel.rs")),
         ("panels/committee_panel.rs", include_str!("committee_panel.rs")),
+        ("panels/cognitive_panel.rs", include_str!("cognitive_panel.rs")),
     ];
     for &(file_name, src) in sources {
         for (line_no, line) in src.lines().enumerate() {
@@ -885,6 +889,7 @@ fn test_06_dejavu_and_committee_models_layout_and_dual_theme_render() {
     });
 
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     for theme in ThemeId::ALL {
         set_active_theme(theme);
         for sub in DejaVuSubTab::ALL {
@@ -908,5 +913,309 @@ fn test_06_dejavu_and_committee_models_layout_and_dual_theme_render() {
             assert!(!out.shapes.is_empty());
         }
     }
-    set_active_theme(ThemeId::YanqingObsidian);
+    set_active_theme(ThemeId::AstralLiquidGlass);
+}
+
+#[test]
+fn test_07_echo_v31_observatory_contract_and_render() {
+    use super::echo_v3_observatory::{
+        parse_condition_terms, render_echo_v3_observatory_subtab, ECHO_V31_UI_LABELS,
+    };
+    use crate::models::EchoV31OverviewResponse;
+
+    // 1. 零豆腐块：校验 v3.1 静态标签与条件词解析
+    for label in ECHO_V31_UI_LABELS {
+        assert!(
+            check_text_no_tofu_symbols(label),
+            "ECHO v3.1 标签检出易乱码符号: {label}"
+        );
+    }
+    assert_eq!(
+        parse_condition_terms(" 测试环境 , 旧架构，测试环境 ; 沙盒\n "),
+        vec!["测试环境", "旧架构", "沙盒"]
+    );
+
+    // 2. 反序列化完整 ECHO v3.1 overview 并无头渲染双主题（暗色 + 瓷白浅色）
+    let ov: EchoV31OverviewResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "version": "echo/3.1",
+            "hygiene": {
+                "quarantinedCount": 5,
+                "byKind": { "injection": 1, "secondhand_transcript": 2, "duplicate_mo": 2 },
+                "lastScan": {
+                    "scannedRows": 300,
+                    "findings": { "injection": 1, "secondhand_transcript": 2, "duplicate_mo": 2 },
+                    "at": "2026-12-11T02:10:00Z"
+                }
+            },
+            "conditions": {
+                "count": 1,
+                "recentExcludedCount": 3,
+                "items": [{ "id": 1, "moId": 100, "notApplicableWhen": ["测试环境"], "applicableWhen": [], "note": "测试排除" }]
+            },
+            "blindspots": {
+                "openCount": 1,
+                "resolvedCount": 1,
+                "items": [
+                    { "topic": "量子芯片参数", "abstainCount": 3, "status": "open", "lastQueriedAt": "2026-12-11T02:00:00Z", "sampleQueries": ["退相干时间"] },
+                    { "topic": "已归档主题", "abstainCount": 2, "status": "resolved", "lastQueriedAt": "2026-12-10T10:00:00Z", "sampleQueries": [] }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let mut state = PanelsState::default();
+    state.echo_v3.loaded = true;
+    state.echo_v3.v31_overview = Some(ov);
+    state.echo_v3.v31_scan_samples = vec![serde_json::json!({
+        "kind": "injection",
+        "ptr": "v4log:demo#seq=3",
+        "snippet": "sample injection snippet"
+    })];
+
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
+    for theme in [ThemeId::AstralLiquidGlass, ThemeId::HorizonPorcelain] {
+        set_active_theme(theme);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_echo_v3_observatory_subtab(ui, &api, &mut state, 1.0);
+            });
+        });
+        assert!(!out.shapes.is_empty());
+    }
+    set_active_theme(ThemeId::AstralLiquidGlass);
+}
+
+#[test]
+fn test_08_echo_embedder_upgrade_contract_and_dual_theme_render() {
+    use super::echo_v3_observatory::{render_echo_v3_observatory_subtab, ECHO_V31_UI_LABELS};
+    use crate::models::EchoEmbedderStatusResponse;
+
+    // 1. 零豆腐块：校验全部 Embedder + v3.1 静态标签
+    for label in ECHO_V31_UI_LABELS {
+        assert!(
+            check_text_no_tofu_symbols(label),
+            "ECHO v3.1 / Embedder 标签检出易乱码符号: {label}"
+        );
+    }
+
+    // 2. 构造三组典型运行态：未安装推荐态、后台下载中、激活后后台增量建窗态
+    let idle_rec: EchoEmbedderStatusResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "activeTier": "bge-small-zh",
+            "effectiveSearchTier": "bge-small-zh",
+            "recommendedTier": "qwen3-0.6b",
+            "hardware": { "gpuName": "NVIDIA RTX", "hasDiscreteGpu": true, "totalRamGb": 24.0 },
+            "tiers": [
+                { "tier": "bge-small-zh", "modelId": "BAAI/bge-small-zh-v1.5", "displayName": "出厂轻量 · bge-small-zh (512d)", "dimension": 512, "approxSizeMb": 24, "installed": true, "active": true, "bundled": true, "windowCount": 477949, "coveragePct": 100 },
+                { "tier": "qwen3-0.6b", "modelId": "onnx-community/Qwen3-Embedding-0.6B-ONNX", "displayName": "高配旗舰 · Qwen3-Embedding-0.6B (1024d)", "dimension": 1024, "approxSizeMb": 596, "installed": false, "active": false, "bundled": false, "windowCount": 0, "coveragePct": 0 }
+            ],
+            "download": { "state": "idle", "activeTier": null, "pct": 0, "bytesDownloaded": 0, "bytesTotal": 0, "error": null },
+            "buildJob": { "running": false, "tier": null, "processedWords": 0, "writtenWindows": 0, "lastError": null }
+        }"#,
+    )
+    .unwrap();
+
+    let mut downloading = idle_rec.clone();
+    downloading.download.state = "downloading".to_string();
+    downloading.download.active_tier = Some("qwen3-0.6b".to_string());
+    downloading.download.pct = 48;
+    downloading.download.bytes_downloaded = 290 * 1024 * 1024;
+    downloading.download.bytes_total = 596 * 1024 * 1024;
+
+    let mut building = idle_rec.clone();
+    building.active_tier = "qwen3-0.6b".to_string();
+    building.effective_search_tier = "bge-small-zh".to_string();
+    building.tiers[0].active = false;
+    building.tiers[1].installed = true;
+    building.tiers[1].active = true;
+    building.tiers[1].window_count = 3200;
+    building.tiers[1].coverage_pct = 24.5;
+    building.build_job.running = true;
+    building.build_job.tier = Some("qwen3-0.6b".to_string());
+    building.build_job.processed_words = 1200;
+    building.build_job.written_windows = 3200;
+
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
+
+    for status in [idle_rec, downloading, building] {
+        let mut state = PanelsState::default();
+        state.echo_v3.loaded = true;
+        state.echo_v3.embedder_status = Some(status);
+        let expect_active = state.echo_v3.is_embedder_job_active();
+        if expect_active {
+            state.echo_v3.last_embedder_poll =
+                std::time::Instant::now() - std::time::Duration::from_secs(3);
+            assert!(state.echo_v3.should_poll_embedder_status());
+            assert!(!state.echo_v3.should_poll_embedder_status());
+        } else {
+            assert!(!state.echo_v3.should_poll_embedder_status());
+        }
+        for theme in [ThemeId::AstralLiquidGlass, ThemeId::HorizonPorcelain] {
+            set_active_theme(theme);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_echo_v3_observatory_subtab(ui, &api, &mut state, 1.2);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+    }
+    set_active_theme(ThemeId::AstralLiquidGlass);
+}
+
+#[test]
+fn test_always_on_v25_emotion_live_state_and_timeline_parsing() {
+    let mut ao = super::AlwaysOnIntentState::default();
+    let payload = serde_json::json!({
+        "ok": true,
+        "initialized": true,
+        "autoBootstrapped": true,
+        "sensorEnabled": true,
+        "emotion": {
+            "enabled": true,
+            "dominantEmotion": "curious",
+            "moodValence": 0.48,
+            "moodArousal": 0.62,
+            "intensity": 0.77,
+            "liveState": {
+                "dominantEmotion": "curious",
+                "moodValence": 0.48,
+                "moodArousal": 0.62,
+                "intensity": 0.77,
+                "lastSource": "chat_turn",
+                "lastReason": "用户追问了架构设计细节",
+                "lastUpdatedAtMs": 1733900000000u64
+            },
+            "profile": { "preset": "lively" },
+            "emotionTimeline": [
+                {
+                    "atMs": 1733899900000u64,
+                    "at": "2026-12-11T07:50:00Z",
+                    "sessionId": "s_demo_1",
+                    "emotion": "warm",
+                    "emotionZh": "温柔关切",
+                    "cluster": "care",
+                    "moodValence": 0.61,
+                    "moodArousal": 0.30,
+                    "intensity": 0.55,
+                    "source": "chat_turn",
+                    "reason": "日常问候触发正向亲和"
+                },
+                {
+                    "atMs": 1733900000000u64,
+                    "at": "2026-12-11T08:00:00Z",
+                    "sessionId": "s_demo_1",
+                    "emotion": "curious",
+                    "emotionZh": "好奇倾听",
+                    "cluster": "explore",
+                    "moodValence": 0.48,
+                    "moodArousal": 0.62,
+                    "intensity": 0.77,
+                    "source": "chat_turn",
+                    "reason": "用户追问了架构设计细节"
+                }
+            ],
+            "effectiveRulePools": {}
+        }
+    });
+
+    ao.apply_status_json(&payload);
+    assert!(ao.initialized);
+    assert!(ao.auto_bootstrapped);
+    assert!(ao.sensor_enabled);
+    assert!(ao.emotion_enabled);
+    assert_eq!(ao.dominant_emotion, "curious");
+    assert_eq!(ao.preset_label, "lively");
+    assert!((ao.mood_valence - 0.48).abs() < 1e-4, "must use real backend valence");
+    assert!((ao.mood_arousal - 0.62).abs() < 1e-4, "must use real backend arousal");
+    assert!((ao.mood_intensity - 0.77).abs() < 1e-4);
+    assert_eq!(ao.live_last_source.as_deref(), Some("chat_turn"));
+    assert_eq!(ao.live_last_reason.as_deref(), Some("用户追问了架构设计细节"));
+    assert_eq!(ao.emotion_timeline.len(), 2);
+    assert_eq!(ao.emotion_timeline[0].emotion, "warm");
+    assert_eq!(ao.emotion_timeline[1].emotion_zh, "好奇倾听");
+    assert_eq!(ao.emotion_timeline[1].session_id, "s_demo_1");
+}
+
+#[test]
+fn test_always_on_v25_rules_parsing_and_cognitive_subtab_render() {
+    let mut state = PanelsState::default();
+    state.cognitive_sub_tab = super::CognitiveSubTab::AlwaysOnIntent;
+    let payload = serde_json::json!({
+        "ok": true,
+        "initialized": false,
+        "autoBootstrapped": false,
+        "sensorEnabled": false,
+        "rules": [
+            {
+                "id": "rb_ambient_1",
+                "title": "长时编码卡壳提醒",
+                "domain": "task",
+                "enabled": true,
+                "pinned": false,
+                "priority": 65,
+                "outreach": "OUT_AMBIENT",
+                "tonePreset": "gentle_short"
+            },
+            {
+                "id": "rb_dnd_game",
+                "title": "全屏游戏绝对勿扰",
+                "domain": "boundary",
+                "enabled": true,
+                "pinned": true,
+                "priority": 95,
+                "outreach": "OUT_SILENT",
+                "tonePreset": "silent_observe"
+            },
+            {
+                "id": "rb_paused_life",
+                "title": "深夜休息轻问候",
+                "domain": "life",
+                "enabled": false,
+                "pinned": false,
+                "priority": 40,
+                "outreach": "OUT_INVITE",
+                "tonePreset": "playful_brief"
+            }
+        ],
+        "emotion": {
+            "enabled": true,
+            "dominantEmotion": "happy",
+            "moodValence": 0.72,
+            "moodArousal": 0.58,
+            "intensity": 0.81,
+            "emotionTimeline": []
+        }
+    });
+
+    state.always_on_intent.apply_status_json(&payload);
+    assert!(!state.always_on_intent.initialized);
+    assert!(!state.always_on_intent.sensor_enabled);
+    assert_eq!(state.always_on_intent.rules.len(), 3);
+    assert_eq!(state.always_on_intent.rules_count, 2);
+    // pinned 规则优先排首位
+    assert_eq!(state.always_on_intent.rules[0].id, "rb_dnd_game");
+    assert_eq!(state.always_on_intent.rules[0].outreach, "OUT_SILENT");
+    assert!(state.always_on_intent.rules[0].pinned);
+    assert_eq!(state.always_on_intent.rules[1].id, "rb_ambient_1");
+    assert!(!state.always_on_intent.rules[2].enabled);
+
+    // 验证未初始化引导卡片 + 规则列表 + 情绪演化轨无头双主题渲染不崩溃
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, ThemeId::AstralLiquidGlass);
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = super::render_cognitive_panel_with_actions(ui, &api, &mut state, 1.0);
+        });
+    });
+    assert!(!out.shapes.is_empty());
 }

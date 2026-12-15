@@ -17,11 +17,11 @@ import path from 'node:path'
 // ★ 2026-11-21（#11 同类）：原来写死 D 盘。分发版上这是**一条不存在的路径**，
 //   而它会被直接报给用户（"Cannot find module '.../D:/AI/...'"）。
 //   ★ 判据与哨兵一致：**未配置就是未配置，不要假装健康，也不要报一条本机才有的路径。**
-export const AURABOT_DIR = process.env.AGENT_SOUL_AURABOT_DIR || null
+export const AURABOT_DIR = process.env.AGENT_SOUL_AURABOT_DIR || process.env.AURABOT_DATA_DIR || null
 
-// 白名单：只有这些键会出现在 /api/aurabot 的返回里
+// 白名单：只有这些键会出现在 /api/aurabot 的返回里（同时兼容 camelCase botQq/ownerQq 与历史 botQQ/ownerQQ）
 const WHITELIST = [
-  'enabled', 'dryRun', 'setupDone', 'botQQ', 'ownerQQ', 'ownerName', 'ownerLevel',
+  'enabled', 'dryRun', 'setupDone', 'botQQ', 'botQq', 'ownerQQ', 'ownerQq', 'ownerName', 'ownerLevel',
   'longTasks', 'gateway', 'workspaceDir',
 ]
 
@@ -45,11 +45,21 @@ function countFiles (dir) {
   try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile()).length } catch { return 0 }
 }
 
-/** 只挑白名单里的键 */
+/** 只挑白名单里的键（并同步对齐 botQq/botQQ 与 ownerQq/ownerQQ） */
 function pickWhitelisted (cfg) {
   const out = {}
   for (const k of WHITELIST) {
     if (Object.prototype.hasOwnProperty.call(cfg, k)) out[k] = cfg[k]
+  }
+  const botVal = out.botQq !== undefined ? out.botQq : out.botQQ
+  if (botVal !== undefined) {
+    out.botQq = botVal
+    out.botQQ = botVal
+  }
+  const ownerVal = out.ownerQq !== undefined ? out.ownerQq : out.ownerQQ
+  if (ownerVal !== undefined) {
+    out.ownerQq = ownerVal
+    out.ownerQQ = ownerVal
   }
   return out
 }
@@ -59,17 +69,19 @@ function pickWhitelisted (cfg) {
  * ★ 只读 + 脱敏 + 坏配置不抛（回 error 字段，让页面显示得出来）。
  */
 export function aurabotStatus (opts = {}) {
-  const dir = opts.dir || AURABOT_DIR
+  const dir = opts.dir || process.env.AGENT_SOUL_AURABOT_DIR || process.env.AURABOT_DATA_DIR || AURABOT_DIR
   // ★ 2026-11-21：**未配置就不去拼路径。** path.join(null, ...) 是 TypeError，
   //   而"回一条不存在的 D 盘路径"同样不可接受。判据同哨兵：未配置 → UNCONFIGURED。
   if (!dir) {
-    return { ok: false, unconfigured: true, dir: null, configExists: false, config: null,
-      counts: { stickers: 0, personas: 0 }, error: '未配置 AGENT_SOUL_AURABOT_DIR' }
+    return { ok: false, unconfigured: true, dir: null, dataDir: null, configPath: null, configExists: false, config: null,
+      counts: { stickers: 0, personas: 0 }, error: '未配置 AURABOT_DATA_DIR / AGENT_SOUL_AURABOT_DIR' }
   }
   const cfgFile = path.join(dir, 'config.json')
   const out = {
     ok: true,
     dir,
+    dataDir: dir,
+    configPath: cfgFile,
     configExists: false,
     config: null,
     counts: { stickers: 0, personas: 0 },

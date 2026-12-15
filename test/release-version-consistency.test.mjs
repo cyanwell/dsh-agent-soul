@@ -15,5 +15,5 @@ test('package, README downloads and release notes use one version', () => {
   assert.match(readme, /github\.com\/cyanwell\/dsh-agent-soul\/releases(?:\/latest)?/)
   assert.doesNotMatch(readme, /AgentSoul-Setup-1\.0\.107/)
   assert.match(readme, new RegExp(`^### ${version.replaceAll('.', '\\.')}\\s`, 'm'))
-  assert.match(notes, new RegExp(`^# AgentSoul ${version.replaceAll('.', '\\.')}\\s*$`, 'm'))
+  assert.match(notes, new RegExp(`^# AgentSoul v?${version.replaceAll('.', '\\.')}(?:\\s|$)`, 'm'))
 })

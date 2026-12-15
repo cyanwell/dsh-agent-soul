@@ -1,6 +1,6 @@
 //! SoulRig 中立中间表示（IR）核心数据模型。
 //!
-//! 对齐行业 Cubism 5 工业标准：
+//! 参考 Cubism 5 心智模型（参数 / keyform / Warp / Rotation）的自研中立 IR：
 //! - 8 核心实体：`CanvasMeta`, `TextureAsset`, `ParameterDef`, `DeformerNode` (`Warp`/`Rotation`),
 //!   `ArtMesh` (`KeyGrid` + `BlendBinding(BlendLimit)`), `RenderGroup`, `PhysicsGroup`,
 //!   `ExpressionDef` & `BehaviorConfig`。
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const SOULRIG_SCHEMA_VERSION: &str = "soulrig.ir.v1";
 
 // ============================================================================
-// 标准参数 ID 常量（兼容 Cubism 5 行业惯例）
+// 标准参数 ID 常量（大部分沿用行业常见命名惯例，部分为 SoulRig 扩展）
 // ============================================================================
 
 pub const PARAM_ANGLE_X: &str = "ParamAngleX";
@@ -53,15 +53,53 @@ pub const PARAM_ARM_L_SHOULDER: &str = "ParamArmLShoulder";
 pub const PARAM_ARM_R_SHOULDER: &str = "ParamArmRShoulder";
 pub const PARAM_ARM_L_ELBOW: &str = "ParamArmLElbow";
 pub const PARAM_ARM_R_ELBOW: &str = "ParamArmRElbow";
+pub const PARAM_ARM_L_WRIST: &str = "ParamArmLWrist";
+pub const PARAM_ARM_R_WRIST: &str = "ParamArmRWrist";
+pub const PARAM_HAND_L_GESTURE: &str = "ParamHandLGesture";
+pub const PARAM_HAND_R_GESTURE: &str = "ParamHandRGesture";
+pub const PARAM_ARM_L_IK_X: &str = "ParamArmLIKX";
+pub const PARAM_ARM_L_IK_Y: &str = "ParamArmLIKY";
+pub const PARAM_ARM_L_IK_WEIGHT: &str = "ParamArmLIKWeight";
+pub const PARAM_ARM_R_IK_X: &str = "ParamArmRIKX";
+pub const PARAM_ARM_R_IK_Y: &str = "ParamArmRIKY";
+pub const PARAM_ARM_R_IK_WEIGHT: &str = "ParamArmRIKWeight";
+
+pub const PARAM_EYE_HIGHLIGHT_X: &str = "ParamEyeHighlightX";
+pub const PARAM_EYE_HIGHLIGHT_Y: &str = "ParamEyeHighlightY";
+pub const PARAM_CHEEK_PUFF: &str = "ParamCheekPuff";
 
 pub const PARAM_HAIR_FRONT: &str = "ParamHairFront";
+pub const PARAM_HAIR_FRONT_Y: &str = "ParamHairFrontY";
 pub const PARAM_HAIR_SIDE_L: &str = "ParamHairSideL";
+pub const PARAM_HAIR_SIDE_L_TIP: &str = "ParamHairSideLTip";
 pub const PARAM_HAIR_SIDE_R: &str = "ParamHairSideR";
+pub const PARAM_HAIR_SIDE_R_TIP: &str = "ParamHairSideRTip";
 pub const PARAM_HAIR_BACK_L: &str = "ParamHairBackL";
+pub const PARAM_HAIR_BACK_L_TIP: &str = "ParamHairBackLTip";
 pub const PARAM_HAIR_BACK_C: &str = "ParamHairBackC";
+pub const PARAM_HAIR_BACK_C_TIP: &str = "ParamHairBackCTip";
 pub const PARAM_HAIR_BACK_R: &str = "ParamHairBackR";
+pub const PARAM_HAIR_BACK_R_TIP: &str = "ParamHairBackRTip";
 pub const PARAM_ACCESSORY_SWAY: &str = "ParamAccessorySway";
+pub const PARAM_ACCESSORY_CHAIN: &str = "ParamAccessoryChain";
+pub const PARAM_SLEEVE_CUFF_L: &str = "ParamSleeveCuffL";
+pub const PARAM_SLEEVE_CUFF_R: &str = "ParamSleeveCuffR";
 pub const PARAM_SKIRT_SWAY: &str = "ParamSkirtSway";
+pub const PARAM_SKIRT_SWAY_Y: &str = "ParamSkirtSwayY";
+pub const PARAM_CAT_EAR_L: &str = "ParamCatEarL";
+pub const PARAM_CAT_EAR_R: &str = "ParamCatEarR";
+pub const PARAM_TAIL_SWAY_1: &str = "ParamTailSway1";
+pub const PARAM_TAIL_SWAY_2: &str = "ParamTailSway2";
+pub const PARAM_TAIL_SWAY_3: &str = "ParamTailSway3";
+pub const PARAM_SKIRT_RUFFLE_OUTER: &str = "ParamSkirtRuffleOuter";
+pub const PARAM_SKIRT_RUFFLE_MID: &str = "ParamSkirtRuffleMid";
+pub const PARAM_SKIRT_RUFFLE_INNER: &str = "ParamSkirtRuffleInner";
+
+/// 2.5D 胶囊碰撞体分层位掩码常量
+pub const COLLIDER_MASK_HEAD: u32 = 1 << 0;
+pub const COLLIDER_MASK_BODY: u32 = 1 << 1;
+pub const COLLIDER_MASK_SHOULDER: u32 = 1 << 2;
+pub const COLLIDER_MASK_ALL: u32 = 0xFFFF_FFFF;
 
 // ============================================================================
 // 基础类型与序列化工具
@@ -94,29 +132,123 @@ pub enum BlendMode {
     Normal,
     Add,
     Multiply,
+    Screen,
+}
+
+/// 统一实时环境光融合与底部羽化配置（OpenGL 3.3 与 CPU 软光栅共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AmbientLightConfig {
+    /// 全局正片叠底环境色（默认 `[1.0, 1.0, 1.0]` 中性无染色）
+    #[serde(default = "default_rgb_one")]
+    pub multiply: [f32; 3],
+    /// 全局滤色提亮环境色（默认 `[0.0, 0.0, 0.0]` 无提亮）
+    #[serde(default)]
+    pub screen: [f32; 3],
+    /// 底部羽化起始归一化画布 Y 坐标（`0.0..=1.0`，默认 `1.0` 关闭）
+    #[serde(default = "default_one")]
+    pub bottom_fade_start: f32,
+    /// 底部羽化结束归一化画布 Y 坐标（`0.0..=1.0`，默认 `1.0` 关闭）
+    #[serde(default = "default_one")]
+    pub bottom_fade_end: f32,
+    /// 柔和缘光 `[r, g, b, strength]`（默认全 0 关闭）
+    #[serde(default)]
+    pub rim_color: [f32; 4],
+}
+
+fn default_rgb_one() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+impl Default for AmbientLightConfig {
+    fn default() -> Self {
+        Self {
+            multiply: [1.0, 1.0, 1.0],
+            screen: [0.0, 0.0, 0.0],
+            bottom_fade_start: 1.0,
+            bottom_fade_end: 1.0,
+            rim_color: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl AmbientLightConfig {
+    pub fn is_neutral(&self) -> bool {
+        (self.multiply[0] - 1.0).abs() < 1e-4
+            && (self.multiply[1] - 1.0).abs() < 1e-4
+            && (self.multiply[2] - 1.0).abs() < 1e-4
+            && self.screen[0].abs() < 1e-4
+            && self.screen[1].abs() < 1e-4
+            && self.screen[2].abs() < 1e-4
+            && self.bottom_fade_end <= self.bottom_fade_start + 1e-4
+            && self.rim_color[3].abs() < 1e-4
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticPart {
     HairBack,
+    HairBackLeft,
+    HairBackCenter,
+    HairBackRight,
     HairSide,
     HairSideLeft,
     HairSideRight,
+    HairSideInner,
+    HairSideInnerLeft,
+    HairSideInnerRight,
+    HairSideOuter,
+    HairSideOuterLeft,
+    HairSideOuterRight,
     HairFront,
+    HairFrontCenter,
+    HairFrontLeft,
+    HairFrontRight,
+    Ahoge,
+    HairShadow,
     Accessory,
+    AccessoryChain,
     Body,
+    ShoulderCap,
+    ShoulderCapLeft,
+    ShoulderCapRight,
     ArmUpper,
     ArmUpperLeft,
     ArmUpperRight,
     ArmForearm,
     ArmForearmLeft,
     ArmForearmRight,
+    SleeveCuff,
+    SleeveCuffLeft,
+    SleeveCuffRight,
+    ArmWrist,
+    ArmWristLeft,
+    ArmWristRight,
+    Hand,
+    HandLeft,
+    HandRight,
+    HandGestureSlot {
+        side: BodySide,
+        slot_index: u8,
+    },
     Skirt,
+    SkirtRuffleOuter,
+    SkirtRuffleMid,
+    SkirtRuffleInner,
+    TailRoot,
+    TailMid,
+    TailTip,
     Neck,
+    NeckShadow,
     Ear,
     EarLeft,
     EarRight,
+    CatEarLeft,
+    CatEarRight,
+    CatEarBackLeft,
+    CatEarBackRight,
+    CatEarTuftLeft,
+    CatEarTuftRight,
     Face,
     Eyebrow,
     EyebrowLeft,
@@ -124,19 +256,41 @@ pub enum SemanticPart {
     EyeWhite,
     EyeWhiteLeft,
     EyeWhiteRight,
+    EyeScleraShadow,
+    EyeScleraShadowLeft,
+    EyeScleraShadowRight,
     EyeIris,
     EyeIrisLeft,
     EyeIrisRight,
+    EyePupil,
+    EyePupilLeft,
+    EyePupilRight,
     EyeHighlight,
     EyeHighlightLeft,
     EyeHighlightRight,
     EyeLash,
     EyeLashLeft,
     EyeLashRight,
+    EyeLashLower,
+    EyeLashLowerLeft,
+    EyeLashLowerRight,
+    EyelidSkinUpper,
+    EyelidSkinUpperLeft,
+    EyelidSkinUpperRight,
+    EyelidSkinLower,
+    EyelidSkinLowerLeft,
+    EyelidSkinLowerRight,
+    EyelidCrease,
+    EyelidCreaseLeft,
+    EyelidCreaseRight,
     Nose,
     Blush,
     MouthInterior,
+    MouthUpperSkin,
+    MouthLowerSkin,
     Teeth,
+    TeethUpper,
+    TeethLower,
     Tongue,
     MouthLip,
     #[default]
@@ -158,6 +312,24 @@ impl SemanticPart {
     /// 将对称部位按 `BodySide` 规范化至对应的单侧或双侧语义。
     pub fn with_side(self, side: BodySide) -> Self {
         match (self, side) {
+            (Self::HairBack | Self::HairBackLeft | Self::HairBackRight | Self::HairBackCenter, BodySide::Left) => {
+                Self::HairBackLeft
+            }
+            (Self::HairBack | Self::HairBackLeft | Self::HairBackRight | Self::HairBackCenter, BodySide::Right) => {
+                Self::HairBackRight
+            }
+            (Self::HairBack | Self::HairBackLeft | Self::HairBackRight | Self::HairBackCenter, BodySide::Center) => {
+                Self::HairBackCenter
+            }
+            (Self::HairFront | Self::HairFrontLeft | Self::HairFrontRight | Self::HairFrontCenter, BodySide::Left) => {
+                Self::HairFrontLeft
+            }
+            (Self::HairFront | Self::HairFrontLeft | Self::HairFrontRight | Self::HairFrontCenter, BodySide::Right) => {
+                Self::HairFrontRight
+            }
+            (Self::HairFront | Self::HairFrontLeft | Self::HairFrontRight | Self::HairFrontCenter, BodySide::Center) => {
+                Self::HairFrontCenter
+            }
             (Self::HairSide | Self::HairSideLeft | Self::HairSideRight, BodySide::Left) => {
                 Self::HairSideLeft
             }
@@ -167,9 +339,37 @@ impl SemanticPart {
             (Self::HairSide | Self::HairSideLeft | Self::HairSideRight, BodySide::Center) => {
                 Self::HairSide
             }
+            (Self::HairSideInner | Self::HairSideInnerLeft | Self::HairSideInnerRight, BodySide::Left) => {
+                Self::HairSideInnerLeft
+            }
+            (Self::HairSideInner | Self::HairSideInnerLeft | Self::HairSideInnerRight, BodySide::Right) => {
+                Self::HairSideInnerRight
+            }
+            (Self::HairSideInner | Self::HairSideInnerLeft | Self::HairSideInnerRight, BodySide::Center) => {
+                Self::HairSideInner
+            }
+            (Self::HairSideOuter | Self::HairSideOuterLeft | Self::HairSideOuterRight, BodySide::Left) => {
+                Self::HairSideOuterLeft
+            }
+            (Self::HairSideOuter | Self::HairSideOuterLeft | Self::HairSideOuterRight, BodySide::Right) => {
+                Self::HairSideOuterRight
+            }
+            (Self::HairSideOuter | Self::HairSideOuterLeft | Self::HairSideOuterRight, BodySide::Center) => {
+                Self::HairSideOuter
+            }
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Left) => Self::EarLeft,
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Right) => Self::EarRight,
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Center) => Self::Ear,
+            (Self::CatEarLeft | Self::CatEarRight, BodySide::Left) => Self::CatEarLeft,
+            (Self::CatEarLeft | Self::CatEarRight, BodySide::Right) => Self::CatEarRight,
+            (Self::CatEarBackLeft | Self::CatEarBackRight, BodySide::Left) => Self::CatEarBackLeft,
+            (Self::CatEarBackLeft | Self::CatEarBackRight, BodySide::Right) => {
+                Self::CatEarBackRight
+            }
+            (Self::CatEarTuftLeft | Self::CatEarTuftRight, BodySide::Left) => Self::CatEarTuftLeft,
+            (Self::CatEarTuftLeft | Self::CatEarTuftRight, BodySide::Right) => {
+                Self::CatEarTuftRight
+            }
             (Self::Eyebrow | Self::EyebrowLeft | Self::EyebrowRight, BodySide::Left) => {
                 Self::EyebrowLeft
             }
@@ -188,6 +388,15 @@ impl SemanticPart {
             (Self::EyeWhite | Self::EyeWhiteLeft | Self::EyeWhiteRight, BodySide::Center) => {
                 Self::EyeWhite
             }
+            (Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight, BodySide::Left) => {
+                Self::EyeScleraShadowLeft
+            }
+            (Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight, BodySide::Right) => {
+                Self::EyeScleraShadowRight
+            }
+            (Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight, BodySide::Center) => {
+                Self::EyeScleraShadow
+            }
             (Self::EyeIris | Self::EyeIrisLeft | Self::EyeIrisRight, BodySide::Left) => {
                 Self::EyeIrisLeft
             }
@@ -196,6 +405,15 @@ impl SemanticPart {
             }
             (Self::EyeIris | Self::EyeIrisLeft | Self::EyeIrisRight, BodySide::Center) => {
                 Self::EyeIris
+            }
+            (Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight, BodySide::Left) => {
+                Self::EyePupilLeft
+            }
+            (Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight, BodySide::Right) => {
+                Self::EyePupilRight
+            }
+            (Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight, BodySide::Center) => {
+                Self::EyePupil
             }
             (
                 Self::EyeHighlight | Self::EyeHighlightLeft | Self::EyeHighlightRight,
@@ -218,6 +436,51 @@ impl SemanticPart {
             (Self::EyeLash | Self::EyeLashLeft | Self::EyeLashRight, BodySide::Center) => {
                 Self::EyeLash
             }
+            (Self::EyeLashLower | Self::EyeLashLowerLeft | Self::EyeLashLowerRight, BodySide::Left) => {
+                Self::EyeLashLowerLeft
+            }
+            (Self::EyeLashLower | Self::EyeLashLowerLeft | Self::EyeLashLowerRight, BodySide::Right) => {
+                Self::EyeLashLowerRight
+            }
+            (Self::EyeLashLower | Self::EyeLashLowerLeft | Self::EyeLashLowerRight, BodySide::Center) => {
+                Self::EyeLashLower
+            }
+            (Self::EyelidSkinUpper | Self::EyelidSkinUpperLeft | Self::EyelidSkinUpperRight, BodySide::Left) => {
+                Self::EyelidSkinUpperLeft
+            }
+            (Self::EyelidSkinUpper | Self::EyelidSkinUpperLeft | Self::EyelidSkinUpperRight, BodySide::Right) => {
+                Self::EyelidSkinUpperRight
+            }
+            (Self::EyelidSkinUpper | Self::EyelidSkinUpperLeft | Self::EyelidSkinUpperRight, BodySide::Center) => {
+                Self::EyelidSkinUpper
+            }
+            (Self::EyelidSkinLower | Self::EyelidSkinLowerLeft | Self::EyelidSkinLowerRight, BodySide::Left) => {
+                Self::EyelidSkinLowerLeft
+            }
+            (Self::EyelidSkinLower | Self::EyelidSkinLowerLeft | Self::EyelidSkinLowerRight, BodySide::Right) => {
+                Self::EyelidSkinLowerRight
+            }
+            (Self::EyelidSkinLower | Self::EyelidSkinLowerLeft | Self::EyelidSkinLowerRight, BodySide::Center) => {
+                Self::EyelidSkinLower
+            }
+            (Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight, BodySide::Left) => {
+                Self::EyelidCreaseLeft
+            }
+            (Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight, BodySide::Right) => {
+                Self::EyelidCreaseRight
+            }
+            (Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight, BodySide::Center) => {
+                Self::EyelidCrease
+            }
+            (Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight, BodySide::Left) => {
+                Self::ShoulderCapLeft
+            }
+            (Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight, BodySide::Right) => {
+                Self::ShoulderCapRight
+            }
+            (Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight, BodySide::Center) => {
+                Self::ShoulderCap
+            }
             (Self::ArmUpper | Self::ArmUpperLeft | Self::ArmUpperRight, BodySide::Left) => {
                 Self::ArmUpperLeft
             }
@@ -237,8 +500,40 @@ impl SemanticPart {
                 Self::ArmForearm | Self::ArmForearmLeft | Self::ArmForearmRight,
                 BodySide::Center,
             ) => Self::ArmForearm,
+            (Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight, BodySide::Left) => {
+                Self::SleeveCuffLeft
+            }
+            (Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight, BodySide::Right) => {
+                Self::SleeveCuffRight
+            }
+            (Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight, BodySide::Center) => {
+                Self::SleeveCuff
+            }
+            (Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight, BodySide::Left) => {
+                Self::ArmWristLeft
+            }
+            (Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight, BodySide::Right) => {
+                Self::ArmWristRight
+            }
+            (Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight, BodySide::Center) => {
+                Self::ArmWrist
+            }
+            (Self::Hand | Self::HandLeft | Self::HandRight, BodySide::Left) => Self::HandLeft,
+            (Self::Hand | Self::HandLeft | Self::HandRight, BodySide::Right) => Self::HandRight,
+            (Self::Hand | Self::HandLeft | Self::HandRight, BodySide::Center) => Self::Hand,
+            (Self::HandGestureSlot { slot_index, .. }, s) => Self::HandGestureSlot {
+                side: s,
+                slot_index,
+            },
             _ => self,
         }
+    }
+
+    pub fn is_shoulder_cap(self) -> bool {
+        matches!(
+            self,
+            Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight
+        )
     }
 
     pub fn is_arm_upper(self) -> bool {
@@ -252,20 +547,83 @@ impl SemanticPart {
         )
     }
 
+    pub fn is_sleeve_cuff(self) -> bool {
+        matches!(
+            self,
+            Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight
+        )
+    }
+
+    pub fn is_arm_wrist(self) -> bool {
+        matches!(self, Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight)
+    }
+
+    pub fn is_hand(self) -> bool {
+        matches!(
+            self,
+            Self::Hand | Self::HandLeft | Self::HandRight | Self::HandGestureSlot { .. }
+        )
+    }
+
     pub fn is_arm(self) -> bool {
-        self.is_arm_upper() || self.is_arm_forearm()
+        self.is_shoulder_cap()
+            || self.is_arm_upper()
+            || self.is_arm_forearm()
+            || self.is_sleeve_cuff()
+            || self.is_arm_wrist()
+            || self.is_hand()
     }
 
     pub fn is_skirt(self) -> bool {
-        matches!(self, Self::Skirt)
+        matches!(
+            self,
+            Self::Skirt
+                | Self::SkirtRuffleOuter
+                | Self::SkirtRuffleMid
+                | Self::SkirtRuffleInner
+        )
+    }
+
+    pub fn is_skirt_ruffle(self) -> bool {
+        matches!(
+            self,
+            Self::SkirtRuffleOuter | Self::SkirtRuffleMid | Self::SkirtRuffleInner
+        )
+    }
+
+    pub fn is_cat_ear(self) -> bool {
+        matches!(
+            self,
+            Self::CatEarLeft
+                | Self::CatEarRight
+                | Self::CatEarBackLeft
+                | Self::CatEarBackRight
+                | Self::CatEarTuftLeft
+                | Self::CatEarTuftRight
+        )
+    }
+
+    pub fn is_tail(self) -> bool {
+        matches!(self, Self::TailRoot | Self::TailMid | Self::TailTip)
     }
 
     pub fn is_eye_white(self) -> bool {
         matches!(self, Self::EyeWhite | Self::EyeWhiteLeft | Self::EyeWhiteRight)
     }
 
+    pub fn is_eye_sclera_shadow(self) -> bool {
+        matches!(
+            self,
+            Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight
+        )
+    }
+
     pub fn is_eye_iris(self) -> bool {
         matches!(self, Self::EyeIris | Self::EyeIrisLeft | Self::EyeIrisRight)
+    }
+
+    pub fn is_eye_pupil(self) -> bool {
+        matches!(self, Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight)
     }
 
     pub fn is_eye_highlight(self) -> bool {
@@ -276,19 +634,87 @@ impl SemanticPart {
     }
 
     pub fn is_eye_lash(self) -> bool {
-        matches!(self, Self::EyeLash | Self::EyeLashLeft | Self::EyeLashRight)
+        matches!(
+            self,
+            Self::EyeLash
+                | Self::EyeLashLeft
+                | Self::EyeLashRight
+                | Self::EyeLashLower
+                | Self::EyeLashLowerLeft
+                | Self::EyeLashLowerRight
+        )
+    }
+
+    pub fn is_eyelid_skin(self) -> bool {
+        matches!(
+            self,
+            Self::EyelidSkinUpper
+                | Self::EyelidSkinUpperLeft
+                | Self::EyelidSkinUpperRight
+                | Self::EyelidSkinLower
+                | Self::EyelidSkinLowerLeft
+                | Self::EyelidSkinLowerRight
+        )
+    }
+
+    pub fn is_eyelid_crease(self) -> bool {
+        matches!(
+            self,
+            Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight
+        )
     }
 
     pub fn is_eyebrow(self) -> bool {
         matches!(self, Self::Eyebrow | Self::EyebrowLeft | Self::EyebrowRight)
     }
 
+    pub fn is_hair_front(self) -> bool {
+        matches!(
+            self,
+            Self::HairFront
+                | Self::HairFrontCenter
+                | Self::HairFrontLeft
+                | Self::HairFrontRight
+                | Self::Ahoge
+        )
+    }
+
     pub fn is_hair_side(self) -> bool {
-        matches!(self, Self::HairSide | Self::HairSideLeft | Self::HairSideRight)
+        matches!(
+            self,
+            Self::HairSide
+                | Self::HairSideLeft
+                | Self::HairSideRight
+                | Self::HairSideInner
+                | Self::HairSideInnerLeft
+                | Self::HairSideInnerRight
+                | Self::HairSideOuter
+                | Self::HairSideOuterLeft
+                | Self::HairSideOuterRight
+        )
+    }
+
+    pub fn is_hair_back(self) -> bool {
+        matches!(
+            self,
+            Self::HairBack | Self::HairBackLeft | Self::HairBackCenter | Self::HairBackRight
+        )
     }
 
     pub fn is_ear(self) -> bool {
         matches!(self, Self::Ear | Self::EarLeft | Self::EarRight)
+    }
+
+    pub fn is_mouth_skin(self) -> bool {
+        matches!(self, Self::MouthUpperSkin | Self::MouthLowerSkin)
+    }
+
+    pub fn is_teeth(self) -> bool {
+        matches!(self, Self::Teeth | Self::TeethUpper | Self::TeethLower)
+    }
+
+    pub fn is_shadow_multiply(self) -> bool {
+        matches!(self, Self::HairShadow | Self::NeckShadow) || self.is_eye_sclera_shadow()
     }
 
     pub fn is_known(self) -> bool {
@@ -424,6 +850,17 @@ impl ParameterDef {
 // 稀疏 N 轴多线性插值 KeyGrid<T> & BlendBinding<T> (含 BlendLimit)
 // ============================================================================
 
+/// KeyGrid 插值模式（`#[serde(default)]` 默认 `Linear`，100% 向后兼容旧 `.soulrig` v1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InterpolationMode {
+    /// 标准多线性插值
+    #[default]
+    Linear,
+    /// 抗弦长萎缩极坐标/椭圆弧线插值（绕 `arc_pivot` 保持半径平滑过渡，防止大角度转头或甩摆弦塌陷）
+    SphericalArc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyGridEntry<T> {
     /// 每个轴上的格点下标，长度与 `KeyGrid::param_ids.len()` 相等
@@ -440,6 +877,12 @@ pub struct KeyGrid<T> {
     pub axes: Vec<Vec<f32>>,
     #[serde(default)]
     pub entries: Vec<KeyGridEntry<T>>,
+    /// 网格插值模式（默认 `Linear`，支持 `SphericalArc` 抗弦长萎缩弧线插值）
+    #[serde(default)]
+    pub interpolation: InterpolationMode,
+    /// `SphericalArc` 模式下的弧线旋转参考枢轴（画布像素坐标；省略时自动取点阵质心）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_pivot: Option<Point2>,
 }
 
 impl<T> Default for KeyGrid<T> {
@@ -448,6 +891,8 @@ impl<T> Default for KeyGrid<T> {
             param_ids: Vec::new(),
             axes: Vec::new(),
             entries: Vec::new(),
+            interpolation: InterpolationMode::Linear,
+            arc_pivot: None,
         }
     }
 }
@@ -466,7 +911,15 @@ impl<T: Clone> KeyGrid<T> {
             param_ids,
             axes,
             entries: Vec::new(),
+            interpolation: InterpolationMode::Linear,
+            arc_pivot: None,
         }
+    }
+
+    pub fn with_interpolation(mut self, mode: InterpolationMode, arc_pivot: Option<Point2>) -> Self {
+        self.interpolation = mode;
+        self.arc_pivot = arc_pivot;
+        self
     }
 
     pub fn insert(&mut self, coords: Vec<usize>, value: T) {
@@ -616,8 +1069,30 @@ impl BlendLimit {
         Self { min, max }
     }
 
+    /// 上下界都是有限数，且 `min <= max`。
+    pub fn is_valid(self) -> bool {
+        self.min.is_finite() && self.max.is_finite() && self.min <= self.max
+    }
+
+    /// 把权重夹进限位。任何输入都不 panic：
+    /// - 上下界写反（`min > max`）时先交换；
+    /// - 上下界不是有限数时退回默认的 `0..=1`；
+    /// - 权重不是有限数时取下界。
+    ///
+    /// `f32::clamp` 在 `min > max` 或任一界为 NaN 时会 panic，而 `.soulrig` 里的限位来自文件，不能信任。
     pub fn clamp(self, weight: f32) -> f32 {
-        weight.clamp(self.min, self.max)
+        let (mut lo, mut hi) = if self.min.is_finite() && self.max.is_finite() {
+            (self.min, self.max)
+        } else {
+            (0.0, 1.0)
+        };
+        if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        if !weight.is_finite() {
+            return lo;
+        }
+        weight.clamp(lo, hi)
     }
 }
 
@@ -631,8 +1106,11 @@ pub struct BlendBinding<T> {
     pub peak_value: f32,
     #[serde(default)]
     pub limit: BlendLimit,
-    /// 当权重 = 1.0 时叠加的增量
+    /// 当权重 = 1.0 时叠加的线性增量（乘以 `w`）
     pub delta: T,
+    /// 可选对称二次项增量（乘以 `w * w`，用于物理左右摆动的精确对称圆弧收起补偿，向后兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quad_delta: Option<T>,
 }
 
 impl<T> BlendBinding<T> {
@@ -785,6 +1263,27 @@ pub struct ArtMesh {
     pub invert_mask: bool,
     #[serde(default = "default_true")]
     pub visible: bool,
+    /// 可选 2D 对偶复数蒙皮绑定（关节零撕裂，向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_binding: Option<crate::skinning::SkinBinding>,
+    /// SoulRig v5：每顶点局部 Z 深度（画布像素单位，前凸为正、后凹为负，与 `positions` 等长；默认空）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vertex_z: Vec<f32>,
+    /// SoulRig v5：受 `ProxyHeadShell` 3D 弱透视投影驱动的混合权重 `0.0..=1.0`（默认 `0.0` 保持 v1 兼容）
+    #[serde(default)]
+    pub depth_weight: f32,
+    /// SoulRig v5：渲染视角深度偏移（用于法线/光照与深度排序微调，默认 `0.0`）
+    #[serde(default)]
+    pub view_depth_bias: f32,
+    /// SoulRig v5：`draw_order_grid` 切换的施密特触发迟滞半宽（度，如 `1.5` 表示 ±1.5° 防闪烁；默认 `0.0`）
+    #[serde(default)]
+    pub draw_order_hysteresis: f32,
+    /// SoulRig v5：可选切线/视图空间法线贴图纹理 ID（供 2.5D 光照与缘光渲染使用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_texture_id: Option<String>,
+    /// SoulRig v5：可选辅助材质/阴影/高光贴图纹理 ID
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_texture_id: Option<String>,
 }
 
 fn default_one() -> f32 {
@@ -905,10 +1404,159 @@ pub struct PhysicsGroup {
     pub outputs: Vec<PhysicsOutput>,
     #[serde(default)]
     pub particles: Vec<PhysicsParticle>,
+    /// 单节最大偏转角限位（弧度，默认 `1.15` ≈ 66°，防高速甩动爆震穿透）
+    #[serde(default = "default_max_angle_rad")]
+    pub max_angle_rad: f32,
+    /// Y 轴弹性弹跳刚度（默认 `0.0` 向后兼容旧资产；`> 0` 启用真实垂直弹跳谐振）
+    #[serde(default)]
+    pub y_bounce_stiffness: f32,
+    /// Y 轴弹跳阻尼系数（默认 `7.0`）
+    #[serde(default = "default_y_bounce_damping")]
+    pub y_bounce_damping: f32,
+    /// SoulRig v5：XPBD 弯曲柔顺度 `alpha_bend`（默认 `0.0` 关闭以向后兼容；`> 0` 时启用 XPBD 角度恢复约束，越小越挺括）
+    #[serde(default)]
+    pub bending_compliance: f32,
+    /// SoulRig v5：各节链条静止目标相对角（弧度；为空时默认全 `0.0` 沿重力/父节伸直）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rest_angles: Vec<f32>,
+    /// SoulRig v5：2.5D 胶囊体碰撞层掩码（默认 `0` 不碰撞以保持旧资产兼容）
+    #[serde(default)]
+    pub collision_mask: u32,
+}
+
+// ============================================================================
+// SoulRig v5：3D 头部代理壳 (`ProxyHeadShell`) & 2.5D 胶囊体碰撞 (`CapsuleCollider2D`)
+// ============================================================================
+
+/// 3D 椭球头部代理壳：在求值管线中对带 `vertex_z` 与 `depth_weight > 0` 的网格施加
+/// 真实弱透视投影（`f / (f - z)` 近大远小）并与 2D 美学形变叠加。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProxyHeadShell {
+    /// 是否启用 3D 代理壳弱透视驱动（默认 `true`）
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 椭球中心 `[cx, cy, cz]`（画布像素坐标，通常 `cz = 0.0`）
+    pub center: [f32; 3],
+    /// 椭球三轴半长 `[rx, ry, rz]`（画布像素）
+    pub radii: [f32; 3],
+    /// 弱透视虚拟焦距 `f`（像素，控制 `f / (f - z)` 近大远小透视倍率）
+    #[serde(default = "default_focal_length")]
+    pub focal_length: f32,
+    /// Yaw (`ParamAngleX`) 最大驱动角度（度，默认 `50.0`）
+    #[serde(default = "default_max_yaw_deg")]
+    pub max_yaw_deg: f32,
+    /// Pitch (`ParamAngleY`) 最大驱动角度（度，默认 `30.0`）
+    #[serde(default = "default_max_pitch_deg")]
+    pub max_pitch_deg: f32,
+    /// 将参数角度折算为代理 3D 旋转角的比例（配合 2D Warp 美学修正叠加，默认 `0.55`）
+    #[serde(default = "default_proxy_rotation_scale")]
+    pub rotation_scale: f32,
+    /// 透视放缩强度倍率（默认 `1.0`）
+    #[serde(default = "default_one")]
+    pub perspective_strength: f32,
+}
+
+fn default_focal_length() -> f32 {
+    520.0
+}
+
+fn default_max_yaw_deg() -> f32 {
+    50.0
+}
+
+fn default_max_pitch_deg() -> f32 {
+    30.0
+}
+
+fn default_proxy_rotation_scale() -> f32 {
+    0.55
+}
+
+impl Default for ProxyHeadShell {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            center: [0.0, 0.0, 0.0],
+            radii: [120.0, 140.0, 125.0],
+            focal_length: default_focal_length(),
+            max_yaw_deg: default_max_yaw_deg(),
+            max_pitch_deg: default_max_pitch_deg(),
+            rotation_scale: default_proxy_rotation_scale(),
+            perspective_strength: 1.0,
+        }
+    }
+}
+
+/// 胶囊碰撞体随动锚定模式（头/身体运动时同步驱动胶囊体平移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColliderFollow {
+    #[default]
+    None,
+    Head,
+    Body,
+}
+
+/// 2.5D 胶囊体碰撞体：由画布线段 `p0 -> p1` 与半径 `radius` 定义，防止头发/尾巴/服饰穿模。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapsuleCollider2D {
+    pub id: String,
+    pub name: String,
+    pub p0: Point2,
+    pub p1: Point2,
+    pub radius: f32,
+    /// 碰撞层位掩码（与 `PhysicsGroup.collision_mask` 按位与非零时参与碰撞）
+    #[serde(default = "default_collision_mask_all")]
+    pub layer_mask: u32,
+    /// 2.5D 参考深度（正值偏前景、负值偏后景）
+    #[serde(default)]
+    pub z_depth: f32,
+    /// 随动锚定方式（头部 / 身体 / 静态）
+    #[serde(default)]
+    pub follow: ColliderFollow,
+}
+
+fn default_collision_mask_all() -> u32 {
+    COLLIDER_MASK_ALL
+}
+
+// ============================================================================
+// SoulRig v6：Cubism-5 级跨网格接缝焊接绑定 (`GlueBinding`)
+// ============================================================================
+
+/// 跨网格接缝焊接顶点对：在求值管线末尾将 `(mesh_a[vertex_a], mesh_b[vertex_b])`
+/// 按 `weight_a` 混合并依 `GlueBinding.intensity` 焊合，彻底消除大角度形变缝隙。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GlueVertexPair {
+    pub vertex_a: u32,
+    pub vertex_b: u32,
+    /// `mesh_a` 侧权重（`0.0..=1.0`）：目标位置 `pos_a * weight_a + pos_b * (1.0 - weight_a)`
+    pub weight_a: f32,
+}
+
+/// Cubism-5 级跨网格接缝绑定（如 `Face <-> Neck`、`Neck <-> Body`、`Body <-> Skirt` 等）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlueBinding {
+    pub id: String,
+    pub mesh_a: String,
+    pub mesh_b: String,
+    /// 焊接强度（`0.0..=1.0`，默认 `1.0` 全焊合）
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub pairs: Vec<GlueVertexPair>,
 }
 
 fn default_damping() -> f32 {
     5.5
+}
+
+fn default_max_angle_rad() -> f32 {
+    1.15
+}
+
+fn default_y_bounce_damping() -> f32 {
+    7.0
 }
 
 // ============================================================================
@@ -1022,9 +1670,24 @@ pub struct SoulRigDocument {
     pub behavior: BehaviorConfig,
     #[serde(default)]
     pub layers: Vec<LayerMeta>,
+    /// 可选 2-Bone Analytical Soft-IK 链定义（向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ik_chains: Vec<crate::ik::IkChainDef>,
+    /// SoulRig v5：可选 3D 头部代理壳配置（弱透视 `f / (f - z)` 驱动，向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_head_shell: Option<ProxyHeadShell>,
+    /// SoulRig v5：2.5D 胶囊体碰撞体集合（头/双颊/双肩/躯干防穿模，向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colliders: Vec<CapsuleCollider2D>,
+    /// SoulRig v6：Cubism-5 级跨网格接缝焊接绑定（向后兼容旧版 v3/v4/v5 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glue_bindings: Vec<GlueBinding>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
+
+/// `SoulRigDocument` 领域别名（与 SoulRig v5 架构文档 `RigModel` 术语保持一致）。
+pub type RigModel = SoulRigDocument;
 
 fn default_schema_version() -> String {
     SOULRIG_SCHEMA_VERSION.to_string()
@@ -1057,6 +1720,39 @@ impl SoulRigDocument {
                 "invalid canvas dimensions {}x{}",
                 self.canvas.width, self.canvas.height
             )));
+        }
+
+        let check_limits = |owner: &str, id: &str, limits: &mut dyn Iterator<Item = (&str, BlendLimit)>| {
+            for (binding_id, limit) in limits {
+                if !limit.is_valid() {
+                    return Err(crate::RigError::Container(format!(
+                        "{owner} '{id}' blend binding '{binding_id}' has invalid limit {}..{} (need finite min <= max)",
+                        limit.min, limit.max
+                    )));
+                }
+            }
+            Ok(())
+        };
+        for def in &self.deformers {
+            match &def.kind {
+                DeformerKind::Warp { blend_bindings, .. } => check_limits(
+                    "deformer",
+                    &def.id,
+                    &mut blend_bindings.iter().map(|b| (b.id.as_str(), b.limit)),
+                )?,
+                DeformerKind::Rotation { blend_bindings, .. } => check_limits(
+                    "deformer",
+                    &def.id,
+                    &mut blend_bindings.iter().map(|b| (b.id.as_str(), b.limit)),
+                )?,
+            }
+        }
+        for mesh in &self.meshes {
+            check_limits(
+                "mesh",
+                &mesh.id,
+                &mut mesh.blend_bindings.iter().map(|b| (b.id.as_str(), b.limit)),
+            )?;
         }
 
         for def in &self.deformers {
@@ -1127,6 +1823,104 @@ impl SoulRigDocument {
                     )));
                 }
             }
+            if !mesh.vertex_z.is_empty() && mesh.vertex_z.len() != vlen {
+                return Err(crate::RigError::Container(format!(
+                    "mesh '{}' vertex_z len {} != vertex count {}",
+                    mesh.id,
+                    mesh.vertex_z.len(),
+                    vlen
+                )));
+            }
+            if !mesh.depth_weight.is_finite()
+                || !mesh.view_depth_bias.is_finite()
+                || !mesh.draw_order_hysteresis.is_finite()
+            {
+                return Err(crate::RigError::Container(format!(
+                    "mesh '{}' has non-finite v5 depth/hysteresis parameter",
+                    mesh.id
+                )));
+            }
+            if let Some(sb) = &mesh.skin_binding {
+                if !sb.weights.is_empty() && sb.weights.len() != vlen {
+                    return Err(crate::RigError::Container(format!(
+                        "mesh '{}' skin_binding weights len {} != vertex count {}",
+                        mesh.id,
+                        sb.weights.len(),
+                        vlen
+                    )));
+                }
+                let b_len = sb.bones.len();
+                for (vi, vw) in sb.weights.iter().enumerate() {
+                    for &(bi, w) in &vw.influences {
+                        if (bi as usize) >= b_len {
+                            return Err(crate::RigError::Container(format!(
+                                "mesh '{}' skin weight vertex {} references bone {} >= {}",
+                                mesh.id, vi, bi, b_len
+                            )));
+                        }
+                        if !w.is_finite() {
+                            return Err(crate::RigError::Container(format!(
+                                "mesh '{}' skin weight vertex {} has non-finite weight",
+                                mesh.id, vi
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.glue_bindings.is_empty() {
+            let mesh_vlens: HashMap<&str, usize> = self
+                .meshes
+                .iter()
+                .map(|m| (m.id.as_str(), m.positions.len()))
+                .collect();
+            for gb in &self.glue_bindings {
+                if !gb.intensity.is_finite() || !(0.0..=1.0).contains(&gb.intensity) {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' has invalid intensity {} (need finite 0.0..=1.0)",
+                        gb.id, gb.intensity
+                    )));
+                }
+                if gb.mesh_a == gb.mesh_b {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' cannot weld mesh '{}' to itself",
+                        gb.id, gb.mesh_a
+                    )));
+                }
+                let Some(&vlen_a) = mesh_vlens.get(gb.mesh_a.as_str()) else {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' references unknown mesh_a '{}'",
+                        gb.id, gb.mesh_a
+                    )));
+                };
+                let Some(&vlen_b) = mesh_vlens.get(gb.mesh_b.as_str()) else {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' references unknown mesh_b '{}'",
+                        gb.id, gb.mesh_b
+                    )));
+                };
+                for (pi, pair) in gb.pairs.iter().enumerate() {
+                    if !pair.weight_a.is_finite() || !(0.0..=1.0).contains(&pair.weight_a) {
+                        return Err(crate::RigError::Container(format!(
+                            "glue binding '{}' pair {} has invalid weight_a {} (need finite 0.0..=1.0)",
+                            gb.id, pi, pair.weight_a
+                        )));
+                    }
+                    if (pair.vertex_a as usize) >= vlen_a {
+                        return Err(crate::RigError::Container(format!(
+                            "glue binding '{}' pair {} vertex_a {} out of bounds for '{}' (len {})",
+                            gb.id, pi, pair.vertex_a, gb.mesh_a, vlen_a
+                        )));
+                    }
+                    if (pair.vertex_b as usize) >= vlen_b {
+                        return Err(crate::RigError::Container(format!(
+                            "glue binding '{}' pair {} vertex_b {} out of bounds for '{}' (len {})",
+                            gb.id, pi, pair.vertex_b, gb.mesh_b, vlen_b
+                        )));
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -1146,6 +1940,96 @@ pub fn lerp_point_vec(a: &[Point2], b: &[Point2], t: f32) -> Vec<Point2> {
     out
 }
 
+/// 计算点阵包围盒中心（用作 `SphericalArc` 未显式指定 `arc_pivot` 时的默认枢轴）。
+pub fn point_vec_center(pts: &[Point2]) -> Point2 {
+    if pts.is_empty() {
+        return [0.0, 0.0];
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5]
+}
+
+/// 抗弦长萎缩极坐标/椭圆弧线点阵插值（`InterpolationMode::SphericalArc`）：
+/// 围绕 `pivot` 分别对半径做线性过渡、对极角做最短弧旋转，圆周运动下零弦塌陷、零 NaN。
+pub fn spherical_arc_lerp_point_vec(
+    a: &[Point2],
+    b: &[Point2],
+    t: f32,
+    pivot: Point2,
+) -> Vec<Point2> {
+    let n = a.len().min(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let vax = a[i][0] - pivot[0];
+        let vay = a[i][1] - pivot[1];
+        let vbx = b[i][0] - pivot[0];
+        let vby = b[i][1] - pivot[1];
+
+        let ra = vax.hypot(vay);
+        let rb = vbx.hypot(vby);
+        if ra < 1e-4 || rb < 1e-4 || !ra.is_finite() || !rb.is_finite() {
+            out.push([
+                a[i][0] + (b[i][0] - a[i][0]) * t,
+                a[i][1] + (b[i][1] - a[i][1]) * t,
+            ]);
+            continue;
+        }
+        let cross = vax * vby - vay * vbx;
+        let dot = vax * vbx + vay * vby;
+        let theta = cross.atan2(dot);
+        // 几乎共线或接近 180° 反向时退化为线性插值防奇异
+        if theta.abs() < 1e-4 || (std::f32::consts::PI - theta.abs()) < 1e-3 {
+            out.push([
+                a[i][0] + (b[i][0] - a[i][0]) * t,
+                a[i][1] + (b[i][1] - a[i][1]) * t,
+            ]);
+            continue;
+        }
+        let ang = theta * t;
+        let (sin_a, cos_a) = ang.sin_cos();
+        let uax = vax / ra;
+        let uay = vay / ra;
+        let rx = uax * cos_a - uay * sin_a;
+        let ry = uax * sin_a + uay * cos_a;
+        let r = ra + (rb - ra) * t;
+        out.push([pivot[0] + rx * r, pivot[1] + ry * r]);
+    }
+    out
+}
+
+impl KeyGrid<Vec<Point2>> {
+    /// 依据 `self.interpolation` 自动分派 `Linear` 或 `SphericalArc` 抗弦长萎缩弧线插值。
+    pub fn sample_points(
+        &self,
+        params: &HashMap<String, f32>,
+        default_params: &HashMap<String, f32>,
+        fallback: &Vec<Point2>,
+    ) -> Vec<Point2> {
+        match self.interpolation {
+            InterpolationMode::Linear => {
+                self.sample(params, default_params, fallback, |a, b, t| {
+                    lerp_point_vec(a, b, t)
+                })
+            }
+            InterpolationMode::SphericalArc => {
+                let pivot = self.arc_pivot.unwrap_or_else(|| point_vec_center(fallback));
+                self.sample(params, default_params, fallback, |a, b, t| {
+                    spherical_arc_lerp_point_vec(a, b, t, pivot)
+                })
+            }
+        }
+    }
+}
+
 /// 便捷工具：按权重累加点阵增量
 pub fn add_weighted_point_vec(dst: &mut [Point2], delta: &[Point2], weight: f32) {
     if weight.abs() < 1e-7 {
@@ -1155,5 +2039,43 @@ pub fn add_weighted_point_vec(dst: &mut [Point2], delta: &[Point2], weight: f32)
     for i in 0..n {
         dst[i][0] += delta[i][0] * weight;
         dst[i][1] += delta[i][1] * weight;
+    }
+}
+
+#[cfg(test)]
+mod blend_limit_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_never_panics_on_bad_limits() {
+        // 上下界写反：先交换再夹
+        assert_eq!(BlendLimit::new(1.0, 0.0).clamp(0.5), 0.5);
+        assert_eq!(BlendLimit::new(1.0, 0.0).clamp(2.0), 1.0);
+        // 非有限上下界：退回 0..=1
+        assert_eq!(BlendLimit::new(f32::NAN, 1.0).clamp(0.3), 0.3);
+        assert_eq!(BlendLimit::new(0.0, f32::INFINITY).clamp(5.0), 1.0);
+        // 非有限权重：取下界
+        assert_eq!(BlendLimit::new(0.2, 0.8).clamp(f32::NAN), 0.2);
+        // 正常限位行为不变
+        assert_eq!(BlendLimit::new(0.0, 1.0).clamp(-0.5), 0.0);
+        assert_eq!(BlendLimit::new(0.0, 1.0).clamp(0.25), 0.25);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_blend_limits() {
+        let mut doc = crate::create_demo_rig("limit-test", None).unwrap().0;
+        assert!(doc.validate().is_ok());
+        let mesh = doc.meshes.first_mut().expect("demo rig has meshes");
+        mesh.blend_bindings.push(BlendBinding {
+            id: "bad_limit".into(),
+            param_id: "ParamAngleX".into(),
+            ref_value: 0.0,
+            peak_value: 30.0,
+            limit: BlendLimit::new(1.0, 0.0),
+            delta: vec![[0.0, 0.0]; mesh.positions.len()],
+            quad_delta: None,
+        });
+        let err = doc.validate().expect_err("min > max must be rejected");
+        assert!(format!("{err}").contains("bad_limit"), "{err}");
     }
 }

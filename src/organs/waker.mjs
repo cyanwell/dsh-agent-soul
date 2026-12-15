@@ -40,6 +40,35 @@ export const CHARTERS = ['pass', 'ask', 'block', 'unchecked'];
  *  停在 decided 只会让人以为「还有一步没做」，而实际上那一步就是判定本身。 */
 export const STAGE_BY_DECISION = { resume: 'done', hold: 'held', audit: 'auditing' };
 
+/** 允许前端/旧面板语义别名向规范 decision 映射，同时保持 DECISIONS 枚举与落盘单一真相。 */
+const DECISION_ALIASES = {
+  allow: { decision: 'resume', forceBlock: false },
+  approve: { decision: 'resume', forceBlock: false },
+  skip: { decision: 'hold', forceBlock: false },
+  block: { decision: 'hold', forceBlock: true },
+  drop: { decision: 'hold', forceBlock: true },
+  deny: { decision: 'hold', forceBlock: true },
+  reject: { decision: 'hold', forceBlock: true },
+};
+
+const MAX_AUDIT_LOG = 200;
+
+/** 一条审计轨迹的白名单化与脱敏（供落盘与重读共享）。 */
+export function normalizeAuditEntry(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  return {
+    at: Number.isFinite(r.at) ? r.at : Date.now(),
+    action: String(r.action || 'decide').slice(0, 32),
+    key: redactBody(String(r.key || '')),
+    prevStage: STAGES.includes(r.prevStage) ? r.prevStage : null,
+    stage: STAGES.includes(r.stage) ? r.stage : null,
+    decision: DECISIONS.includes(r.decision) ? r.decision : null,
+    charter: CHARTERS.includes(r.charter) ? r.charter : 'unchecked',
+    charterNote: redactBody(String(r.charterNote || '')).slice(0, 300),
+    note: redactBody(String(r.note || '')).slice(0, 600),
+  };
+}
+
 /** 一条记录的白名单化。★ 这里是所有不变量的落点。 */
 export function normalizeRecord(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
@@ -71,26 +100,34 @@ export function applyDecision(ledger, key, patch) {
   const ev = ledger.events.find(x => x.key === key);
   if (!ev) return { ok: false, err: '台账里没有这条 key' };
 
-  const decision = String((patch && patch.decision) || '');
+  const rawDecision = String((patch && patch.decision) || '').trim().toLowerCase();
+  const alias = Object.prototype.hasOwnProperty.call(DECISION_ALIASES, rawDecision)
+    ? DECISION_ALIASES[rawDecision]
+    : null;
+  const decision = alias ? alias.decision : rawDecision;
+  const forceBlock = Boolean(alias && alias.forceBlock);
   if (!DECISIONS.includes(decision)) {
-    return { ok: false, err: 'decision 只能是 resume / hold / audit' };
+    return { ok: false, err: 'decision 只能是 resume / hold / audit（或 block / drop / deny 拦截）' };
   }
 
   const charterRaw = patch && patch.charter;
   const charter = (charterRaw === undefined || charterRaw === null || charterRaw === '')
-    ? ev.charter
-    : String(charterRaw);
+    ? (forceBlock ? 'block' : ev.charter)
+    : String(charterRaw).trim().toLowerCase();
   if (!CHARTERS.includes(charter)) {
     return { ok: false, err: 'charter 只能是 pass / ask / block / unchecked' };
   }
 
+  const prevStage = ev.stage;
   ev.decision = decision;
   ev.charter = charter;
   if (patch.charterNote !== undefined && patch.charterNote !== null) ev.charterNote = redactBody(String(patch.charterNote)).slice(0, 300);
   if (patch.note !== undefined && patch.note !== null) ev.note = redactBody(String(patch.note)).slice(0, 600);
   ev.decidedAt = Date.now();
-  ev.stage = STAGE_BY_DECISION[decision];
-  return { ok: true, event: ev };
+  ev.stage = (forceBlock || (decision === 'hold' && charter === 'block'))
+    ? 'blocked'
+    : STAGE_BY_DECISION[decision];
+  return { ok: true, event: ev, prevStage };
 }
 
 /**
@@ -110,7 +147,9 @@ export function applyDecision(ledger, key, patch) {
 export function viewsOf(events) {
   const act = [], done = [], audit = [], auto = [], blocked = [];
   for (const ev of events) {
-    if (ev.stage === 'woken' && !ev.decision) act.push(ev);
+    // ★ pending 与 woken 尚未拍板时都属于「待拍板 / 待处理」视图，
+    //   避免新入账记录在五视图里黑洞隐身并造成 autonomy-host 找不到待唤醒记录的死锁。
+    if ((ev.stage === 'woken' || ev.stage === 'pending') && !ev.decision) act.push(ev);
     if (ev.decision === 'resume') done.push(ev);
     // ★ stuck 归进「要审计但没审」：严格按判据它会在界面上彻底消失，
     //   而「叫不醒」恰恰是最不该消失的一种，所以显式收进来。
@@ -175,12 +214,22 @@ export class Ledger {
     this.file = file;
     this.readOnly = !!((opts || {}).readOnly);
     this.loadedAtMs = Date.now();
-    this.data = { version: 1, updatedAt: new Date().toISOString(), events: [] };
+    this.data = { version: 1, updatedAt: new Date().toISOString(), events: [], auditLog: [] };
     this.#load();
   }
 
   /** 只读实例的拒写出口。★ 拒得**响亮**，不静默失败。 */
   #refuse() { return { ok: false, err: '只读实例：这个 Ledger 用来读权威台账，不允许写（写路径要另选一份文件）' }; }
+
+  #appendAudit(entry) {
+    if (!Array.isArray(this.data.auditLog)) this.data.auditLog = [];
+    const normalized = normalizeAuditEntry(entry);
+    this.data.auditLog.push(normalized);
+    if (this.data.auditLog.length > MAX_AUDIT_LOG) {
+      this.data.auditLog.splice(0, this.data.auditLog.length - MAX_AUDIT_LOG);
+    }
+    return normalized;
+  }
 
   #load() {
     let raw;
@@ -188,10 +237,12 @@ export class Ledger {
     let obj;
     try { obj = JSON.parse(raw); } catch { return; }
     const arr = Array.isArray(obj) ? obj : (obj && Array.isArray(obj.events) ? obj.events : []);
+    const auditRaw = obj && !Array.isArray(obj) && Array.isArray(obj.auditLog) ? obj.auditLog : [];
     this.data = {
       version: 1,
       updatedAt: (obj && obj.updatedAt) || new Date().toISOString(),
       events: arr.map(normalizeRecord),
+      auditLog: auditRaw.slice(-MAX_AUDIT_LOG).map(normalizeAuditEntry),
     };
   }
 
@@ -214,6 +265,8 @@ export class Ledger {
   }
 
   get events() { return this.data.events; }
+
+  get auditLog() { return Array.isArray(this.data.auditLog) ? this.data.auditLog : []; }
 
   /** 按 key 查 */
   find(key) { return this.data.events.find(x => x.key === key) || null; }
@@ -247,8 +300,11 @@ export class Ledger {
     if (this.find(key)) return { ok: false, err: '已经在台账里', dup: true };
 
     const decision = DECISIONS.includes(e.decision) ? e.decision : null;
+    const charterGiven = CHARTERS.includes(e.charter) ? e.charter : null;
     const stageGiven = STAGES.includes(e.stage) ? e.stage : null;
-    const stageImplied = decision ? STAGE_BY_DECISION[decision] : null;
+    const stageImplied = decision
+      ? ((decision === 'hold' && charterGiven === 'block') ? 'blocked' : STAGE_BY_DECISION[decision])
+      : null;
     if (decision && stageGiven && stageGiven !== stageImplied) {
       return { ok: false, err: 'stage 与 decision 对不上：' + stageGiven + ' / ' + decision + '（判定只能是 ' + stageImplied + '）' };
     }
@@ -264,10 +320,22 @@ export class Ledger {
       stage: stageGiven || stageImplied || 'pending',
       charter: e.charter,
       charterNote: e.charterNote,
+      note: e.note,
       decision,
       decidedAt: e.decidedAt,
     });
     this.data.events.push(rec);
+    this.#appendAudit({
+      at: Date.now(),
+      action: 'ingest',
+      key: rec.key,
+      prevStage: null,
+      stage: rec.stage,
+      decision: rec.decision,
+      charter: rec.charter,
+      charterNote: rec.charterNote,
+      note: rec.note,
+    });
     this.#save();
     return { ok: true, record: rec };
   }
@@ -278,9 +346,21 @@ export class Ledger {
     if (this.readOnly) return this.#refuse();
     const ev = this.find(key);
     if (!ev) return { ok: false, err: '台账里没有这条 key' };
+    const prevStage = ev.stage;
     ev.wakeCount++;
     ev.wokenAt = Date.now();
     ev.stage = ev.wakeCount >= (maxWake || 3) ? 'stuck' : 'woken';
+    this.#appendAudit({
+      at: ev.wokenAt,
+      action: 'markWoken',
+      key: ev.key,
+      prevStage,
+      stage: ev.stage,
+      decision: ev.decision,
+      charter: ev.charter,
+      charterNote: ev.charterNote,
+      note: 'wakeCount=' + ev.wakeCount,
+    });
     this.#save();
     return { ok: true, event: ev };
   }
@@ -289,7 +369,21 @@ export class Ledger {
   decide(key, patch) {
     if (this.readOnly) return this.#refuse();
     const r = applyDecision(this.data, key, patch);
-    if (r.ok) this.#save();
+    if (r.ok) {
+      const auditEntry = this.#appendAudit({
+        at: r.event.decidedAt || Date.now(),
+        action: 'decide',
+        key: r.event.key,
+        prevStage: r.prevStage,
+        stage: r.event.stage,
+        decision: r.event.decision,
+        charter: r.event.charter,
+        charterNote: r.event.charterNote,
+        note: r.event.note,
+      });
+      this.#save();
+      return { ...r, auditEntry };
+    }
     return r;
   }
 

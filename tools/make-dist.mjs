@@ -120,9 +120,33 @@ for (const f of ['AgentSoul.exe', 'AgentSoul.exe.config', 'Microsoft.Web.WebView
   fs.copyFileSync(s, path.join(STAGE, f));
 }
 // 原生 Rust GPU 桌面主程序（零 WebView2 依赖）：必选主程序打入安装根目录；AgentSoul.exe 保留为可选 WebView2 兼容回退
+// ★ v3.2.0 版本一致性硬门禁：源码 Cargo.toml 与编译产物 --self-check 版本号必须严格等于 package.json，杜绝“Core 更新却误报旧版”乌龙
+const DESKTOP_CARGO_TOML = path.join(DEV, 'native', 'agent-soul-desktop', 'Cargo.toml');
+if (fs.existsSync(DESKTOP_CARGO_TOML)) {
+  const cargoRaw = fs.readFileSync(DESKTOP_CARGO_TOML, 'utf8');
+  const pkgMatch = /\[package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m.exec(cargoRaw);
+  const cargoVer = pkgMatch ? pkgMatch[1].trim() : '';
+  if (!cargoVer || cargoVer !== VER) {
+    die('桌面端 Cargo.toml 版本 (' + (cargoVer || '未解析') + ') 与 package.json (' + VER + ') 不一致，请先同步版本号再重新编译 AgentSoulNative.exe');
+  }
+}
 const NATIVE_DESKTOP_BIN = path.join(DEV, 'bin', 'AgentSoulNative.exe');
 if (!fs.existsSync(NATIVE_DESKTOP_BIN)) {
   die('缺少原生 Rust GPU 主程序: ' + NATIVE_DESKTOP_BIN + '（请先编译 native/agent-soul-desktop 并复制到 bin/AgentSoulNative.exe）');
+}
+{
+  let selfCheckVer = '';
+  try {
+    const out = execFileSync(NATIVE_DESKTOP_BIN, ['--self-check'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+    const parsed = JSON.parse(String(out || '').trim());
+    selfCheckVer = String(parsed?.version || '').replace(/^v/i, '').trim();
+  } catch (e) {
+    die('AgentSoulNative.exe --self-check 执行或解析失败：' + String(e?.message || e));
+  }
+  if (!selfCheckVer || selfCheckVer !== VER) {
+    die('bin/AgentSoulNative.exe --self-check 版本 (' + (selfCheckVer || '空') + ') 与 package.json (' + VER + ') 不一致，请重编并覆盖 bin/AgentSoulNative.exe');
+  }
+  log('  ✓ 桌面端双版本一致性门禁通过：Cargo.toml = AgentSoulNative.exe --self-check = package.json (' + VER + ')');
 }
 fs.copyFileSync(NATIVE_DESKTOP_BIN, path.join(STAGE, 'AgentSoulNative.exe'));
 log('  + 主程序（原生 Rust GPU 桌面端）：AgentSoulNative.exe（' + (fs.statSync(NATIVE_DESKTOP_BIN).size / 1048576).toFixed(2) + ' MB）');
@@ -204,13 +228,73 @@ if (fs.existsSync(PLUGIN_SRC)) {
   if (bad.length) die('plugins/ 里有运行时数据 / 凭据 / 开发残留，拒绝打包：' + bad.slice(0, 10).join(', '));
 }
 
+// v2.2–v2.4 公开七曜主题 2K 底图与大肥鱼（DeepSeek Whale）.microrig 活体视觉资产包随桌面主程序进入根目录 assets/v22/（递归只收 git 跟踪文件）
+const V22_ASSETS_SRC = path.join(DEV, 'native', 'agent-soul-desktop', 'assets', 'v22');
+if (fs.existsSync(V22_ASSETS_SRC)) {
+  const dstAssets = path.join(STAGE, 'assets', 'v22');
+  fs.mkdirSync(dstAssets, { recursive: true });
+  const copyAssetTree = (from, to, rel = '') => {
+    let n = 0;
+    for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+      const r = rel ? rel + '/' + e.name : e.name;
+      const abs = path.join(from, e.name);
+      if (fs.lstatSync(abs).isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (e.name.startsWith('_')) continue;
+        n += copyAssetTree(abs, path.join(to, e.name), r);
+      } else if (e.isFile()) {
+        if (!TRACKED('native/agent-soul-desktop/assets/v22/' + r)) continue;
+        fs.mkdirSync(to, { recursive: true });
+        fs.copyFileSync(abs, path.join(to, e.name));
+        n += 1;
+      }
+    }
+    return n;
+  };
+  const assetN = copyAssetTree(V22_ASSETS_SRC, dstAssets);
+  log('  assets/v22/ ' + assetN + ' 个文件（公开七曜主题 2K 底图、大肥鱼 .microrig 活体与通用质感资产包）');
+  const badAssets = findForbiddenPayloadEntries(dstAssets);
+  if (badAssets.length) die('assets/v22/ 包含禁用条目，拒绝打包：' + badAssets.slice(0, 10).join(', '));
+}
+
+// gsv.cpp/ 本地 TTS 工具链与脚本随便携/安装包进入根目录 gsv.cpp/（只收 git 跟踪文件、遵循隐私门禁）
+const GSV_SRC = path.join(DEV, 'gsv.cpp');
+if (fs.existsSync(GSV_SRC)) {
+  const dstGsv = path.join(STAGE, 'gsv.cpp');
+  const copyGsvTree = (from, to, rel = '') => {
+    let n = 0;
+    for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+      const r = rel ? rel + '/' + e.name : e.name;
+      if (isDevelopmentResidualName(e.name) || isPayloadNote(r) || isTestArtifact(r)) continue;
+      const abs = path.join(from, e.name);
+      if (fs.lstatSync(abs).isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules' || e.name.startsWith('_')) continue;
+        n += copyGsvTree(abs, path.join(to, e.name), r);
+      } else if (e.isFile()) {
+        if (!TRACKED('gsv.cpp/' + r)) continue;
+        fs.mkdirSync(to, { recursive: true });
+        fs.copyFileSync(abs, path.join(to, e.name));
+        n += 1;
+      }
+    }
+    return n;
+  };
+  const gsvN = copyGsvTree(GSV_SRC, dstGsv);
+  log('  gsv.cpp/ ' + gsvN + ' 个文件（只收 git 跟踪的本地语音代理与安装脚本）');
+  if (fs.existsSync(dstGsv)) {
+    const badGsv = findForbiddenPayloadEntries(dstGsv);
+    if (badGsv.length) die('gsv.cpp/ 包含禁用条目，拒绝打包：' + badGsv.slice(0, 10).join(', '));
+  }
+}
+
 fs.mkdirSync(path.join(STAGE, 'workspace'), { recursive: true });
 const wsr = path.join(SHELL, 'workspace/README.txt');
 fs.writeFileSync(path.join(STAGE, 'workspace/README.txt'), fs.existsSync(wsr) ? fs.readFileSync(wsr) : '这里是工作区。\n', 'utf8');
 log('  workspace/README.txt');
 
-// ── ①c 整包隐私检查：app + plugins + 根目录文档 ──
-for (const sub of ['app', 'plugins']) {
+// ── ①c 整包隐私检查：app + plugins + assets + gsv.cpp + 根目录文档 ──
+for (const sub of ['app', 'plugins', 'assets', 'gsv.cpp']) {
   const dir = path.join(STAGE, sub);
   if (fs.existsSync(dir)) execFileSync(process.execPath, [GUARD, '--check-dir', dir, '--check-ids'], { stdio: 'inherit' });
 }
@@ -236,6 +320,38 @@ const OWN_BINARIES = ['AgentSoulNative.exe', 'AgentSoul.exe', 'runtime/SecretSto
   if (leaks.length) die('自家二进制里带着本机用户目录路径（重新构建时重映射路径）：' + leaks.slice(0, 5).join(' | '));
   log('  ✓ 自家二进制 ' + OWN_BINARIES.length + ' 个：没有用户目录路径');
 }
+// ★ 真 ESM 模块导入闭环自检：确保 STAGE/app/<ver>/src/core-entry.mjs 递归引用的所有本地模块 100% 随包打包，彻底杜绝 Core 启动报 ERR_MODULE_NOT_FOUND
+{
+  const appVerRoot = path.join(STAGE, 'app', VER);
+  const entryFile = path.join(appVerRoot, 'src', 'core-entry.mjs');
+  if (!fs.existsSync(entryFile)) die('缺 Core 入口文件: ' + entryFile);
+  const seen = new Set();
+  const queue = [entryFile];
+  const missingImports = [];
+  const IMPORT_RE = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+  while (queue.length) {
+    const cur = queue.pop();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    const code = fs.readFileSync(cur, 'utf8');
+    IMPORT_RE.lastIndex = 0;
+    let m;
+    while ((m = IMPORT_RE.exec(code)) !== null) {
+      const spec = m[1];
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+      const target = path.resolve(path.dirname(cur), spec);
+      if (!fs.existsSync(target)) {
+        missingImports.push(path.relative(appVerRoot, cur) + ' -> ' + spec);
+      } else if (fs.statSync(target).isFile() && /\.(mjs|js)$/.test(target)) {
+        queue.push(target);
+      }
+    }
+  }
+  if (missingImports.length) {
+    die('Core ESM 静态导入依赖缺失（极可能是新增文件未 git add 或漏进白名单）：' + missingImports.slice(0, 8).join(' | '));
+  }
+  log('  ✓ Core ESM 模块导入图闭环校验通过（已递归核验 ' + seen.size + ' 个模块，0 缺失）');
+}
 if (SIGN.enabled) {
   log('[' + VER + '] 签名自家二进制（' + SIGN.mode + '）');
   signFiles(OWN_BINARIES, SIGN, { log });
@@ -253,21 +369,47 @@ rmrf(ZIP);
 const zipRawNames = createPosixZip(STAGE, ZIP);
 log('  ' + (fs.statSync(ZIP).size / 1048576).toFixed(1) + ' MB（' + zipRawNames.length + ' 条，0 条反斜杠）');
 
-// ── ②b htmlpatch：只换界面 ──
+// ── ②b htmlpatch：只换界面（含 src/web 顶层 + 递归 src/web/shared/ 与 src/web/themes/）──
 log('[' + VER + '] 2b/5 htmlpatch（POSIX `/` 分隔符）');
 const WEB = path.join(STAGE, 'app', VER, 'src', 'web');
 const patchStage = path.join(DEV, 'dist/build/_htmlpatch');
 rmrf(patchStage);
-const patchFiles = fs.readdirSync(WEB, { withFileTypes: true })
-  .filter((e) => e.isFile() && /\.(html|css|js)$/i.test(e.name) && !e.name.includes('.bak-'));
+const patchFiles = [];
 let patchBytes = 0;
-for (const e of patchFiles) {
-  const dst = path.join(patchStage, 'app', VER, 'src', 'web');
-  fs.mkdirSync(dst, { recursive: true });
-  fs.copyFileSync(path.join(WEB, e.name), path.join(dst, e.name));
-  patchBytes += fs.statSync(path.join(WEB, e.name)).size;
+const copyPatchFile = (srcAbs, relWebPath) => {
+  const dstAbs = path.join(patchStage, 'app', VER, 'src', 'web', relWebPath);
+  fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+  fs.copyFileSync(srcAbs, dstAbs);
+  patchFiles.push(relWebPath);
+  patchBytes += fs.statSync(srcAbs).size;
+};
+const copyWebSubtree = (subName) => {
+  const subRoot = path.join(WEB, subName);
+  if (!fs.existsSync(subRoot)) return;
+  const visit = (dir, rel = subName) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (isDevelopmentResidualName(e.name) || e.name.includes('.bak-')) continue;
+      const abs = path.join(dir, e.name);
+      const r = rel + '/' + e.name;
+      if (isPayloadNote(r) || isTestArtifact(r)) continue;
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules') continue;
+        visit(abs, r);
+      } else if (e.isFile() && !/\.mjs$/i.test(e.name)) {
+        copyPatchFile(abs, r);
+      }
+    }
+  };
+  visit(subRoot, subName);
+};
+for (const e of fs.readdirSync(WEB, { withFileTypes: true })) {
+  if (e.isFile() && /\.(html|css|js)$/i.test(e.name) && !e.name.includes('.bak-') && !isDevelopmentResidualName(e.name)) {
+    copyPatchFile(path.join(WEB, e.name), e.name);
+  }
 }
-log('  ' + patchFiles.length + ' 个界面文件 / ' + (patchBytes / 1024).toFixed(0) + ' KB（排除 .mjs 与 .bak-*）');
+copyWebSubtree('shared');
+copyWebSubtree('themes');
+log('  ' + patchFiles.length + ' 个界面文件 / ' + (patchBytes / 1024).toFixed(0) + ' KB（含 shared/ 与 themes/，排除 .mjs 与 .bak-*）');
 rmrf(HTMLPATCH);
 const patchRawNames = createPosixZip(patchStage, HTMLPATCH);
 log('  ' + (fs.statSync(HTMLPATCH).size / 1024).toFixed(0) + ' KB（' + patchRawNames.length + ' 条，0 条反斜杠）');
@@ -322,8 +464,35 @@ const inZip = [
   'README.md',
   'runtime/node.exe',
   'app/current.txt',
+  'app/' + VER + '/src/core-entry.mjs',
   'app/' + VER + '/src/db/echo-vector-cache.mjs',
-  'app/' + VER + '/src/aurabot/src/host.js',
+  'app/' + VER + '/src/db/model-downloader.mjs',
+  'app/' + VER + '/src/db/echo-tool-compact.mjs',
+  'app/' + VER + '/src/harness/ptc-worker.cjs',
+  'app/' + VER + '/src/harness/ptc-runtime.mjs',
+  'app/' + VER + '/src/harness/ptc-tool.mjs',
+  'app/' + VER + '/src/harness/presets.mjs',
+  'app/' + VER + '/src/web/server.mjs',
+  'app/' + VER + '/src/web/theme-store-http.mjs',
+  'app/' + VER + '/src/web/github-collab-http.mjs',
+  'app/' + VER + '/src/aurabot/qq-connect.mjs',
+  'app/' + VER + '/src/aurabot/adapter/mount.mjs',
+  'app/' + VER + '/bin/agent-soul-kernel.exe',
+  'assets/v22/bg-astral-study-v22.webp',
+  'assets/v22/hero-welcome-whale-night-v22.webp',
+  'assets/v22/atlas-badges-whale-v22.png',
+  'assets/v22/themes/abyssal-biolume/abyssal-biolume.microrig',
+  'assets/v22/themes/abyssal-biolume/backdrop-2k.webp',
+  'assets/v22/themes/abyssal-biolume/stage-mascot.png',
+  'assets/v22/themes/obsidian-prism/backdrop-2k.webp',
+  'assets/v22/themes/spatial-astral-study/backdrop-2k.webp',
+  'assets/v22/themes/neo-celadon-editorial/backdrop-2k.webp',
+  'assets/v22/themes/sunlit-conservatory/backdrop-2k.webp',
+  'assets/v22/themes/astrolabe-lattice/backdrop-2k.webp',
+  'assets/v22/themes/golden-dusk-study/backdrop-2k.webp',
+  'assets/v22/themes/gemini-starcat/backdrop-2k.webp',
+  'assets/v22/themes/gemini-starcat/stage-mascot.png',
+  'assets/v22/themes/gemini-starcat/gemini-starcat.microrig',
 ];
 for (const f of inZip) if (!verifiedZipEntries.includes(f)) die('便携包缺关键文件: ' + f);
 log('  ✓ 默认主程序已入包：AgentSoulNative.exe（保留 AgentSoul.exe 作为 WebView2 兼容回退）');

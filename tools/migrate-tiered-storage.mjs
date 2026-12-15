@@ -509,6 +509,9 @@ export function verifyTieredMigration({
 
     // ── Check 4: 随机抽样 1000 条门牌（不足全量）跨热/冷解析率 100% ───────
     {
+      const sourceWordTotal = tableExists(srcDb, 'echo_words')
+        ? Number(srcDb.prepare('SELECT COUNT(*) AS n FROM echo_words').get().n)
+        : 0;
       let allRows = [];
       if (tableExists(srcDb, 'echo_words') && tableExists(srcDb, 'echo_index_sources')) {
         allRows = srcDb.prepare([
@@ -568,11 +571,44 @@ export function verifyTieredMigration({
       }
 
       const resolvedTotal = resolvedHot + resolvedCold;
-      const resolutionRate = sampled.length === 0 ? 1 : (resolvedTotal / sampled.length);
-      const ok = failures.length === 0 && resolvedTotal === sampled.length;
+      let status = 'verified';
+      let skipped = false;
+      let skippedReason = null;
+      let resolutionRate = null;
+      let ok = false;
+
+      if (sampled.length === 0) {
+        if (sourceWordTotal > 0) {
+          // 源库存在 echo_words 但 JOIN 抽样为空：绝不允许真空判通过！
+          status = 'empty-sample-mismatch';
+          resolutionRate = 0;
+          ok = false;
+          failures.push({
+            ptr: null,
+            echoSourceId: null,
+            reason: `empty-sample-despite-source-words (sourceWordTotal=${sourceWordTotal})`,
+          });
+        } else {
+          // 源库本身无词条：显式标记 skipped/empty-sample，绝不伪造 resolutionRate=1 (100%)
+          status = 'skipped';
+          skipped = true;
+          skippedReason = 'empty-sample';
+          resolutionRate = null;
+          ok = true;
+        }
+      } else {
+        resolutionRate = resolvedTotal / sampled.length;
+        ok = failures.length === 0 && resolvedTotal === sampled.length;
+        status = ok ? 'verified' : 'failed';
+      }
+
       checks.push({
         id: '4_ptr_sample_resolution',
         ok,
+        status,
+        skipped,
+        ...(skippedReason ? { skippedReason } : {}),
+        sourceWordTotal,
         sampled: sampled.length,
         resolvedHot,
         resolvedCold,
