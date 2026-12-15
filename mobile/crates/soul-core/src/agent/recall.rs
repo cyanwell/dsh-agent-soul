@@ -242,6 +242,11 @@ impl Recaller {
                 return None;
             }
         };
+        // CRAG 弃权门控（K-13）：能想起的那几条（去掉当前会话最近的帧）证据不够就不想起，不把噪音塞进包尾
+        let eligible: Vec<Hit> = hits.iter().filter(|h| !is_recent_here(&h.ptr, sid, exclude_from_seq)).take(3).cloned().collect();
+        if ngram::gate(user_text, &eligible, None).verdict == crate::echo::crag::Verdict::Abstain {
+            return None;
+        }
         let pick = self.pick(cfg, sid, turn, dwell, &hits, exclude_from_seq, &terms)?;
         let origin = origin_of(env, &pick.ptr);
         let session_title = pick.session_id.as_deref().and_then(|s| session_title(env, s));

@@ -1241,8 +1241,11 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
     - `phrase` 整串命中记 1；`terms` 是命中词数 ÷ 总词数。
 - `EchoResult` 加：
   - `temporal: EchoTemporal? = null`：解析出的时间窗 `{ startMs: Long?, endMs: Long?, direction: String?, phrases: List<String> }`；
-  - `verdict: String? = null`：CRAG 裁决（`correct` / `ambiguous` / `incorrect`）。**这一版恒为 null**，等 K-13 做了弃权门控再填，界面先留好位置；
-  - `verdictReason: String? = null`：裁决的原因，同样先恒为 null。
+  - `verdict: String? = null`：CRAG 三态裁决，取值同电脑端：`high`（证据够）/ `ambiguous`（弱相关，建议核实）/ `abstain`（证据不够，宁缺毋滥）。内核 K-13 起填写；没有命中时为 null。
+    - 界面检索照样列出全部命中，只附上裁决：`abstain` 时提示「没有找到足够可靠的记忆」，`ambiguous` 时提示「相关度一般，建议打开原文核实」。
+    - 模型用的检索工具（`soul_echo_search`、`soul_recall`）和主动想起在 `abstain` 时不给结果（同电脑端）。
+    - 草案里写的 `correct` / `incorrect` 不用，跟电脑端的名字走。界面不认识的值按 null 处理；
+  - `verdictReason: String? = null`：弃权的原因，或待核实的提示；`high` 时为 null。
 
 #### C. 上下文体征（U-23 / H-01）
 

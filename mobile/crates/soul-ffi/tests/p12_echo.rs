@@ -175,7 +175,9 @@ fn search_three_surfaces_with_filters() {
 
     // —— FFI 19 白盒归因：最终分 = 词面 + 时间加分；不要就不给 ——
     let plain = w.search(q("紫罗兰"));
-    assert!(plain.hits.iter().all(|h| h.explain.is_none()) && plain.temporal.is_none() && plain.verdict.is_none());
+    assert!(plain.hits.iter().all(|h| h.explain.is_none()) && plain.temporal.is_none());
+    // K-13：裁决填上了（原来这一版恒为 null）；整串命中是 high，没有原因
+    assert_eq!((plain.verdict.as_deref(), plain.verdict_reason.as_deref()), (Some("high"), None));
     let ex = w.search(EchoQuery { explain: true, mode: SearchMode::Any, ..q("紫罗兰 向日葵") });
     for (i, h) in ex.hits.iter().enumerate() {
         let e = h.explain.as_ref().expect("要了就给");

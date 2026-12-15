@@ -177,6 +177,19 @@ impl Tool for SoulEchoSearch {
                 .filter(|h| since.is_none_or(|s| h.t >= s) && until.is_none_or(|u| h.t <= u))
                 .collect();
             let total = filtered.len();
+            // CRAG 弃权门控（K-13）：证据不够时宁缺毋滥，不把噪音推给模型（同电脑端 echo-hybrid-search 弃权时 results 为空）
+            let gate = ngram::gate(query, &filtered, None);
+            if total > 0 && gate.verdict == crate::echo::crag::Verdict::Abstain {
+                return with(json!({
+                    "indexReady": true,
+                    "total": 0,
+                    "suppressed": total,
+                    "results": [],
+                    "verdict": "abstain",
+                    "verdictReason": gate.reason,
+                    "note": "没有足够可靠的命中，已弃权（不是没搜，是搜到的都对不上）。换更精确的关键词、专有名词或门牌再查；确实没有就照实说不记得，不要编。"
+                }));
+            }
             let needle = query.to_lowercase();
             let mut titles: BTreeMap<String, Option<String>> = BTreeMap::new();
             let sync_state = crate::memsync::load_state(paths);
@@ -224,7 +237,11 @@ impl Tool for SoulEchoSearch {
             } else {
                 format!("还有 {} 条没列出：放大 limit（上限 {ECHO_MAX_LIMIT}），或用 surface / sessionId / since / until 缩小范围。", total - limit)
             };
-            with(json!({"indexReady": true, "total": total, "exhausted": exhausted, "results": results, "note": note}))
+            let mut out = json!({"indexReady": true, "total": total, "exhausted": exhausted, "results": results, "note": note, "verdict": gate.verdict.as_str()});
+            if let Some(r) = gate.reason {
+                out["verdictReason"] = json!(r);
+            }
+            with(out)
         })
     }
 }

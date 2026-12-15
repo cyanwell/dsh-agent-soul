@@ -83,6 +83,14 @@ impl Tool for SoulRecall {
             if hits.is_empty() {
                 return ToolOutput::ok(format!("没有命中「{query}」"));
             }
+            // CRAG 弃权门控（K-13）：搜到的都对不上就弃权，不把噪音交给模型
+            let gate = crate::echo::ngram::gate(query, &hits, None);
+            if gate.verdict == crate::echo::crag::Verdict::Abstain {
+                return ToolOutput::ok(format!(
+                    "「{query}」没有足够可靠的命中，已弃权（{}）。换更精确的说法或专有名词再查；确实没有就照实说不记得。",
+                    gate.reason.unwrap_or_default()
+                ));
+            }
             let ledger = env.ledger();
             let mut lines = Vec::new();
             for h in hits.iter().take(limit) {
