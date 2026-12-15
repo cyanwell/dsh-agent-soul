@@ -523,6 +523,24 @@ impl AgentLoop {
         self.save_emotion(&e);
     }
 
+    /// 情绪的后台余韵（Echo Tick，MORPH Affect V4）：心跳时调，把衰减落实到状态里。
+    pub fn emotion_echo_tick(&self) {
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        if e.echo_tick(crate::session::frame::now_ms()) {
+            self.save_emotion(&e);
+        }
+    }
+
+    /// 公开场景标志（Safe-Projection）：打开时 Desire 置 0、对外的 Affection 降级。手机本机默认关（私密受控场景）。
+    pub fn set_emotion_public_scene(&self, public: bool) {
+        let mut e = self.emotion.lock().unwrap_or_else(|p| p.into_inner());
+        e.public_scene = public;
+        if public {
+            e.desire = 0.0;
+        }
+        self.save_emotion(&e);
+    }
+
     fn save_emotion(&self, e: &crate::emotion::State) {
         if !self.env.whole_read_only {
             // 尽力而为：写不进去不影响回合
@@ -929,10 +947,10 @@ impl AgentLoop {
         let mut stall_retries = 0u32;
         // 主动想起：第 1 步定下，整轮冻结在包尾的 hmm-chain 段
         let mut recall_block: Option<String> = None;
-        // 情绪（K-21）：
-        // - 普通用户回合：用用户这句话演化状态（同电脑端 always-on-intent 的只读观察），再按使用者 / 群主 12-15 的决定分级注入
-        //   （L0 静默平态不注入、L1 微澜一两句、L2 张力·重逢给行为投影；电脑端普通对话不注入，这里有意不同）；
-        // - 自主回合对应电脑端的主动搭话：挑一种情绪（同电脑端），气质说明 + 这次的姿态。
+        // 情绪（K-21，按 MORPH Affect V4 对齐）：
+        // - 普通用户回合：用用户这句话按规则词表生成六维冲击 ΔS 并演化状态，再分级注入（L0 心境侧写每轮都带、L1 冲激强时给应对姿态、
+        //   L2 表达门控），只给自然语言、严禁裸数值；电脑端普通对话不注入，这里是使用者的决定；
+        // - 自主回合对应电脑端的主动搭话：挑一种情绪（同电脑端），侧写 + 这次的姿态。
         // 都是瞬态：只拼进这一轮请求的包尾（不落帧、不进历史和索引），整轮各步一样，不进 system（保住前缀缓存）；
         // 合计 ≤ 200 token，带护栏一句，开关关着就不放。
         let emotion_cue: Option<String> = {
@@ -947,7 +965,7 @@ impl AgentLoop {
                     {
                         self.save_emotion(&e);
                     }
-                    // 分级注入（群主 12-15）：L0 不注入，L1 一两句，L2 行为投影；瞬态，只在这一轮的包尾里
+                    // 分级注入（MORPH Affect V4）：L0 侧写每轮都带，L1 / L2 按冲激和门控；瞬态，只在这一轮的包尾里
                     crate::emotion::conversation_cue(&e.decayed(now), reunion)
                 }
                 Origin::Autonomy => {
@@ -956,7 +974,7 @@ impl AgentLoop {
                     let pick = e.pick_for_autonomy(roll);
                     e.record_emitted(crate::emotion::AUTONOMY_RULE_KEY, pick.emotion, now);
                     self.save_emotion(&e);
-                    e.compose(&pick, crate::emotion::Scene::Autonomy)
+                    crate::emotion::autonomy_cue(&e, &pick)
                 }
                 Origin::Resume => None,
             }

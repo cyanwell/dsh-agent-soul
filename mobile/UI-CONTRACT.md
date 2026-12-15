@@ -22,7 +22,7 @@
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
   FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
-  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；FFI 19 起共 144 个（再加 §1.19 的 14 个），`TurnHandle` 9 个；FFI 20 起共 152 个（再加 §1.20 的 8 个）；FFI 21 起共 161 个（再加 §1.21 的 9 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
+  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；FFI 19 起共 144 个（再加 §1.19 的 14 个），`TurnHandle` 9 个；FFI 20 起共 152 个（再加 §1.20 的 8 个）；FFI 21 起共 162 个（再加 §1.21 的 10 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
 
 ## 0. 通用约定
 
@@ -1485,57 +1485,80 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - `HygieneRestoreResult { restored, quarantined }`。
 - 界面：记忆页「整理记忆」。先扫描，列三类数字和样例；确认后净化，拿 `added` 和扫描时的数核对；已隔离的可以逐条恢复，也可以全部恢复。
 
-#### B. 情绪状态（K-21）
+#### B. 情绪状态（K-21，按 MORPH Affect V4 对齐）
 
-内核照电脑端 v3.2 always-on-intent 的情绪引擎搬：
-- 连续的 Valence / Arousal，指数时间衰减；
-- 10 种情绪的锚点和规则词表；
-- 5 档气质预设。
-- 状态存 `hub/emotion-state.json`。
+设计文档：`android-port/parity/v4.2.4-对齐/情绪-MORPH-Affect-V4.md`，是使用者给的最新预览版设计。状态存 `hub/emotion-state.json`。
 
-**什么时候进提示词（使用者 12-15 定「先全注入」）**：
-- **这是使用者的决定，和电脑端有意不同**：电脑端 always-on-intent（3f2f6f2a）在普通会话里只做「只读情绪观察」，代码注释原话是「绝不向普通会话注入」；它只在**主动搭话的判断提示**里注入情绪。
-- 手机：
-  - **普通用户回合**：先用用户这句话演化情绪状态（同电脑端的只读观察），再**分级**注入（群主 12-15 的示意：L0 静默平态 / L1 微澜轻漾 / L2 张力·重逢），阈值用 V/A 状态定：
-    - **L0**：|valence| < 0.20、arousal < 0.35，而且不是久别重逢 → **不注入**，包尾和没有情绪功能时完全一样；
-    - **L2**：满足任一条 → 注入「行为投影」：情绪名、强度、性格，把情绪翻译成怎么说话（如「兴致足，可以多聊两句」「可以主动追问一句」），久别重逢时加一句「先自然地打个招呼，接上上次的话头」。条件是：
-      - |valence| ≥ 0.45；
-      - arousal ≥ 0.60；
-      - intensity ≥ 0.60；
-      - 久别重逢：距上一个用户回合 ≥ 12 小时。
-    - **L1**：其余情况，注入一两句（「情绪·微澜：此刻偏「…」，语气上带一点就好」）。
-    - L1、L2 都带护栏一句：「遇代码、核查或排障时，情绪只留在称呼与收尾留白，绝不稀释事实与结论密度。」
-  - **自主回合**（S8，对应电脑端的主动搭话）：挑一种情绪，用的是兜底池 + 灵敏度 + 双轴反复抑制，同电脑端，然后同样放进包尾。
-  - 续跑回合不放。
-- **瞬态注入**：只拼进这一轮发给模型的请求，**不写进 frames，不进会话历史、检索索引和导出**。下一轮重新算、重新拼，上一轮那段不会留在历史里。一轮里每一步都用同一段，包尾稳定。
-- 位置：包尾里的「情绪姿态」一段，在 FocusState 之后、记忆段（hmm-chain 等）之前；**不进 system 前缀**，保住前缀缓存。
-- 自主回合的内容（普通回合见上面的分级）：
-  - 气质说明：`[CALIBRATED EMOTION ENGINE PROFILE …]`，同电脑端 `compileJudgingStaticBlock`；
-  - 这次的情绪：`[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]` 加 JSON，同 `compileJudgingEmotionCue`，字段顺序照抄。
-- 和电脑端格式的差别：
-  - 最后一句：电脑端是主动搭话 JSON 的要求（写 ≤ 28 字的 shortMessage），手机按场景改了；
-  - 电脑端的气质说明放 system，手机放包尾。
-- **长度上限**：合计不超过 200 token。自主回合超了，先去掉气质说明里的高 / 低灵敏度两行，还超就只留这次的情绪；自主回合同样带护栏一句。
-- 群主的「六维情绪动力学（2+2+2，慢层底流加瞬时波澜）」上游还没发布，这一版不做，发布后再对齐。
-- **开关**：`setEmotionInject(enabled)`，默认开，存在 `hub/emotion-state.json`。关掉以后情绪照样演化、照样给灵境当底色，只是包尾不放，从下一个回合起生效。
-- **换了气质预设（`setEmotionPreset`），下一轮的提示词就跟着变。**
+**六维心境状态机**：
+- 维度：
+  - Valence（效价，-1..1）；
+  - Arousal（唤醒度）；
+  - Dominance（支配度）；
+  - Affection（依恋度）；
+  - Tension（认知张力）；
+  - Desire（高阶亲密张力，私密维）。
+  - 后五维都在 0..1。
+- 冲击：每个用户回合按用户这句话生成冲击向量 ΔS，S = clamp(S + ΔS)。手机不调模型，全用规则和词表：
+  - V / A 照电脑端 always-on-intent 的词表和锚点牵引，10 种情绪；
+  - 支配度：被肯定 ↑，被质疑、被否定 ↓；
+  - 依恋度：感谢、关心、亲近 ↑，敌意、驱赶 ↓；
+  - 认知张力：催促、报错、出事 ↑，「不急、慢慢来」↓；
+  - 亲密张力：「想你、贴贴」之类 ↑；
+  - 另补一条「难过、委屈」让效价 ↓：电脑端词表没有悲伤一类。
+  - 单维单轮增量夹在 ±0.3 以内。
+  - 规则表见 `soul-core/src/emotion.rs` 的 `DIM_RULES`。
+- 回归：离开基线时按 S = 基线 + (S − 基线)·e^(−Δt/τ) 回归。
+  - 基线：V 0、A 0.15、Dominance 0.5、Affection 0.5、Tension 0.2、Desire 0；
+  - τ：V / A 随气质预设，同电脑端；Dominance 120 秒、Tension 90 秒、Desire 30 分钟、Affection 6 小时。
+- 后台余韵（Echo Tick）：每次心跳把衰减落实到状态里，长时间没交互的余热自然平复，下次唤醒不会断层跳变。
+- 冲激：强度是这一轮六维增量的范数。类别按优先级判：敌意 → 质疑 → 急迫 → 低落 → 亲近 → 欣喜 → 轻微。
+
+**分级注入**：
+- **严禁裸数值**，只给自然语言。
+- 使用者定「全注入」；电脑端普通对话不注入，这里是有意不同。
+- 各级：
+  - **L0 潜意识底色**：**每轮都带**。六维坐标映射成一句心境侧写，比如「（当前状态侧写：精神平稳，心情不错，从容自信。）」。
+  - **久别重逢**（距上个用户回合 ≥ 12 小时）：加一句「先自然地打个招呼，接上上次的话头」。
+  - **L1 瞬时冲激**：这一句冲激强（强度 ≥ 0.25，且不是「轻微」）时，加应对姿态，不给台词。例如质疑时：「（冲激引导：面对质疑或意见分歧，保持自信理性的从容阐述，不必急于退让迎合，也无须对抗。）」
+  - **L2 表达门控**，三种情况：
+    - Tension ≥ 0.6，或 Arousal ≤ 0.10 → 精炼字数、少铺垫；
+    - Affection ≥ 0.65 且 Arousal ≥ 0.55 → 多一点打趣和主动分享；
+    - 冲激过载（强度 ≥ 0.45），或 Tension ≥ 0.8 → 先想清楚再开口，意图不明时先确认，不急着抢答。
+  - 护栏一句一直带着：「遇代码、核查或排障时，情绪只留在称呼与收尾留白，绝不稀释事实与结论密度。」
+- **自主回合**（对应电脑端的主动搭话）：侧写，加上这次挑中的情绪姿态（兜底池 + 灵敏度 + 双轴反复抑制，同电脑端，只给自然语言），再加门控和护栏。
+- **瞬态**：只拼进这一轮发给模型的请求，不写进 frames，不进会话历史、检索索引和导出；下一轮重新算、重新拼；一轮里每一步都用同一段。
+- 位置：包尾里的「情绪姿态」一段，在 FocusState 之后、记忆段之前，不进 system 前缀。
+- **上限**：普通回合 200 token，自主回合 320 token。超了先去掉门控，再去掉重逢、冲激两行；侧写和护栏一直在。
+- **开关**：`setEmotionInject`，默认开。关掉以后照样演化、照样给灵境当底色，只是不注入。
+- 换了气质预设，下一轮就跟着变。
+- 群主的「六维情绪动力学（2+2+2，慢层底流加瞬时波澜）」上游还没发布，等发布后再对齐；这一版的六维取自 MORPH Affect V4。
+
+**公私分域（Safe-Projection）**：
+- 手机本机灵魂只有机主一个人，按「私密受控场景」处理，Desire 照常演化。
+- 留一个「公开场景」标志 `setEmotionPublicScene(true)`，以后接群聊或远程共享时用。打开以后：
+  - Desire 置 0，也不再演化；
+  - 对外的 Affection 降级为泛用社交信赖（≤ 0.5）；
+  - 侧写不再提亲近、想靠近；
+  - `emotionState()` 给的也是对外投影。
 
 | 方法 / 字段 | 同步/挂起 | 抛 | 说明 |
 |---|---|---|---|
-| `emotionState(): EmotionStateView` | 同步 | — | 读的时候按时间衰减 |
+| `emotionState(): EmotionStateView` | 同步 | — | 读的时候按时间衰减；公开场景下给对外投影 |
 | `emotionPresets(): List<EmotionPresetInfo>` | 同步 | — | 5 档：`balanced` / `lively` / `gentle` / `tsundere` / `calm`，文字由内核给 |
 | `setEmotionPreset(code: String)` | 同步 | 抛 | 立即生效；不认识的报 `Invalid(field = code)`；整体只读报 `ReadOnly` |
 | `setEmotionInject(enabled: Boolean)` | 同步 | 抛 | 情绪进提示词的开关，默认开；整体只读报 `ReadOnly` |
+| `setEmotionPublicScene(public: Boolean)` | 同步 | 抛 | 公开场景标志，默认关；整体只读报 `ReadOnly` |
 | `TurnSummary.emotion: EmotionStateView? = null` | | | 用户回合结束时附上；自主、续跑回合为 null |
 
 - `EmotionStateView`：
-  - `valence`（-1..1）、`arousal`（0..1）、`intensity`（0..1）；
+  - `valence`（-1..1）、`arousal`、`intensity`；
+  - **`dominance = 0.5`、`affection = 0.5`、`tension = 0.2`、`desire = 0.0`**（0..1，带默认值）；
   - `dominant`：10 种之一；`dominantLabel`：中文；
-  - `preset`；`updatedAt?`；`injectEnabled: Boolean = true`；
-  - `timeline`：≤ 24 个点，旧的在前。
+  - `preset`；`updatedAt?`；
+  - `timeline`：≤ 24 个点；
+  - `injectEnabled = true`；`publicScene = false`。
 - `EmotionPoint { at, valence, arousal, dominant }`；`EmotionPresetInfo { code, label, description, current }`。
-- 界面（调研已同意）：灵境的 D16 导演保留，情绪只当底色叠加在调制目标值上，系数是界面层的事；静谧时底色归零；「性格」五档放在灵境设置里。
-
+- 界面（调研已同意）：灵境的 D16 导演保留，情绪只当底色叠加；静谧时底色归零；「性格」五档放在灵境设置里。新加的四维怎么上底色，由调研定。
 #### C. 审批原因（dshgo H-08）
 
 - `ApprovalRequest` 加 `reasonCode: String? = null`、`reason: String? = null`。
@@ -1546,7 +1569,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 #### 版本与数量
 
 - `FFI_API_VERSION = 21`。
-- `SoulEngine` 新增 9 个（A 5、B 4），共 161 个；`TurnHandle` 不变，9 个。
+- `SoulEngine` 新增 10 个（A 5、B 5），共 162 个；`TurnHandle` 不变，9 个。
 - 新记录 9 个：`HygieneCounts`、`HygieneSample`、`HygieneScan`、`HygienePurifyResult`、`HygieneEntry`、`HygieneRestoreResult`、`EmotionStateView`、`EmotionPoint`、`EmotionPresetInfo`。
 - 已有输出记录加字段：`TurnSummary` 1 个，`ApprovalRequest` 2 个，都带默认值。
 - 没有破坏性变化。
