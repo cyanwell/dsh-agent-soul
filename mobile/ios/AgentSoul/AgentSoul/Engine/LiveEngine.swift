@@ -1424,6 +1424,58 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         }
     }
 
+    // —— FFI 21（§1.21）——
+
+    static func tally(_ c: HygieneCounts) -> HygieneTally {
+        HygieneTally(injection: c.injection, secondhandTranscript: c.secondhandTranscript, duplicateLedger: c.duplicateLedger, manual: c.manual)
+    }
+
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo? {
+        guard let s = try? await call({ await engine.hygieneScan(limit: limit, cursor: nil) }) else { return nil }
+        return HygieneScanInfo(
+            scannedUnits: s.scannedUnits, findings: LiveEngine.tally(s.findings), quarantined: LiveEngine.tally(s.quarantined),
+            samples: s.samples.map { HygieneSampleItem(pointer: $0.pointer, kind: $0.kind, reason: $0.reason, preview: $0.preview) },
+            nextCursor: s.nextCursor
+        )
+    }
+
+    func hygienePurify(limit: UInt32) async throws -> UInt32 {
+        try await call { try await engine.hygienePurify(dryRun: false, limit: limit) }.added
+    }
+
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem] {
+        await ioValue { [engine] () -> [HygieneEntryItem] in
+            engine.hygieneQuarantined(limit: limit).map {
+                HygieneEntryItem(pointer: $0.pointer, kind: $0.kind, reason: $0.reason, quarantinedAt: $0.quarantinedAt)
+            }
+        }
+    }
+
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32 {
+        try await io { [engine] () throws -> UInt32 in try engine.hygieneQuarantine(pointers: pointers, reason: nil).added }
+    }
+
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32 {
+        try await io { [engine] () throws -> UInt32 in try engine.hygieneRestore(pointers: pointers, all: all).restored }
+    }
+
+    func emotionState() async -> EmotionInfo? {
+        try? await io { [engine] () throws -> EmotionInfo in
+            let s = engine.emotionState()
+            return EmotionInfo(valence: s.valence, arousal: s.arousal, intensity: s.intensity, dominant: s.dominant, dominantLabel: s.dominantLabel, preset: s.preset)
+        }
+    }
+
+    func emotionPresets() async -> [EmotionPresetItem] {
+        await ioValue { [engine] () -> [EmotionPresetItem] in
+            engine.emotionPresets().map { EmotionPresetItem(code: $0.code, label: $0.label, description: $0.description, current: $0.current) }
+        }
+    }
+
+    func setEmotionPreset(_ code: String) async throws {
+        try await io { [engine] () throws -> Void in try engine.setEmotionPreset(code: code) }
+    }
+
     // —— FFI 20（§1.20）——
 
     static func focusInfo(_ s: FocusStateView) -> FocusInfo {
@@ -1979,6 +2031,7 @@ private final class TurnPipe: @unchecked Sendable {
                 id: request.requestId,
                 tool: request.tool,
                 level: LiveEngine.level(request.level),
+                reason: request.reason,
                 argsPreview: request.argsPreview,
                 expiresInSec: request.expiresInSec
             )))

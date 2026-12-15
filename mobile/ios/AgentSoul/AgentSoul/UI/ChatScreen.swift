@@ -235,7 +235,8 @@ struct ChatContent: View {
                     .accessibilityIdentifier("approve_button")
                 Button("拒绝", role: .cancel) { model.approve(req, false) }
             } message: { req in
-                Text("能力等级 \(req.level) · 工具：\(req.tool)\n\(req.argsPreview)\n\(req.expiresInSec) 秒内有效；批准一次只对这一次调用有效。")
+                // 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，放在最前面
+                Text((req.reason.map { $0 + "\n" } ?? "") + "能力等级 \(req.level) · 工具：\(req.tool)\n\(req.argsPreview)\n\(req.expiresInSec) 秒内有效；批准一次只对这一次调用有效。")
             }
             .onChange(of: picked) { items in
                 guard !items.isEmpty else { return }

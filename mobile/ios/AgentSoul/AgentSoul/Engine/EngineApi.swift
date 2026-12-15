@@ -212,6 +212,8 @@ struct ApprovalPrompt: Identifiable, Equatable {
     var id: String
     var tool: String
     var level: String
+    /// 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，原样显示在标题下面；没有是 nil。
+    var reason: String? = nil
     var argsPreview: String
     var expiresInSec: UInt32
 }
@@ -376,6 +378,25 @@ protocol EngineApi: AnyObject {
     func remoteSyncInterval() async -> UInt32
     /// 设定时同步间隔：0 或 10..3600，其余报 Invalid(field = secs)。
     func setRemoteSyncInterval(_ secs: UInt32) async throws
+
+    // —— FFI 21（§1.21）：可逆自净、情绪 ——
+
+    /// 只读扫描一页（三类：系统注入、二手转录、账本重复的旧副本）。
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo?
+    /// 把扫出来的记进隔离（零删除），返回实际新隔离的条数。
+    func hygienePurify(limit: UInt32) async throws -> UInt32
+    /// 当前隔离的条目，新的在前。
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem]
+    /// 手动隔离（手机独有）：只收会话帧和账本门牌。返回实际新隔离的条数。
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32
+    /// 按门牌或全量恢复，返回恢复了几条。
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32
+    /// 当前情绪；拿不到 nil。
+    func emotionState() async -> EmotionInfo?
+    /// 五档气质预设。
+    func emotionPresets() async -> [EmotionPresetItem]
+    /// 换气质预设，立即生效。
+    func setEmotionPreset(_ code: String) async throws
 
     // —— 账本（§1.6、§1.17 F）——
 
@@ -562,6 +583,16 @@ extension EngineApi {
     func compileManifests(sessionId: String, limit: UInt32) async throws -> [CompileStep] { [] }
     func remoteSyncInterval() async -> UInt32 { 60 }
     func setRemoteSyncInterval(_ secs: UInt32) async throws { throw EngineError.unsupportedFfi20 }
+
+    // FFI 21：假引擎读的给空、写的报「不支持」
+    func hygieneScan(limit: UInt32) async -> HygieneScanInfo? { nil }
+    func hygienePurify(limit: UInt32) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func hygieneQuarantined(limit: UInt32) async -> [HygieneEntryItem] { [] }
+    func hygieneQuarantine(pointers: [String]) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func hygieneRestore(pointers: [String], all: Bool) async throws -> UInt32 { throw EngineError.unsupportedFfi20 }
+    func emotionState() async -> EmotionInfo? { nil }
+    func emotionPresets() async -> [EmotionPresetItem] { [] }
+    func setEmotionPreset(_ code: String) async throws { throw EngineError.unsupportedFfi20 }
 
     /// 不带思考挡位地选模型（不发思考参数）。
     func selectModel(provider: String, model: String) async throws -> Readiness {
