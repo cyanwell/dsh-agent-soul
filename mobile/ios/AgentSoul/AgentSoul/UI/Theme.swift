@@ -6,6 +6,7 @@ import SwiftUI
 // 切角主题（棱镜、星象、P3R）iOS 不画切角，圆角按安卓 widgetRadius 的做法给 4。
 // 手写部分（重新生成色板时必须保留）：
 // - 文件末尾 soulThemed() 里的 .modifier(SoulStillInjector())（U-05 低功耗，见 LowPower.swift）。
+// - SoulThemed 里的 community 和 CommunityThemeStore.palette(forThemeId:)（U-14 社区主题，见 Theme/CommunityThemes.swift）。
 
 struct SoulPalette: Identifiable {
     /// 电脑端的主题 slug，比如 abyssal-biolume、tide-letter-r2。
@@ -209,9 +210,11 @@ extension EnvironmentValues {
 private struct SoulThemed: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @AppStorage(SoulThemePrefs.key) private var themeId = ""
+    /// 导入的社区主题（U-14）：themeId 是「community:<id>」而且那套还在，就用它的色板。
+    @ObservedObject private var community = CommunityThemeStore.shared
 
     func body(content: Content) -> some View {
-        let p = SoulPalette.effective(themeId: themeId, scheme: scheme)
+        let p = community.palette(forThemeId: themeId) ?? SoulPalette.effective(themeId: themeId, scheme: scheme)
         return content
             .environment(\.palette, p)
             .tint(p.accentPrimary)
