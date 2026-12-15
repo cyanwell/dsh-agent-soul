@@ -285,6 +285,7 @@ export function registerPtcTools(registry, { readonly = null, log = () => {} } =
           logs: runRes.logs,
           stats: runRes.stats,
           _ptcChildren: runRes._ptcChildren,
+          ptcResumeReceipt: runRes.ptcResumeReceipt,
         };
       },
     });

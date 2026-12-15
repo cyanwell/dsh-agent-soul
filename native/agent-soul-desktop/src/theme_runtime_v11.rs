@@ -53,6 +53,127 @@ pub const FONT_FAMILY_DISPLAY: &str = "Display";
 pub struct ThemeManifestV12 {
     #[serde(default, alias = "shellProfile")]
     pub shell_profile: Option<String>,
+    #[serde(default, alias = "uiPreset")]
+    pub ui_preset: Option<Value>,
+}
+
+/// Normalized UI preset metadata carried by a v1.2 theme manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeUiPreset {
+    pub id: String,
+    pub shell_profile: String,
+    #[serde(default)]
+    pub layout: Value,
+}
+
+pub fn theme_has_refactored_ui(theme_id: &str, runtime_shell_profile: Option<&str>) -> bool {
+    let theme_id = theme_id.trim().to_ascii_lowercase();
+    if theme_id == "tide-letter-r2" || theme_id == "tide-r2" {
+        return true;
+    }
+    matches!(
+        runtime_shell_profile.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("tide-arc" | "astral-island")
+    )
+}
+
+pub fn normalize_ui_preset(raw: &Value, shell_profile: Option<&str>) -> Option<RuntimeUiPreset> {
+    let preset = raw.get("uiPreset").or_else(|| raw.get("ui_preset")).unwrap_or(raw);
+    let object = preset.as_object();
+    let raw_id = preset
+        .as_str()
+        .or_else(|| object.and_then(|map| map.get("id").or_else(|| map.get("preset"))).and_then(Value::as_str))
+        .or(shell_profile)
+        .or_else(|| object.and_then(|map| map.get("shellProfile").or_else(|| map.get("shell_profile"))).and_then(Value::as_str))?;
+    let id = raw_id.trim().to_ascii_lowercase();
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let declared_profile = shell_profile
+        .or_else(|| object.and_then(|map| map.get("shellProfile").or_else(|| map.get("shell_profile")).and_then(Value::as_str)));
+    let normalized_profile = match declared_profile.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("classic") => "classic",
+        Some("tide-arc") => "tide-arc",
+        Some("astral-island") => "tide-arc",
+        Some(_) => return None,
+        None => match id.as_str() {
+            "classic" => "classic",
+            "tide-arc" | "astral-island" => "tide-arc",
+            _ => return None,
+        },
+    };
+    let raw_layout = object.and_then(|map| map.get("layout"));
+    let layout_object = raw_layout.and_then(Value::as_object);
+    if raw_layout.is_some_and(|value| !value.is_null() && !value.is_object()) {
+        return None;
+    }
+    let bool_setting = |camel: &str, snake: &str, default: bool| -> Option<bool> {
+        let value = layout_object.and_then(|map| map.get(camel).or_else(|| map.get(snake)));
+        value.map_or(Some(default), Value::as_bool)
+    };
+    let home_arc = bool_setting("homeArc", "home_arc", normalized_profile == "tide-arc")?;
+    let floating_top_bar = bool_setting(
+        "floatingTopBar",
+        "floating_top_bar",
+        normalized_profile == "tide-arc",
+    )?;
+    let sidebar_style = layout_object
+        .and_then(|map| map.get("sidebarStyle").or_else(|| map.get("sidebar_style")))
+        .and_then(Value::as_str)
+        .unwrap_or(if normalized_profile == "tide-arc" { "coastal" } else { "classic" })
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(sidebar_style.as_str(), "coastal" | "classic" | "island") {
+        return None;
+    }
+    let welcome_layout = layout_object
+        .and_then(|map| map.get("welcomeLayout").or_else(|| map.get("welcome_layout")))
+        .and_then(Value::as_str)
+        .unwrap_or(match id.as_str() {
+            "astral-island" => "island",
+            _ if normalized_profile == "tide-arc" => "arc",
+            _ => "classic",
+        })
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(welcome_layout.as_str(), "classic" | "arc" | "island") {
+        return None;
+    }
+    let layout = serde_json::json!({
+        "homeArc": home_arc,
+        "floatingTopBar": floating_top_bar,
+        "sidebarStyle": sidebar_style,
+        "welcomeLayout": welcome_layout
+    });
+    Some(RuntimeUiPreset {
+        id,
+        shell_profile: normalized_profile.to_string(),
+        layout,
+    })
+}
+
+fn ensure_runtime_border_contrast(palette: &mut ThemePalette) {
+    if crate::theme::wcag_contrast_ratio(palette.hairline, palette.surface_1) >= 1.65 {
+        return;
+    }
+    let original = palette.hairline;
+    let target = crate::theme::contrast_on(palette.surface_1);
+    for step in 1..=100 {
+        let candidate = crate::theme::palette::mix_color(
+            original,
+            target,
+            step as f32 / 100.0,
+            255,
+        );
+        if crate::theme::wcag_contrast_ratio(candidate, palette.surface_1) >= 1.65 {
+            palette.hairline = candidate;
+            palette.border_glass = candidate;
+            return;
+        }
+    }
+    palette.hairline = target;
+    palette.border_glass = target;
 }
 
 /// Strictly whitelisted host environment variables that a theme manifest may hint.
@@ -534,6 +655,7 @@ pub struct ResolvedRuntimeTheme {
     pub digest: String,
     pub display_name: String,
     pub shell_profile: Option<String>,
+    pub ui_preset: Option<RuntimeUiPreset>,
     pub base_theme: ThemeId,
     pub palette: ThemePalette,
     pub surface: RuntimeSurface,
@@ -576,6 +698,7 @@ impl DynamicThemeRuntime {
             digest: format!("builtin:{}", initial.as_str()),
             display_name: initial.display_name().to_string(),
             shell_profile: None,
+            ui_preset: None,
             base_theme: initial,
             palette: pal,
             surface: surface_from_palette(&pal),
@@ -900,8 +1023,8 @@ fn resolve_manifest_core(
         pal.surface_2 = palette::mix_color(c, pal.surface_0, 0.25, 255);
         // Build the raised surface steps from the custom card color so inherited
         // surfaces do not retain the previous builtin theme's hue.
-        pal.surface_3 = palette::mix_color(c, Color32::WHITE, 0.04, 255);
-        pal.surface_4 = palette::mix_color(c, Color32::WHITE, 0.08, 255);
+        pal.surface_3 = palette::mix_color(c, Color32::WHITE, 0.02, 255);
+        pal.surface_4 = palette::mix_color(c, Color32::WHITE, 0.04, 255);
     }
     if let Some(c) = pick_color(token_root, &["/surface/input"]) {
         pal.bg_input = c;
@@ -1096,12 +1219,18 @@ fn resolve_manifest_core(
         .unwrap_or(key.as_str())
         .to_string();
 
-    let shell_profile = serde_json::from_value::<ThemeManifestV12>(manifest_val.clone())
-        .ok()
-        .and_then(|metadata| metadata.shell_profile)
-        .map(|profile| profile.trim().to_ascii_lowercase())
+    let metadata = serde_json::from_value::<ThemeManifestV12>(manifest_val.clone()).unwrap_or_default();
+    let declared_shell = metadata
+        .shell_profile
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
         .filter(|profile| matches!(profile.as_str(), "tide-arc" | "classic" | "astral-island"));
+    let preset_raw = metadata.ui_preset.clone().unwrap_or(Value::Null);
+    let ui_preset = normalize_ui_preset(&preset_raw, declared_shell.as_deref());
+    let shell_profile = declared_shell.or_else(|| ui_preset.as_ref().map(|preset| preset.shell_profile.clone()));
 
+    ensure_runtime_border_contrast(&mut pal);
     if crate::theme::verify_palette_wcag_compliance(key.as_str(), &pal).is_err() {
         return Err(ThemeRuntimeError::InvalidManifest(
             "palette contrast below WCAG",
@@ -1120,6 +1249,7 @@ fn resolve_manifest_core(
         digest,
         display_name,
         shell_profile,
+        ui_preset,
         base_theme,
         palette: pal,
         surface,
@@ -3031,6 +3161,56 @@ mod tests {
     }
 
     #[test]
+    fn v12_ui_preset_normalizes_shell_layout_and_refactored_detection() {
+        let preset = normalize_ui_preset(
+            &json!({
+                "id": "ASTRAL-ISLAND",
+                "layout": {
+                    "home_arc": true,
+                    "floatingTopBar": true,
+                    "sidebar_style": "island",
+                    "welcome_layout": "island"
+                }
+            }),
+            None,
+        )
+        .expect("known UI preset with a valid layout should normalize");
+        assert_eq!(preset.id, "astral-island");
+        assert_eq!(preset.shell_profile, "tide-arc");
+        assert_eq!(preset.layout["homeArc"], true);
+        assert_eq!(preset.layout["sidebarStyle"], "island");
+        assert_eq!(preset.layout["welcomeLayout"], "island");
+        assert!(theme_has_refactored_ui("tide-letter-r2", None));
+        assert!(theme_has_refactored_ui("community-theme", Some("tide-arc")));
+        assert!(theme_has_refactored_ui("community-theme", Some("astral-island")));
+        assert!(!theme_has_refactored_ui("community-theme", Some("classic")));
+        assert!(normalize_ui_preset(
+            &json!({ "id": "custom-ui", "layout": { "sidebarStyle": "unknown" } }),
+            Some("tide-arc")
+        )
+        .is_none());
+
+        let snapshot = ThemeSnapshot {
+            revision: 1,
+            digest: "ui-preset-test".to_string(),
+            active_theme_id: "community-ui-preset".to_string(),
+            manifest: json!({
+                "colorScheme": "dark",
+                "tokens": {},
+                "uiPreset": {
+                    "id": "tide-arc",
+                    "layout": { "homeArc": true, "floatingTopBar": true, "sidebarStyle": "coastal", "welcomeLayout": "arc" }
+                }
+            }),
+            overrides: None,
+        };
+        let resolved = resolve_theme_snapshot(&snapshot).expect("v1.2 UI preset resolves");
+        assert_eq!(resolved.shell_profile.as_deref(), Some("tide-arc"));
+        assert_eq!(resolved.ui_preset.as_ref().map(|value| value.id.as_str()), Some("tide-arc"));
+        assert_eq!(resolved.ui_preset.unwrap().layout["floatingTopBar"], true);
+    }
+
+    #[test]
     fn tide_r2_custom_theme_uses_desktop_palette_and_wcag_contract() {
         let snapshot = ThemeSnapshot {
             revision: 1,
@@ -3043,9 +3223,9 @@ mod tests {
         assert_eq!(resolved.key, ThemeKey::Custom("tide-r2".to_string()));
         assert_eq!(
             resolved.palette.accent_primary,
-            Color32::from_rgb(0x14, 0x56, 0x6C)
+            crate::theme::tide_r2_palette().accent_primary
         );
-        assert!(resolved.palette.double_border_inset > 0.0);
+        assert_eq!(resolved.palette.double_border_inset, 0.0);
         assert!(crate::theme::verify_palette_wcag_compliance("tide-r2", &resolved.palette).is_ok());
     }
 

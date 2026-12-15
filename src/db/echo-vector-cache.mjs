@@ -37,6 +37,94 @@ const ENV_TTL = 'AGENT_SOUL_ECHO_VECTOR_CACHE_TTL_MS';
 const ENV_MAX_ENTRIES = 'AGENT_SOUL_ECHO_VECTOR_CACHE_MAX_ENTRIES';
 const DEFAULT_MAX_CACHED_MATRICES = 2;
 
+/**
+ * Create a deterministic fixed-capacity Top-K selector for scored ECHO rows.
+ * compareBestFirst follows Array#sort order, with a negative value meaning
+ * that the left row should appear first. Equal rows retain their scan order.
+ */
+export function createEchoVectorTopK(limit, compareBestFirst) {
+  if (!Number.isSafeInteger(limit) || limit < 0) {
+    throw new RangeError('Top-K limit must be a non-negative safe integer');
+  }
+  if (typeof compareBestFirst !== 'function') {
+    throw new TypeError('Top-K comparator must be a function');
+  }
+
+  const heap = [];
+  let nextOrdinal = 0;
+  const compareEntries = (left, right) => {
+    const result = Number(compareBestFirst(left.value, right.value));
+    if (result !== 0 && !Number.isNaN(result)) return result;
+    return left.ordinal - right.ordinal;
+  };
+  const compareValueToEntry = (value, ordinal, entry) => {
+    const result = Number(compareBestFirst(value, entry.value));
+    if (result !== 0 && !Number.isNaN(result)) return result;
+    return ordinal - entry.ordinal;
+  };
+  const siftUp = (index) => {
+    while (index > 0) {
+      const parent = Math.floor((index - 1) / 2);
+      if (compareEntries(heap[index], heap[parent]) <= 0) break;
+      [heap[index], heap[parent]] = [heap[parent], heap[index]];
+      index = parent;
+    }
+  };
+  const siftDown = (index) => {
+    while (true) {
+      const left = index * 2 + 1;
+      const right = left + 1;
+      let worst = index;
+      if (left < heap.length && compareEntries(heap[left], heap[worst]) > 0) worst = left;
+      if (right < heap.length && compareEntries(heap[right], heap[worst]) > 0) worst = right;
+      if (worst === index) break;
+      [heap[index], heap[worst]] = [heap[worst], heap[index]];
+      index = worst;
+    }
+  };
+
+  return {
+    get size() { return heap.length; },
+    push(value) {
+      if (limit === 0) return false;
+      const ordinal = nextOrdinal++;
+      if (heap.length < limit) {
+        const entry = { value, ordinal };
+        heap.push(entry);
+        siftUp(heap.length - 1);
+        return true;
+      }
+      if (compareValueToEntry(value, ordinal, heap[0]) >= 0) return false;
+      heap[0] = { value, ordinal };
+      siftDown(0);
+      return true;
+    },
+    toArray() {
+      const work = heap.slice();
+      const ordered = new Array(work.length);
+      for (let index = work.length - 1; index >= 0; index -= 1) {
+        ordered[index] = work[0].value;
+        const last = work.pop();
+        if (work.length > 0) {
+          work[0] = last;
+          let parent = 0;
+          while (true) {
+            const left = parent * 2 + 1;
+            const right = left + 1;
+            let worst = parent;
+            if (left < work.length && compareEntries(work[left], work[worst]) > 0) worst = left;
+            if (right < work.length && compareEntries(work[right], work[worst]) > 0) worst = right;
+            if (worst === parent) break;
+            [work[parent], work[worst]] = [work[worst], work[parent]];
+            parent = worst;
+          }
+        }
+      }
+      return ordered;
+    },
+  };
+}
+
 function maxCachedMatrices() {
   const raw = process.env[ENV_MAX_ENTRIES];
   if (raw === undefined || raw === '') return DEFAULT_MAX_CACHED_MATRICES;

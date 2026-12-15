@@ -6,6 +6,7 @@ export { ComputerUseRegistry, createComputerUseRegistry } from './registry.mjs';
 export { createPermissionGate, CuaPermissionError } from './permission-gate.mjs';
 export { WindowsUIAProvider, createWindowsUIAProvider, toggleMouse } from './windows-uia-provider.mjs';
 export { createComputerUseMcpTools, computerUseToolDefinitions, getComputerUseToolDefinitions } from './mcp-tools.mjs';
+export { createCuaApprovalQueue } from '../harness/cua-approval-queue.mjs';
 
 function requireProvider(registry) {
   const provider = registry.provider;

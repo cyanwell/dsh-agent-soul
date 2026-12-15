@@ -473,6 +473,18 @@ pub fn load_desktop_shell_mode_pref(data_dir: &Path) -> DesktopShellMode {
         .unwrap_or_default()
 }
 
+pub fn load_desktop_ui_preset_pref(data_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    value.get("uiPreset")?.as_str().map(str::to_ascii_lowercase)
+}
+
+pub fn load_desktop_ui_preset_layout_pref(data_dir: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(data_dir.join(DESKTOP_PREFS_FILENAME)).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    value.get("uiPresetLayout").cloned()
+}
+
 /// Persist the shell selection while retaining unrelated desktop preferences.
 pub fn save_desktop_shell_mode_pref(data_dir: &Path, mode: DesktopShellMode) -> Result<(), String> {
     mutate_desktop_prefs(data_dir, |obj| {
@@ -486,6 +498,33 @@ pub fn save_desktop_shell_mode_pref(data_dir: &Path, mode: DesktopShellMode) -> 
                 .to_string(),
             ),
         );
+    })
+}
+
+pub fn save_desktop_ui_preset_pref(data_dir: &Path, preset: &str) -> Result<(), String> {
+    let normalized = preset.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 64
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err("invalid UI preset identifier".to_string());
+    }
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "uiPreset".to_string(),
+            serde_json::Value::String(normalized),
+        );
+    })
+}
+
+pub fn save_desktop_ui_preset_layout_pref(
+    data_dir: &Path,
+    layout: &serde_json::Value,
+) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("uiPresetLayout".to_string(), layout.clone());
     })
 }
 
@@ -1008,6 +1047,11 @@ pub struct LowPowerLitePrefs {
     /// 切入低功耗前已保存的桌面壳模式。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_shell_mode: Option<DesktopShellMode>,
+    /// 切入低功耗前的命名 UI 预设与规范化布局。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_ui_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_ui_preset_layout: Option<serde_json::Value>,
     /// 切入低功耗模式前的动效模式（退出极简模式时无损恢复）。
     pub restore_motion_mode: Option<crate::theme::MotionMode>,
     /// 切入低功耗模式前的背景呈现模式（退出极简模式时无损恢复）。
@@ -2752,6 +2796,8 @@ mod tests {
             restore_theme_key: None,
             restore_overrides: None,
             restore_shell_mode: None,
+            restore_ui_preset: None,
+            restore_ui_preset_layout: None,
             restore_motion_mode: Some(MotionMode::Full),
             restore_backdrop_mode: Some(BackdropMode::Image),
         };
@@ -2772,6 +2818,8 @@ mod tests {
             restore_theme_key: None,
             restore_overrides: None,
             restore_shell_mode: None,
+            restore_ui_preset: None,
+            restore_ui_preset_layout: None,
             restore_motion_mode: Some(MotionMode::Full),
             restore_backdrop_mode: Some(BackdropMode::Image),
         };

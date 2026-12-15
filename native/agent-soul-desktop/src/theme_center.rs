@@ -449,6 +449,12 @@ pub struct ThemeCenterState {
     pub persisted_overrides: ThemeOverrides,
     pub persisted_shell_mode: DesktopShellMode,
     pub draft_shell_mode: DesktopShellMode,
+    pub persisted_ui_preset: String,
+    pub draft_ui_preset: String,
+    pub preview_ui_preset_snapshot: Option<String>,
+    pub persisted_ui_preset_layout: Value,
+    pub draft_ui_preset_layout: Value,
+    pub preview_ui_preset_layout_snapshot: Option<Value>,
     pub preview_shell_snapshot: Option<DesktopShellMode>,
     pub low_power_lite_mode: bool,
     /// 进入试穿前记录的已持久化快照；按 `Esc` 或「取消并还原」时无痕回退至此状态。
@@ -524,7 +530,8 @@ impl Default for ThemeCenterState {
 /// 主题中心回传给 `main.rs` 的高内聚动作枚举（100% 兼容既有全部变体）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThemeCenterAction {
-    SetShellMode(DesktopShellMode),
+    SetUiPreset(String),
+    ExportUiPreset(Value),
     EnableTideLetter,
     RestoreOriginalInterface,
     /// 实时热试穿：即时全局刷新主题与 5 轴覆写，不写入磁盘。
@@ -618,6 +625,74 @@ struct ExportedThemeCenterConfig {
     schema: String,
     theme: ThemeId,
     overrides: ThemeOverrides,
+    shell_mode: String,
+    ui_preset: String,
+    ui_preset_layout: Value,
+}
+
+fn normalize_ui_preset_id(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 64
+        || !normalized.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        "classic".to_string()
+    } else {
+        normalized
+    }
+}
+
+fn shell_mode_id(mode: DesktopShellMode) -> &'static str {
+    match mode {
+        DesktopShellMode::Classic => "classic",
+        DesktopShellMode::TideArc => "tide-arc",
+    }
+}
+
+fn default_ui_preset_layout(preset: &str) -> Value {
+    crate::theme_runtime_v11::normalize_ui_preset(&Value::String(preset.to_string()), None)
+        .map(|normalized| normalized.layout)
+        .unwrap_or_else(|| serde_json::json!({
+            "homeArc": false,
+            "floatingTopBar": false,
+            "sidebarStyle": "classic",
+            "welcomeLayout": "classic"
+        }))
+}
+
+pub fn build_ui_preset_theme_manifest(
+    theme_id: &str,
+    theme_name: &str,
+    preset_id: &str,
+    mode: DesktopShellMode,
+    layout: &Value,
+    palette: &ThemePalette,
+) -> Value {
+    let color = |value: Color32| format!("#{:02X}{:02X}{:02X}", value.r(), value.g(), value.b());
+    let profile = match mode {
+        DesktopShellMode::Classic if preset_id == "astral-island" => "astral-island",
+        DesktopShellMode::Classic => "classic",
+        DesktopShellMode::TideArc => "tide-arc",
+    };
+    serde_json::json!({
+        "schema": "agentsoul.theme/v1.2",
+        "id": theme_id,
+        "name": format!("{} UI Preset", theme_name),
+        "colorScheme": if palette.is_light { "light" } else { "dark" },
+        "tokens": {
+            "surface": { "canvas": color(palette.surface_0), "card": color(palette.surface_1), "input": color(palette.bg_input) },
+            "text": { "primary": color(palette.text_primary), "secondary": color(palette.text_secondary), "muted": color(palette.text_muted) },
+            "accent": { "primary": color(palette.accent_primary), "secondary": color(palette.accent_secondary), "highlight": color(palette.accent_highlight), "warm": color(palette.accent_warm) },
+            "border": { "default": color(palette.hairline), "glow": color(palette.border_glow) },
+            "semantic": { "ok": color(palette.semantic_ok), "warn": color(palette.semantic_warn), "err": color(palette.semantic_err), "info": color(palette.semantic_info) }
+        },
+        "shellProfile": profile,
+        "uiPreset": {
+            "id": normalize_ui_preset_id(preset_id),
+            "shellProfile": profile,
+            "layout": layout
+        }
+    })
 }
 
 impl ThemeCenterState {
@@ -634,6 +709,12 @@ impl ThemeCenterState {
             persisted_overrides: clean.clone(),
             persisted_shell_mode: DesktopShellMode::Classic,
             draft_shell_mode: DesktopShellMode::Classic,
+            persisted_ui_preset: if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }.to_string(),
+            draft_ui_preset: if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }.to_string(),
+            preview_ui_preset_snapshot: None,
+            persisted_ui_preset_layout: default_ui_preset_layout(if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }),
+            draft_ui_preset_layout: default_ui_preset_layout(if theme == ThemeId::TideLetterR2 { "tide-arc" } else { "classic" }),
+            preview_ui_preset_layout_snapshot: None,
             preview_shell_snapshot: None,
             low_power_lite_mode: false,
             preview_snapshot: None,
@@ -996,7 +1077,11 @@ impl ThemeCenterState {
         self.preview_snapshot = None;
         self.preview_key_snapshot = None;
         self.persisted_shell_mode = self.draft_shell_mode;
+        self.persisted_ui_preset = self.draft_ui_preset.clone();
+        self.persisted_ui_preset_layout = self.draft_ui_preset_layout.clone();
         self.preview_shell_snapshot = None;
+        self.preview_ui_preset_snapshot = None;
+        self.preview_ui_preset_layout_snapshot = None;
         self.store_preview_until = None;
         self.sync_p3r_stage_from_overrides(false);
         (
@@ -1036,6 +1121,12 @@ impl ThemeCenterState {
             .preview_shell_snapshot
             .take()
             .unwrap_or(self.persisted_shell_mode);
+        self.draft_ui_preset = self.preview_ui_preset_snapshot
+            .take()
+            .unwrap_or_else(|| self.persisted_ui_preset.clone());
+        self.draft_ui_preset_layout = self.preview_ui_preset_layout_snapshot
+            .take()
+            .unwrap_or_else(|| self.persisted_ui_preset_layout.clone());
         self.persisted_theme = orig_theme;
         self.persisted_theme_key = orig_key.clone();
         self.persisted_overrides = clean.clone();
@@ -1054,6 +1145,7 @@ impl ThemeCenterState {
         self.persisted_shell_mode = mode;
         self.draft_shell_mode = mode;
         self.preview_shell_snapshot = None;
+        self.commit_ui_preset(shell_mode_id(mode));
     }
 
     pub fn preview_shell_mode(&mut self, mode: DesktopShellMode) {
@@ -1061,6 +1153,69 @@ impl ThemeCenterState {
             self.preview_shell_snapshot = Some(self.persisted_shell_mode);
         }
         self.draft_shell_mode = mode;
+        self.preview_ui_preset(shell_mode_id(mode), mode);
+    }
+
+    pub fn commit_ui_preset(&mut self, preset: &str) {
+        let preset = normalize_ui_preset_id(preset);
+        self.persisted_ui_preset = preset.clone();
+        self.draft_ui_preset = preset;
+        self.persisted_ui_preset_layout = default_ui_preset_layout(&self.persisted_ui_preset);
+        self.draft_ui_preset_layout = self.persisted_ui_preset_layout.clone();
+        self.preview_ui_preset_snapshot = None;
+        self.preview_ui_preset_layout_snapshot = None;
+    }
+
+    pub fn preview_ui_preset(&mut self, preset: &str, mode: DesktopShellMode) {
+        if self.preview_ui_preset_snapshot.is_none() {
+            self.preview_ui_preset_snapshot = Some(self.persisted_ui_preset.clone());
+            self.preview_ui_preset_layout_snapshot = Some(self.persisted_ui_preset_layout.clone());
+        }
+        if self.preview_shell_snapshot.is_none() {
+            self.preview_shell_snapshot = Some(self.persisted_shell_mode);
+        }
+        self.draft_ui_preset = normalize_ui_preset_id(preset);
+        self.draft_shell_mode = mode;
+        self.draft_ui_preset_layout = default_ui_preset_layout(&self.draft_ui_preset);
+    }
+
+    pub fn commit_ui_preset_with_layout(
+        &mut self,
+        preset: &str,
+        mode: DesktopShellMode,
+        layout: Value,
+    ) {
+        self.commit_ui_preset(preset);
+        if let Some(normalized) = crate::theme_runtime_v11::normalize_ui_preset(
+            &serde_json::json!({
+                "id": self.persisted_ui_preset.clone(),
+                "shellProfile": shell_mode_id(mode),
+                "layout": layout
+            }),
+            None,
+        ) {
+            self.persisted_ui_preset_layout = normalized.layout.clone();
+            self.draft_ui_preset_layout = normalized.layout;
+        }
+    }
+
+    pub fn preview_ui_preset_with_layout(
+        &mut self,
+        preset: &str,
+        mode: DesktopShellMode,
+        layout: Value,
+    ) {
+        self.preview_ui_preset(preset, mode);
+        if let Some(normalized) = crate::theme_runtime_v11::normalize_ui_preset(
+            &serde_json::json!({
+                "id": self.draft_ui_preset.clone(),
+                "shellProfile": shell_mode_id(mode),
+                "layout": layout
+            }),
+            None,
+        ) {
+            self.draft_ui_preset_layout = normalized.layout;
+        }
     }
 
     pub fn set_feedback(&mut self, message: impl Into<String>, is_ok: bool, elapsed: f32) {
@@ -1102,9 +1257,12 @@ impl ThemeCenterState {
     /// 导出当前主题与 5 轴覆写为标准格式化 JSON。
     pub fn export_config_json(&self) -> String {
         let pkg = ExportedThemeCenterConfig {
-            schema: "agentsoul.theme-center/v1".to_string(),
+            schema: "agentsoul.theme-center/v1.2".to_string(),
             theme: self.draft_theme,
             overrides: self.draft_overrides.clone().sanitized(),
+            shell_mode: shell_mode_id(self.draft_shell_mode).to_string(),
+            ui_preset: self.draft_ui_preset.clone(),
+            ui_preset_layout: self.draft_ui_preset_layout.clone(),
         };
         serde_json::to_string_pretty(&pkg).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1126,6 +1284,12 @@ impl ThemeCenterState {
         let has_theme_key = obj.contains_key("theme")
             || obj.contains_key("activeThemeId")
             || obj.contains_key("active_theme_id");
+        let has_ui_preset = obj.contains_key("uiPreset")
+            || obj.contains_key("ui_preset")
+            || obj.contains_key("shellProfile")
+            || obj.contains_key("shell_profile")
+            || obj.contains_key("shellMode")
+            || obj.contains_key("shell_mode");
         let has_overrides_key = obj.contains_key("overrides")
             || obj.contains_key("themeOverrides")
             || obj.contains_key("paletteThemeId")
@@ -1137,7 +1301,7 @@ impl ThemeCenterState {
             || obj.contains_key("moodBorderBeam")
             || obj.contains_key("p3rWallpaperSlug")
             || obj.contains_key("p3rCastId");
-        if !has_theme_key && !has_overrides_key {
+        if !has_theme_key && !has_overrides_key && !has_ui_preset {
             return Err("未检测到 theme 或 overrides 字段，请确认已复制主题配置 JSON".to_string());
         }
 
@@ -1157,6 +1321,61 @@ impl ThemeCenterState {
             .unwrap_or_else(|| val.clone());
 
         let parsed_overrides = parse_overrides_lenient(&overrides_val)?;
+        if has_ui_preset {
+            let shell_profile = obj
+                .get("shellProfile")
+                .or_else(|| obj.get("shell_profile"))
+                .and_then(Value::as_str);
+            let mut preset_value = obj
+                .get("uiPreset")
+                .or_else(|| obj.get("ui_preset"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if let Some(layout) = obj
+                .get("uiPresetLayout")
+                .or_else(|| obj.get("ui_preset_layout"))
+            {
+                if let Some(preset_object) = preset_value.as_object_mut() {
+                    preset_object.entry("layout").or_insert_with(|| layout.clone());
+                } else if let Some(preset_id) = preset_value.as_str() {
+                    preset_value = serde_json::json!({ "id": preset_id, "layout": layout });
+                }
+            }
+            let normalized = crate::theme_runtime_v11::normalize_ui_preset(
+                &preset_value,
+                shell_profile,
+            );
+            let imported_layout = normalized.as_ref().map(|preset| preset.layout.clone());
+            let (preset_id, mode) = if let Some(preset) = normalized {
+                (
+                    preset.id,
+                    if preset.shell_profile == "classic" {
+                        DesktopShellMode::Classic
+                    } else {
+                        DesktopShellMode::TideArc
+                    },
+                )
+            } else if let Some(raw_mode) = obj
+                .get("shellMode")
+                .or_else(|| obj.get("shell_mode"))
+                .and_then(Value::as_str)
+            {
+                match raw_mode.trim().to_ascii_lowercase().as_str() {
+                    "classic" => ("classic".to_string(), DesktopShellMode::Classic),
+                    "tide-arc" | "astral-island" => {
+                        (raw_mode.trim().to_ascii_lowercase(), DesktopShellMode::TideArc)
+                    }
+                    _ => return Err("UI preset shell mode is invalid".to_string()),
+                }
+            } else {
+                return Err("UI preset identifier is invalid".to_string());
+            };
+            if let Some(layout) = imported_layout {
+                self.preview_ui_preset_with_layout(&preset_id, mode, layout);
+            } else {
+                self.preview_ui_preset(&preset_id, mode);
+            }
+        }
         self.enter_preview(target_theme, parsed_overrides.clone());
         Ok((target_theme, parsed_overrides))
     }
@@ -1742,8 +1961,9 @@ fn themed_sdf_section(
 /// 渲染原生旗舰四分页主题中心主面板。
 fn render_shell_architecture_card(
     ui: &mut Ui,
-    current_theme: ThemeId,
+    state: &ThemeCenterState,
 ) -> Option<ThemeCenterAction> {
+    let current_theme = state.draft_theme;
     let tp = active_palette();
     let current_mode = active_desktop_shell_mode();
     let mut action = None;
@@ -1763,20 +1983,14 @@ fn render_shell_architecture_card(
                     );
                 });
                 ui.add_space(12.0);
-                if ui
-                    .selectable_label(
-                        current_mode == DesktopShellMode::TideArc,
-                        "沉浸航线壳 · Tide Arc",
-                    )
-                    .clicked()
-                {
-                    action = Some(ThemeCenterAction::SetShellMode(DesktopShellMode::TideArc));
-                }
-                if ui
-                    .selectable_label(current_mode == DesktopShellMode::Classic, "经典工作台壳")
-                    .clicked()
-                {
-                    action = Some(ThemeCenterAction::SetShellMode(DesktopShellMode::Classic));
+                for (id, label) in [
+                    ("classic", "经典工作台"),
+                    ("tide-arc", "Tide Arc"),
+                    ("astral-island", "Astral Island"),
+                ] {
+                    if ui.selectable_label(state.draft_ui_preset == id, label).clicked() {
+                        action = Some(ThemeCenterAction::SetUiPreset(id.to_string()));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if current_theme == ThemeId::TideLetterR2 {
@@ -1793,6 +2007,27 @@ fn render_shell_architecture_card(
                     }
                 });
             });
+            if action_pill_button(
+                ui,
+                Some(IconKind::InkLedger),
+                "导出当前 UI 预设",
+                tp.accent_secondary,
+                false,
+                0.0,
+            )
+            .on_hover_text("复制 JSON 并生成包含当前配色与布局参数的 .soultheme 包")
+            .clicked()
+            {
+                let manifest = build_ui_preset_theme_manifest(
+                    state.draft_theme_key.as_str(),
+                    current_theme.display_name(),
+                    &state.draft_ui_preset,
+                    current_mode,
+                    &state.draft_ui_preset_layout,
+                    &tp,
+                );
+                action = Some(ThemeCenterAction::ExportUiPreset(manifest));
+            }
         });
     ui.add_space(6.0);
     action
@@ -1911,7 +2146,7 @@ pub fn render_theme_center(
     }
 
     // 1. 顶部清晰 4 分页导航栏
-    if let Some(action) = render_shell_architecture_card(ui, cur_theme) {
+    if let Some(action) = render_shell_architecture_card(ui, state) {
         out.action = Some(action);
         return out;
     }
@@ -7569,6 +7804,39 @@ mod tests {
     use egui::{Event, RawInput};
 
     #[test]
+    fn ui_preset_soultheme_export_roundtrips_layout_through_runtime_validation() {
+        let source_theme = ThemeId::AbyssalBiolume;
+        let layout = serde_json::json!({
+            "homeArc": true,
+            "floatingTopBar": false,
+            "sidebarStyle": "island",
+            "welcomeLayout": "island"
+        });
+        let manifest = build_ui_preset_theme_manifest(
+            "community-ui-export",
+            source_theme.display_name(),
+            "astral-island",
+            DesktopShellMode::TideArc,
+            &layout,
+            &source_theme.palette(),
+        );
+        assert_eq!(manifest["schema"], "agentsoul.theme/v1.2");
+        assert_eq!(manifest["uiPreset"]["id"], "astral-island");
+        let snapshot = crate::theme_runtime_v11::ThemeSnapshot {
+            revision: 1,
+            digest: "ui-preset-export-test".to_string(),
+            active_theme_id: "community-ui-export".to_string(),
+            manifest,
+            overrides: None,
+        };
+        let resolved = crate::theme_runtime_v11::resolve_theme_snapshot(&snapshot)
+            .expect("exported v1.2 preset manifest should pass runtime validation");
+        assert_eq!(resolved.shell_profile.as_deref(), Some("tide-arc"));
+        assert_eq!(resolved.ui_preset.as_ref().map(|preset| preset.id.as_str()), Some("astral-island"));
+        assert_eq!(resolved.ui_preset.unwrap().layout, layout);
+    }
+
+    #[test]
     fn p2_04_tide_r2_preview_restores_the_original_shell_mode() {
         let mut state =
             ThemeCenterState::new(ThemeId::ObsidianPrism, ThemeOverrides::default());
@@ -7783,6 +8051,17 @@ mod tests {
             p3r_cast_id: Some("claude".to_string()),
         };
         st.enter_preview(ThemeId::GoldenDuskStudy, custom_ov.clone());
+        let layout = serde_json::json!({
+            "homeArc": true,
+            "floatingTopBar": false,
+            "sidebarStyle": "island",
+            "welcomeLayout": "island"
+        });
+        st.preview_ui_preset_with_layout(
+            "astral-island",
+            DesktopShellMode::TideArc,
+            layout.clone(),
+        );
         let exported = st.export_config_json();
 
         let mut target = ThemeCenterState::new(ThemeId::AbyssalBiolume, ThemeOverrides::default());
@@ -7792,6 +8071,9 @@ mod tests {
         assert_eq!(imp_theme, ThemeId::GoldenDuskStudy);
         assert_eq!(imp_ov, custom_ov);
         assert!(target.is_previewing());
+        assert_eq!(target.draft_ui_preset, "astral-island");
+        assert_eq!(target.draft_shell_mode, DesktopShellMode::TideArc);
+        assert_eq!(target.draft_ui_preset_layout, layout);
 
         // 兼容 7310 kebab-case surfaceStyle
         let kebab_json = r#"{"activeThemeId":"gemini-starcat","overrides":{"surfaceStyle":"double-rim","backdropMode":"minimal","fontScale":1.1}}"#;

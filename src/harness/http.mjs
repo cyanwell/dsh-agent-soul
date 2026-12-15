@@ -86,13 +86,141 @@ export function isHarnessPath(pathname) {
   return p === '/api/harness' || p.startsWith('/api/harness/');
 }
 
-export async function handleHarnessApi(req, res, pathname, { harnessRuntime = null, mcpHub = null } = {}) {
+function isStrictLoopbackRequest(req) {
+  const address = String(req?.socket?.remoteAddress || '').trim().toLowerCase();
+  return address === '127.0.0.1' || address.startsWith('127.') || address === '::1' || address === '::ffff:127.0.0.1';
+}
+
+function authorizeComputerUseRequest(req, url, deps) {
+  if (!isStrictLoopbackRequest(req)) return { ok: false, status: 403, code: 'LOOPBACK_ONLY' };
+  if (!req?.headers?.['x-soul-token'] || typeof deps?.auth?.ok !== 'function' || deps.auth.ok(req, url) !== true) {
+    return { ok: false, status: 401, code: 'UNAUTHORIZED' };
+  }
+  return { ok: true };
+}
+
+function ownerContextFromBody(body) {
+  const raw = body?.context && typeof body.context === 'object' ? body.context : body;
+  return {
+    sessionId: String(raw?.sessionId || ''),
+    channel: String(raw?.channel || ''),
+    identityDomain: String(raw?.identityDomain || ''),
+    sourceTrust: String(raw?.sourceTrust || ''),
+    isExternal: raw?.isExternal === true,
+  };
+}
+
+export async function handleHarnessApi(req, res, pathname, { harnessRuntime = null, mcpHub = null, computerUse = null, cuaApprovalQueue = null, auth = null } = {}) {
   const p = String(pathname || '');
   if (!isHarnessPath(p)) return false;
 
   const method = String((req && req.method) || 'GET').toUpperCase();
 
   try {
+    const requestUrl = new URL((req && req.url) || p, 'http://127.0.0.1');
+
+    if (p.startsWith('/api/harness/computer-use/')) {
+      const deps = { auth };
+      const authz = authorizeComputerUseRequest(req, requestUrl, deps);
+      if (!authz.ok) {
+        sendJson(res, authz.status, { ok: false, code: authz.code, error: 'Computer Use control requires loopback and a valid X-Soul-Token' });
+        return true;
+      }
+      const cua = computerUse;
+      const queue = cuaApprovalQueue;
+      if (!cua || !queue) {
+        sendJson(res, 503, { ok: false, code: 'CUA_UNAVAILABLE' });
+        return true;
+      }
+      if (p === '/api/harness/computer-use/approvals') {
+        if (method !== 'GET') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true; }
+        sendJson(res, 200, { ok: true, approvals: queue.list() });
+        return true;
+      }
+      const approvalMatch = /^\/api\/harness\/computer-use\/approvals\/([^/]+)\/(approve|reject)$/u.exec(p);
+      if (approvalMatch) {
+        if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true; }
+        const body = await readJsonBody(req);
+        const result = approvalMatch[2] === 'approve'
+          ? queue.approve(decodeURIComponent(approvalMatch[1]), { humanApproved: body.humanApproved === true })
+          : queue.reject(decodeURIComponent(approvalMatch[1]));
+        sendJson(res, result.ok ? 200 : 403, result);
+        return true;
+      }
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true; }
+      const body = await readJsonBody(req);
+      const context = ownerContextFromBody(body);
+      const action = p.slice('/api/harness/computer-use/'.length);
+      let result;
+      if (action === 'emergency-stop') result = await cua.emergencyStop(context, body.reason || 'owner-request');
+      else if (action === 'windows') result = await cua.listWindows(context);
+      else if (action === 'action') result = await cua.action(context, body.action || body);
+      else if (action === 'inspect') result = await cua.inspectWindow(context, body.hwnd, { maxDepth: body.maxDepth });
+      else if (action === 'capture') result = await cua.captureWindow(context, body.hwnd);
+      else if (action === 'grant') result = await cua.grantWindow(context, body.hwnd, { scope: body.scope });
+      else { sendJson(res, 404, { ok: false, code: 'NOT_FOUND' }); return true; }
+      sendJson(res, 200, { ok: true, result });
+      return true;
+    }
+
+    if (p === '/api/harness/runs') {
+      const manager = harnessRuntime?.taskRunManager;
+      if (!manager) { sendJson(res, 503, { ok: false, code: 'RUN_STORE_UNAVAILABLE' }); return true; }
+      if (method === 'GET' || method === 'HEAD') {
+        const runs = manager.store.listRuns().slice(0, 100).map((run) => manager.getRunSnapshot(run.runId));
+        sendJson(res, 200, { ok: true, count: runs.length, runs }, method === 'HEAD'); return true;
+      }
+      if (method === 'POST') {
+        if (readonlyEnabled()) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY' }); return true; }
+        const body = await readJsonBody(req);
+        const run = manager.startRun(body);
+        sendJson(res, 201, { ok: true, run }); return true;
+      }
+      sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true;
+    }
+
+    const runRoute = /^\/api\/harness\/runs\/([^/]+)(?:\/(events|resume))?$/u.exec(p);
+    if (runRoute) {
+      const manager = harnessRuntime?.taskRunManager;
+      const runId = decodeURIComponent(runRoute[1]);
+      if (!manager) { sendJson(res, 503, { ok: false, code: 'RUN_STORE_UNAVAILABLE' }); return true; }
+      if (runRoute[2] === 'events' && (method === 'GET' || method === 'HEAD')) {
+        const afterSeq = Number(requestUrl.searchParams.get('afterSeq') || 0);
+        sendJson(res, 200, { ok: true, events: manager.store.getEvents(runId, afterSeq) }, method === 'HEAD'); return true;
+      }
+      if (runRoute[2] === 'resume' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await manager.resumeRun(runId, body.expectedRevision, body.options || {});
+        sendJson(res, result.ok === false ? 409 : 200, result); return true;
+      }
+      if (!runRoute[2] && (method === 'GET' || method === 'HEAD')) {
+        const run = manager.getRunSnapshot(runId);
+        sendJson(res, run ? 200 : 404, run ? { ok: true, run } : { ok: false, code: 'RUN_NOT_FOUND' }, method === 'HEAD'); return true;
+      }
+      sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true;
+    }
+
+    if (p === '/api/harness/session/side') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true; }
+      const body = await readJsonBody(req);
+      const branch = harnessRuntime?.createSideSession?.(body);
+      if (!branch) { sendJson(res, 503, { ok: false, code: 'SESSION_BRANCH_UNAVAILABLE' }); return true; }
+      sendJson(res, 201, { ok: true, branch }); return true;
+    }
+    if (p === '/api/harness/session/resume') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true; }
+      const body = await readJsonBody(req);
+      const result = await harnessRuntime?.resumeSession?.(body);
+      sendJson(res, result ? (result.ok ? 200 : 409) : 503, result || { ok: false, code: 'SESSION_RESUME_UNAVAILABLE' }); return true;
+    }
+    if (p.startsWith('/api/harness/trace/')) {
+      if (method !== 'GET' && method !== 'HEAD') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }); return true; }
+      const sessionId = decodeURIComponent(p.slice('/api/harness/trace/'.length));
+      const limit = Number(requestUrl.searchParams.get('limit') || 500);
+      const traces = harnessRuntime?.getPromptTrace?.(sessionId, { limit, after: requestUrl.searchParams.get('after') });
+      sendJson(res, traces ? 200 : 503, traces ? { ok: true, sessionId, traces } : { ok: false, code: 'TRACE_UNAVAILABLE' }, method === 'HEAD'); return true;
+    }
+
     if (p === '/api/harness/status' || p === '/api/harness') {
       if (method !== 'GET' && method !== 'HEAD') {
         sendJson(res, 405, { ok: false, error: '只支持 GET' });

@@ -982,7 +982,7 @@ pub fn render_composer(
             );
             if active_beam && motion_mode != crate::theme::MotionMode::Off {
                 ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(33));
+                    .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
             }
         }
     }

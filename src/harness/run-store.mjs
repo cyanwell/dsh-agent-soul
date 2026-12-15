@@ -442,6 +442,10 @@ export class RunStore {
       clauses.push('status = ?');
       params.push(filter.status);
     }
+    if (filter.sessionId) {
+      clauses.push('session_id = ?');
+      params.push(String(filter.sessionId));
+    }
     if (filter.parentRunId !== undefined) {
       if (filter.parentRunId === null) clauses.push('parent_run_id IS NULL');
       else {
@@ -719,6 +723,22 @@ export class RunStore {
       if (TERMINAL_TOOL_PHASES.has(existing.phase)) return existing;
       this.db.prepare("UPDATE tool_executions SET phase = 'running' WHERE exec_key = ?").run(execKey);
       return this.getToolExecution(execKey);
+    });
+  }
+
+  resetToolExecutionForReplay(execKey, { allowWrite = false } = {}) {
+    return this.transaction(() => {
+      const existing = this.getToolExecution(execKey);
+      if (!existing) return { updated: false, reason: 'not_found', record: null };
+      if (existing.effect !== 'read' && allowWrite !== true) return { updated: false, reason: 'write_replay_not_authorized', record: existing };
+      if (!['intent', 'running'].includes(existing.phase)) return { updated: false, reason: 'terminal_outcome', record: existing };
+      this.db.prepare(`
+        UPDATE tool_executions SET phase = 'intent', ok = NULL, result_json = NULL, error_json = NULL,
+          actual_post_hash = NULL, finished_at = NULL, duration_ms = NULL WHERE exec_key = ?
+      `).run(execKey);
+      const event = this._insertEventNoTx(existing.runId, 'tool.replay_scheduled', { execKey, toolName: existing.toolName, effect: existing.effect });
+      this._mirrorJournal(existing.runId, { kind: 'event', ...event });
+      return { updated: true, record: this.getToolExecution(execKey) };
     });
   }
 

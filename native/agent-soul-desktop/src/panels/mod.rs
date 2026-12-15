@@ -52,6 +52,7 @@ use egui::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 /// Small editorial location mark used by the ECHO archive page under Tide R2.
 pub(super) fn render_tide_r2_page_marker(ui: &mut Ui, index: &str, section: &str) {
@@ -1584,7 +1585,8 @@ pub struct PanelsState {
 
     // 子页 2：3D 记忆星图画布 & 跨平台织网状态
     pub star_map: StarMapState,
-    pub graph_topology: Option<GraphTopologyResponse>,
+    pub graph_topology: Option<Arc<GraphTopologyResponse>>,
+    pub graph_topology_fingerprint: u64,
     pub graph_topology_busy: bool,
     pub graph_topology_loaded: bool,
     pub graph_topology_error: Option<String>,
@@ -1841,6 +1843,7 @@ impl Default for PanelsState {
 
             star_map: StarMapState::default(),
             graph_topology: None,
+            graph_topology_fingerprint: 0,
             graph_topology_busy: false,
             graph_topology_loaded: false,
             graph_topology_error: None,
@@ -2079,7 +2082,9 @@ impl PanelsState {
                         } else {
                             self.graph_topology_error = None;
                         }
-                        self.graph_topology = Some(v.clone());
+                        self.graph_topology_fingerprint =
+                            crate::panels::echo_panel::topology_fingerprint(&v.nodes, &v.edges);
+                        self.graph_topology = Some(Arc::new(v.clone()));
                         None
                     }
                     Err(e) => {

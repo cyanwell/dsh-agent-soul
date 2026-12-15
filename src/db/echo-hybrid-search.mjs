@@ -12,6 +12,7 @@ import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
 import { extractTemporalQuerySpec, computeBitemporalBoost, computeBitemporalConflictProvenance } from './echo-temporal.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
+import { buildNormalizedLaplacianCSR, coherentInterferenceRerank } from './echo-math-kernel.mjs';
 import {
   signedEdgeRerank,
   buildExactSupersedeEdges,
@@ -3531,6 +3532,179 @@ function applyRerankScores(candidates, { scores, meta }, penalty) {
   return [...ranked, ...candidates.slice(meta.topN)];
 }
 
+function mathKernelNodeId(candidate, index) {
+  return String(candidate._mathKernelNodeId ?? candidate.key ?? candidate.ptr ?? `cand-${index}`);
+}
+
+function applyCoherentInterferenceRerank(candidates, edges, options) {
+  const enabled = options.enableMathKernelRerank !== false;
+  const requestedTopN = Number(options.mathKernelTopN);
+  const configuredTopN = Number.isSafeInteger(requestedTopN) && requestedTopN > 0
+    ? Math.min(48, requestedTopN)
+    : 2;
+  const candidateCount = Math.min(configuredTopN, candidates.length);
+  const summary = {
+    enabled,
+    applied: false,
+    status: enabled ? 'skipped' : 'disabled',
+    orderingMode: options.mathKernelRankAll === true
+      ? 'full_shortlist'
+      : (options.mathKernelTieBreak === true ? 'stable_score_ties' : 'diagnostics_only'),
+    candidateCount,
+    topN: candidateCount,
+    order: null,
+    samples: null,
+    edgeCount: 0,
+    constructiveGainTotal: 0,
+    destructivePenaltyTotal: 0,
+    elapsedMs: 0,
+  };
+  if (!enabled || candidateCount < 2) {
+    return { candidates, summary };
+  }
+  if (edges.length === 0) {
+    summary.status = 'no_coherent_edges';
+    return { candidates, summary };
+  }
+
+  const startedAt = process.hrtime.bigint();
+  try {
+    const shortlist = candidates.slice(0, candidateCount);
+    const nodeById = new Map();
+    const nodeIds = shortlist.map((candidate, index) => {
+      const id = mathKernelNodeId(candidate, index);
+      nodeById.set(id, index);
+      return id;
+    });
+    const graphEdges = [];
+    for (const edge of edges) {
+      const from = nodeById.get(String(edge.fromId));
+      const to = nodeById.get(String(edge.toId));
+      const weight = Number(edge.weight);
+      if (from === undefined || to === undefined || from === to || !Number.isFinite(weight) || weight === 0) continue;
+      graphEdges.push({ u: from, v: to, weight });
+    }
+    if (graphEdges.length === 0) {
+      summary.status = 'no_coherent_edges';
+      summary.elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+      return { candidates, summary };
+    }
+    const graph = buildNormalizedLaplacianCSR(shortlist.length, graphEdges);
+    const kernelCandidates = shortlist.map((candidate, index) => {
+      const rankScore = Number(candidate.rankScore ?? candidate.signedScore ?? candidate.score ?? candidate.evidenceScore ?? 0);
+      if (!Number.isFinite(rankScore)) throw new RangeError('candidate rank score must be finite');
+      const temporalConflict = Number(candidate.temporalConflictDelta);
+      const verifiedConflict = Boolean(candidate.superseded)
+        || (Number.isFinite(candidate.signedDelta) && candidate.signedDelta < 0)
+        || (Number.isFinite(temporalConflict) && temporalConflict < 0);
+      return {
+        id: nodeIds[index],
+        node: index,
+        score: rankScore,
+        rankScore,
+        superseded: Boolean(candidate.superseded),
+        stale: Boolean(candidate.superseded),
+        verifiedConflict,
+      };
+    });
+    const requestedT = Number(options.mathKernelT);
+    const requestedOrder = Number(options.mathKernelOrder);
+    const kernelOrder = Number.isSafeInteger(requestedOrder) && requestedOrder >= 0
+      ? Math.min(12, requestedOrder)
+      : 1;
+    const defaultSamples = kernelOrder + 1;
+    const requestedSamples = Number(options.mathKernelSamples);
+    const requestedConstructiveWeight = Number(options.mathKernelConstructiveWeight);
+    const requestedDestructiveWeight = Number(options.mathKernelDestructiveWeight);
+    const reranked = coherentInterferenceRerank(kernelCandidates, graph, {
+      t: Number.isFinite(requestedT) && requestedT >= 0 ? Math.min(2, requestedT) : 0.35,
+      order: kernelOrder,
+      samples: Number.isSafeInteger(requestedSamples) && requestedSamples >= kernelOrder + 1
+        ? Math.min(128, requestedSamples)
+        : defaultSamples,
+      signedEdges: graph.hasSignedEdges,
+      constructiveWeight: Number.isFinite(requestedConstructiveWeight) && requestedConstructiveWeight >= 0
+        ? requestedConstructiveWeight
+        : 0.05,
+      destructiveWeight: Number.isFinite(requestedDestructiveWeight) && requestedDestructiveWeight >= 0
+        ? requestedDestructiveWeight
+        : 0.05,
+    });
+    const byOriginalIndex = new Map(reranked.map((item) => [item.originalIndex, item]));
+    const partitions = [
+      shortlist.map((candidate, index) => ({ candidate, index })).filter(({ candidate }) => !candidate.superseded).map(({ index }) => index),
+      shortlist.map((candidate, index) => ({ candidate, index })).filter(({ candidate }) => candidate.superseded).map(({ index }) => index),
+    ];
+    const order = [];
+    for (const partition of partitions) {
+      if (options.mathKernelRankAll === true) {
+        partition.sort((left, right) => {
+          const scoreDiff = byOriginalIndex.get(right).score - byOriginalIndex.get(left).score;
+          return scoreDiff || left - right;
+        });
+        order.push(...partition);
+        continue;
+      }
+      if (options.mathKernelTieBreak !== true) {
+        order.push(...partition);
+        continue;
+      }
+      for (let cursor = 0; cursor < partition.length;) {
+        const firstIndex = partition[cursor];
+        const firstScore = kernelCandidates[firstIndex].rankScore;
+        let end = cursor + 1;
+        while (end < partition.length && kernelCandidates[partition[end]].rankScore === firstScore) end += 1;
+        const tied = partition.slice(cursor, end);
+        tied.sort((left, right) => {
+          const scoreDiff = byOriginalIndex.get(right).score - byOriginalIndex.get(left).score;
+          return scoreDiff || left - right;
+        });
+        order.push(...tied);
+        cursor = end;
+      }
+    }
+
+    const orderedHead = order.map((originalIndex, outputIndex) => {
+      const item = byOriginalIndex.get(originalIndex);
+      const base = shortlist[originalIndex];
+      const baseRankScore = Number(kernelCandidates[originalIndex].rankScore);
+      const provenance = {
+        applied: true,
+        algorithm: 'chebyshev_coherent_interference',
+        shortlistRank: originalIndex + 1,
+        rerankedRank: outputIndex + 1,
+        inputRankScore: baseRankScore,
+        suggestedRankScore: item.score,
+        constructiveGain: item.constructiveGain,
+        destructivePenalty: item.destructivePenalty,
+        interferenceDelta: item.interferenceDelta,
+        coherentScore: item.coherentScore,
+        incoherentScore: item.incoherentScore,
+      };
+      summary.constructiveGainTotal += item.constructiveGain;
+      summary.destructivePenaltyTotal += item.destructivePenalty;
+      return { ...base, mathKernelProvenance: provenance };
+    });
+    summary.applied = true;
+    summary.status = 'applied';
+    summary.order = kernelOrder;
+    summary.samples = Number.isSafeInteger(requestedSamples) && requestedSamples >= kernelOrder + 1
+      ? Math.min(128, requestedSamples)
+      : defaultSamples;
+    summary.edgeCount = graphEdges.length;
+    summary.elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+    return {
+      candidates: [...orderedHead, ...candidates.slice(shortlist.length)],
+      summary,
+    };
+  } catch (error) {
+    summary.status = 'degraded';
+    summary.errorCode = String(error?.code || error?.name || 'MATH_KERNEL_ERROR').slice(0, 64);
+    summary.elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+    return { candidates, summary };
+  }
+}
+
 /**
  * ECHO P0 混合记忆检索主入口。
  *
@@ -4063,6 +4237,7 @@ async function searchHybridOnConnection(db, q, options) {
     skippedAmbiguousCrossSource: 0,
     elapsedMs: 0,
   };
+  let mathKernelEdges = [];
   if (enableSignedRerank && rankedCandidates.length > 1) {
     const topN = Math.min(48, rankedCandidates.length);
     const head = rankedCandidates.slice(0, topN);
@@ -4169,6 +4344,11 @@ async function searchHybridOnConnection(db, q, options) {
         if (pe && pe.polarity === 1) signedEdges.push(pe);
       }
     }
+    mathKernelEdges = signedEdges.map((edge) => ({
+      fromId: rerankInputs[edge.fromIdx]?.id,
+      toId: rerankInputs[edge.toIdx]?.id,
+      weight: Number(edge.weight) * (edge.polarity === -1 ? -1 : 1),
+    }));
 
     if (signedEdges.length > 0) {
       const srRes = signedEdgeRerank(rerankInputs, signedEdges, opts.signedRerankOpts || {});
@@ -4193,6 +4373,7 @@ async function searchHybridOnConnection(db, q, options) {
           const nextRankScore = srItem.rankScore;
           return {
             ...orig,
+            _mathKernelNodeId: String(rerankInputs[srItem.originalIdx]?.id ?? `cand-${srItem.originalIdx}`),
             evidenceScore: orig.evidenceScore ?? orig.score,
             rankScore: nextRankScore,
             signedScore: nextRankScore,
@@ -4221,6 +4402,9 @@ async function searchHybridOnConnection(db, q, options) {
     }
   }
 
+  const mathKernelOut = applyCoherentInterferenceRerank(rankedCandidates, mathKernelEdges, opts);
+  rankedCandidates = mathKernelOut.candidates;
+
   const cleanResultItem = (item) => ({
     key: item.key,
     kind: item.kind,
@@ -4248,6 +4432,7 @@ async function searchHybridOnConnection(db, q, options) {
     ...(Number.isFinite(item.temporalConflictDelta) ? { temporalConflictDelta: item.temporalConflictDelta } : {}),
     signedDelta: Number.isFinite(item.signedDelta) ? item.signedDelta : null,
     crag: item.crag || null,
+    ...(item.mathKernelProvenance ? { mathKernelProvenance: item.mathKernelProvenance } : {}),
     ...(item.evidenceScore !== undefined ? { evidenceScore: item.evidenceScore } : {}),
     ...(item.signedScore !== undefined ? { signedScore: item.signedScore, signedDelta: item.signedDelta } : {}),
     ...(item.signedRank !== undefined ? { signedRank: item.signedRank } : {}),
@@ -4313,6 +4498,7 @@ async function searchHybridOnConnection(db, q, options) {
     l0BoostApplied: rankedCandidates.some(c => c.l0Boost > 0),
     reranker: rerankOut.meta,
     signedRerank: signedRerankSummary,
+    mathKernelProvenance: mathKernelOut.summary,
     crag,
     verdict: crag.verdict,
     confidence: crag.confidence,

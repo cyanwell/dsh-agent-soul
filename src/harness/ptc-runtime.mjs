@@ -15,9 +15,11 @@
  */
 
 import { Worker } from 'node:worker_threads';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as nodeModule from 'node:module';
+import { computeChildExecKey, computeArgsHash } from './tool-executor.mjs';
 import { classifyMcpCall, readonlyEnabled } from '../security/write-manifest.mjs';
 import { classifyInput, redactBody } from '../organs/guard.mjs';
 import {
@@ -41,6 +43,28 @@ export const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
 export const DEFAULT_MAX_CHECKPOINTS = 32;
 export const DEFAULT_MAX_CHECKPOINT_BYTES = 8 * 1024;
 const ELU_POLL_MS = 25;
+
+export function createPtcResumeReceipt({ ok, children = [], pending = [], nextOrdinal = 1 } = {}) {
+  const completedChildren = children.filter((child) => child.ok === true).map((child) => ({
+    execKey: String(child.execKey || ''), toolName: String(child.toolName || ''),
+    ...(child.outputRef ? { outputRef: String(child.outputRef) } : {}),
+  }));
+  const pendingByOrdinal = new Map();
+  for (const child of [...children.filter((item) => item.ok !== true), ...pending]) {
+    const ordinal = Math.max(1, Number(child.ordinal) || 1);
+    pendingByOrdinal.set(ordinal, {
+      ordinal, toolName: String(child.toolName || ''), argsHash: String(child.argsHash || ''),
+    });
+  }
+  const pendingChildren = [...pendingByOrdinal.values()].sort((a, b) => a.ordinal - b.ordinal);
+  return Object.freeze({
+    ok: ok === true,
+    completedChildren: Object.freeze(completedChildren),
+    pendingChildren: Object.freeze(pendingChildren),
+    ...(ok === true ? {} : { resumeFromOrdinal: pendingChildren[0]?.ordinal || Math.max(1, Number(nextOrdinal) || completedChildren.length + 1) }),
+    fallback: ok === true ? 'none' : 'single_step',
+  });
+}
 
 export const PTC_HARD_DENY_TOOLS = Object.freeze(new Set([
   'soul_ptc_exec',
@@ -321,6 +345,9 @@ export async function runPtcScript({
 } = {}) {
   const startedAt = Date.now();
   const rawCode = String(code == null ? '' : code);
+  const stablePtcKey = crypto.createHash('sha256')
+    .update([ctx.runId || '', ctx.sessionId || '', ctx.turnId || '', ctx.stepId || ctx.step || '', rawCode].join('\0'), 'utf8')
+    .digest('hex');
   if (!rawCode.trim()) {
     return {
       ok: false,
@@ -331,6 +358,7 @@ export async function runPtcScript({
       logs: [],
       stats: { toolCalls: 0, elapsedMs: 0, computeMs: 0, truncated: false, savedTokensEstimate: 0 },
       _ptcChildren: [],
+      ptcResumeReceipt: createPtcResumeReceipt({ ok: false }),
     };
   }
   if (!activeTools || typeof activeTools.execute !== 'function') {
@@ -343,6 +371,7 @@ export async function runPtcScript({
       logs: [],
       stats: { toolCalls: 0, elapsedMs: 0, computeMs: 0, truncated: false, savedTokensEstimate: 0 },
       _ptcChildren: [],
+      ptcResumeReceipt: createPtcResumeReceipt({ ok: false }),
     };
   }
 
@@ -374,6 +403,7 @@ export async function runPtcScript({
       logs: [],
       stats: { toolCalls: 0, elapsedMs: 0, computeMs: 0, truncated: false, savedTokensEstimate: 0 },
       _ptcChildren: [],
+      ptcResumeReceipt: createPtcResumeReceipt({ ok: false }),
     };
   }
 
@@ -390,6 +420,7 @@ export async function runPtcScript({
       logs: [],
       stats: { toolCalls: 0, elapsedMs: Date.now() - startedAt, computeMs: 0, truncated: false, savedTokensEstimate: 0 },
       _ptcChildren: [],
+      ptcResumeReceipt: createPtcResumeReceipt({ ok: false }),
     };
   }
 
@@ -404,6 +435,7 @@ export async function runPtcScript({
   let lastComputeMs = 0;
   const hostCheckpoints = [];
   const ptcChildren = [];
+  const pendingChildCalls = new Map();
 
   // Concurrency semaphore + write serialization chain
   let inFlight = 0;
@@ -456,6 +488,12 @@ export async function runPtcScript({
       let safeCheckpoints = redactPtcValue(Array.isArray(checkpoints) && checkpoints.length ? checkpoints : hostCheckpoints);
       let safeLogs = redactPtcValue(Array.isArray(logs) ? logs : []);
       let safeError = error ? redactPtcText(typeof error === 'string' ? error : (error.message || JSON.stringify(error))) : null;
+      const ptcResumeReceipt = createPtcResumeReceipt({
+        ok,
+        children: ptcChildren,
+        pending: [...pendingChildCalls.values()],
+        nextOrdinal: (pendingChildCalls.size ? Math.min(...[...pendingChildCalls.values()].map((item) => item.ordinal)) : ptcChildren.length + 1),
+      });
 
       // 接入 VCTX 语料或开启 corpusStrictOutput 时，全通道（result / checkpoints / logs / error）统一叠加 VCTX 脱敏守卫（P0-4）
       if (strictRedaction) {
@@ -505,6 +543,7 @@ export async function runPtcScript({
               savedTokensEstimate: 0,
             },
             _ptcChildren: ptcChildren,
+            ptcResumeReceipt,
           });
           return;
         }
@@ -531,6 +570,7 @@ export async function runPtcScript({
               savedTokensEstimate: Math.max(0, Math.round((totalRawSubBytes - tiered.bytes) / 3.5)),
             },
             _ptcChildren: ptcChildren,
+            ptcResumeReceipt,
           });
           return;
         }
@@ -550,6 +590,7 @@ export async function runPtcScript({
             savedTokensEstimate: Math.max(0, Math.round((totalRawSubBytes - tiered.bytes) / 3.5)),
           },
           _ptcChildren: ptcChildren,
+          ptcResumeReceipt,
         });
         return;
       }
@@ -582,6 +623,7 @@ export async function runPtcScript({
           savedTokensEstimate,
         },
         _ptcChildren: ptcChildren,
+        ptcResumeReceipt,
       });
     };
 
@@ -710,6 +752,8 @@ export async function runPtcScript({
 
         // Circuit Breaker #3: maxToolCalls
         if (toolCallsCount >= effMaxToolCalls) {
+          const ordinal = toolCallsCount + 1;
+          pendingChildCalls.set(callId, { ordinal, toolName, argsHash: computeArgsHash(toolArgs) });
           postToolResult({
             type: 'tool_result',
             id: callId,
@@ -725,6 +769,9 @@ export async function runPtcScript({
           return;
         }
         toolCallsCount += 1;
+        const ordinal = toolCallsCount;
+        const childExecKey = computeChildExecKey(stablePtcKey, ordinal);
+        const argsHash = computeArgsHash(toolArgs);
 
         // Hard-deny list check (no recursion / no interactive ask)
         if (!toolName || PTC_HARD_DENY_TOOLS.has(toolName)) {
@@ -765,6 +812,8 @@ export async function runPtcScript({
           return;
         }
 
+        pendingChildCalls.set(callId, { ordinal, toolName, argsHash });
+
         // Execute through activeTools.execute() so ToolRegistry.guards, coder-tools path sandbox,
         // Preset toolPolicy, readonly, and AbortSignal are 100% inherited with zero bypass!
         const dispatchExec = async () => {
@@ -779,6 +828,11 @@ export async function runPtcScript({
                 turnId: ctx.turnId || null,
                 signal: effSignal || undefined,
                 fromPtc: true,
+                callId: `ptc-${ordinal}`,
+                execKey: childExecKey,
+                parentExecKey: ctx.execKey || undefined,
+                step: ctx.step,
+                stepId: ctx.stepId || `${ctx.turnId || 'turn'}:ptc-${ordinal}`,
               };
               return await activeTools.execute(toolName, toolArgs, inheritedCtx);
             };
@@ -793,13 +847,19 @@ export async function runPtcScript({
 
             ptcChildren.push({
               callId: `ptc_${callId}`,
+              execKey: childExecKey,
+              ordinal,
+              argsHash,
               toolName,
               ok: Boolean(execRes && execRes.ok),
+              phase: String(execRes?.phase || (execRes?.ok ? 'completed' : 'failed')),
+              outputRef: execRes?.outputRef || execRes?.contentHash || undefined,
               durationMs,
               args: redactPtcValue(toolArgs),
               errorHead: execRes && !execRes.ok ? redactPtcText(execRes.reason || execRes.error || '') : '',
               rawOutput: redactPtcText(rawText.slice(0, 8192)),
             });
+            pendingChildCalls.delete(callId);
 
             if (!execRes || !execRes.ok) {
               const denied = Boolean(execRes && execRes.denied);

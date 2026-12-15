@@ -67,10 +67,10 @@ export class WindowsUIAProvider {
   #heldUnicode = new Set();
   #actionTail = Promise.resolve();
 
-  constructor({ platform = process.platform, executable = 'powershell.exe', timeoutMs = 20_000, spawnImpl = nodeSpawn, invokeImpl, scriptPath = DEFAULT_SCRIPT_PATH } = {}) {
+  constructor({ platform = process.platform, executable = 'powershell.exe', timeoutMs = 45_000, spawnImpl = nodeSpawn, invokeImpl, scriptPath = DEFAULT_SCRIPT_PATH } = {}) {
     this.#platform = platform;
     this.#executable = executable;
-    this.#timeoutMs = Math.max(1000, Number(timeoutMs) || 20_000);
+    this.#timeoutMs = Math.max(1000, Number(timeoutMs) || 45_000);
     this.#scriptPath = scriptPath;
     this.#spawn = spawnImpl;
     this.#invokeImpl = invokeImpl;

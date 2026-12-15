@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { makePtr } from './ptr.mjs';
 import { injectedSqlWhere } from './echo-windows.mjs';
-import { loadWordMatrix, expectedVectorCount, invalidateVectorCache, assertFreshRows, strictMode, readEchoAuthority } from './echo-vector-cache.mjs';
+import { loadWordMatrix, expectedVectorCount, invalidateVectorCache, assertFreshRows, strictMode, readEchoAuthority, createEchoVectorTopK } from './echo-vector-cache.mjs';
 import {
   resolveVectorsDbForMetaDb,
   openVectorsStore,
@@ -568,7 +568,8 @@ function searchEchoSourceVectorsInMeta(db, queryVector, o, storeLabel = 'meta.sq
   for(let i=0;i<dim;i+=1){ const x=q.readFloatLE(i*4); qv[i]=x; qn+=x*x; }
   const qnorm=Math.sqrt(qn)||1;
 
-  const scored=[];
+  const compareScored=(a,b)=>b.score-a.score||a.echoSourceId.localeCompare(b.echoSourceId)||a.ptr.localeCompare(b.ptr);
+  const topK=createEchoVectorTopK(limit,compareScored);
   for(const source of selectedSources){
     const m=loadWordMatrix(db,source.echo_source_id,o.modelKey);
     const {n,flat,norms,ptrs,wordOrd:wordOrdArr}=m;
@@ -577,11 +578,10 @@ function searchEchoSourceVectorsInMeta(db, queryVector, o, storeLabel = 'meta.sq
       let dot=0;
       for(let i=0;i<dim;i+=1) dot+=qv[i]*flat[off+i];
       const vnorm=norms[k];
-      scored.push({echoSourceId:source.echo_source_id,ptr:ptrs[k],score:vnorm===0?0:dot/(qnorm*vnorm),wordOrd:wordOrdArr[k]});
+      topK.push({echoSourceId:source.echo_source_id,ptr:ptrs[k],score:vnorm===0?0:dot/(qnorm*vnorm),wordOrd:wordOrdArr[k]});
     }
   }
-  scored.sort((a,b)=>b.score-a.score||a.echoSourceId.localeCompare(b.echoSourceId)||a.ptr.localeCompare(b.ptr));
-  const top=scored.slice(0,limit);
+  const top=topK.toArray();
   // ★ 交付前校验「入选这几条」的词条没变（实测 0.62ms）。见 assertFreshRows 的注释。
   if(!strictMode()) {
     const bySource=new Map();

@@ -7,11 +7,14 @@
 use crate::panels::EchoSubTab;
 use crate::theme::{active_palette, palette, ThemeId};
 use crate::ui_kit::bold_text;
+use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout,
     Margin, Modifiers, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions,
     Ui,
 };
+use serde_json::Value;
+use std::sync::Arc;
 
 const BG: Color32 = Color32::from_rgb(0xEC, 0xF1, 0xF3);
 const PAPER: Color32 = Color32::from_rgb(0xF5, 0xFA, 0xF6);
@@ -59,6 +62,52 @@ pub struct CoreStatus {
     pub color: Color32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiPresetLayout {
+    pub home_arc: bool,
+    pub floating_top_bar: bool,
+    pub sidebar_style: String,
+    pub welcome_layout: String,
+}
+
+impl Default for UiPresetLayout {
+    fn default() -> Self {
+        Self {
+            home_arc: true,
+            floating_top_bar: true,
+            sidebar_style: "coastal".to_string(),
+            welcome_layout: "arc".to_string(),
+        }
+    }
+}
+
+impl UiPresetLayout {
+    pub fn from_value(value: &Value) -> Self {
+        let object = value.as_object();
+        let read_bool = |key: &str, fallback: bool| {
+            object.and_then(|map| map.get(key)).and_then(Value::as_bool).unwrap_or(fallback)
+        };
+        let sidebar_style = object
+            .and_then(|map| map.get("sidebarStyle"))
+            .and_then(Value::as_str)
+            .filter(|style| matches!(*style, "coastal" | "classic" | "island"))
+            .unwrap_or("coastal")
+            .to_string();
+        let welcome_layout = object
+            .and_then(|map| map.get("welcomeLayout"))
+            .and_then(Value::as_str)
+            .filter(|layout| matches!(*layout, "classic" | "arc" | "island"))
+            .unwrap_or("arc")
+            .to_string();
+        Self {
+            home_arc: read_bool("homeArc", true),
+            floating_top_bar: read_bool("floatingTopBar", true),
+            sidebar_style,
+            welcome_layout,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct TideR2Assets {
     hero_standard: Option<TextureHandle>,
@@ -69,6 +118,7 @@ pub struct TideR2Assets {
     entrance_atlas: Option<TextureHandle>,
     profile_near: Option<TextureHandle>,
     preview: Option<TextureHandle>,
+    arc_mesh_scratch: Arc<Mesh>,
 }
 
 impl TideR2Assets {
@@ -217,6 +267,7 @@ impl TideR2Assets {
 pub struct TideR2State {
     pub view: TideR2View,
     pub assets: TideR2Assets,
+    pub wave_mesh_scratch: Arc<Mesh>,
     pub selected_route: usize,
     pub selected_profile: usize,
 }
@@ -280,6 +331,7 @@ pub fn render_arc_home(
     assets: &mut TideR2Assets,
     theme: ThemeId,
     backdrop: Option<(TextureId, [usize; 2])>,
+    layout: &UiPresetLayout,
     core: &CoreStatus,
     selected_route: &mut usize,
     use_hq_art: bool,
@@ -448,31 +500,50 @@ pub fn render_arc_home(
 
     // Sweeping lower-right editorial arc matching original Tide R2 (07 SYSTEM top-right -> 02 STAGE bottom-center),
     // keeping the central subject/portrait completely unobstructed across all 12 themes.
+    let (home_center_x, home_center_y) = match layout.welcome_layout.as_str() {
+        "island" => (0.36, 0.32),
+        "classic" => (0.41, 0.30),
+        _ => (0.44, 0.24),
+    };
     let arc_center = pos2(
-        rect.left() + rect.width() * 0.44,
-        rect.top() + rect.height() * 0.24,
+        rect.left() + rect.width() * home_center_x,
+        rect.top() + rect.height() * home_center_y,
     );
     let rx = (rect.width() * 0.485).max(320.0);
     let ry = (rect.height() * 0.635).max(260.0);
     let arc_start_deg = 78.0_f32;
     let arc_end_deg = -14.0_f32;
-    let arc_points: Vec<_> = (0..=64)
-        .map(|step| {
-            let t = step as f32 / 64.0;
-            let angle = (arc_start_deg + (arc_end_deg - arc_start_deg) * t).to_radians();
-            pos2(
-                arc_center.x + rx * angle.cos(),
-                arc_center.y + ry * angle.sin(),
-            )
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        arc_points,
-        Stroke::new(
-            1.4_f32,
-            palette::with_alpha(accent, if tp.is_light { 190 } else { 220 }),
-        ),
-    ));
+    let arc_tint = palette::with_alpha(accent, if tp.is_light { 190 } else { 220 });
+    let arc_clear = Color32::from_rgba_unmultiplied(arc_tint.r(), arc_tint.g(), arc_tint.b(), 0);
+    let arc_mesh = Arc::make_mut(&mut assets.arc_mesh_scratch);
+    arc_mesh.vertices.clear();
+    arc_mesh.indices.clear();
+    arc_mesh.texture_id = TextureId::default();
+    arc_mesh.vertices.reserve(64 * 8);
+    arc_mesh.indices.reserve(64 * 18);
+    let point_at = |step: usize| {
+        let t = step as f32 / 64.0;
+        let angle = (arc_start_deg + (arc_end_deg - arc_start_deg) * t).to_radians();
+        pos2(
+            arc_center.x + rx * angle.cos(),
+            arc_center.y + ry * angle.sin(),
+        )
+    };
+    let mut previous_arc_point = point_at(0);
+    for step in 1..=64 {
+        let point = point_at(step);
+        append_soft_line_segment_mesh(
+            arc_mesh,
+            previous_arc_point,
+            point,
+            arc_tint,
+            arc_clear,
+            0.7,
+            0.24,
+        );
+        previous_arc_point = point;
+    }
+    painter.add(egui::Shape::mesh(Arc::clone(&assets.arc_mesh_scratch)));
 
     let mut clicked = None;
     let chat_rect = Rect::from_min_size(
@@ -529,10 +600,19 @@ pub fn render_arc_home(
     let node_angles_deg: [f32; 6] = [73.0, 56.0, 39.0, 21.5, 4.0, -11.0];
     for (index, (name, label)) in ARC_NODES.iter().enumerate() {
         let angle = node_angles_deg[index].to_radians();
-        let center = pos2(
-            arc_center.x + rx * angle.cos(),
-            arc_center.y + ry * angle.sin(),
-        );
+        let center = if layout.home_arc {
+            pos2(
+                arc_center.x + rx * angle.cos(),
+                arc_center.y + ry * angle.sin(),
+            )
+        } else {
+            let col = index % 2;
+            let row = index / 2;
+            pos2(
+                rect.left() + rect.width() * (0.58 + col as f32 * 0.19),
+                rect.top() + rect.height() * (0.36 + row as f32 * 0.18),
+            )
+        };
         let radius = if *selected_route == index + 1 {
             38.0
         } else {
@@ -675,6 +755,44 @@ pub enum ArcChromeAction {
     OpenCommandPalette,
 }
 
+#[cfg(test)]
+mod click_rect_test_support {
+    use egui::{Rect, Response};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static CLICK_RECTS: RefCell<HashMap<String, (Rect, bool, bool, bool)>> = RefCell::new(HashMap::new());
+    }
+
+    pub fn record(key: impl Into<String>, response: &Response) {
+        CLICK_RECTS.with(|rects| {
+            rects.borrow_mut().insert(
+                key.into(),
+                (
+                    response.rect,
+                    response.hovered(),
+                    response.is_pointer_button_down_on(),
+                    response.clicked(),
+                ),
+            );
+        });
+    }
+
+    pub fn get(key: &str) -> Option<Rect> {
+        CLICK_RECTS.with(|rects| rects.borrow().get(key).map(|entry| entry.0))
+    }
+
+    pub fn state(key: &str) -> Option<(bool, bool, bool)> {
+        CLICK_RECTS.with(|rects| {
+            rects
+                .borrow()
+                .get(key)
+                .map(|entry| (entry.1, entry.2, entry.3))
+        })
+    }
+}
+
 /// Minimal floating navigation shared by Tide Arc workspace pages.
 pub fn render_arc_workspace_chrome(
     ctx: &egui::Context,
@@ -682,13 +800,14 @@ pub fn render_arc_workspace_chrome(
     active_page: usize,
     core: &CoreStatus,
     show_session_history: bool,
+    layout: &UiPresetLayout,
 ) -> Option<ArcChromeAction> {
     let tp = active_palette();
     let mut action = None;
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new("tide_arc_workspace_topbar"))
         .order(egui::Order::Foreground)
-        .fixed_pos(pos2(12.0, 8.0))
+        .fixed_pos(pos2(12.0, if layout.floating_top_bar { 8.0 } else { 0.0 }))
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(palette::with_alpha(
@@ -701,39 +820,70 @@ pub fn render_arc_workspace_chrome(
                 .show(ui, |ui| {
                     ui.set_min_width((screen.width() - 40.0).max(500.0));
                     ui.horizontal(|ui| {
-                        if ui.button("‹ 首页").clicked() {
+                        let home_response = ui.button("‹ 首页");
+                        #[cfg(test)]
+                        click_rect_test_support::record("home", &home_response);
+                        if home_response.clicked() {
                             action = Some(ArcChromeAction::Home);
                         }
                         let active_name = page_names.get(active_page).copied().unwrap_or("工作区");
-                        ui.menu_button(format!("{active_name}  ▼"), |ui| {
+                        let page_menu = ui.menu_button(format!("{active_name}  ▼"), |ui| {
                             for (index, name) in page_names.iter().enumerate() {
-                                if ui.selectable_label(index == active_page, *name).clicked() {
+                                let response = ui.selectable_label(index == active_page, *name);
+                                #[cfg(test)]
+                                click_rect_test_support::record(format!("page_{index}"), &response);
+                                if response.clicked() {
                                     action = Some(ArcChromeAction::SelectTab(index));
                                     ui.close_menu();
                                 }
                             }
                         });
+                        #[cfg(test)]
+                        click_rect_test_support::record("page_menu", &page_menu.response);
+                        #[cfg(not(test))]
+                        let _ = page_menu;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.menu_button("更多", |ui| {
-                                if ui.button("切回经典工作台壳").clicked() {
+                            let more_menu = ui.menu_button("更多", |ui| {
+                                let response = ui.button("切回经典工作台壳");
+                                #[cfg(test)]
+                                click_rect_test_support::record("set_classic", &response);
+                                if response.clicked() {
                                     action = Some(ArcChromeAction::SetClassic);
                                     ui.close_menu();
                                 }
-                                if ui.button("切回原界面").clicked() {
+                                let response = ui.button("切回原界面");
+                                #[cfg(test)]
+                                click_rect_test_support::record("restore_original", &response);
+                                if response.clicked() {
                                     action = Some(ArcChromeAction::RestoreOriginal);
                                     ui.close_menu();
                                 }
-                                if ui.button("主题中心").clicked() {
+                                let response = ui.button("主题中心");
+                                #[cfg(test)]
+                                click_rect_test_support::record("theme_center", &response);
+                                if response.clicked() {
                                     action = Some(ArcChromeAction::OpenThemeCenter);
                                     ui.close_menu();
                                 }
-                                if ui.button("指令板  Ctrl+K").clicked() {
+                                let response = ui.button("指令板  Ctrl+K");
+                                #[cfg(test)]
+                                click_rect_test_support::record("command_palette", &response);
+                                if response.clicked() {
                                     action = Some(ArcChromeAction::OpenCommandPalette);
                                     ui.close_menu();
                                 }
                             });
-                            if show_session_history && ui.button("会话记录").clicked() {
-                                action = Some(ArcChromeAction::ToggleSessionHistory);
+                            #[cfg(test)]
+                            click_rect_test_support::record("more_menu", &more_menu.response);
+                            #[cfg(not(test))]
+                            let _ = more_menu;
+                            if show_session_history {
+                                let response = ui.button("会话记录");
+                                #[cfg(test)]
+                                click_rect_test_support::record("session_history", &response);
+                                if response.clicked() {
+                                    action = Some(ArcChromeAction::ToggleSessionHistory);
+                                }
                             }
                             ui.label(
                                 egui::RichText::new(&core.label)
@@ -754,17 +904,19 @@ pub fn render_arc_sidebar(
     title: &str,
     items: &[&str],
     selected: usize,
+    layout: &UiPresetLayout,
 ) -> Option<usize> {
     let tp = active_palette();
     let mut chosen = None;
     ui.add_space(56.0);
     Frame::NONE
-        .fill(palette::with_alpha(
-            tp.surface_1,
-            if tp.is_light { 244 } else { 224 },
-        ))
+        .fill(match layout.sidebar_style.as_str() {
+            "classic" => palette::with_alpha(tp.surface_0, 246),
+            "island" => palette::mix_color(tp.surface_1, tp.accent_primary, 0.08, 236),
+            _ => palette::with_alpha(tp.surface_1, if tp.is_light { 244 } else { 224 }),
+        })
         .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
-        .corner_radius(CornerRadius::same(3))
+        .corner_radius(CornerRadius::same(if layout.sidebar_style == "island" { 10 } else if layout.sidebar_style == "classic" { 0 } else { 3 }))
         .inner_margin(Margin::symmetric(14, 14))
         .show(ui, |ui| {
             ui.set_min_width(216.0);
@@ -804,7 +956,54 @@ pub fn render_arc_sidebar(
     chosen
 }
 
-pub fn render_arc_echo_topology(ui: &mut Ui, selected: EchoSubTab) -> Option<EchoSubTab> {
+fn append_soft_line_segment_mesh(
+    mesh: &mut Mesh,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    tint: Color32,
+    transparent: Color32,
+    outer_half_width: f32,
+    inner_half_width: f32,
+) {
+    let delta = end - start;
+    let length = delta.length();
+    if length <= 1.0e-5 {
+        return;
+    }
+    let normal = vec2(-delta.y / length, delta.x / length);
+    let outer = normal * outer_half_width;
+    let inner = normal * inner_half_width;
+    let points = [
+        start + outer,
+        start + inner,
+        start - inner,
+        start - outer,
+        end + outer,
+        end + inner,
+        end - inner,
+        end - outer,
+    ];
+    let colors = [transparent, tint, tint, transparent, transparent, tint, tint, transparent];
+    let base = mesh.vertices.len() as u32;
+    for (pos, color) in points.into_iter().zip(colors) {
+        mesh.vertices.push(Vertex {
+            pos,
+            uv: WHITE_UV,
+            color,
+        });
+    }
+    for triangle in [
+        [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6],
+    ] {
+        mesh.add_triangle(base + triangle[0], base + triangle[1], base + triangle[2]);
+    }
+}
+
+pub fn render_arc_echo_topology(
+    ui: &mut Ui,
+    selected: EchoSubTab,
+    wave_mesh_scratch: &mut Arc<Mesh>,
+) -> Option<EchoSubTab> {
     let tp = active_palette();
     let width = ui.available_width().max(540.0);
     let height = (ui.available_height() * 0.72).clamp(440.0, 620.0);
@@ -862,9 +1061,21 @@ pub fn render_arc_echo_topology(ui: &mut Ui, selected: EchoSubTab) -> Option<Ech
         );
     }
 
+    let wave_mesh = Arc::make_mut(wave_mesh_scratch);
+    wave_mesh.vertices.clear();
+    wave_mesh.indices.clear();
+    wave_mesh.texture_id = TextureId::default();
+    wave_mesh.vertices.reserve(31 * 63 * 8);
+    wave_mesh.indices.reserve(31 * 63 * 18);
     for layer in 0..31 {
         let spread = 0.68 + layer as f32 * 0.018;
-        let mut points = Vec::with_capacity(64);
+        let tint = if layer < 17 {
+            palette::with_alpha(tp.accent_primary, 44 + layer as u8 * 3)
+        } else {
+            palette::with_alpha(tp.accent_secondary, 38 + (30 - layer) as u8 * 2)
+        };
+        let transparent = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 0);
+        let mut previous = None;
         for step in 0..64 {
             let t = step as f32 / 63.0;
             let dx = (t - 0.46) / 0.17;
@@ -872,18 +1083,17 @@ pub fn render_arc_echo_topology(ui: &mut Ui, selected: EchoSubTab) -> Option<Ech
             let side = ((t - 0.78) / 0.12).powi(2);
             let secondary = (-side * 0.7).exp() * 0.32;
             let wave = (t * 10.5 + layer as f32 * 0.12).sin() * (envelope + secondary);
-            points.push(pos2(
+            let point = pos2(
                 rect.left() + t * rect.width(),
                 axis_y + wave * rect.height() * 0.28 * spread,
-            ));
+            );
+            if let Some(start) = previous {
+                append_soft_line_segment_mesh(wave_mesh, start, point, tint, transparent, 0.45, 0.2);
+            }
+            previous = Some(point);
         }
-        let tint = if layer < 17 {
-            palette::with_alpha(tp.accent_primary, 44 + layer as u8 * 3)
-        } else {
-            palette::with_alpha(tp.accent_secondary, 38 + (30 - layer) as u8 * 2)
-        };
-        painter.add(egui::Shape::line(points, Stroke::new(0.9_f32, tint)));
     }
+    painter.add(egui::Shape::mesh(Arc::clone(wave_mesh_scratch)));
 
     painter.text(
         pos2(rect.left() + 38.0, rect.top() + 30.0),
@@ -1614,8 +1824,220 @@ pub fn fit_image_rect(bounds: Rect, image_size: [usize; 2]) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::{atlas_cell_uv, fit_image_rect, EntryDestination, TideR2State, TideR2View};
-    use egui::{pos2, Rect};
+    use super::{
+        atlas_cell_uv, fit_image_rect, render_arc_echo_topology, render_arc_home,
+        render_arc_sidebar, render_arc_workspace_chrome, render_character_archive,
+        take_return_classic, ArcChromeAction, click_rect_test_support,
+        CoreStatus, EntryDestination, TideR2Assets, TideR2State, TideR2View, UiPresetLayout,
+    };
+    use crate::panels::EchoSubTab;
+    use crate::theme::ThemeId;
+    use egui::{pos2, Color32, Context, Event, Frame, PointerButton, Pos2, RawInput, Rect, Shape};
+    use egui::epaint::Mesh;
+    use std::sync::Arc;
+
+    const SCREEN: [f32; 2] = [1280.0, 800.0];
+
+    fn raw_frame(events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(SCREEN[0], SCREEN[1]),
+            )),
+            max_texture_side: Some(4096),
+            events,
+            ..RawInput::default()
+        }
+    }
+
+    fn headless_context() -> Context {
+        let ctx = Context::default();
+        let _ = crate::theme::install_cjk_fonts(&ctx);
+        ctx
+    }
+
+    fn click<T>(ctx: &Context, pos: Pos2, render: impl FnMut(&Context) -> T) -> T {
+        click_trace(ctx, pos, render)
+            .pop()
+            .map(|result| result.0)
+            .expect("the headless egui frame must run")
+    }
+
+    fn click_trace<T>(
+        ctx: &Context,
+        pos: Pos2,
+        mut render: impl FnMut(&Context) -> T,
+    ) -> Vec<(T, bool, Option<egui::LayerId>)> {
+        let mut results = Vec::new();
+        for pressed in [true, false] {
+            let input = raw_frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let _ = ctx.run(input, |ctx| {
+                let output = render(ctx);
+                let pointer_down = ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
+                let hovered_layer = ctx.layer_id_at(pos);
+                results.push((output, pointer_down, hovered_layer));
+            });
+        }
+        results
+    }
+
+    fn label_center(output: &egui::FullOutput, fragment: &str) -> Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| label_center_in_shape(&clipped.shape, fragment))
+            .unwrap_or_else(|| panic!("rendered text was not found: {fragment}"))
+    }
+
+    fn label_center_in_shape(shape: &Shape, fragment: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(text) if text.galley.job.text.contains(fragment) => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            Shape::Vec(children) => children
+                .iter()
+                .find_map(|child| label_center_in_shape(child, fragment)),
+            _ => None,
+        }
+    }
+
+    fn home_frame(
+        ctx: &Context,
+        assets: &mut TideR2Assets,
+        selected_route: &mut usize,
+    ) -> Option<EntryDestination> {
+        let mut result = None;
+        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            result = render_arc_home(
+                ui,
+                assets,
+                ThemeId::TideLetterR2,
+                None,
+                &UiPresetLayout::default(),
+                &CoreStatus {
+                    label: "Core ready".to_string(),
+                    color: Color32::GREEN,
+                },
+                selected_route,
+                false,
+                &mut 0,
+                &mut crate::ui_assets::P3rWallpaperStyle::AllOut,
+            );
+        });
+        result
+    }
+
+    fn draw_home(ctx: &Context, assets: &mut TideR2Assets, selected_route: &mut usize) {
+        let _ = ctx.run(raw_frame(Vec::new()), |ctx| {
+            let _ = home_frame(ctx, assets, selected_route);
+        });
+    }
+
+    fn echo_frame(ctx: &Context, selected: EchoSubTab) -> Option<EchoSubTab> {
+        let mut result = None;
+        let mut wave_mesh = Arc::new(Mesh::default());
+        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            result = render_arc_echo_topology(ui, selected, &mut wave_mesh);
+        });
+        result
+    }
+
+    fn draw_echo(ctx: &Context, selected: EchoSubTab) -> Option<EchoSubTab> {
+        let mut result = None;
+        let _ = ctx.run(raw_frame(Vec::new()), |ctx| {
+            result = echo_frame(ctx, selected);
+        });
+        result
+    }
+
+    fn character_frame(
+        ctx: &Context,
+        assets: &mut TideR2Assets,
+        selected_profile: &mut usize,
+    ) -> Option<usize> {
+        let mut result = None;
+        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            result = render_character_archive(ui, assets, selected_profile);
+        });
+        result
+    }
+
+    fn draw_character_archive(
+        ctx: &Context,
+        assets: &mut TideR2Assets,
+        selected_profile: &mut usize,
+    ) -> (egui::FullOutput, Option<usize>) {
+        let mut result = None;
+        let output = ctx.run(raw_frame(Vec::new()), |ctx| {
+            result = character_frame(ctx, assets, selected_profile);
+        });
+        (output, result)
+    }
+
+    fn sidebar_frame(ctx: &Context) -> Option<usize> {
+        let mut result = None;
+        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            result = render_arc_sidebar(
+                ui,
+                "ARCHIVE",
+                &["one", "two", "three", "four", "five", "six", "seven"],
+                0,
+                &UiPresetLayout::default(),
+            );
+        });
+        result
+    }
+
+    fn draw_sidebar(ctx: &Context) -> (egui::FullOutput, Option<usize>) {
+        let mut result = None;
+        let output = ctx.run(raw_frame(Vec::new()), |ctx| {
+            result = sidebar_frame(ctx);
+        });
+        (output, result)
+    }
+
+    fn chrome_frame(ctx: &Context) -> Option<ArcChromeAction> {
+        egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, Color32::BLACK);
+        });
+        render_arc_workspace_chrome(
+            ctx,
+            &["对话", "灵境", "记忆", "团队", "灵犀", "插件", "设置"],
+            0,
+            &CoreStatus {
+                label: "Core ready".to_string(),
+                color: Color32::GREEN,
+            },
+            true,
+            &UiPresetLayout::default(),
+        )
+    }
+
+    fn draw_chrome(ctx: &Context) -> (egui::FullOutput, Option<ArcChromeAction>) {
+        let mut action = None;
+        let output = ctx.run(raw_frame(Vec::new()), |ctx| {
+            action = chrome_frame(ctx);
+        });
+        (output, action)
+    }
+
+    fn prime_chrome(ctx: &Context) {
+        let _ = draw_chrome(ctx);
+        let _ = draw_chrome(ctx);
+    }
+
+    fn click_rect(key: &str) -> Rect {
+        click_rect_test_support::get(key)
+            .unwrap_or_else(|| panic!("interactive rectangle was not registered: {key}"))
+    }
 
     #[test]
     fn atlas_cells_cover_three_columns_and_two_rows_without_bleed() {
@@ -1648,6 +2070,244 @@ mod tests {
             EntryDestination::Dialogue,
             EntryDestination::Dialogue,
             "entry destinations remain stable while page state changes"
+        );
+    }
+
+    #[test]
+    fn headless_pointer_clicks_reach_every_arc_home_entry_and_classic_switch() {
+        let ctx = headless_context();
+        let mut assets = TideR2Assets::default();
+        let mut selected_route = 0;
+        draw_home(&ctx, &mut assets, &mut selected_route);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], SCREEN[1]));
+        let center = pos2(rect.left() + rect.width() * 0.44, rect.top() + rect.height() * 0.24);
+        let rx = (rect.width() * 0.485).max(320.0);
+        let ry = (rect.height() * 0.635).max(260.0);
+        let chat = pos2(rect.left() + rect.width() * 0.29 + 136.0, rect.bottom() - 133.0);
+        assert_eq!(
+            click(&ctx, chat, |ctx| home_frame(ctx, &mut assets, &mut selected_route)),
+            Some(EntryDestination::Dialogue)
+        );
+        let angles = [73.0_f32, 56.0, 39.0, 21.5, 4.0, -11.0];
+        let expected = [
+            EntryDestination::Stage,
+            EntryDestination::Memory,
+            EntryDestination::Team,
+            EntryDestination::Lingxi,
+            EntryDestination::Plugins,
+            EntryDestination::Settings,
+        ];
+        for (index, angle) in angles.into_iter().enumerate() {
+            let angle = angle.to_radians();
+            let point = pos2(center.x + rx * angle.cos(), center.y + ry * angle.sin());
+            assert_eq!(
+                click(&ctx, point, |ctx| home_frame(ctx, &mut assets, &mut selected_route)),
+                Some(expected[index]),
+                "arc entry {} did not receive a real pointer click",
+                index + 1
+            );
+        }
+        let classic = pos2(rect.right() - 76.0, rect.top() + 43.0);
+        let returned = click(&ctx, classic, |ctx| {
+            let _ = home_frame(ctx, &mut assets, &mut selected_route);
+            take_return_classic(ctx)
+        });
+        assert!(returned, "classic shell request was not consumed");
+    }
+
+    #[test]
+    fn arc_home_mesh_retains_capacity_between_frames() {
+        let ctx = headless_context();
+        let mut assets = TideR2Assets::default();
+        let mut selected_route = 0;
+        let mut selected_character = 0;
+        let mut style_filter = crate::ui_assets::P3rWallpaperStyle::Portrait;
+        for _ in 0..2 {
+            let output = ctx.run(raw_frame(Vec::new()), |ctx| {
+                egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let _ = render_arc_home(
+                        ui,
+                        &mut assets,
+                        ThemeId::TideLetterR2,
+                        None,
+                        &UiPresetLayout::default(),
+                        &CoreStatus { label: "Core ready".into(), color: Color32::GREEN },
+                        &mut selected_route,
+                        false,
+                        &mut selected_character,
+                        &mut style_filter,
+                    );
+                });
+            });
+            assert!(!output.shapes.is_empty());
+            let capacity = (assets.arc_mesh_scratch.vertices.capacity(), assets.arc_mesh_scratch.indices.capacity());
+            assert!(capacity.0 > 0 && capacity.1 > 0);
+        }
+    }
+
+    #[test]
+    fn headless_pointer_clicks_reach_all_echo_topology_nodes() {
+        let ctx = headless_context();
+        let _ = draw_echo(&ctx, EchoSubTab::Search);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(SCREEN[0], 576.0));
+        let width = SCREEN[0].max(540.0);
+        let height = 576.0;
+        let node_width = (width * 0.19).clamp(146.0, 205.0);
+        let nodes = [
+            (EchoSubTab::Diary, 0.14, 0.27),
+            (EchoSubTab::StarMap, 0.14, 0.72),
+            (EchoSubTab::Ledger, 0.34, 0.72),
+            (EchoSubTab::Hmm, 0.57, 0.72),
+            (EchoSubTab::Doctor, 0.69, 0.88),
+            (EchoSubTab::Observatory, 0.84, 0.27),
+            (EchoSubTab::IndexSync, 0.88, 0.72),
+        ];
+        for (tab, x_frac, y_frac) in nodes {
+            let x = (rect.left() + rect.width() * x_frac).clamp(
+                rect.left() + node_width * 0.5 + 7.0,
+                rect.right() - node_width * 0.5 - 7.0,
+            );
+            let pos = pos2(x, rect.top() + height * y_frac);
+            assert_eq!(
+                click(&ctx, pos, |ctx| echo_frame(ctx, EchoSubTab::Search)),
+                Some(tab),
+                "echo node {tab:?} did not receive a real pointer click"
+            );
+        }
+    }
+
+    #[test]
+    fn echo_wave_mesh_retains_vertex_and_index_capacity_between_frames() {
+        let ctx = headless_context();
+        let mut scratch = Arc::new(Mesh::default());
+        let mut capacities = None;
+        for _ in 0..2 {
+            let output = ctx.run(raw_frame(Vec::new()), |ctx| {
+                egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let _ = render_arc_echo_topology(ui, EchoSubTab::Search, &mut scratch);
+                });
+            });
+            let current = (scratch.vertices.capacity(), scratch.indices.capacity());
+            if let Some(first) = capacities {
+                assert_eq!(current, first);
+            } else {
+                capacities = Some(current);
+            }
+            drop(output);
+        }
+        assert!(capacities.is_some_and(|(vertices, indices)| vertices > 0 && indices > 0));
+    }
+
+    #[test]
+    fn headless_pointer_clicks_reach_portrait_tabs_and_profile_cards() {
+        let ctx = headless_context();
+        let mut assets = TideR2Assets::default();
+        let mut selected_profile = 0;
+        let (mut output, _) = draw_character_archive(&ctx, &mut assets, &mut selected_profile);
+        for (index, label) in [(1_usize, "鲸娘"), (2, "白龙"), (0, "双人合照")] {
+            let pos = label_center(&output, label);
+            let _ = click(&ctx, pos, |ctx| {
+                character_frame(ctx, &mut assets, &mut selected_profile)
+            });
+            assert_eq!(selected_profile, index, "portrait choice {index} did not receive a click");
+            output = draw_character_archive(&ctx, &mut assets, &mut selected_profile).0;
+        }
+        let tab_pos = label_center(&output, "实时角色");
+        assert_eq!(
+            click(&ctx, tab_pos, |ctx| {
+                character_frame(ctx, &mut assets, &mut selected_profile)
+            }),
+            Some(1),
+            "portrait workspace tab did not receive a click"
+        );
+        output = draw_character_archive(&ctx, &mut assets, &mut selected_profile).0;
+        let vitals_tab_pos = label_center(&output, "系统体征");
+        assert_eq!(
+            click(&ctx, vitals_tab_pos, |ctx| {
+                character_frame(ctx, &mut assets, &mut selected_profile)
+            }),
+            Some(2),
+            "portrait vitals tab did not receive a click"
+        );
+    }
+
+    #[test]
+    fn headless_pointer_clicks_reach_coastal_sidebar_items() {
+        let ctx = headless_context();
+        let (output, _) = draw_sidebar(&ctx);
+        for index in 0..7 {
+            let text = ["one", "two", "three", "four", "five", "six", "seven"][index];
+            let pos = label_center(&output, text);
+            let selected = click(&ctx, pos, sidebar_frame);
+            assert_eq!(selected, Some(index), "sidebar item {index} did not receive a click");
+        }
+    }
+
+    #[test]
+    fn headless_pointer_clicks_reach_workspace_chrome_and_menu_actions() {
+        let ctx = headless_context();
+        prime_chrome(&ctx);
+        let home_pos = click_rect("home").center();
+        let click_results = click_trace(&ctx, home_pos, chrome_frame);
+        let home_action = click_results.last().and_then(|result| result.0);
+        assert_eq!(
+            home_action,
+            Some(ArcChromeAction::Home),
+            "home button rect={:?} response={:?} frames={:?} expected_layer={:?}",
+            click_rect("home"),
+            click_rect_test_support::state("home"),
+            click_results
+                .iter()
+                .map(|(_, down, layer)| (*down, *layer))
+                .collect::<Vec<_>>(),
+            egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("tide_arc_workspace_topbar"),
+            )
+        );
+
+        let ctx = headless_context();
+        prime_chrome(&ctx);
+        let page_pos = click_rect("page_menu").center();
+        let _ = click(&ctx, page_pos, chrome_frame);
+        let _ = draw_chrome(&ctx);
+        let settings_pos = click_rect("page_6").center();
+        assert_eq!(
+                click(&ctx, settings_pos, chrome_frame),
+            Some(ArcChromeAction::SelectTab(6))
+        );
+
+        for (label, expected) in [
+            ("经典工作台壳", ArcChromeAction::SetClassic),
+            ("切回原界面", ArcChromeAction::RestoreOriginal),
+            ("主题中心", ArcChromeAction::OpenThemeCenter),
+            ("Ctrl+K", ArcChromeAction::OpenCommandPalette),
+        ] {
+            let ctx = headless_context();
+            prime_chrome(&ctx);
+            let more_pos = click_rect("more_menu").center();
+            let _ = click(&ctx, more_pos, chrome_frame);
+            let _ = draw_chrome(&ctx);
+            let key = match label {
+                "经典工作台壳" => "set_classic",
+                "切回原界面" => "restore_original",
+                "主题中心" => "theme_center",
+                _ => "command_palette",
+            };
+            let action_pos = click_rect(key).center();
+            assert_eq!(
+                click(&ctx, action_pos, chrome_frame),
+                Some(expected),
+                "workspace menu action {label} did not receive a real pointer click"
+            );
+        }
+
+        let ctx = headless_context();
+        prime_chrome(&ctx);
+        let history_pos = click_rect("session_history").center();
+        assert_eq!(
+            click(&ctx, history_pos, chrome_frame),
+            Some(ArcChromeAction::ToggleSessionHistory)
         );
     }
 }

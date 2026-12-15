@@ -21,6 +21,32 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id,
     Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextFormat, Ui,
 };
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+const MARKDOWN_AST_CACHE_MAX_ENTRIES: usize = 128;
+const MARKDOWN_AST_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+struct MarkdownAstEntry {
+    hash: u64,
+    source: Arc<str>,
+    blocks: Arc<[MarkdownBlock]>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct MarkdownAstCache {
+    entries: VecDeque<MarkdownAstEntry>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
+thread_local! {
+    static MARKDOWN_AST_CACHE: RefCell<MarkdownAstCache> = RefCell::new(MarkdownAstCache::default());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
@@ -219,6 +245,65 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
     }
 
     blocks
+}
+
+/// Bounded thread-local AST cache keyed by a content digest and verified source text.
+pub fn parse_markdown_blocks_cached(input: &str) -> Arc<[MarkdownBlock]> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    input.hash(&mut hasher);
+    let hash = hasher.finish();
+    MARKDOWN_AST_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(index) = cache
+            .entries
+            .iter()
+            .position(|entry| entry.hash == hash && entry.source.len() == input.len() && entry.source.as_ref() == input)
+        {
+            let entry = cache.entries.remove(index).expect("AST cache entry index was checked");
+            let blocks = Arc::clone(&entry.blocks);
+            cache.entries.push_back(entry);
+            cache.hits = cache.hits.saturating_add(1);
+            return blocks;
+        }
+
+        cache.misses = cache.misses.saturating_add(1);
+        let blocks: Arc<[MarkdownBlock]> = Arc::from(parse_markdown_blocks(input));
+        let bytes = input
+            .len()
+            .saturating_mul(3)
+            .saturating_add(std::mem::size_of_val(blocks.as_ref()));
+        if bytes <= MARKDOWN_AST_CACHE_MAX_BYTES {
+            while cache.entries.len() >= MARKDOWN_AST_CACHE_MAX_ENTRIES
+                || cache.bytes.saturating_add(bytes) > MARKDOWN_AST_CACHE_MAX_BYTES
+            {
+                let Some(old) = cache.entries.pop_front() else {
+                    break;
+                };
+                cache.bytes = cache.bytes.saturating_sub(old.bytes);
+            }
+            cache.bytes = cache.bytes.saturating_add(bytes);
+            cache.entries.push_back(MarkdownAstEntry {
+                hash,
+                source: Arc::from(input),
+                blocks: Arc::clone(&blocks),
+                bytes,
+            });
+        }
+        blocks
+    })
+}
+
+#[cfg(test)]
+fn markdown_ast_cache_stats() -> (u64, u64) {
+    MARKDOWN_AST_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        (cache.hits, cache.misses)
+    })
+}
+
+#[cfg(test)]
+fn clear_markdown_ast_cache() {
+    MARKDOWN_AST_CACHE.with(|cache| *cache.borrow_mut() = MarkdownAstCache::default());
 }
 
 fn is_horizontal_rule(s: &str) -> bool {
@@ -731,7 +816,7 @@ pub fn render_inline_markdown(ui: &mut Ui, text: &str, size: f32, base_color: Co
 /// 渲染完整 Markdown 正文（含 GFM 表格、多语言词法高亮代码块、连续合并引用块、真粗体与列表）。
 pub fn render_markdown_body(ui: &mut Ui, id_salt: &str, content: &str, elapsed: f32) {
     let tp = active_palette();
-    let blocks = parse_markdown_blocks(content);
+    let blocks = parse_markdown_blocks_cached(content);
     for (idx, block) in blocks.iter().enumerate() {
         match block {
             MarkdownBlock::Heading { level, text } => {
@@ -1463,6 +1548,19 @@ pub fn render_message_hover_actions_aligned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_ast_cache_hits_above_ninety_five_percent_for_stable_content() {
+        clear_markdown_ast_cache();
+        let markdown = "# Stable\n\nA paragraph with **formatting** and a list.\n\n- one\n- two";
+        for _ in 0..200 {
+            let blocks = parse_markdown_blocks_cached(markdown);
+            assert!(!blocks.is_empty());
+        }
+        let (hits, misses) = markdown_ast_cache_stats();
+        assert_eq!(misses, 1);
+        assert!(hits as f32 / (hits + misses) as f32 > 0.95);
+    }
 
     #[test]
     fn test_markdown_gfm_table_syntax_highlight_and_merged_blockquote() {

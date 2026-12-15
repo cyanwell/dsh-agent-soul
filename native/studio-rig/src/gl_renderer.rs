@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use crc32fast::Hasher as Crc32;
 use glow::HasContext;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::eval::{EvaluatedDeformer, EvaluatedFrame, EvaluatedMesh};
 pub use crate::ir::AmbientLightConfig;
@@ -589,6 +590,12 @@ pub struct SoulRigGlRenderer {
     /// 按 `mesh_id` 持久复用的 VBO/EBO 池，消除逐帧显存重分配
     mesh_buffer_pool: HashMap<String, PooledMeshBuffer>,
     frame_counter: u64,
+    vertex_scratch: Vec<f32>,
+    index_scratch: Vec<u32>,
+    cached_document_generation: Option<u64>,
+    art_indices_by_id: Arc<HashMap<String, usize>>,
+    isolated_group_indices_by_id: Arc<HashMap<String, usize>>,
+    topology_digests_by_mesh_id: Arc<HashMap<String, MeshTopologyDigest>>,
 
     quad_vao: glow::VertexArray,
     quad_vbo: glow::Buffer,
@@ -627,7 +634,55 @@ pub struct SoulRigGlRenderer {
     textures: HashMap<String, CachedGlTexture>,
     material_maps: HashMap<String, CachedMaterialMapTex>,
     last_synced_doc: Option<SyncedDocFastKey>,
+    last_synced_generation: Option<u64>,
     ambient_light: AmbientLightConfig,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MeshTopologyDigest {
+    vertex_count: usize,
+    index_count: usize,
+    crc32: u32,
+}
+
+fn document_generation_key(doc: &SoulRigDocument) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |hash: &mut u64, value: u64| {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for byte in doc.id.bytes().chain(doc.updated_at.bytes()) {
+        mix(&mut hash, byte as u64);
+    }
+    mix(&mut hash, doc as *const SoulRigDocument as usize as u64);
+    mix(&mut hash, doc.meshes.as_ptr() as usize as u64);
+    mix(&mut hash, doc.meshes.len() as u64);
+    mix(&mut hash, doc.render_groups.as_ptr() as usize as u64);
+    mix(&mut hash, doc.render_groups.len() as u64);
+    mix(&mut hash, doc.textures.as_ptr() as usize as u64);
+    mix(&mut hash, doc.textures.len() as u64);
+    hash
+}
+
+fn mesh_by_cached_index<'a>(
+    doc: &'a SoulRigDocument,
+    indices: &HashMap<String, usize>,
+    id: &str,
+) -> Option<&'a ArtMesh> {
+    indices.get(id).and_then(|index| doc.meshes.get(*index))
+}
+
+fn mesh_topology_digest(mesh: &ArtMesh) -> MeshTopologyDigest {
+    let vertex_count = mesh.positions.len().min(mesh.uvs.len());
+    let mut sanitized = Vec::with_capacity(mesh.indices.len());
+    sanitize_mesh_triangle_indices(&mesh.indices, vertex_count, &mut sanitized);
+    let mut hasher = Crc32::new();
+    hasher.update(u32_slice_as_bytes(&sanitized));
+    MeshTopologyDigest {
+        vertex_count,
+        index_count: sanitized.len(),
+        crc32: hasher.finalize(),
+    }
 }
 
 // ============================================================================
@@ -1522,6 +1577,12 @@ impl SoulRigGlRenderer {
                 mesh_ebo_cap: 0,
                 mesh_buffer_pool: HashMap::new(),
                 frame_counter: 0,
+                vertex_scratch: Vec::new(),
+                index_scratch: Vec::new(),
+                cached_document_generation: None,
+                art_indices_by_id: Arc::new(HashMap::new()),
+                isolated_group_indices_by_id: Arc::new(HashMap::new()),
+                topology_digests_by_mesh_id: Arc::new(HashMap::new()),
                 quad_vao,
                 quad_vbo,
                 debug_vao,
@@ -1546,6 +1607,7 @@ impl SoulRigGlRenderer {
                 textures: HashMap::new(),
                 material_maps: HashMap::new(),
                 last_synced_doc: None,
+                last_synced_generation: None,
                 ambient_light: AmbientLightConfig::default(),
             })
         }
@@ -1647,8 +1709,41 @@ impl SoulRigGlRenderer {
         self.estimated_vram_bytes()
     }
 
+    fn refresh_document_caches(&mut self, doc: &SoulRigDocument) {
+        let generation = document_generation_key(doc);
+        if self.cached_document_generation == Some(generation) {
+            return;
+        }
+
+        let mut art_indices = HashMap::with_capacity(doc.meshes.len());
+        let mut topology_digests = HashMap::with_capacity(doc.meshes.len());
+        for (index, mesh) in doc.meshes.iter().enumerate() {
+            art_indices.insert(mesh.id.clone(), index);
+            topology_digests.insert(mesh.id.clone(), mesh_topology_digest(mesh));
+        }
+        let isolated_groups = doc
+            .render_groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.mode == RenderGroupMode::Isolated)
+            .map(|(index, group)| (group.id.clone(), index))
+            .collect::<HashMap<_, _>>();
+        self.art_indices_by_id = Arc::new(art_indices);
+        self.isolated_group_indices_by_id = Arc::new(isolated_groups);
+        self.topology_digests_by_mesh_id = Arc::new(topology_digests);
+        self.cached_document_generation = Some(generation);
+    }
+
     /// 同步文档中的纹理至 GPU Premultiplied RGBA8 纹理缓存，自动清理已移除或置空纹理。
     pub fn sync_textures(&mut self, gl: &glow::Context, doc: &SoulRigDocument) -> Result<()> {
+        self.refresh_document_caches(doc);
+        let generation = document_generation_key(doc);
+        if self.cached_document_generation == Some(generation)
+            && self.last_synced_generation == Some(generation)
+            && self.last_synced_doc.as_ref().is_some_and(|key| self.textures.len() == key.non_empty_count)
+        {
+            return Ok(());
+        }
         let fast_key = compute_doc_textures_fast_key(doc);
         if self.last_synced_doc.as_ref() == Some(&fast_key)
             && self.textures.len() == fast_key.non_empty_count
@@ -1664,6 +1759,13 @@ impl SoulRigGlRenderer {
     }
 
     fn sync_textures_inner(&mut self, gl: &glow::Context, doc: &SoulRigDocument) -> Result<()> {
+        self.refresh_document_caches(doc);
+        let generation = document_generation_key(doc);
+        if self.last_synced_generation == Some(generation)
+            && self.last_synced_doc.as_ref().is_some_and(|key| self.textures.len() == key.non_empty_count)
+        {
+            return Ok(());
+        }
         let fast_key = compute_doc_textures_fast_key(doc);
         if self.last_synced_doc.as_ref() == Some(&fast_key)
             && self.textures.len() == fast_key.non_empty_count
@@ -1782,6 +1884,7 @@ impl SoulRigGlRenderer {
         }
 
         self.last_synced_doc = Some(fast_key);
+        self.last_synced_generation = Some(generation);
         Ok(())
     }
 
@@ -2115,6 +2218,44 @@ impl SoulRigGlRenderer {
         if viewport.width <= 0 || viewport.height <= 0 {
             return Ok(());
         }
+        let mut vertex_scratch = std::mem::take(&mut self.vertex_scratch);
+        let mut index_scratch = std::mem::take(&mut self.index_scratch);
+        let result = self.render_with_25d_scratch(
+            gl,
+            doc,
+            evaluated,
+            viewport,
+            pan_px,
+            zoom,
+            debug,
+            ambient,
+            state_25d,
+            &mut vertex_scratch,
+            &mut index_scratch,
+        );
+        self.vertex_scratch = vertex_scratch;
+        self.index_scratch = index_scratch;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_25d_scratch(
+        &mut self,
+        gl: &glow::Context,
+        doc: &SoulRigDocument,
+        evaluated: &EvaluatedFrame,
+        viewport: GlViewport,
+        pan_px: Point2,
+        zoom: f32,
+        debug: DebugOverlayOptions,
+        ambient: AmbientLightConfig,
+        state_25d: &Render25DState,
+        vertex_scratch: &mut Vec<f32>,
+        index_scratch: &mut Vec<u32>,
+    ) -> Result<()> {
+        if viewport.width <= 0 || viewport.height <= 0 {
+            return Ok(());
+        }
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let cfg = state_25d.config;
@@ -2122,21 +2263,9 @@ impl SoulRigGlRenderer {
         let need_depth_pass = shading_25d && cfg.rim_strength > 1e-4;
         let need_cast_shadow_pass = shading_25d && cfg.cast_shadow_strength > 0.001;
 
-        // 预建文档查表（零拷贝引用）
-        let art_by_id: HashMap<&str, &ArtMesh> = doc
-            .meshes
-            .iter()
-            .map(|m| (m.id.as_str(), m))
-            .collect();
-        let iso_groups: HashMap<&str, &RenderGroup> = if cfg.isolated_groups_enabled {
-            doc.render_groups
-                .iter()
-                .filter(|rg| rg.mode == RenderGroupMode::Isolated)
-                .map(|rg| (rg.id.as_str(), rg))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        self.refresh_document_caches(doc);
+        let art_indices = Arc::clone(&self.art_indices_by_id);
+        let isolated_group_indices = Arc::clone(&self.isolated_group_indices_by_id);
 
         // 计算连续深度基线（与绘制顺序单调递增，并融合 Phase 1A 透传的动态 3D 代理壳 depth_bias）
         let total_meshes = evaluated.meshes.len().max(1);
@@ -2164,7 +2293,7 @@ impl SoulRigGlRenderer {
             if need_cast_shadow_pass {
                 self.ensure_cast_shadow_fbo(gl, viewport.width, viewport.height)?;
             }
-            if !iso_groups.is_empty() {
+            if cfg.isolated_groups_enabled && !isolated_group_indices.is_empty() {
                 self.ensure_iso_fbo(gl, viewport.width, viewport.height)?;
             }
 
@@ -2181,8 +2310,8 @@ impl SoulRigGlRenderer {
             gl.disable(glow::DEPTH_TEST);
             gl.color_mask(true, true, true, true);
 
-            let mut vertex_scratch: Vec<f32> = Vec::new();
-            let mut index_scratch: Vec<u32> = Vec::new();
+            vertex_scratch.clear();
+            index_scratch.clear();
 
             // ================================================================
             // Pass 1：R16F 连续深度 Pass（仅写入实心像素，用于 SS Rim Light）
@@ -2241,8 +2370,8 @@ impl SoulRigGlRenderer {
                     self.upload_and_draw_pooled_mesh(
                         gl,
                         mesh,
-                        &mut vertex_scratch,
-                        &mut index_scratch,
+                        vertex_scratch,
+                        index_scratch,
                     );
                 }
             }
@@ -2266,13 +2395,14 @@ impl SoulRigGlRenderer {
             if need_cast_shadow_pass {
                 self.render_cast_shadow_pass(
                     gl,
+                    doc,
                     evaluated,
-                    &art_by_id,
+                    &art_indices,
                     &mvp,
                     light_dir,
                     cfg.cast_shadow_offset_px,
-                    &mut vertex_scratch,
-                    &mut index_scratch,
+                    vertex_scratch,
+                    index_scratch,
                 );
             }
 
@@ -2321,19 +2451,25 @@ impl SoulRigGlRenderer {
             let mut cursor = 0usize;
             while cursor < evaluated.meshes.len() {
                 let first_mesh = &evaluated.meshes[cursor];
-                let first_iso_group = art_by_id
-                    .get(first_mesh.mesh_id.as_str())
-                    .and_then(|am| am.render_group_id.as_deref())
-                    .and_then(|gid| iso_groups.get(gid).copied());
+                let first_iso_group = mesh_by_cached_index(doc, &art_indices, &first_mesh.mesh_id)
+                    .and_then(|art| art.render_group_id.as_deref())
+                    .and_then(|group_id| {
+                        isolated_group_indices
+                            .get(group_id)
+                            .and_then(|index| doc.render_groups.get(*index))
+                    });
 
                 if let Some(rg) = first_iso_group {
                     // 收集连续属于同一 Isolated 组的所有网格
                     let start = cursor;
                     let mut end = cursor + 1;
                     while end < evaluated.meshes.len() {
-                        let next_gid = art_by_id
-                            .get(evaluated.meshes[end].mesh_id.as_str())
-                            .and_then(|am| am.render_group_id.as_deref());
+                        let next_gid = mesh_by_cached_index(
+                            doc,
+                            &art_indices,
+                            &evaluated.meshes[end].mesh_id,
+                        )
+                        .and_then(|art| art.render_group_id.as_deref());
                         if next_gid == Some(rg.id.as_str()) {
                             end += 1;
                         } else {
@@ -2358,7 +2494,7 @@ impl SoulRigGlRenderer {
                         if !mesh.visible || mesh.indices.len() < 3 {
                             continue;
                         }
-                        let art = art_by_id.get(mesh.mesh_id.as_str()).copied();
+                        let art = mesh_by_cached_index(doc, &art_indices, &mesh.mesh_id);
                         let local = resolve_isolated_child_override(mesh, art, rg);
                         if local.opacity <= 1e-4 {
                             continue;
@@ -2371,8 +2507,8 @@ impl SoulRigGlRenderer {
                                 viewport,
                                 &mvp,
                                 &mut cached_mask_key,
-                                &mut vertex_scratch,
-                                &mut index_scratch,
+                                vertex_scratch,
+                                index_scratch,
                             );
                             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.iso_fbo));
                             gl.disable(glow::SCISSOR_TEST);
@@ -2405,8 +2541,8 @@ impl SoulRigGlRenderer {
                             eye_gaze,
                             cfg,
                             ss_rim_rgb,
-                            &mut vertex_scratch,
-                            &mut index_scratch,
+                            vertex_scratch,
+                            index_scratch,
                         );
                     }
 
@@ -2420,8 +2556,8 @@ impl SoulRigGlRenderer {
                             viewport,
                             &mvp,
                             &mut cached_mask_key,
-                            &mut vertex_scratch,
-                            &mut index_scratch,
+                            vertex_scratch,
+                            index_scratch,
                         );
                     }
 
@@ -2489,8 +2625,8 @@ impl SoulRigGlRenderer {
                             viewport,
                             &mvp,
                             &mut cached_mask_key,
-                            &mut vertex_scratch,
-                            &mut index_scratch,
+                            vertex_scratch,
+                            index_scratch,
                         );
                     }
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
@@ -2505,9 +2641,8 @@ impl SoulRigGlRenderer {
                         );
                     }
 
-                    let semantic = art_by_id
-                        .get(mesh.mesh_id.as_str())
-                        .map(|a| a.semantic)
+                    let semantic = mesh_by_cached_index(doc, &art_indices, &mesh.mesh_id)
+                        .map(|art| art.semantic)
                         .unwrap_or(SemanticPart::Unknown);
                     let mat_id = MaterialId::from_semantic(semantic);
                     let marks_eye = semantic.is_eye_iris()
@@ -2548,8 +2683,8 @@ impl SoulRigGlRenderer {
                             eye_gaze,
                             cfg,
                             ss_rim_rgb,
-                            &mut vertex_scratch,
-                            &mut index_scratch,
+                            vertex_scratch,
+                            index_scratch,
                         );
                         gl.disable(glow::STENCIL_TEST);
                     } else if use_eye_stencil && is_hair_bang {
@@ -2582,8 +2717,8 @@ impl SoulRigGlRenderer {
                             eye_gaze,
                             cfg,
                             ss_rim_rgb,
-                            &mut vertex_scratch,
-                            &mut index_scratch,
+                            vertex_scratch,
+                            index_scratch,
                         );
                         // Pass B: 眼部区域采用 anime eye-through-hair 柔和透眼透明度
                         gl.stencil_func(glow::EQUAL, 1, 0xFF);
@@ -2611,8 +2746,8 @@ impl SoulRigGlRenderer {
                             eye_gaze,
                             cfg,
                             ss_rim_rgb,
-                            &mut vertex_scratch,
-                            &mut index_scratch,
+                            vertex_scratch,
+                            index_scratch,
                         );
                         gl.disable(glow::STENCIL_TEST);
                     } else {
@@ -2641,8 +2776,8 @@ impl SoulRigGlRenderer {
                             eye_gaze,
                             cfg,
                             ss_rim_rgb,
-                            &mut vertex_scratch,
-                            &mut index_scratch,
+                            vertex_scratch,
+                            index_scratch,
                         );
                     }
                 }
@@ -2849,8 +2984,9 @@ impl SoulRigGlRenderer {
     unsafe fn render_cast_shadow_pass(
         &mut self,
         gl: &glow::Context,
+        doc: &SoulRigDocument,
         evaluated: &EvaluatedFrame,
-        art_by_id: &HashMap<&str, &ArtMesh>,
+        art_indices: &HashMap<String, usize>,
         mvp: &[f32; 16],
         light_dir: [f32; 3],
         base_offset_px: [f32; 2],
@@ -2892,9 +3028,8 @@ impl SoulRigGlRenderer {
                 if !mesh.visible || mesh.opacity <= 1e-4 || mesh.indices.len() < 3 {
                     continue;
                 }
-                let semantic = art_by_id
-                    .get(mesh.mesh_id.as_str())
-                    .map(|a| a.semantic)
+                let semantic = mesh_by_cached_index(doc, art_indices, &mesh.mesh_id)
+                    .map(|art| art.semantic)
                     .unwrap_or(SemanticPart::Unknown);
                 if !semantic.is_hair_front() {
                     continue;
@@ -2914,9 +3049,8 @@ impl SoulRigGlRenderer {
                 if !mesh.visible || mesh.opacity <= 1e-4 || mesh.indices.len() < 3 {
                     continue;
                 }
-                let semantic = art_by_id
-                    .get(mesh.mesh_id.as_str())
-                    .map(|a| a.semantic)
+                let semantic = mesh_by_cached_index(doc, art_indices, &mesh.mesh_id)
+                    .map(|art| art.semantic)
                     .unwrap_or(SemanticPart::Unknown);
                 if semantic != SemanticPart::Face {
                     continue;
@@ -3188,10 +3322,19 @@ impl SoulRigGlRenderer {
         let v_bytes = f32_slice_as_bytes(scratch);
         let i_bytes = u32_slice_as_bytes(index_scratch);
 
-        let mut idx_hasher = Crc32::new();
-        idx_hasher.update(i_bytes);
-        let idx_crc = idx_hasher.finalize();
         let idx_count = index_scratch.len();
+        let idx_crc = self
+            .topology_digests_by_mesh_id
+            .get(&mesh.mesh_id)
+            .filter(|digest| {
+                digest.vertex_count == vlen && digest.index_count == idx_count
+            })
+            .map(|digest| digest.crc32)
+            .unwrap_or_else(|| {
+                let mut hasher = Crc32::new();
+                hasher.update(i_bytes);
+                hasher.finalize()
+            });
         let frame_now = self.frame_counter;
 
         unsafe {
@@ -3820,6 +3963,41 @@ pub fn estimate_rgba8_mipmapped_vram_bytes(width: u32, height: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn topology_test_mesh(indices: Vec<u32>) -> ArtMesh {
+        serde_json::from_value(serde_json::json!({
+            "id": "mesh-test",
+            "name": "mesh-test",
+            "textureId": "texture-test",
+            "positions": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            "uvs": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            "indices": indices,
+            "drawOrder": 0
+        }))
+        .expect("test ArtMesh JSON should deserialize")
+    }
+
+    #[test]
+    fn document_generation_and_mesh_topology_digests_invalidate_on_revision() {
+        let mut doc: SoulRigDocument = serde_json::from_value(serde_json::json!({
+            "id": "doc-test",
+            "name": "generation test",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "revision-a",
+            "canvas": { "width": 100, "height": 100, "origin": [50.0, 50.0] }
+        }))
+        .expect("test SoulRigDocument JSON should deserialize");
+        let first_generation = document_generation_key(&doc);
+        assert_eq!(first_generation, document_generation_key(&doc));
+        doc.updated_at = "revision-b".into();
+        assert_ne!(first_generation, document_generation_key(&doc));
+
+        let first = mesh_topology_digest(&topology_test_mesh(vec![0, 1, 2]));
+        let changed = mesh_topology_digest(&topology_test_mesh(vec![0, 2, 1]));
+        assert_eq!(first.vertex_count, 3);
+        assert_eq!(first.index_count, 3);
+        assert_ne!(first.crc32, changed.crc32);
+    }
 
     fn glsl_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
         let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);

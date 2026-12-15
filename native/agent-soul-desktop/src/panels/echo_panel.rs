@@ -1457,13 +1457,255 @@ fn fnv1a_hash_str(s: &str) -> u64 {
     h
 }
 
-fn topology_fingerprint(nodes: &[GraphTopologyNode], edges: &[GraphTopologyEdge]) -> u64 {
-    let mut h: u64 = (nodes.len() as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (edges.len() as u64);
-    for (i, n) in nodes.iter().enumerate() {
-        h ^= fnv1a_hash_str(&n.id).rotate_left((i % 31) as u32);
-        h = h.wrapping_mul(0x100000001b3);
+pub(crate) fn topology_fingerprint(nodes: &[GraphTopologyNode], edges: &[GraphTopologyEdge]) -> u64 {
+    fn mix(hash: &mut u64, value: u64) {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+    fn mix_str(hash: &mut u64, value: &str) {
+        mix(hash, value.len() as u64);
+        for byte in value.as_bytes() {
+            mix(hash, *byte as u64);
+        }
+    }
+    let mut h = 0xcbf29ce484222325;
+    mix(&mut h, nodes.len() as u64);
+    mix(&mut h, edges.len() as u64);
+    for node in nodes {
+        mix_str(&mut h, &node.id);
+        mix_str(&mut h, &node.kind);
+        mix_str(&mut h, &node.source);
+        mix_str(&mut h, &node.ptr);
+        mix(&mut h, node.degree as u64);
+        mix(&mut h, node.calls);
+        mix(&mut h, node.is_primary_chain as u64);
+        if let Some(relation) = node.primary_relation.as_deref() {
+            mix_str(&mut h, relation);
+        } else {
+            mix(&mut h, u64::MAX);
+        }
+        let mut relation_counts = node.relation_counts.iter().collect::<Vec<_>>();
+        relation_counts.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        for (relation, count) in relation_counts {
+            mix_str(&mut h, relation);
+            mix(&mut h, *count as u64);
+        }
+    }
+    for edge in edges {
+        mix_str(&mut h, &edge.src);
+        mix_str(&mut h, &edge.dst);
+        mix_str(&mut h, &edge.kind);
+        mix(&mut h, edge.weight.to_bits());
+        mix(&mut h, edge.cross_session as u64);
+        mix(&mut h, edge.cross_platform as u64);
+        if let Some(value) = edge.src_sid.as_deref() {
+            mix_str(&mut h, value);
+        }
+        if let Some(value) = edge.src_node_id.as_deref() {
+            mix_str(&mut h, value);
+        }
+        if let Some(value) = edge.dst_sid.as_deref() {
+            mix_str(&mut h, value);
+        }
+        if let Some(value) = edge.dst_node_id.as_deref() {
+            mix_str(&mut h, value);
+        }
     }
     h
+}
+
+const BARNES_HUT_THRESHOLD: usize = 180;
+const OCTREE_LEAF_CAPACITY: usize = 8;
+const OCTREE_MAX_DEPTH: usize = 18;
+const BARNES_HUT_THETA: f32 = 0.58;
+const REPULSION_CUTOFF_SQ: f32 = 0.42;
+const SAME_GROUP_BOOST_SQ: f32 = 0.16;
+const REPULSION_RADIUS_SQ: f32 = REPULSION_CUTOFF_SQ - 0.012;
+const SAME_GROUP_BOOST_RADIUS_SQ: f32 = SAME_GROUP_BOOST_SQ - 0.012;
+
+struct OctreeNode {
+    center: [f32; 3],
+    half: f32,
+    count: usize,
+    center_of_mass: [f32; 3],
+    children: [Option<Box<OctreeNode>>; 8],
+    points: Vec<usize>,
+}
+
+impl OctreeNode {
+    fn new(center: [f32; 3], half: f32) -> Self {
+        Self {
+            center,
+            half,
+            count: 0,
+            center_of_mass: [0.0; 3],
+            children: std::array::from_fn(|_| None),
+            points: Vec::with_capacity(OCTREE_LEAF_CAPACITY),
+        }
+    }
+
+    fn insert(&mut self, positions: &[[f32; 3]], point_index: usize, depth: usize) {
+        let point = positions[point_index];
+        self.count += 1;
+        let count = self.count as f32;
+        for axis in 0..3 {
+            self.center_of_mass[axis] += (point[axis] - self.center_of_mass[axis]) / count;
+        }
+
+        let leaf = self.children.iter().all(Option::is_none);
+        if leaf && (self.points.len() < OCTREE_LEAF_CAPACITY || depth >= OCTREE_MAX_DEPTH) {
+            self.points.push(point_index);
+            return;
+        }
+        if leaf {
+            let existing = std::mem::take(&mut self.points);
+            for old_index in existing {
+                self.insert_into_child(positions, old_index, depth);
+            }
+        }
+        self.insert_into_child(positions, point_index, depth);
+    }
+
+    fn insert_into_child(&mut self, positions: &[[f32; 3]], point_index: usize, depth: usize) {
+        let point = positions[point_index];
+        let mut child_index = 0usize;
+        for axis in 0..3 {
+            if point[axis] >= self.center[axis] {
+                child_index |= 1 << axis;
+            }
+        }
+        let child_half = self.half * 0.5;
+        let child = self.children[child_index].get_or_insert_with(|| {
+            let mut center = self.center;
+            for axis in 0..3 {
+                center[axis] += if child_index & (1 << axis) == 0 {
+                    -child_half
+                } else {
+                    child_half
+                };
+            }
+            Box::new(Self::new(center, child_half))
+        });
+        child.insert(positions, point_index, depth + 1);
+    }
+
+    fn accumulate_repulsion(
+        &self,
+        query: [f32; 3],
+        query_index: usize,
+        same_group: bool,
+        positions: &[[f32; 3]],
+        force: &mut [f32; 3],
+    ) {
+        if self.count == 0 {
+            return;
+        }
+        let leaf = self.children.iter().all(Option::is_none);
+        if leaf {
+            for &source_index in &self.points {
+                if source_index == query_index {
+                    continue;
+                }
+                let dx = query[0] - positions[source_index][0];
+                let dy = query[1] - positions[source_index][1];
+                let dz = query[2] - positions[source_index][2];
+                let distance_sq = dx * dx + dy * dy + dz * dz + 0.012;
+                if distance_sq < REPULSION_CUTOFF_SQ {
+                    let boost = if same_group && distance_sq < SAME_GROUP_BOOST_SQ {
+                        1.55
+                    } else {
+                        1.0
+                    };
+                    let scale = (0.0085 * boost) / distance_sq;
+                    force[0] += dx * scale;
+                    force[1] += dy * scale;
+                    force[2] += dz * scale;
+                }
+            }
+            return;
+        }
+
+        let dx = query[0] - self.center_of_mass[0];
+        let dy = query[1] - self.center_of_mass[1];
+        let dz = query[2] - self.center_of_mass[2];
+        let distance_sq = dx * dx + dy * dy + dz * dz;
+        let distance = distance_sq.sqrt();
+        let radius = self.half * 1.732_050_8;
+        let contains_query = (0..3).all(|axis| {
+            query[axis] >= self.center[axis] - self.half
+                && query[axis] <= self.center[axis] + self.half
+        });
+        if !contains_query
+            && distance - radius >= REPULSION_RADIUS_SQ.sqrt()
+        {
+            return;
+        }
+
+        let fully_inside_cutoff = distance + radius < REPULSION_RADIUS_SQ.sqrt();
+        let boost = if same_group {
+            if distance + radius < SAME_GROUP_BOOST_RADIUS_SQ.sqrt() {
+                Some(1.55)
+            } else if distance - radius >= SAME_GROUP_BOOST_RADIUS_SQ.sqrt() {
+                Some(1.0)
+            } else {
+                None
+            }
+        } else {
+            Some(1.0)
+        };
+        if !contains_query
+            && fully_inside_cutoff
+            && boost.is_some()
+            && distance > 1.0e-6
+            && radius / distance < BARNES_HUT_THETA
+        {
+            let scale = (0.0085 * boost.unwrap_or(1.0) * self.count as f32)
+                / (distance_sq + 0.012);
+            force[0] += dx * scale;
+            force[1] += dy * scale;
+            force[2] += dz * scale;
+            return;
+        }
+        for child in self.children.iter().flatten() {
+            child.accumulate_repulsion(query, query_index, same_group, positions, force);
+        }
+    }
+}
+
+fn build_relation_octrees(
+    positions: &[[f32; 3]],
+    node_groups: &[usize],
+) -> [Option<Box<OctreeNode>>; 5] {
+    let mut min_bounds = [[f32::INFINITY; 3]; 5];
+    let mut max_bounds = [[f32::NEG_INFINITY; 3]; 5];
+    let mut counts = [0usize; 5];
+    for (index, point) in positions.iter().enumerate() {
+        let group = node_groups[index].min(4);
+        counts[group] += 1;
+        for axis in 0..3 {
+            min_bounds[group][axis] = min_bounds[group][axis].min(point[axis]);
+            max_bounds[group][axis] = max_bounds[group][axis].max(point[axis]);
+        }
+    }
+    let mut trees: [Option<Box<OctreeNode>>; 5] = std::array::from_fn(|_| None);
+    for group in 0..5 {
+        if counts[group] == 0 {
+            continue;
+        }
+        let mut center = [0.0; 3];
+        let mut half = 1.0e-4_f32;
+        for axis in 0..3 {
+            center[axis] = (min_bounds[group][axis] + max_bounds[group][axis]) * 0.5;
+            half = half.max((max_bounds[group][axis] - min_bounds[group][axis]) * 0.500_001);
+        }
+        trees[group] = Some(Box::new(OctreeNode::new(center, half)));
+    }
+    for (index, point_group) in node_groups.iter().copied().enumerate() {
+        if let Some(tree) = trees[point_group.min(4)].as_mut() {
+            tree.insert(positions, index, 0);
+        }
+    }
+    trees
 }
 
 /// 确定性 3D 天文星图布局默认入口（默认走「关系星座视图」，保留旧签名以兼容单测与调用方）。
@@ -1676,38 +1918,52 @@ pub(crate) fn compute_starmap_layout_for_mode(
 
     // 28 轮增强 3D 斥力 + 轻量弹簧 + 扇区软锚定松弛
     let mut disp = vec![[0.0_f32; 3]; n];
-    let repulse_stride = if n > 200 { 2 } else { 1 };
     for _iter in 0..28 {
         for d in &mut disp {
             *d = [0.0, 0.0, 0.0];
         }
 
         // 增强排斥力：确保同区星点与核心星环均匀疏朗、零毛球堆叠
-        for i in 0..n {
-            let mut j = i + 1;
-            while j < n {
-                let dx = pos[i][0] - pos[j][0];
-                let dy = pos[i][1] - pos[j][1];
-                let dz = pos[i][2] - pos[j][2];
-                let d2 = dx * dx + dy * dy + dz * dz + 0.012;
-                if d2 < 0.42 {
-                    let boost = if node_group[i] == node_group[j] && d2 < 0.16 {
-                        1.55
-                    } else {
-                        1.0
-                    };
-                    let f = (0.0085 * boost) / d2;
-                    let fx = dx * f;
-                    let fy = dy * f;
-                    let fz = dz * f;
-                    disp[i][0] += fx;
-                    disp[i][1] += fy;
-                    disp[i][2] += fz;
-                    disp[j][0] -= fx;
-                    disp[j][1] -= fy;
-                    disp[j][2] -= fz;
+        if n > BARNES_HUT_THRESHOLD {
+            let octrees = build_relation_octrees(&pos, &node_group);
+            for i in 0..n {
+                for (group, tree) in octrees.iter().enumerate() {
+                    if let Some(tree) = tree {
+                        tree.accumulate_repulsion(
+                            pos[i],
+                            i,
+                            node_group[i] == group,
+                            &pos,
+                            &mut disp[i],
+                        );
+                    }
                 }
-                j += repulse_stride;
+            }
+        } else {
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let dx = pos[i][0] - pos[j][0];
+                    let dy = pos[i][1] - pos[j][1];
+                    let dz = pos[i][2] - pos[j][2];
+                    let d2 = dx * dx + dy * dy + dz * dz + 0.012;
+                    if d2 < REPULSION_CUTOFF_SQ {
+                        let boost = if node_group[i] == node_group[j] && d2 < SAME_GROUP_BOOST_SQ {
+                            1.55
+                        } else {
+                            1.0
+                        };
+                        let f = (0.0085 * boost) / d2;
+                        let fx = dx * f;
+                        let fy = dy * f;
+                        let fz = dz * f;
+                        disp[i][0] += fx;
+                        disp[i][1] += fy;
+                        disp[i][2] += fz;
+                        disp[j][0] -= fx;
+                        disp[j][1] -= fy;
+                        disp[j][2] -= fz;
+                    }
+                }
             }
         }
 
@@ -1821,8 +2077,11 @@ pub(crate) fn hit_test_projected_stars(
     best.map(|(idx, _, _)| idx)
 }
 
-fn ensure_starmap_layout(star_map: &mut StarMapState, topo: &GraphTopologyResponse) {
-    let fp = topology_fingerprint(&topo.nodes, &topo.edges);
+fn ensure_starmap_layout(
+    star_map: &mut StarMapState,
+    topo: &GraphTopologyResponse,
+    fp: u64,
+) {
     let needs_recompute = star_map.layout_fingerprint != fp
         || star_map.layout_positions.len() != topo.nodes.len()
         || star_map.node_primary_relations.len() != topo.nodes.len()
@@ -2396,8 +2655,12 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
 
     // 若用户点击「聚焦定位」，先确保布局已计算并立即平滑旋转相机至目标星
     if let Some(idx) = focus_node_idx {
-        if let Some(topo) = state.graph_topology.clone() {
-            ensure_starmap_layout(&mut state.star_map, &topo);
+        if let Some(topo) = state.graph_topology.as_deref() {
+            ensure_starmap_layout(
+                &mut state.star_map,
+                topo,
+                state.graph_topology_fingerprint,
+            );
             if let Some(&pos3) = state.star_map.layout_positions.get(idx) {
                 state.star_map.focus_on_position(pos3);
             }
@@ -2780,7 +3043,7 @@ fn render_starmap_3d_canvas(
         tp.accent_primary,
     );
 
-    let Some(topo) = state.graph_topology.clone() else {
+    let Some(topo) = state.graph_topology.as_deref() else {
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -2823,12 +3086,16 @@ fn render_starmap_3d_canvas(
         );
         if state.graph_topology_busy {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(120));
+                .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
         }
         return;
     }
 
-    ensure_starmap_layout(&mut state.star_map, &topo);
+    ensure_starmap_layout(
+        &mut state.star_map,
+        &topo,
+        state.graph_topology_fingerprint,
+    );
 
     let n = topo.nodes.len();
     let search_needle = state.star_map.search_query.trim().to_lowercase();
@@ -3540,12 +3807,12 @@ fn render_starmap_3d_canvas(
         || (allow_motion
             && (state.star_map.vel_yaw.abs() > 0.002
                 || state.star_map.vel_pitch.abs() > 0.002
+                || state.star_map.auto_rotate
                 || fade_animating
                 || focus_animating
                 || hover_animating));
     if focused && active_60fps {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(16));
+        ui.ctx().request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
     }
 }
 
@@ -4613,4 +4880,70 @@ fn render_ledger_trace_drawer(
                 });
         },
     );
+}
+
+#[cfg(test)]
+mod performance_algorithm_tests {
+    use super::*;
+
+    #[test]
+    fn topology_fingerprint_changes_for_edge_endpoint_type_and_weight_updates() {
+        let nodes = vec![
+            GraphTopologyNode { id: "a".into(), kind: "summary".into(), ..Default::default() },
+            GraphTopologyNode { id: "b".into(), kind: "summary".into(), ..Default::default() },
+        ];
+        let base_edge = GraphTopologyEdge {
+            src: "a".into(),
+            dst: "b".into(),
+            kind: "adjacent".into(),
+            weight: 0.5,
+            ..Default::default()
+        };
+        let base = topology_fingerprint(&nodes, std::slice::from_ref(&base_edge));
+        for changed in [
+            GraphTopologyEdge { src: "b".into(), ..base_edge.clone() },
+            GraphTopologyEdge { dst: "a".into(), ..base_edge.clone() },
+            GraphTopologyEdge { kind: "co_entity".into(), ..base_edge.clone() },
+            GraphTopologyEdge { weight: 0.75, ..base_edge.clone() },
+        ] {
+            assert_ne!(base, topology_fingerprint(&nodes, &[changed]));
+        }
+    }
+
+    #[test]
+    fn barnes_hut_large_graph_layout_is_deterministic_and_finite() {
+        let nodes = (0..240)
+            .map(|index| GraphTopologyNode {
+                id: format!("node-{index:03}"),
+                kind: if index % 2 == 0 { "summary" } else { "memory" }.into(),
+                source: if index % 3 == 0 { "moanchor" } else { "native" }.into(),
+                degree: index % 19,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let edges = (0..120)
+            .map(|index| GraphTopologyEdge {
+                src: format!("node-{index:03}"),
+                dst: format!("node-{:03}", (index + 17) % nodes.len()),
+                kind: if index % 2 == 0 { "semantic_bridge" } else { "adjacent" }.into(),
+                weight: (index % 7) as f64 * 0.2 + 0.1,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let primary = infer_node_primary_relations(&nodes, &edges);
+        let first = compute_starmap_layout_for_mode(
+            &nodes,
+            &edges,
+            StarMapViewMode::RelationConstellation,
+            &primary,
+        );
+        let second = compute_starmap_layout_for_mode(
+            &nodes,
+            &edges,
+            StarMapViewMode::RelationConstellation,
+            &primary,
+        );
+        assert_eq!(first, second);
+        assert!(first.iter().flatten().all(|value| value.is_finite()));
+    }
 }

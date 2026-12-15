@@ -63,10 +63,12 @@ export const CODING_READ_ROUTES = Object.freeze([
   '/api/coding/review/runs',
   '/api/coding/git/status',
   '/api/coding/worktrees',
+  '/api/coding/worktrees/:id/hunks',
   '/api/coding/runs',
 ]);
 
 export const CODING_WRITE_ROUTES = Object.freeze({
+  'POST /api/coding/worktrees/:id/hunks/:hunkId/revert': 'Revert one selected worktree hunk',
   'PUT /api/coding/config': '更新 Codex 风格编码与自动审查配置',
   'POST /api/coding/config': '更新 Codex 风格编码与自动审查配置',
   'POST /api/coding/hooks': '更新编码生命周期钩子配置',
@@ -1459,6 +1461,21 @@ export function createCodingController(opts = {}) {
     return { ok: true, integrated: true, worktree: sanitizeWorktreeView(found) };
   }
 
+  async function getWorktreeHunks(id) {
+    if (!SAFE_ID_RE.test(String(id || ''))) return { ok: false, status: 400, code: 'INVALID_WORKTREE_ID' };
+    if (!worktreeManager || !worktreeManager.getRecord(id)) return { ok: false, status: 404, code: 'WORKTREE_NOT_FOUND' };
+    const diff = await worktreeManager.diffWorktree(id);
+    return { ok: true, workspaceId: id, snapshotHash: diff.snapshotId, hunks: diff.hunks || [] };
+  }
+
+  async function revertWorktreeHunk(id, hunkId, body = {}) {
+    if (checkReadonly()) return makeReadonlyControllerError(`POST /api/coding/worktrees/${id}/hunks/${hunkId}/revert`);
+    if (!SAFE_ID_RE.test(String(id || ''))) return { ok: false, status: 400, code: 'INVALID_WORKTREE_ID' };
+    if (!worktreeManager || !worktreeManager.getRecord(id)) return { ok: false, status: 404, code: 'WORKTREE_NOT_FOUND' };
+    if (typeof body.snapshotHash !== 'string' || !body.snapshotHash) return { ok: false, status: 400, code: 'SNAPSHOT_HASH_REQUIRED' };
+    return worktreeManager.revertHunk(id, hunkId, { snapshotHash: body.snapshotHash });
+  }
+
   function listRuns(limit = 20) {
     const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
     const rs = tryInitRunStore(false);
@@ -1668,6 +1685,8 @@ export function createCodingController(opts = {}) {
     createWorktree,
     cleanupWorktree,
     integrateWorktree,
+    getWorktreeHunks,
+    revertWorktreeHunk,
     listRuns,
     getRun,
     createRun,
@@ -1851,6 +1870,17 @@ export async function handleCodingApi(req, res, urlOrPathname, deps = {}) {
       if (segs.length === 2 && sub === 'integrate' && method === 'POST') {
         const out = await ctrl.integrateWorktree(id, body);
         sendJson(res, out.ok ? 200 : (out.status || 400), out);
+        return true;
+      }
+      if (segs.length === 2 && sub === 'hunks' && isRead) {
+        const out = await ctrl.getWorktreeHunks(id);
+        sendJson(res, out.ok ? 200 : (out.status || 400), out, isHead);
+        return true;
+      }
+      if (segs.length === 4 && sub === 'hunks' && segs[3] === 'revert' && method === 'POST') {
+        const hunkId = decodeURIComponent(segs[2] || '');
+        const out = await ctrl.revertWorktreeHunk(id, hunkId, body);
+        sendJson(res, out.ok ? 200 : (Number.isInteger(out.status) ? out.status : 409), out);
         return true;
       }
       sendJson(res, 404, { ok: false, error: '未知 Worktree 子路由' });

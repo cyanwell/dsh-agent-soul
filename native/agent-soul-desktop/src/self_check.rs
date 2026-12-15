@@ -2202,38 +2202,38 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // 行为校验 4 (v4.2.5-preview.1): 版本号与 Cargo.toml 同步及悬浮桌宠自适应帧率门禁
+        // 行为校验 4: 版本号与 Cargo.toml 同步及悬浮桌宠 144Hz / 静止零定时帧门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.2.5-preview.1");
+        assert_eq!(APP_VERSION, "4.2.6-preview.1");
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(
+            crate::compute_floating_repaint_interval_us(
                 false, false, false, false, false, 0.0, false, false
             ),
-            66
+            0
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(
+            crate::compute_floating_repaint_interval_us(
                 false, false, false, false, false, 0.0, false, true
             ),
-            100
+            120_000
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(
+            crate::compute_floating_repaint_interval_us(
                 true, false, false, false, false, 0.0, false, false
             ),
-            16
+            6_944
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(
+            crate::compute_floating_repaint_interval_us(
                 false, false, true, false, false, 0.0, false, false
             ),
-            16
+            6_944
         );
         assert_eq!(
-            crate::compute_floating_repaint_interval_ms(
+            crate::compute_floating_repaint_interval_us(
                 false, false, false, false, true, 0.0, false, false
             ),
-            16
+            6_944
         );
     }
 }

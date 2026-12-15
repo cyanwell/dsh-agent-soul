@@ -24,6 +24,58 @@ export const WORKTREE_STATUSES = Object.freeze([
 
 const DEFAULT_PROTECTED_BRANCHES = Object.freeze(['main', 'master', 'release']);
 
+export function parseDiffHunks(patchText, { workspaceId = '', snapshotId = '' } = {}) {
+  const text = String(patchText || '');
+  const fileBlocks = text.split(/(?=^diff --git )/m).filter((block) => block.startsWith('diff --git '));
+  const hunks = [];
+  const patches = new Map();
+  for (const block of fileBlocks) {
+    const paths = /^diff --git a\/(.+?) b\/(.+)$/mu.exec(block);
+    const file = paths?.[2] || '';
+    if (!file) continue;
+    const lines = block.split(/\r?\n/u);
+    let index = 0;
+    while (index < lines.length) {
+      const headerIndex = lines.findIndex((line, at) => at >= index && /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/u.test(line));
+      if (headerIndex < 0) break;
+      const header = lines[headerIndex];
+      const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/u.exec(header);
+      const nextHeader = lines.findIndex((line, at) => at > headerIndex && /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/u.test(line));
+      const endIndex = nextHeader < 0 ? lines.length : nextHeader;
+      const bodyLines = lines.slice(headerIndex + 1, endIndex).filter((line, at, all) => {
+        if (at === all.length - 1 && line === '' && endIndex === lines.length) return false;
+        return line.startsWith(' ') || line.startsWith('+') || line.startsWith('-') || line.startsWith('\\');
+      });
+      const oldStart = Number(match[1]);
+      const oldCount = Number(match[2] ?? 1);
+      const newStart = Number(match[3]);
+      const newCount = Number(match[4] ?? 1);
+      const reverseHeader = `@@ -${newStart},${newCount} +${oldStart},${oldCount} @@${match[5]}`;
+      const reverseBody = bodyLines.map((line) => line.startsWith('+') ? `-${line.slice(1)}` : (line.startsWith('-') ? `+${line.slice(1)}` : line));
+      const beforeText = [header, ...bodyLines].join('\n');
+      const reverseBlock = [
+        `diff --git a/${file} b/${file}`,
+        `--- a/${file}`,
+        `+++ b/${file}`,
+        reverseHeader,
+        ...reverseBody,
+        '',
+      ].join('\n');
+      const hunkId = crypto.createHash('sha256').update(`${workspaceId}\0${file}\0${bodyLines.join('\n')}`).digest('hex').slice(0, 32);
+      const reversePatchRef = `hunk:${snapshotId}:${hunkId}`;
+      patches.set(reversePatchRef, reverseBlock);
+      hunks.push(Object.freeze({
+        hunkId, workspaceId, snapshotId, file, oldStart, oldCount, newStart, newCount,
+        preHash: crypto.createHash('sha256').update(beforeText).digest('hex'),
+        postHash: crypto.createHash('sha256').update([reverseHeader, ...reverseBody].join('\n')).digest('hex'),
+        reversePatchRef, reversible: true,
+      }));
+      index = endIndex;
+    }
+  }
+  return { hunks, patches };
+}
+
 export class WorktreeError extends Error {
   constructor(code, message, details = null) {
     super(message);
@@ -333,6 +385,7 @@ export class WorktreeManager {
       this._git.status(rec.worktreePath),
     ]);
     const headSha = snap.headSha || await this._git.revParse(rec.worktreePath, 'HEAD');
+    const parsedHunks = parseDiffHunks(snap.patchText, { workspaceId, snapshotId: snap.snapshotId });
 
     // 若绑定所有权且存在活跃租约，附带越权检查摘要
     const ownershipViolations = [];
@@ -365,8 +418,60 @@ export class WorktreeManager {
       changedPaths: snap.changedPaths,
       patchBuffer: snap.patchBuffer,
       patchText: snap.patchText,
+      hunks: parsedHunks.hunks,
       ownershipViolations,
     };
+  }
+
+  async revertHunk(workspaceId, hunkId, { snapshotHash = '' } = {}) {
+    const rec = this._getRecordOrThrow(workspaceId);
+    const blocked = (result) => {
+      rec.status = 'blocked';
+      rec.updatedAt = new Date().toISOString();
+      try { this._persistRegistry(rec.gitCommonDir || path.resolve(rec.repoRoot, '.git')); } catch { /* registry persistence is best effort on a blocked receipt */ }
+      return result;
+    };
+    const current = await this.diffWorktree(workspaceId);
+    const hunk = current.hunks.find((item) => item.hunkId === String(hunkId));
+    if (!hunk || !snapshotHash || snapshotHash !== current.snapshotId) {
+      return blocked({ ok: false, status: 'blocked', code: 'SNAPSHOT_MISMATCH', workspaceId, expectedSnapshotHash: snapshotHash || null, actualSnapshotHash: current.snapshotId });
+    }
+    const absolute = path.resolve(rec.worktreePath, hunk.file);
+    const rel = path.relative(rec.worktreePath, absolute);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return blocked({ ok: false, status: 'blocked', code: 'HUNK_PATH_INVALID' });
+    if (this._ownership && rec.writeScopes.length > 0) {
+      const ownership = this._ownership.canWrite(rec.agentId, hunk.file, {
+        repoId: rec.repoId, workspaceId: rec.workspaceId, workspaceRoot: rec.worktreePath,
+      });
+      if (!ownership.ok) return blocked({ ok: false, status: 'blocked', code: ownership.code || 'OWNERSHIP_CONFLICT', file: hunk.file });
+    }
+    let before;
+    try { before = fs.readFileSync(absolute); } catch { return blocked({ ok: false, status: 'blocked', code: 'HUNK_FILE_MISSING' }); }
+    const beforeHash = crypto.createHash('sha256').update(before).digest('hex');
+    const parserResult = parseDiffHunks(current.patchText, { workspaceId, snapshotId: current.snapshotId });
+    const reversePatch = parserResult.patches.get(hunk.reversePatchRef);
+    if (!reversePatch || !hunk.reversible) return blocked({ ok: false, status: 'blocked', code: 'HUNK_NOT_REVERSIBLE' });
+    const check = await this._git.checkPatch(rec.worktreePath, reversePatch, { index: false });
+    if (!check.ok) return blocked({ ok: false, status: 'blocked', code: 'HUNK_REVERSE_CHECK_FAILED', file: hunk.file });
+    const beforeApply = fs.readFileSync(absolute);
+    if (crypto.createHash('sha256').update(beforeApply).digest('hex') !== beforeHash) {
+      return blocked({ ok: false, status: 'blocked', code: 'FILE_HASH_CHANGED', file: hunk.file });
+    }
+    const applied = await this._git.applyPatch(rec.worktreePath, reversePatch, { index: false });
+    if (!applied.ok) return blocked({ ok: false, status: 'blocked', code: applied.code || 'HUNK_REVERT_FAILED', file: hunk.file });
+    const after = fs.readFileSync(absolute);
+    const afterHash = crypto.createHash('sha256').update(after).digest('hex');
+    if (afterHash === beforeHash) return blocked({ ok: false, status: 'blocked', code: 'HUNK_REVERT_NO_CHANGE', file: hunk.file, preHash: beforeHash, actualPostHash: afterHash });
+    const verifiedAfterHash = crypto.createHash('sha256').update(fs.readFileSync(absolute)).digest('hex');
+    if (verifiedAfterHash !== afterHash) return blocked({ ok: false, status: 'blocked', code: 'POST_HASH_CHANGED', file: hunk.file, preHash: beforeHash, expectedPostHash: afterHash, actualPostHash: verifiedAfterHash });
+    const postDiff = await this.diffWorktree(workspaceId);
+    const unchangedOtherHunksRemain = current.hunks
+      .filter((item) => item.file === hunk.file && item.hunkId !== hunk.hunkId)
+      .every((item) => postDiff.hunks.some((next) => next.hunkId === item.hunkId));
+    if (postDiff.hunks.some((item) => item.hunkId === hunk.hunkId) || !unchangedOtherHunksRemain) {
+      return blocked({ ok: false, status: 'blocked', code: 'HUNK_SCOPE_VALIDATION_FAILED', file: hunk.file, preHash: beforeHash, expectedPostHash: afterHash, actualPostHash: verifiedAfterHash });
+    }
+    return { ok: true, status: 'reverted', workspaceId, hunkId: hunk.hunkId, file: hunk.file, snapshotHash, preHash: beforeHash, expectedPostHash: afterHash, actualPostHash: verifiedAfterHash, changedPaths: [hunk.file] };
   }
 
   /**

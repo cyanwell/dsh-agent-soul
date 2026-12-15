@@ -60,6 +60,8 @@ let coreLockHandle = null;
 let loopProbe = null;
 import { SessionStore } from './session/store.mjs';
 import { ToolRegistry } from './tools/registry.mjs';
+import { createComputerUse, createComputerUseMcpTools, createPermissionGate } from './computer-use/index.mjs';
+import { createCuaApprovalQueue } from './harness/cua-approval-queue.mjs';
 import { LlmClient, isKeylessProfile } from './llm/client.mjs';
 import { AgentLoop } from './agent/loop.mjs';
 import { createServer, RESTART_EXIT_CODE, resolveRustAurabotProxyTimeoutMs } from './web/server.mjs';
@@ -310,6 +312,23 @@ try {
   if (!config.quiet) console.log('  [目标] MetaStore 未能打开，refresh 将明确降级 JSONL：' + String((e && e.message) || e).slice(0, 160));
 }
 const tools = new ToolRegistry();
+const cuaApprovalQueue = createCuaApprovalQueue();
+const computerUse = createComputerUse({
+  permissionGate: createPermissionGate({ confirmGrant: (details) => cuaApprovalQueue.request(details) }),
+});
+for (const definition of createComputerUseMcpTools(computerUse)) {
+  const effect = definition.name === 'soul_cua_action' ? 'write' : (definition.name === 'soul_cua_grant_window' ? 'write' : 'read');
+  try {
+    tools.register({
+      name: definition.name,
+      description: definition.description,
+      parameters: definition.inputSchema,
+      effect,
+      effects: [effect],
+      handler: (args, context) => definition.execute(args, context),
+    });
+  } catch { /* preserve an explicitly registered CUA provider tool */ }
+}
 const llm = new LlmClient(config.llm);
 const loop = new AgentLoop({ store, llm, tools, config });
 
@@ -414,10 +433,13 @@ const harnessRuntime = createHarnessRuntime({
   loop,
   tools,
   mcpHub: mcpClientHub,
+  persistRuns: true,
   log: (m) => { if (!config.quiet) console.log('  [Harness] ' + m); },
 });
 globalThis.__mcpClientHub = mcpClientHub;
 globalThis.__harnessRuntime = harnessRuntime;
+globalThis.__computerUse = computerUse;
+globalThis.__cuaApprovalQueue = cuaApprovalQueue;
 // ★ 提示音与语音播报：内核侧事件中心（挂钩在 harness/session-runtime.mjs 与 tools/ask.mjs，见 docs/notify-api.md）。
 //   只建对象（读一下 <dataDir>/notify/settings.json），不起子进程、不碰网络；建不起来不影响内核。
 try { (await import('./notify/index.mjs')).installNotify({ config }); }
@@ -1807,7 +1829,8 @@ if (managedPreflight) {
 //     **新增外层路由自动被覆盖** —— 不用记得同步。
 //   ★ auth.mjs 的 GUARDED 仍然补全了（内层兜底）—— 两层都判，漏一层还有另一层。
 // ═══════════════════════════════════════════════════════════════════════
-const outerAuth = createAuth({ dataDir: config.dataDir, log: (m) => { if (!config.quiet) console.log('  [鉴权/外层] ' + m); } });
+let outerAuth = null;
+outerAuth = createAuth({ dataDir: config.dataDir, log: (m) => { if (!config.quiet) console.log('  [鉴权/外层] ' + m); } });
 if (pluginHost && typeof pluginHost.setAuthVerifier === 'function') {
   pluginHost.setAuthVerifier(({ req, url }) => outerAuth.ok(req, url), { enforceWriteAuth: true });
 }
@@ -1940,7 +1963,7 @@ server.on('request', (req, res) => {
       return;
     }
     if (isHarnessPath(p0)) {
-      Promise.resolve(handleHarnessApi(req, res, p0, { harnessRuntime, mcpHub: mcpClientHub }))
+      Promise.resolve(handleHarnessApi(req, res, p0, { harnessRuntime, mcpHub: mcpClientHub, computerUse, cuaApprovalQueue, auth: outerAuth }))
         .catch(() => { try { res.destroy(); } catch {} });
       return;
     }

@@ -17,6 +17,7 @@ use egui::{
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// 灵境左侧七曜甲板快捷跳转目标工作台枚举（供 `main.rs` 响应点击）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,6 +631,7 @@ pub struct Live2DState {
     pulse_rings: Vec<StagePulseRing>,
     particles: Vec<StageParticle>,
     orbiters: Vec<OrbitButterfly>,
+    mesh_scratch: Vec<Arc<Mesh>>,
     rng_state: u64,
 
     // 角色形象切换浮窗状态（对齐 /api/avatars，供 main.rs 异步切换形象与重载立绘纹理）
@@ -716,6 +718,7 @@ impl Default for Live2DState {
             pulse_rings: Vec::new(),
             particles: Vec::new(),
             orbiters,
+            mesh_scratch: Vec::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
 
             avatar_picker_open: false,
@@ -2704,6 +2707,7 @@ pub fn render_live2d_stage_v24(
 
         // 预计算 36 切片 × 3 列共享形变网格顶点，前后态/眨眼/口型 100% 像素对齐！
         let grid = build_36_slice_deform_grid(r, state, anim_t);
+        let mut mesh_scratch_slot = 0usize;
 
         // 若正处于 300ms 双主题切场中，先淡出前主题角色
         if theme_ease < 0.995 {
@@ -2712,7 +2716,14 @@ pub fn render_live2d_stage_v24(
             {
                 let pt_a = ((1.0 - theme_ease) * 255.0).round() as u8;
                 if pt_a > 1 {
-                    draw_deformed_grid_texture(&painter, prev_theme_tex.id(), &grid, pt_a);
+                    draw_deformed_grid_texture(
+                        &painter,
+                        prev_theme_tex.id(),
+                        &grid,
+                        pt_a,
+                        &mut state.mesh_scratch,
+                        &mut mesh_scratch_slot,
+                    );
                 }
             }
         }
@@ -2722,14 +2733,28 @@ pub fn render_live2d_stage_v24(
             if let Some(prev_tex) = bank.texture_for_action(state.prev_action) {
                 let prev_a = ((1.0 - blend_ease) * theme_ease * 255.0).round() as u8;
                 if prev_a > 1 {
-                    draw_deformed_grid_texture(&painter, prev_tex.id(), &grid, prev_a);
+                    draw_deformed_grid_texture(
+                        &painter,
+                        prev_tex.id(),
+                        &grid,
+                        prev_a,
+                        &mut state.mesh_scratch,
+                        &mut mesh_scratch_slot,
+                    );
                 }
             }
         }
 
         // 主姿态立绘淡入
         let cur_a = (blend_ease * theme_ease * 255.0).round() as u8;
-        draw_deformed_grid_texture(&painter, tex.id(), &grid, cur_a);
+        draw_deformed_grid_texture(
+            &painter,
+            tex.id(),
+            &grid,
+            cur_a,
+            &mut state.mesh_scratch,
+            &mut mesh_scratch_slot,
+        );
 
         // 自然眨眼贴图叠层（沿用同一套 36 切片网格，精确混合 base.png <-> eyesClosed.png）
         if state.blink_val > 0.04
@@ -2744,7 +2769,14 @@ pub fn render_live2d_stage_v24(
         {
             if let Some(blink_tex) = bank.blink_texture() {
                 let ba = (state.blink_val * theme_ease * 246.0).round() as u8;
-                draw_deformed_grid_texture(&painter, blink_tex.id(), &grid, ba);
+                draw_deformed_grid_texture(
+                    &painter,
+                    blink_tex.id(),
+                    &grid,
+                    ba,
+                    &mut state.mesh_scratch,
+                    &mut mesh_scratch_slot,
+                );
             }
         }
 
@@ -2764,7 +2796,14 @@ pub fn render_live2d_stage_v24(
                 let eye_guard = (1.0 - state.blink_val * 0.65).clamp(0.25, 1.0);
                 let ma = (state.mouth_val * eye_guard * theme_ease * 228.0).round() as u8;
                 if ma > 2 {
-                    draw_deformed_grid_texture(&painter, talk_tex.id(), &grid, ma);
+                    draw_deformed_grid_texture(
+                        &painter,
+                        talk_tex.id(),
+                        &grid,
+                        ma,
+                        &mut state.mesh_scratch,
+                        &mut mesh_scratch_slot,
+                    );
                 }
             }
         }
@@ -3318,7 +3357,6 @@ pub fn render_live2d_stage_v24(
     if crate::theme::is_low_power_lite_mode() {
         return (triggered_action, deck_action);
     }
-    let focused = ui.ctx().input(|i| i.focused);
     let motion_mode = crate::theme::active_motion_mode();
     let speaking_now = state.streaming_speaking
         || soulrig
@@ -3331,41 +3369,10 @@ pub fn render_live2d_stage_v24(
         || state.theme_transition < 0.99
         || state.pat_tilt.abs() > 0.01
         || state.bounce.abs() > 0.01;
-    let delay_ms = match motion_mode {
-        crate::theme::MotionMode::Off => {
-            if speaking_now {
-                120
-            } else {
-                1500
-            }
-        }
-        crate::theme::MotionMode::Reduced => {
-            if focused && has_active_fx {
-                33
-            } else if focused {
-                120
-            } else if speaking_now {
-                80
-            } else {
-                360
-            }
-        }
-        crate::theme::MotionMode::Full => {
-            if focused {
-                if has_active_fx {
-                    16
-                } else {
-                    33
-                }
-            } else if speaking_now {
-                66
-            } else {
-                320
-            }
-        }
-    };
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(delay_ms));
+    if speaking_now || (motion_mode != crate::theme::MotionMode::Off && has_active_fx) {
+        ui.ctx()
+            .request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
+    }
     (triggered_action, deck_action)
 }
 
@@ -3508,12 +3515,53 @@ fn build_36_slice_deform_grid(r: Rect, state: &Live2DState, elapsed: f32) -> Def
     DeformGrid { rows, base_rect: r }
 }
 
-fn draw_deformed_grid_texture(painter: &Painter, tex_id: TextureId, grid: &DeformGrid, alpha: u8) {
+fn live2d_mesh_indices() -> &'static [u32] {
+    static INDICES: OnceLock<Vec<u32>> = OnceLock::new();
+    INDICES.get_or_init(|| {
+        let mut indices = Vec::with_capacity(MESH_SLICES * 12);
+        for i in 0..MESH_SLICES {
+            let r0 = (i * 3) as u32;
+            let r1 = ((i + 1) * 3) as u32;
+            indices.extend_from_slice(&[
+                r0,
+                r0 + 1,
+                r1 + 1,
+                r0,
+                r1 + 1,
+                r1,
+                r0 + 1,
+                r0 + 2,
+                r1 + 2,
+                r0 + 1,
+                r1 + 2,
+                r1 + 1,
+            ]);
+        }
+        indices
+    })
+}
+
+fn draw_deformed_grid_texture(
+    painter: &Painter,
+    tex_id: TextureId,
+    grid: &DeformGrid,
+    alpha: u8,
+    scratch: &mut Vec<Arc<Mesh>>,
+    scratch_slot: &mut usize,
+) {
     if alpha == 0 {
         return;
     }
     let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-    let mut mesh = Mesh::with_texture(tex_id);
+    let slot = *scratch_slot;
+    *scratch_slot += 1;
+    if scratch.len() <= slot {
+        scratch.resize_with(slot + 1, || Arc::new(Mesh::with_texture(tex_id)));
+    }
+    let mesh = Arc::make_mut(&mut scratch[slot]);
+    mesh.texture_id = tex_id;
+    mesh.vertices.clear();
+    mesh.indices.clear();
     mesh.vertices.reserve((MESH_SLICES + 1) * 3);
     mesh.indices.reserve(MESH_SLICES * 12);
 
@@ -3536,18 +3584,9 @@ fn draw_deformed_grid_texture(painter: &Painter, tex_id: TextureId, grid: &Defor
         });
     }
 
-    for i in 0..MESH_SLICES {
-        let r0 = (i * 3) as u32;
-        let r1 = ((i + 1) * 3) as u32;
-        // 左半片
-        mesh.add_triangle(r0, r0 + 1, r1 + 1);
-        mesh.add_triangle(r0, r1 + 1, r1);
-        // 右半片
-        mesh.add_triangle(r0 + 1, r0 + 2, r1 + 2);
-        mesh.add_triangle(r0 + 1, r1 + 2, r1 + 1);
-    }
+    mesh.indices.extend_from_slice(live2d_mesh_indices());
 
-    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::mesh(Arc::clone(&scratch[slot])));
 }
 
 // ── 体积背光、斜向月辉极光体积光束、浮升星萤、3D 月辉星盘法阵、双螺旋晶蝶阵 ─────────
@@ -9155,6 +9194,55 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live2d_mesh_topology_is_cached_and_mesh_storage_is_reused() {
+        let indices = live2d_mesh_indices();
+        assert_eq!(indices.len(), MESH_SLICES * 12);
+        assert!(indices.iter().all(|index| *index < ((MESH_SLICES + 1) * 3) as u32));
+
+        let context = egui::Context::default();
+        let grid = DeformGrid {
+            rows: (0..=MESH_SLICES)
+                .map(|row| {
+                    let y = row as f32;
+                    [pos2(0.0, y), pos2(1.0, y), pos2(2.0, y)]
+                })
+                .collect(),
+            base_rect: Rect::from_min_size(Pos2::ZERO, vec2(2.0, MESH_SLICES as f32)),
+        };
+        let mut scratch = Vec::new();
+        let first = context.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_deformed_grid_texture(
+                    ui.painter(),
+                    TextureId::default(),
+                    &grid,
+                    255,
+                    &mut scratch,
+                    &mut 0,
+                );
+            });
+        });
+        let vertex_capacity = scratch[0].vertices.capacity();
+        let index_capacity = scratch[0].indices.capacity();
+        drop(first);
+        let second = context.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_deformed_grid_texture(
+                    ui.painter(),
+                    TextureId::default(),
+                    &grid,
+                    255,
+                    &mut scratch,
+                    &mut 0,
+                );
+            });
+        });
+        assert_eq!(scratch[0].vertices.capacity(), vertex_capacity);
+        assert_eq!(scratch[0].indices.capacity(), index_capacity);
+        assert!(!second.shapes.is_empty());
+    }
 
     #[test]
     fn test_7_spring_nodes_converge_and_lag_smoothly() {

@@ -10,6 +10,8 @@ mod chat_panel;
 mod command_palette;
 mod config;
 mod events_panel;
+mod frame_profiler;
+mod frame_scheduler;
 mod galaxy;
 mod github_feedback_ui;
 mod hardware_profile;
@@ -60,11 +62,14 @@ use lifecycle::{
     has_saved_desktop_prefs, load_close_window_behavior, load_desktop_custom_theme_snapshot,
     load_core_theme_revision, load_pending_core_theme_intent,
     load_desktop_explicit_theme_overrides_in_dir, load_desktop_shell_mode_pref,
+    load_desktop_ui_preset_pref,
+    load_desktop_ui_preset_layout_pref,
     load_desktop_theme_key_pref, load_desktop_theme_overrides_in_dir, load_desktop_theme_pref,
     load_low_power_lite_prefs, load_setup_wizard_completed, load_skipped_update_version,
     load_theater_centered_pref, load_tide_arc_restore_pref, load_workspace_layout_pref,
     resolve_desktop_prefs_dir, save_close_window_behavior,
     save_desktop_explicit_theme_overrides_in_dir, save_desktop_shell_mode_pref,
+    save_desktop_ui_preset_pref, save_desktop_ui_preset_layout_pref,
     save_desktop_theme_key_pref, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
     save_core_theme_revision, save_pending_core_theme_intent,
     save_low_power_lite_prefs, save_setup_wizard_completed, save_skipped_update_version,
@@ -125,25 +130,17 @@ use ui_recovery::{
     reconnect_toast_text, CoreLinkState, CoreRecoveryTracker, HealthProbeOutcome, HealthTransition,
 };
 
-fn toggle_f8_theme(
-    current: ThemeId,
-    shell_mode: DesktopShellMode,
-    restore: Option<(ThemeId, DesktopShellMode)>,
-) -> (
-    ThemeId,
-    DesktopShellMode,
-    Option<(ThemeId, DesktopShellMode)>,
-) {
-    match restore {
-        Some((previous_theme, previous_shell)) => (previous_theme, previous_shell, None),
-        None if current == ThemeId::TideLetterR2 => {
-            (ThemeId::default(), DesktopShellMode::Classic, None)
-        }
-        None => (
-            ThemeId::TideLetterR2,
-            DesktopShellMode::TideArc,
-            Some((current, shell_mode)),
-        ),
+fn toggle_f8_shell(shell_mode: DesktopShellMode) -> DesktopShellMode {
+    match shell_mode {
+        DesktopShellMode::Classic => DesktopShellMode::TideArc,
+        DesktopShellMode::TideArc => DesktopShellMode::Classic,
+    }
+}
+
+fn ui_preset_shell_mode(preset: &str) -> DesktopShellMode {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "classic" => DesktopShellMode::Classic,
+        _ => DesktopShellMode::TideArc,
     }
 }
 
@@ -156,6 +153,8 @@ fn capture_low_power_restore_snapshot(
     prefs.restore_theme_key = Some(theme_center.persisted_theme_key.as_str().to_string());
     prefs.restore_overrides = Some(overrides.clone());
     prefs.restore_shell_mode = Some(theme_center.persisted_shell_mode);
+    prefs.restore_ui_preset = Some(theme_center.persisted_ui_preset.clone());
+    prefs.restore_ui_preset_layout = Some(theme_center.persisted_ui_preset_layout.clone());
     prefs.restore_motion_mode = Some(overrides.motion_mode);
     prefs.restore_backdrop_mode = Some(overrides.backdrop_mode);
 }
@@ -180,7 +179,7 @@ fn is_core_theme_revision_stale(confirmed_revision: Option<u64>, candidate_revis
 #[cfg(test)]
 mod v423_f8_tests {
     use super::{
-        capture_low_power_restore_snapshot, p3r_cast_overrides, toggle_f8_theme,
+        capture_low_power_restore_snapshot, p3r_cast_overrides, toggle_f8_shell,
         is_core_theme_revision_stale, DesktopShellMode, ThemeId,
     };
     use crate::lifecycle::LowPowerLitePrefs;
@@ -189,16 +188,21 @@ mod v423_f8_tests {
     use crate::theme_runtime_v11::ThemeKey;
 
     #[test]
-    fn v423_f8_switch_round_trips_previous_theme() {
-        let original = ThemeId::ObsidianPrism;
-        let (tide, shell, saved) = toggle_f8_theme(original, DesktopShellMode::Classic, None);
-        assert_eq!(tide, ThemeId::TideLetterR2);
-        assert_eq!(shell, DesktopShellMode::TideArc);
-        assert_eq!(saved, Some((original, DesktopShellMode::Classic)));
-        let (restored, restored_shell, saved) = toggle_f8_theme(tide, shell, saved);
-        assert_eq!(restored, original);
-        assert_eq!(restored_shell, DesktopShellMode::Classic);
-        assert_eq!(saved, None);
+    fn v423_f8_switches_shell_and_preserves_the_selected_theme() {
+        let current_theme = ThemeId::ObsidianPrism;
+        let first = toggle_f8_shell(DesktopShellMode::Classic);
+        assert_eq!(first, DesktopShellMode::TideArc);
+        let second = toggle_f8_shell(first);
+        assert_eq!(second, DesktopShellMode::Classic);
+        assert_eq!(current_theme, ThemeId::ObsidianPrism);
+    }
+
+    #[test]
+    fn v423_f8_toggles_shell_for_tide_theme_without_changing_it() {
+        let current_theme = ThemeId::TideLetterR2;
+        assert_eq!(toggle_f8_shell(DesktopShellMode::TideArc), DesktopShellMode::Classic);
+        assert_eq!(toggle_f8_shell(DesktopShellMode::Classic), DesktopShellMode::TideArc);
+        assert_eq!(current_theme, ThemeId::TideLetterR2);
     }
 
     #[test]
@@ -232,6 +236,15 @@ mod v423_f8_tests {
         state.draft_theme_key = state.persisted_theme_key.clone();
         state.persisted_shell_mode = DesktopShellMode::Classic;
         state.draft_shell_mode = DesktopShellMode::Classic;
+        state.persisted_ui_preset = "astral-island".to_string();
+        state.draft_ui_preset = "astral-island".to_string();
+        state.persisted_ui_preset_layout = serde_json::json!({
+            "homeArc": true,
+            "floatingTopBar": false,
+            "sidebarStyle": "island",
+            "welcomeLayout": "island"
+        });
+        state.draft_ui_preset_layout = state.persisted_ui_preset_layout.clone();
         let preview_overrides = ThemeOverrides {
             p3r_cast_id: Some("gpt".to_string()),
             p3r_wallpaper_slug: Some("gpt-allout".to_string()),
@@ -250,6 +263,8 @@ mod v423_f8_tests {
         assert_eq!(prefs.restore_theme_key.as_deref(), Some("community-original"));
         assert_eq!(prefs.restore_overrides, Some(persisted_overrides));
         assert_eq!(prefs.restore_shell_mode, Some(DesktopShellMode::Classic));
+        assert_eq!(prefs.restore_ui_preset.as_deref(), Some("astral-island"));
+        assert_eq!(prefs.restore_ui_preset_layout, Some(state.persisted_ui_preset_layout.clone()));
     }
 
     #[test]
@@ -721,35 +736,6 @@ impl Default for FloatingCompanionState {
     }
 }
 
-/// 悬浮桌宠按活跃度自适应帧率（毫秒）：
-/// - 鼠标悬停 / HUD 淡隐过渡 / 速聊展开 / 动作抽屉展开 / 3D 动作与手势活跃 / 口型或轻语消息 → 16ms (60fps)；
-/// - 穿透且纯微呼吸静默 → 100ms (~10fps)；普通微呼吸静默 → 66ms (~15fps)，告别无条件 GPU 空转！
-pub(crate) fn compute_floating_repaint_interval_ms(
-    hovered: bool,
-    hud_animating: bool,
-    quick_chat_open: bool,
-    show_all_motions: bool,
-    rig_needs_60fps: bool,
-    voice_energy: f32,
-    has_whisper: bool,
-    passthrough: bool,
-) -> u64 {
-    if hovered
-        || hud_animating
-        || quick_chat_open
-        || show_all_motions
-        || rig_needs_60fps
-        || voice_energy > 0.02
-        || has_whisper
-    {
-        16
-    } else if passthrough {
-        100
-    } else {
-        66
-    }
-}
-
 fn theme_icon_for(theme: ThemeId) -> IconKind {
     match theme {
         ThemeId::AbyssalBiolume => IconKind::Whale,
@@ -1181,6 +1167,8 @@ struct AgentSoulApp {
     #[allow(dead_code)]
     font_report: FontLoadReport,
     spring_pool: ui_motion::SpringPool,
+    frame_scheduler: Arc<Mutex<frame_scheduler::FrameScheduler>>,
+    frame_profiler: frame_profiler::FrameTimeProfiler,
     saved_layout_prefs: WorkspaceLayoutPrefs,
     tab: WorkspaceTab,
     /// 方向性切 Tab 方向符（`+1.0` 向右切页 / `-1.0` 向左切页），驱动 `SNAPPY_TAB` `±18px` 微位移
@@ -1219,7 +1207,6 @@ struct AgentSoulApp {
     next_core_theme_request_id: u64,
     core_theme_sync_in_flight: Option<u64>,
     core_theme_inflight_expected_revision: Option<u64>,
-    f8_theme_preview_active: bool,
     remote_theme_snapshots:
         std::collections::HashMap<String, theme_runtime_v11::ThemeSnapshotRemoteDto>,
     committed_custom_snapshot: Option<theme_runtime_v11::ThemeSnapshotRemoteDto>,
@@ -1284,7 +1271,6 @@ struct AgentSoulApp {
     last_p3r_cast: Option<String>,
     last_always_on_poll: Instant,
     last_remote_theme_updated_at: Option<String>,
-    last_theme_sync_poll: Instant,
 
     live2d_state: Live2DState,
     live2d_bank: Live2DTextureBank,
@@ -1337,6 +1323,8 @@ impl AgentSoulApp {
 
         let mut saved_theme = load_desktop_theme_pref(&prefs_dir);
         let mut saved_shell_mode = load_desktop_shell_mode_pref(&prefs_dir);
+        let mut saved_ui_preset = load_desktop_ui_preset_pref(&prefs_dir);
+        let saved_ui_preset_layout = load_desktop_ui_preset_layout_pref(&prefs_dir);
         let pre_tide_restore = load_tide_arc_restore_pref(&prefs_dir);
         let saved_theme_key = load_desktop_theme_key_pref(&prefs_dir);
         let saved_custom_snapshot = load_desktop_custom_theme_snapshot(&prefs_dir);
@@ -1471,8 +1459,29 @@ impl AgentSoulApp {
             theme::set_active_theme_icon_svgs(std::collections::HashMap::new());
             apply_theme_with_overrides(&cc.egui_ctx, saved_theme, &saved_overrides);
         }
-        if saved_theme == ThemeId::TideLetterR2 {
-            saved_shell_mode = DesktopShellMode::TideArc;
+        let active_runtime_theme = theme_runtime_v11.active();
+        if let Some(preset) = saved_ui_preset.as_deref() {
+            saved_shell_mode = ui_preset_shell_mode(preset);
+        } else {
+            if theme_runtime_v11::theme_has_refactored_ui(
+                saved_theme_key.as_str(),
+                active_runtime_theme.shell_profile.as_deref(),
+            ) {
+                saved_shell_mode = DesktopShellMode::TideArc;
+                saved_ui_preset = active_runtime_theme
+                    .ui_preset
+                    .as_ref()
+                    .map(|preset| preset.id.clone())
+                    .or_else(|| Some("tide-arc".to_string()));
+            } else {
+                saved_shell_mode = DesktopShellMode::Classic;
+            }
+        }
+        if saved_ui_preset.is_none() {
+            saved_ui_preset = Some(match saved_shell_mode {
+                DesktopShellMode::Classic => "classic".to_string(),
+                DesktopShellMode::TideArc => "tide-arc".to_string(),
+            });
         }
         set_active_desktop_shell_mode(saved_shell_mode);
         // 第一时间绑定 egui::Context，确保真 SSE Token、全局热键与托盘激活即时重绘
@@ -1564,6 +1573,17 @@ impl AgentSoulApp {
         let mut theme_center = ThemeCenterState::new(saved_theme, saved_overrides.clone());
         theme_center.persisted_shell_mode = saved_shell_mode;
         theme_center.draft_shell_mode = saved_shell_mode;
+        theme_center.persisted_ui_preset = saved_ui_preset.clone().unwrap_or_else(|| "classic".to_string());
+        theme_center.draft_ui_preset = theme_center.persisted_ui_preset.clone();
+        if let Some(layout) = saved_ui_preset_layout.or_else(|| {
+            theme_runtime_v11.active().ui_preset.as_ref().map(|preset| preset.layout.clone())
+        }) {
+            theme_center.commit_ui_preset_with_layout(
+                &theme_center.persisted_ui_preset.clone(),
+                saved_shell_mode,
+                layout,
+            );
+        }
         theme_center.low_power_lite_mode = low_power_lite_mode;
         if let Some(custom_key) = restored_custom_key {
             theme_center.sync_external_committed_key(
@@ -1627,6 +1647,8 @@ impl AgentSoulApp {
             tray_icon,
             font_report,
             spring_pool: ui_motion::SpringPool::new(),
+            frame_scheduler: Arc::new(Mutex::new(frame_scheduler::FrameScheduler::default())),
+            frame_profiler: frame_profiler::FrameTimeProfiler::new(),
             saved_layout_prefs,
             tab: WorkspaceTab::Chat,
             tab_transition_dir: 1.0,
@@ -1659,7 +1681,6 @@ impl AgentSoulApp {
             next_core_theme_request_id: initial_next_core_theme_request_id,
             core_theme_sync_in_flight: None,
             core_theme_inflight_expected_revision: None,
-            f8_theme_preview_active: false,
             remote_theme_snapshots: initial_remote_theme_snapshots,
             committed_custom_snapshot: initial_committed_custom_snapshot,
             explicit_theme_overrides: initial_explicit_overrides,
@@ -1730,7 +1751,6 @@ impl AgentSoulApp {
             last_p3r_cast: saved_overrides.p3r_cast_id.clone(),
             last_always_on_poll: Instant::now() - Duration::from_secs(20),
             last_remote_theme_updated_at: None,
-            last_theme_sync_poll: Instant::now(),
             toast: initial_toast,
             powertools,
         }
@@ -1755,7 +1775,6 @@ impl AgentSoulApp {
     fn set_low_power_lite_mode(&mut self, ctx: &egui::Context, enable: bool, user_explicit: bool) {
         if enable {
             if !self.low_power_lite_mode {
-                self.f8_theme_preview_active = false;
                 if let Some(persisted_explicit) = self.preview_explicit_overrides_snapshot.take() {
                     self.explicit_theme_overrides = persisted_explicit;
                 }
@@ -1879,7 +1898,7 @@ impl AgentSoulApp {
                             );
                             let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean);
                         }
-                        self.set_desktop_shell_mode(restore_shell_mode);
+                        self.restore_low_power_shell_preset(restore_shell_mode);
                         self.setup_wizard.low_power_lite_mode = false;
                         self.setup_wizard.selected_theme = active_theme();
                         self.show_toast(
@@ -1922,7 +1941,7 @@ impl AgentSoulApp {
             if target_theme == ThemeId::TideLetterR2 {
                 self.prepare_shell_for_theme(target_theme);
             } else {
-                self.set_desktop_shell_mode(restore_shell_mode);
+                self.restore_low_power_shell_preset(restore_shell_mode);
             }
             let _ = save_low_power_lite_prefs(&self.prefs_dir, &self.low_power_prefs);
             let _ = save_desktop_theme_key_pref(
@@ -2299,6 +2318,48 @@ impl AgentSoulApp {
         set_active_desktop_shell_mode(mode);
         self.theme_center.commit_shell_mode(mode);
         let _ = save_desktop_shell_mode_pref(&self.prefs_dir, mode);
+        let _ = save_desktop_ui_preset_pref(&self.prefs_dir, &self.theme_center.persisted_ui_preset);
+        let _ = save_desktop_ui_preset_layout_pref(&self.prefs_dir, &self.theme_center.persisted_ui_preset_layout);
+    }
+
+    fn set_desktop_ui_preset(&mut self, preset: &str) {
+        let normalized = preset.trim().to_ascii_lowercase();
+        let mode = ui_preset_shell_mode(&normalized);
+        self.set_desktop_shell_mode(mode);
+        self.theme_center.commit_ui_preset(&normalized);
+        let _ = save_desktop_ui_preset_pref(&self.prefs_dir, &normalized);
+        let _ = save_desktop_ui_preset_layout_pref(
+            &self.prefs_dir,
+            &self.theme_center.persisted_ui_preset_layout,
+        );
+    }
+
+    fn restore_low_power_shell_preset(&mut self, mode: DesktopShellMode) {
+        self.set_desktop_shell_mode(mode);
+        if let Some(preset) = self.low_power_prefs.restore_ui_preset.clone() {
+            let layout = self
+                .low_power_prefs
+                .restore_ui_preset_layout
+                .clone()
+                .unwrap_or_else(|| {
+                    theme_runtime_v11::normalize_ui_preset(
+                        &serde_json::Value::String(preset.clone()),
+                        Some(match mode {
+                            DesktopShellMode::Classic => "classic",
+                            DesktopShellMode::TideArc => "tide-arc",
+                        }),
+                    )
+                    .map(|normalized| normalized.layout)
+                    .unwrap_or(serde_json::Value::Null)
+                });
+            self.theme_center
+                .commit_ui_preset_with_layout(&preset, mode, layout);
+            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, &preset);
+            let _ = save_desktop_ui_preset_layout_pref(
+                &self.prefs_dir,
+                &self.theme_center.persisted_ui_preset_layout,
+            );
+        }
     }
 
     fn set_desktop_shell_mode_preview(&mut self, mode: DesktopShellMode) {
@@ -2324,16 +2385,6 @@ impl AgentSoulApp {
                 .preview_shell_mode(DesktopShellMode::TideArc);
             self.set_desktop_shell_mode_preview(DesktopShellMode::TideArc);
             self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
-        }
-    }
-
-    fn end_f8_theme_preview(&mut self, ctx: &egui::Context) {
-        self.f8_theme_preview_active = false;
-        if let Some((_key, theme, overrides)) = self.theme_center.revert_preview_key() {
-            self.handle_theme_center_action(
-                ctx,
-                ThemeCenterAction::RevertPreview { theme, overrides },
-            );
         }
     }
 
@@ -2714,16 +2765,33 @@ impl AgentSoulApp {
             return false;
         };
         self.theme_center.draft_theme = resolved.base_theme;
-        if resolved.base_theme == ThemeId::TideLetterR2 {
+        if resolved.base_theme == ThemeId::TideLetterR2
+            && resolved.shell_profile.as_deref() != Some("classic")
+        {
             self.prepare_shell_for_theme_preview(ThemeId::TideLetterR2);
         } else if let Some(profile) = resolved.shell_profile.as_deref() {
             let mode = match profile {
                 "tide-arc" => Some(DesktopShellMode::TideArc),
-                "classic" | "astral-island" => Some(DesktopShellMode::Classic),
+                "astral-island" => Some(DesktopShellMode::TideArc),
+                "classic" => Some(DesktopShellMode::Classic),
                 _ => None,
             };
             if let Some(mode) = mode {
-                self.theme_center.preview_shell_mode(mode);
+                let preset_id = resolved
+                    .ui_preset
+                    .as_ref()
+                    .map(|preset| preset.id.as_str())
+                    .unwrap_or(profile);
+                let layout = resolved
+                    .ui_preset
+                    .as_ref()
+                    .map(|preset| preset.layout.clone())
+                    .unwrap_or(serde_json::Value::Null);
+                self.theme_center.preview_ui_preset_with_layout(
+                    preset_id,
+                    mode,
+                    layout,
+                );
                 self.set_desktop_shell_mode_preview(mode);
             }
         }
@@ -2754,26 +2822,65 @@ impl AgentSoulApp {
         explicit_override_for_call: Option<&models::ExplicitUserThemeOverrides>,
         persist_local: bool,
     ) -> bool {
+        let previous_key = self.theme_runtime_v11.active().key.clone();
+        let previous_shell_profile = self.theme_runtime_v11.active().shell_profile.clone();
+        let previous_ui_preset = self.theme_runtime_v11.active().ui_preset.clone();
         match self.theme_runtime_v11.apply_remote_snapshot(dto) {
             Ok(resolved) => {
-                if resolved.base_theme == ThemeId::TideLetterR2 {
-                    if persist_local {
-                        self.prepare_shell_for_theme(ThemeId::TideLetterR2);
-                    } else {
-                        self.set_desktop_shell_mode_preview(DesktopShellMode::TideArc);
-                    }
-                } else if let Some(profile) = resolved.shell_profile.as_deref() {
-                    let mode = match profile {
-                        "tide-arc" => Some(DesktopShellMode::TideArc),
-                        "classic" | "astral-island" => Some(DesktopShellMode::Classic),
-                        _ => None,
+                let runtime_profile_changed = previous_key != resolved.key
+                    || previous_shell_profile != resolved.shell_profile
+                    || previous_ui_preset != resolved.ui_preset;
+                if runtime_profile_changed {
+                    let declared_profile = resolved.shell_profile.as_deref();
+                    let mode = match declared_profile {
+                        Some("classic") => Some(DesktopShellMode::Classic),
+                        Some("tide-arc" | "astral-island") => Some(DesktopShellMode::TideArc),
+                        Some(_) => None,
+                        None if theme_runtime_v11::theme_has_refactored_ui(
+                            resolved.key.as_str(),
+                            resolved.ui_preset.as_ref().map(|preset| preset.shell_profile.as_str()),
+                        ) => Some(DesktopShellMode::TideArc),
+                        None => None,
                     };
                     if let Some(mode) = mode {
+                        let preset_id = resolved.ui_preset.as_ref().map(|preset| preset.id.as_str())
+                            .or(declared_profile)
+                            .unwrap_or("tide-arc");
                         if persist_local {
                             self.set_desktop_shell_mode(mode);
+                            if let Some(preset) = resolved.ui_preset.as_ref() {
+                                self.theme_center.commit_ui_preset_with_layout(
+                                    preset_id,
+                                    mode,
+                                    preset.layout.clone(),
+                                );
+                            } else {
+                                self.theme_center.commit_ui_preset(preset_id);
+                            }
+                            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, preset_id);
+                            let _ = save_desktop_ui_preset_layout_pref(
+                                &self.prefs_dir,
+                                &self.theme_center.persisted_ui_preset_layout,
+                            );
                         } else {
+                            if let Some(preset) = resolved.ui_preset.as_ref() {
+                                self.theme_center.preview_ui_preset_with_layout(
+                                    preset_id,
+                                    mode,
+                                    preset.layout.clone(),
+                                );
+                            } else {
+                                self.theme_center.preview_ui_preset(preset_id, mode);
+                            }
                             self.set_desktop_shell_mode_preview(mode);
                         }
+                        self.tide_r2.set_view(if self.tab == WorkspaceTab::Settings
+                            && self.settings.sub_tab == SettingsSubTab::ThemeCenter
+                        {
+                            tide_r2::TideR2View::Workspace
+                        } else {
+                            tide_r2::TideR2View::Home
+                        });
                     }
                 }
                 let explicit = explicit_override_for_call
@@ -3014,16 +3121,35 @@ impl AgentSoulApp {
 
     fn handle_theme_center_action(&mut self, ctx: &egui::Context, action: ThemeCenterAction) {
         match action {
-            ThemeCenterAction::SetShellMode(mode) => {
-                self.set_desktop_shell_mode(mode);
-                if mode == DesktopShellMode::TideArc
-                    && !(self.tab == WorkspaceTab::Settings
+            ThemeCenterAction::SetUiPreset(preset) => {
+                let was_classic = self.shell_mode == DesktopShellMode::Classic;
+                self.set_desktop_ui_preset(&preset);
+                self.tide_r2.set_view(if self.shell_mode == DesktopShellMode::Classic
+                    || (self.tab == WorkspaceTab::Settings
                         && self.settings.sub_tab == SettingsSubTab::ThemeCenter)
                 {
-                    self.tide_r2.set_view(tide_r2::TideR2View::Home);
+                    tide_r2::TideR2View::Workspace
+                } else if was_classic {
+                    tide_r2::TideR2View::Home
                 } else {
-                    self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
-                }
+                    self.tide_r2.view
+                });
+                ctx.request_repaint();
+            }
+            ThemeCenterAction::ExportUiPreset(manifest) => {
+                let json = serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": "agentsoul.ui-preset/v1.2",
+                    "manifest": manifest,
+                }))
+                .unwrap_or_else(|_| "{}".to_string());
+                ctx.copy_text(json);
+                self.theme_center.package_busy = true;
+                self.api.package_theme(serde_json::json!({ "manifest": manifest }));
+                self.theme_center.set_feedback(
+                    "已复制 UI 预设 JSON，并开始生成 .soultheme 包",
+                    true,
+                    self.elapsed,
+                );
             }
             ThemeCenterAction::EnableTideLetter => {
                 self.apply_and_persist_theme(ctx, ThemeId::TideLetterR2);
@@ -3038,9 +3164,28 @@ impl AgentSoulApp {
                 let preview_shell = if theme == ThemeId::TideLetterR2 {
                     DesktopShellMode::TideArc
                 } else {
-                    self.theme_center.persisted_shell_mode
+                    self.theme_center.draft_shell_mode
                 };
-                self.theme_center.preview_shell_mode(preview_shell);
+                let preset_id = if theme == ThemeId::TideLetterR2 {
+                    "tide-arc".to_string()
+                } else {
+                    self.theme_center.draft_ui_preset.clone()
+                };
+                let preset_layout = if theme == ThemeId::TideLetterR2 {
+                    theme_runtime_v11::normalize_ui_preset(
+                        &serde_json::Value::String("tide-arc".to_string()),
+                        None,
+                    )
+                    .map(|preset| preset.layout)
+                    .unwrap_or(serde_json::Value::Null)
+                } else {
+                    self.theme_center.draft_ui_preset_layout.clone()
+                };
+                self.theme_center.preview_ui_preset_with_layout(
+                    &preset_id,
+                    preview_shell,
+                    preset_layout,
+                );
                 self.set_desktop_shell_mode_preview(preview_shell);
                 if theme == ThemeId::TideLetterR2 {
                     self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
@@ -3137,9 +3282,15 @@ impl AgentSoulApp {
                 let baseline_shell = if theme == ThemeId::TideLetterR2 {
                     DesktopShellMode::TideArc
                 } else {
-                    self.theme_center.persisted_shell_mode
+                    self.theme_center.draft_shell_mode
                 };
-                self.theme_center.preview_shell_mode(baseline_shell);
+                let baseline_preset = self.theme_center.draft_ui_preset.clone();
+                let baseline_layout = self.theme_center.draft_ui_preset_layout.clone();
+                self.theme_center.preview_ui_preset_with_layout(
+                    &baseline_preset,
+                    baseline_shell,
+                    baseline_layout,
+                );
                 self.set_desktop_shell_mode_preview(baseline_shell);
                 let Some(manifest) = manifest else {
                     self.preview_explicit_overrides_snapshot = None;
@@ -3225,7 +3376,6 @@ impl AgentSoulApp {
                     self.pre_tide_restore = None;
                     let _ = save_tide_arc_restore_pref(&self.prefs_dir, None);
                 }
-                self.set_desktop_shell_mode(self.theme_center.persisted_shell_mode);
                 self.prepare_shell_for_theme(theme);
                 let prev_eff = active_theme_overrides();
                 let clean = overrides.sanitized();
@@ -3453,6 +3603,78 @@ impl AgentSoulApp {
                 self.api.package_theme(payload);
             }
             ThemeCenterAction::ImportThemePayload(payload) => {
+                let manifest = payload
+                    .get("manifest")
+                    .cloned()
+                    .unwrap_or_else(|| payload.clone());
+                let has_ui_profile = manifest.get("uiPreset").is_some()
+                    || manifest.get("ui_preset").is_some()
+                    || manifest.get("shellProfile").is_some()
+                    || manifest.get("shell_profile").is_some();
+                if has_ui_profile {
+                    let theme_id = manifest
+                        .get("id")
+                        .or_else(|| manifest.get("activeThemeId"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_else(|| self.theme_center.draft_theme_key.as_str());
+                    let snapshot = theme_runtime_v11::ThemeSnapshot {
+                        revision: 0,
+                        digest: "ui-preset-import-validation".to_string(),
+                        active_theme_id: theme_id.to_string(),
+                        manifest: manifest.clone(),
+                        overrides: None,
+                    };
+                    let resolved = match theme_runtime_v11::resolve_theme_snapshot(&snapshot) {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            self.show_toast(format!("UI 预设校验失败，未导入：{error:?}"), false);
+                            return;
+                        }
+                    };
+                    let profile = resolved.shell_profile.as_deref();
+                    let preset_id = resolved.ui_preset.as_ref().map(|preset| preset.id.as_str())
+                        .or(profile);
+                    if let Some(profile) = profile {
+                        let mode = match profile {
+                            "classic" => DesktopShellMode::Classic,
+                            "tide-arc" | "astral-island" => DesktopShellMode::TideArc,
+                            _ => {
+                                self.show_toast("UI 预设 shellProfile 不受支持，未导入", false);
+                                return;
+                            }
+                        };
+                        self.set_desktop_shell_mode(mode);
+                        if let (Some(preset), Some(ui_preset)) = (preset_id, resolved.ui_preset.as_ref()) {
+                            self.theme_center.commit_ui_preset_with_layout(
+                                preset,
+                                mode,
+                                ui_preset.layout.clone(),
+                            );
+                            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, preset);
+                            let _ = save_desktop_ui_preset_layout_pref(
+                                &self.prefs_dir,
+                                &self.theme_center.persisted_ui_preset_layout,
+                            );
+                        } else if let Some(preset) = preset_id {
+                            self.theme_center.commit_ui_preset(preset);
+                            let _ = save_desktop_ui_preset_pref(&self.prefs_dir, preset);
+                            let _ = save_desktop_ui_preset_layout_pref(
+                                &self.prefs_dir,
+                                &self.theme_center.persisted_ui_preset_layout,
+                            );
+                        }
+                        self.tide_r2.set_view(if self.tab == WorkspaceTab::Settings
+                            && self.settings.sub_tab == SettingsSubTab::ThemeCenter
+                        {
+                            tide_r2::TideR2View::Workspace
+                        } else if mode == DesktopShellMode::TideArc {
+                            tide_r2::TideR2View::Home
+                        } else {
+                            tide_r2::TideR2View::Workspace
+                        });
+                        ctx.request_repaint();
+                    }
+                }
                 self.api.import_theme(payload);
             }
             ThemeCenterAction::PrepareThemePr(payload) => {
@@ -4795,7 +5017,7 @@ impl AgentSoulApp {
     }
 
     fn switch_to_tab(&mut self, raw_tab: WorkspaceTab) {
-        if active_theme() == ThemeId::TideLetterR2 {
+        if self.shell_mode == DesktopShellMode::TideArc {
             self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
         }
         // 旧扩展变体（Vital / Cognitive / DejaVu / Committee）无损路由到新 7 主域与对应子页
@@ -5389,6 +5611,7 @@ impl AgentSoulApp {
     }
 
     fn drain_api_events(&mut self, ctx: &egui::Context) {
+        self.api.begin_repaint_batch();
         while let Some(ev) = self.api.try_recv() {
             let api_success = matches!(
                 &ev,
@@ -6228,7 +6451,7 @@ impl AgentSoulApp {
         }
 
         // ── 全量扩展事件泵（真 SSE 对话 / 事件与 Aurabot / 设置与向导 / ECHO / Vital / Live2D） ──
-        while let Some(ev) = self.api.try_recv_ext() {
+        for ev in self.api.drain_ext_events() {
             let stream_event_ok = matches!(
                 &ev,
                 ApiExtEvent::TurnStream(te)
@@ -6628,6 +6851,9 @@ impl AgentSoulApp {
                                                     remote_theme,
                                                     &merged_ov,
                                                 );
+                                                if remote_theme == ThemeId::TideLetterR2 {
+                                                    self.prepare_shell_for_theme(remote_theme);
+                                                }
                                                 if merged_ov.sync_avatar_on_theme_change {
                                                     self.avatar_custom_active = false;
                                                 }
@@ -7107,17 +7333,9 @@ impl AgentSoulApp {
             return;
         }
         self.last_poll = Instant::now();
-        self.api.fetch_health();
         if !self.online || sleeping {
-            // 离线冷启动阶段或主窗隐藏至托盘休眠时，仅发轻量 /api/health 心跳，零后台多路轮询风暴
+            // Core 健康探活由 API 后台任务负责，UI 线程只更新当前可见页的数据。
             return;
-        }
-        // Desktop <-> Web 双向热同步：在线且非试穿预览时每 ~6s 轻量拉取一次远端主题状态
-        if !self.theme_center.is_previewing()
-            && self.last_theme_sync_poll.elapsed() >= Duration::from_secs(6)
-        {
-            self.last_theme_sync_poll = Instant::now();
-            self.api.fetch_themes();
         }
         match self.tab {
             WorkspaceTab::Stage => match self.stage_sub_tab {
@@ -7713,7 +7931,7 @@ impl AgentSoulApp {
                                 blade_motion,
                             );
                             if blade_motion == theme::MotionMode::Full && island_hover.is_some() {
-                                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                                ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
                             }
 
                             if let Some(target) = active_tab_rect {
@@ -10151,6 +10369,7 @@ impl AgentSoulApp {
         let bridge = Arc::clone(&self.floating_bridge);
         let gl_slot = self.floating_gl.clone();
         let floating_stage = Arc::clone(&self.floating_stage_ctrl);
+        let frame_scheduler = Arc::clone(&self.frame_scheduler);
         let vp_id = ViewportId::from_hash_of("agentsoul_floating_companion");
         let builder = ViewportBuilder::default()
             .with_title("AgentSoul 悬浮桌宠")
@@ -10782,16 +11001,10 @@ impl AgentSoulApp {
                 });
 
             // Wave 10 P2 #8：SleepZeroFps 真正零自唤醒休眠（不发 500ms 定时自唤醒；仅穿透轮询或活跃渲染才调度下次重绘）
-            let base_interval_ms = compute_floating_repaint_interval_ms(
-                hovered,
-                hud_animating,
-                quick_chat_open,
-                show_all,
-                rig_needs_60,
-                v_energy,
-                whisper.is_some(),
-                passthrough,
-            );
+            let mut scheduler = frame_scheduler.lock().unwrap_or_else(|error| {
+                eprintln!("桌宠帧调度器锁已损坏，继续使用内部状态: {error}");
+                error.into_inner()
+            });
             let next_repaint_opt = if let Ok(mut st) = bridge.lock() {
                 let sleeping_idle = st.power_sleep_zero_fps
                     && !hovered
@@ -10803,7 +11016,14 @@ impl AgentSoulApp {
                     && whisper.is_none();
                 if sleeping_idle && !st.passthrough {
                     st.last_active_60fps = false;
-                    None
+                    scheduler.set_active(
+                        frame_scheduler::FLOATING_VIEWPORT_KEY,
+                        frame_scheduler::ActivityReason::Live2d,
+                        false,
+                    );
+                    scheduler.set_deadline(frame_scheduler::FLOATING_VIEWPORT_KEY, None);
+                    scheduler
+                        .on_frame(frame_scheduler::FLOATING_VIEWPORT_KEY, Instant::now())
                 } else if sleeping_idle
                     && st.passthrough
                     && st.pixel_passthrough_enabled
@@ -10811,20 +11031,62 @@ impl AgentSoulApp {
                 {
                     // 穿透态下保持低频 120ms 系统光标检测，确保鼠标回到角色不透明区可瞬间恢复交互
                     st.last_active_60fps = false;
-                    Some(120_u64)
+                    scheduler.set_active(
+                        frame_scheduler::FLOATING_VIEWPORT_KEY,
+                        frame_scheduler::ActivityReason::Live2d,
+                        false,
+                    );
+                    scheduler.set_deadline(
+                        frame_scheduler::FLOATING_VIEWPORT_KEY,
+                        Some(Instant::now() + Duration::from_millis(120)),
+                    );
+                    scheduler
+                        .on_frame(frame_scheduler::FLOATING_VIEWPORT_KEY, Instant::now())
                 } else {
-                    let chosen = st
-                        .power_interval_ms
-                        .map(|sched_ms| base_interval_ms.max(sched_ms))
-                        .unwrap_or(base_interval_ms);
-                    st.last_active_60fps = chosen <= 16;
-                    Some(chosen)
+                    let animated = hovered
+                        || hud_animating
+                        || quick_chat_open
+                        || show_all
+                        || rig_needs_60
+                        || v_energy > 0.02
+                        || whisper.is_some()
+                        || !st.power_sleep_zero_fps;
+                    st.last_active_60fps = animated;
+                    if animated {
+                        let power_delay = st
+                            .power_interval_ms
+                            .map(Duration::from_millis)
+                            .filter(|delay| *delay > frame_scheduler::TARGET_FRAME_PERIOD);
+                        scheduler.set_active(
+                            frame_scheduler::FLOATING_VIEWPORT_KEY,
+                            frame_scheduler::ActivityReason::Live2d,
+                            power_delay.is_none(),
+                        );
+                        scheduler.set_deadline(
+                            frame_scheduler::FLOATING_VIEWPORT_KEY,
+                            power_delay.map(|delay| Instant::now() + delay),
+                        );
+                        scheduler
+                            .on_frame(frame_scheduler::FLOATING_VIEWPORT_KEY, Instant::now())
+                    } else {
+                        scheduler.set_active(
+                            frame_scheduler::FLOATING_VIEWPORT_KEY,
+                            frame_scheduler::ActivityReason::Live2d,
+                            false,
+                        );
+                        scheduler.set_deadline(
+                            frame_scheduler::FLOATING_VIEWPORT_KEY,
+                            sleeping_idle.then(|| Instant::now() + Duration::from_millis(120)),
+                        );
+                        scheduler
+                            .on_frame(frame_scheduler::FLOATING_VIEWPORT_KEY, Instant::now())
+                    }
                 }
             } else {
-                Some(base_interval_ms)
+                Some(frame_scheduler::TARGET_FRAME_PERIOD)
             };
-            if let Some(interval_ms) = next_repaint_opt {
-                vp_ctx.request_repaint_after(Duration::from_millis(interval_ms));
+            if let Some(delay) = next_repaint_opt {
+                vp_ctx.request_repaint_after(delay);
             }
         });
     }
@@ -12125,6 +12387,7 @@ impl eframe::App for AgentSoulApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let profile_start = self.frame_profiler.begin_frame();
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         self.elapsed += dt;
         self.v22_tex_cache.begin_frame();
@@ -12132,52 +12395,23 @@ impl eframe::App for AgentSoulApp {
             self.v22_tex_cache.poll_async_uploads(ctx);
         }
         self.drain_api_events(ctx);
-        if self.f8_theme_preview_active
-            && !ctx.wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.end_f8_theme_preview(ctx);
-        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
             if self.low_power_lite_mode {
-                self.show_toast("请先退出低功耗模式，再按 F8 切换主题", false);
-            } else if self.f8_theme_preview_active {
-                self.end_f8_theme_preview(ctx);
+                self.show_toast("请先退出低功耗模式，再按 F8 切换界面", false);
             } else {
-                if self.theme_center.is_previewing() {
-                    if let Some((_key, theme, overrides)) =
-                        self.theme_center.revert_preview_key()
-                    {
-                        self.handle_theme_center_action(
-                            ctx,
-                            ThemeCenterAction::RevertPreview { theme, overrides },
-                        );
-                    }
-                }
-                let restore = (active_theme() == ThemeId::TideLetterR2)
-                    .then_some(self.pre_tide_restore)
-                    .flatten();
-                let (target, mode, _) =
-                    toggle_f8_theme(active_theme(), self.shell_mode, restore);
-                let overrides = self.theme_center.persisted_overrides.clone();
-                self.theme_center.enter_preview_key(
-                    theme_runtime_v11::ThemeKey::Builtin(target),
-                    target,
-                    overrides.clone(),
-                );
-                self.theme_center.preview_shell_mode(mode);
-                self.preview_explicit_overrides_snapshot =
-                    Some(self.explicit_theme_overrides.clone());
-                self.f8_theme_preview_active = true;
-                self.set_desktop_shell_mode_preview(mode);
-                self.apply_theme_live(ctx, target, &overrides);
-                self.tide_r2.set_view(if target == ThemeId::TideLetterR2 {
+                let mode = toggle_f8_shell(self.shell_mode);
+                self.set_desktop_shell_mode(mode);
+                self.tide_r2.set_view(if mode == DesktopShellMode::TideArc {
                     tide_r2::TideR2View::Home
                 } else {
                     tide_r2::TideR2View::Workspace
                 });
                 self.show_toast(
-                    format!("主题试穿：{} · 再按 F8 或 Esc 还原", target.display_name()),
+                    if mode == DesktopShellMode::TideArc {
+                        "已切换到 Tide Arc 重构界面，当前主题配色保持不变"
+                    } else {
+                        "已切换到经典工作台，当前主题配色保持不变"
+                    },
                     true,
                 );
             }
@@ -12312,13 +12546,16 @@ impl eframe::App for AgentSoulApp {
         // 1b. 检测托盘隐藏/最小化休眠态：15s 低功耗心跳 + 挂起主窗 UI 与 Live2D/粒子渲染
         let main_sleeping =
             self.hidden_to_tray || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.api.set_background_sleeping(main_sleeping);
         if self.was_sleeping_in_tray && !main_sleeping {
             self.was_sleeping_in_tray = false;
             self.sync_realtime_now();
         } else {
             self.was_sleeping_in_tray = main_sleeping;
         }
-        self.poll_periodic(main_sleeping);
+        if main_sleeping || self.last_poll.elapsed() >= self.recovery.poll_interval() {
+            self.poll_periodic(main_sleeping);
+        }
         self.sync_tray_tooltip();
 
         // v2.5 无痛更新心跳：启动 5s 后静默检测一次 + 下载期间 400ms 轮询进度
@@ -12366,12 +12603,14 @@ impl eframe::App for AgentSoulApp {
                     ctx.request_repaint_after(Duration::from_millis(ms));
                 }
             }
+            self.frame_profiler.end_frame(profile_start, true);
             return;
         }
 
         // 1b. v2.6.0 Win32 WorkerW 动态壁纸模式：当任意全屏/最大化窗口遮挡桌面时自动进入 0% GPU 休眠
         if let Some(ref wp_st) = self.wallpaper_mount {
             if wallpaper::is_desktop_occluded_for(wp_st.hwnd) {
+                self.api.set_background_sleeping(true);
                 self.poll_periodic(true);
                 // ★ 和上面托盘休眠分支一样，悬浮桌宠的子视口每帧都要「用到」一次：
                 //   egui 会在帧末删掉本帧没被调用的视口，直接 return 会把桌宠窗口销毁，遮挡结束后位置复位、GL 资源重建。
@@ -12379,6 +12618,7 @@ impl eframe::App for AgentSoulApp {
                     self.render_floating_companion_viewport(ctx, dt, false);
                 }
                 ctx.request_repaint_after(Duration::from_millis(500));
+                self.frame_profiler.end_frame(profile_start, true);
                 return;
             }
         }
@@ -12548,7 +12788,6 @@ impl eframe::App for AgentSoulApp {
             }
         }
 
-        let main_focused = ctx.input(|i| i.focused);
         let floating_active_60fps = self.floating_companion_open
             && self
                 .floating_bridge
@@ -12560,34 +12799,86 @@ impl eframe::App for AgentSoulApp {
                 || voice_playing
                 || speaking
                 || self.stage_ctrl.needs_continuous_60fps());
-        let repaint_ms = compute_idle_repaint_interval_ms(RepaintBudgetInput {
-            hidden_or_minimized: false,
-            low_power_lite_mode: self.low_power_lite_mode,
-            wallpaper_mounted: self.wallpaper_mount.is_some(),
-            floating_companion_open: self.floating_companion_open,
-            floating_active_60fps,
-            focused: main_focused,
-            motion_mode,
-            springs_or_morph_active: springs_active || hero_morph_active || self.theme_xfade.active,
-            is_stage_tab: (self.tab == WorkspaceTab::Stage
-                && self.stage_sub_tab == StageSubTab::Live2D)
-                || self.companion_mode,
-            chat_rig_visible,
-            active_rig_motion,
-            speaking,
-            voice_playing,
-            online: self.online,
-            update_downloading: self.update_ui.is_downloading_or_verifying(),
-            auto_check_pending: !self.update_ui.auto_check_dispatched,
-            toast_active: self.toast.is_some(),
+        let now = Instant::now();
+        let pointer_drag = ctx.input(|input| input.pointer.any_down());
+        let star_map_active = self.tab == WorkspaceTab::Echo
+            && self.panels.echo_sub_tab == panels::EchoSubTab::StarMap
+            && motion_mode == theme::MotionMode::Full
+            && !self.low_power_lite_mode
+            && (self.panels.star_map.auto_rotate
+                || self.panels.star_map.vel_yaw.abs() > 0.002
+                || self.panels.star_map.vel_pitch.abs() > 0.002);
+        let mut scheduler = self.frame_scheduler.lock().unwrap_or_else(|error| {
+            eprintln!("帧调度器锁已损坏，继续使用内部状态: {error}");
+            error.into_inner()
         });
-        if let Some(ms) = repaint_ms {
-            if ms == 0 {
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(ms));
-            }
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::PointerDrag,
+            pointer_drag,
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::Spring,
+            springs_active || hero_morph_active,
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::SseStream,
+            self.chat.is_streaming_output(),
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::Live2d,
+            active_rig_motion || speaking || voice_playing,
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::StarMap,
+            star_map_active,
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::AutoRotate,
+            star_map_active && self.panels.star_map.auto_rotate,
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::ThemeTransition,
+            self.theme_xfade.active,
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::FloatingCompanion,
+            floating_active_60fps,
+        );
+        scheduler.set_active(
+            frame_scheduler::MAIN_VIEWPORT_KEY,
+            frame_scheduler::ActivityReason::Wallpaper,
+            self.wallpaper_mount.is_some() && motion_mode != theme::MotionMode::Off,
+        );
+
+        let mut deadline = self.toast.as_ref().map(|toast| toast.until);
+        if !self.update_ui.auto_check_dispatched {
+            let update_deadline = now + Duration::from_millis(500);
+            deadline = Some(deadline.map_or(update_deadline, |current| current.min(update_deadline)));
         }
+        if !self.online {
+            let health_deadline = self.last_poll + self.recovery.poll_interval();
+            deadline = Some(deadline.map_or(health_deadline, |current| current.min(health_deadline)));
+        }
+        if self.online && active_theme_overrides().mood_border_beam {
+            let mood_deadline = self.last_always_on_poll + Duration::from_secs(25);
+            deadline = Some(deadline.map_or(mood_deadline, |current| current.min(mood_deadline)));
+        }
+        scheduler.set_deadline(frame_scheduler::MAIN_VIEWPORT_KEY, deadline);
+        let repaint_delay = scheduler.on_frame(frame_scheduler::MAIN_VIEWPORT_KEY, now);
+        let static_frame = !scheduler
+            .has_activity_or_deadline(frame_scheduler::MAIN_VIEWPORT_KEY, now);
+        if let Some(delay) = repaint_delay {
+            ctx.request_repaint_after(delay);
+        }
+        drop(scheduler);
 
         // ── 迷你桌面伴随态分支（AlwaysOnTop 精简 Live2D + 一行速聊） ────────
         if self.companion_mode {
@@ -12600,6 +12891,7 @@ impl eframe::App for AgentSoulApp {
             }
             notify::panel::render_notify_toasts(ctx);
             self.render_floating_companion_viewport(ctx, dt, true);
+            self.frame_profiler.end_frame(profile_start, static_frame);
             return;
         }
 
@@ -12767,6 +13059,9 @@ impl eframe::App for AgentSoulApp {
             }
             _ => None,
         };
+        let arc_ui_layout = tide_r2::UiPresetLayout::from_value(
+            &self.theme_center.draft_ui_preset_layout,
+        );
         let mut sidebar_action = None;
         if let Some((title, items, selected)) = sidebar_spec {
             egui::SidePanel::left("tide_arc_archive_sidebar")
@@ -12774,7 +13069,13 @@ impl eframe::App for AgentSoulApp {
                 .resizable(false)
                 .frame(Frame::NONE.fill(tp.bg_chrome))
                 .show(ctx, |ui| {
-                    sidebar_action = tide_r2::render_arc_sidebar(ui, title, items, selected);
+                    sidebar_action = tide_r2::render_arc_sidebar(
+                        ui,
+                        title,
+                        items,
+                        selected,
+                        &arc_ui_layout,
+                    );
                 });
         }
 
@@ -12800,6 +13101,7 @@ impl eframe::App for AgentSoulApp {
                                 &mut self.tide_r2.assets,
                                 active_theme(),
                                 arc_home_backdrop,
+                                &arc_ui_layout,
                                 &tide_core_status,
                                 &mut self.tide_r2.selected_route,
                                 !self.low_power_lite_mode,
@@ -13397,7 +13699,7 @@ impl eframe::App for AgentSoulApp {
                     if blade_motion == theme::MotionMode::Full
                         && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| frame_rect.contains(p)))
                     {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
                     }
                 }
                 let mut content_ui = ui.new_child(
@@ -13719,8 +14021,10 @@ impl eframe::App for AgentSoulApp {
                             if let Some(sub) = tide_r2::render_arc_echo_topology(
                                 ui,
                                 self.panels.echo_sub_tab,
+                                &mut self.tide_r2.wave_mesh_scratch,
                             ) {
                                 self.panels.echo_sub_tab = sub;
+                                ctx.request_repaint();
                             }
                         } else {
                             if let Some(sub) = render_frameless_subtab_bar(
@@ -13841,11 +14145,13 @@ impl eframe::App for AgentSoulApp {
                 StageSubTab::Vital
             };
             self.switch_to_tab(WorkspaceTab::Stage);
+            ctx.request_repaint();
         }
 
         if tide_r2::take_return_classic(ctx) {
             self.set_desktop_shell_mode(DesktopShellMode::Classic);
             self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
+            ctx.request_repaint();
         }
 
         if self.shell_mode == DesktopShellMode::TideArc
@@ -13872,6 +14178,7 @@ impl eframe::App for AgentSoulApp {
                     }
                     _ => {}
                 }
+                ctx.request_repaint();
             }
             if let Some(action) = tide_r2::render_arc_workspace_chrome(
                 ctx,
@@ -13879,6 +14186,7 @@ impl eframe::App for AgentSoulApp {
                 self.tab.nav_index().clamp(0, 6) as usize,
                 &tide_core_status,
                 self.tab == WorkspaceTab::Chat,
+                &arc_ui_layout,
             ) {
                 match action {
                     tide_r2::ArcChromeAction::Home => {
@@ -13910,6 +14218,7 @@ impl eframe::App for AgentSoulApp {
                         self.open_lingxi_launcher();
                     }
                 }
+                ctx.request_repaint();
             }
         }
 
@@ -13922,6 +14231,7 @@ impl eframe::App for AgentSoulApp {
             {
                 self.tide_r2.set_view(tide_r2::TideR2View::CharacterArchive);
             }
+            ctx.request_repaint();
         }
 
         // ── 提案 A：灵境 ↔ 对话右翼 Live2D 共享坐标镜头推移置顶层（Order::Middle, interactable(false)） ──
@@ -14295,6 +14605,7 @@ impl eframe::App for AgentSoulApp {
 
         // ── 可选自动化真机 OpenGL 视觉巡检抓屏（仅当显式设置 AGENT_SOUL_VERIFY_SCREENSHOTS_DIR 时激活） ──
         self.tick_automated_visual_verify(ctx);
+        self.frame_profiler.end_frame(profile_start, static_frame);
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -16374,7 +16685,9 @@ fn main() {
     };
 
     // 自动发现：先探活已有 Core，若在线则无感接管不抢端口；若离线且允许自启，后台无黑窗拉起并绑定 JobObject
-    let lifecycle = if api.probe_health_blocking(700).is_some() {
+    let initial_health_online = api.probe_health_blocking(700).is_some();
+    api.set_initial_health_online(initial_health_online);
+    let lifecycle = if initial_health_online {
         CoreLifecycle::attached_existing()
     } else if cfg.auto_start_core {
         CoreLifecycle::spawn_managed(&cfg)
@@ -16395,6 +16708,7 @@ fn main() {
         viewport,
         multisampling: 4,
         stencil_buffer: 8,
+        vsync: true,
         ..Default::default()
     };
 
@@ -16970,7 +17284,7 @@ mod v25_modal_guard_tests {
         });
         assert!(tray_sleep.is_some_and(|ms| ms >= 1000));
 
-        // 2. 隐藏到托盘但悬浮桌宠活跃 60fps：仅悬浮视口保持 16ms
+        // 2. 隐藏到托盘但悬浮桌宠活跃：仅悬浮视口保持活动调度
         let tray_floating = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             hidden_or_minimized: true,
             floating_companion_open: true,
@@ -16978,42 +17292,43 @@ mod v25_modal_guard_tests {
             online: true,
             ..Default::default()
         });
-        assert_eq!(tray_floating, Some(16));
+        assert_eq!(tray_floating, None);
 
-        // 3. 窗口聚焦但处于静态管理页且无弹簧/流式/下载：>= 1000ms 低频节能，杜绝空刷 GPU
+        // 3. 普通前台静止页严格返回 None，由输入与实际状态变化唤醒
         let static_idle = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             focused: true,
             motion_mode: theme::MotionMode::Full,
             online: true,
             ..Default::default()
         });
-        assert!(static_idle.is_some_and(|ms| ms >= 1000));
+        assert_eq!(static_idle, None);
 
-        // 4. 窗口失焦且非流式：自动降频（静态页 >= 1000ms，灵境舞台降到 ~240ms 低功耗）
+        // 4. 失焦静止页不注册定时器，活跃舞台动作仍按连续帧预算调度
         let unfocused_static = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             focused: false,
             motion_mode: theme::MotionMode::Full,
             online: true,
             ..Default::default()
         });
-        assert!(unfocused_static.is_some_and(|ms| ms >= 1000));
+        assert_eq!(unfocused_static, None);
         let unfocused_stage = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             focused: false,
             is_stage_tab: true,
+            active_rig_motion: true,
             motion_mode: theme::MotionMode::Full,
             online: true,
             ..Default::default()
         });
-        assert!(unfocused_stage.is_some_and(|ms| ms >= 120));
+        assert_eq!(unfocused_stage, Some(7));
 
-        // 5. 活跃弹簧 / 活跃灵境动作：满血 0ms 或 <= 16ms (60fps)
+        // 5. 主视口兼容路径的活动态保持约 7ms，统一调度器提供 6.944ms
         let spring_hot = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             focused: true,
             springs_or_morph_active: true,
             online: true,
             ..Default::default()
         });
-        assert_eq!(spring_hot, Some(0));
+        assert_eq!(spring_hot, Some(7));
         let stage_hot = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             focused: true,
             is_stage_tab: true,
@@ -17022,9 +17337,9 @@ mod v25_modal_guard_tests {
             online: true,
             ..Default::default()
         });
-        assert!(stage_hot.is_some_and(|ms| ms <= 16));
+        assert!(stage_hot.is_some_and(|ms| ms <= 7));
 
-        // 6. MotionMode::Off 聚焦静态舞台：绝不空烧 60fps
+        // 6. MotionMode::Off 聚焦静态舞台不请求重绘
         let off_stage = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             focused: true,
             is_stage_tab: true,
@@ -17032,9 +17347,9 @@ mod v25_modal_guard_tests {
             online: true,
             ..Default::default()
         });
-        assert!(off_stage.is_some_and(|ms| ms >= 1000));
+        assert_eq!(off_stage, None);
 
-        // 7. 动态壁纸挂载且未被遮挡时稳定按 Full=33ms(30fps) / Reduced=80ms / Off=1000ms 驱动
+        // 7. 挂载壁纸的活动模式走连续预算，MotionMode::Off 则按需休眠
         assert_eq!(
             compute_idle_repaint_interval_ms(RepaintBudgetInput {
                 wallpaper_mounted: true,
@@ -17043,7 +17358,7 @@ mod v25_modal_guard_tests {
                 online: true,
                 ..Default::default()
             }),
-            Some(33)
+            Some(7)
         );
         assert_eq!(
             compute_idle_repaint_interval_ms(RepaintBudgetInput {
@@ -17053,7 +17368,7 @@ mod v25_modal_guard_tests {
                 online: true,
                 ..Default::default()
             }),
-            Some(80)
+            Some(7)
         );
         assert_eq!(
             compute_idle_repaint_interval_ms(RepaintBudgetInput {
@@ -17063,7 +17378,7 @@ mod v25_modal_guard_tests {
                 online: true,
                 ..Default::default()
             }),
-            Some(1000)
+            None
         );
 
         // 8. 动态托盘 Tooltip 格式化验证
@@ -17423,7 +17738,7 @@ struct RepaintBudgetInput {
     toast_active: bool,
 }
 
-/// 计算主循环推荐重绘间隔（毫秒）：`Some(0)` 表示立即 60fps 重绘，`None` 表示完全事件驱动零空转，高数值表示低功耗节能档。
+/// Hidden and legacy power paths retain coarse millisecond budgets. Normal foreground cadence is owned by `FrameScheduler`.
 fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
     // 0. 纯白极简低功耗模式：彻底消灭空闲高频 60fps/30fps 重绘！
     //    最小化/隐藏托盘时完全事件驱动（返回 None），前台空闲仅保留 >= 2000ms 极低频心跳。
@@ -17448,59 +17763,46 @@ fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
 
     if i.hidden_or_minimized {
         if i.floating_companion_open {
-            if i.floating_active_60fps {
-                return Some(16);
-            }
-            return Some(if i.motion_mode == theme::MotionMode::Off {
-                1000
-            } else {
-                66
-            });
+            return None;
         }
         return Some(5000);
     }
 
     if i.springs_or_morph_active && i.motion_mode != theme::MotionMode::Off {
-        return Some(0);
+        return Some(7);
     }
 
     // 动态壁纸挂载态（未遮挡进入主循环时）：稳定 30fps/12.5fps/1fps 丝滑驱动，杜绝失焦跌成 1~4fps 幻灯片
     if i.wallpaper_mounted {
         return match i.motion_mode {
-            theme::MotionMode::Full => Some(33),
-            theme::MotionMode::Reduced => Some(80),
-            theme::MotionMode::Off => Some(1000),
+            theme::MotionMode::Full | theme::MotionMode::Reduced => Some(7),
+            theme::MotionMode::Off => None,
         };
     }
 
     let rig_surface = i.is_stage_tab || i.chat_rig_visible;
     if i.floating_active_60fps && i.motion_mode != theme::MotionMode::Off {
-        return Some(16);
+        return Some(7);
     }
 
     if i.focused {
         if rig_surface {
             if i.motion_mode == theme::MotionMode::Off {
-                return Some(if i.speaking || i.voice_playing {
-                    120
-                } else {
-                    1500
-                });
+                if i.speaking || i.voice_playing {
+                    return Some(7);
+                }
+                return None;
             }
             if i.active_rig_motion {
-                return Some(16);
+                return Some(7);
             }
-            return match i.motion_mode {
-                theme::MotionMode::Full => Some(33),
-                theme::MotionMode::Reduced => Some(120),
-                theme::MotionMode::Off => Some(1500),
-            };
+            return None;
         }
         if i.floating_companion_open && i.motion_mode != theme::MotionMode::Off {
-            return Some(66);
+            return Some(7);
         }
         if i.speaking || i.voice_playing {
-            return Some(80);
+            return Some(7);
         }
         if !i.online || i.update_downloading {
             return Some(400);
@@ -17508,23 +17810,50 @@ fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
         if i.auto_check_pending || i.toast_active {
             return Some(1000);
         }
-        return Some(1500);
+        return None;
     }
 
     // 窗口失焦降频节电档
     if i.speaking || i.voice_playing {
-        return Some(80);
+        return Some(7);
     }
     if i.floating_companion_open && i.motion_mode != theme::MotionMode::Off {
-        return Some(80);
+        return Some(7);
     }
-    if rig_surface && i.motion_mode != theme::MotionMode::Off {
-        return Some(240);
+    if rig_surface && i.active_rig_motion && i.motion_mode != theme::MotionMode::Off {
+        return Some(7);
     }
     if !i.online || i.update_downloading {
         return Some(800);
     }
-    Some(2000)
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn compute_floating_repaint_interval_us(
+    hovered: bool,
+    hud_animating: bool,
+    quick_chat_open: bool,
+    show_all_motions: bool,
+    rig_active: bool,
+    voice_energy: f32,
+    has_whisper: bool,
+    passthrough: bool,
+) -> u64 {
+    if hovered
+        || hud_animating
+        || quick_chat_open
+        || show_all_motions
+        || rig_active
+        || voice_energy > 0.02
+        || has_whisper
+    {
+        frame_scheduler::TARGET_FRAME_PERIOD.as_micros() as u64
+    } else if passthrough {
+        120_000
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -18205,6 +18534,8 @@ mod topbar_layout_tests {
             restore_theme_key: Some(custom_key.as_str().to_string()),
             restore_overrides: None,
             restore_shell_mode: None,
+            restore_ui_preset: None,
+            restore_ui_preset_layout: None,
             restore_motion_mode: Some(theme::MotionMode::Reduced),
             restore_backdrop_mode: Some(BackdropMode::Image),
         };

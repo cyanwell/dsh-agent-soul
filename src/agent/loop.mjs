@@ -47,6 +47,8 @@ import {
   countLines,
 } from '../tools/digest-protocol.mjs';
 import { computeExecKey } from '../harness/tool-executor.mjs';
+import { ToolExecutor } from '../harness/tool-executor.mjs';
+import { createRunContextV1 } from '../harness/run-context.mjs';
 import { DEFAULT_POLICY, evaluateToolPolicy } from '../harness/tool-policy.mjs';
 import { createTaskWatchdog, computeCallSignature } from '../harness/watchdog.mjs';
 import { resolveEffectiveToolDef } from '../tools/registry.mjs';
@@ -999,6 +1001,36 @@ export class AgentLoop {
       && typeof taskRunManager.store.getRun === 'function'
     ) ? taskRunManager.store.getRun(activeRunId) : null;
     const hasTrackedRun = Boolean(trackedRun);
+    const suppliedToolExecutor = (turnOpts && turnOpts.toolExecutor) instanceof ToolExecutor;
+    const executionToolExecutor = suppliedToolExecutor
+      ? turnOpts.toolExecutor
+      : new ToolExecutor({
+        runStore: hasTrackedRun ? taskRunManager.store : null,
+        defaultTimeoutMs: Number(activeTools?.defaultTimeoutMs) > 0 ? Number(activeTools.defaultTimeoutMs) : 300_000,
+        policy: {
+          allowedEffects: ['read', 'write', 'exec', 'network', 'destructive'],
+          requireApprovalEffects: [], allowUnknown: true, allowWrite: true, allowExec: true,
+          allowNetwork: true, allowDestructive: true, maxConcurrency: 8,
+        },
+      });
+    if (!(turnOpts && turnOpts.toolExecutor) && activeTools?.tools && typeof activeTools.tools.entries === 'function') {
+      for (const [toolName, toolDef] of activeTools.tools.entries()) {
+        if (!toolDef || typeof toolDef.handler !== 'function') continue;
+        try {
+          executionToolExecutor.register({
+            ...toolDef,
+            name: toolName,
+            handler: (args, executionCtx) => activeTools.execute(toolName, args, {
+              ...executionCtx,
+              activeTools: executionCtx.activeTools || activeTools,
+              toolPolicy: turnOpts.toolPolicy || activeTools.defaultPolicy || DEFAULT_POLICY,
+            }),
+          });
+        } catch (error) {
+          if (!String(error?.message || '').includes('duplicate tool registration')) throw error;
+        }
+      }
+    }
     const activeWatchdog = (turnOpts && turnOpts.watchdog === true)
       ? createTaskWatchdog({ runId: activeRunId || sessionId })
       : ((turnOpts && turnOpts.watchdog && typeof turnOpts.watchdog === 'object') ? turnOpts.watchdog : null);
@@ -1165,6 +1197,17 @@ export class AgentLoop {
       const toolDef = activeTools && activeTools.tools && typeof activeTools.tools.get === 'function'
         ? activeTools.tools.get(call.name)
         : null;
+      if (!suppliedToolExecutor && !executionToolExecutor.getTool(call.name) && activeTools && typeof activeTools.execute === 'function') {
+        executionToolExecutor.register({
+          ...(toolDef || {}),
+          name: call.name,
+          handler: (args, executionCtx) => activeTools.execute(call.name, args, {
+            ...executionCtx,
+            activeTools: executionCtx.activeTools || activeTools,
+            toolPolicy: activeToolPolicy,
+          }),
+        });
+      }
       const digestSpec = (r && r.digestSpec) || (toolDef && toolDef.digest) || { kind: 'auto', targetArgs: [], foldPolicy: 'turn-end' };
       const digestInfo = (r && r.digestInfo) || extractToolDigest(
         { name: call.name, digest: digestSpec },
@@ -1890,16 +1933,30 @@ export class AgentLoop {
       // 5) 实际执行工具 handler（透传已通过的策略评估上下文，避免重复触发一次性审批回调）
       let r;
       try {
-        r = await activeTools.execute(call.name, call.args, {
+        const runContext = createRunContextV1({
+          ...(turnOpts.runContext || {}),
+          runId: activeRunId || `ephemeral_${sessionId}`,
+          sessionId,
+          turnId: currentTurnId,
+          stepId: currentRunStepId || `${currentTurnId}:step-${steps}`,
+          workspaceId: turnOpts.runContext?.workspaceId || effectiveWorkspace || `session_${sessionId}`,
+          leaseEpoch: trackedRun?.leaseEpoch || turnOpts.runContext?.leaseEpoch || 1,
+          execKey,
+          domain: turnOpts.domain || turnOpts.runContext?.domain || 'unknown',
+          signal,
+        });
+        r = await executionToolExecutor.execute(call.name, call.args, {
+          ...runContext,
           sessionId,
           turnId: currentTurnId,
           step: steps,
+          stepId: runContext.stepId,
           callId: call.id,
           ...(activeRunId ? { runId: activeRunId } : {}),
           execKey,
           signal,
           runtimeTailSink,
-          activeTools,
+          activeTools: executionToolExecutor,
           onEvent: emit,
           toolPolicy: activeToolPolicy,
           approved: true,
@@ -2616,6 +2673,28 @@ export class AgentLoop {
       let messages = prepared.messages;   // 只是正文；包尾 prepared.runtimeTail 随 callOpts 走
       let runtimeTail = prepared.runtimeTail || null;
       this.#rememberRuntimeTail(sessionId, runtimeTail, steps);
+      if (turnOpts?.promptTraceStore && typeof turnOpts.promptTraceStore.record === 'function') {
+        const traceRows = turnOpts.promptTraceStore.record({
+          sessionId,
+          runId: activeRunId || turnOpts.runContext?.runId,
+          turnId: currentTurnId,
+          step: steps,
+          sections: stepTailSections,
+        });
+        if (traceRows.length) {
+          try {
+            this.store.append(sessionId, FRAME.EVENT, {
+              kind: 'prompt_trace', turnId: currentTurnId, step: steps,
+              traces: traceRows.map(({ traceId, sectionId, source, contentHash, bytes, pointer }) => ({ traceId, sectionId, source, contentHash, bytes, ...(pointer ? { pointer } : {}) })),
+            });
+          } catch { /* trace metadata failure does not interrupt model execution */ }
+          try {
+            taskRunManager?.store?.appendEvent(activeRunId, 'prompt.trace.recorded', {
+              turnId: currentTurnId, step: steps, traceIds: traceRows.map((row) => row.traceId),
+            });
+          } catch { /* trace journal failure does not interrupt model execution */ }
+        }
+      }
       let currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
       const prevFp = this.__sessionPrefixFingerprints.get(sessionId) || null;
       let stability = analyzePrefixCacheStability(prevFp, currFp);

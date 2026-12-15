@@ -1,3 +1,21 @@
+## [4.2.6-preview.1] — 2026-12-15
+
+AgentSoul v4.2.6-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **ECHO × 换气纯数理内核重构与在线实装**：
+  - 归档形式化数理文档 [`docs/v4/echo-huanqi-unified-math-kernel.md`](docs/v4/echo-huanqi-unified-math-kernel.md) 与零依赖验证原型 [`benchmarks/v3/math-kernel-prototype.mjs`](benchmarks/v3/math-kernel-prototype.mjs)，并工程化落地 `src/db/echo-math-kernel.mjs` 与 `src/vctx/huanqi-math-packer.mjs`：覆盖平衡三进制位平面内积（2048d 实测 **9.05×** 加速、**16×–19.98×** 压缩）、22 阶 Chebyshev 符号图热核扩散与相干干涉重排（最大误差 **`1.665e-16`**）、前缀缓存锁定的单调次模联合打包（前缀字节稳定性 `1.0`）、无损 VCTX 指针折叠及 PAC-Bayes 离线单调安全演化门禁；
+  - 将固定容量最小堆 Top-K（$O(N\log K)$）直接接入 `src/db/echo-vectors.mjs` 与 `src/db/echo-vector-cache.mjs`（120k 候选 K=32 实测 **15.11ms vs 913.05ms = 60.44×** 加速，与全排序 100% 确定性一致），并在 `src/db/echo-hybrid-search.mjs` 输出 `mathKernelProvenance`（零破坏 CRAG、双时态旧事实抑制与全部 118 项 ECHO 测试）。
+- **Soul Harness 三家大成 Wave 1 执行内核（DSH v0.3.0 + Codex + Antigravity）**：
+  - 新增 `src/harness/{run-context,resume-reconciliation,session-branches,prompt-trace,cua-approval-queue}.mjs` 并全面升级 `src/harness/{tool-executor,review-engine,ptc-runtime,ptc-tool,run-store,session-runtime,task-run,checkpoint,worktrees,http,coding-http}.mjs` 与 `src/agent/loop.mjs` / `src/core-entry.mjs` / `src/computer-use/`；
+  - 落地 `RunContextV1` 与统一 `ToolReceiptV1` 终态不可变回执、强制独立 Verifier 审查门禁、PTC 稳定子键与失败单步续跑、重启恢复状态对账与 `leaseEpoch` 递增、零权限继承 `/side` 旁路会话、脱敏 Prompt Section Trace、快照绑定 Hunk 精确回滚及 Computer Use fail-closed 人工审批队列（`test/v426-harness-wave1.test.mjs` 与既有套件 99/99 PASS）。
+- **重构 UI 彻底分离、无响应根治与 UI 预设导入导出**：
+  - 在 `theme_runtime_v11.rs`、`theme_center.rs`、`main.rs`、`tide_r2.rs`、`lifecycle.rs` 中严格区分「经典工作台」与「重构 UI」：包含重构 UI 预设的主题/主题包（`RuntimeUiPreset` / `theme_has_refactored_ui`）自动锁定并持久保持重构 UI 绝不因 Core 同步/切页/重启回跳经典；`F8` 专职切换重构 UI ↔ 经典工作台壳层且严守不改变当前主题色板；
+  - 根治重构 UI 点击无响应缺陷（包括自定义 TideArc 主题包从首页点击入口时仅推进内置 Tide 视图导致一直卡在首页的真根因），补齐 6 项无头真实指针点击全链路回归测试；主题中心新增 UI 预设 JSON / `.soultheme` v1.2 一键导入、导出、回读校验与切换。
+- **144Hz 游戏引擎级渲染与核心算法全面升级**：
+  - 依据 [`docs/v4/performance-144hz-engine-rfc.md`](docs/v4/performance-144hz-engine-rfc.md) 新增 `src/frame_scheduler.rs` 与 `src/frame_profiler.rs`，统一多视口 144Hz（`6.944ms`）按需调度并清零全桌面端 `16ms/33ms` 旧硬编码与 `1500ms/2000ms` 静止定时器，将健康与主题轮询迁入 `api.rs` 后台异步任务并按响应指纹去重（前台静止严格 0Hz，托盘隐藏自动节流）；
+  - `ui_motion.rs` 升级为阻尼谐振子精确闭式解析解（欠阻尼/临界/过阻尼，60Hz 与 144Hz 同时间点误差 `<1e-4`）并维护活跃弹簧集合；`workspace/{mod,markdown}.rs` 消除每帧 `ChatEntry::clone()`，落地 Fenwick Tree 2000 条变高消息视口虚拟化、滚动锚点防跳动与有界 Markdown AST 缓存（稳态命中率 `>95%`）；
+  - `api.rs` 落地 SSE 游标扫描批量 compact、原子重绘去重与保序相邻文本 `Delta` 合帧；`ui_assets.rs` 优化纹理 LRU 淘汰复杂度；`panels/echo_panel.rs` 改用 `Arc<GraphTopologyResponse>` 零深拷贝、修复完整边拓扑指纹、为大图启用确定性 3D 八叉树 Barnes-Hut 并将 `auto_rotate` 接入 144Hz 调度；`studio-rig/src/gl_renderer.rs`、`live2d.rs`、`tide_r2.rs` 复用持久 CPU/GPU scratch 缓冲与文档 generation 拓扑摘要缓存（桌面端 **446/446** + `studio-rig` **104/104** 全绿）。
+
 ## [4.2.5-preview.1] — 2026-12-15
 
 AgentSoul v4.2.5-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

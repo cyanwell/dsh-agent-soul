@@ -799,7 +799,7 @@ impl OverviewSidebar {
         if orb_visible {
             if self.step_orb(view.mode, now) {
                 if view.mode.is_animated() {
-                    ctx.request_repaint_after(Duration::from_millis(33));
+                    ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
                 } else {
                     ctx.request_repaint();
                 }
@@ -948,7 +948,7 @@ impl OverviewSidebar {
         if !hidden && self.open_progress && !lite_or_no_motion {
             if self.step_orb(view.mode, now) {
                 if view.mode.is_animated() {
-                    ctx.request_repaint_after(Duration::from_millis(33));
+                    ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
                 } else {
                     ctx.request_repaint();
                 }

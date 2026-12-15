@@ -18,7 +18,7 @@ use egui::{
     TextureHandle, TextureId, TextureOptions,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -864,6 +864,7 @@ pub struct LruBudgetCache<V> {
     total_bytes: usize,
     frame: u64,
     entries: HashMap<String, LruEntry<V>>,
+    recency: BTreeSet<(u64, String)>,
 }
 
 #[allow(dead_code)]
@@ -874,6 +875,7 @@ impl<V> LruBudgetCache<V> {
             total_bytes: 0,
             frame: 0,
             entries: HashMap::new(),
+            recency: BTreeSet::new(),
         }
     }
 
@@ -907,15 +909,22 @@ impl<V> LruBudgetCache<V> {
 
     pub fn get(&mut self, key: &str) -> Option<&V> {
         let now = self.frame;
-        let entry = self.entries.get_mut(key)?;
-        entry.last_used_frame = now;
-        Some(&entry.value)
+        let old_frame = self.entries.get(key)?.last_used_frame;
+        if old_frame != now {
+            self.recency.remove(&(old_frame, key.to_string()));
+            self.recency.insert((now, key.to_string()));
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.last_used_frame = now;
+            }
+        }
+        self.entries.get(key).map(|entry| &entry.value)
     }
 
     pub fn insert(&mut self, key: String, value: V, bytes: usize) -> usize {
         let now = self.frame;
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            self.recency.remove(&(old.last_used_frame, key.clone()));
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.entries.insert(
@@ -926,21 +935,24 @@ impl<V> LruBudgetCache<V> {
                 last_used_frame: now,
             },
         );
+        self.recency.insert((now, key.clone()));
         self.evict_over_budget(&key)
     }
 
     fn evict_over_budget(&mut self, protected_key: &str) -> usize {
         let mut evicted = 0usize;
         while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| k.as_str() != protected_key)
-                .min_by_key(|(_, e)| e.last_used_frame)
-                .map(|(k, _)| k.clone());
-            let Some(vk) = victim else {
+            let mut oldest = self.recency.iter();
+            let first = oldest.next();
+            let victim = match first {
+                Some((_, key)) if key.as_str() == protected_key => oldest.next().cloned(),
+                Some(entry) => Some(entry.clone()),
+                None => None,
+            };
+            let Some((frame, vk)) = victim else {
                 break;
             };
+            self.recency.remove(&(frame, vk.clone()));
             if let Some(removed) = self.entries.remove(&vk) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
                 evicted += 1;
@@ -951,6 +963,7 @@ impl<V> LruBudgetCache<V> {
 
     pub fn remove(&mut self, key: &str) -> Option<V> {
         let removed = self.entries.remove(key)?;
+        self.recency.remove(&(removed.last_used_frame, key.to_string()));
         self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
         Some(removed.value)
     }
@@ -970,6 +983,7 @@ impl<V> LruBudgetCache<V> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.recency.clear();
         self.total_bytes = 0;
     }
 }
@@ -3032,6 +3046,25 @@ mod tests {
         assert!(cache.contains("tex_c"));
         assert!(cache.total_bytes() <= cache.max_bytes());
         assert_eq!(DEFAULT_TEXTURE_LRU_BUDGET_BYTES, 384 * 1024 * 1024);
+    }
+
+    #[test]
+    fn lru_preserves_protected_and_single_oversized_entries_while_evicting_others() {
+        let mut cache = LruBudgetCache::with_budget_bytes(2048);
+        cache.insert("old".into(), 1u8, 900);
+        cache.begin_frame();
+        cache.insert("middle".into(), 2u8, 900);
+        cache.begin_frame();
+        let evicted = cache.insert("protected".into(), 3u8, 900);
+        assert_eq!(evicted, 1);
+        assert!(!cache.contains("old"));
+        assert!(cache.contains("middle"));
+        assert!(cache.contains("protected"));
+
+        let mut oversized = LruBudgetCache::with_budget_bytes(1024);
+        assert_eq!(oversized.insert("single".into(), 9u8, 4096), 0);
+        assert!(oversized.contains("single"));
+        assert_eq!(oversized.total_bytes(), 4096);
     }
 
     #[test]

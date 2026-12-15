@@ -379,6 +379,7 @@ export async function reconcileOnColdStart(store, runId, options = {}) {
     if (TERMINAL_TOOL_PHASES.has(ex.phase)) continue;
 
     if (ex.effect === TOOL_EFFECTS.READ) {
+      store.resetToolExecutionForReplay?.(ex.execKey);
       actions.push({
         execKey: ex.execKey,
         toolName: ex.toolName,
@@ -424,10 +425,15 @@ export async function reconcileOnColdStart(store, runId, options = {}) {
           reason: 'target file already matches expected post-write hash; marked completed idempotently',
         });
       } else if (ex.preHash && currentHash && currentHash === ex.preHash) {
+        const reset = store.resetToolExecutionForReplay?.(ex.execKey, { allowWrite: true });
+        if (!reset?.updated) {
+          const reason = `write tool "${ex.toolName}" (${ex.execKey.slice(0, 12)}) could not be scheduled for hash-verified retry`;
+          blockedReasons.push(reason);
+        }
         actions.push({
           execKey: ex.execKey,
           toolName: ex.toolName,
-          action: 'CONDITIONAL_RETRY',
+          action: reset?.updated ? 'CONDITIONAL_RETRY' : 'BLOCKED_RETRY_NOT_SCHEDULED',
           reason: 'target file still matches pre-write hash; safe to retry under condition',
         });
       } else {

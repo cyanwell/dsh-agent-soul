@@ -49,6 +49,7 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -785,14 +786,100 @@ pub struct ApiClientConfig {
     pub token: Option<String>,
 }
 
+#[derive(Default)]
+struct ApiRepaintSignal {
+    context: Mutex<Option<egui::Context>>,
+    pending: AtomicBool,
+    queued_api: AtomicUsize,
+    queued_ext: AtomicUsize,
+    health_fingerprint: Mutex<Option<u64>>,
+    themes_fingerprint: Mutex<Option<u64>>,
+    sleeping: AtomicBool,
+    health_online: AtomicBool,
+}
+
+#[derive(Clone)]
+struct RepaintSender<T> {
+    sender: Sender<T>,
+    repaint: Arc<ApiRepaintSignal>,
+}
+
+impl<T> RepaintSender<T> {
+    fn new(sender: Sender<T>, repaint: Arc<ApiRepaintSignal>) -> Self {
+        Self { sender, repaint }
+    }
+
+    fn send(&self, event: T) -> Result<(), mpsc::SendError<T>> {
+        self.send_inner(event, true)
+    }
+
+    fn send_if_changed(
+        &self,
+        event: T,
+        fingerprint: u64,
+        last_fingerprint: &Mutex<Option<u64>>,
+    ) -> Result<(), mpsc::SendError<T>> {
+        let changed = match last_fingerprint.lock() {
+            Ok(mut previous) => {
+                if *previous == Some(fingerprint) {
+                    false
+                } else {
+                    *previous = Some(fingerprint);
+                    true
+                }
+            }
+            Err(error) => {
+                eprintln!("异步状态指纹锁已损坏，按状态变化处理: {error}");
+                *error.into_inner() = Some(fingerprint);
+                true
+            }
+        };
+        if changed {
+            self.send_inner(event, true)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn send_inner(&self, event: T, notify: bool) -> Result<(), mpsc::SendError<T>> {
+        self.repaint.queued_api.fetch_add(1, Ordering::AcqRel);
+        match self.sender.send(event) {
+            Ok(()) => {
+                if notify {
+                    notify_repaint(&self.repaint);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.repaint.queued_api.fetch_sub(1, Ordering::AcqRel);
+                eprintln!("API UI 事件未能入队: receiver is closed");
+                Err(error)
+            }
+        }
+    }
+}
+
+fn stable_payload_fingerprint<T: serde::Serialize>(value: &T) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match serde_json::to_vec(value) {
+        Ok(bytes) => bytes.hash(&mut hasher),
+        Err(error) => {
+            eprintln!("后台状态指纹序列化失败: {error}");
+            error.to_string().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 pub struct ApiHub {
     rt: Runtime,
     cfg: Arc<ApiClientConfig>,
-    tx: Sender<ApiEvent>,
+    tx: RepaintSender<ApiEvent>,
     rx: Receiver<ApiEvent>,
     tx_ext: Sender<ApiExtEvent>,
     rx_ext: Receiver<ApiExtEvent>,
-    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    repaint_ctx: Arc<ApiRepaintSignal>,
 }
 
 impl ApiHub {
@@ -806,18 +893,21 @@ impl ApiHub {
             .map_err(|e| format!("初始化 Tokio 运行时失败: {e}"))?;
         let (tx, rx) = mpsc::channel();
         let (tx_ext, rx_ext) = mpsc::channel();
-        Ok(Self {
+        let repaint_ctx = Arc::new(ApiRepaintSignal::default());
+        let hub = Self {
             rt,
             cfg: Arc::new(ApiClientConfig {
                 base_url: safe_url,
                 token,
             }),
-            tx,
+            tx: RepaintSender::new(tx, Arc::clone(&repaint_ctx)),
             rx,
             tx_ext,
             rx_ext,
-            repaint_ctx: Arc::new(Mutex::new(None)),
-        })
+            repaint_ctx,
+        };
+        hub.start_background_state_pollers();
+        Ok(hub)
     }
 
     /// 开发者生态请求统一通过 Core loopback，并由现有 HTTP 层注入 X-Soul-Token。
@@ -856,18 +946,61 @@ impl ApiHub {
     /// 绑定 egui 上下文以在每个 SSE Token 与异步响应到达时即时触发 60FPS 重绘。
     #[allow(dead_code)]
     pub fn attach_egui_ctx(&self, ctx: egui::Context) {
-        if let Ok(mut guard) = self.repaint_ctx.lock() {
-            *guard = Some(ctx);
+        match self.repaint_ctx.context.lock() {
+            Ok(mut guard) => *guard = Some(ctx),
+            Err(error) => eprintln!("无法绑定 API 重绘上下文: {error}"),
+        }
+        if self.repaint_ctx.queued_api.load(Ordering::Acquire) > 0
+            || self.repaint_ctx.queued_ext.load(Ordering::Acquire) > 0
+        {
+            notify_repaint(&self.repaint_ctx);
         }
     }
 
     pub fn try_recv(&self) -> Option<ApiEvent> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(event) => {
+                self.repaint_ctx.queued_api.fetch_sub(1, Ordering::AcqRel);
+                Some(event)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn begin_repaint_batch(&self) {
+        self.repaint_ctx.pending.store(false, Ordering::Release);
+    }
+
+    pub fn set_background_sleeping(&self, sleeping: bool) {
+        self.repaint_ctx.sleeping.store(sleeping, Ordering::Release);
+    }
+
+    pub fn set_initial_health_online(&self, online: bool) {
+        self.repaint_ctx.health_online.store(online, Ordering::Release);
     }
 
     #[allow(dead_code)]
     pub fn try_recv_ext(&self) -> Option<ApiExtEvent> {
-        self.rx_ext.try_recv().ok()
+        match self.rx_ext.try_recv() {
+            Ok(event) => {
+                self.repaint_ctx.queued_ext.fetch_sub(1, Ordering::AcqRel);
+                Some(event)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn drain_ext_events(&self) -> Vec<ApiExtEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = self.try_recv_ext() {
+            events.push(event);
+        }
+        let events = coalesce_adjacent_turn_deltas(events);
+        self.repaint_ctx.pending.store(false, Ordering::Release);
+        if self.repaint_ctx.queued_ext.load(Ordering::Acquire) > 0 {
+            notify_repaint(&self.repaint_ctx);
+        }
+        events
     }
 
     /// 同步探活一次 `/api/health`（启动阶段决定“无感接管”还是“后台拉起 Core”）。
@@ -928,10 +1061,90 @@ impl ApiHub {
                         format!("health_disconnected: {error}")
                     }
                 });
-            let _ = tx.send(ApiEvent::Health {
-                result: res,
-                latency_ms: t0.elapsed().as_millis() as u64,
-            });
+            tx.repaint.health_online.store(
+                res.as_ref().is_ok_and(|health| health.ok),
+                Ordering::Release,
+            );
+            let fingerprint = stable_payload_fingerprint(&res);
+            let _ = tx.send_if_changed(
+                ApiEvent::Health {
+                    result: res,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                },
+                fingerprint,
+                &tx.repaint.health_fingerprint,
+            );
+        });
+    }
+
+    fn start_background_state_pollers(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            loop {
+                let delay = if tx.repaint.sleeping.load(Ordering::Acquire) {
+                    if tx.repaint.health_online.load(Ordering::Acquire) { 15 } else { 1 }
+                } else {
+                    5
+                };
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let started = Instant::now();
+                let result = get_json::<HealthResponse>(
+                    &cfg,
+                    "/api/health",
+                    Duration::from_secs(10),
+                )
+                .await
+                .map_err(|error| {
+                    let lower = error.to_ascii_lowercase();
+                    if lower.contains("timeout") || lower.contains("timed out") || error.contains("超时") {
+                        format!("health_timeout: {error}")
+                    } else {
+                        format!("health_disconnected: {error}")
+                    }
+                });
+                tx.repaint.health_online.store(
+                    result.as_ref().is_ok_and(|health| health.ok),
+                    Ordering::Release,
+                );
+                let fingerprint = stable_payload_fingerprint(&result);
+                let _ = tx.send_if_changed(
+                    ApiEvent::Health {
+                        result,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                    },
+                    fingerprint,
+                    &tx.repaint.health_fingerprint,
+                );
+            }
+        });
+
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            loop {
+                let sleeping = repaint.sleeping.load(Ordering::Acquire);
+                tokio::time::sleep(Duration::from_secs(if sleeping { 15 } else { 6 })).await;
+                if repaint.sleeping.load(Ordering::Acquire) {
+                    continue;
+                }
+                let result = request_json_lenient::<ThemesCatalogResponse>(
+                    &cfg,
+                    Method::GET,
+                    "/api/themes",
+                    None,
+                    Duration::from_secs(4),
+                )
+                .await;
+                send_ext_if_changed(
+                    &tx_ext,
+                    &repaint,
+                    ApiExtEvent::ThemesCatalog(result.clone()),
+                    stable_payload_fingerprint(&result),
+                    &repaint.themes_fingerprint,
+                );
+            }
         });
     }
 
@@ -6679,10 +6892,77 @@ pub(crate) fn build_theme_external_asset_payload(theme_id: &str, url: &str) -> V
 }
 
 #[allow(dead_code)]
-fn notify_repaint(repaint_ctx: &Arc<Mutex<Option<egui::Context>>>) {
-    if let Ok(guard) = repaint_ctx.lock() {
-        if let Some(ctx) = guard.as_ref() {
-            ctx.request_repaint();
+fn coalesce_adjacent_turn_deltas(events: Vec<ApiExtEvent>) -> Vec<ApiExtEvent> {
+    let mut coalesced: Vec<ApiExtEvent> = Vec::with_capacity(events.len());
+    for event in events {
+        if let Some(previous) = coalesced.last_mut() {
+            match merge_adjacent_turn_deltas(previous, event) {
+                Ok(()) => continue,
+                Err(event) => coalesced.push(event),
+            }
+        } else {
+            coalesced.push(event);
+        }
+    }
+    coalesced
+}
+
+fn merge_adjacent_turn_deltas(
+    previous: &mut ApiExtEvent,
+    next: ApiExtEvent,
+) -> Result<(), ApiExtEvent> {
+    match (previous, next) {
+        (
+            ApiExtEvent::TurnStream(TurnStreamEvent::Delta {
+                delta_type: previous_type,
+                delta: previous_delta,
+            }),
+            ApiExtEvent::TurnStream(TurnStreamEvent::Delta {
+                delta_type: next_type,
+                delta: next_delta,
+            }),
+        ) if *previous_type == next_type => {
+            previous_delta.push_str(&next_delta);
+            Ok(())
+        }
+        (
+            ApiExtEvent::TurnStreamSession {
+                session_id: previous_session,
+                event: TurnStreamEvent::Delta {
+                    delta_type: previous_type,
+                    delta: previous_delta,
+                },
+            },
+            ApiExtEvent::TurnStreamSession {
+                session_id: next_session,
+                event: TurnStreamEvent::Delta {
+                    delta_type: next_type,
+                    delta: next_delta,
+                },
+            },
+        ) if *previous_session == next_session && *previous_type == next_type => {
+            previous_delta.push_str(&next_delta);
+            Ok(())
+        }
+        (_, event) => Err(event),
+    }
+}
+
+fn notify_repaint(repaint_ctx: &Arc<ApiRepaintSignal>) {
+    if repaint_ctx.pending.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    match repaint_ctx.context.lock() {
+        Ok(guard) => {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            } else {
+                repaint_ctx.pending.store(false, Ordering::Release);
+            }
+        }
+        Err(error) => {
+            repaint_ctx.pending.store(false, Ordering::Release);
+            eprintln!("无法请求异步 API 事件重绘: {error}");
         }
     }
 }
@@ -6690,11 +6970,43 @@ fn notify_repaint(repaint_ctx: &Arc<Mutex<Option<egui::Context>>>) {
 #[allow(dead_code)]
 fn send_ext(
     tx_ext: &Sender<ApiExtEvent>,
-    repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
+    repaint_ctx: &Arc<ApiRepaintSignal>,
     ev: ApiExtEvent,
 ) {
-    let _ = tx_ext.send(ev);
+    repaint_ctx.queued_ext.fetch_add(1, Ordering::AcqRel);
+    if let Err(error) = tx_ext.send(ev) {
+        repaint_ctx.queued_ext.fetch_sub(1, Ordering::AcqRel);
+        eprintln!("异步 API 扩展事件未能入队: {error}");
+        return;
+    }
     notify_repaint(repaint_ctx);
+}
+
+fn send_ext_if_changed(
+    tx_ext: &Sender<ApiExtEvent>,
+    repaint_ctx: &Arc<ApiRepaintSignal>,
+    event: ApiExtEvent,
+    fingerprint: u64,
+    last_fingerprint: &Mutex<Option<u64>>,
+) {
+    let changed = match last_fingerprint.lock() {
+        Ok(mut previous) => {
+            if *previous == Some(fingerprint) {
+                false
+            } else {
+                *previous = Some(fingerprint);
+                true
+            }
+        }
+        Err(error) => {
+            eprintln!("扩展状态指纹锁已损坏，按状态变化处理: {error}");
+            *error.into_inner() = Some(fingerprint);
+            true
+        }
+    };
+    if changed {
+        send_ext(tx_ext, repaint_ctx, event);
+    }
 }
 
 /// 字节级增量 SSE 事件块解析器：
@@ -6703,6 +7015,7 @@ fn send_ext(
 #[allow(dead_code)]
 pub struct SseStreamParser {
     buf: Vec<u8>,
+    scan_from: usize,
 }
 
 #[allow(dead_code)]
@@ -6712,6 +7025,7 @@ impl SseStreamParser {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(4096),
+            scan_from: 0,
         }
     }
 
@@ -6722,16 +7036,23 @@ impl SseStreamParser {
         }
         self.buf.extend_from_slice(chunk);
 
-        while let Some((split_at, delim_len)) = find_sse_block_boundary(&self.buf) {
-            let block_bytes: Vec<u8> = self.buf.drain(..split_at).collect();
-            self.buf.drain(..delim_len);
-            if let Some(ev) = parse_sse_block_bytes(&block_bytes) {
+        let mut scan = self.scan_from.saturating_sub(3).min(self.buf.len());
+        let mut frame_start = 0usize;
+        while let Some((split_at, delim_len)) = find_sse_block_boundary_from(&self.buf, scan) {
+            if let Some(ev) = parse_sse_block_bytes(&self.buf[frame_start..split_at]) {
                 out.push(ev);
             }
+            frame_start = split_at + delim_len;
+            scan = frame_start;
         }
+        if frame_start > 0 {
+            self.buf.drain(..frame_start);
+        }
+        self.scan_from = self.buf.len().saturating_sub(3);
 
         if self.buf.len() > Self::MAX_PENDING_BYTES {
             self.buf.clear();
+            self.scan_from = 0;
             out.push(TurnStreamEvent::Error {
                 message: "SSE 单条事件帧超过 8MB 安全上限，已截断".to_string(),
             });
@@ -6743,6 +7064,7 @@ impl SseStreamParser {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
             let tail = std::mem::take(&mut self.buf);
+            self.scan_from = 0;
             if let Some(ev) = parse_sse_block_bytes(&tail) {
                 out.push(ev);
             }
@@ -6752,8 +7074,8 @@ impl SseStreamParser {
 }
 
 #[allow(dead_code)]
-fn find_sse_block_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
+fn find_sse_block_boundary_from(buf: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start;
     while i + 1 < buf.len() {
         if buf[i] == b'\n' && buf[i + 1] == b'\n' {
             return Some((i, 2));
@@ -6800,7 +7122,7 @@ fn parse_sse_block_bytes(block: &[u8]) -> Option<TurnStreamEvent> {
 async fn run_turn_sse_stream(
     cfg: &ApiClientConfig,
     tx_ext: &Sender<ApiExtEvent>,
-    repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
+    repaint_ctx: &Arc<ApiRepaintSignal>,
     req: TurnRequest,
 ) {
     let session_id = req.session_id.clone();
@@ -7307,6 +7629,82 @@ mod v160_api_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+
+    #[test]
+    fn adjacent_text_deltas_merge_without_crossing_control_or_type_barriers() {
+        let events = vec![
+            ApiExtEvent::TurnStreamSession {
+                session_id: "s1".into(),
+                event: TurnStreamEvent::Delta { delta_type: "text".into(), delta: "A".into() },
+            },
+            ApiExtEvent::TurnStreamSession {
+                session_id: "s1".into(),
+                event: TurnStreamEvent::Delta { delta_type: "text".into(), delta: "B".into() },
+            },
+            ApiExtEvent::TurnStreamSession {
+                session_id: "s1".into(),
+                event: TurnStreamEvent::Tool { call_id: None, name: "exec".into(), args: Value::Null, parallel: false },
+            },
+            ApiExtEvent::TurnStreamSession {
+                session_id: "s1".into(),
+                event: TurnStreamEvent::Delta { delta_type: "text".into(), delta: "C".into() },
+            },
+            ApiExtEvent::TurnStreamSession {
+                session_id: "s1".into(),
+                event: TurnStreamEvent::Delta { delta_type: "reasoning".into(), delta: "R".into() },
+            },
+            ApiExtEvent::TurnStreamSession {
+                session_id: "s2".into(),
+                event: TurnStreamEvent::Delta { delta_type: "text".into(), delta: "D".into() },
+            },
+            ApiExtEvent::TurnStreamSession {
+                session_id: "s1".into(),
+                event: TurnStreamEvent::End {
+                    session_id: Some("s1".into()),
+                    steps: None,
+                    max_steps: None,
+                    max_steps_reached: false,
+                    can_continue: false,
+                    aborted: false,
+                    loop_guard_triggered: false,
+                },
+            },
+        ];
+        let merged = coalesce_adjacent_turn_deltas(events);
+        assert_eq!(merged.len(), 6);
+        assert!(matches!(
+            &merged[0],
+            ApiExtEvent::TurnStreamSession { event: TurnStreamEvent::Delta { delta, .. }, .. }
+                if delta == "AB"
+        ));
+        assert!(matches!(&merged[1], ApiExtEvent::TurnStreamSession { event: TurnStreamEvent::Tool { .. }, .. }));
+        assert!(matches!(
+            &merged[2],
+            ApiExtEvent::TurnStreamSession { event: TurnStreamEvent::Delta { delta, delta_type }, .. }
+                if delta == "C" && delta_type == "text"
+        ));
+        assert!(matches!(
+            &merged[3],
+            ApiExtEvent::TurnStreamSession { event: TurnStreamEvent::Delta { delta, delta_type }, .. }
+                if delta == "R" && delta_type == "reasoning"
+        ));
+        assert!(matches!(
+            &merged[4],
+            ApiExtEvent::TurnStreamSession { session_id, event: TurnStreamEvent::Delta { delta, .. } }
+                if session_id == "s2" && delta == "D"
+        ));
+        assert!(matches!(&merged[5], ApiExtEvent::TurnStreamSession { event: TurnStreamEvent::End { .. }, .. }));
+    }
+
+    #[test]
+    fn sse_parser_scans_complete_frames_and_compacts_once_per_chunk() {
+        let mut parser = SseStreamParser::new();
+        assert!(parser.push_bytes(b"data: {\"type\":\"delta\",\"delta\":\"\xE4\xB8").is_empty());
+        let events = parser.push_bytes(b"\xAD\"}\r\n\r\ndata: [DONE]\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(parser.buf.len(), 0);
+        assert_eq!(parser.scan_from, 0);
+    }
 
     fn read_http_request_blocking(stream: &mut StdTcpStream) -> String {
         stream

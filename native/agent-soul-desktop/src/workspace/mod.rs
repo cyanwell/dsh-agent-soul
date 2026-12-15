@@ -466,6 +466,62 @@ impl Drop for InflightDecodeGuard {
     }
 }
 
+fn request_chat_image_decode_if_room_fields(
+    ctx: &egui::Context,
+    hash: u64,
+    b64: &str,
+    failed: &HashSet<u64>,
+    decoding: &mut HashSet<u64>,
+    inflight_count: &Arc<AtomicUsize>,
+    result_tx: &mpsc::Sender<DecodedImageJobResult>,
+    generation: u64,
+) {
+    if failed.contains(&hash) || decoding.contains(&hash) {
+        return;
+    }
+    let cur_inflight = inflight_count.load(Ordering::SeqCst);
+    if cur_inflight >= MAX_INFLIGHT_IMG_DECODES || decoding.len() >= MAX_INFLIGHT_IMG_DECODES {
+        ctx.request_repaint_after(Duration::from_millis(60));
+        return;
+    }
+    decoding.insert(hash);
+    inflight_count.fetch_add(1, Ordering::SeqCst);
+    let inflight = Arc::clone(inflight_count);
+    let tx = result_tx.clone();
+    let raw_b64 = b64.trim().to_string();
+    let repaint_ctx = ctx.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("agentsoul-img-decode".to_string())
+        .spawn(move || {
+            let _guard = InflightDecodeGuard(inflight);
+            let decoded = decode_chat_image_base64_safe(&raw_b64);
+            let result = match decoded {
+                Some((color_image, size)) => DecodedImageJobResult {
+                    hash,
+                    generation,
+                    color_image: Some(color_image),
+                    size,
+                },
+                None => DecodedImageJobResult {
+                    hash,
+                    generation,
+                    color_image: None,
+                    size: [0, 0],
+                },
+            };
+            if let Err(error) = tx.send(result) {
+                eprintln!("聊天图片解码结果未能交付给 UI: {error}");
+            }
+            repaint_ctx.request_repaint();
+        });
+    if let Err(error) = spawn_result {
+        inflight_count.fetch_sub(1, Ordering::SeqCst);
+        decoding.remove(&hash);
+        eprintln!("启动聊天图片解码线程失败: {error}");
+        ctx.request_repaint_after(Duration::from_millis(240));
+    }
+}
+
 /// 安全解码历史消息中的 base64 图片：先校验尺寸并施加解压内存上限。
 pub fn decode_chat_image_base64_safe(raw_b64: &str) -> Option<(egui::ColorImage, [usize; 2])> {
     use base64::Engine as _;
@@ -625,6 +681,222 @@ pub enum ChatEntry {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VirtualFlowItem {
+    start: usize,
+    end: usize,
+    tool_group: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FenwickHeightIndex {
+    values: Vec<f32>,
+    tree: Vec<f32>,
+}
+
+impl FenwickHeightIndex {
+    fn reset(&mut self, heights: impl IntoIterator<Item = f32>) {
+        self.values.clear();
+        self.values.extend(heights);
+        self.tree.clear();
+        self.tree.resize(self.values.len() + 1, 0.0);
+        for (index, value) in self.values.iter().copied().enumerate() {
+            let mut node = index + 1;
+            while node < self.tree.len() {
+                self.tree[node] += value;
+                node += node & node.wrapping_neg();
+            }
+        }
+    }
+
+    fn push(&mut self, height: f32) {
+        let index = self.values.len();
+        self.values.push(height);
+        self.tree.push(0.0);
+        let node = index + 1;
+        let range_start = node - (node & node.wrapping_neg());
+        let value = height + self.prefix_sum(index) - self.prefix_sum(range_start);
+        self.tree[node] = value;
+    }
+
+    fn set(&mut self, index: usize, height: f32) -> f32 {
+        let Some(old) = self.values.get_mut(index) else {
+            return 0.0;
+        };
+        let height = height.max(1.0);
+        let delta = height - *old;
+        if !delta.is_finite() || delta.abs() < 0.05 {
+            return 0.0;
+        }
+        *old = height;
+        let mut node = index + 1;
+        while node < self.tree.len() {
+            self.tree[node] += delta;
+            node += node & node.wrapping_neg();
+        }
+        delta
+    }
+
+    fn prefix_sum(&self, mut count: usize) -> f32 {
+        let mut sum = 0.0;
+        while count > 0 {
+            sum += self.tree[count];
+            count &= count - 1;
+        }
+        sum
+    }
+
+    fn total(&self) -> f32 {
+        self.prefix_sum(self.values.len())
+    }
+
+    fn find_index(&self, offset: f32) -> usize {
+        if self.values.is_empty() {
+            return 0;
+        }
+        let target = offset.max(0.0);
+        let mut index = 0usize;
+        let mut accumulated = 0.0;
+        let mut bit = 1usize;
+        while bit < self.tree.len() {
+            bit <<= 1;
+        }
+        bit >>= 1;
+        while bit > 0 {
+            let next = index + bit;
+            if next < self.tree.len() && accumulated + self.tree[next] <= target {
+                index = next;
+                accumulated += self.tree[next];
+            }
+            bit >>= 1;
+        }
+        index.min(self.values.len() - 1)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MessageFlowLayout {
+    session_id: Option<String>,
+    tail_limit: usize,
+    width_bits: u32,
+    theme: Option<ThemeId>,
+    message_count: usize,
+    items: Vec<VirtualFlowItem>,
+    heights: FenwickHeightIndex,
+}
+
+impl MessageFlowLayout {
+    fn sync(
+        &mut self,
+        messages: &[ChatEntry],
+        durations: &HashMap<String, u64>,
+        session_id: Option<&str>,
+        tail_limit: usize,
+        width: f32,
+        theme: ThemeId,
+    ) {
+        let width_bits = width.to_bits();
+        let reset = self.session_id.as_deref() != session_id
+            || self.tail_limit != tail_limit
+            || self.width_bits != width_bits
+            || self.theme != Some(theme)
+            || messages.len() < self.message_count;
+        if reset {
+            self.session_id = session_id.map(str::to_owned);
+            self.tail_limit = tail_limit;
+            self.width_bits = width_bits;
+            self.theme = Some(theme);
+            self.items.clear();
+            self.heights.reset(std::iter::empty());
+            let segments = group_message_flow(messages, durations);
+            let mut heights = Vec::with_capacity(segments.len());
+            for segment in segments {
+                match segment {
+                    FlowRenderSegment::Single(index) => {
+                        self.items.push(VirtualFlowItem {
+                            start: index,
+                            end: index + 1,
+                            tool_group: false,
+                        });
+                        heights.push(estimated_message_height(&messages[index], width));
+                    }
+                    FlowRenderSegment::ToolGroup(span) => {
+                        self.items.push(VirtualFlowItem {
+                            start: span.start,
+                            end: span.end,
+                            tool_group: true,
+                        });
+                        heights.push(58.0);
+                    }
+                }
+            }
+            self.heights.reset(heights);
+            self.message_count = messages.len();
+            return;
+        }
+
+        for index in self.message_count..messages.len() {
+            if matches!(messages[index], ChatEntry::ToolCall { .. })
+                && self.items.last().is_some_and(|item| item.tool_group && item.end == index)
+            {
+                if let Some(last) = self.items.last_mut() {
+                    last.end = index + 1;
+                }
+            } else {
+                self.items.push(VirtualFlowItem {
+                    start: index,
+                    end: index + 1,
+                    tool_group: matches!(messages[index], ChatEntry::ToolCall { .. }),
+                });
+                self.heights.push(estimated_message_height(&messages[index], width));
+            }
+        }
+        self.message_count = messages.len();
+        if let Some((index, entry)) = messages.iter().enumerate().next_back() {
+            if matches!(entry, ChatEntry::Assistant { streaming: true, .. }) {
+                if let Some(item_index) = self
+                    .items
+                    .iter()
+                    .position(|item| !item.tool_group && item.start == index)
+                {
+                    self.heights
+                        .set(item_index, estimated_message_height(entry, width));
+                }
+            }
+        }
+    }
+
+    fn visible_range(&self, offset: f32, height: f32, overscan: usize) -> std::ops::Range<usize> {
+        if self.items.is_empty() {
+            return 0..0;
+        }
+        let first = self.heights.find_index(offset);
+        let last = self.heights.find_index(offset + height.max(1.0));
+        first.saturating_sub(overscan)..(last + 1 + overscan).min(self.items.len())
+    }
+}
+
+fn estimated_message_height(entry: &ChatEntry, width: f32) -> f32 {
+    let chars_per_line = (width / (type_scale::BODY * 0.56).max(5.0)).max(12.0);
+    let estimate_text = |text: &str| {
+        let newlines = text.bytes().filter(|byte| *byte == b'\n').count();
+        let wrapped = (text.len() as f32 / chars_per_line).ceil().max(1.0);
+        (newlines as f32 + wrapped) * (type_scale::BODY + 7.0)
+    };
+    match entry {
+        ChatEntry::User { text, images, .. } => {
+            24.0 + estimate_text(text) + if images.is_empty() { 0.0 } else { 188.0 }
+        }
+        ChatEntry::Assistant { text, reasoning, .. } => {
+            42.0 + estimate_text(text) + if reasoning.is_empty() { 0.0 } else { 34.0 }
+        }
+        ChatEntry::ToolCall { .. } => 58.0,
+        ChatEntry::HmmPush { snippet, .. } => 54.0 + estimate_text(snippet),
+        ChatEntry::SystemNotice { detail, .. } => 48.0 + estimate_text(detail),
+    }
+    .clamp(36.0, 1200.0)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct StepLimitBanner {
@@ -748,6 +1020,7 @@ pub struct ChatPanelState {
 
     // 中栏：当前选中会话对话流 & SSE 实时状态（并由 `session_streams` 隔离全部后台会话）
     pub messages: Vec<ChatEntry>,
+    message_layout: MessageFlowLayout,
     pub streaming: bool,
     pub streaming_session_id: Option<String>,
     pub current_step: u32,
@@ -905,6 +1178,7 @@ impl Default for ChatPanelState {
             frames_tail_limit: 300,
             frames_truncated: false,
             messages: Vec::new(),
+            message_layout: MessageFlowLayout::default(),
             streaming: false,
             streaming_session_id: None,
             current_step: 0,
@@ -1527,70 +1801,6 @@ impl ChatPanelState {
             .iter()
             .find(|(k, _)| *k == hash)
             .map(|(_, tex)| tex.clone())
-    }
-
-    fn touch_cached_chat_texture(&mut self, hash: u64) {
-        if let Some(pos) = self
-            .image_texture_cache
-            .iter()
-            .position(|(k, _)| *k == hash)
-        {
-            if pos + 1 < self.image_texture_cache.len() {
-                let entry = self.image_texture_cache.remove(pos);
-                self.image_texture_cache.push(entry);
-            }
-        }
-    }
-
-    fn is_chat_image_failed(&self, hash: u64) -> bool {
-        self.failed_image_hashes.contains(&hash)
-    }
-
-    fn request_chat_image_decode_if_room(&mut self, ctx: &egui::Context, hash: u64, b64: &str) {
-        if self.failed_image_hashes.contains(&hash) || self.decoding_image_hashes.contains(&hash) {
-            return;
-        }
-        let cur_inflight = self.inflight_decode_threads.load(Ordering::SeqCst);
-        if cur_inflight >= MAX_INFLIGHT_IMG_DECODES
-            || self.decoding_image_hashes.len() >= MAX_INFLIGHT_IMG_DECODES
-        {
-            ctx.request_repaint_after(Duration::from_millis(60));
-            return;
-        }
-        self.decoding_image_hashes.insert(hash);
-        self.inflight_decode_threads.fetch_add(1, Ordering::SeqCst);
-        let inflight = Arc::clone(&self.inflight_decode_threads);
-        let tx = self.img_decode_tx.clone();
-        let raw_b64 = b64.trim().to_string();
-        let generation = self.image_cache_generation;
-        let repaint_ctx = ctx.clone();
-        let spawn_res = std::thread::Builder::new()
-            .name("agentsoul-img-decode".to_string())
-            .spawn(move || {
-                let _guard = InflightDecodeGuard(inflight);
-                let decoded = decode_chat_image_base64_safe(&raw_b64);
-                let res = match decoded {
-                    Some((ci, size)) => DecodedImageJobResult {
-                        hash,
-                        generation,
-                        color_image: Some(ci),
-                        size,
-                    },
-                    None => DecodedImageJobResult {
-                        hash,
-                        generation,
-                        color_image: None,
-                        size: [0, 0],
-                    },
-                };
-                let _ = tx.send(res);
-                repaint_ctx.request_repaint();
-            });
-        if spawn_res.is_err() {
-            self.inflight_decode_threads.fetch_sub(1, Ordering::SeqCst);
-            self.decoding_image_hashes.remove(&hash);
-            ctx.request_repaint_after(Duration::from_millis(240));
-        }
     }
 
     fn request_clipboard_image_async(&mut self, ctx: &egui::Context, silent_if_no_image: bool) {
@@ -5053,12 +5263,25 @@ fn render_center_column(
     let text_col_w = content_col_w.min(760.0);
     let side_pad = ((center_w - content_col_w) * 0.5).max(8.0);
 
-    let scroll_out = ScrollArea::vertical()
+    let mut flow_layout = std::mem::take(&mut state.message_layout);
+    flow_layout.sync(
+        &state.messages,
+        &state.tool_group_ui.durations_by_call,
+        state.selected_session_id.as_deref(),
+        state.frames_tail_limit,
+        content_col_w,
+        active_theme(),
+    );
+    let mut flow_measurements = Vec::new();
+    let mut flow_anchor_index = 0usize;
+
+    let mut scroll_out = ScrollArea::vertical()
         .id_salt("workspace_center_msg_scroll")
         .max_height(scroll_h)
         .auto_shrink([false, false])
         .stick_to_bottom(!state.user_scrolled_up)
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
+            let scroll_content_y = ui.cursor().top();
             ui.set_width(center_w);
             ui.horizontal_top(|ui| {
                 ui.add_space(side_pad);
@@ -5105,53 +5328,70 @@ fn render_center_column(
                             ui.add_space(8.0);
                         }
 
+                        let message_top_offset = ui.cursor().top() - scroll_content_y;
+                        let message_offset = (viewport.min.y - message_top_offset).max(0.0);
+                        flow_anchor_index = flow_layout.heights.find_index(message_offset);
+
                         if state.messages.is_empty() && !state.frames_loading {
                             render_welcome_hero(ui, api, state, health, text_col_w, elapsed);
                         } else {
-                            let segs = group_message_flow(
-                                &state.messages,
-                                &state.tool_group_ui.durations_by_call,
-                            );
                             let mut open_img_req: Option<(u64, [usize; 2])> = None;
                             let mut quote_req: Option<String> = None;
 
-                            for seg in segs {
-                                match seg {
-                                    FlowRenderSegment::ToolGroup(span) => {
-                                        let sid_opt = state.selected_session_id.clone();
-                                        render_tool_group_card(
-                                            ui,
-                                            api,
-                                            sid_opt.as_deref(),
-                                            &span,
-                                            &mut state.messages,
-                                            &mut state.tool_group_ui,
-                                            elapsed,
-                                        );
-                                        ui.add_space(8.0);
+                            let visible = flow_layout.visible_range(message_offset, viewport.height(), 4);
+                            let prefix_height = flow_layout.heights.prefix_sum(visible.start);
+                            let content_height = flow_layout.heights.total();
+                            ui.add_space(prefix_height);
+                            for item_index in visible.clone() {
+                                let item = flow_layout.items[item_index];
+                                let row_top = ui.cursor().top();
+                                if item.tool_group {
+                                    let mut span = group_message_flow(
+                                        &state.messages[item.start..item.end],
+                                        &state.tool_group_ui.durations_by_call,
+                                    )
+                                    .into_iter()
+                                    .find_map(|segment| match segment {
+                                        FlowRenderSegment::ToolGroup(span) => Some(span),
+                                        FlowRenderSegment::Single(_) => None,
+                                    })
+                                    .expect("tool group layout range must contain a tool call");
+                                    span.start = item.start;
+                                    span.end = item.end;
+                                    let sid = state.selected_session_id.clone();
+                                    render_tool_group_card(
+                                        ui,
+                                        api,
+                                        sid.as_deref(),
+                                        &span,
+                                        &mut state.messages,
+                                        &mut state.tool_group_ui,
+                                        elapsed,
+                                    );
+                                    ui.add_space(8.0);
+                                } else {
+                                    let (img_click, q_txt, spk) = render_single_message(
+                                        ui,
+                                        state,
+                                        item.start,
+                                        text_col_w,
+                                        content_col_w,
+                                        elapsed,
+                                    );
+                                    if img_click.is_some() {
+                                        open_img_req = img_click;
                                     }
-                                    FlowRenderSegment::Single(idx) => {
-                                        let (img_click, q_txt, spk) = render_single_message(
-                                            ui,
-                                            state,
-                                            idx,
-                                            text_col_w,
-                                            content_col_w,
-                                            elapsed,
-                                        );
-                                        if img_click.is_some() {
-                                            open_img_req = img_click;
-                                        }
-                                        if q_txt.is_some() {
-                                            quote_req = q_txt;
-                                        }
-                                        if spk.is_some() {
-                                            speak_req = spk;
-                                        }
-                                        ui.add_space(10.0);
+                                    if q_txt.is_some() {
+                                        quote_req = q_txt;
                                     }
+                                    if spk.is_some() {
+                                        speak_req = spk;
+                                    }
+                                    ui.add_space(10.0);
                                 }
+                                flow_measurements.push((item_index, (ui.cursor().top() - row_top).max(1.0)));
                             }
+                            ui.add_space((content_height - flow_layout.heights.prefix_sum(visible.end)).max(0.0));
 
                             if let Some((hash, sz)) = open_img_req {
                                 // 单击图片即开：优先跳右翼 Media 画廊高亮定位，若右翼收起则弹灯箱
@@ -5275,6 +5515,19 @@ fn render_center_column(
                 );
             });
         });
+
+    let mut anchor_shift = 0.0_f32;
+    for (item_index, measured_height) in flow_measurements {
+        let delta = flow_layout.heights.set(item_index, measured_height);
+        if item_index < flow_anchor_index {
+            anchor_shift += delta;
+        }
+    }
+    if state.user_scrolled_up && anchor_shift.abs() >= 0.05 {
+        scroll_out.state.offset.y = (scroll_out.state.offset.y + anchor_shift).max(0.0);
+        scroll_out.state.store(ui.ctx(), scroll_out.id);
+    }
+    state.message_layout = flow_layout;
 
     // 智能粘底检测（Sticky Auto-Scroll）：
     // - 用户主动向上滚动（滚轮上滑或拖动滚动条使 offset 减小）立即解除粘底，绝不跟用户抢滚动条；
@@ -6310,15 +6563,15 @@ fn render_single_message(
     let mut quote_req = None;
     let mut speak_req = None;
 
-    let entry_snapshot = state.messages[idx].clone();
-    match entry_snapshot {
+    let mut reasoning_open_update = None;
+    match &state.messages[idx] {
         ChatEntry::User {
             text,
             time,
             is_steer,
             images,
         } => {
-            let accent = if is_steer {
+            let accent = if *is_steer {
                 tp.semantic_warn
             } else {
                 tp.accent_primary
@@ -6344,9 +6597,9 @@ fn render_single_message(
                         .show(ui, |ui| {
                             ui.set_max_width(bubble_max);
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                if is_steer || time.is_some() {
+                                if *is_steer || time.is_some() {
                                     ui.horizontal(|ui| {
-                                        if is_steer {
+                                        if *is_steer {
                                             semantic_badge(ui, &tp, "实时插话", tp.semantic_warn);
                                         }
                                         if let Some(t) = time.as_deref() {
@@ -6361,7 +6614,7 @@ fn render_single_message(
                                 }
                                 if !text.is_empty() {
                                     ui.label(
-                                        RichText::new(&text)
+                                        RichText::new(text)
                                             .size(type_scale::BODY)
                                             .color(tp.text_primary),
                                     );
@@ -6370,9 +6623,14 @@ fn render_single_message(
                                     ui.add_space(6.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                                        for im in &images {
+                                        for im in images {
                                             let hash = image_content_hash(&im.data);
-                                            if let Some(tex) = state.peek_cached_chat_texture(hash)
+                                            let cached_texture = state
+                                                .image_texture_cache
+                                                .iter()
+                                                .find(|(cached_hash, _)| *cached_hash == hash)
+                                                .map(|(_, texture)| texture.clone());
+                                            if let Some(tex) = cached_texture
                                             {
                                                 let sz = tex.size_vec2();
                                                 let scale = (220.0 / sz.x.max(1.0))
@@ -6389,7 +6647,16 @@ fn render_single_message(
                                                         .set_cursor_icon(CursorIcon::PointingHand);
                                                 }
                                                 if ui.is_rect_visible(r) {
-                                                    state.touch_cached_chat_texture(hash);
+                                                    if let Some(pos) = state
+                                                        .image_texture_cache
+                                                        .iter()
+                                                        .position(|(cached_hash, _)| *cached_hash == hash)
+                                                    {
+                                                        if pos + 1 < state.image_texture_cache.len() {
+                                                            let entry = state.image_texture_cache.remove(pos);
+                                                            state.image_texture_cache.push(entry);
+                                                        }
+                                                    }
                                                     paint_rounded_image(
                                                         ui.painter(),
                                                         r,
@@ -6421,7 +6688,7 @@ fn render_single_message(
                                                         ],
                                                     ));
                                                 }
-                                            } else if state.is_chat_image_failed(hash) {
+                                            } else if state.failed_image_hashes.contains(&hash) {
                                                 ui.label(mono_meta(
                                                     "(图片解码失败)",
                                                     type_scale::MICRO,
@@ -6433,10 +6700,15 @@ fn render_single_message(
                                                     Sense::hover(),
                                                 );
                                                 if ui.is_rect_visible(r) {
-                                                    state.request_chat_image_decode_if_room(
+                                                    request_chat_image_decode_if_room_fields(
                                                         ui.ctx(),
                                                         hash,
                                                         &im.data,
+                                                        &state.failed_image_hashes,
+                                                        &mut state.decoding_image_hashes,
+                                                        &state.inflight_decode_threads,
+                                                        &state.img_decode_tx,
+                                                        state.image_cache_generation,
                                                     );
                                                     ui.painter().rect_filled(
                                                         r,
@@ -6521,10 +6793,11 @@ fn render_single_message(
         ChatEntry::Assistant {
             text,
             reasoning,
-            mut reasoning_open,
+            reasoning_open,
             streaming,
             time,
         } => {
+            let mut reasoning_open = *reasoning_open;
             // 若消息包含表格或代码块，自动放宽至 content_col_w (860px)，普通纯文本严守 760px 杂志列宽
             let has_wide_block = text.contains("```") || text.contains("\n|");
             let max_w = if has_wide_block {
@@ -6532,7 +6805,7 @@ fn render_single_message(
             } else {
                 text_col_w
             };
-            let role_col = if streaming {
+            let role_col = if *streaming {
                 tp.semantic_ok
             } else if cur_theme == ThemeId::ObsidianPrism {
                 tp.accent_primary
@@ -6554,7 +6827,7 @@ fn render_single_message(
                                 type_scale::CAPTION + 1.0,
                                 tp.accent_primary,
                             ));
-                            if streaming {
+                            if *streaming {
                                 semantic_badge(ui, &tp, "流式生成中", tp.semantic_ok);
                             }
                             if let Some(t) = time.as_deref() {
@@ -6569,13 +6842,13 @@ fn render_single_message(
                                 &format!("reason_{idx}"),
                                 &reasoning,
                                 &mut reasoning_open,
-                                streaming,
+                                *streaming,
                                 elapsed,
                             );
                         }
 
                         ui.add_space(6.0);
-                        if text.is_empty() && streaming {
+                        if text.is_empty() && *streaming {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
@@ -6594,7 +6867,7 @@ fn render_single_message(
                             });
                         } else if !text.is_empty() {
                             render_markdown_body(ui, &format!("md_{idx}"), &text, elapsed);
-                            if streaming {
+                            if *streaming {
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     let pulse = 0.22 + 0.78 * (elapsed * 5.0).sin().abs();
@@ -6637,14 +6910,14 @@ fn render_single_message(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             paint_themed_assistant_avatar(
-                                ui, &tp, cur_theme, role_col, streaming, elapsed,
+                                ui, &tp, cur_theme, role_col, *streaming, elapsed,
                             );
                             ui.label(bold_text(
                                 "AgentSoul",
                                 type_scale::CAPTION,
                                 tp.accent_highlight,
                             ));
-                            if streaming {
+                            if *streaming {
                                 semantic_badge(ui, &tp, "流式生成中", tp.semantic_ok);
                             }
                             if let Some(t) = time.as_deref() {
@@ -6659,13 +6932,13 @@ fn render_single_message(
                                 &format!("reason_{idx}"),
                                 &reasoning,
                                 &mut reasoning_open,
-                                streaming,
+                                *streaming,
                                 elapsed,
                             );
                         }
 
                         ui.add_space(6.0);
-                        if text.is_empty() && streaming {
+                        if text.is_empty() && *streaming {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
@@ -6684,7 +6957,7 @@ fn render_single_message(
                             });
                         } else if !text.is_empty() {
                             render_markdown_body(ui, &format!("md_{idx}"), &text, elapsed);
-                            if streaming {
+                            if *streaming {
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     let pulse = 0.22 + 0.78 * (elapsed * 5.0).sin().abs();
@@ -6712,7 +6985,7 @@ fn render_single_message(
                 let base_fill = palette::mix_color(
                     tp.surface_1,
                     role_col,
-                    if streaming { 0.06 } else { 0.025 },
+                    if *streaming { 0.06 } else { 0.025 },
                     if cur_theme == ThemeId::ObsidianPrism {
                         214
                     } else {
@@ -6723,13 +6996,13 @@ fn render_single_message(
                     &tp,
                     None,
                     Some(base_fill),
-                    if streaming {
+                    if *streaming {
                         Some(tp.semantic_ok)
                     } else {
                         None
                     },
                     None,
-                    streaming,
+                    *streaming,
                     None,
                 );
                 if tp.glass_refraction > 0.02 {
@@ -6747,16 +7020,10 @@ fn render_single_message(
                 inner_r
             };
 
-            if let Some(ChatEntry::Assistant {
-                reasoning_open: slot_open,
-                ..
-            }) = state.messages.get_mut(idx)
-            {
-                *slot_open = reasoning_open;
-            }
+            reasoning_open_update = Some(reasoning_open);
 
             // 悬停操作栏（复制 / 引用 / 朗读），统一连续热区 + 柔和常驻微显
-            if !streaming && !text.is_empty() {
+            if !*streaming && !text.is_empty() {
                 let ai_bar_rect_key = Id::new("a_hov_bar_rect").with(idx);
                 let prev_ai_bar_rect = ui.ctx().data(|d| d.get_temp::<Rect>(ai_bar_rect_key));
                 let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -6812,7 +7079,7 @@ fn render_single_message(
                             type_scale::MICRO,
                             tp.text_secondary,
                         ));
-                        if topic_shifted {
+                        if *topic_shifted {
                             semantic_badge(ui, &tp, "话题跃迁", tp.semantic_warn);
                         }
                     });
@@ -6872,7 +7139,7 @@ fn render_single_message(
                         semantic_badge(ui, &tp, &title, col);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&detail)
+                                RichText::new(detail)
                                     .size(type_scale::CAPTION)
                                     .color(tp.text_secondary),
                             )
@@ -6898,6 +7165,16 @@ fn render_single_message(
         }
 
         ChatEntry::ToolCall { .. } => {}
+    }
+
+    if let Some(reasoning_open) = reasoning_open_update {
+        if let Some(ChatEntry::Assistant {
+            reasoning_open: current,
+            ..
+        }) = state.messages.get_mut(idx)
+        {
+            *current = reasoning_open;
+        }
     }
 
     (clicked_img, quote_req, speak_req)
@@ -7816,5 +8093,120 @@ mod context_vitals_sync_tests {
             false,
         );
         assert!(eff.is_none(), "不同会话的旧数据不得串台显示");
+    }
+}
+
+#[cfg(test)]
+mod tide_arc_welcome_click_tests {
+    use super::render_tide_arc_welcome_hero;
+    use crate::api::ApiHub;
+    use crate::chat_panel::ChatPanelState;
+    use egui::{pos2, vec2, Context, Event, Frame, PointerButton, RawInput, Rect};
+
+    fn raw_frame(events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            events,
+            ..RawInput::default()
+        }
+    }
+
+    fn render_welcome(ctx: &Context, api: &ApiHub, state: &mut ChatPanelState) {
+        let _ = ctx.run(raw_frame(Vec::new()), |ctx| {
+            egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                render_tide_arc_welcome_hero(ui, api, state, None, 1200.0);
+            });
+        });
+    }
+
+    fn click_welcome_prompt(
+        ctx: &Context,
+        api: &ApiHub,
+        state: &mut ChatPanelState,
+        pos: egui::Pos2,
+    ) {
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                raw_frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ctx| {
+                    egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        render_tide_arc_welcome_hero(ui, api, state, None, 1200.0);
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn headless_pointer_clicks_fill_each_tide_arc_welcome_prompt() {
+        let ctx = Context::default();
+        let api = ApiHub::new("http://127.0.0.1:1".to_string(), None)
+            .expect("loopback API client should initialize without opening a GUI");
+        let mut received = Vec::new();
+        for y in [261.0, 360.0, 459.0] {
+            let mut state = ChatPanelState::default();
+            state.create_session_busy = true;
+            render_welcome(&ctx, &api, &mut state);
+            click_welcome_prompt(&ctx, &api, &mut state, pos2(958.0, y));
+            received.push(
+                state
+                    .pending_first_message
+                    .clone()
+                    .expect("each numbered welcome prompt should queue a message"),
+            );
+        }
+        assert_eq!(received.len(), 3);
+        assert!(received[0] != received[1] && received[1] != received[2]);
+    }
+}
+
+#[cfg(test)]
+mod virtual_message_layout_tests {
+    use super::*;
+
+    #[test]
+    fn two_thousand_variable_height_messages_only_select_a_small_visible_window() {
+        let messages = (0..2000)
+            .map(|index| ChatEntry::Assistant {
+                text: "x".repeat((index % 240) + 1),
+                reasoning: String::new(),
+                reasoning_open: false,
+                streaming: false,
+                time: None,
+            })
+            .collect::<Vec<_>>();
+        let mut layout = MessageFlowLayout::default();
+        layout.sync(&messages, &HashMap::new(), Some("session-a"), 2000, 720.0, ThemeId::default());
+        let mid_offset = layout.heights.prefix_sum(1000) + 12.0;
+        let visible = layout.visible_range(mid_offset, 640.0, 4);
+        assert!(visible.start <= 1000 && visible.end > 1000);
+        assert!(visible.len() < 80, "visible range unexpectedly large: {visible:?}");
+        assert_eq!(layout.items.len(), 2000);
+
+        let expected_prefix = layout.heights.values.iter().take(1000).sum::<f32>();
+        assert!((layout.heights.prefix_sum(1000) - expected_prefix).abs() < 0.1);
+    }
+
+    #[test]
+    fn measured_height_updates_keep_the_scrolled_anchor_stable() {
+        let mut heights = FenwickHeightIndex::default();
+        heights.reset((0..2000).map(|index| 40.0 + (index % 11) as f32 * 7.0));
+        let anchor = 1200usize;
+        let mut scroll_offset = heights.prefix_sum(anchor) + 15.0;
+        let mut correction = 0.0;
+        for index in 0..anchor {
+            correction += heights.set(index, heights.values[index] + 3.0);
+        }
+        scroll_offset += correction;
+        let new_anchor_screen_y = heights.prefix_sum(anchor) + 15.0 - scroll_offset;
+        assert!(new_anchor_screen_y.abs() < 0.1);
     }
 }

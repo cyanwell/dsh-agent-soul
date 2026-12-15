@@ -13,6 +13,7 @@ import {
   partitionToolBatch,
 } from './tool-policy.mjs';
 import { canonicalizeArgs, normalizeErrorHead } from './watchdog.mjs';
+import { createToolReceiptV1 } from './run-context.mjs';
 
 export const DEFAULT_EXECUTOR_CONFIG = Object.freeze({
   defaultTimeoutMs: 30_000,
@@ -120,9 +121,12 @@ export function normalizeToolOutcome(rawResult) {
     }
   }
 
-  const content = typeof rawResult === 'string'
-    ? rawResult
-    : JSON.stringify(rawResult === undefined ? null : rawResult);
+  const wrappedRegistryResult = rawResult && typeof rawResult === 'object'
+    && typeof rawResult.content === 'string' && Object.prototype.hasOwnProperty.call(rawResult, 'rawResult');
+  const content = wrappedRegistryResult
+    ? rawResult.content
+    : (typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult === undefined ? null : rawResult));
+  const logicalRawResult = wrappedRegistryResult ? rawResult.rawResult : rawResult;
   const origBytes = Buffer.byteLength(content, 'utf8');
   const origLines = content.length === 0 ? 0 : content.split(/\r?\n/).length;
   const contentHash = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
@@ -134,7 +138,7 @@ export function normalizeToolOutcome(rawResult) {
     errorCode,
     errorHead: ok ? null : normalizeErrorHead(error),
     content,
-    rawResult,
+    rawResult: logicalRawResult,
     origBytes,
     origLines,
     contentHash,
@@ -196,6 +200,13 @@ export class ToolExecutor {
 
   getTool(name) {
     return this.tools.get(name) || null;
+  }
+
+  specs() {
+    return Array.from(this.tools.values(), (tool) => ({
+      type: 'function',
+      function: { name: tool.name, description: tool.description || '', parameters: tool.parameters || { type: 'object', properties: {} } },
+    }));
   }
 
   guard(fn) {
@@ -265,10 +276,16 @@ export class ToolExecutor {
       runId,
       turnId,
       step,
+      stepId: String(ctx.stepId || step),
       callId,
       attempt,
       toolName: name,
       effect: policyEval.effect,
+      parentExecKey: ctx.parentExecKey || undefined,
+      providerCallId: ctx.providerCallId || undefined,
+      workspaceId: ctx.workspaceId || undefined,
+      leaseEpoch: Number(ctx.leaseEpoch) || 0,
+      domain: ctx.domain || 'owner_private',
       effects: policyEval.effects,
       argsHash,
       startedAt,
@@ -277,7 +294,23 @@ export class ToolExecutor {
     // Idempotency fast-path if runStore already holds a terminal outcome for this exact execKey.
     if (this.runStore && typeof this.runStore.getToolExecution === 'function' && ctx.skipIdempotency !== true) {
       const existing = this.runStore.getToolExecution(execKey);
-      if (existing && (existing.phase === 'completed' || existing.phase === 'failed')) {
+      if (existing && ['completed', 'failed', 'cancelled', 'timed_out', 'outcome_unknown'].includes(existing.phase)) {
+        if (existing.phase !== 'completed' && existing.phase !== 'failed') {
+          const replayBlocked = {
+            ...baseReceipt,
+            ok: false,
+            phase: existing.phase,
+            error: 'This execution key already has a terminal outcome and requires a new attempt or explicit reconciliation',
+            errorCode: existing.phase === 'outcome_unknown' ? 'OUTCOME_REQUIRES_RECONCILIATION' : 'EXECUTION_ALREADY_TERMINAL',
+            durationMs: existing.durationMs || 0,
+            timedOut: existing.phase === 'timed_out',
+            cancelled: existing.phase === 'cancelled',
+            outcomeUnknown: existing.phase === 'outcome_unknown',
+            replayedFromStore: true,
+          };
+          replayBlocked.toolReceipt = createToolReceiptV1(replayBlocked);
+          return replayBlocked;
+        }
         const replayed = {
           ...baseReceipt,
           ok: existing.ok === true,
@@ -291,6 +324,7 @@ export class ToolExecutor {
           timedOut: false,
           cancelled: false,
         };
+        replayed.toolReceipt = createToolReceiptV1(replayed);
         return replayed;
       }
     }
@@ -339,6 +373,7 @@ export class ToolExecutor {
         timedOut: false,
         cancelled: false,
       };
+      receipt.toolReceipt = createToolReceiptV1(receipt);
       if (this.runStore && typeof this.runStore.recordToolOutcome === 'function') {
         this.runStore.recordToolOutcome(execKey, {
           phase,
@@ -642,6 +677,7 @@ export class ToolExecutor {
     } else {
       const norm = normalizeToolOutcome(rawOutcome.value);
       receipt = {
+        ...(rawOutcome.value && typeof rawOutcome.value === 'object' ? rawOutcome.value : {}),
         ...baseReceipt,
         ok: norm.ok,
         phase: norm.ok ? 'completed' : 'failed',
@@ -718,6 +754,8 @@ export class ToolExecutor {
         await this.onProject(receipt);
       } catch { /* ignore projection hook failure */ }
     }
+
+    receipt.toolReceipt = createToolReceiptV1(receipt);
 
     return receipt;
   }

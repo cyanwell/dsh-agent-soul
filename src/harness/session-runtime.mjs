@@ -14,6 +14,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
+import { RunStore } from './run-store.mjs';
+import { TaskRunManager } from './task-run.mjs';
+import { createRunContextV1, ephemeralRunId } from './run-context.mjs';
+import { createPromptTraceStore } from './prompt-trace.mjs';
+import { createSessionBranchStore } from './session-branches.mjs';
 import {
   normalizeReasoningEffort,
   REASONING_EFFORT_LEVELS,
@@ -85,6 +90,7 @@ function buildFilteredToolsMap(baseMap, effectivePreset) {
 function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEvent = null, { questionStore = null, sessionGrants = null } = {}) {
   if (!baseTools || typeof baseTools.execute !== 'function') return baseTools;
   const wrapped = {
+    get defaultTimeoutMs() { return baseTools.defaultTimeoutMs; },
     get tools() {
       return buildFilteredToolsMap(baseTools.tools, effectivePreset);
     },
@@ -153,7 +159,7 @@ function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEven
         sessionId: ctx.sessionId || turnState.sessionId,
         turnId: turnState.turnId,
         signal: turnState.abortController.signal,
-        activeTools: wrapped,
+        activeTools: ctx.activeTools || wrapped,
         onEvent: ctx.onEvent || emitEvent || undefined,
         ...(effectivePreset ? {
           preset: effectivePreset,
@@ -185,6 +191,8 @@ export function createHarnessRuntime({
   dataDir = null,
   questionStore = null,
   config = null,
+  runStore: suppliedRunStore = null,
+  persistRuns = false,
   log = () => {},
   maxSubtaskDepth = MAX_SUBTASK_DEPTH,
 } = {}) {
@@ -197,6 +205,25 @@ export function createHarnessRuntime({
   const resolvedDataDir = pickDirStr(dataDir)
     || ((cfgDataDir && cfgDataDir !== './data') ? cfgDataDir : (storeDir || cfgDataDir))
     || '';
+  let runStore = suppliedRunStore;
+  let ownedRunStore = false;
+  let disposeRequested = false;
+  if (!runStore && !readonlyEnabled()) {
+    try {
+      runStore = new RunStore({
+        dbPath: persistRuns && resolvedDataDir ? path.join(resolvedDataDir, 'harness', 'runs.sqlite') : ':memory:',
+        journalDir: persistRuns && resolvedDataDir ? path.join(resolvedDataDir, 'harness', 'run-journal') : null,
+      });
+      ownedRunStore = true;
+    } catch (error) {
+      logger(`RunStore unavailable: ${String(error?.message || error).slice(0, 160)}`);
+    }
+  }
+  const taskRunManager = runStore ? new TaskRunManager({ store: runStore }) : null;
+  const promptTraceStore = createPromptTraceStore({
+    ...(resolvedDataDir ? { filePath: path.join(resolvedDataDir, 'harness', 'prompt-traces.jsonl') } : {}),
+  });
+  const sessionBranchStore = createSessionBranchStore({ sessionStore: store, runStore });
   const presetStore = createPresetStore({ dataDir: resolvedDataDir, log: logger });
 
   /** @type {Map<string, object>} sessionId -> TurnState */
@@ -908,8 +935,29 @@ export function createHarnessRuntime({
       : normalizePermissionMode(savedPref.permissionMode, getDefaultPermissionMode());
     const matchedExternalBackend = findTurnBackend(effectiveProvider);
 
+    const turnRunId = String(opts.runId || ephemeralRunId(sid, turnId));
+    const turnTaskRunManager = opts.taskRunManager || taskRunManager;
+    let createdEphemeralRun = false;
+    if (!opts.runId && turnTaskRunManager?.store) {
+      const existing = turnTaskRunManager.store.getRun(turnRunId);
+      if (!existing) {
+        turnTaskRunManager.startRun({
+          runId: turnRunId,
+          sessionId: sid,
+          goal: typeof input === 'string' ? input.slice(0, 2000) : '',
+          workspaceId: String(opts.workspaceId || opts.turnOpts?.workspaceId || opts.turnOpts?.workspace || `session_${sid}`),
+          presetRevision: String(opts.preset?.revision || opts.turnOpts?.preset?.revision || getSessionPreset(sid)?.revision || 'v4.2.6-preview.1'),
+          budget: opts.budget || opts.turnOpts?.budget || null,
+          metadata: { ephemeral: true, ordinarySessionTurn: true, sessionId: sid, turnId },
+          autoStart: true,
+        });
+        createdEphemeralRun = true;
+      }
+    }
+
     const turnState = {
       turnId,
+      runId: turnRunId,
       sessionId: sid,
       parentSessionId: opts && opts.parentSessionId ? String(opts.parentSessionId) : null,
       subtaskId: opts && opts.subtaskId ? String(opts.subtaskId) : null,
@@ -1028,6 +1076,20 @@ export function createHarnessRuntime({
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
       preset: effectivePreset,
       tools: activeTools,
+      runId: turnRunId,
+      taskRunManager: turnTaskRunManager,
+      promptTraceStore,
+      runContext: createRunContextV1({
+        runId: turnRunId,
+        sessionId: sid,
+        turnId,
+        stepId: `${turnId}:step-0`,
+        workspaceId: String(opts.workspaceId || opts.turnOpts?.workspaceId || opts.turnOpts?.workspace || `session_${sid}`),
+        leaseEpoch: turnTaskRunManager?.store?.getRun(turnRunId)?.leaseEpoch || 1,
+        domain: String(opts.domain || opts.turnOpts?.domain || 'unknown'),
+        permissionMode: effectivePermissionMode,
+        budgets: opts.budget || opts.turnOpts?.budget || {},
+      }),
       signal: abortController.signal,
       llmCall: {
         ...(opts && opts.llmCall ? opts.llmCall : {}),
@@ -1175,6 +1237,7 @@ export function createHarnessRuntime({
           reason: why,
           sessionId: sid,
           turnId,
+          runId: turnRunId,
           text: String((outcome.res && outcome.res.text) || ''),
           steps: Number((outcome.res && outcome.res.steps) || turnState.steps),
           maxSteps: turnState.maxSteps,
@@ -1192,6 +1255,7 @@ export function createHarnessRuntime({
           aborted: false,
           sessionId: sid,
           turnId,
+          runId: turnRunId,
           text: String(res.text || ''),
           steps: Number(res.steps) || turnState.steps,
           maxSteps: res.maxSteps !== undefined ? res.maxSteps : turnState.maxSteps,
@@ -1208,6 +1272,7 @@ export function createHarnessRuntime({
         aborted: false,
         sessionId: sid,
         turnId,
+        runId: turnRunId,
         text: String(res.text || ''),
         steps: Number(res.steps) || turnState.steps,
         maxSteps: res.maxSteps !== undefined ? res.maxSteps : turnState.maxSteps,
@@ -1232,6 +1297,7 @@ export function createHarnessRuntime({
           reason: why,
           sessionId: sid,
           turnId,
+          runId: turnRunId,
           steps: turnState.step,
           durationMs,
           appliedSteers: turnState.appliedSteers.slice(),
@@ -1246,6 +1312,7 @@ export function createHarnessRuntime({
         ok: false,
         aborted: false,
         sessionId: sid,
+        runId: turnRunId,
         turnId,
         steps: turnState.step,
         durationMs,
@@ -1253,6 +1320,13 @@ export function createHarnessRuntime({
         appliedSteers: turnState.appliedSteers.slice(),
       };
     } finally {
+      if (createdEphemeralRun && turnTaskRunManager?.store) {
+        const current = turnTaskRunManager.store.getRun(turnRunId);
+        if (current && !['completed', 'failed', 'cancelled'].includes(current.status)) {
+          const target = turnState.status === 'done' ? 'completed' : (turnState.status === 'aborted' ? 'cancelled' : 'failed');
+          try { turnTaskRunManager.transition(turnRunId, target, { reason: 'ordinary_turn_finished', eventType: 'run.turn_finished' }); } catch { /* RunStore remains the execution record */ }
+        }
+      }
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (onAbortListener) {
         try { abortController.signal.removeEventListener('abort', onAbortListener); } catch { /* ignore */ }
@@ -1281,6 +1355,10 @@ export function createHarnessRuntime({
       }
       if (activeTurns.get(sid) === turnState) {
         activeTurns.delete(sid);
+      }
+      if (disposeRequested && activeTurns.size === 0 && ownedRunStore && runStore) {
+        try { runStore.close(); } catch { /* ignore shutdown close errors */ }
+        runStore = null;
       }
     }
   }
@@ -1782,12 +1860,37 @@ export function createHarnessRuntime({
   }
 
   function dispose(reason = 'runtime_shutdown') {
+    disposeRequested = true;
     const ids = [...activeTurns.keys()];
     for (const sid of ids) {
       abort(sid, reason);
     }
     pendingSteers.clear();
+    if (ids.length === 0 && ownedRunStore && runStore) {
+      try { runStore.close(); } catch { /* ignore shutdown close errors */ }
+      runStore = null;
+    }
     return { ok: true, abortedCount: ids.length };
+  }
+
+  async function resumeSession({ sessionId = '', runId = '', ...resumeOptions } = {}) {
+    if (!runStore) return { ok: false, status: 'blocked', code: 'RUN_STORE_UNAVAILABLE' };
+    let targetRunId = String(runId || '').trim();
+    if (!targetRunId) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) return { ok: false, status: 'blocked', code: 'SESSION_OR_RUN_REQUIRED' };
+      const runs = runStore.listRuns({ sessionId: sid }).filter((run) => !['completed', 'failed', 'cancelled'].includes(run.status));
+      targetRunId = runs[0]?.runId || '';
+    }
+    if (!targetRunId) return { ok: false, status: 'blocked', code: 'RUN_NOT_FOUND' };
+    return sessionBranchStore.resume(targetRunId, resumeOptions);
+  }
+
+  function createSideSession(spec = {}) {
+    const branch = sessionBranchStore.createSide(spec);
+    pendingSteers.delete(branch.sessionId);
+    setSessionModelConfig(branch.sessionId, { permissionMode: 'plan' });
+    return branch;
   }
 
   return {
@@ -1815,6 +1918,14 @@ export function createHarnessRuntime({
     setSessionPreset,
     getSessionPreset,
     getSessionEngineSnapshot,
+    runStore,
+    taskRunManager,
+    promptTraceStore,
+    sessionBranchStore,
+    createSideSession,
+    resumeRun: sessionBranchStore.resume,
+    resumeSession,
+    getPromptTrace: (sessionId, options) => promptTraceStore.query(sessionId, options),
     getFocusState,
     updateFocusState,
     pinFocusItem,

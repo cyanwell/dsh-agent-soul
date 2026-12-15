@@ -21,8 +21,6 @@ pub const RECT_SPRING_EPSILON_POS: f32 = 0.25;
 pub const RECT_SPRING_EPSILON_VEL: f32 = 0.80;
 /// 单帧最大允许积分步长（防止切后台唤醒后数值爆炸）
 pub const SPRING_MAX_FRAME_DT: f32 = 0.05;
-/// 亚步积分步长上限（保证高刚度弹簧绝对数值稳定）
-const SPRING_SUBSTEP_DT: f32 = 0.008;
 /// `MotionMode::Reduced` 下透明度/色彩通道的标准 90ms 过渡时长
 pub const REDUCED_FADE_SEC: f32 = 0.09;
 
@@ -93,7 +91,7 @@ pub fn spring_value(
     let value = state.value;
     ctx.data_mut(|data| data.insert_temp(id, state));
     if active {
-        ctx.request_repaint();
+        ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
     }
     (value, active)
 }
@@ -294,18 +292,16 @@ impl SpringState {
             return self.is_active_eps(eps_pos, eps_vel);
         }
 
-        let k = self.config.stiffness.clamp(1.0, 2000.0);
-        let c = self.config.damping_coeff();
-
-        let steps = ((dt / SPRING_SUBSTEP_DT).ceil() as usize).clamp(1, 16);
-        let h = dt / steps as f32;
-
-        for _ in 0..steps {
-            let disp = self.target - self.value;
-            let accel = k * disp - c * self.velocity;
-            self.velocity += accel * h;
-            self.value += self.velocity * h;
-        }
+        let (value, velocity) = solve_damped_spring_closed_form(
+            self.value as f64,
+            self.velocity as f64,
+            self.target as f64,
+            self.config.stiffness.clamp(1.0, 2000.0) as f64,
+            self.config.damping_ratio.clamp(0.1, 4.0) as f64,
+            dt as f64,
+        );
+        self.value = value as f32;
+        self.velocity = velocity as f32;
 
         if !self.value.is_finite() || !self.velocity.is_finite() {
             self.value = self.target;
@@ -323,6 +319,45 @@ impl SpringState {
             true
         }
     }
+}
+
+fn solve_damped_spring_closed_form(
+    value: f64,
+    velocity: f64,
+    target: f64,
+    stiffness: f64,
+    damping_ratio: f64,
+    dt: f64,
+) -> (f64, f64) {
+    let omega = stiffness.sqrt();
+    let y0 = value - target;
+    let zeta = damping_ratio;
+    let (y, v) = if zeta < 1.0 - 1.0e-7 {
+        let damped_omega = omega * (1.0 - zeta * zeta).sqrt();
+        let decay = (-zeta * omega * dt).exp();
+        let sin = (damped_omega * dt).sin();
+        let cos = (damped_omega * dt).cos();
+        let b = (velocity + zeta * omega * y0) / damped_omega;
+        let inner = y0 * cos + b * sin;
+        let inner_v = -y0 * damped_omega * sin + b * damped_omega * cos;
+        (decay * inner, decay * (inner_v - zeta * omega * inner))
+    } else if zeta <= 1.0 + 1.0e-7 {
+        let decay = (-omega * dt).exp();
+        let c = velocity + omega * y0;
+        let inner = y0 + c * dt;
+        (decay * inner, decay * (c - omega * inner))
+    } else {
+        let root = (zeta * zeta - 1.0).sqrt();
+        let r1 = -omega * (zeta - root);
+        let r2 = -omega * (zeta + root);
+        let denom = r1 - r2;
+        let a = (velocity - r2 * y0) / denom;
+        let b = (r1 * y0 - velocity) / denom;
+        let e1 = (r1 * dt).exp();
+        let e2 = (r2 * dt).exp();
+        (a * e1 + b * e2, a * r1 * e1 + b * r2 * e2)
+    };
+    (target + y, v)
 }
 
 /// 4 通道屏幕矩形弹簧（专供提案 A 灵境 ↔ 对话右翼 Live2D 共享坐标镜头推移）。
@@ -473,6 +508,8 @@ impl RectSpring {
 #[derive(Debug, Default, Clone)]
 pub struct SpringPool {
     springs: HashMap<String, SpringState>,
+    active_keys: Vec<String>,
+    active_indices: HashMap<String, usize>,
 }
 
 #[allow(dead_code)]
@@ -480,6 +517,8 @@ impl SpringPool {
     pub fn new() -> Self {
         Self {
             springs: HashMap::new(),
+            active_keys: Vec::new(),
+            active_indices: HashMap::new(),
         }
     }
 
@@ -497,10 +536,11 @@ impl SpringPool {
             }
         } else {
             self.springs.insert(
-                key_s,
+                key_s.clone(),
                 SpringState::new(target, target, SpringConfig::DRAWER_SLIDE),
             );
         }
+        self.refresh_active_key(&key_s);
     }
 
     /// 更新或创建带自定义初值与物理参数的命名弹簧（默认 `SpatialGeometry` 通道）。
@@ -540,8 +580,9 @@ impl SpringPool {
             if should_snap {
                 st.snap(target);
             }
-            self.springs.insert(key_s, st);
+            self.springs.insert(key_s.clone(), st);
         }
+        self.refresh_active_key(&key_s);
     }
 
     /// 显式重置弹簧初值并向目标值运动（适用于每次 Tab 切入 / 主题换肤重新起步）。
@@ -561,7 +602,8 @@ impl SpringPool {
         if should_snap {
             st.snap(to);
         }
-        self.springs.insert(key_s, st);
+        self.springs.insert(key_s.clone(), st);
+        self.refresh_active_key(&key_s);
     }
 
     /// 一站式便捷接口：设置目标值并返回当前弹簧实时值（适合在 UI 渲染循环内直接调用）。
@@ -581,7 +623,7 @@ impl SpringPool {
         let mode = crate::theme::active_motion_mode();
         let should_snap = mode == MotionMode::Off
             || (mode == MotionMode::Reduced && channel == MotionChannel::SpatialGeometry);
-        if let Some(st) = self.springs.get_mut(key) {
+        let value = if let Some(st) = self.springs.get_mut(key) {
             st.config = config;
             st.channel = channel;
             if should_snap {
@@ -598,7 +640,9 @@ impl SpringPool {
             let val = st.value;
             self.springs.insert(key.to_string(), st);
             val
-        }
+        };
+        self.refresh_active_key(key);
+        value
     }
 
     /// 瞬时锁定弹簧值（无过渡动画，立即休眠）。
@@ -608,10 +652,11 @@ impl SpringPool {
             st.snap(value);
         } else {
             self.springs.insert(
-                key_s,
+                key_s.clone(),
                 SpringState::new(value, value, SpringConfig::DRAWER_SLIDE),
             );
         }
+        self.refresh_active_key(&key_s);
     }
 
     /// 读取当前弹簧值。
@@ -631,12 +676,12 @@ impl SpringPool {
 
     /// 当前是否仍有至少一个未收敛的活跃弹簧。
     pub fn is_active(&self) -> bool {
-        self.springs.values().any(SpringState::is_active)
+        !self.active_keys.is_empty()
     }
 
     /// 当前未收敛的活跃弹簧数量。
     pub fn active_count(&self) -> usize {
-        self.springs.values().filter(|s| s.is_active()).count()
+        self.active_keys.len()
     }
 
     /// 推进全部弹簧一帧（自动感知全局 `MotionMode`），返回是否仍需要下一帧重绘。
@@ -647,30 +692,48 @@ impl SpringPool {
     /// 按显式指定的 `MotionMode` 推进全部弹簧一帧（便于无全局状态依赖的单元测试）。
     pub fn tick_with_mode(&mut self, raw_dt: f32, mode: MotionMode) -> bool {
         let dt = sanitize_f32(raw_dt, 0.0).clamp(0.0, SPRING_MAX_FRAME_DT);
-        let mut any_active = false;
-        for st in self.springs.values_mut() {
-            if st.step_with_mode(dt, mode) {
-                any_active = true;
+        let mut index = 0usize;
+        while index < self.active_keys.len() {
+            let active = {
+                let key = &self.active_keys[index];
+                self.springs
+                    .get_mut(key)
+                    .is_some_and(|state| state.step_with_mode(dt, mode))
+            };
+            if active {
+                index += 1;
+            } else {
+                let removed = self.active_keys.swap_remove(index);
+                self.active_indices.remove(&removed);
+                if index < self.active_keys.len() {
+                    let moved_key = &self.active_keys[index];
+                    if let Some(moved_index) = self.active_indices.get_mut(moved_key) {
+                        *moved_index = index;
+                    }
+                }
             }
         }
-        any_active
+        !self.active_keys.is_empty()
     }
 
     /// 推进弹簧并在且仅在仍有活跃弹簧时请求 `egui::Context` 重绘（静止或 `MotionMode::Off` 时 0% CPU 休眠）。
     pub fn tick_and_request_repaint(&mut self, ctx: &egui::Context, raw_dt: f32) -> bool {
         let active = self.tick(raw_dt);
         if active {
-            ctx.request_repaint();
+            ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
         }
         active
     }
 
     pub fn remove(&mut self, key: &str) {
         self.springs.remove(key);
+        self.remove_active_key(key);
     }
 
     pub fn clear(&mut self) {
         self.springs.clear();
+        self.active_keys.clear();
+        self.active_indices.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -679,6 +742,31 @@ impl SpringPool {
 
     pub fn is_empty(&self) -> bool {
         self.springs.is_empty()
+    }
+
+    fn refresh_active_key(&mut self, key: &str) {
+        if self.springs.get(key).is_some_and(SpringState::is_active) {
+            if !self.active_indices.contains_key(key) {
+                let index = self.active_keys.len();
+                self.active_keys.push(key.to_string());
+                self.active_indices.insert(key.to_string(), index);
+            }
+        } else {
+            self.remove_active_key(key);
+        }
+    }
+
+    fn remove_active_key(&mut self, key: &str) {
+        let Some(index) = self.active_indices.remove(key) else {
+            return;
+        };
+        self.active_keys.swap_remove(index);
+        if index < self.active_keys.len() {
+            let moved_key = &self.active_keys[index];
+            if let Some(moved_index) = self.active_indices.get_mut(moved_key) {
+                *moved_index = index;
+            }
+        }
     }
 }
 
@@ -737,6 +825,56 @@ mod tests {
         // 再次 tick 仍然返回 false，绝不无故唤醒
         assert!(!pool.tick_with_mode(1.0 / 60.0, MotionMode::Full));
         crate::theme::set_active_theme_overrides(prev);
+    }
+
+    #[test]
+    fn closed_form_spring_matches_60_hz_and_144_hz_at_equal_elapsed_time() {
+        for damping_ratio in [0.72, 1.0, 1.65] {
+            let config = SpringConfig {
+                stiffness: 64.0,
+                damping_ratio,
+            };
+            let mut at_60 = SpringState::new(0.0, 1.0, config);
+            let mut at_144 = at_60;
+            for _ in 0..60 {
+                at_60.step(1.0 / 60.0);
+            }
+            for _ in 0..144 {
+                at_144.step(1.0 / 144.0);
+            }
+            assert!((at_60.value - at_144.value).abs() < 1.0e-4);
+            assert!((at_60.velocity - at_144.velocity).abs() < 1.0e-3);
+            assert!(at_60.value.is_finite() && at_60.velocity.is_finite());
+        }
+    }
+
+    #[test]
+    fn spring_pool_ticks_only_the_active_set_and_removes_settled_keys() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = crate::theme::active_theme_overrides();
+        let mut full = previous.clone();
+        full.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full);
+        let mut pool = SpringPool::new();
+        for index in 0..2000 {
+            pool.snap(format!("idle_{index}"), index as f32);
+        }
+        pool.set_target_channel(
+            "moving",
+            1.0,
+            0.0,
+            SpringConfig::SNAPPY_TAB,
+            MotionChannel::SpatialGeometry,
+        );
+        assert_eq!(pool.active_count(), 1);
+        for _ in 0..180 {
+            pool.tick_with_mode(1.0 / 144.0, MotionMode::Full);
+        }
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(pool.len(), 2001);
+        crate::theme::set_active_theme_overrides(previous);
     }
 
     #[test]
@@ -831,6 +969,7 @@ mod tests {
                 MotionChannel::SpatialGeometry,
             ),
         );
+        pool.refresh_active_key("geo");
         pool.springs.insert(
             "alpha".into(),
             SpringState::new_with_channel(
@@ -840,6 +979,7 @@ mod tests {
                 MotionChannel::OpacityOrColor,
             ),
         );
+        pool.refresh_active_key("alpha");
 
         // Reduced 模式：geo 立即 snap 到 100.0，alpha 走 90ms 渐进
         assert!(pool.tick_with_mode(0.016, MotionMode::Reduced));
@@ -862,6 +1002,7 @@ mod tests {
                 MotionChannel::OpacityOrColor,
             ),
         );
+        pool.refresh_active_key("alpha2");
         assert!(!pool.tick_with_mode(0.016, MotionMode::Off));
         assert_eq!(pool.get("alpha2"), Some(1.0));
         assert!(!pool.is_active());

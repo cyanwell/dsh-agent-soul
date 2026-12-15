@@ -423,9 +423,7 @@ export class ReviewEngine {
       ? options.getSnapshot
       : async () => options.snapshot;
 
-    const verifier = typeof options.verifier === 'function'
-      ? options.verifier
-      : async () => ({ passed: true });
+    const verifier = typeof options.verifier === 'function' ? options.verifier : null;
 
     const privacyChecker = typeof options.privacyChecker === 'function'
       ? options.privacyChecker
@@ -523,7 +521,9 @@ export class ReviewEngine {
       const [privacyRes, ownershipRes, verifyRes] = await Promise.all([
         safeCheck(() => privacyChecker({ reviewId, round, snapshot, snapshotHash: currentSnapshotHash })),
         safeCheck(() => ownershipChecker({ reviewId, round, snapshot, snapshotHash: currentSnapshotHash, allowedFiles: options.allowedWriteFiles })),
-        safeCheck(() => verifier({ reviewId, round, snapshot, snapshotHash: currentSnapshotHash, role: REVIEW_ROLES.Verifier })),
+        verifier
+          ? safeCheck(() => verifier({ reviewId, round, snapshot, snapshotHash: currentSnapshotHash, role: REVIEW_ROLES.Verifier }))
+          : Promise.resolve({ passed: false, error: 'independent verifier is required' }),
       ]);
 
       // 2. Independent Reviewer (strict read-only context)

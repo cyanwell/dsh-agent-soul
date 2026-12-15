@@ -1234,7 +1234,7 @@ impl Dashboard {
             ctx.request_repaint();
         } else if (self.current_loading() || now < self.spin_until) && !lite_or_no_motion {
             // 刷新图标转圈 30fps 足够，等回包期间不必满帧重绘
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint_after(crate::frame_scheduler::TARGET_FRAME_PERIOD);
         } else if self.current_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
