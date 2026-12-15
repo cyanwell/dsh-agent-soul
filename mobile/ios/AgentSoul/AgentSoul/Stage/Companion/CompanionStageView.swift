@@ -163,25 +163,31 @@ struct CompanionStageView: View {
     }
 
     /// 展开：半身小舞台，情绪左上、按钮右上、轻语底部，播报时顶上一道光丝。
+    /// 无障碍：companion_expanded 只包舞台层（立绘、光丝、情绪徽章），按钮和轻语是它的兄弟，直接挂在 companion_stage 下。
+    /// 不能让 companion_expanded 成为 companion_stage 唯一的子容器：两层叠在同一个节点上时外层标识会盖掉里层，UI 测试就找不到 companion_expanded。
     private func expanded(mode: MotionMode) -> some View {
         ZStack(alignment: .top) {
             // 点按出的轻语进底部那条（导演指令的轻语伴随条自己收，舞台这里不再往外交，免得重复）；
             // 全屏盖着时，后面这个小舞台停在静止姿态
-            SoulStageView(
-                themeId: p.id,
-                motionScale: full ? 0 : CompanionPolicy.motionScale(mode),
-                onWhisper: { text, _ in onTapWhisper(text) },
-                cueWhispers: false,
-                compact: true
-            )
-            if mood == .speaking {
-                CompanionSpeakingStrip()
-                    .allowsHitTesting(false)
-            }
-            HStack(alignment: .top, spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                SoulStageView(
+                    themeId: p.id,
+                    motionScale: full ? 0 : CompanionPolicy.motionScale(mode),
+                    onWhisper: { text, _ in onTapWhisper(text) },
+                    cueWhispers: false,
+                    compact: true
+                )
+                if mood == .speaking {
+                    CompanionSpeakingStrip()
+                        .allowsHitTesting(false)
+                }
                 CompanionMoodBadge(mood: mood, glass: true)
                     .padding(10)
                     .allowsHitTesting(false)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("companion_expanded")
+            HStack(alignment: .top, spacing: 0) {
                 Spacer(minLength: 0)
                 CompanionIconButton(
                     systemName: "chevron.up", label: "收起灵境", id: "companion_expand",
@@ -201,8 +207,6 @@ struct CompanionStageView: View {
             .allowsHitTesting(false)
         }
         .frame(height: CGFloat(CompanionPolicy.expandedHeightDp(screenHeightDp)))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("companion_expanded")
     }
 
     private func toggle() {

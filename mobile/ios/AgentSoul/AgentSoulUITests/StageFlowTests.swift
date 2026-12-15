@@ -73,7 +73,12 @@ final class StageFlowTests: XCTestCase {
         // 展开
         tapButton(app, "companion_expand", "「展开灵境」按钮")
         let expanded = element(app, "companion_expanded")
-        XCTAssertTrue(expanded.waitForExistence(timeout: 10), "伴随条没展开成小舞台")
+        let didExpand = expanded.waitForExistence(timeout: 10)
+        if !didExpand {
+            // 断言不变；失败时把界面层级打进日志，CI 上能直接看出是没展开还是标识不对
+            print("companion_expanded 没找到，界面层级：\n\(app.debugDescription)")
+        }
+        XCTAssertTrue(didExpand, "伴随条没展开成小舞台")
         XCTAssertTrue(element(app, "soul_stage").waitForExistence(timeout: 10), "小舞台上没有舞台")
 
         // 全屏
