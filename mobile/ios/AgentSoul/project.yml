@@ -91,6 +91,28 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         DEVELOPMENT_TEAM: ""
 
+  # App 自己的单元测试（先是灵境逻辑层：安卓 ui/stage 的 6 个 JVM 测试逐条移过来）。和 SoulCoreHostedTests 一样托管在 App 里跑，
+  # 用 @testable import AgentSoul 测 App 模块里的类型。App 模块引用了 SoulCore（LiveEngine.swift），导入 App 模块时编译器要能找到
+  # SoulCore 和它底下的 FFI Clang 模块，所以和 SoulCoreHostedTests 一样也依赖 SoulCore 包。
+  AgentSoulTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: AgentSoulTests
+    dependencies:
+      - target: AgentSoul
+      - package: SoulCore
+        product: SoulCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AgentSoul.app/AgentSoul"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+
   AgentSoulUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -110,9 +132,11 @@ schemes:
       targets:
         AgentSoul: all
         SoulCoreHostedTests: [test]
+        AgentSoulTests: [test]
         AgentSoulUITests: [test]
     test:
       config: Debug
       targets:
         - SoulCoreHostedTests
+        - AgentSoulTests
         - AgentSoulUITests

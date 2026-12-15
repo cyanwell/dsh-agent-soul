@@ -5,9 +5,15 @@ import SwiftUI
 @MainActor
 struct ChatScreen: View {
     @EnvironmentObject private var app: AppModel
+    /// 远程灵魂（§1.18 H）：对话页按「本机 / 远程」分流。电脑离线也不落回本机灵魂，要用本机由用户自己点切换。
+    @AppStorage(RemoteSoulPrefs.Keys.mode) private var remoteMode = false
 
     var body: some View {
-        ChatContent(engine: app.engine)
+        if remoteMode {
+            RemoteChatScreen()
+        } else {
+            ChatContent(engine: app.engine)
+        }
     }
 }
 
@@ -27,6 +33,8 @@ struct ChatContent: View {
     @State private var echoTarget: ChatEchoTarget? = nil
     /// 已经处理过的跨页面跳转（ChatSessionJump）序号。
     @State private var jumpSerial = 0
+    /// 上一轮的上下文统计（三段式肺活量、六槽，U-01 / U-23）。
+    @State private var lungStats: ContextSlots? = nil
 
     init(engine: EngineApi) {
         _model = StateObject(wrappedValue: ChatModel(engine: engine))
@@ -102,7 +110,11 @@ struct ChatContent: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                // 本机灵魂 / 远程灵魂的显式切换（§1.18 H）：只在记过远程地址或已在远程模式时出现
+                SoulModeStrip()
                 topBanners
+                // 伴随灵境（D17，Stage/Companion/CompanionStageView.swift）：横幅之下、消息列表之上的一条，能展开 / 全屏，外观里能关
+                CompanionStageView()
                 messages
                 bottomStrips
                 composer
@@ -248,8 +260,13 @@ struct ChatContent: View {
             )
         }
         if let v = model.vitals, v.windowTokens > 0 {
-            ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil) { useModel in
+            ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil, onCompact: { useModel in
                 model.compact(useModel: useModel)
+            }, stats: lungStats)
+            // 体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计（三段式肺活量）
+            .task(id: "\(model.currentId ?? "")#\(v.estimatedTokens)") {
+                lungStats = nil
+                if let sid = model.currentId { lungStats = await app.engine.contextStats(sessionId: sid) }
             }
         }
     }

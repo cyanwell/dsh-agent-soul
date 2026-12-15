@@ -11,12 +11,13 @@ import { Palette, paletteFor } from '../../common/Theme';
 @Component
 export struct StepCapChip {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 现在选的那一档（STEP_CAPS 的 key）。 */
   @Prop capKey: string = 'follow';
   onPick: (c: StepCap) => void = (c: StepCap) => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   /** 跟随设置用普通字色，不封顶用警示色，定了步数用次强调色。 */
@@ -65,6 +66,7 @@ function limitButton(bg: string, fg: string) {
 @Component
 export struct StepLimitBanner {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 这一轮走了几步（不知道是 0）。 */
   @Prop steps: number = 0;
   /** 能不能点（没在换气、没有回合在跑）。 */
@@ -76,7 +78,7 @@ export struct StepLimitBanner {
   onDismiss: () => void = () => {};
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   build() {

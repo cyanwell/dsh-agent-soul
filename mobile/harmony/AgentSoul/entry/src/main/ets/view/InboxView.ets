@@ -49,6 +49,7 @@ function charterLabel(c: string): string {
 @Component
 export struct InboxView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** EngineBus.BUS_INBOX_UNREAD_KEY（装饰器里写字面值）。 */
   @StorageProp('busInboxUnread') @Watch('onUnreadChanged') unread: number = 0;
   /** EngineBus.BUS_READ_ONLY_LEVEL_KEY。 */
@@ -68,7 +69,7 @@ export struct InboxView {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

@@ -17,6 +17,7 @@ const BODY_LIMIT: number = 30;
 @Component
 export struct SessionBodySearch {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 检索词（对话页去掉首尾空白后传进来）。 */
   @Prop @Watch('onQuery') query: string = '';
   /** 会话 id → 显示的标题（本机改过名的用本机的）；找不到给空串，这时用引擎给的标题。 */
@@ -32,7 +33,7 @@ export struct SessionBodySearch {
   private reqSeq: number = 0;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

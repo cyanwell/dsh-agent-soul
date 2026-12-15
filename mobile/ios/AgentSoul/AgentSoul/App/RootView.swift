@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 首启没做 → 向导；做了 → 底栏四页（对话 / 记忆 / 事件 / 设置）。引擎打不开 → 说明原因。
+/// 首启没做 → 向导；做了 → 底栏五页（对话 / 灵境 / 记忆 / 事件 / 设置）。引擎打不开 → 说明原因。
 /// 只读告警横幅常驻最顶上（G02，同安卓 AppRoot）。只看 EngineBus.readOnly：它接上引擎时就读一遍 readOnlyState()，
 /// 之后跟着推送变；不再拿 status() 里的兜底，免得恢复可写后还挂着旧横幅。
 /// 下面是换根说明（FFI 17，EngineBus.lastRestoreNote）：冷启动接着换完了上次的还原、或者方舟还原后重启了引擎时有一句，
@@ -54,6 +54,13 @@ struct MainTabs: View {
                 ChatScreen()
                     .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right") }
                     .tag(AppTab.chat)
+                // 灵境（安卓 AppRoot 的 Routes.STAGE / tab_stage）：舞台和遥测，Stage/View/StageScreen.swift
+                StageScreen()
+                    .tabItem {
+                        Label("灵境", systemImage: "sparkles")
+                            .accessibilityIdentifier("tab_stage")
+                    }
+                    .tag(AppTab.stage)
                 MemoryScreen()
                     .tabItem { Label("记忆", systemImage: "book.closed") }
                     .tag(AppTab.memory)

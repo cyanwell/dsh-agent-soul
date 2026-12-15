@@ -46,6 +46,7 @@ const EMPTY_PROVIDER: ProviderItem = {
 @Component
 export struct ProvidersPanel {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   @State providers: ProviderItem[] = [];
   @State readiness: Readiness = EMPTY_READINESS;
   @State readinessLoaded: boolean = false;
@@ -76,7 +77,7 @@ export struct ProvidersPanel {
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {

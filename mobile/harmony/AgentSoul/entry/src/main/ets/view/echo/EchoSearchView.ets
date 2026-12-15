@@ -303,6 +303,7 @@ enum RangePreset {
 @Component
 export struct EchoSearchView {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY，装饰器里写字面值）。 */
   @StorageProp('engineGeneration') @Watch('onEngineGeneration') engineGen: number = 0;
   @Prop ledgerName: string = DEFAULT_LEDGER_NAME;
@@ -347,7 +348,7 @@ export struct EchoSearchView {
   private seq: number = 0;
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   get engine(): EngineApi {

@@ -652,6 +652,8 @@ final class ChatModel: ObservableObject {
         approval = nil
         guardedTurnId = nil
         background.end()
+        // 灵境：不再跟这个回合（已经喂过结束的就什么都不做；没开起来的按中止安静收尾）
+        StageMood.feed(nil)
     }
 
     /// 停止跟随（切会话、页面消失）：不取消回合。回合还在跑的话，后台时间留到总线报它结束再还。
@@ -659,6 +661,8 @@ final class ChatModel: ObservableObject {
         guard let f = following else { return }
         following = nil
         f.task?.cancel()
+        // 灵境：放掉回合（同安卓 ChatViewModel.detach 里的 StageMood.feed(null)）
+        StageMood.feed(nil)
         if let tid = f.turnId, bus.activeTurns.contains(where: { $0.turnId == tid }) {
             guardedTurnId = tid
         } else {
@@ -737,6 +741,8 @@ final class ChatModel: ObservableObject {
 
     private func apply(_ u: TurnUpdate, sessionId sid: String, turnId: String) {
         guard var l = live else { return }
+        // 灵境：这一下带来的回合结束结果（喂给情绪导演）
+        var stageEnd: TurnEnd? = nil
         switch u {
         case let .phase(ph):
             l.phase = ph
@@ -754,6 +760,7 @@ final class ChatModel: ObservableObject {
             // §1.10：回合进行中收到用量时可以取一次水位
             refreshVitalsSoon()
         case let .finished(end):
+            stageEnd = end
             if end == .stepLimit {
                 // 步数到顶不当错误说：给「继续执行」横幅（步数随总线的 turnEnded 补上）
                 noteStepLimit(sessionId: sid, turnId: turnId, steps: nil)
@@ -762,9 +769,17 @@ final class ChatModel: ObservableObject {
             }
         }
         live = l
+        // 灵境情绪喂入（Stage/Feed/StageFeed.swift，同安卓 ChatViewModel.follow 的 StageMood.feed(st)）：快照没变时导演那边没有差异，什么都不发
+        StageMood.feed(stageTurnInputOf(turnId: turnId, live: l, askId: ask?.id, approvalId: approval?.id, end: stageEnd))
         if case .text = u {
             scheduleLiveMarkdown()
         }
+    }
+
+    /// 灵境：提问 / 审批答完了，再喂一次（待拍板解除）。回合已经结束过的，导演那边不会重演。
+    private func refeedStage() {
+        guard let tid = following?.turnId, let l = live else { return }
+        StageMood.feed(stageTurnInputOf(turnId: tid, live: l, askId: ask?.id, approvalId: approval?.id, end: nil))
     }
 
     /// 流式回复的 Markdown 在后台解析：同一时间只解析一份，中间到的字攒到下一份；
@@ -1055,6 +1070,7 @@ final class ChatModel: ObservableObject {
 
     func answer(_ a: AskPrompt, _ reply: AskReply) {
         ask = nil
+        refeedStage()
         do {
             try control?.answer(askId: a.id, reply: reply)
         } catch {
@@ -1064,6 +1080,7 @@ final class ChatModel: ObservableObject {
 
     func approve(_ a: ApprovalPrompt, _ allow: Bool) {
         approval = nil
+        refeedStage()
         do {
             try control?.approve(requestId: a.id, allow: allow)
         } catch {

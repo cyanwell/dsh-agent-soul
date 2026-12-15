@@ -74,6 +74,7 @@ function echoButton(p: Palette) {
 @Component
 export struct EchoOpenSheet {
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('themeId') themeId: string = '';
   /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY）：变了就把正开着的门牌重取一次。 */
   @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   /** 门牌原文。 */
@@ -99,7 +100,7 @@ export struct EchoOpenSheet {
   private scroller: Scroller = new Scroller();
 
   get p(): Palette {
-    return paletteFor(this.isDark);
+    return paletteFor(this.isDark, this.themeId);
   }
 
   aboutToAppear(): void {
