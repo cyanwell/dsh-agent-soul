@@ -9,8 +9,8 @@
 //! - 满 2 MB 滚动，保留一份 `.1`；
 //! - 整体只读时一个字节都不写；写失败只记日志，不影响回合。
 //!
-//! 段的对应（电脑端 CCP 五段 → 手机六槽位）：S0 静态核心 = ① persona + ② manual + ③ index + 工具表；S1 焦点 = 0（手机还没有
-//! FocusState，K-04 做完后接上）；S2 编译记忆 = 包尾（含主动想起）；S3 热对话 = 正文（含本轮输入）；S4 本轮输入 = 0（算在 S3 里）。
+//! 段的对应（电脑端 CCP 五段 → 手机六槽位）：S0 静态核心 = ① persona + ② manual + ③ index + 工具表；S1 焦点 = 包尾里的 FocusState 段
+//! （K-04）；S2 编译记忆 = 包尾其余部分（含主动想起）；S3 热对话 = 正文（含本轮输入）；S4 本轮输入 = 0（算在 S3 里）。
 //! 这是诊断遥测，不是数据：登记为运行时文件（丢了不影响任何东西），不参与记忆同步；导出时跟着会话目录一起带上（零正文）。
 
 use std::io::{self, Write};
@@ -85,8 +85,8 @@ pub fn record(m: &StepManifest) -> Value {
         "hashes": {"systemPrefixHash": short(m.system_prefix_hash, 16)},
         "segments": {
             "s0_staticCore": s0,
-            "s1_focusState": 0,
-            "s2_compiledMemory": s.tail_tokens,
+            "s1_focusState": s.focus_tokens,
+            "s2_compiledMemory": s.tail_tokens.saturating_sub(s.focus_tokens),
             "s3_hotDialog": s.body_tokens,
             "s4_currentInput": 0,
             "total": s0 + s.tail_tokens + s.body_tokens,

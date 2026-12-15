@@ -300,6 +300,8 @@ pub struct ContextSample {
     /// 这一次请求里步级遮蔽了几条工具结果、省了多少 token（K-02，FFI 19）。
     pub step_masked_results: u32,
     pub step_mask_saved_tokens: u64,
+    /// 包尾里 FocusState 那一段的估算（K-04；算在 `tail_tokens` 里）。
+    pub focus_tokens: u64,
 }
 
 /// 前缀缓存锁死区有几条消息：开头的 system，加上紧跟的检查点（老格式的 system，或 K-01 以后以标签开头的 user）。
@@ -757,6 +759,31 @@ impl AgentLoop {
         }
     }
 
+    /// FocusState（K-04）：按活跃窗口最近 60 帧和会话待办做一次确定性同步，有变化就写回 `focus.json`（整体只读不写），
+    /// 返回包尾里那一段的正文（没东西可说时为 None）。任何读写失败都不影响回合。
+    fn focus_section(&self, sid: &str, frames: &[Frame]) -> Option<String> {
+        let dir = self.sessions.dir(sid).ok()?;
+        let window = select_active_window(frames);
+        let recent = &window[window.len().saturating_sub(super::focus::RECENT_FRAMES)..];
+        let todos: Vec<Value> = std::fs::read(dir.join(crate::tools::todo::TODO_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["todos"].as_array().cloned())
+            .unwrap_or_default();
+        let prev = super::focus::load(&dir, sid);
+        let state = super::focus::sync(prev.clone(), sid, recent, &todos, &crate::clock::now_local_iso());
+        let changed = {
+            let strip = |s: &super::focus::FocusState| super::focus::FocusState { updated_at: None, ..s.clone() };
+            strip(&state) != strip(&prev)
+        };
+        if changed && !self.env.whole_read_only && super::focus::worth_saving(&state) {
+            let _ = super::focus::save(&dir, &state);
+        }
+        let latest = Self::latest_user(frames).1;
+        let prior = recent.iter().filter(|f| f.kind == "user").count() > 1 || window.first().is_some_and(|f| f.kind == "summary");
+        super::focus::render(&state, &latest, prior)
+    }
+
     fn latest_user(frames: &[Frame]) -> (Option<u64>, String) {
         frames.iter().rev().find(|f| f.is(FrameType::User)).map(|f| (Some(f.seq), f.text().to_string())).unwrap_or((None, String::new()))
     }
@@ -963,7 +990,11 @@ impl AgentLoop {
             let calib_key = if profile_key.is_empty() { "default".to_string() } else { profile_key.clone() };
             let protocol = profile.as_ref().map(|p| p.protocol.clone()).unwrap_or_else(|| "openai".into());
             let window_tokens = profile.as_ref().map(|p| p.context_window).unwrap_or(DEFAULT_WINDOW);
+            // FocusState（K-04）：每一步同步一次，放在包尾最前面
+            let focus_text = self.focus_section(sid, &frames);
+            let focus_tokens = focus_text.as_deref().map(|t| super::context::estimate_tokens(&format!("===== {} =====\n{t}", super::focus::TITLE))).unwrap_or(0);
             let fixed_sections = StepSections {
+                focus: focus_text,
                 hmm_chain: recall_block.clone(),
                 questions: None,
                 providers,
@@ -1083,6 +1114,7 @@ impl AgentLoop {
                     prefix_cache_boundary: Some(prefix_cache_boundary(&assembled.messages)),
                     step_masked_results: mask_stats.masked,
                     step_mask_saved_tokens: mask_stats.saved_tokens,
+                    focus_tokens,
                 });
 
                 if cancel.is_cancelled() {
