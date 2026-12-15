@@ -313,6 +313,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { h?.close() }
                 // 步数到顶（A33）：对话末尾给「继续执行」横幅；别的结束状态把旧横幅清掉
                 _ui.update { it.copy(lastUsage = fin.usage, stepLimit = if (fin.outcome == TurnOutcome.STEP_LIMIT) StepLimitHit(sid, fin.steps) else null) }
+                // 用户回合结束时内核附上演化后的情绪（FFI 21 §1.21 B）：给灵境当底色
+                fin.emotion?.let { e -> dev.agentsoul.mobile.ui.stage.StageMood.setEmotion(dev.agentsoul.mobile.ui.stage.EmotionTint(e.valence.toFloat(), e.arousal.toFloat(), e.dominant)) }
                 io { engine ->
                     open(engine, _ui.value.current ?: return@io)
                     drainQueue(engine, sid, fin.outcome)
