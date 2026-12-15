@@ -412,6 +412,16 @@ export function compositeOver(fg: Rgba, bg: Rgba): Rgba {
   return new Rgba(fg.r * alpha + bg.r * inv, fg.g * alpha + bg.g * inv, fg.b * alpha + bg.b * inv, 1);
 }
 
+/** 没写 colorScheme 时判断明暗：画布（没有就用 surface.void）的相对亮度 ≥ 0.5 算浅色；都没有按深色。 */
+export function inferLight(tokens: JNode): boolean {
+  const surface = tokens.get('surface');
+  if (surface === undefined) {
+    return false;
+  }
+  const bg = parseColor(surface.get('canvas')) ?? parseColor(surface.get('void'));
+  return bg !== undefined && luminance(bg) >= 0.5;
+}
+
 function luminance(c: Rgba): number {
   const lin = (v: number): number => {
     const s = Math.max(0, Math.min(255, v)) / 255;
@@ -686,9 +696,15 @@ export function auditSoultheme(raw: string, builtinIds: string[]): SoulthemeRepo
   } else if (builtinIds.includes(id)) {
     blockers.push(issue('R2_BUILTIN_ID_COLLISION', '/id', `主题 id「${id}」和内置旗舰主题重名`));
   }
-  const scheme = manifest.str('colorScheme');
-  if (scheme !== 'dark' && scheme !== 'light') {
-    blockers.push(issue('MOBILE_COLOR_SCHEME_INVALID', '/colorScheme', 'colorScheme 要写 dark 或 light'));
+  // 明暗（U-39）：写了就要是 dark / light（不分大小写），没写（顶层和 meta 里都没有）按画布亮度判断，同电脑端运行时
+  const meta = manifest.get('meta');
+  const topHasScheme = manifest.get('colorScheme') !== undefined;
+  const metaScheme = meta !== undefined ? meta.get('colorScheme') : undefined;
+  const schemeDeclared = topHasScheme || metaScheme !== undefined;
+  const schemeNode = topHasScheme ? manifest.get('colorScheme') : metaScheme;
+  const scheme = schemeNode !== undefined && schemeNode.kind === JN_STR ? schemeNode.s.trim().toLowerCase() : undefined;
+  if (schemeDeclared && scheme !== 'dark' && scheme !== 'light') {
+    blockers.push(issue('MOBILE_COLOR_SCHEME_INVALID', '/colorScheme', 'colorScheme 要写 dark 或 light；不写的话按画布亮度自动判断'));
   }
   const tokens = objOr(manifest.get('tokens'));
   const colors = redline1(tokens, blockers, advisories);
@@ -719,6 +735,10 @@ export function auditSoultheme(raw: string, builtinIds: string[]): SoulthemeRepo
   if (manifest.present('preview')) {
     ignored.push('预览图');
   }
+  // v1.2 的界面壳声明（U-38）：照收不拒
+  if (manifest.present('shell_profile') || manifest.present('shellProfile')) {
+    ignored.push('界面壳声明（shell_profile，手机没有壳层）');
+  }
   if (tokens.present('controls')) {
     ignored.push('控件配色（tokens.controls，手机控件跟主色走）');
   }
@@ -734,7 +754,7 @@ export function auditSoultheme(raw: string, builtinIds: string[]): SoulthemeRepo
       id: id,
       name: (manifest.str('name') ?? '').trim(),
       shortLabel: (manifest.str('shortLabel') ?? '').trim(),
-      isLight: scheme === 'light',
+      isLight: schemeDeclared ? scheme === 'light' : inferLight(tokens),
       author: (manifest.str('author') ?? '').trim().substring(0, 80),
       version: (manifest.str('version') ?? '').trim().substring(0, 32),
       colors: colors,

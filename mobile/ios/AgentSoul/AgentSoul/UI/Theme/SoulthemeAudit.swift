@@ -4,7 +4,7 @@ import Foundation
  * 导入社区主题包的本地审核（U-14），照安卓 ui/theme/community/SoulthemeAudit.kt 逐条移植（规则、代码、文案都一样）。
  * 规则出处是电脑端 v4.2.4 src/web/theme-audit.mjs 的三红线，手机只做其中一部分：
  * - 解析：严格 JSON（重复键直接拒），文件不超过 256 KB；
- * - R2 清单头部：危险键、schema、id 格式、保留 id、和手机 12 套旗舰重名、包和清单的 schema 配对；colorScheme 必须是 dark / light；
+ * - R2 清单头部：危险键、schema、id 格式、保留 id、和手机 12 套旗舰重名、包和清单的 schema 配对；colorScheme 写了就必须是 dark / light，没写按画布亮度推断（U-39）；v1.2 的 shell_profile 列为已忽略（U-38）；
  * - R1：核心色值、正文 / 次要文字 / 强调色、代码文字、边框、输入框和浮层上的主文字、弱化文字的对比度（不查 tokens.controls）；
  * - R3：名称、短标签、surface.style、几何范围、切角四个数。
  * 背景图、字体、SVG、外部资源、包里的资源、伴随立绘、动效覆盖一律忽略并列给用户看；不校验包的 sha256。
@@ -167,8 +167,15 @@ enum SoulthemeAudit {
             block("R2_BUILTIN_ID_COLLISION", "/id", "主题 id「\(id)」和内置旗舰主题重名")
         }
 
-        let scheme = manifest["colorScheme"] as? String
-        if scheme != "dark" && scheme != "light" { block("MOBILE_COLOR_SCHEME_INVALID", "/colorScheme", "colorScheme 要写 dark 或 light") }
+        // 明暗：写了就要是 dark / light（不分大小写），没写（顶层和 meta 里都没有）按画布亮度判断，同电脑端运行时
+        let meta = manifest["meta"] as? [String: Any?]
+        let topHasScheme = manifest.keys.contains("colorScheme")
+        let schemeDeclared = topHasScheme || (meta?.keys.contains("colorScheme") ?? false)
+        let schemeRaw: Any?? = topHasScheme ? manifest["colorScheme"] : meta?["colorScheme"]
+        let scheme = ((schemeRaw ?? nil) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if schemeDeclared && scheme != "dark" && scheme != "light" {
+            block("MOBILE_COLOR_SCHEME_INVALID", "/colorScheme", "colorScheme 要写 dark 或 light；不写的话按画布亮度自动判断")
+        }
 
         let tokens = (manifest["tokens"] as? [String: Any?]) ?? [:]
         let colors = redline1(tokens, &blockers, &advisories)
@@ -183,6 +190,7 @@ enum SoulthemeAudit {
         if isPresent(manifest["companion"]) || isPresent(manifest["sceneSlots"]) { ignored.append("伴随立绘和场景") }
         if isPresent(manifest["motion"]) { ignored.append("动效设置（手机按自己的动效档）") }
         if isPresent(manifest["preview"]) { ignored.append("预览图") }
+        if isPresent(manifest["shell_profile"]) || isPresent(manifest["shellProfile"]) { ignored.append("界面壳声明（shell_profile，手机没有壳层）") }
         if isPresent(tokens["controls"]) { ignored.append("控件配色（tokens.controls，手机控件跟主色走）") }
         if let acc = tokens["accent"] as? [String: Any?], isPresent(acc["gradient"]) || isPresent(acc["glow"]) { ignored.append("强调色渐变和光晕") }
 
@@ -191,7 +199,7 @@ enum SoulthemeAudit {
             let surf = (manifest["surface"] as? [String: Any?]) ?? [:]
             func s(_ k: String) -> String { ((manifest[k] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
             theme = CommunityTheme(
-                id: id, name: s("name"), shortLabel: s("shortLabel"), isLight: scheme == "light",
+                id: id, name: s("name"), shortLabel: s("shortLabel"), isLight: schemeDeclared ? scheme == "light" : inferLight(tokens),
                 author: String(s("author").prefix(80)), version: String(s("version").prefix(32)),
                 colors: c, radiusPx: num(surf["radiusPx"] ?? nil) ?? 12, borderWidthPx: num(surf["borderWidthPx"] ?? nil) ?? 1
             )
@@ -361,6 +369,13 @@ enum SoulthemeAudit {
         if alpha >= 0.999 { return Rgba(r: fg.r, g: fg.g, b: fg.b, a: 1) }
         let inv = 1 - alpha
         return Rgba(r: fg.r * alpha + bg.r * inv, g: fg.g * alpha + bg.g * inv, b: fg.b * alpha + bg.b * inv, a: 1)
+    }
+
+    /// 没写 colorScheme 时判断明暗：画布（没有就用 surface.void）的相对亮度 ≥ 0.5 算浅色；都没有按深色。
+    static func inferLight(_ tokens: [String: Any?]) -> Bool {
+        guard let surface = tokens["surface"] as? [String: Any?],
+              let bg = parseColor(surface["canvas"] ?? nil) ?? parseColor(surface["void"] ?? nil) else { return false }
+        return luminance(bg) >= 0.5
     }
 
     private static func luminance(_ c: Rgba) -> Double {

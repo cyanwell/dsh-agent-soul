@@ -29,6 +29,17 @@ export default function soulthemeAuditTest() {
         .assertEqual('MOBILE_COLOR_SCHEME_INVALID');
     });
 
+    // U-39：colorScheme 大小写照认，没写按画布亮度推断；U-38：v1.2 的 shell_profile 照收、列为已忽略
+    it('scheme_inferred_and_shell_profile', 0, () => {
+      expect(auditSoultheme(SAMPLE_SOULTHEME.replace('"colorScheme": "light"', '"colorScheme": " Light "'), []).theme?.isLight).assertTrue();
+      const missing = auditSoultheme(SAMPLE_SOULTHEME.replace('"colorScheme": "light",', ''), []);
+      expect(missing.blockers.length).assertEqual(0);
+      expect(missing.theme?.isLight).assertTrue();
+      const v12 = auditSoultheme(SAMPLE_SOULTHEME.replace('"id": "sample-paper",', '"id": "sample-paper", "shell_profile": "tide-arc",'), []);
+      expect(v12.blockers.length).assertEqual(0);
+      expect(v12.ignored.some((s: string) => s.includes('shell_profile'))).assertTrue();
+    });
+
     it('json_and_colors', 0, () => {
       expect(parseStrictJson('"\\u4e2d"').s).assertEqual('中');
       expect(parseColorText('rgba(1, 2, 3, 0.5)')?.a).assertEqual(0.5);
