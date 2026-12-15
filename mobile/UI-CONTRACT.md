@@ -1229,13 +1229,13 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 
 - `EchoQuery` 加 `explain: Boolean = false`。为 true 时每条命中带上 `explain`。
 - `EchoHit` 加 `explain: EchoExplain? = null`：
-  - `matchKind: String`：`phrase`（整串命中）/ `terms`（按词命中）；
+  - `matchKind: String`：`phrase`（整串命中）/ `terms`（按词命中）/ `symbol`（查询里的错误码、标识符、版本号这类精确符号给的分，跨命名规范等价，内核 K-16 起出现；界面不认识的值按 `terms` 显示）；
   - `matchedTerms: UInt`、`totalTerms: UInt`；`matchedTermList: List<String>`：命中了哪几个词（内核切的词，界面列「命中 / 没中」和高亮都用它，不要自己再切一遍）；
   - `lexicalScore: Double`：词面分；
   - `temporalBoost: Double`：时间加分；
   - `temporalReason: String?`：`in_window` / `outside_window` / `no_time` / null（查询没有时间意图）；
   - `rank: UInt`：最终名次（从 1 数）；
-  - `channels: List<String>`：这一版恒为 `["ngram"]`，加上时间加分时多一个 `"temporal"`。
+  - `channels: List<String>`：恒有 `"ngram"`；加上时间加分时多一个 `"temporal"`；查询里的精确符号命中了多一个 `"symbol"`（内核 K-16 起）。
   - 最终分：**`EchoHit.score = lexicalScore + temporalBoost`**，抽屉可以直接把加号写出来。
     - `lexicalScore` 取两种算法里高的：用原文算，和用去掉时间片段以后的查询算。
     - `phrase` 整串命中记 1；`terms` 是命中词数 ÷ 总词数。

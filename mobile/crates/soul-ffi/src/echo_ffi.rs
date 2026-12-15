@@ -163,7 +163,7 @@ pub struct EchoHit {
 /// 最终分：`EchoHit.score = lexical_score + temporal_boost`。
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct EchoExplain {
-    /// `phrase`（整串命中，词面分记 1）/ `terms`（命中词数 ÷ 总词数）。
+    /// `phrase`（整串命中，词面分记 1）/ `terms`（命中词数 ÷ 总词数）/ `symbol`（精确符号那一路给的分，K-16）。
     pub match_kind: String,
     pub matched_terms: u32,
     pub total_terms: u32,
@@ -175,7 +175,7 @@ pub struct EchoExplain {
     pub temporal_reason: Option<String>,
     /// 最终名次（从 1 数）。
     pub rank: u32,
-    /// 这一版恒有 `ngram`；查询有时间意图时多一个 `temporal`。
+    /// 恒有 `ngram`；查询有时间意图时多一个 `temporal`；查询里的精确符号命中了多一个 `symbol`（K-16）。
     pub channels: Vec<String>,
 }
 
@@ -429,8 +429,12 @@ fn run_search(inner: &Inner, plan: &Plan) -> Result<EchoResult, SoulError> {
             if has_time {
                 channels.push("temporal".into());
             }
+            // K-16：查询里的精确符号命中了，多一路 symbol；词面分是符号那一路给的，matchKind 记 symbol
+            if !e.symbols.is_empty() {
+                channels.push("symbol".into());
+            }
             h.explain = Some(EchoExplain {
-                match_kind: if e.phrase { "phrase" } else { "terms" }.into(),
+                match_kind: if e.by_symbol { "symbol" } else if e.phrase { "phrase" } else { "terms" }.into(),
                 matched_terms: e.matched_terms.len() as u32,
                 total_terms: e.total_terms,
                 matched_term_list: e.matched_terms,
