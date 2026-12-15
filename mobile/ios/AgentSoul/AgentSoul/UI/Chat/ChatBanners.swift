@@ -76,8 +76,25 @@ struct ChatLungBar: View {
     let onCompact: (Bool) -> Void
     /// 上一轮的上下文统计：有六槽数据时填充分三段（固定前缀 / 正文 / 包尾），并显示缓存命中（U-01、U-23）。
     var stats: ContextSlots? = nil
+    /// 展开后的「换气时间轴」入口（U-24）；nil 不显示。
+    var onTimeline: (() -> Void)? = nil
     @State private var expanded = false
     @State private var confirming = false
+
+    /// 行为监督一行（H-01，§1.19 C），同安卓 watchdogLine。
+    static func watchdogLine(_ w: WatchdogInfo) -> String {
+        if !w.enabled { return "行为监督：关着" }
+        let signal: String?
+        switch w.lastSignal {
+        case "error_loop"?: signal = "反复出错"
+        case "no_progress"?: signal = "没有进展"
+        default: signal = w.lastSignal
+        }
+        var s = "行为监督：已提醒 \(w.nudgeCount)/\(w.maxNudges) 次 · 无进展 \(w.noProgressSteps) 步"
+        if let sig = signal { s += " · 最近信号：\(sig)" }
+        if let sum = w.lastSummary, !sum.isEmpty { s += "（\(sum)）" }
+        return s
+    }
 
     private var levelColor: Color {
         switch vitals.level {
@@ -244,7 +261,27 @@ struct ChatLungBar: View {
                         Text(verbatim: s.breakReason.map { "前缀缓存这一轮断开了：\(Self.breakLabel($0))" } ?? "前缀缓存没有断开")
                             .accessibilityIdentifier("six_slots_break")
                     }
+                    // FFI 19 体征（U-23，§1.19 C）：前缀缓存锁死区、步级遮蔽、行为监督；没有数据的一项不显示
+                    if let b = stats?.prefixCacheBoundary {
+                        Text(verbatim: "前缀缓存锁到第 \(b) 条消息（开头的系统提示和检查点块）")
+                            .accessibilityIdentifier("lung_cache_boundary")
+                    }
+                    if let s = stats, s.stepMaskedResults > 0 {
+                        Text(verbatim: "步级遮蔽：上一次请求遮了 \(s.stepMaskedResults) 条旧工具结果，省下约 \(Self.tokens(s.stepMaskSavedTokens))")
+                            .accessibilityIdentifier("lung_step_mask")
+                    }
+                    if let w = stats?.watchdog {
+                        Text(verbatim: Self.watchdogLine(w))
+                            .foregroundStyle(w.lastSignal != nil ? p.warn : p.textSecondary)
+                            .accessibilityIdentifier("lung_watchdog")
+                    }
                     Text("「换气」可以按规则整理（不联网），也可以用模型提炼检查点（要联网，最长约 25 秒）。")
+                    // 换气时间轴 · 检查点时间旅行（U-24）
+                    if let go = onTimeline {
+                        Button("换气时间轴 · 书签和回溯", action: go)
+                            .font(.caption)
+                            .accessibilityIdentifier("lung_timeline")
+                    }
                 }
                 .font(.caption2)
                 .foregroundStyle(p.textSecondary)

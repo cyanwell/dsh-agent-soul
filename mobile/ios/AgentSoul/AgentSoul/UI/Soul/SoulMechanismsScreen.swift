@@ -28,6 +28,7 @@ func soulHuanqiCardDefaults(_ s: HuanqiPrefs) -> HuanqiPrefs {
     out.contextMaxTokens = d.contextMaxTokens
     out.turnFold = d.turnFold
     out.processGuard = d.processGuard
+    out.watchdogEnabled = d.watchdogEnabled
     return out
 }
 
@@ -524,6 +525,13 @@ struct SoulMechanismsScreen: View {
             detail: "思考里出现大段复读时当场掐断这一步",
             isOn: $model.huanqiDraft.processGuard,
             id: "huanqi_guard"
+        )
+        // 行为监督（H-01，FFI 19 §1.19 C）：阈值用内核默认，不开放
+        SettingToggleRow(
+            title: "行为监督",
+            detail: "反复出错或一直没有进展时，提醒模型换个做法；提醒次数有上限",
+            isOn: $model.huanqiDraft.watchdogEnabled,
+            id: "huanqi_watchdog"
         )
         SysNumberRow(
             title: "上下文上限（token）",

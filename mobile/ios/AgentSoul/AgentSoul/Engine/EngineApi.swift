@@ -14,6 +14,9 @@ struct EngineError: Error, LocalizedError, Equatable {
     /// 引擎异常的原样分类（远程灵魂按它说人话，§1.18 G）；不是引擎抛的错误时为 nil。
     var remote: RemoteFailure? = nil
     var errorDescription: String? { message }
+
+    /// 引擎没有检查点时间旅行（FFI 19）。
+    static let unsupportedTimeTravel = EngineError(message: "这个引擎不支持检查点时间轴", code: "UNSUPPORTED")
 }
 
 /// 把任意错误翻成一句话：引擎错误直接用它的话，其余加「出错了：」。
@@ -121,6 +124,10 @@ struct FrameItem: Identifiable, Equatable {
     var images: UInt32 = 0
     /// assistant 帧里存的思考内容（FFI 17）；没有是 nil。最多 16000 字，超出截断并以「…」结尾。历史帧的思考默认折叠。
     var reasoning: String? = nil
+    /// 被回溯跳过了（FFI 19 §1.19 A）：照常显示、画灰。
+    var rewoundAway: Bool = false
+    /// kind = "rewind" 的回溯控制帧才有：对话里画分隔线。
+    var rewind: RewindNote? = nil
     var id: UInt64 { seq }
 }
 
@@ -335,6 +342,20 @@ protocol EngineApi: AnyObject {
     /// 整包写入换气设置，返回规整后的值（下一个回合生效）。有一项越界报 Invalid，EngineError.field 是字段名（如 maxSteps），一项都不改。
     func setHuanqiSettings(_ prefs: HuanqiPrefs) async throws -> HuanqiPrefs
 
+    // —— 检查点时间旅行（FFI 19，§1.19 A）——
+    // 书签、回溯都只追加控制帧，原话不删。有回合在跑或正在换气报 Busy(TURN_ACTIVE)；只读时打书签、回溯报 ReadOnly。
+
+    /// 时间轴，按时间升序。
+    func checkpoints(sessionId: String) async throws -> [CheckpointEntry]
+    /// 在当前活跃头打一个书签；label 为 nil 不带说明。
+    func createCheckpoint(sessionId: String, label: String?) async throws -> CheckpointEntry
+    /// 对比两个检查点；toId = "current" 是和当前比。
+    func checkpointDiff(sessionId: String, fromId: String, toId: String) async throws -> CheckpointCompare
+    /// 回溯第一步：会跳过多少帧，拿确认令牌。
+    func rewindPreview(sessionId: String, checkpointId: String) async throws -> RewindTicket
+    /// 回溯第二步。令牌作废报 Gate(REWIND_STALE) 或 Invalid(REWIND_TOKEN_INVALID)，要重新预览。
+    func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome
+
     // —— 账本（§1.6、§1.17 F）——
 
     /// 按 afterRow 往后翻。entryType / keyword（FFI 17）为 nil 或空串不筛；筛选时 afterRow 仍是账本行号，
@@ -499,6 +520,15 @@ protocol EngineApi: AnyObject {
 extension EngineApi {
     /// 假引擎等不提供上下文统计的实现：一律没有。
     func contextStats(sessionId: String) async -> ContextSlots? { nil }
+
+    // 检查点时间旅行：没有实现的引擎（预览用的假引擎）一律报「不支持」；时间轴弹层把它当普通错误显示。
+    func checkpoints(sessionId: String) async throws -> [CheckpointEntry] { throw EngineError.unsupportedTimeTravel }
+    func createCheckpoint(sessionId: String, label: String?) async throws -> CheckpointEntry { throw EngineError.unsupportedTimeTravel }
+    func checkpointDiff(sessionId: String, fromId: String, toId: String) async throws -> CheckpointCompare { throw EngineError.unsupportedTimeTravel }
+    func rewindPreview(sessionId: String, checkpointId: String) async throws -> RewindTicket { throw EngineError.unsupportedTimeTravel }
+    func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome {
+        throw EngineError.unsupportedTimeTravel
+    }
 
     /// 不带思考挡位地选模型（不发思考参数）。
     func selectModel(provider: String, model: String) async throws -> Readiness {
