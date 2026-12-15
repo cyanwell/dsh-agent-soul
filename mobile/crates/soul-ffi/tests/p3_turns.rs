@@ -192,6 +192,28 @@ fn mock_llm_turn_offline() {
     assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
 }
 
+/// FFI 20 D 节：回合跑完，编译清单读得出来，最新的在前，带回合锚点；limit 夹值；会话不存在报 NotFound。
+#[test]
+fn compile_manifests_after_turn() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    assert!(w.engine.compile_manifests(w.sid.clone(), 20).unwrap().is_empty(), "还没跑过回合");
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("在吗"), o).unwrap();
+    rec.finished();
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("还在吗"), o).unwrap();
+    rec.finished();
+    let ms = w.engine.compile_manifests(w.sid.clone(), 20).unwrap();
+    assert_eq!(ms.len(), 2, "{ms:?}");
+    let user_seqs: Vec<u64> = w.engine.frames(w.sid.clone(), None, 50).unwrap().frames.iter().filter(|f| f.kind == "user").map(|f| f.seq).collect();
+    assert_eq!(ms.iter().map(|m| m.anchor_seq).collect::<Vec<_>>(), [Some(user_seqs[1]), Some(user_seqs[0])], "最新的在前，按回合锚点");
+    let m = &ms[0];
+    assert_eq!((m.step, m.status.as_str(), m.provider.as_str(), m.model.as_str()), (1, "ok", "mock-local", "mock-model"));
+    assert!(m.total > 0 && m.hot_dialog > 0 && m.budget > 0 && m.system_prefix_hash.len() == 16, "{m:?}");
+    assert_eq!(w.engine.compile_manifests(w.sid.clone(), 0).unwrap().len(), 1, "limit 至少 1");
+    assert!(matches!(w.engine.compile_manifests("s_0123456789abcdef".into(), 20), Err(SoulError::NotFound { .. })));
+}
+
 /// 审批往返：L3 的调用弹审批 → 用户批准（引擎签票）→ 循环核销 → 工具真的执行；拒绝则不执行。
 #[test]
 fn approval_roundtrip() {

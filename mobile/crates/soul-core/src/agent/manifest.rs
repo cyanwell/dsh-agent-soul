@@ -47,6 +47,10 @@ fn round4(x: f64) -> f64 {
 pub struct StepManifest<'a> {
     pub session_id: &'a str,
     pub step: u32,
+    /// 这一回合锚点 user 帧的 seq（FFI 20：界面按它分回合、跳转）。
+    pub anchor_seq: Option<u64>,
+    /// 这一步请求发出时会话的最后一帧 seq。
+    pub last_seq: Option<u64>,
     /// `供应商\n模型\n挡位`（`StepProfile.key`）。
     pub profile_key: &'a str,
     pub protocol: &'a str,
@@ -76,6 +80,8 @@ pub fn record(m: &StepManifest) -> Value {
         "manifestId": short(&m.manifest_id, 36),
         "sessionId": short(m.session_id, 64),
         "step": m.step,
+        "anchorSeq": m.anchor_seq,
+        "lastSeq": m.last_seq,
         "status": "ok",
         "at": m.at,
         "provider": provider,
@@ -123,6 +129,23 @@ pub fn append(dir: &Path, rec: &Value) -> io::Result<()> {
     f.write_all(line.as_bytes())
 }
 
+/// 读最近的清单（FFI 20 D 节）：最新的在前，最多 `limit` 条；主文件不够就接着读滚动下来的 `.1`。坏行跳过；没有文件给空。
+pub fn read_recent(dir: &Path, limit: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    for name in [FILE, ROTATED] {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
+        for line in text.lines().rev() {
+            if out.len() >= limit {
+                return out;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +176,8 @@ mod tests {
         let m = StepManifest {
             session_id: "s_0123456789abcdef",
             step: 2,
+            anchor_seq: Some(1),
+            last_seq: None,
             profile_key: &key,
             protocol: "openai",
             sample: &s,
@@ -179,6 +204,8 @@ mod tests {
         let m = StepManifest {
             session_id: "s_0123456789abcdef",
             step: 1,
+            anchor_seq: Some(1),
+            last_seq: None,
             profile_key: "p\nm\n",
             protocol: "openai",
             sample: &s,
