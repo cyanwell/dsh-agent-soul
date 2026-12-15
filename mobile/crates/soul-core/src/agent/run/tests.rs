@@ -1368,65 +1368,65 @@ async fn focus_state_enters_tail_and_persists() {
     assert!(last["segments"]["s1_focusState"].as_u64().unwrap() > 0, "{last}");
 }
 
-/// K-21 情绪：普通用户回合先用用户的话演化状态，再分级瞬态注入（使用者 / 群主 12-15：L0 不注入、L1 微澜、L2 张力·行为投影；
-/// 电脑端普通对话不注入，这里有意不同）；注入的段只在这一轮请求的包尾里，不落帧、不进下一轮的历史；
-/// 自主回合（对应电脑端的主动搭话）挑一种情绪放进包尾，整轮不变；合计 ≤ 200 token、带护栏；开关关掉以后不放。
+/// 情绪段（包尾里「情绪姿态」那一段）的正文。
+fn emotion_section(tail: &str) -> Option<String> {
+    let rest = tail.split("===== 情绪姿态 =====").nth(1)?;
+    Some(rest.split("\n\n=====").next().unwrap_or(rest).split("</runtime_tail>").next().unwrap_or("").trim().to_string())
+}
+
+/// K-21 情绪（按 MORPH Affect V4 对齐，使用者 / 群主 12-15 定）：
+/// - 普通用户回合每轮都带 L0 心境侧写；这一句冲激强时加 L1 应对姿态；只给自然语言，**没有裸数值**；带护栏；≤ 200 token；
+/// - 瞬态：情绪段不落帧，也不进下一轮的历史；
+/// - 自主回合（对应电脑端主动搭话）：侧写 + 这次的姿态，≤ 320 token，整轮不变；
+/// - 开关关掉以后不放。
 #[tokio::test]
 async fn emotion_observed_on_user_turns_and_cued_on_autonomy() {
-    let h = harness(ScriptedLlm::new([Script::text("好"), Script::text("好呀"), Script::text("平"), Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("嗯"), Script::text("再说")]));
-    // 第一句开心：只靠用户的话演化（共情映射的驱动权重封顶 0.57，同电脑端），valence 约 0.44，落在 L1
-    h.lp.run(TurnInput::user(&h.sid, "哈哈太好了，终于搞定了"), &io(&h), &CancellationToken::new()).await;
-    let first = h.llm.requests()[0].tail.clone().unwrap_or_default();
-    assert!(first.contains("情绪·微澜：此刻偏「开心」") && first.contains(crate::emotion::GUARD), "L1：{first}");
-    // 接着再开心一句：明显偏离，L2 行为投影
-    h.lp.run(TurnInput::user(&h.sid, "哈哈太棒了，又搞定一个"), &io(&h), &CancellationToken::new()).await;
-    let reqs = h.llm.requests();
-    let t0 = reqs[1].tail.clone().unwrap_or_default();
-    assert!(t0.contains("===== 情绪姿态 =====") && t0.contains("情绪·张力") && t0.contains("行为投影") && t0.contains(crate::emotion::GUARD), "L2：{t0}");
-    let section = t0.split("===== 情绪姿态 =====").nth(1).unwrap().split("\n\n=====").next().unwrap();
-    assert!(crate::agent::context::estimate_tokens(section) <= crate::emotion::INJECT_MAX_TOKENS + 4, "{section}");
-    // 瞬态：不落帧
-    let frames = std::fs::read_to_string(h.lp.sessions.dir(&h.sid).unwrap().join(crate::session::store::FRAMES_FILE)).unwrap();
-    assert!(!frames.contains("情绪·") && !frames.contains("情绪姿态"), "情绪段不落帧");
-    // 下一轮（一分钟后衰减回平态才不注入，这里立刻再发一句中性的）：上一轮那段不在历史里
+    let h = harness(ScriptedLlm::new([Script::text("好"), Script::text("好呀"), Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("嗯"), Script::text("再说")]));
     h.lp.run(TurnInput::user(&h.sid, "今天去超市买了菜"), &io(&h), &CancellationToken::new()).await;
-    let body = serde_json::to_string(&h.llm.requests()[2].messages).unwrap();
-    assert!(!body.contains("情绪·张力") && !body.contains("行为投影"), "上一轮的情绪段不进历史：{body}");
-    let st = h.lp.emotion_state();
-    assert!(st.valence > 0.0, "{st:?}");
+    let s0 = emotion_section(&h.llm.requests()[0].tail.clone().unwrap_or_default()).expect("L0 每轮都带");
+    assert!(s0.starts_with("（当前状态侧写：") && s0.contains(crate::emotion::GUARD) && !s0.contains("冲激引导"), "{s0}");
+    assert!(!s0.chars().any(|c| c.is_ascii_digit()), "严禁裸数值：{s0}");
+    assert!(crate::agent::context::estimate_tokens(&s0) <= crate::emotion::INJECT_MAX_TOKENS, "{s0}");
+    // 强冲激（敌意）：加 L1 应对姿态
+    h.lp.run(TurnInput::user(&h.sid, "滚，闭嘴，烦死了"), &io(&h), &CancellationToken::new()).await;
+    let s1 = emotion_section(&h.llm.requests()[1].tail.clone().unwrap_or_default()).unwrap();
+    assert!(s1.contains("（冲激引导：对方情绪很冲") && !s1.chars().any(|c| c.is_ascii_digit()), "L1：{s1}");
+    assert!(h.lp.emotion_state().affection < crate::emotion::BASE_AFFECTION, "依恋度被敌意拉低");
+    // 瞬态：不落帧、不进下一轮的历史
+    let frames = std::fs::read_to_string(h.lp.sessions.dir(&h.sid).unwrap().join(crate::session::store::FRAMES_FILE)).unwrap();
+    assert!(!frames.contains("当前状态侧写") && !frames.contains("冲激引导"), "情绪段不落帧");
+    // 自主回合：侧写 + 这次的姿态，整轮不变，≤ 320
     h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "【自主】静默 25 分钟，阈值 15 分钟。") }, &io(&h), &CancellationToken::new()).await;
     let reqs = h.llm.requests();
-    let (t1, t2) = (reqs[3].tail.clone().unwrap(), reqs[4].tail.clone().unwrap());
-    assert!(t1.contains("===== 情绪姿态 =====") && t1.contains("[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]") && t1.contains("autonomous turn") && t1.contains(crate::emotion::GUARD), "{t1}");
-    // 200 token 的上限下，这次的情绪 + 护栏已经约 160，气质说明按顺序让位（详见 emotion::State::compose）
-    let sec = t1.split("===== 情绪姿态 =====").nth(1).unwrap().split("</runtime_tail>").next().unwrap();
-    assert!(crate::agent::context::estimate_tokens(sec) <= crate::emotion::INJECT_MAX_TOKENS + 4, "{sec}");
-    let cue = |t: &str| t.split("[STATE-MACHINE").nth(1).map(|s| s.lines().nth(1).unwrap_or("").to_string());
-    assert_eq!(cue(&t1), cue(&t2), "整轮冻结");
-    // 换气质：落盘，下一次自主回合的气质说明跟着变
+    let body = serde_json::to_string(&reqs[2].messages).unwrap();
+    assert!(!body.contains("当前状态侧写") && !body.contains("冲激引导"), "上一轮的情绪段不进历史");
+    let (a1, a2) = (emotion_section(&reqs[2].tail.clone().unwrap()).unwrap(), emotion_section(&reqs[3].tail.clone().unwrap()).unwrap());
+    assert!(a1.contains("（自主时间：这次按「") && a1.contains(crate::emotion::GUARD) && !a1.chars().any(|c| c.is_ascii_digit()), "{a1}");
+    assert!(crate::agent::context::estimate_tokens(&a1) <= crate::emotion::AUTONOMY_INJECT_MAX_TOKENS);
+    assert_eq!(a1, a2, "整轮冻结");
+    // 换气质：落盘
     assert!(h.lp.set_emotion_preset("calm") && !h.lp.set_emotion_preset("nope"));
     assert_eq!(crate::emotion::load(&h.lp.env.paths).preset, "calm");
-    // 开关关掉：普通回合不再放情绪段，状态照样演化
+    // 开关关掉：不再放情绪段，状态照样演化
     h.lp.set_emotion_inject(false);
     h.lp.run(TurnInput::user(&h.sid, "哈哈太好了，又搞定一个"), &io(&h), &CancellationToken::new()).await;
-    assert!(!h.llm.requests()[5].tail.clone().unwrap_or_default().contains("情绪姿态"));
+    assert!(emotion_section(&h.llm.requests()[4].tail.clone().unwrap_or_default()).is_none());
     assert!(!crate::emotion::load(&h.lp.env.paths).inject);
 }
 
-/// K-21 L0 静默平态：情绪平稳时不注入，包尾里没有情绪段，分段和关掉情绪功能时完全一样。
+/// 公开场景（Safe-Projection）：打开以后 Desire 置 0，侧写不提亲近、想靠近这类私密语感。
 #[tokio::test]
-async fn emotion_l0_adds_nothing_to_tail() {
-    let ids = |inject: bool| async move {
-        let h = harness(ScriptedLlm::new([Script::text("好")]));
-        h.lp.set_emotion_inject(inject);
-        h.lp.run(TurnInput::user(&h.sid, "今天去超市买了菜"), &io(&h), &CancellationToken::new()).await;
-        let t = h.llm.requests()[0].tail.clone().unwrap_or_default();
-        assert!(!t.contains("情绪"), "{t}");
-        t.lines().filter(|l| l.starts_with("=====")).map(str::to_string).collect::<Vec<_>>()
-    };
-    assert_eq!(ids(true).await, ids(false).await);
+async fn emotion_public_scene_projects_safely() {
+    let h = harness(ScriptedLlm::new([Script::text("嗯"), Script::text("嗯嗯")]));
+    h.lp.run(TurnInput::user(&h.sid, "好想你，想抱你，贴贴，谢谢你一直陪我，有你真好"), &io(&h), &CancellationToken::new()).await;
+    assert!(h.lp.emotion_state().desire > 0.0, "私密受控场景 Desire 照常演化");
+    h.lp.set_emotion_public_scene(true);
+    assert_eq!(h.lp.emotion_state().desire, 0.0);
+    h.lp.run(TurnInput::user(&h.sid, "好想你，贴贴"), &io(&h), &CancellationToken::new()).await;
+    let s = emotion_section(&h.llm.requests()[1].tail.clone().unwrap_or_default()).unwrap();
+    assert!(!s.contains("想靠近") && !s.contains("很亲近"), "{s}");
+    assert_eq!(h.lp.emotion_state().desire, 0.0);
 }
-
 /// K-05：每一步在会话目录的 compile-manifests.jsonl 追加一行，零正文（对话、工具输出都不在里面），步号连着。
 #[tokio::test]
 async fn compile_manifest_one_line_per_step_without_text() {

@@ -132,6 +132,82 @@ static LEXICON: LazyLock<Vec<(&'static str, Regex, f64)>> = LazyLock::new(|| {
         ("sleepy", re(r"(?i)困了|好困|打哈欠|犯困|慵懒|发呆|放空|夜深|凌晨|迷糊"), 0.45),
     ]
 });
+/// 另外四维（和一条补充的低落规则）的冲击规则：MORPH Affect V4 的 ΔS 评估，手机不调模型，照电脑端词表的做法扩到六维。
+/// 每条：（维度，正则，增量）。同一维命中几条就加几次，单维单轮的增量夹在 ±0.3 以内。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dim {
+    Valence,
+    Dominance,
+    Affection,
+    Tension,
+    Desire,
+}
+
+static DIM_RULES: LazyLock<Vec<(Dim, Regex, f64)>> = LazyLock::new(|| {
+    vec![
+        // 支配度：被肯定、被信任 ↑；被质疑、被否定 ↓
+        (Dim::Dominance, re(r"厉害|做得好|干得漂亮|你说得对|相信你|靠谱|就听你的|交给你了"), 0.12),
+        // 「错了」只认冲着她说的（你错了、说错了…），免得「报错了」被当成质疑
+        (Dim::Dominance, re(r"不对|你错了|说错了|搞错了|弄错了|你确定|又错|不靠谱|胡说|瞎说|你不懂|不是这样"), -0.15),
+        // 依恋度：感谢、关心、亲近 ↑；敌意、驱赶 ↓
+        (Dim::Affection, re(r"谢谢|多谢|辛苦了|抱抱|喜欢你|想你|晚安|早安|陪我|有你真好|爱你"), 0.10),
+        (Dim::Affection, re(r"滚|闭嘴|烦死了|讨厌你|没用|废物|走开|别烦我"), -0.18),
+        // 认知张力：催促、报错、出事 ↑；放松、不急 ↓
+        (Dim::Tension, re(r"(?i)很急|着急|急死|急用|赶紧|马上|快点|报错|崩了|挂了|OOM|bug|deadline|来不及|出事了|救命"), 0.18),
+        (Dim::Tension, re(r"不急|慢慢来|放松|没事的|随便聊聊|休息一下|歇会"), -0.12),
+        // 高阶亲密张力（私密维）：只在私密受控场景演化
+        (Dim::Desire, re(r"想你|抱紧|亲亲|贴贴|撒娇|靠着你|想抱你|好想见你"), 0.12),
+        // 补充：低落（电脑端词表没有悲伤一类，这里补上，免得难过时 valence 不动）
+        (Dim::Valence, re(r"难过|伤心|好累|崩溃|想哭|失落|沮丧|委屈|心累"), -0.2),
+    ]
+});
+
+/// 冲激类别（L1 用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Impulse {
+    Hostility,
+    Challenge,
+    Urgent,
+    Sadness,
+    Intimacy,
+    Joy,
+    Mild,
+}
+
+impl Impulse {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hostility => "hostility",
+            Self::Challenge => "challenge",
+            Self::Urgent => "urgent",
+            Self::Sadness => "sadness",
+            Self::Intimacy => "intimacy",
+            Self::Joy => "joy",
+            Self::Mild => "mild",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        [Self::Hostility, Self::Challenge, Self::Urgent, Self::Sadness, Self::Intimacy, Self::Joy, Self::Mild].into_iter().find(|x| x.as_str() == s)
+    }
+
+    /// 应对姿态（L1 只给姿态，不给台词）。
+    fn posture(&self) -> &'static str {
+        match self {
+            Self::Hostility => "对方情绪很冲，先稳住、不反击，简短确认对方在意的点再说事",
+            Self::Challenge => "面对质疑或意见分歧，保持自信理性的从容阐述，不必急于退让迎合，也无须对抗",
+            Self::Urgent => "对方很急，先给结论和马上能做的下一步，细节放后面",
+            Self::Sadness => "对方有些低落，先共情、放慢节奏，不急着给建议",
+            Self::Intimacy => "感受到对方的亲近，可以温柔地回应，自然不过度",
+            Self::Joy => "接住对方的兴奋，真诚地一起高兴",
+            Self::Mild => "顺着当下的气氛自然回应",
+        }
+    }
+}
+
+/// 单轮冲激算「强」的门槛：六维增量的范数（L1 挂载条件）。
+pub const STRONG_IMPULSE: f64 = 0.25;
+
 static INLINE_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\[e:([a-z_]+)\]"));
 static CODE_FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```.*?```"));
 static SYSTEM_NOISE: LazyLock<Regex> = LazyLock::new(|| re(r#"(?is)^(?:\[SYSTEM|<SYSTEM_MESSAGE|<runtime_tail|\[TOOL_RESULT|\s*\{.*"(?:cmd|ok|tool|schema)")"#));
@@ -240,48 +316,73 @@ pub struct State {
     /// 情绪进提示词的开关（使用者 12-15 定「先全注入」，默认开；关掉以后只演化状态、不注入）。
     #[serde(default = "default_inject")]
     pub inject: bool,
+    /// MORPH Affect V4 的另外四维（[0, 1]）：支配度、依恋度、认知张力、高阶亲密张力（私密维）。
+    #[serde(default = "default_dominance")]
+    pub dominance: f64,
+    #[serde(default = "default_affection")]
+    pub affection: f64,
+    #[serde(default = "default_tension")]
+    pub tension: f64,
+    #[serde(default)]
+    pub desire: f64,
+    /// 公开场景（Safe-Projection）：打开时 Desire 置 0、Affection 降级为泛用社交信赖。手机本机灵魂只有机主一个人，默认关
+    /// （私密受控场景）；以后接群聊或远程共享时用。
+    #[serde(default)]
+    pub public_scene: bool,
+    /// 最近一次用户输入的冲激：类别（见 [`Impulse`]）和强度（ΔS 的范数），给 L1 用；瞬时的，下一句覆盖。
+    #[serde(default)]
+    pub last_impulse: Option<String>,
+    #[serde(default)]
+    pub last_impulse_strength: f64,
 }
+
+fn default_dominance() -> f64 {
+    BASE_DOMINANCE
+}
+fn default_affection() -> f64 {
+    BASE_AFFECTION
+}
+fn default_tension() -> f64 {
+    BASE_TENSION
+}
+
+/// 四个新维度的稳态基线（MORPH Affect V4：离开基线时按 e^(-λΔt) 回归）。V / A 的基线沿用电脑端（valence 0、arousal 0.15）。
+pub const BASE_DOMINANCE: f64 = 0.5;
+pub const BASE_AFFECTION: f64 = 0.5;
+pub const BASE_TENSION: f64 = 0.2;
+pub const BASE_DESIRE: f64 = 0.0;
+/// 四个新维度回归基线的时间常数（秒，1/λ）：支配感、张力回得快，依恋、亲密回得慢（关系是长期的）。
+/// V / A 的时间常数随气质预设（同电脑端）。
+pub const DOMINANCE_DECAY_SEC: f64 = 120.0;
+pub const AFFECTION_DECAY_SEC: f64 = 6.0 * 3600.0;
+pub const TENSION_DECAY_SEC: f64 = 90.0;
+pub const DESIRE_DECAY_SEC: f64 = 30.0 * 60.0;
+/// 公开场景下 Affection 的上限（降级为泛用社交信赖）。
+pub const PUBLIC_AFFECTION_CAP: f64 = 0.5;
 
 fn default_inject() -> bool {
     true
 }
 
-/// 情绪段在包尾里两段合计的上限（主会话定）。
+/// 情绪段在包尾里的上限（主会话定）：普通回合 200；自主回合单独放宽到 320（气质说明 + 这次的情绪两段都放得下；
+/// 自主回合本来就少，也没有用户在等）。
 pub const INJECT_MAX_TOKENS: u64 = 200;
+pub const AUTONOMY_INJECT_MAX_TOKENS: u64 = 320;
+
+fn cap_for(scene: Scene) -> u64 {
+    match scene {
+        Scene::Conversation => INJECT_MAX_TOKENS,
+        Scene::Autonomy => AUTONOMY_INJECT_MAX_TOKENS,
+    }
+}
 
 /// 护栏（群主定，注入时必带）。
 pub const GUARD: &str = "遇代码、核查或排障时，情绪只留在称呼与收尾留白，绝不稀释事实与结论密度。";
 
-/// 普通对话的注入分级（群主 12-15 的示意：L0 静默平态 / L1 微澜轻漾 / L2 张力·重逢），阈值用现有的 V/A 状态定：
-/// - L0：|valence| < 0.20、arousal < 0.35、不是久别重逢 → 不注入，零开销；
-/// - L2：|valence| ≥ 0.45，或 arousal ≥ 0.60，或 intensity ≥ 0.60，或久别重逢（距上一个用户回合 ≥ 12 小时）→ 行为投影；
-/// - 其余 L1：轻量的一两句。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    L0,
-    L1,
-    L2,
-}
-
-pub const L0_VALENCE: f64 = 0.20;
-pub const L0_AROUSAL: f64 = 0.35;
-pub const L2_VALENCE: f64 = 0.45;
-pub const L2_AROUSAL: f64 = 0.60;
-pub const L2_INTENSITY: f64 = 0.60;
 /// 久别重逢：距上一个用户回合至少这么久（毫秒）。
 pub const REUNION_GAP_MS: u64 = 12 * 3600 * 1000;
 
-pub fn level(s: &State, reunion: bool) -> Level {
-    if reunion || s.valence.abs() >= L2_VALENCE || s.arousal >= L2_AROUSAL || s.intensity >= L2_INTENSITY {
-        Level::L2
-    } else if s.valence.abs() < L0_VALENCE && s.arousal < L0_AROUSAL {
-        Level::L0
-    } else {
-        Level::L1
-    }
-}
-
-/// 行为投影：把情绪翻译成怎么说话。
+/// 行为投影：把主导情绪翻译成怎么说话（自主回合的姿态里用）。
 fn projection(e: &str) -> &'static str {
     match e {
         "happy" => "兴致足，可以多聊两句，语气上扬一点",
@@ -297,29 +398,133 @@ fn projection(e: &str) -> &'static str {
     }
 }
 
-/// 普通对话这一轮的情绪段（按 [`level`] 分级；L0 和开关关着时 None）。合计 ≤ [`INJECT_MAX_TOKENS`]。
+impl State {
+    /// 对外投影（Safe-Projection，MORPH Affect V4）：公开场景下 Desire 置 0、Affection 降级为泛用社交信赖（封顶 0.5）。
+    /// 私密受控场景原样。
+    pub fn projected(&self) -> State {
+        let mut s = self.clone();
+        if s.public_scene {
+            s.desire = 0.0;
+            s.affection = s.affection.min(PUBLIC_AFFECTION_CAP);
+        }
+        s
+    }
+}
+
+/// L0 潜意识底色：六维坐标映射成一句心境侧写（只有自然语言，没有数值）。
+fn portrait(s: &State) -> String {
+    // arousal 的基线是 0.15（电脑端 neutral 锚点），所以「倦意」要低于慵懒锚点 0.12 才算
+    let energy = if s.arousal >= 0.55 {
+        "精神饱满"
+    } else if s.arousal <= 0.10 {
+        "略带倦意"
+    } else {
+        "精神平稳"
+    };
+    let mood = if s.valence >= 0.4 {
+        "心情明朗"
+    } else if s.valence >= 0.15 {
+        "心情不错"
+    } else if s.valence <= -0.3 {
+        "心情有些低落"
+    } else if s.valence <= -0.1 {
+        "有点闷"
+    } else {
+        "情绪安稳"
+    };
+    let mut parts = vec![energy, mood];
+    if s.dominance >= 0.65 {
+        parts.push("从容自信");
+    } else if s.dominance <= 0.35 {
+        parts.push("有些拿不准");
+    }
+    if s.tension >= 0.6 {
+        parts.push("思虑有些重");
+    } else if s.tension <= 0.15 {
+        parts.push("松弛闲适");
+    }
+    if s.affection >= 0.7 {
+        parts.push("对对方很亲近");
+    } else if s.affection <= 0.3 {
+        parts.push("有些拘谨");
+    }
+    if !s.public_scene && s.desire >= 0.5 {
+        parts.push("心里有点想靠近对方");
+    }
+    format!("（当前状态侧写：{}。）", parts.join("，"))
+}
+
+/// L2 意志与表达门控（MORPH Affect V4）。
+fn gates(s: &State, impulse: f64) -> Vec<String> {
+    let mut v = Vec::new();
+    if s.tension >= 0.6 || s.arousal <= 0.10 {
+        v.push("（表达门控：精炼字数，少铺垫，不长篇大论。）".to_string());
+    }
+    if s.affection >= 0.65 && s.arousal >= 0.55 {
+        v.push("（表达门控：可以多一点打趣和主动分享。）".to_string());
+    }
+    if impulse >= 0.45 || s.tension >= 0.8 {
+        v.push("（表达门控：先想清楚再开口；意图不明时先确认，不急着抢答。）".to_string());
+    }
+    v
+}
+
+/// 按上限拼：L0 侧写必留；超了先去掉门控，再去掉重逢、冲激两行；护栏一直在。
+fn fit(portrait: String, middle: Vec<String>, gates: Vec<String>, max: u64) -> Option<String> {
+    let tokens = |s: &str| crate::agent::context::estimate_tokens(s);
+    let build = |m: &[String], g: &[String]| {
+        let mut lines = vec![portrait.clone()];
+        lines.extend(m.iter().cloned());
+        lines.extend(g.iter().cloned());
+        lines.push(format!("（{GUARD}）"));
+        lines.join("\n")
+    };
+    let (mut m, mut g) = (middle, gates);
+    loop {
+        let text = build(&m, &g);
+        if tokens(&text) <= max {
+            return Some(text);
+        }
+        if g.pop().is_some() || m.pop().is_some() {
+            continue;
+        }
+        return None;
+    }
+}
+
+/// 普通对话这一轮的情绪段（MORPH Affect V4 分级注入，**严禁裸数值**，只给自然语言）：
+/// - L0 潜意识底色：每轮都带，一句心境侧写；
+/// - 久别重逢（距上个用户回合 ≥ 12 小时）：加一句先打招呼、接上话头；
+/// - L1 瞬时冲激：这一句的冲激强（六维增量范数 ≥ [`STRONG_IMPULSE`]）时，加应对姿态；
+/// - L2 表达门控：张力高或唤醒低时精炼字数；依恋和唤醒双高时更愿打趣分享；冲激过载时先想清楚再开口。
+///
+/// 合计 ≤ [`INJECT_MAX_TOKENS`]，带护栏一句；开关关着返回 None。
 pub fn conversation_cue(s: &State, reunion: bool) -> Option<String> {
     if !s.inject {
         return None;
     }
-    let e = emotion_code(&s.dominant).unwrap_or("neutral");
-    let text = match level(s, reunion) {
-        Level::L0 => return None,
-        Level::L1 => format!("情绪·微澜：此刻偏「{}」，语气上带一点就好。{GUARD}", label(e)),
-        Level::L2 => {
-            let mut lines = vec![format!("情绪·张力：此刻明显偏「{}」（强度 {}，性格：{}）。", label(e), trim_num(s.intensity), s.preset().label)];
-            if reunion {
-                lines.push("- 久别重逢：先自然地打个招呼，接上上次的话头。".into());
-            }
-            lines.push(format!("- 行为投影：{}；{}。", projection(e), meta(e).1));
-            lines.push(format!("- {GUARD}"));
-            lines.join("\n")
-        }
-    };
-    let cap = |t: String| (crate::agent::context::estimate_tokens(&t) <= INJECT_MAX_TOKENS).then_some(t);
-    cap(text)
+    let p = s.projected();
+    let mut middle = Vec::new();
+    if reunion {
+        middle.push("（久别重逢：先自然地打个招呼，接上上次的话头。）".to_string());
+    }
+    let kind = s.last_impulse.as_deref().and_then(Impulse::parse);
+    if let Some(k) = kind.filter(|k| *k != Impulse::Mild && s.last_impulse_strength >= STRONG_IMPULSE) {
+        middle.push(format!("（冲激引导：{}。）", k.posture()));
+    }
+    fit(portrait(&p), middle, gates(&p, s.last_impulse_strength), INJECT_MAX_TOKENS)
 }
 
+/// 自主回合的情绪段（对应电脑端主动搭话）：侧写 + 这次挑中的情绪姿态（自然语言，不给数值）+ 门控 + 护栏，
+/// 合计 ≤ [`AUTONOMY_INJECT_MAX_TOKENS`]。开关关着返回 None。
+pub fn autonomy_cue(s: &State, pick: &Pick) -> Option<String> {
+    if !s.inject {
+        return None;
+    }
+    let p = s.projected();
+    let middle = vec![format!("（自主时间：这次按「{}」的姿态——{}；{}。说话时不要说出情绪名。）", pick.zh, pick.posture, projection(pick.emotion))];
+    fit(portrait(&p), middle, gates(&p, 0.0), AUTONOMY_INJECT_MAX_TOKENS)
+}
 /// 注入的场景：普通对话（使用者定的，电脑端没有）、自主回合（对应电脑端主动搭话的判断提示）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scene {
@@ -354,6 +559,13 @@ impl Default for State {
             recent: Vec::new(),
             last_by_rule: std::collections::BTreeMap::new(),
             inject: true,
+            dominance: BASE_DOMINANCE,
+            affection: BASE_AFFECTION,
+            tension: BASE_TENSION,
+            desire: BASE_DESIRE,
+            public_scene: false,
+            last_impulse: None,
+            last_impulse_strength: 0.0,
         }
     }
 }
@@ -490,11 +702,12 @@ impl State {
             return None;
         }
         let cue = format!("{}\n{GUARD}", cue_block_for(pick, scene));
+        let max = cap_for(scene);
         let tokens = |s: &str| crate::agent::context::estimate_tokens(s);
         let mut lines = self.static_lines();
         loop {
             let text = format!("{}\n\n{cue}", lines.join("\n"));
-            if tokens(&text) <= INJECT_MAX_TOKENS {
+            if tokens(&text) <= max {
                 return Some(text);
             }
             // 依次去掉：低灵敏度、高灵敏度；再把档案缩成一行短的、去掉表达纪律（这次情绪段的最后一句已经说了不报情绪名）；
@@ -509,7 +722,7 @@ impl State {
                 lines = short;
                 continue;
             }
-            return Some(cue).filter(|c| tokens(c) <= INJECT_MAX_TOKENS);
+            return Some(cue).filter(|c| tokens(c) <= max);
         }
     }
 }
@@ -561,7 +774,28 @@ impl State {
         s.valence = round3((self.valence * vf).clamp(-1.0, 1.0));
         s.arousal = round3((base_a + (self.arousal - base_a) * af).clamp(0.0, 1.0));
         s.intensity = round3((0.2 + (self.intensity - 0.2) * af).clamp(0.0, 1.0));
+        // 另外四维：S = baseline + (S - baseline) · e^(-Δt/τ)（MORPH Affect V4）
+        let back = |x: f64, base: f64, tau: f64| round3((base + (x - base) * (-dt / tau).exp()).clamp(0.0, 1.0));
+        s.dominance = back(self.dominance, BASE_DOMINANCE, DOMINANCE_DECAY_SEC);
+        s.affection = back(self.affection, BASE_AFFECTION, AFFECTION_DECAY_SEC);
+        s.tension = back(self.tension, BASE_TENSION, TENSION_DECAY_SEC);
+        s.desire = if self.public_scene { 0.0 } else { back(self.desire, BASE_DESIRE, DESIRE_DECAY_SEC) };
         s
+    }
+
+    /// 后台余韵（Echo Tick，MORPH Affect V4）：长时间没交互时由心跳调，把衰减落实到状态里，下次唤醒不会断层跳变。
+    /// 返回有没有变化（没演化过、刚演化过都不动）。
+    pub fn echo_tick(&mut self, now_ms: u64) -> bool {
+        if self.updated_at_ms == 0 || now_ms <= self.updated_at_ms {
+            return false;
+        }
+        let d = self.decayed(now_ms);
+        let changed = (d.valence, d.arousal, d.dominance, d.affection, d.tension, d.desire, d.intensity)
+            != (self.valence, self.arousal, self.dominance, self.affection, self.tension, self.desire, self.intensity);
+        if changed {
+            *self = State { updated_at_ms: now_ms, ..d };
+        }
+        changed
     }
 
     /// 一个回合结束时演化一次（同电脑端 `observeConversationTurn`）。两段话都空时不变，返回 false。
@@ -604,6 +838,46 @@ impl State {
         let ar = round3((d.arousal * (1.0 - gain) + aa * gain).clamp(0.0, 1.0));
         let mag = (v * v * 0.6 + ar * ar * 0.4).sqrt();
         let inten = round3((if chosen == "neutral" { (mag * 0.65).max(0.15) } else { (mag * amp).max(0.30) }).clamp(0.0, 1.0));
+        // 另外四维（和补充的低落规则）：S = clamp(S + ΔS)，S 取衰减到此刻的值（MORPH Affect V4）
+        let text = format!("{u}\n{a}");
+        let mut delta = [0.0f64; 5];
+        for (dim, r, w) in DIM_RULES.iter() {
+            if r.is_match(&text) {
+                delta[*dim as usize] += w;
+            }
+        }
+        for x in &mut delta {
+            *x = x.clamp(-0.3, 0.3);
+        }
+        if self.public_scene {
+            delta[Dim::Desire as usize] = 0.0;
+        }
+        let v = round3((v + delta[Dim::Valence as usize]).clamp(-1.0, 1.0));
+        let dv = v - d.valence;
+        let da = ar - d.arousal;
+        self.dominance = round3((d.dominance + delta[Dim::Dominance as usize]).clamp(0.0, 1.0));
+        self.affection = round3((d.affection + delta[Dim::Affection as usize]).clamp(0.0, 1.0));
+        self.tension = round3((d.tension + delta[Dim::Tension as usize]).clamp(0.0, 1.0));
+        self.desire = if self.public_scene { 0.0 } else { round3((d.desire + delta[Dim::Desire as usize]).clamp(0.0, 1.0)) };
+        // 冲激：强度是六维增量的范数；类别按优先级判
+        let strength = (dv * dv + da * da + delta[1..].iter().map(|x| x * x).sum::<f64>()).sqrt();
+        let kind = if delta[Dim::Affection as usize] < 0.0 {
+            Impulse::Hostility
+        } else if delta[Dim::Dominance as usize] < 0.0 {
+            Impulse::Challenge
+        } else if delta[Dim::Tension as usize] > 0.0 {
+            Impulse::Urgent
+        } else if dv <= -0.15 {
+            Impulse::Sadness
+        } else if delta[Dim::Desire as usize] > 0.0 || delta[Dim::Affection as usize] > 0.0 {
+            Impulse::Intimacy
+        } else if dv >= 0.25 {
+            Impulse::Joy
+        } else {
+            Impulse::Mild
+        };
+        self.last_impulse = Some(kind.as_str().into());
+        self.last_impulse_strength = round3(strength);
         self.dominant = chosen.clone();
         self.valence = v;
         self.arousal = ar;
@@ -671,6 +945,37 @@ mod tests {
         let cue = cue_block(&first);
         assert!(cue.starts_with("[STATE-MACHINE SELECTED EMOTION FOR THIS EVENT]\n{\"selectedEmotion\":\"tease\",\"emotionZh\":\"调侃坏笑\",\"pragmaticCluster\":\"C_TEASE\""), "{cue}");
         assert!(!cue.contains("shortMessage"));
+    }
+
+    /// MORPH Affect V4：六维冲击（规则词表）、冲激分类、回归基线、后台余韵、公开场景投影、自然语言侧写（无数值）。
+    #[test]
+    fn six_dims_impulse_echo_and_projection() {
+        let mut s = State::default();
+        s.observe_turn("你错了，不对，这不是这样", "", 1_000);
+        assert!(s.dominance < BASE_DOMINANCE && s.last_impulse.as_deref() == Some("challenge"), "{s:?}");
+        s.observe_turn("出事了，赶紧，报错了来不及了", "", 2_000);
+        assert!(s.tension > BASE_TENSION + 0.1 && s.last_impulse.as_deref() == Some("urgent"), "{s:?}");
+        // 「报错了」不算质疑：支配度不再往下掉（只按时间回归）
+        assert!(s.dominance > BASE_DOMINANCE - 0.16, "{s:?}");
+        s.observe_turn("想你，贴贴", "", 3_000);
+        assert!(s.desire > 0.0 && s.last_impulse.as_deref() == Some("intimacy"));
+        // 回归基线：张力 90 秒的时间常数，十分钟以后基本回去；依恋慢得多
+        let later = s.decayed(3_000 + 600_000);
+        assert!((later.tension - BASE_TENSION).abs() < 0.01, "{later:?}");
+        // 后台余韵把衰减落实到状态里
+        assert!(s.echo_tick(3_000 + 600_000));
+        assert!((s.tension - BASE_TENSION).abs() < 0.01 && s.updated_at_ms == 603_000);
+        assert!(!s.echo_tick(603_000), "刚步进过不动");
+        // 公开场景：投影 Desire 置 0、Affection 封顶
+        let mut p = State { affection: 0.9, desire: 0.8, public_scene: true, ..State::default() };
+        let pr = p.projected();
+        assert_eq!((pr.desire, pr.affection), (0.0, PUBLIC_AFFECTION_CAP));
+        p.observe_turn("想你，贴贴", "", 1);
+        assert_eq!(p.desire, 0.0, "公开场景 Desire 不演化");
+        // 侧写只有自然语言
+        let hot = State { arousal: 0.8, valence: 0.6, affection: 0.8, ..State::default() };
+        let text = conversation_cue(&hot, false).unwrap();
+        assert!(text.starts_with("（当前状态侧写：精神饱满，心情明朗") && text.contains("打趣") && !text.chars().any(|c| c.is_ascii_digit()), "{text}");
     }
 
     #[test]

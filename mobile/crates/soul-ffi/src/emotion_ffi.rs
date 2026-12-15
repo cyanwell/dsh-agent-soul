@@ -1,6 +1,8 @@
 //! 情绪状态（FFI 21 B 节，内核 K-21 `soul_core::emotion`）。界面：灵境的情绪「底色」和「性格」设置。
 //!
-//! 进提示词（使用者 12-15 定「先全注入」）：普通用户回合和自主回合都在包尾放气质说明 + 情绪姿态，两段合计 ≤ 200 token，
+//! 进提示词按使用者给的 MORPH Affect V4 设计（`android-port/parity/v4.2.4-对齐/情绪-MORPH-Affect-V4.md`）：
+//! 六维状态（效价、唤醒、支配、依恋、张力、私密亲密张力）只转成自然语言放进包尾「情绪姿态」段，不注入裸数值；
+//! L0 侧写每轮都带，L1 冲激引导在本轮冲激强时挂上，L2 表达门控按状态加；普通回合 ≤ 200 token，自主回合 ≤ 320 token。
 //! 开关 `set_emotion_inject` 默认开。电脑端普通对话不注入（只在主动搭话判断里注入），这里是有意不同。
 //! 换了气质预设，下一轮的提示词就跟着变。
 
@@ -39,6 +41,19 @@ pub struct EmotionStateView {
     /// 情绪进提示词的开关（默认开）。
     #[uniffi(default = true)]
     pub inject_enabled: bool,
+    /// MORPH Affect V4 的另外四维（0..1）：支配度、依恋度、认知张力、高阶亲密张力（私密维）。
+    /// 公开场景下给的是对外投影：desire 为 0，affection 降级（≤ 0.5）。
+    #[uniffi(default = 0.5)]
+    pub dominance: f64,
+    #[uniffi(default = 0.5)]
+    pub affection: f64,
+    #[uniffi(default = 0.2)]
+    pub tension: f64,
+    #[uniffi(default = 0.0)]
+    pub desire: f64,
+    /// 公开场景（Safe-Projection）标志，默认关（手机本机只有机主一个人，按私密受控场景处理）。
+    #[uniffi(default = false)]
+    pub public_scene: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -55,7 +70,13 @@ fn iso(ms: u64) -> Option<String> {
 }
 
 pub(crate) fn view(s: &soul_core::emotion::State) -> EmotionStateView {
+    let s = &s.projected();
     EmotionStateView {
+        dominance: s.dominance,
+        affection: s.affection,
+        tension: s.tension,
+        desire: s.desire,
+        public_scene: s.public_scene,
         valence: s.valence,
         arousal: s.arousal,
         intensity: s.intensity,
@@ -105,6 +126,15 @@ impl SoulEngine {
         self.inner.alive()?;
         self.inner.writable()?;
         self.inner.agent.set_emotion_inject(enabled);
+        Ok(())
+    }
+
+    /// 公开场景标志（Safe-Projection，MORPH Affect V4）：打开时 Desire 置 0、Affection 降级为泛用社交信赖，注入的侧写也跟着收敛。
+    /// 手机本机默认关（私密受控场景）；以后接群聊或远程共享时用。整体只读报 `ReadOnly`。
+    pub fn set_emotion_public_scene(&self, public: bool) -> Result<(), SoulError> {
+        self.inner.alive()?;
+        self.inner.writable()?;
+        self.inner.agent.set_emotion_public_scene(public);
         Ok(())
     }
 }
