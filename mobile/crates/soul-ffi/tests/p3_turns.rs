@@ -192,6 +192,27 @@ fn mock_llm_turn_offline() {
     assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
 }
 
+/// FFI 21 B 节（K-21 情绪）：用户回合结束时 TurnSummary 带上演化后的情绪；emotionState 读得出来；5 档气质、切换和越界。
+#[test]
+fn emotion_state_and_presets() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    let e = &w.engine;
+    let st = e.emotion_state();
+    assert_eq!((st.dominant.as_str(), st.preset.as_str(), st.updated_at.is_none()), ("neutral", "balanced", true));
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("哈哈太好了，终于搞定了"), o).unwrap();
+    let summary = rec.finished();
+    let em = summary.emotion.expect("用户回合带情绪");
+    assert_eq!((em.dominant.as_str(), em.dominant_label.as_str()), ("happy", "开心"));
+    assert!(em.valence > 0.3 && em.timeline.len() == 1 && em.updated_at.is_some(), "{em:?}");
+    let presets = e.emotion_presets();
+    assert_eq!(presets.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["balanced", "lively", "gentle", "tsundere", "calm"]);
+    assert_eq!(presets.iter().filter(|p| p.current).count(), 1);
+    e.set_emotion_preset("gentle".into()).unwrap();
+    assert_eq!(e.emotion_state().preset, "gentle");
+    assert!(matches!(e.set_emotion_preset("nope".into()), Err(SoulError::Invalid { field, .. }) if field == "code"));
+}
+
 /// FFI 20 A 节：置顶目标、约束、文件、便签以后，下一回合的包尾里有置顶行；pinId 原样传回去取消置顶；越界报错不写入。
 #[test]
 fn focus_pin_enters_next_turn() {

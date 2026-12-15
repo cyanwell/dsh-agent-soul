@@ -90,7 +90,8 @@ pub use types::*;
 /// 以及 `TurnObserver.on_memory_recall`（破坏性）为 17（UI-CONTRACT §1.17）；
 /// 远程灵魂（ACP：`remote_*`、`RemoteObserver`、`RemoteEventQueue`，`LinkTarget.url` / `pin`）为 18（§1.18）；
 /// 时间旅行、检索白盒、上下文体征、远程档位、会话权限档、上下文窗设置为 19（§1.19）；
-/// FocusState 置顶、盲区总览、检索内容面开关、编译清单读取、远程同步间隔为 20（§1.20）。
-pub const FFI_API_VERSION: u32 = 20;
+/// FocusState 置顶、盲区总览、检索内容面开关、编译清单读取、远程同步间隔为 20（§1.20）；
+/// 可逆自净（治理页）、情绪状态、审批原因为 21（§1.21）。
+pub const FFI_API_VERSION: u32 = 21;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

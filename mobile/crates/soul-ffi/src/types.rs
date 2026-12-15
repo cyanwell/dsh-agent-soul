@@ -742,6 +742,13 @@ pub struct ApprovalRequest {
     /// `edit` / `execute`，界面据此写「本会话允许改动」。
     #[uniffi(default = None)]
     pub category: Option<String>,
+    /// 为什么要问（FFI 21，dshgo H-08）：这一版只有 `EXEC_DUPLICATE_SUSPECT`（续跑时同工具同参数的写操作上次结果不明）。
+    /// 有值时 `session_grantable` 恒为 false。
+    #[uniffi(default = None)]
+    pub reason_code: Option<String>,
+    /// 给人看的说明，内核写好，界面原样显示在审批卡标题下面。
+    #[uniffi(default = None)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

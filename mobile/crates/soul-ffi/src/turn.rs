@@ -301,8 +301,11 @@ impl TurnCore {
             args_preview: ask.args_preview.clone(),
             scope_hash: ask.scope_hash.clone(),
             expires_in_sec: ask.expires_in_sec,
-            session_grantable: self.origin != TurnOrigin::Autonomy && ActionCategory::of(ask.level).grantable(),
+            // 带原因的审批（可疑重复执行）要确认的是「会不会重复」，不顺手给「本会话允许同类」（内核也兜底只当允许一次）
+            session_grantable: self.origin != TurnOrigin::Autonomy && ActionCategory::of(ask.level).grantable() && ask.reason_code.is_none(),
             category: Some(ActionCategory::of(ask.level).as_str().to_string()),
+            reason_code: ask.reason_code.map(str::to_string),
+            reason: ask.reason.clone(),
         };
         *lock(&self.pending_approval) = Some(PendingApproval { req: req.clone(), tool: ask.tool.clone(), args: ask.args.clone(), level: ask.level, tx });
         self.set_state(TurnState::WaitingApproval { request_id: req.request_id.clone() });
