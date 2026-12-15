@@ -2,6 +2,14 @@ package dev.agentsoul.mobile.ui.echo
 
 import java.util.Locale
 
+/** 命中的内容面（FFI 20 §1.20 C）：dialogue 不打标签，injection「系统注入」，secondhand_transcript「转录」，认不出的原样。 */
+fun contentClassLabel(c: String): String? = when (c) {
+    "dialogue", "" -> null
+    "injection" -> "系统注入"
+    "secondhand_transcript" -> "转录"
+    else -> c
+}
+
 /**
  * 检索白盒归因（U-20，UI-CONTRACT §1.19 B）的纯文字规则。界面和单测共用；iOS EchoExplainText.swift、鸿蒙 EchoExplainText.ets 是同一套。
  * 手机的检索只有一路：n-gram 词面，加上时间加分。没有向量、精排、2-hop，抽屉里不造这几路的数。

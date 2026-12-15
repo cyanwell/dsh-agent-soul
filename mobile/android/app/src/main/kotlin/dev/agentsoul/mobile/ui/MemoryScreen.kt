@@ -67,12 +67,22 @@ fun MemoryScreen(ledgerName: String, onOpenSession: ((sessionId: String, seq: UL
                 unselectedContentColor = p.textSecondary,
                 modifier = Modifier.testTag("tab_echo"),
             )
+            // 我不确定的事（K-14 盲区，FFI 20 §1.20 B）
+            Tab(
+                selected = tab == 4,
+                onClick = { tab = 4 },
+                text = { Text("盲区") },
+                selectedContentColor = p.accentPrimary,
+                unselectedContentColor = p.textSecondary,
+                modifier = Modifier.testTag("tab_blindspots"),
+            )
         }
         Box(Modifier.weight(1f)) {
             when (tab) {
                 0 -> LedgerScreen()
                 1 -> DoctorScreen()
                 2 -> VitalsScreen()
+                4 -> BlindspotsScreen()
                 else -> EchoSearchPanel(
                     ledgerName = ledgerName,
                     onOpenSession = onOpenSession,
