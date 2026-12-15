@@ -214,6 +214,11 @@ export interface ContextSlotsInfo {
   cacheWriteTokens?: number;
   /** model-switch / tools-changed / compact / …；undefined 表示没断开。 */
   breakReason?: string;
+  /** FFI 19（§1.19 C）：前缀缓存锁死到第几条消息；步级遮蔽；行为监督。 */
+  prefixCacheBoundary?: number;
+  stepMaskedResults?: number;
+  stepMaskSavedTokens?: number;
+  watchdog?: WatchdogInfo;
 }
 
 /** 还没有统计时的占位（六槽都没有数）。 */
@@ -227,6 +232,116 @@ export function slotsPrefix(s: ContextSlotsInfo): number {
 /** 六槽里至少有一项有数。 */
 export function slotsTotal(s: ContextSlotsInfo): number {
   return slotsPrefix(s) + (s.body ?? 0) + (s.tail ?? 0);
+}
+
+// —— FFI 19（契约 §1.19）：检查点时间旅行（A）、检索白盒归因（B）、行为监督体征（C） ——
+
+/** 最近一个回合的行为监督（对应 WatchdogVitals）。 */
+export interface WatchdogInfo {
+  enabled: boolean;
+  nudgeCount: number;
+  maxNudges: number;
+  noProgressSteps: number;
+  /** error_loop / no_progress。 */
+  lastSignal?: string;
+  lastSummary?: string;
+}
+
+/** 时间轴上的一个检查点（对应 CheckpointInfo）。 */
+export interface CheckpointItem {
+  /** cp_… 是书签；compact:<seq> 是换气压出来的；base 是会话开头。 */
+  checkpointId: string;
+  seq: number;
+  /** ISO 8601（本地时区）；会话开头为空串。 */
+  createdAt: string;
+  /** bookmark / safety / compaction / base。 */
+  kind: string;
+  /** manual / pre-rewind-safety / watermark … */
+  reason: string;
+  /** 最多 180 字，已脱敏。 */
+  label: string;
+  frameCount: number;
+  estimatedTokens: number;
+  /** 当前活跃视图所在分支上最近的检查点（整条时间轴恰好一个）。 */
+  current: boolean;
+}
+
+/** 对比里一条新增内容的预览（对应 DiffPreview）。 */
+export interface CheckpointPreviewItem {
+  seq: number;
+  kind: string;
+  preview: string;
+}
+
+/** 帧类型和次数。 */
+export interface KindCount {
+  kind: string;
+  count: number;
+}
+
+/** 两个检查点的对比（对应 CheckpointDiff）。toId = current 是和当前比。 */
+export interface CheckpointCompareInfo {
+  fromId: string;
+  toId: string;
+  fromFrames: number;
+  fromTokens: number;
+  toFrames: number;
+  toTokens: number;
+  deltaFrames: number;
+  deltaTokens: number;
+  addedKinds: KindCount[];
+  removedKinds: KindCount[];
+  /** 最多 20 条，每条最多 160 字，已脱敏。 */
+  addedPreviews: CheckpointPreviewItem[];
+}
+
+/** 回溯第一步（对应 RewindPreview）：令牌 120 秒有效、只能用一次。 */
+export interface RewindTicketInfo {
+  checkpointId: string;
+  targetSeq: number;
+  hiddenFrames: number;
+  hiddenTokens: number;
+  confirmToken: string;
+  expiresInSec: number;
+}
+
+/** 回溯第二步（对应 RewindResult）。撤销 = 对 safetyCheckpointId 再回溯一次。 */
+export interface RewindOutcomeInfo {
+  safetyCheckpointId: string;
+  activeFrameCount: number;
+}
+
+/** 回溯控制帧的说明（对应 RewindMark）。 */
+export interface RewindNoteInfo {
+  targetCheckpointId: string;
+  label: string;
+  hiddenFrames: number;
+  safetyCheckpointId: string;
+}
+
+/** 一条命中的白盒归因（对应 EchoExplain）。最终分 = lexicalScore + temporalBoost。 */
+export interface EchoWhyInfo {
+  /** phrase（整串命中）/ terms（按词命中）。 */
+  matchKind: string;
+  matchedTerms: number;
+  totalTerms: number;
+  /** 内核切出来、命中了的词；高亮和「命中 / 没中」都用它。 */
+  matchedTermList: string[];
+  lexicalScore: number;
+  temporalBoost: number;
+  /** in_window / outside_window / no_time；undefined = 查询没有时间意图。 */
+  temporalReason?: string;
+  rank: number;
+  /** 这一版恒为 [ngram]，加上时间加分时多一个 temporal。 */
+  channels: string[];
+}
+
+/** 查询里解析出的时间窗（对应 EchoTemporal）。 */
+export interface EchoWindowInfo {
+  startMs?: number;
+  endMs?: number;
+  direction?: string;
+  phrases: string[];
 }
 
 /** 会话的上下文水位（对应 ContextVitals）。按当前选中的模型算。 */
@@ -339,6 +454,8 @@ export interface HuanqiConfig {
   recallDwellTurns: number;
   /** 同一条放过以后几轮内不再放（4；0..50）。FFI 17。 */
   recallCooldownTurns: number;
+  /** 行为监督（true）：反复出错或没有进展时提醒模型换做法；阈值用内核默认。FFI 19（§1.19 C）。 */
+  watchdogEnabled: boolean;
 }
 
 /** 默认的换气设置（同内核 LoopConfig::default）。 */
@@ -366,7 +483,8 @@ export function defaultHuanqiConfig(): HuanqiConfig {
     recallEnabled: true,
     recallMinScore: 0.6,
     recallDwellTurns: 2,
-    recallCooldownTurns: 4
+    recallCooldownTurns: 4,
+    watchdogEnabled: true
   };
   return c;
 }
@@ -396,7 +514,8 @@ export function copyHuanqiConfig(s: HuanqiConfig): HuanqiConfig {
     recallEnabled: s.recallEnabled,
     recallMinScore: s.recallMinScore,
     recallDwellTurns: s.recallDwellTurns,
-    recallCooldownTurns: s.recallCooldownTurns
+    recallCooldownTurns: s.recallCooldownTurns,
+    watchdogEnabled: s.watchdogEnabled
   };
   return c;
 }
@@ -592,6 +711,8 @@ export interface EchoQueryInput {
   limit?: number;
   /** 也查还没进索引的最新几帧，默认 true。 */
   fresh?: boolean;
+  /** 每条命中带上白盒归因（FFI 19 §1.19 B），默认 false。 */
+  explain?: boolean;
 }
 
 /** 一条检索命中（对应 EchoHit）。 */
@@ -616,6 +737,8 @@ export interface EchoHitItem {
   archived: boolean;
   /** 记忆同步进来的账本行：「来自 <电脑名>」。 */
   origin?: string;
+  /** 白盒归因（FFI 19，查询带 explain 时才有）。 */
+  explain?: EchoWhyInfo;
 }
 
 /** 检索结果（对应 EchoResult），分数降序、时间升序。 */
@@ -625,6 +748,11 @@ export interface EchoResultInfo {
   indexedUnits: number;
   /** 索引最后一次提交的时间；还没建过索引是 undefined。 */
   indexUpdatedAt?: string;
+  /** 查询里解析出的时间窗（FFI 19）。 */
+  temporal?: EchoWindowInfo;
+  /** CRAG 裁决（correct / ambiguous / incorrect）和原因；这一版内核恒为 undefined。 */
+  verdict?: string;
+  verdictReason?: string;
 }
 
 /** 门牌打开的是什么（对应 EchoOpenKind）。 */
@@ -701,6 +829,10 @@ export interface FrameItem {
   images: number;
   /** assistant 帧里存的思考内容（FFI 17）；没有是 undefined。最多 16000 字，超出截断并以「…」结尾。 */
   reasoning?: string;
+  /** 被回溯跳过了（FFI 19 §1.19 A）：照常显示、画灰。 */
+  rewoundAway?: boolean;
+  /** kind = rewind 的回溯控制帧才有：对话里画分隔线。 */
+  rewind?: RewindNoteInfo;
 }
 
 /** 一页帧，按 seq 升序。hasMore：这一页前面还有更早的帧（用最前一帧的 seq 调 framesBefore 往前翻）。 */
@@ -2079,6 +2211,20 @@ export interface EngineApi {
    * 有一项不合规抛 EngineError(code = INVALID_INPUT, field = 字段名，如 maxSteps / recallMinScore)，一项都不改。
    */
   setHuanqiSettings(settings: HuanqiConfig): Promise<HuanqiConfig>;
+
+  // —— 检查点时间旅行（FFI 19，§1.19 A） ——
+  // 书签、回溯都只追加控制帧，原话不删。有回合在跑或正在换气抛 EngineError(code = TURN_ACTIVE)；只读时打书签、回溯被拒。
+
+  /** 时间轴，按时间升序。 */
+  checkpoints(sessionId: string): Promise<CheckpointItem[]>;
+  /** 在当前活跃头打一个书签；label 不填不带说明。 */
+  createCheckpoint(sessionId: string, label?: string): Promise<CheckpointItem>;
+  /** 对比两个检查点；toId = 'current' 是和当前比。 */
+  checkpointDiff(sessionId: string, fromId: string, toId: string): Promise<CheckpointCompareInfo>;
+  /** 回溯第一步：会跳过多少帧，拿确认令牌。 */
+  rewindPreview(sessionId: string, checkpointId: string): Promise<RewindTicketInfo>;
+  /** 回溯第二步。令牌作废抛 EngineError(code = REWIND_STALE 或 REWIND_TOKEN_INVALID)，要重新预览。 */
+  rewindToCheckpoint(sessionId: string, checkpointId: string, confirmToken: string): Promise<RewindOutcomeInfo>;
 
   // —— 会话级模型（FFI 17） ——
 
