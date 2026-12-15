@@ -851,14 +851,120 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
             }
         }
     }
+    // 工具符号回溯（K-18，同电脑端 lookupToolSymbolFollowupDialogue）：查询有强符号、对话命中却不到 2 条时，
+    // 从提到这个符号的工具结果往后看同会话 12 帧，把那段真实对话补进来（最多 6 条）
+    if !syms.strong.is_empty() && (only_source.is_some() || surface_on(Surface::Sessions)) {
+        let dialogue = hits.iter().filter(|h| h.kind == "user" || h.kind == "assistant").count();
+        if dialogue < 2 {
+            let extra = tool_symbol_followups(paths, &hits, &syms, opts);
+            hits.extend(extra);
+        }
+    }
     if spec.has_temporal {
         for h in &mut hits {
             h.score += super::temporal::boost(h.t as i64, &spec);
         }
     }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.t.cmp(&b.t)).then(a.ptr.cmp(&b.ptr)));
+    // 会话多样性配额（K-17 的一半，同电脑端 applySessionDiversityQuota）：只搜一个会话时不用
+    if only_source.is_none() {
+        hits = session_diversity_quota(hits, query, opts.limit.max(1));
+    }
     hits.truncate(opts.limit.max(1));
     Ok(hits)
+}
+
+/// 工具符号回溯往后看几帧、最多补几条（同电脑端 windowFrames = 12、limit = 6）。
+pub const TOOL_FOLLOWUP_WINDOW: u64 = 12;
+pub const TOOL_FOLLOWUP_LIMIT: usize = 6;
+/// 每个工具结果最多补几条（同电脑端 `LIMIT 6`），最多看几个工具结果（同电脑端 `LIMIT 16`）。
+const TOOL_FOLLOWUP_PER_TOOL: usize = 6;
+const TOOL_FOLLOWUP_TOOLS: usize = 16;
+
+/// 补回来的对话分数：比引出它的工具结果略低（它是间接证据）。
+const TOOL_FOLLOWUP_DISCOUNT: f64 = 0.85;
+
+fn seq_of_ptr(ptr: &str) -> Option<u64> {
+    ptr.rsplit_once("#seq=").and_then(|(_, n)| n.parse().ok())
+}
+
+/// 从提到强符号的工具结果（新的在前）往后找同会话的真实对话（user / assistant，非注入面），按检索选项过滤。
+fn tool_symbol_followups(paths: &Paths, hits: &[Hit], syms: &super::symbols::Symbols, opts: &SearchOpts) -> Vec<Hit> {
+    let mut tools: Vec<&Hit> = hits
+        .iter()
+        .filter(|h| h.kind == "tool_result" && h.source.starts_with("session-"))
+        .filter(|h| {
+            let low = h.text.to_lowercase();
+            syms.strong.iter().any(|s| super::symbols::symbol_hit(&low, s) > 0.0)
+        })
+        .collect();
+    tools.sort_by_key(|h| std::cmp::Reverse(seq_of_ptr(&h.ptr).unwrap_or(0)));
+    tools.truncate(TOOL_FOLLOWUP_TOOLS);
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    let sessions = SessionStore::new(paths.clone());
+    sessions.set_read_only(true);
+    let mut seen: std::collections::HashSet<String> = hits.iter().map(|h| h.ptr.clone()).collect();
+    let mut out = Vec::new();
+    for tool in tools {
+        let (Some(sid), Some(seq)) = (tool.source.strip_prefix("session-"), seq_of_ptr(&tool.ptr)) else { continue };
+        let Ok(idx) = sessions.index(sid) else { continue };
+        let mut taken = 0;
+        for l in idx.iter().filter(|l| l.seq > seq && l.seq <= seq + TOOL_FOLLOWUP_WINDOW && (l.kind == "user" || l.kind == "assistant")) {
+            if taken >= TOOL_FOLLOWUP_PER_TOOL || out.len() >= TOOL_FOLLOWUP_LIMIT {
+                break;
+            }
+            let Ok(f) = sessions.read_lite_at(sid, l) else { continue };
+            let Some(u) = session_unit(sid, &f) else { continue };
+            if !unit_wanted(&u, opts) || super::content_class::classify(&u.x) != super::content_class::TextClass::Dialogue || !seen.insert(u.p.clone()) {
+                continue;
+            }
+            out.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score: tool.score * TOOL_FOLLOWUP_DISCOUNT, source: tool.source.clone() });
+            taken += 1;
+        }
+        if out.len() >= TOOL_FOLLOWUP_LIMIT {
+            break;
+        }
+    }
+    out
+}
+
+static MULTI_SESSION_AGG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?-u:\b)(?:both|all|how many|total|across|every|list|combine|between|first and last|which sessions|in each session|across sessions)(?-u:\b)|跨会话|所有会话|每次|分别|都提到|总共|列出")
+        .expect("合法正则")
+});
+
+/// 会话多样性配额（K-17，同电脑端 `applySessionDiversityQuota`）：查询带聚合意图（「都提到」「分别」「列出」「跨会话」…），
+/// 或者前面的命中六成以上挤在同一个来源（同一个会话、账本或书房）时，每个来源最多 ⌈limit / 3⌉ 条先排，超出的挪到后面。
+/// 不删结果，只换先后；不满足条件时原样返回。
+pub fn session_diversity_quota(hits: Vec<Hit>, query: &str, limit: usize) -> Vec<Hit> {
+    if hits.is_empty() {
+        return hits;
+    }
+    let window = limit.saturating_mul(2).max(6).min(hits.len());
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for h in &hits[..window] {
+        *counts.entry(h.source.as_str()).or_default() += 1;
+    }
+    let concentrated = counts.values().copied().max().unwrap_or(0) as f64 / window.max(1) as f64 >= 0.6;
+    if !MULTI_SESSION_AGG.is_match(query) && !concentrated {
+        return hits;
+    }
+    let cap = limit.div_ceil(3).max(1);
+    let mut taken: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut selected, mut deferred) = (Vec::new(), Vec::new());
+    for h in hits {
+        let n = taken.entry(h.source.clone()).or_default();
+        if *n < cap {
+            *n += 1;
+            selected.push(h);
+        } else {
+            deferred.push(h);
+        }
+    }
+    selected.extend(deferred);
+    selected
 }
 
 /// 对一组按名次排好的命中下 CRAG 裁决（K-13，见 [`super::crag`]）。只看前 3 条；`now_ms` 要和检索时的一致（判时间加分）。
@@ -1169,6 +1275,52 @@ mod tests {
         let hits = search_opts(&w.paths, "山茶花", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(!idx.exists(), "检索不该在盘上重建会话索引");
+    }
+
+    /// K-18 工具符号回溯：查一个只在工具输出里出现过的错误码时，把那次工具结果之后 12 帧内的真实对话补进来（分数略低于工具结果）；
+    /// 超过 12 帧的不算；对话命中已经够 2 条时不补。
+    #[test]
+    fn tool_symbol_followup_brings_the_discussion() {
+        let w = w();
+        let sid = w.sessions.create(None).unwrap().id;
+        say(&w, &sid, FrameType::User, "帮我看看为什么构建失败");
+        let mut tr = Map::new();
+        tr.insert("callId".into(), json!("c1"));
+        tr.insert("content".into(), json!("error: ERR_QUOTA_EXCEEDED while uploading"));
+        w.sessions.append(&sid, FrameType::ToolResult, tr).unwrap();
+        let near = say(&w, &sid, FrameType::User, "原来是额度用完了，明天再试");
+        say(&w, &sid, FrameType::Assistant, "好的，明天早上我提醒你");
+        for i in 0..12 {
+            say(&w, &sid, FrameType::User, &format!("闲聊第 {i} 句"));
+        }
+        say(&w, &sid, FrameType::Assistant, "隔得很远的一句：额度");
+        rebuild_all(&w.paths, &w.sessions).unwrap();
+        let hits = search_opts(&w.paths, "ERR_QUOTA_EXCEEDED", &SearchOpts { limit: 10, ..Default::default() }).unwrap();
+        let tool = hits.iter().find(|h| h.kind == "tool_result").expect("工具结果本身命中");
+        let follow: Vec<&Hit> = hits.iter().filter(|h| h.kind != "tool_result").collect();
+        // 窗口里的对话按先后补，最多 6 条（同电脑端），12 帧以外的不算
+        assert_eq!(follow.len(), TOOL_FOLLOWUP_LIMIT, "{hits:?}");
+        assert_eq!(follow[0].ptr, format!("v4log:{sid}#seq={near}"));
+        assert!(follow[1].text.contains("明天早上我提醒你"));
+        assert!(follow.iter().all(|h| h.score < tool.score && !h.text.contains("隔得很远")));
+        // 没有符号的查询不回溯
+        assert!(search_opts(&w.paths, "构建失败", &SearchOpts { limit: 10, ..Default::default() }).unwrap().iter().all(|h| h.kind != "assistant"));
+    }
+
+    /// K-17 会话多样性配额：扎堆在一个会话、或者查询带聚合意图时，每个来源先排 ⌈limit/3⌉ 条，超出的挪后；不扎堆也没聚合意图时原样。
+    #[test]
+    fn session_diversity_quota_reorders_only_when_needed() {
+        let h = |src: &str, i: u32| Hit { ptr: format!("{src}#{i}"), t: 0, kind: "user".into(), text: String::new(), score: 1.0 - f64::from(i) * 0.01, source: src.into() };
+        let crowd: Vec<Hit> = (0..8).map(|i| h("session-a", i)).chain([h("session-b", 8), h("ledger", 9)]).collect();
+        let out = session_diversity_quota(crowd.clone(), "紫罗兰", 6);
+        let srcs: Vec<&str> = out.iter().take(4).map(|x| x.source.as_str()).collect();
+        assert_eq!(srcs, ["session-a", "session-a", "session-b", "ledger"], "a 先排 2 条，b、账本往前提");
+        assert_eq!(out.len(), crowd.len(), "不删结果");
+        let spread: Vec<Hit> = (0..6).map(|i| h(&format!("session-{i}"), i)).collect();
+        assert_eq!(session_diversity_quota(spread.clone(), "紫罗兰", 6), spread, "不扎堆、没聚合意图：原样");
+        let two: Vec<Hit> = vec![h("session-a", 0), h("session-a", 1), h("session-a", 2), h("session-b", 3), h("session-c", 4), h("session-d", 5), h("session-e", 6)];
+        let out = session_diversity_quota(two, "这几次分别聊了什么", 3);
+        assert_eq!(out.iter().take(2).map(|x| x.source.as_str()).collect::<Vec<_>>(), ["session-a", "session-b"], "聚合意图：每个会话 1 条");
     }
 
     /// K-16 精确符号：`budgetRatio` 能搜到写成 `DEFAULT_BUDGET_RATIO` 的原话（跨命名规范，记 0.78），原样出现的排在前面；
