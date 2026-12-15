@@ -30,6 +30,9 @@ export struct LungBar {
   onCompact: (useModel: boolean) => void = (useModel: boolean) => {};
   /** 展开后的「换气时间轴」入口（U-24）。 */
   onTimeline: () => void = () => {};
+  /** 展开后的「聚焦 · 目标和约束」「这一步的上下文怎么拼的」入口（FFI 20 §1.20 A、D）。 */
+  openFocus: () => void = () => {};
+  openCompile: () => void = () => {};
 
   get p(): Palette {
     return paletteFor(this.isDark, this.themeId);
@@ -241,6 +244,22 @@ export struct LungBar {
               this.onTimeline();
             })
             .id('lung_timeline')
+          Text('聚焦 · 目标和约束')
+            .fontSize(12)
+            .fontColor(this.p.accentPrimary)
+            .padding({ top: 2, bottom: 2 })
+            .onClick(() => {
+              this.openFocus();
+            })
+            .id('lung_focus')
+          Text('这一步的上下文怎么拼的')
+            .fontSize(12)
+            .fontColor(this.p.accentPrimary)
+            .padding({ top: 2, bottom: 2 })
+            .onClick(() => {
+              this.openCompile();
+            })
+            .id('lung_compile')
           if (this.busy) {
             Text('有回合在跑，等它结束再换气。')
               .fontSize(11)

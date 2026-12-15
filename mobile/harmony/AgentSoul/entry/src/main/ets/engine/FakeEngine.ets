@@ -9,6 +9,11 @@
 import fs from '@ohos.file.fs';
 import {
   AboutInfo,
+  BlindspotItem,
+  BlindspotSummary,
+  CompileStep,
+  FocusInfo,
+  FocusPinRequest,
   CheckpointCompareInfo,
   CheckpointItem,
   RewindOutcomeInfo,
@@ -1734,7 +1739,41 @@ export class FakeEngine implements EngineApi {
   async rewindToCheckpoint(sessionId: string, checkpointId: string, confirmToken: string): Promise<RewindOutcomeInfo> {
     throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
   }
-  // —— 检索与门牌（FFI 17）：在内存里的会话帧、账本、一篇演示笔记上做子串匹配 ——
+
+  // —— FFI 20：假引擎读的给空、写的报「不支持」 ——
+
+  async focusState(sessionId: string): Promise<FocusInfo> {
+    const f: FocusInfo = { constraints: [], activeFiles: [], notes: [], renderTokens: 0, truncated: false };
+    return f;
+  }
+
+  async focusPin(sessionId: string, request: FocusPinRequest): Promise<FocusInfo> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }
+
+  async focusUnpin(sessionId: string, pinId: string): Promise<FocusInfo> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }
+
+  async blindspots(limit: number): Promise<BlindspotSummary | null> {
+    return null;
+  }
+
+  async resolveBlindspot(topic: string, sourcePtr?: string): Promise<BlindspotItem | null> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }
+
+  async compileManifests(sessionId: string, limit: number): Promise<CompileStep[]> {
+    return [];
+  }
+
+  async remoteSyncInterval(): Promise<number> {
+    return 60;
+  }
+
+  async setRemoteSyncInterval(secs: number): Promise<void> {
+    throw new EngineError('假引擎不支持这项操作', 'UNSUPPORTED');
+  }  // —— 检索与门牌（FFI 17）：在内存里的会话帧、账本、一篇演示笔记上做子串匹配 ——
 
   /** 给一段文字打分：整串命中 1；否则按命中词的比例（All 要全中，Any 要 ≥ 0.34）。0 = 没命中。 */
   private matchScore(text: string, whole: string, terms: string[], mode: SearchModeKind): number {

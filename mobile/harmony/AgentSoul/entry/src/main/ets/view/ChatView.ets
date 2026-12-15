@@ -106,6 +106,7 @@ import { Collapsible, ErrorLine, ToolGroup } from './Widgets';
 import { FrameThumb, ImageViewer, PicThumb } from './chat/ChatImages';
 import { LungBar } from './chat/LungBar';
 import { CheckpointTimeline } from './chat/CheckpointTimeline';
+import { CompilePanel, FocusPanel } from './ffi20/Ffi20Views';
 import { rewindDividerText, timelineError } from '../common/chat/TimelineText';
 import { MarkdownView } from './chat/MarkdownView';
 import { RecallCard } from './chat/RecallCard';
@@ -277,6 +278,9 @@ export struct ChatView {
   @State sessionsShowAll: boolean = false;
   // —— 检查点时间旅行（U-24） ——
   @State timelineOn: boolean = false;
+  /** 聚焦面板、编译清单面板（FFI 20 §1.20 A、D），盖在对话页上。 */
+  @State focusOn: boolean = false;
+  @State compileOn: boolean = false;
   /** 刚做完的一次回溯：底部给「撤销」；发了新消息、换了会话、撤销过就收起。 */
   @State rewoundOn: boolean = false;
   @State rewoundTitle: string = '';
@@ -2228,6 +2232,13 @@ export struct ChatView {
             // 换气时间轴 · 检查点时间旅行（U-24）
             onTimeline: () => {
               this.timelineOn = true;
+            },
+            // FFI 20 §1.20 A、D
+            openFocus: () => {
+              this.focusOn = true;
+            },
+            openCompile: () => {
+              this.compileOn = true;
             }
           })
         }
@@ -2424,6 +2435,22 @@ export struct ChatView {
       // 换气时间轴 · 检查点时间旅行（U-24）：盖在对话页上面，「关闭」收起
       if (this.timelineOn && this.currentId.length > 0) {
         this.timelineSheet()
+      }
+      if (this.focusOn && this.currentId.length > 0) {
+        FocusPanel({
+          sessionId: this.currentId,
+          onClose: () => {
+            this.focusOn = false;
+          }
+        })
+      }
+      if (this.compileOn && this.currentId.length > 0) {
+        CompilePanel({
+          sessionId: this.currentId,
+          onClose: () => {
+            this.compileOn = false;
+          }
+        })
       }
       if (this.askOn) {
         this.askPanel()

@@ -234,6 +234,125 @@ export function slotsTotal(s: ContextSlotsInfo): number {
   return slotsPrefix(s) + (s.body ?? 0) + (s.tail ?? 0);
 }
 
+// —— FFI 20（契约 §1.20）：聚焦态置顶（A）、盲区（B）、编译清单（D） ——
+
+export interface FocusGoalItem {
+  /** 恒为 goal，原样传回 focusUnpin。 */
+  pinId: string;
+  text: string;
+  /** auto / manual。 */
+  source: string;
+  pinned: boolean;
+}
+
+export interface FocusConstraintItem {
+  pinId: string;
+  text: string;
+  /** hard_constraint / high_surprise / manual。 */
+  source: string;
+  reference?: string;
+  pinned: boolean;
+}
+
+export interface FocusFileItem {
+  /** file:<path>。 */
+  pinId: string;
+  path: string;
+  /** read / write。 */
+  op: string;
+  pinned: boolean;
+  touchedAt: number;
+}
+
+export interface FocusStepItem {
+  title: string;
+  /** pending / running / done。 */
+  status: string;
+  completed: number;
+  total: number;
+}
+
+export interface FocusNoteItem {
+  pinId: string;
+  text: string;
+}
+
+/** 聚焦态（对应 FocusStateView）。 */
+export interface FocusInfo {
+  goal?: FocusGoalItem;
+  constraints: FocusConstraintItem[];
+  activeFiles: FocusFileItem[];
+  currentStep?: FocusStepItem;
+  notes: FocusNoteItem[];
+  updatedAt?: string;
+  renderTokens: number;
+  truncated: boolean;
+}
+
+/** 置顶的种类（对应 FocusPinKind）。 */
+export enum FocusPinWhat {
+  Goal = 1,
+  Constraint = 2,
+  File = 3,
+  Note = 4
+}
+
+/** 置顶一项（对应 FocusPinInput）。 */
+export interface FocusPinRequest {
+  kind: FocusPinWhat;
+  id?: string;
+  text?: string;
+  path?: string;
+}
+
+/** 一个盲区话题（对应 BlindspotView）。 */
+export interface BlindspotItem {
+  topic: string;
+  /** open / resolved。 */
+  status: string;
+  abstainCount: number;
+  /** 内核给的中文句子，原样显示。 */
+  lastReason: string;
+  firstSeenAt: string;
+  lastAbstainAt: string;
+  resolvedAt?: string;
+  resolvedByPtr?: string;
+  samples: string[];
+}
+
+/** 盲区总览（对应 BlindspotOverview）。 */
+export interface BlindspotSummary {
+  openCount: number;
+  resolvedCount: number;
+  totalCount: number;
+  items: BlindspotItem[];
+}
+
+/** 一步的编译清单（对应 CompileManifestView），零正文。 */
+export interface CompileStep {
+  manifestId: string;
+  step: number;
+  anchorSeq?: number;
+  at: string;
+  model: string;
+  staticCore: number;
+  focusState: number;
+  compiledMemory: number;
+  hotDialog: number;
+  currentInput: number;
+  total: number;
+  budget: number;
+  prefixStable: boolean;
+  prefixMatchRatio: number;
+  breakReason?: string;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  trimmedRounds: number;
+  trimmedMaterials: number;
+  stepMaskedResults: number;
+  stepMaskSavedTokens: number;
+}
+
 // —— FFI 19（契约 §1.19）：检查点时间旅行（A）、检索白盒归因（B）、行为监督体征（C） ——
 
 /** 最近一个回合的行为监督（对应 WatchdogVitals）。 */
@@ -2232,6 +2351,24 @@ export interface EngineApi {
   /** 回溯第二步。令牌作废抛 EngineError(code = REWIND_STALE 或 REWIND_TOKEN_INVALID)，要重新预览。 */
   rewindToCheckpoint(sessionId: string, checkpointId: string, confirmToken: string): Promise<RewindOutcomeInfo>;
 
+  // —— FFI 20（§1.20）：聚焦态置顶、盲区、编译清单、远程定时同步 ——
+
+  /** 聚焦态；没有 focus.json 给空的。 */
+  focusState(sessionId: string): Promise<FocusInfo>;
+  /** 置顶一项，从下一步起生效。便签满了 FOCUS_PIN_LIMIT，置顶合计超 600 token FOCUS_PIN_BUDGET。 */
+  focusPin(sessionId: string, request: FocusPinRequest): Promise<FocusInfo>;
+  /** 取消置顶（便签是删除）；pinId 原样用条目给的。 */
+  focusUnpin(sessionId: string, pinId: string): Promise<FocusInfo>;
+  /** 盲区总览（limit 1..200）。 */
+  blindspots(limit: number): Promise<BlindspotSummary | null>;
+  /** 人工解盲；sourcePtr 记进 resolvedByPtr。找不到返回 null。 */
+  resolveBlindspot(topic: string, sourcePtr?: string): Promise<BlindspotItem | null>;
+  /** 编译清单，最新的在前。 */
+  compileManifests(sessionId: string, limit: number): Promise<CompileStep[]>;
+  /** 远程定时同步间隔（秒，0 = 关）。 */
+  remoteSyncInterval(): Promise<number>;
+  /** 设定时同步间隔：0 或 10..3600，其余报 field = secs。 */
+  setRemoteSyncInterval(secs: number): Promise<void>;
   // —— 会话级模型（FFI 17） ——
 
   /**
