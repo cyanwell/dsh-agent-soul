@@ -1431,7 +1431,7 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     }
 
     func hygieneScan(limit: UInt32) async -> HygieneScanInfo? {
-        guard let s = try? await call({ await engine.hygieneScan(limit: limit, cursor: nil) }) else { return nil }
+        guard let s = try? await call({ try await engine.hygieneScan(limit: limit, cursor: nil) }) else { return nil }
         return HygieneScanInfo(
             scannedUnits: s.scannedUnits, findings: LiveEngine.tally(s.findings), quarantined: LiveEngine.tally(s.quarantined),
             samples: s.samples.map { HygieneSampleItem(pointer: $0.pointer, kind: $0.kind, reason: $0.reason, preview: $0.preview) },
