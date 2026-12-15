@@ -104,7 +104,7 @@ export struct CommunityThemeSection {
       } finally {
         fs.closeSync(f);
       }
-      const text = util.TextDecoder.create('utf-8').decodeWithStream(new Uint8Array(buf, 0, n));
+      const text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, n));
       this.runAudit(text);
     } catch (e) {
       this.note = '读不出这个文件';
