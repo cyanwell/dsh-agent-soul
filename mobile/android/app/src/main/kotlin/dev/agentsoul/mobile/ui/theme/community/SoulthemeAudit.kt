@@ -15,11 +15,12 @@ import kotlin.math.pow
  * 做的（拦下 = blocker，提醒 = advisory）：
  * - 解析：严格 JSON，重复键直接拒（同电脑端 parseJsonRejectDuplicateKeys）；文件不超过 256 KB；
  * - R2 的清单头部：危险键（__proto__ / constructor / prototype）、schema、id 格式、保留 id、和手机 12 套旗舰重名、
- *   包和清单的 schema 配对；手机另外要求 colorScheme 是 dark 或 light（决定深浅色）；
+ *   包和清单的 schema 配对；colorScheme 写了就必须是 dark 或 light，没写按画布亮度自动判断（U-39，照电脑端 v4.2.5 运行时）；
  * - R1：核心色值齐全；正文 / 次要文字 / 强调色在画布和卡片上 ≥ 4.5（主文字 < 7 提醒）；代码文字 ≥ 4.5；
  *   边框 ≥ 1.65；输入框、浮层上的主文字 ≥ 4.5；弱化文字 ≥ 3（< 4.5 提醒）。不查 tokens.controls（手机不用这组）；
  * - R3：名称 1..80 字、短标签 ≤ 16 字（> 8 提醒）、surface.style、圆角 / 模糊 / 边框宽 / 切角等的范围、切角四个数。
- * 不做（照「已忽略」列给用户看）：背景图、环境光和渐变、字体、SVG、外部资源、包里的资源、伴随立绘、动效覆盖。
+ * 不做（照「已忽略」列给用户看）：背景图、环境光和渐变、字体、SVG、外部资源、包里的资源、伴随立绘、动效覆盖、
+ *   v1.2 的界面壳声明 shell_profile（U-38，手机没有壳层）。
  * 不校验包的 sha256（RFC 8785 规范化在三端很难做到逐字节一致），报告里写「未校验完整性」。
  *
  * 标准答案：用电脑端 theme-audit.mjs 跑 21 份仓库清单和 20 个自造坏样本生成（src/test/resources/soultheme/fixtures.json），
@@ -173,8 +174,15 @@ object SoulthemeAudit {
             id in builtinIds -> block("R2_BUILTIN_ID_COLLISION", "/id", "主题 id「$id」和内置旗舰主题重名")
         }
 
-        val scheme = manifest["colorScheme"]
-        if (scheme != "dark" && scheme != "light") block("MOBILE_COLOR_SCHEME_INVALID", "/colorScheme", "colorScheme 要写 dark 或 light")
+        // 明暗：写了就要是 dark / light（不分大小写），没写（顶层和 meta 里都没有）按画布亮度判断，同电脑端运行时
+        @Suppress("UNCHECKED_CAST")
+        val meta = manifest["meta"] as? Map<String, Any?>
+        val schemeDeclared = manifest.containsKey("colorScheme") || meta?.containsKey("colorScheme") == true
+        val scheme = (if (manifest.containsKey("colorScheme")) manifest["colorScheme"] else meta?.get("colorScheme"))
+            .let { (it as? String)?.trim()?.lowercase() }
+        if (schemeDeclared && scheme != "dark" && scheme != "light") {
+            block("MOBILE_COLOR_SCHEME_INVALID", "/colorScheme", "colorScheme 要写 dark 或 light；不写的话按画布亮度自动判断")
+        }
 
         @Suppress("UNCHECKED_CAST")
         val tokens = manifest["tokens"] as? Map<String, Any?> ?: emptyMap()
@@ -191,6 +199,7 @@ object SoulthemeAudit {
         if (manifest["companion"] != null || manifest["sceneSlots"] != null) ignored += "伴随立绘和场景"
         if (manifest["motion"] != null) ignored += "动效设置（手机按自己的动效档）"
         if (manifest["preview"] != null) ignored += "预览图"
+        if (manifest["shell_profile"] != null || manifest["shellProfile"] != null) ignored += "界面壳声明（shell_profile，手机没有壳层）"
         if (tokens["controls"] != null) ignored += "控件配色（tokens.controls，手机控件跟主色走）"
         if ((tokens["accent"] as? Map<*, *>)?.let { it["gradient"] != null || it["glow"] != null } == true) ignored += "强调色渐变和光晕"
 
@@ -201,7 +210,7 @@ object SoulthemeAudit {
                 id = id,
                 name = (manifest["name"] as? String)?.trim().orEmpty(),
                 shortLabel = (manifest["shortLabel"] as? String)?.trim().orEmpty(),
-                isLight = scheme == "light",
+                isLight = if (schemeDeclared) scheme == "light" else inferLight(tokens),
                 author = (manifest["author"] as? String)?.trim().orEmpty().take(80),
                 version = (manifest["version"] as? String)?.trim().orEmpty().take(32),
                 colors = colors,
@@ -382,6 +391,13 @@ object SoulthemeAudit {
         if (alpha >= 0.999) return fg.copy(a = 1.0)
         val inv = 1 - alpha
         return Rgba(fg.r * alpha + bg.r * inv, fg.g * alpha + bg.g * inv, fg.b * alpha + bg.b * inv, 1.0)
+    }
+
+    /** 没写 colorScheme 时判断明暗：画布（没有就用 surface.void）的相对亮度 ≥ 0.5 算浅色；都没有按深色（电脑端缺省深海）。 */
+    fun inferLight(tokens: Map<String, Any?>): Boolean {
+        val surface = tokens["surface"] as? Map<*, *> ?: return false
+        val bg = parseColor(surface["canvas"]) ?: parseColor(surface["void"]) ?: return false
+        return luminance(bg) >= 0.5
     }
 
     private fun luminance(c: Rgba): Double {

@@ -78,9 +78,31 @@ class SoulthemeAuditTest {
     }
 
     @Test
-    fun colorSchemeIsRequiredOnMobile() {
-        val light = fixtures().first { it.name == "light-ok" }.text.replace("\"colorScheme\": \"light\"", "\"colorScheme\": \"auto\"")
-        assertEquals(listOf("MOBILE_COLOR_SCHEME_INVALID"), SoulthemeAudit.audit(light, emptySet()).blockers.map { it.code })
+    fun colorSchemeInvalidIsRejectedButMissingIsInferred() {
+        val src = fixtures().first { it.name == "light-ok" }.text
+        // 写了但不是 dark / light：拦下
+        val auto = src.replace("\"colorScheme\": \"light\"", "\"colorScheme\": \"auto\"")
+        assertEquals(listOf("MOBILE_COLOR_SCHEME_INVALID"), SoulthemeAudit.audit(auto, emptySet()).blockers.map { it.code })
+        // 大小写不同照样认（U-39，同电脑端运行时）
+        assertTrue(SoulthemeAudit.audit(src.replace("\"colorScheme\": \"light\"", "\"colorScheme\": \" Light \""), emptySet()).theme!!.isLight)
+        // 没写：按画布亮度判断，浅米色画布是浅色
+        val missing = src.replace("\"colorScheme\": \"light\",", "")
+        assertFalse(missing.contains("colorScheme"))
+        val r = SoulthemeAudit.audit(missing, emptySet())
+        assertTrue(r.blockers.toString(), r.ok)
+        assertTrue(r.theme!!.isLight)
+        // 深色画布推断成深色
+        val dark = fixtures().first { it.name == "abyssal-biolume" }.text
+        assertFalse(SoulthemeAudit.audit(dark.replace(Regex("\"colorScheme\":\\s*\"dark\",?"), ""), emptySet()).theme!!.isLight)
+    }
+
+    @Test
+    fun shellProfileIsAcceptedAndListedAsIgnored() {
+        val src = fixtures().first { it.name == "light-ok" }.text
+        val v12 = src.replaceFirst("{", "{\"shell_profile\": \"tide-arc\", ")
+        val r = SoulthemeAudit.audit(v12, emptySet())
+        assertTrue(r.blockers.toString(), r.ok)
+        assertTrue(r.ignored.toString(), r.ignored.any { it.contains("shell_profile") })
     }
 
     @Test
