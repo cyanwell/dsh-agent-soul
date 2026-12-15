@@ -35,6 +35,8 @@ struct ChatContent: View {
     @State private var jumpSerial = 0
     /// 上一轮的上下文统计（三段式肺活量、六槽，U-01 / U-23）。
     @State private var lungStats: ContextSlots? = nil
+    /// 换气时间轴弹层（U-24）。
+    @State private var showTimeline = false
 
     init(engine: EngineApi) {
         _model = StateObject(wrappedValue: ChatModel(engine: engine))
@@ -201,6 +203,15 @@ struct ChatContent: View {
                 AskSheet(prompt: a) { reply in model.answer(a, reply) }
                     .soulThemed()
             }
+            // 换气时间轴 · 检查点时间旅行（U-24）：肺活量条展开后点「时间轴」打开
+            .sheet(isPresented: $showTimeline) {
+                if let sid = model.currentId {
+                    CheckpointTimelineSheet(engine: model.engine, sessionId: sid, busy: model.live != nil || model.compacting) { title, outcome, hidden in
+                        model.didRewind(sessionId: sid, title: title, outcome: outcome, hiddenFrames: hidden)
+                    }
+                    .soulThemed()
+                }
+            }
             .sheet(item: $viewing) { target in
                 ChatImageViewer(engine: model.engine, target: target)
                     .soulThemed()
@@ -238,6 +249,7 @@ struct ChatContent: View {
             // 引擎重启过（方舟导回之后）：整页重载；正在看的会话还在就留在它上面
             .onChange(of: bus.generation) { _ in
                 showModelSheet = false
+                showTimeline = false
                 echoTarget = nil
                 Task { await model.engineRestarted() }
             }
@@ -262,7 +274,7 @@ struct ChatContent: View {
         if let v = model.vitals, v.windowTokens > 0 {
             ChatLungBar(vitals: v, compacting: model.compacting, busy: model.live != nil, onCompact: { useModel in
                 model.compact(useModel: useModel)
-            }, stats: lungStats)
+            }, stats: lungStats, onTimeline: { showTimeline = true })
             // 体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计（三段式肺活量）
             .task(id: "\(model.currentId ?? "")#\(v.estimatedTokens)") {
                 lungStats = nil
@@ -274,6 +286,10 @@ struct ChatContent: View {
     /// 列表和输入框之间：步数到顶横幅、回合状态、短提示、错误、视觉门禁、附件条。
     @ViewBuilder
     private var bottomStrips: some View {
+        // 刚回溯过（U-24）：给「撤销」
+        if let done = model.rewound, done.sessionId == model.currentId {
+            RewoundStrip(done: done, onUndo: { model.undoRewind() }, onDismiss: { model.dismissRewound() })
+        }
         // 步数到顶（A31）：回合跑完才给「继续执行」，放在输入框正上方，不会被列表滚走
         if model.live == nil, let hit = model.stepLimit, hit.sessionId == model.currentId {
             ChatStepLimitBanner(
@@ -344,6 +360,8 @@ struct ChatContent: View {
                             RoundedRectangle(cornerRadius: 8)
                                 .fill(model.flashItemId == item.id ? p.accentPrimary.opacity(0.12) : Color.clear)
                         )
+                        // 被回溯跳过的帧（U-24）：照常显示、画灰，原话不删
+                        .opacity(model.rewoundSeqs.contains(item.startSeq) ? 0.45 : 1)
                         .id(item.id)
                     }
                     if let l = model.live {
@@ -575,6 +593,10 @@ struct FrameRow: View {
             CheckpointCard(text: frame.text)
         case "event":
             NoticeCard(title: eventLabel(frame.subKind), text: frame.text, color: p.info)
+        case "rewind":
+            if let r = frame.rewind {
+                RewindDivider(label: r.label, hiddenFrames: r.hiddenFrames)
+            }
         default:
             EmptyView()
         }

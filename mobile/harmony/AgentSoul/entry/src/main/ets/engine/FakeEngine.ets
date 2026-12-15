@@ -9,6 +9,10 @@
 import fs from '@ohos.file.fs';
 import {
   AboutInfo,
+  CheckpointCompareInfo,
+  CheckpointItem,
+  RewindOutcomeInfo,
+  RewindTicketInfo,
   ActiveTurn,
   AppStatus,
   ApprovalPrompt,
@@ -1709,6 +1713,27 @@ export class FakeEngine implements EngineApi {
     return copyHuanqiConfig(this.huanqi);
   }
 
+  // —— 检查点时间旅行（FFI 19）：假引擎不做，一律报「不支持」；时间轴页把它当普通错误显示 ——
+
+  async checkpoints(sessionId: string): Promise<CheckpointItem[]> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async createCheckpoint(sessionId: string, label?: string): Promise<CheckpointItem> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async checkpointDiff(sessionId: string, fromId: string, toId: string): Promise<CheckpointCompareInfo> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async rewindPreview(sessionId: string, checkpointId: string): Promise<RewindTicketInfo> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
+
+  async rewindToCheckpoint(sessionId: string, checkpointId: string, confirmToken: string): Promise<RewindOutcomeInfo> {
+    throw new EngineError('假引擎不支持检查点时间轴', 'UNSUPPORTED');
+  }
   // —— 检索与门牌（FFI 17）：在内存里的会话帧、账本、一篇演示笔记上做子串匹配 ——
 
   /** 给一段文字打分：整串命中 1；否则按命中词的比例（All 要全中，Any 要 ≥ 0.34）。0 = 没命中。 */

@@ -284,7 +284,37 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     private static func frame(_ f: FrameView) -> FrameItem {
         FrameItem(
             seq: f.seq, kind: f.kind, subKind: f.subKind, t: f.t, text: f.text, toolName: f.toolName, steer: f.steer, images: f.images,
-            reasoning: f.reasoning
+            reasoning: f.reasoning,
+            rewoundAway: f.rewoundAway,
+            rewind: f.rewind.map {
+                RewindNote(targetCheckpointId: $0.targetCheckpointId, label: $0.label, hiddenFrames: $0.hiddenFrames, safetyCheckpointId: $0.safetyCheckpointId)
+            }
+        )
+    }
+
+    static func checkpointEntry(_ c: CheckpointInfo) -> CheckpointEntry {
+        CheckpointEntry(
+            checkpointId: c.checkpointId, seq: c.seq, createdAt: c.createdAt, kind: c.kind, reason: c.reason, label: c.label,
+            frameCount: c.frameCount, estimatedTokens: c.estimatedTokens, current: c.current
+        )
+    }
+
+    static func checkpointCompare(_ d: CheckpointDiff) -> CheckpointCompare {
+        CheckpointCompare(
+            fromId: d.fromId, toId: d.toId,
+            fromFrames: d.from.frameCount, fromTokens: d.from.estimatedTokens,
+            toFrames: d.to.frameCount, toTokens: d.to.estimatedTokens,
+            deltaFrames: d.deltaFrames, deltaTokens: d.deltaTokens,
+            addedKinds: d.addedKinds, removedKinds: d.removedKinds,
+            addedPreviews: d.addedPreviews.map { CheckpointPreviewRow(seq: $0.seq, kind: $0.kind, preview: $0.preview) }
+        )
+    }
+
+    static func echoWhy(_ e: EchoExplain) -> EchoWhy {
+        EchoWhy(
+            matchKind: e.matchKind, matchedTerms: e.matchedTerms, totalTerms: e.totalTerms, matchedTermList: e.matchedTermList,
+            lexicalScore: e.lexicalScore, temporalBoost: e.temporalBoost, temporalReason: e.temporalReason,
+            rank: e.rank, channels: e.channels
         )
     }
 
@@ -572,7 +602,8 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             until: r.until,
             kinds: r.kinds,
             limit: r.limit,
-            fresh: r.fresh
+            fresh: r.fresh,
+            explain: r.explain
         )
     }
 
@@ -580,12 +611,17 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         EchoSearchHit(
             ptr: h.ptr, surface: LiveEngine.scope(h.surface),
             sessionId: h.sessionId, sessionTitle: h.sessionTitle, seq: h.seq, row: h.row,
-            kind: h.kind, t: h.t, snippet: h.snippet, score: h.score, archived: h.archived, origin: h.origin
+            kind: h.kind, t: h.t, snippet: h.snippet, score: h.score, archived: h.archived, origin: h.origin,
+            explain: h.explain.map(LiveEngine.echoWhy)
         )
     }
 
     static func echoResult(_ r: EchoResult) -> EchoSearchResult {
-        EchoSearchResult(hits: r.hits.map(LiveEngine.echoHit), indexedUnits: r.indexedUnits, indexUpdatedAt: r.indexUpdatedAt)
+        EchoSearchResult(
+            hits: r.hits.map(LiveEngine.echoHit), indexedUnits: r.indexedUnits, indexUpdatedAt: r.indexUpdatedAt,
+            temporal: r.temporal.map { EchoWindow(startMs: $0.startMs, endMs: $0.endMs, direction: $0.direction, phrases: $0.phrases) },
+            verdict: r.verdict, verdictReason: r.verdictReason
+        )
     }
 
     static func passage(_ o: EchoOpened) -> EchoPassage {
@@ -634,7 +670,8 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             recallEnabled: s.recallEnabled,
             recallMinScore: s.recallMinScore,
             recallDwellTurns: s.recallDwellTurns,
-            recallCooldownTurns: s.recallCooldownTurns
+            recallCooldownTurns: s.recallCooldownTurns,
+            watchdogEnabled: s.watchdogEnabled
         )
     }
 
@@ -662,7 +699,8 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             recallEnabled: p.recallEnabled,
             recallMinScore: p.recallMinScore,
             recallDwellTurns: p.recallDwellTurns,
-            recallCooldownTurns: p.recallCooldownTurns
+            recallCooldownTurns: p.recallCooldownTurns,
+            watchdogEnabled: p.watchdogEnabled
         )
     }
 
@@ -1356,7 +1394,13 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
                 body: s.bodyTokens, tail: s.tailTokens,
                 cacheHitRatio: s.cacheHitRatio,
                 cacheReadTokens: s.cacheReadTokens, cacheWriteTokens: s.cacheWriteTokens,
-                breakReason: s.breakReason
+                breakReason: s.breakReason,
+                prefixCacheBoundary: s.prefixCacheBoundary,
+                stepMaskedResults: s.stepMaskedResults,
+                stepMaskSavedTokens: s.stepMaskSavedTokens,
+                watchdog: s.watchdog.map {
+                    WatchdogInfo(enabled: $0.enabled, nudgeCount: $0.nudgeCount, maxNudges: $0.maxNudges, noProgressSteps: $0.noProgressSteps, lastSignal: $0.lastSignal, lastSummary: $0.lastSummary)
+                }
             )
         }
     }
@@ -1374,6 +1418,43 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         return try await io { [engine] () throws -> HuanqiPrefs in
             let v = try engine.setHuanqiSettings(settings: s)
             return LiveEngine.huanqiPrefs(v)
+        }
+    }
+
+    // —— 检查点时间旅行（FFI 19，§1.19 A）：绑定里都是同步、会抛 ——
+
+    func checkpoints(sessionId: String) async throws -> [CheckpointEntry] {
+        try await io { [engine] () throws -> [CheckpointEntry] in
+            try engine.checkpoints(sessionId: sessionId).map(LiveEngine.checkpointEntry)
+        }
+    }
+
+    func createCheckpoint(sessionId: String, label: String?) async throws -> CheckpointEntry {
+        try await io { [engine] () throws -> CheckpointEntry in
+            try LiveEngine.checkpointEntry(engine.createCheckpoint(sessionId: sessionId, label: label))
+        }
+    }
+
+    func checkpointDiff(sessionId: String, fromId: String, toId: String) async throws -> CheckpointCompare {
+        try await io { [engine] () throws -> CheckpointCompare in
+            try LiveEngine.checkpointCompare(engine.checkpointDiff(sessionId: sessionId, fromId: fromId, toId: toId))
+        }
+    }
+
+    func rewindPreview(sessionId: String, checkpointId: String) async throws -> RewindTicket {
+        try await io { [engine] () throws -> RewindTicket in
+            let p = try engine.rewindPreview(sessionId: sessionId, checkpointId: checkpointId)
+            return RewindTicket(
+                checkpointId: p.checkpointId, targetSeq: p.targetSeq, hiddenFrames: p.hiddenFrames, hiddenTokens: p.hiddenTokens,
+                confirmToken: p.confirmToken, expiresInSec: p.expiresInSec
+            )
+        }
+    }
+
+    func rewindToCheckpoint(sessionId: String, checkpointId: String, confirmToken: String) async throws -> RewindOutcome {
+        try await io { [engine] () throws -> RewindOutcome in
+            let r = try engine.rewindToCheckpoint(sessionId: sessionId, checkpointId: checkpointId, confirmToken: confirmToken)
+            return RewindOutcome(safetyCheckpointId: r.safetyCheckpointId, activeFrameCount: r.activeFrameCount)
         }
     }
 

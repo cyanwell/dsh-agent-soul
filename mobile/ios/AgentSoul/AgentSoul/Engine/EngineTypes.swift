@@ -257,6 +257,11 @@ struct ContextSlots: Equatable {
     var cacheWriteTokens: UInt64?
     /// model-switch / tools-changed / compact / … ；nil 表示没断开。
     var breakReason: String?
+    /// FFI 19（§1.19 C）：前缀缓存锁死到第几条消息；步级遮蔽；行为监督。
+    var prefixCacheBoundary: UInt32? = nil
+    var stepMaskedResults: UInt32 = 0
+    var stepMaskSavedTokens: UInt64 = 0
+    var watchdog: WatchdogInfo? = nil
 
     /// 固定前缀：人格 + 手册 + 索引 + 工具（能吃到前缀缓存的部分）。
     var prefixTokens: UInt64 { (persona ?? 0) + (manual ?? 0) + (index ?? 0) + (tools ?? 0) }
@@ -712,6 +717,8 @@ struct EchoSearchRequest: Equatable {
     var limit: UInt32 = 50
     /// 也查还没进索引的最新几帧。
     var fresh: Bool = true
+    /// 每条命中带上白盒归因（FFI 19 §1.19 B）。
+    var explain: Bool = false
 }
 
 /// 一条命中（对应 EchoHit）。
@@ -736,6 +743,8 @@ struct EchoSearchHit: Identifiable, Equatable {
     var archived: Bool
     /// 记忆同步进来的账本行：「来自 <电脑名>」。
     var origin: String? = nil
+    /// 白盒归因（FFI 19，请求带 explain 时才有）。
+    var explain: EchoWhy? = nil
     var id: String { ptr }
 }
 
@@ -746,6 +755,11 @@ struct EchoSearchResult: Equatable {
     var indexedUnits: UInt64
     /// 索引最后一次提交的时间；还没建过索引为 nil。
     var indexUpdatedAt: String? = nil
+    /// 查询里解析出的时间窗（FFI 19）。
+    var temporal: EchoWindow? = nil
+    /// CRAG 裁决（correct / ambiguous / incorrect）和原因；这一版内核恒为 nil。
+    var verdict: String? = nil
+    var verdictReason: String? = nil
 }
 
 /// 门牌打开的是哪一类原文（对应 EchoOpenKind）。
@@ -852,6 +866,8 @@ struct HuanqiPrefs: Equatable {
     var recallDwellTurns: UInt32 = 2
     /// 同一条放过以后几轮内不再放（4；0–50）。
     var recallCooldownTurns: UInt32 = 4
+    /// 行为监督（H-01，FFI 19 §1.19 C）：反复出错或没有进展时提醒模型换做法；阈值用内核默认。默认开。
+    var watchdogEnabled: Bool = true
 
     /// 默认值（同内核 LoopConfig::default 和电脑端 config.mjs）。
     static let defaults = HuanqiPrefs(

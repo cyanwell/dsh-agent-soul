@@ -66,6 +66,9 @@ func shownFrame(_ f: FrameItem) -> Bool {
         return f.subKind == "native-checkpoint"
     case "event":
         return shownEvents.contains(f.subKind ?? "")
+    case "rewind":
+        // 回溯控制帧（U-24，§1.19 A）：画一条分隔线「回溯到 <label>（跳过 N 帧）」
+        return f.rewind != nil
     default:
         return false
     }

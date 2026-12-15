@@ -80,12 +80,16 @@ final class ChatModel: ObservableObject {
     @Published var sessions: [SessionItem] = []
     @Published var currentId: String? = nil
     @Published var items: [ChatItem] = []
+    /// 被回溯跳过的帧号（FrameItem.rewoundAway，U-24）。
+    @Published private(set) var rewoundSeqs: Set<UInt64> = []
     @Published var live: LiveState? = nil
     /// 流式回复解析好的 Markdown 块（后台解析，比 live.text 慢一拍；空的时候界面先按原文显示）。
     @Published private(set) var liveBlocks: [MdBlock] = []
     @Published var error: String? = nil
     /// 一句短提示（换气完成之类），几秒后自己收起。
     @Published var notice: String? = nil
+    /// 刚做完的一次回溯（U-24）：对话页底部给「撤销」；发了新消息、换了会话、撤销过就清掉。
+    @Published var rewound: RewindDone? = nil
     @Published var readiness: Readiness? = nil
     @Published var input = ""
     @Published var ask: AskPrompt? = nil
@@ -266,6 +270,7 @@ final class ChatModel: ObservableObject {
             visionGateShown = false
             // 到顶横幅、会话模型、跳转标记都跟着会话走：换了会话就清掉（会话模型随后由 refreshHarness 重读）
             stepLimit = nil
+            rewound = nil
             sessionModel = nil
             flashItemId = nil
             await reloadFrames(id, keepLoaded: false)
@@ -302,6 +307,8 @@ final class ChatModel: ObservableObject {
         hasMore = more
         // 历史帧的思考（FFI 17 FrameView.reasoning）：同一轮各步的思考攒到这一轮显示出来的回复上，默认折叠
         items = chatAttachReasoning(groupFrames(list), frames: list)
+        // 被回溯跳过的帧（U-24）：界面整项画灰；工具组按组里第一帧算
+        rewoundSeqs = Set(list.filter { $0.rewoundAway }.map { $0.seq })
         if let sid = currentId { fillRecallAnchors(sid, list) }
     }
 
@@ -442,8 +449,9 @@ final class ChatModel: ObservableObject {
         attachments = []
         error = nil
         visionGateShown = false
-        // 发了新消息：到顶横幅不再显示
+        // 发了新消息：到顶横幅、回溯的「撤销」条不再显示
         stepLimit = nil
+        rewound = nil
         // 本轮步数上限（A31）：输入区选的；「跟随」不填，用换气设置里的 maxSteps
         follow(sessionId: sid, opening: .send(text: text, images: images, maxSteps: stepCap.steps))
     }
@@ -1011,6 +1019,41 @@ final class ChatModel: ObservableObject {
         }
     }
 
+    // —— 检查点时间旅行（U-24，§1.19 A）——
+
+    /// 时间轴弹层回溯成功以后调：记下「撤销」要用的保护点，重读帧和水位。
+    func didRewind(sessionId: String, title: String, outcome: RewindOutcome, hiddenFrames: UInt32) {
+        guard currentId == sessionId else { return }
+        rewound = RewindDone(sessionId: sessionId, title: title, safetyCheckpointId: outcome.safetyCheckpointId, hiddenFrames: hiddenFrames)
+        showNotice("已回溯到「\(title)」，跳过 \(hiddenFrames) 帧")
+        Task {
+            await self.reloadFrames(sessionId, keepLoaded: true)
+            await self.refreshVitals()
+        }
+    }
+
+    /// 撤销刚才那次回溯：对它自动打的保护点再回溯一次（用户已经点了「撤销」，不再二次确认）。
+    func undoRewind() {
+        guard let done = rewound else { return }
+        Task {
+            do {
+                let p = try await self.engine.rewindPreview(sessionId: done.sessionId, checkpointId: done.safetyCheckpointId)
+                _ = try await self.engine.rewindToCheckpoint(sessionId: done.sessionId, checkpointId: p.checkpointId, confirmToken: p.confirmToken)
+                self.rewound = nil
+                self.showNotice("已撤销回溯，回到回溯前的对话")
+                if self.currentId == done.sessionId {
+                    await self.reloadFrames(done.sessionId, keepLoaded: true)
+                    await self.refreshVitals()
+                }
+            } catch {
+                self.showNotice("没能撤销：" + TimelineText.describe(error))
+            }
+        }
+    }
+
+    func dismissRewound() {
+        rewound = nil
+    }
     /// 一句短提示，4 秒后收起。
     func showNotice(_ text: String) {
         notice = text

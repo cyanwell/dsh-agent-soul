@@ -8,6 +8,7 @@ import {
   ECHO_DEFAULT_LIMIT,
   ECHO_MAX_LIMIT,
   EchoHitItem,
+  EchoWhyInfo,
   EchoQueryInput,
   EchoResultInfo,
   EchoSurfaceKind,
@@ -23,6 +24,15 @@ import { mixColor } from '../Widgets';
 import { MemBadge, MemChip } from '../ledger/MemWidgets';
 import { daysAgo, fmtShortTime, isValidDay } from '../usage/UsageFormat';
 import { EchoOpenSheet } from './EchoOpenSheet';
+import {
+  temporalWindowText,
+  verdictText,
+  whyChannels,
+  whyFormula,
+  whyMatchLine,
+  whyMissed,
+  whyTemporalReason
+} from '../../common/chat/TimelineText';
 
 const TRANSPARENT: string = '#00000000';
 
@@ -112,6 +122,15 @@ function docTitle(ptr: string): string {
 }
 
 /** 结果的来源：会话标题、账本第几行、书房文件。 */
+/** 高亮用的词：有归因时用内核切的命中词（§1.19 B），否则用查询原文。 */
+function hitQuery(h: EchoHitItem, query: string): string {
+  const e = h.explain;
+  if (e !== undefined && e.matchedTermList.length > 0) {
+    return e.matchedTermList.join(' ');
+  }
+  return query;
+}
+
 function hitTitle(h: EchoHitItem, ledgerName: string): string {
   if (h.surface === EchoSurfaceKind.Ledger) {
     return h.row !== undefined ? `${ledgerName} 第 ${h.row} 行` : ledgerName;
@@ -280,7 +299,9 @@ class EchoRequest {
       since: this.since.length > 0 ? this.since : undefined,
       until: this.until.length > 0 ? this.until : undefined,
       limit: this.limit,
-      fresh: true
+      fresh: true,
+      // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
+      explain: true
     };
     return q;
   }
@@ -337,6 +358,12 @@ export struct EchoSearchView {
   /** 索引状态（来自最近一次检索结果）。 */
   @State hasIndexInfo: boolean = false;
   @State indexedUnits: number = 0;
+  /** 白盒（U-20）：查询里解析出的时间窗、CRAG 裁决（这一版内核恒为 undefined）；空串不显示。 */
+  @State temporalLine: string = '';
+  @State verdictLine: string = '';
+  @State verdictColor: string = '';
+  /** 展开了归因抽屉的命中下标。 */
+  @State whyOpen: number[] = [];
   @State indexUpdatedAt: string = '';
   /** 每出一次结果加一：列表 key 带上它，同一门牌换了关键词也重画高亮。 */
   @State resultSeq: number = 0;
@@ -457,6 +484,12 @@ export struct EchoSearchView {
         return;
       }
       this.hits = res.hits;
+      this.whyOpen = [];
+      const tw = res.temporal;
+      this.temporalLine = tw !== undefined ? (temporalWindowText(tw.startMs, tw.endMs, tw.phrases) ?? '') : '';
+      const vt = verdictText(res.verdict);
+      this.verdictLine = vt !== undefined ? (`裁决：${vt}` + (res.verdictReason !== undefined ? `：${res.verdictReason}` : '')) : '';
+      this.verdictColor = res.verdict === 'correct' ? this.p.ok : (res.verdict === 'incorrect' ? this.p.err : this.p.warn);
       this.indexedUnits = res.indexedUnits;
       this.indexUpdatedAt = res.indexUpdatedAt !== undefined ? res.indexUpdatedAt : '';
       this.hasIndexInfo = true;
@@ -765,6 +798,18 @@ export struct EchoSearchView {
           .fontSize(12)
           .fontColor(this.p.textMuted)
           .id('echo_stats')
+        if (this.temporalLine.length > 0) {
+          Text(this.temporalLine)
+            .fontSize(12)
+            .fontColor(this.p.accentSecondary)
+            .id('echo_temporal')
+        }
+        if (this.verdictLine.length > 0) {
+          Text(this.verdictLine)
+            .fontSize(12)
+            .fontColor(this.verdictColor)
+            .id('echo_verdict')
+        }
       } else {
         Column({ space: 4 }) {
           Text('输入几个关键词，查会话原文、账本和书房。点结果能看门牌指的原文和前后文。')
@@ -843,6 +888,46 @@ export struct EchoSearchView {
     .id('echo_empty')
   }
 
+  /** 白盒归因抽屉：名次和匹配方式、命中的词和没中的个数、分数算式、时间加分的原因、检索路数。 */
+  @Builder
+  explainDrawer(e: EchoWhyInfo, score: number, color: string, i: number) {
+    Column({ space: 4 }) {
+      Text(`第 ${e.rank} 名 · ${whyMatchLine(e.matchKind, e.matchedTerms, e.totalTerms)}`)
+        .fontSize(12)
+        .fontColor(this.p.textPrimary)
+      if (e.matchedTermList.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(e.matchedTermList, (term: string, k: number) => {
+            MemBadge({ text: term, badgeColor: this.p.ok, badgeId: `echo_term_${i}_${k}` })
+          }, (term: string, k: number) => `${k}|${term}`)
+          if (whyMissed(e.matchedTerms, e.totalTerms) > 0) {
+            MemBadge({ text: `没中 ${whyMissed(e.matchedTerms, e.totalTerms)} 个`, badgeColor: this.p.textMuted, badgeId: `echo_missed_${i}` })
+          }
+        }
+        .width('100%')
+      }
+      Text(whyFormula(e.lexicalScore, e.temporalBoost, score))
+        .fontSize(12)
+        .fontFamily('monospace')
+        .fontColor(this.p.textSecondary)
+        .id(`echo_formula_${i}`)
+      if (whyTemporalReason(e.temporalReason) !== undefined) {
+        Text(`时间：${whyTemporalReason(e.temporalReason)}`)
+          .fontSize(12)
+          .fontColor(this.p.textSecondary)
+      }
+      Text(`检索路数：${whyChannels(e.channels)}（手机只有词面一路，没有向量和精排）`)
+        .fontSize(11)
+        .fontColor(this.p.textMuted)
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(8)
+    .borderRadius(8)
+    .backgroundColor(mixColor(this.p.surface1, color, this.p.isLight ? 0.06 : 0.10))
+    .id(`echo_explain_${i}`)
+  }
+
   /** 一条命中：面、来源、分值；第几帧、类型、时间；片段（命中词高亮）；归档、来源电脑。点开看原文。 */
   @Builder
   hitCard(h: EchoHitItem, i: number) {
@@ -867,7 +952,8 @@ export struct EchoSearchView {
           .fontColor(this.p.textMuted)
       }
       Text() {
-        ForEach(highlightParts(h.snippet, this.shown.text), (s: HlPart) => {
+        // 有归因时按内核切的词高亮（§1.19 B：不要自己再切一遍）
+        ForEach(highlightParts(h.snippet, hitQuery(h, this.shown.text)), (s: HlPart) => {
           Span(s.text)
             .fontColor(s.on ? this.p.textPrimary : this.p.textSecondary)
             .fontWeight(s.on ? FontWeight.Bold : FontWeight.Normal)
@@ -893,6 +979,20 @@ export struct EchoSearchView {
           }
         }
         .width('100%')
+      }
+      // 白盒归因抽屉（U-20）：为什么命中、各项分数怎么加出来的
+      if (h.explain !== undefined) {
+        Text(this.whyOpen.includes(i) ? '收起归因' : '为什么命中')
+          .fontSize(12)
+          .fontColor(this.p.accentPrimary)
+          .padding({ top: 2, bottom: 2 })
+          .onClick(() => {
+            this.whyOpen = this.whyOpen.includes(i) ? this.whyOpen.filter((x: number) => x !== i) : this.whyOpen.concat([i]);
+          })
+          .id(`echo_why_${i}`)
+        if (this.whyOpen.includes(i)) {
+          this.explainDrawer(h.explain as EchoWhyInfo, h.score, surfaceColor(h.surface, this.p), i)
+        }
       }
     }
     .alignItems(HorizontalAlign.Start)

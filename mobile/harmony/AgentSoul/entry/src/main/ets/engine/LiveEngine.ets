@@ -20,6 +20,13 @@ import fs from '@ohos.file.fs';
 import i18n from '@ohos.i18n';
 import {
   ApiTtsSettings,
+  CheckpointDiff,
+  CheckpointInfo,
+  DiffPreview,
+  EchoExplain,
+  EchoTemporal,
+  RewindMark,
+  WatchdogVitals,
   ApprovalDecision,
   ArkRestoreReport,
   ArkVerifyReport,
@@ -308,7 +315,17 @@ import {
   endOf,
   imageMediaType,
   phaseOf,
-  validateAutonomyConfig
+  validateAutonomyConfig,
+  CheckpointCompareInfo,
+  CheckpointItem,
+  CheckpointPreviewItem,
+  EchoWhyInfo,
+  EchoWindowInfo,
+  KindCount,
+  RewindNoteInfo,
+  RewindOutcomeInfo,
+  RewindTicketInfo,
+  WatchdogInfo
 } from './EngineApi';
 import {
   noteTurnStarted,
@@ -766,7 +783,102 @@ function frame(f: FrameView): FrameItem {
     toolName: f.toolName,
     steer: f.steer,
     images: f.images,
-    reasoning: f.reasoning
+    reasoning: f.reasoning,
+    rewoundAway: f.rewoundAway,
+    rewind: f.rewind !== undefined ? rewindNote(f.rewind) : undefined
+  };
+  return x;
+}
+
+// —— FFI 19（§1.19）的转换 ——
+
+function rewindNote(m: RewindMark): RewindNoteInfo {
+  const x: RewindNoteInfo = {
+    targetCheckpointId: m.targetCheckpointId,
+    label: m.label,
+    hiddenFrames: m.hiddenFrames,
+    safetyCheckpointId: m.safetyCheckpointId
+  };
+  return x;
+}
+
+function echoWhy(e: EchoExplain): EchoWhyInfo {
+  const x: EchoWhyInfo = {
+    matchKind: e.matchKind,
+    matchedTerms: e.matchedTerms,
+    totalTerms: e.totalTerms,
+    matchedTermList: e.matchedTermList,
+    lexicalScore: e.lexicalScore,
+    temporalBoost: e.temporalBoost,
+    temporalReason: e.temporalReason,
+    rank: e.rank,
+    channels: e.channels
+  };
+  return x;
+}
+
+function echoWindow(w: EchoTemporal): EchoWindowInfo {
+  const x: EchoWindowInfo = {
+    startMs: w.startMs !== undefined ? Number(w.startMs) : undefined,
+    endMs: w.endMs !== undefined ? Number(w.endMs) : undefined,
+    direction: w.direction,
+    phrases: w.phrases
+  };
+  return x;
+}
+
+function watchdogInfo(w: WatchdogVitals): WatchdogInfo {
+  const x: WatchdogInfo = {
+    enabled: w.enabled,
+    nudgeCount: w.nudgeCount,
+    maxNudges: w.maxNudges,
+    noProgressSteps: w.noProgressSteps,
+    lastSignal: w.lastSignal,
+    lastSummary: w.lastSummary
+  };
+  return x;
+}
+
+function checkpointItem(c: CheckpointInfo): CheckpointItem {
+  const x: CheckpointItem = {
+    checkpointId: c.checkpointId,
+    seq: Number(c.seq),
+    createdAt: c.createdAt,
+    kind: c.kind,
+    reason: c.reason,
+    label: c.label,
+    frameCount: c.frameCount,
+    estimatedTokens: Number(c.estimatedTokens),
+    current: c.current
+  };
+  return x;
+}
+
+function kindCounts(m: Map<string, number>): KindCount[] {
+  const out: KindCount[] = [];
+  m.forEach((count: number, kind: string) => {
+    const k: KindCount = { kind: kind, count: count };
+    out.push(k);
+  });
+  return out;
+}
+
+function checkpointCompare(d: CheckpointDiff): CheckpointCompareInfo {
+  const x: CheckpointCompareInfo = {
+    fromId: d.fromId,
+    toId: d.toId,
+    fromFrames: d.from.frameCount,
+    fromTokens: Number(d.from.estimatedTokens),
+    toFrames: d.to.frameCount,
+    toTokens: Number(d.to.estimatedTokens),
+    deltaFrames: Number(d.deltaFrames),
+    deltaTokens: Number(d.deltaTokens),
+    addedKinds: kindCounts(d.addedKinds),
+    removedKinds: kindCounts(d.removedKinds),
+    addedPreviews: d.addedPreviews.map((p: DiffPreview) => {
+      const y: CheckpointPreviewItem = { seq: Number(p.seq), kind: p.kind, preview: p.preview };
+      return y;
+    })
   };
   return x;
 }
@@ -1521,7 +1633,9 @@ function echoQueryOf(q: EchoQueryInput): EchoQuery {
     until: optText(q.until),
     kinds: kinds.map((k: string) => k.trim()).filter((k: string) => k.length > 0),
     limit: q.limit !== undefined ? u32(q.limit) : ECHO_DEFAULT_LIMIT,
-    fresh: q.fresh !== undefined ? q.fresh : true
+    fresh: q.fresh !== undefined ? q.fresh : true,
+    // 白盒归因（FFI 19 §1.19 B）：ArkTS 里是必填，Rust 的默认值到不了这边
+    explain: q.explain === true
   };
   return x;
 }
@@ -1539,7 +1653,8 @@ function echoHitItem(h: EchoHit): EchoHitItem {
     snippet: h.snippet,
     score: h.score,
     archived: h.archived,
-    origin: h.origin
+    origin: h.origin,
+    explain: h.explain !== undefined ? echoWhy(h.explain) : undefined
   };
   return x;
 }
@@ -1548,7 +1663,10 @@ function echoResultInfo(r: EchoResult): EchoResultInfo {
   const x: EchoResultInfo = {
     hits: r.hits.map((h: EchoHit) => echoHitItem(h)),
     indexedUnits: Number(r.indexedUnits),
-    indexUpdatedAt: r.indexUpdatedAt
+    indexUpdatedAt: r.indexUpdatedAt,
+    temporal: r.temporal !== undefined ? echoWindow(r.temporal) : undefined,
+    verdict: r.verdict,
+    verdictReason: r.verdictReason
   };
   return x;
 }
@@ -1616,7 +1734,8 @@ function huanqiConfig(s: HuanqiSettings): HuanqiConfig {
     recallEnabled: s.recallEnabled,
     recallMinScore: s.recallMinScore,
     recallDwellTurns: s.recallDwellTurns,
-    recallCooldownTurns: s.recallCooldownTurns
+    recallCooldownTurns: s.recallCooldownTurns,
+    watchdogEnabled: s.watchdogEnabled
   };
   return x;
 }
@@ -1653,7 +1772,8 @@ function huanqiSettingsOf(c: HuanqiConfig): HuanqiSettings {
     recallEnabled: c.recallEnabled,
     recallMinScore: c.recallMinScore,
     recallDwellTurns: c.recallDwellTurns,
-    recallCooldownTurns: c.recallCooldownTurns
+    recallCooldownTurns: c.recallCooldownTurns,
+    watchdogEnabled: c.watchdogEnabled
   };
   return x;
 }
@@ -2475,7 +2595,11 @@ export class LiveEngine implements EngineApi {
         cacheHitRatio: s.cacheHitRatio,
         cacheReadTokens: optNum(s.cacheReadTokens),
         cacheWriteTokens: optNum(s.cacheWriteTokens),
-        breakReason: s.breakReason
+        breakReason: s.breakReason,
+        prefixCacheBoundary: s.prefixCacheBoundary,
+        stepMaskedResults: s.stepMaskedResults,
+        stepMaskSavedTokens: Number(s.stepMaskSavedTokens),
+        watchdog: s.watchdog !== undefined ? watchdogInfo(s.watchdog) : undefined
       };
       return r;
     } catch (e) {
@@ -2507,6 +2631,42 @@ export class LiveEngine implements EngineApi {
     return this.wrap<HuanqiConfig>(() => huanqiConfig(this.engine.setHuanqiSettings(s)));
   }
 
+  // —— 检查点时间旅行（FFI 19，§1.19 A）：绑定里都是同步、会抛 ——
+
+  async checkpoints(sessionId: string): Promise<CheckpointItem[]> {
+    return this.wrap<CheckpointItem[]>(() => this.engine.checkpoints(sessionId).map((c: CheckpointInfo) => checkpointItem(c)));
+  }
+
+  async createCheckpoint(sessionId: string, label?: string): Promise<CheckpointItem> {
+    return this.wrap<CheckpointItem>(() => checkpointItem(this.engine.createCheckpoint(sessionId, optText(label))));
+  }
+
+  async checkpointDiff(sessionId: string, fromId: string, toId: string): Promise<CheckpointCompareInfo> {
+    return this.wrap<CheckpointCompareInfo>(() => checkpointCompare(this.engine.checkpointDiff(sessionId, fromId, toId)));
+  }
+
+  async rewindPreview(sessionId: string, checkpointId: string): Promise<RewindTicketInfo> {
+    return this.wrap<RewindTicketInfo>(() => {
+      const p = this.engine.rewindPreview(sessionId, checkpointId);
+      const x: RewindTicketInfo = {
+        checkpointId: p.checkpointId,
+        targetSeq: Number(p.targetSeq),
+        hiddenFrames: p.hiddenFrames,
+        hiddenTokens: Number(p.hiddenTokens),
+        confirmToken: p.confirmToken,
+        expiresInSec: p.expiresInSec
+      };
+      return x;
+    });
+  }
+
+  async rewindToCheckpoint(sessionId: string, checkpointId: string, confirmToken: string): Promise<RewindOutcomeInfo> {
+    return this.wrap<RewindOutcomeInfo>(() => {
+      const r = this.engine.rewindToCheckpoint(sessionId, checkpointId, confirmToken);
+      const x: RewindOutcomeInfo = { safetyCheckpointId: r.safetyCheckpointId, activeFrameCount: r.activeFrameCount };
+      return x;
+    });
+  }
   // —— 检索与门牌（FFI 17） ——
 
   async echoSearch(query: EchoQueryInput): Promise<EchoResultInfo> {

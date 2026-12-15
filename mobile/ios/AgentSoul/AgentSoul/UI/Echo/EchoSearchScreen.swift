@@ -303,7 +303,9 @@ struct MemEchoAsk: Equatable {
             until: until,
             kinds: form.kinds,
             limit: limit,
-            fresh: true
+            fresh: true,
+            // 白盒归因（U-20，§1.19 B）：每条命中带上 explain，「为什么命中」抽屉用
+            explain: true
         )
     }
 }
@@ -461,6 +463,8 @@ struct EchoSearchPanel: View {
     @FocusState private var queryFocused: Bool
     @State private var opened: MemEchoTarget? = nil
     @State private var showKinds = false
+    /// 展开了归因抽屉的命中（按名次下标，U-20）。
+    @State private var whyOpen: Set<Int> = []
 
     init(model: EchoSearchModel, ledgerName: String, onOpenSession: ((_ sessionId: String, _ seq: UInt64?) -> Void)? = nil) {
         _model = ObservedObject(wrappedValue: model)
@@ -757,6 +761,19 @@ struct EchoSearchPanel: View {
                 .font(.caption)
                 .foregroundStyle(p.textSecondary)
                 .accessibilityIdentifier("echo_stats")
+            // 白盒（U-20）：查询里解析出的时间窗；CRAG 裁决（这一版内核恒为 nil，有了才显示）
+            if let w = r.temporal, let line = EchoExplainText.temporalWindow(startMs: w.startMs, endMs: w.endMs, phrases: w.phrases) {
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(p.accentSecondary)
+                    .accessibilityIdentifier("echo_temporal")
+            }
+            if let v = EchoExplainText.verdictLabel(r.verdict) {
+                Text("裁决：" + v + (r.verdictReason.map { "：" + $0 } ?? ""))
+                    .font(.caption)
+                    .foregroundStyle(r.verdict == "correct" ? p.ok : (r.verdict == "incorrect" ? p.err : p.warn))
+                    .accessibilityIdentifier("echo_verdict")
+            }
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 Text("输入几个关键词，查会话原文、账本和书房。点结果能看门牌指的原文和前后文。")
@@ -868,6 +885,57 @@ struct EchoSearchPanel: View {
     }
 
     private func hitRow(_ i: Int, _ h: EchoSearchHit) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            hitButton(i, h)
+            // 白盒归因抽屉（U-20）：为什么命中、各项分数怎么加出来的
+            if let e = h.explain {
+                Button(whyOpen.contains(i) ? "收起归因" : "为什么命中") {
+                    if whyOpen.contains(i) { whyOpen.remove(i) } else { whyOpen.insert(i) }
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("echo_why_\(i)")
+                if whyOpen.contains(i) {
+                    explainDrawer(i, e, score: h.score, color: MemEcho.surfaceColor(h.surface, p))
+                }
+            }
+        }
+    }
+
+    /// 白盒归因抽屉：名次和匹配方式、命中的词和没中的个数、分数算式、时间加分的原因、检索路数。
+    private func explainDrawer(_ i: Int, _ e: EchoWhy, score: Double, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("第 \(e.rank) 名 · " + EchoExplainText.matchLine(kind: e.matchKind, matched: Int64(e.matchedTerms), total: Int64(e.totalTerms)))
+                .font(.caption)
+                .foregroundStyle(p.textPrimary)
+            if !e.matchedTermList.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(Array(e.matchedTermList.enumerated()), id: \.offset) { _, term in
+                        MemBadge(text: term, color: p.ok)
+                    }
+                    let miss = EchoExplainText.missed(matched: Int64(e.matchedTerms), total: Int64(e.totalTerms))
+                    if miss > 0 { MemBadge(text: "没中 \(miss) 个", color: p.textMuted) }
+                }
+            }
+            Text(EchoExplainText.formula(lexical: e.lexicalScore, temporal: e.temporalBoost, total: score))
+                .font(.caption.monospaced())
+                .accessibilityIdentifier("echo_formula_\(i)")
+            if let r = EchoExplainText.temporalReason(e.temporalReason) {
+                Text("时间：" + r).font(.caption)
+            }
+            Text("检索路数：" + EchoExplainText.channels(e.channels) + "（手机只有词面一路，没有向量和精排）")
+                .font(.caption2)
+                .foregroundStyle(p.textMuted)
+        }
+        .foregroundStyle(p.textSecondary)
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(p.isLight ? 0.06 : 0.10)))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("echo_explain_\(i)")
+    }
+
+    private func hitButton(_ i: Int, _ h: EchoSearchHit) -> some View {
         let color = MemEcho.surfaceColor(h.surface, p)
         let meta = hitMeta(h)
         return Button {
@@ -891,7 +959,8 @@ struct EchoSearchPanel: View {
                         .font(.caption2)
                         .foregroundStyle(p.textMuted)
                 }
-                Text(MemEcho.highlight(h.snippet, query: model.ask?.text ?? "", color: color, isLight: p.isLight))
+                // 有归因时按内核切的词高亮（§1.19 B：不要自己再切一遍）
+                Text(MemEcho.highlight(h.snippet, query: h.explain.map { $0.matchedTermList.joined(separator: " ") }.flatMap { $0.isEmpty ? nil : $0 } ?? (model.ask?.text ?? ""), color: color, isLight: p.isLight))
                     .font(.callout)
                     .foregroundStyle(p.textPrimary)
                     .lineLimit(6)

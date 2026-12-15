@@ -17,6 +17,8 @@ export interface ChatItem {
   key: string;
   frame?: FrameItem;
   tools?: ToolRun[];
+  /** 被回溯跳过了（U-24，FrameItem.rewoundAway）：整项画灰；工具组里有一帧被跳过就算。 */
+  away?: boolean;
 }
 
 const SHOWN_EVENTS: string[] = ['step-limit', 'loop-repeat-break', 'huanqi-native-compact', 'huanqi-break'];
@@ -35,6 +37,10 @@ export function shownFrame(f: FrameItem): boolean {
   if (f.kind === 'event') {
     return SHOWN_EVENTS.includes(f.subKind ?? '');
   }
+  // 回溯控制帧（U-24，§1.19 A）：画一条分隔线「回溯到 <label>（跳过 N 帧）」
+  if (f.kind === 'rewind') {
+    return f.rewind !== undefined;
+  }
   return false;
 }
 
@@ -44,6 +50,7 @@ export function groupFrames(frames: FrameItem[]): ChatItem[] {
   let calls: ToolRun[] = [];
   let first = 0;
   let inGroup = false;
+  let away = false;
   const close = (): void => {
     if (inGroup && calls.length > 0) {
       // 历史里只有调用、没有结果的（回合被打断）：不算在跑
@@ -54,11 +61,12 @@ export function groupFrames(frames: FrameItem[]): ChatItem[] {
         }
         return x;
       });
-      const item: ChatItem = { key: `t${first}`, tools: done };
+      const item: ChatItem = { key: `t${first}`, tools: done, away: away };
       out.push(item);
     }
     calls = [];
     inGroup = false;
+    away = false;
   };
   for (const f of frames) {
     if (!shownFrame(f)) {
@@ -67,13 +75,16 @@ export function groupFrames(frames: FrameItem[]): ChatItem[] {
     const isTool = f.kind === 'tool_call' || f.kind === 'tool_result';
     if (!isTool) {
       close();
-      const item: ChatItem = { key: `f${f.seq}`, frame: f };
+      const item: ChatItem = { key: `f${f.seq}`, frame: f, away: f.rewoundAway === true };
       out.push(item);
       continue;
     }
     if (!inGroup) {
       inGroup = true;
       first = f.seq;
+    }
+    if (f.rewoundAway === true) {
+      away = true;
     }
     const name = f.toolName ?? '?';
     if (f.kind === 'tool_call') {
