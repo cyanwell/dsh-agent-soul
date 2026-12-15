@@ -251,13 +251,16 @@ pub fn normalize_provider_profile(raw: &ProviderConfig) -> Result<Profile, LlmEr
         s => s.to_string(),
     };
     let preset = resolve_provider_preset(&id);
-    let models: Vec<String> = if !raw.models.is_empty() {
-        raw.models.clone()
-    } else if let Some(p) = preset {
-        p.models.iter().map(|m| m.id.clone()).collect()
-    } else {
-        raw.model.iter().cloned().collect()
-    };
+    // 模型列表照电脑端（v4.2.4 `providers.mjs:352-359`）：自己写的 model、自己的 models、预设的模型，依次去重合并；
+    // 默认模型（下面）是自己写的 model，没写取列表第一个，也和电脑端的 `defaultModel` 一致
+    let mut models: Vec<String> = Vec::new();
+    let preset_ids = preset.into_iter().flat_map(|p| p.models.iter().map(|m| m.id.as_str()));
+    for m in raw.model.iter().map(String::as_str).chain(raw.models.iter().map(String::as_str)).chain(preset_ids) {
+        let m = m.trim();
+        if !m.is_empty() && !models.iter().any(|x| x == m) {
+            models.push(m.to_string());
+        }
+    }
     let model = raw
         .model
         .clone()
@@ -405,6 +408,31 @@ mod tests {
     }
 
     /// 鉴权写法与温度（FFI 17，UI-CONTRACT §1.17 G）：auto 按协议默认；坏值宽松回落；none 不要 key。
+    /// H-13：模型列表 = 自己写的 model + 自己的 models + 预设的模型，去重保序；默认模型是 model，没写取列表第一个（同电脑端 defaultModel）。
+    #[test]
+    fn model_list_merges_like_desktop() {
+        let cfg = |id: &str, model: Option<&str>, models: &[&str]| ProviderConfig {
+            id: id.into(),
+            protocol: Some("openai".into()),
+            base_url: Some("https://relay.example/v1".into()),
+            model: model.map(str::to_string),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            enabled: true,
+            ..Default::default()
+        };
+        // 预设：自己加的模型排前面，预设的接在后面，重复的只留一个
+        let p = normalize_provider_profile(&cfg("deepseek-official", None, &["my-model", "deepseek-chat"])).unwrap();
+        assert_eq!(p.models, ["my-model", "deepseek-chat", "deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"]);
+        assert_eq!(p.model, "my-model", "没写 model：取列表第一个");
+        // 自定义：model 不在 models 里也进列表，排第一
+        let p = normalize_provider_profile(&cfg("my-relay", Some("x-pro"), &["a", " ", "b", "a"])).unwrap();
+        assert_eq!((p.models.clone(), p.model.as_str()), (vec!["x-pro".to_string(), "a".into(), "b".into()], "x-pro"));
+        // 什么都没写：预设的第一个；自定义又没预设就按协议默认
+        assert_eq!(normalize_provider_profile(&cfg("deepseek-official", None, &[])).unwrap().model, "deepseek-flash");
+        let p = normalize_provider_profile(&cfg("my-relay", Some("  "), &[])).unwrap();
+        assert!(p.models.is_empty() && p.model == "deepseek-chat", "{p:?}");
+    }
+
     #[test]
     fn auth_style_and_temperature() {
         assert_eq!(AuthStyle::parse(" Auto "), Ok(None));
