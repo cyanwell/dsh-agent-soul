@@ -14,7 +14,7 @@
   - 16 新增：§1.16 拉取式事件队列（`TurnEventQueue`、`EngineEventQueue`）与内存密钥加密器 `memoryKeyCipher`，给鸿蒙 NEXT 用。
   - 17 新增：§1.17 检索与门牌、回合控制与会话级模型、用量与价格、导出与还原、账本与洞察；`TurnObserver.onMemoryRecall`（破坏性，三端观察者都要补）。
   - 18 新增：§1.18 远程灵魂（ACP）：`remote*` 方法、`RemoteObserver`、`RemoteEventQueue`；`LinkTarget` 加 `url`、`pin`（带默认值，不破坏旧代码）。
-  - 19 新增：§1.19 检查点时间旅行、检索白盒、上下文体征、会话权限档、窗口设置、远程切档；`WindowSource` 加 `Upstream`（破坏性，三端穷举要补一支）。
+  - 19 新增：§1.19 检查点时间旅行、检索白盒、上下文体征、会话权限档、窗口设置、远程切档；`WindowSource.Upstream` 开始真的出现（这个值 FFI 8 起就在枚举里，不是破坏性变化）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
@@ -202,7 +202,7 @@
 | 字段 | 说明 |
 |---|---|
 | `provider`、`model`、`name` | `name` 是显示名，取自预设，没有就用模型名 |
-| `contextWindow`、`windowSource` | 窗口和来源（`WindowSource`：`User` / `Upstream` / `Preset` / `Default`），见下面「窗口解析」。`Upstream` 要等上游元数据探测做完才会出现，期 A 不会出现 |
+| `contextWindow`、`windowSource` | 窗口和来源（`WindowSource`：`User` / `Upstream` / `Preset` / `Default`），见下面「窗口解析」。`Upstream` 从 FFI 19 起出现（探测记下的上游窗口，§1.19 F） |
 | `maxOutputTokens` | 实际发出的 `max_tokens`：有覆写用覆写，否则 4096 |
 | `maxOutputLimit` | UInt?：预设或推断给出的模型输出上限，给滑块定上界用；不知道就是 `null` |
 | `supportsVision` | 能不能收图片 |
@@ -1310,7 +1310,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 - `ProbeResult` 加 `contextWindows: List<ProbedWindow> = []`，`ProbedWindow { model: String, contextWindow: ULong }`：探测时顺带取上游的窗口（草案写的 `ProbedModel` 在 FFI 里没有，探测结果的模型列表是 `List<String>`，所以另列一张表）。
   - 探测成功就由引擎记下，界面不用另存：带了 `provider` 且地址和它存的一致，直接记到它名下；没带（新建供应商时），先放在内存里，随后 `saveProvider` 保存同一地址时记到新供应商名下。整体只读时不记。
   - 删供应商时连同它的上游窗口一起删。
-- **`WindowSource` 加 `Upstream`**。⚠ 这是加枚举值：三端对 `WindowSource` 的穷举 `when` / `switch` 要补一支。
+- **`WindowSource.Upstream` 开始出现**。这个值 FFI 8 起就在枚举里（当时预留），三端的穷举本来就有这一支，不是破坏性变化；界面要给它一个说法，比如「上游给的」。
   - 优先级：用户覆盖 > 只写模型名的覆盖 > 供应商级 > 上游 > 预设 > 默认。
   - dshgo 草案里写的是「用户 > 上游 > 预设」，加上另外两项以后排成上面这样，dshgo 已按这个顺序实现（`soul-llm/src/model_profile.rs` 模块说明）。不合法的窗口逐级落下。
 - `ProviderInput` 加 `contextWindow: ULong? = null`；`ProviderView` 加 `contextWindow: ULong? = null`。
@@ -1335,7 +1335,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - F 节 2 个（`globalModelOverrides`、`setGlobalModelOverride`）。
   - 合计 14 个。
 - TurnHandle 新增 1 个（`approveForSession`）。
-- 破坏性变化只有一处：`WindowSource.Upstream`（F 节）。其余都是只加字段（带默认值）和只加方法。
+- 没有破坏性变化：都是只加字段（带默认值）和只加方法。`WindowSource.Upstream` FFI 8 起就在枚举里，F 节只是让它开始出现。
 
 ### 1.8 调试接口
 
