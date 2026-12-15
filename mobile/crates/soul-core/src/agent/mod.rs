@@ -20,6 +20,7 @@ pub mod context;
 pub mod fold;
 pub mod guard;
 pub mod io;
+pub mod manifest;
 pub mod recall;
 pub mod run;
 pub mod runtime_tail;
