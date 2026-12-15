@@ -712,6 +712,15 @@ fn score_unit(u: &Unit, needle: &str, terms: &[String], mode: SearchMode) -> Opt
     }
 }
 
+/// 符号这一路的分（K-16）：`Any` 要过同一条最低分线；`All` 要每个强符号都中（原样或词根）。
+fn symbol_score(low: &str, syms: &super::symbols::Symbols, mode: SearchMode) -> Option<f64> {
+    let (cov, _) = super::symbols::strong_coverage(low, syms)?;
+    match mode {
+        SearchMode::Any => (cov >= MIN_SCORE).then_some(cov),
+        SearchMode::All => super::symbols::all_strong_hit(low, syms).then_some(cov),
+    }
+}
+
 fn unit_wanted(u: &Unit, opts: &SearchOpts) -> bool {
     if opts.kinds.is_some_and(|ks| !ks.contains(&u.k.as_str())) {
         return false;
@@ -741,13 +750,25 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
     let needle = query.to_lowercase();
     let stripped = (spec.has_temporal && !spec.phrases.is_empty()).then(|| super::temporal::strip_phrases(query, &spec)).filter(|s| s != query);
     let alt = stripped.map(|s| (s.to_lowercase(), tokenize(&s))).filter(|(_, t)| !t.is_empty());
+    // 精确符号（K-16）：查询里有错误码、标识符、版本号这类符号时多一路「符号覆盖」，跨命名规范等价；没有符号的查询不受影响
+    let syms = super::symbols::extract(query);
     let score_of = |u: &Unit, mode: SearchMode| -> Option<f64> {
         let a = score_unit(u, &needle, &terms, mode);
         let b = alt.as_ref().and_then(|(n, t)| score_unit(u, n, t, mode));
-        match (a, b) {
+        let lex = match (a, b) {
             (Some(x), Some(y)) => Some(x.max(y)),
             (x, y) => x.or(y),
+        };
+        if syms.is_empty() {
+            return lex;
         }
+        let low = u.x.to_lowercase();
+        let sym = symbol_score(&low, &syms, mode);
+        let base = match (lex, sym) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        };
+        base.map(|s| s + super::symbols::weak_bonus(&low, &syms))
     };
     let meta = load_meta(paths);
     let only_source = opts.session.map(|s| format!("session-{s}"));
@@ -849,16 +870,22 @@ pub struct HitExplain {
     /// 命中的检索单元（内核切的词），按查询里的顺序。
     pub matched_terms: Vec<String>,
     pub total_terms: u32,
+    /// 词面分（含 K-16 符号那一路和端口号的小加分，和检索时同一个算法）。
     pub lexical: f64,
     pub temporal_boost: f64,
     /// `in_window` / `outside_window` / `no_time`；查询没有时间意图时为 None。
     pub temporal_reason: Option<&'static str>,
+    /// 命中的精确符号（K-16，词根命中的后面带 `~`）；查询里没有符号时为空。
+    pub symbols: Vec<String>,
+    /// 词面分是符号那一路给的（比按词命中高）。
+    pub by_symbol: bool,
 }
 
 /// 给一组命中算归因（在 [`search_opts`] 之后调；`now_ms` 要和检索时的一致）。按词面的两种算法（原文、去掉时间片段）取高的那种。
 pub fn explain_hits(query: &str, hits: &[Hit], now_ms: Option<i64>) -> Vec<HitExplain> {
     let now = now_ms.unwrap_or_else(|| crate::session::frame::now_ms() as i64);
     let spec = super::temporal::extract(query, now, super::temporal::local_offset_ms());
+    let syms = super::symbols::extract(query);
     let mut variants = vec![query.to_string()];
     if spec.has_temporal && !spec.phrases.is_empty() {
         let s = super::temporal::strip_phrases(query, &spec);
@@ -883,7 +910,20 @@ pub fn explain_hits(query: &str, hits: &[Hit], now_ms: Option<i64>) -> Vec<HitEx
                     best = Some((lex, phrase, matched, terms.len() as u32));
                 }
             }
-            let (lexical, phrase, matched_terms, total_terms) = best.unwrap_or((0.0, false, Vec::new(), 0));
+            let (mut lexical, phrase, matched_terms, total_terms) = best.unwrap_or((0.0, false, Vec::new(), 0));
+            // 符号那一路（K-16）：和检索同一个算法（Any 口径）
+            let mut symbols = Vec::new();
+            let mut by_symbol = false;
+            if !syms.is_empty() {
+                if let Some((cov, matched)) = super::symbols::strong_coverage(&text, &syms) {
+                    symbols = matched;
+                    if cov >= MIN_SCORE && cov > lexical {
+                        lexical = cov;
+                        by_symbol = true;
+                    }
+                }
+                lexical += super::symbols::weak_bonus(&text, &syms);
+            }
             let boost = if spec.has_temporal { super::temporal::boost(h.t as i64, &spec) } else { 0.0 };
             let temporal_reason = spec.has_temporal.then_some(if h.t == 0 {
                 "no_time"
@@ -892,7 +932,7 @@ pub fn explain_hits(query: &str, hits: &[Hit], now_ms: Option<i64>) -> Vec<HitEx
             } else {
                 "outside_window"
             });
-            HitExplain { phrase, matched_terms, total_terms, lexical, temporal_boost: boost, temporal_reason }
+            HitExplain { phrase, matched_terms, total_terms, lexical, temporal_boost: boost, temporal_reason, symbols, by_symbol }
         })
         .collect()
 }
@@ -1112,6 +1152,33 @@ mod tests {
         let hits = search_opts(&w.paths, "山茶花", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(!idx.exists(), "检索不该在盘上重建会话索引");
+    }
+
+    /// K-16 精确符号：`budgetRatio` 能搜到写成 `DEFAULT_BUDGET_RATIO` 的原话（跨命名规范，记 0.78），原样出现的排在前面；
+    /// 同一个错误码下，端口号对得上的排前面，但端口号自己捞不出不相干的东西；归因里标出符号那一路。
+    #[test]
+    fn exact_symbols_bridge_naming_styles() {
+        let w = w();
+        let sid = w.sessions.create(None).unwrap().id;
+        say(&w, &sid, FrameType::User, "预算比例在常量 DEFAULT_BUDGET_RATIO 里定义");
+        say(&w, &sid, FrameType::User, "budgetRatio 是设置项的名字");
+        say(&w, &sid, FrameType::User, "连不上：ECONNREFUSED 127.0.0.1:8080");
+        say(&w, &sid, FrameType::User, "连不上：ECONNREFUSED 127.0.0.1:7891");
+        say(&w, &sid, FrameType::User, "端口 7891 上跑着别的东西");
+        rebuild_all(&w.paths, &w.sessions).unwrap();
+        let o = SearchOpts { limit: 10, ..Default::default() };
+        let hits = search_opts(&w.paths, "budgetRatio", &o).unwrap();
+        let texts: Vec<&str> = hits.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["budgetRatio 是设置项的名字", "预算比例在常量 DEFAULT_BUDGET_RATIO 里定义"], "跨命名规范也能搜到，原样的在前");
+        assert!((hits[1].score - super::super::symbols::STEM_MATCH_SCORE).abs() < 1e-9, "{hits:?}");
+        let ex = explain_hits("budgetRatio", &hits, None);
+        assert!(ex[1].by_symbol && ex[1].symbols == ["budgetRatio~"], "{:?}", ex[1]);
+        // 端口号只排先后
+        let hits = search_opts(&w.paths, "ECONNREFUSED 端口 7891", &o).unwrap();
+        assert_eq!(hits[0].text, "连不上：ECONNREFUSED 127.0.0.1:7891", "{hits:?}");
+        assert!(hits.iter().any(|h| h.text.ends_with(":8080")));
+        // 没有符号的查询照旧
+        assert!(search_opts(&w.paths, "随便聊聊", &o).unwrap().is_empty());
     }
 
     /// K-08 三面分类：注入面（续接、继续执行、自主唤醒、系统注入块）和二手转录默认不进检索，原话照旧；
