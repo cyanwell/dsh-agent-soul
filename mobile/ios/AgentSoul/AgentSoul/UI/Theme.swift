@@ -4,6 +4,8 @@ import SwiftUI
 // 默认跟随系统明暗：深色用「深海鲸歌 · Abyssal」，浅色用「天青宋韵 · Celadon」（同安卓 ThemePrefs.effectiveTheme）；
 // 用户在「设置 → 外观」里选了某一套就一直用它（UserDefaults 的 soul.themeId，空串 = 跟随系统）。
 // 切角主题（棱镜、星象、P3R）iOS 不画切角，圆角按安卓 widgetRadius 的做法给 4。
+// 手写部分（重新生成色板时必须保留）：
+// - 文件末尾 soulThemed() 里的 .modifier(SoulStillInjector())（U-05 低功耗，见 LowPower.swift）。
 
 struct SoulPalette: Identifiable {
     /// 电脑端的主题 slug，比如 abyssal-biolume、tide-letter-r2。
