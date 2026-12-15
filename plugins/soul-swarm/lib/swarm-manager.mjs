@@ -4,9 +4,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { SwarmBoard } from './board.mjs';
+import { SwarmBoard, extractMentions } from './board.mjs';
 import { SwarmRoster, normalizeMemberName, VALID_HOSTS } from './roster.mjs';
 import { SwarmMonitor } from './monitor.mjs';
+import { ChatRoomStore } from './chat-room-store.mjs';
+import { ChatRoomScheduler } from './chat-room-scheduler.mjs';
 import {
   createDshAdapter,
   createAntigravityAdapter,
@@ -37,10 +39,15 @@ export class SwarmManager {
     monitorIntervalMs = 15000,
     stuckMs = 5 * 60 * 1000,
     clock = () => Date.now(),
+    chatRoomDispatchFn = null,
   }) {
     this.dataDir = path.resolve(dataDir);
     this.swarmsDir = path.join(this.dataDir, 'swarms');
     this.indexPath = path.join(this.dataDir, 'swarms-index.json');
+    this.chatRoomsDbPath = path.join(this.dataDir, 'chat-rooms.sqlite');
+    this._chatRoomDispatchFn = chatRoomDispatchFn;
+    this._chatRoomStore = null;
+    this._chatRoomScheduler = null;
     this.controlHub = controlHub;
     this.harnessRuntime = harnessRuntime;
     this.store = store;
@@ -219,32 +226,45 @@ export class SwarmManager {
     if (this._initialized) return this;
     this._initialized = true;
     await mkdir(this.swarmsDir, { recursive: true });
+    let hasChatRoom = false;
     try {
       const raw = await readFile(this.indexPath, 'utf8');
       const idx = JSON.parse(raw);
       const list = Array.isArray(idx && idx.swarms) ? idx.swarms : [];
       for (const meta of list) {
         if (!meta || !meta.id) continue;
+        if (meta.mode === 'chat_room') hasChatRoom = true;
         const inst = this._instantiateSwarm(meta);
         await inst.board.load();
         await inst.roster.load();
-        // 冷启动对账：上次重启前处于 working/spawning 的非外部成员标为 stopped，防止僵尸占并发槽
-        for (const m of inst.roster.list({ includeKilled: false })) {
-          if (m.host !== 'external' && (m.status === 'working' || m.status === 'spawning')) {
-            await inst.roster.update(m.name, { status: 'stopped' });
-            inst.monitor.raise({
-              kind: 'failure',
-              agent: m.name,
-              summary: `进程重启对账：成员 ${m.name} 上次未正常收口，已置为 stopped`,
-              detail: { coldRecovery: true, sessionId: m.sessionId, host: m.host },
-              dedupKey: `cold:${m.name}:${m.sessionId || 'none'}`,
-            });
+        if (meta.mode === 'chat_room') {
+          // chat_room 冷启动：绝不凭旧花名册把工作中成员直接标为 stopped，改由事务库核对预留与 STOP_UNCONFIRMED
+        } else {
+          // 冷启动对账：上次重启前处于 working/spawning 的非外部成员标为 stopped，防止僵尸占并发槽
+          for (const m of inst.roster.list({ includeKilled: false })) {
+            if (m.host !== 'external' && (m.status === 'working' || m.status === 'spawning')) {
+              await inst.roster.update(m.name, { status: 'stopped' });
+              inst.monitor.raise({
+                kind: 'failure',
+                agent: m.name,
+                summary: `进程重启对账：成员 ${m.name} 上次未正常收口，已置为 stopped`,
+                detail: { coldRecovery: true, sessionId: m.sessionId, host: m.host },
+                dedupKey: `cold:${m.name}:${m.sessionId || 'none'}`,
+              });
+            }
           }
         }
         this.swarms.set(meta.id, inst);
       }
     } catch {
       // 首次启动无索引
+    }
+    if (hasChatRoom || fs.existsSync(this.chatRoomsDbPath)) {
+      try {
+        this.chatRoomStore.recoverOnStartupTx();
+      } catch (e) {
+        this.log('chatRoomStore.recoverOnStartupTx failed: ' + String((e && e.message) || e), 'error');
+      }
     }
     if (this.monitorIntervalMs > 0) {
       this._monitorTimer = setInterval(() => {
@@ -372,8 +392,12 @@ export class SwarmManager {
           reason: 'monitor_waiting',
           worker: this._buildWorkerView(sw, member, { includeLogs: false }),
         });
-        await this._drainQueue(sw);
-        await this._wakeIfUnreadMention(sw, member.name);
+        if (sw.meta.mode === 'chat_room') {
+          await this.chatRoomScheduler.scheduleRoom(sw.id, { trigger: 'monitor_waiting' });
+        } else {
+          await this._drainQueue(sw);
+          await this._wakeIfUnreadMention(sw, member.name);
+        }
       },
     });
     return {
@@ -392,6 +416,12 @@ export class SwarmManager {
     id = null,
     title = '',
     owner = null,
+    mode = 'swarm',
+    memberLimit = 8,
+    sharedTurnLimit = 8,
+    unlimitedConfirmed = false,
+    schedulePolicy = 'round_robin',
+    reviewPolicy = null,
     maxConcurrentAgents = DEFAULT_MAX_CONCURRENT,
     maxNestingDepth = DEFAULT_MAX_DEPTH,
     maxTurnsPerAgent = DEFAULT_MAX_TURNS,
@@ -403,11 +433,28 @@ export class SwarmManager {
     if (this.swarms.has(swarmId)) {
       return { ok: false, code: 'DUPLICATE_SWARM', message: 'swarmId 已存在: ' + swarmId };
     }
+    const normalizedMode = mode === 'chat_room' ? 'chat_room' : 'swarm';
+    let chatRoom = null;
+    if (normalizedMode === 'chat_room') {
+      const cr = this.chatRoomStore.createRoom({
+        roomId: swarmId,
+        title: String(title || swarmId).slice(0, 120),
+        owner: owner ? String(owner) : 'owner',
+        memberLimit,
+        sharedTurnLimit,
+        unlimitedConfirmed: Boolean(unlimitedConfirmed),
+        schedulePolicy,
+        reviewPolicy: reviewPolicy || {},
+      });
+      if (!cr.ok) return cr;
+      chatRoom = cr.room;
+    }
     const maxConc = Math.max(1, Math.min(Number(maxConcurrentAgents) || DEFAULT_MAX_CONCURRENT, HARD_MAX_CONCURRENT));
     const maxDepth = Math.max(1, Math.min(Number(maxNestingDepth) || DEFAULT_MAX_DEPTH, 5));
     const now = new Date(this.clock()).toISOString();
     const swarmMeta = {
       id: swarmId,
+      mode: normalizedMode,
       title: String(title || swarmId).slice(0, 120),
       owner: owner ? String(owner) : null,
       status: 'active',
@@ -430,10 +477,10 @@ export class SwarmManager {
     await this._saveIndex();
 
     if (typeof this.emitEvent === 'function') {
-      try { this.emitEvent('swarm:created', { swarmId, title: swarmMeta.title, limits: swarmMeta.limits }); } catch {}
+      try { this.emitEvent('swarm:created', { swarmId, mode: normalizedMode, title: swarmMeta.title, limits: swarmMeta.limits }); } catch {}
     }
-    this._notifyStatus({ type: 'swarm_status', swarmId, status: swarmMeta.status, title: swarmMeta.title, reason: 'created' });
-    return { ok: true, swarmId, meta: swarmMeta };
+    this._notifyStatus({ type: 'swarm_status', swarmId, mode: normalizedMode, status: swarmMeta.status, title: swarmMeta.title, reason: 'created' });
+    return { ok: true, swarmId, mode: normalizedMode, meta: swarmMeta, ...(chatRoom ? { chatRoom } : {}) };
   }
 
   getSwarm(swarmId) {
@@ -656,6 +703,42 @@ export class SwarmManager {
       return { ok: false, code: 'BAD_MEMBER_NAME', message: '成员名非法（需以字母或数字开头，仅含 a-zA-Z0-9_- 且不能为 all）' };
     }
 
+    // chat_room 模式：加人仅登记并更新 membershipRevision，绝不直接启动或进入旧 spawnQueue
+    if (sw.meta.mode === 'chat_room') {
+      const requestedHost = spec && spec.host ? String(spec.host).trim().toLowerCase() : 'external';
+      const host = VALID_HOSTS.includes(requestedHost) ? requestedHost : 'external';
+      const executionMode = spec?.executionMode
+        || (host === 'antigravity' || host === 'external' ? 'manual' : 'auto');
+      const added = this.chatRoomStore.addMember(sw.id, {
+        memberId: normName,
+        memberInstanceId: spec?.memberInstanceId || `${host}:${normName}`,
+        host,
+        executionMode,
+        modelProfileRef: String(spec?.model || spec?.modelProfileRef || ''),
+        role: String(spec?.role || 'member'),
+      });
+      if (!added.ok) return added;
+      await sw.roster.add({
+        name: normName,
+        role: String(spec?.role || 'member'),
+        tier: Number(spec?.tier) || 1,
+        parent: spec?.parent || null,
+        depth: 0,
+        host,
+        provider: spec?.provider || null,
+        model: spec?.model || null,
+        status: 'waiting',
+      });
+      return {
+        ok: true,
+        swarmId: sw.id,
+        mode: 'chat_room',
+        member: added.member,
+        room: added.room,
+        dispatched: false,
+      };
+    }
+
     const requestedHost = spec && spec.host ? String(spec.host).trim().toLowerCase() : '';
     const host = VALID_HOSTS.includes(requestedHost) ? requestedHost : this.defaultHost;
     const adapter = this.adapters[host];
@@ -845,9 +928,65 @@ export class SwarmManager {
   /**
    * 公共板发帖，并自动触发 @name 门铃唤醒处于 waiting 态的目标成员。
    */
-  async post(swarmId, { agent, text, channel = 'general', mentions = [], kind = 'post', meta = null, autoWake = true }) {
+  async post(swarmId, {
+    agent,
+    text,
+    channel = 'general',
+    mentions = [],
+    kind = 'post',
+    meta = null,
+    autoWake = true,
+    turnId = null,
+    generation = 1,
+    candidateArtifactId = null,
+    baseContentHash = null,
+    sourceArtifactHash = null,
+    reviewDisposition = null,
+    blockerOps = [],
+    isOwnerMessage = false,
+  }) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+
+    if (sw.meta.mode === 'chat_room') {
+      const parsedMentions = [...new Set([...(Array.isArray(mentions) ? mentions : []), ...extractMentions(text)])];
+      const settled = this.chatRoomScheduler.settleReply(
+        sw.id,
+        {
+          turnId,
+          generation,
+          memberId: agent,
+          text,
+          kind,
+          channel,
+          mentions: parsedMentions,
+          candidateArtifactId,
+          baseContentHash,
+          sourceArtifactHash,
+          reviewDisposition,
+          blockerOps,
+          isOwnerMessage: Boolean(isOwnerMessage === true && !turnId),
+        },
+        { boardExportPath: path.join(sw.dir, 'board.jsonl') },
+      );
+      if (!settled.ok) return settled;
+
+      let scheduled = null;
+      if (autoWake && !settled.idempotent) {
+        scheduled = await this.chatRoomScheduler.scheduleRoom(sw.id, { trigger: 'post' });
+      }
+      return {
+        ok: true,
+        swarmId: sw.id,
+        mode: 'chat_room',
+        idempotent: settled.idempotent,
+        receipt: settled.receipt,
+        entry: settled.message,
+        room: scheduled?.room || settled.room,
+        reviewSummary: settled.reviewSummary,
+        scheduled,
+      };
+    }
 
     const entry = await sw.board.post({ agent, text, channel, mentions, kind, meta });
 
@@ -1005,6 +1144,7 @@ export class SwarmManager {
   }
 
   async _drainQueue(sw) {
+    if (sw?.meta?.mode === 'chat_room') return;
     while (sw.spawnQueue.length > 0 && sw.roster.workingCount() < sw.meta.limits.maxConcurrentAgents) {
       const next = sw.spawnQueue.shift();
       try {
@@ -1016,6 +1156,10 @@ export class SwarmManager {
   }
 
   async _wakeIfUnreadMention(sw, memberName) {
+    if (sw?.meta?.mode === 'chat_room') {
+      await this.chatRoomScheduler.scheduleRoom(sw.id, { trigger: 'unread_scan' });
+      return;
+    }
     const m = sw.roster.get(memberName);
     if (!m || m.killed || m.status !== 'waiting' || m.host === 'external') return;
     const unread = sw.board.read({ sinceSeq: m.lastReadSeq || 0, limit: 30 });
@@ -1036,6 +1180,20 @@ export class SwarmManager {
   async readBoard(swarmId, { sinceSeq = 0, channel = null, agent = null, limit = 50, reader = null } = {}) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    if (sw.meta.mode === 'chat_room') {
+      const entries = this.chatRoomStore.readMessages(sw.id, { sinceSeq, channel, limit });
+      const room = this.chatRoomStore.getRoom(sw.id);
+      const reviewSummary = this.chatRoomStore.evaluateReviewStatus(sw.id);
+      return {
+        ok: true,
+        swarmId: sw.id,
+        mode: 'chat_room',
+        entries,
+        lastSeq: room ? room.lastSeq : 0,
+        room,
+        reviewSummary,
+      };
+    }
     const res = sw.board.read({ sinceSeq, channel, agent, limit });
     if (reader) {
       const m = sw.roster.get(reader);
@@ -1551,6 +1709,60 @@ export class SwarmManager {
     return summary;
   }
 
+  get chatRoomStore() {
+    if (!this._chatRoomStore) {
+      this._chatRoomStore = new ChatRoomStore(this.chatRoomsDbPath);
+    }
+    return this._chatRoomStore;
+  }
+
+  get chatRoomScheduler() {
+    if (!this._chatRoomScheduler) {
+      this._chatRoomScheduler = new ChatRoomScheduler({
+        store: this.chatRoomStore,
+        dispatchFn: this._chatRoomDispatchFn,
+        onEvent: (ev) => {
+          if (typeof this.emitEvent === 'function') {
+            try { this.emitEvent(ev.type, ev); } catch {}
+          }
+          this._notifyStatus(ev);
+        },
+      });
+    }
+    return this._chatRoomScheduler;
+  }
+
+  async controlChatRoom(swarmId, {
+    action,
+    ownerVerified = false,
+    ownerRequestId = null,
+    expectedRoomRevision = null,
+    params = {},
+  }) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    if (sw.meta.mode !== 'chat_room') {
+      return { ok: false, code: 'NOT_A_CHAT_ROOM', message: '目标不是 chat_room 模式房间' };
+    }
+    if (action === 'add_member') {
+      if (!ownerVerified) {
+        return { ok: false, code: 'OWNER_VERIFICATION_REQUIRED', error: '主人控制操作必须来自已核实的主人身份' };
+      }
+      return this.addMember(swarmId, params || {});
+    }
+    const res = this.chatRoomStore.applyRoomControlTx(swarmId, {
+      action,
+      ownerVerified,
+      ownerRequestId,
+      expectedRoomRevision,
+      params,
+    });
+    if (res.ok && action === 'resume') {
+      res.scheduled = await this.chatRoomScheduler.scheduleRoom(swarmId, { trigger: 'owner_resume' });
+    }
+    return res;
+  }
+
   async dispose() {
     if (this._monitorTimer) {
       clearInterval(this._monitorTimer);
@@ -1558,6 +1770,11 @@ export class SwarmManager {
     }
     for (const ad of Object.values(this.adapters)) {
       try { if (typeof ad.disposeAll === 'function') ad.disposeAll(); } catch {}
+    }
+    if (this._chatRoomStore) {
+      this._chatRoomStore.close();
+      this._chatRoomStore = null;
+      this._chatRoomScheduler = null;
     }
     this._boardListeners.clear();
     this._attentionListeners.clear();

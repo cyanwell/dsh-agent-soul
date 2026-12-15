@@ -60,22 +60,34 @@ export async function activate(ctx) {
   }
   ctx.registerService('swarm', manager);
 
-  // ── 9 个通用 MCP 工具 ──────────────────────────────────────────
+  // ── 11 个通用 MCP 工具（含 chat_room 专用控制工具 swarm_room_control） ──
   ctx.registerMcpTool({
     name: 'swarm_create',
-    description: '创建一个新的多路并发协作板（board.jsonl + roster + 调度限流 + 监视器）。',
+    description: '创建一个新的多路并发协作板或多人顺序群聊室（mode="chat_room" 启用单一事务账本与单入口调度）。',
     inputSchema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: '协作板标题' },
+        title: { type: 'string', description: '协作板/群聊室标题' },
         owner: { type: 'string', description: '发起/协调者名称（可选）' },
+        mode: { type: 'string', enum: ['swarm', 'chat_room'], description: '模式：swarm（默认）或 chat_room（顺序群聊室）' },
+        memberLimit: { type: 'integer', description: 'chat_room 最大成员数（默认 8）' },
+        sharedTurnLimit: { description: 'chat_room 共享回合上限（整数 >= 2，或 "unlimited"）' },
+        schedulePolicy: { type: 'string', enum: ['round_robin', 'directed_qa', 'free_chat'], description: 'chat_room 调度策略' },
+        reviewPolicy: { type: 'object', description: 'chat_room 多人评审策略（如 requiredReviewers）' },
         maxConcurrentAgents: { type: 'integer', description: '最大同时 working 成员数（默认 6，硬上限 12）' },
         maxNestingDepth: { type: 'integer', description: '最大层级深度（默认 3）' },
         maxTurnsPerAgent: { type: 'integer', description: '单成员最大唤醒轮次（默认 20）' },
         maxTokensPerAgent: { type: 'integer', description: '单成员最大 token 预算（默认 400000）' },
       },
     },
-    handler: async (args = {}) => manager.createSwarm(args),
+    handler: async (args = {}, callCtx = null) => {
+      const ownerVerified = Boolean(callCtx && callCtx.isOwner === true);
+      const wantsUnlimited = args.sharedTurnLimit === 'unlimited' || args.sharedTurnLimit === null;
+      return manager.createSwarm({
+        ...args,
+        unlimitedConfirmed: Boolean(ownerVerified && wantsUnlimited && args.unlimitedConfirmed === true),
+      });
+    },
   });
 
   ctx.registerMcpTool({
@@ -141,7 +153,13 @@ export async function activate(ctx) {
         autoWake: { type: 'boolean', description: '是否自动唤醒被 @ 的 waiting 成员（默认 true）' },
       },
     },
-    handler: async (args = {}) => manager.post(args.swarmId, args),
+    handler: async (args = {}, callCtx = null) => {
+      const ownerVerified = Boolean(callCtx && callCtx.isOwner === true);
+      return manager.post(args.swarmId, {
+        ...args,
+        isOwnerMessage: Boolean(ownerVerified && !args.turnId),
+      });
+    },
   });
 
   ctx.registerMcpTool({
@@ -243,6 +261,36 @@ export async function activate(ctx) {
       },
     },
     handler: async (args = {}) => manager.superviseMember(args.swarmId, args.name, args),
+  });
+
+  ctx.registerMcpTool({
+    name: 'swarm_room_control',
+    description: 'chat_room 群聊室主人控制工具（暂停/恢复/关闭/调整回合上限/取消当前回合/加人/设置评审策略），校验 ownerRequestId 与 expectedRoomRevision。',
+    inputSchema: {
+      type: 'object',
+      required: ['swarmId', 'action'],
+      properties: {
+        swarmId: { type: 'string' },
+        action: {
+          type: 'string',
+          enum: ['set_limit', 'add_turns', 'pause', 'resume', 'cancel_turn', 'close', 'add_member', 'set_review_policy'],
+        },
+        ownerRequestId: { type: 'string', description: '幂等请求 ID' },
+        expectedRoomRevision: { type: 'integer', description: '乐观锁房间版本号' },
+        params: { type: 'object', description: '操作参数' },
+      },
+    },
+    handler: async (args = {}, callCtx = null) => {
+      // 主人身份必须来自调用上下文核实，单独传布尔字段不构成授权
+      const ownerVerified = Boolean(callCtx && callCtx.isOwner === true);
+      return manager.controlChatRoom(args.swarmId, {
+        action: args.action,
+        ownerVerified,
+        ownerRequestId: args.ownerRequestId || null,
+        expectedRoomRevision: args.expectedRoomRevision ?? null,
+        params: args.params || {},
+      });
+    },
   });
 
   // ── Mission Control HTTP 路由与 SSE 实时事件流（仅限本机回环受信任访问） ──────────
