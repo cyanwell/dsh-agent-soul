@@ -126,6 +126,8 @@ fn frame_view(line: &IndexLine, f: FrameLite) -> FrameView {
         tool_name: f.name,
         steer: f.steer.unwrap_or(false),
         reasoning: None,
+        rewound_away: false,
+        rewind: None,
     }
 }
 
@@ -247,6 +249,8 @@ impl SoulEngine {
             return Err(e);
         }
         invalidate_pending(inner);
+        // 会话自己的权限档（FFI 19 E）：存在侧车里，开跑前设回内核；值没变不清同类许可
+        crate::permission::restore_session_mode(inner, sid);
         if origin != Origin::Autonomy {
             // 用户发起的回合（含续跑）就是用户在场的真实依据
             crate::p4::touch_activity(inner, sid);
@@ -412,18 +416,37 @@ impl SoulEngine {
             return Err(not_found(&session_id));
         };
         let page = store.page(&session_id, before_seq, limit.clamp(1, FRAMES_PAGE_MAX) as usize).map_err(io_err)?;
+        // 时间旅行（FFI 19）：书签控制帧不进对话；回溯控制帧变成 kind = rewind 的分隔帧；被跳过的帧标 rewoundAway
+        let rw = soul_core::session::timetravel::current(store, &session_id);
         let frames = page
             .items
             .into_iter()
-            .map(|(l, f)| FrameView { reasoning: frame_reasoning(store, &session_id, &l), ..frame_view(&l, f) })
+            .filter(|(_, f)| !(f.kind == "event" && f.sub_kind.as_deref() == Some(soul_core::session::timetravel::CONTROL_KIND)))
+            .map(|(l, f)| {
+                if f.kind == "event" && f.sub_kind.as_deref() == Some(soul_core::session::timetravel::REWIND_KIND) {
+                    let mark = store.read_frame_at(&session_id, &l).ok().map(|full| crate::timetravel::rewind_mark(&full.fields));
+                    return FrameView { kind: "rewind".into(), rewind: mark, ..frame_view(&l, f) };
+                }
+                let away = f.kind != "event" && f.kind != "session" && !soul_core::session::timetravel::is_visible(rw.as_ref(), f.seq);
+                FrameView { reasoning: frame_reasoning(store, &session_id, &l), rewound_away: away, ..frame_view(&l, f) }
+            })
             .collect();
         Ok(FramePage { frames, has_more: page.has_more })
     }
 
     /// 上下文统计：没采样到的字段一律 `None`。
     pub fn context_stats(&self, session_id: String) -> ContextStats {
+        // 行为监督：最近一个回合的数字（dshgo 的 AgentLoop::watchdog_stats，回合结束后还留着）
+        let watchdog = self.inner.agent.watchdog_stats(&session_id).map(|w| WatchdogVitals {
+            enabled: w.enabled,
+            nudge_count: w.nudge_count,
+            max_nudges: w.max_nudges,
+            no_progress_steps: w.no_progress_steps,
+            last_signal: w.last_signal,
+            last_summary: w.last_summary,
+        });
         match lock(&self.inner.samples).get(&session_id) {
-            None => ContextStats::default(),
+            None => ContextStats { watchdog, ..ContextStats::default() },
             Some(s) => ContextStats {
                 body_tokens: Some(s.body_tokens),
                 tail_tokens: Some(s.tail_tokens),
@@ -438,6 +461,10 @@ impl SoulEngine {
                 cache_read_tokens: s.cache_read_tokens,
                 cache_write_tokens: s.cache_write_tokens,
                 break_reason: s.break_reason.clone(),
+                prefix_cache_boundary: s.prefix_cache_boundary,
+                step_masked_results: s.step_masked_results,
+                step_mask_saved_tokens: s.step_mask_saved_tokens,
+                watchdog,
             },
         }
     }

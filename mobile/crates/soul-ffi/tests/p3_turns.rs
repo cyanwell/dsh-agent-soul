@@ -138,6 +138,7 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
             api_key: None,
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     let r = engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
@@ -182,6 +183,10 @@ fn mock_llm_turn_offline() {
     let stats = w.engine.context_stats(w.sid.clone());
     assert!(stats.body_tokens.is_some() && stats.tail_tokens.is_some());
     assert_eq!(stats.prefix_ratio, None, "第一次请求没有前缀可比");
+    // FFI 19：前缀锁死区只有开头的 system（还没有检查点）；没过压力线，没有步级遮蔽；监督开着、这一回合没出事
+    assert_eq!((stats.prefix_cache_boundary, stats.step_masked_results, stats.step_mask_saved_tokens), (Some(1), 0, 0));
+    let wd = stats.watchdog.expect("跑过回合就有监督的数字");
+    assert!(wd.enabled && wd.nudge_count == 0 && wd.last_signal.is_none(), "{wd:?}");
     assert_eq!(w.engine.context_stats("s_ffffffffffffffff".into()), ContextStats::default(), "没采样的会话全是 None");
     let st = w.engine.status();
     assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
@@ -200,6 +205,10 @@ fn approval_roundtrip() {
     assert_eq!((req.tool.as_str(), req.level, req.expires_in_sec), ("soul_ledger_append", CapabilityLevel::L3, 60));
     assert!(matches!(h.state(), TurnState::WaitingApproval { .. }));
     assert!(matches!(h.approve("apr_wrong".into(), ApprovalDecision::Approve), Err(SoulError::NotFound { .. })));
+    // FFI 19 E：L3 不给「本会话允许同类」，报错后审批还挂着，照常能批
+    assert_eq!((req.session_grantable, req.category.as_deref()), (false, Some("execute")));
+    assert!(matches!(h.approve_for_session(req.request_id.clone()), Err(SoulError::Invalid { code, .. }) if code == "APPROVAL_NOT_GRANTABLE"));
+    assert!(matches!(h.state(), TurnState::WaitingApproval { .. }));
     h.approve(req.request_id.clone(), ApprovalDecision::Approve).unwrap();
     assert!(matches!(h.approve(req.request_id.clone(), ApprovalDecision::Approve), Err(SoulError::NotFound { .. })), "一次性");
     assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
@@ -216,6 +225,58 @@ fn approval_roundtrip() {
     assert!(tool_results(&w)[1].contains("CAPABILITY_APPROVAL_DENIED"));
     let denied = rec.all().into_iter().filter_map(|e| if let Ev::Tool(t) = e { Some(t) } else { None }).find(|t| t.phase == ToolPhase::Denied);
     assert!(denied.is_some(), "工具卡片显示「被拒」");
+}
+
+/// FFI 19 E 会话权限档：默认档 AcceptEdits 不问改动；会话切到 Default 后 L2 要批，选「本会话允许同类」后同会话不再问；
+/// 档位落盘，重开引擎还在；同类许可只在内存里。
+#[test]
+fn permission_modes_and_session_grant() {
+    let args = json!({"type": "fact", "text": "用户喜欢喝茶"});
+    let a2 = args.clone();
+    let w = world(move |_, n| if n % 2 == 0 { sse_tool("call_f", "soul_ledger_append", a2.clone()) } else { mock::sse_text(&["记下了"]) });
+    let e = &w.engine;
+    assert_eq!(e.permission_modes().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["default", "accept-edits", "auto", "plan"]);
+    assert!(e.permission_modes().iter().all(|m| !m.label.is_empty() && !m.description.is_empty()));
+    assert_eq!(e.default_permission_mode(), PermissionMode::AcceptEdits);
+    let p = e.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit, p.grants.len()), (PermissionMode::AcceptEdits, false, 0));
+    assert!(matches!(e.session_permission("s_0123456789abcdef".into()), Err(SoulError::NotFound { .. })));
+    // 默认档：改动直接放行，不弹审批
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("记一下"), o).unwrap();
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    assert!(!rec.all().iter().any(|ev| matches!(ev, Ev::Approval(_))), "AcceptEdits 不问改动");
+    // 切到 Default：L2 要批，可以本会话允许
+    e.set_session_permission_mode(w.sid.clone(), Some(PermissionMode::Default)).unwrap();
+    let (rec, o) = obs();
+    let h = e.start_turn(w.sid.clone(), input("再记一下"), o).unwrap();
+    let req = rec.wait("on_approval", |evs| evs.iter().find_map(|ev| if let Ev::Approval(r) = ev { Some(r.clone()) } else { None }));
+    assert_eq!((req.level, req.session_grantable, req.category.as_deref()), (CapabilityLevel::L2, true, Some("edit")));
+    h.approve_for_session(req.request_id.clone()).unwrap();
+    assert!(matches!(h.approve_for_session(req.request_id), Err(SoulError::NotFound { .. })), "一次性");
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    let p = e.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit, p.grants.clone()), (PermissionMode::Default, true, vec!["edit".to_string()]));
+    // 同会话再来：不再问
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("第三次"), o).unwrap();
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    assert!(!rec.all().iter().any(|ev| matches!(ev, Ev::Approval(_))), "同类已允许");
+    // 收回许可
+    e.clear_session_grants(w.sid.clone()).unwrap();
+    assert!(e.session_permission(w.sid.clone()).unwrap().grants.is_empty());
+    // 默认档落盘；会话档位落在会话目录
+    e.set_default_permission_mode(PermissionMode::Plan).unwrap();
+    assert_eq!(e.default_permission_mode(), PermissionMode::Plan);
+    e.shutdown(3000);
+    let (reopened, _e) = open(w._dir.path(), true);
+    assert_eq!(reopened.default_permission_mode(), PermissionMode::Plan);
+    let p = reopened.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit, p.grants.len()), (PermissionMode::Default, true, 0), "许可只在内存里");
+    // 回到跟随默认档
+    reopened.set_session_permission_mode(w.sid.clone(), None).unwrap();
+    let p = reopened.session_permission(w.sid.clone()).unwrap();
+    assert_eq!((p.mode, p.explicit), (PermissionMode::Plan, false));
 }
 
 /// 挂起的 ask_user / 审批：换 observer（转屏、从通知点回来）后先补发当前状态，再补发挂起的弹窗。
@@ -373,6 +434,7 @@ fn turn_end_indexes_the_session() {
         kinds: vec![],
         limit: 10,
         fresh: false,
+        explain: false,
     };
     // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
     let deadline = Instant::now() + Duration::from_secs(5);

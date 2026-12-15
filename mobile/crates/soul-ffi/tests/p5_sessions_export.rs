@@ -76,6 +76,7 @@ fn archive_restore_delete_with_busy_and_images() {
             api_key: None,
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "m".into(), reasoning_effort: None }).unwrap();
@@ -156,6 +157,7 @@ fn ledger_display_name_is_presentation_only() {
             api_key: None,
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "m".into(), reasoning_effort: None }).unwrap();

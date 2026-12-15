@@ -82,6 +82,8 @@ pub struct SavedKey {
 pub enum ProbeOutcome {
     Ok {
         models: Vec<String>,
+        /// 上游顺带给了窗口的模型：模型 id（同 `models` 里的写法）→ 窗口（FFI 19 §1.19 F，来源 Upstream）。
+        windows: std::collections::BTreeMap<String, u64>,
         endpoint: String,
     },
     Failed {
@@ -207,6 +209,97 @@ pub fn extract_model_ids(payload: &Value) -> Vec<String> {
     ids
 }
 
+/// 一个模型元数据里的上下文窗口（照电脑端 v4.2.4 `context-window.mjs` 的 extractContextWindowFromModelEntry）：
+/// OpenAI / OpenRouter / vLLM / LM Studio / Gemini / Anthropic / Ollama 的各种写法，按先后取第一个合法的
+/// （2048 到 1000 万，同 [`crate::model_profile::MAX_CONTEXT_WINDOW`]）。
+pub fn extract_context_window(entry: &Value) -> Option<u64> {
+    use crate::model_profile::{MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW};
+    let valid = |v: Option<&Value>| -> Option<u64> {
+        let n = match v? {
+            Value::Number(n) => n.as_f64()?,
+            Value::String(s) => s.trim().parse::<f64>().ok()?,
+            _ => return None,
+        };
+        (n.is_finite() && n >= MIN_CONTEXT_WINDOW as f64 && n <= MAX_CONTEXT_WINDOW as f64).then_some(n.floor() as u64)
+    };
+    let obj = entry.as_object()?;
+    let direct = [
+        obj.get("context_length"),
+        obj.get("context_window"),
+        obj.get("contextWindow"),
+        obj.get("max_context_length"),
+        obj.get("max_model_len"),
+        obj.get("inputTokenLimit"),
+        obj.get("input_token_limit"),
+        obj.get("max_input_tokens"),
+        obj.get("max_context_tokens"),
+        obj.get("n_ctx_train"),
+        entry.pointer("/top_provider/context_length"),
+        entry.pointer("/limits/context"),
+        entry.pointer("/architecture/context_length"),
+    ];
+    if let Some(w) = direct.into_iter().find_map(valid) {
+        return Some(w);
+    }
+    // Ollama /api/show：model_info 里的「<架构>.context_length」
+    if let Some(info) = obj.get("model_info").and_then(Value::as_object)
+        && let Some(w) = info.iter().filter(|(k, _)| k.eq_ignore_ascii_case("context_length") || k.to_ascii_lowercase().ends_with(".context_length")).find_map(|(_, v)| valid(Some(v)))
+    {
+        return Some(w);
+    }
+    // Ollama /api/show：parameters 文本里的「num_ctx 32768」
+    let params = obj.get("parameters").and_then(Value::as_str)?;
+    let mut it = params.split_whitespace();
+    while let Some(tok) = it.next() {
+        if tok.eq_ignore_ascii_case("num_ctx") {
+            let n = it.next()?;
+            if (4..=8).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) {
+                return valid(Some(&Value::String(n.to_string())));
+            }
+        }
+    }
+    None
+}
+
+/// 探测结果里每个模型的窗口：模型 id 的写法同 [`extract_model_ids`]（去 `models/` 前缀）；没给窗口的模型不出现。
+pub fn extract_model_windows(payload: &Value) -> std::collections::BTreeMap<String, u64> {
+    let list = payload.get("data").and_then(Value::as_array).or_else(|| payload.get("models").and_then(Value::as_array)).or_else(|| payload.as_array());
+    let mut out = std::collections::BTreeMap::new();
+    for m in list.into_iter().flatten() {
+        let Some(id) = ["id", "name", "model"].iter().find_map(|k| m.get(*k).and_then(Value::as_str).filter(|s| !s.trim().is_empty())) else { continue };
+        let id = id.trim();
+        let clean = id.strip_prefix("models/").unwrap_or(id).trim();
+        if clean.is_empty() || utf16_len(clean) > MAX_MODEL_ID_LEN || out.len() >= MAX_PROBE_MODELS {
+            continue;
+        }
+        if let Some(w) = extract_context_window(m) {
+            out.entry(clean.to_string()).or_insert(w);
+        }
+    }
+    out
+}
+
+/// 在探测记下的窗口表里找某个模型（照电脑端 extractUpstreamContextWindowFromModelPayload）：
+/// 先不分大小写精确匹配，再认去掉供应商前缀的裸名（openrouter 的 `deepseek/deepseek-v4` 对 `deepseek-v4`，反过来也行）。
+pub fn upstream_window_for(windows: &std::collections::BTreeMap<String, u64>, model: &str) -> Option<u64> {
+    let norm = |s: &str| s.trim().strip_prefix("models/").unwrap_or(s.trim()).to_lowercase();
+    let want = norm(model);
+    if want.is_empty() {
+        return None;
+    }
+    let mut loose = None;
+    for (id, w) in windows {
+        let n = norm(id);
+        if n == want {
+            return Some(*w);
+        }
+        if loose.is_none() && (n.ends_with(&format!("/{want}")) || want.ends_with(&format!("/{n}"))) {
+            loose = Some(*w);
+        }
+    }
+    loose
+}
+
 /// 探测。参数不合法返回 `Err`；连不上、鉴权没过、不是 JSON 之类返回 `Ok(ProbeOutcome::Failed)`（同仓库返回 200 + ok:false）。
 ///
 /// `saved`：没带 key 时按供应商 id 取已保存的地址和 key；只有在真要用的时候才调用（免得无谓地解密）。
@@ -281,7 +374,7 @@ pub async fn probe_models(
             Err(e) => return failed(format!("连不上：{}", redact(&e.to_string())), None, Some(UNREACHABLE_HINT)),
         };
         match serde_json::from_slice::<Value>(&body) {
-            Ok(payload) => ProbeOutcome::Ok { models: extract_model_ids(&payload), endpoint: endpoint.clone() },
+            Ok(payload) => ProbeOutcome::Ok { models: extract_model_ids(&payload), windows: extract_model_windows(&payload), endpoint: endpoint.clone() },
             Err(_) => failed("返回的不是 JSON".into(), None, None),
         }
     };
@@ -295,6 +388,36 @@ pub async fn probe_models(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// FFI 19 §1.19 F：各家 /models 的窗口写法（照电脑端 extractContextWindowFromModelEntry），以及按模型名找。
+    #[test]
+    fn upstream_windows_from_model_lists() {
+        use serde_json::json;
+        let e = |v: Value| extract_context_window(&v);
+        assert_eq!(e(json!({"id": "a", "context_length": 131072})), Some(131_072), "OpenRouter / vLLM");
+        assert_eq!(e(json!({"name": "models/gemini-x", "inputTokenLimit": 1048576})), Some(1_048_576), "Gemini");
+        assert_eq!(e(json!({"id": "a", "max_model_len": "32768"})), Some(32_768), "字符串数字也认");
+        assert_eq!(e(json!({"id": "a", "top_provider": {"context_length": 65536}})), Some(65_536));
+        assert_eq!(e(json!({"model_info": {"qwen2.context_length": 32768}})), Some(32_768), "Ollama /api/show");
+        assert_eq!(e(json!({"parameters": "temperature 0.7\nnum_ctx 8192"})), Some(8192), "Ollama parameters");
+        assert_eq!(e(json!({"id": "a", "context_length": 100})), None, "太小当没有");
+        assert_eq!(e(json!({"id": "a", "context_length": 100, "context_window": 200000})), Some(200_000), "不合法的跳过、取下一个");
+        assert_eq!(e(json!({"id": "a"})), None);
+
+        let payload = json!({"data": [
+            {"id": "deepseek/deepseek-v4", "context_length": 1048576},
+            {"id": "models/gemini-x", "inputTokenLimit": 1000000},
+            {"id": "no-window"},
+        ]});
+        let w = extract_model_windows(&payload);
+        assert_eq!(w.len(), 2, "没给窗口的不出现：{w:?}");
+        assert_eq!(w.get("gemini-x"), Some(&1_000_000), "去 models/ 前缀，和 extract_model_ids 一致");
+        assert_eq!(upstream_window_for(&w, "DeepSeek/DeepSeek-V4"), Some(1_048_576), "不分大小写");
+        assert_eq!(upstream_window_for(&w, "deepseek-v4"), Some(1_048_576), "裸名认得带供应商前缀的");
+        assert_eq!(upstream_window_for(&w, "models/gemini-x"), Some(1_000_000));
+        assert_eq!(upstream_window_for(&w, "no-window"), None);
+        assert_eq!(upstream_window_for(&w, ""), None);
+    }
 
     #[test]
     fn ip_rules() {

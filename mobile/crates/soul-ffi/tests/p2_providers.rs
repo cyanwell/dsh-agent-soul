@@ -125,6 +125,7 @@ fn relay(id: &str, key: Option<&str>) -> ProviderInput {
         api_key: key.map(str::to_string),
         temperature: None,
         auth_style: None,
+        context_window: None,
     }
 }
 
@@ -272,6 +273,77 @@ async fn test_and_probe_against_local_server() {
     assert!(matches!(engine.test_provider("rclosed".into()).await, Err(SoulError::Network { phase: SendPhase::BeforeSend, .. })));
     assert!(matches!(engine.test_provider("rhangup".into()).await, Err(SoulError::Network { phase: SendPhase::AfterSend, .. })));
     assert_eq!(hangup.count(), 1, "发出后结果不明的不重试");
+}
+
+fn window_only(w: Option<u64>) -> ModelOverride {
+    ModelOverride {
+        provider: String::new(),
+        model: String::new(),
+        context_window: w,
+        max_output_tokens: None,
+        supports_vision: None,
+        supports_reasoning: None,
+        reasoning_efforts: None,
+        default_reasoning_effort: None,
+        disable_thinking_compat: None,
+    }
+}
+
+/// FFI 19 §1.19 F 上下文窗：上游（探测记下）< 供应商级 < 只写模型名的覆写 < 供应商 + 模型的覆写；
+/// 还没保存的供应商先探测、再保存同一地址时，探到的窗口记到它名下；越界的窗口整包拒绝。
+#[tokio::test]
+async fn context_window_layers() {
+    let srv = mock::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/models") => mock::json_reply(200, json!({"data": [{"id": "m1", "context_length": 64000}, {"id": "m2"}]})),
+        _ => mock::json_reply(404, json!({})),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _events) = open(dir.path(), true);
+    let base = format!("{}/v1", srv.url);
+    let input = ProviderInput { base_url: base.clone(), model: Some("m1".into()), models: None, ..relay("w-relay", Some(KEY)) };
+    engine.save_provider(input.clone()).unwrap();
+    let win = |p: &str, m: &str| {
+        let v = engine.model_profile(p.into(), m.into()).unwrap();
+        (v.context_window, v.window_source)
+    };
+    assert_eq!(win("w-relay", "m1").1, WindowSource::Default);
+    // 已保存的供应商：探测到的窗口直接记下
+    let out = engine.probe_models(ProbeInput { protocol: "openai".into(), base_url: base.clone(), api_key: None, provider: Some("w-relay".into()) }).await.unwrap();
+    assert_eq!(out.context_windows, [ProbedWindow { model: "m1".into(), context_window: 64000 }]);
+    assert_eq!(win("w-relay", "m1"), (64000, WindowSource::Upstream));
+    assert_eq!(win("w-relay", "m2").1, WindowSource::Default, "上游没给窗口的模型照旧");
+    // 供应商级 > 上游
+    let v = engine.save_provider(ProviderInput { context_window: Some(200_000), ..input.clone() }).unwrap();
+    assert_eq!(v.context_window, Some(200_000));
+    assert_eq!(win("w-relay", "m1"), (200_000, WindowSource::User));
+    assert_eq!(win("w-relay", "m2"), (200_000, WindowSource::User));
+    // 只写模型名 > 供应商级；不分供应商
+    engine.set_global_model_override("m1".into(), Some(window_only(Some(100_000)))).unwrap();
+    assert_eq!(win("w-relay", "m1"), (100_000, WindowSource::User));
+    assert_eq!(win("w-relay", "m2"), (200_000, WindowSource::User));
+    let g = engine.global_model_overrides();
+    assert_eq!((g.len(), g[0].provider.as_str(), g[0].model.as_str(), g[0].context_window), (1, "", "m1", Some(100_000)));
+    // 供应商 + 模型 > 只写模型名
+    engine.set_model_override(ModelOverride { provider: "w-relay".into(), model: "m1".into(), ..window_only(Some(50_000)) }).unwrap();
+    assert_eq!(win("w-relay", "m1"), (50_000, WindowSource::User));
+    // 越界整包拒绝
+    assert!(matches!(engine.set_global_model_override("m1".into(), Some(window_only(Some(10)))), Err(SoulError::Invalid { .. })));
+    assert!(matches!(engine.save_provider(ProviderInput { context_window: Some(10), ..input.clone() }), Err(SoulError::Invalid { field, .. }) if field == "contextWindow"));
+    // 删掉：传 None
+    engine.clear_model_override("w-relay".into(), "m1".into()).unwrap();
+    engine.set_global_model_override("m1".into(), None).unwrap();
+    assert!(engine.global_model_overrides().is_empty());
+    assert_eq!(win("w-relay", "m1"), (200_000, WindowSource::User));
+    // 还没保存的供应商：先探测，再保存同一地址
+    let out = engine.probe_models(ProbeInput { protocol: "openai".into(), base_url: base.clone(), api_key: Some(KEY.into()), provider: None }).await.unwrap();
+    assert!(out.ok && out.context_windows.len() == 1);
+    engine.save_provider(ProviderInput { base_url: format!("{base}/"), ..relay("w-two", Some(KEY)) }).unwrap();
+    assert_eq!(win("w-two", "m1"), (64000, WindowSource::Upstream));
+    // 删掉供应商连同上游窗口
+    engine.remove_provider("w-relay".into()).unwrap();
+    engine.save_provider(ProviderInput { model: Some("m1".into()), models: None, ..relay("w-relay", Some(KEY)) }).unwrap();
+    assert_eq!(win("w-relay", "m1").1, WindowSource::Default);
 }
 
 /// 整体只读时供应商相关的写一律拒绝，一个字节都不写；读照常。

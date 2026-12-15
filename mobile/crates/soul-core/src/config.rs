@@ -46,6 +46,9 @@ pub struct ProviderSpec {
     /// 鉴权写法：`bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`；None 按协议默认（auto）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_style: Option<String>,
+    /// 供应商级默认窗口（FFI 19 §1.19 F）：这个供应商下没有更具体覆写的模型都用它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 fn enabled_default() -> bool {
@@ -67,6 +70,7 @@ impl ProviderSpec {
             created_at: 0,
             temperature: None,
             auth_style: None,
+            context_window: None,
         }
     }
 
@@ -82,6 +86,7 @@ impl ProviderSpec {
             && self.enabled
             && self.temperature.is_none()
             && self.auth_style.is_none()
+            && self.context_window.is_none()
     }
 }
 
@@ -102,6 +107,14 @@ pub struct LlmSettings {
     /// 因为模型名里本来就可能带斜杠（如 openrouter 的 `anthropic/claude-…`）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_overrides: BTreeMap<String, BTreeMap<String, ModelOverrideSpec>>,
+    /// 只写模型名、不分供应商的覆写（FFI 19 §1.19 F）：模型名 → 覆写。
+    /// 优先级在「供应商 + 模型」覆写之下、供应商级窗口之上，逐字段合并。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub global_model_overrides: BTreeMap<String, ModelOverrideSpec>,
+    /// 探测时从上游模型列表读到的窗口（FFI 19 §1.19 F）：供应商 id → 模型名 → 窗口。
+    /// 落盘是为了重启后不必再探测；只作为「上游」这一级，低于所有用户设置。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_windows: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 /// 一个模型的覆写，落盘形状（键名对齐电脑端 `normalizeModelOverrideEntry`）。`None` = 不覆写。
@@ -245,6 +258,30 @@ mod tests {
         let text = std::fs::read_to_string(providers_file(&p)).unwrap();
         assert!(text.contains("\"modelOverrides\"") && text.contains("\"contextWindow\": 32768") && !text.contains("maxTokens"), "{text}");
         assert_eq!(load_llm_settings(&p, true).unwrap().value.model_overrides["openrouter"]["anthropic/claude-x"], spec);
+    }
+
+    /// FFI 19 §1.19 F：供应商级窗口、只写模型名的覆写、上游窗口。老文件没有这些键照样能读，
+    /// 没设时写回也不出现；设了能往返；配了供应商级窗口的预设项不算光秃秃。
+    #[test]
+    fn context_window_layers_roundtrip() {
+        let (_d, p) = paths();
+        std::fs::create_dir_all(p.config()).unwrap();
+        std::fs::write(providers_file(&p), r#"{"providers":{"r":{"provider":"r","custom":true}}}"#).unwrap();
+        let mut s = load_llm_settings(&p, true).unwrap().value;
+        assert!(s.providers["r"].context_window.is_none() && s.global_model_overrides.is_empty() && s.upstream_windows.is_empty());
+        save_llm_settings(&p, &s).unwrap();
+        let text = std::fs::read_to_string(providers_file(&p)).unwrap();
+        assert!(!text.contains("contextWindow") && !text.contains("globalModelOverrides") && !text.contains("upstreamWindows"), "{text}");
+        s.providers.get_mut("r").unwrap().context_window = Some(200_000);
+        s.global_model_overrides.insert("glm-4.6".into(), ModelOverrideSpec { context_window: Some(131_072), ..Default::default() });
+        s.upstream_windows.entry("r".into()).or_default().insert("vendor/m-1".into(), 64_000);
+        save_llm_settings(&p, &s).unwrap();
+        let text = std::fs::read_to_string(providers_file(&p)).unwrap();
+        assert!(text.contains("\"globalModelOverrides\"") && text.contains("\"upstreamWindows\"") && text.contains("\"contextWindow\": 200000"), "{text}");
+        assert_eq!(load_llm_settings(&p, true).unwrap().value, s);
+        let mut bare = ProviderSpec::new("deepseek-official");
+        bare.context_window = Some(65_536);
+        assert!(!bare.is_bare(), "配了供应商级窗口就不是光秃秃的预设项");
     }
 
     /// FFI 17：温度和鉴权写法。老文件没有这两个键照样能读（None）；没设时写回也不出现；设了能往返。

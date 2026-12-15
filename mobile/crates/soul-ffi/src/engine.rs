@@ -98,6 +98,8 @@ pub(crate) struct Inner {
     pub(crate) link_rt: Mutex<crate::link::LinkRuntime>,
     /// 远程灵魂（FFI 18，只在内存里）。
     pub(crate) remote: Arc<crate::remote::RemoteRuntime>,
+    /// 检查点回溯的确认令牌（FFI 19，只在内存里）。
+    pub(crate) rewind_tickets: crate::timetravel::Tickets,
     /// 心跳串行：冷启动、回到前台、WorkManager 可能同时触发，state.json 只能有一个写者。
     pub(crate) heartbeat_lock: tokio::sync::Mutex<()>,
     /// 记忆同步（FFI 15）：同一时刻只跑一次预演或执行。
@@ -548,6 +550,7 @@ impl SoulEngine {
             last_doctor: Mutex::new(None),
             link_rt: Mutex::new(crate::link::LinkRuntime::default()),
             remote: Arc::new(crate::remote::RemoteRuntime::default()),
+            rewind_tickets: crate::timetravel::Tickets::default(),
             heartbeat_lock: tokio::sync::Mutex::new(()),
             memsync_run: Arc::new(tokio::sync::Mutex::new(())),
             memsync_file: Mutex::new(()),

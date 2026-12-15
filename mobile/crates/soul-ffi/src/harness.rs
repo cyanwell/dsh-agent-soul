@@ -191,7 +191,26 @@ impl SoulEngine {
         self.model_profile(provider, model)
     }
 
-    /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 17）。
+    /// 只写模型名、不分供应商的覆写（FFI 19 §1.19 F），按模型名排序。每项的 `provider` 是空串。
+    /// 优先级在「供应商 + 模型」的覆写之下、供应商级窗口之上，逐字段合并。
+    pub fn global_model_overrides(&self) -> Vec<ModelOverride> {
+        self.inner.llm.global_model_overrides().iter().map(|(m, o)| from_llm("", m, o)).collect()
+    }
+
+    /// 写入只写模型名的覆写：`value` 里的 `provider`、`model` 不看，以参数 `model` 为准；传 None 或全部字段为空等于删除。
+    /// 校验同 `set_model_override`，任一项越界整包拒绝。整体只读报 `ReadOnly`。
+    #[uniffi::method(default(value = None))]
+    pub fn set_global_model_override(&self, model: String, value: Option<ModelOverride>) -> Result<(), SoulError> {
+        self.inner.alive()?;
+        self.inner.writable()?;
+        let clean = match value {
+            None => None,
+            Some(v) => Some(validate_override(&to_llm(&v)).map_err(|e| SoulError::invalid("INVALID_INPUT", e.field, e.message))?),
+        };
+        self.inner.llm.put_global_model_override(&model, clean)
+    }
+
+    /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 19 起窗口六级优先）。
     ///
     /// 和回合用同一把尺子（电脑端 v2.6.1 `/api/context/vitals` 的修复，内核#A-03）：
     /// - 分子 = 最后一个检查点起的历史 + 系统前缀（① persona ② manual ③ index，估算同回合的六槽位），乘本进程的校准因子；
@@ -416,6 +435,9 @@ pub struct HuanqiSettings {
     /// 同一条放过以后几轮内不再放（4；0..=50）。
     #[uniffi(default = 4)]
     pub recall_cooldown_turns: u32,
+    /// 行为监督（true；FFI 19，H-01）。阈值保持内核默认，不开放。
+    #[uniffi(default = true)]
+    pub watchdog_enabled: bool,
 }
 
 impl Default for HuanqiSettings {
@@ -449,6 +471,7 @@ fn from_loop(c: &soul_core::agent::LoopConfig) -> HuanqiSettings {
         recall_min_score: c.recall.min_score,
         recall_dwell_turns: c.recall.dwell_turns,
         recall_cooldown_turns: c.recall.cooldown_turns,
+        watchdog_enabled: c.watchdog.enabled,
     }
 }
 
@@ -475,6 +498,7 @@ fn apply_to(mut c: soul_core::agent::LoopConfig, s: &HuanqiSettings) -> soul_cor
         dwell_turns: s.recall_dwell_turns,
         cooldown_turns: s.recall_cooldown_turns,
     };
+    c.watchdog.enabled = s.watchdog_enabled;
     c
 }
 
@@ -580,7 +604,8 @@ fn settings_from_json(bytes: &[u8]) -> HuanqiSettings {
 
 /// 引擎打开时用：读 `config/harness.json` 合成回合配置。没有就用默认值；坏了宽松回落（只记日志，不让引擎打不开）。
 pub(crate) fn loop_config_from_disk(paths: &soul_core::paths::Paths) -> soul_core::agent::LoopConfig {
-    let base = soul_core::agent::LoopConfig::default();
+    // 新会话的默认权限档单独存在 config/permission.json（FFI 19 E），存换气设置时不会被冲掉
+    let base = soul_core::agent::LoopConfig { permission_mode: crate::permission::default_from_disk(paths), ..Default::default() };
     let Ok(bytes) = std::fs::read(settings_file(paths)) else { return base };
     apply_to(base, &settings_from_json(&bytes))
 }

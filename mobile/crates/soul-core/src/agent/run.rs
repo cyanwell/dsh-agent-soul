@@ -40,7 +40,7 @@ use super::context::{
     Fingerprint, canonical_json, drop_orphan_tool_results, estimate_tokens, frames_to_dialog_with, prefix_break_at, prefix_fingerprint, prefix_match,
     select_active_window, sha256_hex,
 };
-use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold};
+use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold_stats};
 use super::guard::{GuardVerdict, ProcessGuard};
 use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
 use super::recall::{self, Recaller};
@@ -291,6 +291,25 @@ pub struct ContextSample {
     /// `window-slide`（长会话尾读的起点往后挪了）、`trimmed`（预算裁掉的老轮数变了）、`turn-fold`（新回合把上一回合的工具结果折叠了）。
     /// 没断开、第一次请求、判断不了都是 `None`。
     pub break_reason: Option<String>,
+    /// 前缀缓存锁死到第几条消息（FFI 19）：开头的 system，加上历史开头的检查点块（K-01 以后是 user 消息）。
+    pub prefix_cache_boundary: Option<u32>,
+    /// 这一次请求里步级遮蔽了几条工具结果、省了多少 token（K-02，FFI 19）。
+    pub step_masked_results: u32,
+    pub step_mask_saved_tokens: u64,
+}
+
+/// 前缀缓存锁死区有几条消息：开头的 system，加上紧跟的检查点（老格式的 system，或 K-01 以后以标签开头的 user）。
+fn prefix_cache_boundary(messages: &[Value]) -> u32 {
+    let mut n = messages.iter().take_while(|m| m["role"] == "system").count();
+    if let Some(m) = messages.get(n)
+        && m["role"] == "user"
+    {
+        let text = m["content"].as_str().or_else(|| m["content"][0]["text"].as_str()).unwrap_or("");
+        if text.starts_with(super::context::CHECKPOINT_CONTEXT_TAG) {
+            n += 1;
+        }
+    }
+    n as u32
 }
 
 /// 某个会话上一次请求的前缀记录（只在内存里）：指纹，加上判断前缀为什么断开要用的几样。
@@ -746,21 +765,24 @@ impl AgentLoop {
     /// 回合开头定锚：最新一条 user 帧的索引行。先在尾读范围里找；找不到而且会话比尾读范围长（续跑时上一回合特别长）
     /// 再翻整份索引——只读索引，不读帧文件。
     fn anchor_line(&self, sid: &str) -> io::Result<Option<IndexLine>> {
-        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
+        // 回溯过（FFI 19）就只在活跃视图里找
+        let tail = crate::session::timetravel::visible_tail_lines(&self.sessions, sid, CONTEXT_TAIL_FRAMES)?;
         if let Some(l) = tail.iter().rev().find(|l| l.kind == "user") {
             return Ok(Some(l.clone()));
         }
         if tail.len() < CONTEXT_TAIL_FRAMES || tail.first().is_some_and(|l| l.seq == 0) {
             return Ok(None);
         }
-        Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user"))
+        let rw = crate::session::timetravel::current(&self.sessions, sid);
+        Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user" && crate::session::timetravel::is_visible(rw.as_ref(), l.seq)))
     }
 
     /// 这一步的上下文帧（S-03）：按索引偏移只读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧（起点对齐、锚点钉住，见
     /// [`pick_context_lines`]），图片只原样读最新一条带图的 user 帧。截断了就去掉调用在范围外的工具结果。
     /// 活跃窗口照旧从最后一个压缩检查点算起；检查点早于尾读范围时按尾读范围算（同电脑端）。返回帧和尾读起点。
     fn context_frames(&self, sid: &str, anchor: Option<&IndexLine>) -> io::Result<(Vec<Frame>, Option<u64>)> {
-        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
+        // 回溯过（FFI 19 时间旅行）就只取活跃视图里的帧；被跳过的那段在盘上，模型看不见
+        let tail = crate::session::timetravel::visible_tail_lines(&self.sessions, sid, CONTEXT_TAIL_FRAMES)?;
         let (lines, tail_start) = pick_context_lines(tail, anchor, CONTEXT_TAIL_FRAMES, CONTEXT_TAIL_ALIGN);
         let mut frames = self.sessions.read_frames(sid, &lines, ImagePolicy::LatestUser)?;
         if tail_start.is_some() {
@@ -948,7 +970,7 @@ impl AgentLoop {
             // 一步之内最多两次重来：水位到了先压缩再装配；服务商回「上下文超长」时压缩后只重发一次
             let (reply, partial_reasoning, raw_estimate) = 'attempt: loop {
                 // turn-fold：过往回合的工具结果折成「摘要 + 门牌」，当前回合原文（超巨型照样截断）；纯内存投影
-                let window: Vec<Frame> = project_turn_fold(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
+                let (window, mask_stats) = project_turn_fold_stats(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
                 let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
                 let assembled = assemble(SlotInputs {
                     persona: prompt.persona.clone(),
@@ -1047,6 +1069,9 @@ impl AgentLoop {
                     cache_read_tokens: None,
                     cache_write_tokens: None,
                     break_reason,
+                    prefix_cache_boundary: Some(prefix_cache_boundary(&assembled.messages)),
+                    step_masked_results: mask_stats.masked,
+                    step_mask_saved_tokens: mask_stats.saved_tokens,
                 });
 
                 if cancel.is_cancelled() {

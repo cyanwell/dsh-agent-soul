@@ -65,6 +65,7 @@ fn provider(id: &str, base: &str, model: &str) -> ProviderInput {
         api_key: None,
         temperature: None,
         auth_style: None,
+        context_window: None,
     }
 }
 
@@ -222,7 +223,67 @@ fn watchdog_stops_turns_without_progress() {
         let at: Vec<u64> = events[..2].iter().map(|e| e["step"].as_u64().unwrap()).collect();
         assert_eq!(at, nudge_steps, "{signal}");
         assert_eq!(events[2]["step"].as_u64(), Some(steps), "{signal}");
+        // FFI 19：体征里看得到这一回合的监督数字
+        let wd = w.engine.context_stats(sid.clone()).watchdog.expect("体征里有监督");
+        assert_eq!((wd.nudge_count, wd.max_nudges, wd.last_signal.as_deref()), (2, 2, Some(signal)), "{wd:?}");
     }
+    // 设置里关掉监督：内核照办，设置读回来也是关
+    let mut hs = w.engine.huanqi_settings();
+    assert!(hs.watchdog_enabled, "默认开");
+    hs.watchdog_enabled = false;
+    w.engine.set_huanqi_settings(hs).unwrap();
+    assert!(!w.engine.huanqi_settings().watchdog_enabled);
+}
+
+/// FFI 19 时间旅行（§1.19 A）：书签、对比、两步回溯（令牌不对 / 中间又说了话都拒）、撤销；
+/// 回溯以后模型看不见被跳过的那段，`frames()` 照样翻得到（标灰），还有一条回溯分隔帧。
+#[test]
+fn checkpoint_time_travel() {
+    let w = world();
+    let sid = w.sid.clone();
+    let last_body_text = |w: &World| w.mock.bodies().last().map(|b| b["messages"].to_string()).unwrap_or_default();
+    run_turn(&w, &sid, input("第一轮 暗号甲", None));
+    let bm = w.engine.create_checkpoint(sid.clone(), Some("第一轮结束".into())).unwrap();
+    assert_eq!((bm.kind.as_str(), bm.label.as_str(), bm.current, bm.frame_count), ("bookmark", "第一轮结束", true, 2));
+    run_turn(&w, &sid, input("第二轮 暗号乙", None));
+    let d = w.engine.checkpoint_diff(sid.clone(), bm.checkpoint_id.clone(), "current".into()).unwrap();
+    assert_eq!((d.delta_frames, d.added_kinds.get("user").copied()), (2, Some(1)));
+    assert!(d.added_previews.iter().any(|p| p.preview.contains("暗号乙")));
+
+    // 令牌不对
+    assert_eq!(invalid_field(w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), "rw_nope".into())), "confirmToken");
+    // 预览以后又说了话：令牌作废
+    let stale = w.engine.rewind_preview(sid.clone(), bm.checkpoint_id.clone()).unwrap();
+    assert_eq!(stale.hidden_frames, 2);
+    run_turn(&w, &sid, input("插一句", None));
+    assert!(matches!(w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), stale.confirm_token), Err(SoulError::Gate { code, .. }) if code == "REWIND_STALE"));
+
+    let pv = w.engine.rewind_preview(sid.clone(), bm.checkpoint_id.clone()).unwrap();
+    assert_eq!((pv.hidden_frames, pv.expires_in_sec), (4, 120));
+    let r = w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), pv.confirm_token.clone()).unwrap();
+    assert_eq!(r.active_frame_count, 2);
+    assert!(w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), pv.confirm_token).is_err(), "令牌只能用一次");
+    let fs = frames(&w, &sid);
+    let mark = fs.iter().find(|f| f.kind == "rewind").and_then(|f| f.rewind.clone()).expect("有回溯分隔帧");
+    assert_eq!((mark.target_checkpoint_id.as_str(), mark.label.as_str(), mark.hidden_frames), (bm.checkpoint_id.as_str(), "第一轮结束", 4));
+    assert!(fs.iter().filter(|f| f.text.contains("暗号乙")).all(|f| f.rewound_away), "被跳过的帧还在，标灰");
+    assert!(fs.iter().filter(|f| f.text.contains("暗号甲")).all(|f| !f.rewound_away));
+    assert!(!fs.iter().any(|f| f.sub_kind.as_deref() == Some("checkpoint-control")), "书签控制帧不进对话");
+
+    // 回溯以后的回合：模型看不见被跳过的那段
+    run_turn(&w, &sid, input("第三轮", None));
+    let body = last_body_text(&w);
+    assert!(body.contains("暗号甲") && !body.contains("暗号乙") && !body.contains("插一句"), "{body}");
+    let tl = w.engine.checkpoints(sid.clone()).unwrap();
+    assert_eq!(tl.iter().filter(|c| c.current).count(), 1);
+    assert!(tl.iter().any(|c| c.kind == "safety" && c.checkpoint_id == r.safety_checkpoint_id));
+
+    // 撤销：回溯到保护书签，被跳过的那段回来；回溯以后说的「第三轮」被跳过
+    let undo = w.engine.rewind_preview(sid.clone(), r.safety_checkpoint_id.clone()).unwrap();
+    w.engine.rewind_to_checkpoint(sid.clone(), r.safety_checkpoint_id.clone(), undo.confirm_token).unwrap();
+    run_turn(&w, &sid, input("第四轮", None));
+    let body = last_body_text(&w);
+    assert!(body.contains("暗号乙") && body.contains("插一句") && !body.contains("第三轮"), "{body}");
 }
 
 /// 关掉 world 的引擎，让「另一个进程」占住单写锁，再以整体只读方式打开。

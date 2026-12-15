@@ -826,6 +826,63 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
     Ok(hits)
 }
 
+/// 一条命中的白盒归因（FFI 19 §1.19 B，电脑端 v4.2.0 的「白盒归因」抽屉）。手机只有 n-gram 词面加时间加分两路，
+/// 照实给，不造向量、精排的数。最终分 = `lexical + temporal_boost`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitExplain {
+    /// 整串命中（词面分记 1）。
+    pub phrase: bool,
+    /// 命中的检索单元（内核切的词），按查询里的顺序。
+    pub matched_terms: Vec<String>,
+    pub total_terms: u32,
+    pub lexical: f64,
+    pub temporal_boost: f64,
+    /// `in_window` / `outside_window` / `no_time`；查询没有时间意图时为 None。
+    pub temporal_reason: Option<&'static str>,
+}
+
+/// 给一组命中算归因（在 [`search_opts`] 之后调；`now_ms` 要和检索时的一致）。按词面的两种算法（原文、去掉时间片段）取高的那种。
+pub fn explain_hits(query: &str, hits: &[Hit], now_ms: Option<i64>) -> Vec<HitExplain> {
+    let now = now_ms.unwrap_or_else(|| crate::session::frame::now_ms() as i64);
+    let spec = super::temporal::extract(query, now, super::temporal::local_offset_ms());
+    let mut variants = vec![query.to_string()];
+    if spec.has_temporal && !spec.phrases.is_empty() {
+        let s = super::temporal::strip_phrases(query, &spec);
+        if s != query {
+            variants.push(s);
+        }
+    }
+    hits.iter()
+        .map(|h| {
+            let text = h.text.to_lowercase();
+            let grams: std::collections::HashSet<String> = tokenize(&h.text).into_iter().collect();
+            let mut best: Option<(f64, bool, Vec<String>, u32)> = None;
+            for v in &variants {
+                let terms = tokenize(v);
+                if terms.is_empty() {
+                    continue;
+                }
+                let phrase = text.contains(&v.to_lowercase());
+                let matched: Vec<String> = terms.iter().filter(|t| grams.contains(*t)).cloned().collect();
+                let lex = if phrase { 1.0 } else { matched.len() as f64 / terms.len() as f64 };
+                if best.as_ref().is_none_or(|b| lex > b.0) {
+                    best = Some((lex, phrase, matched, terms.len() as u32));
+                }
+            }
+            let (lexical, phrase, matched_terms, total_terms) = best.unwrap_or((0.0, false, Vec::new(), 0));
+            let boost = if spec.has_temporal { super::temporal::boost(h.t as i64, &spec) } else { 0.0 };
+            let temporal_reason = spec.has_temporal.then_some(if h.t == 0 {
+                "no_time"
+            } else if boost > 0.0 {
+                "in_window"
+            } else {
+                "outside_window"
+            });
+            HitExplain { phrase, matched_terms, total_terms, lexical, temporal_boost: boost, temporal_reason }
+        })
+        .collect()
+}
+
 /// 门牌能不能回取（`search_returns_ptrs_resolvable`、doctor 的 anchor 项用）。
 pub fn resolve(paths: &Paths, sessions: &SessionStore, ledger: &crate::ledger::Ledger, ptr: &str) -> Option<String> {
     if let Some(rest) = ptr.strip_prefix("v4log:") {
@@ -1080,6 +1137,14 @@ mod tests {
         assert!((today - plain - 0.12).abs() < 1e-9, "today {today} vs plain {plain}");
         // 「去年」不在窗口里：不加分，也不因为多了时间字眼丢分
         assert_eq!(score("去年 传输层拆分"), Some(plain));
+        // 白盒归因：最终分 = 词面 + 时间加分
+        let hits = search_opts(&w.paths, "今天 传输层拆分", &SearchOpts { limit: 5, ..Default::default() }).unwrap();
+        let ex = explain_hits("今天 传输层拆分", &hits, None);
+        assert!((ex[0].lexical + ex[0].temporal_boost - hits[0].score).abs() < 1e-9, "{:?}", ex[0]);
+        assert_eq!((ex[0].phrase, ex[0].temporal_reason), (true, Some("in_window")), "去掉「今天」以后整串命中");
+        assert_eq!(ex[0].total_terms as usize, ex[0].matched_terms.len());
+        let plain_ex = explain_hits("传输层 方案", &search(&w.paths, "传输层 方案", 5).unwrap(), None);
+        assert!(!plain_ex[0].phrase && plain_ex[0].temporal_reason.is_none() && plain_ex[0].matched_terms.len() < plain_ex[0].total_terms as usize);
         // 固定「现在」到很久以后：今天说的那条就不在「昨天」里了
         let later = search_opts(&w.paths, "昨天 传输层拆分", &SearchOpts { limit: 5, now_ms: Some(i64::MAX / 4), ..Default::default() }).unwrap();
         assert_eq!(later.first().map(|h| h.score), Some(plain));

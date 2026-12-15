@@ -172,6 +172,26 @@ fn search_three_surfaces_with_filters() {
     assert!(w.rt.block_on(w.engine.search_sessions("紫罗兰".into(), 50)).unwrap().hits.iter().all(|h| h.surface == EchoSurface::Sessions));
     // 查询里没有可检索的词（单个英文字母）：不是错误，只是没有命中
     assert!(w.search(q("a")).hits.is_empty());
+
+    // —— FFI 19 白盒归因：最终分 = 词面 + 时间加分；不要就不给 ——
+    let plain = w.search(q("紫罗兰"));
+    assert!(plain.hits.iter().all(|h| h.explain.is_none()) && plain.temporal.is_none() && plain.verdict.is_none());
+    let ex = w.search(EchoQuery { explain: true, mode: SearchMode::Any, ..q("紫罗兰 向日葵") });
+    for (i, h) in ex.hits.iter().enumerate() {
+        let e = h.explain.as_ref().expect("要了就给");
+        assert_eq!(e.rank as usize, i + 1);
+        assert!((e.lexical_score + e.temporal_boost - h.score).abs() < 1e-9, "{e:?}");
+        assert_eq!((e.channels.as_slice(), e.temporal_reason.as_deref()), (&["ngram".to_string()][..], None));
+        assert_eq!(e.matched_terms as usize, e.matched_term_list.len());
+        assert!(e.matched_terms <= e.total_terms && (e.match_kind == "phrase" || e.match_kind == "terms"));
+    }
+    // 带时间意图：给出解析结果，归因多一路 temporal，刚写的帧落在「今天」里
+    let today = w.search(EchoQuery { explain: true, ..q("今天 紫罗兰") });
+    let t = today.temporal.as_ref().expect("有时间意图");
+    assert_eq!(t.phrases, ["今天"]);
+    assert!(t.start_ms.is_some() && t.end_ms.is_some());
+    let first = today.hits[0].explain.as_ref().unwrap();
+    assert!(first.channels.contains(&"temporal".to_string()) && first.temporal_reason.is_some());
 }
 
 /// fresh：刚写的帧不更新索引也搜得到；归档的会话照样搜得到、标 archived；删掉的会话搜不到、打不开。
