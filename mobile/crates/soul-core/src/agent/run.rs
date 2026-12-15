@@ -19,7 +19,8 @@
 //!   要自然结束时这一步仍停滞判「废轮」，提示经包尾进下一步、自动再走一步（每回合最多 1 次），落 `huanqi-stall-retry` 事件；
 //! - 主动想起（R-27，[`super::recall`]）：用户回合第 1 步按这句话查 2-gram 索引，够格就把一条旧记忆带门牌放进包尾的
 //!   hmm-chain 段，整轮冻结（同电脑端 `frozenProactiveMemoryBlock`），并经 [`TurnIo::memory_recall`] 告诉界面；
-//! - 长会话尾读（S-03）：每一步只按索引偏移读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧，图片只原样读最新一条带图的 user 帧；
+//! - 长会话按索引读（S-03 / K-20）：每一步按索引偏移读活跃窗口（从最后一个压缩检查点起，至多 [`CONTEXT_MAX_FRAMES`] 帧），
+//!   图片只原样读最新一条带图的 user 帧；
 //! - 六槽位与缓存遥测：[`ContextSample`] 多了 persona / manual / index / tools 的估算、服务端缓存读写和前缀断开的原因；
 //! - 设置里的 `budgetRatio`、`checkpointModelFill`、`checkpointKeepRelational` 接进预算与回合内压缩。
 
@@ -62,10 +63,13 @@ pub const HARD_SAFETY_CAP: u32 = 500;
 pub const DEFAULT_REPEAT_LIMIT: u32 = 4;
 /// 审批弹窗的有效期（同票据默认 60 秒）。
 pub const APPROVAL_EXPIRES_SEC: u32 = 60;
-/// 每一步组上下文最多读多少帧（S-03，同电脑端 context-manager 的 `fetchLimit` 默认 160）。
+/// 判中断、定锚时读的尾部帧数（S-03）。组上下文不再用它截断，见 [`CONTEXT_MAX_FRAMES`]。
 pub const CONTEXT_TAIL_FRAMES: usize = 160;
-/// 尾读的起点按多少帧对齐：会话超出 [`CONTEXT_TAIL_FRAMES`] 以后，起点每长这么多帧才往后挪一次
-/// （读 120–160 帧），中间各步的正文前缀不变，前缀缓存不至于每一步都断。
+/// 组上下文时活跃窗口（从最后一个压缩检查点起）最多读多少帧（K-20）。
+/// 电脑端 v4.1 去掉了固定 160 帧的硬滑窗（`fetchLimit` 不再截断活跃历史，否则前缀每回合都滑）；
+/// 手机照做，但留一道内存保险：活跃窗口超过这么多帧（长期不换气）时才退回按对齐起点截断。
+pub const CONTEXT_MAX_FRAMES: usize = 1200;
+/// 截断时起点按多少帧对齐：起点每长这么多帧才往后挪一次，中间各步的正文前缀不变，前缀缓存不至于每一步都断。
 pub const CONTEXT_TAIL_ALIGN: u64 = 40;
 /// 废轮（要自然结束时这一步仍停滞）每回合最多自动补走几次，防止死循环。
 pub const STALL_RETRY_MAX: u32 = 1;
@@ -777,13 +781,18 @@ impl AgentLoop {
         Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user" && crate::session::timetravel::is_visible(rw.as_ref(), l.seq)))
     }
 
-    /// 这一步的上下文帧（S-03）：按索引偏移只读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧（起点对齐、锚点钉住，见
-    /// [`pick_context_lines`]），图片只原样读最新一条带图的 user 帧。截断了就去掉调用在范围外的工具结果。
-    /// 活跃窗口照旧从最后一个压缩检查点算起；检查点早于尾读范围时按尾读范围算（同电脑端）。返回帧和尾读起点。
+    /// 这一步的上下文帧：按索引偏移读活跃窗口（从最后一个压缩检查点起，K-20，同电脑端 v4.1），不再先截 160 帧；
+    /// 图片只原样读最新一条带图的 user 帧（S-03）。活跃窗口超过 [`CONTEXT_MAX_FRAMES`] 时才截断（起点对齐、锚点钉住，见
+    /// [`pick_context_lines`]），截断了就去掉调用在范围外的工具结果。返回帧和截断起点（没截断为 None）。
     fn context_frames(&self, sid: &str, anchor: Option<&IndexLine>) -> io::Result<(Vec<Frame>, Option<u64>)> {
         // 回溯过（FFI 19 时间旅行）就只取活跃视图里的帧；被跳过的那段在盘上，模型看不见
-        let tail = crate::session::timetravel::visible_tail_lines(&self.sessions, sid, CONTEXT_TAIL_FRAMES)?;
-        let (lines, tail_start) = pick_context_lines(tail, anchor, CONTEXT_TAIL_FRAMES, CONTEXT_TAIL_ALIGN);
+        let epoch = crate::session::timetravel::active_epoch_lines(&self.sessions, sid)?;
+        let (lines, tail_start) = if epoch.len() <= CONTEXT_MAX_FRAMES {
+            (epoch, None)
+        } else {
+            let k = epoch.len() - CONTEXT_MAX_FRAMES;
+            pick_context_lines(epoch[k..].to_vec(), anchor, CONTEXT_MAX_FRAMES, CONTEXT_TAIL_ALIGN)
+        };
         let mut frames = self.sessions.read_frames(sid, &lines, ImagePolicy::LatestUser)?;
         if tail_start.is_some() {
             drop_orphan_tool_results(&mut frames);
