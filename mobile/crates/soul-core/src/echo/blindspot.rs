@@ -304,6 +304,38 @@ impl Store {
         true
     }
 
+    /// 总览（同电脑端 `getBlindspotOverview`）：没解盲的在前，次数多的在前，再按最近。返回（未解盲数，已解盲数，前 `limit` 条）。
+    pub fn overview(&self, limit: usize) -> (usize, usize, Vec<Entry>) {
+        let open = self.entries.iter().filter(|e| e.status == "open").count();
+        let mut all = self.entries.clone();
+        all.sort_by(|a, b| {
+            (b.status == "open").cmp(&(a.status == "open")).then(b.abstain_count.cmp(&a.abstain_count)).then(b.updated_at.cmp(&a.updated_at))
+        });
+        all.truncate(limit.max(1));
+        (open, self.entries.len() - open, all)
+    }
+
+    /// 人工解盲（同电脑端 `resolveBlindspot`）：`topic` 可以是原样主题，也可以是一句话（先归一再找相似，已解盲的也算）。
+    /// `ptr` 是补上这条记忆的门牌。找不到返回 None。
+    pub fn resolve(&mut self, topic: &str, ptr: Option<&str>, now: &str) -> Option<Entry> {
+        let raw = topic.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let norm = normalize_topic(raw);
+        let i = self.entries.iter().position(|e| e.topic == raw || e.topic == norm).or_else(|| self.find(&norm, false))?;
+        let e = &mut self.entries[i];
+        e.status = "resolved".into();
+        e.resolved_at = Some(now.into());
+        if let Some(p) = ptr.map(str::trim).filter(|p| !p.is_empty()) {
+            e.resolved_by_ptr = Some(p.to_string());
+        }
+        e.updated_at = now.into();
+        let out = e.clone();
+        self.save(now);
+        Some(out)
+    }
+
     fn evict(&mut self) {
         if self.entries.len() <= MAX_TOPICS {
             return;

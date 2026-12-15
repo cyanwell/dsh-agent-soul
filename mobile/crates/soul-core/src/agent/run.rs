@@ -928,6 +928,8 @@ impl AgentLoop {
                 Ok(f) => f,
                 Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
             };
+            // 编译清单（K-05 / FFI 20）记这一步发请求时会话的最后一帧
+            let step_last_seq = frames.last().map(|f| f.seq);
             // 包尾提供者：只在第 1 步收集，只进第 1 步的包尾
             let providers = if step == 1 && !self.providers.is_empty() {
                 let q = TailQuery { session_id: sid.to_string(), latest_user_text: Self::latest_user(&frames).1 };
@@ -1254,6 +1256,8 @@ impl AgentLoop {
                 let m = super::manifest::StepManifest {
                     session_id: sid,
                     step,
+                    anchor_seq: anchor,
+                    last_seq: step_last_seq,
                     profile_key: &profile_key,
                     protocol: &protocol,
                     sample: s,

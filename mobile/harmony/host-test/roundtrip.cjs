@@ -21,7 +21,7 @@ if (!jsDir) {
 const api = require(path.join(jsDir, 'soul-ffi-napi.js'));
 api.uniffiLoad();
 
-const FFI_API_VERSION = 19;
+const FFI_API_VERSION = 20;
 const roots = [];
 
 function config(root) {

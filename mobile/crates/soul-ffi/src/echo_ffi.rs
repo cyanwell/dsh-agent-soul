@@ -112,6 +112,12 @@ pub struct EchoQuery {
     /// 每条命中带上白盒归因（FFI 19 §1.19 B）。
     #[uniffi(default = false)]
     pub explain: bool,
+    /// 也要注入面：续接、继续执行、自主唤醒、系统注入块这类文字（FFI 20，K-08）。默认不要。
+    #[uniffi(default = false)]
+    pub include_injected: bool,
+    /// 也要二手转录：跨会话群聊 / 私聊的合帧转录（FFI 20，K-08）。默认不要。
+    #[uniffi(default = false)]
+    pub include_transcripts: bool,
 }
 
 impl Default for EchoQuery {
@@ -128,6 +134,8 @@ impl Default for EchoQuery {
             limit: ECHO_DEFAULT_LIMIT,
             fresh: true,
             explain: false,
+            include_injected: false,
+            include_transcripts: false,
         }
     }
 }
@@ -157,6 +165,9 @@ pub struct EchoHit {
     /// 白盒归因（`EchoQuery.explain` 为 true 时才有；FFI 19）。
     #[uniffi(default = None)]
     pub explain: Option<EchoExplain>,
+    /// 内容面（FFI 20，K-08）：`dialogue` / `injection` / `secondhand_transcript`。开了 `EchoQuery` 的两个开关以后据此打标签。
+    #[uniffi(default = "dialogue")]
+    pub content_class: String,
 }
 
 /// 一条命中的白盒归因（FFI 19 §1.19 B）。手机只有 n-gram 词面和时间加分两路，照实给。
@@ -289,6 +300,8 @@ struct Plan {
     limit: usize,
     fresh: bool,
     explain: bool,
+    include_injected: bool,
+    include_transcripts: bool,
     /// 「现在」定在建计划的这一刻：检索和归因解析时间用同一个时刻。
     now_ms: i64,
 }
@@ -310,6 +323,8 @@ impl Plan {
             limit: q.limit.clamp(1, ECHO_MAX_LIMIT) as usize,
             fresh: q.fresh,
             explain: q.explain,
+            include_injected: q.include_injected,
+            include_transcripts: q.include_transcripts,
             now_ms: soul_core::session::frame::now_ms() as i64,
         })
     }
@@ -398,9 +413,9 @@ fn run_search(inner: &Inner, plan: &Plan) -> Result<EchoResult, SoulError> {
         limit: plan.limit,
         fresh: plan.fresh,
         now_ms: Some(plan.now_ms),
-        // K-08：注入面和二手转录默认不进检索（同电脑端），这一版 FFI 不开放开关
-        include_injected: false,
-        include_transcripts: false,
+        // K-08：注入面和二手转录默认不进检索（同电脑端）；FFI 20 起界面可以打开
+        include_injected: plan.include_injected,
+        include_transcripts: plan.include_transcripts,
     };
     let hits = ngram::search_opts(&inner.paths, &plan.query, &opts)?;
     let spec = soul_core::echo::temporal::extract(&plan.query, plan.now_ms, soul_core::echo::temporal::local_offset_ms());
@@ -490,6 +505,7 @@ fn decorate(inner: &Inner, plan: &Plan, hits: Vec<Hit>) -> Vec<EchoHit> {
             score: h.score,
             archived,
             origin,
+            content_class: soul_core::echo::content_class::classify(&h.text).as_str().to_string(),
             kind: h.kind,
             ptr: h.ptr,
             explain: None,
