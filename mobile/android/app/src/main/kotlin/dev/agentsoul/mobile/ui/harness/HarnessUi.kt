@@ -108,7 +108,8 @@ fun LungBar(
     val ratio = v.usageRatio.toFloat().coerceIn(0f, 1f)
     val parts = stats?.let { lungParts(it) }
     Column(modifier.fillMaxWidth().padding(horizontal = 14.dp).testTag("lung_bar")) {
-        Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        // 点这一行展开 / 收起明细（标签 lung_toggle，同 iOS、鸿蒙）
+        Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 6.dp).testTag("lung_toggle"), verticalAlignment = Alignment.CenterVertically) {
             BoxWithConstraints(Modifier.weight(1f).height(8.dp)) {
                 val w = maxWidth
                 // 轨道
