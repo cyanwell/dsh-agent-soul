@@ -128,6 +128,9 @@ pub(crate) struct RemoteFile {
     pub header: String,
     pub prefix: String,
     pub source: String,
+    /// 定时同步的间隔（秒，§1.19 D）：没写用默认 60，0 表示不定时补拉。界面不写它；连上时保留原来的值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_interval_secs: Option<u32>,
 }
 
 /// 只在内存里的运行态。
