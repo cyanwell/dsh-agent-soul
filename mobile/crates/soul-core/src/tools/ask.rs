@@ -30,6 +30,10 @@ impl Tool for AskUser {
     fn read_only_ok(&self, _: &Value) -> bool {
         true
     }
+    /// 不写东西，但重放会把同一个问题再问一遍：不能重放，也不并发。
+    fn effect(&self, _: &Value) -> Option<super::effect::ToolEffect> {
+        Some(super::effect::ToolEffect::new(&[super::effect::Effect::Read], false, false))
+    }
     fn timeout(&self) -> Option<std::time::Duration> {
         None
     }

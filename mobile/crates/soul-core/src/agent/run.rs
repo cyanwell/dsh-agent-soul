@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::backend::BackendFiller;
+use super::exec_journal;
 use super::backend::{LlmBackend, LlmDelta, LlmFailure, LlmRequest, LlmUsage, ToolCallReq};
 use super::budget::{MIN_BUDGET, SlotInputs, assemble};
 use super::context::{
@@ -43,7 +44,7 @@ use super::context::{
 };
 use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold_stats};
 use super::guard::{GuardVerdict, ProcessGuard};
-use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
+use super::io::{ApprovalAsk, ApprovalReply, Phase, REASON_EXEC_DUPLICATE_SUSPECT, REASON_EXEC_DUPLICATE_SUSPECT_TEXT, ToolNote, ToolPhase, TurnIo};
 use super::recall::{self, Recaller};
 use super::runtime_tail::{TailSection, js_trim};
 use super::stall::{StallDetector, StallVerdict};
@@ -1628,13 +1629,29 @@ impl AgentLoop {
             return (ToolOutput::fail("UNAVAILABLE（SOUL_READONLY：整体只读，拒绝写操作）"), ToolPhase::Denied, ms(t0));
         }
         let mut approved = false;
+        // 执行日志（H-08）：只记不能重放的写操作；上次中断时结果不明的「同一工具 + 同样参数」算可疑
+        let journal = match (self.tools.effect(&c.name, &c.args).replay_safe, self.sessions.dir(sid)) {
+            (false, Ok(dir)) => Some((dir, exec_journal::args_hash(&c.args))),
+            _ => None,
+        };
+        let suspect = journal.as_ref().is_some_and(|(dir, h)| exec_journal::is_suspect(dir, &c.name, h));
         // 能力闸 + 会话权限档（H-02）：档位和同类许可每次调用现取，回合中途换档下一次调用就生效
         let mode = self.permission_mode(sid);
         let grants = self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).get(sid).cloned().unwrap_or_default();
-        match evaluate_mode(Some(tool.level()), tool.call_level(&c.args), origin, mode, &grants) {
+        let verdict = match evaluate_mode(Some(tool.level()), tool.call_level(&c.args), origin, mode, &grants) {
+            // 防重复写入（H-08）：本来直接放行的，交互回合改成先问用户；自主回合不重做
+            Verdict::Allow { level } if suspect && origin.interactive() => Verdict::NeedsApproval { level },
+            Verdict::Allow { level } if suspect => Verdict::Deny {
+                level,
+                code: "EXEC_DUPLICATE_SUSPECT",
+                reason: "上次回合中断时，同样参数的这个写操作结果不明，可能已经执行过；自主回合不重做，等用户确认".into(),
+            },
+            v => v,
+        };
+        match verdict {
             Verdict::Allow { .. } => {}
             Verdict::Deny { code, reason, .. } => return (ToolOutput::fail(format!("{code}：{reason}")), ToolPhase::Denied, ms(t0)),
-            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, io, cancel).await {
+            Verdict::NeedsApproval { level } => match self.approve(sid, c, level, suspect, io, cancel).await {
                 Ok(()) => {
                     approved = true;
                     io.phase(Phase::RunningTool { step, tool: c.name.clone() });
@@ -1643,6 +1660,11 @@ impl AgentLoop {
             },
         }
         let ctx = ToolCtx { session_id: sid, call_id: &c.id, env: &self.env, io, notes, cancel, approved };
+        if let Some((dir, h)) = &journal
+            && let Err(e) = exec_journal::record_start(dir, sid, &c.id, &c.name, h)
+        {
+            tracing::warn!("执行日志写不进去（{}）：{e}", c.name);
+        }
         let fut = std::panic::AssertUnwindSafe(tool.run(&c.args, &ctx)).catch_unwind();
         let out = match tool.timeout() {
             Some(d) => match tokio::time::timeout(d, fut).await {
@@ -1652,12 +1674,23 @@ impl AgentLoop {
             None => fut.await,
         };
         let out = out.unwrap_or_else(|_| ToolOutput::fail("工具内部错误（已拦下，回合继续）"));
+        if let Some((dir, h)) = &journal {
+            if let Err(e) = exec_journal::record_done(dir, sid, &c.id, &c.name, h, out.ok, &out.frame_content()) {
+                tracing::warn!("执行日志写不进去（{}）：{e}", c.name);
+            }
+            // 用户确认过、真执行了：清掉可疑标记
+            if suspect && let Err(e) = exec_journal::record_cleared(dir, &c.name, h) {
+                tracing::warn!("执行日志写不进去（{}）：{e}", c.name);
+            }
+        }
         let phase = if out.ok { ToolPhase::Succeeded } else { ToolPhase::Failed };
         (out, phase, ms(t0))
     }
 
     /// 弹窗审批：用户批准后核销界面签好的票据（动作 = 工具名，范围 = 参数，等级 = 这次要求的等级）。
-    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
+    /// `suspect`：上次中断时同样参数的写操作结果不明（H-08），审批卡带上原因，也不记「本会话允许同类」。
+    #[allow(clippy::too_many_arguments)]
+    async fn approve(&self, sid: &str, c: &ToolCallReq, level: Level, suspect: bool, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
         let request_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let ask = ApprovalAsk {
             request_id: request_id.clone(),
@@ -1667,6 +1700,8 @@ impl AgentLoop {
             args_preview: args_preview(&c.args),
             scope_hash: scope_hash(&c.args),
             expires_in_sec: APPROVAL_EXPIRES_SEC,
+            reason_code: suspect.then_some(REASON_EXEC_DUPLICATE_SUSPECT),
+            reason: suspect.then(|| REASON_EXEC_DUPLICATE_SUSPECT_TEXT.to_string()),
         };
         io.phase(Phase::WaitingApproval { request_id });
         let reply = tokio::select! {
@@ -1684,8 +1719,9 @@ impl AgentLoop {
                 let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
                 r.map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))?;
                 let category = ActionCategory::of(level);
-                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」
-                if category.grantable() {
+                // 特权操作（L3）不记同类许可：每次都要人签，选了也只当「允许一次」；
+                // 带原因的审批（防重复写入）界面不给这个选项，万一回来了也只当「允许一次」
+                if category.grantable() && !suspect {
                     self.perm_grants.lock().unwrap_or_else(|p| p.into_inner()).entry(sid.to_string()).or_default().insert(category);
                     let _ = self.append(sid, FrameType::Event, json!({"kind": "permission-grant", "category": category.as_str(), "tool": c.name}));
                 }
@@ -1712,12 +1748,25 @@ impl AgentLoop {
         // 真有待处理的才读整个会话找悬空的工具调用（图片只留占位，不读原文）
         let idx = self.sessions.index(sid).map_err(|e| e.to_string())?;
         let frames = self.sessions.read_frames(sid, &idx, ImagePolicy::Stub).map_err(|e| e.to_string())?;
+        let dir = self.sessions.dir(sid).ok();
         for (call_id, name) in dangling_tool_calls(&frames) {
-            self.append(
-                sid,
-                FrameType::ToolResult,
-                json!({"callId": call_id, "name": name, "content": "[失败] 回合中断：这次工具调用的结果没有保存下来（进程被结束了），需要的话请重新调用"}),
-            )?;
+            // 执行日志对账（H-08）：写操作做完了就补真实结果；开始了没结果就说明结果不明，并把同样的调用记成可疑
+            let rec = match dir.as_deref().map(|d| exec_journal::reconcile(d, &call_id)) {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => {
+                    tracing::warn!("执行日志读写失败（{call_id}）：{e}");
+                    exec_journal::Reconciled::NotStarted
+                }
+                None => exec_journal::Reconciled::NotStarted,
+            };
+            let content = match rec {
+                exec_journal::Reconciled::Completed { content, .. } => format!("{content}\n（回合中断前这次调用已经执行完，结果是从执行日志补回来的，不用再调用）"),
+                exec_journal::Reconciled::Unknown => format!(
+                    "[失败] 回合中断：{name} 是写操作，进程被结束时可能已经执行了一部分或全部，结果不明。不要直接重做：先查看现状（读文件、查账本）确认；确实没做成再调用，同样参数的调用会先请用户确认"
+                ),
+                exec_journal::Reconciled::NotStarted => "[失败] 回合中断：这次工具调用的结果没有保存下来（进程被结束了），需要的话请重新调用".to_string(),
+            };
+            self.append(sid, FrameType::ToolResult, json!({"callId": call_id, "name": name, "content": content}))?;
         }
         self.sessions.append(sid, FrameType::System, turn::resolution_fields(&p, r, by)).map_err(|e| e.to_string())?;
         Ok(Some(p))
