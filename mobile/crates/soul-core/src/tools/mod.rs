@@ -3,6 +3,7 @@
 //! - 每个工具注册时**显式登记**能力等级；调用时只能往严里调（[`Tool::call_level`]）；没登记的按 L3；
 //! - 守卫只能否决：能力闸、整体只读、审批票据都在回合循环里先判，工具本身不放行任何东西；
 //! - 整体只读时按「工具 × 动作」判定（[`Tool::read_only_ok`]），表外一律当写操作拒绝；
+//! - 副作用分类（read / write / network …、能否并发、能否重放）见 [`effect`]（H-03）；
 //! - 工具结果的落盘形式同仓库：成功是正文，失败是 `[失败] 原因`。
 //!
 //! 这一版带的工具：
@@ -22,6 +23,7 @@ pub mod ask;
 pub mod charter;
 pub mod diagnose;
 pub mod echo;
+pub mod effect;
 pub mod files;
 pub mod frame;
 pub mod introspect;
@@ -130,6 +132,11 @@ pub trait Tool: Send + Sync {
     fn read_only_ok(&self, _args: &Value) -> bool {
         false
     }
+    /// 这次调用的副作用分类（H-03）。`None`（默认）按 `read_only_ok` / `parallel_safe` 推，见 [`effect`]。
+    /// 只有推出来不对的工具才自己给。
+    fn effect(&self, _args: &Value) -> Option<effect::ToolEffect> {
+        None
+    }
     /// `None` 表示不设超时（等用户回答的工具）。
     fn timeout(&self) -> Option<Duration> {
         Some(DEFAULT_TOOL_TIMEOUT)
@@ -207,6 +214,12 @@ impl ToolRegistry {
 
     pub fn parallel_safe(&self, name: &str, args: &Value) -> bool {
         self.tools.get(name).map(|t| t.parallel_safe(args)).unwrap_or(false)
+    }
+
+    /// 这次调用的副作用分类（H-03，规则见 [`effect`]）：工具自己给的优先；否则只读时能用的算读、其余算写；没注册的是 unknown。
+    pub fn effect(&self, name: &str, args: &Value) -> effect::ToolEffect {
+        let Some(t) = self.tools.get(name) else { return effect::ToolEffect::unknown() };
+        t.effect(args).unwrap_or_else(|| if t.read_only_ok(args) { effect::ToolEffect::read(t.parallel_safe(args)) } else { effect::ToolEffect::write() })
     }
 
     /// 给模型的工具表（按名字排好；soul-llm 发送前还会再规范化一次）。
