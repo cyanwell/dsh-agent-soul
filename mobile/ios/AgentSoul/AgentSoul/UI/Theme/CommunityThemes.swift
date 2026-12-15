@@ -91,7 +91,7 @@ final class CommunityThemeStore: ObservableObject {
             ok: c(ThemeSlots.ok, b.ok), warn: c(ThemeSlots.warn, b.warn), err: c(ThemeSlots.err, b.err), info: c(ThemeSlots.info, b.info),
             codeBg: c(ThemeSlots.codeBg, card), codeText: c(ThemeSlots.textCode, textPrimary),
             textPrimary: textPrimary, textSecondary: c(ThemeSlots.textSecondary, b.textSecondary), textMuted: c(ThemeSlots.textMuted, b.textMuted),
-            cardRadius: CGFloat(min(36, max(0, t.radiusPx)))
+            cardRadius: CGFloat(Swift.min(36, Swift.max(0, t.radiusPx)))
         )
     }
 }
