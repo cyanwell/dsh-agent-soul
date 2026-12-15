@@ -536,16 +536,15 @@ class UiFlowTest {
         rule.onAllNodes(hasTestTag("tool_full_text")).onFirst().performClick()
         waitTag("tool_full_text_body")
         val fullTextRead = { rule.onAllNodes(hasText("共 ", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-        // 全量跑时偶发：这一次回读一直没返回（正文停在「读取中……」、没有报错）。等 15 秒不出来就关掉重开一次
-        val firstTry = runCatching { rule.waitUntil(15_000) { fullTextRead() } }.isSuccess
-        if (!firstTry) {
-            rule.onNodeWithText("关闭").performClick()
-            rule.waitUntil(5_000) { !exists("tool_full_text_body") }
-            rule.onAllNodes(hasTestTag("tool_full_text")).onFirst().performClick()
-            waitTag("tool_full_text_body")
-        }
+        // 读完（标题出「共 N 字」）或读失败（弹层自己显示错误）都会落定，不会一直停在「读取中」
         try {
-            rule.waitUntil(30_000) { fullTextRead() }
+            rule.waitUntil(30_000) { fullTextRead() || exists("tool_full_text_error") }
+        } catch (e: Throwable) {
+            throw AssertionError("「完整输出」既没读完也没报错：正文「${textOf("tool_full_text_body")?.take(80)}」", e)
+        }
+        assertTrue("「完整输出」读失败：${unmergedText("tool_full_text_error")}", !exists("tool_full_text_error"))
+        try {
+            rule.waitUntil(5_000) { fullTextRead() }
         } catch (e: Throwable) {
             throw AssertionError("「完整输出」一直没读出来：正文「${textOf("tool_full_text_body")?.take(80)}」，对话页错误「${textOf("chat_error")}」", e)
         }
