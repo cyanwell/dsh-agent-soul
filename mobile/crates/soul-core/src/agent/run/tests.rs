@@ -381,6 +381,92 @@ async fn interrupted_turn_detected_never_auto_resent() {
     assert_eq!(h.lp.pending(&h.sid), None);
 }
 
+/// H-08：写操作执行前后记执行日志；读操作不记。中断前已经执行完的写操作，续跑时补回真实结果，不再报失败。
+#[tokio::test]
+async fn exec_journal_restores_completed_write_on_resume() {
+    use crate::agent::exec_journal;
+    // 正常执行：写操作记 start、done，读操作不记
+    let h = harness(ScriptedLlm::new([
+        Script::tools(vec![call("w0", "write_file", json!({"path": "a.md", "content": "1"})), call("r0", "read_file", json!({"path": "a.md"}))]),
+        Script::text("好"),
+    ]));
+    h.lp.run(TurnInput::user(&h.sid, "写了再读"), &io(&h), &CancellationToken::new()).await;
+    let dir = h.lp.sessions.dir(&h.sid).unwrap();
+    let ph = exec_journal::phases(&dir);
+    assert_eq!((ph.get("w0").copied(), ph.get("r0")), (Some("done"), None), "{ph:?}");
+
+    // 模拟被杀：账本追加已经做完（执行日志有 done），结果帧没来得及写
+    let h = harness(ScriptedLlm::new([Script::text("接着说")]));
+    let s = &h.lp.sessions;
+    let args = json!({"type": "fact", "text": "今天下雨"});
+    s.append(&h.sid, FrameType::User, obj(json!({"text": "记一条"}))).unwrap();
+    s.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": "k1", "name": "soul_ledger_append", "args": args}))).unwrap();
+    let dir = s.dir(&h.sid).unwrap();
+    let ah = exec_journal::args_hash(&args);
+    exec_journal::record_start(&dir, &h.sid, "k1", "soul_ledger_append", &ah).unwrap();
+    exec_journal::record_done(&dir, &h.sid, "k1", "soul_ledger_append", &ah, true, "已记下第 7 行").unwrap();
+    h.lp.resolve(&h.sid, Resolution::Resume).unwrap();
+    h.lp.run(TurnInput { user_text: None, origin: Origin::Resume, ..TurnInput::user(&h.sid, "") }, &io(&h), &CancellationToken::new()).await;
+    let req = &h.llm.requests()[0];
+    let tool_msg = req.messages.iter().find(|m| m["role"] == "tool").unwrap();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.starts_with("已记下第 7 行") && content.contains("补回来") && !content.contains("[失败]"), "{content}");
+    assert!(!exec_journal::is_suspect(&dir, "soul_ledger_append", &ah), "做完了的不算可疑");
+}
+
+/// H-08：中断时写操作开始了、没有结果：续跑时告诉模型结果不明；之后同样参数的写操作不会悄悄重做——
+/// 交互回合先问用户（批了才执行，执行后清掉可疑标记；拒了照样可疑），自主回合直接拒绝。
+#[tokio::test]
+async fn exec_journal_unknown_write_needs_confirmation() {
+    use crate::agent::exec_journal;
+    let args = json!({"path": "a.md", "content": "1"});
+    let setup = |llm: ScriptedLlm| {
+        let h = harness(llm);
+        let s = &h.lp.sessions;
+        s.append(&h.sid, FrameType::User, obj(json!({"text": "写一下"}))).unwrap();
+        s.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": "k1", "name": "write_file", "args": args}))).unwrap();
+        let dir = s.dir(&h.sid).unwrap();
+        exec_journal::record_start(&dir, &h.sid, "k1", "write_file", &exec_journal::args_hash(&args)).unwrap();
+        h.lp.resolve(&h.sid, Resolution::Resume).unwrap();
+        (h, dir)
+    };
+    let redo = || ScriptedLlm::new([Script::tools(vec![call("k2", "write_file", args.clone())]), Script::text("好")]);
+    let resume = |h: &H| TurnInput { user_text: None, origin: Origin::Resume, ..TurnInput::user(&h.sid, "") };
+    let result_of = |h: &H, id: &str| frames(h).into_iter().find(|f| f.kind == "tool_result" && f.str_field("callId") == Some(id)).unwrap().str_field("content").unwrap().to_string();
+    let ah = exec_journal::args_hash(&args);
+
+    // 用户批准：问了一次（默认档本来不问改动），执行了，可疑标记清掉
+    let (h, dir) = setup(redo());
+    let ok = io(&h);
+    h.lp.run(resume(&h), &ok, &CancellationToken::new()).await;
+    let k1 = result_of(&h, "k1");
+    assert!(k1.starts_with("[失败]") && k1.contains("结果不明"), "{k1}");
+    assert_eq!(ok.approvals.lock().unwrap().iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(), ["write_file"]);
+    assert!(!result_of(&h, "k2").contains("[失败]"), "{}", result_of(&h, "k2"));
+    assert!(!exec_journal::is_suspect(&dir, "write_file", &ah));
+    assert_eq!(exec_journal::phases(&dir).get("k2"), Some(&"done"));
+
+    // 用户拒绝：没执行，照样可疑
+    let (h, dir) = setup(redo());
+    let deny = TestIo::new(h.lp.tickets.clone(), false);
+    h.lp.run(resume(&h), &deny, &CancellationToken::new()).await;
+    assert!(result_of(&h, "k2").contains("CAPABILITY_APPROVAL_DENIED"));
+    assert!(exec_journal::is_suspect(&dir, "write_file", &ah));
+    assert_eq!(exec_journal::phases(&dir).get("k2"), None, "没执行就没有记录");
+
+    // 自主回合：同样参数的 L1 写操作也不重做
+    let todo = json!({"todos": [{"content": "买菜", "status": "pending"}]});
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("t2", "todo_write", todo.clone())]), Script::text("好")]));
+    let dir = h.lp.sessions.dir(&h.sid).unwrap();
+    h.lp.sessions.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": "t1", "name": "todo_write", "args": todo}))).unwrap();
+    exec_journal::record_start(&dir, &h.sid, "t1", "todo_write", &exec_journal::args_hash(&todo)).unwrap();
+    assert_eq!(exec_journal::reconcile(&dir, "t1").unwrap(), exec_journal::Reconciled::Unknown);
+    let auto = io(&h);
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "自主") }, &auto, &CancellationToken::new()).await;
+    assert!(auto.approvals.lock().unwrap().is_empty());
+    assert!(result_of(&h, "t2").contains("EXEC_DUPLICATE_SUSPECT"), "{}", result_of(&h, "t2"));
+}
+
 /// 发出后结果不明：只调一次、不重试；落 UNCONFIRMED 的 error 帧；重启后照样待处理、照样不发；放弃后恢复正常。
 #[tokio::test]
 async fn unconfirmed_never_auto_retried() {
