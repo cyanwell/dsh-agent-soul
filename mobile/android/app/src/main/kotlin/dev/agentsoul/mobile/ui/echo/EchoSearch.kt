@@ -174,6 +174,13 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
         _ui.value.request?.let { launchSearch(it) }
     }
 
+    /** 手动隔离一条（FFI 21 §1.21 A，手机独有）：以后检索、主动想起、模型查资料都不再用它；隔离后重查一遍。 */
+    fun quarantine(ptr: String) = io { e ->
+        val r = e.hygieneQuarantine(listOf(ptr), null)
+        dev.agentsoul.mobile.ui.components.Toasts.show(if (r.added > 0u) "这条不再用了，到「记忆 → 整理」能恢复" else "这条早就隔离过了")
+        retry()
+    }
+
     /** 结果条数到顶时多取一些（最多 200 条）。 */
     fun more() {
         _ui.value.request?.let { launchSearch(it.copy(limit = MAX_LIMIT)) }
@@ -377,7 +384,7 @@ fun EchoSearchPanel(
             HitCard(i, h, query = req?.text.orEmpty(), ledgerName = ledgerName, onOpen = {
                 openTitle = hitTitle(h, ledgerName)
                 openPtr = h.ptr
-            })
+            }, onQuarantine = if (h.surface == EchoSurface.DOCS) null else ({ vm.quarantine(h.ptr) }))
         }
 
         if (req != null && hits.isNotEmpty() && hits.size.toUInt() >= req.limit && req.limit < MAX_LIMIT && !ui.running) {
@@ -486,7 +493,7 @@ private fun hitTitle(h: EchoHit, ledgerName: String): String = when (h.surface) 
 /** 一条命中：面、标题、分值；第几帧、类型、时间；片段（关键词高亮）；归档、来源。点开看原文。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpen: () -> Unit) {
+private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpen: () -> Unit, onQuarantine: (() -> Unit)? = null) {
     val p = Soul.palette
     val color = surfaceColor(h.surface)
     SoulCard(
@@ -535,6 +542,20 @@ private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpe
         h.explain?.let { e ->
             var why by rememberSaveable("why$i") { mutableStateOf(false) }
             TextButton(onClick = { why = !why }, modifier = Modifier.testTag("echo_why_$i")) { Text(if (why) "收起归因" else "为什么命中") }
+            // 别再用这条（FFI 21 手动隔离）：只对会话帧和账本，书房文件不行；先确认
+            onQuarantine?.let { q ->
+                var ask by rememberSaveable("q$i") { mutableStateOf(false) }
+                TextButton(onClick = { ask = true }, modifier = Modifier.testTag("echo_quarantine_$i")) { Text("别再用这条", color = p.textMuted) }
+                if (ask) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { ask = false },
+                        title = { Text("别再用这条？") },
+                        text = { Text("以后检索、主动想起、模型查资料都跳过它。原话不删，到「记忆 → 整理」随时能恢复。") },
+                        confirmButton = { TextButton(onClick = { ask = false; q() }, modifier = Modifier.testTag("echo_quarantine_ok")) { Text("别再用") } },
+                        dismissButton = { TextButton(onClick = { ask = false }) { Text("算了") } },
+                    )
+                }
+            }
             if (why) ExplainDrawer(i, e, h.score, color)
         }
     }

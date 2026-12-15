@@ -429,6 +429,11 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             title = { Text("需要你批准（${req.level.name}）") },
             text = {
                 Column {
+                    // 审批原因（FFI 21 §1.21 C）：内核写好的中文说明，原样显示在标题下面；
+                    // 有 reasonCode（这一版只有 EXEC_DUPLICATE_SUSPECT）时只批这一次，不放宽同类权限
+                    req.reason?.takeIf { it.isNotBlank() }?.let {
+                        Text(it, style = Soul.type.body.copy(color = Soul.palette.warn), modifier = Modifier.testTag("approve_reason"))
+                    }
                     Text("工具：${req.tool}")
                     Text(req.argsPreview, fontFamily = FontFamily.Monospace, style = Soul.type.caption)
                     Text("${req.expiresInSec} 秒内有效；批准一次只对这一次调用有效。", style = Soul.type.caption)
