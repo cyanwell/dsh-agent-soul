@@ -321,6 +321,8 @@ struct RemoteConnectScreen: View {
                         .accessibilityIdentifier("remote_token_note")
                 }
             }
+            // 定时同步间隔（FFI 20 §1.20 E）：UI/Ffi20/Ffi20Views.swift
+            RemoteSyncIntervalSection(engine: AppModel.shared.engine)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote_advanced_fields")

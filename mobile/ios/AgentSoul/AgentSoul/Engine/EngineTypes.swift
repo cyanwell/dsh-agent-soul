@@ -719,6 +719,9 @@ struct EchoSearchRequest: Equatable {
     var fresh: Bool = true
     /// 每条命中带上白盒归因（FFI 19 §1.19 B）。
     var explain: Bool = false
+    /// 也查注入面 / 二手转录（FFI 20 §1.20 C），默认不查。
+    var includeInjected: Bool = false
+    var includeTranscripts: Bool = false
 }
 
 /// 一条命中（对应 EchoHit）。
@@ -745,6 +748,8 @@ struct EchoSearchHit: Identifiable, Equatable {
     var origin: String? = nil
     /// 白盒归因（FFI 19，请求带 explain 时才有）。
     var explain: EchoWhy? = nil
+    /// 内容面（FFI 20）：dialogue / injection / secondhand_transcript。
+    var contentClass: String = "dialogue"
     var id: String { ptr }
 }
 

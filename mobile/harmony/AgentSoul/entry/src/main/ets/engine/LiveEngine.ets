@@ -20,6 +20,14 @@ import fs from '@ohos.file.fs';
 import i18n from '@ohos.i18n';
 import {
   ApiTtsSettings,
+  BlindspotView,
+  CompileManifestView,
+  FocusConstraint,
+  FocusFile,
+  FocusNote,
+  FocusPinInput,
+  FocusPinKind,
+  FocusStateView,
   CheckpointDiff,
   CheckpointInfo,
   DiffPreview,
@@ -325,7 +333,18 @@ import {
   RewindNoteInfo,
   RewindOutcomeInfo,
   RewindTicketInfo,
-  WatchdogInfo
+  WatchdogInfo,
+  BlindspotItem,
+  BlindspotSummary,
+  CompileStep,
+  FocusConstraintItem,
+  FocusFileItem,
+  FocusGoalItem,
+  FocusInfo,
+  FocusNoteItem,
+  FocusPinRequest,
+  FocusPinWhat,
+  FocusStepItem
 } from './EngineApi';
 import {
   noteTurnStarted,
@@ -790,6 +809,97 @@ function frame(f: FrameView): FrameItem {
   return x;
 }
 
+// —— FFI 20（§1.20）的转换 ——
+
+function focusInfo(s: FocusStateView): FocusInfo {
+  const g = s.goal;
+  const st = s.currentStep;
+  let goal: FocusGoalItem | undefined = undefined;
+  if (g !== undefined) {
+    const gi: FocusGoalItem = { pinId: g.pinId, text: g.text, source: g.source, pinned: g.pinned };
+    goal = gi;
+  }
+  let step: FocusStepItem | undefined = undefined;
+  if (st !== undefined) {
+    const si: FocusStepItem = { title: st.title, status: st.status, completed: st.completed, total: st.total };
+    step = si;
+  }
+  const x: FocusInfo = {
+    goal: goal,
+    constraints: s.constraints.map((c: FocusConstraint) => {
+      const y: FocusConstraintItem = { pinId: c.pinId, text: c.text, source: c.source, reference: c.reference, pinned: c.pinned };
+      return y;
+    }),
+    activeFiles: s.activeFiles.map((f: FocusFile) => {
+      const y: FocusFileItem = { pinId: f.pinId, path: f.path, op: f.op, pinned: f.pinned, touchedAt: Number(f.touchedAt) };
+      return y;
+    }),
+    currentStep: step,
+    notes: s.notes.map((n: FocusNote) => {
+      const y: FocusNoteItem = { pinId: n.pinId, text: n.text };
+      return y;
+    }),
+    updatedAt: s.updatedAt,
+    renderTokens: s.renderTokens,
+    truncated: s.truncated
+  };
+  return x;
+}
+
+function focusKindOf(k: FocusPinWhat): FocusPinKind {
+  if (k === FocusPinWhat.Goal) {
+    return FocusPinKind.Goal;
+  }
+  if (k === FocusPinWhat.Constraint) {
+    return FocusPinKind.Constraint;
+  }
+  if (k === FocusPinWhat.File) {
+    return FocusPinKind.File;
+  }
+  return FocusPinKind.Note;
+}
+
+function blindspotItem(b: BlindspotView): BlindspotItem {
+  const x: BlindspotItem = {
+    topic: b.topic,
+    status: b.status,
+    abstainCount: b.abstainCount,
+    lastReason: b.lastReason,
+    firstSeenAt: b.firstSeenAt,
+    lastAbstainAt: b.lastAbstainAt,
+    resolvedAt: b.resolvedAt,
+    resolvedByPtr: b.resolvedByPtr,
+    samples: b.samples
+  };
+  return x;
+}
+
+function compileStep(m: CompileManifestView): CompileStep {
+  const x: CompileStep = {
+    manifestId: m.manifestId,
+    step: m.step,
+    anchorSeq: m.anchorSeq !== undefined ? Number(m.anchorSeq) : undefined,
+    at: m.at,
+    model: m.model,
+    staticCore: Number(m.staticCore),
+    focusState: Number(m.focusState),
+    compiledMemory: Number(m.compiledMemory),
+    hotDialog: Number(m.hotDialog),
+    currentInput: Number(m.currentInput),
+    total: Number(m.total),
+    budget: Number(m.budget),
+    prefixStable: m.prefixStable,
+    prefixMatchRatio: m.prefixMatchRatio,
+    breakReason: m.breakReason,
+    cacheReadTokens: Number(m.cacheReadTokens),
+    cacheWriteTokens: Number(m.cacheWriteTokens),
+    trimmedRounds: m.trimmedRounds,
+    trimmedMaterials: m.trimmedMaterials,
+    stepMaskedResults: m.stepMaskedResults,
+    stepMaskSavedTokens: Number(m.stepMaskSavedTokens)
+  };
+  return x;
+}
 // —— FFI 19（§1.19）的转换 ——
 
 function rewindNote(m: RewindMark): RewindNoteInfo {
@@ -2633,6 +2743,59 @@ export class LiveEngine implements EngineApi {
     // 范围由引擎判（Invalid 的 field 是字段名）；这里只挡负数、小数，免得到了原生层被截断
     const s = huanqiSettingsOf(settings);
     return this.wrap<HuanqiConfig>(() => huanqiConfig(this.engine.setHuanqiSettings(s)));
+  }
+
+  // —— FFI 20（§1.20） ——
+
+  async focusState(sessionId: string): Promise<FocusInfo> {
+    return this.wrap<FocusInfo>(() => focusInfo(this.engine.focusState(sessionId)));
+  }
+
+  async focusPin(sessionId: string, request: FocusPinRequest): Promise<FocusInfo> {
+    const input: FocusPinInput = { kind: focusKindOf(request.kind), id: request.id, text: request.text, path: request.path };
+    return this.wrap<FocusInfo>(() => focusInfo(this.engine.focusPin(sessionId, input)));
+  }
+
+  async focusUnpin(sessionId: string, pinId: string): Promise<FocusInfo> {
+    return this.wrap<FocusInfo>(() => focusInfo(this.engine.focusUnpin(sessionId, pinId)));
+  }
+
+  async blindspots(limit: number): Promise<BlindspotSummary | null> {
+    try {
+      const o = this.engine.blindspots(u32(limit));
+      const x: BlindspotSummary = {
+        openCount: o.openCount,
+        resolvedCount: o.resolvedCount,
+        totalCount: o.totalCount,
+        items: o.items.map((b: BlindspotView) => blindspotItem(b))
+      };
+      return x;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async resolveBlindspot(topic: string, sourcePtr?: string): Promise<BlindspotItem | null> {
+    return this.wrap<BlindspotItem | null>(() => {
+      const r = this.engine.resolveBlindspot(topic, optText(sourcePtr));
+      return r !== undefined ? blindspotItem(r) : null;
+    });
+  }
+
+  async compileManifests(sessionId: string, limit: number): Promise<CompileStep[]> {
+    return this.wrap<CompileStep[]>(() => this.engine.compileManifests(sessionId, u32(limit)).map((m: CompileManifestView) => compileStep(m)));
+  }
+
+  async remoteSyncInterval(): Promise<number> {
+    try {
+      return this.engine.remoteSyncInterval();
+    } catch (e) {
+      return 60;
+    }
+  }
+
+  async setRemoteSyncInterval(secs: number): Promise<void> {
+    return this.wrap<void>(() => this.engine.setRemoteSyncInterval(u32(secs)));
   }
 
   // —— 检查点时间旅行（FFI 19，§1.19 A）：绑定里都是同步、会抛 ——

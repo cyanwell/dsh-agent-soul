@@ -8,6 +8,7 @@ import promptAction from '@ohos.promptAction';
 import { RemoteHello, RemoteLinkState, RemoteLinkStatus, RemoteProtectionKind } from '../../engine/EngineApi';
 import { Palette, paletteFor } from '../../common/Theme';
 import { MemBadge, MemChip } from '../ledger/MemWidgets';
+import { RemoteSyncInterval } from '../ffi20/Ffi20Views';
 import {
   AUTH_SOURCE_ACP,
   AUTH_SOURCE_DEVICE,
@@ -554,6 +555,8 @@ export struct RemoteConnectPage {
             .id('remote_token_clear')
         }
       }
+      // 定时同步间隔（FFI 20 §1.20 E）：view/ffi20/Ffi20Views.ets
+      RemoteSyncInterval()
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
