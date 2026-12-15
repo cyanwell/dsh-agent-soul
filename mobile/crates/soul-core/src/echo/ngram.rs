@@ -861,6 +861,23 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
     Ok(hits)
 }
 
+/// 对一组按名次排好的命中下 CRAG 裁决（K-13，见 [`super::crag`]）。只看前 3 条；`now_ms` 要和检索时的一致（判时间加分）。
+pub fn gate(query: &str, hits: &[Hit], now_ms: Option<i64>) -> super::crag::Gate {
+    let now = now_ms.unwrap_or_else(|| crate::session::frame::now_ms() as i64);
+    let spec = super::temporal::extract(query, now, super::temporal::local_offset_ms());
+    let cands: Vec<super::crag::Candidate> = hits
+        .iter()
+        .take(3)
+        .map(|h| super::crag::Candidate {
+            text: &h.text,
+            score: h.score,
+            ledger: h.source == LEDGER_SOURCE,
+            temporal: spec.has_temporal && super::temporal::boost(h.t as i64, &spec) > 0.0,
+        })
+        .collect();
+    super::crag::evaluate(query, &cands)
+}
+
 /// 一条命中的白盒归因（FFI 19 §1.19 B，电脑端 v4.2.0 的「白盒归因」抽屉）。手机只有 n-gram 词面加时间加分两路，
 /// 照实给，不造向量、精排的数。最终分 = `lexical + temporal_boost`。
 #[derive(Debug, Clone, PartialEq)]

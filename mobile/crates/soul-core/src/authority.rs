@@ -90,6 +90,8 @@ pub const RULES: &[Rule] = &[
     r("hub/MEMORY.md", Authority, Some(Echo)),
     r("hub/SELF.md", Derived, Some(Echo)),
     r("hub/index/**", Derived, Some(Echo)),
+    // 元认知盲区地图（K-14）：弃权登记、解盲，只有这一份
+    r("hub/echo-blindspots.json", Authority, Some(Echo)),
     // 索引的两阶段回执（只追加）
     r("hub/index-receipts.jsonl", Chronicle, Some(Echo)),
     r("hub/continuity/arm.json", Authority, Some(Echo)),

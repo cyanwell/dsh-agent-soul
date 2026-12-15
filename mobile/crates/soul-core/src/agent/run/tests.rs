@@ -1147,6 +1147,20 @@ async fn recall_pushes_one_memory_into_tail() {
     assert_eq!((io.recalls.lock().unwrap().len(), h.lp.stats().recall_pushes), (1, 1));
 }
 
+/// K-14 元认知盲区：同一个话题两轮都想不起来（弃权），第二轮的包尾里多一句「认知盲区自检」提醒别编；
+/// 盲区登记在 hub/echo-blindspots.json。第一轮只登记，不提示。
+#[tokio::test]
+async fn blindspot_advisory_after_repeated_abstain() {
+    let cfg = LoopConfig { recall: RecallConfig { dwell_turns: 1, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([Script::text("不记得"), Script::text("还是不记得")]), ToolRegistry::standard(), vec![], cfg, false);
+    h.lp.run(TurnInput::user(&h.sid, "我家猫叫什么名字来着"), &io(&h), &CancellationToken::new()).await;
+    assert!(!h.llm.requests()[0].tail.as_deref().unwrap_or("").contains("认知盲区自检"), "第一轮只登记");
+    assert!(crate::echo::blindspot::Store::path_of(&h.lp.env.paths).exists());
+    h.lp.run(TurnInput::user(&h.sid, "我家猫叫什么名字"), &io(&h), &CancellationToken::new()).await;
+    let t = h.llm.requests()[1].tail.clone().unwrap();
+    assert!(t.contains("认知盲区自检") && t.contains("切勿编造"), "{t}");
+}
+
 /// R-27 设备用例同款：dwell = 1、minScore = 0.34、cooldown = 0；先记一条账本「测试暗号 青瓷灯塔 FAKE」，
 /// 再发一句含「青瓷灯塔」的话，第 1 步就推出这条 `墨:<行>`（用户这句自己刚写进帧，不算）；冷却 0 时下一轮可以再推。
 #[tokio::test]

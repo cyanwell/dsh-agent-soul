@@ -415,6 +415,7 @@ fn run_search(inner: &Inner, plan: &Plan) -> Result<EchoResult, SoulError> {
         phrases: spec.phrases.clone(),
     });
     let explains = plan.explain.then(|| ngram::explain_hits(&plan.query, &hits, Some(plan.now_ms)));
+    let gate_hits: Vec<ngram::Hit> = hits.iter().take(3).cloned().collect();
     let meta = ngram::load_meta(&inner.paths);
     let indexed_units = meta.sources.values().flat_map(|s| s.shards.iter()).map(|s| s.units).sum();
     let index_updated_at = std::fs::metadata(inner.paths.hub().join("index").join(ngram::META_FILE))
@@ -446,7 +447,14 @@ fn run_search(inner: &Inner, plan: &Plan) -> Result<EchoResult, SoulError> {
             });
         }
     }
-    Ok(EchoResult { hits: out, indexed_units, index_updated_at, temporal, verdict: None, verdict_reason: None })
+    // CRAG 裁决（K-13）：界面检索照样给出全部命中，只附上裁决；模型用的检索工具在弃权时才不给结果
+    let (verdict, verdict_reason) = if out.is_empty() {
+        (None, None)
+    } else {
+        let g = ngram::gate(&plan.query, &gate_hits, Some(plan.now_ms));
+        (Some(g.verdict.as_str().to_string()), g.reason)
+    };
+    Ok(EchoResult { hits: out, indexed_units, index_updated_at, temporal, verdict, verdict_reason })
 }
 
 /// 给命中补上会话标题、归档、时间、片段和来源。

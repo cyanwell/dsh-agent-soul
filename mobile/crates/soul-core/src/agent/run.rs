@@ -954,6 +954,9 @@ impl AgentLoop {
                     self.recall_pushes.fetch_add(1, Ordering::Relaxed);
                     io.memory_recall(pick.note());
                     recall_block = Some(pick.tail_text());
+                } else if let Some(tip) = self.recaller.take_advisory(sid) {
+                    // 元认知盲区自检（K-14，同电脑端 formatReflexTailSection）：这一轮想不起来、而且这个主题之前就弃权过，提醒别编
+                    recall_block = Some(format!("[ECHO L1 认知盲区自检] {tip}"));
                 }
                 if cancel.is_cancelled() {
                     return self.aborted_with(sid, acc, "before-llm", abandon);

@@ -177,6 +177,8 @@ struct SessionState {
 #[derive(Debug, Default)]
 pub struct Recaller {
     states: Mutex<HashMap<String, SessionState>>,
+    /// 会话 → 这一轮的盲区自检提示（K-14），回合第 1 步取走。
+    advisories: Mutex<HashMap<String, String>>,
 }
 
 /// 会话帧门牌 `v4log:<会话>#seq=<n>` 拆成（会话，seq）。
@@ -229,6 +231,11 @@ impl Recaller {
         self.states.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// 取走这个会话这一轮的盲区自检提示（K-14；[`Self::observe`] 弃权时留下的）。
+    pub fn take_advisory(&self, sid: &str) -> Option<String> {
+        self.advisories.lock().unwrap_or_else(|p| p.into_inner()).remove(sid)
+    }
+
     /// 一个用户回合的第 1 步调一次。够格就返回要放进包尾的那一条（同时记下冷却）；检索出错只记日志、当没有。
     /// `exclude_from_seq`：当前会话里 seq 不小于它的帧不算（本回合的帧、还在模型上下文里的帧、最近 40 帧）。
     pub fn observe(&self, cfg: &RecallConfig, env: &ToolEnv, sid: &str, user_text: &str, exclude_from_seq: u64) -> Option<RecallPick> {
@@ -242,6 +249,17 @@ impl Recaller {
                 return None;
             }
         };
+        // CRAG 弃权门控（K-13）：能想起的那几条（去掉当前会话最近的帧）证据不够就不想起，不把噪音塞进包尾
+        let eligible: Vec<Hit> = hits.iter().filter(|h| !is_recent_here(&h.ptr, sid, exclude_from_seq)).take(3).cloned().collect();
+        let gate = ngram::gate(user_text, &eligible, None);
+        // 元认知盲区（K-14）：弃权就登记；同一主题之前就弃权过，留一句「别编」的提示给这一轮的包尾；高置信命中解盲
+        let top = eligible.first().map(|h| h.ptr.as_str());
+        if let Some(tip) = crate::echo::blindspot::observe(&env.paths, !env.whole_read_only, user_text, &gate, top) {
+            self.advisories.lock().unwrap_or_else(|p| p.into_inner()).insert(sid.to_string(), tip);
+        }
+        if gate.verdict == crate::echo::crag::Verdict::Abstain {
+            return None;
+        }
         let pick = self.pick(cfg, sid, turn, dwell, &hits, exclude_from_seq, &terms)?;
         let origin = origin_of(env, &pick.ptr);
         let session_title = pick.session_id.as_deref().and_then(|s| session_title(env, s));
