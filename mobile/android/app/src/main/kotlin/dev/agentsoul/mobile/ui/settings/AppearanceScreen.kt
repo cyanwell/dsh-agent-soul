@@ -115,8 +115,21 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                     }
                 }
 
+                // 低功耗（U-05，电脑端 3.1.0 纯白极简低功耗）：一键关掉动效、背景图、灵境动画；只盖一层，不改下面各项
+                SoulCard {
+                    CardTitle("低功耗") {
+                        androidx.compose.material3.Switch(checked = prefs.lowPower, onCheckedChange = { store.setLowPower(it) }, modifier = Modifier.testTag("appearance_low_power"))
+                    }
+                    Text(
+                        "打开后动效按「关闭」、不画主题背景图、灵境和伴随条停在静止姿态，界面不再空转刷新，省电也更安静。" +
+                            "下面的背景图和动效设置照旧保存，关掉低功耗就回到原来的样子。",
+                        style = Soul.type.caption,
+                    )
+                }
+
                 SoulCard {
                     CardTitle("主题背景图") {
+                        if (prefs.lowPower) SemanticBadge("低功耗中", Soul.palette.warn)
                         androidx.compose.material3.Switch(checked = prefs.backdrop, onCheckedChange = { store.setBackdrop(it) }, modifier = Modifier.testTag("appearance_backdrop"))
                     }
                     Text("每套主题一张背景图（和电脑端同一组），上面盖一层渐深的遮罩保证字看得清。关掉就是纯色底。", style = Soul.type.caption)
@@ -135,7 +148,9 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                 }
 
                 SoulCard {
-                    CardTitle("动效节奏")
+                    CardTitle("动效节奏") {
+                        if (prefs.lowPower) SemanticBadge("低功耗中", Soul.palette.warn)
+                    }
                     Text(
                         "全动效：弹簧过渡；减弱：位置直接到位、只留 0.09 秒淡入淡出；关闭：全部瞬时。" +
                             "没选过时跟随系统的「移除动画」" + (if (systemOff) "（系统现在关着动画）" else "") + "。",

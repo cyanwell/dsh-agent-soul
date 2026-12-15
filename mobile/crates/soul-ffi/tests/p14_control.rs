@@ -21,6 +21,10 @@ use soul_ffi::*;
 const TEXT: u8 = 0;
 const TOOLS: u8 = 1;
 const HANG: u8 = 2;
+/// 每步列一个不存在的目录：参数各不相同，报错高度相似（行为监督的「模糊错误循环」）。
+const FAILING: u8 = 3;
+/// 交替列「.」和「./」：参数不同（死循环守卫不认），结果都见过（行为监督的「无进展」）。
+const SAME_RESULT: u8 = 4;
 
 /// 一段 openai 流：先一段思考，再正文。
 fn sse_think_text(reasoning: &str, text: &str) -> Reply {
@@ -29,16 +33,22 @@ fn sse_think_text(reasoning: &str, text: &str) -> Reply {
     Reply::Sse { chunks: vec![format!("data: {think}\n\n"), format!("data: {body}\n\n"), "data: [DONE]\n\n".into()], delay: Duration::ZERO }
 }
 
-/// 一段带工具调用的 openai 流；参数每次不同，免得撞上死循环守卫。
-fn sse_tool(seq: usize) -> Reply {
-    let args = json!({"path": format!("d{seq}")}).to_string();
-    let delta = json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": format!("c{seq}"), "type": "function", "function": {"name": "list_dir", "arguments": args}}]}}]});
+/// 一段带一个工具调用的 openai 流。
+fn sse_call(seq: usize, name: &str, args: serde_json::Value) -> Reply {
+    let delta = json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": format!("c{seq}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}]});
     Reply::Sse { chunks: vec![format!("data: {delta}\n\n"), "data: [DONE]\n\n".into()], delay: Duration::ZERO }
+}
+
+/// 每步写一个新文件：参数和结果都不同、写入成功，算真有进展，死循环守卫和行为监督（H-01）都不介入，步数上限才测得到。
+fn sse_tool(seq: usize) -> Reply {
+    sse_call(seq, "write_file", json!({"path": format!("notes/n{seq}.md"), "content": format!("第 {seq} 条")}))
 }
 
 fn reply_for(mode: u8, seq: usize) -> Reply {
     match mode {
         TOOLS => sse_tool(seq),
+        FAILING => sse_call(seq, "list_dir", json!({"path": format!("missing/d{seq}")})),
+        SAME_RESULT => sse_call(seq, "list_dir", json!({"path": if seq.is_multiple_of(2) { "." } else { "./" }})),
         HANG => Reply::Hang,
         _ => sse_think_text("先想一想", "好"),
     }
@@ -55,6 +65,7 @@ fn provider(id: &str, base: &str, model: &str) -> ProviderInput {
         api_key: None,
         temperature: None,
         auth_style: None,
+        context_window: None,
     }
 }
 
@@ -185,6 +196,94 @@ fn max_steps_and_continue_turn() {
     // 整体只读（单写锁被别人占着）
     let ro = read_only_engine(w);
     assert!(matches!(ro.engine.continue_turn(ro.sid.clone(), None), Err(SoulError::ReadOnly { .. })));
+}
+
+/// 行为监督（H-01，默认开）经 FFI 的整条路：没进展时提前停，回合以 LoopFused 结束，不跑满 80 步。
+/// - 模糊错误循环：每步列一个不存在的目录（参数都不同，死循环守卫不认）→ 第 3、6 步轻推，第 9 步停；
+/// - 无进展：交替列「.」和「./」，结果都见过 → 第 10、18 步轻推，第 26 步停。
+#[test]
+fn watchdog_stops_turns_without_progress() {
+    let w = world();
+    for (mode, signal, steps, nudge_steps) in [(FAILING, "error_loop", 9u64, [3u64, 6]), (SAME_RESULT, "no_progress", 26, [10, 18])] {
+        w.mode.store(mode, Ordering::SeqCst);
+        let sid = w.engine.create_session(Some(format!("监督 {signal}"))).unwrap().session_id;
+        let before = w.mock.count();
+        let s = run_turn(&w, &sid, input("一直列目录", None));
+        assert_eq!(s.outcome, TurnOutcome::LoopFused, "{signal}：{s:?}");
+        assert_eq!(w.mock.count() - before, steps as usize, "{signal}：提前停，没跑满 80 步");
+        let raw = std::fs::read_to_string(data_root(w.dir.path()).join("sessions").join(&sid).join("frames.jsonl")).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"] == "event" && v["kind"].as_str().is_some_and(|k| k.starts_with("watchdog")))
+            .collect();
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap_or("")).collect();
+        assert_eq!(kinds, ["watchdog-nudge", "watchdog-nudge", "watchdog-break"], "{signal}");
+        assert!(events.iter().all(|e| e["signal"] == signal), "{signal}：{events:?}");
+        let at: Vec<u64> = events[..2].iter().map(|e| e["step"].as_u64().unwrap()).collect();
+        assert_eq!(at, nudge_steps, "{signal}");
+        assert_eq!(events[2]["step"].as_u64(), Some(steps), "{signal}");
+        // FFI 19：体征里看得到这一回合的监督数字
+        let wd = w.engine.context_stats(sid.clone()).watchdog.expect("体征里有监督");
+        assert_eq!((wd.nudge_count, wd.max_nudges, wd.last_signal.as_deref()), (2, 2, Some(signal)), "{wd:?}");
+    }
+    // 设置里关掉监督：内核照办，设置读回来也是关
+    let mut hs = w.engine.huanqi_settings();
+    assert!(hs.watchdog_enabled, "默认开");
+    hs.watchdog_enabled = false;
+    w.engine.set_huanqi_settings(hs).unwrap();
+    assert!(!w.engine.huanqi_settings().watchdog_enabled);
+}
+
+/// FFI 19 时间旅行（§1.19 A）：书签、对比、两步回溯（令牌不对 / 中间又说了话都拒）、撤销；
+/// 回溯以后模型看不见被跳过的那段，`frames()` 照样翻得到（标灰），还有一条回溯分隔帧。
+#[test]
+fn checkpoint_time_travel() {
+    let w = world();
+    let sid = w.sid.clone();
+    let last_body_text = |w: &World| w.mock.bodies().last().map(|b| b["messages"].to_string()).unwrap_or_default();
+    run_turn(&w, &sid, input("第一轮 暗号甲", None));
+    let bm = w.engine.create_checkpoint(sid.clone(), Some("第一轮结束".into())).unwrap();
+    assert_eq!((bm.kind.as_str(), bm.label.as_str(), bm.current, bm.frame_count), ("bookmark", "第一轮结束", true, 2));
+    run_turn(&w, &sid, input("第二轮 暗号乙", None));
+    let d = w.engine.checkpoint_diff(sid.clone(), bm.checkpoint_id.clone(), "current".into()).unwrap();
+    assert_eq!((d.delta_frames, d.added_kinds.get("user").copied()), (2, Some(1)));
+    assert!(d.added_previews.iter().any(|p| p.preview.contains("暗号乙")));
+
+    // 令牌不对
+    assert_eq!(invalid_field(w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), "rw_nope".into())), "confirmToken");
+    // 预览以后又说了话：令牌作废
+    let stale = w.engine.rewind_preview(sid.clone(), bm.checkpoint_id.clone()).unwrap();
+    assert_eq!(stale.hidden_frames, 2);
+    run_turn(&w, &sid, input("插一句", None));
+    assert!(matches!(w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), stale.confirm_token), Err(SoulError::Gate { code, .. }) if code == "REWIND_STALE"));
+
+    let pv = w.engine.rewind_preview(sid.clone(), bm.checkpoint_id.clone()).unwrap();
+    assert_eq!((pv.hidden_frames, pv.expires_in_sec), (4, 120));
+    let r = w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), pv.confirm_token.clone()).unwrap();
+    assert_eq!(r.active_frame_count, 2);
+    assert!(w.engine.rewind_to_checkpoint(sid.clone(), bm.checkpoint_id.clone(), pv.confirm_token).is_err(), "令牌只能用一次");
+    let fs = frames(&w, &sid);
+    let mark = fs.iter().find(|f| f.kind == "rewind").and_then(|f| f.rewind.clone()).expect("有回溯分隔帧");
+    assert_eq!((mark.target_checkpoint_id.as_str(), mark.label.as_str(), mark.hidden_frames), (bm.checkpoint_id.as_str(), "第一轮结束", 4));
+    assert!(fs.iter().filter(|f| f.text.contains("暗号乙")).all(|f| f.rewound_away), "被跳过的帧还在，标灰");
+    assert!(fs.iter().filter(|f| f.text.contains("暗号甲")).all(|f| !f.rewound_away));
+    assert!(!fs.iter().any(|f| f.sub_kind.as_deref() == Some("checkpoint-control")), "书签控制帧不进对话");
+
+    // 回溯以后的回合：模型看不见被跳过的那段
+    run_turn(&w, &sid, input("第三轮", None));
+    let body = last_body_text(&w);
+    assert!(body.contains("暗号甲") && !body.contains("暗号乙") && !body.contains("插一句"), "{body}");
+    let tl = w.engine.checkpoints(sid.clone()).unwrap();
+    assert_eq!(tl.iter().filter(|c| c.current).count(), 1);
+    assert!(tl.iter().any(|c| c.kind == "safety" && c.checkpoint_id == r.safety_checkpoint_id));
+
+    // 撤销：回溯到保护书签，被跳过的那段回来；回溯以后说的「第三轮」被跳过
+    let undo = w.engine.rewind_preview(sid.clone(), r.safety_checkpoint_id.clone()).unwrap();
+    w.engine.rewind_to_checkpoint(sid.clone(), r.safety_checkpoint_id.clone(), undo.confirm_token).unwrap();
+    run_turn(&w, &sid, input("第四轮", None));
+    let body = last_body_text(&w);
+    assert!(body.contains("暗号乙") && body.contains("插一句") && !body.contains("第三轮"), "{body}");
 }
 
 /// 关掉 world 的引擎，让「另一个进程」占住单写锁，再以整体只读方式打开。

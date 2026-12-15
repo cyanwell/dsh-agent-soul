@@ -159,6 +159,7 @@ object StageTaps {
     fun themeOf(themeId: String): SoulThemeId = when (val s = themeId.trim().lowercase()) {
         "gemini_starcat", "starcat" -> SoulThemeId.Starcat
         "p3r_reload", "p3r" -> SoulThemeId.P3rReload
+        "tide_letter_r2", "tide-r2" -> SoulThemeId.TideLetterR2
         else -> SoulThemeId.fromSlug(s) ?: SoulThemeId.DEFAULT
     }
 
@@ -461,6 +462,16 @@ object StageLines {
             "蓝移星环脉冲已发射，跨端联邦链路正在传讯。",
             "引力红移告警触发，请立即查看体征与双核看护。",
             "深空归于静谧……切入低功耗轨道巡航模式。",
+        )
+        // v4.2.3：live2d.rs:239-247 @v4.2.4-preview.1
+        SoulThemeId.TideLetterR2 -> listOf(
+            "海岸邮局信笺已铺好，克莱因蓝刻度线静候来信。",
+            "今天的潮汐与航线都恰到好处，邮戳落印清朗。",
+            "正在翻阅信纸档案与海图航线，核对线索……",
+            "海岸邮局专注态已开启，六层核心指标安静守望。",
+            "潮汐信笺正在跨端投递，联邦航线顺畅同步中。",
+            "海面观测到异常告警信号，请留意体征与系统状态。",
+            "潮水渐退、灯塔微明……暂入低功耗静息巡航。",
         )
     }
 

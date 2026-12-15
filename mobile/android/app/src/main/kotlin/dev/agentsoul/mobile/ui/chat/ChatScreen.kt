@@ -65,6 +65,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -121,6 +122,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     val stepCap by sessionStore.stepCap.collectAsStateWithLifecycle()
     // 会话级模型弹层（A31）
     var modelSheet by remember { mutableStateOf(false) }
+    /** 换气时间轴弹层（U-24）。 */
+    var timeline by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val p = Soul.palette
@@ -255,7 +258,13 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 dev.agentsoul.mobile.ui.harness.VisionGateStrip(ui.profile?.name ?: "当前模型", onOpenSettings = onOpenModels)
             }
             // 肺活量：输入框正上方（电脑端 composer.rs:350-356：有窗口才显示）
-            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }) }
+            // 三段式肺活量和缓存护盾（U-01）：体征一变（估算 token 变了、换了会话）就重读一次上一轮的上下文统计
+            val lungStats by androidx.compose.runtime.produceState<dev.agentsoul.mobile.core.ContextStats?>(null, ui.current, ui.vitals?.estimatedTokens) {
+                value = ui.current?.let { vm.stats(it) }
+            }
+            // 刚回溯过（U-24）：给「撤销」
+            ui.rewound?.takeIf { it.sessionId == ui.current }?.let { d -> RewoundStrip(d, onUndo = { vm.undoRewind() }, onDismiss = { vm.dismissRewound() }) }
+            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }, stats = lungStats, onTimeline = { timeline = true }) }
             Composer(
                 input = input,
                 onInput = { input = it },
@@ -270,6 +279,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                     else picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
                 onStop = { vm.stop() },
+                // 语音输入（H-12）：识别出的文字追加进输入框，不自动发送
+                voice = { dev.agentsoul.mobile.ui.voice.VoiceSlot { t -> input += t } },
                 onModelChip = { if (ui.current != null) modelSheet = true else onOpenModels() },
                 stepCap = stepCap,
                 onStepCap = { sessionStore.setStepCap(it) },
@@ -308,6 +319,13 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             ledgerName = ui.ledgerName,
             onOpenSession = { sid, seq -> vm.openAt(sid, seq) },
         )
+    }
+
+    // 换气时间轴 · 检查点时间旅行（U-24）：肺活量条展开后点「时间轴」打开
+    if (timeline) {
+        ui.current?.let { sid ->
+            CheckpointTimelineSheet(sessionId = sid, vm = vm, busy = running || ui.compacting, onDismiss = { timeline = false })
+        }
     }
 
     // 会话级模型（A31）：点输入框下面的模型 chip 打开
@@ -564,7 +582,13 @@ private fun MessageList(
                 }
             }
             items(items, key = { it.key }) { item ->
-                Box(if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier) {
+                // 被回溯跳过的帧（U-24，FrameView.rewoundAway）：照常显示、画灰，原话不删
+                val away = when (item) {
+                    is ChatItem.Single -> item.frame.rewoundAway
+                    is ChatItem.Tools -> item.away
+                }
+                val base = if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier
+                Box(if (away) base.alpha(0.45f).testTag("rewound_away_${item.key}") else base) {
                     when (item) {
                         is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText, open = toolOpen[item.key] ?: false, onOpenChange = { toolOpen[item.key] = it })
                         is ChatItem.Single -> {
@@ -635,6 +659,7 @@ private fun FrameRow(f: FrameView, onImage: (FrameView, Int) -> Unit, onQuote: (
         "assistant" -> AssistantBlock(text = f.text, streaming = false, time = time, reasoning = f.reasoning.orEmpty(), onQuote = onQuote)
         "error" -> NoticeCard("出错了", f.text, NoticeKind.Error)
         "summary" -> CheckpointCard(f)
+        "rewind" -> f.rewind?.let { RewindDivider(it.label, it.hiddenFrames.toLong()) }
         "event" -> NoticeCard(
             when (f.subKind) {
                 "step-limit" -> "步数到了本轮上限"
@@ -678,6 +703,8 @@ private fun Composer(
     canSend: Boolean,
     /** 回合在收尾：这时发送按「排队」处理（插话会被引擎丢掉）。 */
     finishing: Boolean = false,
+    /** 语音输入按钮（H-12，设置里打开了才有），放在贴图按钮后面。 */
+    voice: (@Composable () -> Unit)? = null,
 ) {
     val p = Soul.palette
     val shape = p.blockShape(15f)
@@ -722,6 +749,7 @@ private fun Composer(
             IconButton(onClick = onPick, enabled = !running, modifier = Modifier.testTag("chat_pick_image")) {
                 Icon(SoulIcons.Image, contentDescription = if (visionOff) "贴图（当前模型没开图片识别）" else "贴图", tint = if (running || visionOff) p.textMuted.copy(alpha = 0.5f) else p.textSecondary)
             }
+            voice?.invoke()
             // 本轮步数上限（A32）：发新消息时填 UserInput.maxSteps。回合在跑时发的是插话，用不上，收起来给停止、排队腾地方
             if (!running) StepCapPicker(stepCap, onPick = onStepCap)
             Spacer(Modifier.weight(1f))
@@ -769,6 +797,8 @@ private fun SessionDrawer(
     val meta by store.state.collectAsStateWithLifecycle()
     var q by rememberSaveable { mutableStateOf("") }
     var showArchived by rememberSaveable { mutableStateOf(false) }
+    /** 超过 10 条时是否全部展开（默认折叠，U-07）。 */
+    var showAll by rememberSaveable { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<SessionSummary?>(null) }
     val list = SessionPrefs.order(
         (if (showArchived) archived else sessions).filter { s ->
@@ -840,8 +870,11 @@ private fun SessionDrawer(
                 style = Soul.type.caption,
             )
         }
+        // 超过 10 条：其余收进「展开更多」（U-07，同电脑端左栏）；搜索时全部列出
+        val searching = q.isNotBlank()
+        val shown = SessionListRules.visibleCount(list.size, showAll, searching)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            list.forEachIndexed { i, s ->
+            list.take(shown).forEachIndexed { i, s ->
                 val pinned = s.sessionId in meta.pinned
                 if (hasPinned && (i == 0 || (!pinned && list[i - 1].sessionId in meta.pinned))) {
                     item(key = "hdr-$i") {
@@ -850,6 +883,13 @@ private fun SessionDrawer(
                 }
                 item(key = s.sessionId) {
                     SessionRow(s, meta, selected = s.sessionId == current, onSelect, onArchive, onRestore, onDelete, store, onRename = { renaming = s })
+                }
+            }
+            if (SessionListRules.hasFoldToggle(list.size, searching)) {
+                item(key = "fold") {
+                    TextButton(onClick = { showAll = !showAll }, modifier = Modifier.testTag("sessions_fold")) {
+                        Text(SessionListRules.foldLabel(list.size, showAll), style = Soul.type.caption.copy(color = p.accentPrimary))
+                    }
                 }
             }
             // 标题匹配下面：正文里提到的（活跃、归档都搜，归档的带徽章）
@@ -947,6 +987,12 @@ private fun SessionRow(
                     )
                 }
             }
+            // 低饱和相对时间（U-07）：刚刚 / 5m / 7h / 2d
+            Text(
+                SessionListRules.relativeTime(s.updatedAt.toLong(), System.currentTimeMillis()),
+                style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace, color = p.textMuted),
+                modifier = Modifier.padding(end = 8.dp).testTag("session_when_${s.sessionId}"),
+            )
             if (starred) Dot(p.accentHighlight, size = 7.dp, modifier = Modifier.padding(end = 8.dp).testTag("session_star_${s.sessionId}"))
             if (s.activeTurn != null) {
                 val a by motionPulse(3f)

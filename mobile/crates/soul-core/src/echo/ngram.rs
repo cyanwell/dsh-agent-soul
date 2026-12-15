@@ -679,6 +679,22 @@ pub struct SearchOpts<'a> {
     /// 也扫每个活动会话游标之后、还没进索引的帧，以及账本游标之后的行（只读，不写索引）。
     /// 刚说过的话、刚写的账本也能搜到。
     pub fresh: bool,
+    /// 「现在」（毫秒），解析「昨天」「上周」这类时间用；`None` 取当前时刻（测试里固定它）。
+    pub now_ms: Option<i64>,
+    /// 也要注入面（系统注入块、续接、继续执行、自主唤醒这类文字，K-08）。默认不要。
+    pub include_injected: bool,
+    /// 也要二手转录（跨会话群聊 / 私聊合帧转录，K-08，同电脑端 `includeTranscripts`）。默认不要。
+    pub include_transcripts: bool,
+}
+
+/// 按三面分类决定要不要这条命中（K-08）。只对打分命中的单元现算，不拖慢整表扫描。
+fn class_wanted(text: &str, opts: &SearchOpts) -> bool {
+    use super::content_class::{TextClass, classify};
+    match classify(text) {
+        TextClass::Dialogue => true,
+        TextClass::Injection => opts.include_injected,
+        TextClass::Secondhand => opts.include_transcripts,
+    }
 }
 
 /// `fresh` 时每个会话、以及账本，最多扫多少条游标之后的帧 / 行（取最新的）。
@@ -693,6 +709,15 @@ fn score_unit(u: &Unit, needle: &str, terms: &[String], mode: SearchMode) -> Opt
     match mode {
         SearchMode::Any => (score >= MIN_SCORE).then_some(score),
         SearchMode::All => (hit == terms.len()).then_some(score),
+    }
+}
+
+/// 符号这一路的分（K-16）：`Any` 要过同一条最低分线；`All` 要每个强符号都中（原样或词根）。
+fn symbol_score(low: &str, syms: &super::symbols::Symbols, mode: SearchMode) -> Option<f64> {
+    let (cov, _) = super::symbols::strong_coverage(low, syms)?;
+    match mode {
+        SearchMode::Any => (cov >= MIN_SCORE).then_some(cov),
+        SearchMode::All => super::symbols::all_strong_hit(low, syms).then_some(cov),
     }
 }
 
@@ -714,11 +739,37 @@ pub fn search(paths: &Paths, query: &str, limit: usize) -> io::Result<Vec<Hit>> 
 /// 带选项的检索：按面、会话、类型、时间过滤，Any / All 两种模式，可选扫没进索引的尾帧。
 /// 排序同 [`search`]：分数降序、时间升序、门牌升序。
 pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<Vec<Hit>> {
+    // 时间意图（电脑端 v4.2 echo-temporal，K-12）：时间片段不参与词面打分，命中落在时间窗里的有界加分
+    let now = opts.now_ms.unwrap_or_else(|| crate::session::frame::now_ms() as i64);
+    let spec = super::temporal::extract(query, now, super::temporal::local_offset_ms());
+    // 词面分取两种算法里高的：原文（「今天下雨」本身就是正文时照样整串命中），和去掉时间片段以后的
     let terms = tokenize(query);
     if terms.is_empty() {
         return Ok(vec![]);
     }
     let needle = query.to_lowercase();
+    let stripped = (spec.has_temporal && !spec.phrases.is_empty()).then(|| super::temporal::strip_phrases(query, &spec)).filter(|s| s != query);
+    let alt = stripped.map(|s| (s.to_lowercase(), tokenize(&s))).filter(|(_, t)| !t.is_empty());
+    // 精确符号（K-16）：查询里有错误码、标识符、版本号这类符号时多一路「符号覆盖」，跨命名规范等价；没有符号的查询不受影响
+    let syms = super::symbols::extract(query);
+    let score_of = |u: &Unit, mode: SearchMode| -> Option<f64> {
+        let a = score_unit(u, &needle, &terms, mode);
+        let b = alt.as_ref().and_then(|(n, t)| score_unit(u, n, t, mode));
+        let lex = match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        };
+        if syms.is_empty() {
+            return lex;
+        }
+        let low = u.x.to_lowercase();
+        let sym = symbol_score(&low, &syms, mode);
+        let base = match (lex, sym) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        };
+        base.map(|s| s + super::symbols::weak_bonus(&low, &syms))
+    };
     let meta = load_meta(paths);
     let only_source = opts.session.map(|s| format!("session-{s}"));
     let surface_on = |s: Surface| only_source.is_none() && (opts.surfaces.is_empty() || opts.surfaces.contains(&s));
@@ -742,7 +793,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -772,7 +823,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -795,14 +846,95 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
             if !unit_wanted(&u, opts) {
                 continue;
             }
-            if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+            if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
                 hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: LEDGER_SOURCE.into() });
             }
+        }
+    }
+    if spec.has_temporal {
+        for h in &mut hits {
+            h.score += super::temporal::boost(h.t as i64, &spec);
         }
     }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.t.cmp(&b.t)).then(a.ptr.cmp(&b.ptr)));
     hits.truncate(opts.limit.max(1));
     Ok(hits)
+}
+
+/// 一条命中的白盒归因（FFI 19 §1.19 B，电脑端 v4.2.0 的「白盒归因」抽屉）。手机只有 n-gram 词面加时间加分两路，
+/// 照实给，不造向量、精排的数。最终分 = `lexical + temporal_boost`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitExplain {
+    /// 整串命中（词面分记 1）。
+    pub phrase: bool,
+    /// 命中的检索单元（内核切的词），按查询里的顺序。
+    pub matched_terms: Vec<String>,
+    pub total_terms: u32,
+    /// 词面分（含 K-16 符号那一路和端口号的小加分，和检索时同一个算法）。
+    pub lexical: f64,
+    pub temporal_boost: f64,
+    /// `in_window` / `outside_window` / `no_time`；查询没有时间意图时为 None。
+    pub temporal_reason: Option<&'static str>,
+    /// 命中的精确符号（K-16，词根命中的后面带 `~`）；查询里没有符号时为空。
+    pub symbols: Vec<String>,
+    /// 词面分是符号那一路给的（比按词命中高）。
+    pub by_symbol: bool,
+}
+
+/// 给一组命中算归因（在 [`search_opts`] 之后调；`now_ms` 要和检索时的一致）。按词面的两种算法（原文、去掉时间片段）取高的那种。
+pub fn explain_hits(query: &str, hits: &[Hit], now_ms: Option<i64>) -> Vec<HitExplain> {
+    let now = now_ms.unwrap_or_else(|| crate::session::frame::now_ms() as i64);
+    let spec = super::temporal::extract(query, now, super::temporal::local_offset_ms());
+    let syms = super::symbols::extract(query);
+    let mut variants = vec![query.to_string()];
+    if spec.has_temporal && !spec.phrases.is_empty() {
+        let s = super::temporal::strip_phrases(query, &spec);
+        if s != query {
+            variants.push(s);
+        }
+    }
+    hits.iter()
+        .map(|h| {
+            let text = h.text.to_lowercase();
+            let grams: std::collections::HashSet<String> = tokenize(&h.text).into_iter().collect();
+            let mut best: Option<(f64, bool, Vec<String>, u32)> = None;
+            for v in &variants {
+                let terms = tokenize(v);
+                if terms.is_empty() {
+                    continue;
+                }
+                let phrase = text.contains(&v.to_lowercase());
+                let matched: Vec<String> = terms.iter().filter(|t| grams.contains(*t)).cloned().collect();
+                let lex = if phrase { 1.0 } else { matched.len() as f64 / terms.len() as f64 };
+                if best.as_ref().is_none_or(|b| lex > b.0) {
+                    best = Some((lex, phrase, matched, terms.len() as u32));
+                }
+            }
+            let (mut lexical, phrase, matched_terms, total_terms) = best.unwrap_or((0.0, false, Vec::new(), 0));
+            // 符号那一路（K-16）：和检索同一个算法（Any 口径）
+            let mut symbols = Vec::new();
+            let mut by_symbol = false;
+            if !syms.is_empty() {
+                if let Some((cov, matched)) = super::symbols::strong_coverage(&text, &syms) {
+                    symbols = matched;
+                    if cov >= MIN_SCORE && cov > lexical {
+                        lexical = cov;
+                        by_symbol = true;
+                    }
+                }
+                lexical += super::symbols::weak_bonus(&text, &syms);
+            }
+            let boost = if spec.has_temporal { super::temporal::boost(h.t as i64, &spec) } else { 0.0 };
+            let temporal_reason = spec.has_temporal.then_some(if h.t == 0 {
+                "no_time"
+            } else if boost > 0.0 {
+                "in_window"
+            } else {
+                "outside_window"
+            });
+            HitExplain { phrase, matched_terms, total_terms, lexical, temporal_boost: boost, temporal_reason, symbols, by_symbol }
+        })
+        .collect()
 }
 
 /// 门牌能不能回取（`search_returns_ptrs_resolvable`、doctor 的 anchor 项用）。
@@ -961,7 +1093,9 @@ mod tests {
             let back = resolve(&w.paths, &w.sessions, &w.ledger, &h.ptr).unwrap_or_else(|| panic!("{} 回取不到", h.ptr));
             assert!(back.contains("传输") || back.contains("拆分"), "{}：{back}", h.ptr);
         }
-        assert!(search(&w.paths, "今天下雨", 5).unwrap()[0].score == 1.0, "整串命中记 1 分");
+        assert!(search(&w.paths, "说点别的", 5).unwrap()[0].score == 1.0, "整串命中记 1 分");
+        // 带时间字眼的整串命中：词面照样是整串的 1 分，再加上落在「今天」窗口里的 0.12
+        assert!((search(&w.paths, "今天下雨", 5).unwrap()[0].score - 1.12).abs() < 1e-9, "整串命中 + 时间窗加分");
     }
 
     /// 删除会话以后，它的正文在索引里一个字都不留：检索搜不到，来源从 meta 摘掉，分片目录删掉。
@@ -1020,6 +1154,56 @@ mod tests {
         assert!(!idx.exists(), "检索不该在盘上重建会话索引");
     }
 
+    /// K-16 精确符号：`budgetRatio` 能搜到写成 `DEFAULT_BUDGET_RATIO` 的原话（跨命名规范，记 0.78），原样出现的排在前面；
+    /// 同一个错误码下，端口号对得上的排前面，但端口号自己捞不出不相干的东西；归因里标出符号那一路。
+    #[test]
+    fn exact_symbols_bridge_naming_styles() {
+        let w = w();
+        let sid = w.sessions.create(None).unwrap().id;
+        say(&w, &sid, FrameType::User, "预算比例在常量 DEFAULT_BUDGET_RATIO 里定义");
+        say(&w, &sid, FrameType::User, "budgetRatio 是设置项的名字");
+        say(&w, &sid, FrameType::User, "连不上：ECONNREFUSED 127.0.0.1:8080");
+        say(&w, &sid, FrameType::User, "连不上：ECONNREFUSED 127.0.0.1:7891");
+        say(&w, &sid, FrameType::User, "端口 7891 上跑着别的东西");
+        rebuild_all(&w.paths, &w.sessions).unwrap();
+        let o = SearchOpts { limit: 10, ..Default::default() };
+        let hits = search_opts(&w.paths, "budgetRatio", &o).unwrap();
+        let texts: Vec<&str> = hits.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["budgetRatio 是设置项的名字", "预算比例在常量 DEFAULT_BUDGET_RATIO 里定义"], "跨命名规范也能搜到，原样的在前");
+        assert!((hits[1].score - super::super::symbols::STEM_MATCH_SCORE).abs() < 1e-9, "{hits:?}");
+        let ex = explain_hits("budgetRatio", &hits, None);
+        assert!(ex[1].by_symbol && ex[1].symbols == ["budgetRatio~"], "{:?}", ex[1]);
+        // 端口号只排先后
+        let hits = search_opts(&w.paths, "ECONNREFUSED 端口 7891", &o).unwrap();
+        assert_eq!(hits[0].text, "连不上：ECONNREFUSED 127.0.0.1:7891", "{hits:?}");
+        assert!(hits.iter().any(|h| h.text.ends_with(":8080")));
+        // 没有符号的查询照旧
+        assert!(search_opts(&w.paths, "随便聊聊", &o).unwrap().is_empty());
+    }
+
+    /// K-08 三面分类：注入面（续接、继续执行、自主唤醒、系统注入块）和二手转录默认不进检索，原话照旧；
+    /// 打开开关就全回来（可逆，不删数据）；已进索引的分片和没进索引的尾帧同一个口径。
+    #[test]
+    fn injected_and_secondhand_text_hidden_by_default() {
+        let w = w();
+        let sid = w.sessions.create(None).unwrap().id;
+        say(&w, &sid, FrameType::User, "我最喜欢的花是紫丁香");
+        say(&w, &sid, FrameType::User, "【自主】静默 25 分钟，阈值 15 分钟。紫丁香开了吗");
+        say(&w, &sid, FrameType::User, "以下记忆由系统自动注入：用户喜欢紫丁香");
+        say(&w, &sid, FrameType::User, "【群聊 周末读书会】刚才新说的：紫丁香很好看");
+        rebuild_all(&w.paths, &w.sessions).unwrap();
+        say(&w, &sid, FrameType::User, "【会话接续 · 既视感 3.0 真实记忆初始化】紫丁香");
+        let kinds = |o: &SearchOpts| search_opts(&w.paths, "紫丁香", o).unwrap().into_iter().map(|h| h.text).collect::<Vec<_>>();
+        let base = SearchOpts { limit: 50, fresh: true, ..Default::default() };
+        assert_eq!(kinds(&base), ["我最喜欢的花是紫丁香"], "默认只剩原话");
+        let with_inj = kinds(&SearchOpts { include_injected: true, ..base.clone() });
+        assert_eq!(with_inj.len(), 4, "注入面回来（含没进索引的尾帧）：{with_inj:?}");
+        assert!(!with_inj.iter().any(|t| t.contains("群聊")));
+        let with_tr = kinds(&SearchOpts { include_transcripts: true, ..base.clone() });
+        assert_eq!(with_tr.len(), 2, "{with_tr:?}");
+        assert_eq!(kinds(&SearchOpts { include_injected: true, include_transcripts: true, ..base }).len(), 5);
+    }
+
     /// R-18：回合结束只补这一个会话（加账本、书房）；别的会话留给心跳；幂等；之后的全量更新结果和一次性全量一样。
     #[test]
     fn update_session_indexes_only_that_session() {
@@ -1042,6 +1226,32 @@ mod tests {
         let inc = fs::read(index_root(&w.paths).join(META_FILE)).unwrap();
         rebuild_all(&w.paths, &w.sessions).unwrap();
         assert_eq!(inc, fs::read(index_root(&w.paths).join(META_FILE)).unwrap());
+    }
+
+    #[test]
+    fn temporal_queries_boost_hits_in_window() {
+        let w = w();
+        let a = w.sessions.create(None).unwrap().id;
+        say(&w, &a, FrameType::User, "传输层拆分按两步走");
+        update(&w.paths, &w.sessions).unwrap();
+        let score = |q: &str| search_opts(&w.paths, q, &SearchOpts { limit: 5, ..Default::default() }).unwrap().first().map(|h| h.score);
+        let plain = score("传输层拆分").expect("词面能搜到");
+        // 「今天」不参与词面打分，刚说的这条落在今天的窗口里，加 0.12
+        let today = score("今天 传输层拆分").expect("带时间也能搜到");
+        assert!((today - plain - 0.12).abs() < 1e-9, "today {today} vs plain {plain}");
+        // 「去年」不在窗口里：不加分，也不因为多了时间字眼丢分
+        assert_eq!(score("去年 传输层拆分"), Some(plain));
+        // 白盒归因：最终分 = 词面 + 时间加分
+        let hits = search_opts(&w.paths, "今天 传输层拆分", &SearchOpts { limit: 5, ..Default::default() }).unwrap();
+        let ex = explain_hits("今天 传输层拆分", &hits, None);
+        assert!((ex[0].lexical + ex[0].temporal_boost - hits[0].score).abs() < 1e-9, "{:?}", ex[0]);
+        assert_eq!((ex[0].phrase, ex[0].temporal_reason), (true, Some("in_window")), "去掉「今天」以后整串命中");
+        assert_eq!(ex[0].total_terms as usize, ex[0].matched_terms.len());
+        let plain_ex = explain_hits("传输层 方案", &search(&w.paths, "传输层 方案", 5).unwrap(), None);
+        assert!(!plain_ex[0].phrase && plain_ex[0].temporal_reason.is_none() && plain_ex[0].matched_terms.len() < plain_ex[0].total_terms as usize);
+        // 固定「现在」到很久以后：今天说的那条就不在「昨天」里了
+        let later = search_opts(&w.paths, "昨天 传输层拆分", &SearchOpts { limit: 5, now_ms: Some(i64::MAX / 4), ..Default::default() }).unwrap();
+        assert_eq!(later.first().map(|h| h.score), Some(plain));
     }
 
     #[test]

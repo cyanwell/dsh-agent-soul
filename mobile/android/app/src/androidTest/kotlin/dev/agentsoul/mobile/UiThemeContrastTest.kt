@@ -9,28 +9,29 @@ import dev.agentsoul.mobile.ui.theme.ThemePrefs
 import dev.agentsoul.mobile.ui.theme.toColorScheme
 import dev.agentsoul.mobile.ui.theme.wcagContrast
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 11 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
+ * 12 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
  * 再加上手机端映射给 Material3 的 on* 色必须够用。纯计算，不碰引擎。
  */
 @RunWith(AndroidJUnit4::class)
 class UiThemeContrastTest {
 
     @Test
-    fun elevenThemesInDesktopOrder() {
-        // 顺序同电脑端 ThemeId::ALL（theme.rs:378-390 @5dad624）：2.5 的 8 套 + 2.6 新增 3 套
+    fun twelveThemesInDesktopOrder() {
+        // 顺序同电脑端 ThemeId::ALL（theme.rs:406-419 @v4.2.4-preview.1）：2.5 的 8 套 + 2.6 新增 3 套 + v4.2.3 的 Tide R2
         assertEquals(
             listOf(
                 "abyssal-biolume", "obsidian-prism", "spatial-astral-study", "neo-celadon-editorial", "sunlit-conservatory", "astrolabe-lattice", "golden-dusk-study", "gemini-starcat",
-                "p3r-reload", "horizon-porcelain", "horizon-void",
+                "p3r-reload", "horizon-porcelain", "horizon-void", "tide-letter-r2",
             ),
             SoulThemeId.entries.map { it.slug },
         )
-        assertEquals(listOf(SoulThemeId.Celadon, SoulThemeId.Sunlit, SoulThemeId.HorizonPorcelain), SoulPalettes.all.filter { it.isLight }.map { it.id })
+        assertEquals(listOf(SoulThemeId.Celadon, SoulThemeId.Sunlit, SoulThemeId.HorizonPorcelain, SoulThemeId.TideLetterR2), SoulPalettes.all.filter { it.isLight }.map { it.id })
     }
 
     @Test
@@ -94,6 +95,20 @@ class UiThemeContrastTest {
         val chosen = AppearancePrefs(themeId = SoulThemeId.Starcat, motion = MotionMode.Reduced)
         assertEquals(MotionMode.Reduced, ThemePrefs.effectiveMotion(chosen, systemOff = true))
         assertEquals(SoulThemeId.Starcat, ThemePrefs.effectiveTheme(chosen, systemDark = false))
+    }
+
+    /** U-05 低功耗：盖一层，动效一律关、背景图不画；底下的选择不动，关掉低功耗就回原样。 */
+    @Test
+    fun lowPowerOverridesMotionAndBackdrop() {
+        val off = AppearancePrefs(motion = MotionMode.Full, backdrop = true)
+        assertFalse("默认不开低功耗", off.lowPower)
+        assertEquals(MotionMode.Full, ThemePrefs.effectiveMotion(off, systemOff = false))
+        assertTrue(ThemePrefs.effectiveBackdrop(off))
+        val on = off.copy(lowPower = true)
+        assertEquals(MotionMode.Off, ThemePrefs.effectiveMotion(on, systemOff = false))
+        assertFalse(ThemePrefs.effectiveBackdrop(on))
+        assertEquals(MotionMode.Full, on.motion)
+        assertTrue(on.backdrop)
     }
 
     /** 2.6 阅读场景自动降暗：阅读页 min(1, 0.20)，灵境和设置全画幅；关掉开关全页统一（电脑端 effective_backdrop_opacity）。 */

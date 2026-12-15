@@ -66,6 +66,9 @@ export function sizeLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** 还原前的旧数据挪去的目录名里带的标记（内核 restore.rs 起名「<数据根>.before-restore-<时间>」）。 */
+const BACKUP_MARK: string = '.before-restore-';
+
 function baseName(path: string): string {
   const i = path.lastIndexOf('/');
   const n = i >= 0 ? path.substring(i + 1) : path;
@@ -206,6 +209,8 @@ export struct ArkPage {
   /** 重启时的收尾情况（EngineHolder.lastReopenInfo）：取消了几个回合、有没有任务超时被放下；空串 = 没什么要说的。 */
   @State restartDetail: string = '';
   @State confirmOpen: boolean = false;
+  /** 还原前挪出去的旧数据已经删掉了。 */
+  @State backupDeleted: boolean = false;
   /** 复制进缓存的那份（绝对路径，只给引擎用，不显示）；空串 = 没有。 */
   private staged: string = '';
   private engine: EngineApi = getEngine();
@@ -463,6 +468,7 @@ export struct ArkPage {
     this.busy = '';
     this.result = r;
     this.hasResult = true;
+    this.backupDeleted = false;
     this.dropStaged();
     if (r.restartRequired) {
       promptAction.showToast({ message: '还原已备好，正在重启引擎' });
@@ -523,6 +529,52 @@ export struct ArkPage {
   backupName(): string {
     const b = this.result.backupPath;
     return b !== undefined && b.trim().length > 0 ? baseName(b.trim()) : '';
+  }
+
+  /**
+   * 删掉还原前挪出去的旧数据，先弹确认框。手机上用户看不到 App 数据目录，不给这个按钮就删不掉，空间一直占着。
+   * 三道保护：引擎已经用新数据重开；目录名带 `.before-restore-`；目录就在数据根旁边（filesDir 下一层），别处的一概不删。
+   */
+  askDeleteBackup(): void {
+    promptAction.showDialog({
+      title: '删掉还原前的旧数据？',
+      message: '这份备份是还原前手机上的书房、账本和会话。删了就找不回来；先在对话、记忆里看看还原来的数据对不对，确认没问题再删。',
+      buttons: [
+        { text: '先留着', color: this.p.textSecondary },
+        { text: '删掉', color: this.p.err }
+      ]
+    }).then((r: promptAction.ShowDialogSuccessResponse) => {
+      if (r.index === 1) {
+        this.deleteBackup();
+      }
+    }).catch(() => {
+      // 点了空白处关掉：当作先留着
+    });
+  }
+
+  async deleteBackup(): Promise<void> {
+    const raw = this.result.backupPath;
+    const path = raw !== undefined ? raw.trim().replace(/\/+$/, '') : '';
+    const home = getContext(this).filesDir.replace(/\/+$/, '');
+    const slash = path.lastIndexOf('/');
+    const parent = slash > 0 ? path.substring(0, slash) : '';
+    let isDir = false;
+    try {
+      isDir = path.length > 0 && fs.statSync(path).isDirectory();
+    } catch (e) {
+      isDir = false;
+    }
+    if (this.restartPhase !== RESTART_DONE || !isDir || parent !== home || !baseName(path).includes(BACKUP_MARK)) {
+      promptAction.showToast({ message: '没删：这不是还原留下的备份目录，或者引擎还没重开' });
+      return;
+    }
+    try {
+      await fs.rmdir(path);
+      this.backupDeleted = true;
+      promptAction.showToast({ message: '旧数据的备份已删掉' });
+    } catch (e) {
+      promptAction.showToast({ message: `没删干净，可以再试一次：${(e as BusinessError).message}` });
+    }
   }
 
   // —— 界面 ——
@@ -825,10 +877,29 @@ export struct ArkPage {
           .id('ark_imported')
       }
       if (this.backupName().length > 0) {
-        Text(`旧数据整个挪到了 App 数据目录里、原来那份旁边的「${this.backupName()}」文件夹，不会自动删。`)
-          .fontSize(12)
-          .fontColor(this.p.textSecondary)
-          .id('ark_backup_path')
+        if (this.backupDeleted) {
+          Text('旧数据的备份已经删掉了。')
+            .fontSize(12)
+            .fontColor(this.p.textSecondary)
+            .id('ark_backup_deleted')
+        } else {
+          Text(`旧数据整个挪到了 App 数据目录里、原来那份旁边的「${this.backupName()}」文件夹，不会自动删。`)
+            .fontSize(12)
+            .fontColor(this.p.textSecondary)
+            .id('ark_backup_path')
+          // 只在引擎已经用新数据重开以后给：确认没问题了再删
+          if (this.restartPhase === RESTART_DONE) {
+            Button('删掉这份备份')
+              .fontSize(13)
+              .height(32)
+              .backgroundColor(this.p.surface2)
+              .fontColor(this.p.err)
+              .onClick(() => {
+                this.askDeleteBackup();
+              })
+              .id('ark_backup_delete')
+          }
+        }
       }
       ForEach(this.result.problems.slice(0, PROBLEMS_SHOWN), (s: string) => {
         Text(`· ${s}`)

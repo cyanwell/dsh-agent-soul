@@ -20,9 +20,9 @@ use soul_core::paths::Paths;
 use soul_llm::body::ChatRequest;
 use soul_llm::custom::{CustomProviderInput, MAX_MODEL_ID_LEN, validate_api_key, validate_custom_provider};
 use soul_llm::http::{Http, Resolver, SystemLookup, Timeouts};
-use soul_llm::model_profile::{EffectiveModel, ModelOverride as LlmModelOverride, effective_model, validate_override};
+use soul_llm::model_profile::{EffectiveModel, ModelOverride as LlmModelOverride, WindowInputs, effective_model_with, layered_override, validate_override};
 use soul_llm::presets::{normalize_reasoning_effort, presets, resolve_provider_preset};
-use soul_llm::probe::{ProbeOutcome, ProbeRequest, SavedKey, probe_guard, probe_models};
+use soul_llm::probe::{ProbeOutcome, ProbeRequest, SavedKey, probe_guard, probe_models, upstream_window_for};
 use soul_llm::profile::{Profile, ProviderConfig};
 use soul_llm::sse::Delta;
 use soul_llm::{CallOpts, ClientSettings, KeySource, LlmClient, LlmError};
@@ -180,9 +180,24 @@ fn client_settings(s: &LlmSettings) -> ClientSettings {
                 // FFI 17：温度和鉴权写法原样透传，不合法的由 soul-llm 宽松回落到默认值
                 temperature: p.temperature,
                 auth_style: p.auth_style.clone(),
+                // FFI 19 §1.19 F：供应商级默认窗口
+                context_window: p.context_window,
             })
             .collect(),
         stream: true,
+        // FFI 19 §1.19 F：只写模型名的覆写（不合法的忽略，同 model_overrides）、探测记下的上游窗口
+        global_model_overrides: s
+            .global_model_overrides
+            .iter()
+            .filter_map(|(m, spec)| match validate_override(&override_from_spec(spec)) {
+                Ok(ov) => Some((m.clone(), ov)),
+                Err(e) => {
+                    log::warn!("{m} 的全局模型覆写不合法，忽略：{} {}", e.field, e.message);
+                    None
+                }
+            })
+            .collect(),
+        upstream_windows: s.upstream_windows.clone(),
         model_overrides: s
             .model_overrides
             .iter()
@@ -221,6 +236,33 @@ pub(crate) fn override_from_spec(s: &ModelOverrideSpec) -> LlmModelOverride {
 /// 落盘的覆写过一遍校验再用：文件被手改坏（比如窗口写成天文数字）时这一项不生效，不让后面的算式溢出。
 fn checked_override(s: &ModelOverrideSpec) -> Option<LlmModelOverride> {
     validate_override(&override_from_spec(s)).ok()
+}
+
+/// 按六级优先算一个模型生效后的样子（FFI 19 §1.19 F）：供应商 + 模型覆写 > 只写模型名覆写 > 供应商级窗口 > 上游 > 预设 > 默认。
+/// 第二项是「供应商 + 模型」那层覆写（界面上「我的设置」显示的就是它）。
+fn effective_in(s: &LlmSettings, pid: &str, mid: &str) -> (EffectiveModel, Option<LlmModelOverride>) {
+    let ov = s.model_overrides.get(pid).and_then(|m| m.get(mid)).and_then(checked_override);
+    let global = s.global_model_overrides.get(mid.trim()).and_then(checked_override);
+    let inputs = WindowInputs {
+        global_override: global.as_ref(),
+        provider_window: s.providers.get(pid).and_then(|p| p.context_window),
+        upstream_window: s.upstream_windows.get(pid).and_then(|m| upstream_window_for(m, mid)),
+    };
+    (effective_model_with(pid, mid, ov.as_ref(), inputs), ov)
+}
+
+/// 两个接口地址是不是同一个（去掉首尾空白和末尾的 `/`，不分大小写）。
+fn same_url(a: &str, b: &str) -> bool {
+    let n = |s: &str| s.trim().trim_end_matches('/').to_lowercase();
+    n(a) == n(b)
+}
+
+/// 窗口值的校验沿用模型覆写的范围。
+fn check_window(field: &'static str, w: Option<u64>) -> Result<Option<u64>, SoulError> {
+    let Some(w) = w else { return Ok(None) };
+    validate_override(&LlmModelOverride { context_window: Some(w), ..Default::default() })
+        .map(|o| o.context_window)
+        .map_err(|e| SoulError::invalid("INVALID_INPUT", field, e.message))
 }
 
 fn spec_from_override(o: &LlmModelOverride) -> ModelOverrideSpec {
@@ -264,6 +306,8 @@ pub struct Llm {
     pub client: LlmClient,
     probe_http: Http,
     probe_resolver: Resolver,
+    /// 还没保存的供应商最近一次探测到的上游窗口：(地址, 模型 → 窗口)。保存同一地址的供应商时记到它名下（FFI 19 F）。
+    pending_windows: Mutex<Option<(String, BTreeMap<String, u64>)>>,
 }
 
 impl Llm {
@@ -281,7 +325,7 @@ impl Llm {
         let client = LlmClient::new(client_settings(&loaded.value), vault.clone())?;
         let probe_resolver = Resolver::new(Arc::new(SystemLookup), Some(probe_guard));
         let probe_http = Http::new(soul_llm::tls_client_config()?, probe_resolver.clone(), Timeouts::default());
-        Ok(Llm { paths: paths.clone(), vault, settings: Mutex::new(loaded.value), client, probe_http, probe_resolver })
+        Ok(Llm { paths: paths.clone(), vault, settings: Mutex::new(loaded.value), client, probe_http, probe_resolver, pending_windows: Mutex::new(None) })
     }
 
     fn commit(&self, s: &LlmSettings) -> Result<(), SoulError> {
@@ -364,13 +408,14 @@ impl Llm {
 
     fn view(&self, prof: &Profile, active_id: &str) -> ProviderView {
         let state = self.key_state(prof);
-        let (temperature, auth_style) = lock(&self.settings)
+        let (temperature, auth_style, context_window) = lock(&self.settings)
             .providers
             .get(&prof.id)
-            .map(|s| (soul_llm::profile::valid_temperature(s.temperature), s.auth_style.clone()))
-            .unwrap_or((None, None));
+            .map(|s| (soul_llm::profile::valid_temperature(s.temperature), s.auth_style.clone(), s.context_window))
+            .unwrap_or((None, None, None));
         ProviderView {
             temperature,
+            context_window,
             auth_style: auth_style.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "auto".into()),
             id: prof.id.clone(),
             name: prof.name.clone(),
@@ -415,6 +460,7 @@ impl Llm {
                 .map_err(|e| SoulError::invalid("INVALID_INPUT", "authStyle", e))?
                 .map(|st| st.as_str().to_string()),
         };
+        let context_window = check_window("contextWindow", input.context_window)?;
         let key = Zeroizing::new(input.api_key.unwrap_or_default());
         let clean = validate_custom_provider(&CustomProviderInput {
             id: input.id,
@@ -448,10 +494,21 @@ impl Llm {
             api_key_ref,
             enabled: true,
             custom: true,
-            created_at: prev.map(|p| p.created_at).filter(|t| *t > 0).unwrap_or_else(now_ms),
+            created_at: prev.as_ref().map(|p| p.created_at).filter(|t| *t > 0).unwrap_or_else(now_ms),
             temperature,
             auth_style,
+            // FFI 19 §1.19 F：供应商级默认窗口
+            context_window,
         };
+        // 保存前刚探测过同一地址：把探到的上游窗口记到这个供应商名下
+        let pending = lock(&self.pending_windows).take();
+        if let Some((url, windows)) = pending {
+            if spec.base_url.as_deref().is_some_and(|b| same_url(b, &url)) && !windows.is_empty() {
+                s.upstream_windows.insert(clean.id.clone(), windows);
+            } else {
+                *lock(&self.pending_windows) = Some((url, windows));
+            }
+        }
         s.providers.insert(clean.id.clone(), spec);
         self.commit(&s)?;
         drop(s);
@@ -471,9 +528,10 @@ impl Llm {
         if s.providers.remove(id).is_none() {
             return Err(SoulError::NotFound { what: format!("自定义供应商 {id}") });
         }
-        // 连同它的密钥、逐模型覆写一起删
+        // 连同它的密钥、逐模型覆写、探测记下的上游窗口一起删
         self.vault.remove(id)?;
         s.model_overrides.remove(id);
+        s.upstream_windows.remove(id);
         if s.provider.as_deref() == Some(id) {
             s.provider = None;
             s.model = None;
@@ -550,12 +608,11 @@ impl Llm {
     /// （不落回全局的挡位：全局挡位是给全局那个模型选的）。
     fn selection_opts(&self, sel: &ModelSelection) -> CallOpts {
         let effort = sel.reasoning_effort.clone().filter(|e| !e.trim().is_empty()).or_else(|| {
-            lock(&self.settings)
-                .model_overrides
-                .get(&sel.provider)
-                .and_then(|m| m.get(&sel.model))
-                .and_then(checked_override)
-                .and_then(|o| o.default_reasoning_effort)
+            // 两层覆写逐项合并（供应商 + 模型 > 只写模型名，FFI 19 F）
+            let s = lock(&self.settings);
+            let specific = s.model_overrides.get(&sel.provider).and_then(|m| m.get(&sel.model)).and_then(checked_override);
+            let global = s.global_model_overrides.get(sel.model.trim()).and_then(checked_override);
+            layered_override(specific.as_ref(), global.as_ref()).default_reasoning_effort
         });
         CallOpts { provider: Some(sel.provider.clone()), model: Some(sel.model.clone()), reasoning_effort: Some(effort.unwrap_or_default()), ..Default::default() }
     }
@@ -584,6 +641,8 @@ impl Llm {
     }
 
     pub async fn probe(&self, input: ProbeInput, cancel: &CancellationToken) -> Result<ProbeResult, SoulError> {
+        let base_url = input.base_url.clone();
+        let provider = input.provider.clone();
         let req = ProbeRequest {
             protocol: input.protocol,
             base_url: input.base_url,
@@ -597,9 +656,39 @@ impl Llm {
         };
         let out = probe_models(&self.probe_http, &self.probe_resolver, &req, &mut saved, cancel).await?;
         Ok(match out {
-            ProbeOutcome::Ok { models, endpoint } => ProbeResult { ok: true, models, endpoint, error: None, detail: None, hint: None },
-            ProbeOutcome::Failed { error, detail, endpoint, hint } => ProbeResult { ok: false, models: vec![], endpoint, error: Some(error), detail, hint },
+            ProbeOutcome::Ok { models, windows, endpoint } => {
+                let context_windows = windows.iter().map(|(m, w)| ProbedWindow { model: m.clone(), context_window: *w }).collect();
+                self.remember_upstream(provider.as_deref(), &base_url, windows);
+                ProbeResult { ok: true, models, endpoint, error: None, detail: None, hint: None, context_windows }
+            }
+            ProbeOutcome::Failed { error, detail, endpoint, hint } => {
+                ProbeResult { ok: false, models: vec![], endpoint, error: Some(error), detail, hint, context_windows: vec![] }
+            }
         })
+    }
+
+    /// 记下探测到的上游窗口（FFI 19 F）：已保存的供应商（地址没变）直接落盘；还没保存的先放在内存里，保存同一地址时再记。
+    /// 尽力而为：整体只读或写不进去只记日志，不影响探测结果。
+    fn remember_upstream(&self, provider: Option<&str>, base_url: &str, windows: BTreeMap<String, u64>) {
+        // 整体只读（打开时定的，和密钥库同一个开关）：一个字节都不写
+        if windows.is_empty() || !self.vault.writable {
+            return;
+        }
+        let saved = provider.and_then(|p| self.known_id(p).ok()).filter(|id| {
+            self.client.resolve_profile(&CallOpts { provider: Some(id.clone()), ..Default::default() }).is_ok_and(|p| same_url(&p.base_url, base_url))
+        });
+        let Some(id) = saved else {
+            *lock(&self.pending_windows) = Some((base_url.to_string(), windows));
+            return;
+        };
+        let mut s = lock(&self.settings);
+        if s.upstream_windows.get(&id) == Some(&windows) {
+            return;
+        }
+        s.upstream_windows.insert(id, windows);
+        if let Err(e) = self.commit(&s) {
+            log::warn!("上游窗口没记下：{e:?}");
+        }
     }
 
     /// 测试连接：发一条很短的消息（关掉思考，最多 64 个输出），不重试，好让人看到真实的第一次结果。
@@ -635,11 +724,30 @@ impl Llm {
         Ok((self.known_id(provider)?, validate_model_id(model)?.to_string()))
     }
 
-    /// 某个模型合成后的样子（覆写 > 预设 > 保守默认）。
+    /// 某个模型合成后的样子（六级优先，见 [`effective_in`]）。第二项是「供应商 + 模型」那层覆写。
     pub fn effective(&self, provider: &str, model: &str) -> Result<(EffectiveModel, Option<LlmModelOverride>), SoulError> {
         let (pid, mid) = self.model_key(provider, model)?;
-        let ov = lock(&self.settings).model_overrides.get(&pid).and_then(|m| m.get(&mid)).and_then(checked_override);
-        Ok((effective_model(&pid, &mid, ov.as_ref()), ov))
+        Ok(effective_in(&lock(&self.settings), &pid, &mid))
+    }
+
+    /// 只写模型名的覆写（FFI 19 F），按模型名排好序；坏了的条目不列。
+    pub fn global_model_overrides(&self) -> Vec<(String, LlmModelOverride)> {
+        lock(&self.settings).global_model_overrides.iter().filter_map(|(m, spec)| checked_override(spec).map(|o| (m.clone(), o))).collect()
+    }
+
+    /// 写入只写模型名的覆写（已由调用方校验）；None 或全空等于删除。
+    pub fn put_global_model_override(&self, model: &str, ov: Option<LlmModelOverride>) -> Result<(), SoulError> {
+        let mid = validate_model_id(model)?.to_string();
+        let mut s = lock(&self.settings);
+        match ov.filter(|o| !o.is_empty()) {
+            Some(o) => {
+                s.global_model_overrides.insert(mid, spec_from_override(&o));
+            }
+            None => {
+                s.global_model_overrides.remove(&mid);
+            }
+        }
+        self.commit(&s)
     }
 
     /// 写入覆写（已由调用方校验）；全空等于清除。
@@ -676,8 +784,7 @@ impl Llm {
     /// 同 [`Self::step_profile`]，按会话：设了会话级模型就按它算窗口（FFI 17）。
     pub fn step_profile_for(&self, sid: Option<&str>) -> StepProfile {
         let p = self.profile_for(sid);
-        let ov = lock(&self.settings).model_overrides.get(&p.id).and_then(|m| m.get(&p.model)).and_then(checked_override);
-        let eff = effective_model(&p.id, &p.model, ov.as_ref());
+        let (eff, _) = effective_in(&lock(&self.settings), &p.id, &p.model);
         StepProfile {
             key: format!("{}\n{}\n{}", p.id, p.model, p.reasoning_effort),
             protocol: p.protocol.as_str().to_string(),

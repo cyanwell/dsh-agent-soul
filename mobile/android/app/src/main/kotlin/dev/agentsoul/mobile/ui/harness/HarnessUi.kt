@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import dev.agentsoul.mobile.core.ContextLevel
+import dev.agentsoul.mobile.core.ContextStats
 import dev.agentsoul.mobile.core.ContextVitals
 import dev.agentsoul.mobile.core.ModelOverride
 import dev.agentsoul.mobile.core.ModelProfileView
@@ -89,28 +90,49 @@ fun compactTokens(n: ULong): String {
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun LungBar(v: ContextVitals, compacting: Boolean, busy: Boolean, onCompact: (useModel: Boolean) -> Unit, modifier: Modifier = Modifier) {
+fun LungBar(
+    v: ContextVitals,
+    compacting: Boolean,
+    busy: Boolean,
+    onCompact: (useModel: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    /** 最近一次请求的上下文统计（FFI 17 contextStats）：有六槽数据时，填充分成三段，并显示缓存命中（U-01，电脑端 3.0 的三段式肺活量）。 */
+    stats: ContextStats? = null,
+    /** 展开后的「换气时间轴」入口（U-24）；null 不显示。 */
+    onTimeline: (() -> Unit)? = null,
+) {
     val p = Soul.palette
     val (color, speed, label) = levelLook(v.level, p)
     val pulse by motionPulse(speed)
     var open by rememberSaveable { mutableStateOf(false) }
     val ratio = v.usageRatio.toFloat().coerceIn(0f, 1f)
+    val parts = stats?.let { lungParts(it) }
     Column(modifier.fillMaxWidth().padding(horizontal = 14.dp).testTag("lung_bar")) {
         Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             BoxWithConstraints(Modifier.weight(1f).height(8.dp)) {
                 val w = maxWidth
                 // 轨道
                 Box(Modifier.align(Alignment.CenterStart).fillMaxWidth().height(3.5.dp).clip(RoundedCornerShape(2.dp)).background(p.surface3.copy(alpha = 0.82f)))
-                // 填充（> 0.2% 时至少 3dp）
+                // 填充（> 0.2% 时至少 3dp）。有六槽数据时分三段：固定前缀（人格、手册、索引、工具，可吃前缀缓存）/ 正文 / 包尾
                 if (ratio > 0.002f) {
-                    Box(
-                        Modifier
-                            .align(Alignment.CenterStart)
-                            .width(maxOf(w * ratio, 3.dp))
-                            .height(3.5.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(color.copy(alpha = (205 + 45 * pulse) / 255f)),
-                    )
+                    val fillW = maxOf(w * ratio, 3.dp)
+                    val alpha = (205 + 45 * pulse) / 255f
+                    if (parts == null) {
+                        Box(
+                            Modifier
+                                .align(Alignment.CenterStart)
+                                .width(fillW)
+                                .height(3.5.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(color.copy(alpha = alpha)),
+                        )
+                    } else {
+                        Row(Modifier.align(Alignment.CenterStart).width(fillW).height(3.5.dp).clip(RoundedCornerShape(2.dp)).testTag("lung_segments")) {
+                            if (parts.prefix > 0f) Box(Modifier.weight(parts.prefix).height(3.5.dp).background(p.accentSecondary.copy(alpha = alpha)))
+                            if (parts.body > 0f) Box(Modifier.weight(parts.body).height(3.5.dp).background(color.copy(alpha = alpha)))
+                            if (parts.tail > 0f) Box(Modifier.weight(parts.tail).height(3.5.dp).background(p.accentHighlight.copy(alpha = alpha)))
+                        }
+                    }
                 }
                 // 刻度：预警水位（到这里 canCompact 为真）
                 val mark = v.watermarkAlert.toFloat().coerceIn(0f, 1f)
@@ -121,6 +143,14 @@ fun LungBar(v: ContextVitals, compacting: Boolean, busy: Boolean, onCompact: (us
                 style = Soul.type.micro.copy(color = color, fontFamily = FontFamily.Monospace),
                 modifier = Modifier.testTag("lung_pct"),
             )
+            // 缓存护盾：上一轮请求的前缀缓存命中率
+            stats?.cacheHitRatio?.let { hit ->
+                Text(
+                    " · 缓存 ${(hit * 100).roundToInt()}%",
+                    style = Soul.type.micro.copy(color = p.ok, fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.testTag("lung_cache"),
+                )
+            }
             val hot = v.canCompact && !compacting
             val enabled = !compacting && !busy
             Text(
@@ -144,7 +174,25 @@ fun LungBar(v: ContextVitals, compacting: Boolean, busy: Boolean, onCompact: (us
                     Text("${v.provider} / ${v.model}", style = t)
                 }
                 Text("估算 ${compactTokens(v.estimatedTokens)} / 窗口 ${compactTokens(v.windowTokens)}（${windowSourceLabel(v.windowSource)}）· ${v.frameCount} 帧" + if (v.calibrated) " · 已按真实用量校准" else " · 未校准", style = t)
+                parts?.let { s ->
+                    Text(
+                        "三段：前缀 ${compactTokens(s.prefixTokens)}（人格、手册、索引、工具）· 正文 ${compactTokens(s.bodyTokens)} · 包尾 ${compactTokens(s.tailTokens)}" +
+                            (stats.cacheReadTokens?.let { " · 缓存读 ${compactTokens(it)}" } ?: ""),
+                        style = t,
+                        modifier = Modifier.testTag("lung_parts"),
+                    )
+                }
+                // FFI 19 体征（U-23，§1.19 C）：前缀缓存锁死区、步级遮蔽、行为监督；没有数据的一项不显示
+                stats?.prefixCacheBoundary?.let { Text("前缀缓存锁到第 $it 条消息（开头的系统提示和检查点块）", style = t, modifier = Modifier.testTag("lung_cache_boundary")) }
+                stats?.takeIf { it.stepMaskedResults > 0u }?.let { s ->
+                    Text("步级遮蔽：上一次请求遮了 ${s.stepMaskedResults} 条旧工具结果，省下约 ${compactTokens(s.stepMaskSavedTokens)}", style = t, modifier = Modifier.testTag("lung_step_mask"))
+                }
+                stats?.watchdog?.let { w -> Text(watchdogLine(w), style = t.copy(color = if (w.lastSignal != null) p.warn else t.color), modifier = Modifier.testTag("lung_watchdog")) }
                 Text("点「换气」按规则整理（不联网）；长按「换气」用模型提炼检查点（要联网，最长约 25 秒）。", style = t)
+                // 换气时间轴 · 检查点时间旅行（U-24）
+                onTimeline?.let { go ->
+                    androidx.compose.material3.TextButton(onClick = go, modifier = Modifier.testTag("lung_timeline")) { Text("换气时间轴 · 书签和回溯") }
+                }
                 Text(
                     "水位线：温和 ${(v.watermarkWarn * 100).roundToInt()}% · 预警 ${(v.watermarkAlert * 100).roundToInt()}% · 紧急 ${(v.watermarkEmergency * 100).roundToInt()}% · 每步预算 ${compactTokens(v.budgetTokens)}",
                     style = t,
@@ -152,6 +200,35 @@ fun LungBar(v: ContextVitals, compacting: Boolean, busy: Boolean, onCompact: (us
             }
         }
     }
+}
+
+/** 行为监督一行（H-01，§1.19 C）：开关、提醒次数、无进展步数、最近的信号和摘要。 */
+internal fun watchdogLine(w: dev.agentsoul.mobile.core.WatchdogVitals): String {
+    if (!w.enabled) return "行为监督：关着"
+    val signal = when (w.lastSignal) {
+        "error_loop" -> "反复出错"
+        "no_progress" -> "没有进展"
+        null -> null
+        else -> w.lastSignal
+    }
+    return "行为监督：已提醒 ${w.nudgeCount}/${w.maxNudges} 次 · 无进展 ${w.noProgressSteps} 步" +
+        (signal?.let { " · 最近信号：$it" } ?: "") +
+        (w.lastSummary?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
+}
+
+/** 肺活量三段的权重（按 token）：固定前缀 = 人格 + 手册 + 索引 + 工具，正文，包尾。六槽一项都没有时返回 null。 */
+internal data class LungParts(val prefixTokens: ULong, val bodyTokens: ULong, val tailTokens: ULong) {
+    private val total: Float get() = (prefixTokens + bodyTokens + tailTokens).toFloat()
+    val prefix: Float get() = if (total > 0f) prefixTokens.toFloat() / total else 0f
+    val body: Float get() = if (total > 0f) bodyTokens.toFloat() / total else 0f
+    val tail: Float get() = if (total > 0f) tailTokens.toFloat() / total else 0f
+}
+
+internal fun lungParts(s: ContextStats): LungParts? {
+    val prefix = (s.personaTokens ?: 0uL) + (s.manualTokens ?: 0uL) + (s.indexTokens ?: 0uL) + (s.toolsTokens ?: 0uL)
+    val body = s.bodyTokens ?: 0uL
+    val tail = s.tailTokens ?: 0uL
+    return if (prefix + body + tail == 0uL) null else LungParts(prefix, body, tail)
 }
 
 // —— 视觉门禁条（电脑端 composer.rs:358-400）——

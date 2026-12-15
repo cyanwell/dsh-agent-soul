@@ -166,6 +166,7 @@ fn reasoning_passback_and_context_vitals() {
             api_key: None,
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
@@ -229,6 +230,7 @@ fn compact_session_manual() {
             api_key: None,
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();

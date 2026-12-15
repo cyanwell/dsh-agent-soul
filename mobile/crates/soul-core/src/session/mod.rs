@@ -10,6 +10,7 @@
 pub mod frame;
 pub mod images;
 pub mod store;
+pub mod timetravel;
 pub mod title;
 
 pub use frame::{Frame, FrameType};

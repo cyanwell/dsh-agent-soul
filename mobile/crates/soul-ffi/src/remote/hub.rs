@@ -9,11 +9,18 @@
 //!   时间线另外按「载入代号」判断回放，屏障万一超时，晚到的回放分片也不会重复（见 `timeline.rs`）。
 //! - 回合收尾走控制通道（[`Ctl`]），泵**优先**处理事件，事件流空了才看控制消息。
 //! - 状态（时间线、卡片、在跑的回合）放在一把锁里；泵和方法调用都只在锁里做内存操作，不等网络。
+//! - 定时同步（§1.19 D，作者方针「电脑端定期统一维护，手机定时同步」，卡点 B-01）：
+//!   - 什么时候补拉：当前会话空闲时每隔 [`SyncPolicy::every`]（默认 60 秒）一次，这台手机发起的回合收尾后再一次；
+//!   - 「空闲」：这台手机没有在跑的回合，且这么久里没收到过实时更新（电脑上自己在跑的回合也算在跑）；
+//!   - 切后台、主动断开、正在重连时不补拉；
+//!   - 怎么补拉：用 afterSeq 对账补拉（[`Timeline::begin_check`]），回放先攒着不推；对得上再把攒的推出去，
+//!     对不上（id 冲突、seq 接不上）就丢掉攒的，先 onReset 再整份载入，界面不会重复；
+//!   - 补拉期间界面调 `remoteLoad` 同一个会话：等补拉做完再载入，不报 REMOTE_BUSY。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use soul_llm::acp::client::{AcpEvent, ElicitationRequest, PermissionRequest};
@@ -23,12 +30,12 @@ use soul_llm::acp::remote::{RemoteClient, RemoteEvent as LinkEvent, RemoteOption
 use soul_llm::acp::transport::AcpLink;
 use soul_llm::acp::types::{ElicitationMode, ElicitationScope, InitializeResponse, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest, ResumeSessionRequest};
 use soul_llm::acp::{AcpConnection, AcpError, ConfigKind, ConfigValue};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::map::{acp_error, config_view, error_code, request_key};
+use super::map::{acp_error, check_mode_switch, config_view, error_code, request_key};
 use super::observer::RemoteObserver;
-use super::timeline::{Out, Timeline};
+use super::timeline::{Mismatch, Out, Timeline};
 use super::types::*;
 use crate::dispatch::Dispatcher;
 use crate::error::SoulError;
@@ -65,9 +72,36 @@ struct HubState {
     stale: Vec<(String, PermissionRequest)>,
     /// 这台手机发起、还没收尾的回合：会话 → requestId。
     prompts: HashMap<String, String>,
+    /// 这台手机发起、断线时还没收尾（结果不明）的回合所在的会话（§1.19 D）：重连恢复时不增量补拉，先 onReset 再整份载入。
+    /// 电脑端实时推送和回放的 messageId 对不上（实时 `m_<sid>_t<n>_a`、回放 `m_<sid>_<seq>_a`），增量补拉会把这一轮重复一遍。
+    interrupted: HashSet<String>,
     loading: HashSet<String>,
+    /// 正在定时同步（对账补拉）的会话，也都在 `loading` 里。
+    syncing: HashSet<String>,
+    /// 对账补拉期间攒着、还没推给界面的更新：会话 → 依次的结果。
+    holding: HashMap<String, Vec<Out>>,
+    /// 每个会话最近一次收到实时更新（不是载入回放）的时间：定时同步据此判断电脑上是不是还在跑回合。
+    last_live: HashMap<String, Instant>,
     /// 「当前会话」：重连后自动恢复的那个。
     current: Option<String>,
+}
+
+/// 定时同步的设置（§1.19 D）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SyncPolicy {
+    /// 空闲时隔多久补拉一次；零表示不定时补拉。
+    pub every: Duration,
+    /// 这台手机发起的回合收尾后补拉一次。
+    pub after_turn: bool,
+}
+
+/// 一次载入的结果（内部）。
+struct Loaded {
+    result: RemoteLoadResult,
+    /// 对账补拉发现的对不上。
+    mismatch: Option<Mismatch>,
+    /// 对账补拉期间攒着的更新。
+    held: Vec<Out>,
 }
 
 enum Ctl {
@@ -115,6 +149,9 @@ pub(crate) struct Hub {
     marks: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     mark_seq: AtomicU64,
     sink: Weak<dyn StatusSink>,
+    sync: SyncPolicy,
+    /// 一次定时同步做完（等着载入同一个会话的界面调用据此接着做）。
+    sync_done: Notify,
 }
 
 /// 起一个远程灵魂要的东西。
@@ -129,6 +166,7 @@ pub(crate) struct HubInit {
     pub dispatcher: Dispatcher,
     pub rt: tokio::runtime::Handle,
     pub sink: Weak<dyn StatusSink>,
+    pub sync: SyncPolicy,
 }
 
 /// 握手结果 → 界面要的信息、电脑端给的默认工作目录。
@@ -157,7 +195,7 @@ pub(crate) fn info_of(r: &InitializeResponse) -> (RemoteInfo, Option<String>) {
 impl Hub {
     /// 在连好、握过手的客户端上起泵任务。
     pub(crate) fn start(init: HubInit) -> Arc<Self> {
-        let HubInit { client, events, link, opts, info, default_cwd, observer, dispatcher, rt, sink } = init;
+        let HubInit { client, events, link, opts, info, default_cwd, observer, dispatcher, rt, sink, sync } = init;
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let hub = Arc::new(Self {
             client: Mutex::new(Some(client)),
@@ -176,8 +214,13 @@ impl Hub {
             marks: Mutex::new(HashMap::new()),
             mark_seq: AtomicU64::new(1),
             sink,
+            sync,
+            sync_done: Notify::new(),
         });
         rt.spawn(pump(Arc::downgrade(&hub), events, ctl_rx));
+        if !sync.every.is_zero() {
+            rt.spawn(ticker(Arc::downgrade(&hub), sync.every));
+        }
         hub
     }
 
@@ -322,7 +365,45 @@ impl Hub {
         Ok(RemoteSessionInfo { session_id: sid, cwd, title: None, updated_at: None })
     }
 
+    /// 界面调的载入（`remoteLoad`）。定时同步正在补拉这个会话时，等它做完再载入，不报 REMOTE_BUSY。
     pub(crate) async fn load(&self, session_id: String, after_seq: Option<u64>) -> Result<RemoteLoadResult, SoulError> {
+        loop {
+            let done = self.sync_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            {
+                let mut st = lock(&self.st);
+                if !st.syncing.contains(&session_id) {
+                    if !st.loading.insert(session_id.clone()) {
+                        return Err(SoulError::busy("REMOTE_BUSY", "这个会话正在载入"));
+                    }
+                    break;
+                }
+            }
+            done.await;
+        }
+        self.load_claimed(session_id, after_seq, false, true).await.map(|l| l.result)
+    }
+
+    /// 载入，调用方已经把会话记进了 `loading`（这里负责去掉）。`check`：按 afterSeq 对账补拉，回放先攒着（见模块注释）。
+    async fn load_claimed(&self, session_id: String, after_seq: Option<u64>, check: bool, announce: bool) -> Result<Loaded, SoulError> {
+        let r = self.load_inner(&session_id, after_seq, check, announce).await;
+        if r.is_err() {
+            let held = {
+                let mut st = lock(&self.st);
+                st.loading.remove(&session_id);
+                st.timelines.get_mut(&session_id).map(|t| t.end_check());
+                st.holding.remove(&session_id).unwrap_or_default()
+            };
+            // 时间线已经改了：攒着的照样推出去，和界面保持一致
+            self.flush(&session_id, held);
+        }
+        r
+    }
+
+    /// `announce`：载完把它设成当前会话、推一次配置项（定时同步不推，免得空补拉也打扰界面）。
+    async fn load_inner(&self, session_id: &str, after_seq: Option<u64>, check: bool, announce: bool) -> Result<Loaded, SoulError> {
+        let session_id = session_id.to_string();
         let client = self.client()?;
         let info = self.info();
         if !info.load_session && !info.resume {
@@ -338,16 +419,20 @@ impl Hub {
         // 增量：对方声明了扩展、给了 afterSeq。否则先清空，整份重放（只能 resume 的不回放，也就不清空）
         let incremental = info.load_session && info.ext.is_some() && after_seq.is_some();
         let reset = info.load_session && !incremental;
+        let check = check && incremental;
         {
             let mut st = lock(&self.st);
-            if !st.loading.insert(session_id.clone()) {
-                return Err(SoulError::busy("REMOTE_BUSY", "这个会话正在载入"));
-            }
             let g = self.next_generation();
             if reset {
                 st.timelines.insert(session_id.clone(), Timeline::new(g));
             }
-            st.timelines.entry(session_id.clone()).or_insert_with(|| Timeline::new(g)).begin_replay();
+            let tl = st.timelines.entry(session_id.clone()).or_insert_with(|| Timeline::new(g));
+            if check {
+                tl.begin_check(after_seq.unwrap_or(0));
+                st.holding.insert(session_id.clone(), Vec::new());
+            } else {
+                tl.begin_replay();
+            }
         }
         if reset {
             let sid = session_id.clone();
@@ -368,15 +453,25 @@ impl Hub {
         };
         // 回放的通知在响应之前到达：等泵处理完再结束计数
         self.barrier().await;
-        let items = {
+        let (items, mismatch, held) = {
             let mut st = lock(&self.st);
             st.loading.remove(&session_id);
-            st.timelines.get_mut(&session_id).map(|t| t.end_replay()).unwrap_or(0)
+            let (items, mismatch) = match st.timelines.get_mut(&session_id) {
+                Some(t) if check => t.end_check(),
+                Some(t) => (t.end_replay(), None),
+                None => (0, None),
+            };
+            (items, mismatch, st.holding.remove(&session_id).unwrap_or_default())
         };
-        r.map_err(|e| acp_error(e, true))?;
-        self.set_current(&session_id);
-        self.push_config(&session_id);
-        Ok(RemoteLoadResult { reset, items })
+        if let Err(e) = r {
+            self.flush(&session_id, held);
+            return Err(acp_error(e, true));
+        }
+        if announce {
+            self.set_current(&session_id);
+            self.push_config(&session_id);
+        }
+        Ok(Loaded { result: RemoteLoadResult { reset, items }, mismatch, held })
     }
 
     /// 某个会话见过的最大帧号（断线补拉用）。
@@ -384,11 +479,108 @@ impl Hub {
         lock(&self.st).timelines.get(session_id).and_then(Timeline::max_seq)
     }
 
-    /// 重连后恢复当前会话（§1.18 F）：有扩展且见过 seq 就增量补拉；否则能 load 就先清空再整份载入；只能 resume 就只接回。
+    /// 把攒着的更新推给界面：同一个 key 只推最后一次（位置按第一次出现，`inserted` 取任一次）。
+    fn flush(&self, session_id: &str, held: Vec<Out>) {
+        let mut order: Vec<String> = Vec::new();
+        let mut items: HashMap<String, (RemoteItem, bool)> = HashMap::new();
+        let mut rest = Vec::new();
+        for out in held {
+            match out {
+                Out::Item { item, inserted } => match items.get_mut(&item.key) {
+                    Some(slot) => *slot = (item, slot.1 || inserted),
+                    None => {
+                        order.push(item.key.clone());
+                        items.insert(item.key.clone(), (item, inserted));
+                    }
+                },
+                other => rest.push(other),
+            }
+        }
+        for key in order {
+            if let Some((item, inserted)) = items.remove(&key) {
+                let sid = session_id.to_string();
+                self.post(move |o| o.on_item(sid, item, inserted));
+            }
+        }
+        for out in rest {
+            let sid = session_id.to_string();
+            match out {
+                Out::Plan(entries) => self.post(move |o| o.on_plan(sid, entries)),
+                Out::Usage(usage) => self.post(move |o| o.on_usage(sid, usage)),
+                _ => {}
+            }
+        }
+    }
+
+    /// 对账补拉（调用方已经把会话记进了 `loading`）：对得上就把攒的推出去；对不上先 onReset 再整份载入。
+    async fn reconcile(&self, session_id: &str, after: u64, announce: bool) -> Result<(), SoulError> {
+        let loaded = self.load_claimed(session_id.to_string(), Some(after), true, announce).await?;
+        match loaded.mismatch {
+            None => {
+                self.flush(session_id, loaded.held);
+                Ok(())
+            }
+            Some(why) => {
+                log::info!("远程灵魂：会话 {session_id} 补拉的内容和本地对不上（{why:?}），整份重载");
+                lock(&self.st).loading.insert(session_id.to_string());
+                self.load_claimed(session_id.to_string(), None, false, announce).await.map(|_| ())
+            }
+        }
+    }
+
+    /// 定时同步一次（§1.19 D）：对方声明了扩展、连着、这个会话没在载入、这台手机在它里面没有在跑的回合才做。返回做没做。
+    pub(crate) async fn sync(&self, session_id: &str) -> bool {
+        let info = self.info();
+        if self.is_detached() || self.quiet.load(Ordering::SeqCst) || !info.load_session || info.ext.is_none() || self.conn().is_err() {
+            return false;
+        }
+        {
+            let mut st = lock(&self.st);
+            if st.loading.contains(session_id) || st.prompts.contains_key(session_id) {
+                return false;
+            }
+            st.loading.insert(session_id.to_string());
+            st.syncing.insert(session_id.to_string());
+        }
+        let after = self.max_seq(session_id).unwrap_or(0);
+        if let Err(e) = self.reconcile(session_id, after, false).await {
+            log::warn!("远程灵魂：定时同步会话 {session_id} 失败：{e}");
+        }
+        lock(&self.st).syncing.remove(session_id);
+        self.sync_done.notify_waiters();
+        true
+    }
+
+    /// 到点了该补拉哪个会话：当前会话，没切后台、没主动断开，这么久里没收到它的实时更新。
+    fn due(&self) -> Option<String> {
+        if self.quiet.load(Ordering::SeqCst) {
+            return None;
+        }
+        let st = lock(&self.st);
+        let sid = st.current.clone()?;
+        if st.last_live.get(&sid).is_some_and(|t| t.elapsed() < self.sync.every) {
+            return None;
+        }
+        Some(sid)
+    }
+
+    /// 重连后恢复当前会话（§1.18 F、§1.19 D）：有扩展且见过 seq 就对账补拉（对不上再整份载入）；否则能 load 就先清空再整份载入；只能 resume 就只接回。
+    /// 这台手机在这个会话里有断线时没收尾的回合：不增量，先 onReset 再整份载入（见 [`HubState::interrupted`]）。
     async fn restore(self: Arc<Self>) {
         let Some(sid) = self.current() else { return };
-        let after = if self.info().ext.is_some() { self.max_seq(&sid) } else { None };
-        if let Err(e) = self.load(sid.clone(), after).await {
+        let interrupted = lock(&self.st).interrupted.remove(&sid);
+        let after = if self.info().ext.is_some() && !interrupted { self.max_seq(&sid) } else { None };
+        let r = match after {
+            Some(a) => {
+                if !lock(&self.st).loading.insert(sid.clone()) {
+                    log::warn!("远程灵魂：重连后恢复会话 {sid} 时它正在载入，跳过");
+                    return;
+                }
+                self.reconcile(&sid, a, true).await
+            }
+            None => self.load(sid.clone(), None).await.map(|_| ()),
+        };
+        if let Err(e) = r {
             log::warn!("远程灵魂：重连后恢复会话 {sid} 失败：{e}");
         }
     }
@@ -553,6 +745,21 @@ impl Hub {
         conn.session_config(session_id).map(|s| config_view(&s)).ok_or_else(|| SoulError::internal("设完以后读不到配置"))
     }
 
+    /// 切电脑端会话的权限模式（§1.19 D）：只发列表里的值；`auto` 只能在电脑上切；往宽了切要 `confirm_widen`。
+    pub(crate) async fn set_mode(&self, session_id: &str, mode_id: &str, confirm_widen: bool) -> Result<RemoteConfig, SoulError> {
+        let conn = self.conn()?;
+        let modes = conn.session_config(session_id).and_then(|s| s.modes).ok_or_else(|| SoulError::invalid("ACP_INVALID", "modeId", "电脑端没给这个会话的模式列表"))?;
+        let available: Vec<String> = modes.available_modes.iter().map(|m| m.id.clone()).collect();
+        check_mode_switch(&available, Some(modes.current_mode_id.as_str()), mode_id, confirm_widen)?;
+        if modes.current_mode_id != mode_id {
+            conn.set_mode(session_id, mode_id, &CancellationToken::new()).await.map_err(|e| match e {
+                AcpError::Invalid(d) => SoulError::invalid("ACP_INVALID", "modeId", d),
+                e => acp_error(e, true),
+            })?;
+        }
+        conn.session_config(session_id).map(|s| config_view(&s)).ok_or_else(|| SoulError::internal("切完以后读不到配置"))
+    }
+
     // —— 泵 ——
 
     fn on_link_event(self: &Arc<Self>, ev: LinkEvent) {
@@ -595,9 +802,20 @@ impl Hub {
                 let sid = n.session_id;
                 let out = {
                     let mut st = lock(&self.st);
+                    if !st.loading.contains(&sid) {
+                        st.last_live.insert(sid.clone(), Instant::now());
+                    }
                     let g = self.generation.load(Ordering::SeqCst);
                     let tl = st.timelines.entry(sid.clone()).or_insert_with(|| Timeline::new(g));
-                    tl.apply(&n.update)
+                    let out = tl.apply(&n.update);
+                    // 对账补拉期间：先攒着，对得上再推（配置项变化不攒）
+                    match st.holding.get_mut(&sid) {
+                        Some(buf) if matches!(out, Out::Item { .. } | Out::Plan(_) | Out::Usage(_)) => {
+                            buf.push(out);
+                            return;
+                        }
+                        _ => out,
+                    }
                 };
                 match out {
                     Out::Item { item, inserted } => self.post(move |o| o.on_item(sid, item, inserted)),
@@ -724,16 +942,42 @@ impl Hub {
         }
     }
 
-    fn on_turn_ended(&self, end: RemoteTurnEnd) {
+    fn on_turn_ended(self: &Arc<Self>, end: RemoteTurnEnd) {
+        // 回合收尾后补拉一次（§1.19 D）：只补当前会话；结果不明的交给重连恢复
+        let resync = self.sync.after_turn && !end.unconfirmed && self.current().as_deref() == Some(end.session_id.as_str());
+        let resync_sid = end.session_id.clone();
         {
             let mut st = lock(&self.st);
             if st.prompts.get(&end.session_id) == Some(&end.request_id) {
                 st.prompts.remove(&end.session_id);
             }
+            if end.unconfirmed {
+                st.interrupted.insert(end.session_id.clone());
+            }
             let sid = end.session_id.clone();
             st.stale.retain(|(s, _)| s != &sid);
         }
         self.post(move |o| o.on_turn_ended(end));
+        if resync {
+            let hub = self.clone();
+            self.rt.spawn(async move {
+                hub.sync(&resync_sid).await;
+            });
+        }
+    }
+}
+
+/// 定时同步的计时器（§1.19 D）：每隔 `every` 看一次，到点就补拉当前会话。远程灵魂没了、被顶掉就停。
+async fn ticker(hub: Weak<Hub>, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        let Some(h) = hub.upgrade() else { return };
+        if h.is_detached() {
+            return;
+        }
+        if let Some(sid) = h.due() {
+            h.sync(&sid).await;
+        }
     }
 }
 

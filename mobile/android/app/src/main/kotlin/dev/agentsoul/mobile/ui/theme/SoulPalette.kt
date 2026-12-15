@@ -3,7 +3,7 @@ package dev.agentsoul.mobile.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
-// 11 套主题的色板，逐个抄自电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0 的 8 套，2.6.0 加 3 套）。
+// 12 套主题的色板，逐个抄自电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0 的 8 套，2.6.0 加 3 套，v4.2.3 加 Tide R2）。
 // 色值以 theme.rs 为准（顶层 themes/*/manifest.json 的个别值和它不一致，不用）。
 // 只取手机用得上的字段；名字和 theme.rs 一一对应（snake_case → camelCase）。
 
@@ -21,7 +21,10 @@ enum class SoulThemeId(val slug: String, val displayName: String, val shortLabel
     // 2.6 新增（theme.rs @5dad624 的 ThemeId::ALL 末尾三项）
     P3rReload("p3r-reload", "午夜电青 · P3R Reload", "P3R电青"),
     HorizonPorcelain("horizon-porcelain", "视界瓷白 · Horizon Porcelain", "视界瓷白"),
-    HorizonVoid("horizon-void", "事件视界 · Horizon Void", "事件视界");
+    HorizonVoid("horizon-void", "事件视界 · Horizon Void", "事件视界"),
+
+    // v4.2.3–4.2.4 新增（theme.rs ThemeId::TideLetterR2，旗舰十二曜第 12 套）
+    TideLetterR2("tide-letter-r2", "潮汐来信 · Tide R2", "潮汐来信");
 
     companion object {
         /** 电脑端默认主题是深海鲸歌。 */
@@ -113,6 +116,7 @@ object SoulPalettes {
         SoulThemeId.P3rReload -> P3R_RELOAD
         SoulThemeId.HorizonPorcelain -> HORIZON_PORCELAIN
         SoulThemeId.HorizonVoid -> HORIZON_VOID
+        SoulThemeId.TideLetterR2 -> TIDE_LETTER_R2
     }
 
     val all: List<SoulPalette> get() = SoulThemeId.entries.map(::of)
@@ -249,6 +253,19 @@ object SoulPalettes {
         cardRadius = 18f, borderWidth = 1f, chamfer = null, doubleBorderInset = 1.5f, glassRefraction = 0.56f,
     )
 
+    // theme.rs:1429-1484 @v4.2.4-preview.1（tide_r2_palette_for）：海岸邮局纸面——版面纸底 #ECF1F3、信纸 #F5FAF6、浮层 #FFFFFF、
+    // 正文 #081922、克莱因蓝 #002FA7、灰蓝 #3A5B79；2px 小圆角、不切角、不折射（电脑端单测 v423_tide_letter_r2_tokens_and_contrast_are_exact）
+    private val TIDE_LETTER_R2 = SoulPalette(
+        id = SoulThemeId.TideLetterR2, isLight = true,
+        surface0 = rgb(0xECF1F3), surface1 = rgb(0xF5FAF6), surface2 = rgb(0xFFFFFF), surface3 = rgb(0xF5FAF6), surface4 = rgb(0xECF1F3),
+        bgDeep = rgb(0xECF1F3), bgInput = rgb(0xFFFFFF), bgGlass = rgb(0xF5FAF6), bgGlassStrong = rgb(0xF5FAF6),
+        hairline = rgb(0x96A9BB), borderGlass = rgb(0x96A9BB), borderGlow = rgb(0x96A9BB),
+        accentPrimary = rgb(0x002FA7), accentSecondary = rgb(0x3A5B79), accentHighlight = rgb(0x002FA7), accentWarm = rgb(0x844008),
+        ok = rgb(0x005E53), warn = rgb(0x844008), err = rgb(0x982623), info = rgb(0x3F5066), sealRed = rgb(0x982623),
+        codeBg = rgb(0xF5FAF6), codeText = rgb(0x081922),
+        textPrimary = rgb(0x081922), textSecondary = rgb(0x3F5066), textMuted = rgb(0x3F5066),
+        cardRadius = 2f, borderWidth = 1f, chamfer = null, doubleBorderInset = 0f, glassRefraction = 0f,
+    )
     // theme.rs:1326-1378 @5dad624：引力透镜黑洞深空（电脑端的 GLSL 黑洞着色器手机上不做，见 android-port/parity/UI-2.6评估.md）
     private val HORIZON_VOID = SoulPalette(
         id = SoulThemeId.HorizonVoid, isLight = false,

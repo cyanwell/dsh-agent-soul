@@ -72,12 +72,40 @@ pub struct ClientSettings {
     pub prompt_cache_key: Option<String>,
     /// 逐模型覆写：供应商 id → 模型名 → 覆写（已校验）。只影响请求里的思考挡位和 `max_tokens`。
     pub model_overrides: BTreeMap<String, BTreeMap<String, ModelOverride>>,
+    /// 只写模型名、不分供应商的覆写（FFI 19 §1.19 F，已校验）：模型名 → 覆写。优先级在「供应商 + 模型」的覆写之后。
+    pub global_model_overrides: BTreeMap<String, ModelOverride>,
+    /// 探测时记下的上游窗口：供应商 id → 模型 id → 窗口（FFI 19 §1.19 F，来源 Upstream）。
+    pub upstream_windows: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 impl ClientSettings {
-    /// 这个模型的覆写。
+    /// 这个模型「供应商 + 模型」的覆写（不含只写模型名的那层）。
     pub fn model_override(&self, provider: &str, model: &str) -> Option<&ModelOverride> {
         self.model_overrides.get(provider).and_then(|m| m.get(model))
+    }
+
+    /// 只写模型名的覆写（精确匹配模型名，同电脑端 llm.modelOverrides[mid]）。
+    pub fn global_model_override(&self, model: &str) -> Option<&ModelOverride> {
+        self.global_model_overrides.get(model.trim())
+    }
+
+    /// 两层覆写合起来（供应商 + 模型的逐项优先），请求里的思考挡位、`max_tokens` 用它。
+    pub fn merged_override(&self, provider: &str, model: &str) -> ModelOverride {
+        crate::model_profile::layered_override(self.model_override(provider, model), self.global_model_override(model))
+    }
+
+    /// 这个模型窗口的其余来源：只写模型名的覆写、供应商级默认窗口、探测记下的上游窗口。
+    pub fn window_inputs(&self, provider: &str, model: &str) -> crate::model_profile::WindowInputs<'_> {
+        crate::model_profile::WindowInputs {
+            global_override: self.global_model_override(model),
+            provider_window: self.providers.iter().find(|c| c.id.trim() == provider).and_then(|c| c.context_window),
+            upstream_window: self.upstream_windows.get(provider).and_then(|m| crate::probe::upstream_window_for(m, model)),
+        }
+    }
+
+    /// 合成这个模型实际怎么用：六级窗口优先级都算上（见 [`crate::model_profile`] 模块说明）。
+    pub fn effective_model(&self, provider: &str, model: &str) -> crate::model_profile::EffectiveModel {
+        crate::model_profile::effective_model_with(provider, model, self.model_override(provider, model), self.window_inputs(provider, model))
     }
 }
 
@@ -94,6 +122,8 @@ impl Default for ClientSettings {
             prompt_cache: true,
             prompt_cache_key: None,
             model_overrides: BTreeMap::new(),
+            global_model_overrides: BTreeMap::new(),
+            upstream_windows: BTreeMap::new(),
         }
     }
 }
@@ -271,8 +301,9 @@ impl LlmClient {
         } else if is_default && let Some(m) = s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             p.model = m.to_string();
         }
-        // 逐模型覆写（电脑端 client.mjs:921-928）：调用方显式给的 > 这个模型的覆写 > 全局设置
-        let ov = s.model_override(&p.id, &p.model);
+        // 逐模型覆写（电脑端 client.mjs:921-928）：调用方显式给的 > 这个模型的覆写（供应商 + 模型 > 只写模型名，逐项）> 全局设置
+        let merged = s.merged_override(&p.id, &p.model);
+        let ov = Some(&merged);
         let ov_effort = ov.and_then(|o| o.default_reasoning_effort.as_deref()).filter(|e| !e.is_empty());
         p.reasoning_effort = effort(opts.reasoning_effort.as_deref().or(ov_effort).or(s.reasoning_effort.as_deref()));
         p.strict_no_thinking = ov.and_then(|o| o.disable_thinking_compat).unwrap_or(false);

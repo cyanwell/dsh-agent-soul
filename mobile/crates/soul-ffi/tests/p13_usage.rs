@@ -48,6 +48,7 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
             api_key: Some(KEY.into()),
             temperature: None,
             auth_style: None,
+            context_window: None,
         })
         .unwrap();
     let r = engine.select_model(ModelSelection { provider: PROVIDER.into(), model: MODEL.into(), reasoning_effort: None }).unwrap();
