@@ -500,7 +500,27 @@ struct EchoSearchPanel: View {
         }
     }
 
+    /// 换了一次查询（关键词或排第一的结果变了）：结果出来后把第一条滚进屏幕。「多取一些」不算。
+    private var resultKey: String {
+        "\(model.ask?.text ?? "")|\(hits.first?.ptr ?? "")"
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
+            list
+                .onChange(of: resultKey) { _ in
+                    // 表单（查哪里、时间、也查这些……）比一屏还高时结果在屏幕下面，查完了看不到：滚到第一条，
+                    // 放在屏幕中间，上面的索引状态也还在屏幕上
+                    guard !hits.isEmpty else { return }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        withAnimation { proxy.scrollTo("echo_hit_row_0", anchor: .center) }
+                    }
+                }
+        }
+    }
+
+    private var list: some View {
         List {
             Section { formRows }
             Section { statusRows }
@@ -511,6 +531,7 @@ struct EchoSearchPanel: View {
                 Section {
                     ForEach(Array(hits.enumerated()), id: \.offset) { pair in
                         hitRow(pair.offset, pair.element)
+                            .id("echo_hit_row_\(pair.offset)")
                     }
                     if canMore {
                         Button("只取了前 \(model.ask?.limit ?? MemEcho.defaultLimit) 条 · 多取一些（最多 \(MemEcho.maxLimit) 条）") {
