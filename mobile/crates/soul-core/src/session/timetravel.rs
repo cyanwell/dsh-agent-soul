@@ -428,7 +428,8 @@ mod tests {
 
     #[test]
     fn redact_masks_secrets() {
-        let s = redact("用 Bearer abc.def-123 和 sk-ABCDEFGHIJKLMNOP 还有 password: hunter2\n换行", 200);
+        // 假值带 FAKE 标记（推送前的隐私扫描按这个放行）
+        let s = redact("用 Bearer FAKE.abc-123 和 sk-FAKE-ABCDEFGHIJKLMNOP 还有 password: FAKE-hunter2\n换行", 200);
         assert_eq!(s, "用 Bearer [REDACTED] 和 [REDACTED] 还有 password=[REDACTED] 换行");
         assert_eq!(redact("一二三四五", 3), "一二三");
     }
