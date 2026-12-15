@@ -1046,7 +1046,12 @@ impl ThemeCenterState {
     }
 
     /// Wave 9 P1-18: 原子切换并提交内置主题，确保 `draft_theme_key` / `persisted_theme_key` 与 `ThemeId` 绝不分裂。
+    /// 切换目标旗舰主题时自动清除旧主题遗留的 `palette_theme_id` 混搭覆写，避免暗色主题被旧色板劫持（如潮汐白底）；
+    /// 用户之后仍可在「五维深度工坊」中显式混搭任意色板。
     pub fn select_builtin_and_commit(&mut self, tid: ThemeId) -> (ThemeId, ThemeOverrides) {
+        if self.draft_theme != tid || self.draft_overrides.palette_theme_id != Some(tid) {
+            self.draft_overrides.palette_theme_id = None;
+        }
         self.draft_theme = tid;
         self.draft_theme_key = ThemeKey::Builtin(tid);
         self.commit_current()
@@ -6158,13 +6163,17 @@ fn render_theme_gallery_card(
             )
             .clicked()
             {
-                state.enter_preview_key(ThemeKey::Builtin(tid), tid, state.draft_overrides.clone());
+                let mut preview_ov = state.draft_overrides.clone();
+                if preview_ov.palette_theme_id != Some(tid) {
+                    preview_ov.palette_theme_id = None;
+                }
+                state.enter_preview_key(ThemeKey::Builtin(tid), tid, preview_ov.clone());
                 if tid == ThemeId::P3rReload {
                     state.p3r_slash_wipe_until = Some(elapsed + 0.28);
                 }
                 out.action = Some(ThemeCenterAction::Preview {
                     theme: tid,
-                    overrides: state.draft_overrides.clone(),
+                    overrides: preview_ov,
                 });
             }
 
@@ -6225,8 +6234,21 @@ fn render_theme_gallery_card(
         card_st.border_color = palette::with_alpha(pal.accent_primary, 232);
     }
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), card_slot, card_rect, &card_st);
-    let clipped = ui.painter().with_clip_rect(card_rect);
-    crate::soul_gfx::stage_widgets::paint_card_theme_ornament(&clipped, card_rect, &pal, elapsed);
+    // 将卡片工艺微饰严格裁切在底部「实时试穿 / 立即应用」操作栏之上，避免深海声呐/棱镜六角覆盖按钮文字
+    let ornament_rect = Rect::from_min_max(
+        card_rect.min,
+        pos2(
+            card_rect.right(),
+            (card_rect.bottom() - 48.0).max(card_rect.top() + 40.0),
+        ),
+    );
+    let clipped = ui.painter().with_clip_rect(ornament_rect);
+    crate::soul_gfx::stage_widgets::paint_card_theme_ornament(
+        &clipped,
+        ornament_rect,
+        &pal,
+        elapsed,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

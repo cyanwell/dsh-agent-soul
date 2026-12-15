@@ -2871,7 +2871,17 @@ const PAGE_OF = {
     const statusCached = async (args) => {
       const c = globalThis.__statusCache
       const now = Date.now()
-      if (c.payload && now - c.at < 2000) return c.payload
+      const age = now - c.at
+      if (c.payload && age < 5000) return c.payload
+      // Stale-While-Revalidate：30 秒内有旧快照时立即返回旧值并后台单飞行刷新，避免前端切页被磁盘扫盘拖慢
+      if (c.payload && age < 30000) {
+        if (!c.inflight) {
+          c.inflight = gatherStatus(args)
+            .then((r) => { globalThis.__statusCache = { at: Date.now(), payload: r, inflight: null }; return r })
+            .catch(() => { c.inflight = null; return c.payload })
+        }
+        return c.payload
+      }
       if (c.inflight) return c.inflight
       c.inflight = gatherStatus(args)
         .then((r) => { globalThis.__statusCache = { at: Date.now(), payload: r, inflight: null }; return r })

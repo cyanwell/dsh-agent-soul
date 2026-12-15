@@ -1,3 +1,22 @@
+## [4.2.7-preview.2] — 2026-12-16
+
+AgentSoul v4.2.7-preview.2（`v4main` 预览轨实机热修；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **P0 修复：`TideArc` 全部记忆子页空白与返回箭头方向错误**：
+  - 根因：`native/agent-soul-desktop/src/main.rs` 顶部返回条在垂直 `CentralPanel` 内使用了 `ui.horizontal_centered`，在 egui 0.31 下交叉轴被撑满至 100% 视口高度，把 `3D 记忆星图` / `认知与情绪` / `既视感` / `日记` / `主动记忆` / `推理` / `体检` / `索引` 全部推离屏幕；且返回箭头误传 `PI` 被钳位为朝下 `v`。
+  - 修复：抽离为固定 36px 高度全宽水平布局 `render_tide_memory_subpage_topbar` + 矢量朝左 `<` 折线箭头，下方释放 >92% 视口全高自由滚动，并补齐无头高度断言单测锁定。
+- **P0 修复：P3R 悬浮换魂色环遮挡 248px 蓝图侧边栏**：
+  - `render_p3r_soul_dock` 新增 `p3r_soul_dock_pos_x`，在 `TideArc` 存在左侧 248px 蓝图侧栏的页面（记忆档案 / 系统校准手册）自动平滑停靠屏幕右缘，严格遵守 JOUSKA `LG-003` 零遮挡准则（首页与无左栏页保持左缘原位）。
+- **P0 修复：切换暗色旗舰主题仍停留在潮汐白纸与克莱因蓝**：
+  - `theme_center.rs` 的 `select_builtin_and_commit` 与旗舰卡片「实时试穿」在切换目标旗舰主题时自动清除遗留的 `palette_theme_id` 混搭覆写，同步在 `main.rs` 的 `ApplyAndSave` 与启动读盘阶段净化存量 `desktop-prefs.json` 中跨主题残留的 `tide-letter-r2` 色板覆写（五维深度工坊仍可随时显式混搭）。
+- **P0/P1 修复：Node Core `/api/status` 3.5s–34s 扫盘阻塞与 5000ms 超时风暴 + 遥测卡片长文本溢出**：
+  - `src/web/status-data.mjs` 将 `STAT_TTL_MS` / `ARCHIVE_TTL_MS` 提升至 60s 并为 `sweepStatsAsync`、`readArtifactIndexStatsAsync`（增加 400 文件 stat 上限）、`readLedgerSummaryAsync` 落地 Stale-While-Revalidate 单飞行后台刷新，`fsSweepStats` Rust 内核超时压至 1200ms；`src/web/server.mjs` `/api/status` 路由升级为 5s 缓存 + 30s SWR，根治 `/api/themes/active` / `/api/waker` / `/api/aurabot/qq-probe` 超时连锁反应。
+  - `panels/vital_panel.rs` 遥测指标值改用 `Label::truncate()` + 超长悬停原文提示，根治 Card IV 长产物文件名向左冲出卡片边框。
+- **P1 实机视觉打磨**：
+  - 主题卡片 `paint_card_theme_ornament` 裁切至底部操作栏上方 48px 以上，深海声呐/棱镜六角纹饰不再覆盖「立即应用」按钮；
+  - `tide_r2.rs` `render_arc_home` 右上角 `- □ ×` 增加克制半透明衬底胶囊，深色摄影壁纸下清晰可读；
+  - `workspace/mod.rs` 聊天顶栏「会话栏」左内边距在收起左栏时增至 14px，消除贴边裁切。
+
 ## [4.2.7-preview.1] — 2026-12-16
 
 AgentSoul v4.2.7-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

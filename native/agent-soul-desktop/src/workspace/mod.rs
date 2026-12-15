@@ -5017,8 +5017,18 @@ fn render_center_column(
     let mut speak_req = None;
 
     // 1. 极简通栏会话顶栏（告别厚重套娃卡片框，03/08 启用宋韵衬线标题 + 0.65px 乌丝底线）
+    let hdr_left_pad = if !state.zen_mode && !state.left_rail_open {
+        14
+    } else {
+        10
+    };
     let hdr_inner = Frame::NONE
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin {
+            left: hdr_left_pad,
+            right: 10,
+            top: 6,
+            bottom: 6,
+        })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if !state.zen_mode {

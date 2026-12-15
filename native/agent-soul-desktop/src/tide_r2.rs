@@ -1533,14 +1533,26 @@ pub fn render_arc_home(
         contrast,
     );
 
-    // Top-right subtle frameless window controls (`- □ ×`, G-056)
+    // Top-right subtle frameless window controls (`- □ ×`, G-056) with translucent backing pill
+    // so controls stay crisp over dark photography wallpapers (e.g. GoldenDuskStudy / Astrolabe).
     let win_ctrl_rect = Rect::from_min_size(
-        pos2(rect.right() - 104.0, rect.top() + 4.0),
-        vec2(98.0, 26.0),
+        pos2(rect.right() - 106.0, rect.top() + 4.0),
+        vec2(100.0, 26.0),
+    );
+    painter.rect_filled(
+        win_ctrl_rect,
+        CornerRadius::same(2),
+        palette::with_alpha(tokens.surface_clean, if tokens.is_light { 196 } else { 176 }),
+    );
+    painter.rect_stroke(
+        win_ctrl_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, palette::with_alpha(tokens.hairline_muted, 165)),
+        StrokeKind::Inside,
     );
     ui.scope_builder(
         egui::UiBuilder::new()
-            .max_rect(win_ctrl_rect)
+            .max_rect(win_ctrl_rect.shrink2(vec2(2.0, 0.0)))
             .layout(Layout::right_to_left(Align::Center)),
         |ctrl_ui| {
             render_frameless_window_controls(ctrl_ui, &tokens);

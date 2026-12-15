@@ -2183,15 +2183,21 @@ fn render_soul_layer_card(
                         ui.label(RichText::new(&it.label).size(11.0).color(tp.text_secondary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let val = it.display_value();
-                            ui.label(crate::ui_kit::bold_text(
-                                val,
-                                11.0,
-                                if it.na {
-                                    crate::theme::active_palette().semantic_warn
-                                } else {
-                                    tp.text_primary
-                                },
-                            ));
+                            let lbl_resp = ui.add(
+                                egui::Label::new(crate::ui_kit::bold_text(
+                                    val.clone(),
+                                    11.0,
+                                    if it.na {
+                                        crate::theme::active_palette().semantic_warn
+                                    } else {
+                                        tp.text_primary
+                                    },
+                                ))
+                                .truncate(),
+                            );
+                            if val.chars().count() > 24 {
+                                lbl_resp.on_hover_text(val);
+                            }
                         });
                     });
                 }

@@ -1335,8 +1335,24 @@ impl AgentSoulApp {
         let pre_tide_restore = load_tide_arc_restore_pref(&prefs_dir);
         let saved_theme_key = load_desktop_theme_key_pref(&prefs_dir);
         let saved_custom_snapshot = load_desktop_custom_theme_snapshot(&prefs_dir);
-        let initial_explicit_overrides = load_desktop_explicit_theme_overrides_in_dir(&prefs_dir);
+        let mut initial_explicit_overrides = load_desktop_explicit_theme_overrides_in_dir(&prefs_dir);
         let mut saved_overrides = load_desktop_theme_overrides_in_dir(&prefs_dir);
+        // 清理存量 desktop-prefs.json 中跨主题遗留的潮汐来信色板覆写，避免暗色旗舰主题被劫持为白纸蓝底
+        if saved_theme != ThemeId::TideLetterR2
+            && saved_overrides.palette_theme_id == Some(ThemeId::TideLetterR2)
+        {
+            saved_overrides.palette_theme_id = None;
+            let _ = save_desktop_theme_overrides_in_dir(&prefs_dir, &saved_overrides);
+        }
+        if saved_theme != ThemeId::TideLetterR2
+            && initial_explicit_overrides.palette_theme_id == Some(ThemeId::TideLetterR2)
+        {
+            initial_explicit_overrides.palette_theme_id = None;
+            let _ = save_desktop_explicit_theme_overrides_in_dir(
+                &prefs_dir,
+                &initial_explicit_overrides,
+            );
+        }
         if low_power_lite_mode {
             if low_power_prefs.restore_theme.is_none() {
                 low_power_prefs.restore_theme = Some(saved_theme);
@@ -3545,6 +3561,9 @@ impl AgentSoulApp {
                 let clean = overrides.sanitized();
                 self.explicit_theme_overrides
                     .record_diff_from(&prev_eff, &clean);
+                if clean.palette_theme_id.is_none() {
+                    self.explicit_theme_overrides.palette_theme_id = None;
+                }
                 if clean.sync_avatar_on_theme_change {
                     self.avatar_custom_active = false;
                 }
@@ -9166,6 +9185,12 @@ impl AgentSoulApp {
         let dock_h = 420.0_f32;
         let dock_y = ((screen.height() - dock_h) * 0.52)
             .clamp(62.0, (screen.height() - dock_h - 36.0).max(62.0));
+        // TideArc 存在 248px 左侧蓝图侧边栏（记忆档案 / 系统校准手册）时，将 P3R 换魂色环自动停靠至右侧边缘，
+        // 避免遮挡侧边栏序号与导航文字（遵守 JOUSKA LG-003 零遮挡红线）。
+        let has_left_arc_sidebar = self.shell_mode == DesktopShellMode::TideArc
+            && self.tide_r2.view == tide_r2::TideR2View::Workspace
+            && matches!(self.tab, WorkspaceTab::Echo | WorkspaceTab::Settings);
+        let dock_x = p3r_soul_dock_pos_x(screen, has_left_arc_sidebar);
 
         let mut pick_cast: Option<&'static str> = None;
         let mut toggle_style = false;
@@ -9173,7 +9198,7 @@ impl AgentSoulApp {
 
         egui::Area::new(Id::new("jouska_p3r_soul_dock"))
             .order(Order::Foreground)
-            .fixed_pos(pos2(8.0, dock_y))
+            .fixed_pos(pos2(dock_x, dock_y))
             .show(ctx, |ui| {
                 let bg_slot = ui.painter().add(Shape::Noop);
                 let inner = Frame::NONE
@@ -14394,60 +14419,25 @@ impl eframe::App for AgentSoulApp {
                                         }
                                     });
                             } else {
-                                // TideArc 记忆内容工作区：顶部 36px 精致返回与定位条，下方 >90% 视口全高自由滚动
+                                // TideArc 记忆内容工作区：顶部固定 36px 精致通栏返回与定位条，下方 >92% 视口全高自由滚动
+                                // 注意：严禁在垂直 CentralPanel 内使用 `ui.horizontal_centered`，egui 0.31 会将其交叉轴撑满 100% 屏高，
+                                // 导致下方 `render_echo_panel` / `render_cognitive_panel` / `render_dejavu_panel` 全部被挤出视口！
                                 let current_label = match self.memory_view_tab {
                                     MemoryViewTab::Echo => self.panels.echo_sub_tab.label_zh(),
                                     MemoryViewTab::Cognitive => "认知与情绪",
                                     MemoryViewTab::DejaVu => "既视感",
                                 };
-                                Frame::NONE
-                                    .fill(palette::with_alpha(tp.surface_1, 236))
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        palette::with_alpha(tp.hairline, 155),
-                                    ))
-                                    .corner_radius(CornerRadius::same(2))
-                                    .inner_margin(Margin::symmetric(10, 4))
-                                    .show(ui, |ui| {
-                                        ui.set_min_height(28.0);
-                                        ui.horizontal_centered(|ui| {
-                                            let (arrow_r, _) = ui.allocate_exact_size(
-                                                vec2(14.0, 14.0),
-                                                Sense::hover(),
-                                            );
-                                            ui_kit::paint_chevron_rotated(
-                                                ui.painter(),
-                                                arrow_r.center(),
-                                                12.0,
-                                                std::f32::consts::PI,
-                                                tp.accent_primary,
-                                            );
-                                            if action_pill_button(
-                                                ui,
-                                                None,
-                                                "返回记忆中枢",
-                                                tp.accent_primary,
-                                                false,
-                                                self.elapsed,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.memory_view_tab = MemoryViewTab::Echo;
-                                                self.tide_memory_hub_overview = true;
-                                                ctx.request_repaint();
-                                            }
-                                            ui.label(
-                                                RichText::new("·")
-                                                    .size(12.5)
-                                                    .color(tp.text_muted),
-                                            );
-                                            ui.label(ui_kit::bold_text(
-                                                current_label,
-                                                12.5,
-                                                tp.text_primary,
-                                            ));
-                                        });
-                                    });
+                                let back_bar_clicked = render_tide_memory_subpage_topbar(
+                                    ui,
+                                    &tp,
+                                    current_label,
+                                    self.elapsed,
+                                );
+                                if back_bar_clicked {
+                                    self.memory_view_tab = MemoryViewTab::Echo;
+                                    self.tide_memory_hub_overview = true;
+                                    ctx.request_repaint();
+                                }
                                 ui.add_space(6.0);
                                 match self.memory_view_tab {
                                     MemoryViewTab::Echo => {
@@ -19583,4 +19573,129 @@ mod p0_theme_sync_state_machine_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn v427_p2_memory_subpage_topbar_is_compact_and_leaves_full_viewport_for_subpages() {
+        let ctx = egui::Context::default();
+        let mut fd = egui::FontDefinitions::default();
+        if let Some(prop) = fd.families.get(&egui::FontFamily::Proportional).cloned() {
+            fd.families.insert(egui::FontFamily::Name("Bold".into()), prop);
+        }
+        ctx.set_fonts(fd);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut topbar_h = 0.0_f32;
+        let mut remaining_h = 0.0_f32;
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let tp = ThemeId::P3rReload.palette();
+                let before_y = ui.cursor().top();
+                let _ = render_tide_memory_subpage_topbar(ui, &tp, "3D 记忆星图", 0.0);
+                let after_y = ui.cursor().top();
+                topbar_h = after_y - before_y;
+                remaining_h = ui.available_height();
+            });
+        });
+        assert!(
+            topbar_h <= 46.0,
+            "记忆子页返回条高度必须 <= 46px，实际 {topbar_h}px（若使用了 horizontal_centered 会撑满全屏导致子页空白）"
+        );
+        assert!(
+            remaining_h >= 620.0,
+            "记忆子页正文可用高度必须 >= 620px，实际 {remaining_h}px"
+        );
+    }
+
+    #[test]
+    fn v427_p2_p3r_soul_dock_moves_to_right_edge_when_arc_sidebar_visible() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let left_x = p3r_soul_dock_pos_x(screen, false);
+        let right_x = p3r_soul_dock_pos_x(screen, true);
+        assert_eq!(left_x, 8.0);
+        assert!(
+            right_x > 248.0 && right_x >= screen.right() - 56.0,
+            "左侧 248px 蓝图侧边栏可见时，P3R 色环必须停靠到右侧边缘以免遮挡导航，实际 x={right_x}"
+        );
+    }
+
+    #[test]
+    fn v427_p2_switching_builtin_theme_clears_stale_tide_palette_override() {
+        let mut stale_ov = ThemeOverrides::default();
+        stale_ov.palette_theme_id = Some(ThemeId::TideLetterR2);
+        let mut st = ThemeCenterState::new(ThemeId::TideLetterR2, stale_ov);
+        let (saved_t, saved_ov) = st.select_builtin_and_commit(ThemeId::GeminiStarcat);
+        assert_eq!(saved_t, ThemeId::GeminiStarcat);
+        assert!(
+            saved_ov.palette_theme_id.is_none(),
+            "切换至其他旗舰主题后必须清除旧的 TideLetterR2 色板覆写，避免暗色主题被白纸克莱因蓝劫持"
+        );
+        let eff = theme::effective_palette_for(saved_t, &saved_ov);
+        assert!(!eff.is_light, "GeminiStarcat 切换后应呈现深色主题而非亮色白底");
+    }
+}
+
+/// 计算 P3R 悬浮换魂色环的水平停靠坐标：
+/// - 无左侧 248px 蓝图侧边栏时停靠屏幕左缘 `8.0`；
+/// - 存在左侧 248px 蓝图侧边栏（记忆档案 / 系统校准手册）时停靠屏幕右缘，确保零遮挡。
+pub(crate) fn p3r_soul_dock_pos_x(screen: Rect, has_left_arc_sidebar: bool) -> f32 {
+    if has_left_arc_sidebar {
+        (screen.right() - 52.0).max(256.0)
+    } else {
+        8.0
+    }
+}
+
+/// 渲染 TideArc 记忆子页（3D 记忆星图 / 认知与情绪 / 既视感 / 日记等）顶部固定 36px 通栏返回条。
+/// 严禁使用 `ui.horizontal_centered`，以固定高度 `allocate_ui_with_layout` 保证下方 >92% 视口留给子页正文。
+pub(crate) fn render_tide_memory_subpage_topbar(
+    ui: &mut Ui,
+    tp: &theme::ThemePalette,
+    current_label: &str,
+    elapsed: f32,
+) -> bool {
+    let mut back_clicked = false;
+    let bar_w = ui.available_width().max(240.0);
+    Frame::NONE
+        .fill(palette::with_alpha(tp.surface_1, 236))
+        .stroke(Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.hairline, 155),
+        ))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                vec2((bar_w - 20.0).max(120.0), 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let (arrow_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    let c = arrow_r.center();
+                    ui.painter().add(Shape::line(
+                        vec![
+                            pos2(c.x + 2.6, c.y - 4.2),
+                            pos2(c.x - 2.4, c.y),
+                            pos2(c.x + 2.6, c.y + 4.2),
+                        ],
+                        Stroke::new(1.5_f32, tp.accent_primary),
+                    ));
+                    if action_pill_button(
+                        ui,
+                        None,
+                        "返回记忆中枢",
+                        tp.accent_primary,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        back_clicked = true;
+                    }
+                    ui.label(RichText::new("·").size(12.5).color(tp.text_muted));
+                    ui.label(ui_kit::bold_text(current_label, 12.5, tp.text_primary));
+                },
+            );
+        });
+    back_clicked
 }

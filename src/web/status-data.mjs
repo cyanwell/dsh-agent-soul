@@ -40,9 +40,11 @@ import { getActiveKernel } from '../native/kernel-client.mjs';
 
 /** 活跃会话窗口。★ 30 分钟不是拍的：写入粒度是「步」，5 分钟会把跑长工具的活会话判死。 */
 export const ACTIVE_WINDOW_MS = 30 * 60 * 1000;
-/** 目录扫描与档案读数的内存 TTL（15 秒 + in-flight 并发合并，彻底避免重复全目录扫盘阻塞事件循环）。 */
-const STAT_TTL_MS = 15 * 1000;
-const ARCHIVE_TTL_MS = 15 * 1000;
+/** 目录扫描与档案读数的内存 TTL（60 秒 + stale-while-revalidate + in-flight 并发合并，彻底避免重复全目录扫盘阻塞事件循环）。 */
+const STAT_TTL_MS = 60 * 1000;
+const ARCHIVE_TTL_MS = 60 * 1000;
+/** 40-产物索引 单次最多 stat 的文件数上限，防止海量目录拖慢事件循环。 */
+const MAX_ARCHIVE_INDEX_STAT_FILES = 400;
 /** 解析上限：projcache 单文件最大实测 319KB，2MB 是给异常留的闸。 */
 const MAX_PARSE_BYTES = 2 * 1024 * 1024;
 /** 最多解析几个 —— 30 分钟窗口实测 6–7 个，留余量。 */
@@ -271,13 +273,28 @@ async function readLedgerSummaryAsync(filePath, opts = {}) {
   const key = path.resolve(filePath);
   const now = Date.now();
   const cached = ledgerCacheByFile.get(key);
-  if (opts.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+  if (opts.fresh !== true && cached) {
+    if ((now - cached.at) < ARCHIVE_TTL_MS) {
+      return cached.value;
+    }
+    // Stale-While-Revalidate：命中旧值时立刻返回，不让 /api/status 阻塞在《墨》全文件读盘上，后台异步刷新
+    if (!ledgerInflightByFile.has(key)) {
+      const bg = refreshLedgerSummaryAsync(filePath, key, cached);
+      ledgerInflightByFile.set(key, bg);
+      bg.catch(() => {});
+    }
     return cached.value;
   }
   if (opts.fresh !== true && ledgerInflightByFile.has(key)) {
     return ledgerInflightByFile.get(key);
   }
-  const job = (async () => {
+  const job = refreshLedgerSummaryAsync(filePath, key, cached);
+  ledgerInflightByFile.set(key, job);
+  return job;
+}
+
+function refreshLedgerSummaryAsync(filePath, key, cached) {
+  return (async () => {
     const st = await safeStatAsync(filePath);
     if (!st || !st.isFile()) {
       const miss = { ok: false, nonEmptyLines: null, lastLead: null, leadCount: 0, why: '读不到《墨》：文件不存在' };
@@ -320,8 +337,6 @@ async function readLedgerSummaryAsync(filePath, opts = {}) {
   })().finally(() => {
     ledgerInflightByFile.delete(key);
   });
-  ledgerInflightByFile.set(key, job);
-  return job;
 }
 
 /** 百分比：一位小数。分母无效时返回 null —— 不是 0，是「算不出来」。 */
@@ -659,14 +674,30 @@ async function sweepStatsAsync(dir, opts = {}) {
   const dirKey = path.resolve(dir);
   const now = Date.now();
   const cached = sweepCacheByDir.get(dirKey);
-  if (opts.fresh !== true && cached && (now - cached.at) < STAT_TTL_MS) {
+  if (opts.fresh !== true && cached) {
+    if ((now - cached.at) < STAT_TTL_MS) {
+      return cached.value;
+    }
+    // Stale-While-Revalidate：2059+ projcache 文件过期时立刻返回旧值并触发后台单飞行刷新，
+    // 绝不再让 /api/status 被 3.5s–34s 扫盘卡住并连带引发 /api/themes/active & /api/waker 5000ms 超时！
+    if (!sweepInflightByDir.has(dirKey)) {
+      const bg = startSweepStatsJob(dir, dirKey, opts);
+      sweepInflightByDir.set(dirKey, bg);
+      bg.catch(() => {});
+    }
     return cached.value;
   }
   if (opts.fresh !== true && sweepInflightByDir.has(dirKey)) {
     return sweepInflightByDir.get(dirKey);
   }
 
-  const job = (async () => {
+  const job = startSweepStatsJob(dir, dirKey, opts);
+  sweepInflightByDir.set(dirKey, job);
+  return job;
+}
+
+function startSweepStatsJob(dir, dirKey, opts) {
+  return (async () => {
     const kernel = (opts && opts.kernel) || getActiveKernel();
     if (kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.fsSweepStats === 'function') {
       try {
@@ -676,7 +707,7 @@ async function sweepStatsAsync(dir, opts = {}) {
           maxFiles: 50000,
           maxTopRecent: MAX_PARSE_FILES,
           recursive: false,
-        }, 3000);
+        }, 1200);
         if (res && res.ok && Array.isArray(res.dirs) && res.dirs[0]) {
           const d0 = res.dirs[0];
           const val = !d0.exists
@@ -705,9 +736,6 @@ async function sweepStatsAsync(dir, opts = {}) {
   })().finally(() => {
     sweepInflightByDir.delete(dirKey);
   });
-
-  sweepInflightByDir.set(dirKey, job);
-  return job;
 }
 
 function parseProjcacheObj(j) {
@@ -1392,20 +1420,37 @@ async function readArtifactIndexStatsAsync(idxDir, opts = {}) {
   const key = path.resolve(idxDir);
   const now = Date.now();
   const cached = archiveIdxCacheByDir.get(key);
-  if (opts.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+  if (opts.fresh !== true && cached) {
+    if ((now - cached.at) < ARCHIVE_TTL_MS) {
+      return cached.value;
+    }
+    if (!archiveIdxInflightByDir.has(key)) {
+      const bg = startArtifactIndexStatsJob(idxDir, key);
+      archiveIdxInflightByDir.set(key, bg);
+      bg.catch(() => {});
+    }
     return cached.value;
   }
   if (opts.fresh !== true && archiveIdxInflightByDir.has(key)) {
     return archiveIdxInflightByDir.get(key);
   }
-  const job = (async () => {
+  const job = startArtifactIndexStatsJob(idxDir, key);
+  archiveIdxInflightByDir.set(key, job);
+  return job;
+}
+
+function startArtifactIndexStatsJob(idxDir, key) {
+  return (async () => {
     try {
       const es = await fsPromises.readdir(idxDir, { withFileTypes: true });
       const files = es.filter((e) => e.isFile());
       const dirs = es.filter((e) => e.isDirectory());
+      const statTargets = files.length > MAX_ARCHIVE_INDEX_STAT_FILES
+        ? files.slice(-MAX_ARCHIVE_INDEX_STAT_FILES)
+        : files;
       const recent = [];
-      for (let i = 0; i < files.length; i += ASYNC_STAT_CONCURRENCY) {
-        const chunk = files.slice(i, i + ASYNC_STAT_CONCURRENCY);
+      for (let i = 0; i < statTargets.length; i += ASYNC_STAT_CONCURRENCY) {
+        const chunk = statTargets.slice(i, i + ASYNC_STAT_CONCURRENCY);
         const batch = await Promise.all(chunk.map(async (e) => {
           const st = await safeStatAsync(path.join(idxDir, e.name));
           return st ? { n: e.name, st: { mtimeMs: st.mtimeMs, size: st.size } } : null;
@@ -1424,8 +1469,6 @@ async function readArtifactIndexStatsAsync(idxDir, opts = {}) {
   })().finally(() => {
     archiveIdxInflightByDir.delete(key);
   });
-  archiveIdxInflightByDir.set(key, job);
-  return job;
 }
 
 export async function readArchiveLayer(ctx) {
