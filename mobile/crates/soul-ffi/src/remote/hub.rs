@@ -10,7 +10,7 @@
 //! - 回合收尾走控制通道（[`Ctl`]），泵**优先**处理事件，事件流空了才看控制消息。
 //! - 状态（时间线、卡片、在跑的回合）放在一把锁里；泵和方法调用都只在锁里做内存操作，不等网络。
 //! - 定时同步（§1.19 D，作者方针「电脑端定期统一维护，手机定时同步」，卡点 B-01）：
-//!   - 什么时候补拉：当前会话空闲时每隔 [`SyncPolicy::every`]（默认 60 秒）一次，这台手机发起的回合收尾后再一次；
+//!   - 什么时候补拉：当前会话空闲时每隔 [`SyncClock::every`]（默认 60 秒，FFI 20 起可改、立即生效）一次，这台手机发起的回合收尾后再一次；
 //!   - 「空闲」：这台手机没有在跑的回合，且这么久里没收到过实时更新（电脑上自己在跑的回合也算在跑）；
 //!   - 切后台、主动断开、正在重连时不补拉；
 //!   - 怎么补拉：用 afterSeq 对账补拉（[`Timeline::begin_check`]），回放先攒着不推；对得上再把攒的推出去，
@@ -86,11 +86,40 @@ struct HubState {
     current: Option<String>,
 }
 
-/// 定时同步的设置（§1.19 D）。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SyncPolicy {
+/// 定时同步的间隔（§1.19 D、FFI 20 E）：引擎上一份，连着的远程灵魂共用。改了立即生效，
+/// 正在等的那一轮按新间隔重新计时（[`ticker`] 每轮重新读，改动经 `changed` 叫醒它）。
+#[derive(Debug, Default)]
+pub(crate) struct SyncClock {
+    every_ms: AtomicU64,
+    changed: Notify,
+}
+
+impl SyncClock {
+    pub(crate) fn new(every_ms: u64) -> Self {
+        Self { every_ms: AtomicU64::new(every_ms), changed: Notify::new() }
+    }
+
     /// 空闲时隔多久补拉一次；零表示不定时补拉。
-    pub every: Duration,
+    pub(crate) fn every(&self) -> Duration {
+        Duration::from_millis(self.every_ms.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn every_ms(&self) -> u64 {
+        self.every_ms.load(Ordering::SeqCst)
+    }
+
+    /// 改间隔：叫醒正在等的计时器，按新的重新计时。
+    pub(crate) fn set(&self, every_ms: u64) {
+        if self.every_ms.swap(every_ms, Ordering::SeqCst) != every_ms {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+/// 定时同步的设置（§1.19 D）。
+#[derive(Debug, Clone)]
+pub(crate) struct SyncPolicy {
+    pub clock: Arc<SyncClock>,
     /// 这台手机发起的回合收尾后补拉一次。
     pub after_turn: bool,
 }
@@ -218,9 +247,8 @@ impl Hub {
             sync_done: Notify::new(),
         });
         rt.spawn(pump(Arc::downgrade(&hub), events, ctl_rx));
-        if !sync.every.is_zero() {
-            rt.spawn(ticker(Arc::downgrade(&hub), sync.every));
-        }
+        // 间隔为零时计时器也起着：之后改成非零能马上开始（见 SyncClock）
+        rt.spawn(ticker(Arc::downgrade(&hub), hub.sync.clock.clone()));
         hub
     }
 
@@ -558,7 +586,7 @@ impl Hub {
         }
         let st = lock(&self.st);
         let sid = st.current.clone()?;
-        if st.last_live.get(&sid).is_some_and(|t| t.elapsed() < self.sync.every) {
+        if st.last_live.get(&sid).is_some_and(|t| t.elapsed() < self.sync.clock.every()) {
             return None;
         }
         Some(sid)
@@ -967,11 +995,34 @@ impl Hub {
     }
 }
 
-/// 定时同步的计时器（§1.19 D）：每隔 `every` 看一次，到点就补拉当前会话。远程灵魂没了、被顶掉就停。
-async fn ticker(hub: Weak<Hub>, every: Duration) {
+/// 定时同步的计时器（§1.19 D）：每轮重新读间隔，到点就补拉当前会话；间隔改了马上按新的重新计时。
+/// 间隔为零时只等改动（每分钟醒一次，看远程灵魂还在不在）。远程灵魂没了、被顶掉就停。
+async fn ticker(hub: Weak<Hub>, clock: Arc<SyncClock>) {
+    const IDLE_CHECK: Duration = Duration::from_secs(60);
     loop {
-        tokio::time::sleep(every).await;
+        let changed = clock.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let every = clock.every();
+        let due = if every.is_zero() {
+            tokio::select! {
+                _ = &mut changed => {}
+                _ = tokio::time::sleep(IDLE_CHECK) => {}
+            }
+            false
+        } else {
+            tokio::select! {
+                _ = &mut changed => false,
+                _ = tokio::time::sleep(every) => true,
+            }
+        };
         let Some(h) = hub.upgrade() else { return };
+        if !due {
+            if h.is_detached() {
+                return;
+            }
+            continue;
+        }
         if h.is_detached() {
             return;
         }

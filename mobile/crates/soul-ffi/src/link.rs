@@ -116,6 +116,13 @@ struct LinkFile {
     /// 远程灵魂最近一次连上的地址和鉴权方式（FFI 18，不含凭证）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<RemoteFile>,
+    /// 远程定时同步的间隔（秒，FFI 20 E，`setRemoteSyncInterval` 写）：放顶层，连之前就能设，`remoteForget` 也不丢。
+    /// 没写时看旧位置 `remote.syncIntervalSecs`（§1.19 D）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_sync_interval_secs: Option<u32>,
+    /// 不认识的键（以后的版本加的）：原样留着，写回时不丢。
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `config/link.json` 里的远程灵魂地址（不含凭证）。
@@ -128,7 +135,8 @@ pub(crate) struct RemoteFile {
     pub header: String,
     pub prefix: String,
     pub source: String,
-    /// 定时同步的间隔（秒，§1.19 D）：没写用默认 60，0 表示不定时补拉。界面不写它；连上时保留原来的值。
+    /// 旧位置的定时同步间隔（秒，§1.19 D）。FFI 20 起改放顶层 `remoteSyncIntervalSecs`：只读不写，
+    /// 下次 `save_remote` 时挪到顶层。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_interval_secs: Option<u32>,
 }
@@ -210,18 +218,41 @@ pub(crate) fn remote_saved(inner: &Inner) -> Option<RemoteFile> {
 /// 记下远程灵魂的地址和鉴权方式（不含凭证）。
 pub(crate) fn save_remote(inner: &Inner, r: RemoteFile) -> Result<(), SoulError> {
     let mut f = load(inner);
-    if f.remote.as_ref() == Some(&r) {
+    // 旧位置的同步间隔挪到顶层（顶层已经有就以顶层为准）
+    let legacy = f.remote.as_ref().and_then(|x| x.sync_interval_secs);
+    if f.remote.as_ref() == Some(&r) && legacy.is_none() {
         return Ok(());
     }
-    f.remote = Some(r);
+    if f.remote_sync_interval_secs.is_none() {
+        f.remote_sync_interval_secs = legacy;
+    }
+    f.remote = Some(RemoteFile { sync_interval_secs: None, ..r });
+    save(inner, &f)
+}
+
+/// 远程定时同步的间隔（秒）：顶层 `remoteSyncIntervalSecs`，没有就看旧位置 `remote.syncIntervalSecs`；都没写为 None。
+pub(crate) fn sync_interval_secs(inner: &Inner) -> Option<u32> {
+    let f = load(inner);
+    f.remote_sync_interval_secs.or_else(|| f.remote.and_then(|r| r.sync_interval_secs))
+}
+
+/// 写远程定时同步的间隔（`setRemoteSyncInterval`，值已经校验过）。旧位置的一并清掉，只留一处；别的键不动。
+pub(crate) fn save_sync_interval(inner: &Inner, secs: u32) -> Result<(), SoulError> {
+    let mut f = load(inner);
+    f.remote_sync_interval_secs = Some(secs);
+    if let Some(r) = f.remote.as_mut() {
+        r.sync_interval_secs = None;
+    }
     save(inner, &f)
 }
 
 /// 忘掉记下的远程灵魂地址（`remote_disconnect(forget = true)`）。没记过就什么都不做。
 pub(crate) fn forget_remote(inner: &Inner) -> Result<(), SoulError> {
     let mut f = load(inner);
-    if f.remote.take().is_none() {
-        return Ok(());
+    let Some(old) = f.remote.take() else { return Ok(()) };
+    // 同步间隔不跟着地址忘掉：旧位置的挪到顶层
+    if f.remote_sync_interval_secs.is_none() {
+        f.remote_sync_interval_secs = old.sync_interval_secs;
     }
     save(inner, &f)
 }
@@ -344,8 +375,8 @@ impl SoulEngine {
                         device_label: paired.device_label,
                         paired_at: Some(now_iso()),
                         needs_repair: false,
-                        // 重新配对不丢远程灵魂的地址
-                        remote: load(&inner).remote,
+                        // 重新配对不丢远程灵魂的地址、同步间隔和不认识的键
+                        ..load(&inner)
                     },
                 )?;
                 *rt(&inner) = LinkRuntime::default();

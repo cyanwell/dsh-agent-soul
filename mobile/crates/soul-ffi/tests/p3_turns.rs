@@ -192,6 +192,59 @@ fn mock_llm_turn_offline() {
     assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
 }
 
+/// FFI 20 A 节：置顶目标、约束、文件、便签以后，下一回合的包尾里有置顶行；pinId 原样传回去取消置顶；越界报错不写入。
+#[test]
+fn focus_pin_enters_next_turn() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    let e = &w.engine;
+    let empty = e.focus_state(w.sid.clone()).unwrap();
+    assert!(empty.goal.is_none() && empty.notes.is_empty() && empty.render_tokens == 0);
+    let pin = |kind, text: Option<&str>, path: Option<&str>| FocusPinInput { kind, id: None, text: text.map(str::to_string), path: path.map(str::to_string) };
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::Goal, Some("整理花园笔记"), None)).unwrap();
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::Constraint, Some("不要删除原始笔记"), None)).unwrap();
+    e.focus_pin(w.sid.clone(), pin(FocusPinKind::File, None, Some("notes/a.md"))).unwrap();
+    let v = e.focus_pin(w.sid.clone(), pin(FocusPinKind::Note, Some("周五前交初稿"), None)).unwrap();
+    assert_eq!(v.goal.as_ref().map(|g| (g.pin_id.as_str(), g.source.as_str(), g.pinned)), Some(("goal", "manual", true)));
+    assert_eq!((v.constraints.len(), v.active_files[0].pin_id.as_str(), v.notes.len()), (1, "file:notes/a.md", 1));
+    assert!(v.render_tokens > 0 && !v.truncated);
+    assert!(matches!(e.focus_pin(w.sid.clone(), pin(FocusPinKind::Note, Some(&"长".repeat(201)), None)), Err(SoulError::Invalid { code, .. }) if code == "FOCUS_PIN_LIMIT"));
+    assert!(matches!(e.focus_pin(w.sid.clone(), pin(FocusPinKind::File, None, Some("../etc"))), Err(SoulError::Invalid { field, .. }) if field == "path"));
+    assert!(matches!(e.focus_state("s_0123456789abcdef".into()), Err(SoulError::NotFound { .. })));
+    // 下一回合的包尾里有置顶行
+    let (rec, o) = obs();
+    e.start_turn(w.sid.clone(), input("开始吧"), o).unwrap();
+    rec.finished();
+    let body = w.mock.bodies().last().unwrap().to_string();
+    assert!(body.contains("目标[置顶]：整理花园笔记") && body.contains("约束[置顶]：不要删除原始笔记") && body.contains("置顶锚点["), "{body}");
+    // 取消置顶：用给的 pinId
+    let note = e.focus_state(w.sid.clone()).unwrap().notes[0].pin_id.clone();
+    let v = e.focus_unpin(w.sid.clone(), note).unwrap();
+    let v2 = e.focus_unpin(w.sid.clone(), "goal".into()).unwrap();
+    assert!(v.notes.is_empty() && !v2.goal.unwrap().pinned);
+}
+
+/// FFI 20 D 节：回合跑完，编译清单读得出来，最新的在前，带回合锚点；limit 夹值；会话不存在报 NotFound。
+#[test]
+fn compile_manifests_after_turn() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    assert!(w.engine.compile_manifests(w.sid.clone(), 20).unwrap().is_empty(), "还没跑过回合");
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("在吗"), o).unwrap();
+    rec.finished();
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("还在吗"), o).unwrap();
+    rec.finished();
+    let ms = w.engine.compile_manifests(w.sid.clone(), 20).unwrap();
+    assert_eq!(ms.len(), 2, "{ms:?}");
+    let user_seqs: Vec<u64> = w.engine.frames(w.sid.clone(), None, 50).unwrap().frames.iter().filter(|f| f.kind == "user").map(|f| f.seq).collect();
+    assert_eq!(ms.iter().map(|m| m.anchor_seq).collect::<Vec<_>>(), [Some(user_seqs[1]), Some(user_seqs[0])], "最新的在前，按回合锚点");
+    let m = &ms[0];
+    assert_eq!((m.step, m.status.as_str(), m.provider.as_str(), m.model.as_str()), (1, "ok", "mock-local", "mock-model"));
+    assert!(m.total > 0 && m.hot_dialog > 0 && m.budget > 0 && m.system_prefix_hash.len() == 16, "{m:?}");
+    assert_eq!(w.engine.compile_manifests(w.sid.clone(), 0).unwrap().len(), 1, "limit 至少 1");
+    assert!(matches!(w.engine.compile_manifests("s_0123456789abcdef".into(), 20), Err(SoulError::NotFound { .. })));
+}
+
 /// 审批往返：L3 的调用弹审批 → 用户批准（引擎签票）→ 循环核销 → 工具真的执行；拒绝则不执行。
 #[test]
 fn approval_roundtrip() {
@@ -435,6 +488,8 @@ fn turn_end_indexes_the_session() {
         limit: 10,
         fresh: false,
         explain: false,
+        include_injected: false,
+        include_transcripts: false,
     };
     // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
     let deadline = Instant::now() + Duration::from_secs(5);

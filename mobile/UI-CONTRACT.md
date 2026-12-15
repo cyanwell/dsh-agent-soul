@@ -2,7 +2,7 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 19`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 20`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
@@ -15,12 +15,13 @@
   - 17 新增：§1.17 检索与门牌、回合控制与会话级模型、用量与价格、导出与还原、账本与洞察；`TurnObserver.onMemoryRecall`（破坏性，三端观察者都要补）。
   - 18 新增：§1.18 远程灵魂（ACP）：`remote*` 方法、`RemoteObserver`、`RemoteEventQueue`；`LinkTarget` 加 `url`、`pin`（带默认值，不破坏旧代码）。
   - 19 新增：§1.19 检查点时间旅行、检索白盒、上下文体征、会话权限档、窗口设置、远程切档；`WindowSource.Upstream` 开始真的出现（这个值 FFI 8 起就在枚举里，不是破坏性变化）。
+  - 20 新增：§1.20 FocusState 读取与置顶、盲区总览与人工解盲、检索内容面开关、编译清单读取、远程同步间隔；没有破坏性变化（鸿蒙要给 `EchoQuery` 补两个字段，见 §1.20）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
   FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
-  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；FFI 19 起共 144 个（再加 §1.19 的 14 个），`TurnHandle` 9 个；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
+  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；FFI 19 起共 144 个（再加 §1.19 的 14 个），`TurnHandle` 9 个；FFI 20 起共 152 个（再加 §1.20 的 8 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
 
 ## 0. 通用约定
 
@@ -1351,6 +1352,101 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 - TurnHandle 新增 1 个（`approveForSession`）。
 - 没有破坏性变化：都是只加字段（带默认值）和只加方法。`WindowSource.Upstream` FFI 8 起就在枚举里，F 节只是让它开始出现。
 
+### 1.20 FocusState 置顶、盲区、检索内容面、编译清单、远程同步间隔（FFI 20）
+
+草案和各方意见见 `android-port/parity/v4.2.4-对齐/FFI20-契约草案.md`。
+
+**兼容规则**：
+- 只加东西：新方法、新记录、新枚举，以及已有记录上带默认值的新字段。不往已有枚举里加值，不改已有方法的签名。
+- 安卓、iOS 已有代码不用动。
+- **鸿蒙**：ArkTS 绑定里带默认值的字段也必填。这一版界面会构造的已有记录只有 `EchoQuery` 加了字段，`LiveEngine.echoQueryOf` 要补 `includeInjected: false`、`includeTranscripts: false`。
+
+#### A. FocusState 读取与置顶（K-04）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `focusState(sessionId): FocusStateView` | 同步 | 抛 | 没有 `focus.json` 给空的；会话不存在报 `NotFound` |
+| `focusPin(sessionId, input: FocusPinInput): FocusStateView` | 同步 | 抛 | 置顶一项，从下一步起生效 |
+| `focusUnpin(sessionId, pinId): FocusStateView` | 同步 | 抛 | 取消置顶；便签是删除。找不到原样返回 |
+
+- `enum FocusPinKind { Goal, Constraint, File, Note }`。
+- `FocusPinInput { kind, id: String? = null, text: String? = null, path: String? = null }`：
+  - `Goal`：给 `text` 就改写目标（来源 `manual`，≤ 160 字）；不给就置顶当前目标，没有目标时报 `Invalid(field = text)`。
+  - `Constraint`：给 `id` 置顶已有的一条（没有这条报 `Invalid(field = id)`）；给 `text` 新加一条手写约束（≤ 140 字）。
+  - `File`：给 `path`。带 `..` 的报 `Invalid(field = path)`；绝对路径只留最后两段。
+  - `Note`：给 `text`。每条 ≤ 200 字、最多 8 条，超出报 `Invalid(FOCUS_PIN_LIMIT)`。
+- 置顶内容合计（含段头）不超过 600 token，超了报 `Invalid(FOCUS_PIN_BUDGET)`，不写入。
+- 置顶项永不被包尾预算裁剪，也不被 6 条约束、8 个文件的上限挤出；没置顶的项照旧在 400 token 里排。
+- `FocusStateView`：
+  - `goal: FocusGoal?`、`constraints`、`activeFiles`、`currentStep: FocusStep?`、`notes`；
+  - `updatedAt: String?`；
+  - `renderTokens: UInt`：下一步包尾里这一段的估算，0 表示不渲染；
+  - `truncated: Boolean`：有没置顶的项被挤掉了。
+- 每类条目都带 `pinId`，界面原样传回 `focusUnpin`：目标是 `goal`；约束、便签用自己的 id；文件是 `file:<path>`。
+  - `FocusGoal { pinId, text, source, pinned }`：`source` 取 `auto` / `manual`。
+  - `FocusConstraint { pinId, text, source, reference: String?, pinned }`：`source` 取 `hard_constraint` / `high_surprise` / `manual`；`reference` 是出处门牌。草案里叫 `ref`，Rust 保留字，改名了。
+  - `FocusFile { pinId, path, op, pinned, touchedAt }`：`op` 取 `read` / `write`，`touchedAt` 是毫秒时间戳。
+  - `FocusStep { title, status, completed, total }`：`status` 取 `pending` / `running` / `done`，不能置顶。
+  - `FocusNote { pinId, text }`。
+- 整体只读：两个写方法报 `ReadOnly`。
+
+#### B. 盲区总览与人工解盲（K-14）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `blindspots(limit: UInt = 50): BlindspotOverview` | 同步 | — | 没解盲的在前、次数多的在前、再按最近；`limit` 夹到 1..=200 |
+| `resolveBlindspot(topic, sourcePtr: String? = null): BlindspotView?` | 同步 | 抛 | 人工解盲。`topic` 可以给原样主题，也可以给一句话；`sourcePtr` 记进 `resolvedByPtr`（参数不能叫 `ptr`：UniFFI 保留名）。找不到返回 null；整体只读报 `ReadOnly` |
+
+- `BlindspotOverview { openCount, resolvedCount, totalCount, items }`。
+- `BlindspotView`：
+  - `topic`；`status`：`open` / `resolved`；`abstainCount`；
+  - `lastReason`：内核给的中文句子，原样显示；
+  - `firstSeenAt`、`lastAbstainAt`；`resolvedAt?`、`resolvedByPtr?`；
+  - `samples`：已脱敏，≤ 3 条，每条 ≤ 96 字。
+
+#### C. echoSearch 的内容面开关（K-08）
+
+- `EchoQuery` 加 `includeInjected: Boolean = false`、`includeTranscripts: Boolean = false`。
+- `EchoHit` 加 `contentClass: String = "dialogue"`：取值 `dialogue` / `injection` / `secondhand_transcript`。
+- 模型用的检索工具不受影响，照旧屏蔽这两类。
+
+#### D. 编译清单读取（K-05）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `compileManifests(sessionId, limit: UInt = 20): List<CompileManifestView>` | 同步 | 抛 | 最新的在前，`limit` 夹到 1..=200；没有清单给空列表；会话不存在报 `NotFound` |
+
+`CompileManifestView` 是一张扁平记录，零正文：
+- 标识：
+  - `manifestId`；
+  - `step`：回合内第几步，从 1 数；
+  - `anchorSeq: ULong?`：回合锚点 user 帧，按它分回合、跳转；
+  - `lastSeq: ULong?`；
+  - `at`、`provider`、`model`、`protocol`、`status`。
+- 各段：`staticCore`、`focusState`、`compiledMemory`、`hotDialog`、`currentInput`、`total`、`budget`。
+- 缓存：`prefixStable`、`prefixMatchRatio`、`prefixCacheBoundary?`、`breakReason?`、`inputTokens?`、`outputTokens?`、`cacheReadTokens`、`cacheWriteTokens`。
+- 裁剪与遮蔽：`trimmedRounds`、`trimmedMaterials`、`stepMaskedResults`、`stepMaskSavedTokens`。
+- `systemPrefixHash`。
+- FFI 20 之前写的行没有 `anchorSeq` / `lastSeq`，为 null。
+
+#### E. 远程定时同步的间隔（§1.18 / §1.19 D，dshgo）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `remoteSyncInterval(): UInt` | 同步 | — | 当前生效的间隔（秒），0 表示关掉，默认 60 |
+| `setRemoteSyncInterval(secs: UInt)` | 同步 | 抛 | 合法值是 0 或 10..=3600，其余报 `Invalid(field = secs)`，不悄悄夹值；整体只读报 `ReadOnly` |
+
+- 存在 `config/link.json` 顶层的 `remoteSyncIntervalSecs`。
+  - 读的时候兼容旧的 `remote.syncIntervalSecs`；
+  - 连之前就能设，`remoteForget` 也不会丢；
+  - link.json 里不认识的键都保住。
+- 已连着时立即生效：正在等的那一轮按新间隔重新计时。没连时，下次 `remoteConnect` 照新的来。
+
+#### 版本与数量
+
+- `FFI_API_VERSION = 20`。
+- `SoulEngine` 新增 8 个（A 3、B 2、D 1、E 2），共 152 个；`TurnHandle` 不变，9 个。
+- 新增枚举 1 个、记录 10 个。没有破坏性变化（鸿蒙见上面的兼容规则）。
 ### 1.8 调试接口
 
 `debugPing`、`debugPingAsync`（suspend）、`debugDemoTurn`、`debugCipherRoundtrip`、`debugTlsSelftest`、`debugFail`、`debugPanic`、`debugStressLedger`。

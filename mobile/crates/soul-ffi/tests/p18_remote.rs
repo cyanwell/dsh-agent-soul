@@ -458,7 +458,7 @@ fn connect_list_load_prompt_and_incremental_reload() {
     let (engine, _e) = open(dir.path(), true);
     // 这条测实时回合本身（onTurnEnded 排在这一轮所有更新之后）：关掉定时同步，免得收尾后的补拉混进来；定时同步另有测试
     testing::set_sync(&engine, 0, false);
-    assert_eq!(engine.info().ffi_api_version, 19);
+    assert_eq!(engine.info().ffi_api_version, 20);
     let st = engine.remote_status();
     assert_eq!((st.state, st.url.as_deref()), (RemoteState::Disconnected, None));
     // 没连上：方法报 ACP_CLOSED，不会落回本机
@@ -850,6 +850,92 @@ fn sync_interval_from_link_json() {
     assert_eq!(testing::sync_interval_ms_of(Some(3)), 10_000);
     assert_eq!(testing::sync_interval_ms_of(Some(90)), 90_000);
     assert_eq!(testing::sync_interval_ms_of(Some(86_400)), 3_600_000);
+}
+
+/// FFI 20 E：`remoteSyncInterval` / `setRemoteSyncInterval`。
+/// - 旧位置 `remote.syncIntervalSecs` 照读（宽松夹值）；
+/// - setter 越界报 Invalid(secs)、不夹值；
+/// - 写到顶层 `remoteSyncIntervalSecs`，别的键（包括不认识的）不动；
+/// - remoteForget 不丢。
+#[test]
+fn sync_interval_getter_setter_and_link_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = data_root(dir.path()).join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let file = cfg.join("link.json");
+    std::fs::write(
+        &file,
+        r#"{"futureKey": {"a": 1}, "remote": {"url": "ws://192.168.1.20:47000/api/acp/ws", "header": "Authorization", "prefix": "Bearer ", "source": "device-token", "syncIntervalSecs": 5}}"#,
+    )
+    .unwrap();
+    let (engine, _e) = open(dir.path(), true);
+    let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
+
+    assert_eq!(engine.remote_sync_interval(), 10, "旧位置手写的 5 秒，读的时候宽松夹到 10");
+    for bad in [1, 5, 9, 3601, 86_400] {
+        let r = engine.set_remote_sync_interval(bad);
+        assert!(matches!(&r, Err(SoulError::Invalid { field, .. }) if field == "secs"), "{bad} → {r:?}");
+    }
+    assert_eq!(engine.remote_sync_interval(), 10, "越界不改、不夹值");
+
+    engine.set_remote_sync_interval(0).unwrap();
+    assert_eq!(engine.remote_sync_interval(), 0);
+    let v = read();
+    assert_eq!(v["remoteSyncIntervalSecs"], 0);
+    assert!(v["remote"].get("syncIntervalSecs").is_none(), "旧位置清掉，只留一处：{v}");
+    assert_eq!((v["futureKey"]["a"].as_i64(), v["remote"]["url"].as_str()), (Some(1), Some("ws://192.168.1.20:47000/api/acp/ws")), "别的键不动：{v}");
+
+    engine.set_remote_sync_interval(120).unwrap();
+    assert_eq!(engine.remote_sync_interval(), 120);
+    engine.remote_forget();
+    let v = read();
+    assert!(v.get("remote").is_none(), "{v}");
+    assert_eq!((v["remoteSyncIntervalSecs"].as_u64(), v["futureKey"]["a"].as_i64()), (Some(120), Some(1)), "forget 不丢同步间隔和不认识的键：{v}");
+    assert_eq!(engine.remote_sync_interval(), 120);
+}
+
+/// FFI 20 E：连着时改间隔立即生效。
+/// - 从「关掉」改成非零、从很长改成很短，都马上按新的补拉，不用等完旧间隔；
+/// - 测试用的短间隔走 testing::set_sync，它和 setter 改的是同一个量。
+#[test]
+fn sync_interval_change_takes_effect_now() {
+    let rt = rt();
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _e) = open(dir.path(), true);
+    testing::set_sync(&engine, 0, false);
+    let data = fake::Data::seeded();
+    let mut ui = Ui::new();
+    rt.block_on(testing::connect_with_link(&engine, link(data.clone()), "ws://192.168.1.20:47000/api/acp/ws", ui.observer())).unwrap();
+    rt.block_on(engine.remote_load("sess_seed".into(), None)).unwrap();
+    ui.settle(&rt);
+    let push = |seq: u64, text: &str| {
+        let mut d = data.lock().unwrap();
+        let s = d.sessions.iter_mut().find(|s| s.id == "sess_seed").unwrap();
+        s.hist.push(fake::Hist { seq, user: false, mid: format!("m_desk_{seq}_a"), text: text.into(), rid: None });
+        d.loads
+    };
+    let has = |ui: &Ui, text: &str| ui.log.iter().any(|e| matches!(e, RemoteEvent::Item { item, .. } if item.text == text));
+
+    // 关着：电脑上多了一条也不补拉
+    let loads = push(5, "电脑上答的一");
+    std::thread::sleep(Duration::from_millis(500));
+    ui.settle(&rt);
+    assert_eq!(data.lock().unwrap().loads, loads, "间隔为 0 时不定时补拉");
+    assert!(!has(&ui, "电脑上答的一"));
+    // 打开：马上开始
+    testing::set_sync(&engine, 150, false);
+    ui.until(&rt, "打开后马上补拉到", |e| matches!(e, RemoteEvent::Item { item, .. } if item.text == "电脑上答的一"));
+
+    // 改成很长：等着；再改短：正在等的那一轮按新间隔重新计时，不用等完一小时
+    testing::set_sync(&engine, 3_600_000, false);
+    std::thread::sleep(Duration::from_millis(300));
+    ui.settle(&rt);
+    let loads = push(6, "电脑上答的二");
+    std::thread::sleep(Duration::from_millis(400));
+    ui.settle(&rt);
+    assert_eq!(data.lock().unwrap().loads, loads, "间隔一小时，400 毫秒里不补拉");
+    testing::set_sync(&engine, 150, false);
+    ui.until(&rt, "改短后马上补拉到", |e| matches!(e, RemoteEvent::Item { item, .. } if item.text == "电脑上答的二"));
 }
 
 /// `remoteConnect` 的参数和凭证规则；`remoteSetToken`；取消配对清掉远程凭证；shutdown 以后不再回调。
