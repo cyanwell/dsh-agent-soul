@@ -681,6 +681,20 @@ pub struct SearchOpts<'a> {
     pub fresh: bool,
     /// 「现在」（毫秒），解析「昨天」「上周」这类时间用；`None` 取当前时刻（测试里固定它）。
     pub now_ms: Option<i64>,
+    /// 也要注入面（系统注入块、续接、继续执行、自主唤醒这类文字，K-08）。默认不要。
+    pub include_injected: bool,
+    /// 也要二手转录（跨会话群聊 / 私聊合帧转录，K-08，同电脑端 `includeTranscripts`）。默认不要。
+    pub include_transcripts: bool,
+}
+
+/// 按三面分类决定要不要这条命中（K-08）。只对打分命中的单元现算，不拖慢整表扫描。
+fn class_wanted(text: &str, opts: &SearchOpts) -> bool {
+    use super::content_class::{TextClass, classify};
+    match classify(text) {
+        TextClass::Dialogue => true,
+        TextClass::Injection => opts.include_injected,
+        TextClass::Secondhand => opts.include_transcripts,
+    }
 }
 
 /// `fresh` 时每个会话、以及账本，最多扫多少条游标之后的帧 / 行（取最新的）。
@@ -758,7 +772,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_of(&u, opts.mode) {
+                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -788,7 +802,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if !unit_wanted(&u, opts) {
                     continue;
                 }
-                if let Some(score) = score_of(&u, opts.mode) {
+                if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
@@ -811,7 +825,7 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
             if !unit_wanted(&u, opts) {
                 continue;
             }
-            if let Some(score) = score_of(&u, opts.mode) {
+            if let Some(score) = score_of(&u, opts.mode).filter(|_| class_wanted(&u.x, opts)) {
                 hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: LEDGER_SOURCE.into() });
             }
         }
@@ -1098,6 +1112,29 @@ mod tests {
         let hits = search_opts(&w.paths, "山茶花", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(!idx.exists(), "检索不该在盘上重建会话索引");
+    }
+
+    /// K-08 三面分类：注入面（续接、继续执行、自主唤醒、系统注入块）和二手转录默认不进检索，原话照旧；
+    /// 打开开关就全回来（可逆，不删数据）；已进索引的分片和没进索引的尾帧同一个口径。
+    #[test]
+    fn injected_and_secondhand_text_hidden_by_default() {
+        let w = w();
+        let sid = w.sessions.create(None).unwrap().id;
+        say(&w, &sid, FrameType::User, "我最喜欢的花是紫丁香");
+        say(&w, &sid, FrameType::User, "【自主】静默 25 分钟，阈值 15 分钟。紫丁香开了吗");
+        say(&w, &sid, FrameType::User, "以下记忆由系统自动注入：用户喜欢紫丁香");
+        say(&w, &sid, FrameType::User, "【群聊 周末读书会】刚才新说的：紫丁香很好看");
+        rebuild_all(&w.paths, &w.sessions).unwrap();
+        say(&w, &sid, FrameType::User, "【会话接续 · 既视感 3.0 真实记忆初始化】紫丁香");
+        let kinds = |o: &SearchOpts| search_opts(&w.paths, "紫丁香", o).unwrap().into_iter().map(|h| h.text).collect::<Vec<_>>();
+        let base = SearchOpts { limit: 50, fresh: true, ..Default::default() };
+        assert_eq!(kinds(&base), ["我最喜欢的花是紫丁香"], "默认只剩原话");
+        let with_inj = kinds(&SearchOpts { include_injected: true, ..base.clone() });
+        assert_eq!(with_inj.len(), 4, "注入面回来（含没进索引的尾帧）：{with_inj:?}");
+        assert!(!with_inj.iter().any(|t| t.contains("群聊")));
+        let with_tr = kinds(&SearchOpts { include_transcripts: true, ..base.clone() });
+        assert_eq!(with_tr.len(), 2, "{with_tr:?}");
+        assert_eq!(kinds(&SearchOpts { include_injected: true, include_transcripts: true, ..base }).len(), 5);
     }
 
     /// R-18：回合结束只补这一个会话（加账本、书房）；别的会话留给心跳；幂等；之后的全量更新结果和一次性全量一样。
