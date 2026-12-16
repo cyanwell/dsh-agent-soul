@@ -178,6 +178,11 @@ impl ToolPtr {
 #[derive(Debug, Clone)]
 pub enum ToolStoreError {
     InvalidPtr(String),
+    AmbiguousCallId {
+        session_id: String,
+        provider_call_id: String,
+        candidates: Vec<String>,
+    },
     ShardPruned {
         shard_id: String,
         note: String,
@@ -198,6 +203,7 @@ impl ToolStoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidPtr(_) => "INVALID_TOOL_PTR",
+            Self::AmbiguousCallId { .. } => "AMBIGUOUS_CALL_ID",
             Self::ShardPruned { .. } => "TOOL_SHARD_PRUNED",
             Self::ShardArchived { .. } => "TOOL_SHARD_ARCHIVED",
             Self::DecompressLimitExceeded { .. } => "DECOMPRESS_LIMIT_EXCEEDED",
@@ -211,6 +217,18 @@ impl fmt::Display for ToolStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPtr(m) => write!(f, "invalid tool ptr: {}", m),
+            Self::AmbiguousCallId {
+                session_id,
+                provider_call_id,
+                candidates,
+            } => write!(
+                f,
+                "ambiguous call_id '{}' in session '{}': {} candidates ({})",
+                provider_call_id,
+                session_id,
+                candidates.len(),
+                candidates.join(", ")
+            ),
             Self::ShardPruned { shard_id, note } => {
                 write!(f, "shard {} pruned: {}", shard_id, note)
             }
@@ -232,6 +250,24 @@ impl fmt::Display for ToolStoreError {
 
 impl std::error::Error for ToolStoreError {}
 
+/// Derives canonical `provider_call_id`: prefers explicit non-empty value, otherwise falls back
+/// to the non-empty prefix before the first `~` in `call_id` (e.g. `call_abc~hash` -> `call_abc`).
+pub fn derive_provider_call_id(explicit: Option<&str>, call_id: &str) -> Option<String> {
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some((prefix, _)) = call_id.split_once('~') {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolRecordInput {
@@ -239,6 +275,8 @@ pub struct ToolRecordInput {
     #[serde(default)]
     pub turn_id: Option<String>,
     pub call_id: String,
+    #[serde(default, alias = "provider_call_id")]
+    pub provider_call_id: Option<String>,
     #[serde(default)]
     pub parent_call_id: Option<String>,
     #[serde(default)]
@@ -296,6 +334,8 @@ pub struct ToolRecord {
     pub session_id: String,
     pub turn_id: Option<String>,
     pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_call_id: Option<String>,
     pub parent_call_id: Option<String>,
     pub child_seq: Option<u32>,
     pub frame_seq: Option<u64>,
@@ -322,6 +362,8 @@ pub struct ToolDigestRow {
     pub session_id: String,
     pub turn_id: Option<String>,
     pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_call_id: Option<String>,
     pub parent_call_id: Option<String>,
     pub child_seq: Option<u32>,
     pub frame_seq: Option<u64>,

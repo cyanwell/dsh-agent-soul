@@ -168,8 +168,27 @@ const dbKeyMemo = new WeakMap();
 const windowConnectionIds = new WeakMap();
 const windowObserverVersions = new WeakMap();
 const hashRegistered = new WeakSet();
+const wordsContentClassMemo = new WeakMap();
 let lruAccessSeq = 0;
 let idleEvictTimer = null;
+
+function hasEchoWordsContentClass(db) {
+  if (!db || typeof db.prepare !== 'function') return false;
+  if (wordsContentClassMemo.has(db)) return wordsContentClassMemo.get(db);
+  let has = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(echo_words)').all();
+    has = cols.some((c) => c && c.name === 'content_class');
+  } catch {
+    has = false;
+  }
+  wordsContentClassMemo.set(db, has);
+  return has;
+}
+
+function isDialogueClassValue(val) {
+  return val === null || val === undefined || val === 'dialogue';
+}
 
 function clearIdleEvictTimer() {
   if (idleEvictTimer) {
@@ -367,11 +386,12 @@ function vectorFingerprint(db, kind, echoSourceId, modelKey, throughWordOrd = nu
     const text = String(value);
     hash.update(String(Buffer.byteLength(text))).update(':').update(text).update(';');
   };
+  const hasContentClass = isWindow && !split && hasEchoWordsContentClass(db);
   const rows = isWindow
     ? db.prepare([
       'SELECT w.word_ord,w.window_ord,w.char_start,w.char_end,w.vector_dimension,',
       'w.source_content_hash,w.vector_sha256,length(w.vector_blob) AS vector_bytes,',
-      split ? '' : 'e.content_hash,e.session,e.seq,',
+      split ? '' : ('e.content_hash,e.session,e.seq,' + (hasContentClass ? 'e.content_class,' : '')),
       'echo_window_blob_sha256(w.vector_blob) AS blob_sha256',
       'FROM echo_word_windows w',
       split ? '' : 'LEFT JOIN echo_words e ON e.echo_source_id=w.echo_source_id AND e.word_ord=w.word_ord',
@@ -385,6 +405,7 @@ function vectorFingerprint(db, kind, echoSourceId, modelKey, throughWordOrd = nu
     if (isWindow) {
       add(row.window_ord); add(row.char_start); add(row.char_end);
       add(row.vector_bytes); add(row.content_hash); add(row.session); add(row.seq);
+      if (hasContentClass) add(row.content_class ?? '');
       add(row.blob_sha256);
     }
     add(row.vector_dimension); add(row.source_content_hash); add(row.vector_sha256);
@@ -449,7 +470,7 @@ function snapshotFingerprint(fp) { return String(fp); }
 function windowSnapshotFingerprint(fp, state, sourceGeneration) {
   const s = state || {};
   const revision = s.revision === undefined ? s.windowRevision : s.revision;
-  return 'window3|' + snapshotFingerprint(fp) + '|g=' + Number(sourceGeneration || 0) + '|wr=' + Number(revision || 0) + '|rr=' + Number(s.rebuildRevision || 0);
+  return 'window4|' + snapshotFingerprint(fp) + '|g=' + Number(sourceGeneration || 0) + '|wr=' + Number(revision || 0) + '|rr=' + Number(s.rebuildRevision || 0);
 }
 function wordSnapshotFingerprint(fp, sourceGeneration, wordFingerprint) {
   return snapshotFingerprint(fp) + '|g=' + Number(sourceGeneration || 0) + '|w=' + String(wordFingerprint || '');
@@ -556,6 +577,67 @@ export function projectedWindowMatrix(raw, frame) {
   const view = { frameId, frameContentHash, flat, norms };
   projections.set(raw, view);
   return view;
+}
+
+function findWindowRowIndex(raw, targetWordOrd, targetWindowOrd) {
+  if (!raw || !Number.isFinite(targetWordOrd) || !Number.isFinite(targetWindowOrd)) return -1;
+  const wOrd = Number(targetWordOrd);
+  const winOrd = Number(targetWindowOrd);
+  const n = Number(raw.n) || 0;
+  if (n <= 0) return -1;
+
+  if (raw.wordOrd && raw.windowOrd) {
+    let lo = 0;
+    let hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cw = raw.wordOrd[mid];
+      if (cw < wOrd) lo = mid + 1;
+      else if (cw > wOrd) hi = mid - 1;
+      else {
+        const cwin = raw.windowOrd[mid];
+        if (cwin < winOrd) lo = mid + 1;
+        else if (cwin > winOrd) hi = mid - 1;
+        else return mid;
+      }
+    }
+    return -1;
+  }
+
+  if (Array.isArray(raw.locations)) {
+    let lo = 0;
+    let hi = Math.min(n, raw.locations.length) - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const loc = raw.locations[mid];
+      const cw = Number(loc.wordOrd);
+      if (cw < wOrd) lo = mid + 1;
+      else if (cw > wOrd) hi = mid - 1;
+      else {
+        const cwin = Number(loc.windowOrd);
+        if (cwin < winOrd) lo = mid + 1;
+        else if (cwin > winOrd) hi = mid - 1;
+        else return mid;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Zero-reprojection read-only lookup of a projected window vector from the cached
+ * SharedArrayBuffer/ArrayBuffer slice in `projections` WeakMap.
+ * Returns a Float32Array subarray view, or null if not found or frame invalid.
+ */
+export function lookupProjectedWindowVector(raw, frame, wordOrd, windowOrd) {
+  if (!raw || !frame || !Number.isSafeInteger(raw.dim) || raw.dim <= 0) return null;
+  const idx = findWindowRowIndex(raw, wordOrd, windowOrd);
+  if (idx < 0 || idx >= raw.n) return null;
+  const projection = prepareIsotropyProjection(frame, raw.sourceId, raw.modelKey, raw.dim);
+  if (!projection) return null;
+  const view = projectedWindowMatrix(raw, projection);
+  const off = idx * raw.dim;
+  return view.flat.subarray(off, off + raw.dim);
 }
 
 // Split stores have no echo_words join. Keep their exact rows in the same
@@ -782,12 +864,13 @@ function buildWindowMatrix(db, echoSourceId, modelKey, fingerprint = null) {
   const dim = Number(model.dimension);
   const fp = fingerprint ?? vectorFingerprint(db, 'window', echoSourceId, modelKey);
 
-  // ★ 一次 JOIN 拿全：窗口行 + 它所属词的 session/seq。
+  const hasContentClass = hasEchoWordsContentClass(db);
+  // ★ 一次 JOIN 拿全：窗口行 + 它所属词的 session/seq/content_class。
   //   分两次读（先窗口再 echo_words 全表）实测多花 3,300 ms —— 那一步是在
   //   122,630 行里建 Map，而这里只需要「窗口用到的那些词」。
   const rows = db.prepare([
     'SELECT w.word_ord, w.window_ord, w.char_start, w.char_end, w.vector_dimension, w.vector_blob,',
-    '       e.session, e.seq',
+    hasContentClass ? '       e.session, e.seq, e.content_class' : '       e.session, e.seq',
     'FROM echo_word_windows w JOIN echo_words e',
     '  ON e.echo_source_id = w.echo_source_id AND e.word_ord = w.word_ord',
     'JOIN echo_index_sources s ON s.echo_source_id=w.echo_source_id',
@@ -811,6 +894,7 @@ function buildWindowMatrix(db, echoSourceId, modelKey, fingerprint = null) {
   const charEnd = new Int32Array(capacity);
   const sessionIds = new Int32Array(capacity);
   const seqs = new Int32Array(capacity);
+  const isDialogue = new Uint8Array(makeShared(capacity));
   const sessionIdx = new Map();
   const sessions = [];
 
@@ -847,12 +931,14 @@ function buildWindowMatrix(db, echoSourceId, modelKey, fingerprint = null) {
     if (si === undefined) { si = sessions.length; sessions.push(sid); sessionIdx.set(sid, si); }
     sessionIds[k] = si;
     seqs[k] = Number(r.seq);
+    isDialogue[k] = (!hasContentClass || isDialogueClassValue(r.content_class)) ? 1 : 0;
   }
 
   let covered = -1;
   for (let k = 0; k < n; k += 1) { if (wordOrd[k] > covered) covered = wordOrd[k]; }
   return {
     n, dim, capacity, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs,
+    isDialogue,
     sessionIdx,
     coveredMaxWordOrd: covered,
     fingerprint: fp,
@@ -889,9 +975,10 @@ function appendWindowRows(db, m, echoSourceId, modelKey, fingerprint) {
   if (totalN < m.n || maxOrd < m.coveredMaxWordOrd) return -1;
   if (vectorFingerprint(db, 'window', echoSourceId, modelKey, m.coveredMaxWordOrd) !== m.fingerprint) return -1;
 
+  const hasContentClass = hasEchoWordsContentClass(db);
   const rows = db.prepare([
     'SELECT w.word_ord, w.window_ord, w.char_start, w.char_end, w.vector_dimension, w.vector_blob,',
-    '       e.session, e.seq',
+    hasContentClass ? '       e.session, e.seq, e.content_class' : '       e.session, e.seq',
     'FROM echo_word_windows w JOIN echo_words e',
     '  ON e.echo_source_id = w.echo_source_id AND e.word_ord = w.word_ord',
     'WHERE w.echo_source_id=? AND w.model_key=? AND w.word_ord > ?',
@@ -904,8 +991,16 @@ function appendWindowRows(db, m, echoSourceId, modelKey, fingerprint) {
   if (m.n + delta !== totalN) return -1;
 
   const need = m.n + delta;
-  let { flat, norms, wordOrd, windowOrd, charStart, charEnd, sessionIds, seqs } = m;
+  let { flat, norms, wordOrd, windowOrd, charStart, charEnd, sessionIds, seqs, isDialogue } = m;
   const room = Math.floor(flat.length / dim);
+  if (!isDialogue || isDialogue.length < room) {
+    const makeShared = (bytes) => typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes);
+    const id2 = new Uint8Array(makeShared(Math.max(room, need)));
+    if (isDialogue) id2.set(isDialogue.subarray(0, m.n));
+    else id2.fill(1, 0, m.n);
+    isDialogue = id2;
+    m.isDialogue = isDialogue;
+  }
   if (need > room) {
     // Grow once, with headroom, then keep appending into the spare space.
     const cap = need + Math.max(2048, Math.ceil(need * 0.03));
@@ -920,9 +1015,10 @@ function appendWindowRows(db, m, echoSourceId, modelKey, fingerprint) {
     const ce2 = new Int32Array(new SharedArrayBuffer(cap * 4)); ce2.set(charEnd.subarray(0, m.n));
     const si2 = new Int32Array(new SharedArrayBuffer(cap * 4)); si2.set(sessionIds.subarray(0, m.n));
     const sq2 = new Int32Array(new SharedArrayBuffer(cap * 4)); sq2.set(seqs.subarray(0, m.n));
-    flat = f2; norms = n2; wordOrd = wo2; windowOrd = wi2; charStart = cs2; charEnd = ce2; sessionIds = si2; seqs = sq2;
+    const id2 = new Uint8Array(new SharedArrayBuffer(cap)); id2.set(isDialogue.subarray(0, m.n));
+    flat = f2; norms = n2; wordOrd = wo2; windowOrd = wi2; charStart = cs2; charEnd = ce2; sessionIds = si2; seqs = sq2; isDialogue = id2;
     m.flat = flat; m.norms = norms; m.wordOrd = wordOrd; m.windowOrd = windowOrd;
-    m.charStart = charStart; m.charEnd = charEnd; m.sessionIds = sessionIds; m.seqs = seqs;
+    m.charStart = charStart; m.charEnd = charEnd; m.sessionIds = sessionIds; m.seqs = seqs; m.isDialogue = isDialogue;
     m.capacity = cap;
   }
 
@@ -950,6 +1046,7 @@ function appendWindowRows(db, m, echoSourceId, modelKey, fingerprint) {
     if (si === undefined) { si = sessions.length; sessions.push(sid); sessionIdx.set(sid, si); }
     sessionIds[k] = si;
     seqs[k] = Number(r.seq);
+    isDialogue[k] = (!hasContentClass || isDialogueClassValue(r.content_class)) ? 1 : 0;
   }
   m.n = need;
   m.coveredMaxWordOrd = maxOrd;
@@ -1220,6 +1317,7 @@ function encodeWindowSnapshot(m) {
     { name: 'charEnd', bytes: capacity * 4 },
     { name: 'sessionIds', bytes: capacity * 4 },
     { name: 'seqs', bytes: capacity * 4 },
+    { name: 'isDialogue', bytes: capacity },
   ];
   const sessionsBuf = encodeStrings(m.sessions);
   sections.push({ name: 'sessions', bytes: sessionsBuf.length });
@@ -1260,12 +1358,15 @@ function decodeWindowSnapshot(header, sections, ab, payloadStart) {
   const charEnd = g('charEnd', Int32Array, capacity, capacity * 4);
   const sessionIds = g('sessionIds', Int32Array, capacity, capacity * 4);
   const seqs = g('seqs', Int32Array, capacity, capacity * 4);
+  const isDialogue = m.has('isDialogue') ? g('isDialogue', Uint8Array, capacity, capacity) : null;
   const ss = m.get('sessions');
   if (!flat || !norms || !wordOrd || !windowOrd || !charStart || !charEnd || !sessionIds || !seqs || !ss) return null;
+  if (m.has('isDialogue') && !isDialogue) return null;
   const sessions = decodeStrings(ab, payloadStart + Number(ss.offset), Number(ss.bytes));
   if (!Array.isArray(sessions)) return null;
   for (let i = 0; i < n; i += 1) if (sessionIds[i] < 0 || sessionIds[i] >= sessions.length) return null;
-  const out = { n, dim, capacity, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs };
+  const dialogueMask = isDialogue || (() => { const arr = new Uint8Array(capacity); arr.fill(1, 0, n); return arr; })();
+  const out = { n, dim, capacity, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs, isDialogue: dialogueMask };
   out.rowFingerprint = header.rowFingerprint;
   out.coveredMaxWordOrd = wordOrd[n - 1];
   if (header.expectedCount !== null && header.expectedCount !== undefined) out.expectedCount = Number(header.expectedCount);
@@ -1342,6 +1443,10 @@ function writeWindowSnapshot(db, echoSourceId, modelKey, m) {
   push(seg(m.charEnd, capacity * 4), capacity * 4);
   push(seg(m.sessionIds, capacity * 4), capacity * 4);
   push(seg(m.seqs, capacity * 4), capacity * 4);
+  const dialogueArr = m.isDialogue && m.isDialogue.length >= capacity
+    ? m.isDialogue
+    : (() => { const a = new Uint8Array(capacity); a.fill(1, 0, m.n); return a; })();
+  push(seg(dialogueArr, capacity), capacity);
   push(enc.sessionsBuf, enc.sessionsBuf.length);
   // Snapshot identity includes vector and rebuild revisions, not only count/max.
   const fp = windowSnapshotFingerprint(m.fingerprint, m, m.sourceGeneration);

@@ -104,6 +104,7 @@ function withRecallReadSnapshot(db, read) {
 const MAX_RECENT_TRACES = 60;
 const MAX_PENDING_TRACES = 128;
 const RECALL_READER_IDLE_MS = 30_000;
+const DEFAULT_L1_BUDGET_MS = 2500;
 const DEFAULT_MODEL_IDLE_MS = 12 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -1111,6 +1112,67 @@ export function createEchoMemoryKernel(options = {}) {
     }
   }
 
+  /**
+   * 后台非阻塞预热向量模型（不阻塞事件循环与首轮用户发言）。
+   * 预热完成后模型常驻 `cachedEmbedderByTier`，后续 L1 召回直接零等待复用。
+   */
+  function warmupEmbedder({ db = null, vectorDb = null, tier = null } = {}) {
+    if (options.embedder) {
+      return { started: false, alreadyWarm: true, tier: options.embedder.tier || null, promise: Promise.resolve(options.embedder) };
+    }
+    if (!embedderManager) {
+      return { started: false, alreadyWarm: false, tier: null, reason: 'no_embedder_manager', promise: Promise.resolve(null) };
+    }
+    let selection = null;
+    if (tier) {
+      selection = { tier: String(tier), hasVecs: true };
+    } else if (db) {
+      try { selection = selectEmbedderTier(db, vectorDb ?? db); } catch { selection = null; }
+    } else {
+      try {
+        const probed = withReadonlyDb((roDb) => {
+          let vdb = vectorDb;
+          let ownedVec = null;
+          try {
+            if (!vdb) {
+              const splitPath = resolveVectorsDbForMetaDb(roDb);
+              if (splitPath && fs.existsSync(splitPath)) {
+                ownedVec = openRecallReader(splitPath);
+                vdb = ownedVec;
+              }
+            }
+            return selectEmbedderTier(roDb, vdb ?? roDb);
+          } finally {
+            try { ownedVec?.close(); } catch {}
+          }
+        });
+        selection = probed || null;
+      } catch {
+        selection = null;
+      }
+    }
+    if (!selection || !selection.tier || !selection.hasVecs) {
+      return { started: false, alreadyWarm: false, tier: selection?.tier ?? null, reason: 'no_vectors_for_tier', promise: Promise.resolve(null) };
+    }
+    const existing = cachedEmbedderByTier.get(selection.tier);
+    if (existing && existing.instance) {
+      existing.lastUsedAt = Date.now();
+      scheduleModelIdleSweep();
+      return { started: false, alreadyWarm: true, tier: selection.tier, promise: Promise.resolve(existing.instance) };
+    }
+    const bgPromise = resolveActiveEmbedder(db, null, vectorDb, selection)
+      .then((res) => res?.embedder || null)
+      .catch(() => null);
+    return { started: true, alreadyWarm: false, tier: selection.tier, promise: bgPromise };
+  }
+
+  if (options.prewarmEmbedder === true || options.warmupEmbedder === true) {
+    const prewarmTimer = setTimeout(() => {
+      try { warmupEmbedder(); } catch {}
+    }, 0);
+    if (typeof prewarmTimer.unref === 'function') prewarmTimer.unref();
+  }
+
   function recordTrace(trace) {
     recentTraces.unshift(trace);
     if (recentTraces.length > MAX_RECENT_TRACES) recentTraces.length = MAX_RECENT_TRACES;
@@ -1137,6 +1199,7 @@ export function createEchoMemoryKernel(options = {}) {
     viewer = undefined,
     forceDeep = false,
     useLegacyImplicitFitness = options.useLegacyImplicitFitness === true,
+    budgetMs = options.l1BudgetMs ?? DEFAULT_L1_BUDGET_MS,
     signal,
   } = {}) {
     const legacyFitness = useLegacyImplicitFitness === true;
@@ -1194,12 +1257,51 @@ export function createEchoMemoryKernel(options = {}) {
 
       signal?.throwIfAborted();
       const reflexOnly = effectiveMode === REFLEX_MODES.REFLEX_ONLY;
+      const isDeep = effectiveMode === REFLEX_MODES.DEEP;
+      const effectiveL1BudgetMs = Number.isFinite(Number(budgetMs)) && Number(budgetMs) > 0
+        ? Math.trunc(Number(budgetMs))
+        : DEFAULT_L1_BUDGET_MS;
       const rerankerFn = reflexOnly ? null : await awaitEchoAbortable(resolveOptionalRerankerFn(
-        effectiveMode === REFLEX_MODES.DEEP ? 'L2' : 'L1',
+        isDeep ? 'L2' : 'L1',
         null,
       ), signal);
-      const { embedder: resolvedEmbedder } = reflexOnly ? {} :
-        await awaitEchoAbortable(resolveActiveEmbedder(db, embedder, selectedVectorDb, selection), signal);
+
+      // L1 首轮保护：如果 embedder 尚未热身，不让冷加载冻住主对话超过预算；后台继续完成预热供下轮零等待复用
+      const embedStartMs = performance.now();
+      let resolvedEmbedder = null;
+      let embedderDeferredToBackground = false;
+      if (!reflexOnly) {
+        if (embedder) {
+          resolvedEmbedder = embedder;
+        } else if (isDeep) {
+          const out = await awaitEchoAbortable(resolveActiveEmbedder(db, null, selectedVectorDb, selection), signal);
+          resolvedEmbedder = out?.embedder || null;
+        } else {
+          const cachedWarm = selection?.tier ? cachedEmbedderByTier.get(selection.tier) : null;
+          if (cachedWarm && cachedWarm.instance) {
+            cachedWarm.lastUsedAt = Date.now();
+            scheduleModelIdleSweep();
+            resolvedEmbedder = cachedWarm.instance;
+          } else if (selection?.hasVecs) {
+            const elapsedBeforeEmbed = Date.now() - t0;
+            const embedWaitCapMs = Math.max(50, Math.min(effectiveL1BudgetMs - elapsedBeforeEmbed - 50, Math.floor(effectiveL1BudgetMs * 0.6)));
+            const loadPromise = resolveActiveEmbedder(db, null, selectedVectorDb, selection);
+            loadPromise.catch(() => {});
+            let embedTimer = null;
+            const waitOutcome = await awaitEchoAbortable(Promise.race([
+              loadPromise.then((out) => ({ ready: true, embedder: out?.embedder || null })),
+              new Promise((resolve) => {
+                embedTimer = setTimeout(() => resolve({ ready: false, embedder: null }), embedWaitCapMs);
+              }),
+            ]), signal).finally(() => {
+              if (embedTimer) clearTimeout(embedTimer);
+            });
+            resolvedEmbedder = waitOutcome?.embedder || null;
+            embedderDeferredToBackground = !waitOutcome?.ready;
+          }
+        }
+      }
+      const embedderResolveMs = Number(Math.max(0, performance.now() - embedStartMs).toFixed(3));
       signal?.throwIfAborted();
       const vectorOptions = {
         useIsotropy,
@@ -1208,6 +1310,10 @@ export function createEchoMemoryKernel(options = {}) {
         indexEpoch: recallSnapshotMeta.indexEpoch,
         ...(selectedVectorDb ? { vectorDb: selectedVectorDb } : { preferMetaOnly: true }),
       };
+
+      const remainingL1BudgetMs = !isDeep
+        ? Math.max(50, effectiveL1BudgetMs - (Date.now() - t0))
+        : undefined;
 
       let res;
       if (typeof engine.evokeMemory === 'function') {
@@ -1220,6 +1326,8 @@ export function createEchoMemoryKernel(options = {}) {
           signal,
           limit: Math.max(limit + activeSet.size, limit),
           embedder: resolvedEmbedder,
+          embedderResolveMs,
+          ...(remainingL1BudgetMs !== undefined ? { budgetMs: remainingL1BudgetMs } : {}),
           ...vectorOptions,
           rerankerFn,
           viewer,
@@ -1233,6 +1341,7 @@ export function createEchoMemoryKernel(options = {}) {
           ...vectorOptions,
           offload: true,
           includeCragEvidence: true,
+          ...(remainingL1BudgetMs !== undefined ? { budgetMs: remainingL1BudgetMs, timeoutMs: remainingL1BudgetMs } : {}),
           signal,
           rerankerFn,
           viewer,
@@ -1245,7 +1354,8 @@ export function createEchoMemoryKernel(options = {}) {
       // Step 2.3 修复：当 L1（含 L1_amygdala）判定 ambiguous 时，真正触发可选 ONNX Reranker 精排二审！
       const preStage = String(res?.levelUsed || res?.level || res?.stage || '').toUpperCase();
       const preVerdict = res?.verdict || res?.crag?.verdict || null;
-      if (preStage.startsWith('L1') && preVerdict === 'ambiguous') {
+      const hasBudgetForAmbigRerank = isDeep || (!res?.timedOut && (Date.now() - t0) < effectiveL1BudgetMs);
+      if (preStage.startsWith('L1') && preVerdict === 'ambiguous' && hasBudgetForAmbigRerank) {
         const ambigReranker = await awaitEchoAbortable(resolveOptionalRerankerFn('L1', 'ambiguous'), signal);
         if (typeof ambigReranker === 'function') {
           try {
@@ -1410,6 +1520,18 @@ export function createEchoMemoryKernel(options = {}) {
       }
 
       const ms = Date.now() - t0;
+      const rawStageTimings = res?.stageTimings || res?.trace?.stageTimings || null;
+      const timedOut = Boolean(res?.timedOut || rawStageTimings?.timedOut || resolvedAbstainReason === 'ECHO_L1_TIMEOUT');
+      const stageTimings = {
+        embedderResolveMs: rawStageTimings?.embedderResolveMs ?? embedderResolveMs,
+        ftsMs: rawStageTimings?.ftsMs ?? 0,
+        vectorMs: rawStageTimings?.vectorMs ?? 0,
+        ledgerMs: rawStageTimings?.ledgerMs ?? 0,
+        cragMs: rawStageTimings?.cragMs ?? 0,
+        totalMs: ms,
+        workerFallback: Boolean(rawStageTimings?.workerFallback || embedderDeferredToBackground || timedOut),
+        timedOut,
+      };
       const supersededWarnings = Array.isArray(res?.supersededWarnings)
         ? res.supersededWarnings
         : (res?.supersededWarning && res.supersededWarning.message ? [res.supersededWarning.message] : []);
@@ -1423,6 +1545,9 @@ export function createEchoMemoryKernel(options = {}) {
         confidence: resolvedConfidence,
         abstained,
         abstainReason: resolvedAbstainReason,
+        timedOut,
+        embedderDeferredToBackground,
+        stageTimings,
         blindspotTopic: blindspotCheck && blindspotCheck.hitBlindspot ? blindspotCheck.topic : null,
         returnedCount: abstained ? 0 : filtered.length,
         dedupedByActivePtrs: deduped,
@@ -1477,6 +1602,9 @@ export function createEchoMemoryKernel(options = {}) {
         confidence: trace.confidence,
         abstained,
         abstainReason: trace.abstainReason,
+        timedOut,
+        embedderDeferredToBackground,
+        stageTimings,
         blindspot: blindspotCheck,
         blindspotAdvisory,
         dedupedByActivePtrs: deduped,
@@ -2531,6 +2659,7 @@ export function createEchoMemoryKernel(options = {}) {
     listBlindspots,
     resolveBlindspot,
     getActiveEmbedder,
+    warmupEmbedder,
     fitnessStore,
     blindspotStore,
     embedderManager,

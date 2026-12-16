@@ -21,6 +21,8 @@ export const TOOL_FAMILIES = Object.freeze({
 const TOOL_ROLES = new Set(['tool', 'tool_result', 'tool_call', 'function', 'function_response']);
 const TOOL_KINDS = new Set(['tool', 'tool_result', 'tool_call', 'tool_output', 'command_output']);
 
+export const TOOL_REF_RE = /^\[TOOL_REF\s+/;
+
 const SHELL_MARKER_RE = /(?:^|\n)\s*(?:Command exited with code\s+-?\d+|Exit code:\s*-?\d+|PS\s+[A-Za-z]:\\|\$\s+\w+|Running command:|stderr:|stdout:|Command output:|\[exit=\d+\])/i;
 const READ_FILE_MARKER_RE = /(?:^|\n)\s*(?:Showing lines\s+\d+-\d+\s+of\s+\d+|File:\s+[^\n]+\.(?:mjs|cjs|js|ts|tsx|py|rs|json|md|sql|toml|yaml|yml)|^\s*1:\s+.+\n\s*2:\s+.+\n\s*3:\s+)/im;
 const SEARCH_GREP_MARKER_RE = /(?:^|\n)\s*(?:Found\s+\d+\s+results?|Showing\s+\d+\s+matches?|Matching files:|The following files were found|[A-Za-z0-9_./-]+\.[a-z]{1,5}:\d+:\s*[^\n]+\n[A-Za-z0-9_./-]+\.[a-z]{1,5}:\d+:)/im;
@@ -67,13 +69,32 @@ export function isToolFrame(rowOrText) {
     const role = String(rowOrText.role || '').trim().toLowerCase();
     const kind = String(rowOrText.kind || '').trim().toLowerCase();
     if (TOOL_ROLES.has(role) || TOOL_KINDS.has(kind)) return true;
+    if (role === 'system' || kind === 'system') return true;
     const text = String(rowOrText.text || '');
+    if (TOOL_REF_RE.test(text.trimStart())) return true;
     if (text.length < 180) return false;
     return detectToolFamily(text, rowOrText.toolName) !== null;
   }
   const text = String(rowOrText);
+  if (TOOL_REF_RE.test(text.trimStart())) return true;
   if (text.length < 180) return false;
   return detectToolFamily(text, null) !== null;
+}
+
+/**
+ * 统一非对话噪音帧判定（供建窗/建图复用）：
+ *   覆盖 content_class 非 dialogue、系统/工具帧、[TOOL_REF 指针占位行与工具调用轨迹。
+ */
+export function isNonDialogueNoiseFrame(rowOrText) {
+  if (!rowOrText) return false;
+  if (typeof rowOrText === 'object') {
+    const cc = String(rowOrText.content_class || rowOrText.contentClass || '').trim().toLowerCase();
+    if (cc && cc !== 'dialogue') return true;
+    const role = String(rowOrText.role || '').trim().toLowerCase();
+    const kind = String(rowOrText.kind || '').trim().toLowerCase();
+    if (role === 'system' || kind === 'system' || kind === 'event') return true;
+  }
+  return isToolFrame(rowOrText);
 }
 
 /**
@@ -528,7 +549,9 @@ export function isBatchTemplateItem(item, templateSignatures) {
 
 export default {
   TOOL_FAMILIES,
+  TOOL_REF_RE,
   isToolFrame,
+  isNonDialogueNoiseFrame,
   detectToolFamily,
   extractToolSymbols,
   compactToolOutput,

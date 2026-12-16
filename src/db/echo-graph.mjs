@@ -20,6 +20,8 @@
  */
 
 import { buildQueryPlan } from './search.mjs';
+import { isInjectedText } from './echo-injection-guard.mjs';
+import { loadBatchTemplateSignatures, isBatchTemplateItem } from './echo-tool-compact.mjs';
 import {
   allowed,
   isPrivilegedViewer,
@@ -181,6 +183,15 @@ function optionalTableAudienceCols(db, table) {
   }
 }
 
+function tableHasColumn(db, table, colName) {
+  if (!db || typeof db.prepare !== 'function') return false;
+  try {
+    return db.prepare('PRAGMA table_info(' + table + ')').all().some((c) => c.name === colName);
+  } catch {
+    return false;
+  }
+}
+
 function hasMoVisibilityTable(metaDb) {
   if (!metaDb || typeof metaDb.prepare !== 'function') return false;
   try {
@@ -291,12 +302,14 @@ function loadNodeAudienceMap(metaDb, nodes, customResolver = null) {
 export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const o = opts || {};
   const legacy = o.useLegacyImplicitFitness === true;
+  const includeNonDialogue = o.includeNonDialogue === true;
   const hasExplicitViewer = Object.prototype.hasOwnProperty.call(o, 'viewer') && o.viewer !== undefined;
   const viewer = resolveViewerOrDefault(o.viewer);
   const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
   const customResolver = typeof o.recordAudienceResolver === 'function' ? o.recordAudienceResolver : null;
   const limit = Number(o.limit) || 5;
   const seedLimit = Number(o.seedLimit) || 30;
+  const seedFetchLimit = includeNonDialogue ? seedLimit : seedLimit * 3;
   const hopLimit = Number(o.hopLimit) || 500;
   const nowMs = o.nowMs || Date.now();
   const halfLife = Number(o.halfLifeDays) || 180;
@@ -311,12 +324,12 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   let seedRows;
   let usedMatchExpr = matchExpr;
   try {
-    seedRows = queryWordSeeds(metaDb, matchExpr, seedLimit);
+    seedRows = queryWordSeeds(metaDb, matchExpr, seedFetchLimit);
     if (seedRows.length === 0 && typeof query === 'string' && query.trim() !== '') {
       let plan = null;
       try { plan = buildQueryPlan(query); } catch {}
       if (plan && plan.expression && plan.expression !== matchExpr) {
-        seedRows = queryWordSeeds(metaDb, plan.expression, seedLimit);
+        seedRows = queryWordSeeds(metaDb, plan.expression, seedFetchLimit);
         usedMatchExpr = plan.expression;
       }
     }
@@ -329,8 +342,10 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
   }
 
+  const hasContentClass = tableHasColumn(metaDb, 'echo_words', 'content_class');
+  const wordContentClassCol = hasContentClass ? ', content_class' : '';
   const wordExtraCols = optionalTableAudienceCols(metaDb, 'echo_words');
-  const wordTextCol = o.includeText ? ', text' : '';
+  const wordTextCol = o.includeText ? ', text, substr(text, 1, 256) as text_head' : ', substr(text, 1, 256) as text_head';
   let wordRows = [];
   const seedScoreByKey = new Map();
   const seedScoreByRid = new Map();
@@ -351,7 +366,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       if (uniq.length === 0) continue;
       const ph = uniq.map(function () { return '?'; }).join(',');
       const stmt = metaDb.prepare(
-        'select rowid as rid, echo_source_id as sid, word_ord, session, ws, seq, t' + wordTextCol + wordExtraCols +
+        'select rowid as rid, echo_source_id as sid, word_ord, session, ws, seq, t' + wordContentClassCol + wordTextCol + wordExtraCols +
         ' from echo_words where echo_source_id = ? and word_ord in (' + ph + ')'
       );
       const rows = stmt.all.apply(stmt, [sid].concat(uniq));
@@ -364,7 +379,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     const rids = seedRows.map(function (r) { return r.rid; });
     const ph = rids.map(function () { return '?'; }).join(',');
     const wordStmt = metaDb.prepare(
-      'select rowid as rid, echo_source_id as sid, word_ord, session, ws, seq, t' + wordTextCol + wordExtraCols +
+      'select rowid as rid, echo_source_id as sid, word_ord, session, ws, seq, t' + wordContentClassCol + wordTextCol + wordExtraCols +
       ' from echo_words where rowid in (' + ph + ')'
     );
     wordRows = wordStmt.all.apply(wordStmt, rids);
@@ -381,6 +396,31 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       return allowed(rec, viewer);
     });
   }
+
+  const batchTemplateSigs = loadBatchTemplateSignatures(metaDb, { echoSourceId: o.echoSourceId || null });
+  const isWordNonDialogue = (contentClass, textHead, seq) => {
+    if (hasContentClass && contentClass && contentClass !== 'dialogue') return true;
+    if (textHead && isInjectedText(textHead)) return true;
+    if (batchTemplateSigs && batchTemplateSigs.size > 0 && isBatchTemplateItem({ seq, text: textHead }, batchTemplateSigs)) {
+      return true;
+    }
+    return false;
+  };
+  const keyOf = function (sid, nodeId) { return sid + '\u0000' + nodeId; };
+  const wordQualityMap = new Map();
+  const filteredWords = [];
+  wordRows.sort((a, b) => (Number(a.bm25) || 0) - (Number(b.bm25) || 0));
+  for (const w of wordRows) {
+    const nonDlg = isWordNonDialogue(w.content_class, w.text_head, w.seq);
+    wordQualityMap.set(keyOf(w.sid, 'w:' + w.word_ord), {
+      contentClass: w.content_class || null,
+      nonDialogue: nonDlg,
+    });
+    if (!includeNonDialogue && nonDlg) continue;
+    filteredWords.push(w);
+    if (filteredWords.length >= seedLimit) break;
+  }
+  wordRows = filteredWords;
   if (wordRows.length === 0) {
     return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
   }
@@ -402,7 +442,6 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   timings.mapMs = Date.now() - t0 - timings.seedMs;
 
   const t1 = Date.now();
-  const keyOf = function (sid, nodeId) { return sid + '\u0000' + nodeId; };
   const seedKeySet = new Set();
   const seedSids = new Set(srcIds);
   const relW = new Map();
@@ -493,6 +532,46 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     }
   }
 
+  // v4.2.9 沿边扩展净化：批量查候选词节点的 content_class / text_head，默认过滤非对话（includeNonDialogue:true 时保留并 0.4 降权）
+  if (nodeMap.size > 0 && metaDb && typeof metaDb.prepare === 'function') {
+    const missingOrdsBySid = new Map();
+    for (const [k, item] of nodeMap) {
+      const nid = String(item.node.node_id || '');
+      if (!nid.startsWith('w:') || wordQualityMap.has(k)) continue;
+      const ord = Number(nid.slice(2));
+      if (!Number.isInteger(ord) || ord < 0) continue;
+      if (!missingOrdsBySid.has(item.sid)) missingOrdsBySid.set(item.sid, []);
+      missingOrdsBySid.get(item.sid).push(ord);
+    }
+    for (const [sid, ords] of missingOrdsBySid) {
+      const uniq = Array.from(new Set(ords));
+      for (let i = 0; i < uniq.length; i += 400) {
+        const chunk = uniq.slice(i, i + 400);
+        const ph = chunk.map(() => '?').join(',');
+        try {
+          const stmt = metaDb.prepare(
+            'select word_ord, seq' + wordContentClassCol + ', substr(text, 1, 256) as text_head from echo_words where echo_source_id = ? and word_ord in (' + ph + ')'
+          );
+          for (const r of stmt.all.apply(stmt, [sid].concat(chunk))) {
+            const nonDlg = isWordNonDialogue(r.content_class, r.text_head, r.seq);
+            wordQualityMap.set(keyOf(sid, 'w:' + Number(r.word_ord)), {
+              contentClass: r.content_class || null,
+              nonDialogue: nonDlg,
+            });
+          }
+        } catch {}
+      }
+    }
+    if (!includeNonDialogue) {
+      for (const k of Array.from(nodeMap.keys())) {
+        const qInfo = wordQualityMap.get(k);
+        if (qInfo && qInfo.nonDialogue) {
+          nodeMap.delete(k);
+        }
+      }
+    }
+  }
+
   // 隔离防泄露：显式传 viewer 时，二次核查所有已扩展图节点，防止跨边跳入私有 owner/self 或其他群节点
   if (hasExplicitViewer && nodeMap.size > 0) {
     const checkList = [];
@@ -538,7 +617,12 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       GRAPH_WEIGHTS.calls * cs + GRAPH_WEIGHTS.session * ss + GRAPH_WEIGHTS.relation * rs;
     const ew = hasEphemeral ? readEphemeralWeight(o.ephemeralWeights, item.sid, n.node_id) : 0;
     const rawScore = baseScore + (ew > 0 ? Math.min(1.0, ew) * ephemeralScale : 0);
-    const score = damping < 1.0 ? rawScore * (0.5 + 0.5 * damping) : rawScore;
+    const qInfo = wordQualityMap.get(k);
+    const isNonDlg = Boolean(qInfo && qInfo.nonDialogue);
+    let score = damping < 1.0 ? rawScore * (0.5 + 0.5 * damping) : rawScore;
+    if (includeNonDialogue && isNonDlg) {
+      score = score * 0.4;
+    }
     const rawText = wordTextMap.has(k) ? wordTextMap.get(k) : undefined;
     scored.push({
       sid: item.sid,
@@ -554,6 +638,8 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       ephemeralWeight: ew,
       score: score,
       seed: isSeed,
+      nonDialogue: isNonDlg,
+      contentClass: qInfo ? qInfo.contentClass : null,
       edgeWeight: edgeInfo ? edgeInfo.weight : (isSeed ? 1 : 0),
       edgeKind: edgeInfo ? edgeInfo.kind : (isSeed ? 'seed' : null),
       viaFrom: edgeInfo ? edgeInfo.fromNodeId : null,
@@ -564,7 +650,29 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   scored.sort(function (a, b) { return b.score - a.score; });
   timings.scoreMs = Date.now() - t2;
 
-  const top = scored.slice(0, limit);
+  // v4.2.9 同会话多样性软上限：同一 session 最多占 Math.max(2, Math.ceil(limit * 0.4)) 名额，仅候选不足 limit 时放开补齐
+  const sessionSoftCap = Math.max(2, Math.ceil(limit * 0.4));
+  const perSessionCount = new Map();
+  const top = [];
+  const overflow = [];
+  for (const item of scored) {
+    const sessKey = item.session ? String(item.session) : '';
+    const cnt = sessKey ? (perSessionCount.get(sessKey) || 0) : 0;
+    if (!sessKey || cnt < sessionSoftCap) {
+      top.push(item);
+      if (sessKey) perSessionCount.set(sessKey, cnt + 1);
+      if (top.length >= limit) break;
+    } else {
+      overflow.push(item);
+    }
+  }
+  if (top.length < limit && overflow.length > 0) {
+    for (const item of overflow) {
+      top.push(item);
+      if (top.length >= limit) break;
+    }
+  }
+
   return {
     ok: true, query: query, echoSourceId: srcId,
     ...(srcIds.length > 1 ? { echoSourceIds: srcIds } : {}),
@@ -585,6 +693,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
         edgeWeight: Number(x.edgeWeight.toFixed(4)),
         edgeKind: x.edgeKind,
         crossPlatform: x.crossPlatform,
+        ...(x.nonDialogue ? { nonDialogue: true } : {}),
         ...(x.damping < 1.0 ? { damping: Number(x.damping.toFixed(4)) } : {}),
         ...(x.viaFrom ? { fromNodeId: x.viaFrom } : {}),
         ...(x.text !== undefined ? { text: x.text } : {}),
@@ -1529,9 +1638,12 @@ export function syncGraph(metaDb, graphDb) {
   const wMax = Number(metaDb.prepare('select max(rowid) m from echo_words').get().m) || 0;
   if (wMax > wMark) {
     // 先把新增的词读进内存（只读这一批），再写进图库。
-    const rows = metaDb.prepare(
-      'select echo_source_id as sid, word_ord, session, seq, t from echo_words where rowid > ? order by rowid'
-    ).all(wMark);
+    // v4.2.9：仅对 dialogue 词节点建 gn 与 adjacent 边，原话在 echo_words 永不删除。
+    const hasContentClass = tableHasColumn(metaDb, 'echo_words', 'content_class');
+    const wordSql = hasContentClass
+      ? "select echo_source_id as sid, word_ord, session, seq, t from echo_words where rowid > ? and (content_class is null or content_class = 'dialogue') order by rowid"
+      : 'select echo_source_id as sid, word_ord, session, seq, t from echo_words where rowid > ? order by rowid';
+    const rows = metaDb.prepare(wordSql).all(wMark);
     const insNode = graphDb.prepare(
       'insert or ignore into gn (sid, node_id, kind, session, seq, t_ms, calls) values (?,?,?,?,?,?,0)'
     );

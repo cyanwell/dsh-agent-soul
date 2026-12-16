@@ -241,6 +241,7 @@ function normalizeFocusState(raw, sessionId = '') {
         op: (typeof f === 'object' && f.op === 'write') ? 'write' : 'read',
         touchedAt: (typeof f === 'object' && Number.isFinite(Number(f.touchedAt))) ? Number(f.touchedAt) : Date.now(),
         pinned: Boolean(typeof f === 'object' && f.pinned),
+        ...(typeof f === 'object' && f.missing === true ? { missing: true } : {}),
       });
     }
   }
@@ -419,6 +420,105 @@ function pruneActiveFiles(list, maxFiles = DEFAULT_MAX_ACTIVE_FILES) {
   });
   const room = Math.max(0, maxFiles - pinned.length);
   return [...pinned, ...unpinned.slice(0, room)];
+}
+
+/**
+ * 异步清理工作区中已删除的幽灵 activeFiles（最多核对 maxCheck 个）：
+ *   - 非 pinned 且磁盘已不存在（ENOENT/ENOTDIR）→ 自动移除；
+ *   - pinned 且磁盘已不存在 → 保留并标记 missing: true；
+ *   - 磁盘存在 → 保留并清除旧 missing 标记；
+ *   - 无有效 workspaceDir 或路径越出工作区 → 保守保留，绝不误删。
+ */
+export async function pruneMissingActiveFiles(state, workspaceDir, maxCheck = DEFAULT_MAX_ACTIVE_FILES) {
+  if (!state || typeof state !== 'object') return state;
+  const next = normalizeFocusState(state, state.sessionId);
+  if (!Array.isArray(next.activeFiles) || next.activeFiles.length === 0) return next;
+  const wsRaw = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
+  if (!wsRaw) return next;
+
+  const wsAbs = path.resolve(wsRaw);
+  let wsReal = wsAbs;
+  try {
+    wsReal = await fs.promises.realpath(wsAbs);
+  } catch {
+    wsReal = wsAbs;
+  }
+  const limit = Math.max(1, Math.min(Math.floor(Number(maxCheck) || DEFAULT_MAX_ACTIVE_FILES), 32));
+  const kept = [];
+  let checked = 0;
+  let changed = false;
+
+  for (const item of next.activeFiles) {
+    if (!item || !item.path) continue;
+    if (checked >= limit) {
+      kept.push(item);
+      continue;
+    }
+    const candidate = path.resolve(wsAbs, item.path);
+    if (!isStrictSubpath(wsAbs, candidate)) {
+      kept.push(item);
+      continue;
+    }
+    checked += 1;
+    let exists = true;
+    let isNotFound = false;
+    let escapedViaSymlink = false;
+    try {
+      const realCandidate = await fs.promises.realpath(candidate);
+      if (!isStrictSubpath(wsReal, realCandidate)) {
+        escapedViaSymlink = true;
+      } else {
+        await fs.promises.stat(realCandidate);
+      }
+    } catch (err) {
+      const code = err && err.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        try {
+          const lst = await fs.promises.lstat(candidate);
+          if (lst.isSymbolicLink()) {
+            const linkTarget = await fs.promises.readlink(candidate);
+            const resolvedLink = path.resolve(path.dirname(candidate), linkTarget);
+            if (!isStrictSubpath(wsAbs, resolvedLink) && !isStrictSubpath(wsReal, resolvedLink)) {
+              escapedViaSymlink = true;
+            }
+          }
+        } catch { /* normal missing path */ }
+        if (!escapedViaSymlink) {
+          exists = false;
+          isNotFound = true;
+        }
+      }
+    }
+
+    if (escapedViaSymlink) {
+      kept.push(item);
+      continue;
+    }
+
+    if (exists) {
+      if (item.missing) {
+        const cleaned = { ...item };
+        delete cleaned.missing;
+        kept.push(cleaned);
+        changed = true;
+      } else {
+        kept.push(item);
+      }
+    } else if (isNotFound) {
+      if (item.pinned) {
+        if (!item.missing) changed = true;
+        kept.push({ ...item, missing: true });
+      } else {
+        changed = true;
+      }
+    } else {
+      kept.push(item);
+    }
+  }
+
+  next.activeFiles = kept;
+  if (changed) next.updatedAt = nowIso();
+  return next;
 }
 
 /** 从单个工具调用提取文件路径及读写类型。 */
@@ -890,7 +990,7 @@ export function renderFocusState(state, {
     if (c.pinned) pinnedLines.push(`约束[置顶]：${c.text}${c.ref ? ` (${c.ref})` : ''}`);
   }
   for (const f of norm.activeFiles) {
-    if (f.pinned) pinnedLines.push(`文件[置顶/${f.op}]：${f.path}`);
+    if (f.pinned) pinnedLines.push(`文件[置顶/${f.op}]：${f.path}${f.missing ? ' (missing)' : ''}`);
   }
   for (const n of norm.pinnedNotes) {
     pinnedLines.push(`置顶锚点[${n.id}]：${n.text}`);
@@ -972,5 +1072,6 @@ export default {
   applyPinToFocusState,
   removePinFromFocusState,
   patchFocusState,
+  pruneMissingActiveFiles,
   renderFocusState,
 };

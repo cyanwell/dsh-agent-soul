@@ -2502,10 +2502,21 @@ export function packMemoryCandidatesForContext(candidates, couplings = [], opts 
       : 0;
     const warningTokenCost = Math.max(callerWarnCost, renderedWarnTokens);
 
+    // ECHO v4.3 invariant: feed shallow copy prioritizing rankScore ?? score to dSB packer
+    // without mutating the original candidate's evidenceScore / score in place.
+    const rawEvidenceScore = c?.evidenceScore !== undefined && Number.isFinite(Number(c.evidenceScore))
+      ? Number(c.evidenceScore)
+      : (Number.isFinite(Number(c?.score)) ? Number(c.score) : 0);
+    const packingScore = c?.rankScore !== undefined && Number.isFinite(Number(c.rankScore))
+      ? Number(c.rankScore)
+      : (Number.isFinite(Number(c?.score)) ? Number(c.score) : rawEvidenceScore);
+
     return {
       ...c,
       id,
       ptr,
+      score: packingScore,
+      evidenceScore: rawEvidenceScore,
       text: body,
       renderedFullText,
       tokenCost,

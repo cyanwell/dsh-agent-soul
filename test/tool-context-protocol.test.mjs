@@ -644,7 +644,14 @@ test('3b. Anthropic signature_delta / redacted_thinking 原序回传、Gemini th
 
 test('4. turn-fold 上下文投影、Swarm 生命周期锁加锁/解锁、supersedeKey 轮询折叠与遥测', async () => {
   const dir = makeTmpDir('as-tcp-turnfold-');
-  const stub = createInMemoryToolLogStub();
+  const rawStub = createInMemoryToolLogStub();
+  const stub = {
+    ...rawStub,
+    async put(rec) {
+      const receipt = await rawStub.put(rec);
+      return receipt && typeof receipt === 'object' ? { ...receipt, durable: true } : receipt;
+    },
+  };
   const toolLogClient = createToolLogClient({ getKernel: () => null, fallbackStub: stub });
   try {
     const store = new SessionStore(dir);

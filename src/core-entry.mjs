@@ -5,6 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createSyncRuntime } from './sync/core.mjs';
 import { readDshSession, readDshSessionAsync, readDshSessionTail, toFrames } from './migrate/dsh.mjs';
@@ -20,6 +21,16 @@ const APP_VERSION = (() => {
     return JSON.parse(fs.readFileSync(u, 'utf8')).version;
   } catch { return 'unknown'; }
 })();
+
+// ★ 2026-11-12：静态资源要按「这个文件在哪」定位（和 server.mjs 的 HERE 同法）。
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/** 运行时只读元信息（供系统提示静态区自知注入，保护 Prefix Cache 稳定）。 */
+export const RUNTIME_INFO = Object.freeze({
+  version: APP_VERSION,
+  sourceDir: HERE,
+});
+globalThis.__agentSoulRuntimeInfo = RUNTIME_INFO;
 
 // ★ CLI 帮助 / 版本快速返回：不读配置、不抢单实例锁、不起 HTTP 服务
 {
@@ -176,11 +187,7 @@ import { handleHostScan, isHostScanPath } from './adapters/host-scan-http.mjs';
 import { scanActiveHostSessions, scanActiveHostSessionsViaBridge } from './adapters/host-sessions.mjs';
 // ★ 2026-11-13：上下文手术的 HTTP 入口（v4 → bridge 的 cap='context'）。
 import { handleContextApi, isContextPath, setIntervener, setPurgedFile, setHostScanner, autoHuanqi, setHuanqiRunsFile, setSessionsDir } from './adapters/context-http.mjs';
-import { fileURLToPath } from 'node:url';
-// ★ 2026-11-12：静态资源要按「这个文件在哪」定位（和 server.mjs 的 HERE 同法）。
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-
-// 索引库位置由 db/meta-path.mjs 统一解析，供 core、MCP 与状态页共用。
+// ★ 索引库位置由 db/meta-path.mjs 统一解析，供 core、MCP 与状态页共用。
 import { makeWsTransport } from './adapters/events-ws.mjs';
 
 // ★ 临时启动打点（2026-11-17，阶段 1 排障用）：AGENT_SOUL_BOOTTRACE=1 才输出，默认一行都不打。
@@ -332,7 +339,8 @@ for (const definition of createComputerUseMcpTools(computerUse)) {
   } catch { /* preserve an explicitly registered CUA provider tool */ }
 }
 const llm = new LlmClient(config.llm);
-const loop = new AgentLoop({ store, llm, tools, config });
+const loop = new AgentLoop({ store, llm, tools, config, pinNativePressure: true });
+loop.__runtimeInfo = RUNTIME_INFO;
 
 // 工作区：默认就是项目根；可在 config.json 里改
 const workspace = config.workspace || ROOT;
@@ -453,12 +461,13 @@ initPowertools({
   log: (m) => { if (!config.quiet) console.log('  [Powertools] ' + m); },
 });
 
-// ★ 一个示范守卫：拒绝在工作区外写文件（单调守卫，只否决）
+// ★ 一个示范守卫：拒绝在工作区外写文件 / 危险磁盘格式化与批量删除（单调守卫，只否决）
+const DANGEROUS_SHELL_RE = /\b(?:format(?:\.com)?\s+[A-Za-z]:(?=[\s/]|$)|Format-Volume\b|Clear-Disk\b)|\brd\s+\/s|\bdel\s+\/f\s+\/s\s+\/q\s+[A-Za-z]:\\/i;
 tools.guard((exec) => {
   if (exec.name === 'run_shell') {
     const cmd = String(exec.args && exec.args.command || '');
-    // 明显危险的三类，直接否决
-    if (/\bformat\b|\brd\s+\/s|\bdel\s+\/f\s+\/s\s+\/q\s+[A-Za-z]:\\/i.test(cmd)) {
+    // 明显危险的三类，直接否决（精确匹配磁盘格式化，不误杀 Format-List / Format-Table / --format）
+    if (DANGEROUS_SHELL_RE.test(cmd)) {
       return '守卫拒绝：这条命令像格式化/批量删除磁盘，不在允许范围';
     }
   }
@@ -2618,6 +2627,7 @@ async function shutdown(reason, opts = {}) {
   try { await mcpClientHub.disposeAll(); } catch {}
   try { if (soulToolsBridge) soulToolsBridge.dispose(); } catch {}
   try { harnessRuntime.dispose('shutdown'); } catch {}
+  try { loop.dispose?.(); } catch {}
   try { disposeCoderTools(); } catch {}
   try { if (dshTurbo && dshTurbo.isAvailable()) await dshTurbo.stopProxy(1200); } catch {}
   try { if (dshTurbo) dshTurbo.dispose(); } catch {}

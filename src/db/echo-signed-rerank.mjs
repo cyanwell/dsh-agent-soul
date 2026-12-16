@@ -941,3 +941,257 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     },
   };
 }
+
+/**
+ * Deterministic Kahn topological linearization for exact same-source `supersedes` DAG edges.
+ *
+ * Guarantees:
+ *   - Enforces same-source identity verification (refuses cross-source and ambiguous multi-source edges).
+ *   - Accepts ONLY exact supersession directed edges (`kind: 'supersedes' | 'conflict_supersede'` or
+ *     `polarity === -1`); ignores positive/topic/similarity edges so unrelated same-topic positive
+ *     memories are never harmed or demoted.
+ *   - Exempts `append_only` / `diary` / `experience` / `feeling` and shared active anchors from demotion.
+ *   - Deterministic Kahn topological expansion guarantees every active new version ranks strictly
+ *     before its superseded old version regardless of base score gap, while preserving `rankScore`
+ *     ordering among unconstrained nodes.
+ *   - Detects cycles and safely degrades back to `rankScore` descending order with `cycleBroken: true`.
+ *   - Never mutates input candidates or alters `evidenceScore` / `rankScore`.
+ *
+ * @param {Array<object>} candidates
+ * @param {Array<object>} [scopedEdges=[]]
+ * @returns {{ items: Array<object>, order: Array<number>, appliedEdges: Array<object>, cycleBroken: boolean, stats: object }}
+ */
+export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  const edgeList = Array.isArray(scopedEdges) ? scopedEdges : [];
+  const n = list.length;
+
+  if (n === 0) {
+    return {
+      items: [],
+      order: [],
+      appliedEdges: [],
+      cycleBroken: false,
+      stats: {
+        candidateCount: 0,
+        inputEdgeCount: edgeList.length,
+        appliedEdgeCount: 0,
+        skippedNonSupersede: 0,
+        skippedCrossSource: 0,
+        skippedProtected: 0,
+        skippedInvalid: 0,
+        cycleBroken: false,
+      },
+    };
+  }
+
+  const normalizeSource = (val) => {
+    if (val === null || val === undefined) return '';
+    return String(val).trim().toLowerCase();
+  };
+
+  const candRankScore = (c) => {
+    if (!c || typeof c !== 'object') return 0;
+    if (c.rankScore !== undefined && Number.isFinite(Number(c.rankScore))) return Number(c.rankScore);
+    if (c.score !== undefined && Number.isFinite(Number(c.score))) return Number(c.score);
+    if (c.evidenceScore !== undefined && Number.isFinite(Number(c.evidenceScore))) return Number(c.evidenceScore);
+    return 0;
+  };
+
+  const sourceIds = new Array(n);
+  const scopedKeys = new Array(n);
+  const rankScores = new Float64Array(n);
+  const byScopedKey = new Map();
+  const byUnscopedId = new Map();
+
+  const pushBucket = (map, key, idx) => {
+    if (!key) return;
+    let bucket = map.get(key);
+    if (!bucket) { bucket = []; map.set(key, bucket); }
+    if (!bucket.includes(idx)) bucket.push(idx);
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    const c = list[i] || {};
+    const sid = normalizeSource(c.echoSourceId ?? c.sourceId);
+    sourceIds[i] = sid;
+    rankScores[i] = candRankScore(c);
+    const idToken = normalizeIdKey(c.id ?? c.key ?? c.ptr ?? c.ref) ?? String(i);
+    const sKey = `${sid}\u0000${idToken}`;
+    scopedKeys[i] = sKey;
+    pushBucket(byScopedKey, sKey, i);
+
+    const aliases = [
+      normalizeIdKey(c.id),
+      normalizeIdKey(c.key),
+      normalizeIdKey(c.rowId),
+      normalizeIdKey(c.moId),
+      normalizeExactPtr(c.ptr),
+      normalizeExactPtr(c.ref),
+      buildScopedWordKey(c),
+    ];
+    for (const alias of aliases) {
+      if (!alias) continue;
+      pushBucket(byScopedKey, `${sid}\u0000${alias}`, i);
+      pushBucket(byUnscopedId, alias, i);
+    }
+  }
+
+  const resolveEndpoint = (rawIdx, rawKey, expectedSid) => {
+    if (rawIdx !== undefined && rawIdx !== null && Number.isInteger(Number(rawIdx))) {
+      const idx = Number(rawIdx);
+      if (idx < 0 || idx >= n) return { status: 'invalid' };
+      if (expectedSid && sourceIds[idx] && sourceIds[idx] !== expectedSid) {
+        return { status: 'cross_source' };
+      }
+      return { status: 'ok', idx };
+    }
+    const keyStr = normalizeIdKey(rawKey);
+    if (!keyStr) return { status: 'invalid' };
+
+    const normPtr = normalizeExactPtr(keyStr);
+    if (expectedSid) {
+      const hits = byScopedKey.get(`${expectedSid}\u0000${keyStr}`)
+        ?? (normPtr ? byScopedKey.get(`${expectedSid}\u0000${normPtr}`) : undefined);
+      if (hits && hits.length === 1) return { status: 'ok', idx: hits[0] };
+      if (hits && hits.length > 1) return { status: 'invalid' };
+      // Check if it only exists in a different source -> cross_source
+      const otherHits = byUnscopedId.get(keyStr) ?? (normPtr ? byUnscopedId.get(normPtr) : undefined);
+      if (otherHits && otherHits.length > 0) return { status: 'cross_source' };
+      return { status: 'invalid' };
+    }
+
+    const hits = byUnscopedId.get(keyStr) ?? (normPtr ? byUnscopedId.get(normPtr) : undefined);
+    if (!hits || hits.length === 0) return { status: 'invalid' };
+    if (hits.length > 1) {
+      const distinctSources = new Set(hits.map((idx) => sourceIds[idx]).filter(Boolean));
+      if (distinctSources.size > 1) return { status: 'cross_source' };
+      return { status: 'invalid' };
+    }
+    return { status: 'ok', idx: hits[0] };
+  };
+
+  let skippedNonSupersede = 0;
+  let skippedCrossSource = 0;
+  let skippedProtected = 0;
+  let skippedInvalid = 0;
+
+  const dedupEdges = new Map();
+  for (let eIdx = 0; eIdx < edgeList.length; eIdx += 1) {
+    const e = edgeList[eIdx];
+    if (!e || typeof e !== 'object') {
+      skippedInvalid += 1;
+      continue;
+    }
+
+    // Strict exact-supersession filter: reject positive/topic/similarity edges
+    const kind = e.kind !== undefined && e.kind !== null ? String(e.kind).trim().toLowerCase() : null;
+    const pol = e.polarity;
+    const isExactSupersede = kind === 'supersedes'
+      || kind === 'conflict_supersede'
+      || (pol === -1 && (kind === null || kind === 'supersedes' || kind === 'conflict_supersede'))
+      || (kind === null && pol === undefined
+        && (e.newId !== undefined || e.oldId !== undefined || e.newKey !== undefined || e.oldKey !== undefined));
+    if (!isExactSupersede || pol === 1) {
+      skippedNonSupersede += 1;
+      continue;
+    }
+
+    const edgeSid = normalizeSource(e.echoSourceId ?? e.sourceId);
+    const newSid = normalizeSource(e.newEchoSourceId ?? e.newSourceId) || edgeSid;
+    const oldSid = normalizeSource(e.oldEchoSourceId ?? e.oldSourceId) || edgeSid;
+    if (newSid && oldSid && newSid !== oldSid) {
+      skippedCrossSource += 1;
+      continue;
+    }
+
+    const newRes = resolveEndpoint(e.newIdx ?? e.newIndex ?? e.fromIdx, e.newKey ?? e.newId ?? e.fromKey ?? e.fromId, newSid);
+    const oldRes = resolveEndpoint(e.oldIdx ?? e.oldIndex ?? e.toIdx, e.oldKey ?? e.oldId ?? e.toKey ?? e.toId, oldSid);
+    if (newRes.status === 'cross_source' || oldRes.status === 'cross_source') {
+      skippedCrossSource += 1;
+      continue;
+    }
+    if (newRes.status !== 'ok' || oldRes.status !== 'ok' || newRes.idx === oldRes.idx) {
+      skippedInvalid += 1;
+      continue;
+    }
+
+    const newIdx = newRes.idx;
+    const oldIdx = oldRes.idx;
+    if (sourceIds[newIdx] && sourceIds[oldIdx] && sourceIds[newIdx] !== sourceIds[oldIdx]) {
+      skippedCrossSource += 1;
+      continue;
+    }
+
+    const oldCand = list[oldIdx];
+    if (isAppendOnlyCandidate(oldCand) || oldCand?.appendOnly === true
+      || (oldCand?.isSharedActiveAnchor === true && oldCand?.kind !== 'mo_ledger')) {
+      skippedProtected += 1;
+      continue;
+    }
+
+    const pairKey = `${newIdx}->${oldIdx}`;
+    if (!dedupEdges.has(pairKey)) {
+      dedupEdges.set(pairKey, {
+        newIdx,
+        oldIdx,
+        sourceId: sourceIds[newIdx] || sourceIds[oldIdx] || null,
+      });
+    }
+  }
+
+  const validEdges = [...dedupEdges.values()].sort((a, b) => a.newIdx - b.newIdx || a.oldIdx - b.oldIdx);
+
+  const cmp = (i, j) => {
+    if (rankScores[j] !== rankScores[i]) return rankScores[j] - rankScores[i];
+    if (scopedKeys[i] < scopedKeys[j]) return -1;
+    if (scopedKeys[i] > scopedKeys[j]) return 1;
+    return i - j;
+  };
+
+  const indegree = new Int32Array(n);
+  const outgoing = Array.from({ length: n }, () => []);
+  for (const e of validEdges) {
+    outgoing[e.newIdx].push(e.oldIdx);
+    indegree[e.oldIdx] += 1;
+  }
+
+  const ready = [];
+  for (let i = 0; i < n; i += 1) {
+    if (indegree[i] === 0) ready.push(i);
+  }
+  const order = [];
+  while (ready.length > 0) {
+    ready.sort(cmp);
+    const u = ready.shift();
+    order.push(u);
+    for (const v of outgoing[u]) {
+      indegree[v] -= 1;
+      if (indegree[v] === 0) ready.push(v);
+    }
+  }
+
+  const cycleBroken = order.length !== n;
+  const finalOrder = cycleBroken
+    ? Array.from({ length: n }, (_, i) => i).sort(cmp)
+    : order;
+  const appliedEdges = cycleBroken ? [] : validEdges;
+  const items = finalOrder.map((idx) => (list[idx] && typeof list[idx] === 'object' ? { ...list[idx] } : list[idx]));
+
+  return {
+    items,
+    order: finalOrder,
+    appliedEdges,
+    cycleBroken,
+    stats: {
+      candidateCount: n,
+      inputEdgeCount: edgeList.length,
+      appliedEdgeCount: appliedEdges.length,
+      skippedNonSupersede,
+      skippedCrossSource,
+      skippedProtected,
+      skippedInvalid,
+      cycleBroken,
+    },
+  };
+}

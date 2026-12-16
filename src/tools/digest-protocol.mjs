@@ -174,10 +174,22 @@ function safeParseJson(text) {
   }
 }
 
+function isPointerArg(key, val) {
+  if (String(key || '').trim().toLowerCase() === 'ptr') return true;
+  if (typeof val === 'string') {
+    const t = val.trim();
+    if (t.startsWith('tool:') || t.startsWith('v4log:') || t.startsWith('idx:')) return true;
+  }
+  return false;
+}
+
 function formatScalarArg(val, maxLen = 64) {
   if (typeof val === 'string') {
-    const one = compactOneLine(val, maxLen).replace(/"/g, "'");
-    return `"${one}"`;
+    const cleaned = val.replace(/\s+/g, ' ').trim();
+    const one = (maxLen === Infinity || cleaned.length <= maxLen)
+      ? cleaned
+      : (cleaned.slice(0, Math.max(8, maxLen - 3)) + '...');
+    return `"${one.replace(/"/g, "'")}"`;
   }
   if (typeof val === 'number' || typeof val === 'boolean') return String(val);
   if (Array.isArray(val)) return `[${val.length} items]`;
@@ -191,14 +203,19 @@ export function formatTargetArgs(args, targetArgs = [], kind = 'text') {
   if (Array.isArray(targetArgs) && targetArgs.length > 0) {
     for (const k of targetArgs) {
       if (args[k] === undefined || args[k] === null || args[k] === '') continue;
-      pairs.push(`${k}=${formatScalarArg(args[k], 64)}`);
+      const limit = isPointerArg(k, args[k]) ? Infinity : 64;
+      pairs.push(`${k}=${formatScalarArg(args[k], limit)}`);
     }
   } else if (kind === 'auto') {
     for (const [k, v] of Object.entries(args)) {
       if (pairs.length >= 2) break;
       if (v === undefined || v === null || v === '') continue;
-      if (typeof v === 'string' && v.length <= 80) {
-        pairs.push(`${k}=${formatScalarArg(v, 56)}`);
+      if (typeof v === 'string') {
+        if (isPointerArg(k, v)) {
+          pairs.push(`${k}=${formatScalarArg(v, Infinity)}`);
+        } else if (v.length <= 80) {
+          pairs.push(`${k}=${formatScalarArg(v, 56)}`);
+        }
       } else if (typeof v === 'number' || typeof v === 'boolean') {
         pairs.push(`${k}=${String(v)}`);
       }
@@ -752,8 +769,11 @@ export function renderToolPointer({
     : '';
 
   if (compact && ok && (!highlights || highlights.length === 0)) {
-    const body = [targetLine, summary].filter(Boolean).join(' · ');
-    return `[TOOL_REF ${ptr} | ${toolName} | ${statusStr} | ${sizeStr}]${body ? ' ' + compactOneLine(body, 140) : ''}`;
+    const hasPtrTarget = /(?:tool:|v4log:|idx:)/.test(String(targetLine || ''));
+    const body = hasPtrTarget
+      ? [String(targetLine || '').trim(), compactOneLine(summary, 96)].filter(Boolean).join(' · ')
+      : compactOneLine([targetLine, summary].filter(Boolean).join(' · '), 140);
+    return `[TOOL_REF ${ptr} | ${toolName} | ${statusStr} | ${sizeStr}]${body ? ' ' + body : ''}`;
   }
 
   const lines = [`[TOOL_REF ${ptr} | ${toolName} | ${statusStr} | ${sizeStr}${durStr}]`];
@@ -1127,7 +1147,7 @@ export function resolveKnownToolDigest(toolName) {
     case 'delegate':
       return { kind: 'swarm-dispatch', targetArgs: ['task', 'role'], foldPolicy: 'turn-end' };
     case 'tool_log_read':
-      return { kind: 'text', targetArgs: ['ptr', 'mode', 'pattern'], foldPolicy: 'turn-end' };
+      return { kind: 'text', targetArgs: ['ptr', 'mode', 'pattern'], foldPolicy: 'never' };
     default:
       return resolveBuiltinToolDigest(name);
   }
@@ -1444,16 +1464,19 @@ export function createToolLogClient({ getKernel = getActiveKernel, fallbackStub 
     async put(rec) {
       const k = resolveKernel();
       if (k) {
+        const providerCallId = String((rec && (rec.providerCallId || rec.callId)) || '');
         const storageCallId = buildStableToolLogCallId(rec) || String((rec && rec.callId) || '');
-        const kernelRec = storageCallId && storageCallId !== rec.callId
-          ? { ...rec, callId: storageCallId, providerCallId: rec.providerCallId || rec.callId }
-          : rec;
+        const kernelRec = {
+          ...rec,
+          ...(storageCallId ? { callId: storageCallId } : {}),
+          ...(providerCallId ? { providerCallId } : {}),
+        };
         const res = await k.toolLogsPut(kernelRec);
         if (res && res.ok) {
           return {
             durable: true,
             storageCallId,
-            providerCallId: (rec && (rec.providerCallId || rec.callId)) || null,
+            providerCallId: providerCallId || null,
             ...res,
           };
         }

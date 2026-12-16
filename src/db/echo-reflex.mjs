@@ -40,6 +40,7 @@ export const DEFAULT_REFLEX_CONFIG = Object.freeze({
   l0Mode: 'boost_only',
   l0BypassThreshold: 0.72,
   l1DefaultLimit: 8,
+  l1BudgetMs: 2500,
   l2DefaultLimit: 30,
   l2CandidateLimit: 30,
   l2RerankTopN: 14,
@@ -62,6 +63,37 @@ const L0_EN_STOP = new Set([
 
 function roundMs(ms) {
   return Number(Math.max(0, Number(ms) || 0).toFixed(3));
+}
+
+function buildStageTimings(opts, hybrid, { totalMs = 0, cragMs = 0, timedOut = false, workerFallback = false } = {}) {
+  const hTimings = hybrid && typeof hybrid.stageTimings === 'object' ? hybrid.stageTimings : null;
+  const embedderResolveMs = roundMs(opts?.embedderResolveMs ?? hTimings?.embedderResolveMs ?? 0);
+  const ftsMs = roundMs(hTimings?.ftsMs ?? hybrid?.channels?.fts?.ms ?? 0);
+  const vectorMs = roundMs(hTimings?.vectorMs ?? hybrid?.channels?.vector?.ms ?? 0);
+  const ledgerMs = roundMs(hTimings?.ledgerMs ?? hybrid?.channels?.ledger?.ms ?? 0);
+  const resolvedCragMs = roundMs((Number(hTimings?.cragMs) || 0) + (Number(cragMs) || 0));
+  const isTimedOut = Boolean(
+    timedOut
+    || hTimings?.timedOut
+    || hybrid?.timedOut
+    || hybrid?.abstainReason === 'ECHO_QUERY_TIMEOUT',
+  );
+  const isWorkerFallback = Boolean(
+    workerFallback
+    || hTimings?.workerFallback
+    || isTimedOut
+    || (typeof hybrid?.abstainReason === 'string' && hybrid.abstainReason.startsWith('ECHO_QUERY_')),
+  );
+  return {
+    embedderResolveMs,
+    ftsMs,
+    vectorMs,
+    ledgerMs,
+    cragMs: resolvedCragMs,
+    totalMs: roundMs(totalMs),
+    workerFallback: isWorkerFallback,
+    timedOut: isTimedOut,
+  };
 }
 
 function unwrapDbOptional(dbOrStore) {
@@ -397,6 +429,9 @@ export function createReflexArcEngine(options = {}) {
       ? Number(options.l0BypassThreshold)
       : DEFAULT_REFLEX_CONFIG.l0BypassThreshold,
     l1DefaultLimit: Math.max(1, Math.trunc(Number(options.l1DefaultLimit ?? DEFAULT_REFLEX_CONFIG.l1DefaultLimit))),
+    l1BudgetMs: Number.isFinite(Number(options.l1BudgetMs)) && Number(options.l1BudgetMs) > 0
+      ? Math.trunc(Number(options.l1BudgetMs))
+      : DEFAULT_REFLEX_CONFIG.l1BudgetMs,
     l2DefaultLimit: Math.max(1, Math.trunc(Number(options.l2DefaultLimit ?? DEFAULT_REFLEX_CONFIG.l2DefaultLimit))),
     l2CandidateLimit: Math.max(30, Math.trunc(Number(options.l2CandidateLimit ?? DEFAULT_REFLEX_CONFIG.l2CandidateLimit))),
     l2RerankTopN: Math.max(1, Math.trunc(Number(options.l2RerankTopN ?? DEFAULT_REFLEX_CONFIG.l2RerankTopN))),
@@ -1010,36 +1045,102 @@ export function createReflexArcEngine(options = {}) {
     const rawQuery = String(query == null ? '' : query).trim();
     const limit = Math.max(1, Math.min(50, Math.trunc(Number(opts.limit || cfg.l1DefaultLimit))));
     const dbHandle = unwrapDbOptional(opts.db || opts.store || opts.dbOrStore) || activeDb;
+    const budgetMs = Number.isFinite(Number(opts.budgetMs)) && Number(opts.budgetMs) > 0
+      ? Math.trunc(Number(opts.budgetMs))
+      : cfg.l1BudgetMs;
 
     if (!rawQuery || !dbHandle) {
+      const latencyMs = roundMs(performance.now() - t0);
       return {
         ok: true,
         level: REFLEX_LEVELS.L1,
-        latencyMs: roundMs(performance.now() - t0),
+        latencyMs,
         verdict: 'abstain',
         action: 'silent',
         abstained: true,
         abstainReason: !rawQuery ? '空查询已静默' : '未连接全忆数据库',
+        timedOut: false,
         confidence: 0,
         items: [],
         hints: [],
         filteredDormantCount: 0,
         supersededWarning: null,
+        stageTimings: buildStageTimings(opts, null, { totalMs: latencyMs, timedOut: false, workerFallback: false }),
       };
     }
 
     const fetchLimit = Math.max(20, Math.min(50, limit * 3));
+    const raceController = new AbortController();
+    const forwardAbort = () => raceController.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) raceController.abort(opts.signal.reason);
+      else opts.signal.addEventListener('abort', forwardAbort, { once: true });
+    }
+
     const hybridOpts = {
       ...defaultSearchOptions,
       ...opts,
       limit: fetchLimit,
-      rerankerFn: undefined, // L1 绝不运行重型 Cross-Encoder，保持 10-35ms 预算
+      budgetMs,
+      timeoutMs: budgetMs,
+      signal: raceController.signal,
+      rerankerFn: undefined, // L1 绝不运行重型 Cross-Encoder，保持硬预算截止
       returnAbstainedCandidates: false,
       includeCragEvidence: true,
       offload: true,
     };
 
-    const hybrid = await echoHybridSearch(dbHandle, rawQuery, hybridOpts);
+    let l1TimedOut = false;
+    let raceTimer = null;
+    const hybridPromise = Promise.resolve().then(() => echoHybridSearch(dbHandle, rawQuery, hybridOpts));
+    const guardedHybrid = hybridPromise.catch((err) => {
+      if (l1TimedOut) return { __l1TimedOut: true };
+      throw err;
+    });
+    const timeoutPromise = new Promise((resolve) => {
+      raceTimer = setTimeout(() => {
+        l1TimedOut = true;
+        try {
+          raceController.abort(Object.assign(new Error('L1 reflex budget exceeded'), { code: 'ECHO_L1_TIMEOUT' }));
+        } catch {}
+        resolve({ __l1TimedOut: true });
+      }, budgetMs);
+    });
+
+    let hybrid;
+    try {
+      hybrid = await Promise.race([guardedHybrid, timeoutPromise]);
+    } finally {
+      if (raceTimer) clearTimeout(raceTimer);
+      opts.signal?.removeEventListener('abort', forwardAbort);
+    }
+
+    if (l1TimedOut || hybrid?.__l1TimedOut === true || hybrid?.abstainReason === 'ECHO_QUERY_TIMEOUT') {
+      const latencyMs = roundMs(performance.now() - t0);
+      const stageTimings = buildStageTimings(opts, hybrid?.__l1TimedOut ? null : hybrid, {
+        totalMs: latencyMs,
+        timedOut: true,
+        workerFallback: true,
+      });
+      return {
+        ok: true,
+        level: REFLEX_LEVELS.L1,
+        latencyMs,
+        verdict: 'abstain',
+        action: 'silent',
+        abstained: true,
+        abstainReason: 'ECHO_L1_TIMEOUT',
+        timedOut: true,
+        confidence: 0,
+        items: [],
+        hints: [],
+        filteredDormantCount: 0,
+        supersededWarning: null,
+        l0Hits: Array.isArray(opts.l0Hits) ? opts.l0Hits : [],
+        stageTimings,
+        hybridMeta: null,
+      };
+    }
 
     const diagnostics = { crag: hybrid.crag, l0BoostApplied: Boolean(hybrid.l0BoostApplied),
       l0Hits: hybrid.l0Hits, cragContext: hybrid.cragContext };
@@ -1048,19 +1149,23 @@ export function createReflexArcEngine(options = {}) {
 
     // 若底层 CRAG 已判定弃权，立刻彻底闭嘴
     if (hybrid.abstained || !Array.isArray(hybrid.results) || hybrid.results.length === 0) {
+      const latencyMs = roundMs(performance.now() - t0);
+      const stageTimings = buildStageTimings(opts, hybrid, { totalMs: latencyMs });
       return {
         ok: true,
         level: REFLEX_LEVELS.L1,
-        latencyMs: roundMs(performance.now() - t0),
+        latencyMs,
         verdict: 'abstain',
         action: 'silent',
         abstained: true,
         abstainReason: hybrid.abstainReason || 'CRAG 门控判定弃权，静默不打扰',
+        timedOut: stageTimings.timedOut,
         confidence: hybrid.confidence || 0,
         items: [],
         hints: [],
         filteredDormantCount: 0,
         supersededWarning: liveWarning,
+        stageTimings,
         ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
@@ -1101,19 +1206,23 @@ export function createReflexArcEngine(options = {}) {
 
     // 若全部命中都是已沉降记忆 -> 过滤后彻底闭嘴（原话仍在全忆库供 L2 深潜！）
     if (kept.length === 0) {
+      const latencyMs = roundMs(performance.now() - t0);
+      const stageTimings = buildStageTimings(opts, hybrid, { totalMs: latencyMs });
       return {
         ok: true,
         level: REFLEX_LEVELS.L1,
-        latencyMs: roundMs(performance.now() - t0),
+        latencyMs,
         verdict: 'abstain',
         action: 'silent',
         abstained: true,
         abstainReason: `候选（${filteredDormantCount} 条）均已沉降为 L2_dormant，L1 主动唤起保持静默（可通过 L2 深潜完整回捞）`,
+        timedOut: false,
         confidence: 0,
         items: [],
         hints: [],
         filteredDormantCount,
         supersededWarning: liveWarning,
+        stageTimings,
         ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
@@ -1125,30 +1234,37 @@ export function createReflexArcEngine(options = {}) {
 
     // 若有条目被过滤或顺位调整，用权威 evaluateCragGate 复核留存候选的 CRAG 裁决（保留 weightedLexicalCoverage 与 onlyGenericHits 防漏判）
     let crag = hybrid.crag;
+    let cragMs = 0;
     if (filteredDormantCount > 0 || kept[0]?.key !== hybrid.results[0]?.key) {
+      const cragStart = performance.now();
       crag = evaluateCragGate({
         query: rawQuery,
         candidates: kept.map(c => evidence.get(c.key) ?? c),
         ...hybrid.cragContext,
       });
+      cragMs = performance.now() - cragStart;
     }
 
     diagnostics.crag = crag;
     // 严格执行 CRAG 三态输出语义
     if (crag.verdict === 'abstain' || crag.abstained) {
+      const latencyMs = roundMs(performance.now() - t0);
+      const stageTimings = buildStageTimings(opts, hybrid, { totalMs: latencyMs, cragMs });
       return {
         ok: true,
         level: REFLEX_LEVELS.L1,
-        latencyMs: roundMs(performance.now() - t0),
+        latencyMs,
         verdict: 'abstain',
         action: 'silent',
         abstained: true,
         abstainReason: crag.abstainReason || 'CRAG 门控弃权',
+        timedOut: false,
         confidence: crag.confidence,
         items: [],
         hints: [],
         filteredDormantCount,
         supersededWarning: liveWarning,
+        stageTimings,
         ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
@@ -1181,20 +1297,24 @@ export function createReflexArcEngine(options = {}) {
     if (crag.verdict === 'ambiguous') {
       // ambiguous：仅返回门牌线索，不直接塞正文噪音
       const hints = sliced.map((item) => buildPointerHintItem(item, crag.verificationHint));
+      const latencyMs = roundMs(performance.now() - t0);
+      const stageTimings = buildStageTimings(opts, hybrid, { totalMs: latencyMs, cragMs });
       return {
         ok: true,
         level: REFLEX_LEVELS.L1,
-        latencyMs: roundMs(performance.now() - t0),
+        latencyMs,
         verdict: 'ambiguous',
         action: 'pointer_hints_only',
         abstained: false,
         abstainReason: null,
+        timedOut: false,
         confidence: crag.confidence,
         verificationHint: crag.verificationHint || null,
         items: hints,
         hints,
         filteredDormantCount,
         supersededWarning,
+        stageTimings,
         ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
@@ -1205,19 +1325,23 @@ export function createReflexArcEngine(options = {}) {
     }
 
     // verdict === 'high'：静默浮现完整高置信活跃记忆
+    const latencyMs = roundMs(performance.now() - t0);
+    const stageTimings = buildStageTimings(opts, hybrid, { totalMs: latencyMs, cragMs });
     return {
       ok: true,
       level: REFLEX_LEVELS.L1,
-      latencyMs: roundMs(performance.now() - t0),
+      latencyMs,
       verdict: 'high',
       action: 'surface_silently',
       abstained: false,
       abstainReason: null,
+      timedOut: false,
       confidence: crag.confidence,
       items: sliced,
       hints: [],
       filteredDormantCount,
       supersededWarning,
+      stageTimings,
       ...diagnostics,
       hybridMeta: {
         intent: hybrid.intent,
@@ -1395,6 +1519,7 @@ export function createReflexArcEngine(options = {}) {
     if (flags.l0Bypassed && mode !== REFLEX_MODES.DEEP) {
       const verdict = l0.hits.length > 0 ? 'high' : 'abstain';
       const totalMs = roundMs(performance.now() - totalStart);
+      const stageTimings = buildStageTimings(opts, null, { totalMs, timedOut: false, workerFallback: false });
       return {
         ok: true,
         query: String(query == null ? '' : query).trim(),
@@ -1403,6 +1528,7 @@ export function createReflexArcEngine(options = {}) {
         verdict,
         action: l0.hits.length > 0 ? 'reflex_hit' : 'silent',
         abstained: l0.hits.length === 0,
+        timedOut: false,
         bypassedSlowPath: true,
         supersededWarning: l0.supersededWarning,
         items: l0.hits,
@@ -1412,12 +1538,14 @@ export function createReflexArcEngine(options = {}) {
         ...flags,
         l1: null,
         l2: null,
+        stageTimings,
         trace: {
           ...flags,
           l0Ms: l0.latencyMs,
           l1Ms: 0,
           l2Ms: 0,
           totalMs,
+          stageTimings,
           levelUsed: REFLEX_LEVELS.L0,
           verdict,
           bypassedSlowPath: true,
@@ -1434,6 +1562,7 @@ export function createReflexArcEngine(options = {}) {
       const mergedWarning = l2.supersededWarning ?? null;
       const l0Advisories = l2.l0Hits ?? [];
       const liveL0 = { ...l0, hits: l0Advisories, advisories: l0Advisories, supersededWarning: mergedWarning };
+      const stageTimings = buildStageTimings(opts, { channels: l2.hybridMeta?.channels, abstainReason: l2.abstainReason }, { totalMs });
       return {
         ok: true,
         query: String(query == null ? '' : query).trim(),
@@ -1442,6 +1571,7 @@ export function createReflexArcEngine(options = {}) {
         verdict: l2.verdict,
         action: l2.action,
         abstained: l2.abstained,
+        timedOut: stageTimings.timedOut,
         bypassedSlowPath: false,
         supersededWarning: mergedWarning,
         items: l2.items,
@@ -1454,12 +1584,14 @@ export function createReflexArcEngine(options = {}) {
         cragContext: l2.cragContext,
         cragEvidence: l2.cragEvidence,
         l2,
+        stageTimings,
         trace: {
           ...flags,
           l0Ms: l0.latencyMs,
           l1Ms: 0,
           l2Ms: l2.latencyMs,
           totalMs,
+          stageTimings,
           levelUsed: REFLEX_LEVELS.L2,
           verdict: l2.verdict,
           bypassedSlowPath: false,
@@ -1472,44 +1604,70 @@ export function createReflexArcEngine(options = {}) {
 
     // Merge before CRAG. Keep advisory diagnostics even if the gate abstains.
     const useL0Boost = (opts.l0Mode ?? cfg.l0Mode) === 'boost_only';
+    const l1BudgetMs = Number.isFinite(Number(opts.budgetMs)) && Number(opts.budgetMs) > 0
+      ? Math.trunc(Number(opts.budgetMs))
+      : cfg.l1BudgetMs;
     const l1 = await reflexL1(query, {
-      ...opts, l0Hits: l0.hits, l0WarningItems: l0.supersededWarning?.items, useL0Boost,
+      ...opts,
+      budgetMs: l1BudgetMs,
+      l0Hits: l0.hits,
+      l0WarningItems: l0.supersededWarning?.items,
+      useL0Boost,
     });
     flags.l0BoostApplied = Boolean(l1.l0BoostApplied);
     const totalMs = roundMs(performance.now() - totalStart);
-    const mergedWarning = l1.supersededWarning ?? null;
+    const stageTimings = l1.stageTimings
+      ? { ...l1.stageTimings, totalMs }
+      : buildStageTimings(opts, null, { totalMs, timedOut: Boolean(l1.timedOut), workerFallback: Boolean(l1.timedOut) });
+    const mergedWarning = l1.supersededWarning ?? (l1.timedOut ? l0.supersededWarning : null);
     const l0Advisories = l1.l0Hits ?? [];
     const liveL0 = { ...l0, hits: l0Advisories, advisories: l0Advisories, supersededWarning: mergedWarning };
+
+    // L1 超预算时优雅降级：若已有非废止 L0 命中则直接交付 L0，否则静默不阻塞对话首字节
+    const fallbackL0Items = l1.timedOut
+      ? l0.hits.filter((h) => !h.superseded)
+      : [];
+    const usedL0FallbackOnTimeout = l1.timedOut && fallbackL0Items.length > 0;
+    const finalVerdict = usedL0FallbackOnTimeout ? 'high' : l1.verdict;
+    const finalAction = usedL0FallbackOnTimeout ? 'l0_timeout_fallback' : l1.action;
+    const finalAbstained = usedL0FallbackOnTimeout ? false : l1.abstained;
+    const finalItems = usedL0FallbackOnTimeout ? fallbackL0Items : l1.items;
 
     return {
       ok: true,
       query: String(query == null ? '' : query).trim(),
       mode,
-      levelUsed: REFLEX_LEVELS.L1,
-      verdict: l1.verdict,
-      action: l1.action,
-      abstained: l1.abstained,
+      levelUsed: usedL0FallbackOnTimeout ? REFLEX_LEVELS.L0 : REFLEX_LEVELS.L1,
+      verdict: finalVerdict,
+      action: finalAction,
+      abstained: finalAbstained,
+      abstainReason: finalAbstained ? (l1.abstainReason || (l1.timedOut ? 'ECHO_L1_TIMEOUT' : null)) : null,
+      timedOut: Boolean(l1.timedOut),
+      degradedFromL1Timeout: Boolean(l1.timedOut),
       bypassedSlowPath: false,
       supersededWarning: mergedWarning,
       crag: l1.crag,
       cragContext: l1.cragContext,
       cragEvidence: l1.cragEvidence,
       l0Advisories,
-      items: l1.items,
+      items: finalItems,
       hints: l1.hints,
       l0: liveL0,
       l0Hits: liveL0.hits,
       ...flags,
       l1,
       l2: null,
+      stageTimings,
       trace: {
         ...flags,
         l0Ms: l0.latencyMs,
         l1Ms: l1.latencyMs,
         l2Ms: 0,
         totalMs,
-        levelUsed: REFLEX_LEVELS.L1,
-        verdict: l1.verdict,
+        stageTimings,
+        timedOut: Boolean(l1.timedOut),
+        levelUsed: usedL0FallbackOnTimeout ? REFLEX_LEVELS.L0 : REFLEX_LEVELS.L1,
+        verdict: finalVerdict,
         bypassedSlowPath: false,
         l0AdvisoryCount: l0Advisories.length,
         filteredDormantCount: l1.filteredDormantCount,

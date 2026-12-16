@@ -530,8 +530,9 @@ test('4. 仿真大库 4 层止噪验收：4 句泛化排查 0 误推，2 句专�
         assert.equal(res.activeChain, null, `泛化排查第 ${i + 1} 句不应装载错误推理链`);
       }
 
-      // 4b. 喂入 2 句真实强相关专有话题（sessionId 为 'agy-live-current'，库中存在 'session-live-current' 自身记录）
-      //     → 精准命中 session-xrd-ta5nb 且绝不自推 session-live-current！
+      // 4b. 喂入强相关专有话题（sessionId 为 'agy-live-current'，库中存在 'session-live-current' 自身记录）
+      //     → v4.2.9 双轨校准：单轮 3 强实体共振经 fast-track 精准命中 session-xrd-ta5nb 且绝不自推 session-live-current，
+      //       第 2 轮进入 held 静默驻留（0 重复注入）！
       const p1 = await dispatcher.observeAndDeliver({
         sessionId: 'agy-live-current',
         text: '查一下之前高熵碳化物 TaNbMoWC4 用 FullProf 做 Rietveld 精修的数据',
@@ -539,7 +540,11 @@ test('4. 仿真大库 4 层止噪验收：4 句泛化排查 0 误推，2 句专�
         graphDb: graph.db,
         nowMs: baseMs + 10000,
       });
-      assert.equal(p1.pushed, null, '第 1 轮尚未达最小累积轮数');
+      assert.ok(p1.pushed, 'v4.2.9 轨 B fast-track：单轮强实体共振应精准推送');
+      assert.equal(p1.pushed.triggerTrack, 'fast-track');
+      assert.equal(p1.pushed.session, 'session-xrd-ta5nb', '必须命中真实目标会话而非当前会话或无关会话');
+      assert.notEqual(p1.pushed.session, 'session-live-current', '绝不可自推当前会话自身');
+      assert.ok(dispatcher.getLoadedChainBlock('agy-live-current').includes('TaNbMoWC4'));
 
       const p2 = await dispatcher.observeAndDeliver({
         sessionId: 'agy-live-current',
@@ -548,9 +553,7 @@ test('4. 仿真大库 4 层止噪验收：4 句泛化排查 0 误推，2 句专�
         graphDb: graph.db,
         nowMs: baseMs + 11000,
       });
-      assert.ok(p2.pushed, '第 2 轮强专有话题必须精准推送');
-      assert.equal(p2.pushed.session, 'session-xrd-ta5nb', '必须命中真实目标会话而非当前会话或无关会话');
-      assert.notEqual(p2.pushed.session, 'session-live-current', '绝不可自推当前会话自身');
+      assert.ok(['held', 'updated'].includes(p2.chainAction), '同话题第 2 轮应静默保持或里程碑更新: ' + p2.chainAction);
       assert.ok(dispatcher.getLoadedChainBlock('agy-live-current').includes('TaNbMoWC4'));
 
       // 4c. 话题切换：即便存在 1 个微弱共享桥节点（0 < subgraphOverlap < 0.08），仍须判定 topicShifted=true 并卸载旧链！
@@ -567,7 +570,7 @@ test('4. 仿真大库 4 层止噪验收：4 句泛化排查 0 误推，2 句专�
       assert.equal(dispatcher.getLoadedChainBlock('agy-live-current'), '', '话题切换后必须清空 loadedChainBlock');
 
       // 4d. 验证隐式采纳不因复述用户问句词而假阳性，且连续 3 轮无视触发软阻尼后自动卸载 activeChain + 清空 loadedChainBlock！
-      await dispatcher.observeAndDeliver({
+      const firstY = await dispatcher.observeAndDeliver({
         sessionId: 'sess-damp-unload',
         text: '看一下 MicroRig v4 绿幕 Rosco 底板的 10 秒分镜视频生成方案',
         metaDb: meta.db,
@@ -581,7 +584,7 @@ test('4. 仿真大库 4 层止噪验收：4 句泛化排查 0 误推，2 句专�
         graphDb: graph.db,
         nowMs: baseMs + 21000,
       });
-      assert.equal(loadedY.chainAction, 'loaded');
+      assert.ok(firstY.chainAction === 'loaded' || loadedY.chainAction === 'loaded', '应在 1~2 轮内完成装载');
       assert.ok(dispatcher.getLoadedChainBlock('sess-damp-unload').length > 0);
 
       // 仅复述用户问句中的词（不含 snippet 独有新证据如 CRC32 / 容器 / 门牌），绝不可假阳性采纳！

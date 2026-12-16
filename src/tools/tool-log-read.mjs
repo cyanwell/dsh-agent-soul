@@ -1,11 +1,11 @@
-// 专用工具日志回查工具：tool_log_read（Design §7.6）
+// 专用工具日志回查工具：tool_log_read（Design §7.6 / v4.2.9 防落空加固）
 //
-// 只读、并行安全，自身声明 foldPolicy: 'turn-end'（翻完原文下轮自动折回指针，零回流膨胀）。
+// 只读、并行安全，自身声明 foldPolicy: 'never'（禁止二次套娃折叠成新 [TOOL_REF]）。
 // 同时支持新协议 Domain 5 门牌（tool:<shardId>:<sid>#call=<cid>）与老帧虚拟折叠门牌（v4log:<sid>#seq=<n>）。
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { getActiveToolLogClient, tryParseToolPtr } from './digest-protocol.mjs';
+import { getActiveToolLogClient, tryParseToolPtr, FOLDED_ARG_SENTINEL_RE } from './digest-protocol.mjs';
 import { FRAME } from '../session/frame.mjs';
 
 export const TOOL_LOG_READ_MANUAL_NOTE =
@@ -131,35 +131,68 @@ function grepTextByLines(text, { pattern, contextLines = 2, maxHits = 50 } = {})
   };
 }
 
-function loadSessionFramesReadonly(store, sessionId, dataDir = null) {
-  if (store && typeof store.load === 'function') {
-    try {
-      const s = store.load(sessionId);
-      if (s && Array.isArray(s.frames)) return s.frames;
-    } catch { /* fall through */ }
-  }
+async function loadSessionFramesReadonlyAsync(store, sessionId, dataDir = null) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || sid.includes('..') || /[\\/\0]/.test(sid)) return null;
   const rootDir = (store && store.root)
     || (dataDir ? path.join(dataDir, 'sessions') : null)
     || (process.env.AGENT_SOUL_DATA ? path.join(process.env.AGENT_SOUL_DATA, 'sessions') : null);
-  if (!rootDir) return null;
-  const fp = path.join(rootDir, sessionId, 'frames.jsonl');
-  if (!fs.existsSync(fp)) return null;
-  const frames = [];
-  try {
-    const raw = fs.readFileSync(fp, 'utf8');
-    for (const line of raw.split('\n')) {
-      const s = line.trim();
-      if (!s) continue;
-      try { frames.push(JSON.parse(s)); } catch { /* ignore */ }
-    }
-    return frames;
-  } catch {
-    return null;
+  if (rootDir) {
+    const fp = path.join(rootDir, sid, 'frames.jsonl');
+    try {
+      const raw = await fs.promises.readFile(fp, 'utf8');
+      const frames = [];
+      for (const line of raw.split('\n')) {
+        const s = line.trim();
+        if (!s) continue;
+        try { frames.push(JSON.parse(s)); } catch { /* ignore */ }
+      }
+      return frames;
+    } catch { /* fall through to store.load if file missing or store is in-memory */ }
   }
+  if (store && typeof store.load === 'function') {
+    try {
+      const s = store.load(sid);
+      if (s && Array.isArray(s.frames)) return s.frames;
+    } catch { /* fall through */ }
+  }
+  return null;
+}
+
+function isAmbiguousResponse(res) {
+  if (!res || typeof res !== 'object') return false;
+  const code = String(res.code || '').toUpperCase();
+  return res.ambiguous === true || code === 'AMBIGUOUS' || code === 'TOOL_PTR_AMBIGUOUS' || code === 'AMBIGUOUS_CALL_ID';
+}
+
+function isPrunedOrArchivedResponse(res) {
+  if (!res || typeof res !== 'object') return false;
+  const code = String(res.code || '');
+  return code === 'TOOL_SHARD_PRUNED' || code === 'TOOL_SHARD_ARCHIVED';
+}
+
+function isVerifiableInlineResult(text) {
+  if (typeof text !== 'string' || !text.length) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('[TOOL_REF ') || trimmed.startsWith('[TOOL_SUPERSEDED ')) return false;
+  return true;
 }
 
 function formatUnavailable(res, ptr) {
-  const code = (res && res.code) || 'NOT_FOUND';
+  if (isAmbiguousResponse(res)) {
+    return {
+      ok: false,
+      code: res.code || 'AMBIGUOUS',
+      ambiguous: true,
+      ptr: ptr || null,
+      error: res.error || '工具门牌存在多个候选记录，请使用完整带后缀的 ptr 重新查询',
+      ...(Array.isArray(res.candidates) ? { candidates: res.candidates } : {}),
+      ...(Array.isArray(res.matches) ? { matches: res.matches } : {}),
+      ...(res.note ? { note: res.note } : {}),
+    };
+  }
+  const code = (res && res.code) || 'TOOL_LOG_UNAVAILABLE';
   if (code === 'TOOL_SHARD_PRUNED' || code === 'TOOL_SHARD_ARCHIVED') {
     return {
       ok: false,
@@ -174,10 +207,100 @@ function formatUnavailable(res, ptr) {
   }
   return {
     ok: false,
-    code,
+    code: 'TOOL_LOG_UNAVAILABLE',
     ptr: ptr || null,
-    error: (res && res.error) || '未找到对应的工具原始日志',
+    ...(res && res.code && res.code !== 'TOOL_LOG_UNAVAILABLE' ? { causeCode: res.code } : {}),
+    error: (res && res.error) || '未找到对应的工具原始日志（Domain 5 与会话帧均不可用）',
   };
+}
+
+/**
+ * 当 tool: 主查询未命中时，检查同一会话 frames.jsonl 中是否存在 toolPtr === ptr
+ * 且含可验证原始结果的帧作为安全回退。
+ */
+async function tryFallbackToolPtrFromFrames(parsed, rawPtr, mode, args, { store, dataDir }) {
+  const frames = await loadSessionFramesReadonlyAsync(store, parsed.sessionId, dataDir);
+  if (!Array.isArray(frames) || frames.length === 0) return null;
+
+  const matchesPtr = (f) => Boolean(f && (f.toolPtr === parsed.basePtr || f.toolPtr === rawPtr));
+
+  if (mode === 'args') {
+    const callFrame = frames.find((f) => matchesPtr(f) && f.type === FRAME.TOOL_CALL);
+    if (!callFrame || callFrame.args === undefined) return null;
+    const rawArgs = callFrame.args;
+    const targetKey = String(args.argKey || parsed.argKey || '').trim();
+    if (targetKey && rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      if (!(targetKey in rawArgs)) return null;
+      const val = rawArgs[targetKey];
+      if (typeof val === 'string' && FOLDED_ARG_SENTINEL_RE.test(val)) return null;
+      const valText = typeof val === 'string' ? val : JSON.stringify(val, null, 2);
+      const sliced = sliceLargeString(valText, args.startLine, args.limit, MAX_ARGS_CHARS);
+      return {
+        ok: true,
+        ptr: parsed.basePtr,
+        source: 'frames-fallback',
+        toolName: callFrame.name || 'tool',
+        argKey: targetKey,
+        ...sliced,
+      };
+    }
+    if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      const vals = Object.values(rawArgs);
+      if (vals.length > 0 && vals.some((v) => typeof v === 'string' && FOLDED_ARG_SENTINEL_RE.test(v))) {
+        return null;
+      }
+    }
+    const fullText = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {}, null, 2);
+    const sliced = sliceLargeString(fullText, args.startLine, args.limit, MAX_ARGS_CHARS);
+    return {
+      ok: true,
+      ptr: parsed.basePtr,
+      source: 'frames-fallback',
+      toolName: callFrame.name || 'tool',
+      ...sliced,
+    };
+  }
+
+  const resFrame = frames.find((f) => matchesPtr(f) && f.type === FRAME.TOOL_RESULT);
+  if (!resFrame) return null;
+  const candidateText = typeof resFrame.inlineContent === 'string' && isVerifiableInlineResult(resFrame.inlineContent)
+    ? resFrame.inlineContent
+    : (typeof resFrame.content === 'string' && isVerifiableInlineResult(resFrame.content) ? resFrame.content : null);
+  if (candidateText === null) return null;
+
+  if (mode === 'slice') {
+    const sliced = sliceTextUtf8ByLines(candidateText, {
+      startLine: args.startLine,
+      limit: args.limit,
+      maxBytes: args.maxBytes,
+    });
+    return {
+      ok: true,
+      ptr: parsed.basePtr,
+      source: 'frames-fallback',
+      toolName: resFrame.name || 'tool',
+      ...sliced,
+    };
+  }
+
+  if (mode === 'grep') {
+    const pattern = String(args.pattern || '').trim();
+    if (!pattern) return { ok: false, code: 'INVALID_ARGS', error: 'mode="grep" 需要非空 pattern' };
+    const gr = grepTextByLines(candidateText, {
+      pattern,
+      contextLines: args.contextLines,
+      maxHits: args.limit || 50,
+    });
+    return {
+      ok: true,
+      ptr: parsed.basePtr,
+      source: 'frames-fallback',
+      toolName: resFrame.name || 'tool',
+      ...gr,
+    };
+  }
+
+  return null;
 }
 
 function sliceLargeString(text, startLine = 1, limit = 200, maxChars = MAX_ARGS_CHARS) {
@@ -212,8 +335,8 @@ function sliceLargeString(text, startLine = 1, limit = 200, maxChars = MAX_ARGS_
   };
 }
 
-function handleV4LogRead(v4Ptr, mode, args, { store, dataDir }) {
-  const frames = loadSessionFramesReadonly(store, v4Ptr.sessionId, dataDir);
+async function handleV4LogRead(v4Ptr, mode, args, { store, dataDir }) {
+  const frames = await loadSessionFramesReadonlyAsync(store, v4Ptr.sessionId, dataDir);
   if (!frames) {
     return { ok: false, code: 'NOT_FOUND', ptr: v4Ptr.ptr, error: `未找到会话 ${v4Ptr.sessionId} 的帧日志` };
   }
@@ -347,7 +470,7 @@ export function createToolLogReadDef({
     digest: {
       kind: 'text',
       targetArgs: ['ptr', 'mode', 'pattern'],
-      foldPolicy: 'turn-end',
+      foldPolicy: 'never',
     },
     handler: async (args = {}) => {
       const client = resolveClient();
@@ -374,7 +497,7 @@ export function createToolLogReadDef({
       const v4Parsed = tryParseV4LogPtr(ptr);
       if (v4Parsed) {
         const effMode = rawMode || (v4Parsed.argKey ? 'args' : 'slice');
-        return handleV4LogRead(v4Parsed, effMode, args, { store: resolveStore(), dataDir });
+        return await handleV4LogRead(v4Parsed, effMode, args, { store: resolveStore(), dataDir });
       }
 
       const parsed = tryParseToolPtr(ptr);
@@ -389,8 +512,12 @@ export function createToolLogReadDef({
         const maxBytes = Math.max(256, Math.min(MAX_SLICE_BYTES, Number(args.maxBytes) || MAX_SLICE_BYTES));
         const startLine = Math.max(1, Number(args.startLine) || 1);
         const res = await client.slice(parsed.basePtr, { startLine, limit, maxBytes });
-        if (!res || !res.ok) return formatUnavailable(res, ptr);
-        return res;
+        if (res && res.ok) return res;
+        if (!isAmbiguousResponse(res) && !isPrunedOrArchivedResponse(res)) {
+          const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'slice', { startLine, limit, maxBytes }, { store: resolveStore(), dataDir });
+          if (fb) return fb;
+        }
+        return formatUnavailable(res, ptr);
       }
 
       if (mode === 'grep') {
@@ -399,13 +526,23 @@ export function createToolLogReadDef({
         const contextLines = Math.max(0, Math.min(10, Number(args.contextLines ?? 2)));
         const maxHits = Math.max(1, Math.min(100, Number(args.limit) || 50));
         const res = await client.grep(parsed.basePtr, { pattern, contextLines, maxHits });
-        if (!res || !res.ok) return formatUnavailable(res, ptr);
-        return res;
+        if (res && res.ok) return res;
+        if (!isAmbiguousResponse(res) && !isPrunedOrArchivedResponse(res)) {
+          const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'grep', { pattern, contextLines, limit: maxHits }, { store: resolveStore(), dataDir });
+          if (fb) return fb;
+        }
+        return formatUnavailable(res, ptr);
       }
 
       if (mode === 'args') {
         const res = await client.get({ ptr: parsed.basePtr });
-        if (!res || !res.ok || !res.record) return formatUnavailable(res, ptr);
+        if (!res || !res.ok || !res.record) {
+          if (!isAmbiguousResponse(res) && !isPrunedOrArchivedResponse(res)) {
+            const fb = await tryFallbackToolPtrFromFrames(parsed, ptr, 'args', args, { store: resolveStore(), dataDir });
+            if (fb) return fb;
+          }
+          return formatUnavailable(res, ptr);
+        }
         const rec = res.record;
         let parsedArgs = null;
         try { parsedArgs = JSON.parse(rec.rawArgsJson || '{}'); } catch { parsedArgs = rec.rawArgsJson; }

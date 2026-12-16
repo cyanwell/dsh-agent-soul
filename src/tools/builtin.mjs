@@ -6,7 +6,54 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { decodeOutput } from '../util/decode.mjs';
 import { runChildProcess } from '../harness/child-process.mjs';
+import { DEFAULT_SKIP_DIRS, DEFAULT_SCAN_TIMEOUT_MS, isSensitivePath } from '../harness/coder-tools.mjs';
 import { summarizeWriteFileArg, summarizeEditDeltaArg } from './digest-protocol.mjs';
+
+const SCAN_YIELD_EVERY = 24;
+const MAX_SCAN_TIMEOUT_MS = 60_000;
+const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
+const IS_WIN = process.platform === 'win32';
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+function normalizeScanTimeoutMs(raw) {
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_SCAN_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_SCAN_TIMEOUT_MS;
+  return Math.max(1, Math.min(Math.floor(n), MAX_SCAN_TIMEOUT_MS));
+}
+
+function normCmpPath(p) {
+  const r = path.resolve(p);
+  return IS_WIN ? r.toLowerCase() : r;
+}
+
+function isWithinWs(targetPath, rootPath) {
+  const rel = path.relative(normCmpPath(rootPath), normCmpPath(targetPath));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function tryRealpathAsync(p) {
+  try { return await fs.promises.realpath(p); } catch { return path.resolve(p); }
+}
+
+async function isBinaryHeadAsync(absPath) {
+  let fh;
+  try {
+    fh = await fs.promises.open(absPath, 'r');
+    const buf = Buffer.alloc(4096);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    for (let i = 0; i < bytesRead; i++) {
+      if (buf[i] === 0) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  } finally {
+    if (fh !== undefined) {
+      try { await fh.close(); } catch { /* ignore */ }
+    }
+  }
+}
 
 // ★ 2026-11-10 第十轮：notify_lead 的**回执外壳**。
 //
@@ -208,13 +255,14 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     effect: 'read',
     concurrentSafe: true,
     replaySafe: true,
-    description: '按通配符找文件（相对工作区）。支持 * ? **。跳 node_modules/.git。最多返回 limit 条。',
+    description: '异步按通配符找文件（相对工作区）。支持 * ? **。遍历父目录时自动跳过重型目录（node_modules/.git/data/models/assets/backups/runtime/_verify 等），显式指向这些目录内部时放行；内置 12s 墙钟上限。',
     parameters: {
       type: 'object',
       properties: {
         pattern: { type: 'string', description: '例：**/*.mjs 或 src/*.js' },
         path: { type: 'string', description: '起始目录，默认 .' },
         limit: { type: 'integer', description: '默认 100，最多 500' },
+        timeoutMs: { type: 'integer', description: '扫描墙钟上限（毫秒），默认 12000，上限 60000' },
       },
       required: ['pattern'],
     },
@@ -223,26 +271,88 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['pattern', 'path'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, path: p, limit }, ctx) => {
+    handler: async ({ pattern, path: p, limit, timeoutMs }, ctx) => {
       const { abs: root, root: wsRoot } = inside(p || '.', ctx);
-      const max = Math.min(Number(limit) || 100, 500);
-      const re = globToRegex(String(pattern || ''));
+      const wsReal = await tryRealpathAsync(wsRoot);
+      const rootReal = await tryRealpathAsync(root);
+      if (!isWithinWs(rootReal, wsReal)) throw new Error('符号链接路径越界: ' + (p || '.'));
+      const max = Math.max(1, Math.min(Number(limit) || 100, 500));
+      const effectiveTimeoutMs = normalizeScanTimeoutMs(timeoutMs);
+      const deadline = Date.now() + effectiveTimeoutMs;
+      const signal = (ctx && ctx.signal) || null;
+      const patStr = String(pattern || '');
+      const re = globToRegex(patStr);
+      const matchBasename = !patStr.replace(/\\/g, '/').includes('/');
       const out = [];
+      const visitedDirs = new Set([normCmpPath(rootReal)]);
       const stack = [root];
       let scanned = 0;
-      while (stack.length && out.length < max && scanned < 20000) {
+      let scannedFiles = 0;
+      let opsSinceYield = 0;
+      let timedOut = false;
+
+      const checkTimeout = () => {
+        if (signal && signal.aborted) return true;
+        if (Date.now() >= deadline) { timedOut = true; return true; }
+        return false;
+      };
+
+      while (stack.length && out.length < max && scanned < 20000 && !checkTimeout()) {
         const dir = stack.pop();
         let ents;
-        try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+        try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
         for (const e of ents) {
-          if (e.name === 'node_modules' || e.name === '.git') continue;
+          if (out.length >= max || scanned >= 20000 || checkTimeout()) break;
           const full = path.join(dir, e.name);
+          if (isSensitivePath(full)) continue;
+
+          let isDir = e.isDirectory();
+          let isFile = e.isFile();
+          if (e.isSymbolicLink()) {
+            const realTarget = await tryRealpathAsync(full);
+            if (!isWithinWs(realTarget, wsReal) || isSensitivePath(realTarget)) continue;
+            let st;
+            try { st = await fs.promises.stat(realTarget); } catch { continue; }
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+            if (isDir) {
+              if (DEFAULT_SKIP_DIRS.has(e.name)) continue;
+              const dk = normCmpPath(realTarget);
+              if (visitedDirs.has(dk)) continue;
+              visitedDirs.add(dk);
+            }
+          } else if (isDir && DEFAULT_SKIP_DIRS.has(e.name)) {
+            continue;
+          }
+
           scanned++;
-          if (e.isDirectory()) { stack.push(full); continue; }
-          const rel = path.relative(wsRoot, full).split(path.sep).join('/');
-          if (re.test(rel)) out.push(rel);
-          if (out.length >= max) break;
+          opsSinceYield++;
+          if (isDir) {
+            if (!e.isSymbolicLink()) {
+              const dk = normCmpPath(await tryRealpathAsync(full));
+              if (visitedDirs.has(dk)) continue;
+              visitedDirs.add(dk);
+            }
+            stack.push(full);
+          } else if (isFile) {
+            scannedFiles++;
+            const rel = path.relative(wsRoot, full).split(path.sep).join('/');
+            const relFromRoot = path.relative(root, full).split(path.sep).join('/');
+            if (re.test(rel) || re.test(relFromRoot) || (matchBasename && re.test(e.name))) {
+              out.push(rel);
+            }
+          }
+
+          if (opsSinceYield >= SCAN_YIELD_EVERY) {
+            opsSinceYield = 0;
+            await yieldEventLoop();
+            if (checkTimeout()) break;
+          }
         }
+      }
+      if (timedOut) {
+        const tail = `（扫描超时截断 timedOut=true, truncated=true, scannedFiles=${scannedFiles}，已返回 ${out.length} 条，结果可能不完整）`;
+        return out.length ? out.join('\n') + '\n' + tail : tail;
       }
       // ★★ 2026-11-11：**必须把总条数写出来**。起因是一次实测：子会话用 glob 拿到 82 行，
       //   然后数成 80 交给上层 —— 工具是对的，错在「让模型自己数一串行」。
@@ -259,7 +369,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     effect: 'read',
     concurrentSafe: true,
     replaySafe: true,
-    description: '按正则搜文件内容，返回 文件:行号: 内容。跳 node_modules/.git 与二进制；单文件上限 2MB。',
+    description: '异步按正则搜文件内容，返回 文件:行号: 内容。遍历父目录时自动跳过重型目录（node_modules/.git/data/models/assets/backups/runtime/_verify 等）、二进制与敏感文件，显式指向跳过目录内部时放行；单文件上限 2MB，内置 12s 墙钟上限。',
     parameters: {
       type: 'object',
       properties: {
@@ -267,6 +377,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         path: { type: 'string', description: '目录或文件，默认 .' },
         include: { type: 'string', description: '只搜匹配这个 glob 的文件，例：*.mjs' },
         limit: { type: 'integer', description: '默认 50，最多 300' },
+        timeoutMs: { type: 'integer', description: '扫描墙钟上限（毫秒），默认 12000，上限 60000' },
       },
       required: ['pattern'],
     },
@@ -275,40 +386,129 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['pattern', 'path'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, path: p, include, limit }, ctx) => {
+    handler: async ({ pattern, path: p, include, limit, timeoutMs }, ctx) => {
       const { abs: target, root: wsRoot } = inside(p || '.', ctx);
-      const max = Math.min(Number(limit) || 50, 300);
+      const wsReal = await tryRealpathAsync(wsRoot);
+      const targetReal = await tryRealpathAsync(target);
+      if (!isWithinWs(targetReal, wsReal)) throw new Error('符号链接路径越界：' + (p || '.'));
+      if (isSensitivePath(target) || isSensitivePath(targetReal)) throw new Error('拒绝访问敏感文件：' + (p || '.'));
+
+      const max = Math.max(1, Math.min(Number(limit) || 50, 300));
+      const effectiveTimeoutMs = normalizeScanTimeoutMs(timeoutMs);
+      const deadline = Date.now() + effectiveTimeoutMs;
+      const signal = (ctx && ctx.signal) || null;
       let re;
       try { re = new RegExp(String(pattern || '')); } catch (e) { throw new Error('正则不合法：' + e.message); }
-      const incRe = include ? globToRegex(String(include)) : null;
+      const incStr = include ? String(include).trim() : '';
+      const incRe = incStr ? globToRegex(incStr) : null;
+      const incMatchBasename = incStr ? !incStr.replace(/\\/g, '/').includes('/') : false;
+
+      let st0;
+      try { st0 = await fs.promises.stat(target); } catch { throw new Error('路径不存在：' + (p || '.')); }
+
       const out = [];
-      const scanFile = (full) => {
+      let scannedFiles = 0;
+      let opsSinceYield = 0;
+      let timedOut = false;
+
+      const checkTimeout = () => {
+        if (signal && signal.aborted) return true;
+        if (Date.now() >= deadline) { timedOut = true; return true; }
+        return false;
+      };
+
+      const scanFile = async (full, stIn = null) => {
+        if (out.length >= max || checkTimeout()) return;
         const rel = path.relative(wsRoot, full).split(path.sep).join('/');
-        if (incRe && !incRe.test(rel)) return;
-        let st; try { st = fs.statSync(full); } catch { return; }
-        if (!st.isFile() || st.size > 2 * 1024 * 1024) return;
-        let text; try { text = fs.readFileSync(full, 'utf8'); } catch { return; }
+        if (incRe) {
+          const ok = incMatchBasename
+            ? (incRe.test(path.basename(full)) || incRe.test(rel))
+            : incRe.test(rel);
+          if (!ok) return;
+        }
+        let st = stIn;
+        if (!st) {
+          try { st = await fs.promises.stat(full); } catch { return; }
+        }
+        if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return;
+        if (await isBinaryHeadAsync(full)) return;
+        if (checkTimeout()) return;
+        let text;
+        try { text = await fs.promises.readFile(full, 'utf8'); } catch { return; }
         if (text.includes('\u0000')) return;              // 二进制
+        scannedFiles++;
         const lines = text.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
+          if (i > 0 && (i & 2047) === 0) {
+            await yieldEventLoop();
+            if (checkTimeout()) return;
+          }
           if (!re.test(lines[i])) continue;
           out.push(rel + ':' + (i + 1) + ': ' + lines[i].trim().slice(0, 200));
           if (out.length >= max) return;
         }
       };
-      const walk = (dir) => {
-        if (out.length >= max) return;
-        let ents;
-        try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-        for (const e of ents) {
-          if (out.length >= max) return;
-          if (e.name === 'node_modules' || e.name === '.git') continue;
-          const full = path.join(dir, e.name);
-          if (e.isDirectory()) walk(full); else scanFile(full);
+
+      if (st0.isFile()) {
+        await scanFile(target, st0);
+      } else {
+        const visitedDirs = new Set([normCmpPath(targetReal)]);
+        const stack = [target];
+        let scannedEntries = 0;
+        while (stack.length && out.length < max && scannedEntries < 30000 && !checkTimeout()) {
+          const dir = stack.pop();
+          let ents;
+          try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+          for (const e of ents) {
+            if (out.length >= max || scannedEntries >= 30000 || checkTimeout()) break;
+            const full = path.join(dir, e.name);
+            if (isSensitivePath(full)) continue;
+
+            let st = null;
+            let isDir = e.isDirectory();
+            let isFile = e.isFile();
+            if (e.isSymbolicLink()) {
+              const realTarget = await tryRealpathAsync(full);
+              if (!isWithinWs(realTarget, wsReal) || isSensitivePath(realTarget)) continue;
+              try { st = await fs.promises.stat(realTarget); } catch { continue; }
+              isDir = st.isDirectory();
+              isFile = st.isFile();
+              if (isDir) {
+                if (DEFAULT_SKIP_DIRS.has(e.name)) continue;
+                const dk = normCmpPath(realTarget);
+                if (visitedDirs.has(dk)) continue;
+                visitedDirs.add(dk);
+              }
+            } else if (isDir && DEFAULT_SKIP_DIRS.has(e.name)) {
+              continue;
+            }
+
+            scannedEntries++;
+            opsSinceYield++;
+            if (isDir) {
+              if (!e.isSymbolicLink()) {
+                const dk = normCmpPath(await tryRealpathAsync(full));
+                if (visitedDirs.has(dk)) continue;
+                visitedDirs.add(dk);
+              }
+              stack.push(full);
+            } else if (isFile) {
+              await scanFile(full, st);
+            }
+
+            if (opsSinceYield >= SCAN_YIELD_EVERY) {
+              opsSinceYield = 0;
+              await yieldEventLoop();
+              if (checkTimeout()) break;
+            }
+          }
         }
-      };
-      let st0; try { st0 = fs.statSync(target); } catch { throw new Error('路径不存在：' + (p || '.')); }
-      if (st0.isFile()) scanFile(target); else walk(target);
+      }
+
+      if (timedOut) {
+        const tail = `（扫描超时截断 timedOut=true, truncated=true, scannedFiles=${scannedFiles}，已命中 ${out.length} 条，结果可能不完整）`;
+        return out.length ? out.join('\n') + '\n' + tail : tail;
+      }
       // ★ 同 glob：总条数由工具算，不让模型自己数（它会数错，而且错得看不出来）。
       return out.length
         ? out.join('\n') + '\n（共 ' + out.length + ' 条匹配' + (out.length >= max ? '，已到上限 ' + max : '') + '）'
@@ -359,17 +559,22 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     },
   });
 
-  // ── run_shell（接入 Wave 6 child-process.mjs：AbortSignal + Windows 进程树清理 + 有界输出 + 退出码归一化）──
+  // ── run_shell（接入 Wave 6 child-process.mjs：AbortSignal + Windows 进程树清理 + 有界输出 + 退出码归一化 + PowerShell EncodedCommand）──
   registry.register({
     name: 'run_shell',
     effect: 'exec',
     concurrentSafe: false,
     replaySafe: false,
-    description: '在工作区里跑一条命令（cmd /c）。有超时，输出会被截断。',
+    description: '在工作区里跑一条命令（默认 cmd /c；可选 shell="powershell" 走 UTF-8 Base64 -EncodedCommand，免除引号转义与中文乱码）。有超时，输出会被截断。',
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string' },
+        shell: {
+          type: 'string',
+          enum: ['cmd', 'powershell'],
+          description: '执行通道：cmd（默认）或 powershell（UTF-8 Base64 -EncodedCommand）',
+        },
         timeoutMs: { type: 'integer', description: '默认 30000' },
       },
       required: ['command'],
@@ -379,7 +584,12 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       targetArgs: ['command'],
       foldPolicy: 'turn-end',
     },
-    handler: async ({ command, timeoutMs }, ctx) => {
+    handler: async ({ command, shell = 'cmd', timeoutMs }, ctx) => {
+      const shellKind = shell == null || shell === '' ? 'cmd' : String(shell).trim().toLowerCase();
+      if (shellKind !== 'cmd' && shellKind !== 'powershell') {
+        throw new Error(`不支持的 shell 参数: ${shell}（仅支持 cmd 或 powershell）`);
+      }
+
       const MAX_STREAM_BYTES = 256 * 1024;
       const outChunks = [];
       const errChunks = [];
@@ -393,8 +603,17 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         return kept + Math.min(buf.length, remain);
       };
 
+      let bin = 'cmd.exe';
+      let argv = ['/c', String(command)];
+      if (shellKind === 'powershell') {
+        const psScript = `[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\n${String(command)}`;
+        const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+        bin = 'powershell.exe';
+        argv = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded];
+      }
+
       const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || shellTimeoutMs, 100), 300000);
-      const res = await runChildProcess('cmd.exe', ['/c', String(command)], {
+      const res = await runChildProcess(bin, argv, {
         cwd: resolveWs(ctx),
         timeoutMs: effectiveTimeout,
         killGraceMs: 1000,

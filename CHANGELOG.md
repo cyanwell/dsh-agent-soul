@@ -1,3 +1,26 @@
+## [4.2.9-preview.1] — 2026-12-16
+
+AgentSoul v4.2.9-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **主线程零阻塞与检索全链收口（根治 104–311s 冻死 7310 与 145s 扫盘卡死）**：
+  - **双槽 ECHO Query Worker**：`src/db/echo-query-worker.mjs` 将 `hybrid` 单例槽（常驻向量/白化帧缓存，并新增 `sanitizeIsotropyFrameForWorker` 与主线程 `embedFallback` RPC 回调使跨维回落 100% 保持在 Worker 内运行）与独立 `fts` 槽（`queryFtsInWorker`）彻底分离；`src/adapters/mcp-tools.mjs` 的 `soul_echo_search(mode="fts")` 与 `src/web/echo-query-http.mjs` `/api/echo/search` 统一走 `fts` Worker 池（默认 2.5s 墙钟硬超时 `worker.terminate()` + 自动重建干净 Worker），并淘汰重复 FTS SQL；
+  - **FTS 有界扫描 + 多词软 OR 降级**：`src/db/echo.mjs` 新增 `budgetMs` 批次内预算控制与严格 AND 0 命中后的软 OR / `matchedTerms DESC` 降级，显式返回 `fallback: { used, from, to, reason, matchedCount, complete }`；`v4log:` 回退改为 256KB 分块流式读取并设 32MB 硬护栏；
+  - **异步分片扫盘与 12s 截止**：`src/harness/coder-tools.mjs`（`grep_files`/`glob_files`）与 `src/tools/builtin.mjs`（`grep`/`glob`）全面改造为 `rg` 参数数组优先 + 异步 `fs.promises` 分片让出事件循环，默认跳过 `data/models/wallpapers/assets/backups/runtime/_verify`（显式传入 `dir: "data/..."` 仍放行），超时 12s 优雅截断绝不冒充 0 命中；
+  - **L1 自动反射 2.5s 截止与 Stats 瘦身**：`src/db/echo-reflex.mjs` 与 `src/memory/echo-kernel.mjs` 增加 L1 默认 2.5s 硬超时保护、后台非阻塞 embedder 预热与 `stageTimings` 子阶段归因；`src/db/store.mjs` `echoStats` 默认剥离 500KB+ 原始 `cursorJson`（保留有界 `cursorSeq`/`cursorValid`/`cursorSizeBytes`/`cursorKeysSummary`，仅 `includeCursorJson: true` 返回全文）。
+- **`tool_log_read` 四层零落空体系与 Harness 通道顺滑化**：
+  - **Rust 内核跨进程热重载与 `provider_call_id` 唯一前缀别名**：`native/agent-soul-kernel/src/tool_store/{mod,rolling,http}.rs` 实现 `.idx` 增量热重载（仅读完整 `\n` 行、半行安全不推进偏移、文件截断自动全量重载、`manifest.json` 跨进程刷新与 Windows `MoveFileExW` 无空窗原子替换）；持久化并自动推导 `provider_call_id`（`~` 前缀），精确匹配未中时唯一匹配直返原记录，多候选返 `409 Conflict`（`AMBIGUOUS_CALL_ID` + `ambiguous: true` + `candidates`）；
+  - **JS 侧持久性门闩与防套娃**：`src/agent/loop.mjs` 仅在 `putReceipt.durable === true` 时允许折叠 `[TOOL_REF]`；`src/tools/digest-protocol.mjs` `formatTargetArgs` 严禁截断 `ptr`；`src/tools/tool-log-read.mjs` 设为 `foldPolicy: 'never'`、异步读 `v4log:`、透传 `AMBIGUOUS_CALL_ID` 并对 `tool:` 增设可验证同会话 `frames.jsonl` 回退；
+  - **精确守卫、PowerShell 通道与运行态自知**：`src/core-entry.mjs` 磁盘格式化守卫精确化（放行 `Format-List`/`Format-Table`/`--format`，严拦 `format C:`/`Format-Volume`/`Clear-Disk`）；`run_shell` 新增 `shell: "powershell" | "cmd"`（UTF-16LE Base64 `-EncodedCommand` + UTF-8 输出编码 + `$ProgressPreference='SilentlyContinue'`）；`loop.mjs` 静态区注入 `AgentSoul runtime v<APP_VERSION> · source=<实际源码目录>`；`focus-state.mjs` 异步清理磁盘已删除的非 pinned 幽灵文件（含 `realpath` 防 symlink 逃逸）；`context.mjs` + `mcp-tools.mjs` 让 `soul_context` 优先读取原生 `s_*` 会话实测引擎/预算水位（主循环 `pinned: true` + `dispose()` 生命周期清理）。
+- **ECHO 全源覆盖修复、系统噪音净化与 HMM 双轨校准**：
+  - **全源语义覆盖救活**：`src/db/echo-hybrid-search.mjs` 与 `src/adapters/mcp-tools.mjs` 落地 Per-Source 窗口模型回落（`dsh` 47.8 万 512d 窗立即可检索）；`src/db/echo-vectors.mjs` 在 `skipInjected` 下放宽 `actual < expected` 解除 `dsh` 14.1 万词向量假死锁；`soul_echo_semantic_search` 在词向量缺失时平滑降级到句窗 `MaxSim + 0.15 * Top2` 聚合；
+  - **原生 `s_*` 与摘要面闭环**：`src/organs/echo-live.mjs` 默认 `v4Prefixes` 扩为 `['agy-', 'ab-', 's_', 'codex-']` 并解耦 v4 `IMPORTED` 触发异步 `windowize()`；`tools/echo-v4-sync.mjs` 将 `summary` 与 `compaction.summary` 帧正式分流写入 `summaries.jsonl`（带跨代 `cmpId` 预填去重消歧），不再混入 `echo_words`；`tools/echo-window-vectorize.mjs` 改为按源覆盖率升序轮转配额并支持 `--backfill-gaps`；
+  - **系统噪音净化**：`echo-injection-guard.mjs`、`echo-tool-compact.mjs`、`antigravity.mjs` 净化 `<SYSTEM_MESSAGE>`、`[TOOL_REF`、`> ⛬` 及纯 `[tool_calls]` 轨迹；`echo-vector-cache.mjs` / `echo-window-search.mjs` 新增 1B/窗 `isDialogue` 掩码、`echo-graph.mjs` `syncGraph` 仅建对话节点且 `echoGraphSearch` 新增默认过滤 + 同会话多样性软上限（全部工具开放 `includeNonDialogue: true` 回溯原话）；
+  - **HMM 双轨校准**：`echo-graph-hmm.mjs` 与 `hmm-active-dispatcher.mjs` 校准 `seedBoost=0.42` / `idfMin=0.30` / `stayDecay=0.86` / `pushThreshold=0.50` / `shiftReclaimFactor=0.35` / `topicShiftThreshold=0.10`，新增 `dwell` + `fast-track` 双轨触发、强实体续接防误切与净度终审（保持 `renderActiveChainBlock` 逐字节稳定）。
+- **ECHO v4.3 统一自驱动关系算子与五臂离线消融（默认灰度 `off`）**：
+  - `src/db/echo-isotropy.mjs` 升级版本化软白化（`inputNormalized` L2 先单位化 + 零额外开销 `dirNoiseMean/Std` 双校准，只读路径 100% 兼容旧库零 DDL）；`echo-vector-cache.mjs` 暴露 `lookupProjectedWindowVector` 零二次投影复用；
+  - `src/db/echo-math-kernel.mjs` 实装 `projectUnitSoftWhiteDirection`、`calibratedDirectionGate`、`buildRelationalKernel`、`iterateRelationalActivation`（Banach 收缩 $\rho < 1$ 与认证残差上界）、`selfDrivingRelationalRerank`、`pacBayesPairedUpperBound` 与归一化三进制余弦；`echo-signed-rerank.mjs` 新增 `linearizeExactSupersessionOrder`（同源 Kahn 拓扑线性化）；`context-manager.mjs` 浅拷贝打包零污染 `evidenceScore`；
+  - `echo-hybrid-search.mjs` 阶段 5b 接入 `AGENT_SOUL_ECHO_RELATIONAL=off|shadow|on`（默认 `off`）；`benchmarks/v3/echo-ablation-runner.mjs` 在保持旧 `runEchoAblation()` 字节确定性零破坏前提下，新增 `--suite=v43-5arm`（Golden 80 + Hive + JSONL 适配器 + 零泄漏 `sessionId` 切分 + PAC-Bayes-kl 门禁）。
+
 ## [4.2.8-preview.2] — 2026-12-16
 
 AgentSoul v4.2.8-preview.2（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

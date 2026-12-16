@@ -10,23 +10,26 @@ use crate::tool_store::codec::{
     sha256_file_hex, DecodeError, PayloadCodec, MAX_DECOMPRESS_BYTES,
 };
 use crate::tool_store::{
-    is_valid_shard_id, is_valid_token_segment, EvictReport, GrepHit, GrepResult, PutReceipt,
-    QuotaPolicy, SearchQuery, SearchResult, ShardSummary, SliceResult, ToolDigestRow, ToolLogStore,
-    ToolPtr, ToolRecord, ToolRecordInput, ToolStoreError, ToolStoreStats, DEFAULT_MAX_SHARD_BYTES,
-    DEFAULT_READ_LRU_SHARDS,
+    derive_provider_call_id, is_valid_shard_id, is_valid_token_segment, EvictReport, GrepHit,
+    GrepResult, PutReceipt, QuotaPolicy, SearchQuery, SearchResult, ShardSummary, SliceResult,
+    ToolDigestRow, ToolLogStore, ToolPtr, ToolRecord, ToolRecordInput, ToolStoreError,
+    ToolStoreStats, DEFAULT_MAX_SHARD_BYTES, DEFAULT_READ_LRU_SHARDS,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FRAME_MAGIC: &[u8; 4] = b"ASTL";
 const FRAME_VERSION: u8 = 1;
 const FRAME_HEADER_LEN: usize = 16;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB defensive cap
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +98,8 @@ struct FrameMeta {
     #[serde(default)]
     turn_id: Option<String>,
     call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_call_id: Option<String>,
     #[serde(default)]
     parent_call_id: Option<String>,
     #[serde(default)]
@@ -123,6 +128,8 @@ struct IdxEntry {
     #[serde(default)]
     turn_id: Option<String>,
     call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_call_id: Option<String>,
     #[serde(default)]
     parent_call_id: Option<String>,
     #[serde(default)]
@@ -152,6 +159,10 @@ impl IdxEntry {
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
             call_id: self.call_id.clone(),
+            provider_call_id: derive_provider_call_id(
+                self.provider_call_id.as_deref(),
+                &self.call_id,
+            ),
             parent_call_id: self.parent_call_id.clone(),
             child_seq: self.child_seq,
             frame_seq: self.frame_seq,
@@ -181,8 +192,16 @@ impl IdxEntry {
 struct LoadedShardIndex {
     entries: Vec<IdxEntry>,
     by_key: HashMap<(String, String), usize>,
+    /// Keyed by `(session_id, provider_call_id)` -> `entries` indices (deduped by `call_id`, keeping latest).
+    by_provider_key: HashMap<(String, String), Vec<usize>>,
     children_by_parent: HashMap<(String, String), Vec<usize>>,
     postings: HashMap<String, Vec<usize>>,
+    /// Byte offset up to the end of the last complete `\n`-terminated line parsed from `.idx`.
+    loaded_bytes: u64,
+    /// Last observed `.idx` modification time when loaded/refreshed.
+    last_mtime: Option<SystemTime>,
+    /// Whether `.idx` existed on disk at last observation.
+    idx_exists: bool,
     last_access: u64,
 }
 
@@ -191,8 +210,12 @@ impl LoadedShardIndex {
         Self {
             entries: Vec::new(),
             by_key: HashMap::new(),
+            by_provider_key: HashMap::new(),
             children_by_parent: HashMap::new(),
             postings: HashMap::new(),
+            loaded_bytes: 0,
+            last_mtime: None,
+            idx_exists: false,
             last_access: tick,
         }
     }
@@ -201,6 +224,21 @@ impl LoadedShardIndex {
         let idx = self.entries.len();
         let key = (entry.session_id.clone(), entry.call_id.clone());
         self.by_key.insert(key, idx);
+        if let Some(prov_id) =
+            derive_provider_call_id(entry.provider_call_id.as_deref(), &entry.call_id)
+        {
+            let list = self
+                .by_provider_key
+                .entry((entry.session_id.clone(), prov_id))
+                .or_default();
+            list.retain(|&old_i| {
+                self.entries
+                    .get(old_i)
+                    .map(|e| e.call_id.as_str())
+                    != Some(entry.call_id.as_str())
+            });
+            list.push(idx);
+        }
         if let Some(parent) = &entry.parent_call_id {
             self.children_by_parent
                 .entry((entry.session_id.clone(), parent.clone()))
@@ -214,10 +252,60 @@ impl LoadedShardIndex {
         }
         self.entries.push(entry);
     }
+
+    /// Resolves `(session_id, call_id)` within this shard:
+    /// 1. Exact lookup in `by_key`.
+    /// 2. If not found and `call_id` does not contain `~`, lookup `by_provider_key`:
+    ///    - 1 unique match -> returns it
+    ///    - >1 candidates -> returns `ToolStoreError::AmbiguousCallId`
+    ///    - 0 matches -> returns `Ok(None)`
+    fn resolve_entry_idx(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<Option<usize>, ToolStoreError> {
+        if let Some(&idx) = self
+            .by_key
+            .get(&(session_id.to_string(), call_id.to_string()))
+        {
+            return Ok(Some(idx));
+        }
+        if call_id.contains('~') {
+            return Ok(None);
+        }
+        let Some(indices) = self
+            .by_provider_key
+            .get(&(session_id.to_string(), call_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        let valid: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.entries.len())
+            .collect();
+        match valid.len() {
+            0 => Ok(None),
+            1 => Ok(Some(valid[0])),
+            _ => {
+                let candidates = valid
+                    .iter()
+                    .filter_map(|&i| self.entries.get(i).map(|e| e.call_id.clone()))
+                    .collect();
+                Err(ToolStoreError::AmbiguousCallId {
+                    session_id: session_id.to_string(),
+                    provider_call_id: call_id.to_string(),
+                    candidates,
+                })
+            }
+        }
+    }
 }
 
 struct InnerState {
     manifest: Manifest,
+    manifest_len: u64,
+    manifest_mtime: Option<SystemTime>,
     /// In-memory index cache: active shard + up to `max_lru_shards` sealed shards.
     shard_cache: HashMap<String, LoadedShardIndex>,
     tick: u64,
@@ -243,20 +331,15 @@ impl RollingPackToolStore {
     ) -> Result<Self, ToolStoreError> {
         // Lazy directory creation: never mkdir on startup so read-only / idle
         // kernel processes leave dataDir untouched (honors g2a readonly invariant).
-        let manifest_path = root_dir.join("manifest.json");
-        let manifest = if manifest_path.exists() {
-            let raw = fs::read_to_string(&manifest_path)
-                .map_err(|e| ToolStoreError::Io(format!("read manifest.json failed: {}", e)))?;
-            serde_json::from_str::<Manifest>(&raw).unwrap_or_default()
-        } else {
-            Manifest::default()
-        };
+        let (manifest, manifest_len, manifest_mtime) = load_manifest_or_default(&root_dir)?;
         Ok(Self {
             root_dir,
             max_shard_bytes: max_shard_bytes.max(1024),
             max_lru_shards: max_lru_shards.max(1),
             inner: Mutex::new(InnerState {
                 manifest,
+                manifest_len,
+                manifest_mtime,
                 shard_cache: HashMap::new(),
                 tick: 0,
             }),
@@ -290,29 +373,111 @@ impl RollingPackToolStore {
         ))
     }
 
-    fn save_manifest(&self, manifest: &Manifest) -> Result<(), ToolStoreError> {
+    fn next_manifest_tmp_path(&self) -> PathBuf {
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.root_dir
+            .join(format!("manifest.json.{}.{}.tmp", std::process::id(), seq))
+    }
+
+    fn save_manifest(&self, st: &mut InnerState) -> Result<(), ToolStoreError> {
         self.ensure_root_dir()?;
-        let bytes = serde_json::to_vec_pretty(manifest)
+        let bytes = serde_json::to_vec_pretty(&st.manifest)
             .map_err(|e| ToolStoreError::Io(format!("serialize manifest failed: {}", e)))?;
-        let tmp_path = self.root_dir.join("manifest.json.tmp");
+        let tmp_path = self.next_manifest_tmp_path();
         let final_path = self.manifest_path();
         {
             let mut f = File::create(&tmp_path)
                 .map_err(|e| ToolStoreError::Io(format!("create manifest tmp failed: {}", e)))?;
-            f.write_all(&bytes)
-                .map_err(|e| ToolStoreError::Io(format!("write manifest tmp failed: {}", e)))?;
+            if let Err(e) = f.write_all(&bytes) {
+                drop(f);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(ToolStoreError::Io(format!(
+                    "write manifest tmp failed: {}",
+                    e
+                )));
+            }
             let _ = f.sync_all();
         }
-        // On Windows, rename over an existing file can fail; replace cleanly.
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path);
+        // Atomic replace without a delete->rename window; retry with short adaptive backoff
+        // on transient Windows sharing/access conflicts (MoveFileExW returns ERROR_ACCESS_DENIED
+        // if another reader/writer briefly holds an open handle to manifest.json).
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let backoff_ms = [1u64, 2, 5, 10, 20, 30, 50];
+        let mut attempt = 0usize;
+        let last_err = loop {
+            match atomic_replace_file(&tmp_path, &final_path) {
+                Ok(()) => break None,
+                Err(e) => {
+                    let transient = is_transient_replace_error(&e);
+                    if !transient || Instant::now() >= deadline {
+                        break Some(e);
+                    }
+                    if attempt < 4 {
+                        std::thread::yield_now();
+                    } else {
+                        let base = backoff_ms[(attempt - 4).min(backoff_ms.len() - 1)];
+                        let jitter = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed) % 5;
+                        std::thread::sleep(Duration::from_millis(base.saturating_add(jitter)));
+                    }
+                    attempt += 1;
+                }
+            }
+        };
+        if let Some(e) = last_err {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ToolStoreError::Io(format!(
+                "commit manifest.json failed: {}",
+                e
+            )));
         }
-        fs::rename(&tmp_path, &final_path)
-            .map_err(|e| ToolStoreError::Io(format!("commit manifest.json failed: {}", e)))?;
+        if let Ok(meta) = fs::metadata(&final_path) {
+            st.manifest_len = meta.len();
+            st.manifest_mtime = meta.modified().ok();
+        }
         Ok(())
     }
 
-    fn ensure_shard_loaded<'a>(
+    /// Unconditionally reloads `manifest.json` from disk if present and valid.
+    /// Returns `true` if reloaded successfully.
+    fn reload_manifest_from_disk(&self, st: &mut InnerState) -> bool {
+        let manifest_path = self.manifest_path();
+        let Ok(meta) = fs::metadata(&manifest_path) else {
+            return false;
+        };
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<Manifest>(&raw) else {
+            return false;
+        };
+        // Drop cached indexes for any shard that was pruned or archived externally.
+        for pruned_id in parsed.pruned_shards.keys() {
+            st.shard_cache.remove(pruned_id);
+        }
+        for arch_id in parsed.archived_shards.keys() {
+            st.shard_cache.remove(arch_id);
+        }
+        st.manifest = parsed;
+        st.manifest_len = meta.len();
+        st.manifest_mtime = meta.modified().ok();
+        true
+    }
+
+    /// Reloads `manifest.json` only if its size or mtime changed on disk.
+    fn refresh_manifest_if_changed(&self, st: &mut InnerState) -> bool {
+        let manifest_path = self.manifest_path();
+        let Ok(meta) = fs::metadata(&manifest_path) else {
+            return false;
+        };
+        let disk_len = meta.len();
+        let disk_mtime = meta.modified().ok();
+        if disk_len == st.manifest_len && disk_mtime == st.manifest_mtime {
+            return false;
+        }
+        self.reload_manifest_from_disk(st)
+    }
+
+    fn ensure_shard_fresh<'a>(
         &self,
         st: &'a mut InnerState,
         shard_id: &str,
@@ -320,46 +485,82 @@ impl RollingPackToolStore {
         st.tick = st.tick.wrapping_add(1);
         let tick = st.tick;
 
-        if st.shard_cache.contains_key(shard_id) {
-            if let Some(entry) = st.shard_cache.get_mut(shard_id) {
-                entry.last_access = tick;
-            }
-            return st.shard_cache.get_mut(shard_id).ok_or_else(|| {
-                ToolStoreError::Io(format!("shard cache lookup failed: {}", shard_id))
-            });
-        }
-
         let (pack_name, idx_name) = Self::shard_files(shard_id)?;
         let pack_path = self.root_dir.join(&pack_name);
         let idx_path = self.root_dir.join(&idx_name);
 
-        let mut loaded = LoadedShardIndex::new(tick);
-        let mut need_rebuild = !idx_path.exists() && pack_path.exists();
+        let idx_meta = fs::metadata(&idx_path).ok();
+        let current_exists = idx_meta.is_some();
+        let current_len = idx_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let current_mtime = idx_meta.as_ref().and_then(|m| m.modified().ok());
 
-        if idx_path.exists() {
-            match File::open(&idx_path) {
-                Ok(f) => {
-                    let reader = BufReader::new(f);
-                    for line_res in reader.lines() {
-                        match line_res {
-                            Ok(line) => {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                match serde_json::from_str::<IdxEntry>(trimmed) {
-                                    Ok(ent) => loaded.insert_entry(ent),
-                                    Err(_) => {
-                                        need_rebuild = true;
-                                        break;
-                                    }
-                                }
+        let mut need_full_reload = false;
+        if let Some(cached) = st.shard_cache.get_mut(shard_id) {
+            cached.last_access = tick;
+            if !current_exists {
+                if cached.idx_exists || pack_path.exists() {
+                    need_full_reload = true;
+                } else {
+                    return st.shard_cache.get_mut(shard_id).ok_or_else(|| {
+                        ToolStoreError::Io(format!("shard cache lookup failed: {}", shard_id))
+                    });
+                }
+            } else if current_len < cached.loaded_bytes {
+                // File shrunk (rebuilt/rotated externally): drop cache and full reload.
+                need_full_reload = true;
+            } else if current_len > cached.loaded_bytes {
+                // Cross-process append: incrementally parse only complete `\n`-terminated lines.
+                match read_complete_idx_lines(&idx_path, cached.loaded_bytes) {
+                    Ok((new_entries, new_offset, corrupt)) => {
+                        if corrupt {
+                            need_full_reload = true;
+                        } else {
+                            for ent in new_entries {
+                                cached.insert_entry(ent);
                             }
-                            Err(_) => {
-                                need_rebuild = true;
-                                break;
-                            }
+                            cached.loaded_bytes = new_offset;
+                            cached.last_mtime = current_mtime;
+                            cached.idx_exists = true;
+                            return st.shard_cache.get_mut(shard_id).ok_or_else(|| {
+                                ToolStoreError::Io(format!(
+                                    "shard cache lookup failed: {}",
+                                    shard_id
+                                ))
+                            });
                         }
+                    }
+                    Err(_) => {
+                        need_full_reload = true;
+                    }
+                }
+            } else {
+                // Same size as already parsed offset; keep cached index hot.
+                cached.last_mtime = current_mtime;
+                cached.idx_exists = true;
+                return st.shard_cache.get_mut(shard_id).ok_or_else(|| {
+                    ToolStoreError::Io(format!("shard cache lookup failed: {}", shard_id))
+                });
+            }
+        }
+
+        if need_full_reload {
+            st.shard_cache.remove(shard_id);
+        }
+
+        let mut loaded = LoadedShardIndex::new(tick);
+        let mut need_rebuild = !current_exists && pack_path.exists();
+
+        if current_exists {
+            match read_complete_idx_lines(&idx_path, 0) {
+                Ok((entries, consumed, corrupt)) => {
+                    for ent in entries {
+                        loaded.insert_entry(ent);
+                    }
+                    loaded.loaded_bytes = consumed;
+                    loaded.last_mtime = current_mtime;
+                    loaded.idx_exists = true;
+                    if corrupt {
+                        need_rebuild = true;
                     }
                 }
                 Err(_) => {
@@ -446,12 +647,15 @@ impl RollingPackToolStore {
             }
             if let Ok(meta) = serde_json::from_slice::<FrameMeta>(&payload[4..4 + meta_len]) {
                 let pack_len = u32::try_from(frame_total).unwrap_or(u32::MAX);
+                let provider_call_id =
+                    derive_provider_call_id(meta.provider_call_id.as_deref(), &meta.call_id);
                 let ent = IdxEntry {
                     ptr: meta.ptr,
                     shard_id: shard_id.to_string(),
                     session_id: meta.session_id,
                     turn_id: meta.turn_id,
                     call_id: meta.call_id,
+                    provider_call_id,
                     parent_call_id: meta.parent_call_id,
                     child_seq: meta.child_seq,
                     frame_seq: meta.frame_seq,
@@ -481,13 +685,20 @@ impl RollingPackToolStore {
         let tmp_idx = idx_path.with_extension("idx.tmp");
         if let Ok(mut out) = File::create(&tmp_idx) {
             for line in &rebuilt_lines {
-                let _ = writeln!(out, "{}", line);
+                let _ = out.write_all(line.as_bytes());
+                let _ = out.write_all(b"\n");
             }
             let _ = out.sync_all();
+            drop(out);
             if idx_path.exists() {
                 let _ = fs::remove_file(idx_path);
             }
             let _ = fs::rename(&tmp_idx, idx_path);
+        }
+        if let Ok(meta) = fs::metadata(idx_path) {
+            loaded.loaded_bytes = meta.len();
+            loaded.last_mtime = meta.modified().ok();
+            loaded.idx_exists = true;
         }
 
         Ok(loaded)
@@ -585,12 +796,15 @@ impl RollingPackToolStore {
         let raw_args_json = String::from_utf8_lossy(&args_raw).into_owned();
         let raw_output = String::from_utf8_lossy(&out_raw).into_owned();
 
+        let provider_call_id =
+            derive_provider_call_id(meta.provider_call_id.as_deref(), &meta.call_id);
         Ok(ToolRecord {
             ptr: meta.ptr,
             shard_id: meta.shard_id,
             session_id: meta.session_id,
             turn_id: meta.turn_id,
             call_id: meta.call_id,
+            provider_call_id,
             parent_call_id: meta.parent_call_id,
             child_seq: meta.child_seq,
             frame_seq: meta.frame_seq,
@@ -681,7 +895,7 @@ impl RollingPackToolStore {
         if let Some(parent_id) = rec.parent_call_id.as_deref() {
             if let Some(active_id) = st.manifest.active_shard_id.clone() {
                 let has_parent = {
-                    let loaded = self.ensure_shard_loaded(st, &active_id)?;
+                    let loaded = self.ensure_shard_fresh(st, &active_id)?;
                     loaded
                         .by_key
                         .contains_key(&(rec.session_id.clone(), parent_id.to_string()))
@@ -766,6 +980,67 @@ impl RollingPackToolStore {
             next_part = next_part.saturating_add(1);
         }
     }
+
+    fn lookup_session_call_in_shards(
+        &self,
+        st: &mut InnerState,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<Option<(String, u64, u32)>, ToolStoreError> {
+        let shard_ids: Vec<String> = st
+            .manifest
+            .shards
+            .iter()
+            .rev()
+            .map(|s| s.shard_id.clone())
+            .collect();
+        let allow_provider_alias = !call_id.contains('~');
+        let mut alias_locs: HashMap<String, (String, u64, u32)> = HashMap::new();
+        let mut alias_order: Vec<String> = Vec::new();
+
+        for sid in shard_ids {
+            let loaded = self.ensure_shard_fresh(st, &sid)?;
+            if let Some(&i) = loaded
+                .by_key
+                .get(&(session_id.to_string(), call_id.to_string()))
+            {
+                if let Some(e) = loaded.entries.get(i) {
+                    return Ok(Some((e.shard_id.clone(), e.pack_offset, e.pack_len)));
+                }
+            }
+            if allow_provider_alias {
+                if let Some(indices) = loaded
+                    .by_provider_key
+                    .get(&(session_id.to_string(), call_id.to_string()))
+                {
+                    for &i in indices {
+                        if let Some(e) = loaded.entries.get(i) {
+                            if !alias_locs.contains_key(&e.call_id) {
+                                alias_order.push(e.call_id.clone());
+                                alias_locs.insert(
+                                    e.call_id.clone(),
+                                    (e.shard_id.clone(), e.pack_offset, e.pack_len),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !allow_provider_alias {
+            return Ok(None);
+        }
+        match alias_order.len() {
+            0 => Ok(None),
+            1 => Ok(alias_locs.remove(&alias_order[0])),
+            _ => Err(ToolStoreError::AmbiguousCallId {
+                session_id: session_id.to_string(),
+                provider_call_id: call_id.to_string(),
+                candidates: alias_order,
+            }),
+        }
+    }
 }
 
 impl ToolLogStore for RollingPackToolStore {
@@ -801,6 +1076,7 @@ impl ToolLogStore for RollingPackToolStore {
             encode_payload(rec.raw_output.as_bytes()).map_err(ToolStoreError::Io)?;
 
         let mut st = self.inner.lock();
+        self.refresh_manifest_if_changed(&mut st);
         let (shard_id, rolled_new_shard) =
             self.select_target_shard(&mut st, &rec, &ym, &created_at, now_ms)?;
 
@@ -819,6 +1095,8 @@ impl ToolLogStore for RollingPackToolStore {
         } else {
             0.0
         };
+        let provider_call_id =
+            derive_provider_call_id(rec.provider_call_id.as_deref(), &rec.call_id);
 
         let meta = FrameMeta {
             ptr: ptr.clone(),
@@ -826,6 +1104,7 @@ impl ToolLogStore for RollingPackToolStore {
             session_id: rec.session_id.clone(),
             turn_id: rec.turn_id.clone(),
             call_id: rec.call_id.clone(),
+            provider_call_id,
             parent_call_id: rec.parent_call_id.clone(),
             child_seq: rec.child_seq,
             frame_seq: rec.frame_seq,
@@ -900,6 +1179,7 @@ impl ToolLogStore for RollingPackToolStore {
             session_id: meta.session_id,
             turn_id: meta.turn_id,
             call_id: meta.call_id,
+            provider_call_id: meta.provider_call_id,
             parent_call_id: meta.parent_call_id,
             child_seq: meta.child_seq,
             frame_seq: meta.frame_seq,
@@ -918,20 +1198,43 @@ impl ToolLogStore for RollingPackToolStore {
             pack_len: frame_total_len,
         };
 
-        let idx_line = serde_json::to_string(&idx_entry)
+        let mut idx_line = serde_json::to_string(&idx_entry)
             .map_err(|e| ToolStoreError::Io(format!("serialize idx entry failed: {}", e)))?;
+        idx_line.push('\n');
+        let written_idx_bytes = idx_line.len() as u64;
         let mut idxf = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&idx_path)
             .map_err(|e| ToolStoreError::Io(format!("open idx for append failed: {}", e)))?;
-        writeln!(idxf, "{}", idx_line)
+        idxf.write_all(idx_line.as_bytes())
             .map_err(|e| ToolStoreError::Io(format!("append idx failed: {}", e)))?;
-        let new_idx_bytes = idxf.metadata().map(|m| m.len()).unwrap_or(0);
+        let idx_meta = idxf.metadata().ok();
+        let new_idx_bytes = idx_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let new_idx_mtime = idx_meta.as_ref().and_then(|m| m.modified().ok());
 
-        {
-            let loaded = self.ensure_shard_loaded(&mut st, &shard_id)?;
-            loaded.insert_entry(idx_entry);
+        // Fast-path in-memory update only when disk offset matches our exact append;
+        // otherwise delegate to `ensure_shard_fresh` so cross-process writes are never duplicated or skipped.
+        let fast_updated = {
+            let inner = &mut *st;
+            if let Some(cached) = inner.shard_cache.get_mut(&shard_id) {
+                if cached.loaded_bytes.saturating_add(written_idx_bytes) == new_idx_bytes {
+                    inner.tick = inner.tick.wrapping_add(1);
+                    cached.insert_entry(idx_entry);
+                    cached.loaded_bytes = new_idx_bytes;
+                    cached.last_mtime = new_idx_mtime;
+                    cached.idx_exists = true;
+                    cached.last_access = inner.tick;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !fast_updated {
+            let _ = self.ensure_shard_fresh(&mut st, &shard_id)?;
         }
 
         if let Some(sm) = st
@@ -944,7 +1247,7 @@ impl ToolLogStore for RollingPackToolStore {
             sm.idx_bytes = new_idx_bytes;
             sm.record_count = sm.record_count.saturating_add(1);
         }
-        self.save_manifest(&st.manifest)?;
+        self.save_manifest(&mut st)?;
 
         Ok(PutReceipt {
             ok: true,
@@ -965,24 +1268,47 @@ impl ToolLogStore for RollingPackToolStore {
         let loc = {
             let mut st = self.inner.lock();
             if !self.check_shard_status(&st, &ptr.shard_id)? {
-                return Ok(None);
+                self.reload_manifest_from_disk(&mut st);
+                if !self.check_shard_status(&st, &ptr.shard_id)? {
+                    return Ok(None);
+                }
             }
-            let loaded = self.ensure_shard_loaded(&mut st, &ptr.shard_id)?;
+            let loaded = self.ensure_shard_fresh(&mut st, &ptr.shard_id)?;
             // If childSeq is requested on a parent ptr, locate that child inside the same shard
             let entry_opt = if let Some(cseq) = ptr.child_seq {
-                loaded
+                let exact_child = loaded
                     .children_by_parent
                     .get(&(ptr.session_id.clone(), ptr.call_id.clone()))
                     .and_then(|indices| {
                         indices.iter().copied().find_map(|i| {
                             loaded.entries.get(i).filter(|e| e.child_seq == Some(cseq))
                         })
-                    })
+                    });
+                if exact_child.is_some() {
+                    exact_child
+                } else if !ptr.call_id.contains('~') {
+                    if let Some(parent_idx) =
+                        loaded.resolve_entry_idx(&ptr.session_id, &ptr.call_id)?
+                    {
+                        let parent_call_id = loaded.entries[parent_idx].call_id.clone();
+                        loaded
+                            .children_by_parent
+                            .get(&(ptr.session_id.clone(), parent_call_id))
+                            .and_then(|indices| {
+                                indices.iter().copied().find_map(|i| {
+                                    loaded.entries.get(i).filter(|e| e.child_seq == Some(cseq))
+                                })
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 loaded
-                    .by_key
-                    .get(&(ptr.session_id.clone(), ptr.call_id.clone()))
-                    .and_then(|&i| loaded.entries.get(i))
+                    .resolve_entry_idx(&ptr.session_id, &ptr.call_id)?
+                    .and_then(|i| loaded.entries.get(i))
             };
             entry_opt.map(|e| (e.shard_id.clone(), e.pack_offset, e.pack_len))
         };
@@ -1004,27 +1330,34 @@ impl ToolLogStore for RollingPackToolStore {
         }
         let loc = {
             let mut st = self.inner.lock();
-            let shard_ids: Vec<String> = st
+            self.refresh_manifest_if_changed(&mut st);
+            let prev_shards: Vec<String> = st
                 .manifest
                 .shards
                 .iter()
-                .rev()
                 .map(|s| s.shard_id.clone())
                 .collect();
-            let mut found = None;
-            for sid in shard_ids {
-                let loaded = self.ensure_shard_loaded(&mut st, &sid)?;
-                if let Some(&i) = loaded
-                    .by_key
-                    .get(&(session_id.to_string(), call_id.to_string()))
-                {
-                    if let Some(e) = loaded.entries.get(i) {
-                        found = Some((e.shard_id.clone(), e.pack_offset, e.pack_len));
-                        break;
+            match self.lookup_session_call_in_shards(&mut st, session_id, call_id)? {
+                Some(hit) => Some(hit),
+                None => {
+                    // Fallback: force a manifest reload in case another process created a new shard.
+                    if self.reload_manifest_from_disk(&mut st) {
+                        let new_shards: Vec<String> = st
+                            .manifest
+                            .shards
+                            .iter()
+                            .map(|s| s.shard_id.clone())
+                            .collect();
+                        if new_shards != prev_shards {
+                            self.lookup_session_call_in_shards(&mut st, session_id, call_id)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
                 }
             }
-            found
         };
         let Some((sid, offset, len)) = loc else {
             return Ok(None);
@@ -1217,13 +1550,30 @@ impl ToolLogStore for RollingPackToolStore {
     ) -> Result<Vec<ToolDigestRow>, ToolStoreError> {
         let mut st = self.inner.lock();
         if !self.check_shard_status(&st, &parent_ptr.shard_id)? {
-            return Ok(Vec::new());
+            self.reload_manifest_from_disk(&mut st);
+            if !self.check_shard_status(&st, &parent_ptr.shard_id)? {
+                return Ok(Vec::new());
+            }
         }
-        let loaded = self.ensure_shard_loaded(&mut st, &parent_ptr.shard_id)?;
-        let Some(indices) = loaded
-            .children_by_parent
-            .get(&(parent_ptr.session_id.clone(), parent_ptr.call_id.clone()))
-        else {
+        let loaded = self.ensure_shard_fresh(&mut st, &parent_ptr.shard_id)?;
+        let parent_key = (parent_ptr.session_id.clone(), parent_ptr.call_id.clone());
+        let indices = if let Some(list) = loaded.children_by_parent.get(&parent_key) {
+            Some(list)
+        } else if !parent_ptr.call_id.contains('~') {
+            if let Some(parent_idx) =
+                loaded.resolve_entry_idx(&parent_ptr.session_id, &parent_ptr.call_id)?
+            {
+                let resolved_call_id = loaded.entries[parent_idx].call_id.clone();
+                loaded
+                    .children_by_parent
+                    .get(&(parent_ptr.session_id.clone(), resolved_call_id))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(indices) = indices else {
             return Ok(Vec::new());
         };
         let mut rows: Vec<ToolDigestRow> = indices
@@ -1249,6 +1599,7 @@ impl ToolLogStore for RollingPackToolStore {
         let query_grams = tokenize_2grams(&q_lower);
 
         let mut st = self.inner.lock();
+        self.refresh_manifest_if_changed(&mut st);
         let shard_ids: Vec<String> = st
             .manifest
             .shards
@@ -1265,7 +1616,7 @@ impl ToolLogStore for RollingPackToolStore {
                 break;
             }
             shards_scanned += 1;
-            let loaded = self.ensure_shard_loaded(&mut st, &sid)?;
+            let loaded = self.ensure_shard_fresh(&mut st, &sid)?;
 
             // Use 2-gram inverted index when query has >=1 gram, else scan newest entries first
             let candidate_indices: Vec<usize> = if !query_grams.is_empty() {
@@ -1425,7 +1776,7 @@ impl ToolLogStore for RollingPackToolStore {
 
         st.manifest.shards = keep_shards;
         if !evicted_shards.is_empty() {
-            self.save_manifest(&st.manifest)?;
+            self.save_manifest(&mut st)?;
         }
 
         Ok(EvictReport {
@@ -1440,7 +1791,8 @@ impl ToolLogStore for RollingPackToolStore {
     }
 
     fn stats(&self) -> Result<ToolStoreStats, ToolStoreError> {
-        let st = self.inner.lock();
+        let mut st = self.inner.lock();
+        self.refresh_manifest_if_changed(&mut st);
         let total_records = st
             .manifest
             .shards
@@ -1483,11 +1835,197 @@ impl ToolLogStore for RollingPackToolStore {
     }
 }
 
+/// Reads newly appended bytes from `idx_path` starting at `start_offset` and parses ONLY
+/// complete `\n`-terminated JSON lines. Any trailing incomplete line without `\n` is left
+/// unconsumed (no error, offset does not advance past the last `\n`) so concurrent writers
+/// can finish flushing safely.
+fn read_complete_idx_lines(
+    idx_path: &Path,
+    start_offset: u64,
+) -> Result<(Vec<IdxEntry>, u64, bool), std::io::Error> {
+    let mut f = File::open(idx_path)?;
+    let file_len = f.metadata()?.len();
+    if file_len <= start_offset {
+        return Ok((Vec::new(), start_offset, false));
+    }
+    f.seek(SeekFrom::Start(start_offset))?;
+    let to_read = file_len - start_offset;
+    let mut buf = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+    f.take(to_read).read_to_end(&mut buf)?;
+
+    let mut entries = Vec::new();
+    let mut consumed = 0usize;
+    let mut corrupt = false;
+    let mut pos = 0usize;
+
+    while let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') {
+        let line_end = pos + rel_nl;
+        let line_bytes = &buf[pos..line_end];
+        pos = line_end + 1;
+        match std::str::from_utf8(line_bytes) {
+            Ok(line_str) => {
+                let trimmed = line_str.trim();
+                if trimmed.is_empty() {
+                    consumed = pos;
+                    continue;
+                }
+                match serde_json::from_str::<IdxEntry>(trimmed) {
+                    Ok(ent) => {
+                        entries.push(ent);
+                        consumed = pos;
+                    }
+                    Err(_) => {
+                        corrupt = true;
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                corrupt = true;
+                break;
+            }
+        }
+    }
+
+    Ok((
+        entries,
+        start_offset.saturating_add(consumed as u64),
+        corrupt,
+    ))
+}
+
 fn map_decode_error(e: DecodeError) -> ToolStoreError {
     match e {
         DecodeError::LimitExceeded { limit } => ToolStoreError::DecompressLimitExceeded { limit },
         DecodeError::Corrupt(m) => ToolStoreError::CorruptFrame(m),
     }
+}
+
+fn dir_has_pack_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        if let Some(name) = ent.file_name().to_str() {
+            if name.ends_with(".pack") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn load_manifest_or_default(
+    root_dir: &Path,
+) -> Result<(Manifest, u64, Option<SystemTime>), ToolStoreError> {
+    let manifest_path = root_dir.join("manifest.json");
+    let backoffs_ms = [25u64, 50u64];
+    let mut attempt = 0usize;
+    loop {
+        match fs::read_to_string(&manifest_path) {
+            Ok(raw) => {
+                let meta = fs::metadata(&manifest_path).ok();
+                let len = meta.as_ref().map(|m| m.len()).unwrap_or(raw.len() as u64);
+                let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+                match serde_json::from_str::<Manifest>(&raw) {
+                    Ok(parsed) => return Ok((parsed, len, mtime)),
+                    Err(_) if attempt < backoffs_ms.len() && dir_has_pack_files(root_dir) => {
+                        std::thread::sleep(Duration::from_millis(backoffs_ms[attempt]));
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        if dir_has_pack_files(root_dir) {
+                            return Err(ToolStoreError::Io(
+                                "manifest.json is unreadable/corrupted while .pack shards exist"
+                                    .to_string(),
+                            ));
+                        }
+                        return Ok((Manifest::default(), len, mtime));
+                    }
+                }
+            }
+            Err(e) => {
+                let transient = e.kind() == std::io::ErrorKind::NotFound
+                    || is_transient_replace_error(&e);
+                if transient {
+                    if dir_has_pack_files(root_dir) {
+                        if attempt < backoffs_ms.len() {
+                            std::thread::sleep(Duration::from_millis(backoffs_ms[attempt]));
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(ToolStoreError::Io(format!(
+                            "read manifest.json failed while .pack shards exist (after {} retries): {}",
+                            backoffs_ms.len(),
+                            e
+                        )));
+                    }
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return Ok((Manifest::default(), 0, None));
+                    }
+                }
+                return Err(ToolStoreError::Io(format!(
+                    "read manifest.json failed: {}",
+                    e
+                )));
+            }
+        }
+    }
+}
+
+fn is_transient_replace_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5) | ERROR_SHARING_VIOLATION (32) | ERROR_LOCK_VIOLATION (33)
+        if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src.as_os_str().encode_wide().chain(once(0)).collect();
+    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().chain(once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
 }
 
 fn move_file_safe(src: &Path, dst: &Path) -> Result<(), ToolStoreError> {
@@ -1641,6 +2179,7 @@ mod tests {
             session_id: session.into(),
             turn_id: Some("turn-1".into()),
             call_id: call.into(),
+            provider_call_id: None,
             parent_call_id: None,
             child_seq: None,
             pin_shard_id: None,
@@ -1838,6 +2377,522 @@ mod tests {
         let err = reopened.get_by_ptr(&p1_ptr).unwrap_err();
         assert_eq!(err.code(), "TOOL_SHARD_ARCHIVED");
         assert!(archive_dir.join("tool-logs-202612-p1.pack").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cross_process_idx_incremental_hot_reload() {
+        let dir = temp_store_dir("hot_reload");
+        let reader = RollingPackToolStore::open_with_config(dir.clone(), 1600, 4).expect("reader");
+        let writer = RollingPackToolStore::open_with_config(dir.clone(), 1600, 4).expect("writer");
+
+        // Initial write via reader so reader populates its `shard_cache` for 202612p1
+        let r1 = reader
+            .put(sample_rec("s_hot", "call_1", "read_file", "first record"))
+            .expect("put 1");
+        let ptr1 = ToolPtr::parse(&r1.ptr).expect("ptr1");
+        assert_eq!(
+            reader
+                .get_by_ptr(&ptr1)
+                .expect("get1")
+                .expect("some1")
+                .raw_output,
+            "first record"
+        );
+
+        // External process (independent `writer` instance) appends a new record to the same shard
+        let r2 = writer
+            .put(sample_rec(
+                "s_hot",
+                "call_ext_2",
+                "run_shell",
+                "cross-process appended output",
+            ))
+            .expect("writer put 2");
+        assert_eq!(r2.shard_id, r1.shard_id);
+
+        // Reader already holds `shard_cache` for p1, must incrementally hot-reload the new `.idx` line
+        let ptr2 = ToolPtr::parse(&r2.ptr).expect("ptr2");
+        let got2 = reader
+            .get_by_ptr(&ptr2)
+            .expect("hot get2")
+            .expect("should see externally appended record");
+        assert_eq!(got2.raw_output, "cross-process appended output");
+
+        // Also visible via `get_by_session_call` and `search_digests`
+        let got2_sc = reader
+            .get_by_session_call("s_hot", "call_ext_2")
+            .expect("sc")
+            .expect("some sc");
+        assert_eq!(got2_sc.raw_output, "cross-process appended output");
+
+        // External process rolls over to a brand new shard (202612p2) and updates manifest.json
+        let _r3 = writer
+            .put(sample_rec("s_hot", "call_fill", "write_file", &"z".repeat(2200)))
+            .expect("writer put fill");
+        let r4 = writer
+            .put(sample_rec(
+                "s_hot",
+                "call_new_shard",
+                "read_file",
+                "record in externally created shard",
+            ))
+            .expect("writer put new shard");
+        assert_ne!(r4.shard_id, r1.shard_id);
+
+        // Reader had never seen `r4.shard_id` in its in-memory manifest -> must reload manifest.json
+        let ptr4 = ToolPtr::parse(&r4.ptr).expect("ptr4");
+        let got4 = reader
+            .get_by_ptr(&ptr4)
+            .expect("get4")
+            .expect("should discover new shard via manifest reload");
+        assert_eq!(got4.raw_output, "record in externally created shard");
+
+        let got4_sc = reader
+            .get_by_session_call("s_hot", "call_new_shard")
+            .expect("get4 sc")
+            .expect("some4 sc");
+        assert_eq!(got4_sc.shard_id, r4.shard_id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_idx_incomplete_trailing_half_line_is_safe() {
+        let dir = temp_store_dir("half_line");
+        let reader = RollingPackToolStore::open(dir.clone()).expect("reader");
+        let writer = RollingPackToolStore::open(dir.clone()).expect("writer");
+
+        let r1 = reader
+            .put(sample_rec("s_half", "call_1", "read_file", "line one"))
+            .expect("put1");
+        let ptr1 = ToolPtr::parse(&r1.ptr).expect("ptr1");
+        assert!(reader.get_by_ptr(&ptr1).expect("get1").is_some());
+
+        // Let writer append a second record to `.pack` + `.idx`, then slice the newly written `.idx` line in half
+        let (_, idx_name) = RollingPackToolStore::shard_files(&r1.shard_id).expect("names");
+        let idx_path = dir.join(&idx_name);
+        let len_before = fs::metadata(&idx_path).expect("stat before").len() as usize;
+
+        let r2 = writer
+            .put(sample_rec("s_half", "call_2", "read_file", "line two"))
+            .expect("put2");
+        let full_bytes = fs::read(&idx_path).expect("read full idx");
+        let new_line_bytes = &full_bytes[len_before..];
+        assert!(new_line_bytes.ends_with(b"\n"));
+        let split_at = new_line_bytes.len() / 2;
+        assert!(split_at > 5);
+
+        // Overwrite `.idx` with first complete line + first half of second line (no trailing `\n`)
+        let mut partial = Vec::with_capacity(len_before + split_at);
+        partial.extend_from_slice(&full_bytes[..len_before]);
+        partial.extend_from_slice(&new_line_bytes[..split_at]);
+        fs::write(&idx_path, &partial).expect("write partial idx");
+
+        // Reader must NOT error, must still serve record 1, must NOT see incomplete record 2,
+        // and must NOT advance `loaded_bytes` past `len_before`
+        assert_eq!(
+            reader
+                .get_by_ptr(&ptr1)
+                .expect("get1 with half line")
+                .expect("some1")
+                .raw_output,
+            "line one"
+        );
+        let ptr2 = ToolPtr::parse(&r2.ptr).expect("ptr2");
+        assert!(reader
+            .get_by_ptr(&ptr2)
+            .expect("get2 with half line should not error")
+            .is_none());
+        {
+            let st = reader.inner.lock();
+            let cached = st.shard_cache.get(&r1.shard_id).expect("cached");
+            assert_eq!(cached.loaded_bytes, len_before as u64);
+            assert_eq!(cached.entries.len(), 1);
+        }
+
+        // Now finish writing the remaining bytes including `\n`
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&idx_path)
+            .expect("open append");
+        f.write_all(&new_line_bytes[split_at..])
+            .expect("finish half line");
+        drop(f);
+
+        // Immediately readable on next query
+        let got2 = reader
+            .get_by_ptr(&ptr2)
+            .expect("get2 after complete")
+            .expect("record 2 should now be visible");
+        assert_eq!(got2.raw_output, "line two");
+        {
+            let st = reader.inner.lock();
+            let cached = st.shard_cache.get(&r1.shard_id).expect("cached");
+            assert_eq!(cached.loaded_bytes, full_bytes.len() as u64);
+            assert_eq!(cached.entries.len(), 2);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_idx_shrink_triggers_full_reload() {
+        let dir = temp_store_dir("shrink_reload");
+        let store = RollingPackToolStore::open(dir.clone()).expect("open");
+
+        let r1 = store
+            .put(sample_rec("s_shr", "call_1", "read_file", "keep me"))
+            .expect("put1");
+        let r2 = store
+            .put(sample_rec("s_shr", "call_2", "read_file", "remove from idx"))
+            .expect("put2");
+        let ptr1 = ToolPtr::parse(&r1.ptr).expect("ptr1");
+        let ptr2 = ToolPtr::parse(&r2.ptr).expect("ptr2");
+        assert!(store.get_by_ptr(&ptr2).expect("get2").is_some());
+
+        // Externally shrink `.idx` back to only the first line (simulating rotation/rebuild)
+        let (_, idx_name) = RollingPackToolStore::shard_files(&r1.shard_id).expect("names");
+        let idx_path = dir.join(&idx_name);
+        let content = fs::read_to_string(&idx_path).expect("read idx");
+        let first_line = content.lines().next().expect("line1");
+        fs::write(&idx_path, format!("{}\n", first_line)).expect("truncate idx");
+
+        // Cache detects `current_len < loaded_bytes`, clears and reloads cleanly
+        assert!(store.get_by_ptr(&ptr1).expect("get1").is_some());
+        assert!(store.get_by_ptr(&ptr2).expect("get2 after shrink").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_provider_call_id_unique_fallback_and_ambiguous_conflict() {
+        let dir = temp_store_dir("provider_alias");
+        let store = RollingPackToolStore::open_with_config(dir.clone(), 1600, 4).expect("open");
+
+        // 1. Unique prefix fallback (auto-derived from `call_xyz~hash1`, no explicit provider_call_id)
+        let r1 = store
+            .put(sample_rec(
+                "s_prov",
+                "call_xyz~hash1",
+                "read_file",
+                "first hashed call",
+            ))
+            .expect("put1");
+        let short_ptr =
+            ToolPtr::make(&r1.shard_id, "s_prov", "call_xyz", None, None).expect("short ptr");
+        let got_ptr = store
+            .get_by_ptr(&short_ptr)
+            .expect("unique fallback ptr")
+            .expect("should hit call_xyz~hash1");
+        assert_eq!(got_ptr.call_id, "call_xyz~hash1");
+        assert_eq!(got_ptr.provider_call_id.as_deref(), Some("call_xyz"));
+        assert_eq!(got_ptr.raw_output, "first hashed call");
+
+        let got_sc = store
+            .get_by_session_call("s_prov", "call_xyz")
+            .expect("unique fallback sc")
+            .expect("should hit call_xyz~hash1 via session+call");
+        assert_eq!(got_sc.call_id, "call_xyz~hash1");
+
+        // Querying a nonexistent call_id WITH `~` must NOT trigger provider alias fallback
+        let wrong_hash_ptr =
+            ToolPtr::make(&r1.shard_id, "s_prov", "call_xyz~wrong", None, None).expect("wrong");
+        assert!(store.get_by_ptr(&wrong_hash_ptr).expect("no err").is_none());
+
+        // 2. Explicit `provider_call_id` works even when `call_id` has no `~`
+        let mut exp_rec = sample_rec("s_prov", "opaque_internal_id_9", "run_shell", "explicit ok");
+        exp_rec.provider_call_id = Some("prov_explicit_9".into());
+        let r_exp = store.put(exp_rec).expect("put explicit");
+        let exp_alias_ptr =
+            ToolPtr::make(&r_exp.shard_id, "s_prov", "prov_explicit_9", None, None).expect("ptr");
+        let got_exp = store
+            .get_by_ptr(&exp_alias_ptr)
+            .expect("get explicit")
+            .expect("hit explicit");
+        assert_eq!(got_exp.call_id, "opaque_internal_id_9");
+
+        // 3. Second call with the same prefix in the same session -> MUST return AmbiguousCallId
+        let r2 = store
+            .put(sample_rec(
+                "s_prov",
+                "call_xyz~hash2",
+                "read_file",
+                "second hashed call",
+            ))
+            .expect("put2");
+        assert_eq!(r2.shard_id, r1.shard_id);
+
+        match store.get_by_ptr(&short_ptr) {
+            Err(ToolStoreError::AmbiguousCallId {
+                session_id,
+                provider_call_id,
+                candidates,
+            }) => {
+                assert_eq!(session_id, "s_prov");
+                assert_eq!(provider_call_id, "call_xyz");
+                assert_eq!(candidates.len(), 2);
+                assert!(candidates.contains(&"call_xyz~hash1".to_string()));
+                assert!(candidates.contains(&"call_xyz~hash2".to_string()));
+            }
+            other => panic!("expected AmbiguousCallId on get_by_ptr, got {:?}", other),
+        }
+
+        match store.get_by_session_call("s_prov", "call_xyz") {
+            Err(ToolStoreError::AmbiguousCallId {
+                session_id,
+                provider_call_id,
+                candidates,
+            }) => {
+                assert_eq!(session_id, "s_prov");
+                assert_eq!(provider_call_id, "call_xyz");
+                assert_eq!(candidates.len(), 2);
+                assert!(candidates.contains(&"call_xyz~hash1".to_string()));
+                assert!(candidates.contains(&"call_xyz~hash2".to_string()));
+            }
+            other => panic!(
+                "expected AmbiguousCallId on get_by_session_call, got {:?}",
+                other
+            ),
+        }
+
+        // Exact queries with full `call_id` continue to work unambiguously
+        let exact1 = ToolPtr::parse(&r1.ptr).expect("exact1");
+        let exact2 = ToolPtr::parse(&r2.ptr).expect("exact2");
+        assert_eq!(
+            store
+                .get_by_ptr(&exact1)
+                .expect("ok1")
+                .expect("some1")
+                .raw_output,
+            "first hashed call"
+        );
+        assert_eq!(
+            store
+                .get_by_ptr(&exact2)
+                .expect("ok2")
+                .expect("some2")
+                .raw_output,
+            "second hashed call"
+        );
+
+        // 4. Cross-shard ambiguity check in `get_by_session_call`
+        let _r_cross1 = store
+            .put(sample_rec(
+                "s_cross",
+                "call_cross~h1",
+                "write_file",
+                &"m".repeat(2200),
+            ))
+            .expect("cross1");
+        let r_cross2 = store
+            .put(sample_rec(
+                "s_cross",
+                "call_cross~h2",
+                "read_file",
+                "in next shard",
+            ))
+            .expect("cross2");
+        assert_ne!(_r_cross1.shard_id, r_cross2.shard_id);
+        match store.get_by_session_call("s_cross", "call_cross") {
+            Err(ToolStoreError::AmbiguousCallId { candidates, .. }) => {
+                assert_eq!(candidates.len(), 2);
+                assert!(candidates.contains(&"call_cross~h1".to_string()));
+                assert!(candidates.contains(&"call_cross~h2".to_string()));
+            }
+            other => panic!("expected cross-shard AmbiguousCallId, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_idx_without_provider_call_id_compat() {
+        let dir = temp_store_dir("legacy_idx");
+        let store = RollingPackToolStore::open(dir.clone()).expect("open");
+
+        let r1 = store
+            .put(sample_rec(
+                "s_leg",
+                "call_legacy~abc123",
+                "read_file",
+                "legacy hashed payload",
+            ))
+            .expect("put1");
+        let r2 = store
+            .put(sample_rec(
+                "s_leg",
+                "call_plain",
+                "read_file",
+                "legacy plain payload",
+            ))
+            .expect("put2");
+        drop(store);
+
+        // Strip `providerCallId` from every line in `.idx` to simulate pre-upgrade disk files
+        let (_, idx_name) = RollingPackToolStore::shard_files(&r1.shard_id).expect("names");
+        let idx_path = dir.join(&idx_name);
+        let raw_idx = fs::read_to_string(&idx_path).expect("read idx");
+        let mut legacy_lines = Vec::new();
+        for line in raw_idx.lines() {
+            let mut val: serde_json::Value = serde_json::from_str(line).expect("parse line");
+            val.as_object_mut()
+                .expect("json obj")
+                .remove("providerCallId");
+            let s = serde_json::to_string(&val).expect("ser");
+            assert!(!s.contains("providerCallId"));
+            legacy_lines.push(s);
+        }
+        fs::write(&idx_path, format!("{}\n", legacy_lines.join("\n"))).expect("write legacy idx");
+
+        // Re-open store: must deserialize legacy `.idx` 100% cleanly AND derive provider prefix for `~` calls
+        let reopened = RollingPackToolStore::open(dir.clone()).expect("reopen");
+        let plain_ptr = ToolPtr::parse(&r2.ptr).expect("plain ptr");
+        assert_eq!(
+            reopened
+                .get_by_ptr(&plain_ptr)
+                .expect("get plain")
+                .expect("some plain")
+                .raw_output,
+            "legacy plain payload"
+        );
+        let alias_ptr =
+            ToolPtr::make(&r1.shard_id, "s_leg", "call_legacy", None, None).expect("alias ptr");
+        let got_alias = reopened
+            .get_by_ptr(&alias_ptr)
+            .expect("get legacy alias")
+            .expect("should hit legacy ~ record via derived provider_call_id");
+        assert_eq!(got_alias.call_id, "call_legacy~abc123");
+        assert_eq!(got_alias.raw_output, "legacy hashed payload");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_manifest_unique_tmp_and_concurrent_atomic_replace() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dir = temp_store_dir("atomic_manifest");
+        let store = RollingPackToolStore::open(dir.clone()).expect("open");
+
+        // 1. Unique temp file naming: never fixed `manifest.json.tmp`, distinct per call.
+        let tmp1 = store.next_manifest_tmp_path();
+        let tmp2 = store.next_manifest_tmp_path();
+        let name1 = tmp1
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("tmp1 name");
+        let name2 = tmp2
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("tmp2 name");
+        assert_ne!(name1, "manifest.json.tmp");
+        assert_ne!(name2, "manifest.json.tmp");
+        assert_ne!(name1, name2);
+        let expected_prefix = format!("manifest.json.{}.", std::process::id());
+        assert!(name1.starts_with(&expected_prefix));
+        assert!(name1.ends_with(".tmp"));
+        assert!(name2.starts_with(&expected_prefix));
+        assert!(name2.ends_with(".tmp"));
+
+        // Seed initial manifest + .pack file so concurrent readers observe a live manifest.
+        let seed = store
+            .put(sample_rec("s_atom", "call_seed", "read_file", "seed data"))
+            .expect("seed put");
+        assert!(dir.join("manifest.json").exists());
+
+        // 2. Concurrent independent writers (simulating multi-process save_manifest) +
+        //    concurrent readers verifying manifest.json never vanishes or becomes corrupt.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reader_handles = Vec::new();
+        for _ in 0..2 {
+            let dir_r = dir.clone();
+            let stop_r = Arc::clone(&stop);
+            reader_handles.push(std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while !stop_r.load(Ordering::Relaxed) || reads < 20 {
+                    let reopened = RollingPackToolStore::open(dir_r.clone())
+                        .expect("concurrent open must never observe missing/corrupt manifest");
+                    let stats = reopened.stats().expect("stats");
+                    assert!(
+                        stats.total_shards >= 1,
+                        "concurrent reader must never fall back to empty default manifest"
+                    );
+                    reads += 1;
+                    std::thread::yield_now();
+                    if stop_r.load(Ordering::Relaxed) && reads >= 20 {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        let mut writer_handles = Vec::new();
+        for w in 0..4 {
+            let dir_w = dir.clone();
+            writer_handles.push(std::thread::spawn(move || {
+                let w_store = RollingPackToolStore::open(dir_w).expect("writer open");
+                for i in 0..15 {
+                    let mut st = w_store.inner.lock();
+                    w_store.refresh_manifest_if_changed(&mut st);
+                    w_store
+                        .save_manifest(&mut st)
+                        .unwrap_or_else(|e| panic!("writer {} iter {} save_manifest failed: {}", w, i, e));
+                }
+            }));
+        }
+
+        for h in writer_handles {
+            h.join().expect("writer thread join");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in reader_handles {
+            h.join().expect("reader thread join");
+        }
+
+        // Verify zero leftover `.tmp` files after concurrent atomic commits.
+        let leftover_tmps: Vec<String> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "expected zero leftover temp files, found {:?}",
+            leftover_tmps
+        );
+
+        // 3. Verify `load_manifest_or_default` retry backoff & anti-overwrite safeguard when `.pack` exists:
+        //    Temporarily hide manifest.json and restore it ~15ms later -> open() must recover the real manifest.
+        let manifest_path = dir.join("manifest.json");
+        let backup_path = dir.join("manifest.json.bak");
+        fs::rename(&manifest_path, &backup_path).expect("hide manifest");
+
+        let start_barrier = Arc::new(std::sync::Barrier::new(2));
+        let restore_barrier = Arc::clone(&start_barrier);
+        let restore_src = backup_path.clone();
+        let restore_dst = manifest_path.clone();
+        let restorer = std::thread::spawn(move || {
+            restore_barrier.wait();
+            std::thread::sleep(Duration::from_millis(15));
+            fs::rename(&restore_src, &restore_dst).expect("restore manifest");
+        });
+        start_barrier.wait();
+        let recovered = RollingPackToolStore::open(dir.clone())
+            .expect("open should succeed after backoff retry once manifest reappears");
+        restorer.join().expect("restorer join");
+        let rec_stats = recovered.stats().expect("recovered stats");
+        assert_eq!(rec_stats.active_shard_id.as_deref(), Some(seed.shard_id.as_str()));
+
+        //    If manifest stays missing while `.pack` exists -> must error instead of silently resetting to default!
+        fs::rename(&manifest_path, &backup_path).expect("hide manifest permanently");
+        let err = RollingPackToolStore::open(dir.clone())
+            .err()
+            .expect("must refuse to fall back to default manifest when .pack files exist");
+        assert_eq!(err.code(), "TOOL_STORE_IO_ERROR");
 
         let _ = fs::remove_dir_all(&dir);
     }

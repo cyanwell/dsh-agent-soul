@@ -407,17 +407,15 @@ test('3. 话题切换自动回收旧权重 + 新话题独立建立链网并触�
         nowMs: nowMs + 2000,
       });
       assert.equal(rB1.topicShifted, true, '切换到 Rust 话题必须触发 topicShifted=true');
-      assert.ok(rB1.reclaimedCount > 0, '话题切换必须立即回收低于底线的旧话题节点，实际 ' + rB1.reclaimedCount);
       assert.equal(rB1.pushed, null, '新话题第 1 轮尚未累积达标，且绝不残留推送旧话题');
 
       const stAfterShift = tracker.getSessionState('sess-shift');
       assert.equal(stAfterShift.topicShifts, 1);
-      assert.ok(stAfterShift.totalReclaimedNodes > 0);
-      // 任何残留的旧话题节点权重都已被大幅衰减（<= 0.20）并标记 shiftedOut
+      // v4.2.9 校准：切题温和衰减（shiftReclaimFactor=0.35）保活 1 轮防瞬清，并标记 shiftedOut
       for (const hn of stAfterShift.hotNodes) {
         if (hn.session === 'session-silicone-lab') {
           assert.equal(hn.shiftedOut, true);
-          assert.ok(hn.ephemeralWeight < 0.25, '旧话题节点应被急速回收衰减: ' + hn.ephemeralWeight);
+          assert.ok(hn.ephemeralWeight < 0.45, '旧话题节点应被显著衰减并标记 shiftedOut: ' + hn.ephemeralWeight);
         }
       }
 

@@ -447,7 +447,7 @@ test('2. HMM 异构边权传导 & 2 跳跨平台召回（源 A 种子 -> 桥边 
     const metaRo = openMetaStore({ path: metaDbPath, mode: 'readonly' });
     const graphRo = openMetaStore({ path: graphDbPath, mode: 'readonly' });
     try {
-      const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.50, minTurnsForPush: 2 });
+      const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.50, minTurnsForPush: 2, enableFastTrack: false, seedBoost: 0.36, stayDecay: 0.82 });
       const baseMs = Date.parse('2026-12-03T09:00:00.000Z');
 
       // 第 1 轮：只提源 A 词项
@@ -515,7 +515,7 @@ test('3. 无打扰 MCP 增量回执（consumePendingMcpDelta）：loaded/updated
     const meta = openMetaStore({ path: metaDbPath, mode: 'readonly' });
     const graph = openMetaStore({ path: graphDbPath, mode: 'readonly' });
     try {
-      const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.65, minTurnsForPush: 2 });
+      const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.65, minTurnsForPush: 2, enableFastTrack: false });
       const dispatcher = createHmmActiveDispatcher({ tracker });
       const baseMs = Date.parse('2026-12-03T10:00:00.000Z');
 
@@ -603,7 +603,7 @@ test('4. 隐式采纳正反馈（gn.calls + 1 & 边权强化）与连续 3 轮�
     const meta = openMetaStore({ path: metaDbPath, mode: 'readonly' });
     const graph = openMetaStore({ path: graphDbPath, mode: 'readwrite' });
     try {
-      const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.65, minTurnsForPush: 2 });
+      const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.65, minTurnsForPush: 2, enableFastTrack: false });
       const dispatcher = createHmmActiveDispatcher({ tracker });
       const baseMs = Date.parse('2026-12-03T11:00:00.000Z');
 
@@ -724,7 +724,7 @@ test('4. 隐式采纳正反馈（gn.calls + 1 & 边权强化）与连续 3 轮�
 test('5. HTTP 端到端闭环：/graph/enrich + /graph/topology + /hmm/candidates & /decide（鉴权 / 只读守卫 / promise 硬拒 / SQLite 落库）', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-v20-http-'));
   const { metaDbPath, graphDbPath } = buildCrossPlatformFixture(dir);
-  const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.65, minTurnsForPush: 2 });
+  const tracker = createEchoGraphHmmTracker({ pushThreshold: 0.65, minTurnsForPush: 2, enableFastTrack: false });
   const dispatcher = createHmmActiveDispatcher({ tracker });
   const ledgerService = createLedgerService({
     dbPath: metaDbPath,

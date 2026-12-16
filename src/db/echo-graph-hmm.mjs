@@ -30,14 +30,16 @@ import {
 } from './echo-graph.mjs';
 import { extractStrongEntities } from './echo-graph-builder.mjs';
 import { parsePtr } from './ptr.mjs';
+import { isInjectedText } from './echo-injection-guard.mjs';
+import { TOOL_REF_RE, loadBatchTemplateSignatures, isBatchTemplateItem } from './echo-tool-compact.mjs';
 
 export const DEFAULT_HMM_CONFIG = Object.freeze({
-  topicShiftThreshold: 0.14,
-  stayDecay: 0.82,
-  shiftReclaimFactor: 0.12,
+  topicShiftThreshold: 0.10,
+  stayDecay: 0.86,
+  shiftReclaimFactor: 0.35,
   staleFastDecay: 0.45,
   evictFloor: 0.06,
-  seedBoost: 0.36,
+  seedBoost: 0.42,
   hopDecay: 0.52,
   maxHops: 2,
   hopLimit: 240,
@@ -45,8 +47,12 @@ export const DEFAULT_HMM_CONFIG = Object.freeze({
   maxTermsPerTurn: 8,
   maxSpreadPerTurn: 0.36,
   maxTurnDelta: 0.56,
+  enableFastTrack: true,
+  fastTrackThreshold: 0.44,
+  fastTrackMoThreshold: 0.38,
+  fastTrackMaxTurnDelta: 0.62,
   maxWeight: 1.5,
-  pushThreshold: 0.72,
+  pushThreshold: 0.50,
   minTurnsForPush: 2,
   cooldownTurns: 4,
   milestoneDeltaThreshold: 0.22,
@@ -190,7 +196,7 @@ function computeIdfWeight(totalWordCount, df) {
   const denom = Math.log(1 + N / 5);
   if (!Number.isFinite(denom) || denom <= 0) return 1.0;
   const raw = Math.log(1 + N / (1 + d)) / denom;
-  return Math.min(1.0, Math.max(0.15, raw));
+  return Math.min(1.0, Math.max(0.30, raw));
 }
 
 function fetchOutDegrees(graphDb, sid, nodeIds) {
@@ -439,7 +445,7 @@ function queryTermSeeds(metaDb, term, limit, echoSourceId, opts = {}) {
     if (detail) {
       if (hasContentClass && detail.content_class && detail.content_class !== 'dialogue') continue;
       if (minLen > 0 && hasLen && detail.len != null && Number(detail.len) < minLen) continue;
-      if (detail.text_head && isRuntimeInjectionText(detail.text_head)) continue;
+      if (detail.text_head && (isRuntimeInjectionText(detail.text_head) || isInjectedText(detail.text_head) || TOOL_REF_RE.test(String(detail.text_head).trimStart()))) continue;
       filtered.push({
         ...r,
         text_head: detail.text_head || '',
@@ -621,7 +627,9 @@ function normalizeConfig(opts) {
   const o = opts && typeof opts === 'object' ? opts : {};
   const merged = Object.assign({}, DEFAULT_HMM_CONFIG);
   for (const key of Object.keys(DEFAULT_HMM_CONFIG)) {
-    if (o[key] !== undefined && Number.isFinite(Number(o[key]))) {
+    if (typeof DEFAULT_HMM_CONFIG[key] === 'boolean') {
+      if (o[key] !== undefined) merged[key] = Boolean(o[key]);
+    } else if (o[key] !== undefined && Number.isFinite(Number(o[key]))) {
       merged[key] = Number(o[key]);
     }
   }
@@ -638,6 +646,8 @@ function normalizeConfig(opts) {
   merged.maxWeight = Math.max(0.5, Math.min(5.0, merged.maxWeight));
   merged.pushThreshold = Math.max(0.1, Math.min(merged.maxWeight, merged.pushThreshold));
   merged.maxTurnDelta = Math.max(0.1, Math.min(merged.maxWeight, merged.maxTurnDelta));
+  merged.fastTrackThreshold = Math.max(0.1, Math.min(merged.maxWeight, merged.fastTrackThreshold));
+  merged.fastTrackMaxTurnDelta = Math.max(merged.maxTurnDelta, Math.min(merged.maxWeight, merged.fastTrackMaxTurnDelta));
   merged.minTurnsForPush = Math.max(1, Math.min(10, Math.floor(merged.minTurnsForPush)));
   merged.cooldownTurns = Math.max(1, Math.min(50, Math.floor(merged.cooldownTurns)));
   merged.milestoneDeltaThreshold = Math.max(0.05, Math.min(1.5, merged.milestoneDeltaThreshold));
@@ -837,7 +847,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     };
   }
 
-  function hydratePushForCandidate(session, cand, metaDb, tsNow, turn, { chainId, stageVersion, chainAction }) {
+  function hydratePushForCandidate(session, cand, metaDb, tsNow, turn, { chainId, stageVersion, chainAction, triggerTrack = 'dwell' }) {
     const rawTrace = buildReasoningTrace(session, cand.key, null, cfg.maxTraceEntries);
     const snippetTargets = [{ sid: cand.sid, nodeId: cand.nodeId }];
     for (const step of rawTrace) {
@@ -853,6 +863,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       chainId,
       stageVersion,
       chainAction,
+      triggerTrack,
       nodeId: cand.nodeId,
       sid: cand.sid,
       session: cand.session,
@@ -1065,7 +1076,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
 
       // 计算每个种子的连续 IDF 缩放因子（多词命中取最强专有词 idfMax，避免高 IDF 罕见词被同句较常见词拉低）
       for (const hit of seedHits.values()) {
-        hit.idfScale = isLargeCorpus ? Math.min(1.0, Math.max(0.15, hit.idfMax || 1.0)) : 1.0;
+        hit.idfScale = isLargeCorpus ? Math.min(1.0, Math.max(0.30, hit.idfMax || 1.0)) : 1.0;
       }
     }
 
@@ -1132,7 +1143,10 @@ export function createEchoGraphHmmTracker(opts = {}) {
           const viaKind = String(e.kind || 'adjacent');
           const kindMul = GRAPH_EDGE_WEIGHTS[viaKind] ?? 0.55;
           const seedTermsArr = Array.from(parentSeed.terms);
-          const seedDelta = cfg.seedBoost * (1 + 0.15 * Math.min(2, seedTermsArr.length - 1)) * (parentSeed.idfScale ?? 1.0);
+          const seedMultiBonus = isLargeCorpus
+            ? (1 + 0.28 * Math.min(3, seedTermsArr.length - 1))
+            : (1 + 0.15 * Math.min(2, seedTermsArr.length - 1));
+          const seedDelta = cfg.seedBoost * seedMultiBonus * (parentSeed.idfScale ?? 1.0);
           const rawDelta = cfg.hopDecay * ew * kindMul * seedDelta * degPenalty;
           if (rawDelta < 0.005) continue;
 
@@ -1231,7 +1245,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
     }
 
-    // 3. HMM 话题连贯度判定（词项重叠度 + 活跃子图重合率 < 0.08 触发切换）
+    // 3. HMM 话题连贯度判定（强实体续接保护 + 词项重叠度 + 活跃子图重合率 < 0.08 触发切换）
     const hadActiveTopic = session.weights.size > 0 && session.topicBag.size > 0;
     const simInfo = computeTopicSimilarity(terms, session.topicBag);
 
@@ -1245,7 +1259,11 @@ export function createEchoGraphHmmTracker(opts = {}) {
     }
     const subgraphOverlap = touchedForOverlap.size > 0 ? overlapCount / touchedForOverlap.size : 0;
 
-    const topicShifted = hadActiveTopic
+    // v4.2.9 强实体续接保护：当前轮与上一话题周期共享至少 1 个强实体时，强制不误切题
+    const hasStrongEntityContinuity = turnStrongEntities.some((ent) => session.topicStrongEntities.has(ent));
+
+    const topicShifted = !hasStrongEntityContinuity
+      && hadActiveTopic
       && terms.length > 0
       && simInfo.similarity < cfg.topicShiftThreshold
       && subgraphOverlap < 0.08;
@@ -1437,16 +1455,19 @@ export function createEchoGraphHmmTracker(opts = {}) {
     const activatedThisTurn = new Set();
     const turnDeltaByKey = new Map();
 
-    // 6. 注入本轮种子临时权重（受单轮最大增幅 maxTurnDelta + 连续 IDF 缩放约束）
+    // 6. 注入本轮种子临时权重（受单轮最大增幅 maxTurnDelta / fastTrackMaxTurnDelta + 连续 IDF 缩放约束）
     for (const hit of seedHits.values()) {
       const act = ensureNodeActivation(hit.sid, hit.nodeId, hit);
       const matchedTerms = Array.from(hit.terms);
       recordMatchedTerms(act, matchedTerms);
+      const hasStrongResonance = matchedTerms.length >= 2
+        && matchedTerms.some((t) => turnStrongEntityTokenSet.has(String(t).toLowerCase()));
+      const turnCap = hasStrongResonance ? cfg.fastTrackMaxTurnDelta : cfg.maxTurnDelta;
       const multiTermBonus = isLargeCorpus
         ? (1 + 0.28 * Math.min(3, matchedTerms.length - 1))
         : (1 + 0.15 * Math.min(2, matchedTerms.length - 1));
       const rawDelta = cfg.seedBoost * multiTermBonus * (hit.idfScale ?? 1.0);
-      const delta = Math.min(cfg.maxTurnDelta, rawDelta);
+      const delta = Math.min(turnCap, rawDelta);
       act.ephemeralWeight = round6(Math.min(cfg.maxWeight, act.ephemeralWeight + delta));
       turnDeltaByKey.set(act.key, (turnDeltaByKey.get(act.key) || 0) + delta);
       act.shiftedOut = false;
@@ -1487,8 +1508,11 @@ export function createEchoGraphHmmTracker(opts = {}) {
       for (const [toKey, list] of byTarget) {
         list.sort((a, b) => (a.hop - b.hop) || (b.rawDelta - a.rawDelta));
         const usedSoFar = turnDeltaByKey.get(toKey) || 0;
-        let budgetLeft = Math.max(0, Math.min(cfg.maxSpreadPerTurn, cfg.maxTurnDelta - usedSoFar));
         const primaryStep = list[0];
+        const isMoTarget = String(primaryStep.toNodeId || '').startsWith('mo:');
+        const spreadCap = isMoTarget ? Math.max(cfg.maxSpreadPerTurn, cfg.fastTrackMaxTurnDelta) : cfg.maxSpreadPerTurn;
+        const turnDeltaCap = isMoTarget ? cfg.fastTrackMaxTurnDelta : cfg.maxTurnDelta;
+        let budgetLeft = Math.max(0, Math.min(spreadCap, turnDeltaCap - usedSoFar));
         const act = ensureNodeActivation(primaryStep.sid, primaryStep.toNodeId, null);
         let addedTotal = 0;
         const seenFromThisTurn = new Set();
@@ -1604,8 +1628,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
     let chainAction = 'observing';
     let shouldDeliver = false;
     let updateReason = null;
+    let triggerTrack = null;
 
-    const recordPushForSession = (cand, nextChainId, nextStageVersion, actionName, sourceTermsList) => {
+    const recordPushForSession = (cand, nextChainId, nextStageVersion, actionName, sourceTermsList, track = 'dwell') => {
       session.pushedCooldown.set(cand.key, turn);
       session.pushedCooldown.set('ptr:' + cand.ptr, turn);
       session.totalPushes += 1;
@@ -1613,6 +1638,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         chainId: nextChainId,
         stageVersion: nextStageVersion,
         chainAction: actionName,
+        triggerTrack: track,
       });
       session.lastPushed = p;
       session.pushHistory.push(p);
@@ -1626,6 +1652,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         chainId: nextChainId,
         topicEpoch: session.topicEpoch,
         stageVersion: nextStageVersion,
+        triggerTrack: track,
         primaryNodeId: cand.nodeId,
         primaryPtr: cand.ptr,
         primarySid: cand.sid,
@@ -1654,8 +1681,46 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return p;
     };
 
-    // 第 4 层：推送终审“宁缺毋滥”守卫（大库严格校验多词/强实体、非自身会话、原文长度与真实词面/实体重叠、时效性）
+    // 第 4 层：推送终审“宁缺毋滥”守卫（净度守卫：拒绝非 dialogue/注入/[TOOL_REF/批量模板；大库校验多词/强实体/真实重叠/时效性）
     const snippetAuditCache = new Map();
+    const wordAuditCache = new Map();
+    let batchTemplateSigs = null;
+    const ensureBatchTemplateSigs = () => {
+      if (batchTemplateSigs === null) {
+        batchTemplateSigs = hasMeta
+          ? loadBatchTemplateSignatures(metaDb, { echoSourceId: echoSourceId ? String(echoSourceId) : null })
+          : new Set();
+      }
+      return batchTemplateSigs;
+    };
+    const readWordAuditRow = (sid, nodeId) => {
+      const cacheKey = nodeKeyOf(sid, nodeId);
+      if (wordAuditCache.has(cacheKey)) return wordAuditCache.get(cacheKey);
+      let row = null;
+      if (hasMeta && String(nodeId || '').startsWith('w:')) {
+        const ord = Number(String(nodeId).slice(2));
+        if (Number.isInteger(ord) && ord >= 0) {
+          try {
+            const cols = corpusStats.hasContentClass
+              ? 'content_class, substr(text, 1, 1200) AS text_head'
+              : 'substr(text, 1, 1200) AS text_head';
+            row = metaDb.prepare('SELECT ' + cols + ' FROM echo_words WHERE echo_source_id = ? AND word_ord = ?').get(sid, ord) || null;
+          } catch { row = null; }
+        }
+      }
+      wordAuditCache.set(cacheKey, row);
+      return row;
+    };
+    const isDirtyNoiseText = (rawStr, seqVal, kindVal) => {
+      const s = String(rawStr || '');
+      if (!s) return false;
+      if (isRuntimeInjectionText(s) || isInjectedText(s)) return true;
+      if (TOOL_REF_RE.test(s.trimStart()) || s.includes('[TOOL_REF')) return true;
+      const sigs = ensureBatchTemplateSigs();
+      if (sigs && sigs.size > 0 && isBatchTemplateItem({ seq: seqVal, text: s, kind: kindVal }, sigs)) return true;
+      return false;
+    };
+
     const verifyPushCandidate = (cand) => {
       if (!cand) return false;
       // ② 排除当前会话自身
@@ -1665,6 +1730,19 @@ export function createEchoGraphHmmTracker(opts = {}) {
       const act = session.weights.get(cand.key);
       if (!act) return false;
 
+      // 净度守卫（无论大小库一律拦截非 dialogue、注入块、[TOOL_REF 与批量模板）
+      if (hasMeta && cand.kind === 'word' && String(cand.nodeId || '').startsWith('w:')) {
+        const auditRow = readWordAuditRow(cand.sid, cand.nodeId);
+        if (auditRow) {
+          if (corpusStats.hasContentClass && auditRow.content_class && auditRow.content_class !== 'dialogue') {
+            return false;
+          }
+          if (auditRow.text_head && isDirtyNoiseText(auditRow.text_head, cand.seq, cand.kind)) {
+            return false;
+          }
+        }
+      }
+
       if (!isLargeCorpus) {
         if (hasMeta) {
           let snip = snippetAuditCache.get(cand.key);
@@ -1673,7 +1751,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
             snip = sm.get(cand.key) || '';
             snippetAuditCache.set(cand.key, snip);
           }
-          if (snip && isRuntimeInjectionText(snip)) return false;
+          if (snip && isDirtyNoiseText(snip, cand.seq, cand.kind)) return false;
         }
         return true;
       }
@@ -1681,14 +1759,14 @@ export function createEchoGraphHmmTracker(opts = {}) {
       // ④ 时效性：最近 1 轮内被真实激活，绝不推送沉睡老节点
       if ((turn - (act.lastActivatedTurn || 0)) > 1) return false;
 
-      // ① 有效命中词项数 >= 2，或命中强专有实体且 >= 1
+      // ① 有效命中词项数 >= 2，或命中强专有实体且 >= 1，或为 mo 恒星锚点
       const mTermsCount = act.matchedTerms instanceof Set ? act.matchedTerms.size : 0;
       const mStrongCount = act.matchedStrongEntities instanceof Set ? act.matchedStrongEntities.size : 0;
-      if (mTermsCount < 2 && !(mTermsCount >= 1 && mStrongCount >= 1)) {
+      if (cand.kind !== 'mo' && mTermsCount < 2 && !(mTermsCount >= 1 && mStrongCount >= 1)) {
         return false;
       }
 
-      // ③ 取回原文 snippet 验证长度 >= 20、非注入模板、且与当前 topicBag / 强实体存在真实重叠
+      // ③ 取回原文 snippet 验证长度 >= 20、非注入/模板、且与当前 topicBag / 强实体存在真实重叠
       if (!hasMeta) return false;
       let snip = snippetAuditCache.get(cand.key);
       if (snip === undefined) {
@@ -1698,7 +1776,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
       const cleanSnip = String(snip || '').trim();
       if (cleanSnip.length < 20) return false;
-      if (isRuntimeInjectionText(cleanSnip)) return false;
+      if (isDirtyNoiseText(cleanSnip, cand.seq, cand.kind)) return false;
 
       const snipEntities = extractStrongEntities(cleanSnip, { maxEntities: 24 });
       const hasEntityOverlap = snipEntities.some((e) => session.topicStrongEntities.has(e));
@@ -1711,22 +1789,53 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
       if (termOverlapCount >= 2) return true;
       if (termOverlapCount >= 1 && mTermsCount >= 2) return true;
+      if (cand.kind === 'mo' && termOverlapCount >= 1) return true;
       return false;
     };
 
+    // v4.2.9 双轨触发判定（均须通过 verifyPushCandidate 与 cooldownTurns: 4）：
+    //   轨 A (dwell):      effectiveWeight >= pushThreshold (0.50) && turnsAccumulated >= minTurnsForPush (2)
+    //   轨 B (fast-track): (effectiveWeight >= fastTrackThreshold (0.44) && matchedTerms.size >= 2 && matchedStrongEntities.size >= 1)
+    //                      || (kind === 'mo' && effectiveWeight >= 0.38)
+    const evaluateTriggerTrack = (cand) => {
+      if (!cand || cand.cooledDown) return null;
+      const act = session.weights.get(cand.key);
+      if (!act) return null;
+      if (cand.effectiveWeight >= cfg.pushThreshold && cand.turnsAccumulated >= cfg.minTurnsForPush) {
+        return 'dwell';
+      }
+      // 刚因切话题卸载旧链的当轮，优先干净落回 unloaded 态；显式关闭 fast-track 时直接跳过轨 B
+      if (unloadedChain || cfg.enableFastTrack === false) return null;
+      const mTerms = act.matchedTerms instanceof Set ? act.matchedTerms.size : 0;
+      const mStrong = act.matchedStrongEntities instanceof Set ? act.matchedStrongEntities.size : 0;
+      const moThresh = Number.isFinite(cfg.fastTrackMoThreshold) ? cfg.fastTrackMoThreshold : 0.38;
+      if (
+        (cand.effectiveWeight >= cfg.fastTrackThreshold && mTerms >= 2 && mStrong >= 1)
+        || (cand.kind === 'mo' && cand.effectiveWeight >= moThresh)
+      ) {
+        return 'fast-track';
+      }
+      return null;
+    };
+
     if (!session.activeChain) {
-      const best = ranked.find((c) => (
-        c.effectiveWeight >= cfg.pushThreshold
-        && c.turnsAccumulated >= cfg.minTurnsForPush
-        && !c.cooledDown
-        && verifyPushCandidate(c)
-      )) || null;
+      let best = null;
+      let bestTrack = null;
+      for (const c of ranked) {
+        const track = evaluateTriggerTrack(c);
+        if (!track) continue;
+        if (!verifyPushCandidate(c)) continue;
+        best = c;
+        bestTrack = track;
+        break;
+      }
       if (best) {
         chainAction = 'loaded';
         shouldDeliver = true;
-        updateReason = 'threshold-reached';
+        triggerTrack = bestTrack;
+        updateReason = bestTrack === 'fast-track' ? 'fast-track-resonance' : 'threshold-reached';
         const chainId = `chain-e${session.topicEpoch}-${best.nodeId}`;
-        pushed = recordPushForSession(best, chainId, 1, 'loaded', Array.from(new Set(terms)).slice(0, 12));
+        pushed = recordPushForSession(best, chainId, 1, 'loaded', Array.from(new Set(terms)).slice(0, 12), bestTrack);
       } else if (unloadedChain) {
         chainAction = 'unloaded';
         shouldDeliver = false;
@@ -1746,18 +1855,24 @@ export function createEchoGraphHmmTracker(opts = {}) {
       curChain.currentWeight = curWeight;
       const weightDelta = round6(curWeight - curChain.loadedWeight);
 
-      const altBest = ranked.find((c) => (
-        c.ptr !== curChain.primaryPtr
-        && c.effectiveWeight >= cfg.pushThreshold
-        && c.turnsAccumulated >= cfg.minTurnsForPush
-        && !c.cooledDown
-        && verifyPushCandidate(c)
-      )) || null;
+      let altBest = null;
+      let altBestTrack = null;
+      for (const c of ranked) {
+        if (c.ptr === curChain.primaryPtr) continue;
+        const track = evaluateTriggerTrack(c);
+        if (!track) continue;
+        if (!verifyPushCandidate(c)) continue;
+        altBest = c;
+        altBestTrack = track;
+        break;
+      }
 
       let updateTarget = null;
+      let updateTrack = curChain.triggerTrack || 'dwell';
       if (milestone === true) {
         if (altBest && altBest.totalScore >= curTotalScore) {
           updateTarget = altBest;
+          updateTrack = altBestTrack || 'dwell';
           updateReason = 'explicit-milestone-promoted';
         } else if (curCand) {
           updateTarget = curCand;
@@ -1771,6 +1886,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         }
       } else if (altBest && altBest.totalScore >= round6(curTotalScore + cfg.chainSwitchMargin)) {
         updateTarget = altBest;
+        updateTrack = altBestTrack || 'dwell';
         updateReason = 'stronger-node-promotion';
       } else if (curCand && !curCand.cooledDown && curWeight >= cfg.pushThreshold && weightDelta >= cfg.milestoneDeltaThreshold && verifyPushCandidate(curCand)) {
         updateTarget = curCand;
@@ -1780,13 +1896,15 @@ export function createEchoGraphHmmTracker(opts = {}) {
       if (updateTarget) {
         chainAction = 'updated';
         shouldDeliver = true;
+        triggerTrack = updateTrack;
         const nextStage = curChain.stageVersion + 1;
         const mergedTerms = Array.from(new Set([...(curChain.sourceTerms || []), ...terms])).slice(0, 16);
-        pushed = recordPushForSession(updateTarget, curChain.chainId, nextStage, 'updated', mergedTerms);
+        pushed = recordPushForSession(updateTarget, curChain.chainId, nextStage, 'updated', mergedTerms, updateTrack);
       } else {
         // 维持期间绝不反复重复注入：保持 activeChain 原文本与版本稳定驻留！
         chainAction = 'held';
         shouldDeliver = false;
+        triggerTrack = curChain.triggerTrack || null;
         pushed = null;
         curChain.turnsHeld += 1;
       }
@@ -1811,6 +1929,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       ...(hasMeta ? {} : { degraded: 'meta-unavailable' }),
       windowState: session.windowState,
       chainAction,
+      triggerTrack,
       shouldDeliver,
       stageVersion: session.activeChain ? session.activeChain.stageVersion : 0,
       updateReason,

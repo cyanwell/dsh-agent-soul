@@ -689,7 +689,38 @@ function echoSearchIn(db, query, options, validatedIndex) {
 //     aligned    = 计数对齐 → 决定 searchable / 检索闸
 //     ok         = aligned 且 problems 为空 → 诊断结论
 //   游标坏掉属于「元数据脏了」，**不**闸检索；FTS 缺行属于「会静默少命中」，闸。
-function echoStatsFastIn(db) {
+const MAX_CURSOR_KEYS_SUMMARY = 12;
+
+function summarizeCursorJson(rawCursorJson, expectedSeq, includeCursorJson) {
+  const raw = rawCursorJson === undefined || rawCursorJson === null ? '' : String(rawCursorJson);
+  const cursorSizeBytes = Buffer.byteLength(raw, 'utf8');
+  let parsed = null;
+  let cursorValid = false;
+  let cursorKeysSummary = [];
+  try {
+    parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      cursorKeysSummary = Object.keys(parsed).slice(0, MAX_CURSOR_KEYS_SUMMARY);
+      cursorValid = Number(parsed.seq) === Number(expectedSeq);
+    }
+  } catch (_) {
+    parsed = null;
+    cursorValid = false;
+  }
+  const fields = {
+    cursorSeq: Number(expectedSeq),
+    cursorValid,
+    cursorSizeBytes,
+    cursorKeysSummary,
+  };
+  if (includeCursorJson === true) {
+    fields.cursorJson = raw;
+  }
+  return { parsed, fields };
+}
+
+function echoStatsFastIn(db, options) {
+  const includeCursorJson = Boolean(options && options.includeCursorJson === true);
   const missing = echoMissingTables(db);
   if (missing.length > 0) {
     return {
@@ -747,10 +778,25 @@ function echoStatsFastIn(db) {
     if (row.state !== 'committed') {
       problems.push({ echoSourceId: row.sid, kind: 'state', state: row.state });
     }
-    let cursor = null;
-    try { cursor = JSON.parse(row.cursor_json); } catch (_) { cursor = null; }
-    if (!cursor || typeof cursor !== 'object' || Number(cursor.seq) !== Number(row.cursor_seq)) {
-      problems.push({ echoSourceId: row.sid, kind: 'cursor-seq-json-mismatch', cursorSeq: Number(row.cursor_seq), cursor });
+    const cursorInfo = summarizeCursorJson(row.cursor_json, Number(row.cursor_seq), includeCursorJson);
+    if (!cursorInfo.fields.cursorValid) {
+      problems.push(includeCursorJson
+        ? {
+            echoSourceId: row.sid,
+            kind: 'cursor-seq-json-mismatch',
+            cursorSeq: Number(row.cursor_seq),
+            cursor: cursorInfo.parsed,
+          }
+        : {
+            echoSourceId: row.sid,
+            kind: 'cursor-seq-json-mismatch',
+            cursorSeq: Number(row.cursor_seq),
+            cursorParsedSeq: cursorInfo.parsed && typeof cursorInfo.parsed === 'object'
+              ? (cursorInfo.parsed.seq ?? null)
+              : null,
+            cursorSizeBytes: cursorInfo.fields.cursorSizeBytes,
+            cursorKeysSummary: cursorInfo.fields.cursorKeysSummary,
+          });
     }
     return {
       echoSourceId: row.sid,
@@ -759,8 +805,7 @@ function echoStatsFastIn(db) {
       namespace: row.ns,
       generation,
       state: row.state,
-      cursorSeq: Number(row.cursor_seq),
-      cursorJson: row.cursor_json,
+      ...cursorInfo.fields,
       declared: { words: declaredWords, summaries: declaredSummaries, srcSeqs: declaredSrcSeqs },
       sourceSha256: row.sha,
       sourceBytes: Number(row.bytes),
@@ -821,8 +866,9 @@ function echoStatsFastIn(db) {
 }
 
 function echoStatsIn(db, options) {
+  const includeCursorJson = Boolean(options && options.includeCursorJson === true);
   if (options && options.fast === true && options.deep !== true) {
-    return echoStatsFastIn(db);
+    return echoStatsFastIn(db, options);
   }
   const integrity = analyzeEchoIntegrity(db);
   if (!integrity.available) {
@@ -853,6 +899,7 @@ function echoStatsIn(db, options) {
   }
   const richSources = integrity.index.sources.map((s) => {
     const m = metaMap.get(s.echoSourceId) || {};
+    const cursorInfo = summarizeCursorJson(m.cursor_json || '', Number(m.cursor_seq || 0), includeCursorJson);
     return {
       echoSourceId: s.echoSourceId,
       sourcePath: s.sourcePath,
@@ -860,8 +907,7 @@ function echoStatsIn(db, options) {
       namespace: m.ns || 'log',
       generation: Number(m.generation || 0),
       state: m.state || 'unknown',
-      cursorSeq: Number(m.cursor_seq || 0),
-      cursorJson: m.cursor_json || '',
+      ...cursorInfo.fields,
       declared: {
         words: Number(m.declared_words || 0),
         summaries: Number(m.declared_summaries || 0),

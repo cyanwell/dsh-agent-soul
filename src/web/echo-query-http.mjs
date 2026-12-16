@@ -22,10 +22,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { Worker } from 'node:worker_threads';
 import { openMetaStore } from '../db/index.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { parseV4LogFallbackPtr, resolveV4LogFallback } from '../db/echo.mjs';
+import { queryFtsInWorker } from '../db/echo-query-worker.mjs';
 import {
   allowed,
   isPrivilegedViewer,
@@ -66,57 +66,9 @@ import { readonlyEnabled } from '../security/write-manifest.mjs';
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SNIPPET_CHARS = 280;
 const ECHO_WORKER_TIMEOUT_MS = 8000;
+const ECHO_FTS_DEFAULT_TIMEOUT_MS = 2500;
 const MAX_HYBRID_HTTP_WORKERS = 8;
 let activeHybridHttpWorkers = 0;
-const ECHO_QUERY_WORKER_URL = new URL('../db/echo-query-worker.mjs', import.meta.url);
-
-let activeEchoSearchWorkers = 0;
-const MAX_ECHO_SEARCH_WORKERS = 4;
-function runEchoSearchInWorker(workerData, timeoutMs = ECHO_WORKER_TIMEOUT_MS) {
-  return new Promise((resolve) => {
-    if (activeEchoSearchWorkers >= MAX_ECHO_SEARCH_WORKERS) {
-      resolve({ ok: false, code: 'ECHO_SEARCH_BUSY', error: 'echo query worker capacity reached' });
-      return;
-    }
-    activeEchoSearchWorkers += 1;
-    let settled = false;
-    let worker;
-    try { worker = new Worker(ECHO_QUERY_WORKER_URL, { workerData, execArgv: [] }); }
-    catch (err) {
-      activeEchoSearchWorkers -= 1;
-      resolve({ ok: false, code: 'ECHO_SEARCH_FAILED', error: sanitizeErrorText(err) });
-      return;
-    }
-    const done = (val) => {
-      if (settled) return;
-      settled = true;
-      activeEchoSearchWorkers = Math.max(0, activeEchoSearchWorkers - 1);
-      clearTimeout(timer);
-      resolve(val);
-    };
-    const timer = setTimeout(() => {
-      try { worker.terminate(); } catch {}
-      done({
-        ok: false,
-        timeout: true,
-        code: 'ECHO_SEARCH_TIMEOUT',
-        error: '大库 ECHO 检索超过 8s 熔断上限，已安全中止（未阻塞服务）',
-      });
-    }, timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
-    worker.on('message', (msg) => {
-      done(msg || { ok: false, code: 'ECHO_SEARCH_FAILED', error: 'empty worker response' });
-    });
-    worker.on('error', (err) => {
-      done({ ok: false, code: 'ECHO_SEARCH_FAILED', error: sanitizeErrorText(err) });
-    });
-    worker.on('exit', (code) => {
-      if (!settled) {
-        done({ ok: false, code: 'ECHO_SEARCH_FAILED', error: 'echo query worker exited with code ' + code });
-      }
-    });
-  });
-}
 
 export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/search',
@@ -680,23 +632,26 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const since = String(url.searchParams.get('since') || '').trim() || undefined;
     const until = String(url.searchParams.get('until') || '').trim() || undefined;
 
-    // 大库（>=32MB）直接卸载独立只读 Worker + 快速 docsize 对齐核验 + 8s 熔断，主线程 0ms 阻塞
+    // 统一走常驻 FTS Worker 池（queryFtsInWorker）：零冷启、2.5s 墙钟超时熔断、主线程 0ms 阻塞
     const useWorker = !(deps && deps.metaStore && !deps.metaStore.closed)
       && metaDbPath
       && fs.existsSync(metaDbPath);
 
     if (useWorker) {
-      const wr = await runEchoSearchInWorker({
+      const wr = await queryFtsInWorker({
         dbPath: metaDbPath,
         q,
-        surface: surfaceForStore,
+        surface: surfaceLabel,
         limit,
         includeNonDialogue,
         echoSourceId: echoSourceId || null,
         since: since || null,
         until: until || null,
-      }, clampInt(deps.workerTimeoutMs, ECHO_WORKER_TIMEOUT_MS, 1, ECHO_WORKER_TIMEOUT_MS));
+        timeoutMs: clampInt(deps.workerTimeoutMs, ECHO_FTS_DEFAULT_TIMEOUT_MS, 1, ECHO_WORKER_TIMEOUT_MS),
+      });
       if (wr && wr.ok) {
+        const items = Array.isArray(wr.results) ? wr.results : (Array.isArray(wr.items) ? wr.items : []);
+        const timedOut = Boolean(wr.timedOut);
         sendJson(res, 200, {
           ok: true,
           engine: 'echo-fts',
@@ -704,10 +659,26 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
           surface: surfaceLabel,
           scanPath: wr.scanPath,
           matchMode: wr.matchMode,
-          exhausted: wr.exhausted,
+          exhausted: Boolean(wr.exhausted),
+          timedOut,
+          matchCountComplete: wr.matchCountComplete !== undefined ? Boolean(wr.matchCountComplete) : (!timedOut && Boolean(wr.exhausted)),
+          fallback: wr.fallback || {
+            used: false,
+            from: 'strict_and',
+            to: null,
+            reason: timedOut ? 'timeout' : null,
+            matchedCount: items.length,
+            complete: !timedOut,
+          },
           aligned: Boolean(wr.aligned),
-          counts: wr.counts,
-          results: wr.results || [],
+          counts: wr.counts || {
+            total: items.length,
+            words: 0,
+            summaries: 0,
+            candidates: Number(wr.candidateCount || 0),
+            scanned: Number(wr.scanned || 0),
+          },
+          results: items,
           workerOffloaded: true,
           ms: Date.now() - t0,
         }, isHead);
@@ -717,7 +688,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       const status = code === 'INVALID_INPUT'
         ? 400
         : (code === 'ECHO_SOURCE_NOT_FOUND' ? 404 : 503);
-      const hint = wr && wr.timeout
+      const hint = wr && (wr.timeout || wr.timedOut)
         ? '单字或极宽泛扫描在十余 GB 超大库中耗时较长，建议输入 2 字及以上关键词或切换「ECHO 图记忆联想」'
         : (code === 'ECHO_INDEX_STALE'
           ? 'ECHO 派生索引与 FTS 计数未对齐，已拒绝返回不完整结果（请重新同步或修复索引）'
@@ -726,7 +697,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         ok: false,
         engine: 'echo-fts',
         degraded: status === 503,
-        timeout: Boolean(wr && wr.timeout),
+        timeout: Boolean(wr && (wr.timeout || wr.timedOut)),
+        timedOut: Boolean(wr && (wr.timeout || wr.timedOut)),
         code,
         error: sanitizeErrorText((wr && wr.error) || 'ECHO 检索失败'),
         hint,
@@ -795,6 +767,16 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         scanPath: r.scanPath,
         matchMode: r.matchMode,
         exhausted: r.exhausted,
+        timedOut: false,
+        matchCountComplete: Boolean(r.exhausted),
+        fallback: {
+          used: false,
+          from: 'strict_and',
+          to: null,
+          reason: null,
+          matchedCount: results.length,
+          complete: Boolean(r.exhausted),
+        },
         aligned: Boolean(r.index && r.index.aligned),
         counts: {
           total: results.length,

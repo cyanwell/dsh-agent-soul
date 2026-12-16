@@ -15,9 +15,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { summarizeEditDeltaArg } from '../tools/digest-protocol.mjs';
 
-const SKIP_DIRS = new Set([
+export const DEFAULT_SKIP_DIRS = new Set([
   '.git',
   'node_modules',
   'target',
@@ -30,7 +31,15 @@ const SKIP_DIRS = new Set([
   '.venv',
   'venv',
   'coverage',
+  'data',
+  'models',
+  'wallpapers',
+  'assets',
+  'backups',
+  'runtime',
+  '_verify',
 ]);
+const SKIP_DIRS = DEFAULT_SKIP_DIRS;
 
 const BINARY_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.tiff',
@@ -75,8 +84,45 @@ const MAX_READ_BYTES_DEFAULT = 32 * 1024;
 const MAX_READ_BYTES_HARD = 128 * 1024;
 const MAX_SCAN_ENTRIES = 30000;
 const MAX_DIFF_LINES = 120;
+export const DEFAULT_SCAN_TIMEOUT_MS = 12_000;
+const MAX_SCAN_TIMEOUT_MS = 60_000;
+const SCAN_YIELD_EVERY = 24;
 
 const IS_WIN = process.platform === 'win32';
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+let _rgAvailablePromise = null;
+function detectRgAvailable() {
+  if (_rgAvailablePromise) return _rgAvailablePromise;
+  _rgAvailablePromise = new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    try {
+      const child = spawn('rg', ['--version'], { stdio: 'ignore', windowsHide: true });
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch { /* ignore */ }
+        done(false);
+      }, 1500);
+      if (typeof timer.unref === 'function') timer.unref();
+      child.once('error', () => { clearTimeout(timer); done(false); });
+      child.once('exit', (code) => { clearTimeout(timer); done(code === 0); });
+    } catch {
+      done(false);
+    }
+  });
+  return _rgAvailablePromise;
+}
+
+function normalizeScanTimeoutMs(raw) {
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_SCAN_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_SCAN_TIMEOUT_MS;
+  return Math.max(1, Math.min(Math.floor(n), MAX_SCAN_TIMEOUT_MS));
+}
 
 function normCmp(p) {
   const r = path.resolve(p);
@@ -92,6 +138,10 @@ function tryRealpath(p) {
   try { return fs.realpathSync(p); } catch { return path.resolve(p); }
 }
 
+async function tryRealpathAsync(p) {
+  try { return await fs.promises.realpath(p); } catch { return path.resolve(p); }
+}
+
 /** 向上寻找最近存在的祖先目录并解析其真实物理路径（用于反 symlink 逃逸） */
 function resolveRealPathBestEffort(absPath) {
   const parts = [];
@@ -99,6 +149,22 @@ function resolveRealPathBestEffort(absPath) {
   while (true) {
     try {
       const real = fs.realpathSync(cur);
+      return parts.length ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(absPath);
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+async function resolveRealPathBestEffortAsync(absPath) {
+  const parts = [];
+  let cur = path.resolve(absPath);
+  while (true) {
+    try {
+      const real = await fs.promises.realpath(cur);
       return parts.length ? path.join(real, ...parts.reverse()) : real;
     } catch {
       const parent = path.dirname(cur);
@@ -247,6 +313,27 @@ function isLikelyBinaryFile(absPath) {
   }
 }
 
+async function isLikelyBinaryFileAsync(absPath) {
+  const ext = path.extname(absPath).toLowerCase();
+  if (ext && BINARY_EXTS.has(ext)) return true;
+  let fh;
+  try {
+    fh = await fs.promises.open(absPath, 'r');
+    const buf = Buffer.alloc(8192);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    for (let i = 0; i < bytesRead; i++) {
+      if (buf[i] === 0) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  } finally {
+    if (fh !== undefined) {
+      try { await fh.close(); } catch { /* ignore */ }
+    }
+  }
+}
+
 /** 生成统一行号 diff 摘要（用于 patch_file 先算摘要再写盘） */
 function buildUnifiedDiffSummary(relPath, beforeText, afterText, contextLines = 2) {
   const oldLines = beforeText.split(/\r?\n/);
@@ -340,39 +427,65 @@ function findOccurrenceLines(text, needle, maxShow = 10) {
   return lines;
 }
 
-/** 安全递归遍历（自动跳过大目录、敏感文件、工作区外 symlink 与目录环） */
-function walkSafeFiles(rootDir, { roots, onFile, maxEntries = MAX_SCAN_ENTRIES, shouldStop = () => false }) {
+/**
+ * 异步无阻塞安全递归遍历（自动跳过重型子目录、敏感文件、工作区外 symlink 与目录环；
+ * 每处理 24 项主动让出事件循环，支持墙钟 deadline 与 AbortSignal 优雅截断）。
+ * 注：仅对遍历到的子目录名检查 SKIP_DIRS，因此显式传入位于 SKIP_DIRS 内的 rootDir（如 data/sessions）会自动放行。
+ */
+async function walkSafeFilesAsync(rootDir, {
+  roots,
+  onFile,
+  maxEntries = MAX_SCAN_ENTRIES,
+  shouldStop = () => false,
+  deadline = Infinity,
+  signal = null,
+  yieldEvery = SCAN_YIELD_EVERY,
+}) {
   const visitedDirs = new Set();
-  const rootReal = tryRealpath(rootDir);
-  if (!roots.some((r) => isWithinRoot(rootReal, r.real))) return { scanned: 0 };
+  const rootReal = await tryRealpathAsync(rootDir);
+  if (!roots.some((r) => isWithinRoot(rootReal, r.real))) {
+    return { scanned: 0, timedOut: false, aborted: false };
+  }
   visitedDirs.add(normCmp(rootReal));
 
   const stack = [rootDir];
   let scanned = 0;
+  let opsSinceYield = 0;
+  let timedOut = false;
+  let aborted = false;
 
-  while (stack.length && scanned < maxEntries && !shouldStop()) {
+  const checkStop = () => {
+    if (signal && signal.aborted) { aborted = true; return true; }
+    if (Date.now() >= deadline) { timedOut = true; return true; }
+    return shouldStop();
+  };
+
+  while (stack.length && scanned < maxEntries && !checkStop()) {
     const dir = stack.pop();
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
     for (const ent of entries) {
-      if (scanned >= maxEntries || shouldStop()) break;
+      if (scanned >= maxEntries || checkStop()) break;
       const name = ent.name;
-      if (SKIP_DIRS.has(name)) continue;
       const full = path.join(dir, name);
       if (isSensitivePath(full)) continue;
-      scanned++;
 
-      let st;
+      let st = null;
       let isDir = false;
       let isFile = false;
       if (ent.isSymbolicLink()) {
-        const realTarget = resolveRealPathBestEffort(full);
+        const realTarget = await resolveRealPathBestEffortAsync(full);
         if (!roots.some((r) => isWithinRoot(realTarget, r.real))) continue;
         if (isSensitivePath(realTarget)) continue;
-        try { st = fs.statSync(realTarget); } catch { continue; }
+        try { st = await fs.promises.stat(realTarget); } catch { continue; }
         isDir = st.isDirectory();
         isFile = st.isFile();
         if (isDir) {
+          if (SKIP_DIRS.has(name)) continue;
           const dk = normCmp(realTarget);
           if (visitedDirs.has(dk)) continue;
           visitedDirs.add(dk);
@@ -380,21 +493,194 @@ function walkSafeFiles(rootDir, { roots, onFile, maxEntries = MAX_SCAN_ENTRIES, 
       } else {
         isDir = ent.isDirectory();
         isFile = ent.isFile();
+        if (isDir && SKIP_DIRS.has(name)) continue;
       }
+
+      scanned++;
+      opsSinceYield++;
 
       if (isDir) {
         if (!ent.isSymbolicLink()) {
-          const dk = normCmp(tryRealpath(full));
+          const dk = normCmp(await tryRealpathAsync(full));
           if (visitedDirs.has(dk)) continue;
           visitedDirs.add(dk);
         }
         stack.push(full);
       } else if (isFile) {
-        onFile(full, st || null);
+        await onFile(full, st);
+      }
+
+      if (opsSinceYield >= yieldEvery) {
+        opsSinceYield = 0;
+        await yieldEventLoop();
+        if (checkStop()) break;
       }
     }
   }
-  return { scanned };
+  return { scanned, timedOut, aborted };
+}
+
+/** 优先使用系统 rg（纯参数数组零 shell 注入）加速目录检索；不可用或参数不兼容时返回 null 平滑回退。 */
+async function tryGrepWithRg({
+  targetAbs,
+  roots,
+  toRel,
+  pattern,
+  ignoreCase,
+  literal,
+  incRe,
+  incMatchBasename,
+  limit,
+  timeoutMs,
+  signal,
+}) {
+  if (timeoutMs < 150) return null;
+  if (!literal && /\(\?[=!<]|\\[1-9]/.test(pattern)) return null;
+  const hasRg = await detectRgAvailable();
+  if (!hasRg) return null;
+
+  const args = [
+    '--no-heading',
+    '--with-filename',
+    '--line-number',
+    '--color=never',
+    '--no-ignore',
+    '--hidden',
+    '--max-filesize',
+    String(MAX_GREP_FILE_BYTES),
+  ];
+  if (ignoreCase) args.push('-i');
+  if (literal) args.push('-F');
+  for (const dirName of SKIP_DIRS) {
+    args.push('--glob', `!${dirName}/**`);
+  }
+  for (const sDir of SENSITIVE_DIR_NAMES) {
+    args.push('--glob', `!${sDir}/**`);
+  }
+  args.push(
+    '--glob', '!.env',
+    '--glob', '!.env.*',
+    '--glob', '!*.pem',
+    '--glob', '!*.key',
+    '--glob', '!token.txt',
+    '--glob', '!credentials.json',
+    '--glob', '!secrets.json',
+    '--glob', '!*.secret',
+    '--glob', '!config.local.json',
+  );
+  args.push('--', pattern, '.');
+
+  return await new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('rg', args, { cwd: targetAbs, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    const matches = [];
+    const seenFiles = new Set();
+    let truncated = false;
+    let timedOut = false;
+    let settled = false;
+    let stdoutBuf = '';
+    let stderrLen = 0;
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+      }
+      resolve(val);
+    };
+
+    const stopChild = () => {
+      try { child.kill(); } catch { /* ignore */ }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      truncated = true;
+      stopChild();
+      finish({ matches, truncated: true, timedOut: true, scannedFiles: seenFiles.size });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    let onAbort = null;
+    if (signal) {
+      if (signal.aborted) {
+        stopChild();
+        finish({ matches, truncated: true, timedOut: false, scannedFiles: seenFiles.size });
+        return;
+      }
+      onAbort = () => {
+        truncated = true;
+        stopChild();
+        finish({ matches, truncated: true, timedOut: false, scannedFiles: seenFiles.size });
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const processLine = (line) => {
+      if (!line || matches.length >= limit) return;
+      const firstColon = line.indexOf(':');
+      if (firstColon <= 0) return;
+      const secondColon = line.indexOf(':', firstColon + 1);
+      if (secondColon <= firstColon + 1) return;
+      const relPart = line.slice(0, firstColon).replace(/^\.[\\/]/, '');
+      const lineNo = Number(line.slice(firstColon + 1, secondColon));
+      if (!Number.isInteger(lineNo) || lineNo <= 0) return;
+      const text = line.slice(secondColon + 1);
+      const absFile = path.resolve(targetAbs, relPart);
+      if (isSensitivePath(absFile)) return;
+      const realAbs = resolveRealPathBestEffort(absFile);
+      if (!roots.some((r) => isWithinRoot(realAbs, r.real)) || isSensitivePath(realAbs)) return;
+      const rel = toRel(absFile);
+      if (incRe) {
+        const ok = incMatchBasename
+          ? (incRe.test(path.basename(absFile)) || incRe.test(rel))
+          : incRe.test(rel);
+        if (!ok) return;
+      }
+      seenFiles.add(rel);
+      matches.push({ file: rel, line: lineNo, text: text.trim().slice(0, 240) });
+      if (matches.length >= limit) {
+        truncated = true;
+        stopChild();
+      }
+    };
+
+    child.stdout.on('data', (chunk) => {
+      if (settled) return;
+      stdoutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+        const line = stdoutBuf.slice(0, nl).replace(/\r$/, '');
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        processLine(line);
+        if (matches.length >= limit) break;
+      }
+    });
+    child.stderr.on('data', (chunk) => { stderrLen += chunk.length; });
+    child.once('error', () => finish(null));
+    child.once('close', (code) => {
+      if (settled) return;
+      if (stdoutBuf.trim()) processLine(stdoutBuf.replace(/\r$/, ''));
+      // rg 退出码：0=有命中，1=无命中，>=2=语法/参数不兼容 → 平滑回退到异步 JS 遍历
+      if (!truncated && !timedOut && code !== 0 && code !== 1) {
+        finish(null);
+        return;
+      }
+      if (!truncated && !timedOut && code === 1 && stderrLen > 0) {
+        finish(null);
+        return;
+      }
+      finish({ matches, truncated, timedOut, scannedFiles: seenFiles.size });
+    });
+  });
 }
 
 /** 只读探测 Git 状态（零子进程，直接解析 .git/HEAD） */
@@ -525,7 +811,7 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
   // 2. grep_files
   disposers.push(toolRegistry.register({
     name: 'grep_files',
-    description: '高速正则/字面量代码检索，自动跳过 .git / node_modules / target / dist / 二进制与敏感文件，返回精确 file:line:text 列表。',
+    description: '异步高速正则/字面量代码检索，遍历父目录时自动跳过 .git / node_modules / target / dist / data / models / assets / backups / runtime / _verify 与二进制、敏感文件；显式传入跳过目录内部路径时放行；内置 12s 墙钟上限优雅截断。',
     parameters: {
       type: 'object',
       properties: {
@@ -535,6 +821,7 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         ignoreCase: { type: 'boolean', description: '忽略大小写，默认 false' },
         literal: { type: 'boolean', description: '按纯字面量匹配（不作为正则解析），默认 false' },
         maxMatches: { type: 'integer', description: '最大命中数，默认 50，上限 300' },
+        timeoutMs: { type: 'integer', description: '扫描墙钟上限（毫秒），默认 12000，上限 60000' },
       },
       required: ['pattern'],
     },
@@ -543,12 +830,15 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       targetArgs: ['pattern', 'dir'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, dir = '.', include, ignoreCase = false, literal = false, maxMatches = 50 }, ctx) => {
+    handler: async ({ pattern, dir = '.', include, ignoreCase = false, literal = false, maxMatches = 50, timeoutMs }, ctx) => {
       const { roots, safePath, toRel } = resolveScope(ctx);
       const pat = String(pattern ?? '');
       if (!pat) throw new Error('pattern 不能为空');
       const targetAbs = safePath(dir || '.');
       const limit = Math.max(1, Math.min(Number(maxMatches) || 50, 300));
+      const effectiveTimeoutMs = normalizeScanTimeoutMs(timeoutMs);
+      const deadline = Date.now() + effectiveTimeoutMs;
+      const signal = (ctx && ctx.signal) || null;
 
       let re;
       try {
@@ -562,14 +852,47 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       const incMatchBasename = incStr ? !incStr.replace(/\\/g, '/').includes('/') : false;
 
       let st0;
-      try { st0 = fs.statSync(targetAbs); } catch { throw new Error('路径不存在: ' + (dir || '.')); }
+      try { st0 = await fs.promises.stat(targetAbs); } catch { throw new Error('路径不存在: ' + (dir || '.')); }
+
+      if (st0.isDirectory()) {
+        const rgRes = await tryGrepWithRg({
+          targetAbs,
+          roots,
+          toRel,
+          pattern: pat,
+          ignoreCase: Boolean(ignoreCase),
+          literal: Boolean(literal),
+          incRe,
+          incMatchBasename,
+          limit,
+          timeoutMs: Math.max(1, deadline - Date.now()),
+          signal,
+        });
+        if (rgRes) {
+          const formattedLines = rgRes.matches.map((m) => m.file + ':' + m.line + ':' + m.text);
+          return {
+            ok: true,
+            pattern: pat,
+            dir: toRel(targetAbs),
+            totalMatches: rgRes.matches.length,
+            truncated: Boolean(rgRes.truncated || rgRes.timedOut),
+            timedOut: Boolean(rgRes.timedOut),
+            scannedFiles: rgRes.scannedFiles,
+            lines: formattedLines,
+            matches: rgRes.matches,
+          };
+        }
+      }
 
       const matches = [];
       let scannedFiles = 0;
       let truncated = false;
+      let timedOut = false;
 
-      const scanOne = (absFile, stIn) => {
+      const scanOne = async (absFile, stIn) => {
         if (matches.length >= limit) { truncated = true; return; }
+        if (Date.now() >= deadline) { timedOut = true; truncated = true; return; }
+        if (signal && signal.aborted) { truncated = true; return; }
         const rel = toRel(absFile);
         if (incRe) {
           const ok = incMatchBasename
@@ -579,16 +902,22 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         }
         let st = stIn;
         if (!st) {
-          try { st = fs.statSync(absFile); } catch { return; }
+          try { st = await fs.promises.stat(absFile); } catch { return; }
         }
         if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return;
-        if (isLikelyBinaryFile(absFile)) return;
+        if (await isLikelyBinaryFileAsync(absFile)) return;
+        if (Date.now() >= deadline) { timedOut = true; truncated = true; return; }
 
         let text;
-        try { text = fs.readFileSync(absFile, 'utf8'); } catch { return; }
+        try { text = await fs.promises.readFile(absFile, 'utf8'); } catch { return; }
         scannedFiles++;
         const lines = text.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
+          if (i > 0 && (i & 2047) === 0) {
+            await yieldEventLoop();
+            if (Date.now() >= deadline) { timedOut = true; truncated = true; return; }
+            if (signal && signal.aborted) { truncated = true; return; }
+          }
           if (!re.test(lines[i])) continue;
           const snippet = lines[i].trim().slice(0, 240);
           matches.push({ file: rel, line: i + 1, text: snippet });
@@ -600,13 +929,19 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       };
 
       if (st0.isFile()) {
-        scanOne(targetAbs, st0);
+        await scanOne(targetAbs, st0);
       } else {
-        walkSafeFiles(targetAbs, {
+        const walkRes = await walkSafeFilesAsync(targetAbs, {
           roots,
           onFile: scanOne,
-          shouldStop: () => matches.length >= limit,
+          shouldStop: () => matches.length >= limit || timedOut,
+          deadline,
+          signal,
         });
+        if (walkRes.timedOut) {
+          timedOut = true;
+          truncated = true;
+        }
       }
 
       const formattedLines = matches.map((m) => m.file + ':' + m.line + ':' + m.text);
@@ -615,7 +950,8 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         pattern: pat,
         dir: toRel(targetAbs),
         totalMatches: matches.length,
-        truncated,
+        truncated: Boolean(truncated || timedOut),
+        timedOut,
         scannedFiles,
         lines: formattedLines,
         matches,
@@ -626,13 +962,14 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
   // 3. glob_files
   disposers.push(toolRegistry.register({
     name: 'glob_files',
-    description: '递归文件通配符匹配（支持 * / ** / ?），自动跳过 .git / node_modules / target / dist 与工作区外路径。',
+    description: '异步递归文件通配符匹配（支持 * / ** / ?），遍历父目录时自动跳过重型目录与敏感/越界路径，显式传入跳过目录内路径时放行；内置 12s 墙钟上限优雅截断。',
     parameters: {
       type: 'object',
       properties: {
         pattern: { type: 'string', description: '通配符，例 **/*.mjs 或 src/*.js' },
         dir: { type: 'string', description: '起始目录（相对工作区，默认 .）' },
         maxResults: { type: 'integer', description: '最大返回数，默认 200，上限 1000' },
+        timeoutMs: { type: 'integer', description: '扫描墙钟上限（毫秒），默认 12000，上限 60000' },
       },
       required: ['pattern'],
     },
@@ -641,24 +978,29 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       targetArgs: ['pattern', 'dir'],
       foldPolicy: 'turn-end',
     },
-    handler: ({ pattern, dir = '.', maxResults = 200 }, ctx) => {
+    handler: async ({ pattern, dir = '.', maxResults = 200, timeoutMs }, ctx) => {
       const { roots, safePath, toRel } = resolveScope(ctx);
       const pat = String(pattern || '').trim();
       if (!pat) throw new Error('pattern 不能为空');
       const rootAbs = safePath(dir || '.');
       let st0;
-      try { st0 = fs.statSync(rootAbs); } catch { throw new Error('目录不存在: ' + (dir || '.')); }
+      try { st0 = await fs.promises.stat(rootAbs); } catch { throw new Error('目录不存在: ' + (dir || '.')); }
       if (!st0.isDirectory()) throw new Error('dir 必须是目录: ' + (dir || '.'));
 
       const limit = Math.max(1, Math.min(Number(maxResults) || 200, 1000));
+      const effectiveTimeoutMs = normalizeScanTimeoutMs(timeoutMs);
+      const deadline = Date.now() + effectiveTimeoutMs;
+      const signal = (ctx && ctx.signal) || null;
       const re = globToRegex(pat);
       const matchBasename = !pat.replace(/\\/g, '/').includes('/');
       const files = [];
       let truncated = false;
+      let scannedFiles = 0;
 
-      const { scanned } = walkSafeFiles(rootAbs, {
+      const walkRes = await walkSafeFilesAsync(rootAbs, {
         roots,
         onFile: (full) => {
+          scannedFiles++;
           const relFromSearch = path.relative(rootAbs, full).replace(/\\/g, '/');
           const relFromWs = toRel(full);
           const matched = re.test(relFromSearch) || re.test(relFromWs) || (matchBasename && re.test(path.basename(full)));
@@ -670,8 +1012,12 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
           files.push(relFromWs);
         },
         shouldStop: () => truncated,
+        deadline,
+        signal,
       });
 
+      const timedOut = Boolean(walkRes.timedOut);
+      if (timedOut) truncated = true;
       files.sort();
       return {
         ok: true,
@@ -679,7 +1025,9 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         dir: toRel(rootAbs),
         count: files.length,
         truncated,
-        scanned,
+        timedOut,
+        scanned: walkRes.scanned,
+        scannedFiles,
         files,
       };
     },

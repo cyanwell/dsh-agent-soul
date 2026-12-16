@@ -11,6 +11,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { FRAME } from '../session/frame.mjs';
 import { estimateTokens } from './context-budget.mjs';
 import {
@@ -67,7 +68,9 @@ import {
   patchFocusState,
   applyPinToFocusState,
   removePinFromFocusState,
+  pruneMissingActiveFiles,
 } from '../memory/huanqi/focus-state.mjs';
+import { registerNativePressureReader } from '../organs/context.mjs';
 import {
   recordCompileManifest,
   listCompileManifests,
@@ -93,8 +96,34 @@ export const TOOL_OUTPUT_LRU_MAX = 200;
 export const TOOL_OUTPUT_LRU_MAX_BYTES = 16 * 1024 * 1024;
 /** 单条完整工具输出内存缓存硬上限（512KB，HTTP 读取口再按 256KB 安全封顶） */
 export const TOOL_OUTPUT_RECORD_MAX_CHARS = 512 * 1024;
+/** 非持久工具日志（durable:false）降级内联时单帧裁剪字符上限 */
+const NON_DURABLE_INLINE_MAX_CHARS = 16 * 1024;
 /** 包尾排障留底最多保留的会话数（只在内存里，超出按最久未更新淘汰）。 */
 const LAST_RUNTIME_TAIL_SESSIONS = 32;
+
+const DEFAULT_RUNTIME_INFO = Object.freeze((() => {
+  let version = 'unknown';
+  try {
+    const pkgUrl = new URL('../../package.json', import.meta.url);
+    const parsed = JSON.parse(fs.readFileSync(pkgUrl, 'utf8'));
+    if (parsed && parsed.version) version = String(parsed.version);
+  } catch { /* ignore */ }
+  const sourceDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  return { version, sourceDir };
+})());
+
+function clipNonDurableInlineContent(content, maxChars = NON_DURABLE_INLINE_MAX_CHARS) {
+  const s = String(content ?? '');
+  if (s.length <= maxChars) return s;
+  const headChars = Math.floor(maxChars * 0.6);
+  const tailChars = Math.floor(maxChars * 0.25);
+  const omitted = Math.max(0, s.length - headChars - tailChars);
+  return [
+    s.slice(0, headChars),
+    `\n[... tool-log 非持久模式（durable:false），已裁剪省略 ${omitted} 字符，保留内联原文不生成易失效指针 ...]\n`,
+    s.slice(s.length - tailChars),
+  ].join('');
+}
 
 const READING_FOCUS_TOOLS = new Set([
   'read_file', 'read_file_range', 'list_dir', 'glob', 'glob_files', 'grep', 'grep_files',
@@ -359,7 +388,7 @@ function splitStaticAndLiveSelf(sl, env, wantLive = false) {
 }
 
 export class AgentLoop {
-  constructor({ store, llm, tools, config }) {
+  constructor({ store, llm, tools, config, pinNativePressure = false }) {
     this.store = store;
     this.llm = llm;
     this.tools = tools;
@@ -387,6 +416,20 @@ export class AgentLoop {
     this.__toolOutputsLatest = new Map();
     this.__toolOutputsByPtr = new Map();
     this.__toolOutputsTotalBytes = 0;
+    // ★ v4.2.9：向 context.mjs 注册原生 s_* 会话水位读取器（供 soul_context 直接消费）
+    this.__unregisterNativePressure = registerNativePressureReader((sid) => ({
+      engineSnapshot: this.getSessionEngineSnapshot(sid),
+      budget: this.getSessionBudget(sid),
+    }), { pinned: Boolean(pinNativePressure === true) });
+  }
+
+  /** 释放当前 AgentLoop 注册的进程级水位读取器句柄。 */
+  dispose() {
+    const unregister = this.__unregisterNativePressure;
+    this.__unregisterNativePressure = null;
+    if (typeof unregister === 'function') {
+      try { unregister(); } catch {}
+    }
   }
 
   /** 写入一条完整工具调用输出至内存 LRU（保留最近 200 条且 ≤16 MiB，跨轮同名 callId 零覆写）。 */
@@ -798,9 +841,11 @@ export class AgentLoop {
     if (presetPrefix) personaParts.push(presetPrefix);
     const slotPersona = personaParts.join('\n\n');
 
-    // Slot ② manual：基础行为协议 + 工具清单 + 折叠回查协议 + 按需 PTC 极简指引（仅开启时） + 时间连续性协议（随工具集慢变，永不剪裁）
+    // Slot ② manual：基础行为协议 + 运行态版本/源码自知 + 工具清单 + 折叠回查协议 + 按需 PTC 极简指引（仅开启时） + 时间连续性协议（随工具集慢变，永不剪裁）
     const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
       '需要调用工具时直接调用；不需要时直接用中文回答。';
+    const rtInfo = this.__runtimeInfo || globalThis.__agentSoulRuntimeInfo || DEFAULT_RUNTIME_INFO;
+    const runtimeLine = `\n\nAgentSoul runtime v${rtInfo.version || 'unknown'} · source=${rtInfo.sourceDir || ''}`;
     const reg = (opts && opts.tools) || this.tools;
     const toolLine = reg && reg.tools && reg.tools.size
       ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
@@ -814,7 +859,7 @@ export class AgentLoop {
       && reg && reg.tools && reg.tools.has('soul_ptc_exec')
     );
     const ptcManualNote = ptcEnabledInSession ? '\n\n' + PTC_ON_DEMAND_MANUAL_NOTE : '';
-    const slotManual = base + toolLine + toolLogNote + ptcManualNote + '\n\n' + TIME_AWARENESS_MANUAL_NOTE;
+    const slotManual = base + runtimeLine + toolLine + toolLogNote + ptcManualNote + '\n\n' + TIME_AWARENESS_MANUAL_NOTE;
 
     // Slot ③ index：慢变会话索引 / 调用方给的规则上下文（严禁实时时钟/水位/记忆召回）
     const indexParts = [];
@@ -1240,10 +1285,14 @@ export class AgentLoop {
       })();
 
       // 1. 写入 Domain 5 滚动分卷库（Rust Kernel / 纯 Node 单测极简内存桩），携带稳定复合执行键防跨轮同名 callId 覆写
+      //    ★ v4.2.9 持久性门闩：仅当 putReceipt?.durable === true 时才允许折叠为 [TOOL_REF] / [FOLDED_ARG]；
+      //      落到 durable:false 内存桩时保留裁剪后的内联内容并标注非持久状态，绝不生成重启即失效的死指针。
       let toolPtr = null;
+      let toolPtrDurable = false;
       let shardId = null;
       let rolledNewShard = false;
       let storageCallId = null;
+      const rawProviderCallId = String(call.id ?? '');
       try {
         const putReceipt = await toolLogClient.put({
           sessionId,
@@ -1251,6 +1300,7 @@ export class AgentLoop {
           turnId: currentTurnId,
           step: steps,
           callId: call.id,
+          providerCallId: rawProviderCallId,
           callOrdinal,
           attempt: 1,
           ...(execKey ? { execKey } : {}),
@@ -1269,6 +1319,7 @@ export class AgentLoop {
         });
         if (putReceipt && putReceipt.ok && putReceipt.ptr) {
           toolPtr = putReceipt.ptr;
+          toolPtrDurable = putReceipt.durable === true;
           shardId = putReceipt.shardId || null;
           rolledNewShard = Boolean(putReceipt.rolledNewShard);
           storageCallId = putReceipt.storageCallId || (tryParseToolPtr(toolPtr)?.callId) || null;
@@ -1296,12 +1347,14 @@ export class AgentLoop {
           const ch = ptcChildren[ci];
           if (!ch || typeof ch !== 'object') continue;
           try {
+            const childCallId = String(ch.callId || `${call.id}_child_${ci + 1}`);
             await toolLogClient.put({
               sessionId,
               ...(activeRunId ? { runId: activeRunId } : {}),
               turnId: currentTurnId,
               step: steps,
-              callId: String(ch.callId || `${call.id}_child_${ci + 1}`),
+              callId: childCallId,
+              providerCallId: String(ch.providerCallId || childCallId),
               callOrdinal: ci + 1,
               parentCallId: parentKeyForChildren,
               parentStorageCallId: parentKeyForChildren,
@@ -1321,7 +1374,7 @@ export class AgentLoop {
       }
 
       const foldPolicy = digestSpec.foldPolicy || 'turn-end';
-      const pointerText = toolPtr
+      const pointerText = (toolPtr && toolPtrDurable)
         ? renderToolPointer({
             ptr: toolPtr,
             toolName: call.name,
@@ -1336,13 +1389,13 @@ export class AgentLoop {
           })
         : '';
 
-      const folded = Boolean(toolPtr) && shouldFoldToolOutput(content, pointerText, { foldPolicy, batchSize });
-      const argFold = toolPtr
+      const folded = Boolean(toolPtr && toolPtrDurable) && shouldFoldToolOutput(content, pointerText, { foldPolicy, batchSize });
+      const argFold = (toolPtr && toolPtrDurable)
         ? foldToolCallArgs(call.args, { digest: digestSpec }, toolPtr)
         : { foldedArgs: call.args, didFold: false, foldedKeys: [], savedChars: 0 };
 
       const lcMeta = (r && r.lifecycle) || null;
-      const lockedArgs = (lcMeta && toolPtr && Array.isArray(lcMeta.lockedArgKeys) && lcMeta.lockedArgKeys.length)
+      const lockedArgs = (lcMeta && toolPtr && toolPtrDurable && Array.isArray(lcMeta.lockedArgKeys) && lcMeta.lockedArgKeys.length)
         ? foldToolCallArgs(call.args, { digest: digestSpec }, toolPtr, { lockedArgKeys: lcMeta.lockedArgKeys }).foldedArgs
         : (lcMeta ? call.args : null);
       const supersedeKey = (r && r.supersedeKey) || null;
@@ -1373,6 +1426,7 @@ export class AgentLoop {
         turnId: currentTurnId,
         step: steps,
         ...(toolPtr ? { toolPtr } : {}),
+        ...(!toolPtrDurable ? { toolLogDurable: false } : {}),
         args: argFold.didFold ? argFold.foldedArgs : call.args,
         ...(argFold.didFold ? { foldedArgs: argFold.foldedArgs, argsFolded: true, argSavedChars: argFold.savedChars } : {}),
         ...(lcMeta ? {
@@ -1383,6 +1437,8 @@ export class AgentLoop {
       };
 
       const keepInlineForLifecycle = Boolean(lcMeta && (lcMeta.scope === 'result' || lcMeta.scope === 'both'));
+      const nonDurableInline = !toolPtrDurable ? clipNonDurableInlineContent(content) : content;
+      const frameContent = (folded && !keepInlineForLifecycle) ? pointerText : nonDurableInline;
       const resultFramePayload = {
         callId: call.id,
         name: call.name,
@@ -1390,13 +1446,14 @@ export class AgentLoop {
         step: steps,
         ok,
         ...(toolPtr ? { toolPtr } : {}),
+        ...(!toolPtrDurable ? { toolLogDurable: false, toolLogStorageState: 'non-durable-inline' } : {}),
         folded,
         foldPolicy,
         ...(pointerText ? { pointerText } : {}),
         ...(digestInfo.summary ? { digestSummary: digestInfo.summary } : {}),
-        // 动态长度判定：原文短于指针时直接内联（零多余间接寻址）；长于指针时主帧仅存轻量指针，原文在 Domain 5
-        content: (folded && !keepInlineForLifecycle) ? pointerText : content,
-        ...(folded && !keepInlineForLifecycle ? {} : { inlineContent: content }),
+        // 动态长度判定 + 持久性门闩：仅 durable:true 且原文长于指针时存轻量指针；durable:false 保留裁剪后内联内容
+        content: frameContent,
+        ...(folded && !keepInlineForLifecycle ? {} : { inlineContent: nonDurableInline }),
         ...(lcMeta ? { lifecycleKey: lcMeta.key, lifecycleScope: lcMeta.scope } : {}),
         ...(supersedeKey ? { supersedeKey } : {}),
         batchSize,
@@ -1737,7 +1794,7 @@ export class AgentLoop {
     let turnEchoTrace = null;
     let frozenPluginTailSections = [];
     let currentFocusState = loadFocusState(this.store, sessionId);
-    const workspaceRoot = (this.config && this.config.workspaceRoot) || '';
+    const workspaceRoot = (this.config && (this.config.workspaceRoot || this.config.workspace)) || '';
     const ledgerSvc = this.__ledgerService
       || (pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('ledger') : null)
       || null;
@@ -2469,6 +2526,15 @@ export class AgentLoop {
           persist: !readonlyEnabled() && (steps === 1 || currentFocusState.activeFiles.length > 0 || currentFocusState.constraints.length > 0),
           readonly: readonlyEnabled(),
         });
+        const focusWsDir = effectiveWorkspace || workspaceRoot || '';
+        if (focusWsDir && currentFocusState && Array.isArray(currentFocusState.activeFiles) && currentFocusState.activeFiles.length > 0) {
+          const prevSig = currentFocusState.activeFiles.map((f) => `${f.path}:${Boolean(f.missing)}`).join('|');
+          currentFocusState = await pruneMissingActiveFiles(currentFocusState, focusWsDir, 8);
+          const nextSig = currentFocusState.activeFiles.map((f) => `${f.path}:${Boolean(f.missing)}`).join('|');
+          if (!readonlyEnabled() && nextSig !== prevSig) {
+            saveFocusState(this.store, sessionId, currentFocusState, { readonly: false });
+          }
+        }
         stepFocusRender = renderFocusState(currentFocusState, {
           forRuntimeTail: true,
           latestUserText: latestUserForFocus,

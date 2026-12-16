@@ -66,6 +66,7 @@ function buildCompactMcpDelta(action, activeChain, stageVersion) {
       action,
       chainId: activeChain.chainId || null,
       stageVersion: ver,
+      triggerTrack: activeChain.triggerTrack || null,
       primaryPtr: activeChain.primaryPtr || null,
       primaryNodeId: activeChain.primaryNodeId || null,
       primarySid: activeChain.primarySid || null,
@@ -552,6 +553,7 @@ export function createHmmActiveDispatcher({
       win.pendingMcpPolicy = null;
     }
 
+    const effectiveTriggerTrack = (pulse.activeChain && pulse.activeChain.triggerTrack) || pulse.triggerTrack || null;
     let delivery = {
       attempted: false,
       delivered: false,
@@ -561,6 +563,7 @@ export function createHmmActiveDispatcher({
       workspace: effWorkspace || null,
       stageVersion: pulse.stageVersion,
       chainAction: pulse.chainAction,
+      triggerTrack: effectiveTriggerTrack,
     };
 
     if (pulse.shouldDeliver === true && pulse.activeChain) {
@@ -614,6 +617,7 @@ export function createHmmActiveDispatcher({
               chainId: pulse.activeChain.chainId,
               stageVersion: pulse.stageVersion,
               chainAction: pulse.chainAction,
+              triggerTrack: effectiveTriggerTrack,
               primaryPtr: pulse.activeChain.primaryPtr,
             },
           });
@@ -636,6 +640,7 @@ export function createHmmActiveDispatcher({
             healAction: (r && r.healAction) || null,
             stageVersion: pulse.stageVersion,
             chainAction: pulse.chainAction,
+            triggerTrack: effectiveTriggerTrack,
             chainId: pulse.activeChain.chainId,
             primaryPtr: pulse.activeChain.primaryPtr,
             ...(r && !r.ok ? { code: r.code || 'DELIVER_FAILED', error: r.error } : {}),
@@ -656,6 +661,7 @@ export function createHmmActiveDispatcher({
             healed: false,
             stageVersion: pulse.stageVersion,
             chainAction: pulse.chainAction,
+            triggerTrack: effectiveTriggerTrack,
             chainId: pulse.activeChain.chainId,
             primaryPtr: pulse.activeChain.primaryPtr,
           };
@@ -703,6 +709,7 @@ export function createHmmActiveDispatcher({
               chainId: pulse.activeChain.chainId,
               stageVersion: pulse.stageVersion,
               chainAction: pulse.chainAction,
+              triggerTrack: effectiveTriggerTrack,
               primaryPtr: pulse.activeChain.primaryPtr,
             },
           });
@@ -726,6 +733,7 @@ export function createHmmActiveDispatcher({
             queuedToInbox: Boolean(r && r.queuedToInbox),
             stageVersion: pulse.stageVersion,
             chainAction: pulse.chainAction,
+            triggerTrack: effectiveTriggerTrack,
             chainId: pulse.activeChain.chainId,
             primaryPtr: pulse.activeChain.primaryPtr,
             ...(r && !r.ok ? { code: r.code || 'DELIVER_FAILED', stage: r.stage || null, error: r.error } : {}),
@@ -740,6 +748,7 @@ export function createHmmActiveDispatcher({
             sessionId: sid,
             host: effHost,
             chainAction: pulse.chainAction,
+            triggerTrack: effectiveTriggerTrack,
             stageVersion: pulse.stageVersion,
             pushed: pulse.pushed,
             activeChain: pulse.activeChain,

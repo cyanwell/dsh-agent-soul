@@ -214,6 +214,18 @@ test('1. 5 轮工具 + 记忆 + 检查点：cache-aware-turn-fold 跨回合前�
         skeletonText: () => '【静态核心骨架】' + '遵循工程纪律与事实核验。'.repeat(80),
         liveText: () => `【此刻】2026-12-11 10:0${turnIdx}`,
       };
+      // v4.2.9 持久性门闩要求 toolLogClient.put 回执 durable:true 才允许折叠，此处挂载模拟持久化内核替身
+      const durableMap = new Map();
+      loop.__toolLogClient = {
+        async put(rec) {
+          const ptr = `tool:${rec.sessionId}#${rec.callId}`;
+          durableMap.set(ptr, rec);
+          return { ok: true, ptr, durable: true };
+        },
+        async get({ ptr }) {
+          return durableMap.has(ptr) ? { ok: true, record: durableMap.get(ptr) } : { ok: false, error: 'NOT_FOUND' };
+        },
+      };
       loop.__hmmDispatcher = {
         getLoadedChainBlock: () => `===== ECHO 动态推理链（turn-${turnIdx}） =====\n主证据门牌：v4log:${sid}#seq=1`,
       };

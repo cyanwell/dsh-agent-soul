@@ -16,7 +16,7 @@
 //     每个 BLOB 构造一个 Uint8Array —— 21 万次分配，不是磁盘。）
 //   现在向量矩阵由 echo-vector-cache.mjs 常驻内存：首次 ~8.7s，之后 **~0.3s**。
 
-import { loadWindowMatrix, loadSplitWindowMatrix, projectedWindowMatrix, assertFreshRows, readEchoAuthority, strictMode } from './echo-vector-cache.mjs';
+import { loadWindowMatrix, loadSplitWindowMatrix, projectedWindowMatrix, lookupProjectedWindowVector, assertFreshRows, readEchoAuthority, strictMode } from './echo-vector-cache.mjs';
 import { loadActiveIsotropyFrame, prepareIsotropyProjection, computeZScore } from './echo-isotropy.mjs';
 import { searchTernaryKernel, isTernaryEnabled } from './echo-ternary-client.mjs';
 // 2026-11-27: parallel scoring. Falls back to the serial loop whenever the fast path
@@ -58,9 +58,42 @@ const MSG = {
  * @param {Float64Array} scores 每个候选的分数
  * @param {(a:number,b:number)=>number} compareK 负= a 排在 b 前面
  */
-function topKIndices(n, limit, scores, compareK) {
+const wordsContentClassCache = new WeakMap();
+
+function hasWordsContentClass(db) {
+  if (!db || typeof db.prepare !== 'function') return false;
+  if (wordsContentClassCache.has(db)) return wordsContentClassCache.get(db);
+  let has = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(echo_words)').all();
+    has = cols.some((c) => c && c.name === 'content_class');
+  } catch {
+    has = false;
+  }
+  wordsContentClassCache.set(db, has);
+  return has;
+}
+
+function attachProjectedRef(res, raw, activeFrame) {
+  if (!res || typeof res !== 'object') return res;
+  const ref = Object.freeze({
+    raw: raw ?? null,
+    activeFrame: activeFrame ?? null,
+    lookup: (wordOrd, windowOrd) => (raw && activeFrame ? lookupProjectedWindowVector(raw, activeFrame, wordOrd, windowOrd) : null),
+  });
+  Object.defineProperty(res, '_projectedRef', {
+    value: ref,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return res;
+}
+
+function topKIndices(n, limit, scores, compareK, dialogueMask = null) {
   const out = [];
   for (let k = 0; k < n; k += 1) {
+    if (dialogueMask && dialogueMask[k] === 0) continue;
     if (out.length === limit) {
       if (compareK(k, out[out.length - 1]) >= 0) continue;
     }
@@ -88,12 +121,22 @@ function windowTableStats(db, echoSourceId, modelKey) {
 }
 
 function resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, wordOrd, expectedHash) {
-  const hot = metaDb.prepare('SELECT session, seq, content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId, wordOrd);
+  const hasCC = hasWordsContentClass(metaDb);
+  const hot = metaDb.prepare(
+    hasCC
+      ? 'SELECT session, seq, content_hash, content_class FROM echo_words WHERE echo_source_id=? AND word_ord=?'
+      : 'SELECT session, seq, content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?',
+  ).get(echoSourceId, wordOrd);
   if (hot) {
     if (expectedHash && hot.content_hash !== expectedHash) {
       throw Object.assign(new Error(MSG.STALE), { code: 'ECHO_WINDOW_STALE', wordOrd });
     }
-    return { ptr: makePtr(namespace || 'log', hot.session, Number(hot.seq)), tier: 'hot', shard: null };
+    return {
+      ptr: makePtr(namespace || 'log', hot.session, Number(hot.seq)),
+      tier: 'hot',
+      shard: null,
+      contentClass: hasCC ? (hot.content_class ?? null) : null,
+    };
   }
   if (libraryDir) {
     const shards = listArchiveShards(libraryDir).slice().reverse();
@@ -101,12 +144,22 @@ function resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, wordOr
       if (shard.openError) continue;
       const ro = openArchiveShardReadonly(shard.path);
       try {
-        const cold = ro.db.prepare('SELECT session, seq, content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId, wordOrd);
+        const shardHasCC = hasWordsContentClass(ro.db);
+        const cold = ro.db.prepare(
+          shardHasCC
+            ? 'SELECT session, seq, content_hash, content_class FROM echo_words WHERE echo_source_id=? AND word_ord=?'
+            : 'SELECT session, seq, content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?',
+        ).get(echoSourceId, wordOrd);
         if (cold) {
           if (expectedHash && cold.content_hash !== expectedHash) {
             throw Object.assign(new Error(MSG.STALE), { code: 'ECHO_WINDOW_STALE', wordOrd, shard: shard.quarter });
           }
-          return { ptr: makePtr(namespace || 'log', cold.session, Number(cold.seq)), tier: 'cold', shard: shard.quarter };
+          return {
+            ptr: makePtr(namespace || 'log', cold.session, Number(cold.seq)),
+            tier: 'cold',
+            shard: shard.quarter,
+            contentClass: shardHasCC ? (cold.content_class ?? null) : null,
+          };
         }
       } finally {
         ro.close();
@@ -124,9 +177,18 @@ function resolveFrame(db, options, dim) {
 }
 
 function geometry(frame) {
-  const { frameId, whitenK, whitenEps, noiseMean, noiseStd } = frame || {};
-  return { mode: frame ? 'softwhite' : 'raw', frameId: frameId ?? null, whitenK: whitenK ?? 0,
-    whitenEps: whitenEps ?? null, noiseMean: noiseMean ?? null, noiseStd: noiseStd ?? null };
+  const { frameId, whitenK, whitenEps, noiseMean, noiseStd, inputNormalized, dirNoiseMean, dirNoiseStd } = frame || {};
+  return {
+    mode: frame ? 'softwhite' : 'raw',
+    frameId: frameId ?? null,
+    whitenK: whitenK ?? 0,
+    whitenEps: whitenEps ?? null,
+    noiseMean: noiseMean ?? null,
+    noiseStd: noiseStd ?? null,
+    inputNormalized: frame ? Boolean(inputNormalized) : false,
+    dirNoiseMean: dirNoiseMean ?? null,
+    dirNoiseStd: dirNoiseStd ?? null,
+  };
 }
 
 function scanProjected(raw, query, frame) {
@@ -200,17 +262,20 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
   const namespace = (srcMeta && srcMeta.namespace) || 'log';
   const libraryDir = options.libraryDir || resolveLibraryDirFromMetaDb(metaDb);
 
+  const includeNonDialogue = options.includeNonDialogue === true;
+  const fetchLimit = includeNonDialogue ? limit : Math.min(300, Math.max(limit * 3, limit));
   const frame = extStats.count >= 32 ? resolveFrame(vecDb, options, dim) : null;
   let twoStage;
+  let splitRaw = null;
   if (frame) {
-    const raw = loadSplitWindowMatrix(vecDb, echoSourceId, modelKey, dim, extStats.count);
-    const { scores, diagnostic } = scanProjected(raw, queryVector, frame);
-    const picks = topKIndices(raw.n, limit, scores, (a, b) => scores[b] - scores[a] || a - b);
-    twoStage = { mode: 'float32', totalScanned: raw.n,
-      results: picks.map(i => ({ ...raw.locations[i], score: scores[i], ...diagnostic(i) })) };
+    splitRaw = loadSplitWindowMatrix(vecDb, echoSourceId, modelKey, dim, extStats.count);
+    const { scores, diagnostic } = scanProjected(splitRaw, queryVector, frame);
+    const picks = topKIndices(splitRaw.n, fetchLimit, scores, (a, b) => scores[b] - scores[a] || a - b);
+    twoStage = { mode: 'float32', totalScanned: splitRaw.n,
+      results: picks.map(i => ({ ...splitRaw.locations[i], score: scores[i], ...diagnostic(i) })) };
   } else {
     twoStage = searchVectorsTwoStage(vecDb, queryVector, {
-      modelKey, table: 'echo_word_windows', echoSourceId, topK: limit, coarseK: options.coarseK,
+      modelKey, table: 'echo_word_windows', echoSourceId, topK: fetchLimit, coarseK: options.coarseK,
     });
   }
 
@@ -219,6 +284,7 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
     for (const r of twoStage.results) {
       const loc = resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, r.wordOrd, r.sourceContentHash);
       if (!loc) continue;
+      if (!includeNonDialogue && loc.contentClass != null && loc.contentClass !== 'dialogue') continue;
       results.push({
         score: r.score,
         rawScore: r.rawScore ?? r.score,
@@ -231,6 +297,7 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
         tier: loc.tier,
         shard: loc.shard,
       });
+      if (results.length >= limit) break;
     }
   } catch (err) {
     if (err && err.code === 'ECHO_WINDOW_STALE' && metaStats.count > 0) {
@@ -244,7 +311,7 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
     throw err;
   }
 
-  return {
+  return attachProjectedRef({
     modelKey,
     granularity: 'sentence-window',
     store: 'vectors.sqlite',
@@ -260,7 +327,7 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
     generation: authority.generation,
     state: authority.state,
     results,
-  };
+  }, splitRaw, frame);
 }
 
 export function searchWindowVectors(db, queryVector, options = {}) {
@@ -331,7 +398,9 @@ function searchWindowVectorsInMeta(db, queryVector, options = {}, storeLabel = '
     return windowOrd[k1] - windowOrd[k2];
   };
 
-  const picked = topKIndices(n, limit, scores, compareK);
+  const includeNonDialogue = options.includeNonDialogue === true;
+  const dialogueMask = includeNonDialogue ? null : (m.isDialogue || null);
+  const picked = topKIndices(n, limit, scores, compareK, dialogueMask);
 
   // ★ 交付前校验「入选这几条」的词条没变（实测 8.15ms，走索引点查）。
   //   全量校验在构建矩阵时做过；这里补的是「矩阵装好之后、词条被改」那段窗口。
@@ -347,7 +416,22 @@ function searchWindowVectorsInMeta(db, queryVector, options = {}, storeLabel = '
     charEnd: charEnd[k],
   }));
 
-  return { modelKey, granularity: 'sentence-window', geometry: geometry(frame), store: storeLabel, scanned: n, authority: { sourceId:authority.sourceId, generation:authority.generation, state:authority.state, snapshotId:'window:' + authority.sourceId + ':' + modelKey + ':g' + authority.generation }, generation: authority.generation, state: authority.state, results };
+  return attachProjectedRef({
+    modelKey,
+    granularity: 'sentence-window',
+    geometry: geometry(frame),
+    store: storeLabel,
+    scanned: n,
+    authority: {
+      sourceId: authority.sourceId,
+      generation: authority.generation,
+      state: authority.state,
+      snapshotId: 'window:' + authority.sourceId + ':' + modelKey + ':g' + authority.generation,
+    },
+    generation: authority.generation,
+    state: authority.state,
+    results,
+  }, m, frame);
 }
 
 function scanMatrix({ flat, norms }, q, n, dim) {
@@ -388,24 +472,28 @@ function resolveDbFilePath(db) {
   }
 }
 
-function hydrateMetaWindowHits(metaDb, libraryDir, echoSourceId, modelKey, rawHits, limit) {
+function hydrateMetaWindowHits(metaDb, libraryDir, echoSourceId, modelKey, rawHits, limit, includeNonDialogue = false) {
   const srcMeta = metaDb.prepare('SELECT namespace FROM echo_index_sources WHERE echo_source_id=?').get(echoSourceId);
   const namespace = (srcMeta && srcMeta.namespace) || 'log';
   const uniqueOrds = Array.from(new Set(rawHits.map((r) => Number(r.wordOrd)).filter((n) => Number.isFinite(n))));
   // 严格交付前校验：任何一条入选词条 content_hash 漂移立即抛 ECHO_WINDOW_STALE
   assertFreshRows(metaDb, 'window', echoSourceId, modelKey, uniqueOrds);
 
+  const hasCC = hasWordsContentClass(metaDb);
   const wordMap = new Map();
   if (uniqueOrds.length > 0) {
     const ph = uniqueOrds.map(() => '?').join(',');
     const rows = metaDb.prepare(
-      'SELECT word_ord, session, seq FROM echo_words WHERE echo_source_id=? AND word_ord IN (' + ph + ')',
+      (hasCC
+        ? 'SELECT word_ord, session, seq, content_class FROM echo_words WHERE echo_source_id=? AND word_ord IN ('
+        : 'SELECT word_ord, session, seq FROM echo_words WHERE echo_source_id=? AND word_ord IN (') + ph + ')',
     ).all(echoSourceId, ...uniqueOrds);
     for (const r of rows) {
       wordMap.set(Number(r.word_ord), {
         ptr: makePtr(namespace, r.session, Number(r.seq)),
         tier: 'hot',
         shard: null,
+        contentClass: hasCC ? (r.content_class ?? null) : null,
       });
     }
   }
@@ -418,6 +506,7 @@ function hydrateMetaWindowHits(metaDb, libraryDir, echoSourceId, modelKey, rawHi
       loc = resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, wordOrd, null);
     }
     if (!loc) continue;
+    if (!includeNonDialogue && loc.contentClass != null && loc.contentClass !== 'dialogue') continue;
     out.push({
       score: Number(r.score),
       ptr: loc.ptr,
@@ -437,7 +526,7 @@ function hydrateMetaWindowHits(metaDb, libraryDir, echoSourceId, modelKey, rawHi
   return out.slice(0, limit);
 }
 
-function hydrateExternalVecWindowHits(metaDb, vecDb, libraryDir, echoSourceId, modelKey, rawHits, limit) {
+function hydrateExternalVecWindowHits(metaDb, vecDb, libraryDir, echoSourceId, modelKey, rawHits, limit, includeNonDialogue = false) {
   const srcMeta = metaDb.prepare('SELECT namespace FROM echo_index_sources WHERE echo_source_id=?').get(echoSourceId);
   const namespace = (srcMeta && srcMeta.namespace) || 'log';
   const hashStmt = vecDb.prepare(
@@ -451,6 +540,7 @@ function hydrateExternalVecWindowHits(metaDb, vecDb, libraryDir, echoSourceId, m
     const expectedHash = rowMeta ? rowMeta.source_content_hash : null;
     const loc = resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, wordOrd, expectedHash);
     if (!loc) continue;
+    if (!includeNonDialogue && loc.contentClass != null && loc.contentClass !== 'dialogue') continue;
     out.push({
       score: Number(r.score),
       ptr: loc.ptr,
@@ -577,6 +667,9 @@ export async function searchWindowVectorsAsync(db, queryVector, options = {}) {
       return searchWindowVectors(db, queryVector, options);
     }
 
+    const includeNonDialogue = options.includeNonDialogue === true;
+    const ternaryLimit = includeNonDialogue ? limit : Math.min(300, limit * 3);
+
     const ternaryRes = await searchTernaryKernel(
       {
         dbPath,
@@ -585,7 +678,7 @@ export async function searchWindowVectorsAsync(db, queryVector, options = {}) {
         echoSourceId,
         modelKey,
         dim,
-        limit,
+        limit: ternaryLimit,
         sourceGeneration: authority.generation,
         revision: winState.revision,
         rebuildRevision: winState.rebuildRevision,
@@ -599,8 +692,8 @@ export async function searchWindowVectorsAsync(db, queryVector, options = {}) {
 
     if (ternaryRes && ternaryRes.ok === true && ternaryRes.ready === true && Array.isArray(ternaryRes.results)) {
       const results = useExternal
-        ? hydrateExternalVecWindowHits(db, activeVecDb, libraryDir, echoSourceId, modelKey, ternaryRes.results, limit)
-        : hydrateMetaWindowHits(db, libraryDir, echoSourceId, modelKey, ternaryRes.results, limit);
+        ? hydrateExternalVecWindowHits(db, activeVecDb, libraryDir, echoSourceId, modelKey, ternaryRes.results, limit, includeNonDialogue)
+        : hydrateMetaWindowHits(db, libraryDir, echoSourceId, modelKey, ternaryRes.results, limit, includeNonDialogue);
 
       // 交付前二次复核权威代次与重建状态，杜绝并发重建窗口漂移
       const afterAuth = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');

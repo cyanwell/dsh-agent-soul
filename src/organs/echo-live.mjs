@@ -159,11 +159,8 @@ export function createEchoLive(o) {
   const embedderManager = opts.embedderManager || null;
   const modelsRoot = opts.modelsRoot ? String(opts.modelsRoot) : null;
   const intervalSec = Number(opts.intervalSec) > 0 ? Number(opts.intervalSec) : 120;
-// ★★ 2026-12-09：v4 同步的前缀从写死改成可配。
-//   原来只认 `agy-`，而 aurabot 的会话落在 `data/sessions/ab-*` ——
-//   等于自家的 QQ 会话一条都进不了自家索引（实测 echo_words 里 ab-% 长期 0 行）。
-//   默认两个都扫；将来再加新前缀不用改代码，配 `echoLive.v4Prefixes` 即可。
-const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? opts.v4Prefixes : ['agy-', 'ab-'])
+// ★★ 2026-12-09 / v4.2.9：v4 同步的前缀从写死改成可配，默认覆盖 agy-/ab-/原生 s_/codex- 全源。
+const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? opts.v4Prefixes : ['agy-', 'ab-', 's_', 'codex-'])
   .map((p) => String(p)).filter((p) => p.length > 0);
   const nodePath = String(opts.nodePath || process.execPath);
   // ★ 2026-12-02：图记忆库（独立小文件）。给了才补图；没给就完全不碰。
@@ -415,11 +412,60 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
     if (!v4ScriptPath || !v4SessionsRoot || !fs.existsSync(v4ScriptPath) || !fs.existsSync(v4SessionsRoot)) {
       return Promise.resolve(null);
     }
-    // 逐个前缀串行同步；任一成功即视为本轮成功，全失败则回最后一个结果
+    // 逐个前缀串行同步；合并所有前缀结果，确保任一前缀 IMPORTED 不会被后续 UNCHANGED 覆盖
     return v4Prefixes.reduce((p, pre) => p.then((acc) => runV4SyncOne(pre).then(
-      (r) => ((r && r.ok) ? r : (acc && acc.ok ? acc : r)),
+      (r) => {
+        if (!r) return acc;
+        if (!acc) return r;
+        const rImported = Boolean(r.ok && r.code === 'IMPORTED');
+        const accImported = Boolean(acc.ok && acc.code === 'IMPORTED');
+        if (rImported && accImported) {
+          return Object.assign({}, r, {
+            code: 'IMPORTED',
+            wrote: true,
+            ms: (Number(acc.ms) || 0) + (Number(r.ms) || 0),
+            tail: {
+              skippedUnchanged: (Number(acc.tail?.skippedUnchanged) || 0) + (Number(r.tail?.skippedUnchanged) || 0),
+              appended: (Number(acc.tail?.appended) || 0) + (Number(r.tail?.appended) || 0),
+              words: (Number(acc.tail?.words) || 0) + (Number(r.tail?.words) || 0),
+              summaries: (Number(acc.tail?.summaries) || 0) + (Number(r.tail?.summaries) || 0),
+            },
+          });
+        }
+        if (rImported) return r;
+        if (accImported) return acc;
+        return r.ok ? r : (acc.ok ? acc : r);
+      },
       () => acc
     )), Promise.resolve(null));
+  }
+
+  function scheduleWindowizeAsync(why = 'v4-imported') {
+    if (stopped || !windowVectorizeScriptPath) return;
+    windowize().then((w) => {
+      stats.windowRuns += 1;
+      if (!w.ok) stats.windowFailures += 1;
+      stats.lastWindow = {
+        at: new Date().toISOString(), ok: w.ok === true, code: w.code || null,
+        why,
+        ms: w.ms === undefined ? null : w.ms,
+        windowsWritten: w.windowsWritten === undefined ? null : w.windowsWritten,
+        skipped: w.skipped || null,
+        error: w.error || null,
+      };
+      try { const cur = lastReceipt() || {}; cur.window = stats.lastWindow; writeReceipt(cur); } catch { /* ignore */ }
+      if (!w.ok) log('[echo-live] v4 window vector failed (' + (w.code || '?') + '): ' + String(w.error || '').slice(0, 160));
+    }).catch((wErr) => {
+      stats.windowRuns += 1;
+      stats.windowFailures += 1;
+      const errMsg = String((wErr && wErr.message) || wErr || 'windowize rejected').slice(0, 160);
+      stats.lastWindow = {
+        at: new Date().toISOString(), ok: false, code: 'WINDOW_EXCEPTION',
+        why,
+        ms: null, windowsWritten: null, skipped: null, error: errMsg,
+      };
+      log('[echo-live] v4 window vector exception: ' + errMsg);
+    });
   }
 
   function runV4SyncOne(v4Prefix) {
@@ -604,6 +650,9 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
           try {
             v4Res = await runV4SyncIsolated(false);
             if (v4Res && v4Res.ok && graphPath && syncGraphOn) scheduleGraphSync();
+            if (v4Res && v4Res.ok && v4Res.code === 'IMPORTED' && windowVectorizeScriptPath) {
+              scheduleWindowizeAsync('v4-imported-backoff');
+            }
           } finally {
             running = false;
           }
@@ -765,6 +814,9 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
                   running = false;
                   const shouldGraphSync = Boolean((rec && rec.ok) || (v4Res && v4Res.ok));
                   if (shouldGraphSync && graphPath && syncGraphOn) scheduleGraphSync();
+                  if (v4Res && v4Res.ok && v4Res.code === 'IMPORTED' && windowVectorizeScriptPath) {
+                    scheduleWindowizeAsync('v4-imported');
+                  }
                   resolve(v4Res ? Object.assign({}, finalPayload, { v4: v4Res }) : finalPayload);
                 });
             });

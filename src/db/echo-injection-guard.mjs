@@ -45,10 +45,19 @@ export const INJECTED_PREFIXES = Object.freeze([
   '<hindsight_knowledge>',
   '[EAC',
   '[既视感]',
+  // v4.2.9 系统噪音净化补全
+  'The following is a <SYSTEM_MESSAGE>',
+  '<SYSTEM_MESSAGE>',
+  '[TOOL_REF ',
+  '> ⛬ 压缩索引',
+  '> ⛬ 会话检查点',
+  '> ⛬ 内嵌 Harness 检查点摘要',
 ]);
 
 export const ECHO_CONTENT_CLASSES = Object.freeze(['dialogue', 'injection', 'other']);
 export const ECHO_INJECTION_PREFIXES = INJECTED_PREFIXES;
+
+const TOOL_OR_THINKING_LINE_RE = /^\s*\[(?:tool_calls|thinking)\][^\n]*$/gm;
 
 /**
  * 统一内容面分类函数（收编自原 echo-content-class.mjs，单一真相源）。
@@ -60,8 +69,19 @@ export function classifyEchoWordContent({ text, role, truncated } = {}) {
   if (INJECTED_PREFIXES.some((prefix) => trimmed.startsWith(prefix) || lowerHead.startsWith(prefix.toLowerCase()))) {
     return 'injection';
   }
+  if (INJECTED_BODY_SUBSTRINGS.some((sub) => body.includes(sub))) {
+    return 'injection';
+  }
   if (truncated === true || truncated === 1) return 'other';
-  return role === 'user' || role === 'assistant' ? 'dialogue' : 'other';
+  if (role === 'assistant') {
+    TOOL_OR_THINKING_LINE_RE.lastIndex = 0;
+    if (TOOL_OR_THINKING_LINE_RE.test(body)) {
+      const remaining = body.replace(TOOL_OR_THINKING_LINE_RE, '').trim();
+      if (remaining.length < 10) return 'other';
+    }
+    return 'dialogue';
+  }
+  return role === 'user' ? 'dialogue' : 'other';
 }
 
 /**
@@ -80,6 +100,8 @@ export const INJECTED_BODY_SUBSTRINGS = Object.freeze([
   '<CONTEXT_SUMMARY>',
   '<!-- memory-system:',
   '<hindsight_knowledge>',
+  'The following is a <SYSTEM_MESSAGE>',
+  '[tool trace truncated:',
 ]);
 
 const escapeRe = (s) => String(s).replace(/[.*+?^$()|[\]\\]/g, (m) => String.fromCharCode(92) + m);

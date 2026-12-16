@@ -248,8 +248,9 @@ export function toAgyFrames(records, opts = {}) {
     }
 
     if (r.type === 'PLANNER_RESPONSE') {
+      const hasNaturalContent = Boolean(r.content && String(r.content).trim());
       const parts = [];
-      if (r.content && String(r.content).trim()) {
+      if (hasNaturalContent) {
         parts.push(String(r.content).trim());
       }
       if (Array.isArray(r.tool_calls) && r.tool_calls.length) {
@@ -267,7 +268,7 @@ export function toAgyFrames(records, opts = {}) {
       const text = parts.join('\n');
       if (!text) continue;
       frames.push({
-        type: 'assistant',
+        type: hasNaturalContent ? 'assistant' : 'event',
         text: truncateText(text, maxStepLen),
         meta: { ...baseMeta, ...(r.model ? { model: r.model } : {}) },
       });

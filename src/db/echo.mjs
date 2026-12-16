@@ -40,6 +40,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   EchoImportRefusal,
   EXIT,
@@ -351,17 +352,46 @@ function prepareFtsKeyStmt(db, spec) {
   }
 }
 
-function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
+function extractMultiTerms(normTerms) {
+  const out = [];
+  for (const t of normTerms) {
+    for (const part of String(t).trim().split(/\s+/)) {
+      const p = part.trim();
+      if (p && out.indexOf(p) === -1) out.push(p);
+    }
+  }
+  return out;
+}
+
+function buildFallbackMeta(used, from, to, reason, matchedCount, complete) {
+  return {
+    used: Boolean(used),
+    from: from || 'strict_and',
+    to: to || null,
+    reason: reason || null,
+    matchedCount: Number(matchedCount) || 0,
+    complete: Boolean(complete),
+  };
+}
+
+function scanSurface(db, spec, plans, needles, filters, limit, out, ctx, deadlineAt = 0) {
   const flt = filterSql(spec.alias, filters);
   const tail = flt.sql === '' ? '' : ' ' + flt.sql;
   const audienceCols = optionalAudienceSelectCols(db, spec.table, spec.alias);
   const rowSqlBase = spec.rowSql.replace('%AUDIENCE_COLS%', audienceCols);
   const rawSqlBase = spec.rawSql.replace('%AUDIENCE_COLS%', audienceCols);
+  const overBudget = () => deadlineAt > 0 && Date.now() >= deadlineAt;
   if (plans.fts) {
     // 第一级：FTS 层排序取键 —— 只碰倒排索引，**不物化正文**。
     const keyStmt = prepareFtsKeyStmt(db, spec);
     let offset = 0;
     for (;;) {
+      if (overBudget()) {
+        out.timedOut = true;
+        out.exhausted = false;
+        out.matchCountComplete = false;
+        return out;
+      }
       const keys = keyStmt.all.apply(keyStmt, [plans.expression, ECHO_SEARCH_BATCH, offset]);
       out.batches += 1;
       if (keys.length === 0) { out.exhausted = true; return out; }
@@ -387,11 +417,23 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
         if (out.results.length >= limit) return out;
       }
       if (keys.length < ECHO_SEARCH_BATCH) { out.exhausted = true; return out; }
+      if (overBudget()) {
+        out.timedOut = true;
+        out.exhausted = false;
+        out.matchCountComplete = false;
+        return out;
+      }
     }
   }
   const stmt = db.prepare(rawSqlBase + tail + ' order by ' + spec.rawOrder + ' limit ?');
   let cursor = -1;
   for (;;) {
+    if (overBudget()) {
+      out.timedOut = true;
+      out.exhausted = false;
+      out.matchCountComplete = false;
+      return out;
+    }
     const rows = stmt.all.apply(stmt, [cursor].concat(flt.params, [ECHO_SEARCH_BATCH]));
     out.batches += 1;
     if (rows.length === 0) { out.exhausted = true; return out; }
@@ -406,7 +448,163 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
       if (out.results.length >= limit) return out;
     }
     if (rows.length < ECHO_SEARCH_BATCH) { out.exhausted = true; return out; }
+    if (overBudget()) {
+      out.timedOut = true;
+      out.exhausted = false;
+      out.matchCountComplete = false;
+      return out;
+    }
   }
+}
+
+function scanSurfaceSoftOr(db, spec, softTerms, filters, limit, out, ctx, deadlineAt = 0) {
+  const flt = filterSql(spec.alias, filters);
+  const tail = flt.sql === '' ? '' : ' ' + flt.sql;
+  const audienceCols = optionalAudienceSelectCols(db, spec.table, spec.alias);
+  const rowSqlBase = spec.rowSql.replace('%AUDIENCE_COLS%', audienceCols);
+  const rawSqlBase = spec.rawSql.replace('%AUDIENCE_COLS%', audienceCols);
+  const overBudget = () => deadlineAt > 0 && Date.now() >= deadlineAt;
+
+  const softPlans = softTerms.map((term) => {
+    const p = buildQueryPlan(term);
+    return { term, needle: p.needle, matchMode: p.matchMode, expression: p.expression };
+  });
+  const perTermMaxCandidates = Math.max(ECHO_SEARCH_BATCH * 2, limit * 4);
+  const collectedByRid = new Map();
+  let timedOut = false;
+  let allTermsExhausted = true;
+
+  const recordCandidate = (row, score) => {
+    const rid = Number(row.rid);
+    const prev = collectedByRid.get(rid);
+    if (prev) {
+      if (typeof score === 'number' && Number.isFinite(score)) {
+        if (prev.score === null || score < prev.score) prev.score = score;
+      }
+      return;
+    }
+    const matchedTermList = [];
+    for (const p of softPlans) {
+      if (containsNeedle(row.raw_text, p.needle)) matchedTermList.push(p.term);
+    }
+    if (matchedTermList.length === 0) return;
+    collectedByRid.set(rid, {
+      row,
+      score: typeof score === 'number' && Number.isFinite(score) ? score : null,
+      matchedTerms: matchedTermList.length,
+      matchedTermList,
+    });
+  };
+
+  const keyStmt = softPlans.some((p) => p.matchMode === 'bigram' && p.expression)
+    ? prepareFtsKeyStmt(db, spec)
+    : null;
+  let rawStmt = null;
+
+  for (const plan of softPlans) {
+    if (overBudget()) {
+      timedOut = true;
+      allTermsExhausted = false;
+      break;
+    }
+    if (plan.matchMode === 'bigram' && plan.expression && keyStmt) {
+      let offset = 0;
+      let termScanned = 0;
+      let termExhausted = false;
+      for (;;) {
+        if (overBudget()) {
+          timedOut = true;
+          allTermsExhausted = false;
+          break;
+        }
+        const keys = keyStmt.all.apply(keyStmt, [plan.expression, ECHO_SEARCH_BATCH, offset]);
+        out.batches += 1;
+        if (keys.length === 0) { termExhausted = true; break; }
+        out.candidates += keys.length;
+        out.scanned += keys.length;
+        offset += keys.length;
+        termScanned += keys.length;
+
+        const rids = keys.map((k) => Number(k.rid));
+        const bodyStmt = db.prepare(rowSqlBase.replace('%RIDS%', rids.map(() => '?').join(',')) + tail);
+        const bodyRows = bodyStmt.all.apply(bodyStmt, rids.concat(flt.params));
+        const byRid = new Map();
+        for (const b of bodyRows) byRid.set(Number(b.rid), b);
+        for (const k of keys) {
+          const row = byRid.get(Number(k.rid));
+          if (!row) continue;
+          if (spec.surface === 'words' && !filters.includeNonDialogue && row.content_class !== 'dialogue') continue;
+          if (!allowed(resolveRowPolicy(row, spec.surface, ctx), ctx.viewer)) continue;
+          if (!containsNeedle(row.raw_text, plan.needle)) continue;
+          recordCandidate(row, k.score);
+        }
+        if (keys.length < ECHO_SEARCH_BATCH) { termExhausted = true; break; }
+        if (termScanned >= perTermMaxCandidates) { break; }
+      }
+      if (!termExhausted) allTermsExhausted = false;
+      if (timedOut) break;
+    } else {
+      if (!rawStmt) {
+        rawStmt = db.prepare(rawSqlBase + tail + ' order by ' + spec.rawOrder + ' limit ?');
+      }
+      let cursor = -1;
+      let termScanned = 0;
+      let termExhausted = false;
+      for (;;) {
+        if (overBudget()) {
+          timedOut = true;
+          allTermsExhausted = false;
+          break;
+        }
+        const rows = rawStmt.all.apply(rawStmt, [cursor].concat(flt.params, [ECHO_SEARCH_BATCH]));
+        out.batches += 1;
+        if (rows.length === 0) { termExhausted = true; break; }
+        out.candidates += rows.length;
+        out.scanned += rows.length;
+        termScanned += rows.length;
+        for (const row of rows) {
+          cursor = row.rid;
+          if (spec.surface === 'words' && !filters.includeNonDialogue && row.content_class !== 'dialogue') continue;
+          if (!allowed(resolveRowPolicy(row, spec.surface, ctx), ctx.viewer)) continue;
+          if (!containsNeedle(row.raw_text, plan.needle)) continue;
+          recordCandidate(row, null);
+        }
+        if (rows.length < ECHO_SEARCH_BATCH) { termExhausted = true; break; }
+        if (termScanned >= perTermMaxCandidates) { break; }
+      }
+      if (!termExhausted) allTermsExhausted = false;
+      if (timedOut) break;
+    }
+  }
+
+  const ranked = Array.from(collectedByRid.values()).sort((a, b) => {
+    if (b.matchedTerms !== a.matchedTerms) return b.matchedTerms - a.matchedTerms;
+    const sa = typeof a.score === 'number' && Number.isFinite(a.score) ? a.score : Infinity;
+    const sb = typeof b.score === 'number' && Number.isFinite(b.score) ? b.score : Infinity;
+    if (sa !== sb) return sa - sb;
+    const ta = String(a.row.t || '');
+    const tb = String(b.row.t || '');
+    if (tb !== ta) return tb.localeCompare(ta);
+    return Number(a.row.rid) - Number(b.row.rid);
+  });
+
+  const softCtx = Object.assign({}, ctx, { matchMode: 'soft_or' });
+  const sliced = ranked.slice(0, limit).map((entry) => Object.assign(
+    mapHit(spec, entry.row, softCtx, entry.score),
+    {
+      matchedTerms: entry.matchedTerms,
+      matchedTermList: entry.matchedTermList,
+    },
+  ));
+
+  out.results = sliced;
+  out.timedOut = timedOut;
+  out.exhausted = !timedOut && allTermsExhausted && ranked.length <= limit;
+  out.matchCountComplete = !timedOut && allTermsExhausted;
+  out.matchMode = 'soft_or';
+  out.verifiedBy = spec.surface + '.text:substring(soft_or fallback)';
+  out.fallback = buildFallbackMeta(true, 'strict_and', 'soft_or', 'zero_hits_multi_term', sliced.length, !timedOut);
+  return out;
 }
 
 // 单面检索。返回的回执形状与 CLI 的 searchEchoWords / searchEchoSummaries 同族，
@@ -444,6 +642,12 @@ export function searchEchoSurface(db, surface, terms, options) {
     nonOwner,
     recordAudienceResolver: typeof o.recordAudienceResolver === 'function' ? o.recordAudienceResolver : null,
   };
+  const budgetMs = Number.isFinite(Number(o.budgetMs)) && Number(o.budgetMs) > 0
+    ? Math.trunc(Number(o.budgetMs))
+    : 0;
+  const deadlineAt = Number.isFinite(Number(o._deadlineAt)) && Number(o._deadlineAt) > 0
+    ? Number(o._deadlineAt)
+    : (budgetMs > 0 ? Date.now() + budgetMs : 0);
   const out = {
     surface: spec.surface,
     authority: ctx.authorities.length === 1 ? ctx.authorities[0] : null,
@@ -462,14 +666,28 @@ export function searchEchoSurface(db, surface, terms, options) {
     scanned: 0,
     batches: 0,
     exhausted: false,
+    timedOut: false,
+    matchCountComplete: false,
+    fallback: buildFallbackMeta(false, 'strict_and', null, null, 0, true),
     verifiedBy: spec.surface + '.text:substring(all terms, AND)',
     results: [],
   };
-  if (norm.length === 0) { out.exhausted = true; return out; }
-  scanSurface(db, spec, plans, needles, filters, limit, out, ctx);
+  if (norm.length === 0) {
+    out.exhausted = true;
+    out.matchCountComplete = true;
+    return out;
+  }
+  scanSurface(db, spec, plans, needles, filters, limit, out, ctx, deadlineAt);
+  if (!out.timedOut) {
+    out.matchCountComplete = Boolean(out.exhausted);
+    out.fallback = buildFallbackMeta(false, 'strict_and', null, null, out.results.length, true);
+  } else {
+    out.matchCountComplete = false;
+    out.fallback = buildFallbackMeta(false, 'strict_and', null, 'timeout', out.results.length, false);
+  }
 
   // ── v2.0.0 四域分层向后兼容：存在只读季度冷归档分片时透明冷回退 ─────────
-  if (spec.surface === 'words' && o.includeCold !== false) {
+  if (!out.timedOut && spec.surface === 'words' && o.includeCold !== false) {
     const libraryDir = o.libraryDir || resolveLibraryDirFromMetaDb(db);
     if (libraryDir) {
       const shards = listArchiveShards(libraryDir);
@@ -507,8 +725,23 @@ export function searchEchoSurface(db, surface, terms, options) {
         }
         out.coldShardsScanned = coldQuery.shardsScanned;
         out.coldHits = coldQuery.coldHits;
+        out.fallback = buildFallbackMeta(false, 'strict_and', null, null, out.results.length, !out.timedOut);
       }
     }
+  }
+
+  // ── 阶段二：多词严格 AND 完整扫描 0 命中且仍有剩余预算时，自动执行软 OR 降级 ──
+  const softTerms = extractMultiTerms(norm);
+  const hasRemainingBudget = deadlineAt <= 0 || Date.now() < deadlineAt;
+  if (
+    o.enableSoftOrFallback !== false
+    && !out.timedOut
+    && out.exhausted
+    && out.results.length === 0
+    && softTerms.length >= 2
+    && hasRemainingBudget
+  ) {
+    scanSurfaceSoftOr(db, spec, softTerms, filters, limit, out, ctx, deadlineAt);
   }
   return out;
 }
@@ -518,7 +751,12 @@ export function searchEchoSurface(db, surface, terms, options) {
 //   硬拼一个排名就是发明一种排序。所以各面回各面的回执，各带自己的 exhausted。
 export function searchEcho(db, options) {
   const o = options || {};
+  const rawTerms = o.terms !== undefined ? o.terms : (o.query !== undefined ? o.query : o.q);
   const surface = o.surface === undefined || o.surface === null ? 'both' : String(o.surface);
+  const budgetMs = Number.isFinite(Number(o.budgetMs)) && Number(o.budgetMs) > 0
+    ? Math.trunc(Number(o.budgetMs))
+    : 0;
+  const _deadlineAt = budgetMs > 0 ? Date.now() + budgetMs : 0;
   const opts = {
     limit: o.limit,
     sources: o.sources,
@@ -530,6 +768,9 @@ export function searchEcho(db, options) {
     libraryDir: o.libraryDir,
     viewer: o.viewer,
     recordAudienceResolver: o.recordAudienceResolver,
+    budgetMs,
+    _deadlineAt,
+    enableSoftOrFallback: o.enableSoftOrFallback,
   };
   if (surface === 'both') {
     const snapshotId = 'echo-both:' + Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
@@ -539,14 +780,40 @@ export function searchEcho(db, options) {
       const authorities = selectedAuthorities(db, opts.sources || null, snapshotId, sources);
       const generations = Array.from(new Set(authorities.map((a) => a.generation)));
       const faceOpts = Object.assign({}, opts, { snapshotId, authorities });
-      const words = searchEchoSurface(db, 'words', o.terms, faceOpts);
-      const summaries = searchEchoSurface(db, 'summaries', o.terms, faceOpts);
+      const words = searchEchoSurface(db, 'words', rawTerms, faceOpts);
+      const summaries = searchEchoSurface(db, 'summaries', rawTerms, faceOpts);
+      const timedOut = Boolean(words.timedOut || summaries.timedOut);
+      const matchCountComplete = !timedOut && Boolean(words.matchCountComplete && summaries.matchCountComplete);
+      const totalMatched = words.results.length + summaries.results.length;
+      const fallbackUsed = Boolean(words.fallback?.used || summaries.fallback?.used);
+      const fallback = fallbackUsed
+        ? buildFallbackMeta(true, 'strict_and', 'soft_or', 'zero_hits_multi_term', totalMatched, !timedOut)
+        : buildFallbackMeta(false, 'strict_and', null, timedOut ? 'timeout' : null, totalMatched, !timedOut);
       if (generations.length !== 1) {
         words.results = [];
         summaries.results = [];
-        return { ok: false, surface: 'both', inconsistent: true, reason: 'generation-mismatch', words, summaries };
+        return {
+          ok: false,
+          surface: 'both',
+          inconsistent: true,
+          reason: 'generation-mismatch',
+          timedOut,
+          matchCountComplete: false,
+          fallback,
+          words,
+          summaries,
+        };
       }
-      return { ok: true, surface: 'both', sharedGeneration: generations[0], words, summaries };
+      return {
+        ok: true,
+        surface: 'both',
+        sharedGeneration: generations[0],
+        timedOut,
+        matchCountComplete,
+        fallback,
+        words,
+        summaries,
+      };
     } finally {
       try { db.exec('ROLLBACK TO echo_search_both'); } catch {}
       try { db.exec('RELEASE echo_search_both'); } catch {}
@@ -555,7 +822,15 @@ export function searchEcho(db, options) {
   if (surface !== 'words' && surface !== 'summaries') {
     fail(CODES.INVALID_INPUT, 'surface must be words | summaries | both', { surface });
   }
-  return { ok: true, surface, [surface]: searchEchoSurface(db, surface, o.terms, opts) };
+  const res = searchEchoSurface(db, surface, rawTerms, opts);
+  return {
+    ok: true,
+    surface,
+    timedOut: Boolean(res.timedOut),
+    matchCountComplete: Boolean(res.matchCountComplete),
+    fallback: res.fallback,
+    [surface]: res,
+  };
 }
 
 // ── v4log: 安全回退解析（Open Issue #38）────────────────────────────────────
@@ -694,35 +969,95 @@ function normalizeFrameTime(val) {
   return String(val);
 }
 
+const FALLBACK_READ_CHUNK_BYTES = 256 * 1024;
+
 function readSessionFramesFallback(filePath, sessionId, seq, contextRadius) {
-  let raw;
+  let st;
   try {
-    raw = fs.readFileSync(filePath, 'utf8');
+    st = fs.statSync(filePath);
   } catch {
     return null;
   }
-  const parsedFrames = [];
+  if (!st || !st.isFile() || st.size > MAX_FALLBACK_FRAMES_BYTES) {
+    return null;
+  }
+
+  const radius = Math.max(0, Math.min(10, Number(contextRadius) || 0));
   let headerCwd = null;
   let lineNo = 0;
-  for (const line of raw.split(/\r?\n/)) {
+  let hit = null;
+  const beforeRing = [];
+  const afterList = [];
+  let bytesReadTotal = 0;
+
+  const processLine = (line) => {
     lineNo += 1;
-    if (!line.trim()) continue;
+    if (!line || !line.trim()) return false;
     let obj;
-    try { obj = JSON.parse(line); } catch { continue; }
-    if (!obj || typeof obj !== 'object') continue;
+    try { obj = JSON.parse(line); } catch { return false; }
+    if (!obj || typeof obj !== 'object') return false;
     if (obj.type === 'session' && typeof obj.cwd === 'string' && !headerCwd) {
       headerCwd = obj.cwd;
     }
     const fSeq = Number(obj.seq);
-    if (!Number.isSafeInteger(fSeq)) continue;
-    parsedFrames.push({ obj, seq: fSeq, lineNo });
-  }
-  const hitIdx = parsedFrames.findIndex((x) => x.seq === seq);
-  if (hitIdx < 0) return null;
+    if (!Number.isSafeInteger(fSeq)) return false;
+    const entry = { obj, seq: fSeq, lineNo };
+    if (!hit) {
+      if (fSeq === seq) {
+        hit = entry;
+        return radius === 0;
+      }
+      if (radius > 0) {
+        beforeRing.push(entry);
+        if (beforeRing.length > radius) beforeRing.shift();
+      }
+      return false;
+    }
+    if (afterList.length < radius) {
+      afterList.push(entry);
+    }
+    return afterList.length >= radius;
+  };
 
-  const hit = parsedFrames[hitIdx];
+  // 分段按块流式扫描：避免一次性 readFileSync 将大体积 frames.jsonl 整包读入内存，找到目标及上下文后立即停读
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const chunkBuf = Buffer.allocUnsafe(Math.min(FALLBACK_READ_CHUNK_BYTES, Math.max(4096, st.size || 4096)));
+    const decoder = new StringDecoder('utf8');
+    let leftover = '';
+    let done = false;
+    while (!done && bytesReadTotal < MAX_FALLBACK_FRAMES_BYTES) {
+      const n = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (n <= 0) break;
+      bytesReadTotal += n;
+      const chunkStr = leftover + decoder.write(chunkBuf.subarray(0, n));
+      const parts = chunkStr.split(/\r?\n/);
+      leftover = parts.pop() || '';
+      for (const line of parts) {
+        if (processLine(line)) {
+          done = true;
+          break;
+        }
+      }
+    }
+    const tail = leftover + decoder.end();
+    if (!done && tail) {
+      processLine(tail);
+    }
+  } catch {
+    return null;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+
+  if (!hit) return null;
+
   const text = extractFallbackFrameText(hit.obj);
-  const radius = Math.max(0, Math.min(10, Number(contextRadius) || 0));
   const mapNeighbor = (entry) => {
     const txt = extractFallbackFrameText(entry.obj);
     return {
@@ -735,8 +1070,8 @@ function readSessionFramesFallback(filePath, sessionId, seq, contextRadius) {
       snippet: txt.length > FALLBACK_SNIPPET_CHARS ? txt.slice(0, FALLBACK_SNIPPET_CHARS) + '…' : txt,
     };
   };
-  const before = radius > 0 ? parsedFrames.slice(Math.max(0, hitIdx - radius), hitIdx).map(mapNeighbor) : [];
-  const after = radius > 0 ? parsedFrames.slice(hitIdx + 1, hitIdx + 1 + radius).map(mapNeighbor) : [];
+  const before = radius > 0 ? beforeRing.map(mapNeighbor) : [];
+  const after = radius > 0 ? afterList.map(mapNeighbor) : [];
 
   return {
     srcLine: hit.lineNo,

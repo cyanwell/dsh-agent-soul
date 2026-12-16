@@ -1,7 +1,7 @@
 // SQLite-backed derived ECHO vector persistence. Embedding inference remains an adapter concern.
 import { createHash } from 'node:crypto';
 import { makePtr } from './ptr.mjs';
-import { injectedSqlWhere } from './echo-windows.mjs';
+import { injectedSqlWhere, isInjectedText } from './echo-windows.mjs';
 import { loadWordMatrix, expectedVectorCount, invalidateVectorCache, assertFreshRows, strictMode, readEchoAuthority, createEchoVectorTopK } from './echo-vector-cache.mjs';
 import {
   resolveVectorsDbForMetaDb,
@@ -533,6 +533,7 @@ function searchEchoSourceVectorsInMeta(db, queryVector, o, storeLabel = 'meta.sq
   //   一律拿 words_count 比，这套向量就**永远判不完整、永远检索不了**（实测撞到）。
   //   ★ 判据该问的是「有没有静默少命中」：按 spec 声明的覆盖口径算出该有的数，再比。
   const skipInjected = /skipInjected[":\s]*true/.test(String(model.preprocess_spec || ''));
+  let anyOverCovered = false;
   for(const source of selectedSources) {
     // ★★★ 2026-11-18 修：注入口径的应有条数**不再每次检索重算**。
     //   那段谓词是 6 个 LTRIM(...) LIKE 的 OR，对 echo_words 全表 122,630 行 /
@@ -544,10 +545,16 @@ function searchEchoSourceVectorsInMeta(db, queryVector, o, storeLabel = 'meta.sq
     //   ★ 谓词仍从 echo-windows.mjs 的唯一真源生成 —— 那个「抄漏 [MNEMON /
     //     ⛬ 压缩索引导致 expected 55,121 vs 54,858、向量跑完也永远报不完整」
     //     的坑不会再回来。
+    // ★ v4.2.9：skipInjected 过滤口径持续收严时，历史已建向量可能多于当前 expected；
+    //   仅当 actual < expected 才视为缺失拒绝，actual > expected 允许检索并在结果水合阶段过滤非 dialogue 行。
     const expected = skipInjected
       ? expectedVectorCount(db, source.echo_source_id, o.modelKey, true)
       : source.words_count;
-    if(expected!==source.vector_count) fail('ECHO_VECTOR_SOURCE_INCOMPLETE','selected ECHO source does not have a complete vector set',{echoSourceId:source.echo_source_id,expected,actual:source.vector_count,modelKey:o.modelKey,skipInjected});
+    const isIncomplete = skipInjected
+      ? source.vector_count < expected
+      : expected !== source.vector_count;
+    if (isIncomplete) fail('ECHO_VECTOR_SOURCE_INCOMPLETE','selected ECHO source does not have a complete vector set',{echoSourceId:source.echo_source_id,expected,actual:source.vector_count,modelKey:o.modelKey,skipInjected});
+    if (skipInjected && source.vector_count > expected) anyOverCovered = true;
   }
 
   // ★★★ 2026-11-18 性能：向量本体与元数据改由 echo-vector-cache.mjs 常驻内存。
@@ -569,7 +576,8 @@ function searchEchoSourceVectorsInMeta(db, queryVector, o, storeLabel = 'meta.sq
   const qnorm=Math.sqrt(qn)||1;
 
   const compareScored=(a,b)=>b.score-a.score||a.echoSourceId.localeCompare(b.echoSourceId)||a.ptr.localeCompare(b.ptr);
-  const topK=createEchoVectorTopK(limit,compareScored);
+  const fetchLimit = anyOverCovered ? Math.min(200, Math.max(limit * 4, limit + 20)) : limit;
+  const topK=createEchoVectorTopK(fetchLimit,compareScored);
   for(const source of selectedSources){
     const m=loadWordMatrix(db,source.echo_source_id,o.modelKey);
     const {n,flat,norms,ptrs,wordOrd:wordOrdArr}=m;
@@ -581,7 +589,33 @@ function searchEchoSourceVectorsInMeta(db, queryVector, o, storeLabel = 'meta.sq
       topK.push({echoSourceId:source.echo_source_id,ptr:ptrs[k],score:vnorm===0?0:dot/(qnorm*vnorm),wordOrd:wordOrdArr[k]});
     }
   }
-  const top=topK.toArray();
+  let top=topK.toArray();
+  if (anyOverCovered && top.length > 0) {
+    const hasContentClass = (() => {
+      try { return db.prepare('PRAGMA table_info(echo_words)').all().some((c) => c.name === 'content_class'); }
+      catch { return false; }
+    })();
+    const bySource = new Map();
+    for (const r of top) {
+      const a = bySource.get(r.echoSourceId);
+      if (a) a.push(r.wordOrd); else bySource.set(r.echoSourceId, [r.wordOrd]);
+    }
+    const wordMeta = new Map();
+    const selCols = hasContentClass ? 'word_ord, content_class, substr(text, 1, 256) AS text_head' : 'word_ord, substr(text, 1, 256) AS text_head';
+    for (const [src, ords] of bySource) {
+      const uniq = Array.from(new Set(ords));
+      const ph = uniq.map(() => '?').join(',');
+      const rows = db.prepare('SELECT ' + selCols + ' FROM echo_words WHERE echo_source_id=? AND word_ord IN (' + ph + ')').all(src, ...uniq);
+      for (const w of rows) wordMeta.set(src + '\u0000' + Number(w.word_ord), w);
+    }
+    top = top.filter((r) => {
+      const meta = wordMeta.get(r.echoSourceId + '\u0000' + Number(r.wordOrd));
+      if (!meta) return true;
+      if (hasContentClass && meta.content_class && meta.content_class !== 'dialogue') return false;
+      if (meta.text_head && isInjectedText(meta.text_head)) return false;
+      return true;
+    }).slice(0, limit);
+  }
   // ★ 交付前校验「入选这几条」的词条没变（实测 0.62ms）。见 assertFreshRows 的注释。
   if(!strictMode()) {
     const bySource=new Map();

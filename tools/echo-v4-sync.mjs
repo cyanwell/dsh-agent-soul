@@ -21,6 +21,7 @@ import { peekPriorTail, compareToPrior } from './echo-live-sync.mjs';
 import { runImport, charLen } from './echo-index-import.mjs';
 import { SESSION_TAIL_VERSION, ECHO_INDEX_VERSION } from './echo-source-build.mjs';
 import { extractText } from '../src/session/frame.mjs';
+import { openDatabase, configureConnection } from '../src/db/engine.mjs';
 
 const ROLE_KIND_MAP = Object.freeze({
   user: { role: 'user', kind: 'human' },
@@ -67,10 +68,84 @@ export function listV4SessionFiles(sessionsRoot, prefix = 'agy-') {
   return out;
 }
 
+function isSummaryFrame(frame) {
+  if (!frame || typeof frame !== 'object') return false;
+  if (frame.type === 'summary') return true;
+  return frame.type === 'event' && Boolean(frame.meta && frame.meta.kind === 'compaction.summary');
+}
+
+function sanitizeCmpId(raw, fallback) {
+  const cleaned = String(raw == null ? '' : raw).replace(/[^A-Za-z0-9._~-]/g, '-').slice(0, 128);
+  return cleaned || fallback;
+}
+
+function disambiguateCmpId(rawCmpId, seq, seenCmpIds) {
+  const base = sanitizeCmpId(rawCmpId, 'v4cmp-' + seq);
+  if (!seenCmpIds.has(base)) return base;
+  const seqSuffix = '-' + String(seq);
+  const withSeq = sanitizeCmpId(base.slice(0, Math.max(1, 128 - seqSuffix.length)) + seqSuffix, 'v4cmp-' + seq);
+  if (!seenCmpIds.has(withSeq)) return withSeq;
+  let n = 2;
+  while (true) {
+    const ext = seqSuffix + '-' + String(n);
+    const candidate = sanitizeCmpId(base.slice(0, Math.max(1, 128 - ext.length)) + ext, 'v4cmp-' + seq + '-' + n);
+    if (!seenCmpIds.has(candidate)) return candidate;
+    n += 1;
+  }
+}
+
+function toOptionalString(val) {
+  if (val === null || val === undefined) return null;
+  const s = String(val);
+  return s.length > 0 ? s : null;
+}
+
+function toNonNegInt(val, fallback = 0) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.trunc(n);
+}
+
+function resolveSummarySrcSeqs(frame, seq, fileSeqList, fileSeqSet) {
+  const meta = (frame && frame.meta && typeof frame.meta === 'object') ? frame.meta : {};
+  const rawArr = Array.isArray(frame.shadowedSeqs)
+    ? frame.shadowedSeqs
+    : (Array.isArray(meta.shadowedSeqs) ? meta.shadowedSeqs : (Array.isArray(frame.srcSeqs) ? frame.srcSeqs : null));
+  if (rawArr) {
+    const filtered = [];
+    for (const v of rawArr) {
+      const n = Number(v);
+      if (Number.isInteger(n) && n >= 0 && fileSeqSet.has(n)) {
+        filtered.push(n);
+      }
+    }
+    if (filtered.length > 0) return filtered;
+  }
+
+  const rangePairs = [
+    [frame.coveredFromSeq, frame.coveredToSeq],
+    [meta.coveredFromSeq, meta.coveredToSeq],
+    [meta.start, meta.end],
+    [frame.start, frame.end],
+  ];
+  for (const [rawFrom, rawTo] of rangePairs) {
+    const from = Number(rawFrom);
+    const to = Number(rawTo);
+    if (Number.isInteger(from) && Number.isInteger(to) && from >= 0 && to >= from) {
+      const ranged = fileSeqList.filter((s) => s >= from && s <= to && s !== seq);
+      if (ranged.length > 0) return ranged;
+    }
+  }
+  return [seq];
+}
+
 function readNewFramesFromFile(file, sid, sinceSeq) {
   const raw = fs.readFileSync(file, 'utf8');
-  const words = [];
-  let maxSeq = sinceSeq;
+  const parsedFrames = [];
+  const fileSeqList = [];
+  const fileSeqSet = new Set();
+  const seqCharLenMap = new Map();
+
   for (const line of raw.split('\n')) {
     const s = line.trim();
     if (!s) continue;
@@ -78,8 +153,66 @@ function readNewFramesFromFile(file, sid, sinceSeq) {
     try { frame = JSON.parse(s); } catch { continue; }
     if (!frame || frame.type === 'session') continue;
     const seq = Number(frame.seq);
-    if (!Number.isInteger(seq) || seq < 0 || seq <= sinceSeq) continue;
+    if (!Number.isInteger(seq) || seq < 0) continue;
+    parsedFrames.push({ frame, seq });
+    if (!fileSeqSet.has(seq)) {
+      fileSeqSet.add(seq);
+      fileSeqList.push(seq);
+    }
+    const tStr = String(frame.text != null ? frame.text : extractText(frame) || '');
+    if (tStr) seqCharLenMap.set(seq, charLen(tStr));
+  }
+
+  const words = [];
+  const summaries = [];
+  let srcSeqsCount = 0;
+  let maxSeq = sinceSeq;
+  const posixFile = toPosix(file);
+
+  for (const { frame, seq } of parsedFrames) {
+    if (seq <= sinceSeq) continue;
     if (seq > maxSeq) maxSeq = seq;
+
+    const meta = (frame.meta && typeof frame.meta === 'object') ? frame.meta : {};
+    const isoT = (meta.t && !Number.isNaN(Date.parse(meta.t)))
+      ? new Date(Date.parse(meta.t)).toISOString()
+      : new Date(Number(frame.t) || Date.now()).toISOString();
+
+    if (isSummaryFrame(frame)) {
+      const rawSummary = String(
+        frame.summary != null
+          ? frame.summary
+          : (frame.text != null ? frame.text : extractText(frame) || '')
+      ).trim();
+      if (!rawSummary) continue;
+
+      const cmpId = sanitizeCmpId(
+        frame.cmpId || meta.cmpId || ('v4cmp-' + sid + '-' + seq),
+        'v4cmp-' + seq,
+      );
+      const srcSeqs = resolveSummarySrcSeqs(frame, seq, fileSeqList, fileSeqSet);
+      const inferredChars = srcSeqs.reduce((acc, q) => acc + (seqCharLenMap.get(q) || 0), 0);
+      const explicitChars = frame.shadowedChars !== undefined ? frame.shadowedChars : meta.shadowedChars;
+      const explicitTokens = frame.shadowedTokens !== undefined ? frame.shadowedTokens : meta.shadowedTokens;
+
+      summaries.push({
+        _seq: seq,
+        cmpId,
+        t: isoT,
+        session: sid,
+        ws: toOptionalString(frame.ws !== undefined ? frame.ws : meta.ws),
+        log: posixFile,
+        srcSeqs,
+        shadowedTokens: toNonNegInt(explicitTokens, 0),
+        shadowedChars: explicitChars !== undefined ? toNonNegInt(explicitChars, 0) : inferredChars,
+        provider: toOptionalString(frame.provider !== undefined ? frame.provider : meta.provider),
+        model: toOptionalString(frame.model !== undefined ? frame.model : meta.model),
+        status: 'active',
+        summary: rawSummary,
+      });
+      srcSeqsCount += srcSeqs.length;
+      continue;
+    }
 
     const rawText = String(frame.text != null ? frame.text : extractText(frame) || '').trim();
     if (!rawText) continue;
@@ -89,17 +222,14 @@ function readNewFramesFromFile(file, sid, sinceSeq) {
     const MAX_LEN = 16000;
     const truncated = fullLen > MAX_LEN;
     const text = truncated ? Array.from(rawText).slice(0, MAX_LEN).join('') : rawText;
-    const isoT = (frame.meta && frame.meta.t && !Number.isNaN(Date.parse(frame.meta.t)))
-      ? new Date(Date.parse(frame.meta.t)).toISOString()
-      : new Date(Number(frame.t) || Date.now()).toISOString();
 
     words.push({
       t: isoT,
       session: sid,
-      ws: null,
+      ws: toOptionalString(frame.ws !== undefined ? frame.ws : meta.ws),
       seq,
-      turn: (frame.meta && Number.isInteger(frame.meta.stepIndex)) ? frame.meta.stepIndex : null,
-      log: toPosix(file),
+      turn: Number.isInteger(meta.stepIndex) ? meta.stepIndex : null,
+      log: posixFile,
       role: rk.role,
       kind: rk.kind,
       len: fullLen,
@@ -107,7 +237,7 @@ function readNewFramesFromFile(file, sid, sinceSeq) {
       text,
     });
   }
-  return { words, maxSeq };
+  return { words, summaries, srcSeqsCount, maxSeq };
 }
 
 export function runV4EchoSync(options) {
@@ -146,13 +276,37 @@ export function runV4EchoSync(options) {
   const prevFiles = (prior.exists && prior.files) || {};
   const nextTailFiles = {};
   const deltaWords = [];
+  const deltaSummaries = [];
+  const seenCmpIds = new Set();
+  if (prior.exists && prior.echoSourceId && fs.existsSync(dbPath)) {
+    let roDb;
+    try {
+      roDb = openDatabase(dbPath, { readOnly: true });
+      configureConnection(roDb, { readOnly: true });
+      const existingRows = roDb
+        .prepare('SELECT cmp_id FROM echo_summaries WHERE echo_source_id = ?')
+        .all(prior.echoSourceId);
+      for (const row of existingRows) {
+        if (row && row.cmp_id) seenCmpIds.add(String(row.cmp_id));
+      }
+    } catch {
+      // 兼容旧库缺表或临时不可读，绝不阻断主流程
+    } finally {
+      try { roDb?.close(); } catch {}
+    }
+  }
   let prevTotalWords = 0;
+  let prevTotalSummaries = 0;
+  let prevTotalSrcSeqs = 0;
+  let deltaSrcSeqs = 0;
   let globalMaxSeq = 0;
   let skippedUnchanged = 0;
   let changedFiles = 0;
 
   for (const k of Object.keys(prevFiles)) {
     prevTotalWords += Number(prevFiles[k].words || 0);
+    prevTotalSummaries += Number(prevFiles[k].summaries || 0);
+    prevTotalSrcSeqs += Number(prevFiles[k].srcSeqs || 0);
   }
 
   for (const f of files) {
@@ -170,16 +324,36 @@ export function runV4EchoSync(options) {
     const parsed = readNewFramesFromFile(f.file, f.sid, sinceSeq);
     changedFiles++;
     for (const w of parsed.words) deltaWords.push(w);
+    let fileAddedSummaries = 0;
+    let fileAddedSrcSeqs = 0;
+    for (const s of parsed.summaries) {
+      const { _seq, ...summaryRow } = s;
+      const resolvedCmpId = disambiguateCmpId(summaryRow.cmpId, _seq ?? 0, seenCmpIds);
+      seenCmpIds.add(resolvedCmpId);
+      summaryRow.cmpId = resolvedCmpId;
+      deltaSummaries.push(summaryRow);
+      fileAddedSummaries++;
+      fileAddedSrcSeqs += summaryRow.srcSeqs.length;
+      deltaSrcSeqs += summaryRow.srcSeqs.length;
+    }
     const totalFileWords = (prev ? Number(prev.words || 0) : 0) + parsed.words.length;
-    nextTailFiles[posixFile] = { key, lastSeq: parsed.maxSeq, words: totalFileWords };
+    const totalFileSummaries = (prev ? Number(prev.summaries || 0) : 0) + fileAddedSummaries;
+    const totalFileSrcSeqs = (prev ? Number(prev.srcSeqs || 0) : 0) + fileAddedSrcSeqs;
+    nextTailFiles[posixFile] = {
+      key,
+      lastSeq: parsed.maxSeq,
+      words: totalFileWords,
+      summaries: totalFileSummaries,
+      srcSeqs: totalFileSrcSeqs,
+    };
     if (parsed.maxSeq > globalMaxSeq) globalMaxSeq = parsed.maxSeq;
   }
 
-  if (!deltaWords.length) {
+  if ((!deltaWords.length && !deltaSummaries.length) || (!prior.exists && !deltaWords.length)) {
     return {
       ok: true, code: 'UNCHANGED', wrote: false, generation: prior.exists ? prior.generation : null,
       sourcePath: sourcePathPosix, namespace: 'v4log',
-      counts: null, tail: { skippedUnchanged: files.length, appended: 0, words: 0 },
+      counts: null, tail: { skippedUnchanged: files.length, appended: 0, words: 0, summaries: 0 },
       ms: Date.now() - startedAt,
     };
   }
@@ -192,13 +366,16 @@ export function runV4EchoSync(options) {
     const deltaSummariesPath = path.join(tmpDir, 'new-summaries.jsonl');
     const manifestPath = path.join(tmpDir, 'manifest.json');
 
-    const linesText = deltaWords.map((w) => JSON.stringify(w)).join('\n') + '\n';
-    fs.writeFileSync(wordsPath, linesText, 'utf8');
-    fs.writeFileSync(deltaWordsPath, linesText, 'utf8');
-    fs.writeFileSync(summariesPath, '\n', 'utf8');
-    fs.writeFileSync(deltaSummariesPath, '', 'utf8');
+    const wordsLinesText = deltaWords.length > 0 ? deltaWords.map((w) => JSON.stringify(w)).join('\n') + '\n' : '';
+    const summariesLinesText = deltaSummaries.length > 0 ? deltaSummaries.map((s) => JSON.stringify(s)).join('\n') + '\n' : '';
+    fs.writeFileSync(wordsPath, wordsLinesText || '\n', 'utf8');
+    fs.writeFileSync(deltaWordsPath, wordsLinesText, 'utf8');
+    fs.writeFileSync(summariesPath, summariesLinesText || '\n', 'utf8');
+    fs.writeFileSync(deltaSummariesPath, summariesLinesText, 'utf8');
 
     const totalWords = (prior.exists ? prevTotalWords : 0) + deltaWords.length;
+    const totalSummaries = (prior.exists ? prevTotalSummaries : 0) + deltaSummaries.length;
+    const totalSrcSeqs = (prior.exists ? prevTotalSrcSeqs : 0) + deltaSrcSeqs;
     const nextGeneration = prior.exists ? prior.generation + 1 : 1;
     const wordsSha = sha256File(wordsPath);
     const wordsBytes = fs.statSync(wordsPath).size;
@@ -228,14 +405,14 @@ export function runV4EchoSync(options) {
         path: 'summaries.jsonl',
         sha256: sumSha,
         bytes: sumBytes,
-        rows: 0,
+        rows: totalSummaries,
       },
       counts: {
         words: totalWords,
-        summaries: 0,
-        srcSeqs: 0,
+        summaries: totalSummaries,
+        srcSeqs: totalSrcSeqs,
         excludedReasoning: 0,
-        ...(prior.exists ? { newWords: deltaWords.length, newSummaries: 0 } : {}),
+        ...(prior.exists ? { newWords: deltaWords.length, newSummaries: deltaSummaries.length } : {}),
       },
     };
 
@@ -262,8 +439,19 @@ export function runV4EchoSync(options) {
       sourcePath: sourcePathPosix,
       namespace: 'v4log',
       echoSourceId: receipt.source?.echoSourceId || null,
-      counts: { words: totalWords, newWords: deltaWords.length, summaries: 0 },
-      tail: { skippedUnchanged, appended: changedFiles, words: deltaWords.length },
+      counts: {
+        words: totalWords,
+        newWords: deltaWords.length,
+        summaries: totalSummaries,
+        newSummaries: deltaSummaries.length,
+        srcSeqs: totalSrcSeqs,
+      },
+      tail: {
+        skippedUnchanged,
+        appended: changedFiles,
+        words: deltaWords.length,
+        summaries: deltaSummaries.length,
+      },
       ms: Date.now() - startedAt,
     };
   } finally {

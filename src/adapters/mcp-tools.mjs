@@ -13,10 +13,12 @@ import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs
 //   它读的是**另一个进程**（QQ 网关 / OneBot 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool } from '../federation/mcp-tools.mjs';
-import { createBgeEmbedder, createEchoEmbedder, resolveEmbedderModelDir } from '../../tools/echo-embed.mjs';
+import { createBgeEmbedder, createEchoEmbedder, resolveEmbedderModelDir, isEmbedderDirReady } from '../../tools/echo-embed.mjs';
 import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { openDatabase } from '../db/engine.mjs';
+import { resolveVectorsDbForMetaDb, openVectorsStore } from '../db/vectors-store.mjs';
+import { queryFtsInWorker } from '../db/echo-query-worker.mjs';
 import { getActiveKernel } from '../native/kernel-client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -298,6 +300,9 @@ export function closeEchoReaders() {
 // seconds before every query, so keep a process-local promise and evict failed loads.
 const echoEmbedderPromises = new Map();
 function echoEmbedderFor(modelDir) {
+  if (_mcpDeps && _mcpDeps.bgeEmbedder) {
+    return Promise.resolve(typeof _mcpDeps.bgeEmbedder === 'function' ? _mcpDeps.bgeEmbedder(modelDir) : _mcpDeps.bgeEmbedder);
+  }
   const key = String(modelDir || process.env.ECHO_BGE_MODEL_DIR || 'default-model-dir');
   let promise = echoEmbedderPromises.get(key);
   if (!promise) {
@@ -317,6 +322,9 @@ function resolveMcpEmbedderManager(cfg) {
 
 function echoEmbedderForTier(tier, cfg) {
   const t = String(tier || 'bge-small-zh').trim();
+  if (_mcpDeps && typeof _mcpDeps.embedderForTier === 'function') {
+    return Promise.resolve(_mcpDeps.embedderForTier(t, cfg));
+  }
   if (t !== 'qwen3-0.6b') {
     const modelDir = (cfg && cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
     return echoEmbedderFor(modelDir);
@@ -332,6 +340,158 @@ function echoEmbedderForTier(tier, cfg) {
     promise.catch(() => { if (echoEmbedderPromises.get(key) === promise) echoEmbedderPromises.delete(key); });
   }
   return promise;
+}
+
+function tierForWindowModel(modelMeta) {
+  if (!modelMeta || typeof modelMeta !== 'object') return null;
+  const modelId = String(modelMeta.modelId || modelMeta.model_id || '').toLowerCase();
+  const dim = Number(modelMeta.dimension || 0);
+  if (modelId.includes('qwen3') || dim === 1024) return 'qwen3-0.6b';
+  if (modelId.includes('bge-small-zh') || dim === 512) return 'bge-small-zh';
+  return null;
+}
+
+function hasAnyWindowModelInDb(metaDb) {
+  const check = (targetDb) => {
+    if (!targetDb) return false;
+    try {
+      const hasTbl = targetDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='echo_vector_models'").get();
+      if (!hasTbl) return false;
+      return Boolean(targetDb.prepare("SELECT 1 FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' LIMIT 1").get());
+    } catch {
+      return false;
+    }
+  };
+  if (check(metaDb)) return true;
+  const vecPath = resolveVectorsDbForMetaDb(metaDb);
+  if (vecPath) {
+    let extStore = null;
+    try {
+      extStore = openVectorsStore(vecPath, { readOnly: true });
+      return check(extStore.db);
+    } catch {
+      return false;
+    } finally {
+      if (extStore) { try { extStore.close(); } catch {} }
+    }
+  }
+  return false;
+}
+
+function findBestWindowModelForSource(metaDb, echoSourceId, opts = {}) {
+  const sid = String(echoSourceId || '').trim();
+  if (!metaDb || !sid) return null;
+  const excludeModelKey = opts && opts.excludeModelKey ? String(opts.excludeModelKey) : null;
+  const probeDbs = [];
+  let ownedExtStore = null;
+  try {
+    const vecPath = resolveVectorsDbForMetaDb(metaDb);
+    if (vecPath) {
+      try {
+        ownedExtStore = openVectorsStore(vecPath, { readOnly: true });
+        if (ownedExtStore && ownedExtStore.db) probeDbs.push(ownedExtStore.db);
+      } catch { /* ignore */ }
+    }
+    probeDbs.push(metaDb);
+
+    const modelsByKey = new Map();
+    for (const pdb of probeDbs) {
+      try {
+        const hasM = pdb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='echo_vector_models'").get();
+        if (!hasM) continue;
+        const rows = pdb
+          .prepare("SELECT model_key, model_id, dimension, created_at FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
+          .all();
+        for (const r of rows) {
+          const mk = String(r.model_key || '');
+          if (!mk || mk === excludeModelKey || modelsByKey.has(mk)) continue;
+          modelsByKey.set(mk, {
+            modelKey: mk,
+            modelId: String(r.model_id || ''),
+            dimension: Number(r.dimension) || 0,
+            createdAt: String(r.created_at || ''),
+          });
+        }
+      } catch { /* ignore */ }
+    }
+
+    let best = null;
+    for (const m of modelsByKey.values()) {
+      let count = 0;
+      for (const pdb of probeDbs) {
+        try {
+          const hasW = pdb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='echo_word_windows'").get();
+          if (!hasW) continue;
+          const r = pdb
+            .prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ?')
+            .get(sid, m.modelKey);
+          count = Math.max(count, Number(r && r.n) || 0);
+        } catch { /* ignore */ }
+      }
+      if (count <= 0) continue;
+      if (
+        !best
+        || count > best.rowCount
+        || (count === best.rowCount && m.createdAt > best.createdAt)
+      ) {
+        best = { ...m, rowCount: count };
+      }
+    }
+    return best;
+  } finally {
+    if (ownedExtStore) {
+      try { ownedExtStore.close(); } catch {}
+    }
+  }
+}
+
+async function resolveInstalledEmbedderForModel(modelMeta, cfg) {
+  if (!modelMeta || typeof modelMeta !== 'object') return null;
+  const wantDim = Number(modelMeta.dimension || 0);
+  const guessedTier = tierForWindowModel(modelMeta);
+
+  if (_mcpDeps && typeof _mcpDeps.resolveEmbedderForModel === 'function') {
+    try {
+      const custom = await _mcpDeps.resolveEmbedderForModel(modelMeta, cfg);
+      if (!custom) return null;
+      const emb = typeof custom.embedQueries === 'function' ? custom : custom.embedder;
+      if (!emb || typeof emb.embedQueries !== 'function') return null;
+      const embDim = Number(emb.dimension || emb.fingerprint?.dimension || emb.modelSpec?.dimension || 0);
+      if (wantDim > 0 && embDim > 0 && embDim !== wantDim) return null;
+      return { embedder: emb, tier: custom.tier || guessedTier || 'custom' };
+    } catch {
+      return null;
+    }
+  }
+
+  if (!guessedTier) return null;
+  if (_mcpDeps && typeof _mcpDeps.embedderForTier === 'function') {
+    try {
+      const emb = await _mcpDeps.embedderForTier(guessedTier, cfg);
+      if (!emb || typeof emb.embedQueries !== 'function') return null;
+      const embDim = Number(emb.dimension || emb.fingerprint?.dimension || emb.modelSpec?.dimension || 0);
+      if (wantDim > 0 && embDim > 0 && embDim !== wantDim) return null;
+      return { embedder: emb, tier: guessedTier };
+    } catch {
+      return null;
+    }
+  }
+
+  if (guessedTier === 'qwen3-0.6b') {
+    const dataDir = cfg && cfg.dataDir ? cfg.dataDir : null;
+    const modelsRoot = (cfg && cfg.memory && cfg.memory.modelsRoot) || null;
+    const dir = resolveEmbedderModelDir('qwen3-0.6b', { dataDir, modelsRoot });
+    if (!dir || !isEmbedderDirReady(dir, 'qwen3-0.6b')) return null;
+  }
+  try {
+    const emb = await echoEmbedderForTier(guessedTier, cfg);
+    if (!emb || typeof emb.embedQueries !== 'function') return null;
+    const embDim = Number(emb.dimension || emb.fingerprint?.dimension || emb.modelSpec?.dimension || 0);
+    if (wantDim > 0 && embDim > 0 && embDim !== wantDim) return null;
+    return { embedder: emb, tier: guessedTier };
+  } catch {
+    return null;
+  }
 }
 
 async function resolveActiveMcpWindowEmbedder(db, cfg) {
@@ -402,29 +562,134 @@ async function runEchoTool(name, args) {
   try {
     if (name === 'soul_echo_stats') {
       const deep = args && args.deep === true;
-      const r = st.echoStats({ fast: !deep, deep });
+      const includeCursorJson = Boolean(args && args.includeCursorJson === true);
+      const r = st.echoStats({ fast: !deep, deep, includeCursorJson });
       return JSON.stringify(Object.assign({ ok: r.ok === true, db: dbPath, readonly: true }, r), null, 2);
     }
 
     if (name === 'soul_echo_semantic_search') {
-      let embedder;
+      const a = args && typeof args === 'object' ? args : {};
+      const semQuery = typeof a.query === 'string' ? a.query.trim() : '';
+      if (!semQuery) {
+        return JSON.stringify({ ok: false, code: 'INVALID_INPUT', readonly: true, semantic: true, why: 'query must be a non-empty string', detail: 'query must be a non-empty string', results: [] }, null, 2);
+      }
+      if (typeof a.echoSourceId !== 'string' || !a.echoSourceId.trim()) {
+        return JSON.stringify({ ok: false, code: 'ECHO_VECTOR_SOURCE_REQUIRED', readonly: true, semantic: true, why: 'echoSourceId is required; semantic search always requires an explicit source', detail: 'echoSourceId is required; semantic search always requires an explicit source', results: [] }, null, 2);
+      }
+      const semLimit = Number.isFinite(Number(a.limit)) ? Math.max(1, Math.min(50, Number(a.limit))) : 10;
+      const includeNonDialogue = a.includeNonDialogue === true;
+
+      let embedder = null;
+      let primaryErr = null;
       try {
         // ★ 2026-11-17：不再在这里写死开发机路径。
         //   顺序：配置 > 环境变量 > **留给 echo-embed 用它自己那份（程序自带 models/）**。
         const modelDir = (cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
         embedder = await echoEmbedderFor(modelDir);
       } catch (error) {
-        return JSON.stringify({ ok:false, code:'MODEL_UNAVAILABLE', readonly:true, semantic:true, why:ECHO_CODE_TEXT.MODEL_UNAVAILABLE, detail:String((error&&error.message)||error).slice(0,300), results:[] }, null, 2);
+        primaryErr = Object.assign(new Error(String((error && error.message) || error)), { code: 'MODEL_UNAVAILABLE' });
       }
-      try {
-        const result = await runEchoSemanticSearch(st, args, embedder);
-        return JSON.stringify(Object.assign({ db:dbPath }, result), null, 2);
-      } catch (error) {
-        if (error && (error.code==='MODEL_UNAVAILABLE' || String(error.code||'').startsWith('ECHO_VECTOR_') || error.code==='INVALID_INPUT')) {
-          return JSON.stringify({ ok:false, code:error.code, readonly:true, semantic:true, why:ECHO_CODE_TEXT[error.code]||String(error.message), detail:String((error&&error.message)||error).slice(0,300), results:[] }, null, 2);
+
+      if (!primaryErr && embedder) {
+        try {
+          const result = await runEchoSemanticSearch(st, a, embedder);
+          return JSON.stringify(Object.assign({ db: dbPath }, result), null, 2);
+        } catch (error) {
+          primaryErr = error;
         }
-        throw error;
       }
+
+      const errCode = String((primaryErr && primaryErr.code) || '');
+      const canFallbackToWindows = errCode === 'ECHO_VECTOR_SOURCE_INCOMPLETE'
+        || errCode === 'ECHO_VECTOR_MODEL_NOT_FOUND'
+        || errCode === 'MODEL_UNAVAILABLE';
+
+      if (canFallbackToWindows) {
+        try {
+          const bestWinModel = findBestWindowModelForSource(st.db, a.echoSourceId);
+          if (bestWinModel) {
+            let fbEmbedder = null;
+            let fbTier = tierForWindowModel(bestWinModel) || 'bge-small-zh';
+            const embDim = embedder ? Number(embedder.dimension || embedder.fingerprint?.dimension || 0) : 0;
+            if (embedder && typeof embedder.embedQueries === 'function' && bestWinModel.dimension > 0 && embDim === bestWinModel.dimension) {
+              fbEmbedder = embedder;
+            } else {
+              const resolved = await resolveInstalledEmbedderForModel(bestWinModel, cfg);
+              if (resolved && resolved.embedder) {
+                fbEmbedder = resolved.embedder;
+                fbTier = resolved.tier || fbTier;
+              }
+            }
+            if (fbEmbedder) {
+              const embedded = await fbEmbedder.embedQueries([semQuery]);
+              const qVec = Array.isArray(embedded) && embedded[0] ? embedded[0].vector : null;
+              if (qVec && (!bestWinModel.dimension || qVec.length === bestWinModel.dimension)) {
+                const { searchWindowVectorsAsync } = await import('../db/echo-window-search.mjs');
+                const winRes = await searchWindowVectorsAsync(st.db, qVec, {
+                  modelKey: bestWinModel.modelKey,
+                  echoSourceId: a.echoSourceId,
+                  limit: Math.min(200, semLimit * 4),
+                  includeNonDialogue,
+                });
+                const winHits = Array.isArray(winRes && winRes.results) ? winRes.results : [];
+                // 按 (echoSourceId, wordOrd) 聚合成段级得分：MaxSim + 0.15 * Top2
+                const byWord = new Map();
+                for (const h of winHits) {
+                  const sid = String(h.echoSourceId || a.echoSourceId);
+                  const wOrd = h.wordOrd !== undefined && h.wordOrd !== null ? Number(h.wordOrd) : null;
+                  const key = wOrd !== null ? `${sid}\u0000${wOrd}` : `${sid}\u0000ptr:${h.ptr || ''}`;
+                  const sc = Number(h.score);
+                  if (!Number.isFinite(sc)) continue;
+                  let bucket = byWord.get(key);
+                  if (!bucket) {
+                    bucket = { ptr: h.ptr, echoSourceId: sid, scores: [], bestScore: sc };
+                    byWord.set(key, bucket);
+                  }
+                  bucket.scores.push(sc);
+                  if (sc > bucket.bestScore) {
+                    bucket.bestScore = sc;
+                    bucket.ptr = h.ptr;
+                  }
+                }
+                const aggregated = [];
+                for (const bucket of byWord.values()) {
+                  bucket.scores.sort((x, y) => y - x);
+                  const docScore = bucket.scores.length >= 2
+                    ? bucket.scores[0] + 0.15 * bucket.scores[1]
+                    : bucket.scores[0];
+                  aggregated.push({
+                    ptr: bucket.ptr,
+                    echoSourceId: bucket.echoSourceId,
+                    score: docScore,
+                  });
+                }
+                aggregated.sort((x, y) => {
+                  if (y.score !== x.score) return y.score - x.score;
+                  return String(x.ptr || '').localeCompare(String(y.ptr || ''));
+                });
+                return JSON.stringify({
+                  ok: true,
+                  db: dbPath,
+                  readonly: true,
+                  semantic: true,
+                  fallback: 'window-vector-aggregation',
+                  fallbackReason: errCode,
+                  embedderTier: fbTier,
+                  modelKey: bestWinModel.modelKey,
+                  results: aggregated.slice(0, semLimit),
+                }, null, 2);
+              }
+            }
+          }
+        } catch {
+          // 降级失败时回落输出原始错误码，绝不伪造结果
+        }
+      }
+
+      if (primaryErr && (errCode === 'MODEL_UNAVAILABLE' || errCode.startsWith('ECHO_VECTOR_') || errCode === 'INVALID_INPUT')) {
+        return JSON.stringify({ ok: false, code: errCode, readonly: true, semantic: true, why: ECHO_CODE_TEXT[errCode] || String(primaryErr.message), detail: String((primaryErr && primaryErr.message) || primaryErr).slice(0, 300), results: [] }, null, 2);
+      }
+      throw primaryErr;
     }
 
     if (name === 'soul_echo_window_search') {
@@ -446,6 +711,8 @@ async function runEchoTool(name, args) {
       const wQuery = String(args.query == null ? '' : args.query).trim();
       if (!wQuery) return JSON.stringify({ ok: false, code: 'INVALID_INPUT', readonly: true, granularity: 'sentence-window', why: 'query 不能为空', results: [] }, null, 2);
       if (!args.echoSourceId) return JSON.stringify({ ok: false, code: 'ECHO_WINDOW_SOURCE_REQUIRED', readonly: true, granularity: 'sentence-window', why: '必须给 echoSourceId（见 soul_echo_stats）', results: [] }, null, 2);
+      const wLimit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(100, Number(args.limit))) : 10;
+      const includeNonDialogue = args.includeNonDialogue === true;
       try {
         const { searchWindowVectorsAsync } = await import('../db/echo-window-search.mjs');
         // ★★ 2026-11-18 修：读端复现不出写端 spec 里的 targetChars/maxChars，
@@ -453,19 +720,66 @@ async function runEchoTool(name, args) {
         //   判据交给 findEchoVectorModel 一处 —— 只比决定向量可比性的字段 + granularity。
         const { findEchoVectorModel } = await import('../db/echo-vectors.mjs');
         const wModel = findEchoVectorModel(st.db, windowSpecFromFingerprint(embedder.fingerprint), { granularity: 'sentence-window' });
-        if (!wModel) return JSON.stringify({ ok: false, code: 'ECHO_WINDOW_MODEL_NOT_FOUND', readonly: true, granularity: 'sentence-window',
-          why: '窗口向量模型还没登记（先跑 tools/echo-window-vectorize.mjs）', results: [] }, null, 2);
-        const qs = await embedder.embedQueries([wQuery]);
-        const result = await searchWindowVectorsAsync(st.db, qs[0].vector, {
-          modelKey: wModel.modelKey,
-          echoSourceId: args.echoSourceId,
-          limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(100, Number(args.limit))) : 10,
-        });
-        return JSON.stringify(Object.assign({ ok: true, db: dbPath, readonly: true, embedderTier: activeTier }, result), null, 2);
+        let primaryErr = null;
+        if (wModel) {
+          try {
+            const qs = await embedder.embedQueries([wQuery]);
+            const result = await searchWindowVectorsAsync(st.db, qs[0].vector, {
+              modelKey: wModel.modelKey,
+              echoSourceId: args.echoSourceId,
+              limit: wLimit,
+              includeNonDialogue,
+            });
+            return JSON.stringify(Object.assign({ ok: true, db: dbPath, readonly: true, embedderTier: activeTier }, result), null, 2);
+          } catch (err) {
+            primaryErr = err;
+          }
+        } else {
+          primaryErr = Object.assign(new Error('窗口向量模型还没登记（先跑 tools/echo-window-vectorize.mjs）'), { code: 'ECHO_WINDOW_MODEL_NOT_FOUND' });
+        }
+
+        const primaryCode = String((primaryErr && primaryErr.code) || '');
+        if (primaryCode === 'ECHO_WINDOW_SOURCE_EMPTY' || primaryCode === 'ECHO_WINDOW_MODEL_NOT_FOUND') {
+          const fbModel = findBestWindowModelForSource(st.db, args.echoSourceId, {
+            excludeModelKey: wModel ? wModel.modelKey : null,
+          });
+          if (fbModel) {
+            const resolvedFb = await resolveInstalledEmbedderForModel(fbModel, cfg);
+            if (resolvedFb && resolvedFb.embedder) {
+              const fbQs = await resolvedFb.embedder.embedQueries([wQuery]);
+              const fbVec = Array.isArray(fbQs) && fbQs[0] ? fbQs[0].vector : null;
+              if (fbVec && (!fbModel.dimension || fbVec.length === fbModel.dimension)) {
+                const fbResult = await searchWindowVectorsAsync(st.db, fbVec, {
+                  modelKey: fbModel.modelKey,
+                  echoSourceId: args.echoSourceId,
+                  limit: wLimit,
+                  includeNonDialogue,
+                });
+                return JSON.stringify(Object.assign({
+                  ok: true,
+                  db: dbPath,
+                  readonly: true,
+                  fallbackFromTier: activeTier,
+                  embedderTier: resolvedFb.tier || tierForWindowModel(fbModel) || activeTier,
+                  modelKey: fbModel.modelKey,
+                }, fbResult), null, 2);
+              }
+            }
+          }
+        }
+        throw primaryErr;
       } catch (error) {
         const wCode = String((error && error.code) || '');
         if (wCode.startsWith('ECHO_WINDOW_') || wCode === 'INVALID_INPUT') {
-          return JSON.stringify({ ok: false, code: wCode, readonly: true, granularity: 'sentence-window', detail: String((error && error.message) || error).slice(0, 300), results: [] }, null, 2);
+          return JSON.stringify({
+            ok: false,
+            code: wCode,
+            readonly: true,
+            granularity: 'sentence-window',
+            why: wCode === 'ECHO_WINDOW_MODEL_NOT_FOUND' ? '窗口向量模型还没登记（先跑 tools/echo-window-vectorize.mjs）' : (ECHO_CODE_TEXT[wCode] || String((error && error.message) || error)),
+            detail: String((error && error.message) || error).slice(0, 300),
+            results: [],
+          }, null, 2);
         }
         throw error;
       }
@@ -485,6 +799,7 @@ async function runEchoTool(name, args) {
         echoSourceId: args.echoSourceId,
         halfLifeDays: args.halfLifeDays,
         seedLimit: args.seedLimit,
+        includeNonDialogue: args.includeNonDialogue === true,
       };
       if (isReadonly && !graphExisted) {
         const r = echoGraphSearch(st.db, null, String(args.query == null ? '' : args.query), searchOpts);
@@ -506,23 +821,22 @@ async function runEchoTool(name, args) {
       }
     }
 
-if (name === 'soul_echo_search') {
+    if (name === 'soul_echo_search') {
       const mode = String((args && args.mode) || 'fts').trim().toLowerCase();
       if (mode === 'hybrid') {
         const { echoHybridSearch } = await import('../db/echo-hybrid-search.mjs');
         const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10;
         let embedder = null;
+        let hasWinModels = false;
         if (args.enableVector !== false) {
-          try {
-            const hasWindowModel = st.db
-              .prepare("SELECT 1 FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' LIMIT 1")
-              .get();
-            if (hasWindowModel) {
+          hasWinModels = hasAnyWindowModelInDb(st.db);
+          if (hasWinModels) {
+            try {
               const resolved = await resolveActiveMcpWindowEmbedder(st.db, cfg);
               embedder = resolved.embedder;
+            } catch {
+              embedder = null;
             }
-          } catch {
-            embedder = null;
           }
         }
         const hr = await echoHybridSearch(st.db, String(args.query == null ? '' : args.query), {
@@ -533,7 +847,16 @@ if (name === 'soul_echo_search') {
           includeNonDialogue: args.includeNonDialogue === true,
           excludeSuperseded: args.excludeSuperseded === true,
           enableVector: args.enableVector !== false,
+          relationalMode: args.relationalMode,
           embedder,
+          ...(args.enableVector !== false && hasWinModels
+            ? {
+              resolveEmbedderForModel: async (modelMeta) => {
+                const resolved = await resolveInstalledEmbedderForModel(modelMeta, cfg);
+                return resolved ? resolved.embedder : null;
+              },
+            }
+            : {}),
         });
         return JSON.stringify(Object.assign({ db: dbPath, readonly: true, mode: 'hybrid' }, hr), null, 2);
       }
@@ -546,28 +869,65 @@ if (name === 'soul_echo_search') {
           why: 'mode 仅支持 fts | hybrid',
         }, null, 2);
       }
-      const r = st.echoSearch(String(args.query == null ? '' : args.query), {
+      const ftsLimit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10;
+      const rawTimeout = Number(args.timeoutMs);
+      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.max(50, Math.min(10000, Math.trunc(rawTimeout)))
+        : 2500;
+      const wRes = await queryFtsInWorker({
+        dbPath,
+        query: String(args.query == null ? '' : args.query),
         surface: args.surface,
-        limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10,
+        limit: ftsLimit,
         since: args.since,
         until: args.until,
         echoSourceId: args.echoSourceId,
-        includeNonDialogue: args.includeNonDialogue,
+        includeNonDialogue: args.includeNonDialogue === true,
+        timeoutMs,
       });
-      const surfaceDigest = function (s) {
-        return { surface: s.surface, skipped: s.skipped, candidates: s.candidates, scanned: s.scanned, batches: s.batches, exhausted: s.exhausted, hits: s.results.length };
-      };
+      if (!wRes || wRes.ok !== true) {
+        const errCode = (wRes && wRes.code) || 'ECHO_QUERY_FAILED';
+        return JSON.stringify({
+          ok: false,
+          code: errCode,
+          db: dbPath,
+          readonly: true,
+          why: ECHO_CODE_TEXT[errCode] || (wRes && wRes.error) || '查询失败',
+          detail: String((wRes && wRes.error) || '').slice(0, 300),
+        }, null, 2);
+      }
+      const timedOut = Boolean(wRes.timedOut);
+      const matchCountComplete = Boolean(wRes.matchCountComplete);
+      const fallback = wRes.fallback || null;
+      const results = Array.isArray(wRes.results) ? wRes.results : (Array.isArray(wRes.items) ? wRes.items : []);
+      let note;
+      if (timedOut) {
+        note = '查询超出时间预算（Worker 已在后台安全截断，未阻塞主线程）：当前结果不完整，建议加 echoSourceId / since / until 缩小范围或调大 timeoutMs（上限 10000ms）。';
+      } else if (fallback && fallback.used) {
+        note = '严格 AND 未命中，已自动触发软 OR 降级召回（按命中词数与相关度排序）；详见 fallback 元信息。';
+      } else if (wRes.exhausted) {
+        note = '每个面都扫到底：这一轮的真命中已全部取到（不等于「库里只有这么多」）。';
+      } else {
+        note = '未证明完整：某个面取够 limit 就停了。要证明完整，把 limit 放大到 ≥ 真命中数再查一次。';
+      }
       return JSON.stringify({
-        ok: true, db: dbPath, readonly: true,
-        query: r.query, needle: r.needle, matchMode: r.matchMode, tokens: r.tokens, scanPath: r.scanPath,
-        filters: r.filters,
-        index: echoIndexDigest(r.index),
-        candidates: r.candidates, scanned: r.scanned, batches: r.batches, exhausted: r.exhausted,
-        perSurface: { words: surfaceDigest(r.surfaces.words), summaries: surfaceDigest(r.surfaces.summaries) },
-        results: r.results,
-        note: r.exhausted
-          ? '每个面都扫到底：这一轮的真命中已全部取到（不等于「库里只有这么多」）。'
-          : '未证明完整：某个面取够 limit 就停了。要证明完整，把 limit 放大到 ≥ 真命中数再查一次。',
+        ok: true,
+        db: dbPath,
+        readonly: true,
+        query: wRes.query,
+        surface: wRes.surface,
+        matchMode: wRes.matchMode,
+        scanPath: wRes.scanPath,
+        candidates: wRes.candidateCount,
+        scanned: wRes.scanned,
+        exhausted: Boolean(wRes.exhausted),
+        timedOut,
+        matchCountComplete,
+        fallback,
+        counts: wRes.counts,
+        ms: wRes.ms,
+        results,
+        note,
       }, null, 2);
     }
 
@@ -816,6 +1176,7 @@ export const TOOLS = [
         seedLimit: { type: 'integer', description: '可选：种子数，默认 30（越大召回越宽、越慢）' },
         halfLifeDays: { type: 'integer', description: '可选：时间权重半衰期（天），默认 180' },
         track: { type: 'boolean', description: '可选：是否累加调用计数（默认 false = 只看不记）；true 才写图库' },
+        includeNonDialogue: { type: 'boolean', description: '可选：true 时包含非对话（injection / other）种子节点；默认 false 仅保留对话节点。' },
       },
       required: ['query'],
     },
@@ -845,19 +1206,22 @@ export const TOOLS = [
         echoSourceId: { type: 'string', description: '只搜这一个 ECHO 来源（id 见 soul_echo_stats）' },
         includeNonDialogue: { type: 'boolean', description: '可选：true 时包括 injection / other 词行；默认仅搜 dialogue 词行。摘要面不受此开关影响。' },
         excludeSuperseded: { type: 'boolean', description: '仅 mode=hybrid：true 时彻底隐藏已被废止的旧《墨》；默认 false（保留标注 superseded/supersededBy 但大幅降权下沉）。' },
+        timeoutMs: { type: 'integer', description: '仅 mode=fts：Worker 墙钟超时毫秒数（默认 2500，上限 10000）。' },
+        relationalMode: { type: 'string', enum: ['off', 'shadow', 'on'], description: '仅 mode=hybrid：ECHO v4.3 自驱动关系重排灰度模式（默认 off）。' },
       },
       required: ['query'],
     },
   },
   {
     name: 'soul_echo_semantic_search',
-    description: '单独的 ECHO 语义召回：本地 BGE 向量检索，只读。必须指定 echoSourceId；返回仅含 log:/v4log: 指针、echoSourceId 与 cosine score，不返回文本。模型、向量或来源不可用时 fail-closed，不回退词面检索。',
+    description: '单独的 ECHO 语义召回：本地 BGE 向量检索，只读。必须指定 echoSourceId；返回仅含 log:/v4log: 指针、echoSourceId 与 cosine score，不返回文本。词向量不可用时自动平滑降级到句窗向量 MaxSim+Top2 聚合；若均不可用则 fail-closed，不回退词面检索。',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type:'string', description:'用于语义检索的查询文本' },
         echoSourceId: { type:'string', description:'必须提供明确的已索引来源 id（来自 soul_echo_stats）' },
         limit: { type:'integer', description:'最多返回几条（默认 10，上限 50）' },
+        includeNonDialogue: { type:'boolean', description:'可选：降级到句窗向量时是否包含非对话句窗（默认 false）' },
       },
       required:['query','echoSourceId'],
     },
@@ -879,6 +1243,7 @@ export const TOOLS = [
         query: { type:'string', description:'用于语义检索的查询文本' },
         echoSourceId: { type:'string', description:'必须提供明确的已索引来源 id（来自 soul_echo_stats）' },
         limit: { type:'integer', description:'最多返回几条（默认 10，上限 100）' },
+        includeNonDialogue: { type:'boolean', description:'可选：true 时包含非对话（injection / other）句窗；默认 false 仅搜对话句窗。' },
       },
       required:['query','echoSourceId'],
     },
@@ -910,6 +1275,10 @@ export const TOOLS = [
         deep: {
           type: 'boolean',
           description: '可选：true 时执行完整 FTS 逐源对齐与孤儿行深度校验（GB 级大库可能耗时数十秒）；默认 false 走毫秒级快速统计。',
+        },
+        includeCursorJson: {
+          type: 'boolean',
+          description: '可选：true 时保留每个源完整的 cursorJson 原文（可能达数百 KB）；默认 false 剥离冗余游标仅返回摘要。',
         },
       },
     },
@@ -1898,7 +2267,7 @@ async function callToolCore(name, args, ctx = {}) {
   }
 
   if (name === 'soul_context') {
-    const { renderContext, usedTokens, watermarkOf, idleText, nowText, hostPressure } = await import('../organs/context.mjs');
+    const { renderContext, usedTokens, watermarkOf, idleText, nowText, hostPressure, nativePressure } = await import('../organs/context.mjs');
     const s = store();
     let win = Number(args.windowTokens) || (s.__cfg.context && s.__cfg.context.windowTokens) || 1048576;
     const persona = String(args.persona || '');
@@ -1931,8 +2300,8 @@ async function callToolCore(name, args, ctx = {}) {
         sidFrom = 'recent';
       }
     }
-    // ★ 口径优先：宿主（DSH）自己算的 pressureTokens 才是水位。
-    //   读不到才退回自算，并且**在输出里说清是哪一种**。
+    // ★ 口径优先：原生引擎快照（nativePressure）> 宿主（DSH）pressureTokens > v4 自算。
+    //   读不到才退回下一级，并且**在输出里说清是哪一种**。
     let basis = '';
     let hostNote = '';
     if (sid) {
@@ -1942,19 +2311,32 @@ async function callToolCore(name, args, ctx = {}) {
         idleMs = Date.now() - last.t;
       }
 
-      const hp = hostPressure(sid, { dshHome: args.dshHome, staleMs: args.staleMs });
-      if (hp.ok) {
-        used = hp.tokens;
-        if (hp.window) win = hp.window;
-        basis = '宿主口径 pressureTokens';
-        if (hp.stale) {
-          const min = Math.max(0, Math.round((Date.now() - hp.mtimeMs) / 60000));
-          hostNote = '（⚠ 快照 ' + min + ' 分钟前，可能不是最新一轮）';
+      const np = nativePressure(sid, ctx && typeof ctx.nativePressureReader === 'function' ? { reader: ctx.nativePressureReader } : {});
+      if (np.ok) {
+        used = np.tokens;
+        if (np.window) win = np.window;
+        if (np.source === 'provider_usage') {
+          basis = '原生引擎实测（provider usage.inputTokens）';
+        } else if (np.source === 'local_budget_estimate') {
+          basis = '原生本地预算校准估算（calibratedTotalTokens）';
+        } else {
+          basis = '原生引擎水位（' + String(np.source) + '）';
         }
       } else {
-        used = usedTokens(s, sid, persona);
-        basis = 'v4 自算（**不是宿主口径**，仅供参考）';
-        hostNote = '（读不到宿主水位：' + hp.reason + '）';
+        const hp = hostPressure(sid, { dshHome: args.dshHome, staleMs: args.staleMs });
+        if (hp.ok) {
+          used = hp.tokens;
+          if (hp.window) win = hp.window;
+          basis = '宿主口径 pressureTokens';
+          if (hp.stale) {
+            const min = Math.max(0, Math.round((Date.now() - hp.mtimeMs) / 60000));
+            hostNote = '（⚠ 快照 ' + min + ' 分钟前，可能不是最新一轮）';
+          }
+        } else {
+          used = usedTokens(s, sid, persona);
+          basis = 'v4 自算（**不是宿主口径**，仅供参考）';
+          hostNote = '（读不到宿主水位：' + hp.reason + '）';
+        }
       }
     }
 

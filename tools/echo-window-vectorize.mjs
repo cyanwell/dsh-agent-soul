@@ -102,6 +102,8 @@ if (inheritedNonce || inheritedOwnerPid) {
   process.once('exit', () => { releaseEchoWindowLock(ownLock); });
 }
 const includeInjected = args.includes('--include-injected');
+const includeNonDialogue = includeInjected || args.includes('--include-non-dialogue');
+const backfillGaps = args.includes('--backfill-gaps');
 // ★ 2026-11-18：去重默认开。实测 211,640 个窗口里只有 130,441 个唯一文本（重复 38.37%），
 //   ★ 这行原先写的是「211,643 / 47.58%」—— 那是按**修 bug 之前**的 windowsOf 算的：
 //     旧实现会把纯空白切成窗口，多出 3 个假窗口；而 47.58% 是把
@@ -129,10 +131,10 @@ if (tier !== 'bge-small-zh' && tier !== 'qwen3-0.6b') {
   console.error('REFUSE: unsupported --tier=' + tier + ' (expected bge-small-zh | qwen3-0.6b)');
   process.exit(3);
 }
-const doClear = !args.includes('--no-clear') && !incremental && !newestFirst;
+const doClear = !args.includes('--no-clear') && !incremental && !newestFirst && !backfillGaps;
 // ★ 2026-11-18：--resume = 从已完成的 MAX(word_ord) 续跑，不重扫前面的词。
 //   原来只能从头扫（靠 upsert 覆盖），6,268 个已完成词白算一遍。
-const resume = args.includes('--resume') || incremental;
+const resume = args.includes('--resume') || incremental || backfillGaps;
 
 // 2026-11-27 fix: this used to be <self>/../models. In an installed tree that is
 // app/<version>/models — which does NOT exist (the pack ships models at <root>/models,
@@ -232,11 +234,22 @@ const closeAllStores = () => {
 const reg = registerEchoVectorModel(db, spec, vecOpts);
 console.log('windowModelKey=' + reg.modelKey + ' tier=' + tier + ' dim=' + fp.dimension + ' store=' + (vecStore ? 'vectors.sqlite' : 'meta.sqlite'));
 
-// BUG-03 修复：遍历全部已提交源（ORDER BY generation DESC, echo_source_id ASC），空集优雅退出不崩溃
-const committedSources = db
-  .prepare("SELECT echo_source_id, namespace, words_count FROM echo_index_sources WHERE state='committed' ORDER BY generation DESC, echo_source_id ASC")
+// v4.2.9：检测 content_class 列并按源窗口覆盖率升序排列（优先覆盖率最低的源，防高 generation 大源独占饿死 ab/dsh）
+const hasContentClassCol = (() => {
+  try {
+    return db.prepare('PRAGMA table_info(echo_words)').all().some((c) => c.name === 'content_class');
+  } catch {
+    return false;
+  }
+})();
+const wordSelectCols = hasContentClassCol
+  ? 'word_ord, session, seq, t, role, kind, content_class, content_hash, text'
+  : 'word_ord, session, seq, t, role, kind, content_hash, text';
+
+const rawCommittedSources = db
+  .prepare("SELECT echo_source_id, namespace, generation, words_count FROM echo_index_sources WHERE state='committed' ORDER BY generation DESC, echo_source_id ASC")
   .all();
-if (!committedSources || committedSources.length === 0) {
+if (!rawCommittedSources || rawCommittedSources.length === 0) {
   console.log(JSON.stringify({
     ok: true,
     ms: 0,
@@ -253,6 +266,28 @@ if (!committedSources || committedSources.length === 0) {
   process.exit(0);
 }
 
+const committedSources = rawCommittedSources.map((srcRow) => {
+  const sid = srcRow.echo_source_id;
+  const covRow = vecDb
+    .prepare('SELECT COUNT(DISTINCT word_ord) AS covered, MIN(word_ord) AS min_ord, MAX(word_ord) AS max_ord FROM echo_word_windows WHERE echo_source_id=? AND model_key=?')
+    .get(sid, reg.modelKey);
+  const coveredWords = Number(covRow && covRow.covered) || 0;
+  const totalWords = Math.max(1, Number(srcRow.words_count) || 0);
+  const minCoveredWordOrd = covRow && covRow.min_ord != null ? Number(covRow.min_ord) : null;
+  const maxCoveredWordOrd = covRow && covRow.max_ord != null ? Number(covRow.max_ord) : -1;
+  return {
+    ...srcRow,
+    coveredWords,
+    coverageRatio: coveredWords / totalWords,
+    minCoveredWordOrd,
+    maxCoveredWordOrd,
+  };
+}).sort((a, b) => (
+  (a.coverageRatio - b.coverageRatio)
+  || (Number(b.generation || 0) - Number(a.generation || 0))
+  || String(a.echo_source_id).localeCompare(String(b.echo_source_id))
+));
+
 const WINDOW_MODEL_KEY = reg.modelKey;
 const vecCache = dedup ? new Map() : null;
 let emb = null;
@@ -268,6 +303,7 @@ const ensureEmbedder = async () => {
 
 let totalDone = 0;
 let totalSkippedInjected = 0;
+let totalSkippedNonDialogue = 0;
 let totalSkippedTools = 0;
 let totalToolSymbolsIndexed = 0;
 let totalSkippedExisting = 0;
@@ -282,20 +318,34 @@ const t0 = Date.now();
 const CHUNK = 24;
 const WORDSCAN = 200;
 
-for (const srcRow of committedSources) {
+for (let srcIdx = 0; srcIdx < committedSources.length; srcIdx += 1) {
+  const srcRow = committedSources[srcIdx];
   const sid = srcRow.echo_source_id;
   const ns = srcRow.namespace || 'log';
+  const remainingSources = committedSources.length - srcIdx;
+  const remainingGlobalBudget = maxWords ? Math.max(0, maxWords - totalDone) : 0;
+  if (maxWords && remainingGlobalBudget <= 0) {
+    const existingCnt = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
+    totalInDb += Number(existingCnt) || 0;
+    perSourceSummary.push({ sid, skipped: 'quota-exhausted', coverageRatio: Number(srcRow.coverageRatio.toFixed(4)), inDb: Number(existingCnt) || 0, windowsWritten: 0 });
+    continue;
+  }
+  // 按源轮转配额：优先覆盖率最低的源，每源分配 ceil(remainingGlobalBudget / remainingSources)，未用完余额滚动给后续源
+  const sourceMaxWords = maxWords ? Math.max(1, Math.ceil(remainingGlobalBudget / remainingSources)) : 0;
+
   const windowState = readWindowVectorState(db, sid, WINDOW_MODEL_KEY, vecOpts);
   let resumeRebuild = windowState.rebuilding;
   let rebuildMarkerStarted = resumeRebuild;
 
-  if (incremental && !newestFirst) {
+  const hasLeadingGap = backfillGaps && srcRow.minCoveredWordOrd !== null && srcRow.minCoveredWordOrd > 0;
+
+  if (incremental && !newestFirst && !hasLeadingGap) {
     const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, overlapChars, maxChars, ...vecOpts });
     if (completion.complete) {
       if (resumeRebuild) finishWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
       const existingCnt = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
       totalInDb += Number(existingCnt) || 0;
-      perSourceSummary.push({ sid, skipped: 'up-to-date', inDb: Number(existingCnt) || 0, windowsWritten: 0 });
+      perSourceSummary.push({ sid, skipped: 'up-to-date', coverageRatio: Number(srcRow.coverageRatio.toFixed(4)), minCoveredWordOrd: srcRow.minCoveredWordOrd, inDb: Number(existingCnt) || 0, windowsWritten: 0 });
       continue;
     }
     if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
@@ -308,7 +358,7 @@ for (const srcRow of committedSources) {
   }
 
   const have = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
-  console.log('source=' + sid + ' existingWindows=' + have);
+  console.log('source=' + sid + ' existingWindows=' + have + ' coverage=' + (srcRow.coverageRatio * 100).toFixed(1) + '%' + (sourceMaxWords ? ' quota=' + sourceMaxWords : ''));
   if (resume && have > 0) {
     console.log('resume mode: keep ' + have + ' existing windows, do NOT clear');
   } else if (doClear) {
@@ -318,10 +368,16 @@ for (const srcRow of committedSources) {
   }
   if (rebuildMarkerStarted) anyRebuildStarted = true;
 
-  let done = 0, skippedInjected = 0, skippedTools = 0, skippedExisting = 0, windowsWritten = 0;
+  let done = 0, skippedInjected = 0, skippedNonDialogue = 0, skippedTools = 0, skippedExisting = 0, windowsWritten = 0;
   let cursor = -1;
+  let upperBoundWordOrd = null;
   let descCursor = Number.MAX_SAFE_INTEGER;
-  if (!newestFirst && resume) {
+  if (hasLeadingGap) {
+    // --backfill-gaps：先补齐 [0 .. minCoveredWordOrd - 1] 历史空洞
+    cursor = -1;
+    upperBoundWordOrd = srcRow.minCoveredWordOrd;
+    console.log('backfill-gaps: scanning leading gap word_ord in [0, ' + upperBoundWordOrd + ') for sid=' + sid);
+  } else if (!newestFirst && resume) {
     if (resumeRebuild) {
       const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, overlapChars, maxChars, ...vecOpts });
       if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
@@ -340,16 +396,18 @@ for (const srcRow of committedSources) {
   }
 
   for (;;) {
-    if (maxWords && (totalDone + done) >= maxWords) break;
-    const remainingBudget = maxWords ? Math.max(0, maxWords - (totalDone + done)) : WORDSCAN;
+    if (sourceMaxWords && done >= sourceMaxWords) break;
+    const remainingBudget = sourceMaxWords ? Math.max(0, sourceMaxWords - done) : WORDSCAN;
     const fetchLimit = newestFirst ? WORDSCAN : Math.min(WORDSCAN, remainingBudget);
-    const words = newestFirst
-      ? db.prepare('SELECT word_ord, session, seq, t, role, kind, content_hash, text FROM echo_words WHERE echo_source_id=? AND word_ord < ? ORDER BY word_ord DESC LIMIT ?').all(sid, descCursor, fetchLimit)
-      : db.prepare('SELECT word_ord, session, seq, t, role, kind, content_hash, text FROM echo_words WHERE echo_source_id=? AND word_ord > ? ORDER BY word_ord LIMIT ?').all(sid, cursor, fetchLimit);
+    const words = hasLeadingGap
+      ? db.prepare('SELECT ' + wordSelectCols + ' FROM echo_words WHERE echo_source_id=? AND word_ord > ? AND word_ord < ? ORDER BY word_ord LIMIT ?').all(sid, cursor, upperBoundWordOrd, fetchLimit)
+      : (newestFirst
+          ? db.prepare('SELECT ' + wordSelectCols + ' FROM echo_words WHERE echo_source_id=? AND word_ord < ? ORDER BY word_ord DESC LIMIT ?').all(sid, descCursor, fetchLimit)
+          : db.prepare('SELECT ' + wordSelectCols + ' FROM echo_words WHERE echo_source_id=? AND word_ord > ? ORDER BY word_ord LIMIT ?').all(sid, cursor, fetchLimit));
     if (!words.length) break;
 
     let existingWordSet = null;
-    if (newestFirst && resume && words.length > 0) {
+    if ((newestFirst || hasLeadingGap) && resume && words.length > 0) {
       const ords = words.map((w) => Number(w.word_ord));
       const ph = ords.map(() => '?').join(',');
       const existingRows = vecDb
@@ -363,13 +421,17 @@ for (const srcRow of committedSources) {
     let processedInBatch = 0;
     let lastConsumedWordOrd = words[words.length - 1].word_ord;
     for (const w of words) {
-      if (maxWords && (totalDone + done + processedInBatch) >= maxWords) break;
+      if (sourceMaxWords && (done + processedInBatch) >= sourceMaxWords) break;
       lastConsumedWordOrd = w.word_ord;
       if (existingWordSet && existingWordSet.has(Number(w.word_ord))) {
         skippedExisting += 1;
         continue;
       }
       processedInBatch += 1;
+      if (!includeNonDialogue && w.content_class && w.content_class !== 'dialogue') {
+        skippedNonDialogue += 1;
+        continue;
+      }
       if (!includeInjected && isInjectedText(w.text)) { skippedInjected += 1; continue; }
       // Layer 0 减法：跳过工具帧不建对话向量，改为写入 tool_symbol_index 轻量强符号副表
       if (skipTools && isToolFrame(w)) {
@@ -416,18 +478,20 @@ for (const srcRow of committedSources) {
       }
     }
     done += processedInBatch;
-    if (newestFirst) descCursor = lastConsumedWordOrd;
+    if (newestFirst && !hasLeadingGap) descCursor = lastConsumedWordOrd;
     else cursor = lastConsumedWordOrd;
     if (done > 0 && (done % 2000 === 0 || done === processedInBatch)) {
       const el = (Date.now() - t0) / 1000;
-      console.log('  source=' + sid + '  words=' + done + '  windows=' + windowsWritten + '  skippedInjected=' + skippedInjected + '  skippedTools=' + skippedTools + '  ' + el.toFixed(0) + 's');
+      console.log('  source=' + sid + '  words=' + done + '  windows=' + windowsWritten + '  skippedNonDialogue=' + skippedNonDialogue + '  skippedInjected=' + skippedInjected + '  skippedTools=' + skippedTools + '  ' + el.toFixed(0) + 's');
     }
   }
 
   const srcTotal = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
-  const hasRemainingWords = newestFirst
-    ? Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord<? LIMIT 1').get(sid, descCursor))
-    : Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? LIMIT 1').get(sid, cursor));
+  const hasRemainingWords = hasLeadingGap
+    ? Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? AND word_ord<? LIMIT 1').get(sid, cursor, upperBoundWordOrd))
+    : (newestFirst
+        ? Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord<? LIMIT 1').get(sid, descCursor))
+        : Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? LIMIT 1').get(sid, cursor)));
   const fullPassComplete = !hasRemainingWords;
   let rebuildFinished = false;
   if (rebuildMarkerStarted && fullPassComplete) {
@@ -440,11 +504,25 @@ for (const srcRow of committedSources) {
 
   totalDone += done;
   totalSkippedInjected += skippedInjected;
+  totalSkippedNonDialogue += skippedNonDialogue;
   totalSkippedTools += skippedTools;
   totalSkippedExisting += skippedExisting;
   totalWindowsWritten += windowsWritten;
   totalInDb += Number(srcTotal) || 0;
-  perSourceSummary.push({ sid, wordsScanned: done, skippedInjected, skippedTools, skippedExisting, windowsWritten, inDb: Number(srcTotal) || 0, rebuildFinished });
+  perSourceSummary.push({
+    sid,
+    coverageRatio: Number(srcRow.coverageRatio.toFixed(4)),
+    minCoveredWordOrd: srcRow.minCoveredWordOrd,
+    backfillGapScanned: hasLeadingGap,
+    wordsScanned: done,
+    skippedNonDialogue,
+    skippedInjected,
+    skippedTools,
+    skippedExisting,
+    windowsWritten,
+    inDb: Number(srcTotal) || 0,
+    rebuildFinished,
+  });
 }
 
 // Layer 0 批量子智能体模板零硬编码检测落盘（seq <= 25 前 65 字归一化跨 >= 3 会话碰撞）
@@ -462,10 +540,13 @@ console.log(JSON.stringify({
   modelKey: WINDOW_MODEL_KEY,
   transformersVersion,
   newestFirst,
+  backfillGaps,
+  includeNonDialogue,
   store: vecStore ? 'vectors.sqlite' : 'meta.sqlite',
   sourcesProcessed: committedSources.length,
   sources: perSourceSummary,
   wordsScanned: totalDone,
+  skippedNonDialogue: totalSkippedNonDialogue,
   skippedInjected: totalSkippedInjected,
   skippedTools: totalSkippedTools,
   toolSymbolsIndexed: totalToolSymbolsIndexed,

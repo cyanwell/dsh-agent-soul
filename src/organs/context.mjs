@@ -224,3 +224,134 @@ export function hostPressure(sessionId, opts) {
     return { ok: false, reason: '读宿主水位失败：' + (e && e.message ? e.message : String(e)) };
   }
 }
+
+// ── 原生 s_* 会话真实引擎快照 / 本地预算水位接入（供 soul_context 直接消费） ──
+
+const MAX_NATIVE_PRESSURE_READERS = 16;
+const _nativePressureReaders = [];
+
+/**
+ * 注册原生会话水位读取器（最新注册优先，最多保留 16 个避免短命实例泄漏；
+ * pinned: true 的主循环读取器永不被短命实例淘汰）。
+ * reader(sid) 可返回：
+ *   - { engineSnapshot, budget }（标准 AgentLoop 提供形状）
+ *   - 或直接返回已解析对象 { ok, tokens, source, window, ... }
+ * 返回注销函数 dispose()。
+ */
+export function registerNativePressureReader(reader, opts = {}) {
+  if (typeof reader !== 'function') return () => {};
+  const pinned = Boolean(opts && opts.pinned);
+  const idx = _nativePressureReaders.findIndex((entry) => entry.reader === reader);
+  if (idx >= 0) _nativePressureReaders.splice(idx, 1);
+  _nativePressureReaders.push({ reader, pinned });
+  while (_nativePressureReaders.length > MAX_NATIVE_PRESSURE_READERS) {
+    const evictIdx = _nativePressureReaders.findIndex((entry) => !entry.pinned);
+    if (evictIdx < 0) break;
+    _nativePressureReaders.splice(evictIdx, 1);
+  }
+  return () => {
+    const pos = _nativePressureReaders.findIndex((entry) => entry.reader === reader);
+    if (pos >= 0) _nativePressureReaders.splice(pos, 1);
+  };
+}
+
+export function clearNativePressureReaders() {
+  _nativePressureReaders.length = 0;
+}
+
+function parseNativeSnapshotResult(sid, raw) {
+  if (!raw || typeof raw !== 'object') return null;
+
+  // 1) 若 reader 直接返回已解析结构
+  if (raw.ok === true && Number.isFinite(Number(raw.tokens)) && Number(raw.tokens) >= 0 && raw.source) {
+    return {
+      ok: true,
+      sessionId: sid,
+      tokens: Number(raw.tokens),
+      window: Number.isFinite(Number(raw.window)) && Number(raw.window) > 0 ? Number(raw.window) : null,
+      source: String(raw.source),
+      ...(raw.cacheReadTokens !== undefined ? { cacheReadTokens: Number(raw.cacheReadTokens) || 0 } : {}),
+      ...(raw.cacheHitRatio !== undefined ? { cacheHitRatio: raw.cacheHitRatio } : {}),
+      ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+    };
+  }
+
+  const snap = raw.engineSnapshot && typeof raw.engineSnapshot === 'object' ? raw.engineSnapshot : null;
+  const budget = raw.budget && typeof raw.budget === 'object' ? raw.budget : null;
+  const winCandidate = (budget && Number(budget.contextWindow) > 0 && Number(budget.contextWindow))
+    || (snap && Number(snap.contextWindow) > 0 && Number(snap.contextWindow))
+    || (budget && Number(budget.budgetTokens) > 0 && Number(budget.budgetTokens))
+    || (snap && Number(snap.budgetTokens) > 0 && Number(snap.budgetTokens))
+    || null;
+
+  // 2) 优先使用真实引擎快照的 provider usage.inputTokens
+  const usage = snap && snap.usage && typeof snap.usage === 'object' ? snap.usage : null;
+  const inputTokens = usage && usage.inputTokens != null ? Number(usage.inputTokens) : NaN;
+  if (Number.isFinite(inputTokens) && inputTokens >= 0) {
+    return {
+      ok: true,
+      sessionId: sid,
+      tokens: inputTokens,
+      window: winCandidate,
+      source: 'provider_usage',
+      cacheReadTokens: Number.isFinite(Number(usage.cacheReadTokens)) ? Number(usage.cacheReadTokens) : 0,
+      cacheHitRatio: Number.isFinite(Number(usage.cacheHitRatio)) ? Number(usage.cacheHitRatio) : null,
+      updatedAt: snap.updatedAt || null,
+    };
+  }
+
+  // 3) 其次使用本地校准预算 calibratedTotalTokens
+  const calibrated = budget && budget.calibratedTotalTokens != null ? Number(budget.calibratedTotalTokens) : NaN;
+  if (Number.isFinite(calibrated) && calibrated >= 0) {
+    return {
+      ok: true,
+      sessionId: sid,
+      tokens: calibrated,
+      window: winCandidate,
+      source: 'local_budget_estimate',
+      budgetTokens: Number.isFinite(Number(budget.budgetTokens)) ? Number(budget.budgetTokens) : null,
+      watermarkRatio: Number.isFinite(Number(budget.watermarkRatio)) ? Number(budget.watermarkRatio) : null,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 读取原生 s_* 会话的真实引擎快照（provider_usage）或本地校准预算（local_budget_estimate）。
+ * 若未注册读取器或会话暂无快照，返回 { ok: false, sessionId, reason }。
+ */
+export function nativePressure(sessionId, opts = {}) {
+  try {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, sessionId: '', reason: '没有会话 id' };
+    if (!/^[A-Za-z0-9._-]+$/.test(sid)) return { ok: false, sessionId: sid, reason: '会话 id 含非法字符' };
+
+    const explicitReader = opts && typeof opts.reader === 'function' ? opts.reader : null;
+    const readers = explicitReader
+      ? [explicitReader]
+      : _nativePressureReaders.slice().reverse().map((entry) => entry.reader);
+    if (readers.length === 0) {
+      return { ok: false, sessionId: sid, reason: '未注册原生会话水位读取器' };
+    }
+
+    let budgetFallback = null;
+    for (const reader of readers) {
+      let raw = null;
+      try {
+        raw = reader(sid);
+      } catch {
+        continue;
+      }
+      const parsed = parseNativeSnapshotResult(sid, raw);
+      if (!parsed) continue;
+      if (parsed.source === 'provider_usage') return parsed;
+      if (!budgetFallback) budgetFallback = parsed;
+    }
+
+    if (budgetFallback) return budgetFallback;
+    return { ok: false, sessionId: sid, reason: '原生会话暂无引擎快照或预算水位' };
+  } catch (e) {
+    return { ok: false, sessionId: String(sessionId || ''), reason: '读原生会话水位失败：' + (e && e.message ? e.message : String(e)) };
+  }
+}

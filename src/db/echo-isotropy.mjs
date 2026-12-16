@@ -117,12 +117,26 @@ export function buildIsotropyFrame(vectors, opts = {}) {
   const { M, eps } = computeAdaptiveWhitenParams(n);
   const source = opts.source ?? opts.echoSourceId ?? '';
   const modelKey = opts.modelKey ?? '';
-  const hash = createHash('sha256').update(JSON.stringify([source, modelKey, dim, n, count]));
+  const inputNormalized = opts.inputNormalized !== undefined ? Boolean(opts.inputNormalized) : true;
+  const hash = createHash('sha256').update(JSON.stringify([source, modelKey, dim, n, count, inputNormalized]));
   const sum = new Float64Array(dim);
   const rows = Array.from({ length: count }, (_, i) => {
     const vec = vectors[Math.floor(i * n / count)];
     if (vec.length !== dim) throw new RangeError('Inconsistent vector dimension');
     const x = new Float32Array(vec);
+    if (inputNormalized) {
+      let ss = 0;
+      for (let j = 0; j < dim; j++) {
+        const v = x[j];
+        if (!Number.isFinite(v)) throw new RangeError('Non-finite vector');
+        ss += v * v;
+      }
+      const norm = Math.sqrt(ss);
+      if (norm > 1e-12) {
+        const inv = 1 / norm;
+        for (let j = 0; j < dim; j++) x[j] *= inv;
+      }
+    }
     hash.update(x);
     for (let j = 0; j < dim; j++) sum[j] += x[j];
     return x;
@@ -149,9 +163,12 @@ export function buildIsotropyFrame(vectors, opts = {}) {
   const corpusFingerprint = opts.corpusFingerprint ?? hash.digest('hex');
   const frame = {
     source, modelKey, dim, sampleCount: count, corpusCount: n, corpusFingerprint,
+    inputNormalized,
     whitenK: pairs.length, whitenEps: eps, mu, eigvals, eigvecs, alpha: scales(eigvals, eps),
   };
-  const id = createHash('sha256').update(JSON.stringify([source, modelKey, dim, n, corpusFingerprint, eps, eigvals])).update(mu);
+  const id = createHash('sha256')
+    .update(JSON.stringify([source, modelKey, dim, n, corpusFingerprint, eps, eigvals, inputNormalized]))
+    .update(mu);
   for (const u of eigvecs) id.update(u);
   frame.frameId = id.digest('hex');
 
@@ -161,16 +178,45 @@ export function buildIsotropyFrame(vectors, opts = {}) {
   if (!checkBasis({ ...frame, noiseMean: 0, noiseStd: 1 })) return null;
   const at = i => projected[i] ??= projectChecked(vectors[Math.floor(i * n / count)], frame);
   let mean = 0, m2 = 0;
+  let dirMean = 0, dirM2 = 0, dirCount = 0;
+  const midBuf = new Float64Array(dim);
   for (let i = 1; i <= 5000; i++) {
     const a = Math.floor(random() * count);
     const b = (a + 1 + Math.floor(random() * (count - 1))) % count;
-    const score = dot(at(a), at(b));
+    const ua = at(a);
+    const ub = at(b);
+    const score = dot(ua, ub);
     const delta = score - mean;
     mean += delta / i;
     m2 += delta * (score - mean);
+
+    // Zero-extra-projection directional midpoint noise calibration: unit(at(q) + at(a)) · at(b)
+    let q = Math.floor(random() * count);
+    if (count >= 3 && (q === a || q === b)) {
+      q = (b + 1) % count;
+      if (q === a) q = (q + 1) % count;
+    }
+    const uq = at(q);
+    let ms = 0;
+    for (let j = 0; j < dim; j++) {
+      const s = uq[j] + ua[j];
+      midBuf[j] = s;
+      ms += s * s;
+    }
+    if (ms > 1e-12) {
+      const invM = 1 / Math.sqrt(ms);
+      let dScore = 0;
+      for (let j = 0; j < dim; j++) dScore += (midBuf[j] * invM) * ub[j];
+      dirCount += 1;
+      const dDelta = dScore - dirMean;
+      dirMean += dDelta / dirCount;
+      dirM2 += dDelta * (dScore - dirMean);
+    }
   }
   frame.noiseMean = mean;
   frame.noiseStd = Math.max(1e-4, Math.sqrt(m2 / 5000));
+  frame.dirNoiseMean = dirCount > 0 ? dirMean : frame.noiseMean;
+  frame.dirNoiseStd = dirCount > 0 ? Math.max(1e-4, Math.sqrt(dirM2 / dirCount)) : frame.noiseStd;
   frame.frameContentHash = contentHash(frame);
   return frame;
 }
@@ -266,6 +312,7 @@ function makeRankOneKernel() {
 
 let rankOneKernel;
 const projectionCoefficients = new Float64Array(24);
+let inputNormScratch = new Float32Array(0);
 
 export function projectVector(vec, frame, out) {
   const projection = prepareIsotropyProjection(frame);
@@ -278,17 +325,32 @@ function projectChecked(vec, frame, out = new Float32Array(vec.length)) {
   if (dim !== vec.length || !(out instanceof Float32Array) || out.length !== dim) {
     throw new RangeError('Expected matching vector dimension');
   }
+  let inputVec = vec;
+  if (frame.inputNormalized === true) {
+    let ss = 0;
+    for (let j = 0; j < dim; j++) {
+      const v = vec[j];
+      ss += v * v;
+    }
+    const norm = Math.sqrt(ss);
+    if (norm > 1e-12) {
+      if (inputNormScratch.length !== dim) inputNormScratch = new Float32Array(dim);
+      const inv = 1 / norm;
+      for (let j = 0; j < dim; j++) inputNormScratch[j] = vec[j] * inv;
+      inputVec = inputNormScratch;
+    }
+  }
   // Every coefficient uses the same centered input, including when rounding
   // leaves small off-diagonal products between accepted axes.
-  const aligned = vec instanceof Float32Array && dim % 16 === 0 && dim * (whitenK + 3) <= 32768;
+  const aligned = inputVec instanceof Float32Array && dim % 16 === 0 && dim * (whitenK + 3) <= 32768;
   if (aligned && rankOneKernel === undefined) {
     try { rankOneKernel = makeRankOneKernel(); } catch { rankOneKernel = null; }
   }
   if (aligned && rankOneKernel) {
-    rankOneKernel(vec, out, mu, eigvecs, alpha);
+    rankOneKernel(inputVec, out, mu, eigvecs, alpha);
     return out;
   }
-  for (let j = 0; j < dim; j++) out[j] = vec[j] - mu[j];
+  for (let j = 0; j < dim; j++) out[j] = inputVec[j] - mu[j];
   for (let k = 0; k < whitenK; k++) projectionCoefficients[k] = alpha[k] * dot(out, eigvecs[k]);
   for (let k = 0; k < whitenK; k++) {
     const u = eigvecs[k];
@@ -323,11 +385,22 @@ export function ensureIsotropySchema(db) {
       noise_mean REAL NOT NULL, noise_std REAL NOT NULL CHECK(noise_std >= 0.0001),
       sample_count INTEGER NOT NULL, corpus_count INTEGER NOT NULL, corpus_fingerprint TEXT NOT NULL,
       mu_blob BLOB NOT NULL, eigvals_json TEXT NOT NULL, eigvecs_blob BLOB NOT NULL,
-      is_active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      is_active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      input_normalized INTEGER NOT NULL DEFAULT 0, dir_noise_mean REAL, dir_noise_std REAL
     );
     CREATE UNIQUE INDEX IF NOT EXISTS echo_isotropy_one_active
       ON echo_isotropy_frames(source, model_key, dim) WHERE is_active = 1;
   `);
+  const cols = new Set(db.prepare('PRAGMA table_info(echo_isotropy_frames)').all().map(r => r.name));
+  if (!cols.has('input_normalized')) {
+    db.exec('ALTER TABLE echo_isotropy_frames ADD COLUMN input_normalized INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!cols.has('dir_noise_mean')) {
+    db.exec('ALTER TABLE echo_isotropy_frames ADD COLUMN dir_noise_mean REAL');
+  }
+  if (!cols.has('dir_noise_std')) {
+    db.exec('ALTER TABLE echo_isotropy_frames ADD COLUMN dir_noise_std REAL');
+  }
 }
 
 function atomic(db, fn) {
@@ -367,10 +440,14 @@ export function saveIsotropyFrame(db, frame, { activate = true } = {}) {
   return atomic(db, () => {
     db.prepare(`INSERT INTO echo_isotropy_frames
       (frame_id, model_key, source, dim, whiten_k, whiten_eps, noise_mean, noise_std,
-       sample_count, corpus_count, corpus_fingerprint, mu_blob, eigvals_json, eigvecs_blob)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(frame_id) DO NOTHING`)
+       sample_count, corpus_count, corpus_fingerprint, mu_blob, eigvals_json, eigvecs_blob,
+       input_normalized, dir_noise_mean, dir_noise_std)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(frame_id) DO NOTHING`)
       .run(f.frameId, f.modelKey, f.source, f.dim, f.whitenK, f.whitenEps, f.noiseMean, f.noiseStd,
-        f.sampleCount, f.corpusCount, f.corpusFingerprint, f.mu, JSON.stringify(f.eigvals), axes);
+        f.sampleCount, f.corpusCount, f.corpusFingerprint, f.mu, JSON.stringify(f.eigvals), axes,
+        f.inputNormalized ? 1 : 0,
+        f.dirNoiseMean != null && Number.isFinite(Number(f.dirNoiseMean)) ? Number(f.dirNoiseMean) : null,
+        f.dirNoiseStd != null && Number.isFinite(Number(f.dirNoiseStd)) ? Number(f.dirNoiseStd) : null);
     return activate ? switchFrame(db, f.frameId) : f.frameId;
   });
 }
@@ -397,6 +474,8 @@ function checkBasis(f) {
         || alpha[i] !== Math.fround(Math.sqrt(eps / (value + eps)) - 1)) return false;
     for (let j = 0; j < i; j++) if (Math.abs(dot(u, eigvecs[j])) >= 1e-2) return false;
   }
+  if (f.dirNoiseMean != null && !Number.isFinite(Number(f.dirNoiseMean))) return false;
+  if (f.dirNoiseStd != null && (!Number.isFinite(Number(f.dirNoiseStd)) || Number(f.dirNoiseStd) < 1e-4)) return false;
   return true;
 }
 
@@ -404,7 +483,7 @@ function contentHash(f) {
   // JSON gives a canonical, ordered finite-number header. The remaining
   // fields are fixed-width Float32 rows, matching the SQLite representation.
   const hash = createHash('sha256').update(JSON.stringify([
-    f.dim, f.whitenK, f.whitenEps, f.noiseMean, f.noiseStd, f.eigvals,
+    f.dim, f.whitenK, f.whitenEps, f.noiseMean, f.noiseStd, f.eigvals, Boolean(f.inputNormalized),
   ])).update(f.mu);
   for (const u of f.eigvecs) hash.update(u);
   return hash.digest('hex');
@@ -430,10 +509,14 @@ function packedAxisBytes(axes, dim) {
 }
 
 function bindProjection(f) {
+  const inputNormalized = Boolean(f.inputNormalized);
+  const dirNoiseMean = f.dirNoiseMean != null && Number.isFinite(Number(f.dirNoiseMean)) ? Number(f.dirNoiseMean) : null;
+  const dirNoiseStd = f.dirNoiseStd != null && Number.isFinite(Number(f.dirNoiseStd)) ? Number(f.dirNoiseStd) : null;
   const snapshot = {
     dim: f.dim, whitenK: f.whitenK, whitenEps: f.whitenEps,
     noiseMean: f.noiseMean, noiseStd: f.noiseStd, frameId: f.frameId,
     source: f.source, modelKey: f.modelKey, sampleCount: f.sampleCount,
+    inputNormalized, dirNoiseMean, dirNoiseStd,
   };
   const original = [f.mu, f.alpha, ...f.eigvecs];
   snapshot.mu = new Float32Array(f.mu);
@@ -449,14 +532,19 @@ function bindProjection(f) {
     frameId: f.frameId, frameContentHash: contentHash(snapshot), dim: f.dim,
     source: f.source, modelKey: f.modelKey, whitenK: f.whitenK, whitenEps: f.whitenEps,
     noiseMean: f.noiseMean, noiseStd: f.noiseStd,
+    inputNormalized, dirNoiseMean, dirNoiseStd,
     project: (vec, out) => projectChecked(vec, snapshot, out),
   });
   prepared.add(projection);
   // Fast repeat calls compare the exact bytes, including in-place mutations.
   checkedFrames.set(f, { projection, unchanged() {
+    const curDirMean = f.dirNoiseMean != null && Number.isFinite(Number(f.dirNoiseMean)) ? Number(f.dirNoiseMean) : null;
+    const curDirStd = f.dirNoiseStd != null && Number.isFinite(Number(f.dirNoiseStd)) ? Number(f.dirNoiseStd) : null;
     if (f.dim !== snapshot.dim || f.whitenK !== snapshot.whitenK || f.whitenEps !== snapshot.whitenEps
         || f.noiseMean !== snapshot.noiseMean || f.noiseStd !== snapshot.noiseStd || f.frameId !== snapshot.frameId
-        || f.source !== snapshot.source || f.modelKey !== snapshot.modelKey || f.sampleCount !== snapshot.sampleCount) return false;
+        || f.source !== snapshot.source || f.modelKey !== snapshot.modelKey || f.sampleCount !== snapshot.sampleCount
+        || Boolean(f.inputNormalized) !== snapshot.inputNormalized
+        || curDirMean !== snapshot.dirNoiseMean || curDirStd !== snapshot.dirNoiseStd) return false;
     if (f.mu !== original[0] || f.alpha !== original[1]
         || f.mu.length !== snapshot.dim || f.alpha.length !== snapshot.whitenK || !Array.isArray(f.eigvecs)
         || !Array.isArray(f.eigvals) || f.eigvecs.length !== f.whitenK || f.eigvals.length !== f.whitenK) return false;
@@ -497,10 +585,18 @@ export function loadActiveIsotropyFrame(db, source, modelKey, dim) {
   try { eigvals = JSON.parse(row.eigvals_json); } catch { return null; }
   if (!Array.isArray(eigvals) || !eigvals.every(x => Number.isFinite(x) && x >= 0)
       || !mu.every(Number.isFinite) || !axes.every(Number.isFinite)) return null;
+  const dirNoiseMean = row.dir_noise_mean != null && Number.isFinite(Number(row.dir_noise_mean))
+    ? Number(row.dir_noise_mean)
+    : null;
+  const dirNoiseStd = row.dir_noise_std != null && Number.isFinite(Number(row.dir_noise_std)) && Number(row.dir_noise_std) >= 1e-4
+    ? Number(row.dir_noise_std)
+    : null;
   const frame = {
     source, modelKey, dim, frameId: row.frame_id, sampleCount: row.sample_count, corpusCount: row.corpus_count,
-    corpusFingerprint: row.corpus_fingerprint, whitenK: row.whiten_k, whitenEps: row.whiten_eps,
-    noiseMean: row.noise_mean, noiseStd: row.noise_std, mu, eigvals, alpha: scales(eigvals, row.whiten_eps),
+    corpusFingerprint: row.corpus_fingerprint, inputNormalized: row.input_normalized === 1 || row.input_normalized === true,
+    whitenK: row.whiten_k, whitenEps: row.whiten_eps,
+    noiseMean: row.noise_mean, noiseStd: row.noise_std, dirNoiseMean, dirNoiseStd,
+    mu, eigvals, alpha: scales(eigvals, row.whiten_eps),
     eigvecs: eigvals.map((_, i) => axes.subarray(i * dim, (i + 1) * dim)),
   };
   const projection = prepareIsotropyProjection(frame, source, modelKey, dim);

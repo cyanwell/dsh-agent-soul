@@ -41,6 +41,22 @@ fn error_response(err: ToolStoreError) -> (StatusCode, Json<Value>) {
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "code": code, "error": msg })),
         ),
+        ToolStoreError::AmbiguousCallId {
+            session_id,
+            provider_call_id,
+            candidates,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "ambiguous": true,
+                "code": code,
+                "error": "AMBIGUOUS_CALL_ID",
+                "sessionId": session_id,
+                "providerCallId": provider_call_id,
+                "candidates": candidates,
+            })),
+        ),
         ToolStoreError::ShardPruned { shard_id, note } => (
             StatusCode::GONE,
             Json(json!({
@@ -555,6 +571,138 @@ mod tests {
         let (st_stats, stats_body) = send_json(addr, "GET", "/kernel/tool-logs/stats", None).await;
         assert_eq!(st_stats, 200);
         assert!(stats_body["activeShardId"].is_string());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn http_provider_call_id_unique_fallback_and_ambiguous_409() {
+        let dir = temp_dir("provider_alias_409");
+        let store = Arc::new(
+            RollingPackToolStore::open_with_config(dir.clone(), 1024 * 1024, 4).expect("open store"),
+        );
+        let app = router(store);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Unique fallback via auto-derived `~` prefix
+        let (st1, put1) = send_json(
+            addr,
+            "POST",
+            "/kernel/tool-logs/put",
+            Some(json!({
+                "sessionId": "s_alias",
+                "callId": "call_only~hash1",
+                "toolName": "read_file",
+                "ok": true,
+                "digestText": "unique alias target",
+                "rawArgsJson": "{}",
+                "rawOutput": "unique payload"
+            })),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        let shard = put1["shardId"].as_str().expect("shardId").to_string();
+
+        let alias_ptr = format!("tool:{}:s_alias#call=call_only", shard)
+            .replace('#', "%23")
+            .replace(':', "%3A");
+        let (st_u1, body_u1) = send_json(
+            addr,
+            "GET",
+            &format!("/kernel/tool-logs/get?ptr={}", alias_ptr),
+            None,
+        )
+        .await;
+        assert_eq!(st_u1, 200);
+        assert_eq!(body_u1["record"]["callId"], "call_only~hash1");
+        assert_eq!(body_u1["record"]["rawOutput"], "unique payload");
+
+        let (st_u2, body_u2) = send_json(
+            addr,
+            "GET",
+            "/kernel/tool-logs/get?sessionId=s_alias&callId=call_only",
+            None,
+        )
+        .await;
+        assert_eq!(st_u2, 200);
+        assert_eq!(body_u2["record"]["callId"], "call_only~hash1");
+
+        // 2. Two calls sharing provider_call_id (testing camelCase + snake_case compatibility)
+        let (st_d1, _) = send_json(
+            addr,
+            "POST",
+            "/kernel/tool-logs/put",
+            Some(json!({
+                "sessionId": "s_alias",
+                "callId": "call_dup~hash1",
+                "providerCallId": "call_dup",
+                "toolName": "read_file",
+                "ok": true,
+                "rawArgsJson": "{}",
+                "rawOutput": "dup 1"
+            })),
+        )
+        .await;
+        assert_eq!(st_d1, 200);
+        let (st_d2, _) = send_json(
+            addr,
+            "POST",
+            "/kernel/tool-logs/put",
+            Some(json!({
+                "sessionId": "s_alias",
+                "callId": "call_dup~hash2",
+                "provider_call_id": "call_dup",
+                "toolName": "read_file",
+                "ok": true,
+                "rawArgsJson": "{}",
+                "rawOutput": "dup 2"
+            })),
+        )
+        .await;
+        assert_eq!(st_d2, 200);
+
+        let dup_ptr = format!("tool:{}:s_alias#call=call_dup", shard)
+            .replace('#', "%23")
+            .replace(':', "%3A");
+        let (st_c1, body_c1) = send_json(
+            addr,
+            "GET",
+            &format!("/kernel/tool-logs/get?ptr={}", dup_ptr),
+            None,
+        )
+        .await;
+        assert_eq!(st_c1, 409);
+        assert_eq!(body_c1["ok"], false);
+        assert_eq!(body_c1["ambiguous"], true);
+        assert_eq!(body_c1["error"], "AMBIGUOUS_CALL_ID");
+        assert_eq!(body_c1["code"], "AMBIGUOUS_CALL_ID");
+        assert_eq!(body_c1["sessionId"], "s_alias");
+        assert_eq!(body_c1["providerCallId"], "call_dup");
+        let cands = body_c1["candidates"].as_array().expect("candidates array");
+        assert_eq!(cands.len(), 2);
+        assert!(cands.iter().any(|v| v == "call_dup~hash1"));
+        assert!(cands.iter().any(|v| v == "call_dup~hash2"));
+
+        let (st_c2, body_c2) = send_json(
+            addr,
+            "GET",
+            "/kernel/tool-logs/get?sessionId=s_alias&callId=call_dup",
+            None,
+        )
+        .await;
+        assert_eq!(st_c2, 409);
+        assert_eq!(body_c2["ok"], false);
+        assert_eq!(body_c2["ambiguous"], true);
+        assert_eq!(body_c2["error"], "AMBIGUOUS_CALL_ID");
+        assert_eq!(body_c2["code"], "AMBIGUOUS_CALL_ID");
+        assert_eq!(body_c2["candidates"].as_array().map(|a| a.len()), Some(2));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

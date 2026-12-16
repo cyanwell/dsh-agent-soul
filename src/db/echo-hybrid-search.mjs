@@ -12,10 +12,16 @@ import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
 import { extractTemporalQuerySpec, computeBitemporalBoost, computeBitemporalConflictProvenance } from './echo-temporal.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
-import { buildNormalizedLaplacianCSR, coherentInterferenceRerank } from './echo-math-kernel.mjs';
+import {
+  buildNormalizedLaplacianCSR,
+  coherentInterferenceRerank,
+  selfDrivingRelationalRerank,
+  projectUnitSoftWhiteDirection,
+} from './echo-math-kernel.mjs';
 import {
   signedEdgeRerank,
   buildExactSupersedeEdges,
+  linearizeExactSupersessionOrder,
   normalizeExactPtr,
   parseExactScopedPtr,
 } from './echo-signed-rerank.mjs';
@@ -65,6 +71,24 @@ export function isHopfieldEnabled(opts = {}) {
   if (opts && opts.enableHopfield === true) return true;
   const raw = String(process.env.AGENT_SOUL_ECHO_HOPFIELD || '').trim().toLowerCase();
   return raw === 'on' || raw === '1' || raw === 'true';
+}
+
+/**
+ * 解析 ECHO v4.3 自驱动关系重排灰度模式（默认 'off'，未过门禁前生产行为零变化）：
+ *   1) 显式 `opts.relationalMode` 为 'off' | 'shadow' | 'on' 时直接采用；
+ *   2) 否则若 `opts.enableSelfDrivingRelational === true` → 'on'，`false` → 'off'；
+ *   3) 否则读取 `process.env.AGENT_SOUL_ECHO_RELATIONAL`（'off' | 'shadow' | 'on'），默认 'off'。
+ */
+export function resolveRelationalMode(opts = {}) {
+  if (opts && typeof opts.relationalMode === 'string') {
+    const m = opts.relationalMode.trim().toLowerCase();
+    if (m === 'off' || m === 'shadow' || m === 'on') return m;
+  }
+  if (opts && opts.enableSelfDrivingRelational === true) return 'on';
+  if (opts && opts.enableSelfDrivingRelational === false) return 'off';
+  const envVal = String(process.env.AGENT_SOUL_ECHO_RELATIONAL || '').trim().toLowerCase();
+  if (envVal === 'off' || envVal === 'shadow' || envVal === 'on') return envVal;
+  return 'off';
 }
 
 let defaultEchoGenome = null;
@@ -1087,7 +1111,58 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
 
     const { wantDimension, wantModelId } = extractEmbedderHints(opts, qVecOverride);
 
+    const hasFallbackProvider = Boolean(
+      (opts && typeof opts.resolveEmbedderForModel === 'function')
+      || (opts && opts.fallbackEmbedders && (
+        (opts.fallbackEmbedders instanceof Map && opts.fallbackEmbedders.size > 0)
+        || (typeof opts.fallbackEmbedders === 'object' && Object.keys(opts.fallbackEmbedders).length > 0)
+      )),
+    );
+
+    const buildPerSourceFallbackPlans = (emptySources, allWindowModels, excludeModelKey, primaryDim) => {
+      if (!Array.isArray(emptySources) || emptySources.length === 0) return [];
+      if (!Array.isArray(allWindowModels) || allWindowModels.length === 0) return [];
+      const plans = [];
+      for (const sid of emptySources) {
+        let best = null;
+        for (const m of allWindowModels) {
+          if (!m || !m.modelKey) continue;
+          if (excludeModelKey && m.modelKey === excludeModelKey) continue;
+          const mDim = Number(m.dimension) || 0;
+          const sameDim = Boolean(primaryDim && primaryDim > 0 && mDim === primaryDim);
+          // 严格维度门禁：跨维模型仅在调用方显式提供了 fallback embedder 解析辅助时才纳入规划
+          if (!sameDim && !hasFallbackProvider) continue;
+          let rowCount = 0;
+          for (const pdb of probeDbs) {
+            rowCount = Math.max(rowCount, countWindowVectorsForModel(pdb, [sid], m.modelKey));
+          }
+          if (rowCount <= 0) continue;
+          if (
+            !best
+            || (sameDim && !best.sameDim)
+            || (sameDim === best.sameDim && (
+              rowCount > best.rowCount
+              || (rowCount === best.rowCount && String(m.createdAt || '') > String(best.createdAt || ''))
+            ))
+          ) {
+            best = {
+              echoSourceId: sid,
+              modelKey: m.modelKey,
+              modelId: m.modelId || null,
+              dimension: mDim || null,
+              rowCount,
+              sameDim,
+              createdAt: m.createdAt || '',
+            };
+          }
+        }
+        if (best) plans.push(best);
+      }
+      return plans;
+    };
+
     // 1. 收集候选窗口模型（显式优先，否则收集外部向量分库 + meta.sqlite 全部 sentence-window 模型）
+    let allWindowModels = [];
     let candidateModels = [];
     let filteredByDimension = false;
     if (explicitModelKey) {
@@ -1110,10 +1185,11 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
         for (const row of listWindowModelRows(pdb)) {
           if (!seenModels.has(row.modelKey)) {
             seenModels.add(row.modelKey);
-            candidateModels.push(row);
+            allWindowModels.push(row);
           }
         }
       }
+      candidateModels = allWindowModels.slice();
       // ★ v3.1.1 精准维度门禁：已知查询向量/底座维度时，严格过滤维度一致的模型，绝不拿 1024d 去查 512d 矩阵！
       if (wantDimension && wantDimension > 0) {
         const before = candidateModels.length;
@@ -1123,6 +1199,10 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
     }
 
     if (candidateModels.length === 0) {
+      // 仅当未显式指定 modelKey 且调用方显式提供了跨维 fallback embedder 时，尝试为源规划安全跨维回落
+      const fallbackPlans = (!explicitModelKey && hasFallbackProvider)
+        ? buildPerSourceFallbackPlans(candidateSourceIds, allWindowModels, null, wantDimension)
+        : [];
       return {
         modelKey: null,
         modelId: null,
@@ -1130,6 +1210,7 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
         dimensionMismatch: filteredByDimension,
         activeSources: [],
         skippedEmptySources: candidateSourceIds.slice(),
+        fallbackPlans,
       };
     }
 
@@ -1187,12 +1268,21 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
 
     const activeSources = candidateSourceIds.filter((sid) => chosenActiveSet.has(sid));
     const skippedEmptySources = candidateSourceIds.filter((sid) => !chosenActiveSet.has(sid));
+    const fallbackPlans = (!explicitModelKey && skippedEmptySources.length > 0)
+      ? buildPerSourceFallbackPlans(
+        skippedEmptySources,
+        allWindowModels,
+        chosenModel.modelKey,
+        wantDimension || chosenModel.dimension || null,
+      )
+      : [];
     return {
       modelKey: chosenModel.modelKey,
       modelId: chosenModel.modelId || null,
       dimension: chosenModel.dimension || null,
       activeSources,
       skippedEmptySources,
+      fallbackPlans,
     };
   } finally {
     if (ownedExtStore) {
@@ -1211,9 +1301,34 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
 
   const vecLimit = Math.max(20, Math.min(80, Number(opts.vectorCandidateLimit) || (opts.limit * 4)));
   const vecFetchLimit = vecLimit;
+  const includeNonDialogue = opts.includeNonDialogue === true || opts.includeInjected === true;
   let rawHits = null;
   let resolvedSourceId = opts.echoSourceId || null;
   let hopfieldContext = null;
+  const projectedRefsBySource = new Map();
+  let relationalContext = null;
+
+  const lookupFallbackEntry = (fbMap, modelMeta) => {
+    if (!fbMap) return null;
+    const keys = [
+      modelMeta.dimension,
+      modelMeta.dimension != null ? String(modelMeta.dimension) : null,
+      modelMeta.modelKey,
+      modelMeta.modelId,
+    ].filter((k) => k !== null && k !== undefined && k !== '');
+    if (fbMap instanceof Map) {
+      for (const k of keys) {
+        if (fbMap.has(k)) return fbMap.get(k);
+      }
+      return null;
+    }
+    if (typeof fbMap === 'object') {
+      for (const k of keys) {
+        if (Object.prototype.hasOwnProperty.call(fbMap, k) && fbMap[k]) return fbMap[k];
+      }
+    }
+    return null;
+  };
 
   try {
     if (typeof opts.vectorSearchFn === 'function') {
@@ -1223,11 +1338,29 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         limit: vecLimit,
         echoSourceId: resolvedSourceId,
         intent,
+        includeNonDialogue,
       }), opts.signal);
       rawHits = Array.isArray(out) ? out : (out && Array.isArray(out.results) ? out.results : []);
       status.geometry = out?.geometry ?? opts.geometry;
       status.available = true;
-    } else if (opts.queryVector || (opts.embedder && typeof opts.embedder.embedQueries === 'function')) {
+      if (out && out._projectedRef && resolvedSourceId) {
+        projectedRefsBySource.set(String(resolvedSourceId), out._projectedRef);
+      }
+      if (opts.queryVector || (out && (out.queryVector || out._projectedRef))) {
+        const injectedQVec = opts.queryVector || out?.queryVector || null;
+        relationalContext = {
+          qVec: injectedQVec,
+          dimension: injectedQVec ? injectedQVec.length : null,
+          projectedRefsBySource,
+          activeFrame: opts.isotropyFrame || out?._projectedRef?.activeFrame || null,
+        };
+      }
+    } else if (
+      opts.queryVector
+      || (opts.embedder && typeof opts.embedder.embedQueries === 'function')
+      || typeof opts.resolveEmbedderForModel === 'function'
+      || Boolean(opts.fallbackEmbedders)
+    ) {
       if (!tableExists(db, 'echo_index_sources', true)) {
         status.degraded = true;
         status.reason = 'vector_tables_missing';
@@ -1253,12 +1386,13 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       let plan = null;
       if (preHints.wantDimension || opts.modelKey) {
         plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts, qVec);
-        if (!plan.modelKey) {
+        const hasFallbackPlans = Array.isArray(plan.fallbackPlans) && plan.fallbackPlans.length > 0;
+        if (!plan.modelKey && !hasFallbackPlans) {
           status.degraded = true;
           status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : 'window_model_not_found';
           return { items: [], status };
         }
-        if (plan.activeSources.length === 0) {
+        if (plan.activeSources.length === 0 && !hasFallbackPlans) {
           status.degraded = true;
           status.reason = 'ECHO_WINDOW_SOURCE_EMPTY';
           status.coveredSources = [];
@@ -1267,85 +1401,241 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         }
       }
 
-      if (!qVec && opts.embedder) {
-        const embedded = await awaitEchoAbortable(opts.embedder.embedQueries([query]), opts.signal);
-        opts.signal?.throwIfAborted();
-        opts.checkCancelled?.();
-        qVec = embedded && embedded[0] ? embedded[0].vector : null;
+      if (!qVec && opts.embedder && typeof opts.embedder.embedQueries === 'function') {
+        const needPrimaryEmbed = !plan || plan.activeSources.length > 0
+          || (Array.isArray(plan.fallbackPlans) && plan.fallbackPlans.some((fp) => fp.sameDim));
+        if (needPrimaryEmbed) {
+          const embedded = await awaitEchoAbortable(opts.embedder.embedQueries([query]), opts.signal);
+          opts.signal?.throwIfAborted();
+          opts.checkCancelled?.();
+          qVec = embedded && embedded[0] ? embedded[0].vector : null;
+        }
       }
-      if (!qVec) {
+
+      if (!plan) {
+        plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts, qVec);
+        const hasFallbackPlans = Array.isArray(plan.fallbackPlans) && plan.fallbackPlans.length > 0;
+        if (!plan.modelKey && !hasFallbackPlans) {
+          status.degraded = true;
+          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : 'window_model_not_found';
+          return { items: [], status };
+        }
+        if (plan.activeSources.length === 0 && !hasFallbackPlans) {
+          status.degraded = true;
+          status.reason = 'ECHO_WINDOW_SOURCE_EMPTY';
+          status.coveredSources = [];
+          status.skippedEmptySources = plan.skippedEmptySources;
+          return { items: [], status };
+        }
+      }
+
+      if (!qVec && plan.activeSources.length > 0) {
         status.degraded = true;
         status.reason = 'query_embedding_unavailable';
         return { items: [], status };
       }
 
-      if (!plan) {
-        plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts, qVec);
-        if (!plan.modelKey) {
-          status.degraded = true;
-          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : 'window_model_not_found';
-          return { items: [], status };
-        }
-        if (plan.activeSources.length === 0) {
-          status.degraded = true;
-          status.reason = 'ECHO_WINDOW_SOURCE_EMPTY';
-          status.coveredSources = [];
-          status.skippedEmptySources = plan.skippedEmptySources;
-          return { items: [], status };
-        }
-      }
-
       const modelKey = plan.modelKey;
       status.mode = 'window-vectors';
-      status.modelKey = modelKey;
-      status.dimension = plan.dimension || qVec.length;
+      if (modelKey) status.modelKey = modelKey;
+      if (plan.dimension || qVec) status.dimension = plan.dimension || (qVec ? qVec.length : null);
       if (plan.modelId) status.modelId = plan.modelId;
       const mergedHits = [];
       const coveredSources = [];
-      const skippedEmptySources = [...plan.skippedEmptySources];
+      const skippedEmptySet = new Set(plan.skippedEmptySources || []);
+      const fallbackSources = [];
       let lastError = null;
+      let primaryActiveFrame = null;
 
-      for (const srcId of plan.activeSources) {
-        opts.checkCancelled?.();
-        opts.signal?.throwIfAborted();
-        try {
-          const res = await searchWindowVectorsAsync(db, qVec, {
-            modelKey,
-            echoSourceId: srcId,
-            limit: vecFetchLimit,
-            isotropyFrame: opts.isotropyFrame,
-            useIsotropy: opts.useIsotropy,
-            vectorDb: opts.vectorDb || null,
-            preferMetaOnly: opts.preferMetaOnly === true,
-            kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
-            disableTernary: opts.disableTernary === true,
-          });
-          coveredSources.push(srcId);
-          const rows = Array.isArray(res && res.results) ? res.results : [];
-          for (const hit of rows) {
-            mergedHits.push({
-              ...hit,
-              geometry: res.geometry,
-              echoSourceId: hit.echoSourceId || srcId,
+      if (modelKey && qVec && plan.activeSources.length > 0) {
+        for (const srcId of plan.activeSources) {
+          opts.checkCancelled?.();
+          opts.signal?.throwIfAborted();
+          try {
+            const res = await searchWindowVectorsAsync(db, qVec, {
+              modelKey,
+              echoSourceId: srcId,
+              limit: vecFetchLimit,
+              includeNonDialogue,
+              isotropyFrame: opts.isotropyFrame,
+              useIsotropy: opts.useIsotropy,
+              vectorDb: opts.vectorDb || null,
+              preferMetaOnly: opts.preferMetaOnly === true,
+              kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
+              disableTernary: opts.disableTernary === true,
             });
-          }
-        } catch (srcErr) {
-          if (isEchoReadLocked(srcErr)) throw srcErr;
-          if (srcErr && srcErr.code === 'ECHO_WINDOW_SOURCE_EMPTY') {
-            skippedEmptySources.push(srcId);
-          } else {
-            lastError = srcErr;
+            coveredSources.push(srcId);
+            if (res && res._projectedRef) {
+              projectedRefsBySource.set(srcId, res._projectedRef);
+              if (!primaryActiveFrame && res._projectedRef.activeFrame) {
+                primaryActiveFrame = res._projectedRef.activeFrame;
+              }
+            }
+            const rows = Array.isArray(res && res.results) ? res.results : [];
+            for (const hit of rows) {
+              mergedHits.push({
+                ...hit,
+                geometry: res.geometry,
+                echoSourceId: hit.echoSourceId || srcId,
+              });
+            }
+          } catch (srcErr) {
+            if (isEchoReadLocked(srcErr)) throw srcErr;
+            if (srcErr && srcErr.code === 'ECHO_WINDOW_SOURCE_EMPTY') {
+              skippedEmptySet.add(srcId);
+            } else {
+              lastError = srcErr;
+            }
           }
         }
       }
+
+      // Per-Source 窗口模型安全回落：按维度分组编码 1 次 query，绝不跨维强查
+      const fallbackPlans = Array.isArray(plan.fallbackPlans) ? plan.fallbackPlans : [];
+      if (fallbackPlans.length > 0) {
+        const vecByDim = new Map();
+        if (qVec && Number.isFinite(Number(qVec.length)) && qVec.length > 0) {
+          vecByDim.set(qVec.length, qVec);
+        }
+
+        const resolveFallbackQueryVec = async (fp) => {
+          const targetDim = Number(fp.dimension) || 0;
+          if (targetDim > 0 && vecByDim.has(targetDim)) {
+            return vecByDim.get(targetDim);
+          }
+          const modelMeta = {
+            modelKey: fp.modelKey,
+            modelId: fp.modelId || null,
+            dimension: targetDim || null,
+            echoSourceId: fp.echoSourceId,
+          };
+          let provider = lookupFallbackEntry(opts.fallbackEmbedders, modelMeta);
+          if (!provider && typeof opts.resolveEmbedderForModel === 'function') {
+            try {
+              provider = await awaitEchoAbortable(opts.resolveEmbedderForModel(modelMeta), opts.signal);
+              opts.signal?.throwIfAborted();
+              opts.checkCancelled?.();
+            } catch (fbErr) {
+              if (isEchoReadLocked(fbErr)) throw fbErr;
+              provider = null;
+            }
+          }
+          if (!provider) return null;
+
+          let vec = null;
+          if (Array.isArray(provider) || ArrayBuffer.isView(provider)) {
+            vec = provider;
+          } else if (provider.vector && (Array.isArray(provider.vector) || ArrayBuffer.isView(provider.vector))) {
+            vec = provider.vector;
+          } else {
+            const embObj = typeof provider.embedQueries === 'function'
+              ? provider
+              : (provider.embedder && typeof provider.embedder.embedQueries === 'function' ? provider.embedder : null);
+            if (embObj) {
+              const embedded = await awaitEchoAbortable(embObj.embedQueries([query]), opts.signal);
+              opts.signal?.throwIfAborted();
+              opts.checkCancelled?.();
+              vec = embedded && embedded[0] ? embedded[0].vector : null;
+            }
+          }
+
+          // 严格维度校验：绝不拿不匹配维度的向量强查矩阵
+          if (!vec || (targetDim > 0 && vec.length !== targetDim)) {
+            return null;
+          }
+          if (targetDim > 0) vecByDim.set(targetDim, vec);
+          return vec;
+        };
+
+        // 按维度分组，保证跨维回落每个目标维度最多编码 1 次 query
+        const plansByDim = new Map();
+        for (const fp of fallbackPlans) {
+          const dKey = Number(fp.dimension) || 0;
+          if (!plansByDim.has(dKey)) plansByDim.set(dKey, []);
+          plansByDim.get(dKey).push(fp);
+        }
+
+        for (const [, group] of plansByDim) {
+          const sample = group[0];
+          const fbVec = await resolveFallbackQueryVec(sample);
+          if (!fbVec) continue;
+          const isSameDimAsPrimary = Boolean(qVec && fbVec.length === qVec.length);
+          for (const fp of group) {
+            opts.checkCancelled?.();
+            opts.signal?.throwIfAborted();
+            const srcId = fp.echoSourceId;
+            if (coveredSources.includes(srcId)) continue;
+            try {
+              const res = await searchWindowVectorsAsync(db, fbVec, {
+                modelKey: fp.modelKey,
+                echoSourceId: srcId,
+                limit: vecFetchLimit,
+                includeNonDialogue,
+                isotropyFrame: isSameDimAsPrimary ? opts.isotropyFrame : undefined,
+                useIsotropy: opts.useIsotropy,
+                vectorDb: opts.vectorDb || null,
+                preferMetaOnly: opts.preferMetaOnly === true,
+                kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
+                disableTernary: opts.disableTernary === true,
+              });
+              coveredSources.push(srcId);
+              skippedEmptySet.delete(srcId);
+              fallbackSources.push({
+                echoSourceId: srcId,
+                modelKey: fp.modelKey,
+                modelId: fp.modelId || null,
+                dimension: fp.dimension || fbVec.length,
+                fallbackFromModelKey: modelKey || null,
+              });
+              // 仅在同维（或尚无主 qVec）时复用 _projectedRef，避免跨维向量混算点积
+              if (res && res._projectedRef && (!qVec || fbVec.length === qVec.length)) {
+                if (!qVec) qVec = fbVec;
+                projectedRefsBySource.set(srcId, res._projectedRef);
+                if (!primaryActiveFrame && res._projectedRef.activeFrame) {
+                  primaryActiveFrame = res._projectedRef.activeFrame;
+                }
+              } else if (!qVec) {
+                qVec = fbVec;
+              }
+              const rows = Array.isArray(res && res.results) ? res.results : [];
+              for (const hit of rows) {
+                mergedHits.push({
+                  ...hit,
+                  geometry: res.geometry,
+                  echoSourceId: hit.echoSourceId || srcId,
+                  fallbackFromModelKey: modelKey || null,
+                });
+              }
+            } catch (srcErr) {
+              if (isEchoReadLocked(srcErr)) throw srcErr;
+              if (srcErr && srcErr.code === 'ECHO_WINDOW_SOURCE_EMPTY') {
+                skippedEmptySet.add(srcId);
+              } else {
+                lastError = srcErr;
+              }
+            }
+          }
+        }
+      }
+
+      const skippedEmptySources = Array.from(skippedEmptySet);
 
       if (coveredSources.length === 0) {
         status.available = false;
         status.degraded = true;
-        status.reason = (lastError && lastError.code) || 'ECHO_WINDOW_SOURCE_EMPTY';
+        status.reason = (lastError && lastError.code) || (plan.dimensionMismatch ? 'dimension_mismatch' : 'ECHO_WINDOW_SOURCE_EMPTY');
         status.coveredSources = [];
         status.skippedEmptySources = skippedEmptySources;
         return { items: [], status };
+      }
+
+      if (!status.modelKey && fallbackSources.length > 0) {
+        status.modelKey = fallbackSources[0].modelKey;
+        status.dimension = fallbackSources[0].dimension;
+        if (fallbackSources[0].modelId) status.modelId = fallbackSources[0].modelId;
+      }
+      if (fallbackSources.length > 0) {
+        status.fallbackSources = fallbackSources;
       }
 
       mergedHits.sort((a, b) => {
@@ -1360,11 +1650,19 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       status.available = true;
       status.coveredSources = coveredSources;
       status.skippedEmptySources = skippedEmptySources;
-      hopfieldContext = {
-        qVec,
-        modelKey,
-        coveredSources,
-        dimension: plan.dimension || qVec.length,
+      hopfieldContext = (qVec && modelKey)
+        ? {
+          qVec,
+          modelKey,
+          coveredSources: coveredSources.filter((sid) => !fallbackSources.some((f) => f.echoSourceId === sid && f.dimension !== (plan.dimension || qVec.length))),
+          dimension: plan.dimension || qVec.length,
+        }
+        : null;
+      relationalContext = {
+        qVec: qVec || null,
+        dimension: qVec ? qVec.length : (status.dimension || null),
+        projectedRefsBySource,
+        activeFrame: opts.isotropyFrame || primaryActiveFrame || null,
       };
     } else {
       status.degraded = true;
@@ -1492,6 +1790,9 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       geometry: h.geometry ?? status.geometry,
       rawScore: h.rawScore ?? score,
       zScore: h.zScore ?? null,
+      ...(h.fallbackFromModelKey !== undefined ? { fallbackFromModelKey: h.fallbackFromModelKey } : {}),
+      ...(h.projectedVector ? { projectedVector: h.projectedVector } : {}),
+      ...(h.vector ? { vector: h.vector } : {}),
       overlap,
     });
   }
@@ -1500,7 +1801,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
   const cappedOut = out.slice(0, vecLimit);
   status.count = cappedOut.length;
   status.geometry = effectiveCragGeometry(cappedOut);
-  return { items: cappedOut, status, hopfieldContext };
+  return { items: cappedOut, status, hopfieldContext, relationalContext };
 }
 
 // ── 路 5（灰度实验）：Modern Hopfield 一步实时多跳通道 + 4 条 CRAG 零污染铁律 ───
@@ -1802,6 +2103,7 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
           modelKey: hCtx.modelKey,
           echoSourceId: srcId,
           limit: scanLimit,
+          includeNonDialogue: opts.includeNonDialogue === true || opts.includeInjected === true,
           // Hopfield expands raw seeds and recomputes original-query cosines in raw space.
           useIsotropy: false,
           vectorDb: opts.vectorDb || null,
@@ -2775,6 +3077,17 @@ export function fuseHybridCandidates({
         entry.charStart = item.charStart;
         entry.charEnd = item.charEnd;
         entry.windowOrd = item.windowOrd;
+      } else if (item.windowOrd !== undefined && item.windowOrd !== null && entry.windowOrd == null) {
+        entry.windowOrd = item.windowOrd;
+      }
+      if (item.projectedVector && !entry.projectedVector) {
+        entry.projectedVector = item.projectedVector;
+      }
+      if (item.vector && !entry.vector) {
+        entry.vector = item.vector;
+      }
+      if (item.fallbackFromModelKey !== undefined && entry.fallbackFromModelKey === undefined) {
+        entry.fallbackFromModelKey = item.fallbackFromModelKey;
       }
       if (item.hitWindowText && !entry.hitWindowText) {
         entry.hitWindowText = item.hitWindowText;
@@ -4225,6 +4538,7 @@ async function searchHybridOnConnection(db, q, options) {
   //   - Preserves full IEEE-754 precision for score/signedScore + explicit signedRank (P0-3).
   //   - `opts.enableSignedRerank === false` disables graph reranking while keeping exact supersede protection intact.
   const enableSignedRerank = opts.enableSignedRerank !== false;
+  const relationalMode = resolveRelationalMode(opts);
   let signedRerankSummary = {
     enabled: enableSignedRerank,
     applied: false,
@@ -4238,6 +4552,7 @@ async function searchHybridOnConnection(db, q, options) {
     elapsedMs: 0,
   };
   let mathKernelEdges = [];
+  let signedEdgesById = [];
   if (enableSignedRerank && rankedCandidates.length > 1) {
     const topN = Math.min(48, rankedCandidates.length);
     const head = rankedCandidates.slice(0, topN);
@@ -4344,6 +4659,15 @@ async function searchHybridOnConnection(db, q, options) {
         if (pe && pe.polarity === 1) signedEdges.push(pe);
       }
     }
+    signedEdgesById = signedEdges.map((edge) => ({
+      fromId: rerankInputs[edge.fromIdx]?.id,
+      toId: rerankInputs[edge.toIdx]?.id,
+      kind: edge.kind,
+      polarity: edge.polarity,
+      weight: Number(edge.weight),
+      source: edge.source || null,
+      echoSourceId: rerankInputs[edge.fromIdx]?.echoSourceId || rerankInputs[edge.toIdx]?.echoSourceId || null,
+    }));
     mathKernelEdges = signedEdges.map((edge) => ({
       fromId: rerankInputs[edge.fromIdx]?.id,
       toId: rerankInputs[edge.toIdx]?.id,
@@ -4402,6 +4726,222 @@ async function searchHybridOnConnection(db, q, options) {
     }
   }
 
+  // 5b-rel: ECHO v4.3 Self-Driving Relational Rerank (默认灰度 'off'，零行为变更)
+  let relationalRerankSummary = {
+    mode: relationalMode,
+    applied: false,
+    candidateCount: 0,
+    vectorizedCount: 0,
+    hops: 0,
+    rho: 0,
+    residual: 0,
+    certifiedErrorBound: 0,
+    directionStatsSource: null,
+    top1Changed: false,
+    orderChanged: false,
+    elapsedMs: 0,
+  };
+  if ((relationalMode === 'shadow' || relationalMode === 'on') && rankedCandidates.length > 0) {
+    const relT0 = performance.now();
+    const relTopN = Math.min(48, rankedCandidates.length);
+    const relHead = rankedCandidates.slice(0, relTopN);
+    const relTail = rankedCandidates.slice(relTopN);
+    const relCtx = vecRes.relationalContext || null;
+    const relQueryVec = relCtx?.qVec || opts.queryVector || null;
+    const relQueryDim = relQueryVec && Number.isFinite(Number(relQueryVec.length)) ? Number(relQueryVec.length) : 0;
+    const projRefs = relCtx?.projectedRefsBySource || null;
+    const rawActiveFrame = opts.isotropyFrame || relCtx?.activeFrame || null;
+    const activeFrame = (rawActiveFrame && rawActiveFrame.mu && relQueryDim > 0 && rawActiveFrame.mu.length === relQueryDim)
+      ? rawActiveFrame
+      : null;
+
+    relationalRerankSummary.candidateCount = relHead.length;
+
+    if (relQueryVec && relQueryDim > 0) {
+      const idToRelIdx = new Map();
+      const usedScopedKeys = new Set();
+      let vectorizedCount = 0;
+      const headForRel = relHead.map((c, idx) => {
+        const baseId = String(c._mathKernelNodeId ?? c.key ?? c.ptr ?? `cand-${idx}`);
+        if (!idToRelIdx.has(baseId)) idToRelIdx.set(baseId, idx);
+        const sidStr = String(c.echoSourceId || '');
+        let uniqueId = baseId;
+        while (usedScopedKeys.has(`${sidStr}\u0000${uniqueId}`)) {
+          uniqueId = `${baseId}#${idx}`;
+        }
+        usedScopedKeys.add(`${sidStr}\u0000${uniqueId}`);
+
+        let projVec = null;
+        let rawVec = null;
+        if (projRefs && c.echoSourceId && Number.isInteger(c.wordOrd) && Number.isInteger(c.windowOrd)) {
+          const ref = projRefs.get(c.echoSourceId);
+          if (ref && typeof ref.lookup === 'function') {
+            try {
+              const looked = ref.lookup(c.wordOrd, c.windowOrd);
+              if (looked && looked.length === relQueryDim) projVec = looked;
+            } catch { /* ignore */ }
+          }
+        }
+        if (!projVec && c.projectedVector && c.projectedVector.length === relQueryDim) {
+          projVec = c.projectedVector;
+        }
+        if (!projVec && c.vector && c.vector.length === relQueryDim) {
+          rawVec = c.vector;
+        }
+        if (projVec || rawVec) vectorizedCount += 1;
+
+        const baseRankScore = Number.isFinite(c.rankScore) ? c.rankScore : Number(c.score || 0);
+        return {
+          id: uniqueId,
+          key: c.key || uniqueId,
+          ptr: c.ptr || null,
+          echoSourceId: c.echoSourceId || null,
+          wordOrd: c.wordOrd,
+          mutability: c.mutability || null,
+          ledgerType: c.ledgerType || null,
+          score: baseRankScore,
+          evidenceScore: c.evidenceScore ?? c.score,
+          ...(projVec ? { projectedVector: projVec } : {}),
+          ...(rawVec ? { vector: rawVec } : {}),
+        };
+      });
+
+      relationalRerankSummary.vectorizedCount = vectorizedCount;
+
+      if (vectorizedCount >= 2) {
+        const posEdges = [];
+        const negEdges = [];
+        const resolveRelIdx = (rawId) => (rawId !== undefined && rawId !== null ? idToRelIdx.get(String(rawId)) : undefined);
+        for (const e of signedEdgesById) {
+          const fromIdx = resolveRelIdx(e.fromId);
+          const toIdx = resolveRelIdx(e.toId);
+          if (fromIdx === undefined || toIdx === undefined || fromIdx === toIdx) continue;
+          if (e.polarity === -1) {
+            negEdges.push({
+              fromIdx,
+              toIdx,
+              newIndex: fromIdx,
+              oldIndex: toIdx,
+              kind: 'supersedes',
+              polarity: -1,
+              weight: Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 1.0,
+              echoSourceId: e.echoSourceId || null,
+            });
+          } else if (e.polarity === 1) {
+            posEdges.push({
+              fromIdx,
+              toIdx,
+              kind: e.kind || 'positive',
+              polarity: 1,
+              weight: Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 0.45,
+              echoSourceId: e.echoSourceId || null,
+            });
+          }
+        }
+        if (Array.isArray(opts.signedPositiveEdges) && signedEdgesById.length === 0) {
+          for (const pe of opts.signedPositiveEdges) {
+            if (!pe || pe.polarity !== 1) continue;
+            const fIdx = Number.isInteger(pe.fromIdx) ? pe.fromIdx : resolveRelIdx(pe.fromId ?? pe.fromKey);
+            const tIdx = Number.isInteger(pe.toIdx) ? pe.toIdx : resolveRelIdx(pe.toId ?? pe.toKey);
+            if (fIdx !== undefined && tIdx !== undefined && fIdx >= 0 && fIdx < relHead.length && tIdx >= 0 && tIdx < relHead.length && fIdx !== tIdx) {
+              posEdges.push({ fromIdx: fIdx, toIdx: tIdx, kind: pe.kind || 'positive', polarity: 1, weight: Number(pe.weight) || 0.45 });
+            }
+          }
+        }
+
+        try {
+          const relRes = selfDrivingRelationalRerank({
+            queryVec: relQueryVec,
+            candidates: headForRel,
+            edges: posEdges,
+            supersedes: negEdges,
+            isotropyFrame: activeFrame,
+            opts: opts.relationalOpts || {},
+          });
+
+          if (relRes && relRes.status === 'ok' && Array.isArray(relRes.ranked) && relRes.ranked.length === relHead.length) {
+            // 终态精确替代 Kahn 线性化（复用 echo-signed-rerank.linearizeExactSupersessionOrder）
+            const posByOrigIdx = new Map();
+            relRes.ranked.forEach((item, pos) => posByOrigIdx.set(item.originalIndex, pos));
+            const kahnEdges = [];
+            for (const ne of negEdges) {
+              const newPos = posByOrigIdx.get(ne.fromIdx);
+              const oldPos = posByOrigIdx.get(ne.toIdx);
+              if (newPos !== undefined && oldPos !== undefined && newPos !== oldPos) {
+                kahnEdges.push({
+                  newIdx: newPos,
+                  oldIdx: oldPos,
+                  kind: 'supersedes',
+                  polarity: -1,
+                  echoSourceId: ne.echoSourceId || null,
+                });
+              }
+            }
+            const linRes = linearizeExactSupersessionOrder(relRes.ranked, kahnEdges);
+            const finalRelItems = linRes.items;
+            const finalOrigOrder = finalRelItems.map((it) => it.originalIndex);
+            const top1Changed = finalOrigOrder.length > 0 && finalOrigOrder[0] !== 0;
+            const orderChanged = finalOrigOrder.some((origIdx, pos) => origIdx !== pos);
+            const diag = relRes.diagnostics || {};
+
+            relationalRerankSummary = {
+              mode: relationalMode,
+              applied: relationalMode === 'on',
+              candidateCount: relHead.length,
+              vectorizedCount,
+              hops: Number(diag.hops ?? 0),
+              rho: Number(diag.rho ?? 0),
+              residual: Number(diag.residual ?? 0),
+              certifiedErrorBound: Number(diag.certifiedErrorBound ?? 0),
+              directionStatsSource: diag.directionStatsSource ?? null,
+              top1Changed,
+              orderChanged,
+              elapsedMs: Number((performance.now() - relT0).toFixed(4)),
+            };
+
+            if (relationalMode === 'on') {
+              const reorderedRelHead = finalRelItems.map((relItem) => {
+                const orig = relHead[relItem.originalIndex];
+                // 严格保留 evidenceScore 与 score 不被覆盖，所有关系重排诊断字段纯 JSON 可克隆
+                const cleanProv = relItem.relationalProvenance ? {
+                  retrievalRole: relItem.relationalProvenance.retrievalRole,
+                  hops: Number(relItem.relationalProvenance.hops ?? 0),
+                  rho: Number(relItem.relationalProvenance.rho ?? 0),
+                  certifiedErrorBound: Number(relItem.relationalProvenance.certifiedErrorBound ?? 0),
+                  topContributors: Array.isArray(relItem.relationalProvenance.topContributors)
+                    ? relItem.relationalProvenance.topContributors.map((tc) => ({
+                      fromIndex: tc.fromIndex,
+                      fromId: tc.fromId ?? null,
+                      weight: Number(tc.weight ?? 0),
+                      contribution: Number(tc.contribution ?? 0),
+                    }))
+                    : [],
+                } : null;
+                return {
+                  ...orig,
+                  evidenceScore: orig.evidenceScore ?? orig.score,
+                  score: orig.score,
+                  rankScore: relItem.rankScore,
+                  retrievalRole: relItem.retrievalRole || 'direct',
+                  ...(cleanProv ? { relationalProvenance: cleanProv } : {}),
+                };
+              });
+              if (ledgerChanged) {
+                const activePart = reorderedRelHead.filter((x) => !x.superseded);
+                const supPart = reorderedRelHead.filter((x) => x.superseded);
+                rankedCandidates = [...activePart, ...supPart, ...relTail];
+              } else {
+                rankedCandidates = [...reorderedRelHead, ...relTail];
+              }
+            }
+          }
+        } catch {
+          relationalRerankSummary.elapsedMs = Number((performance.now() - relT0).toFixed(4));
+        }
+      }
+    }
+  }
+
   const mathKernelOut = applyCoherentInterferenceRerank(rankedCandidates, mathKernelEdges, opts);
   rankedCandidates = mathKernelOut.candidates;
 
@@ -4434,6 +4974,10 @@ async function searchHybridOnConnection(db, q, options) {
     crag: item.crag || null,
     ...(item.mathKernelProvenance ? { mathKernelProvenance: item.mathKernelProvenance } : {}),
     ...(item.evidenceScore !== undefined ? { evidenceScore: item.evidenceScore } : {}),
+    ...(item.rankScore !== undefined ? { rankScore: item.rankScore } : {}),
+    ...(item.retrievalRole ? { retrievalRole: item.retrievalRole } : {}),
+    ...(item.relationalProvenance ? { relationalProvenance: item.relationalProvenance } : {}),
+    ...(item.fallbackFromModelKey !== undefined ? { fallbackFromModelKey: item.fallbackFromModelKey } : {}),
     ...(item.signedScore !== undefined ? { signedScore: item.signedScore, signedDelta: item.signedDelta } : {}),
     ...(item.signedRank !== undefined ? { signedRank: item.signedRank } : {}),
     ...(item.suppressionTier !== undefined ? { suppressionTier: item.suppressionTier } : {}),
@@ -4498,6 +5042,7 @@ async function searchHybridOnConnection(db, q, options) {
     l0BoostApplied: rankedCandidates.some(c => c.l0Boost > 0),
     reranker: rerankOut.meta,
     signedRerank: signedRerankSummary,
+    ...(relationalMode !== 'off' || opts.includeRelationalDiagnostics === true ? { relationalRerank: relationalRerankSummary } : {}),
     mathKernelProvenance: mathKernelOut.summary,
     crag,
     verdict: crag.verdict,

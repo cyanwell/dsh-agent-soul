@@ -1,6 +1,6 @@
 [package]
 name = "agent-soul-desktop"
-version = "4.2.8-preview.2"
+version = "4.2.9-preview.1"
 edition = "2021"
 description = "AgentSoul v4 Native GPU-Accelerated Rust Desktop Client (egui/eframe + glow, zero WebView2)"
 
