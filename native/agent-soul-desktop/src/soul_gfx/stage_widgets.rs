@@ -12,7 +12,7 @@
 
 use crate::theme::{
     active_motion_mode, active_palette, palette, scaled_px, MotionMode, StageWidgetStyle,
-    ThemePalette,
+    SurfaceStyleOverride, ThemePalette,
 };
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke,
@@ -532,6 +532,282 @@ pub fn paint_spatial_astral_halo(painter: &Painter, rect: Rect, tp: &ThemePalett
     );
 }
 
+/// 为卡片叠加当前「七大表面材质工艺 (`SurfaceStyleOverride`)」专属微观工艺饰件：
+/// - `Chamfer`：右上 / 左下锐利 L 形战术校准角标刻度；
+/// - `Bookmark`：卡片内部细腻手账虚线针脚框 + 右上角精致双色燕尾书签缎带；
+/// - `Paper`：四角宋韵书卷内折角线 + 右下角极小朱砂篆印方章（避开按钮区）；
+/// - `DoubleRim`：强化四角极光双线微芒；
+/// - `LiquidGlass`：顶棱液态镜面折射高光焦散弧线；
+/// - `Glass`：顶棱极轻磨砂白光细丝；
+/// - `Solid`：极致纯平零装饰。
+pub fn paint_surface_style_craft_overlay(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    eff_surface: SurfaceStyleOverride,
+    elapsed: f32,
+) {
+    if rect.width() < 48.0 || rect.height() < 24.0 || crate::theme::is_low_power_lite_mode() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    match eff_surface {
+        SurfaceStyleOverride::Solid => {}
+        SurfaceStyleOverride::Glass => {
+            if rect.width() >= 64.0 {
+                let inset = 16.0_f32.min(rect.width() * 0.22);
+                let y = rect.top() + 1.0;
+                clipped.line_segment(
+                    [pos2(rect.left() + inset, y), pos2(rect.right() - inset, y)],
+                    Stroke::new(
+                        1.0_f32,
+                        palette::with_alpha(tp.specular_rim, if tp.is_light { 165 } else { 78 }),
+                    ),
+                );
+            }
+        }
+        SurfaceStyleOverride::LiquidGlass => {
+            // 顶棱液态镜面折射高光焦散带 + 右上角 1px 镜面微弧
+            paint_horizon_mini_singularity_ornament(&clipped, rect, tp, elapsed);
+            if rect.width() >= 110.0 && rect.height() >= 40.0 {
+                let eff_t = effective_elapsed(elapsed);
+                let glint = if active_motion_mode() == MotionMode::Off {
+                    0.75
+                } else {
+                    0.60 + 0.40 * (eff_t * 1.6).sin().abs()
+                };
+                let pivot = pos2(rect.right() - 14.0, rect.top() + 14.0);
+                let r = (rect.height() * 0.36).clamp(12.0, 26.0);
+                let arc = sample_arc(pivot, r, PI * 0.58, PI * 0.96, 14);
+                clipped.add(Shape::line(
+                    arc,
+                    Stroke::new(
+                        1.0_f32,
+                        palette::with_alpha(tp.specular_rim, (96.0 * glint) as u8),
+                    ),
+                ));
+            }
+        }
+        SurfaceStyleOverride::Chamfer => {
+            // 右上斜切边下方 & 左下斜切边上方的锐利 L 形战术校准角标 + 左上/右下微角准星
+            let col = palette::with_alpha(tp.accent_primary, if tp.is_light { 215 } else { 205 });
+            let sub_col =
+                palette::with_alpha(tp.accent_secondary, if tp.is_light { 165 } else { 155 });
+            let st = Stroke::new(1.3_f32, col);
+            let sub_st = Stroke::new(1.0_f32, sub_col);
+            let arm = 8.0_f32.min(rect.width() * 0.16).min(rect.height() * 0.24);
+            // 右上斜切校准折角（紧贴 14px 斜切外肩）
+            let tr_x = rect.right() - 16.0;
+            let tr_y = rect.top() + 3.0;
+            clipped.add(Shape::line(
+                vec![
+                    pos2(tr_x - arm, tr_y),
+                    pos2(tr_x, tr_y),
+                    pos2(rect.right() - 3.0, rect.top() + 16.0),
+                    pos2(rect.right() - 3.0, rect.top() + 16.0 + arm * 0.75),
+                ],
+                st,
+            ));
+            // 左下斜切校准折角
+            let bl_x = rect.left() + 3.0;
+            let bl_y = rect.bottom() - 16.0;
+            clipped.add(Shape::line(
+                vec![
+                    pos2(bl_x, bl_y - arm * 0.75),
+                    pos2(bl_x, bl_y),
+                    pos2(rect.left() + 16.0, rect.bottom() - 3.0),
+                    pos2(rect.left() + 16.0 + arm, rect.bottom() - 3.0),
+                ],
+                st,
+            ));
+            // 左上 & 右下微角 L 校准标
+            let inset = rect.shrink(3.0);
+            let micro = (arm * 0.72).max(4.0);
+            clipped.add(Shape::line(
+                vec![
+                    pos2(inset.left(), inset.top() + micro),
+                    inset.left_top(),
+                    pos2(inset.left() + micro, inset.top()),
+                ],
+                sub_st,
+            ));
+            clipped.add(Shape::line(
+                vec![
+                    pos2(inset.right() - micro, inset.bottom()),
+                    inset.right_bottom(),
+                    pos2(inset.right(), inset.bottom() - micro),
+                ],
+                sub_st,
+            ));
+        }
+        SurfaceStyleOverride::Bookmark => {
+            // 1. 卡片内部细腻手账虚线针脚框
+            let stitch_r = rect.shrink(5.0);
+            if stitch_r.width() >= 24.0 && stitch_r.height() >= 14.0 {
+                let stitch_col =
+                    palette::with_alpha(tp.hairline, if tp.is_light { 138 } else { 112 });
+                let stitch_st = Stroke::new(0.85_f32, stitch_col);
+                let dash = 4.5_f32;
+                let gap = 4.0_f32;
+                let step = dash + gap;
+                // 顶边（避开右上 36px 书签区）
+                let top_end = (stitch_r.right() - 36.0).max(stitch_r.left() + 8.0);
+                let mut x = stitch_r.left() + 4.0;
+                while x < top_end {
+                    let x2 = (x + dash).min(top_end);
+                    clipped.line_segment([pos2(x, stitch_r.top()), pos2(x2, stitch_r.top())], stitch_st);
+                    x += step;
+                }
+                // 底边
+                let mut x = stitch_r.left() + 4.0;
+                while x < stitch_r.right() - 4.0 {
+                    let x2 = (x + dash).min(stitch_r.right() - 4.0);
+                    clipped.line_segment(
+                        [pos2(x, stitch_r.bottom()), pos2(x2, stitch_r.bottom())],
+                        stitch_st,
+                    );
+                    x += step;
+                }
+                // 左边 & 右边
+                let mut y = stitch_r.top() + 4.0;
+                while y < stitch_r.bottom() - 4.0 {
+                    let y2 = (y + dash).min(stitch_r.bottom() - 4.0);
+                    clipped.line_segment([pos2(stitch_r.left(), y), pos2(stitch_r.left(), y2)], stitch_st);
+                    if y > stitch_r.top() + 18.0 {
+                        clipped.line_segment(
+                            [pos2(stitch_r.right(), y), pos2(stitch_r.right(), y2)],
+                            stitch_st,
+                        );
+                    }
+                    y += step;
+                }
+            }
+            // 2. 右上角精致双色燕尾书签缎带
+            let primary = if tp.decor_bookmark_primary.a() > 24 {
+                tp.decor_bookmark_primary
+            } else {
+                tp.accent_primary
+            };
+            let secondary = if tp.decor_bookmark_secondary.a() > 24 {
+                tp.decor_bookmark_secondary
+            } else {
+                tp.accent_warm
+            };
+            let bookmark_rect = Rect::from_min_max(
+                rect.min,
+                pos2(rect.right(), rect.top() + rect.height().min(44.0)),
+            );
+            paint_swallowtail_bookmark(&clipped, bookmark_rect, primary, Some(secondary));
+        }
+        SurfaceStyleOverride::Paper => {
+            // 四角极克制宋韵书卷内折线 + 右下角极小朱砂印记（避开按钮区）
+            let ink_col = palette::with_alpha(tp.hairline, if tp.is_light { 168 } else { 132 });
+            let ink_st = Stroke::new(0.75_f32, ink_col);
+            let inner = rect.shrink(6.0);
+            let arm = 6.0_f32.min(inner.width() * 0.14).min(inner.height() * 0.24);
+            if inner.width() > 20.0 && inner.height() > 14.0 {
+                // 左上
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(inner.left(), inner.top() + arm),
+                        inner.left_top(),
+                        pos2(inner.left() + arm, inner.top()),
+                    ],
+                    ink_st,
+                ));
+                // 右上
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(inner.right() - arm, inner.top()),
+                        inner.right_top(),
+                        pos2(inner.right(), inner.top() + arm),
+                    ],
+                    ink_st,
+                ));
+                // 左下
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(inner.left(), inner.bottom() - arm),
+                        inner.left_bottom(),
+                        pos2(inner.left() + arm, inner.bottom()),
+                    ],
+                    ink_st,
+                ));
+                // 右下
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(inner.right() - arm, inner.bottom()),
+                        inner.right_bottom(),
+                        pos2(inner.right(), inner.bottom() - arm),
+                    ],
+                    ink_st,
+                ));
+            }
+            if rect.width() >= 96.0 && rect.height() >= 48.0 {
+                let seal_col = if tp.decor_seal.a() > 24 {
+                    tp.decor_seal
+                } else {
+                    tp.seal_red
+                };
+                // 右下角极小朱砂微印（严格避开右上角按钮与卡片标题）
+                let stamp_c = pos2(rect.right() - 14.0, rect.bottom() - 14.0);
+                paint_cinnabar_seal_stamp(&clipped, stamp_c, 11.0, seal_col);
+            }
+        }
+        SurfaceStyleOverride::DoubleRim => {
+            // 四角极光双线微芒：左上/右下主强调色，右上/左下副强调色
+            let eff_t = effective_elapsed(elapsed);
+            let pulse = if active_motion_mode() == MotionMode::Off {
+                0.82
+            } else {
+                0.68 + 0.32 * (eff_t * 1.9).sin().abs()
+            };
+            let c1 = palette::with_alpha(tp.accent_primary, (195.0 * pulse) as u8);
+            let c2 = palette::with_alpha(tp.accent_secondary, (195.0 * pulse) as u8);
+            let inner = rect.shrink(3.5);
+            let r = 12.0_f32.min(inner.width() * 0.2).min(inner.height() * 0.3);
+            if inner.width() > 28.0 && inner.height() > 20.0 {
+                // 左上极光微弧 + 节点
+                let tl_arc = sample_arc(
+                    pos2(inner.left() + r, inner.top() + r),
+                    r,
+                    PI,
+                    PI * 1.5,
+                    10,
+                );
+                clipped.add(Shape::line(tl_arc, Stroke::new(1.25_f32, c1)));
+                // 右上极光微弧
+                let tr_arc = sample_arc(
+                    pos2(inner.right() - r, inner.top() + r),
+                    r,
+                    -FRAC_PI_2,
+                    0.0,
+                    10,
+                );
+                clipped.add(Shape::line(tr_arc, Stroke::new(1.25_f32, c2)));
+                // 右下极光微弧
+                let br_arc = sample_arc(
+                    pos2(inner.right() - r, inner.bottom() - r),
+                    r,
+                    0.0,
+                    FRAC_PI_2,
+                    10,
+                );
+                clipped.add(Shape::line(br_arc, Stroke::new(1.25_f32, c1)));
+                // 左下极光微弧
+                let bl_arc = sample_arc(
+                    pos2(inner.left() + r, inner.bottom() - r),
+                    r,
+                    FRAC_PI_2,
+                    PI,
+                    10,
+                );
+                clipped.add(Shape::line(bl_arc, Stroke::new(1.25_f32, c2)));
+            }
+        }
+    }
+}
+
 /// 为重点卡片（如工作台页头 `workspace_header` 与皮肤预览卡）绘制克制雅致的当前皮肤签名微饰。
 pub fn paint_card_theme_ornament(painter: &Painter, rect: Rect, tp: &ThemePalette, elapsed: f32) {
     if rect.width() < 120.0 || rect.height() < 36.0 {
@@ -807,6 +1083,18 @@ mod tests {
                 for theme in ThemeId::ALL {
                     let tp = theme.palette();
                     paint_card_theme_ornament(p, r, &tp, 1.25);
+                }
+                let sample_tp = ThemeId::AbyssalBiolume.palette();
+                for surf in [
+                    SurfaceStyleOverride::Glass,
+                    SurfaceStyleOverride::LiquidGlass,
+                    SurfaceStyleOverride::Paper,
+                    SurfaceStyleOverride::Chamfer,
+                    SurfaceStyleOverride::Bookmark,
+                    SurfaceStyleOverride::DoubleRim,
+                    SurfaceStyleOverride::Solid,
+                ] {
+                    paint_surface_style_craft_overlay(p, r, &sample_tp, surf, 1.25);
                 }
                 paint_prism_hex_core_and_connectors(
                     p,

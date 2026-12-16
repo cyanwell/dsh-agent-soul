@@ -90,7 +90,7 @@ use panels::{
     render_cognitive_panel_with_actions, render_committee_panel, render_dejavu_panel,
     render_dualcore_panel, render_echo_panel, render_federation_panel, render_plugins_panel,
     render_team_panel, render_vital_panel_with_state, AlwaysOnIntentAction, CognitiveSubTab,
-    EchoSubTab, PanelsState, VitalSubTab,
+    EchoSubTab, PanelsState, TeamRoomId, VitalSubTab,
 };
 use settings_panel::{
     render_settings_panel_with_theme_center, render_setup_wizard_overlay, SettingsPanelState,
@@ -607,20 +607,22 @@ impl MemoryViewTab {
     }
 }
 
-/// 团队主域页内双切：Swarm + Committee 统一指挥台 | 委员会审议详情
+/// 团队主域视图：默认统一「团队作战群聊室」（融合 Swarm + Codex 专家台 + Committee），
+/// 仅在点击「14态 DAG 详图」时按需切入委员会深度状态机并支持一键返回。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TeamViewTab {
     Unified,
     Committee,
 }
 
+#[allow(dead_code)]
 impl TeamViewTab {
     pub(crate) const ALL: [Self; 2] = [Self::Unified, Self::Committee];
 
     pub(crate) fn label_zh(self) -> &'static str {
         match self {
-            Self::Unified => "团队指挥台",
-            Self::Committee => "委员会审议详情",
+            Self::Unified => "团队作战群聊",
+            Self::Committee => "委员会 14 态详图",
         }
     }
 
@@ -5120,9 +5122,11 @@ impl AgentSoulApp {
         match sub {
             TeamViewTab::Unified => {
                 self.panels.team_loaded = true;
+                self.panels.codex_deck.loaded = true;
                 self.api.fetch_team_overview();
                 self.api
                     .fetch_team_instances(self.panels.team_filter.as_param().map(str::to_string));
+                self.api.fetch_codex_overview();
                 if let Some((k, id)) = self.panels.team_selected.clone() {
                     self.api.fetch_team_detail(k, id);
                 }
@@ -5849,6 +5853,11 @@ impl AgentSoulApp {
                     | ApiEvent::EchoEmbedderBuildWindows { result: Ok(_), .. }
                     | ApiEvent::EchoV4Governance(Ok(_))
                     | ApiEvent::EchoVaultRollback { result: Ok(_), .. }
+                    | ApiEvent::CodexOverview(Ok(_))
+                    | ApiEvent::CodexAction { result: Ok(_), .. }
+                    | ApiEvent::CodexDiff { result: Ok(_), .. }
+                    | ApiEvent::CodexSessions(Ok(_))
+                    | ApiEvent::CodexReport(Ok(_))
             );
             if api_success {
                 let transition = self.recovery.on_any_api_success();
@@ -6635,6 +6644,163 @@ impl AgentSoulApp {
                         }
                     }
                 }
+                ApiEvent::CodexOverview(res) => {
+                    self.panels.codex_deck.loaded = true;
+                    match res {
+                        Ok(ov) => {
+                            self.panels.codex_deck.error = ov.error.clone();
+                            if self.panels.codex_deck.selected_agent_id.is_none() {
+                                if let Some(first) = ov
+                                    .agents
+                                    .iter()
+                                    .find(|a| a.is_running())
+                                    .or_else(|| ov.agents.first())
+                                {
+                                    self.panels.codex_deck.selected_agent_id =
+                                        Some(first.id.clone());
+                                }
+                            }
+                            self.panels.codex_deck.overview = Some(ov);
+                        }
+                        Err(e) => {
+                            self.panels.codex_deck.error = Some(e);
+                        }
+                    }
+                }
+                ApiEvent::CodexAction { op, result } => {
+                    self.panels.codex_deck.busy = false;
+                    match result {
+                        Ok(resp) if resp.ok => {
+                            self.panels.codex_deck.error = None;
+                            let next_pipeline_id = resp
+                                .pipeline_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    resp.pipeline
+                                        .as_ref()
+                                        .map(|p| p.id.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                });
+                            let next_agent_id = resp
+                                .agent_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    resp.agent
+                                        .as_ref()
+                                        .map(|a| a.id.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                });
+                            if let Some(cid) = resp
+                                .council_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                self.panels.team_active_room =
+                                    TeamRoomId::CodexCouncil(cid.to_string());
+                            } else if let Some(pid) = next_pipeline_id {
+                                self.panels.team_active_room =
+                                    TeamRoomId::CodexPipeline(pid.to_string());
+                            } else if let Some(aid) = next_agent_id {
+                                self.panels.codex_deck.selected_agent_id = Some(aid.to_string());
+                                if matches!(op.as_str(), "spawn" | "resume") {
+                                    self.panels.team_active_room =
+                                        TeamRoomId::CodexAgent(aid.to_string());
+                                }
+                            }
+                            let default_msg = match op.as_str() {
+                                "pool_update" => "已切换 Codex 三池路由模式",
+                                "pool_clear_cooldown" => "已清除官方池冷却状态",
+                                "spawn" => "已派发 Codex 专家入群",
+                                "council" => "已拉起红蓝对抗议会",
+                                "pipeline" => "已启动串联接力流水线",
+                                "steer" => "已向 Codex 专家发送追问指令",
+                                "switch_provider" => "已跨池热切算力池",
+                                "stop" => "已停止 Codex 专家",
+                                "clear" => "已清理结束的 Codex 专家记录",
+                                "resume" => "已打捞并续跑历史 Codex 会话",
+                                _ => "Codex 操作已执行",
+                            };
+                            let msg = resp
+                                .message
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| default_msg.to_string());
+                            self.show_toast(msg, true);
+                            self.api.fetch_codex_overview();
+                            self.api.fetch_team_overview();
+                            self.api.fetch_team_instances(
+                                self.panels.team_filter.as_param().map(str::to_string),
+                            );
+                        }
+                        Ok(resp) => {
+                            let err = resp
+                                .error
+                                .or(resp.message)
+                                .unwrap_or_else(|| format!("Codex 操作 ({op}) 未生效"));
+                            self.panels.codex_deck.error = Some(err.clone());
+                            self.show_toast(err, false);
+                        }
+                        Err(e) => {
+                            self.panels.codex_deck.error = Some(e.clone());
+                            self.show_toast(format!("Codex 操作 ({op}) 失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::CodexDiff {
+                    agent_id,
+                    file,
+                    result,
+                } => {
+                    self.panels.codex_deck.diff_loading = false;
+                    match result {
+                        Ok(resp) => {
+                            self.panels.codex_deck.diff_agent_id = Some(agent_id);
+                            if file.is_some() {
+                                self.panels.codex_deck.diff_file_content = Some(resp);
+                            } else {
+                                self.panels.codex_deck.diff_summary = Some(resp);
+                            }
+                        }
+                        Err(e) => {
+                            self.show_toast(format!("加载源码 Diff 失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::CodexSessions(res) => {
+                    self.panels.codex_deck.sessions_loading = false;
+                    match res {
+                        Ok(resp) => {
+                            self.panels.codex_deck.sessions = resp.sessions;
+                            if let Some(err) = resp.error {
+                                self.show_toast(format!("扫描历史会话提示：{err}"), false);
+                            }
+                        }
+                        Err(e) => {
+                            self.show_toast(format!("扫描历史 Codex 会话失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::CodexReport(res) => match res {
+                    Ok(resp) if resp.ok => {
+                        let md = resp.effective_markdown().trim();
+                        if md.is_empty() {
+                            self.show_toast("当前暂无可导出的 Codex 战报内容", false);
+                        } else {
+                            ctx.copy_text(md.to_string());
+                            self.show_toast("已复制 Codex 专家台 Markdown 战报至剪贴板", true);
+                        }
+                    }
+                    Ok(resp) => {
+                        let err = resp
+                            .error
+                            .unwrap_or_else(|| "导出 Codex 战报失败".to_string());
+                        self.show_toast(err, false);
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("导出 Codex 战报失败：{e}"), false);
+                    }
+                },
             }
         }
 
@@ -7557,6 +7723,10 @@ impl AgentSoulApp {
                         if let Some((k, id)) = self.panels.team_selected.clone() {
                             self.api.fetch_team_detail(k, id);
                         }
+                    }
+                    // 仅当存在运行中的 Codex 专家或活跃流水线时按需轮询，静止零空转
+                    if self.panels.codex_deck.has_active_work() {
+                        self.api.fetch_codex_overview();
                     }
                 }
                 TeamViewTab::Committee => {
@@ -13134,6 +13304,14 @@ impl eframe::App for AgentSoulApp {
                 deadline = Some(deadline.map_or(retry_at, |current| current.min(retry_at)));
             }
         }
+        // 在团队作战群聊页且存在运行中的 Codex 专家或流水线时，设 2.5s 周期唤醒以确保不移动鼠标也能自动刷新进度
+        if self.online
+            && self.tab == WorkspaceTab::Team
+            && self.panels.codex_deck.has_active_work()
+        {
+            let codex_deadline = now + Duration::from_millis(2500);
+            deadline = Some(deadline.map_or(codex_deadline, |current| current.min(codex_deadline)));
+        }
         scheduler.set_deadline(frame_scheduler::MAIN_VIEWPORT_KEY, deadline);
         let repaint_delay = scheduler.on_frame(frame_scheduler::MAIN_VIEWPORT_KEY, now);
         let static_frame = !scheduler
@@ -14251,29 +14429,36 @@ impl eframe::App for AgentSoulApp {
                             }
                         }
                     }
-                    WorkspaceTab::Team => {
-                        if let Some(sub) = render_frameless_subtab_bar(
-                            ui,
-                            &TeamViewTab::ALL,
-                            self.team_view_tab,
-                            TeamViewTab::icon,
-                            TeamViewTab::label_zh,
-                            TeamViewTab::accent,
-                            self.elapsed,
-                        ) {
-                            self.team_view_tab = sub;
-                            self.fetch_team_view_subtab(sub);
+                    WorkspaceTab::Team => match self.team_view_tab {
+                        TeamViewTab::Unified => {
+                            render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
                         }
-                        ui.add_space(10.0);
-                        match self.team_view_tab {
-                            TeamViewTab::Unified => {
-                                render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
-                            }
-                            TeamViewTab::Committee => {
-                                render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed)
-                            }
+                        TeamViewTab::Committee => {
+                            ui.horizontal(|ui| {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::FederationMesh),
+                                    "<- 返回团队群聊",
+                                    tp.accent_primary,
+                                    true,
+                                    self.elapsed,
+                                )
+                                .clicked()
+                                {
+                                    self.team_view_tab = TeamViewTab::Unified;
+                                    self.fetch_team_view_subtab(TeamViewTab::Unified);
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("委员会 14 态矢量状态机与任务 DAG 详图")
+                                        .size(theme::scaled_px(theme::type_scale::CAPTION))
+                                        .color(tp.text_secondary),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed);
                         }
-                    }
+                    },
                     WorkspaceTab::Echo => {
                         let is_tide_arc = self.shell_mode == DesktopShellMode::TideArc;
                         ctx.data_mut(|d| {
@@ -14727,7 +14912,7 @@ impl eframe::App for AgentSoulApp {
                     self.team_view_tab = TeamViewTab::Committee;
                     self.switch_to_tab(WorkspaceTab::Team);
                 }
-                "team" => {
+                "team" | "codex" | "codex_deck" | "codex-deck" => {
                     self.team_view_tab = TeamViewTab::Unified;
                     self.switch_to_tab(WorkspaceTab::Team);
                 }
@@ -14774,7 +14959,7 @@ impl eframe::App for AgentSoulApp {
             match nav {
                 WorkspaceCrossNav::OpenTabKey(key) => match key.as_str() {
                     "themes" => self.open_theme_center(),
-                    "team" => {
+                    "team" | "codex" | "codex_deck" | "codex-deck" => {
                         self.team_view_tab = TeamViewTab::Unified;
                         self.switch_to_tab(WorkspaceTab::Team);
                     }

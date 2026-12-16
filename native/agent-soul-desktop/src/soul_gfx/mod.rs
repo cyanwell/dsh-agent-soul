@@ -123,7 +123,8 @@ pub struct SdfSurfaceStyle {
 }
 
 impl SdfSurfaceStyle {
-    /// 从当前 `ThemePalette` 一键派生与八曜皮肤 100% 同步的 SDF 光学卡片样式。
+    /// 从当前 `ThemePalette` 与全局 `active_theme_overrides()` 一键派生与十二曜皮肤、
+    /// 七大表面材质工艺 100% 同步的 SDF 光学卡片样式。
     pub fn from_theme(
         tp: &ThemePalette,
         radius_override: Option<f32>,
@@ -133,7 +134,34 @@ impl SdfSurfaceStyle {
         top_shimmer: bool,
         mouse_pos: Option<Pos2>,
     ) -> Self {
-        let shape = ClipShape::from_palette(tp, radius_override);
+        let ov = crate::theme::active_theme_overrides();
+        Self::from_theme_with_overrides(
+            tp,
+            &ov,
+            radius_override,
+            base_fill,
+            accent,
+            left_bar,
+            top_shimmer,
+            mouse_pos,
+        )
+    }
+
+    /// 显式按给定 `ThemeOverrides` 派生七大表面材质工艺 (`SurfaceStyleOverride`) 完整几何与光学参数。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_theme_with_overrides(
+        tp: &ThemePalette,
+        ov: &crate::theme::ThemeOverrides,
+        radius_override: Option<f32>,
+        base_fill: Option<Color32>,
+        accent: Option<Color32>,
+        left_bar: Option<Color32>,
+        top_shimmer: bool,
+        mouse_pos: Option<Pos2>,
+    ) -> Self {
+        use crate::theme::SurfaceStyleOverride;
+
+        let eff_surface = crate::theme::effective_surface_style(tp, ov);
         let accent_col = accent.unwrap_or(tp.accent_primary);
         let raw_fill = base_fill.unwrap_or_else(|| {
             if let Some(acc) = accent {
@@ -148,24 +176,16 @@ impl SdfSurfaceStyle {
             }
         });
         let [_, _, _, raw_a] = raw_fill.to_srgba_unmultiplied();
-        let min_frosted_a = if tp.is_light { 228_u8 } else { 196_u8 };
-        let fa = raw_a.max(min_frosted_a);
-        let fill_top = if tp.is_light {
-            palette::mix_color(
-                palette::shift_rgb(raw_fill, 4, 4, 3, fa),
-                accent_col,
-                0.020,
-                fa,
-            )
+
+        let blur_ratio = if eff_surface == SurfaceStyleOverride::Solid
+            || crate::theme::is_low_power_lite_mode()
+        {
+            0.0_f32
+        } else if let Some(px) = ov.glass_blur_px {
+            (px.min(48) as f32 / 48.0).clamp(0.0, 1.0)
         } else {
-            palette::mix_color(
-                palette::shift_rgb(raw_fill, 6, 7, 10, fa),
-                accent_col,
-                0.042,
-                fa,
-            )
+            (tp.glass_refraction / 0.06).clamp(0.0, 1.0)
         };
-        let fill_bottom = palette::shift_rgb(raw_fill, -3, -3, -2, fa);
 
         let near_mouse = mouse_pos.is_some();
         let border_base = if top_shimmer {
@@ -178,7 +198,7 @@ impl SdfSurfaceStyle {
         } else {
             tp.border_glass
         };
-        let border_color = if accent.is_some() {
+        let mut border_color = if accent.is_some() {
             palette::mix_color(
                 border_base,
                 accent_col,
@@ -189,16 +209,19 @@ impl SdfSurfaceStyle {
             border_base
         };
 
-        let shadow_color = if tp.is_light {
+        let mut shadow_color = if tp.is_light {
             palette::mix_color(tp.text_primary, tp.bg_deep, 0.35, 34)
         } else {
             palette::with_alpha(tp.bg_deep, 128)
         };
-        let (border_color_alt, dual_rail_glow) = match tp.id {
+        let (mut border_color_alt, mut dual_rail_glow): (Color32, f32) = match tp.id {
             crate::theme::ThemeId::GeminiStarcat if top_shimmer || accent.is_some() => {
                 (palette::with_alpha(tp.accent_secondary, 168), 0.18)
             }
-            crate::theme::ThemeId::P3rReload if top_shimmer || accent.is_some() => {
+            crate::theme::ThemeId::P3rReload
+                if (top_shimmer || accent.is_some())
+                    && eff_surface != SurfaceStyleOverride::Chamfer =>
+            {
                 (palette::with_alpha(tp.accent_primary, 184), 0.22)
             }
             crate::theme::ThemeId::HorizonVoid if top_shimmer => {
@@ -210,31 +233,324 @@ impl SdfSurfaceStyle {
             _ => (Color32::TRANSPARENT, 0.0),
         };
 
+        let shape: ClipShape;
+        let fa: u8;
+        let fill_top: Color32;
+        let fill_bottom: Color32;
+        let border_width: f32;
+        let double_border_inset: f32;
+        let double_border_color: Color32;
+        let shadow_blur: f32;
+        let shadow_offset: Vec2;
+        let shimmer_strength: f32;
+        let refraction_strength: f32;
+        let blur_layer: BlurSourceLayer;
+        let noise_amount: f32;
+
+        let explicit_surface = ov.surface_style;
+        match eff_surface {
+            SurfaceStyleOverride::Glass => {
+                shape = ClipShape::RoundedRect {
+                    radius: radius_override.unwrap_or(16.0).max(0.0),
+                };
+                fa = if tp.is_light {
+                    raw_a.max(228)
+                } else {
+                    raw_a.max(196)
+                };
+                fill_top = if tp.is_light {
+                    palette::mix_color(
+                        palette::shift_rgb(raw_fill, 5, 5, 4, fa),
+                        accent_col,
+                        0.024,
+                        fa,
+                    )
+                } else {
+                    palette::mix_color(
+                        palette::shift_rgb(raw_fill, 8, 9, 12, fa),
+                        accent_col,
+                        0.045,
+                        fa,
+                    )
+                };
+                fill_bottom = palette::shift_rgb(raw_fill, -3, -3, -2, fa);
+                border_width = 1.0;
+                double_border_inset = 0.0;
+                double_border_color = Color32::TRANSPARENT;
+                shadow_blur = if tp.is_light { 11.0 } else { 15.0 };
+                shadow_offset = vec2(0.0, if tp.is_light { 3.0 } else { 4.5 });
+                shimmer_strength = if top_shimmer { 0.82 } else { 0.45 };
+                if explicit_surface == Some(SurfaceStyleOverride::Glass) && blur_ratio > 0.02 {
+                    blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    refraction_strength = (0.015 + blur_ratio * 0.025).clamp(0.01, 0.04);
+                } else {
+                    blur_layer = BlurSourceLayer::None;
+                    refraction_strength = 0.0;
+                }
+                noise_amount = tp.noise_amount.max(0.024);
+            }
+            SurfaceStyleOverride::LiquidGlass => {
+                shape = ClipShape::RoundedRect {
+                    radius: radius_override.unwrap_or(20.0).max(0.0),
+                };
+                fa = if tp.is_light {
+                    raw_a.max(228)
+                } else {
+                    raw_a.max(196)
+                };
+                fill_top = if tp.is_light {
+                    palette::mix_color(
+                        palette::shift_rgb(raw_fill, 9, 10, 12, fa),
+                        tp.specular_rim,
+                        0.08,
+                        fa,
+                    )
+                } else {
+                    palette::mix_color(
+                        palette::shift_rgb(raw_fill, 12, 14, 18, fa),
+                        accent_col,
+                        0.06,
+                        fa,
+                    )
+                };
+                fill_bottom = palette::shift_rgb(raw_fill, -4, -4, -2, fa);
+                border_width = 1.15;
+                border_color = palette::mix_color(
+                    border_color,
+                    tp.specular_rim,
+                    if tp.is_light { 0.36 } else { 0.28 },
+                    if tp.is_light { 222 } else { 196 },
+                );
+                border_color_alt = palette::mix_color(
+                    tp.specular_rim,
+                    tp.accent_secondary,
+                    0.38,
+                    if tp.is_light { 226 } else { 196 },
+                );
+                dual_rail_glow = dual_rail_glow.max(0.24);
+                double_border_inset = 0.0;
+                double_border_color = Color32::TRANSPARENT;
+                shadow_color = if tp.is_light {
+                    palette::mix_color(tp.text_primary, tp.bg_deep, 0.38, 44)
+                } else {
+                    palette::with_alpha(tp.bg_deep, 168)
+                };
+                shadow_blur = if tp.is_light { 16.0 } else { 22.0 };
+                shadow_offset = vec2(0.0, if tp.is_light { 5.0 } else { 7.0 });
+                shimmer_strength = if top_shimmer { 1.0 } else { 0.76 };
+                if explicit_surface == Some(SurfaceStyleOverride::LiquidGlass) && blur_ratio > 0.02
+                {
+                    blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    refraction_strength = (0.025 + blur_ratio * 0.035).clamp(0.02, 0.06);
+                } else {
+                    blur_layer = BlurSourceLayer::None;
+                    refraction_strength = 0.0;
+                }
+                noise_amount = 0.012;
+            }
+            SurfaceStyleOverride::Paper => {
+                shape = ClipShape::RoundedRect {
+                    radius: radius_override.unwrap_or(4.0).clamp(0.0, 6.0),
+                };
+                fa = if tp.is_light {
+                    raw_a.max(246)
+                } else {
+                    raw_a.max(238)
+                };
+                fill_top = palette::shift_rgb(raw_fill, 3, 2, 0, fa);
+                fill_bottom = palette::shift_rgb(raw_fill, -2, -2, -3, fa);
+                border_width = 0.75;
+                border_color =
+                    palette::with_alpha(tp.hairline, if tp.is_light { 218 } else { 176 });
+                border_color_alt = Color32::TRANSPARENT;
+                dual_rail_glow = 0.0;
+                double_border_inset = 3.5;
+                double_border_color = if tp.decor_double_rim.a() > 24 {
+                    tp.decor_double_rim
+                } else {
+                    palette::with_alpha(tp.hairline, if tp.is_light { 150 } else { 118 })
+                };
+                shadow_color = if tp.is_light {
+                    palette::mix_color(tp.text_primary, tp.bg_deep, 0.30, 18)
+                } else {
+                    palette::with_alpha(tp.bg_deep, 64)
+                };
+                shadow_blur = 4.0;
+                shadow_offset = vec2(0.0, 1.5);
+                shimmer_strength = 0.08;
+                blur_layer = BlurSourceLayer::None;
+                refraction_strength = 0.0;
+                noise_amount = 0.042;
+            }
+            SurfaceStyleOverride::Chamfer => {
+                let corners = if ov.surface_style == Some(SurfaceStyleOverride::Chamfer) {
+                    [5.0, 14.0, 5.0, 14.0]
+                } else if tp.use_chamfer && tp.chamfer_corners.iter().any(|&v| v > 0.25) {
+                    tp.chamfer_corners
+                } else {
+                    [5.0, 14.0, 5.0, 14.0]
+                };
+                shape = ClipShape::Chamfer45 { corners };
+                fa = if tp.is_light {
+                    raw_a.max(232)
+                } else {
+                    raw_a.max(218)
+                };
+                fill_top = palette::mix_color(
+                    palette::shift_rgb(raw_fill, 6, 7, 9, fa),
+                    accent_col,
+                    0.048,
+                    fa,
+                );
+                fill_bottom = palette::shift_rgb(raw_fill, -4, -4, -3, fa);
+                border_width = 1.35;
+                border_color = palette::mix_color(
+                    border_color,
+                    accent_col,
+                    if near_mouse { 0.56 } else { 0.42 },
+                    if tp.is_light { 226 } else { 210 },
+                );
+                border_color_alt = Color32::TRANSPARENT;
+                dual_rail_glow = 0.0;
+                double_border_inset = 0.0;
+                double_border_color = Color32::TRANSPARENT;
+                shadow_blur = if tp.is_light { 8.0 } else { 12.0 };
+                shadow_offset = vec2(0.0, 3.0);
+                shimmer_strength = if top_shimmer { 0.94 } else { 0.58 };
+                blur_layer = BlurSourceLayer::None;
+                refraction_strength = 0.0;
+                noise_amount = tp.noise_amount.max(0.015);
+            }
+            SurfaceStyleOverride::Bookmark => {
+                shape = ClipShape::RoundedRect {
+                    radius: radius_override.unwrap_or(12.0).max(0.0),
+                };
+                fa = if tp.is_light {
+                    raw_a.max(242)
+                } else {
+                    raw_a.max(232)
+                };
+                fill_top = palette::mix_color(
+                    palette::shift_rgb(raw_fill, 4, 3, 1, fa),
+                    tp.accent_warm,
+                    0.025,
+                    fa,
+                );
+                fill_bottom = palette::shift_rgb(raw_fill, -2, -2, -3, fa);
+                border_width = 1.0;
+                border_color = palette::mix_color(
+                    tp.hairline,
+                    tp.accent_warm,
+                    0.30,
+                    if tp.is_light { 205 } else { 174 },
+                );
+                border_color_alt = Color32::TRANSPARENT;
+                dual_rail_glow = 0.0;
+                double_border_inset = 0.0;
+                double_border_color = Color32::TRANSPARENT;
+                shadow_blur = if tp.is_light { 8.0 } else { 11.0 };
+                shadow_offset = vec2(0.0, 2.5);
+                shimmer_strength = 0.22;
+                blur_layer = BlurSourceLayer::None;
+                refraction_strength = 0.0;
+                noise_amount = tp.noise_amount.max(0.024);
+            }
+            SurfaceStyleOverride::DoubleRim => {
+                shape = if ov.surface_style == Some(SurfaceStyleOverride::DoubleRim) {
+                    ClipShape::RoundedRect {
+                        radius: radius_override.unwrap_or(16.0).max(0.0),
+                    }
+                } else {
+                    ClipShape::from_palette(tp, radius_override)
+                };
+                fa = if tp.is_light {
+                    raw_a.max(228)
+                } else {
+                    raw_a.max(196)
+                };
+                fill_top = palette::mix_color(
+                    palette::shift_rgb(raw_fill, 6, 7, 10, fa),
+                    accent_col,
+                    0.045,
+                    fa,
+                );
+                fill_bottom = palette::shift_rgb(raw_fill, -3, -3, -2, fa);
+                border_width = 1.25;
+                border_color = palette::mix_color(
+                    border_color,
+                    tp.accent_primary,
+                    0.48,
+                    if tp.is_light { 226 } else { 216 },
+                );
+                border_color_alt =
+                    palette::with_alpha(tp.accent_secondary, if tp.is_light { 224 } else { 210 });
+                dual_rail_glow = 0.28;
+                double_border_inset = 3.5;
+                double_border_color = if tp.decor_double_rim.a() > 40 {
+                    tp.decor_double_rim
+                } else {
+                    palette::mix_color(
+                        tp.accent_primary,
+                        tp.accent_secondary,
+                        0.35,
+                        if tp.is_light { 196 } else { 188 },
+                    )
+                };
+                shadow_blur = if tp.is_light { 11.0 } else { 15.0 };
+                shadow_offset = vec2(0.0, if tp.is_light { 3.5 } else { 5.0 });
+                shimmer_strength = if top_shimmer { 0.90 } else { 0.56 };
+                blur_layer = BlurSourceLayer::None;
+                refraction_strength = 0.0;
+                noise_amount = tp.noise_amount.max(0.016);
+            }
+            SurfaceStyleOverride::Solid => {
+                shape = ClipShape::RoundedRect {
+                    radius: radius_override.unwrap_or(10.0).max(0.0),
+                };
+                fa = 255;
+                let flat = Color32::from_rgb(raw_fill.r(), raw_fill.g(), raw_fill.b());
+                fill_top = flat;
+                fill_bottom = flat;
+                border_width = 1.0;
+                border_color =
+                    palette::with_alpha(tp.hairline, if tp.is_light { 215 } else { 195 });
+                border_color_alt = Color32::TRANSPARENT;
+                dual_rail_glow = 0.0;
+                double_border_inset = 0.0;
+                double_border_color = Color32::TRANSPARENT;
+                shadow_color = Color32::TRANSPARENT;
+                shadow_blur = 0.0;
+                shadow_offset = Vec2::ZERO;
+                shimmer_strength = 0.0;
+                blur_layer = BlurSourceLayer::None;
+                refraction_strength = 0.0;
+                noise_amount = 0.0;
+            }
+        }
+        let _ = fa;
+
         Self {
             shape,
             fill_top,
             fill_bottom,
             border_color,
             border_color_alt,
-            border_width: tp.border_width,
+            border_width,
             dual_rail_glow,
-            double_border_inset: tp.double_border_inset,
-            double_border_color: tp.decor_double_rim,
+            double_border_inset,
+            double_border_color,
             left_bar_color: left_bar.unwrap_or(Color32::TRANSPARENT),
             left_bar_width: if left_bar.is_some() { 3.0 } else { 0.0 },
             shadow_color,
-            shadow_blur: if tp.is_light { 10.0 } else { 14.0 },
-            shadow_offset: vec2(0.0, if tp.is_light { 3.0 } else { 4.5 }),
+            shadow_blur,
+            shadow_offset,
             specular_rim: tp.specular_rim,
             accent_color: accent_col,
-            shimmer_strength: if top_shimmer { 0.85 } else { 0.40 },
+            shimmer_strength,
             mouse_pos,
-            // LG-002 / ST-LG-5: 内层卡片默认关闭二次 L1 模糊与折射，改用高可读磨砂浮雕面
-            // （暗色 alpha >= 196、亮色 >= 228 + 1px 发丝边 + 微妙顶棱高光）；
-            // 仅最外层主舱 / 灵动岛显式调用 `with_outer_l1_glass` 开启单层 L1 模糊与 <= 0.06 轻折射。
-            refraction_strength: 0.0,
-            blur_layer: BlurSourceLayer::None,
-            noise_amount: tp.noise_amount,
+            refraction_strength,
+            blur_layer,
+            noise_amount,
             is_light: tp.is_light,
         }
     }
@@ -825,5 +1141,85 @@ mod tests {
             dual_shapes.len() > base_shapes.len(),
             "dual rail CPU fallback should emit gradient rail segments and glow"
         );
+    }
+
+    #[test]
+    fn all_seven_surface_styles_produce_distinct_sdf_geometry_and_optics() {
+        use crate::theme::{effective_palette_for, SurfaceStyleOverride, ThemeOverrides};
+
+        let build_for = |style: SurfaceStyleOverride| {
+            let ov = ThemeOverrides {
+                surface_style: Some(style),
+                glass_blur_px: Some(36),
+                ..ThemeOverrides::default()
+            };
+            let tp = effective_palette_for(ThemeId::AbyssalBiolume, &ov);
+            SdfSurfaceStyle::from_theme_with_overrides(
+                &tp,
+                &ov,
+                None,
+                None,
+                Some(tp.accent_primary),
+                None,
+                true,
+                None,
+            )
+        };
+
+        let glass = build_for(SurfaceStyleOverride::Glass);
+        let liquid = build_for(SurfaceStyleOverride::LiquidGlass);
+        let paper = build_for(SurfaceStyleOverride::Paper);
+        let chamfer = build_for(SurfaceStyleOverride::Chamfer);
+        let bookmark = build_for(SurfaceStyleOverride::Bookmark);
+        let double_rim = build_for(SurfaceStyleOverride::DoubleRim);
+        let solid = build_for(SurfaceStyleOverride::Solid);
+
+        // 1. Glass: 显式覆盖启用受控 L1 模糊（严格 <= 0.06 ST-LG-1 护栏）+ 16px 圆角
+        assert_eq!(glass.shape, ClipShape::RoundedRect { radius: 16.0 });
+        assert_eq!(glass.blur_layer, BlurSourceLayer::L1StageBackdrop);
+        assert!(glass.refraction_strength > 0.01 && glass.refraction_strength <= 0.06);
+
+        // 2. LiquidGlass: 20px 圆角 + 受控更强 L1 液态折射（<= 0.06）+ 双轨镜面流光 + 悬浮深投影
+        assert_eq!(liquid.shape, ClipShape::RoundedRect { radius: 20.0 });
+        assert_eq!(liquid.blur_layer, BlurSourceLayer::L1StageBackdrop);
+        assert!(liquid.refraction_strength > glass.refraction_strength && liquid.refraction_strength <= 0.06);
+        assert!(liquid.dual_rail_glow >= 0.22);
+        assert!(liquid.shadow_blur > glass.shadow_blur);
+
+        // 3. Paper: 4px 微角 + 0.75px 乌丝外框 + 3.5px 内缩双框 + 高纤维噪点 + 零模糊
+        assert_eq!(paper.shape, ClipShape::RoundedRect { radius: 4.0 });
+        assert!((paper.border_width - 0.75).abs() < 1e-4);
+        assert!((paper.double_border_inset - 3.5).abs() < 1e-4);
+        assert!(paper.noise_amount >= 0.04);
+        assert_eq!(paper.blur_layer, BlurSourceLayer::None);
+
+        // 4. Chamfer: 非对称 45° 斜切八边形 + 1.35px 战术边线
+        assert_eq!(
+            chamfer.shape,
+            ClipShape::Chamfer45 {
+                corners: [5.0, 14.0, 5.0, 14.0]
+            }
+        );
+        assert!((chamfer.border_width - 1.35).abs() < 1e-4);
+
+        // 5. Bookmark: 12px 纸感圆角 + 零折射
+        assert_eq!(bookmark.shape, ClipShape::RoundedRect { radius: 12.0 });
+        assert_eq!(bookmark.blur_layer, BlurSourceLayer::None);
+        assert!(bookmark.noise_amount > 0.01);
+
+        // 6. DoubleRim: 16px 圆角 + 双轨极光描边 + 3.5px 内缩双细线
+        assert_eq!(double_rim.shape, ClipShape::RoundedRect { radius: 16.0 });
+        assert!(double_rim.double_border_inset > 0.0);
+        assert!(double_rim.dual_rail_glow > 0.20);
+        assert_ne!(double_rim.border_color_alt, Color32::TRANSPARENT);
+
+        // 7. Solid: 零模糊 + 零折射 + 零噪点 + 零阴影 + 零高光扫光 + 纯色实底
+        assert_eq!(solid.blur_layer, BlurSourceLayer::None);
+        assert_eq!(solid.refraction_strength, 0.0);
+        assert_eq!(solid.noise_amount, 0.0);
+        assert_eq!(solid.shadow_blur, 0.0);
+        assert_eq!(solid.shimmer_strength, 0.0);
+        assert_eq!(solid.fill_top, solid.fill_bottom);
+        assert_eq!(solid.fill_top.a(), 255);
     }
 }

@@ -2697,6 +2697,31 @@ pub fn minimal_white_lite_palette() -> ThemePalette {
     }
 }
 
+/// 计算当前生效的表面材质工艺：
+/// 优先使用 `ov.surface_style` 显式覆写；否则在低功耗纯白模式返回 `Solid`，
+/// 其余情况按基础主题 `tp.id` 自动推导原生工艺。
+pub fn effective_surface_style(
+    tp: &ThemePalette,
+    ov: &ThemeOverrides,
+) -> SurfaceStyleOverride {
+    if let Some(surface) = ov.surface_style {
+        return surface;
+    }
+    if is_low_power_lite_mode() {
+        return SurfaceStyleOverride::Solid;
+    }
+    match tp.id {
+        ThemeId::ObsidianPrism | ThemeId::P3rReload => SurfaceStyleOverride::Chamfer,
+        ThemeId::SpatialAstralStudy
+        | ThemeId::HorizonPorcelain
+        | ThemeId::HorizonVoid => SurfaceStyleOverride::LiquidGlass,
+        ThemeId::NeoCeladonEditorial | ThemeId::TideLetterR2 => SurfaceStyleOverride::Paper,
+        ThemeId::SunlitConservatory => SurfaceStyleOverride::Bookmark,
+        ThemeId::AstrolabeLattice | ThemeId::GeminiStarcat => SurfaceStyleOverride::DoubleRim,
+        ThemeId::AbyssalBiolume | ThemeId::GoldenDuskStudy => SurfaceStyleOverride::Glass,
+    }
+}
+
 /// 按基础主题 + 5 轴覆写计算最终生效的 `ThemePalette`：
 /// 0. 若当前启用了纯白极简低功耗模式，直接返回零模糊零噪点的高对比纯白色板；
 /// 1. 若当前为 `ThemeId::P3rReload` 且指定了合法 `p3r_cast_id`，直接以该 P3R 角色完整色板为基底（含浅/深自动切）；
@@ -2745,7 +2770,8 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.card_radius = 16.0;
                 p.border_width = 1.0;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.05;
+                p.glass_refraction = 0.048;
+                p.noise_amount = p.noise_amount.max(0.022);
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::LiquidGlass => {
@@ -2753,30 +2779,36 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.chamfer_px = 0.0;
                 p.chamfer_corners = [0.0; 4];
                 p.card_radius = 20.0;
-                p.border_width = 1.0;
+                p.border_width = 1.15;
                 p.double_border_inset = 0.0;
                 p.glass_refraction = 0.06;
+                p.noise_amount = 0.012;
                 p.floating_island_chrome = true;
             }
             SurfaceStyleOverride::Paper => {
                 p.use_chamfer = false;
                 p.chamfer_px = 0.0;
                 p.chamfer_corners = [0.0; 4];
-                p.card_radius = 6.0;
-                p.border_width = 0.65;
-                p.double_border_inset = 0.0;
-                p.glass_refraction = 0.03;
-                p.noise_amount = 0.036;
+                p.card_radius = 4.0;
+                p.border_width = 0.75;
+                p.double_border_inset = 3.5;
+                if p.decor_double_rim.a() == 0 {
+                    p.decor_double_rim =
+                        palette::with_alpha(p.hairline, if p.is_light { 165 } else { 132 });
+                }
+                p.glass_refraction = 0.015;
+                p.noise_amount = 0.042;
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::Chamfer => {
                 p.use_chamfer = true;
-                p.chamfer_px = 8.0;
-                p.chamfer_corners = [3.0, 10.0, 3.0, 10.0];
+                p.chamfer_px = 14.0;
+                p.chamfer_corners = [5.0, 14.0, 5.0, 14.0];
                 p.card_radius = 0.0;
-                p.border_width = 1.0;
+                p.border_width = 1.35;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.04;
+                p.glass_refraction = 0.036;
+                p.noise_amount = p.noise_amount.max(0.015);
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::Bookmark => {
@@ -2786,7 +2818,8 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.card_radius = 12.0;
                 p.border_width = 1.0;
                 p.double_border_inset = 0.0;
-                p.glass_refraction = 0.03;
+                p.glass_refraction = 0.02;
+                p.noise_amount = p.noise_amount.max(0.024);
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::DoubleRim => {
@@ -2794,19 +2827,22 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.chamfer_px = 0.0;
                 p.chamfer_corners = [0.0; 4];
                 p.card_radius = 16.0;
-                p.border_width = 1.0;
-                p.double_border_inset = 3.0;
-                if p.decor_double_rim.a() == 0 {
-                    p.decor_double_rim = palette::with_alpha(p.accent_primary, 140);
-                }
-                p.glass_refraction = 0.05;
+                p.border_width = 1.25;
+                p.double_border_inset = 3.5;
+                p.decor_double_rim = palette::mix_color(
+                    p.accent_primary,
+                    p.accent_secondary,
+                    0.35,
+                    if p.is_light { 196 } else { 188 },
+                );
+                p.glass_refraction = 0.045;
                 p.floating_island_chrome = false;
             }
             SurfaceStyleOverride::Solid => {
                 p.use_chamfer = false;
                 p.chamfer_px = 0.0;
                 p.chamfer_corners = [0.0; 4];
-                p.card_radius = 12.0;
+                p.card_radius = 10.0;
                 p.border_width = 1.0;
                 p.double_border_inset = 0.0;
                 p.glass_refraction = 0.0;
@@ -2818,7 +2854,10 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
         }
     }
 
-    if let Some(blur_px) = overrides.glass_blur_px {
+    if overrides.surface_style == Some(SurfaceStyleOverride::Solid) {
+        p.glass_refraction = 0.0;
+        p.noise_amount = 0.0;
+    } else if let Some(blur_px) = overrides.glass_blur_px {
         let clamped = blur_px.min(48) as f32;
         p.glass_refraction = if clamped <= 0.5 {
             0.0
@@ -2886,34 +2925,52 @@ pub fn effective_palette_for_runtime_theme(
                         p.use_chamfer = false;
                         p.chamfer_px = 0.0;
                         p.chamfer_corners = [0.0; 4];
-                        p.card_radius = 6.0;
-                        p.border_width = 0.65;
-                        p.glass_refraction = 0.03;
+                        p.card_radius = 4.0;
+                        p.border_width = 0.75;
+                        p.double_border_inset = 3.5;
+                        if p.decor_double_rim.a() == 0 {
+                            p.decor_double_rim =
+                                palette::with_alpha(p.hairline, if p.is_light { 165 } else { 132 });
+                        }
+                        p.noise_amount = 0.042;
+                        p.glass_refraction = 0.015;
                     }
                     SurfaceStyleOverride::Chamfer => {
                         p.use_chamfer = true;
-                        p.chamfer_px = resolved.surface.chamfer_px.max(6.0);
-                        if p.chamfer_corners.iter().all(|&c| c <= 0.0) {
-                            p.chamfer_corners = [3.0, 10.0, 3.0, 10.0];
-                        }
+                        p.chamfer_px = resolved.surface.chamfer_px.max(14.0);
+                        p.chamfer_corners = [5.0, 14.0, 5.0, 14.0];
                         p.card_radius = 0.0;
+                        p.border_width = 1.35;
+                        p.double_border_inset = 0.0;
                         p.glass_refraction = p.glass_refraction.min(0.04);
                     }
                     SurfaceStyleOverride::Bookmark => {
                         p.use_chamfer = false;
                         p.card_radius = 12.0;
-                        p.glass_refraction = 0.03;
+                        p.border_width = 1.0;
+                        p.double_border_inset = 0.0;
+                        p.glass_refraction = 0.02;
                     }
                     SurfaceStyleOverride::DoubleRim => {
                         p.use_chamfer = false;
-                        p.double_border_inset = resolved.surface.double_rim_inset_px.max(3.0);
-                        if p.decor_double_rim.a() == 0 {
-                            p.decor_double_rim = palette::with_alpha(p.accent_primary, 140);
-                        }
+                        p.card_radius = 16.0;
+                        p.border_width = 1.25;
+                        p.double_border_inset = resolved.surface.double_rim_inset_px.max(3.5);
+                        p.decor_double_rim = palette::mix_color(
+                            p.accent_primary,
+                            p.accent_secondary,
+                            0.35,
+                            if p.is_light { 196 } else { 188 },
+                        );
                         p.glass_refraction = p.glass_refraction.min(0.05);
                     }
                     SurfaceStyleOverride::Solid => {
                         p.use_chamfer = false;
+                        p.chamfer_px = 0.0;
+                        p.chamfer_corners = [0.0; 4];
+                        p.card_radius = 10.0;
+                        p.border_width = 1.0;
+                        p.double_border_inset = 0.0;
                         p.glass_refraction = 0.0;
                         p.noise_amount = 0.0;
                         p.floating_island_chrome = false;
@@ -2922,7 +2979,10 @@ pub fn effective_palette_for_runtime_theme(
                     }
                 }
             }
-            if let Some(blur_px) = overrides.glass_blur_px {
+            if overrides.surface_style == Some(SurfaceStyleOverride::Solid) {
+                p.glass_refraction = 0.0;
+                p.noise_amount = 0.0;
+            } else if let Some(blur_px) = overrides.glass_blur_px {
                 let clamped = blur_px.min(48) as f32;
                 p.glass_refraction = if clamped <= 0.5 {
                     0.0

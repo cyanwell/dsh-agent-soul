@@ -13,8 +13,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getDeepSeekPricingStatus } from './codex-cost-radar.mjs';
 
-export const TEAM_KINDS = Object.freeze(['swarm', 'committee']);
+export const TEAM_KINDS = Object.freeze(['swarm', 'committee', 'codex']);
 const SEALED_PHASES = new Set(['DELIBERATING', 'DISCUSSING', 'FINAL_VOTING', 'ACCEPTANCE']);
 const IDENTITY_REVEAL_PHASES = new Set(['OPEN', 'DECIDED', 'DAG_READY', 'EXECUTING', 'AUDITING', 'DONE', 'CLOSED']);
 const SSE_WHITELIST_KEYS = Object.freeze([
@@ -211,6 +212,7 @@ export function createTeamHub(deps = {}) {
     bus = null,
     swarmManager = null,
     committeeOrchestrator = null,
+    codexEngine = null,
     autoInitNative = true,
     readonly = false,
     log = () => {},
@@ -220,6 +222,10 @@ export function createTeamHub(deps = {}) {
   let ownedCommittee = null;
   let initPromise = null;
   const localListeners = new Set();
+
+  function getCodexEngine() {
+    return codexEngine || null;
+  }
 
   function resolvePluginService(name) {
     if (!pluginHost || typeof pluginHost.getService !== 'function') return null;
@@ -450,10 +456,73 @@ export function createTeamHub(deps = {}) {
     };
   }
 
+  function buildCodexInstanceItem(a) {
+    const running = a.status === 'running';
+    return {
+      kind: 'codex',
+      id: a.id,
+      title: a.name || a.id,
+      status: a.status || 'done',
+      phase: a.phase || null,
+      activeMembers: running ? 1 : 0,
+      totalMembers: 1,
+      membersCount: 1,
+      workingCount: running ? 1 : 0,
+      waitingCount: 0,
+      queuedCount: 0,
+      openAttentions: a.stallWarning ? 1 : 0,
+      elapsedMs: Number(a.durationMs) || 0,
+      createdAt: a.startedAt ? new Date(a.startedAt).toISOString() : null,
+      updatedAt: (a.finishedAt || a.startedAt) ? new Date(a.finishedAt || a.startedAt).toISOString() : null,
+      meta: {
+        provider: a.provider,
+        rolePreset: a.rolePreset || null,
+        model: a.model || 'config-default',
+        phase: a.phase || null,
+        costCny: Number(a.costCny) || 0,
+        savedCny: Number(a.savedCny) || 0,
+      },
+    };
+  }
+
+  function buildDefaultCodexPool() {
+    const pricing = getDeepSeekPricingStatus();
+    return {
+      available: false,
+      codexBinaryFound: false,
+      routingMode: 'smart',
+      autoThresholdPct: 98,
+      providers: {
+        official: { ready: false, coolingDown: false, runs: 0, active: 0, costCny: 0, savedCny: 0 },
+        ssll: { ready: false, runs: 0, active: 0, costCny: 0, savedCny: 0 },
+        deepseek: { ready: false, runs: 0, active: 0, costCny: 0, savedCny: 0 },
+      },
+      officialQuota: {
+        used5hPct: null,
+        used7dPct: null,
+        cooldownUntil: null,
+      },
+      deepseekPricing: {
+        tier: pricing.tier,
+        multiplier: pricing.multiplier,
+        label: pricing.label,
+        nextSwitchText: pricing.nextSwitchText,
+      },
+      totals: {
+        totalAgents: 0,
+        runningAgents: 0,
+        totalTokens: 0,
+        totalCostCny: 0,
+        totalSavedCny: 0,
+      },
+    };
+  }
+
   async function listInstances({ kind = null, status = null, includeLinkedSwarms = true } = {}) {
     await ensureReady();
     const sw = getSwarm();
     const cm = getCommittee();
+    const cx = getCodexEngine();
     const normKind = kind ? String(kind).trim().toLowerCase() : null;
     const normStatus = status ? String(status).trim().toLowerCase() : null;
 
@@ -478,12 +547,20 @@ export function createTeamHub(deps = {}) {
       }
     }
 
+    if ((!normKind || normKind === 'codex') && cx && typeof cx.listAgents === 'function') {
+      for (const a of cx.listAgents()) {
+        out.push(buildCodexInstanceItem(a));
+      }
+    }
+
     const filtered = normStatus
       ? out.filter((item) => {
         const st = String(item.status || '').toLowerCase();
         const ph = String(item.phase || '').toLowerCase();
         if (normStatus === 'active') {
-          return item.kind === 'swarm' ? st === 'active' : isCommitteeActivePhase(item.phase);
+          if (item.kind === 'swarm') return st === 'active';
+          if (item.kind === 'codex') return st === 'running';
+          return isCommitteeActivePhase(item.phase);
         }
         return st === normStatus || ph === normStatus;
       })
@@ -501,6 +578,7 @@ export function createTeamHub(deps = {}) {
     await ensureReady();
     const sw = getSwarm();
     const cm = getCommittee();
+    const cx = getCodexEngine();
 
     const hosts = sw && typeof sw.adapterCapabilities === 'function'
       ? sw.adapterCapabilities()
@@ -625,7 +703,17 @@ export function createTeamHub(deps = {}) {
 
     const activeSwarmCount = swarmItems.filter((s) => s.status === 'active').length;
     const activeCommitteeCount = committeeItems.filter((c) => isCommitteeActivePhase(c.phase)).length;
-    const instances = [...committeeItems, ...swarmItems].sort((a, b) =>
+    const codexPool = cx && typeof cx.getPoolStatus === 'function'
+      ? cx.getPoolStatus()
+      : buildDefaultCodexPool();
+    const codexAgents = cx && typeof cx.listAgents === 'function' ? cx.listAgents() : [];
+    const codexItems = codexAgents.map(buildCodexInstanceItem);
+    const codexTotal = Number(codexPool.totals?.totalAgents) || codexItems.length;
+    const codexRunning = Number(codexPool.totals?.runningAgents) || codexItems.filter((x) => x.status === 'running').length;
+    const codexSavedCny = Number(codexPool.totals?.totalSavedCny) || 0;
+    const codexReady = Boolean(cx && (typeof cx.isAvailable === 'function' ? cx.isAvailable() : true));
+
+    const instances = [...committeeItems, ...swarmItems, ...codexItems].sort((a, b) =>
       String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
     );
 
@@ -635,19 +723,24 @@ export function createTeamHub(deps = {}) {
       engines: {
         swarmReady: Boolean(sw),
         committeeReady: Boolean(cm),
+        codexReady,
         sharedWithPluginHost: {
           swarm: Boolean(sw && resolvePluginService('swarm') === sw),
           committee: Boolean(cm && resolvePluginService('committee') === cm),
         },
       },
       hosts,
+      codexPool,
       summary: {
         totalInstances: instances.length,
-        activeInstances: activeSwarmCount + activeCommitteeCount,
+        activeInstances: activeSwarmCount + activeCommitteeCount + codexRunning,
         swarmCount: swarmItems.length,
         activeSwarmCount,
         committeeCount: committeeItems.length,
         activeCommitteeCount,
+        codexTotal,
+        codexRunning,
+        codexSavedCny,
         onlineMembers,
         workingMembers,
         waitingMembers,
@@ -669,7 +762,7 @@ export function createTeamHub(deps = {}) {
     const normKind = String(kind || '').trim().toLowerCase();
     const normId = String(id || '').trim();
     if (!TEAM_KINDS.includes(normKind)) {
-      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm 或 committee' };
+      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm、committee 或 codex' };
     }
     if (!normId) {
       return { ok: false, status: 400, code: 'BAD_ID', message: '缺少团队实例 id' };
@@ -682,6 +775,36 @@ export function createTeamHub(deps = {}) {
 
     const sw = getSwarm();
     const cm = getCommittee();
+    const cx = getCodexEngine();
+
+    if (normKind === 'codex') {
+      if (!cx) return { ok: false, status: 503, code: 'CODEX_UNAVAILABLE', message: 'Codex 引擎尚未就绪' };
+      const agent = cx.getAgent(normId);
+      if (!agent) {
+        return { ok: false, status: 404, code: 'CODEX_AGENT_NOT_FOUND', message: '找不到指定的 Codex 专家实例' };
+      }
+      return {
+        ok: true,
+        kind: 'codex',
+        id: agent.id,
+        title: agent.name,
+        status: agent.status,
+        phase: agent.phase,
+        elapsedMs: agent.durationMs,
+        createdAt: agent.startedAt ? new Date(agent.startedAt).toISOString() : null,
+        updatedAt: (agent.finishedAt || agent.startedAt) ? new Date(agent.finishedAt || agent.startedAt).toISOString() : null,
+        agent,
+        instance: agent,
+        meta: {
+          provider: agent.provider,
+          rolePreset: agent.rolePreset,
+          model: agent.model,
+          phase: agent.phase,
+          costCny: agent.costCny,
+          savedCny: agent.savedCny,
+        },
+      };
+    }
 
     if (normKind === 'swarm') {
       if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
@@ -929,7 +1052,7 @@ export function createTeamHub(deps = {}) {
     const normKind = String(kind || '').trim().toLowerCase();
     const normId = String(id || '').trim();
     if (!TEAM_KINDS.includes(normKind)) {
-      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm 或 committee' };
+      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm、committee 或 codex' };
     }
     const text = String(body.text ?? body.message ?? '').trim().slice(0, 4000);
     if (!text) {
@@ -938,6 +1061,23 @@ export function createTeamHub(deps = {}) {
 
     const sw = getSwarm();
     const cm = getCommittee();
+    const cx = getCodexEngine();
+
+    if (normKind === 'codex') {
+      if (!cx) return { ok: false, status: 503, code: 'CODEX_UNAVAILABLE', message: 'Codex 引擎尚未就绪' };
+      try {
+        const agent = cx.steerAgent(normId, text);
+        emitLocal({ type: 'steer', kind: 'codex', id: normId, text, agent });
+        return { ok: true, kind: 'codex', id: agent.id, agent };
+      } catch (e) {
+        return {
+          ok: false,
+          status: e?.status || 400,
+          code: e?.code || 'CODEX_STEER_FAILED',
+          message: String(e?.message || e),
+        };
+      }
+    }
 
     if (normKind === 'swarm') {
       if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
@@ -1040,7 +1180,7 @@ export function createTeamHub(deps = {}) {
     const normKind = String(kind || '').trim().toLowerCase();
     const normId = String(id || '').trim();
     if (!TEAM_KINDS.includes(normKind)) {
-      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm 或 committee' };
+      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm、committee 或 codex' };
     }
 
     const targetRaw = String(body.target || body.worker || body.member || '').trim();
@@ -1059,6 +1199,23 @@ export function createTeamHub(deps = {}) {
 
     const sw = getSwarm();
     const cm = getCommittee();
+    const cx = getCodexEngine();
+
+    if (normKind === 'codex') {
+      if (!cx) return { ok: false, status: 503, code: 'CODEX_UNAVAILABLE', message: 'Codex 引擎尚未就绪' };
+      try {
+        const agent = cx.stopAgent(normId, { remove: Boolean(body.remove) });
+        emitLocal({ type: 'kill', kind: 'codex', id: normId, reason, agent });
+        return { ok: true, kind: 'codex', id: agent.id, status: agent.status, agent, reason };
+      } catch (e) {
+        return {
+          ok: false,
+          status: e?.status || 400,
+          code: e?.code || 'CODEX_STOP_FAILED',
+          message: String(e?.message || e),
+        };
+      }
+    }
 
     if (normKind === 'swarm') {
       if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
@@ -1155,14 +1312,41 @@ export function createTeamHub(deps = {}) {
     const normKind = String(kind || '').trim().toLowerCase();
     const normId = String(id || '').trim();
     if (!TEAM_KINDS.includes(normKind)) {
-      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm 或 committee' };
+      return { ok: false, status: 400, code: 'INVALID_KIND', message: 'kind 必须为 swarm、committee 或 codex' };
     }
     const detail = await getInstanceDetail(normKind, normId, { includeKilled: true, recentBoard: 30, logLimit: 15 });
     if (!detail.ok) return detail;
 
     const sw = getSwarm();
     const cm = getCommittee();
+    const cx = getCodexEngine();
     const cleanups = [];
+
+    if (normKind === 'codex' && cx) {
+      const onState = (agent) => {
+        if (agent && agent.id === normId) {
+          onEvent('state', { kind: 'codex', id: normId, agent });
+        }
+      };
+      const onOutput = (ev) => {
+        if (ev && ev.agentId === normId) {
+          onEvent('output', { kind: 'codex', id: normId, seq: ev.seq, data: ev.data });
+        }
+      };
+      const onRemoved = (ev) => {
+        if (ev && ev.agentId === normId) {
+          onEvent('removed', { kind: 'codex', id: normId });
+        }
+      };
+      cx.on('state', onState);
+      cx.on('output', onOutput);
+      cx.on('removed', onRemoved);
+      cleanups.push(() => {
+        cx.off('state', onState);
+        cx.off('output', onOutput);
+        cx.off('removed', onRemoved);
+      });
+    }
 
     // Committee 受限状态首帧严格投影为白名单字段（SSE_WHITELIST_KEYS 且匿名化 pendingMembers），零泄露票面与成员身份
     let initialSnapshot = detail;
@@ -1348,6 +1532,9 @@ export function createTeamHub(deps = {}) {
 
   async function dispose() {
     localListeners.clear();
+    if (codexEngine && typeof codexEngine.dispose === 'function') {
+      try { codexEngine.dispose(); } catch {}
+    }
     if (ownedCommittee && typeof ownedCommittee.dispose === 'function') {
       try { ownedCommittee.dispose(); } catch {}
       ownedCommittee = null;
@@ -1362,6 +1549,10 @@ export function createTeamHub(deps = {}) {
     ensureReady,
     getSwarm,
     getCommittee,
+    getCodexEngine,
+    get codexEngine() {
+      return getCodexEngine();
+    },
     overview,
     listInstances,
     getInstanceDetail,

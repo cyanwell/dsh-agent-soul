@@ -1,3 +1,4 @@
+mod codex_deck_panel;
 mod cognitive_panel;
 mod committee_panel;
 mod dejavu_panel;
@@ -11,6 +12,8 @@ mod team_panel;
 mod vital_panel;
 
 #[allow(unused_imports)]
+pub use codex_deck_panel::{CodexDeckState, CodexDrawerTab, CodexWorkshopMode};
+#[allow(unused_imports)]
 pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_actions};
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
@@ -19,7 +22,8 @@ pub use echo_panel::render_echo_panel;
 pub use echo_v3_observatory::{render_echo_v3_observatory_subtab, EchoV3ObservatoryState};
 pub use federation_panel::render_federation_panel;
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
-pub use team_panel::{render_team_panel, TeamKindFilter};
+#[allow(unused_imports)]
+pub use team_panel::{render_team_panel, TeamKindFilter, TeamRoomId};
 pub use vital_panel::{render_vital_panel, render_vital_panel_with_state};
 
 use crate::api::{ApiExtEvent, EchoSurface, SearchMode};
@@ -291,6 +295,20 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "近期对话情绪演化轨",
     "主动意图规则列表",
     "确认删除",
+    // ⑩ Codex 专家台 v3.0 x 团队作战群聊室
+    "全员作战群聊大厅",
+    "红蓝对抗议会",
+    "串联接力流水线",
+    "历史打捞",
+    "派发专家",
+    "升 GPT 接管",
+    "源码 Diff",
+    "成员名册",
+    "日志与轨迹",
+    "导出战报",
+    "清理已结束",
+    "14态 DAG 详图",
+    "返回团队群聊",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1802,6 +1820,9 @@ pub struct PanelsState {
     pub team_steer_input: String,
     pub team_action_busy: bool,
     pub team_kill_confirm: Option<String>,
+    pub team_active_room: TeamRoomId,
+    pub team_compact_pane: u8,
+    pub codex_deck: CodexDeckState,
 
     pub cognitive_loaded: bool,
     pub cognitive_error: Option<String>,
@@ -2042,6 +2063,9 @@ impl Default for PanelsState {
             team_steer_input: String::new(),
             team_action_busy: false,
             team_kill_confirm: None,
+            team_active_room: TeamRoomId::Lobby,
+            team_compact_pane: 0,
+            codex_deck: CodexDeckState::default(),
 
             cognitive_loaded: false,
             cognitive_error: None,

@@ -2348,8 +2348,27 @@ impl V22AssetLocator {
         self.resolve_v22("tex-astral-aurora.webp")
     }
 
-    /// 定位 Welcome Hero 艺术横幅：命中私享皮肤清单则优先覆盖，否则回退公开默认「大肥鱼」昼/夜双版。
+    /// 定位 Welcome Hero 艺术横幅：
+    /// - `ThemeId::TideLetterR2` 专属 `tide-r2/tide_08_1672x941.webp` 优先且绝不被本机私享皮肤劫持；
+    /// - 其余允许覆写的主题若命中私享皮肤清单则优先覆盖，否则回退公开默认「大肥鱼」昼/夜双版。
     pub fn resolve_welcome_hero(&self, theme: ThemeId) -> Option<(PathBuf, bool)> {
+        if theme == ThemeId::TideLetterR2 {
+            for v22_dir in &self.search_dirs {
+                let Some(asset_root) = v22_dir.parent() else {
+                    continue;
+                };
+                let tide_hero = asset_root.join("tide-r2").join("tide_08_1672x941.webp");
+                if tide_hero.is_file() {
+                    return Some((tide_hero, false));
+                }
+            }
+            let public_name = if theme.is_light() {
+                "hero-welcome-whale-celadon-v22.webp"
+            } else {
+                "hero-welcome-whale-night-v22.webp"
+            };
+            return self.resolve_v22(public_name).map(|p| (p, false));
+        }
         let slug = theme.as_str();
         let legacy_key = match theme {
             ThemeId::AbyssalBiolume => "deep-whale",
@@ -2371,6 +2390,7 @@ impl V22AssetLocator {
                 | ThemeId::P3rReload
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
+                | ThemeId::TideLetterR2
         ) {
             if let Some(ov) = &self.skin_override {
                 let fallback_key = if theme.is_light() {
@@ -2389,17 +2409,6 @@ impl V22AssetLocator {
                     if let Some(p) = self.resolve_in_private_override(rel_name) {
                         return Some((p, true));
                     }
-                }
-            }
-        }
-        if theme == ThemeId::TideLetterR2 {
-            for v22_dir in &self.search_dirs {
-                let Some(asset_root) = v22_dir.parent() else {
-                    continue;
-                };
-                let tide_hero = asset_root.join("tide-r2").join("tide_08_1672x941.webp");
-                if tide_hero.is_file() {
-                    return Some((tide_hero, false));
                 }
             }
         }
@@ -3819,5 +3828,61 @@ mod tests {
         );
         assert!((st_narrow.center().x - 380.0).abs() < 1.0);
         assert!(st_narrow.left() >= 0.0 && st_narrow.right() <= 760.0);
+    }
+
+    #[test]
+    fn tide_letter_r2_welcome_hero_is_not_hijacked_by_skin_override() {
+        let base = std::env::temp_dir().join(format!(
+            "agentsoul_tide_hero_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let assets_root = base.join("assets");
+        let v22_dir = assets_root.join("v22");
+        let tide_dir = assets_root.join("tide-r2");
+        let skin_dir = base.join("private_skin");
+        fs::create_dir_all(&v22_dir).unwrap();
+        fs::create_dir_all(&tide_dir).unwrap();
+        fs::create_dir_all(&skin_dir).unwrap();
+
+        let tide_hero = tide_dir.join("tide_08_1672x941.webp");
+        fs::write(&tide_hero, b"fake-tide-hero").unwrap();
+        let private_celadon = skin_dir.join("hero-private-celadon.webp");
+        fs::write(&private_celadon, b"fake-private-celadon").unwrap();
+        fs::write(
+            skin_dir.join("skin-assets-manifest.json"),
+            r#"{
+                "schema": "agentsoul.skin-assets-manifest.v2.3",
+                "skinId": "private-celadon-test",
+                "displayName": "Private Celadon Skin",
+                "priority": 200,
+                "assets": {
+                    "welcomeHeroes": {
+                        "tide-letter-r2": "hero-private-celadon.webp",
+                        "celadon-editorial": "hero-private-celadon.webp"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loc = V22AssetLocator::from_dirs_for_test(v22_dir, Some(&skin_dir), None);
+        assert!(loc.has_private_skin(), "测试私享皮肤应加载成功");
+
+        // 1. TideLetterR2 必须命中专属 tide_08_1672x941.webp 且 is_private == false，绝不被私享皮肤劫持
+        let (resolved_tide, is_priv_tide) = loc
+            .resolve_welcome_hero(ThemeId::TideLetterR2)
+            .expect("TideLetterR2 应命中专属欢迎图");
+        assert!(!is_priv_tide, "TideLetterR2 不应被私享皮肤覆盖");
+        assert_eq!(resolved_tide, tide_hero);
+
+        // 2. NeoCeladonEditorial 仍正常允许私享皮肤覆盖
+        let (resolved_cel, is_priv_cel) = loc
+            .resolve_welcome_hero(ThemeId::NeoCeladonEditorial)
+            .expect("NeoCeladonEditorial 应命中私享欢迎图");
+        assert!(is_priv_cel);
+        assert_eq!(resolved_cel, private_celadon);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

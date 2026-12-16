@@ -1,47 +1,60 @@
-//! `panels/team_panel.rs` —— 原生融合「智能体团队指挥台（Swarm x Committee）」。
+//! `panels/team_panel.rs` —— 第一性「团队作战群聊室（Team War-Room Group Chat）」。
 //!
-//! 对接后端统一原生路由 `/api/team/*`：
-//! - `GET /api/team/overview`：统一 KPI、DAG 活跃波次总览与行为监督 Attention 告警；
-//! - `GET /api/team/instances?kind=swarm|committee`：统一团队实例清单；
-//! - `GET /api/team/instances/:kind/:id`：实时成员状态、公告板消息流、DAG 任务节点与审计日志；
-//! - `POST /api/team/instances/:kind/:id/steer`：卡内行内 Steer 纠偏（支持单成员或全员广播）；
-//! - `POST /api/team/instances/:kind/:id/kill`：二次确认安全终止团队或指定分身。
+//! 将三大智能体团队引擎彻底融于同一群聊工作台：
+//! - **Codex 专家台 v3.0**（`/api/team/codex/*`）：三池分时电价雷达、单兵 5 大角色预设、红蓝对抗议会、串联接力流水线、历史打捞、源码 Diff、卡顿看门狗一键升 GPT；
+//! - **Swarm 并发编队**（`/api/team/*`）：分身卡片、公告板发言、定向 `@成员` Steer 纠偏与二次确认终止；
+//! - **Committee 委员会审议**（`/api/team/*`）：审议发言与裁决入群，并支持一键切入 14 态矢量状态机 & DAG 详图再一键返回。
 
-use super::{render_empty_glass_notice, truncate_chars, PanelsState};
+use super::codex_deck_panel::{
+    codex_status_accent, codex_status_label_zh, provider_accent, provider_label_zh,
+    render_codex_agent_bubble, render_codex_diff_drawer, render_codex_logs_and_timeline_drawer,
+    render_codex_member_control_card, render_pipeline_progress_strip, render_pool_radar_card,
+    render_user_chat_bubble, render_workshop_drawer, role_label_zh, CodexBubbleAction,
+    CodexDrawerTab, CodexWorkshopMode,
+};
+use super::{render_empty_glass_notice, render_semantic_accent_card, truncate_chars, PanelsState};
 use crate::api::ApiHub;
-use crate::models::{TeamInstanceItem, TeamWorkerInfo};
+use crate::models::{
+    CodexAgentDto, CodexPipelineDto, TeamInstanceItem, TeamLogEntry, TeamWorkerInfo,
+};
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{
     action_pill_button, block_card, bold_text, interactive_chip, micro_pill_button, mono_meta,
     paint_icon, semantic_badge, status_beacon, IconKind,
 };
-use crate::ui_motion::SpringConfig;
 use egui::{
-    vec2, Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, TextEdit, Ui,
+    vec2, Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, Ui,
 };
+use serde_json::json;
+use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 团队频道引擎筛选器（统一覆盖全部 / Codex / Swarm / 委员会）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TeamKindFilter {
+    #[default]
     All,
+    Codex,
     Swarm,
     Committee,
 }
 
 impl TeamKindFilter {
-    pub const ALL: [Self; 3] = [Self::All, Self::Swarm, Self::Committee];
+    pub const ALL: [Self; 4] = [Self::All, Self::Codex, Self::Swarm, Self::Committee];
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::All => "全部团队",
-            Self::Swarm => "Swarm 编队",
-            Self::Committee => "Committee 委员会",
+            Self::All => "全部",
+            Self::Codex => "Codex",
+            Self::Swarm => "Swarm",
+            Self::Committee => "委员会",
         }
     }
 
     pub fn as_param(self) -> Option<&'static str> {
         match self {
             Self::All => None,
+            Self::Codex => Some("codex"),
             Self::Swarm => Some("swarm"),
             Self::Committee => Some("committee"),
         }
@@ -51,18 +64,44 @@ impl TeamKindFilter {
     pub fn index(self) -> f32 {
         match self {
             Self::All => 0.0,
-            Self::Swarm => 1.0,
-            Self::Committee => 2.0,
+            Self::Codex => 1.0,
+            Self::Swarm => 2.0,
+            Self::Committee => 3.0,
+        }
+    }
+}
+
+/// 统一团队群聊频道标识。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TeamRoomId {
+    #[default]
+    Lobby,
+    CodexCouncil(String),
+    CodexPipeline(String),
+    CodexAgent(String),
+    Swarm(String),
+    Committee(String),
+}
+
+impl TeamRoomId {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Lobby => "lobby".to_string(),
+            Self::CodexCouncil(id) => format!("council:{id}"),
+            Self::CodexPipeline(id) => format!("pipeline:{id}"),
+            Self::CodexAgent(id) => format!("codex:{id}"),
+            Self::Swarm(id) => format!("swarm:{id}"),
+            Self::Committee(id) => format!("committee:{id}"),
         }
     }
 }
 
 fn kind_accent(kind: &str) -> Color32 {
     let tp = active_palette();
-    if kind.eq_ignore_ascii_case("committee") {
-        tp.seal_red
-    } else {
-        tp.accent_secondary
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "committee" => tp.seal_red,
+        "codex" => tp.accent_primary,
+        _ => tp.accent_secondary,
     }
 }
 
@@ -99,953 +138,1906 @@ fn status_label_zh(status: &str) -> &'static str {
 
 fn short_iso_time(s: &str) -> String {
     let t = s.trim();
-    if t.len() >= 19 {
-        t[5..19].replace('T', " ")
+    if t.len() >= 19 && t.contains('T') {
+        t[11..19].to_string()
     } else if t.is_empty() {
         "-".to_string()
     } else {
-        t.to_string()
+        truncate_chars(t, 14)
     }
 }
 
+/// 主入口：三引擎统一融合「团队作战群聊室」。
 pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
 
+    // 首次进入自动并发拉取 Team + Codex 总览
     if !state.team_loaded {
         state.team_loaded = true;
         api.fetch_team_overview();
         api.fetch_team_instances(state.team_filter.as_param().map(str::to_string));
     }
+    if !state.codex_deck.loaded {
+        state.codex_deck.loaded = true;
+        api.fetch_codex_overview();
+    }
 
-    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
+    // 顶栏错误横幅（若有接口错误，诚实呈现且不吞错）
+    if let Some(err) = state
+        .team_error
+        .as_deref()
+        .or(state.codex_deck.error.as_deref())
+    {
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_1, tp.semantic_err, 0.12, 238))
+            .stroke(Stroke::new(0.9, palette::with_alpha(tp.semantic_err, 180)))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    paint_icon(
+                        ui.painter(),
+                        ir.center(),
+                        13.0,
+                        IconKind::Error,
+                        tp.semantic_err,
+                        elapsed,
+                    );
+                    ui.label(
+                        RichText::new(format!("团队/专家台接口反馈: {err}"))
+                            .size(type_scale::MICRO)
+                            .color(tp.semantic_err),
+                    );
+                });
+            });
+        ui.add_space(6.0);
+    }
 
-    // 1. 统一页头
-    crate::ui_kit::compact_toolbar_header(
-        ui,
-        &tp,
-        IconKind::CommitteeGroup,
-        "智能体团队",
-        &[],
-        tp.seal_red,
-        elapsed,
-        |ui| {
-            if action_pill_button(
-                ui,
-                Some(IconKind::RefreshSync),
-                "刷新团队",
-                tp.accent_secondary,
-                false,
-                elapsed,
-            )
-            .clicked()
-            {
-                api.fetch_team_overview();
-                api.fetch_team_instances(state.team_filter.as_param().map(str::to_string));
-                if let Some((k, id)) = state.team_selected.clone() {
-                    api.fetch_team_detail(k, id);
-                }
-            }
-            if action_pill_button(
-                ui,
-                Some(IconKind::Play),
-                if state.team_auto_refresh {
-                    "自动刷新: 开"
-                } else {
-                    "自动刷新: 关"
+    // 响应式三档布局：
+    // - >= 1040px：三栏（左频道与电价雷达 + 中核心群聊 + 右可折叠透视抽屉）
+    // - 760..1040px：双栏（左频道 + 右侧在群聊/抽屉间平滑切换，零挤出）
+    // - < 760px：单列紧凑三态切换（群聊 | 频道与电价 | 透视抽屉）
+    let avail_w = ui.available_width().max(320.0);
+    let avail_h = ui.available_height().max(340.0);
+
+    if avail_w >= 1040.0 {
+        let gap = 10.0_f32;
+        let left_w = 256.0_f32;
+        let show_right = state.codex_deck.right_drawer_open;
+        let right_w = if show_right {
+            (avail_w * 0.27).clamp(290.0, 340.0)
+        } else {
+            0.0
+        };
+        let center_w = (avail_w - left_w - if show_right { right_w + gap * 2.0 } else { gap })
+            .max(380.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            // 左栏：电价雷达 + 开群动作 + 统一频道列表
+            ui.allocate_ui_with_layout(
+                vec2(left_w, avail_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    render_left_channels_column(ui, api, state, elapsed);
                 },
-                tp.semantic_ok,
-                state.team_auto_refresh,
-                elapsed,
-            )
-            .clicked()
-            {
-                state.team_auto_refresh = !state.team_auto_refresh;
-            }
-        },
-    );
-    ui.add_space(10.0);
+            );
 
-    if let Some(err) = state.team_error.as_deref() {
-        block_card(ui, &tp, Some(tp.semantic_err), |ui| {
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                paint_icon(
-                    ui.painter(),
-                    ir.center(),
-                    14.0,
-                    IconKind::Error,
-                    tp.semantic_err,
-                    elapsed,
-                );
-                ui.label(
-                    RichText::new(format!("团队总控接口反馈: {err}"))
-                        .size(type_scale::CAPTION)
-                        .color(tp.semantic_err),
-                );
-            });
-        });
-        ui.add_space(8.0);
-    }
+            // 中栏：统一群聊顶栏 + 可折叠发起工坊 + 群聊消息流 + 底部输入舱
+            ui.allocate_ui_with_layout(
+                vec2(center_w, avail_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    render_center_chat_column(ui, api, state, avail_h, elapsed, false);
+                },
+            );
 
-    // 2. 顶部 KPI 矩阵
-    let (
-        total_teams,
-        active_teams,
-        working_workers,
-        total_workers,
-        open_attentions,
-        swarm_cnt,
-        comm_cnt,
-    ) = match &state.team_overview {
-        Some(ov) => (
-            ov.summary.total_instances,
-            ov.summary.active_instances,
-            ov.summary.working_members,
-            ov.summary.online_members.max(ov.summary.working_members),
-            ov.summary.open_attentions.max(ov.open_attentions.len()),
-            ov.summary.swarm_count,
-            ov.summary.committee_count,
-        ),
-        None => (state.team_instances.len(), 0, 0, 0, 0, 0, 0),
-    };
-
-    Frame::NONE
-        .fill(palette::with_alpha(
-            tp.surface_1,
-            if tp.is_light { 238 } else { 218 },
-        ))
-        .stroke(Stroke::new(0.75_f32, palette::with_alpha(tp.hairline, 110)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            let dag_cnt = state
-                .team_overview
-                .as_ref()
-                .map(|o| o.active_dag_waves.len())
-                .unwrap_or(0);
-            let items = [
-                (
-                    "团队实例",
-                    format!("{active_teams}/{total_teams}"),
-                    format!("总计 {total_teams} · 活跃 {active_teams} · Swarm {swarm_cnt} / Committee {comm_cnt}"),
-                    tp.seal_red,
-                ),
-                (
-                    "并发分身",
-                    format!("{working_workers}/{total_workers}"),
-                    format!("工作中 {working_workers} / 在线总席位 {total_workers}"),
-                    tp.semantic_ok,
-                ),
-                (
-                    "DAG 波次",
-                    format!("{dag_cnt}"),
-                    format!("当前活跃 DAG 波次 {dag_cnt}"),
-                    tp.accent_secondary,
-                ),
-                (
-                    "Attention",
-                    format!("{open_attentions}"),
-                    format!("待拍板 / 告警事项 {open_attentions} 项"),
-                    if open_attentions > 0 {
-                        tp.semantic_warn
-                    } else {
-                        tp.accent_highlight
+            // 右栏：可折叠「成员 · Diff · 日志」透视抽屉
+            if show_right {
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, avail_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        render_right_inspector_drawer(ui, api, state, elapsed);
                     },
-                ),
-            ];
-            let gap = 8.0_f32;
-            let n = items.len() as f32;
-            let avail = ui.available_width().max(120.0);
-            let cell_w = ((avail - gap * (n - 1.0)) / n).max(80.0);
-            if avail >= n * 96.0 + gap * (n - 1.0) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (label, value, tip, accent) in &items {
-                        ui.allocate_ui_with_layout(
-                            vec2(cell_w, 30.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
-                                ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
-                                    .on_hover_text(tip.as_str());
-                            },
-                        );
-                    }
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
-                    for (label, value, tip, accent) in &items {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(RichText::new(*label).size(11.5).color(tp.text_muted));
-                            ui.label(crate::ui_kit::bold_text(value.as_str(), 13.0, *accent))
-                                .on_hover_text(tip.as_str());
-                        });
-                    }
-                });
+                );
             }
         });
-    ui.add_space(6.0);
+    } else if avail_w >= 760.0 {
+        let gap = 10.0_f32;
+        let left_w = 236.0_f32;
+        let main_w = (avail_w - left_w - gap).max(360.0);
 
-    // 3. DAG 活跃波次总览条（有数据时渲染）
-    if let Some(ov) = &state.team_overview {
-        if !ov.active_dag_waves.is_empty() {
-            block_card(ui, &tp, Some(tp.accent_secondary), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(bold_text(
-                        "DAG 活跃波次总览",
-                        type_scale::CAPTION,
-                        tp.text_primary,
-                    ));
-                    ui.add_space(8.0);
-                    for wave in &ov.active_dag_waves {
-                        let col = if wave.blocked > 0 {
-                            tp.semantic_err
-                        } else if wave.running > 0 {
-                            tp.semantic_warn
-                        } else {
-                            tp.semantic_ok
-                        };
-                        let lbl = format!(
-                            "{} · 已验 {}/{} (运行 {})",
-                            if wave.title.is_empty() {
-                                wave.committee_id.clone()
-                            } else {
-                                wave.title.clone()
-                            },
-                            wave.verified,
-                            wave.total,
-                            wave.running
-                        );
-                        semantic_badge(ui, &tp, &lbl, col);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-        }
-
-        // 4. 待处理 Attention 告警横幅
-        if !ov.open_attentions.is_empty() {
-            block_card(ui, &tp, Some(tp.semantic_warn), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(bold_text(
-                        format!("待处理 Attention 告警 ({})", ov.open_attentions.len()),
-                        type_scale::CAPTION,
-                        tp.semantic_warn,
-                    ));
-                    for att in ov.open_attentions.iter().take(4) {
-                        let actor = att
-                            .agent
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(att.instance_id.as_str());
-                        let note = format!("[{actor}] {}", truncate_chars(&att.summary, 40));
-                        semantic_badge(ui, &tp, &note, tp.semantic_warn);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-        }
-    }
-
-    // 5. 筛选条：全部 / Swarm 编队 / Committee 委员会（二阶弹簧驱动滑动高亮底板）+ 搜索
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-        let pill_slot = ui.painter().add(egui::Shape::Noop);
-        let mut active_rect: Option<egui::Rect> = None;
-        for f in TeamKindFilter::ALL {
-            let active = state.team_filter == f;
-            let resp = interactive_chip(ui, &tp, f.label_zh(), active, tp.seal_red);
-            if active {
-                active_rect = Some(resp.rect);
-            }
-            if resp.clicked() {
-                state.team_filter = f;
-                api.fetch_team_instances(f.as_param().map(str::to_string));
-            }
-        }
-        if let Some(tr) = active_rect {
-            let sx = state.sub_tab_springs.animate(
-                "team_filter_x",
-                tr.left(),
-                tr.left(),
-                SpringConfig::SNAPPY,
-            );
-            let sw = state.sub_tab_springs.animate(
-                "team_filter_w",
-                tr.width(),
-                tr.width(),
-                SpringConfig::SNAPPY,
-            );
-            state.sub_tab_springs.tick_and_request_repaint(ui.ctx(), dt);
-            let slide_r = egui::Rect::from_min_size(
-                egui::pos2(sx, tr.top()),
-                vec2(sw.max(24.0), tr.height()),
-            )
-            .expand2(vec2(2.0, 1.5));
-            let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 13 });
-            ui.painter().set(
-                pill_slot,
-                egui::Shape::rect_filled(
-                    slide_r,
-                    cr,
-                    palette::with_alpha(tp.seal_red, if tp.is_light { 26 } else { 38 }),
-                ),
-            );
-        }
-        ui.add_space(8.0);
-        ui.add_sized(
-            vec2(220.0, 24.0),
-            TextEdit::singleline(&mut state.team_search).hint_text("按名称 / ID / 角色过滤..."),
-        );
-    });
-    ui.add_space(10.0);
-
-    // 过滤当前可见团队列表
-    let q = state.team_search.trim().to_lowercase();
-    let filtered: Vec<TeamInstanceItem> = state
-        .team_instances
-        .iter()
-        .filter(|it| {
-            let kind_ok = match state.team_filter {
-                TeamKindFilter::All => true,
-                TeamKindFilter::Swarm => it.kind.eq_ignore_ascii_case("swarm"),
-                TeamKindFilter::Committee => it.kind.eq_ignore_ascii_case("committee"),
-            };
-            let q_ok = q.is_empty()
-                || it.id.to_lowercase().contains(&q)
-                || it.title.to_lowercase().contains(&q)
-                || it.status.to_lowercase().contains(&q);
-            kind_ok && q_ok
-        })
-        .cloned()
-        .collect();
-
-    // 若尚未选中但有实例，默认选中第一项并自动拉取明细
-    if state.team_selected.is_none() {
-        if let Some(first) = filtered.first() {
-            state.team_selected = Some((first.kind.clone(), first.id.clone()));
-            api.fetch_team_detail(first.kind.clone(), first.id.clone());
-        }
-    }
-
-    // 6. 主工作区双栏：>= 760px 左右双栏，< 760px 单列垂直堆叠并由外层统一滚动
-    let avail_w = ui.available_width();
-    let split = avail_w >= 760.0;
-
-    if split {
-        let gap = 12.0_f32;
-        let left_w = ((avail_w - gap) * 0.54)
-            .clamp(320.0, 740.0)
-            .min((avail_w - gap - 320.0).max(320.0));
-        let right_w = (avail_w - left_w - gap).max(320.0);
-        let avail_h = ui.available_height().max(260.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(
                 vec2(left_w, avail_h),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    render_team_left_column(ui, api, state, &filtered, elapsed, false);
+                    render_left_channels_column(ui, api, state, elapsed);
                 },
             );
             ui.allocate_ui_with_layout(
-                vec2(right_w, avail_h),
+                vec2(main_w, avail_h),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("team_detail_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            render_team_detail_column(ui, api, state, elapsed);
+                    if state.codex_deck.right_drawer_open && state.team_compact_pane == 2 {
+                        ui.horizontal(|ui| {
+                            if micro_pill_button(ui, "<- 返回群聊消息流", tp.accent_primary, true)
+                                .clicked()
+                            {
+                                state.team_compact_pane = 0;
+                            }
                         });
+                        ui.add_space(6.0);
+                        render_right_inspector_drawer(ui, api, state, elapsed);
+                    } else {
+                        render_center_chat_column(ui, api, state, avail_h, elapsed, true);
+                    }
                 },
             );
         });
     } else {
-        ScrollArea::vertical()
-            .id_salt("team_stacked_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                render_team_left_column(ui, api, state, &filtered, elapsed, true);
-                ui.add_space(10.0);
-                render_team_detail_column(ui, api, state, elapsed);
-            });
+        // 窄屏 < 760px：紧凑顶切芯片（群聊 | 频道与电价 | 透视抽屉）
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            for (idx, lbl, col) in [
+                (0u8, "群聊消息", tp.accent_primary),
+                (1u8, "频道与电价", tp.accent_secondary),
+                (2u8, "成员/Diff/日志", tp.semantic_ok),
+            ] {
+                if interactive_chip(ui, &tp, lbl, state.team_compact_pane == idx, col).clicked() {
+                    state.team_compact_pane = idx;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let body_h = (avail_h - 36.0).max(260.0);
+        match state.team_compact_pane {
+            1 => render_left_channels_column(ui, api, state, elapsed),
+            2 => render_right_inspector_drawer(ui, api, state, elapsed),
+            _ => render_center_chat_column(ui, api, state, body_h, elapsed, true),
+        }
     }
 }
 
-fn render_team_left_column(
+/// 左栏：Codex 三池电价雷达 + 4 键开群 + 引擎筛选 + 统一群聊频道清单。
+fn render_left_channels_column(
     ui: &mut Ui,
     api: &ApiHub,
     state: &mut PanelsState,
-    filtered: &[TeamInstanceItem],
-    elapsed: f32,
-    stacked: bool,
-) {
-    if stacked {
-        render_team_left_column_inner(ui, api, state, filtered, elapsed);
-    } else {
-        ScrollArea::vertical()
-            .id_salt("team_instances_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                render_team_left_column_inner(ui, api, state, filtered, elapsed);
-            });
-    }
-}
-
-fn render_team_left_column_inner(
-    ui: &mut Ui,
-    api: &ApiHub,
-    state: &mut PanelsState,
-    filtered: &[TeamInstanceItem],
     elapsed: f32,
 ) {
     let tp = active_palette();
-    if filtered.is_empty() {
-        render_empty_glass_notice(
-            ui,
-            IconKind::CommitteeGroup,
-            "当前暂无活跃智能体团队实例 · 在对话中使用 /team 或派发 Swarm / Committee 任务后此处将实时呈现并发分身与 DAG 波次。",
-            tp.seal_red,
-            elapsed,
-        );
-        return;
+
+    // 1. 顶部紧凑 Codex 三池分时电价雷达卡
+    let pool_fallback = state
+        .team_overview
+        .as_ref()
+        .and_then(|o| o.codex_pool.as_ref())
+        .cloned();
+    render_pool_radar_card(ui, api, &mut state.codex_deck, pool_fallback.as_ref(), elapsed);
+    ui.add_space(7.0);
+
+    // 2. 4 个一键开群动作按钮（点击在主区顶部展开/收起行内发起工坊）
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+        for (mode, lbl, col) in [
+            (CodexWorkshopMode::Spawn, "+ 派发专家", tp.accent_primary),
+            (CodexWorkshopMode::Council, "红蓝议会", tp.seal_red),
+            (CodexWorkshopMode::Pipeline, "串联流水线", tp.semantic_ok),
+            (CodexWorkshopMode::Salvage, "历史打捞", tp.accent_secondary),
+        ] {
+            let active = state.codex_deck.workshop_mode == Some(mode);
+            if micro_pill_button(ui, lbl, col, active).clicked() {
+                state.codex_deck.toggle_workshop(mode, api);
+                if state.team_compact_pane == 1 {
+                    state.team_compact_pane = 0;
+                }
+            }
+        }
+    });
+    ui.add_space(7.0);
+
+    // 3. 引擎筛选胶囊 + 搜索
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for f in TeamKindFilter::ALL {
+            let active = state.team_filter == f;
+            let col = match f {
+                TeamKindFilter::All => tp.accent_primary,
+                TeamKindFilter::Codex => tp.semantic_ok,
+                TeamKindFilter::Swarm => tp.accent_secondary,
+                TeamKindFilter::Committee => tp.seal_red,
+            };
+            if interactive_chip(ui, &tp, f.label_zh(), active, col).clicked() {
+                state.team_filter = f;
+                api.fetch_team_instances(f.as_param().map(str::to_string));
+            }
+        }
+    });
+    ui.add_space(5.0);
+    let sw = ui.available_width().max(120.0);
+    ui.add_sized(
+        vec2(sw, 24.0),
+        TextEdit::singleline(&mut state.team_search).hint_text("过滤频道 / 成员 / 议题..."),
+    );
+    ui.add_space(7.0);
+
+    // 4. 统一群聊频道列表
+    let q = state.team_search.trim().to_lowercase();
+    let codex_agents: Vec<CodexAgentDto> = state.codex_deck.agents().to_vec();
+    let codex_pipelines: Vec<CodexPipelineDto> = state
+        .codex_deck
+        .overview
+        .as_ref()
+        .map(|o| o.effective_pipelines().to_vec())
+        .unwrap_or_default();
+    let team_instances: Vec<TeamInstanceItem> = state.team_instances.clone();
+
+    let total_running = codex_agents.iter().filter(|a| a.is_running()).count()
+        + team_instances
+            .iter()
+            .filter(|i| !i.kind.eq_ignore_ascii_case("codex"))
+            .map(|i| i.working_count)
+            .sum::<usize>();
+    let total_alerts = codex_agents
+        .iter()
+        .filter(|a| a.stall_warning.is_some())
+        .count()
+        + state
+            .team_overview
+            .as_ref()
+            .map(|o| o.open_attentions.len())
+            .unwrap_or(0);
+
+    // 聚合红蓝对抗议会群（按 council_id）
+    let mut councils: BTreeMap<String, Vec<&CodexAgentDto>> = BTreeMap::new();
+    let mut standalone_codex: Vec<&CodexAgentDto> = Vec::new();
+    for ag in &codex_agents {
+        if let Some(cid) = ag.council_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            councils.entry(cid.to_string()).or_default().push(ag);
+        } else if ag.pipeline_id.as_deref().filter(|s| !s.trim().is_empty()).is_none() {
+            standalone_codex.push(ag);
+        }
     }
 
-    // 1. 团队实例清单
-    ui.label(bold_text(
-        format!("团队实例 ({})", filtered.len()),
-        type_scale::CAPTION,
-        tp.text_secondary,
-    ));
+    let show_codex = matches!(state.team_filter, TeamKindFilter::All | TeamKindFilter::Codex);
+    let show_swarm = matches!(state.team_filter, TeamKindFilter::All | TeamKindFilter::Swarm);
+    let show_comm = matches!(
+        state.team_filter,
+        TeamKindFilter::All | TeamKindFilter::Committee
+    );
+
+    ScrollArea::vertical()
+        .id_salt("team_warroom_channels_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 置顶：# 全员作战大厅
+            let is_lobby = state.team_active_room == TeamRoomId::Lobby;
+            if render_channel_row(
+                ui,
+                "# 全员作战大厅",
+                &format!("运行 {total_running} · 专家 {}", codex_agents.len()),
+                tp.accent_primary,
+                is_lobby,
+                total_running > 0,
+                total_alerts,
+                elapsed,
+            ) {
+                state.team_active_room = TeamRoomId::Lobby;
+                state.team_steer_target = None;
+                state.team_compact_pane = 0;
+            }
+            ui.add_space(6.0);
+
+            // 分组 A：红蓝对抗议会群
+            if show_codex && !councils.is_empty() {
+                let matching: Vec<_> = councils
+                    .iter()
+                    .filter(|(cid, members)| {
+                        q.is_empty()
+                            || cid.to_lowercase().contains(&q)
+                            || members
+                                .iter()
+                                .any(|m| m.display_name().to_lowercase().contains(&q))
+                    })
+                    .collect();
+                if !matching.is_empty() {
+                    ui.label(bold_text("红蓝对抗议会", type_scale::MICRO, tp.text_muted));
+                    ui.add_space(3.0);
+                    for (cid, members) in matching {
+                        let room = TeamRoomId::CodexCouncil(cid.clone());
+                        let running = members.iter().any(|m| m.is_running());
+                        let alerts = members.iter().filter(|m| m.stall_warning.is_some()).count();
+                        let sub = format!("{} 席对抗 · {}", members.len(), truncate_chars(cid, 12));
+                        if render_channel_row(
+                            ui,
+                            &format!("红蓝议会 · {}", truncate_chars(cid, 12)),
+                            &sub,
+                            tp.seal_red,
+                            state.team_active_room == room,
+                            running,
+                            alerts,
+                            elapsed,
+                        ) {
+                            state.team_active_room = room;
+                            state.codex_deck.selected_agent_id =
+                                members.first().map(|m| m.id.clone());
+                            state.team_steer_target = None;
+                            state.team_compact_pane = 0;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+
+            // 分组 B：串联接力流水线群
+            if show_codex && !codex_pipelines.is_empty() {
+                let matching: Vec<_> = codex_pipelines
+                    .iter()
+                    .filter(|pl| {
+                        q.is_empty()
+                            || pl.id.to_lowercase().contains(&q)
+                            || pl.goal.to_lowercase().contains(&q)
+                            || pl.preset.to_lowercase().contains(&q)
+                    })
+                    .collect();
+                if !matching.is_empty() {
+                    ui.label(bold_text("串联接力流水线", type_scale::MICRO, tp.text_muted));
+                    ui.add_space(3.0);
+                    for pl in matching {
+                        let room = TeamRoomId::CodexPipeline(pl.id.clone());
+                        let title = if pl.goal.trim().is_empty() {
+                            pl.preset.as_str()
+                        } else {
+                            pl.goal.as_str()
+                        };
+                        let sub = format!(
+                            "阶段 {}/{} · {}",
+                            (pl.current_stage_idx + 1).min(pl.stages.len().max(1)),
+                            pl.stages.len().max(1),
+                            codex_status_label_zh(&pl.status, "")
+                        );
+                        if render_channel_row(
+                            ui,
+                            &truncate_chars(title, 20),
+                            &sub,
+                            tp.semantic_ok,
+                            state.team_active_room == room,
+                            pl.is_active(),
+                            0,
+                            elapsed,
+                        ) {
+                            state.team_active_room = room;
+                            state.team_steer_target = None;
+                            state.team_compact_pane = 0;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+
+            // 分组 C：独立 Codex 专家
+            if show_codex && !standalone_codex.is_empty() {
+                let matching: Vec<_> = standalone_codex
+                    .iter()
+                    .filter(|ag| {
+                        q.is_empty()
+                            || ag.id.to_lowercase().contains(&q)
+                            || ag.display_name().to_lowercase().contains(&q)
+                            || ag.role_preset.to_lowercase().contains(&q)
+                            || ag.provider.to_lowercase().contains(&q)
+                    })
+                    .collect();
+                if !matching.is_empty() {
+                    ui.label(bold_text("Codex 专家专席", type_scale::MICRO, tp.text_muted));
+                    ui.add_space(3.0);
+                    for ag in matching {
+                        let room = TeamRoomId::CodexAgent(ag.id.clone());
+                        let p_col = provider_accent(&ag.provider);
+                        let sub = format!(
+                            "{} · {} · {}",
+                            role_label_zh(&ag.role_preset),
+                            provider_label_zh(&ag.provider),
+                            codex_status_label_zh(&ag.status, &ag.phase)
+                        );
+                        if render_channel_row(
+                            ui,
+                            &truncate_chars(ag.display_name(), 20),
+                            &sub,
+                            p_col,
+                            state.team_active_room == room,
+                            ag.is_running(),
+                            usize::from(ag.stall_warning.is_some()),
+                            elapsed,
+                        ) {
+                            state.team_active_room = room;
+                            state.codex_deck.selected_agent_id = Some(ag.id.clone());
+                            state.team_steer_target = Some(ag.display_name().to_string());
+                            state.team_compact_pane = 0;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+
+            // 分组 D：Swarm 编队群
+            if show_swarm {
+                let swarms: Vec<_> = team_instances
+                    .iter()
+                    .filter(|it| it.kind.eq_ignore_ascii_case("swarm"))
+                    .filter(|it| {
+                        q.is_empty()
+                            || it.id.to_lowercase().contains(&q)
+                            || it.title.to_lowercase().contains(&q)
+                    })
+                    .collect();
+                if !swarms.is_empty() {
+                    ui.label(bold_text("Swarm 并发编队", type_scale::MICRO, tp.text_muted));
+                    ui.add_space(3.0);
+                    for it in swarms {
+                        let room = TeamRoomId::Swarm(it.id.clone());
+                        let title = if it.title.trim().is_empty() {
+                            it.id.as_str()
+                        } else {
+                            it.title.as_str()
+                        };
+                        let sub = format!(
+                            "分身 {}/{} · {}",
+                            it.working_count,
+                            it.members_count.max(it.workers.len()),
+                            status_label_zh(&it.status)
+                        );
+                        let running = matches!(
+                            it.status.to_ascii_lowercase().as_str(),
+                            "running" | "working" | "active" | "executing"
+                        );
+                        if render_channel_row(
+                            ui,
+                            &truncate_chars(title, 20),
+                            &sub,
+                            tp.accent_secondary,
+                            state.team_active_room == room,
+                            running,
+                            it.open_attentions,
+                            elapsed,
+                        ) {
+                            state.team_active_room = room;
+                            state.team_selected = Some((it.kind.clone(), it.id.clone()));
+                            state.team_steer_target = None;
+                            state.team_kill_confirm = None;
+                            state.team_compact_pane = 0;
+                            api.fetch_team_detail(it.kind.clone(), it.id.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+
+            // 分组 E：委员会审议群
+            if show_comm {
+                let comms: Vec<_> = team_instances
+                    .iter()
+                    .filter(|it| it.kind.eq_ignore_ascii_case("committee"))
+                    .filter(|it| {
+                        q.is_empty()
+                            || it.id.to_lowercase().contains(&q)
+                            || it.title.to_lowercase().contains(&q)
+                    })
+                    .collect();
+                if !comms.is_empty() {
+                    ui.label(bold_text("委员会审议群", type_scale::MICRO, tp.text_muted));
+                    ui.add_space(3.0);
+                    for it in comms {
+                        let room = TeamRoomId::Committee(it.id.clone());
+                        let title = if it.title.trim().is_empty() {
+                            it.id.as_str()
+                        } else {
+                            it.title.as_str()
+                        };
+                        let sub = format!(
+                            "{} · 席位 {}",
+                            status_label_zh(&it.status),
+                            it.members_count.max(it.workers.len())
+                        );
+                        let running = !matches!(
+                            it.status.to_ascii_lowercase().as_str(),
+                            "closed" | "done" | "completed"
+                        );
+                        if render_channel_row(
+                            ui,
+                            &truncate_chars(title, 20),
+                            &sub,
+                            tp.seal_red,
+                            state.team_active_room == room,
+                            running,
+                            it.open_attentions,
+                            elapsed,
+                        ) {
+                            state.team_active_room = room;
+                            state.team_selected = Some((it.kind.clone(), it.id.clone()));
+                            state.team_steer_target = None;
+                            state.team_kill_confirm = None;
+                            state.team_compact_pane = 0;
+                            api.fetch_team_detail(it.kind.clone(), it.id.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_channel_row(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    accent: Color32,
+    selected: bool,
+    pulsing: bool,
+    alerts: usize,
+    elapsed: f32,
+) -> bool {
+    let tp = active_palette();
+    let fill = if selected {
+        palette::mix_color(
+            tp.surface_2,
+            accent,
+            if tp.is_light { 0.12 } else { 0.18 },
+            242,
+        )
+    } else {
+        palette::with_alpha(tp.surface_1, if tp.is_light { 235 } else { 208 })
+    };
+
+    let resp = Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(
+            if selected { 1.2 } else { 0.8 },
+            if selected {
+                palette::with_alpha(accent, 210)
+            } else {
+                palette::with_alpha(tp.hairline, 145)
+            },
+        ))
+        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 8 }))
+        .inner_margin(Margin {
+            left: 11,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                if pulsing {
+                    let p = 0.5 + 0.5 * (elapsed * 4.2).sin();
+                    ui.painter().circle_filled(
+                        dr.center(),
+                        4.2 + p * 1.4,
+                        palette::with_alpha(accent, 68),
+                    );
+                }
+                ui.painter().circle_filled(dr.center(), 2.8, accent);
+                ui.label(bold_text(title, type_scale::MICRO + 0.5, tp.text_primary));
+                if alerts > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        semantic_badge(ui, &tp, &format!("!{alerts}"), tp.semantic_warn);
+                    });
+                }
+            });
+            ui.label(mono_meta(subtitle, type_scale::MICRO, tp.text_muted));
+        })
+        .response;
+
+    // 左侧 3px 引擎/三池色柱
+    let bar = egui::Rect::from_min_size(
+        resp.rect.min + vec2(1.0, 3.0),
+        vec2(3.0, (resp.rect.height() - 6.0).max(4.0)),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(2), palette::with_alpha(accent, 230));
+
+    let interact = resp.interact(Sense::click());
+    if interact.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    interact.clicked()
+}
+
+/// 中栏：群聊顶栏 + 可折叠发起工坊 + 活跃流水线条 + 群聊消息气泡流 + 底部统一群聊输入舱。
+fn render_center_chat_column(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    avail_h: f32,
+    elapsed: f32,
+    compact_drawer_toggle: bool,
+) {
+    let tp = active_palette();
+    let room = state.team_active_room.clone();
+    let room_key = room.key();
+
+    // 1. 群聊顶栏（标题 + 参会成员色点胶囊 + 快捷动作条）
+    render_chat_header(ui, api, state, &room, elapsed, compact_drawer_toggle);
     ui.add_space(6.0);
 
-    for item in filtered {
-        let is_sel = state
-            .team_selected
-            .as_ref()
-            .is_some_and(|(k, id)| k == &item.kind && id == &item.id);
-        let accent = kind_accent(&item.kind);
-        let st_col = status_accent(&item.status);
-        let fill = if is_sel {
-            palette::mix_color(tp.surface_2, accent, 0.14, 240)
-        } else {
-            tp.surface_1
-        };
-        let resp = Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(
-                if is_sel { 1.35_f32 } else { 1.0_f32 },
-                if is_sel {
-                    palette::with_alpha(accent, 210)
-                } else {
-                    palette::with_alpha(tp.hairline, 175)
-                },
-            ))
-            .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 11 }))
-            .inner_margin(Margin::same(11))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let kind_tag = if item.kind.eq_ignore_ascii_case("committee") {
-                        "Committee"
+    // 2. 可折叠 4 合 1 行内发起工坊（主区顶部展开，零弹窗遮挡）
+    render_workshop_drawer(ui, api, &mut state.codex_deck, elapsed);
+
+    // 3. 活跃串联流水线进度条（当处于流水线频道，或在全员大厅存在活跃流水线时显示）
+    let pipelines_to_show: Vec<CodexPipelineDto> = state
+        .codex_deck
+        .overview
+        .as_ref()
+        .map(|o| {
+            o.effective_pipelines()
+                .iter()
+                .filter(|pl| match &room {
+                    TeamRoomId::CodexPipeline(pid) => pl.id == *pid,
+                    TeamRoomId::Lobby => pl.is_active(),
+                    _ => false,
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for pl in &pipelines_to_show {
+        render_pipeline_progress_strip(ui, pl, elapsed);
+        ui.add_space(6.0);
+    }
+
+    // 4. 群聊消息气泡流（预留底部输入舱 ~118px 高度）
+    let composer_reserve = 118.0_f32;
+    let feed_h = (ui.available_height() - composer_reserve)
+        .max(160.0)
+        .min((avail_h - 140.0).max(160.0));
+
+    let mut deferred_bubble_act = CodexBubbleAction::default();
+    let mut deferred_open_room: Option<TeamRoomId> = None;
+
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_0,
+            if tp.is_light { 165 } else { 135 },
+        ))
+        .stroke(Stroke::new(0.8, palette::with_alpha(tp.hairline, 120)))
+        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt(("team_warroom_feed_scroll", &room_key))
+                .max_height(feed_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_room_message_feed(
+                        ui,
+                        api,
+                        state,
+                        &room,
+                        elapsed,
+                        &mut deferred_bubble_act,
+                        &mut deferred_open_room,
+                    );
+                });
+        });
+
+    // 应用气泡交互（@ 某成员 / 打开 Diff 抽屉 / 打开日志抽屉 / 跳转子群）
+    if let Some(aid) = deferred_bubble_act.mention_agent_id {
+        if let Some(ag) = state.codex_deck.find_agent(&aid) {
+            state.team_steer_target = Some(ag.display_name().to_string());
+        }
+        state.codex_deck.selected_agent_id = Some(aid);
+    }
+    if let Some(aid) = deferred_bubble_act.open_diff_agent_id {
+        state.codex_deck.open_diff_for_agent(aid, api);
+        if compact_drawer_toggle {
+            state.team_compact_pane = 2;
+        }
+    }
+    if let Some(aid) = deferred_bubble_act.inspect_logs_agent_id {
+        state.codex_deck.selected_agent_id = Some(aid);
+        state.codex_deck.right_drawer_open = true;
+        state.codex_deck.right_drawer_tab = CodexDrawerTab::LogsTimeline;
+        if compact_drawer_toggle {
+            state.team_compact_pane = 2;
+        }
+    }
+    if let Some(next_room) = deferred_open_room {
+        match &next_room {
+            TeamRoomId::Swarm(id) => {
+                state.team_selected = Some(("swarm".to_string(), id.clone()));
+                api.fetch_team_detail("swarm".to_string(), id.clone());
+            }
+            TeamRoomId::Committee(id) => {
+                state.team_selected = Some(("committee".to_string(), id.clone()));
+                api.fetch_team_detail("committee".to_string(), id.clone());
+            }
+            _ => {}
+        }
+        state.team_active_room = next_room;
+    }
+
+    ui.add_space(7.0);
+
+    // 5. 底部统一群聊输入舱（Quick Composer）
+    render_bottom_composer(ui, api, state, &room, elapsed);
+}
+
+fn render_chat_header(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    room: &TeamRoomId,
+    elapsed: f32,
+    compact_drawer_toggle: bool,
+) {
+    let tp = active_palette();
+    let (badge, title, accent) = match room {
+        TeamRoomId::Lobby => (
+            "大厅",
+            "全员作战群聊大厅".to_string(),
+            tp.accent_primary,
+        ),
+        TeamRoomId::CodexCouncil(cid) => (
+            "红蓝议会",
+            format!("红蓝对抗议会 · {}", truncate_chars(cid, 18)),
+            tp.seal_red,
+        ),
+        TeamRoomId::CodexPipeline(pid) => {
+            let goal = state
+                .codex_deck
+                .overview
+                .as_ref()
+                .and_then(|o| {
+                    o.effective_pipelines()
+                        .iter()
+                        .find(|p| p.id == *pid)
+                        .map(|p| {
+                            if p.goal.trim().is_empty() {
+                                p.preset.clone()
+                            } else {
+                                p.goal.clone()
+                            }
+                        })
+                })
+                .unwrap_or_else(|| pid.clone());
+            ("流水线", truncate_chars(&goal, 26), tp.semantic_ok)
+        }
+        TeamRoomId::CodexAgent(aid) => {
+            let (nm, col) = state
+                .codex_deck
+                .find_agent(aid)
+                .map(|a| (a.display_name().to_string(), provider_accent(&a.provider)))
+                .unwrap_or_else(|| (aid.clone(), tp.accent_primary));
+            ("Codex", truncate_chars(&nm, 24), col)
+        }
+        TeamRoomId::Swarm(sid) => {
+            let t = state
+                .team_instances
+                .iter()
+                .find(|i| i.kind.eq_ignore_ascii_case("swarm") && i.id == *sid)
+                .map(|i| {
+                    if i.title.trim().is_empty() {
+                        i.id.clone()
                     } else {
-                        "Swarm"
+                        i.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| sid.clone());
+            ("Swarm", truncate_chars(&t, 24), tp.accent_secondary)
+        }
+        TeamRoomId::Committee(cid) => {
+            let t = state
+                .team_instances
+                .iter()
+                .find(|i| i.kind.eq_ignore_ascii_case("committee") && i.id == *cid)
+                .map(|i| {
+                    if i.title.trim().is_empty() {
+                        i.id.clone()
+                    } else {
+                        i.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| cid.clone());
+            ("委员会", truncate_chars(&t, 24), tp.seal_red)
+        }
+    };
+
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 244 } else { 222 },
+        ))
+        .stroke(Stroke::new(0.85, palette::with_alpha(tp.hairline, 150)))
+        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            // 第一行：群标题 + 快捷动作按钮
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                semantic_badge(ui, &tp, badge, accent);
+                ui.label(bold_text(&title, type_scale::BODY - 0.5, tp.text_primary));
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if micro_pill_button(ui, "刷新", tp.accent_secondary, false).clicked() {
+                        api.fetch_team_overview();
+                        api.fetch_team_instances(
+                            state.team_filter.as_param().map(str::to_string),
+                        );
+                        api.fetch_codex_overview();
+                        if let Some((k, id)) = state.team_selected.clone() {
+                            api.fetch_team_detail(k, id);
+                        }
+                    }
+
+                    // 委员会 14 态状态机与 DAG 详图入口（零丢失既有能力）
+                    if micro_pill_button(ui, "14态 DAG 详图", tp.seal_red, false).clicked() {
+                        state.pending_open_tab = Some("committee".to_string());
+                    }
+
+                    // 右栏透视抽屉开关
+                    let drawer_active = if compact_drawer_toggle {
+                        state.team_compact_pane == 2
+                    } else {
+                        state.codex_deck.right_drawer_open
                     };
-                    semantic_badge(ui, &tp, kind_tag, accent);
-                    ui.label(bold_text(
-                        if item.title.trim().is_empty() {
-                            item.id.as_str()
+                    if micro_pill_button(ui, "透视抽屉", tp.accent_primary, drawer_active).clicked()
+                    {
+                        if compact_drawer_toggle {
+                            state.codex_deck.right_drawer_open = true;
+                            state.team_compact_pane = if state.team_compact_pane == 2 { 0 } else { 2 };
                         } else {
-                            item.title.as_str()
+                            state.codex_deck.right_drawer_open = !state.codex_deck.right_drawer_open;
+                        }
+                    }
+
+                    if micro_pill_button(ui, "导出战报", tp.accent_highlight, false).clicked() {
+                        api.fetch_codex_report();
+                    }
+
+                    if micro_pill_button(ui, "清理已结束", tp.text_secondary, false).clicked() {
+                        api.clear_codex_agents();
+                    }
+                });
+            });
+
+            // 第二行：参会成员色点胶囊（点击即可一键 @Ta）+ 当前群快捷控制
+            let room_codex_members = collect_room_codex_agents(state, room);
+            let room_team_workers = collect_room_team_workers(state, room);
+            if !room_codex_members.is_empty() || !room_team_workers.is_empty() {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                    ui.label(
+                        RichText::new("成员(@点选):")
+                            .size(type_scale::MICRO)
+                            .color(tp.text_muted),
+                    );
+                    for ag in room_codex_members.iter().take(8) {
+                        let col = provider_accent(&ag.provider);
+                        let is_at =
+                            state.codex_deck.selected_agent_id.as_deref() == Some(ag.id.as_str())
+                                && state.team_steer_target.is_some();
+                        let lbl = format!("@{}", truncate_chars(ag.display_name(), 12));
+                        if micro_pill_button(ui, &lbl, col, is_at).clicked() {
+                            if is_at {
+                                state.team_steer_target = None;
+                            } else {
+                                state.codex_deck.selected_agent_id = Some(ag.id.clone());
+                                state.team_steer_target = Some(ag.display_name().to_string());
+                            }
+                        }
+                    }
+                    for w in room_team_workers.iter().take(8) {
+                        let col = status_accent(&w.status);
+                        let is_at = state.team_steer_target.as_deref() == Some(w.name.as_str());
+                        let lbl = format!("@{}", truncate_chars(&w.name, 12));
+                        if micro_pill_button(ui, &lbl, col, is_at).clicked() {
+                            if is_at {
+                                state.team_steer_target = None;
+                            } else {
+                                state.team_steer_target = Some(w.name.clone());
+                            }
+                        }
+                    }
+
+                    // 单兵 Codex 频道内快捷切池/停止
+                    if let TeamRoomId::CodexAgent(aid) = room {
+                        if let Some(ag) = state.codex_deck.find_agent(aid).cloned() {
+                            ui.add_space(6.0);
+                            if micro_pill_button(ui, "切官方", tp.semantic_ok, false).clicked() {
+                                api.switch_codex_agent_provider(
+                                    ag.id.clone(),
+                                    "official".to_string(),
+                                );
+                            }
+                            if micro_pill_button(ui, "切SSLL", tp.semantic_warn, false).clicked() {
+                                api.switch_codex_agent_provider(ag.id.clone(), "ssll".to_string());
+                            }
+                            if micro_pill_button(ui, "切DS", tp.accent_secondary, false).clicked() {
+                                api.switch_codex_agent_provider(
+                                    ag.id.clone(),
+                                    "deepseek".to_string(),
+                                );
+                            }
+                            if ag.is_running()
+                                && micro_pill_button(ui, "停止", tp.semantic_err, true).clicked()
+                            {
+                                api.stop_codex_agent(ag.id.clone());
+                            }
+                        }
+                    }
+
+                    // Swarm / Committee 频道内二次确认安全终止
+                    if let TeamRoomId::Swarm(id) | TeamRoomId::Committee(id) = room {
+                        let kind = if matches!(room, TeamRoomId::Committee(_)) {
+                            "committee"
+                        } else {
+                            "swarm"
+                        };
+                        let confirm_key = format!(
+                            "{kind}:{id}:{}",
+                            state.team_steer_target.as_deref().unwrap_or("ALL")
+                        );
+                        let confirming =
+                            state.team_kill_confirm.as_deref() == Some(confirm_key.as_str());
+                        if confirming {
+                            if micro_pill_button(ui, "确认终止", tp.semantic_err, true).clicked() {
+                                let tgt = state.team_steer_target.clone();
+                                let all = tgt.is_none();
+                                api.kill_team_instance(kind.to_string(), id.clone(), tgt, all);
+                                state.team_kill_confirm = None;
+                            }
+                            if micro_pill_button(ui, "取消", tp.text_secondary, false).clicked() {
+                                state.team_kill_confirm = None;
+                            }
+                        } else if micro_pill_button(ui, "终止团队", tp.semantic_err, false).clicked()
+                        {
+                            state.team_kill_confirm = Some(confirm_key);
+                        }
+                    }
+                });
+            }
+
+            let _ = elapsed;
+        });
+}
+
+fn collect_room_codex_agents(state: &PanelsState, room: &TeamRoomId) -> Vec<CodexAgentDto> {
+    let all = state.codex_deck.agents();
+    match room {
+        TeamRoomId::Lobby => all.to_vec(),
+        TeamRoomId::CodexCouncil(cid) => all
+            .iter()
+            .filter(|a| a.council_id.as_deref() == Some(cid.as_str()))
+            .cloned()
+            .collect(),
+        TeamRoomId::CodexPipeline(pid) => all
+            .iter()
+            .filter(|a| a.pipeline_id.as_deref() == Some(pid.as_str()))
+            .cloned()
+            .collect(),
+        TeamRoomId::CodexAgent(aid) => all.iter().filter(|a| a.id == *aid).cloned().collect(),
+        TeamRoomId::Swarm(_) | TeamRoomId::Committee(_) => Vec::new(),
+    }
+}
+
+fn collect_room_team_workers(state: &PanelsState, room: &TeamRoomId) -> Vec<TeamWorkerInfo> {
+    let (want_kind, want_id) = match room {
+        TeamRoomId::Swarm(id) => ("swarm", id.as_str()),
+        TeamRoomId::Committee(id) => ("committee", id.as_str()),
+        _ => return Vec::new(),
+    };
+    if let Some(ref d) = state.team_detail {
+        if d.kind.eq_ignore_ascii_case(want_kind) && d.id == want_id && !d.workers.is_empty() {
+            return d.workers.clone();
+        }
+    }
+    state
+        .team_instances
+        .iter()
+        .find(|i| i.kind.eq_ignore_ascii_case(want_kind) && i.id == want_id)
+        .map(|i| i.workers.clone())
+        .unwrap_or_default()
+}
+
+fn merge_bubble_action(dst: &mut CodexBubbleAction, src: CodexBubbleAction) {
+    if src.mention_agent_id.is_some() {
+        dst.mention_agent_id = src.mention_agent_id;
+    }
+    if src.open_diff_agent_id.is_some() {
+        dst.open_diff_agent_id = src.open_diff_agent_id;
+    }
+    if src.inspect_logs_agent_id.is_some() {
+        dst.inspect_logs_agent_id = src.inspect_logs_agent_id;
+    }
+}
+
+fn render_room_message_feed(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &PanelsState,
+    room: &TeamRoomId,
+    elapsed: f32,
+    bubble_act: &mut CodexBubbleAction,
+    open_room: &mut Option<TeamRoomId>,
+) {
+    let tp = active_palette();
+    let room_key = room.key();
+    let mut rendered_any = false;
+
+    // A. 大厅告警横幅 & DAG 波次摘要条
+    if *room == TeamRoomId::Lobby {
+        if let Some(ref ov) = state.team_overview {
+            if !ov.open_attentions.is_empty() {
+                rendered_any = true;
+                block_card(ui, &tp, Some(tp.semantic_warn), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(bold_text(
+                            format!("待拍板 / Attention 告警 ({})", ov.open_attentions.len()),
+                            type_scale::MICRO,
+                            tp.semantic_warn,
+                        ));
+                        for att in ov.open_attentions.iter().take(4) {
+                            let actor = att
+                                .agent
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(att.instance_id.as_str());
+                            let txt = format!("[{actor}] {}", truncate_chars(&att.summary, 36));
+                            semantic_badge(ui, &tp, &txt, tp.semantic_warn);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            if !ov.active_dag_waves.is_empty() {
+                rendered_any = true;
+                block_card(ui, &tp, Some(tp.accent_secondary), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(bold_text(
+                            "DAG 活跃波次:",
+                            type_scale::MICRO,
+                            tp.text_secondary,
+                        ));
+                        for wave in &ov.active_dag_waves {
+                            let col = if wave.blocked > 0 {
+                                tp.semantic_err
+                            } else if wave.running > 0 {
+                                tp.semantic_warn
+                            } else {
+                                tp.semantic_ok
+                            };
+                            let lbl = format!(
+                                "{} · 已验 {}/{} (运行 {})",
+                                if wave.title.is_empty() {
+                                    wave.committee_id.as_str()
+                                } else {
+                                    wave.title.as_str()
+                                },
+                                wave.verified,
+                                wave.total,
+                                wave.running
+                            );
+                            semantic_badge(ui, &tp, &lbl, col);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        }
+    }
+
+    // B. 流水线阶段交接卡片（处于串联流水线频道时）
+    if let TeamRoomId::CodexPipeline(pid) = room {
+        if let Some(pl) = state
+            .codex_deck
+            .overview
+            .as_ref()
+            .and_then(|o| o.effective_pipelines().iter().find(|p| p.id == *pid))
+        {
+            for (idx, st) in pl.stages.iter().enumerate() {
+                if let Some(ref summary) = st.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                    rendered_any = true;
+                    let sc = codex_status_accent(&st.status);
+                    render_semantic_accent_card(ui, sc, false, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            semantic_badge(
+                                ui,
+                                &tp,
+                                &format!("阶段 {} 交接产物", idx + 1),
+                                sc,
+                            );
+                            ui.label(bold_text(
+                                if st.name.trim().is_empty() {
+                                    role_label_zh(&st.role_preset)
+                                } else {
+                                    st.name.as_str()
+                                },
+                                type_scale::CAPTION,
+                                tp.text_primary,
+                            ));
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(truncate_chars(summary, 320))
+                                .size(type_scale::CAPTION)
+                                .color(tp.text_secondary),
+                        );
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+        }
+    }
+
+    // C. Codex 专家群聊气泡（大厅 / 红蓝议会 / 串联流水线 / 单兵专席）
+    let codex_list = collect_room_codex_agents(state, room);
+    for ag in &codex_list {
+        rendered_any = true;
+        let hi = state.codex_deck.selected_agent_id.as_deref() == Some(ag.id.as_str());
+        let act = render_codex_agent_bubble(ui, api, ag, hi, elapsed);
+        merge_bubble_action(bubble_act, act);
+        ui.add_space(7.0);
+    }
+
+    // D. 大厅中聚合展示 Swarm / Committee 动态气泡（一键进群）
+    if *room == TeamRoomId::Lobby {
+        for it in state
+            .team_instances
+            .iter()
+            .filter(|i| !i.kind.eq_ignore_ascii_case("codex"))
+        {
+            rendered_any = true;
+            let accent = kind_accent(&it.kind);
+            let is_comm = it.kind.eq_ignore_ascii_case("committee");
+            render_semantic_accent_card(ui, accent, false, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    semantic_badge(ui, &tp, if is_comm { "Committee" } else { "Swarm" }, accent);
+                    ui.label(bold_text(
+                        if it.title.trim().is_empty() {
+                            it.id.as_str()
+                        } else {
+                            it.title.as_str()
                         },
-                        type_scale::BODY - 0.5,
+                        type_scale::CAPTION,
                         tp.text_primary,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         status_beacon(
                             ui,
-                            status_label_zh(&item.status),
-                            st_col,
+                            status_label_zh(&it.status),
+                            status_accent(&it.status),
                             matches!(
-                                item.status.to_ascii_lowercase().as_str(),
-                                "running" | "working" | "executing" | "active"
+                                it.status.to_ascii_lowercase().as_str(),
+                                "running" | "working" | "active" | "executing"
                             ),
                             elapsed,
                         );
                     });
                 });
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(mono_meta(
-                        format!(
-                            "ID {} · 分身 {}/{} · 更新 {}",
-                            truncate_chars(&item.id, 14),
-                            item.working_count,
-                            item.members_count.max(item.workers.len()),
-                            short_iso_time(item.updated_at.as_deref().unwrap_or(""))
-                        ),
-                        type_scale::MICRO,
-                        tp.text_muted,
-                    ));
-                    if item.open_attentions > 0 {
-                        semantic_badge(
-                            ui,
-                            &tp,
-                            &format!("告警 {}", item.open_attentions),
-                            tp.semantic_warn,
-                        );
-                    }
-                });
-            })
-            .response
-            .interact(Sense::click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.label(mono_meta(
+                    format!(
+                        "分身 {}/{} · 更新 {}",
+                        it.working_count,
+                        it.members_count.max(it.workers.len()),
+                        short_iso_time(it.updated_at.as_deref().unwrap_or(""))
+                    ),
+                    type_scale::MICRO,
+                    tp.text_muted,
+                ));
+                if let Some(first_summary) = it
+                    .workers
+                    .iter()
+                    .find_map(|w| w.last_output_summary.as_deref().filter(|s| !s.trim().is_empty()))
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(truncate_chars(first_summary, 200))
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_secondary),
+                    );
+                }
+                ui.add_space(5.0);
+                if micro_pill_button(ui, "进入此群聊", accent, false).clicked() {
+                    *open_room = Some(if is_comm {
+                        TeamRoomId::Committee(it.id.clone())
+                    } else {
+                        TeamRoomId::Swarm(it.id.clone())
+                    });
+                }
+            });
+            ui.add_space(7.0);
         }
-        if resp.clicked() {
-            state.team_selected = Some((item.kind.clone(), item.id.clone()));
-            state.team_kill_confirm = None;
-            api.fetch_team_detail(item.kind.clone(), item.id.clone());
+    }
+
+    // E. Swarm / Committee 专属频道：将公告板与日志流渲染为群聊消息气泡
+    if let TeamRoomId::Swarm(ref id) | TeamRoomId::Committee(ref id) = room {
+        let want_kind = if matches!(room, TeamRoomId::Committee(_)) {
+            "committee"
+        } else {
+            "swarm"
+        };
+        if let Some(ref detail) = state.team_detail {
+            if detail.kind.eq_ignore_ascii_case(want_kind) && detail.id == *id {
+                let entries: Vec<&TeamLogEntry> = if !detail.recent_logs.is_empty() {
+                    detail.recent_logs.iter().collect()
+                } else {
+                    detail.board.iter().collect()
+                };
+                for entry in entries.iter().rev().take(48).rev() {
+                    rendered_any = true;
+                    render_team_log_bubble(ui, entry);
+                    ui.add_space(6.0);
+                }
+            } else {
+                ui.label(
+                    RichText::new("正在同步群聊消息板与成员动态...")
+                        .size(type_scale::CAPTION)
+                        .color(tp.text_muted),
+                );
+                rendered_any = true;
+            }
         }
+    }
+
+    // F. 本机用户即时发出的追问 / 纠偏气泡（右对齐）
+    for msg in state
+        .codex_deck
+        .local_user_messages
+        .iter()
+        .filter(|m| m.room_key == room_key || (*room == TeamRoomId::Lobby && m.room_key == "lobby"))
+    {
+        rendered_any = true;
+        render_user_chat_bubble(ui, msg);
         ui.add_space(6.0);
     }
 
-    // 2. Bento 并发分身卡片墙（来自当前选中团队的明细或实例 workers）
-    let workers: Vec<TeamWorkerInfo> = state
-        .team_detail
-        .as_ref()
-        .map(|d| d.workers.clone())
-        .filter(|w| !w.is_empty())
-        .unwrap_or_else(|| {
-            filtered
-                .iter()
-                .find(|it| {
-                    state
-                        .team_selected
-                        .as_ref()
-                        .is_some_and(|(k, id)| k == &it.kind && id == &it.id)
-                })
-                .map(|it| it.workers.clone())
-                .unwrap_or_default()
+    if !rendered_any {
+        render_empty_glass_notice(
+            ui,
+            IconKind::FederationMesh,
+            "团队作战群聊室已就绪 · 直接在下方输入框输入任务拉起 Codex 专家，或点击左栏发起「红蓝议会」「串联流水线」「历史打捞」，也可在对话中调用 Swarm / Committee 入群协同。",
+            tp.accent_primary,
+            elapsed,
+        );
+    }
+}
+
+fn render_team_log_bubble(ui: &mut Ui, entry: &TeamLogEntry) {
+    let tp = active_palette();
+    let kind_low = entry.kind.to_ascii_lowercase();
+    let accent = if kind_low.contains("error") || kind_low.contains("fail") {
+        tp.semantic_err
+    } else if kind_low.contains("warn") || kind_low.contains("attention") {
+        tp.semantic_warn
+    } else if kind_low.contains("decision") || kind_low.contains("verdict") {
+        tp.seal_red
+    } else {
+        tp.accent_secondary
+    };
+    let sender = entry
+        .agent
+        .as_deref()
+        .or(entry.worker_name.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if entry.source.is_empty() {
+            "system"
+        } else {
+            entry.source.as_str()
+        });
+    let ts_str = entry.at.as_deref().or(entry.time.as_deref()).unwrap_or("");
+
+    render_semantic_accent_card(ui, accent, false, |ui| {
+        ui.horizontal(|ui| {
+            let (av_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            ui.painter()
+                .circle_filled(av_rect.center(), 9.5, palette::with_alpha(accent, 44));
+            ui.painter().text(
+                av_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                sender
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "S".to_string()),
+                egui::FontId::proportional(11.0),
+                accent,
+            );
+            ui.label(bold_text(sender, type_scale::MICRO + 0.5, accent));
+            if !entry.kind.trim().is_empty() {
+                semantic_badge(ui, &tp, &entry.kind, accent);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(mono_meta(
+                    short_iso_time(ts_str),
+                    type_scale::MICRO,
+                    tp.text_muted,
+                ));
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(&entry.text)
+                .size(type_scale::CAPTION)
+                .color(tp.text_primary),
+        );
+    });
+}
+
+/// 底部统一群聊输入舱（@全体 / @成员 + 3 个快捷芯片 + 中文多行输入框 + 智能路由发送）。
+fn render_bottom_composer(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    room: &TeamRoomId,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let mut trigger_send = false;
+    let mut quick_text: Option<&'static str> = None;
+
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 246 } else { 230 },
+        ))
+        .stroke(Stroke::new(1.0, palette::with_alpha(tp.hairline, 165)))
+        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            // 上排：@全体 / 定向 @成员 + 3 枚快捷指令芯片
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                let target_lbl = state
+                    .team_steer_target
+                    .as_deref()
+                    .map(|t| format!("@{}", truncate_chars(t, 14)))
+                    .unwrap_or_else(|| match room {
+                        TeamRoomId::Lobby => "@大厅派发新专家".to_string(),
+                        _ => "@全体".to_string(),
+                    });
+                semantic_badge(ui, &tp, &target_lbl, tp.accent_primary);
+                if state.team_steer_target.is_some()
+                    && micro_pill_button(ui, "切回@全体", tp.text_secondary, false).clicked()
+                {
+                    state.team_steer_target = None;
+                }
+
+                ui.add_space(4.0);
+                for (lbl, cmd) in [
+                    ("继续推进", "请基于当前上下文继续推进剩余步骤，并验证关键改动。"),
+                    ("跑测验真", "请执行真实构建与测试验证改动，汇报实测命令与结果。"),
+                    ("汇总交卷", "请汇总当前全部改动文件、验证证据与风险点，准备交卷。"),
+                ] {
+                    if micro_pill_button(ui, lbl, tp.accent_secondary, false).clicked() {
+                        quick_text = Some(cmd);
+                    }
+                }
+            });
+
+            if let Some(cmd) = quick_text {
+                state.team_steer_input = cmd.to_string();
+                trigger_send = true;
+            }
+
+            ui.add_space(5.0);
+
+            // 下排：中文多行输入框 + 发送按钮
+            ui.horizontal(|ui| {
+                let send_w = 88.0_f32;
+                let input_w = (ui.available_width() - send_w - 8.0).max(160.0);
+                let hint = match room {
+                    TeamRoomId::Lobby => {
+                        if state.team_steer_target.is_some() {
+                            "向选定成员发送中文追问 / 纠偏指令（Ctrl+Enter 发送）..."
+                        } else {
+                            "直接输入任务，一键派发 Codex 专家入群开干（Ctrl+Enter 发送）..."
+                        }
+                    }
+                    _ => "输入群聊追问 / Steer 纠偏指令（Ctrl+Enter 发送）...",
+                };
+                let edit_resp = ui.add_sized(
+                    vec2(input_w, 40.0),
+                    TextEdit::multiline(&mut state.team_steer_input)
+                        .desired_rows(2)
+                        .hint_text(hint),
+                );
+                if edit_resp.has_focus()
+                    && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter))
+                {
+                    trigger_send = true;
+                }
+
+                let busy = state.team_action_busy || state.codex_deck.busy;
+                let can_send = !busy && !state.team_steer_input.trim().is_empty();
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    if busy { "发送中" } else { "发送" },
+                    tp.accent_primary,
+                    can_send,
+                    elapsed,
+                )
+                .clicked()
+                    && can_send
+                {
+                    trigger_send = true;
+                }
+            });
         });
 
-    if !workers.is_empty() {
-        ui.add_space(8.0);
-        ui.label(bold_text(
-            format!("Bento 并发分身卡片墙 ({} 席)", workers.len()),
-            type_scale::CAPTION,
-            tp.text_primary,
-        ));
-        ui.add_space(6.0);
-
-        if ui.available_width() >= 520.0 {
-            for pair in workers.chunks(2) {
-                ui.columns(2, |cols| {
-                    for (c_idx, worker) in pair.iter().enumerate() {
-                        render_worker_bento_card(&mut cols[c_idx], worker, state, elapsed);
-                    }
-                });
-                ui.add_space(6.0);
-            }
-        } else {
-            for worker in &workers {
-                render_worker_bento_card(ui, worker, state, elapsed);
-                ui.add_space(6.0);
-            }
+    if trigger_send {
+        let msg = state.team_steer_input.trim().to_string();
+        if !msg.is_empty() {
+            dispatch_chat_message(api, state, room, msg);
+            state.team_steer_input.clear();
         }
     }
 }
 
-fn render_worker_bento_card(
+/// 按当前群聊频道与 `@` 目标智能路由消息。
+fn dispatch_chat_message(api: &ApiHub, state: &mut PanelsState, room: &TeamRoomId, msg: String) {
+    let room_key = room.key();
+    let mention_label = state.team_steer_target.clone();
+    state
+        .codex_deck
+        .push_local_user_message(room_key, mention_label, msg.clone());
+
+    match room {
+        TeamRoomId::Swarm(id) => {
+            state.team_action_busy = true;
+            let target = state.team_steer_target.clone();
+            let broadcast = target.is_none();
+            api.steer_team_instance("swarm".to_string(), id.clone(), msg, target, broadcast);
+        }
+        TeamRoomId::Committee(id) => {
+            state.team_action_busy = true;
+            let target = state.team_steer_target.clone();
+            let broadcast = target.is_none();
+            api.steer_team_instance("committee".to_string(), id.clone(), msg, target, broadcast);
+        }
+        TeamRoomId::CodexAgent(aid) => {
+            state.codex_deck.busy = true;
+            api.steer_codex_agent(aid.clone(), msg);
+        }
+        TeamRoomId::CodexCouncil(_) | TeamRoomId::CodexPipeline(_) => {
+            let members = collect_room_codex_agents(state, room);
+            let target_agent_id = state
+                .codex_deck
+                .selected_agent_id
+                .clone()
+                .filter(|sid| members.iter().any(|m| m.id == *sid))
+                .or_else(|| members.iter().find(|m| m.is_running()).map(|m| m.id.clone()))
+                .or_else(|| members.first().map(|m| m.id.clone()));
+            if let Some(aid) = target_agent_id {
+                state.codex_deck.busy = true;
+                api.steer_codex_agent(aid, msg);
+            } else {
+                state.codex_deck.busy = true;
+                api.spawn_codex_agent(json!({
+                    "rolePreset": state.codex_deck.spawn_role,
+                    "provider": state.codex_deck.spawn_provider,
+                    "cwd": state.codex_deck.spawn_cwd,
+                    "prompt": msg,
+                }));
+            }
+        }
+        TeamRoomId::Lobby => {
+            if state.team_steer_target.is_some() {
+                if let Some(aid) = state.codex_deck.selected_agent_id.clone() {
+                    state.codex_deck.busy = true;
+                    api.steer_codex_agent(aid, msg);
+                    return;
+                }
+            }
+            // 大厅未定向 @ 时直接派发一位新 Codex 专家入群开干
+            state.codex_deck.busy = true;
+            api.spawn_codex_agent(json!({
+                "rolePreset": state.codex_deck.spawn_role,
+                "provider": state.codex_deck.spawn_provider,
+                "permissionPreset": state.codex_deck.spawn_permission,
+                "reasoningEffort": state.codex_deck.spawn_reasoning,
+                "cwd": state.codex_deck.spawn_cwd,
+                "prompt": msg,
+            }));
+        }
+    }
+}
+
+/// 右栏：可折叠「成员名册 | 源码 Diff | 日志与轨迹」透视抽屉。
+fn render_right_inspector_drawer(
     ui: &mut Ui,
-    w: &TeamWorkerInfo,
+    api: &ApiHub,
     state: &mut PanelsState,
     elapsed: f32,
 ) {
     let tp = active_palette();
-    let col = status_accent(&w.status);
-    let is_target = state.team_steer_target.as_deref() == Some(w.name.as_str());
-    let is_running = matches!(
-        w.status.trim().to_ascii_lowercase().as_str(),
-        "running" | "working" | "active"
-    );
+    let room = state.team_active_room.clone();
 
-    let resp = Frame::NONE
-        .fill(if is_target {
-            palette::mix_color(tp.surface_2, col, 0.14, 240)
-        } else {
-            tp.surface_1
-        })
-        .stroke(Stroke::new(
-            if is_target { 1.3_f32 } else { 1.0_f32 },
-            palette::with_alpha(col, if is_target { 210 } else { 120 }),
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 244 } else { 222 },
         ))
+        .stroke(Stroke::new(0.85, palette::with_alpha(tp.hairline, 150)))
         .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::symmetric(9, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dr, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
-                if is_running {
-                    let p = 0.5 + 0.5 * (elapsed * 4.2).sin();
-                    ui.painter().circle_filled(
-                        dr.center(),
-                        4.8 + p * 1.6,
-                        palette::with_alpha(col, 68),
-                    );
+            // 顶部 3 页签切换芯片
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                for tab in CodexDrawerTab::ALL {
+                    let active = state.codex_deck.right_drawer_tab == tab;
+                    let col = match tab {
+                        CodexDrawerTab::Members => tp.accent_primary,
+                        CodexDrawerTab::Diff => tp.semantic_ok,
+                        CodexDrawerTab::LogsTimeline => tp.accent_secondary,
+                    };
+                    if interactive_chip(ui, &tp, tab.label_zh(), active, col).clicked() {
+                        state.codex_deck.right_drawer_tab = tab;
+                        if tab == CodexDrawerTab::Diff {
+                            if let Some(aid) = state
+                                .codex_deck
+                                .selected_agent_id
+                                .clone()
+                                .or_else(|| state.codex_deck.agents().first().map(|a| a.id.clone()))
+                            {
+                                state.codex_deck.open_diff_for_agent(aid, api);
+                            }
+                        }
+                    }
                 }
-                ui.painter().circle_filled(dr.center(), 3.0, col);
-                let title = if w.role.trim().is_empty() {
-                    w.name.as_str()
-                } else {
-                    w.role.as_str()
-                };
-                ui.label(bold_text(
-                    truncate_chars(title, 18),
-                    type_scale::CAPTION,
-                    tp.text_primary,
-                ));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    semantic_badge(ui, &tp, status_label_zh(&w.status), col);
-                });
             });
+            ui.add_space(8.0);
 
-            ui.add_space(4.0);
-            let dur_txt = if w.elapsed_ms >= 1000 {
-                format!("{:.1}s", w.elapsed_ms as f64 / 1000.0)
-            } else if w.elapsed_ms > 0 {
-                format!("{}ms", w.elapsed_ms)
-            } else {
-                "-".to_string()
-            };
-            ui.label(mono_meta(
-                format!(
-                    "{} · {} · {}",
-                    w.host
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("local"),
-                    w.model
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("default"),
-                    dur_txt
-                ),
-                type_scale::MICRO,
-                tp.text_muted,
-            ));
+            ScrollArea::vertical()
+                .id_salt("team_right_drawer_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| match state.codex_deck.right_drawer_tab {
+                    CodexDrawerTab::Members => {
+                        render_drawer_members_tab(ui, api, state, &room, elapsed);
+                    }
+                    CodexDrawerTab::Diff => {
+                        let target_id = resolve_focused_codex_agent_id(state, &room);
+                        render_codex_diff_drawer(
+                            ui,
+                            api,
+                            &mut state.codex_deck,
+                            target_id.as_deref(),
+                            elapsed,
+                        );
+                    }
+                    CodexDrawerTab::LogsTimeline => {
+                        let target_id = resolve_focused_codex_agent_id(state, &room);
+                        let agent_opt = target_id
+                            .as_deref()
+                            .and_then(|id| state.codex_deck.find_agent(id))
+                            .cloned();
+                        if agent_opt.is_some()
+                            || matches!(
+                                room,
+                                TeamRoomId::Lobby
+                                    | TeamRoomId::CodexAgent(_)
+                                    | TeamRoomId::CodexCouncil(_)
+                                    | TeamRoomId::CodexPipeline(_)
+                            )
+                        {
+                            render_codex_logs_and_timeline_drawer(
+                                ui,
+                                &mut state.codex_deck,
+                                agent_opt.as_ref(),
+                                elapsed,
+                            );
+                        } else {
+                            render_team_dag_drawer_summary(ui, state, elapsed);
+                        }
+                    }
+                });
+        });
+}
 
-            if let Some(summary) = w
-                .last_output_summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(truncate_chars(summary, 72))
-                        .size(type_scale::MICRO)
-                        .color(tp.text_secondary),
-                );
-            }
-        })
-        .response
-        .interact(Sense::click());
-
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+fn resolve_focused_codex_agent_id(state: &PanelsState, room: &TeamRoomId) -> Option<String> {
+    if let TeamRoomId::CodexAgent(aid) = room {
+        return Some(aid.clone());
     }
-    if resp.clicked() {
-        if is_target {
-            state.team_steer_target = None;
-        } else {
-            state.team_steer_target = Some(w.name.clone());
+    let members = collect_room_codex_agents(state, room);
+    if let Some(ref sel) = state.codex_deck.selected_agent_id {
+        if members.iter().any(|m| m.id == *sel) {
+            return Some(sel.clone());
         }
+    }
+    members
+        .first()
+        .map(|m| m.id.clone())
+        .or_else(|| state.codex_deck.selected_agent_id.clone())
+}
+
+fn render_drawer_members_tab(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    room: &TeamRoomId,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let codex_members = collect_room_codex_agents(state, room);
+    let team_workers = collect_room_team_workers(state, room);
+
+    if codex_members.is_empty() && team_workers.is_empty() {
+        render_empty_glass_notice(
+            ui,
+            IconKind::CommitteeGroup,
+            "当前群聊暂无在线成员 · 派发专家或选择活跃团队后即可在此逐席切池、停止或定向 @。",
+            tp.accent_primary,
+            elapsed,
+        );
+        return;
+    }
+
+    let mut act_merged = CodexBubbleAction::default();
+    if !codex_members.is_empty() {
+        ui.label(bold_text(
+            format!("Codex 专家 ({})", codex_members.len()),
+            type_scale::MICRO,
+            tp.text_secondary,
+        ));
+        ui.add_space(4.0);
+        for ag in &codex_members {
+            let sel = state.codex_deck.selected_agent_id.as_deref() == Some(ag.id.as_str());
+            let act = render_codex_member_control_card(ui, api, ag, sel, elapsed);
+            merge_bubble_action(&mut act_merged, act);
+            ui.add_space(5.0);
+        }
+    }
+
+    if !team_workers.is_empty() {
+        ui.label(bold_text(
+            format!("团队分身 ({})", team_workers.len()),
+            type_scale::MICRO,
+            tp.text_secondary,
+        ));
+        ui.add_space(4.0);
+        for w in &team_workers {
+            let col = status_accent(&w.status);
+            let is_at = state.team_steer_target.as_deref() == Some(w.name.as_str());
+            Frame::NONE
+                .fill(if is_at {
+                    palette::mix_color(tp.surface_2, col, 0.14, 240)
+                } else {
+                    tp.surface_0
+                })
+                .stroke(Stroke::new(
+                    0.85,
+                    palette::with_alpha(if is_at { col } else { tp.hairline }, 170),
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(bold_text(
+                            truncate_chars(
+                                if w.role.trim().is_empty() {
+                                    &w.name
+                                } else {
+                                    &w.role
+                                },
+                                16,
+                            ),
+                            type_scale::MICRO + 0.5,
+                            tp.text_primary,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            semantic_badge(ui, &tp, status_label_zh(&w.status), col);
+                        });
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(mono_meta(
+                            format!(
+                                "{} · {}",
+                                w.host.as_deref().unwrap_or("local"),
+                                w.model.as_deref().unwrap_or("default")
+                            ),
+                            type_scale::MICRO,
+                            tp.text_muted,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if micro_pill_button(ui, "@Ta", tp.accent_primary, is_at).clicked() {
+                                state.team_steer_target =
+                                    if is_at { None } else { Some(w.name.clone()) };
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    if let Some(aid) = act_merged.mention_agent_id {
+        if let Some(ag) = state.codex_deck.find_agent(&aid) {
+            state.team_steer_target = Some(ag.display_name().to_string());
+        }
+        state.codex_deck.selected_agent_id = Some(aid);
+    }
+    if let Some(aid) = act_merged.open_diff_agent_id {
+        state.codex_deck.open_diff_for_agent(aid, api);
+    }
+    if let Some(aid) = act_merged.inspect_logs_agent_id {
+        state.codex_deck.selected_agent_id = Some(aid);
+        state.codex_deck.right_drawer_tab = CodexDrawerTab::LogsTimeline;
     }
 }
 
-fn render_team_detail_column(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
+fn render_team_dag_drawer_summary(ui: &mut Ui, state: &PanelsState, elapsed: f32) {
     let tp = active_palette();
-    let Some((sel_kind, sel_id)) = state.team_selected.clone() else {
+    let Some(ref detail) = state.team_detail else {
         render_empty_glass_notice(
             ui,
             IconKind::Layers,
-            "未选择团队实例 · 在左侧点击任意 Swarm 编队或 Committee 委员会，即可查看实时消息板、DAG 状态机与 Steer 纠偏面板。",
+            "暂无 Swarm / Committee DAG 明细。",
             tp.accent_secondary,
             elapsed,
         );
         return;
     };
 
-    let accent = kind_accent(&sel_kind);
-    block_card(ui, &tp, Some(accent), |ui| {
-        // 顶行：实例标题 + 二次确认 Kill 按钮
-        let detail_title = state
-            .team_detail
-            .as_ref()
-            .and_then(|d| {
-                if !d.title.trim().is_empty() {
-                    Some(d.title.as_str())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(sel_id.as_str());
-
+    if let Some(phase) = detail.phase.as_deref().filter(|s| !s.trim().is_empty()) {
         ui.horizontal_wrapped(|ui| {
-            semantic_badge(
-                ui,
-                &tp,
-                if sel_kind.eq_ignore_ascii_case("committee") {
-                    "Committee"
-                } else {
-                    "Swarm"
-                },
-                accent,
-            );
+            ui.label(bold_text("当前阶段:", type_scale::MICRO, tp.text_secondary));
+            semantic_badge(ui, &tp, phase, status_accent(phase));
+        });
+        ui.add_space(6.0);
+    }
+
+    let nodes = detail
+        .dag
+        .as_ref()
+        .map(|d| d.nodes.as_slice())
+        .unwrap_or(&[]);
+    if nodes.is_empty() {
+        ui.label(
+            RichText::new("当前团队实例暂无 DAG 节点，可点击顶栏「14态 DAG 详图」查看完整委员会审议视图。")
+                .size(type_scale::MICRO)
+                .color(tp.text_muted),
+        );
+        return;
+    }
+
+    ui.label(bold_text(
+        format!("DAG 任务节点 ({})", nodes.len()),
+        type_scale::MICRO,
+        tp.text_primary,
+    ));
+    ui.add_space(4.0);
+    for node in nodes {
+        let nc = status_accent(&node.status);
+        ui.horizontal_wrapped(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 2.8, nc);
             ui.label(bold_text(
-                truncate_chars(detail_title, 28),
-                type_scale::SUBTITLE,
+                if node.title.is_empty() {
+                    node.id.as_str()
+                } else {
+                    node.title.as_str()
+                },
+                type_scale::MICRO,
                 tp.text_primary,
             ));
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let confirm_key = format!(
-                    "{}:{}:{}",
-                    sel_kind,
-                    sel_id,
-                    state.team_steer_target.as_deref().unwrap_or("ALL")
-                );
-                let confirming = state.team_kill_confirm.as_deref() == Some(confirm_key.as_str());
-                if confirming {
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::Error),
-                        "确认终止",
-                        tp.semantic_err,
-                        true,
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        let target = state.team_steer_target.clone();
-                        let kill_all = target.is_none();
-                        api.kill_team_instance(sel_kind.clone(), sel_id.clone(), target, kill_all);
-                        state.team_kill_confirm = None;
-                    }
-                    if action_pill_button(ui, None, "取消", tp.text_secondary, false, elapsed)
-                        .clicked()
-                    {
-                        state.team_kill_confirm = None;
-                    }
-                } else {
-                    let lbl = if let Some(tgt) = &state.team_steer_target {
-                        format!("终止 {}", truncate_chars(tgt, 10))
-                    } else {
-                        "终止团队".to_string()
-                    };
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::Error),
-                        &lbl,
-                        tp.semantic_err,
-                        false,
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.team_kill_confirm = Some(confirm_key);
-                    }
-                }
-            });
+            semantic_badge(ui, &tp, status_label_zh(&node.status), nc);
         });
+        ui.add_space(3.0);
+    }
+}
 
-        ui.add_space(8.0);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        CodexAgentDto, CodexDeckOverviewResponse, CodexDeepSeekPricing, CodexPoolStatus,
+        CodexPoolTotals, TeamInstanceItem, TeamWorkerInfo,
+    };
+    use crate::theme::{apply_theme_for, ThemeId};
 
-        // 行内 Steer 纠偏输入框
-        ui.horizontal(|ui| {
-            let tgt_lbl = state
-                .team_steer_target
-                .as_deref()
-                .map(|t| format!("定向: {}", truncate_chars(t, 12)))
-                .unwrap_or_else(|| "全员广播".to_string());
-            semantic_badge(ui, &tp, &tgt_lbl, tp.accent_primary);
-            if state.team_steer_target.is_some()
-                && micro_pill_button(ui, "切回全员", tp.text_secondary, false).clicked()
-            {
-                state.team_steer_target = None;
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 96.0).max(140.0);
-            ui.add_sized(
-                vec2(input_w, 28.0),
-                TextEdit::singleline(&mut state.team_steer_input)
-                    .hint_text("输入 Steer 纠偏指令 (如聚焦某模块、停止重试)..."),
-            );
-            if action_pill_button(
-                ui,
-                Some(IconKind::Sparkles),
-                if state.team_action_busy {
-                    "发送中..."
-                } else {
-                    "发送 Steer"
+    #[test]
+    fn team_warroom_headless_dual_theme_responsive_three_layouts() {
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let ctx = egui::Context::default();
+
+        let mut st = PanelsState::default();
+        st.team_loaded = true;
+        st.codex_deck.loaded = true;
+        st.team_instances = vec![
+            TeamInstanceItem {
+                kind: "swarm".to_string(),
+                id: "sw-1".to_string(),
+                title: "并发重构编队".to_string(),
+                status: "running".to_string(),
+                members_count: 2,
+                working_count: 1,
+                workers: vec![TeamWorkerInfo {
+                    name: "rust-eng".to_string(),
+                    role: "桌面端架构".to_string(),
+                    status: "working".to_string(),
+                    last_output_summary: Some("正在汇总团队群聊室布局".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            TeamInstanceItem {
+                kind: "committee".to_string(),
+                id: "cm-1".to_string(),
+                title: "架构评审委员会".to_string(),
+                status: "deliberating".to_string(),
+                members_count: 3,
+                ..Default::default()
+            },
+        ];
+        st.codex_deck.overview = Some(CodexDeckOverviewResponse {
+            ok: true,
+            pool: CodexPoolStatus {
+                available: true,
+                codex_binary_found: true,
+                routing_mode: "smart".to_string(),
+                deepseek_pricing: CodexDeepSeekPricing {
+                    tier: "offpeak".to_string(),
+                    multiplier: 0.5,
+                    label: "闲时 0.5x".to_string(),
+                    ..Default::default()
                 },
-                tp.accent_primary,
-                true,
-                elapsed,
-            )
-            .clicked()
-                && !state.team_action_busy
-                && !state.team_steer_input.trim().is_empty()
-            {
-                state.team_action_busy = true;
-                let text = state.team_steer_input.trim().to_string();
-                let target = state.team_steer_target.clone();
-                let broadcast = target.is_none();
-                api.steer_team_instance(sel_kind.clone(), sel_id.clone(), text, target, broadcast);
-                state.team_steer_input.clear();
-            }
+                totals: CodexPoolTotals {
+                    total_agents: 1,
+                    running_agents: 1,
+                    total_saved_cny: 2.35,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            agents: vec![CodexAgentDto {
+                id: "cx-1".to_string(),
+                name: "蓝方总师".to_string(),
+                role_preset: "architect".to_string(),
+                provider: "deepseek".to_string(),
+                model: "deepseek-v4.1-flash".to_string(),
+                status: "running".to_string(),
+                stall_warning: Some("超过 90 秒无输出".to_string()),
+                stall_seconds: 95,
+                last_message: "已定位群聊三栏融合关键路径。".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
         });
+        st.codex_deck
+            .push_local_user_message("lobby", Some("蓝方总师".to_string()), "请核对 Diff 守卫");
 
-        ui.add_space(10.0);
-
-        // 实时消息板 / DAG / 日志流
-        ScrollArea::vertical()
-            .id_salt("team_detail_log_scroll")
-            .max_height(420.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let Some(detail) = &state.team_detail else {
-                    ui.label(
-                        RichText::new("正在拉取团队明细与实时消息流...")
-                            .size(type_scale::CAPTION)
-                            .color(tp.text_muted),
-                    );
-                    return;
+        for theme in [ThemeId::AbyssalBiolume, ThemeId::HorizonPorcelain] {
+            apply_theme_for(&ctx, theme);
+            for width in [1240.0_f32, 860.0_f32, 560.0_f32] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 760.0),
+                    )),
+                    ..Default::default()
                 };
-
-                // DAG 阶段与状态机节点条
-                if let Some(phase) = detail.phase.as_deref().filter(|s| !s.trim().is_empty()) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(bold_text(
-                            "当前状态机阶段:",
-                            type_scale::MICRO,
-                            tp.text_secondary,
-                        ));
-                        semantic_badge(ui, &tp, phase, status_accent(phase));
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_team_panel(ui, &api, &mut st, 1.0);
                     });
-                    ui.add_space(6.0);
-                }
-
-                let dag_nodes = detail
-                    .dag
-                    .as_ref()
-                    .map(|d| d.nodes.as_slice())
-                    .unwrap_or(&[]);
-                if !dag_nodes.is_empty() {
-                    ui.label(bold_text(
-                        format!("DAG 任务节点 ({})", dag_nodes.len()),
-                        type_scale::CAPTION,
-                        tp.text_primary,
-                    ));
-                    ui.add_space(4.0);
-                    for node in dag_nodes {
-                        let nc = status_accent(&node.status);
-                        ui.horizontal_wrapped(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 2.8, nc);
-                            ui.label(bold_text(
-                                if node.title.is_empty() {
-                                    node.id.as_str()
-                                } else {
-                                    node.title.as_str()
-                                },
-                                type_scale::MICRO,
-                                tp.text_primary,
-                            ));
-                            semantic_badge(ui, &tp, status_label_zh(&node.status), nc);
-                            if !node.owner_member.is_empty() {
-                                ui.label(mono_meta(
-                                    &node.owner_member,
-                                    type_scale::MICRO,
-                                    tp.text_muted,
-                                ));
-                            }
-                        });
-                    }
-                    ui.add_space(8.0);
-                }
-
-                // 实时公告板与日志流
-                let combined_logs: Vec<&crate::models::TeamLogEntry> =
-                    if !detail.recent_logs.is_empty() {
-                        detail.recent_logs.iter().collect()
-                    } else {
-                        detail.board.iter().collect()
-                    };
-                ui.label(bold_text(
-                    format!("实时消息板与日志流 ({})", combined_logs.len()),
-                    type_scale::CAPTION,
-                    tp.text_primary,
-                ));
-                ui.add_space(4.0);
-
-                if combined_logs.is_empty() {
-                    ui.label(
-                        RichText::new("暂无实时消息或日志记录")
-                            .size(type_scale::CAPTION)
-                            .color(tp.text_muted),
-                    );
-                } else {
-                    for entry in combined_logs.iter().rev().take(40) {
-                        let lc = if entry.kind.to_ascii_lowercase().contains("error")
-                            || entry.kind.to_ascii_lowercase().contains("fail")
-                        {
-                            tp.semantic_err
-                        } else if entry.kind.to_ascii_lowercase().contains("warn")
-                            || entry.kind.to_ascii_lowercase().contains("attention")
-                        {
-                            tp.semantic_warn
-                        } else {
-                            tp.accent_secondary
-                        };
-                        let sender = entry
-                            .agent
-                            .as_deref()
-                            .or(entry.worker_name.as_deref())
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(if entry.source.is_empty() {
-                                "system"
-                            } else {
-                                entry.source.as_str()
-                            });
-                        let ts_str = entry.at.as_deref().or(entry.time.as_deref()).unwrap_or("");
-                        Frame::NONE
-                            .fill(palette::with_alpha(tp.surface_2, 185))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(bold_text(sender, type_scale::MICRO, lc));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(mono_meta(
-                                            short_iso_time(ts_str),
-                                            type_scale::MICRO,
-                                            tp.text_muted,
-                                        ));
-                                    });
-                                });
-                                ui.label(
-                                    RichText::new(&entry.text)
-                                        .size(type_scale::CAPTION)
-                                        .color(tp.text_primary),
-                                );
-                            });
-                        ui.add_space(4.0);
-                    }
-                }
-            });
-    });
+                });
+                assert!(!out.shapes.is_empty());
+            }
+        }
+    }
 }

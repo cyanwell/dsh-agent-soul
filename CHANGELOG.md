@@ -1,3 +1,19 @@
+## [4.2.8-preview.1] — 2026-12-16
+
+AgentSoul v4.2.8-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **反重力 Codex 专家台 v3.0 × 团队指挥台（Swarm）× 委员会审议「一体化团队作战群聊室」**：
+  - **Node Core 零依赖原生引擎**：新建 `src/team/{codex-engine,codex-cost-radar,codex-git-diff,codex-sessions}.mjs`（严格纯 Node 22 内置模块，零第三方 npm 依赖），以 `child_process.spawn` 驱动 `codex exec` / `exec resume` + `~/.codex/sessions` rollout JSONL 增量尾读 + `-o lastMsgFile` 终态兜底；完整落地三池智能路由（`smart / auto / official / ssll / deepseek`）、DeepSeek UTC+8 分时电价雷达（闲时 `0.5x` / 高峰 `1x`）与省钱估算、5 大角色预设（架构总师 / 全栈主力 / 高频苦力 / 红队 QA / 极速调研）、单向无环容灾 DAG（`deepseek → official → ssll`）、官方 5h/7d 额度前瞻冷却、卡顿看门狗与 DeepSeek 384K 输出预算熔断、红蓝对抗议会（失败原子回滚）、串联自动接力流水线（`build_audit_fix` / `research_build_verify`）、中文路径安全 Diff（严禁 `..`/绝对路径/符号链接越界）、近 14 天历史会话打捞、凭据最小隔离脱敏、原子台账与 Markdown 战报导出；
+  - **TeamHub 与 Swarm 深度整合**：`src/team/team-hub.mjs` 扩展 `TEAM_KINDS = ['swarm', 'committee', 'codex']`，`src/team/team-http.mjs` 新增 14 个 `/api/team/codex/*` 路由（全量回环 + `X-Soul-Token` + 只读门禁），`plugins/soul-swarm/lib/adapters.mjs` 新增原生 `createCodexAdapter` 适配器；
+  - **Rust 原生 GPU 一体化团队作战群聊室**：新增 `src/panels/codex_deck_panel.rs` 并重构 `src/panels/team_panel.rs` / `src/models.rs` / `src/api.rs` / `src/main.rs`，将团队指挥台、Codex 专家台与委员会审议彻底合并为三栏响应式群聊界面（左栏频道列表 + 三池路由/电价雷达 + 4 合 1 开群动作；中栏统一群聊气泡流 + 流水线进度条 + 看门狗一键「升 GPT 接管」+ `@全体/@成员` 快捷输入舱；右栏可折叠成员名册 / 红绿源码 Diff 审查 / 原始终端与工具轨迹；委员会保留右上角一键切入 14 态矢量状态机与 DAG 详图）。
+- **对话界面欢迎图构图自适应重构**：
+  - 修复 `src/ui_assets.rs` 中 `ThemeId::TideLetterR2` 欢迎图被本机私享青釉皮肤覆盖顶替的问题；
+  - 重构 `src/workspace/mod.rs` `render_tide_arc_welcome_hero`：`TideLetterR2` 保留经典左右分栏护脸裁切（`focus=(0.50, 0.36)`）+ 48px 渐变斜切；其余 11 套主题采用「上方 16:9 完整宽屏剧照 + 中间标题 + 下方横向 3 列快捷启程卡」布局，永不切掉人物半张脸、永不截断第 3 张启程卡；空会话态物理禁显 `↓ 回到底部` 浮钮并补齐工作区提示左侧 8px 间距。
+- **复活全站「七大表面材质工艺」真实物理与几何管线**：
+  - 打通 `theme.rs` (`effective_surface_style`) → `soul_gfx/mod.rs` (`SdfSurfaceStyle::from_theme_with_overrides`) → `soul_gfx/stage_widgets.rs` (`paint_surface_style_craft_overlay`) → `ui_kit.rs` → `tide_r2.rs`（含顶部三大 UI 预设展示卡）→ `theme_center.rs`：
+    - 磨砂玻璃（16px 柔光磨砂 + 显式 L1 受控微折射 `<= 0.06`）、液态折射（20px 大圆角 + 双轨镜面流光 + 深投影 + 顶棱焦散弧线）、宣纸乌丝（4px 微角 + 0.75px 乌丝外框 + 3.5px 内缩双框 + 纤维噪点 + 右下朱砂微印）、战术斜切（`[5,14,5,14]` 45° 斜切八边形 + 1.35px 边线 + L 形校准角标）、手账书签（12px 暖边 + 内部虚线针脚 + 右上双色燕尾书签）、极光双线（16px + 双轨极光描边 + 3.5px 内缩发光双框 + 四角微芒）、纯色素面（纯色实底零模糊零噪点零阴影零高光）；
+    - 五维深度工坊修复 `glass_blur_px` 默认换算 10× 偏差与滑块标签垂直间距，并新增 72px 实时光学样板预览卡。
+
 ## [4.2.7-preview.2] — 2026-12-16
 
 AgentSoul v4.2.7-preview.2（`v4main` 预览轨实机热修；稳定轨 `ASstable` 维持 `v4.1.2`）：

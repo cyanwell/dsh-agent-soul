@@ -4160,7 +4160,8 @@ pub struct UiPresetShowcaseCard<'a> {
 }
 
 /// Theme Center top UI Preset Showcase Cards (`ORIGINAL` / `TIDAL LETTERS` / `CUSTOM`).
-/// Strictly obeys G-028 equal-width grid discipline; returns clicked card index.
+/// Strictly obeys G-028 equal-width grid discipline and live-reflects the active
+/// `SurfaceStyleOverride` (45° chamfer / liquid glass / paper / bookmark / double-rim / solid).
 pub fn render_ui_preset_showcase_cards(
     ui: &mut Ui,
     cards: &[UiPresetShowcaseCard<'_>],
@@ -4168,7 +4169,11 @@ pub fn render_ui_preset_showcase_cards(
     if cards.is_empty() {
         return None;
     }
-    let tokens = ArcBlueprintTokens::active();
+    let tp = active_palette();
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(&tp, &ov);
+    let tokens = ArcBlueprintTokens::from_palette(&tp, tp.id == ThemeId::TideLetterR2);
+    let elapsed = ui.ctx().input(|i| i.time as f32);
     let count = cards.len();
     let gap = 12.0;
     let total_w = ui.available_width().max(420.0);
@@ -4191,31 +4196,68 @@ pub fn render_ui_preset_showcase_cards(
             } else {
                 tokens.paper
             };
-            p.rect_filled(rect, CornerRadius::same(1), bg);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(1),
-                Stroke::new(
-                    if card.active { 1.4_f32 } else { 0.9_f32 },
-                    if card.active || resp.hovered() {
-                        tokens.accent
-                    } else {
-                        palette::with_alpha(tokens.hairline_muted, 175)
-                    },
-                ),
-                StrokeKind::Inside,
+            let hover_pos = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos())
+                .filter(|&m| rect.expand(36.0).contains(m));
+            let card_accent = if card.active || resp.hovered() {
+                Some(tokens.accent)
+            } else {
+                None
+            };
+            let mut st = crate::soul_gfx::SdfSurfaceStyle::from_theme_with_overrides(
+                &tp,
+                &ov,
+                None,
+                Some(bg),
+                card_accent,
+                None,
+                card.active || resp.hovered(),
+                hover_pos,
             );
-            // Top accent rule + corner seal
             if card.active {
+                st.border_width = st.border_width.max(1.45);
+                st.border_color = palette::with_alpha(tokens.accent, 236);
+            } else if resp.hovered() {
+                st.border_color = palette::with_alpha(tokens.accent, 198);
+            }
+            crate::soul_gfx::paint_sdf_surface(p, rect, &st);
+            crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+                p,
+                rect,
+                &tp,
+                eff_surface,
+                elapsed,
+            );
+
+            // Top accent rule adapted to the active surface geometry (chamfer / rounded / paper)
+            let (bar_left_inset, bar_right_inset) = match st.shape {
+                crate::soul_gfx::ClipShape::Chamfer45 { corners } => {
+                    (corners[0].max(6.0), corners[1].max(16.0))
+                }
+                crate::soul_gfx::ClipShape::RoundedRect { radius } => {
+                    let inset = (radius * 0.65).clamp(4.0, 18.0);
+                    (inset, inset)
+                }
+                crate::soul_gfx::ClipShape::Hexagon { .. } => (16.0, 16.0),
+            };
+            if card.active {
+                let bar_w = (rect.width() - bar_left_inset - bar_right_inset).max(24.0);
                 p.rect_filled(
-                    Rect::from_min_size(rect.left_top(), vec2(rect.width(), 2.5)),
-                    CornerRadius::ZERO,
+                    Rect::from_min_size(
+                        pos2(rect.left() + bar_left_inset, rect.top() + 1.0),
+                        vec2(bar_w, 2.5),
+                    ),
+                    CornerRadius::same(1),
                     tokens.accent,
                 );
             } else {
                 p.rect_filled(
-                    Rect::from_min_size(rect.left_top(), vec2(18.0, 2.5)),
-                    CornerRadius::ZERO,
+                    Rect::from_min_size(
+                        pos2(rect.left() + bar_left_inset, rect.top() + 1.0),
+                        vec2(20.0, 2.5),
+                    ),
+                    CornerRadius::same(1),
                     tokens.steel_decor,
                 );
             }
@@ -4225,13 +4267,36 @@ pub fn render_ui_preset_showcase_cards(
                 pos2(rect.left() + 12.0, rect.top() + 14.0),
                 vec2(rect.width() - 24.0, 62.0),
             );
-            p.rect_filled(preview_rect, CornerRadius::ZERO, tokens.canvas_bg);
-            p.rect_stroke(
-                preview_rect,
-                CornerRadius::ZERO,
-                Stroke::new(0.75_f32, palette::with_alpha(tokens.hairline_muted, 145)),
-                StrokeKind::Inside,
-            );
+            let preview_r = match eff_surface {
+                crate::theme::SurfaceStyleOverride::Chamfer => 0u8,
+                crate::theme::SurfaceStyleOverride::Paper => 3u8,
+                crate::theme::SurfaceStyleOverride::LiquidGlass => 10u8,
+                crate::theme::SurfaceStyleOverride::Glass
+                | crate::theme::SurfaceStyleOverride::DoubleRim => 8u8,
+                crate::theme::SurfaceStyleOverride::Bookmark => 6u8,
+                crate::theme::SurfaceStyleOverride::Solid => 4u8,
+            };
+            if eff_surface == crate::theme::SurfaceStyleOverride::Chamfer {
+                let pts = crate::soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                    preview_rect,
+                    crate::soul_gfx::ClipShape::Chamfer45 {
+                        corners: [3.0, 9.0, 3.0, 9.0],
+                    },
+                );
+                p.add(Shape::convex_polygon(
+                    pts,
+                    tokens.canvas_bg,
+                    Stroke::new(0.85_f32, palette::with_alpha(tokens.hairline_muted, 165)),
+                ));
+            } else {
+                p.rect_filled(preview_rect, CornerRadius::same(preview_r), tokens.canvas_bg);
+                p.rect_stroke(
+                    preview_rect,
+                    CornerRadius::same(preview_r),
+                    Stroke::new(0.75_f32, palette::with_alpha(tokens.hairline_muted, 145)),
+                    StrokeKind::Inside,
+                );
+            }
             match idx {
                 0 => {
                     // ORIGINAL classic workbench schematic (top bar + left rail + two cards)
@@ -4272,7 +4337,7 @@ pub fn render_ui_preset_showcase_cards(
                     );
                 }
                 _ => {
-                    // CUSTOM importable preset schematic
+                    // CUSTOM / ISLAND preset schematic
                     paint_arc_domain_icon(
                         &p,
                         preview_rect.center(),
@@ -4313,7 +4378,12 @@ pub fn render_ui_preset_showcase_cards(
                     pos2(rect.right() - 62.0, ty - 7.0),
                     vec2(50.0, 16.0),
                 );
-                p.rect_filled(tag, CornerRadius::ZERO, tokens.accent);
+                let tag_r = if eff_surface == crate::theme::SurfaceStyleOverride::Chamfer {
+                    0
+                } else {
+                    preview_r.min(4)
+                };
+                p.rect_filled(tag, CornerRadius::same(tag_r), tokens.accent);
                 p.text(
                     tag.center(),
                     Align2::CENTER_CENTER,

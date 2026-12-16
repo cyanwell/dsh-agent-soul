@@ -22,6 +22,10 @@ const sseIpCounts = new Map();
 export const TEAM_READ_ROUTES = Object.freeze([
   '/api/team/overview',
   '/api/team/instances',
+  '/api/team/codex/overview',
+  '/api/team/codex/pool',
+  '/api/team/codex/sessions',
+  '/api/team/codex/report',
 ]);
 
 export function disposeTeamSse() {
@@ -180,6 +184,270 @@ export async function handleTeamHttp(req, res, url, deps = {}) {
       const includeLinkedSwarms = parseBoolParam(url.searchParams.get('includeLinkedSwarms'), true);
       const data = await hub.listInstances({ kind, status, includeLinkedSwarms });
       sendJson(res, 200, data, isHead);
+      return true;
+    }
+
+    // 2.5 Codex 专家台原生路由 /api/team/codex/*
+    if (p === '/api/team/codex' || p.startsWith('/api/team/codex/')) {
+      const cx = typeof hub.getCodexEngine === 'function' ? hub.getCodexEngine() : hub.codexEngine || null;
+      if (!cx) {
+        sendJson(res, 503, {
+          ok: false,
+          code: 'CODEX_ENGINE_UNAVAILABLE',
+          error: 'codex-engine-unavailable',
+          message: 'Codex 专家台引擎尚未挂载',
+        }, isHead);
+        return true;
+      }
+
+      const safeErr = (err) => {
+        const raw = String((err && err.message) || err || '请求失败');
+        return typeof cx._redact === 'function' ? cx._redact(raw).slice(0, 300) : raw.slice(0, 300);
+      };
+
+      // GET /api/team/codex/overview
+      if (p === '/api/team/codex/overview') {
+        if (!isGetOrHead) {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' });
+          return true;
+        }
+        const ov = cx.getOverview();
+        sendJson(res, 200, { ok: true, ...ov }, isHead);
+        return true;
+      }
+
+      // GET / POST /api/team/codex/pool
+      if (p === '/api/team/codex/pool') {
+        if (isGetOrHead) {
+          sendJson(res, 200, { ok: true, pool: cx.getPoolStatus() }, isHead);
+          return true;
+        }
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '仅支持 GET 或 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止修改三池配置' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        try {
+          const pool = cx.setPoolConfig(body);
+          sendJson(res, 200, { ok: true, pool });
+        } catch (e) {
+          sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'POOL_CONFIG_ERROR', error: safeErr(e) });
+        }
+        return true;
+      }
+
+      // POST /api/team/codex/spawn
+      if (p === '/api/team/codex/spawn') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止拉起 Codex 专家' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        try {
+          const agent = cx.spawnAgent(body);
+          sendJson(res, 200, { ok: true, agent });
+        } catch (e) {
+          sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'SPAWN_FAILED', error: safeErr(e) });
+        }
+        return true;
+      }
+
+      // POST /api/team/codex/council
+      if (p === '/api/team/codex/council') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止召开红蓝议会' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        try {
+          const result = cx.startCouncil(body);
+          sendJson(res, 200, { ok: true, councilId: result.councilId, agents: result.agents });
+        } catch (e) {
+          sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'COUNCIL_FAILED', error: safeErr(e) });
+        }
+        return true;
+      }
+
+      // POST /api/team/codex/pipeline
+      if (p === '/api/team/codex/pipeline') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止启动流水线' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        try {
+          const pipeline = cx.startPipeline(body);
+          sendJson(res, 200, { ok: true, pipeline });
+        } catch (e) {
+          sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'PIPELINE_FAILED', error: safeErr(e) });
+        }
+        return true;
+      }
+
+      // POST /api/team/codex/clear
+      if (p === '/api/team/codex/clear') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止清理专家记录' });
+          return true;
+        }
+        const cleared = cx.clearFinishedAgents();
+        sendJson(res, 200, { ok: true, removed: cleared.removed, removedIds: cleared.removedIds });
+        return true;
+      }
+
+      // GET /api/team/codex/sessions
+      if (p === '/api/team/codex/sessions') {
+        if (!isGetOrHead) {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' });
+          return true;
+        }
+        const days = Number(url.searchParams.get('days')) || 14;
+        const limit = Number(url.searchParams.get('limit')) || 40;
+        const query = url.searchParams.get('query') || '';
+        const cwdFilter = url.searchParams.get('cwd') || '';
+        const sessions = cx.listSessions({ days, limit, cwdFilter, query });
+        sendJson(res, 200, { ok: true, sessions }, isHead);
+        return true;
+      }
+
+      // POST /api/team/codex/sessions/resume
+      if (p === '/api/team/codex/sessions/resume') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止恢复会话' });
+          return true;
+        }
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        try {
+          const agent = cx.resumeSession(body);
+          sendJson(res, 200, { ok: true, agent });
+        } catch (e) {
+          sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'RESUME_FAILED', error: safeErr(e) });
+        }
+        return true;
+      }
+
+      // GET /api/team/codex/report
+      if (p === '/api/team/codex/report') {
+        if (!isGetOrHead) {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' });
+          return true;
+        }
+        const idsRaw = url.searchParams.get('ids') || '';
+        const agentIds = idsRaw ? idsRaw.split(',').map((s) => s.trim()).filter(Boolean) : null;
+        const markdown = cx.buildMarkdownReport({ agentIds });
+        sendJson(res, 200, { ok: true, markdown }, isHead);
+        return true;
+      }
+
+      // 匹配 /api/team/codex/agents/:id/(steer|switch-provider|stop|diff)
+      const cm = /^\/api\/team\/codex\/agents\/([^/]+)\/(steer|switch-provider|stop|diff)$/.exec(p);
+      if (cm) {
+        let agentId = '';
+        try { agentId = decodeURIComponent(cm[1]); }
+        catch {
+          sendJson(res, 400, { ok: false, code: 'BAD_URI_ENCODING', error: '非法路径参数编码' }, isHead);
+          return true;
+        }
+        const subAction = cm[2];
+
+        if (subAction === 'diff') {
+          if (!isGetOrHead) {
+            sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' });
+            return true;
+          }
+          try {
+            const relFile = url.searchParams.get('file') || '';
+            const { summary, fileDiff } = await cx.getAgentDiff(agentId, relFile);
+            if (fileDiff && fileDiff.ok === false && (fileDiff.code === 'PATH_TRAVERSAL_DENIED' || fileDiff.code === 'SYMLINK_ESCAPE_DENIED')) {
+              sendJson(res, 400, { ok: false, code: fileDiff.code, error: fileDiff.error, summary, fileDiff }, isHead);
+              return true;
+            }
+            sendJson(res, 200, { ok: true, summary, fileDiff }, isHead);
+          } catch (e) {
+            sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'DIFF_FAILED', error: safeErr(e) }, isHead);
+          }
+          return true;
+        }
+
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+          return true;
+        }
+        if (!checkWriteAuth(req, res, url, deps)) return true;
+        if (isReadonlyMode(deps)) {
+          sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止操作 Codex 专家' });
+          return true;
+        }
+
+        let body;
+        try { body = await readJsonBody(req); }
+        catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+
+        try {
+          if (subAction === 'steer') {
+            const agent = cx.steerAgent(agentId, body.message ?? body.text ?? '');
+            sendJson(res, 200, { ok: true, agent });
+            return true;
+          }
+          if (subAction === 'switch-provider') {
+            const agent = cx.switchAgentProvider(agentId, body.targetProvider, {
+              extraInstruction: body.extraInstruction || '',
+            });
+            sendJson(res, 200, { ok: true, agent });
+            return true;
+          }
+          if (subAction === 'stop') {
+            const agent = cx.stopAgent(agentId, { remove: Boolean(body.remove) });
+            sendJson(res, 200, { ok: true, agent });
+            return true;
+          }
+        } catch (e) {
+          sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'CODEX_ACTION_FAILED', error: safeErr(e) });
+          return true;
+        }
+      }
+
+      sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: '未知 Codex 专家台路由: ' + p }, isHead);
       return true;
     }
 

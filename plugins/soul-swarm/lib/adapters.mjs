@@ -598,6 +598,159 @@ export function createSoulNativeAdapter({ harnessRuntime = null, store = null, l
   };
 }
 
+export function createCodexAdapter({ teamHub = null, codexEngine = null, log = () => {} } = {}) {
+  function resolveEngine() {
+    if (codexEngine) return codexEngine;
+    const hub = teamHub || globalThis.__teamHub || null;
+    if (!hub) return null;
+    if (hub.codexEngine) return hub.codexEngine;
+    if (typeof hub.getCodexEngine === 'function') return hub.getCodexEngine();
+    return null;
+  }
+
+  return {
+    name: 'codex',
+    capabilities: Object.freeze({
+      create: true,
+      followup: true,
+      steer: true,
+      cancel: true,
+      dispose: true,
+      scopedTools: false,
+      freeParking: true,
+    }),
+
+    isOnline() {
+      const engine = resolveEngine();
+      return Boolean(engine && (typeof engine.isAvailable === 'function' ? engine.isAvailable() : true));
+    },
+
+    async spawn(spec = {}) {
+      const engine = resolveEngine();
+      if (!engine) {
+        return { ok: false, code: 'CODEX_UNAVAILABLE', message: 'Codex 专家台引擎尚未挂载（teamHub.codexEngine 不可用）' };
+      }
+      if (typeof engine.isAvailable === 'function' && !engine.isAvailable()) {
+        return { ok: false, code: 'CODEX_BINARY_MISSING', message: '本机未检测到 Codex CLI，无法派发 codex 席位' };
+      }
+      try {
+        const agent = engine.spawnAgent({
+          name: spec.title || spec.name || undefined,
+          prompt: spec.prompt || '',
+          cwd: spec.cwd || process.cwd(),
+          rolePreset: spec.rolePreset || spec.preset || undefined,
+          provider: spec.provider || 'auto',
+          model: spec.model || undefined,
+          reasoningEffort: spec.reasoningEffort || undefined,
+          permissionPreset: spec.permissionPreset || undefined,
+        });
+        return {
+          ok: true,
+          host: 'codex',
+          sessionId: agent.id,
+          delivered: Boolean(spec.prompt),
+          details: agent,
+        };
+      } catch (e) {
+        log('codex spawn failed: ' + String((e && e.message) || e), 'error');
+        return {
+          ok: false,
+          code: (e && e.code) || 'SPAWN_FAILED',
+          message: String((e && e.message) || e),
+        };
+      }
+    },
+
+    async followup({ sessionId, text }) {
+      const engine = resolveEngine();
+      if (!engine) {
+        return { ok: false, code: 'CODEX_UNAVAILABLE', message: 'Codex 专家台引擎不可用' };
+      }
+      try {
+        const agent = engine.steerAgent(String(sessionId), String(text || ''));
+        return { ok: true, delivered: true, data: agent };
+      } catch (e) {
+        return { ok: false, code: (e && e.code) || 'FOLLOWUP_FAILED', message: String((e && e.message) || e) };
+      }
+    },
+
+    async steer({ sessionId, text }) {
+      const engine = resolveEngine();
+      if (!engine) {
+        return { ok: false, code: 'CODEX_UNAVAILABLE', message: 'Codex 专家台引擎不可用' };
+      }
+      try {
+        const agent = engine.steerAgent(String(sessionId), String(text || ''));
+        return { ok: true, delivered: true, data: agent };
+      } catch (e) {
+        return { ok: false, code: (e && e.code) || 'STEER_FAILED', message: String((e && e.message) || e) };
+      }
+    },
+
+    async cancel({ sessionId }) {
+      const engine = resolveEngine();
+      if (!engine) {
+        return { ok: false, code: 'CODEX_UNAVAILABLE', message: 'Codex 专家台引擎不可用' };
+      }
+      try {
+        const agent = engine.stopAgent(String(sessionId), { remove: false });
+        return { ok: true, cancelled: true, data: agent };
+      } catch (e) {
+        return { ok: false, code: (e && e.code) || 'CANCEL_FAILED', message: String((e && e.message) || e) };
+      }
+    },
+
+    async dispose({ sessionId }) {
+      const engine = resolveEngine();
+      if (!engine) return { ok: true };
+      try {
+        if (engine.getAgent(String(sessionId))) {
+          engine.stopAgent(String(sessionId), { remove: false });
+        }
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, code: (e && e.code) || 'DISPOSE_FAILED', message: String((e && e.message) || e) };
+      }
+    },
+
+    async probeStatus({ sessionId }) {
+      const engine = resolveEngine();
+      if (!engine) return { ok: false, code: 'CODEX_UNAVAILABLE' };
+      const agent = engine.getAgent(String(sessionId));
+      if (!agent) return { ok: false, code: 'AGENT_NOT_FOUND', live: false, status: 'unknown', lastError: null };
+      return {
+        ok: true,
+        live: agent.status === 'running',
+        status: agent.status,
+        lastError: agent.status === 'error' ? (agent.phase || 'error') : null,
+      };
+    },
+
+    async readRecentTrace({ sessionId, tailFrames = 40 }) {
+      const engine = resolveEngine();
+      if (!engine) return { ok: false, code: 'CODEX_UNAVAILABLE', events: [] };
+      const agent = engine.getAgent(String(sessionId));
+      if (!agent) return { ok: false, code: 'AGENT_NOT_FOUND', events: [] };
+      const timeline = Array.isArray(agent.timeline) ? agent.timeline.slice(-Math.max(5, Number(tailFrames) || 40)) : [];
+      const events = timeline.map((ev, idx) => ({
+        seq: idx + 1,
+        time: Date.parse(ev.at || '') || 0,
+        kind: ev.kind === 'tool' ? 'tool_call' : ev.kind === 'error' ? 'error' : ev.kind === 'done' ? 'turn_end' : 'text',
+        name: ev.title || ev.kind,
+        text: `${ev.title || ''}${ev.detail ? ': ' + ev.detail : ''}`,
+      }));
+      return {
+        ok: true,
+        source: 'codex',
+        totalFrames: timeline.length,
+        events,
+      };
+    },
+
+    disposeAll() {},
+  };
+}
+
 export function createExternalAdapter() {
   return {
     name: 'external',

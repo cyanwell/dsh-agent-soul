@@ -145,6 +145,7 @@ import { isPluginsPath, handlePluginsApi, hasPluginRoute, dispatchPluginRoute, b
 import { isPluginMarketplacePath } from './web/plugin-marketplace-http.mjs';
 import { createBuiltinPluginDescriptors, createFirstClassRepoPluginDescriptors } from './plugins/index.mjs';
 import { createTeamHub } from './team/team-hub.mjs';
+import { createCodexEngine } from './team/codex-engine.mjs';
 import { disposeTeamSse } from './team/team-http.mjs';
 import { createCognitiveHub } from './cognitive/cognitive-hub.mjs';
 import { registerCoderTools } from './harness/coder-tools.mjs';
@@ -1587,7 +1588,11 @@ if (!(config.harness && config.harness.bridgeSoulTools === false)) {
   }
 }
 
-// ★ v2.2.5：原生一等「智能体团队内核（Swarm × Committee）」与「认知哨兵内核（DejaVu 3.0 × HMM）」
+// ★ v2.2.5 / v4.2.8：原生一等「智能体团队内核（Swarm × Committee × Codex 专家台）」与「认知哨兵内核（DejaVu 3.0 × HMM）」
+const codexEngine = createCodexEngine({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  config,
+});
 const teamHub = createTeamHub({
   dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
   pluginHost,
@@ -1595,6 +1600,7 @@ const teamHub = createTeamHub({
   harnessRuntime,
   store,
   bus,
+  codexEngine,
   readonly: isSafeReadonlyOrManaged,
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
@@ -2598,6 +2604,7 @@ async function shutdown(reason, opts = {}) {
   try { if (aurabotCoordinator && typeof aurabotCoordinator.dispose === 'function') aurabotCoordinator.dispose(); } catch {}
   try { disposeTeamSse(); } catch {}
   try { if (teamHub && typeof teamHub.dispose === 'function') await teamHub.dispose(); } catch {}
+  try { if (codexEngine && typeof codexEngine.dispose === 'function') codexEngine.dispose(); } catch {}
   try { if (cognitiveHub && typeof cognitiveHub.dispose === 'function') cognitiveHub.dispose(); } catch {}
   try { await pluginHost.disposeAll(); } catch {}
   try { await mcpClientHub.disposeAll(); } catch {}

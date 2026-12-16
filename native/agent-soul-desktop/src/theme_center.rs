@@ -1932,7 +1932,7 @@ fn resolve_mascot_thumb(
     None
 }
 
-/// 绘制统一 SDF 主题容器卡。
+/// 绘制统一 SDF 主题容器卡（完整响应七大表面材质工艺与工艺微饰）。
 fn themed_sdf_section(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -1955,12 +1955,27 @@ fn themed_sdf_section(
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(52.0).contains(m));
-    let mut st =
-        SdfSurfaceStyle::from_theme(tp, None, Some(fill), Some(accent), None, true, hover_pos);
-    if tp.glass_refraction > 0.02 {
-        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
-    }
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(tp, &ov);
+    let st = SdfSurfaceStyle::from_theme_with_overrides(
+        tp,
+        &ov,
+        None,
+        Some(fill),
+        Some(accent),
+        None,
+        true,
+        hover_pos,
+    );
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
+    let elapsed = ui.ctx().input(|i| i.time as f32);
+    crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        rect,
+        tp,
+        eff_surface,
+        elapsed,
+    );
 }
 
 /// 渲染原生旗舰四分页主题中心主面板顶部的 JOUSKA 三大 UI 预设展示卡与快捷操作条。
@@ -2997,9 +3012,12 @@ fn render_hero_companion_card(
     });
 
     let card_rect = inner.response.rect;
-    let st = SdfSurfaceStyle::from_theme(
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(tp, &ov);
+    let st = SdfSurfaceStyle::from_theme_with_overrides(
         tp,
-        Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
+        &ov,
+        None,
         Some(palette::mix_color(
             tp.surface_1,
             eff_pal.accent_secondary,
@@ -3012,6 +3030,13 @@ fn render_hero_companion_card(
         None,
     );
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, card_rect, &st);
+    crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        card_rect,
+        tp,
+        eff_surface,
+        elapsed,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -3647,8 +3672,11 @@ fn render_store_theme_card(
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| card_rect.expand(40.0).contains(m));
-    let st = SdfSurfaceStyle::from_theme(
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(tp, &ov);
+    let st = SdfSurfaceStyle::from_theme_with_overrides(
         tp,
+        &ov,
         None,
         Some(palette::mix_color(
             tp.bg_card,
@@ -3668,6 +3696,13 @@ fn render_store_theme_card(
         hover_pos,
     );
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, card_rect, &st);
+    crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        card_rect,
+        tp,
+        eff_surface,
+        elapsed,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -4183,18 +4218,28 @@ fn render_five_axis_drawer(
                 }
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+        let eff_pal_for_surface = effective_palette_for(state.draft_theme, &ov);
+        let eff_surface = crate::theme::effective_surface_style(&eff_pal_for_surface, &ov);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             ui.label(
                 RichText::new("玻璃模糊半径")
                     .size(type_scale::CAPTION)
                     .color(tp.text_secondary),
             );
-            let default_blur_px = (state.draft_theme.palette().glass_refraction / 0.65 * 48.0)
-                .round()
-                .clamp(0.0, 48.0) as u8;
-            let mut blur_f = ov.glass_blur_px.unwrap_or(default_blur_px) as f32;
+            let default_blur_px = if eff_surface == SurfaceStyleOverride::Solid {
+                0u8
+            } else {
+                (eff_pal_for_surface.glass_refraction / 0.06 * 48.0)
+                    .round()
+                    .clamp(0.0, 48.0) as u8
+            };
+            let mut blur_f = if eff_surface == SurfaceStyleOverride::Solid {
+                0.0
+            } else {
+                ov.glass_blur_px.unwrap_or(default_blur_px) as f32
+            };
             let blur_lbl = format!("{} px", blur_f.round() as u8);
             if themed_range_slider(
                 ui,
@@ -4224,6 +4269,143 @@ fn render_five_axis_drawer(
                 }
             }
         });
+        ui.add_space(10.0);
+        // 实时表面材质工艺样板预览（走完整 SdfSurfaceStyle + paint_surface_style_craft_overlay）
+        {
+            let sample_pal = effective_palette_for(state.draft_theme, &ov);
+            let sample_surface = crate::theme::effective_surface_style(&sample_pal, &ov);
+            let sample_blur_px = if sample_surface == SurfaceStyleOverride::Solid {
+                0u8
+            } else {
+                ov.glass_blur_px.unwrap_or_else(|| {
+                    (sample_pal.glass_refraction / 0.06 * 48.0)
+                        .round()
+                        .clamp(0.0, 48.0) as u8
+                })
+            };
+            let sample_style = SdfSurfaceStyle::from_theme_with_overrides(
+                &sample_pal,
+                &ov,
+                None,
+                None,
+                Some(sample_pal.accent_primary),
+                None,
+                true,
+                None,
+            );
+            let avail_w = ui.available_width().max(260.0);
+            let (stage_rect, _) = ui.allocate_exact_size(vec2(avail_w, 72.0), Sense::hover());
+            let p = ui.painter();
+            // 预览底布：微妙主题双色斜光带，令磨砂/液态折射通透度与纯色素面瞬间可辨
+            p.rect_filled(
+                stage_rect,
+                CornerRadius::same(10),
+                palette::with_alpha(sample_pal.surface_0, 232),
+            );
+            p.rect_stroke(
+                stage_rect,
+                CornerRadius::same(10),
+                Stroke::new(0.8_f32, palette::with_alpha(sample_pal.hairline, 120)),
+                StrokeKind::Inside,
+            );
+            paint_radial_glow(
+                p,
+                pos2(stage_rect.left() + stage_rect.width() * 0.24, stage_rect.center().y),
+                stage_rect.height() * 0.95,
+                sample_pal.accent_primary,
+                if sample_pal.is_light { 54 } else { 78 },
+            );
+            paint_radial_glow(
+                p,
+                pos2(stage_rect.right() - stage_rect.width() * 0.22, stage_rect.center().y),
+                stage_rect.height() * 0.95,
+                sample_pal.accent_secondary,
+                if sample_pal.is_light { 46 } else { 70 },
+            );
+
+            let card_rect = stage_rect.shrink2(vec2(10.0, 6.0));
+            soul_gfx::paint_sdf_surface(p, card_rect, &sample_style);
+            crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+                p,
+                card_rect,
+                &sample_pal,
+                sample_surface,
+                elapsed,
+            );
+
+            let (craft_en, craft_desc) = match sample_surface {
+                SurfaceStyleOverride::Glass => (
+                    "Glass",
+                    "16px 柔角 · L1 磨砂通透折射 · 细腻微噪点与顶棱白光",
+                ),
+                SurfaceStyleOverride::LiquidGlass => (
+                    "LiquidGlass",
+                    "20px 饱满圆角 · 强液态光学折射 · 双轨镜面流光与深悬浮影",
+                ),
+                SurfaceStyleOverride::Paper => (
+                    "Paper",
+                    "4px 书卷微角 · 0.75px 宋韵乌丝双框 · 宣纸纤维噪点与朱砂印",
+                ),
+                SurfaceStyleOverride::Chamfer => (
+                    "Chamfer",
+                    "非对称 45° 战术斜切 · 1.35px 战术边线 · L 形校准角标",
+                ),
+                SurfaceStyleOverride::Bookmark => (
+                    "Bookmark",
+                    "12px 温润纸感圆角 · 手账虚线针脚框 · 右上双色燕尾书签",
+                ),
+                SurfaceStyleOverride::DoubleRim => (
+                    "DoubleRim",
+                    "16px 圆角 · 3.5px 内缩极光双细线 · 双轨对角流光描边",
+                ),
+                SurfaceStyleOverride::Solid => (
+                    "Solid",
+                    "纯色实底极简平面 · 零模糊 · 零折射 · 零阴影 · 零噪点",
+                ),
+            };
+            let shape_badge = match sample_style.shape {
+                soul_gfx::ClipShape::Chamfer45 { corners } => {
+                    format!("45°斜切 {:.0}/{:.0}px", corners[0], corners[1])
+                }
+                soul_gfx::ClipShape::RoundedRect { radius } => format!("圆角 {:.0}px", radius),
+                soul_gfx::ClipShape::Hexagon { .. } => "六边形".to_string(),
+            };
+            let optics_badge = if sample_style.blur_layer != BlurSourceLayer::None {
+                format!("L1折射 · {}px", sample_blur_px)
+            } else {
+                format!("无模糊 · {}px", sample_blur_px)
+            };
+            let title_str = format!(
+                "实时样板 · {} ({})",
+                surface_override_label(sample_surface),
+                craft_en
+            );
+            p.text(
+                pos2(card_rect.left() + 14.0, card_rect.top() + 20.0),
+                egui::Align2::LEFT_CENTER,
+                title_str,
+                FontId::new(scaled_px(type_scale::CAPTION), bold_family_for(ui.ctx())),
+                sample_pal.text_primary,
+            );
+            p.text(
+                pos2(card_rect.left() + 14.0, card_rect.bottom() - 16.0),
+                egui::Align2::LEFT_CENTER,
+                craft_desc,
+                FontId::proportional(scaled_px(type_scale::MICRO)),
+                sample_pal.text_secondary,
+            );
+            let meta_str = format!(
+                "{}  ·  {}  ·  边宽 {:.2}px",
+                shape_badge, optics_badge, sample_style.border_width
+            );
+            p.text(
+                pos2(card_rect.right() - 28.0, card_rect.top() + 20.0),
+                egui::Align2::RIGHT_CENTER,
+                meta_str,
+                FontId::monospace(scaled_px(type_scale::MICRO)),
+                sample_pal.accent_primary,
+            );
+        }
         ui.add_space(10.0);
 
         // 轴 3：背景呈现模式 + 背景透明度
@@ -4407,9 +4589,12 @@ fn render_filter_and_search_bar(
         });
 
     let rect = inner.response.rect;
-    let st = SdfSurfaceStyle::from_theme(
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(tp, &ov);
+    let st = SdfSurfaceStyle::from_theme_with_overrides(
         tp,
-        Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
+        &ov,
+        None,
         Some(tp.bg_glass_strong),
         Some(tp.accent_primary),
         None,
@@ -4417,6 +4602,13 @@ fn render_filter_and_search_bar(
         None,
     );
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
+    crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        rect,
+        tp,
+        eff_surface,
+        elapsed,
+    );
 }
 
 fn render_flagship_gallery_grid(
@@ -6211,8 +6403,11 @@ fn render_theme_gallery_card(
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| card_rect.expand(40.0).contains(m));
-    let mut card_st = SdfSurfaceStyle::from_theme(
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(&pal, &ov);
+    let mut card_st = SdfSurfaceStyle::from_theme_with_overrides(
         &pal,
+        &ov,
         None,
         Some(palette::mix_color(
             pal.bg_card,
@@ -6243,6 +6438,13 @@ fn render_theme_gallery_card(
         ),
     );
     let clipped = ui.painter().with_clip_rect(ornament_rect);
+    crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        &clipped,
+        ornament_rect,
+        &pal,
+        eff_surface,
+        elapsed,
+    );
     crate::soul_gfx::stage_widgets::paint_card_theme_ornament(
         &clipped,
         ornament_rect,
@@ -6738,9 +6940,12 @@ fn render_live_preview_dock(
         });
 
     let rect = inner.response.rect;
-    let mut st = SdfSurfaceStyle::from_theme(
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(tp, &ov);
+    let mut st = SdfSurfaceStyle::from_theme_with_overrides(
         tp,
-        Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
+        &ov,
+        None,
         Some(palette::mix_color(
             tp.bg_glass_strong,
             tp.semantic_warn,
@@ -6755,6 +6960,13 @@ fn render_live_preview_dock(
     st.border_width = 1.4;
     st.border_color = palette::with_alpha(tp.semantic_warn, 224);
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
+    crate::soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        rect,
+        tp,
+        eff_surface,
+        elapsed,
+    );
 }
 
 const WORKSHOP_SURFACE_STYLES: &[(&str, &str)] = &[

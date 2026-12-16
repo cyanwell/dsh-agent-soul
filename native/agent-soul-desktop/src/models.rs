@@ -8724,6 +8724,8 @@ pub struct TeamEnginesStatus {
     pub swarm_ready: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub committee_ready: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub codex_ready: bool,
 }
 
 #[allow(dead_code)]
@@ -8742,6 +8744,12 @@ pub struct TeamSummaryStats {
     pub committee_count: usize,
     #[serde(default, deserialize_with = "de_null_default")]
     pub active_committee_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub codex_total: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub codex_running: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub codex_saved_cny: f64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub online_members: usize,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -8948,10 +8956,12 @@ pub struct TeamOverviewResponse {
     pub ok: bool,
     #[serde(default)]
     pub generated_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub engines: TeamEnginesStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub summary: TeamSummaryStats,
+    #[serde(default)]
+    pub codex_pool: Option<CodexPoolStatus>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub active_dag_waves: Vec<TeamDagWaveSummary>,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -9047,6 +9057,683 @@ pub struct TeamActionResponse {
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
+    pub error: Option<String>,
+}
+
+// ── 17b. Codex 专家台 v3.0 (/api/team/codex/*) ─────────────────────────────
+
+/// 宽容卡顿告警反序列化：兼容 `null` / `false` / `true` / 非空字符串。
+fn de_opt_stall_warning<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some("长时间无新输出，建议一键升 GPT 接管".to_string())),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(other) => Ok(Some(other.to_string())),
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexOfficialQuota {
+    #[serde(default, alias = "used5hPct")]
+    pub primary_used_pct: Option<f64>,
+    #[serde(default, alias = "used7dPct")]
+    pub secondary_used_pct: Option<f64>,
+    #[serde(default, alias = "primaryResetsAt", deserialize_with = "de_opt_string_or_num")]
+    pub primary_reset_at: Option<String>,
+    #[serde(default, alias = "secondaryResetsAt", deserialize_with = "de_opt_string_or_num")]
+    pub secondary_reset_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cooling_down: bool,
+    #[serde(default, alias = "cooldownUntil", deserialize_with = "de_opt_string_or_num")]
+    pub cooling_until: Option<String>,
+    #[serde(default, alias = "cooldownReason", deserialize_with = "de_opt_string_or_num")]
+    pub cooling_reason: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub failover_count: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexProviderItemStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub configured: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub available: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cooling_down: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub cooldown_until: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub cooldown_reason: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexProvidersSummary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub official: CodexProviderItemStatus,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ssll: CodexProviderItemStatus,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deepseek: CodexProviderItemStatus,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDeepSeekRates {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cache_hit: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cache_miss: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub output: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDeepSeekPricing {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub tier: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub window: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub multiplier: f64,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub label: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub short_label: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub next_switch_text: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub next_change_hint: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub detail: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub bj_time: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub rates_per_million_cny: CodexDeepSeekRates,
+}
+
+impl CodexDeepSeekPricing {
+    pub fn is_offpeak(&self) -> bool {
+        let t = self.tier.trim().to_ascii_lowercase();
+        let w = self.window.trim().to_ascii_lowercase();
+        t == "offpeak" || w == "offpeak" || (self.multiplier > 0.0 && self.multiplier < 0.9)
+    }
+
+    pub fn display_label(&self) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_string();
+        }
+        if !self.short_label.trim().is_empty() {
+            return self.short_label.trim().to_string();
+        }
+        if self.is_offpeak() {
+            "闲时 0.5x".to_string()
+        } else {
+            "高峰 1x".to_string()
+        }
+    }
+
+    pub fn switch_hint(&self) -> &str {
+        if !self.next_switch_text.trim().is_empty() {
+            self.next_switch_text.trim()
+        } else {
+            self.next_change_hint.trim()
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPoolTotals {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_agents: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub running_agents: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_tokens: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_cost_cny: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_saved_cny: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPoolStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub available: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub codex_binary_found: bool,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub routing_mode: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub route_mode: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub active_default_provider: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub auto_threshold_pct: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub official_cooling_down: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub official_exhausted_until: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub official_exhausted_reason: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ssll_configured: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deepseek_configured: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub providers: CodexProvidersSummary,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub official_quota: CodexOfficialQuota,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deepseek_pricing: CodexDeepSeekPricing,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub totals: CodexPoolTotals,
+}
+
+impl CodexPoolStatus {
+    pub fn effective_routing_mode(&self) -> &str {
+        if !self.routing_mode.trim().is_empty() {
+            self.routing_mode.trim()
+        } else if let Some(ref rm) = self.route_mode {
+            if !rm.trim().is_empty() {
+                rm.trim()
+            } else {
+                "smart"
+            }
+        } else {
+            "smart"
+        }
+    }
+
+    pub fn is_official_cooling_down(&self) -> bool {
+        self.official_cooling_down
+            || self.official_quota.cooling_down
+            || self.providers.official.cooling_down
+            || self
+                .official_quota
+                .cooling_until
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s.trim() != "0")
+    }
+
+    pub fn cooling_reason_text(&self) -> Option<&str> {
+        self.official_exhausted_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.providers
+                    .official
+                    .cooldown_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                self.official_quota
+                    .cooling_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexRolePresetDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub default_provider: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub default_permission: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub default_reasoning: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexTokensDto {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub input: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cached_input: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub output: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexTimelineEventDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub at: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub detail: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDiffFileDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub path: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub insertions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deletions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub binary: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDiffSummaryDto {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_repo: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub branch: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub changed_files: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub insertions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deletions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub files: Vec<CodexDiffFileDto>,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAgentDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub role_preset: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub model: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub reasoning_effort: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub permission_preset: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub cwd: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub phase: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub session_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub started_at: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub finished_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub duration_ms: u64,
+    #[serde(default, deserialize_with = "de_opt_stall_warning")]
+    pub stall_warning: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub stall_seconds: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub budget_exceeded: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tokens: CodexTokensDto,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tok_per_sec: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cache_hit_pct: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cost_cny: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub saved_cny: f64,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub last_message: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub output_tail: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub timeline: Vec<CodexTimelineEventDto>,
+    #[serde(default)]
+    pub diff_summary: Option<CodexDiffSummaryDto>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub council_id: Option<String>,
+}
+
+impl CodexAgentDto {
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "running" | "working" | "thinking" | "active" | "starting" | "queued"
+        )
+    }
+
+    pub fn display_name(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else if !self.id.trim().is_empty() {
+            self.id.trim()
+        } else {
+            "Codex 专家"
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPipelineStageDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub id: String,
+    #[serde(default, alias = "title", deserialize_with = "de_string_or_num")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub role_preset: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub agent_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub summary: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPipelineDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub preset: String,
+    #[serde(default, alias = "name", deserialize_with = "de_string_or_num")]
+    pub goal: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub status: String,
+    #[serde(default, alias = "currentStageIndex", deserialize_with = "de_null_default")]
+    pub current_stage_idx: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub stages: Vec<CodexPipelineStageDto>,
+}
+
+impl CodexPipelineDto {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "running" | "active" | "pending" | "starting"
+        )
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexSessionSalvageDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub cwd: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub model: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub provider_guess: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub first_prompt: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub last_message: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_tokens: u64,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub updated_at: String,
+}
+
+/// 容忍 JSON Array / Object Map / null：后端 `pipelines` 字段返回 `PIPELINE_PRESETS` Map 时
+/// 绝不触发 `invalid type: map, expected a sequence` 崩溃，真实活跃流水线由 `activePipelines` 提供。
+fn de_vec_or_ignore_map<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Array(arr) => Ok(arr
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<T>(item).ok())
+            .collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexFileDiffDto {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub repo_root: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub file: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub diff: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub truncated: bool,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDeckOverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub generated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pool: CodexPoolStatus,
+    #[serde(default, deserialize_with = "de_vec_or_ignore_map")]
+    pub role_presets: Vec<CodexRolePresetDto>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub agents: Vec<CodexAgentDto>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_pipelines: Vec<CodexPipelineDto>,
+    #[serde(default, deserialize_with = "de_vec_or_ignore_map")]
+    pub pipelines: Vec<CodexPipelineDto>,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+impl CodexDeckOverviewResponse {
+    pub fn effective_pipelines(&self) -> &[CodexPipelineDto] {
+        if !self.active_pipelines.is_empty() {
+            &self.active_pipelines
+        } else {
+            &self.pipelines
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDiffResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub agent_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_repo: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub summary: Option<CodexDiffSummaryDto>,
+    #[serde(default)]
+    pub file_diff: Option<CodexFileDiffDto>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub changed_files: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub insertions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deletions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub files: Vec<CodexDiffFileDto>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub file: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub diff: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub truncated: bool,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+impl CodexDiffResponse {
+    pub fn effective_files(&self) -> &[CodexDiffFileDto] {
+        if !self.files.is_empty() {
+            &self.files
+        } else if let Some(ref s) = self.summary {
+            &s.files
+        } else {
+            &[]
+        }
+    }
+
+    pub fn effective_diff_text(&self) -> &str {
+        if let Some(ref fd) = self.file_diff {
+            if !fd.diff.is_empty() {
+                return fd.diff.as_str();
+            }
+        }
+        self.diff.as_str()
+    }
+
+    pub fn effective_truncated(&self) -> bool {
+        self.truncated || self.file_diff.as_ref().is_some_and(|fd| fd.truncated)
+    }
+
+    pub fn effective_totals(&self) -> (usize, usize, usize) {
+        if let Some(ref s) = self.summary {
+            let cf = self.changed_files.max(s.changed_files).max(s.files.len());
+            let ins = self.insertions.max(s.insertions);
+            let del = self.deletions.max(s.deletions);
+            (cf, ins, del)
+        } else {
+            (
+                self.changed_files.max(self.files.len()),
+                self.insertions,
+                self.deletions,
+            )
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexSessionsResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sessions: Vec<CodexSessionSalvageDto>,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexReportResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub markdown: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub report: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub generated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+impl CodexReportResponse {
+    pub fn effective_markdown(&self) -> &str {
+        if !self.markdown.trim().is_empty() {
+            &self.markdown
+        } else {
+            &self.report
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub message: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub agent_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub council_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<CodexAgentDto>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub agents: Vec<CodexAgentDto>,
+    #[serde(default)]
+    pub pipeline: Option<CodexPipelineDto>,
+    #[serde(default)]
+    pub pool: Option<CodexPoolStatus>,
+    #[serde(default, alias = "removed")]
+    pub cleared: Option<usize>,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
     pub error: Option<String>,
 }
 

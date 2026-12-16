@@ -12,16 +12,17 @@
 //!      真实 `serde_json::from_str::<ExactModel>` 校验。
 
 use crate::models::{
-    AutonomyResponse, AvatarsListResponse, CleanupResponse, CommitteeGraphResponse,
-    CommitteeOverviewResponse, ConfigViewResponse, ContextHuanqiResponse, ContextVitalsResponse,
-    EventsResponse, HarnessStatusResponse, HarnessesResponse, HealthResponse, LlmModelsResponse,
-    LlmProvidersResponse, MicroRigValidateResponse, OrgansResponse, OutboxResponse,
-    PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse, ProbeModelsResponse,
-    ProviderModelProfile, QuestionsResponse, SessionFramesResponse, SessionsListResponse,
-    SetupStatusResponse, StatusResponse, SwarmOverviewResponse, TeamInstancesResponse,
-    TeamOverviewResponse, ThemeDeleteResponse, ThemeImportResponse, ThemePackageResponse,
-    ThemePreparePrResponse, ThemesCatalogResponse, UpdateApplyResponse, UpdateCheckResponse,
-    UpdateDownloadStatus, VitalsResponse, WakerResponse,
+    AutonomyResponse, AvatarsListResponse, CleanupResponse, CodexActionResponse,
+    CodexDeckOverviewResponse, CodexDiffResponse, CodexReportResponse, CodexSessionsResponse,
+    CommitteeGraphResponse, CommitteeOverviewResponse, ConfigViewResponse, ContextHuanqiResponse,
+    ContextVitalsResponse, EventsResponse, HarnessStatusResponse, HarnessesResponse, HealthResponse,
+    LlmModelsResponse, LlmProvidersResponse, MicroRigValidateResponse, OrgansResponse,
+    OutboxResponse, PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse,
+    ProbeModelsResponse, ProviderModelProfile, QuestionsResponse, SessionFramesResponse,
+    SessionsListResponse, SetupStatusResponse, StatusResponse, SwarmOverviewResponse,
+    TeamInstancesResponse, TeamOverviewResponse, ThemeDeleteResponse, ThemeImportResponse,
+    ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse, UpdateApplyResponse,
+    UpdateCheckResponse, UpdateDownloadStatus, VitalsResponse, WakerResponse,
 };
 use serde::Deserialize;
 use std::env;
@@ -82,6 +83,11 @@ fn deserialize_by_model_name(rust_type: &str, raw_json: &str) -> Result<(), Stri
         "CommitteeGraphResponse" => check_type!(CommitteeGraphResponse),
         "TeamInstancesResponse" => check_type!(TeamInstancesResponse),
         "TeamOverviewResponse" => check_type!(TeamOverviewResponse),
+        "CodexDeckOverviewResponse" => check_type!(CodexDeckOverviewResponse),
+        "CodexDiffResponse" => check_type!(CodexDiffResponse),
+        "CodexSessionsResponse" => check_type!(CodexSessionsResponse),
+        "CodexReportResponse" => check_type!(CodexReportResponse),
+        "CodexActionResponse" => check_type!(CodexActionResponse),
         "ThemesCatalogResponse" => check_type!(ThemesCatalogResponse),
         "ProviderModelProfile" => check_type!(ProviderModelProfile),
         "ProbeModelsResponse" => check_type!(ProbeModelsResponse),
@@ -901,4 +907,300 @@ fn api_contract_gate_aurabot_rust_v25_routes() {
     assert_eq!(mech_default.aurabot_engine, "rust");
     let mech_patch = mech_default.build_patch();
     assert_eq!(mech_patch["aurabot.engine"], "rust");
+}
+
+#[test]
+fn api_contract_gate_codex_deck_v3_and_null_resilience() {
+    // 1. 升级版 /api/team/overview（含 codexReady / codexTotal / codexRunning / codexSavedCny / codexPool）
+    let team_ov_json = r#"{
+        "ok": true,
+        "generatedAt": "2026-12-16T08:45:00Z",
+        "engines": { "swarmReady": true, "committeeReady": true, "codexReady": true },
+        "summary": {
+            "totalInstances": 3,
+            "activeInstances": 2,
+            "swarmCount": 1,
+            "committeeCount": 1,
+            "codexTotal": 2,
+            "codexRunning": 1,
+            "codexSavedCny": 4.25
+        },
+        "codexPool": {
+            "available": true,
+            "codexBinaryFound": true,
+            "routingMode": "smart",
+            "autoThresholdPct": 95,
+            "officialQuota": { "primaryUsedPct": 38.0, "secondaryUsedPct": 19.5, "coolingDown": false },
+            "deepseekPricing": {
+                "tier": "offpeak",
+                "window": "offpeak",
+                "multiplier": 0.5,
+                "label": "闲时 0.5x",
+                "nextSwitchText": "3h后进早间高峰"
+            },
+            "totals": { "totalAgents": 2, "runningAgents": 1, "totalTokens": 28000, "totalCostCny": 0.08, "totalSavedCny": 4.25 }
+        },
+        "instances": [
+            { "kind": "codex", "id": "cx-1", "title": "蓝方总师", "status": "running", "membersCount": 1, "workingCount": 1 }
+        ]
+    }"#;
+    let ov: TeamOverviewResponse =
+        serde_json::from_str(team_ov_json).expect("/api/team/overview with codex extension");
+    assert!(ov.ok && ov.engines.codex_ready);
+    assert_eq!(ov.summary.codex_total, 2);
+    assert_eq!(ov.summary.codex_running, 1);
+    assert!((ov.summary.codex_saved_cny - 4.25).abs() < 1e-6);
+    assert!(ov.codex_pool.as_ref().is_some_and(|p| p.deepseek_pricing.is_offpeak()));
+
+    // 2. /api/team/codex/overview 完整样本（含 insertions+added 共存不触发 duplicate field）
+    let codex_ov_json = r#"{
+        "ok": true,
+        "generatedAt": "2026-12-16T08:45:00Z",
+        "pool": {
+            "available": true,
+            "codexBinaryFound": true,
+            "routingMode": "smart",
+            "autoThresholdPct": 95,
+            "officialCoolingDown": true,
+            "officialExhaustedReason": "5h 额度达到阈值",
+            "officialQuota": { "primaryUsedPct": 96.0, "secondaryUsedPct": 44.0, "coolingDown": true },
+            "deepseekPricing": {
+                "tier": "offpeak",
+                "multiplier": 0.5,
+                "label": "闲时 0.5x",
+                "ratesPerMillionCny": { "cacheHit": 0.02, "cacheMiss": 1.0, "output": 4.0 }
+            },
+            "totals": { "totalAgents": 1, "runningAgents": 1, "totalTokens": 12000, "totalCostCny": 0.02, "totalSavedCny": 1.15 }
+        },
+        "rolePresets": [
+            {
+                "id": "architect",
+                "name": "架构总师",
+                "description": "第一性架构设计",
+                "defaultProvider": "auto",
+                "defaultPermission": "full",
+                "defaultReasoning": "xhigh"
+            }
+        ],
+        "agents": [
+            {
+                "id": "cx-1",
+                "name": "蓝方总师",
+                "rolePreset": "architect",
+                "provider": "deepseek",
+                "model": "deepseek-v4.1-flash",
+                "reasoningEffort": "xhigh",
+                "permissionPreset": "full",
+                "cwd": "/workspace/agent-soul",
+                "status": "running",
+                "phase": "tool:rg",
+                "sessionId": "11111111-2222-3333-4444-555555555555",
+                "startedAt": 1765845000000,
+                "finishedAt": null,
+                "durationMs": 32000,
+                "stallWarning": true,
+                "stallSeconds": 94,
+                "budgetExceeded": false,
+                "tokens": { "input": 10000, "cachedInput": 8500, "output": 2000, "total": 12000 },
+                "tokPerSec": 48.2,
+                "cacheHitPct": 85.0,
+                "costCny": 0.02,
+                "savedCny": 1.15,
+                "lastMessage": "已定位竞态根因",
+                "outputTail": "checking...",
+                "timeline": [{ "at": 1765845001234, "kind": "tool", "title": "rg", "detail": "ok" }],
+                "diffSummary": {
+                    "isRepo": true,
+                    "branch": "main",
+                    "changedFiles": 1,
+                    "insertions": 12,
+                    "deletions": 3,
+                    "totalAdded": 12,
+                    "totalDeleted": 3,
+                    "files": [{ "path": "src/a.rs", "status": "M", "insertions": 12, "deletions": 3, "added": 12, "deleted": 3, "binary": false }]
+                },
+                "pipelineId": "pipe-1",
+                "councilId": "council-1"
+            }
+        ],
+        "activePipelines": [
+            {
+                "id": "pipe-1",
+                "preset": "build_audit_fix",
+                "goal": "群聊融合",
+                "status": "running",
+                "currentStageIdx": 0,
+                "stages": [{ "id": "s1", "name": "实现", "rolePreset": "coder", "status": "running", "agentId": "cx-1" }]
+            }
+        ]
+    }"#;
+    let codex_ov: CodexDeckOverviewResponse =
+        serde_json::from_str(codex_ov_json).expect("/api/team/codex/overview contract parse");
+    assert!(codex_ov.ok && codex_ov.agents.len() == 1);
+    assert!(codex_ov.agents[0].stall_warning.is_some());
+    assert_eq!(codex_ov.agents[0].diff_summary.as_ref().unwrap().files[0].insertions, 12);
+    assert_eq!(codex_ov.effective_pipelines().len(), 1);
+
+    // 3. 显式 null 极端压力测试（全部可选与基础字段均传 null）
+    let codex_null_stress = r#"{
+        "ok": true,
+        "generatedAt": null,
+        "pool": {
+            "available": null,
+            "codexBinaryFound": null,
+            "routingMode": null,
+            "autoThresholdPct": null,
+            "officialQuota": { "primaryUsedPct": null, "secondaryUsedPct": null, "coolingDown": null },
+            "deepseekPricing": { "tier": null, "multiplier": null, "label": null },
+            "totals": { "totalAgents": null, "runningAgents": null, "totalCostCny": null, "totalSavedCny": null }
+        },
+        "rolePresets": null,
+        "agents": [
+            {
+                "id": "cx-null",
+                "name": null,
+                "rolePreset": null,
+                "provider": null,
+                "model": null,
+                "status": null,
+                "phase": null,
+                "stallWarning": false,
+                "stallSeconds": null,
+                "budgetExceeded": null,
+                "tokens": null,
+                "tokPerSec": null,
+                "cacheHitPct": null,
+                "costCny": null,
+                "savedCny": null,
+                "lastMessage": null,
+                "outputTail": null,
+                "timeline": null,
+                "diffSummary": null
+            }
+        ],
+        "activePipelines": null,
+        "error": null
+    }"#;
+    let parsed_null: CodexDeckOverviewResponse =
+        serde_json::from_str(codex_null_stress).expect("/api/team/codex/overview null resilience");
+    assert!(parsed_null.ok && parsed_null.agents.len() == 1);
+    assert!(parsed_null.agents[0].stall_warning.is_none());
+
+    // 2. GET /api/team/codex/overview 真实后端契约（含 pipelines Object Map + used5hPct/providers 冷却 + currentStageIndex/title）
+    let codex_ov: CodexDeckOverviewResponse = serde_json::from_str(
+        r#"{
+          "ok": true,
+          "generatedAt": "2026-12-16T08:40:00Z",
+          "pool": {
+            "available": true,
+            "codexBinaryFound": true,
+            "routingMode": "smart",
+            "autoThresholdPct": 98,
+            "providers": {
+              "official": { "configured": true, "available": true, "coolingDown": true, "cooldownReason": "5h 额度达到 98%" },
+              "ssll": { "configured": true, "available": true, "coolingDown": false },
+              "deepseek": { "configured": true, "available": true, "coolingDown": false }
+            },
+            "officialQuota": { "used5hPct": 42.5, "used7dPct": 68.0, "cooldownUntil": "2026-12-16T09:00:00Z", "cooldownReason": "limit" },
+            "deepseekPricing": { "tier": "offpeak", "multiplier": 0.5, "label": "闲时 0.5x" },
+            "totals": { "totalAgents": 2, "runningAgents": 1, "totalTokens": 12000, "totalCostCny": 0.08, "totalSavedCny": 1.35 }
+          },
+          "pipelines": {
+            "build_audit_fix": { "id": "build_audit_fix", "name": "实现→红队审计→修复" },
+            "research_build_verify": { "id": "research_build_verify", "name": "调研→实现→补测" }
+          },
+          "activePipelines": [
+            {
+              "id": "pipe-1",
+              "preset": "build_audit_fix",
+              "name": "实现与红队审计",
+              "status": "running",
+              "currentStageIndex": 1,
+              "stages": [
+                { "id": "s1", "title": "1/3 实现", "rolePreset": "coder", "status": "done", "agentId": "cx-1" },
+                { "id": "s2", "title": "2/3 审计", "rolePreset": "auditor", "status": "running", "agentId": "cx-2" }
+              ]
+            }
+          ],
+          "agents": [
+            {
+              "id": "cx-1",
+              "name": "蓝方·架构总师",
+              "rolePreset": "architect",
+              "provider": "official",
+              "model": "gpt-5.3",
+              "status": "running",
+              "phase": "thinking",
+              "stallWarning": true,
+              "stallSeconds": 95,
+              "tokens": { "input": 1000, "cachedInput": 800, "output": 200, "total": 1200 },
+              "tokPerSec": 36.4,
+              "cacheHitPct": 80.0,
+              "costCny": 0.0,
+              "savedCny": 0.55
+            }
+          ]
+        }"#,
+    )
+    .expect("CodexDeckOverviewResponse real backend contract");
+    assert!(codex_ov.ok);
+    assert_eq!(codex_ov.pool.official_quota.primary_used_pct, Some(42.5));
+    assert_eq!(codex_ov.pool.official_quota.secondary_used_pct, Some(68.0));
+    assert!(codex_ov.pool.is_official_cooling_down());
+    assert_eq!(codex_ov.effective_pipelines().len(), 1);
+    assert_eq!(codex_ov.effective_pipelines()[0].current_stage_idx, 1);
+    assert_eq!(codex_ov.effective_pipelines()[0].goal, "实现与红队审计");
+    assert_eq!(codex_ov.effective_pipelines()[0].stages[1].name, "2/3 审计");
+    assert!(codex_ov.agents[0].stall_warning.is_some());
+
+    // 4. Diff / Sessions / Report / Action 响应契约（1:1 真实后端嵌套 fileDiff & removed 字段）
+    let diff_res: CodexDiffResponse = serde_json::from_str(
+        r#"{"ok":true,"agentId":"cx-1","summary":{"isRepo":true,"branch":"v4main","changedFiles":1,"insertions":5,"deletions":2,"files":[{"path":"src/x.rs","status":"M","insertions":5,"deletions":2}]},"fileDiff":{"ok":true,"repoRoot":"/workspace/agent-soul","file":"src/x.rs","diff":"@@ -1 +1 @@\n-old\n+new","truncated":false},"error":null}"#,
+    )
+    .expect("CodexDiffResponse real nested fileDiff contract");
+    assert!(diff_res.ok && diff_res.effective_files().len() == 1);
+    assert!(diff_res.effective_diff_text().contains("+new"));
+
+    let sess_res: CodexSessionsResponse = serde_json::from_str(
+        r#"{"ok":true,"count":1,"sessions":[{"sessionId":"11111111-2222-3333-4444-555555555555","cwd":"/workspace/demo","model":"gpt-5.3","providerGuess":"official","firstPrompt":"hello","lastMessage":"done","totalTokens":4096,"updatedAt":1765845000000}],"error":null}"#,
+    )
+    .expect("CodexSessionsResponse contract");
+    assert!(sess_res.ok && sess_res.sessions.len() == 1);
+
+    let report_res: CodexReportResponse = serde_json::from_str(
+        r##"{"ok":true,"markdown":"# Codex 战报\n- 累计省钱 ¥4.25","generatedAt":"2026-12-16T08:45:00Z","error":null}"##,
+    )
+    .expect("CodexReportResponse contract");
+    assert!(report_res.ok && report_res.effective_markdown().contains("Codex 战报"));
+
+    let act_res: CodexActionResponse = serde_json::from_str(
+        r#"{"ok":true,"message":"已清理","removed":3,"agent":{"id":"cx-9","name":"test"},"pipeline":{"id":"pipe-9","preset":"build_audit_fix","name":"p"},"error":null}"#,
+    )
+    .expect("CodexActionResponse contract");
+    assert!(act_res.ok && act_res.cleared == Some(3));
+    assert_eq!(act_res.agent.as_ref().map(|a| a.id.as_str()), Some("cx-9"));
+    assert_eq!(act_res.pipeline.as_ref().map(|p| p.id.as_str()), Some("pipe-9"));
+
+    // 5. src/api.rs Codex 专家台路由完备性守门
+    let api_src = include_str!("api.rs");
+    for required in [
+        "/api/team/codex/overview",
+        "/api/team/codex/pool",
+        "/api/team/codex/spawn",
+        "/api/team/codex/council",
+        "/api/team/codex/pipeline",
+        "/api/team/codex/clear",
+        "/api/team/codex/sessions",
+        "/api/team/codex/sessions/resume",
+        "/api/team/codex/report",
+        "/steer",
+        "/switch-provider",
+        "/stop",
+        "/diff",
+    ] {
+        assert!(
+            api_src.contains(required),
+            "src/api.rs missing required codex route fragment: {required}"
+        );
+    }
 }

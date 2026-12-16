@@ -5,7 +5,9 @@ use crate::models::{
     CheckpointCreateResponse, CheckpointDiff, CleanupResponse, CodingCockpitSnapshot,
     CodingHookTestResponse, CodingHooksResponse, CodingReviewRunsResponse,
     CodingReviewTriggerResponse, CodingRunActionResponse, CodingRunsResponse,
-    CodingWorktreesResponse, CognitiveFeedbackResponse, CognitiveOverviewResponse,
+    CodingWorktreesResponse, CodexActionResponse, CodexDeckOverviewResponse, CodexDiffResponse,
+    CodexReportResponse, CodexSessionsResponse, CognitiveFeedbackResponse,
+    CognitiveOverviewResponse,
     CognitiveQueryResponse, CognitiveTimelineResponse, CommitteeGraphResponse,
     CommitteeOverviewResponse, ConfigSaveResponse, ConfigViewResponse, ContextHuanqiResponse,
     ContextVitalsResponse, CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
@@ -365,6 +367,19 @@ pub enum ApiEvent {
         version_id: String,
         result: Result<EchoVaultRollbackResponse, String>,
     },
+    // ── Codex 专家台 v3.0 (/api/team/codex/*) ──
+    CodexOverview(Result<CodexDeckOverviewResponse, String>),
+    CodexAction {
+        op: String,
+        result: Result<CodexActionResponse, String>,
+    },
+    CodexDiff {
+        agent_id: String,
+        file: Option<String>,
+        result: Result<CodexDiffResponse, String>,
+    },
+    CodexSessions(Result<CodexSessionsResponse, String>),
+    CodexReport(Result<CodexReportResponse, String>),
 }
 
 /// v1.6.0 全量主程序对齐扩展事件通道（含真 SSE 流式 `/api/turn`）。
@@ -6588,6 +6603,361 @@ impl ApiHub {
                 version_id,
                 result: res,
             });
+            notify_repaint(&repaint);
+        });
+    }
+
+    // ── 16d2. Codex 专家台 v3.0 (/api/team/codex/*) ──
+
+    /// 读取 Codex 专家台总览（`GET /api/team/codex/overview`）。
+    pub fn fetch_codex_overview(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<CodexDeckOverviewResponse>(
+                &cfg,
+                Method::GET,
+                "/api/team/codex/overview",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexOverview(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 切换 Codex 三池路由模式或清除官方冷却状态（`POST /api/team/codex/pool`）。
+    pub fn update_codex_pool(&self, routing_mode: Option<String>, clear_cooldown: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut map = serde_json::Map::new();
+            if let Some(rm) = routing_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert("routingMode".to_string(), Value::String(rm.to_string()));
+                map.insert("routeMode".to_string(), Value::String(rm.to_string()));
+            }
+            if clear_cooldown {
+                map.insert("clearCooldown".to_string(), Value::Bool(true));
+            }
+            let body = serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/codex/pool",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            let op = if clear_cooldown && routing_mode.is_none() {
+                "pool_clear_cooldown".to_string()
+            } else {
+                "pool_update".to_string()
+            };
+            let _ = tx.send(ApiEvent::CodexAction { op, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 派发单个 Codex 专家（`POST /api/team/codex/spawn`）。
+    pub fn spawn_codex_agent(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/codex/spawn",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "spawn".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 一键发起红蓝对抗议会（`POST /api/team/codex/council`）。
+    pub fn start_codex_council(&self, topic: String, cwd: String, include_researcher: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "topic": topic,
+                "cwd": cwd,
+                "includeResearcher": include_researcher,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/codex/council",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "council".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 一键启动串联自动接力流水线（`POST /api/team/codex/pipeline`）。
+    pub fn start_codex_pipeline(&self, preset: String, goal: String, cwd: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "preset": preset,
+                "goal": goal,
+                "cwd": cwd,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/codex/pipeline",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "pipeline".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 向指定 Codex 专家追加中文追问/纠偏指令（`POST /api/team/codex/agents/:id/steer`）。
+    pub fn steer_codex_agent(&self, agent_id: String, message: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/team/codex/agents/{}/steer", encode_segment(&agent_id));
+            let body = serde_json::to_vec(&json!({
+                "message": message,
+                "text": message,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "steer".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 跨池热切指定 Codex 专家的算力池（`POST /api/team/codex/agents/:id/switch-provider`）。
+    pub fn switch_codex_agent_provider(&self, agent_id: String, target_provider: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/codex/agents/{}/switch-provider",
+                encode_segment(&agent_id)
+            );
+            let body = serde_json::to_vec(&json!({
+                "provider": target_provider,
+                "targetProvider": target_provider,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "switch_provider".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 停止运行中的指定 Codex 专家（`POST /api/team/codex/agents/:id/stop`）。
+    pub fn stop_codex_agent(&self, agent_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/team/codex/agents/{}/stop", encode_segment(&agent_id));
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(b"{}".to_vec()),
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "stop".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 清理已结束的 Codex 专家记录（`POST /api/team/codex/clear`）。
+    pub fn clear_codex_agents(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/codex/clear",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "clear".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 读取指定 Codex 专家的源码 Diff 摘要或单文件 Diff（`GET /api/team/codex/agents/:id/diff`）。
+    pub fn fetch_codex_diff(&self, agent_id: String, file: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let base = format!("/api/team/codex/agents/{}/diff", encode_segment(&agent_id));
+            let ep = match file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(f) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("file", f)
+                        .finish();
+                    format!("{base}?{qs}")
+                }
+                None => base,
+            };
+            let res = request_json_lenient::<CodexDiffResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexDiff {
+                agent_id,
+                file,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 扫描 ~/.codex/sessions/ 近 14 天可打捞历史会话（`GET /api/team/codex/sessions`）。
+    pub fn fetch_codex_sessions(&self, query: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("query", q)
+                        .finish();
+                    format!("/api/team/codex/sessions?{qs}")
+                }
+                None => "/api/team/codex/sessions".to_string(),
+            };
+            let res = request_json_lenient::<CodexSessionsResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexSessions(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 打捞并续跑一条历史 Codex 会话（`POST /api/team/codex/sessions/resume`）。
+    pub fn resume_codex_session(
+        &self,
+        session_id: String,
+        prompt: String,
+        cwd: String,
+        provider: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut map = serde_json::Map::new();
+            map.insert("sessionId".to_string(), Value::String(session_id));
+            map.insert("prompt".to_string(), Value::String(prompt));
+            if !cwd.trim().is_empty() {
+                map.insert("cwd".to_string(), Value::String(cwd));
+            }
+            if let Some(p) = provider.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+                map.insert("provider".to_string(), Value::String(p.to_string()));
+            }
+            let body = serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CodexActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/codex/sessions/resume",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexAction {
+                op: "resume".to_string(),
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 导出 Codex 专家台 Markdown 战报（`GET /api/team/codex/report`）。
+    pub fn fetch_codex_report(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<CodexReportResponse>(
+                &cfg,
+                Method::GET,
+                "/api/team/codex/report",
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::CodexReport(res));
             notify_repaint(&repaint);
         });
     }

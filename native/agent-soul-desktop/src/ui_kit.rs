@@ -669,9 +669,10 @@ pub fn block_card(
     accent: Option<Color32>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    // TideArc 蓝图纸面扁平模式（LG-002 零二次模糊水波纹/无框中框 + G-053 克制强调色）：
-    // 1px 顶部钢蓝灰细线 + 左上小实心角标，告别沉重圆角套娃框；Classic 模式保持 100% 原样。
-    if crate::theme::is_tide_arc_shell() {
+    // TideArc 蓝图纸面扁平模式（仅在未显式指定七大表面材质工艺时启用；
+    // 一旦用户在五维深度工坊选定具体材质工艺，立即穿透走完整 SDF + 工艺微饰管线）。
+    let active_ov = crate::theme::active_theme_overrides();
+    if crate::theme::is_tide_arc_shell() && active_ov.surface_style.is_none() {
         let tokens = crate::tide_r2::ArcBlueprintTokens::from_palette(
             tp,
             tp.id == ThemeId::TideLetterR2,
@@ -717,11 +718,26 @@ pub fn block_card(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
-    let mut style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
-    // LG-002 / ST-LG-5: 内层卡片关闭二次模糊折射，统一高可读磨砂浮雕面
-    style.blur_layer = soul_gfx::BlurSourceLayer::None;
-    style.refraction_strength = 0.0;
+    let eff_surface = crate::theme::effective_surface_style(tp, &active_ov);
+    let style = SdfSurfaceStyle::from_theme_with_overrides(
+        tp,
+        &active_ov,
+        None,
+        None,
+        accent,
+        left_bar,
+        true,
+        hover_pos,
+    );
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
+    let elapsed = ui.ctx().input(|i| i.time as f32);
+    soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        rect,
+        tp,
+        eff_surface,
+        elapsed,
+    );
     // ST-LG-2 / LG-001: 卡片角标/斜切装饰严格读取 tp.use_chamfer，圆角/液璃模式下零切角、零 `- //` 装饰
     if tp.use_chamfer && tp.id == ThemeId::ObsidianPrism {
         paint_obsidian_micro_brackets(
@@ -733,9 +749,9 @@ pub fn block_card(
     } else if accent.is_some()
         && rect.width() >= 180.0
         && rect.height() >= 46.0
+        && active_ov.surface_style.is_none()
         && (tp.use_chamfer || !matches!(tp.id, ThemeId::P3rReload | ThemeId::ObsidianPrism))
     {
-        let elapsed = ui.ctx().input(|i| i.time as f32);
         soul_gfx::stage_widgets::paint_card_theme_ornament(ui.painter(), rect, tp, elapsed);
     }
 }
@@ -945,10 +961,21 @@ pub fn clipped_block_card<R>(
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
     let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
-    let mut style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
-    style.blur_layer = soul_gfx::BlurSourceLayer::None;
-    style.refraction_strength = 0.0;
-    soul_gfx::with_sdf_clipped_surface(ui, rect, &style, Margin::same(14), add_contents)
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(tp, &ov);
+    let style = SdfSurfaceStyle::from_theme_with_overrides(
+        tp, &ov, None, None, accent, left_bar, true, hover_pos,
+    );
+    let ret = soul_gfx::with_sdf_clipped_surface(ui, rect, &style, Margin::same(14), add_contents);
+    let elapsed = ui.ctx().input(|i| i.time as f32);
+    soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        rect,
+        tp,
+        eff_surface,
+        elapsed,
+    );
+    ret
 }
 
 /// 唯一规范语义徽章（全仓替代分散的多套 badge/pill 重复实现，八曜对比度与圆角自适应）。
@@ -3509,7 +3536,7 @@ fn build_glass_panel_shapes(
         Some(radius)
     };
     let acc = if top_shimmer { Some(accent) } else { None };
-    let mut style = SdfSurfaceStyle::from_theme(
+    let style = SdfSurfaceStyle::from_theme(
         &tp,
         radius_override,
         Some(eff_fill),
@@ -3518,15 +3545,15 @@ fn build_glass_panel_shapes(
         top_shimmer,
         None,
     );
-    style.blur_layer = soul_gfx::BlurSourceLayer::None;
-    style.refraction_strength = 0.0;
     soul_gfx::build_sdf_surface_shapes(rect, &style)
 }
 
-/// 内层高可读磨砂浮雕容器卡片（关闭二次折射，暗色 alpha >= 196、亮色 >= 228）
+/// 统一主题光学容器卡片（完整响应七大表面材质工艺 `SurfaceStyleOverride` 与 `paint_surface_style_craft_overlay`）
 #[allow(dead_code)]
 pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
+    let ov = crate::theme::active_theme_overrides();
+    let eff_surface = crate::theme::effective_surface_style(&tp, &ov);
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin::same(14))
@@ -3541,11 +3568,25 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
         .ctx()
         .input(|i| i.pointer.hover_pos())
         .filter(|&m| rect.expand(56.0).contains(m));
-    let mut style =
-        SdfSurfaceStyle::from_theme(&tp, None, Some(fill), accent, None, false, hover_pos);
-    style.blur_layer = soul_gfx::BlurSourceLayer::None;
-    style.refraction_strength = 0.0;
+    let style = SdfSurfaceStyle::from_theme_with_overrides(
+        &tp,
+        &ov,
+        None,
+        Some(fill),
+        accent,
+        None,
+        false,
+        hover_pos,
+    );
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
+    let elapsed = ui.ctx().input(|i| i.time as f32);
+    soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+        ui.painter(),
+        rect,
+        &tp,
+        eff_surface,
+        elapsed,
+    );
 }
 
 /// 旗舰级顶栏导航按钮（随 `font_scale` 自适应撑开，全面接入八曜主题变形系统）
