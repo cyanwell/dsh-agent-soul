@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>圆桌管理 · 会议档案</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#e8f2fc;background:radial-gradient(ellipse 60% 60% at 75% 0,#12384b,transparent),#081522;font:15px/1.75 "Microsoft YaHei UI",system-ui,sans-serif;--muted:#9bb1c6;--a:#72e1ce;--rule:#263e52}
+button,input{font:inherit;color:inherit;border:1px solid var(--rule);border-radius:9px;background:#12263a;padding:7px 14px}button{cursor:pointer;font-size:14px}button:hover,button:focus-visible{color:var(--a);border-color:#50bfae}button:disabled{opacity:.5;cursor:wait}button.primary{background:#71e6ce;color:#07332e;font-weight:700}button.ghost{background:none}h1,h2,h3,p{margin:0}h1{font-size:22px;letter-spacing:2px}h2{font-size:clamp(20px,2vw,27px);line-height:1.5;margin:4px 0 10px}h3{font-size:16px;margin:18px 0 8px}small,.muted,time{font-size:13px;color:var(--muted)}main{max-width:1380px;margin:auto;padding:0 4vw 36px}.row,header,.tabs,.controls,.cards{display:flex;align-items:center;flex-wrap:wrap;gap:9px}header,.between{justify-content:space-between}header{padding:24px 0 19px;border-bottom:1px solid var(--rule);margin-bottom:24px}.brand{display:grid;place-items:center;width:40px;height:40px;border-radius:13px;background:#133a43;color:var(--a)}.layout{display:grid;grid-template-columns:minmax(240px,28%) minmax(0,1fr);gap:24px}.box,aside{border-radius:16px;background:#0d1f30e6;border:1px solid var(--rule);padding:20px}aside{align-self:start;padding:14px}.tabs{gap:3px;background:#071625;border-radius:10px;padding:4px;flex-wrap:nowrap}.tabs button{flex:1;border:none;background:none;padding:7px 8px;color:var(--muted);white-space:nowrap}.tabs .sel{background:#1b4152;color:var(--a);font-weight:600}
+#find{width:100%;margin:14px 0 6px;background:#0a1826;padding:8px 12px;font-size:14px}#items{max-height:66vh;overflow:auto}.item{display:block;text-align:left;width:100%;margin-top:8px;background:transparent;border-color:transparent;padding:13px;overflow-wrap:anywhere}.item b{display:block;font-size:15px;margin:4px 0}.item.sel{border-color:#3b857f;background:#12373f}.badge{font-size:12px;color:var(--a);background:#153b41;display:inline-block;padding:1px 9px;border-radius:6px}.tag{color:#a7c3ff;background:#203555}.box{padding:clamp(16px,2.1vw,30px);overflow-wrap:anywhere}.controls{margin:16px 0 8px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin:10px 0 8px}.member{display:flex;gap:7px;justify-content:space-between;align-items:center;padding:12px;border:1px solid var(--rule);border-radius:10px;background:#102a3b}.member b{display:block}.member button{padding:5px 10px;white-space:nowrap;color:var(--a)}.nav{border-bottom:1px solid var(--rule);margin:20px 0 16px}.nav button{background:none;border:0;border-radius:0;margin-right:12px;padding:10px 4px;color:var(--muted)}.nav .sel{color:var(--a);border-bottom:2px solid}.point{margin:8px 0;padding-left:16px;position:relative}.point:before{content:"";position:absolute;top:11px;left:0;width:5px;height:5px;border-radius:50%;background:#61cbbf}.ref{font-size:12px;padding:0 6px;margin-left:5px;color:#a5caff;border:none;background:#1e3854}.entry{border-top:1px solid var(--rule);padding:16px 8px}.entry p{white-space:pre-wrap;margin-top:6px}.entry b{color:var(--a)}.entry.focus{background:#124043;border-radius:8px}.empty{padding:38px 8px;text-align:center;color:var(--muted)}#notice{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#d9faf0;color:#0d3936;box-shadow:0 10px 40px #0006;border-radius:10px;padding:12px 20px;z-index:4}#notice.err{background:#ffe1c8;color:#812f14}#notice:empty{display:none}.warn{color:#ffd299}#busy{color:var(--a)}.small{font-size:12px;padding:4px 9px}dialog{background:#102538;border:1px solid #3d5a70;border-radius:14px;padding:22px;max-width:min(430px,90vw);color:inherit}dialog::backdrop{background:#020913bb}dialog p{margin-bottom:20px}
+@media(max-width:790px){.layout{display:block}aside{margin-bottom:16px}#items{max-height:200px}.box{padding:15px}header small{display:none}main{padding:0 12px 26px}}
+</style></head>
+<body><main><header><div class="row"><div class="brand"><svg width="29" height="29" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="16" cy="16" r="8"/><circle cx="16" cy="4" r="2"/><circle cx="16" cy="28" r="2"/><circle cx="4" cy="16" r="2"/><circle cx="28" cy="16" r="2"/></svg></div><h1>圆桌管理</h1><small>会议档案</small></div><div class="row"><small id="busy"></small><button id="refresh">刷新</button></div></header>
+<div class="layout"><aside><div class="tabs"><button id="cur">当前</button><button id="past">已归档</button></div><input type="search" id="find" placeholder="搜索会议或成员" aria-label="搜索会议或成员"><div id="items"></div></aside><section id="view" class="box">正在读取会议…</section></div>
+<div id="notice" role="status"></div>
+<dialog id="confirm"><p id="question"></p><form method="dialog" class="row between"><button value="no">取消</button><button class="primary" value="yes">确认</button></form></dialog>
+</main>
+<script>
+const $=id=>document.getElementById(id),view=$('view')
+let rows=[],key='',past=false,detail=null,tab='summary',serial=0,poll,noticeTimer,working=false
+const stamp=t=>t?new Date(t).toLocaleString('zh-CN',{hour12:false}):''
+const status=r=>r.archivedAt?'已归档':r.status==='terminated'?'已结束':'进行中'
+function add(parent,tag,text='',cls=''){const el=document.createElement(tag);el.className=cls;el.textContent=text;parent.append(el);return el}
+function btn(p,title,fn,cls=''){const el=add(p,'button',title,cls);el.onclick=fn;return el}
+function note(msg,error=false){clearTimeout(noticeTimer);$('notice').className=error?'err':'';$('notice').textContent=msg;noticeTimer=setTimeout(()=>$('notice').textContent='',error?8500:2800)}
+async function call(action,args={}){
+ const headers=new Headers({'Content-Type':'application/json','X-Roundtable':'1'})
+ headers.set('X-Soul-Token',window.__SOUL_TOKEN||'')
+ const r=await fetch('/api/p/roundtable/api',{method:'POST',headers,body:JSON.stringify({action,...args})})
+ if(!r.ok)throw Error('连接失败，请刷新面板。HTTP '+r.status)
+ const d=await r.json();if(!d.ok)throw Error(d.error||'无法操作');return d
+}
+function ask(text){
+ const el=$('confirm');$('question').textContent=text;el.returnValue='no';el.showModal()
+ return new Promise(resolve=>el.onclose=()=>resolve(el.returnValue==='yes'))
+}
+function drawList(){
+ for(const [id,arch,label] of [['cur',false,'当前'],['past',true,'已归档']]){
+  $(id).textContent=label+' '+rows.filter(r=>!!r.archivedAt===arch).length;$(id).className=past===arch?'sel':''
+ }
+ const q=$('find').value.trim().toLowerCase(),list=$('items');list.replaceChildren()
+ const filtered=rows.filter(r=>!!r.archivedAt===past&&[r.title,...r.members.map(x=>x.name)].join(' ').toLowerCase().includes(q))
+ for(const r of filtered){
+  const b=btn(list,'',()=>{key=r.key;tab='summary';load()},'item '+(r.key===key?'sel':''))
+  add(b,'span',status(r),'badge');add(b,'b',r.title);add(b,'small',stamp(r.terminatedAt||r.createdAt)+' · '+r.boardSeq+' 条')
+ }
+ if(!filtered.length)add(list,'div',q?'没有匹配结果':'这里还没有会议','empty')
+}
+async function load(){
+ const n=++serial;clearTimeout(poll)
+ try{
+  const data=await call('list');if(n!==serial)return
+  rows=data.items
+  if(!key&&!rows.some(r=>!r.archivedAt))past=true
+  if(!rows.some(r=>r.key===key&&!!r.archivedAt===past))key=rows.find(r=>!!r.archivedAt===past)?.key||'-'
+  drawList();$('busy').textContent=''
+  if(key==='-'){view.replaceChildren();add(view,'div',past?'已结束的会议可从「当前」归档。':'当前没有会议。可在「已归档」中回顾。','empty');return}
+  const d=await call('detail',{key});if(n!==serial)return
+  detail=d.item;render()
+  if(detail.job){$('busy').textContent='正在整理摘要…';poll=setTimeout(()=>load(),2200)}
+ }catch(e){if(n===serial){view.replaceChildren();add(view,'p',e.message,'warn');note(e.message,true)}}
+}
+async function act(action,name){
+ if(working)return
+ const m=detail.meeting,k=detail.key
+ const msg={wake:'唤起 '+name+' 并请其确认到席？将恢复原圆桌，只叫这一位。已结束的记录会保留一份快照。',away:'暂时请出 '+name+'？将取消该席位的待处理敲门，保留原会话。',return:'请 '+name+' 回到原席位？从最新板报开始，不补发旧消息。',local:detail.summary?'用本地摘录替换现有摘要？':'',summary:'将筛选后的圆桌发言发给 V4 当前配置的模型服务，可能由第三方处理。确认生成 AI 摘要并在成功后替换原摘要？'}[action]
+ if(msg&&!await ask(msg))return
+ if(k!==key)return
+ working=true
+ try{
+  await call(action,{key:k,id:m.id,name,replace:!!detail.summary})
+  if(action==='archive'||action==='restore')past=action==='archive'
+  if(action==='wake'){past=false;key=(await call('list')).items.find(x=>x.current&&x.id===m.id)?.key||'-'}
+  if(action==='summary'||action==='local')tab='summary'
+  note(({archive:'已归档，原始会议记录已保留',restore:'已放回当前列表，未唤醒成员',local:'已在本地生成摘录',summary:'正在生成摘要',wake:'已发送到席邀请',away:'已暂停该成员的圆桌联系',return:'已请回原席位'})[action])
+  await load()
+ }catch(e){note(e.message,true)}finally{working=false}
+}
+function render(){
+ const r=rows.find(x=>x.key===detail.key),m=detail.meeting
+ if(!r)return
+ view.replaceChildren()
+ add(view,'span',status(r),'badge');add(view,'h2',m.title)
+ add(view,'div',stamp(m.createdAt)+(m.terminatedAt?' — '+stamp(m.terminatedAt):'')+' · '+m.entries.length+' 条板报','muted')
+ const bar=add(view,'div','','controls')
+ if(m.status==='terminated'){
+  btn(bar,'本地一键摘要',()=>act('local')).disabled=detail.job
+  btn(bar,detail.job?'生成中…':'AI 生成摘要',()=>act('summary'),'primary').disabled=detail.job
+  if(r.current)btn(bar,past?'还原至当前':'归档会议',()=>act(past?'restore':'archive'))
+ }
+ if(detail.summary)btn(bar,'导出摘要',download,'ghost')
+ if(m.status==='terminated')add(view,'small','本地摘要按发言人摘录原句。AI 摘要使用 V4 配置的模型服务。归档不会删除原件。')
+ else add(view,'small','本场结束后可以生成摘要和归档。')
+ if(detail.error)add(view,'p',detail.error,'warn')
+ add(view,'h3','参会成员')
+ const cards=add(view,'div','','cards')
+ for(const x of r.members){
+  const card=add(cards,'div','','member'),info=add(card,'div')
+  add(info,'b',x.name);add(info,'small',x.role+' · '+(r.current?({away:'暂离',killed:'已终止',waiting:'待命',working:'工作中'}[x.state]||x.state):'历史席位'))
+  if(!r.current||x.host!=='external')continue
+  const mode=r.status==='terminated'||x.state==='killed'?'wake':x.state==='away'?'return':'away'
+  if(mode==='wake'&&!x.connected){add(card,'small','未连接敲门');continue}
+  btn(card,({wake:'唤起',away:'暂时请出',return:'请回'})[mode],()=>act(mode,x.name))
+ }
+ const nav=add(view,'div','','nav')
+ for(const [t,text] of [['summary','会议摘要'],['raw','原始记录 · '+m.entries.length]])btn(nav,text,()=>{tab=t;render()},tab===t?'sel':'')
+ if(tab==='raw'){
+  for(const e of m.entries){
+   const el=add(view,'article','','entry');el.id='msg'+e.seq;add(el,'b','#'+e.seq+'　'+e.agent);add(el,'time','　'+stamp(e.time)+' · '+e.channel);add(el,'p',e.text)
+  }
+  return
+ }
+ if(!detail.summary){add(view,'p',detail.job?'正在阅读圆桌发言并核对引用…':'尚未生成摘要。可以先查看原始记录。','empty');return}
+ add(view,'small',(detail.summary.calls?'AI 整理 · ':'本地摘录 · ')+stamp(detail.summary.at)+' · 根据 '+detail.summary.count+' 条发言生成 · 点击编号查看原文')
+ for(const [title,points] of Object.entries(detail.summary.sections)){
+  add(view,'h3',title)
+  if(!points.length)add(view,'p','未记录','muted')
+  for(const row of points){
+   const p=add(view,'p',row.text,'point')
+   for(const ref of row.refs)btn(p,'#'+ref,()=>{tab='raw';render();const el=$('msg'+ref);if(el){el.classList.add('focus');el.scrollIntoView({block:'center'})}},'ref')
+  }
+ }
+}
+function download(){
+ const lines=['# '+detail.meeting.title,'',stamp(detail.meeting.createdAt)+' · '+detail.meeting.members.map(x=>x.name).join('、'),'',detail.summary.calls?'AI 整理，请对照原始板报核实。':'本地发言摘录，编号对应原始板报。']
+ for(const [title,points] of Object.entries(detail.summary.sections)){
+  lines.push('','## '+title,'',...points.map(p=>'- '+p.text+'  '+p.refs.map(n=>'#'+n).join(' ')))
+  if(!points.length)lines.push('未记录')
+ }
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/markdown;charset=utf-8'}));a.download='会议摘要-'+detail.key.slice(0,8)+'.md';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)
+}
+$('refresh').onclick=()=>load();$('find').oninput=drawList
+for(const id of ['cur','past'])$(id).onclick=()=>{past=id==='past';key='-';tab='summary';$('find').value='';load()}
+load()
+</script></body></html>
