@@ -999,6 +999,7 @@ impl SessionStreamState {
 pub enum WorkspaceCrossNav {
     OpenTabKey(String),
     OpenSettings(Option<String>, String),
+    OpenTeamDualSpawn,
 }
 
 /// 原生流式对话 & Antigravity 级三栏超级工作台状态。
@@ -5165,6 +5166,18 @@ fn render_center_column(
                         {
                             state.presets_loading = true;
                             api.fetch_harness_presets();
+                        }
+                    }
+
+                    // v4.2.8 主对话一键切入「专家团队」双引擎协作群聊入口（Zen 极简模式下隐藏，保持画面纯粹）
+                    if !state.zen_mode {
+                        if interactive_chip(ui, &tp, "专家团队", false, tp.accent_secondary)
+                            .on_hover_text(
+                                "一键进入双引擎专家协作群聊室（同时拉起 Codex CLI + Soul 本体会话）",
+                            )
+                            .clicked()
+                        {
+                            state.pending_cross_nav = Some(WorkspaceCrossNav::OpenTeamDualSpawn);
                         }
                     }
                 });

@@ -93,6 +93,12 @@ export const PTC_WRITE_TOOLS = Object.freeze(new Set([
   'soul_ledger_append',
   'soul_compact',
   'soul_cleanup',
+  'team_dual_spawn',
+  'team_codex_spawn',
+  'team_soul_spawn',
+  'team_codex_council',
+  'team_codex_pipeline',
+  'team_steer',
 ]));
 
 const LEDGER_WRITE_ACTIONS = new Set([

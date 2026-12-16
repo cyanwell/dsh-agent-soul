@@ -7447,6 +7447,75 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
+/// 宽容字符串/结构化错误对象数组反序列化器：
+/// 兼容 `null` -> 空列表；数组元素支持纯字符串或 `{ side, index, rolePreset|role, code, error|message }` 对象。
+fn de_error_strings_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    fn format_err_item(v: &Value) -> Option<String> {
+        match v {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            Value::Object(map) => {
+                let side = map
+                    .get("side")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let role = map
+                    .get("rolePreset")
+                    .or_else(|| map.get("role"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        map.get("index")
+                            .and_then(Value::as_u64)
+                            .map(|i| format!("#{i}"))
+                    });
+                let detail = map
+                    .get("error")
+                    .or_else(|| map.get("message"))
+                    .or_else(|| map.get("code"))
+                    .and_then(|x| match x {
+                        Value::String(s) => Some(s.trim().to_string()),
+                        Value::Null => None,
+                        other => Some(other.to_string()),
+                    })
+                    .filter(|s| !s.is_empty());
+                let prefix = match (side, role.as_deref()) {
+                    (Some(s), Some(r)) => Some(format!("[{s}/{r}]")),
+                    (Some(s), None) => Some(format!("[{s}]")),
+                    (None, Some(r)) => Some(format!("[{r}]")),
+                    (None, None) => None,
+                };
+                match (prefix, detail) {
+                    (Some(p), Some(msg)) => Some(format!("{p} {msg}")),
+                    (Some(p), None) => Some(p),
+                    (None, Some(msg)) => Some(msg),
+                    (None, None) => Some(Value::Object(map.clone()).to_string()),
+                }
+            }
+            other => Some(other.to_string()),
+        }
+    }
+
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => Ok(arr.iter().filter_map(format_err_item).collect()),
+        Some(other) => Ok(format_err_item(&other).into_iter().collect()),
+    }
+}
+
 fn de_string_or_num<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -8900,6 +8969,10 @@ pub struct TeamWorkerInfo {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub last_output_summary: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub last_message: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub last_message_at: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub recent_logs: Vec<TeamLogEntry>,
 }
@@ -8946,6 +9019,10 @@ pub struct TeamInstanceItem {
     pub updated_at: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub workers: Vec<TeamWorkerInfo>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub linked_codex_count: u64,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub last_message_preview: String,
 }
 
 #[allow(dead_code)]
@@ -9028,6 +9105,8 @@ pub struct TeamInstanceDetailResponse {
     pub recent_logs: Vec<TeamLogEntry>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub phase_history: Vec<CommitteePhaseTransition>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub linked_codex_agents: Vec<CodexAgentDto>,
     #[serde(default, alias = "message")]
     pub error: Option<String>,
 }
@@ -9383,6 +9462,26 @@ pub struct CodexDiffSummaryDto {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CodexChatMessageDto {
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub role: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub turn_index: usize,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub model: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CodexAgentDto {
     #[serde(default, deserialize_with = "de_string_or_num")]
     pub id: String,
@@ -9434,6 +9533,8 @@ pub struct CodexAgentDto {
     pub output_tail: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub timeline: Vec<CodexTimelineEventDto>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub messages: Vec<CodexChatMessageDto>,
     #[serde(default)]
     pub diff_summary: Option<CodexDiffSummaryDto>,
     #[serde(default, deserialize_with = "de_opt_string_or_num")]
@@ -9448,6 +9549,10 @@ impl CodexAgentDto {
             self.status.trim().to_ascii_lowercase().as_str(),
             "running" | "working" | "thinking" | "active" | "starting" | "queued"
         )
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.is_running()
     }
 
     pub fn display_name(&self) -> &str {
@@ -9649,6 +9754,7 @@ impl CodexDiffResponse {
         self.diff.as_str()
     }
 
+    #[allow(dead_code)]
     pub fn effective_truncated(&self) -> bool {
         self.truncated || self.file_diff.as_ref().is_some_and(|fd| fd.truncated)
     }
@@ -9733,6 +9839,52 @@ pub struct CodexActionResponse {
     pub pool: Option<CodexPoolStatus>,
     #[serde(default, alias = "removed")]
     pub cleared: Option<usize>,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoulTeamSpawnResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub swarm_id: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub member_name: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub host: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub message: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_error_text")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualBatchSpawnResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub swarm_id: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cli_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub soul_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub codex_agents: Vec<CodexAgentDto>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub soul_members: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "de_error_strings_vec")]
+    pub errors: Vec<String>,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub message: String,
     #[serde(default, deserialize_with = "de_opt_error_text")]
     pub error: Option<String>,
 }

@@ -5858,6 +5858,8 @@ impl AgentSoulApp {
                     | ApiEvent::CodexDiff { result: Ok(_), .. }
                     | ApiEvent::CodexSessions(Ok(_))
                     | ApiEvent::CodexReport(Ok(_))
+                    | ApiEvent::SoulTeamSpawned(Ok(_))
+                    | ApiEvent::DualBatchSpawned(Ok(_))
             );
             if api_success {
                 let transition = self.recovery.on_any_api_success();
@@ -6801,6 +6803,127 @@ impl AgentSoulApp {
                         self.show_toast(format!("导出 Codex 战报失败：{e}"), false);
                     }
                 },
+                ApiEvent::SoulTeamSpawned(res) => {
+                    self.panels.codex_deck.busy = false;
+                    self.panels.team_action_busy = false;
+                    match res {
+                        Ok(resp) if resp.ok => {
+                            self.panels.codex_deck.error = None;
+                            self.panels.team_error = None;
+                            let sid = resp.swarm_id.trim().to_string();
+                            if !sid.is_empty() {
+                                self.panels.team_active_room = TeamRoomId::Swarm(sid.clone());
+                                self.panels.team_selected = Some(("swarm".to_string(), sid.clone()));
+                                self.panels.team_steer_target = None;
+                                self.panels.codex_deck.swarm_steer_codex_id = None;
+                                self.panels.codex_deck.spawn_target_swarm_id = Some(sid.clone());
+                                self.api.fetch_team_detail("swarm".to_string(), sid);
+                            }
+                            self.api.fetch_team_overview();
+                            self.api.fetch_team_instances(
+                                self.panels.team_filter.as_param().map(str::to_string),
+                            );
+                            let toast = resp
+                                .message
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if resp.member_name.trim().is_empty() {
+                                        "已唤起 Soul 本体会话专家入群".to_string()
+                                    } else {
+                                        format!(
+                                            "已唤起 Soul 本体会话专家 {} 入群",
+                                            resp.member_name.trim()
+                                        )
+                                    }
+                                });
+                            self.show_toast(toast, true);
+                        }
+                        Ok(resp) => {
+                            let err = resp
+                                .error
+                                .or(resp.message)
+                                .unwrap_or_else(|| "唤起 Soul 本体会话专家失败".to_string());
+                            self.panels.codex_deck.error = Some(err.clone());
+                            self.show_toast(err, false);
+                        }
+                        Err(e) => {
+                            self.panels.codex_deck.error = Some(e.clone());
+                            self.show_toast(format!("唤起 Soul 本体会话专家失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::DualBatchSpawned(res) => {
+                    self.panels.codex_deck.busy = false;
+                    self.panels.team_action_busy = false;
+                    match res {
+                        Ok(resp) if resp.ok => {
+                            self.panels.codex_deck.error = None;
+                            self.panels.team_error = None;
+                            let sid = resp.swarm_id.trim().to_string();
+                            if !sid.is_empty() {
+                                self.panels.team_active_room = TeamRoomId::Swarm(sid.clone());
+                                self.panels.team_selected = Some(("swarm".to_string(), sid.clone()));
+                                self.panels.team_steer_target = None;
+                                self.panels.codex_deck.swarm_steer_codex_id = None;
+                                self.panels.codex_deck.spawn_target_swarm_id = Some(sid.clone());
+                                self.api.fetch_team_detail("swarm".to_string(), sid);
+                            }
+                            self.api.fetch_team_overview();
+                            self.api.fetch_codex_overview();
+                            self.api.fetch_team_instances(
+                                self.panels.team_filter.as_param().map(str::to_string),
+                            );
+                            let base_toast = if !resp.message.trim().is_empty() {
+                                resp.message.trim().to_string()
+                            } else {
+                                format!(
+                                    "已同时拉起 CLI ({}) + Soul ({}) 两批专家入群",
+                                    resp.cli_count, resp.soul_count
+                                )
+                            };
+                            let toast = if resp.errors.is_empty() {
+                                base_toast
+                            } else {
+                                format!(
+                                    "{base_toast}（部分失败 {}: {}）",
+                                    resp.errors.len(),
+                                    resp.errors[0]
+                                )
+                            };
+                            self.show_toast(toast, true);
+                        }
+                        Ok(resp) => {
+                            let err = resp
+                                .error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    if resp.errors.is_empty() {
+                                        None
+                                    } else {
+                                        Some(resp.errors.join("; "))
+                                    }
+                                })
+                                .or_else(|| {
+                                    let m = resp.message.trim();
+                                    if m.is_empty() {
+                                        None
+                                    } else {
+                                        Some(m.to_string())
+                                    }
+                                })
+                                .unwrap_or_else(|| "双引擎并发拉起专家失败".to_string());
+                            self.panels.codex_deck.error = Some(err.clone());
+                            self.show_toast(err, false);
+                        }
+                        Err(e) => {
+                            self.panels.codex_deck.error = Some(e.clone());
+                            self.show_toast(format!("双引擎并发拉起专家失败：{e}"), false);
+                        }
+                    }
+                }
             }
         }
 
@@ -7013,11 +7136,21 @@ impl AgentSoulApp {
                     id,
                     result: Ok(ref r),
                 } if r.ok => {
+                    let should_refresh_codex = kind.eq_ignore_ascii_case("swarm")
+                        || matches!(self.panels.team_active_room, TeamRoomId::Swarm(_))
+                        || self
+                            .panels
+                            .team_detail
+                            .as_ref()
+                            .is_some_and(|d| !d.linked_codex_agents.is_empty());
                     self.api.fetch_team_overview();
                     self.api.fetch_team_instances(
                         self.panels.team_filter.as_param().map(str::to_string),
                     );
                     self.api.fetch_team_detail(kind, id);
+                    if should_refresh_codex {
+                        self.api.fetch_codex_overview();
+                    }
                 }
                 ApiExtEvent::CognitiveFeedback(Ok(ref r)) if r.ok => {
                     self.api.fetch_cognitive_overview(None);
@@ -7682,6 +7815,56 @@ impl AgentSoulApp {
         }
     }
 
+    /// 当前是否在 Swarm 群聊频道且存在运行中的 Soul 成员（用于 2.5s 按需自动刷新群聊消息）。
+    fn has_active_swarm_soul_working(&self) -> bool {
+        let TeamRoomId::Swarm(ref sid) = self.panels.team_active_room else {
+            return false;
+        };
+        let is_working = |status: &str| {
+            matches!(
+                status.trim().to_ascii_lowercase().as_str(),
+                "working" | "running" | "active" | "thinking" | "starting"
+            )
+        };
+        let is_soul_host = |host: Option<&str>| match host.map(str::trim) {
+            None | Some("") => true,
+            Some(h) => h.to_ascii_lowercase().contains("soul"),
+        };
+
+        if let Some(ref detail) = self.panels.team_detail {
+            if detail.kind.eq_ignore_ascii_case("swarm") && detail.id == *sid {
+                if detail.linked_codex_agents.iter().any(|a| a.is_active()) {
+                    return true;
+                }
+                if detail
+                    .workers
+                    .iter()
+                    .any(|w| !w.killed && is_working(&w.status) && is_soul_host(w.host.as_deref()))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(inst) = self
+            .panels
+            .team_instances
+            .iter()
+            .find(|it| it.kind.eq_ignore_ascii_case("swarm") && it.id == *sid)
+        {
+            if inst
+                .workers
+                .iter()
+                .any(|w| !w.killed && is_working(&w.status) && is_soul_host(w.host.as_deref()))
+            {
+                return true;
+            }
+            if inst.workers.is_empty() && inst.working_count > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     fn poll_periodic(&mut self, sleeping: bool) {
         let interval = if sleeping && self.online {
             Duration::from_secs(15)
@@ -7715,17 +7898,20 @@ impl AgentSoulApp {
             }
             WorkspaceTab::Team => match self.team_view_tab {
                 TeamViewTab::Unified => {
-                    if self.panels.team_auto_refresh {
+                    let swarm_soul_working = self.has_active_swarm_soul_working();
+                    if self.panels.team_auto_refresh || swarm_soul_working {
                         self.api.fetch_team_overview();
                         self.api.fetch_team_instances(
                             self.panels.team_filter.as_param().map(str::to_string),
                         );
-                        if let Some((k, id)) = self.panels.team_selected.clone() {
+                        if let TeamRoomId::Swarm(ref sid) = self.panels.team_active_room {
+                            self.api.fetch_team_detail("swarm".to_string(), sid.clone());
+                        } else if let Some((k, id)) = self.panels.team_selected.clone() {
                             self.api.fetch_team_detail(k, id);
                         }
                     }
-                    // 仅当存在运行中的 Codex 专家或活跃流水线时按需轮询，静止零空转
-                    if self.panels.codex_deck.has_active_work() {
+                    // 仅当存在运行中的 Codex 专家/流水线或联合作战群活跃时按需轮询，静止零空转
+                    if self.panels.codex_deck.has_active_work() || swarm_soul_working {
                         self.api.fetch_codex_overview();
                     }
                 }
@@ -13304,10 +13490,11 @@ impl eframe::App for AgentSoulApp {
                 deadline = Some(deadline.map_or(retry_at, |current| current.min(retry_at)));
             }
         }
-        // 在团队作战群聊页且存在运行中的 Codex 专家或流水线时，设 2.5s 周期唤醒以确保不移动鼠标也能自动刷新进度
+        // 在团队作战群聊页且存在运行中的 Codex 专家/流水线，或当前在 Swarm 群且存在 working 状态的 Soul 成员时，
+        // 设 2.5s 周期唤醒以确保不移动鼠标也能自动刷新群聊消息与进度
         if self.online
             && self.tab == WorkspaceTab::Team
-            && self.panels.codex_deck.has_active_work()
+            && (self.panels.codex_deck.has_active_work() || self.has_active_swarm_soul_working())
         {
             let codex_deadline = now + Duration::from_millis(2500);
             deadline = Some(deadline.map_or(codex_deadline, |current| current.min(codex_deadline)));
@@ -15004,6 +15191,11 @@ impl eframe::App for AgentSoulApp {
                     if let Some(pid) = provider_opt {
                         self.settings.preselect_provider_by_id(&pid, &self.api);
                     }
+                }
+                WorkspaceCrossNav::OpenTeamDualSpawn => {
+                    self.team_view_tab = TeamViewTab::Unified;
+                    self.panels.codex_deck.open_dual_spawn_workshop(None);
+                    self.switch_to_tab(WorkspaceTab::Team);
                 }
             }
         }

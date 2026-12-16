@@ -34,6 +34,8 @@ const MAX_CLI_PROMPT_CHARS = 8000;
 const MAX_HISTORY_ENTRIES = 60;
 const MAX_PIPELINE_STAGES = 10;
 const MAX_TIMELINE_EVENTS = 40;
+const MAX_AGENT_MESSAGES = 40;
+const MAX_MESSAGE_TEXT_CHARS = 6000;
 const DEFAULT_DEEPSEEK_STALL_WARN_SEC = 90;
 const DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS = 393216; // 384K
 
@@ -1123,6 +1125,91 @@ export class CodexEngine extends EventEmitter {
     }
   }
 
+  _pushMessage(agent, { role = 'user', text = '', turnIndex = 1, provider = null, model = null, at = null } = {}) {
+    if (!agent) return null;
+    if (!Array.isArray(agent.messages)) agent.messages = [];
+    const normRole = role === 'assistant' || role === 'system' ? role : 'user';
+    const cleanText = this._redact(String(text || '').trim()).slice(0, MAX_MESSAGE_TEXT_CHARS);
+    if (!cleanText) return null;
+    const normTurn = Number.isInteger(Number(turnIndex)) && Number(turnIndex) > 0 ? Number(turnIndex) : 1;
+
+    if (normRole === 'assistant') {
+      const existing = agent.messages.find((m) => m && m.role === 'assistant' && m.turnIndex === normTurn);
+      if (existing) {
+        if (cleanText.length > existing.text.length) {
+          existing.text = cleanText;
+          existing.at = at || existing.at || new Date().toISOString();
+          existing.provider = provider || agent.provider;
+          existing.model = model || agent.model;
+        }
+        return existing;
+      }
+    }
+
+    if (!Number.isInteger(agent._nextMsgSeq) || agent._nextMsgSeq < 1) {
+      agent._nextMsgSeq = agent.messages.length + 1;
+    }
+    const entry = {
+      id: `msg-${normTurn}-${normRole}-${agent._nextMsgSeq++}`,
+      role: normRole,
+      text: cleanText,
+      at: at || new Date().toISOString(),
+      turnIndex: normTurn,
+      provider: provider || agent.provider,
+      model: model || agent.model,
+    };
+    agent.messages.push(entry);
+    if (agent.messages.length > MAX_AGENT_MESSAGES) {
+      agent.messages = agent.messages.slice(-MAX_AGENT_MESSAGES);
+    }
+    return entry;
+  }
+
+  _hasAssistantMessageForTurn(agent, turnIndex) {
+    if (!agent || !Array.isArray(agent.messages)) return false;
+    return agent.messages.some((m) => m && m.role === 'assistant' && m.turnIndex === turnIndex);
+  }
+
+  _buildSummaryMessages(agent) {
+    if (Array.isArray(agent.messages) && agent.messages.length > 0) {
+      return agent.messages.slice(-MAX_AGENT_MESSAGES).map((m) => ({
+        id: m.id,
+        role: m.role,
+        text: this._redact(String(m.text || '')).slice(0, MAX_MESSAGE_TEXT_CHARS),
+        at: m.at || null,
+        turnIndex: Number(m.turnIndex) || 1,
+        provider: m.provider || agent.provider,
+        model: m.model || agent.model,
+      }));
+    }
+    const fallback = [];
+    const promptText = this._redact(String(agent.originalPrompt || agent.prompt || '').trim()).slice(0, MAX_MESSAGE_TEXT_CHARS);
+    if (promptText) {
+      fallback.push({
+        id: 'legacy-1-user',
+        role: 'user',
+        text: promptText,
+        at: new Date(agent.startedAt || Date.now()).toISOString(),
+        turnIndex: 1,
+        provider: agent.provider,
+        model: agent.model,
+      });
+    }
+    const replyText = this._redact(String(agent.lastMessage || '').trim()).slice(0, MAX_MESSAGE_TEXT_CHARS);
+    if (replyText) {
+      fallback.push({
+        id: 'legacy-1-assistant',
+        role: 'assistant',
+        text: replyText,
+        at: new Date(agent.finishedAt || agent.lastActivityAt || agent.startedAt || Date.now()).toISOString(),
+        turnIndex: 1,
+        provider: agent.provider,
+        model: agent.model,
+      });
+    }
+    return fallback;
+  }
+
   _loadPoolConfig() {
     if (!this.poolConfigPath || !fs.existsSync(this.poolConfigPath)) return;
     try {
@@ -1239,7 +1326,29 @@ export class CodexEngine extends EventEmitter {
           knownRolloutBefore: new Set(),
           lastMsgFile: null,
           lastMessage: item.lastMessage || '',
+          _turnLastMessage: '',
           turnCount: Number(item.turnCount) || 0,
+          _currentTurnIndex: (() => {
+            const maxMsgTurn = Array.isArray(item.messages)
+              ? item.messages.reduce((mx, m) => Math.max(mx, Number(m?.turnIndex) || 0), 0)
+              : 0;
+            return Math.max(Number(item.turnCount) || 0, maxMsgTurn, 1);
+          })(),
+          messages: Array.isArray(item.messages)
+            ? item.messages
+                .slice(-MAX_AGENT_MESSAGES)
+                .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+                .map((m, idx) => ({
+                  id: String(m.id || `restored-${idx + 1}`),
+                  role: m.role === 'assistant' || m.role === 'system' ? m.role : 'user',
+                  text: this._redact(m.text).slice(0, MAX_MESSAGE_TEXT_CHARS),
+                  at: m.at || new Date(Number(item.startedAt) || Date.now()).toISOString(),
+                  turnIndex: Number(m.turnIndex) || 1,
+                  provider: m.provider || (ALL_PROVIDERS.includes(item.provider) ? item.provider : 'official'),
+                  model: m.model || item.model || 'config-default',
+                }))
+            : [],
+          _nextMsgSeq: Array.isArray(item.messages) ? item.messages.length + 1 : 1,
           turnStartedAtMs: null,
           firstTokenAtMs: null,
           lastTokenAtMs: null,
@@ -1314,6 +1423,17 @@ export class CodexEngine extends EventEmitter {
             tokens: s.tokens,
             tokPerSec: s.tokPerSec,
             lastMessage: this._redact(String(s.lastMessage || '').slice(0, 1600)),
+            messages: Array.isArray(s.messages)
+              ? s.messages.slice(-MAX_AGENT_MESSAGES).map((m) => ({
+                  id: m.id,
+                  role: m.role,
+                  text: this._redact(String(m.text || '')).slice(0, MAX_MESSAGE_TEXT_CHARS),
+                  at: m.at,
+                  turnIndex: m.turnIndex,
+                  provider: m.provider,
+                  model: m.model,
+                }))
+              : [],
             outputTail: this._redact(String(s.outputTail || '').slice(0, 1200)),
             timeline: s.timeline,
             diffSummary: s.diffSummary,
@@ -1664,15 +1784,23 @@ export class CodexEngine extends EventEmitter {
     verbosity,
     serviceTier,
     leanContext,
-    perm,
+    perm = {},
     devInstructions,
     prompt,
   }) {
     const isDeepSeek = provider === 'deepseek';
+    const isResume = subMode === 'resume';
     const args = [];
 
-    if (subMode === 'resume') {
-      args.push('exec', 'resume', String(sessionId).trim(), '--color', 'never', '--skip-git-repo-check');
+    if (isResume) {
+      // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]`
+      // 严禁传 --color / -C / --cd / -s / --sandbox / --add-dir（真实 codex.exe 会报参数非法）
+      args.push('exec', 'resume', '--skip-git-repo-check');
+      if (leanContext) {
+        args.push('--ignore-user-config');
+      } else {
+        args.push('--trust');
+      }
     } else {
       args.push('exec', '--color', 'never', '--skip-git-repo-check');
       if (leanContext) {
@@ -1680,9 +1808,11 @@ export class CodexEngine extends EventEmitter {
       } else {
         args.push('--trust');
       }
+      if (cwd) {
+        args.push('-C', cwd);
+      }
     }
 
-    args.push('-C', cwd);
     if (lastMsgFile) {
       args.push('-o', lastMsgFile);
     }
@@ -1726,22 +1856,47 @@ export class CodexEngine extends EventEmitter {
     if (verbosity) args.push('-c', `model_verbosity=${JSON.stringify(String(verbosity))}`);
     if (!isDeepSeek && serviceTier) args.push('-c', `service_tier=${JSON.stringify(String(serviceTier))}`);
 
-    if (perm.bypassAll) {
+    if (perm?.bypassAll) {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else {
-      if (perm.sandbox) args.push('-s', String(perm.sandbox));
-      if (perm.approvalPolicy) args.push('-c', `approval_policy=${JSON.stringify(String(perm.approvalPolicy))}`);
+      if (perm?.sandbox) {
+        if (isResume) {
+          args.push('-c', `sandbox_mode=${JSON.stringify(String(perm.sandbox))}`);
+        } else {
+          args.push('-s', String(perm.sandbox));
+        }
+      }
+      if (perm?.approvalPolicy) {
+        args.push('-c', `approval_policy=${JSON.stringify(String(perm.approvalPolicy))}`);
+      }
     }
-    for (const extraDir of perm.addDirs || []) {
-      args.push('--add-dir', extraDir);
+    if (!isResume) {
+      for (const extraDir of perm?.addDirs || []) {
+        args.push('--add-dir', extraDir);
+      }
     }
 
     if (Array.isArray(devInstructions) && devInstructions.length > 0) {
       args.push('-c', `developer_instructions=${JSON.stringify(devInstructions.join('\n\n'))}`);
     }
 
-    if (prompt && String(prompt).trim()) {
-      args.push('--', String(prompt));
+    if (isResume) {
+      const cleanSid = sessionId ? String(sessionId).trim() : '';
+      if (!cleanSid) {
+        throw new Error('codex exec resume 缺少合法的 sessionId');
+      }
+      const hasPrompt = Boolean(prompt && String(prompt).trim());
+      if (hasPrompt) {
+        const rawPrompt = String(prompt);
+        const safePrompt = rawPrompt.trim() === '-' ? '（用户输入: -）' : rawPrompt;
+        args.push('--', cleanSid, safePrompt);
+      } else {
+        args.push('--', cleanSid);
+      }
+    } else if (prompt && String(prompt).trim()) {
+      const rawPrompt = String(prompt);
+      const safePrompt = rawPrompt.trim() === '-' ? '（用户输入: -）' : rawPrompt;
+      args.push('--', safePrompt);
     }
 
     return args;
@@ -2056,7 +2211,11 @@ export class CodexEngine extends EventEmitter {
       knownRolloutBefore: knownBefore,
       lastMsgFile,
       lastMessage: '',
+      _turnLastMessage: '',
       turnCount: 0,
+      _currentTurnIndex: 1,
+      messages: [],
+      _nextMsgSeq: 1,
       turnStartedAtMs: now,
       firstTokenAtMs: null,
       lastTokenAtMs: null,
@@ -2083,6 +2242,17 @@ export class CodexEngine extends EventEmitter {
       budgetExceeded: false,
       _cleanTail: '',
     };
+
+    if (options.prompt && String(options.prompt).trim()) {
+      this._pushMessage(agent, {
+        role: 'user',
+        text: options.prompt,
+        turnIndex: 1,
+        provider: agent.provider,
+        model: agent.model,
+        at: new Date(now).toISOString(),
+      });
+    }
 
     if (agent.rolloutPath) {
       this.rolloutOwners.set(agent.rolloutPath, agent.id);
@@ -2123,17 +2293,34 @@ export class CodexEngine extends EventEmitter {
     }
 
     if (agent.child && agent.status === 'running') {
-      agent.pendingSteers.push(text);
+      const queuedTurnIndex = Math.max(agent._currentTurnIndex || 1, agent.turnCount || 1) + agent.pendingSteers.length + 1;
+      agent.pendingSteers.push({ text, turnIndex: queuedTurnIndex });
+      this._pushMessage(agent, {
+        role: 'user',
+        text,
+        turnIndex: queuedTurnIndex,
+        provider: agent.provider,
+        model: agent.model,
+      });
       this._pushTimeline(agent, 'steer', '追问排队', text.slice(0, 100));
       const summary = this.getSummary(agent);
       this.emit('state', summary);
+      this._scheduleSaveHistory();
       return summary;
     }
 
-    return this._launchSteerFollowup(agent, text);
+    const nextTurnIndex = (agent.turnCount || 1) + 1;
+    this._pushMessage(agent, {
+      role: 'user',
+      text,
+      turnIndex: nextTurnIndex,
+      provider: agent.provider,
+      model: agent.model,
+    });
+    return this._launchSteerFollowup(agent, text, { turnIndex: nextTurnIndex });
   }
 
-  _launchSteerFollowup(agent, text) {
+  _launchSteerFollowup(agent, text, { turnIndex = null } = {}) {
     if (!this.isAvailable()) {
       throw new Error('Codex CLI 不可用，无法续跑追问');
     }
@@ -2194,6 +2381,10 @@ export class CodexEngine extends EventEmitter {
     agent.lastActivityAt = now;
     agent.turnStartedAtMs = now;
     agent.turnBaseOutputTokens = agent.tokens.output;
+    agent._currentTurnIndex = Number.isInteger(turnIndex) && turnIndex > 0
+      ? turnIndex
+      : Math.max(agent.turnCount || 1, agent._currentTurnIndex || 1) + 1;
+    agent._turnLastMessage = '';
 
     this._pushTimeline(
       agent,
@@ -2535,8 +2726,23 @@ export class CodexEngine extends EventEmitter {
     if (agent.lastMsgFile && fs.existsSync(agent.lastMsgFile)) {
       try {
         const msg = this._redact(fs.readFileSync(agent.lastMsgFile, 'utf8').trim());
-        if (msg) agent.lastMessage = msg;
+        if (msg) {
+          agent.lastMessage = msg;
+          agent._turnLastMessage = msg;
+        }
       } catch {}
+    }
+
+    const currentTurnIdx = agent._currentTurnIndex || agent.turnCount || 1;
+    if (agent._turnLastMessage && !agent.failoverTriggered) {
+      this._pushMessage(agent, {
+        role: 'assistant',
+        text: agent._turnLastMessage,
+        turnIndex: currentTurnIdx,
+        provider: agent.provider,
+        model: agent.model,
+        at: new Date(agent.finishedAt).toISOString(),
+      });
     }
 
     if (exitCode !== 0 && !agent.stoppedByUser && !agent.failoverTriggered && !agent.budgetExceeded && agent.turnCount === 0) {
@@ -2567,10 +2773,14 @@ export class CodexEngine extends EventEmitter {
       !agent.budgetExceeded &&
       agent.pendingSteers.length > 0
     ) {
-      const nextSteer = agent.pendingSteers.shift();
-      agent.turnCount += 1;
+      const nextEntry = agent.pendingSteers.shift();
+      const nextText = typeof nextEntry === 'string' ? nextEntry : nextEntry?.text || '';
+      const nextTurnIndex = typeof nextEntry === 'object' && nextEntry?.turnIndex
+        ? nextEntry.turnIndex
+        : currentTurnIdx + 1;
+      if (agent.turnCount < currentTurnIdx) agent.turnCount = currentTurnIdx;
       try {
-        this._launchSteerFollowup(agent, nextSteer);
+        this._launchSteerFollowup(agent, nextText, { turnIndex: nextTurnIndex });
         return;
       } catch (err) {
         this._pushTimeline(agent, 'error', '续跑追问失败', String(err?.message || err));
@@ -2587,18 +2797,45 @@ export class CodexEngine extends EventEmitter {
     } else if (agent.budgetExceeded) {
       agent.status = 'error';
       agent.phase = 'budget_exceeded';
+      if (!this._hasAssistantMessageForTurn(agent, currentTurnIdx)) {
+        this._pushMessage(agent, {
+          role: 'system',
+          text: `第 ${currentTurnIdx} 轮触发输出预算熔断 (${agent.tokens.output}/${agent.maxOutputTokens} tok)`,
+          turnIndex: currentTurnIdx,
+          provider: agent.provider,
+          model: agent.model,
+          at: new Date(agent.finishedAt).toISOString(),
+        });
+      }
     } else if (agent.stoppedByUser) {
       agent.status = 'stopped';
       agent.phase = 'stopped';
     } else if (exitCode === 0) {
       agent.status = 'done';
       agent.phase = 'done';
-      if (agent.turnCount === 0) agent.turnCount = 1;
+      if (agent.turnCount < currentTurnIdx) agent.turnCount = currentTurnIdx;
       this._pushTimeline(agent, 'done', `回合 #${agent.turnCount} 完成`, agent.lastMessage.slice(0, 90));
     } else {
       agent.status = 'error';
       agent.phase = 'error';
       this._pushTimeline(agent, 'error', `进程异常退出 (${exitCode})`, agent._cleanTail.slice(-120));
+      if (!this._hasAssistantMessageForTurn(agent, currentTurnIdx)) {
+        const errSnippet = agent._cleanTail
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-3)
+          .join(' | ')
+          .slice(0, 260);
+        this._pushMessage(agent, {
+          role: 'system',
+          text: `第 ${currentTurnIdx} 轮执行异常退出 (exitCode=${exitCode})${errSnippet ? `：${errSnippet}` : ''}`,
+          turnIndex: currentTurnIdx,
+          provider: agent.provider,
+          model: agent.model,
+          at: new Date(agent.finishedAt).toISOString(),
+        });
+      }
     }
 
     this._notifyWaiters(agent, agent.failoverTriggered ? 'failover' : 'exit');
@@ -2872,8 +3109,19 @@ export class CodexEngine extends EventEmitter {
             changed = true;
           } else if (p.type === 'task_complete') {
             agent.turnCount += 1;
+            const turnIdx = agent._currentTurnIndex || agent.turnCount || 1;
             if (p.last_agent_message) {
-              agent.lastMessage = this._redact(p.last_agent_message);
+              const cleanReply = this._redact(p.last_agent_message);
+              agent.lastMessage = cleanReply;
+              agent._turnLastMessage = cleanReply;
+              this._pushMessage(agent, {
+                role: 'assistant',
+                text: cleanReply,
+                turnIndex: turnIdx,
+                provider: agent.provider,
+                model: agent.model,
+                at: new Date(tsMs).toISOString(),
+              });
             }
             this._pushTimeline(agent, 'done', `轮次 #${agent.turnCount} 完成`, agent.lastMessage.slice(0, 90));
             this._scheduleSaveHistory();
@@ -3560,6 +3808,7 @@ export class CodexEngine extends EventEmitter {
       costCny: cost.costCny,
       savedCny: cost.savedCny,
       lastMessage: agent.lastMessage ? agent.lastMessage.slice(0, 1600) : '',
+      messages: this._buildSummaryMessages(agent),
       outputTail: this.getCleanOutputTail(agent.id, 16),
       timeline: Array.isArray(agent.timeline) ? agent.timeline.slice(-MAX_TIMELINE_EVENTS) : [],
       diffSummary: agent.diffSummary ? { ...agent.diffSummary } : null,

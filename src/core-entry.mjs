@@ -79,6 +79,7 @@ import { registerTodoTools } from './tools/todo.mjs';
 import { registerAskTools } from './tools/ask.mjs';
 import { registerDelegateTools } from './tools/delegate.mjs';
 import { registerToolLogReadTool } from './tools/tool-log-read.mjs';
+import { registerTeamTools } from './tools/team-tools.mjs';
 import { check, checkPanel, redactBody, deliverPanelNotice } from './organs/guard.mjs';
 import { EventBus } from './events/bus.mjs';
 import { Scheduler } from './events/scheduler.mjs';
@@ -1616,6 +1617,13 @@ const cognitiveHub = createCognitiveHub({
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
 globalThis.__teamHub = teamHub;
+registerTeamTools(tools, {
+  teamHub,
+  codexEngine,
+  config,
+  readonly: () => isSafeReadonlyOrManaged,
+  log: (m) => { if (!config.quiet) console.log('  [团队工具] ' + m); },
+});
 globalThis.__cognitiveHub = cognitiveHub;
 
 function reloadNodeAurabotConfigFromDisk(cleanRoute = '') {

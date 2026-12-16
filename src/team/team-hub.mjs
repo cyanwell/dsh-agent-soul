@@ -10,6 +10,7 @@
 //      - 对 Committee 详情、SSE 实时流、overview 以及关联的 Swarm 详情/列表/流全部强制白名单脱敏投影，
 //        零泄露 memberId、rev-*-r1、sessionId、actorToken、secret、票面与原始板报/日志/告警。
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -199,6 +200,101 @@ function extractRecentLogs(workers, board, limit = 30) {
   return merged.slice(-lim);
 }
 
+const SOUL_ROLE_NAME_MAP = [
+  { rx: /architect|架构/i, slug: 'soul-architect' },
+  { rx: /coder|dev|engineer|开发|全栈/i, slug: 'soul-coder' },
+  { rx: /auditor|audit|qa|review|红队|审计/i, slug: 'soul-auditor' },
+  { rx: /research|scout|调研|情报/i, slug: 'soul-researcher' },
+  { rx: /worker|苦力/i, slug: 'soul-worker' },
+];
+
+function buildDefaultSoulMemberBaseName(memberName, role) {
+  const cleanSlug = (raw) => {
+    const s = String(raw || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^[^a-zA-Z0-9]+/, '')
+      .replace(/-+$/, '')
+      .slice(0, 42);
+    if (!s || s.toLowerCase() === 'all') return '';
+    return s;
+  };
+
+  const explicit = cleanSlug(memberName);
+  if (explicit) return explicit;
+
+  const roleStr = String(role || '').trim();
+  for (const item of SOUL_ROLE_NAME_MAP) {
+    if (item.rx.test(roleStr)) return item.slug;
+  }
+  const roleSlug = cleanSlug(roleStr.toLowerCase());
+  if (roleSlug) {
+    return roleSlug.startsWith('soul-') ? roleSlug.slice(0, 42) : `soul-${roleSlug}`.slice(0, 42);
+  }
+  return 'soul-expert';
+}
+
+function pickUniqueSoulMemberName(swInst, baseName) {
+  const roster = swInst && swInst.roster;
+  const hasName = (n) => Boolean(roster && typeof roster.has === 'function' && roster.has(n));
+  if (!hasName(baseName)) return baseName;
+  const prefix = baseName.slice(0, 42);
+  for (let i = 0; i < 16; i++) {
+    const suffix = crypto.randomBytes(2).toString('hex');
+    const cand = `${prefix}-${suffix}`;
+    if (!hasName(cand)) return cand;
+  }
+  return `${prefix.slice(0, 34)}-${Date.now().toString(36)}`;
+}
+
+function enrichSwarmWorkersWithLastMessage(workers, board) {
+  const boardList = Array.isArray(board) ? board : [];
+  return (Array.isArray(workers) ? workers : []).map((w) => {
+    if (!w || typeof w !== 'object') return w;
+    let latestText = typeof w.lastMessage === 'string' && w.lastMessage.trim() ? w.lastMessage : '';
+    let latestAt = w.lastMessageAt || null;
+
+    if (!latestText) {
+      for (let i = boardList.length - 1; i >= 0; i--) {
+        const e = boardList[i];
+        if (!e || e.agent !== w.name || e.kind === 'system') continue;
+        const txt = String(e.text || '').trim();
+        if (txt) {
+          latestText = txt.slice(0, 2400);
+          latestAt = e.time || e.at || latestAt;
+          break;
+        }
+      }
+    }
+
+    if (!latestText && Array.isArray(w.recentLogs)) {
+      for (let i = w.recentLogs.length - 1; i >= 0; i--) {
+        const l = w.recentLogs[i];
+        if (!l || (l.source !== 'board' && l.source !== 'session')) continue;
+        if (l.source === 'board' && l.agent && l.agent !== w.name) continue;
+        const txt = String(l.text || '').trim();
+        if (txt) {
+          latestText = txt.slice(0, 2400);
+          latestAt = l.at || latestAt;
+          break;
+        }
+      }
+    }
+
+    if (!latestText && w.lastOutputSummary) {
+      latestText = String(w.lastOutputSummary);
+      latestAt = latestAt || w.lastOutputAt || null;
+    }
+
+    return {
+      ...w,
+      lastMessage: latestText,
+      lastMessageAt: latestAt || w.lastOutputAt || null,
+    };
+  });
+}
+
 /**
  * 创建原生一等智能体团队内核（统一融合 soul-swarm 与 agent-committee）。
  */
@@ -222,6 +318,158 @@ export function createTeamHub(deps = {}) {
   let ownedCommittee = null;
   let initPromise = null;
   const localListeners = new Set();
+
+  // 双引擎联合作战关联表：Map<swarmId, Set<codexAgentId>>
+  const dualLinks = new Map();
+  const dualLinksPath = dataDir ? path.join(path.resolve(dataDir), 'team-dual-links.json') : null;
+
+  function loadDualLinks() {
+    if (!dualLinksPath || !fs.existsSync(dualLinksPath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(dualLinksPath, 'utf8'));
+      const mapObj = parsed && parsed.links && typeof parsed.links === 'object' ? parsed.links : {};
+      for (const [sid, arr] of Object.entries(mapObj)) {
+        if (!sid || !Array.isArray(arr)) continue;
+        const set = new Set(arr.map((x) => String(x || '').trim()).filter(Boolean));
+        if (set.size > 0) dualLinks.set(sid, set);
+      }
+    } catch {}
+  }
+
+  function saveDualLinks() {
+    if (readonly || !dualLinksPath) return;
+    try {
+      fs.mkdirSync(path.dirname(dualLinksPath), { recursive: true });
+      const linksObj = {};
+      for (const [sid, set] of dualLinks.entries()) {
+        if (set && set.size > 0) linksObj[sid] = [...set];
+      }
+      const payload = JSON.stringify({
+        version: 1,
+        updatedAt: nowIso(),
+        links: linksObj,
+      }, null, 2);
+      const tmp = `${dualLinksPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, payload, 'utf8');
+      try {
+        fs.renameSync(tmp, dualLinksPath);
+      } catch {
+        fs.copyFileSync(tmp, dualLinksPath);
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    } catch {}
+  }
+
+  function checkSwarmMutable(swarmId) {
+    const sid = String(swarmId || '').trim();
+    if (!sid) {
+      return { ok: false, status: 400, code: 'BAD_SWARM_ID', message: '缺少 swarmId' };
+    }
+    const sw = getSwarm();
+    const cm = getCommittee();
+    if (!sw) {
+      return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
+    }
+    const existing = typeof sw.getSwarm === 'function' ? sw.getSwarm(sid) : null;
+    if (!existing) {
+      return { ok: false, status: 404, code: 'SWARM_NOT_FOUND', message: `找不到指定的 Swarm 群聊: ${sid}` };
+    }
+    if (existing.meta && existing.meta.status === 'terminated') {
+      return { ok: false, status: 409, code: 'SWARM_TERMINATED', message: `Swarm 群聊已解散: ${sid}` };
+    }
+    const restriction = getCommitteeRestrictionForSwarm(cm, sw, sid);
+    if (restriction.restricted) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'COMMITTEE_SEALED',
+        message: '密封盲审中的委员会群聊禁止注入外部成员',
+      };
+    }
+    return { ok: true, swarm: existing };
+  }
+
+  function linkCodexToSwarm(swarmId, agentId) {
+    const sid = String(swarmId || '').trim();
+    const aid = String(agentId || '').trim();
+    if (!sid || !aid) {
+      return { ok: false, status: 400, code: 'BAD_LINK_ARGS', message: '缺少 swarmId 或 agentId' };
+    }
+    const sw = getSwarm();
+    if (sw) {
+      const check = checkSwarmMutable(sid);
+      if (!check.ok) return check;
+    }
+    let set = dualLinks.get(sid);
+    if (!set) {
+      set = new Set();
+      dualLinks.set(sid, set);
+    }
+    set.add(aid);
+    saveDualLinks();
+    return { ok: true, swarmId: sid, agentId: aid };
+  }
+
+  function getLinkedCodexAgents(swarmId) {
+    const sid = String(swarmId || '').trim();
+    const set = dualLinks.get(sid);
+    if (!set || set.size === 0) return [];
+    const cx = getCodexEngine();
+    if (!cx || typeof cx.getAgent !== 'function') return [];
+    const alive = [];
+    for (const aid of set) {
+      try {
+        const a = cx.getAgent(aid);
+        if (a) alive.push(a);
+      } catch {}
+    }
+    return alive;
+  }
+
+  function buildSwarmLastMessagePreview(swarmId, swarmSummary, linkedAgents = []) {
+    const candidates = [];
+    const sw = getSwarm();
+    const swInst = sw && typeof sw.getSwarm === 'function' ? sw.getSwarm(swarmId) : null;
+    const entries = Array.isArray(swInst?.board?.entries) ? swInst.board.entries : [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      const txt = String(e?.text || '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      if (e.kind !== 'system') {
+        candidates.push({ at: Date.parse(String(e.time || e.at || '')) || 0, text: txt, priority: 2 });
+        break;
+      }
+    }
+    if (candidates.length === 0 && entries.length > 0) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        const txt = String(e?.text || '').replace(/\s+/g, ' ').trim();
+        if (txt) {
+          candidates.push({ at: Date.parse(String(e.time || e.at || '')) || 0, text: txt, priority: 1 });
+          break;
+        }
+      }
+    }
+    if (candidates.length === 0 && Array.isArray(swarmSummary?.workers)) {
+      for (const w of swarmSummary.workers) {
+        const txt = String(w?.lastMessage || w?.lastOutputSummary || '').replace(/\s+/g, ' ').trim();
+        if (txt) {
+          candidates.push({ at: Date.parse(String(w.lastMessageAt || w.lastOutputAt || '')) || 0, text: txt, priority: 2 });
+        }
+      }
+    }
+    for (const a of linkedAgents) {
+      const lastMsg = String(a?.lastMessage || '').replace(/\s+/g, ' ').trim();
+      if (lastMsg) {
+        candidates.push({ at: Number(a.finishedAt || a.startedAt) || 0, text: lastMsg, priority: 2 });
+      }
+    }
+    if (candidates.length === 0) return '';
+    candidates.sort((x, y) => (y.priority - x.priority) || (y.at - x.at));
+    return candidates[0].text.slice(0, 80);
+  }
+
+  loadDualLinks();
 
   function getCodexEngine() {
     return codexEngine || null;
@@ -321,6 +569,374 @@ export function createTeamHub(deps = {}) {
     return { swarm: getSwarm(), committee: getCommittee() };
   }
 
+  async function ensureSwarmEngine() {
+    await ensureReady();
+    return getSwarm();
+  }
+
+  async function spawnSoulTeamMember(body = {}) {
+    if (readonly) {
+      return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止唤起 Soul 团队专家' };
+    }
+    const cleanPrompt = String(body.prompt ?? body.brief ?? body.message ?? body.text ?? '').trim();
+    if (!cleanPrompt) {
+      return { ok: false, status: 400, code: 'EMPTY_PROMPT', message: '任务指令 prompt 不能为空' };
+    }
+
+    const sw = await ensureSwarmEngine();
+    if (!sw) {
+      return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪，无法唤起 Soul 专家' };
+    }
+
+    const reqSwarmId = body.swarmId ? String(body.swarmId).trim() : '';
+    const rawTitle = String(body.title || '').trim();
+    const roleText = String(body.role || '').trim() || 'Soul 专家';
+    const cleanModel = body.model ? String(body.model).trim() : undefined;
+    const cleanProvider = body.provider ? String(body.provider).trim() : undefined;
+    const cleanPreset = body.preset ? String(body.preset).trim() : undefined;
+    const cleanWorkspace = body.workspace || body.cwd ? String(body.workspace || body.cwd).trim() : undefined;
+
+    let targetSwarmId = reqSwarmId;
+    let targetTitle = rawTitle || `[Soul专家] ${cleanPrompt.slice(0, 24)}`;
+
+    if (targetSwarmId) {
+      const mutableCheck = checkSwarmMutable(targetSwarmId);
+      if (!mutableCheck.ok) {
+        return mutableCheck;
+      }
+      targetTitle = mutableCheck.swarm.meta?.title || targetSwarmId;
+    } else {
+      const created = await sw.createSwarm({
+        title: targetTitle,
+        owner: String(body.owner || 'lead').trim() || 'lead',
+      });
+      if (!created || !created.ok) {
+        return {
+          ok: false,
+          status: 400,
+          code: (created && created.code) || 'SWARM_CREATE_FAILED',
+          message: (created && created.message) || '创建 Soul 专家群聊失败',
+        };
+      }
+      targetSwarmId = created.swarmId;
+      targetTitle = created.meta?.title || targetTitle;
+    }
+
+    const swInst = typeof sw.getSwarm === 'function' ? sw.getSwarm(targetSwarmId) : null;
+    const baseName = buildDefaultSoulMemberBaseName(body.memberName ?? body.name, roleText);
+    const resolvedMemberName = pickUniqueSoulMemberName(swInst, baseName);
+
+    const addRes = await sw.addMember(targetSwarmId, {
+      name: resolvedMemberName,
+      role: roleText,
+      host: 'soul',
+      brief: cleanPrompt,
+      model: cleanModel,
+      ...(cleanProvider ? { provider: cleanProvider } : {}),
+      ...(cleanPreset ? { preset: cleanPreset } : {}),
+      ...(cleanWorkspace ? { cwd: cleanWorkspace } : {}),
+    });
+
+    if (!addRes || !addRes.ok) {
+      const errCode = (addRes && addRes.code) || 'SOUL_SPAWN_FAILED';
+      const status = errCode === 'HOST_OFFLINE'
+        ? 503
+        : errCode === 'MAX_CONCURRENT_EXCEEDED'
+        ? 429
+        : errCode === 'SWARM_NOT_FOUND'
+        ? 404
+        : 400;
+      return {
+        ok: false,
+        status,
+        code: errCode,
+        message: (addRes && addRes.message) || '拉起 Soul 本体专家失败',
+        swarmId: targetSwarmId,
+      };
+    }
+
+    const freshSw = typeof sw.getSwarm === 'function' ? sw.getSwarm(targetSwarmId) : null;
+    const swarmMeta = (freshSw && freshSw.meta) || null;
+    const finalTitle = swarmMeta?.title || targetTitle;
+    const msg = addRes.queued
+      ? `Soul 专家 @${resolvedMemberName} 已进入等待队列`
+      : `已唤起 Soul 本体专家 @${resolvedMemberName}`;
+
+    emitLocal({
+      type: 'soul_spawn',
+      kind: 'swarm',
+      id: targetSwarmId,
+      swarmId: targetSwarmId,
+      memberName: resolvedMemberName,
+      host: 'soul',
+      member: addRes.member || null,
+    });
+
+    return {
+      ok: true,
+      swarmId: targetSwarmId,
+      title: finalTitle,
+      memberName: resolvedMemberName,
+      host: 'soul',
+      queued: Boolean(addRes.queued),
+      message: msg,
+      member: addRes.member || null,
+      swarm: swarmMeta,
+    };
+  }
+
+  async function spawnDualBatchTeam(options = {}) {
+    if (readonly) {
+      return { ok: false, status: 403, code: 'SOUL_READONLY', message: '只读模式下禁止发起双引擎联合作战' };
+    }
+    const taskGoal = String(options.goal ?? options.prompt ?? '').trim();
+    if (!taskGoal) {
+      return { ok: false, status: 400, code: 'EMPTY_GOAL', message: '双引擎联合作战目标 goal / prompt 不能为空' };
+    }
+
+    const DEFAULT_CLI_ROLES = ['coder', 'auditor', 'architect', 'researcher'];
+    const DEFAULT_SOUL_ROLES = ['Soul 架构师', 'Soul 调研员', 'Soul 审计官', 'Soul 执行官'];
+
+    let cliSpecs = [];
+    if (Array.isArray(options.cliExperts)) {
+      cliSpecs = options.cliExperts.slice(0, 8).map((item, idx) => {
+        const obj = item && typeof item === 'object' ? item : {};
+        return {
+          name: obj.name ? String(obj.name).trim() : '',
+          rolePreset: obj.rolePreset ? String(obj.rolePreset).trim() : DEFAULT_CLI_ROLES[idx % DEFAULT_CLI_ROLES.length],
+          provider: obj.provider ? String(obj.provider).trim() : (options.provider || 'auto'),
+          model: obj.model ? String(obj.model).trim() : (options.model || undefined),
+          cwd: obj.cwd || obj.workspace || options.cwd || options.workspace || process.cwd(),
+          prompt: obj.prompt ? String(obj.prompt).trim() : '',
+          permissionPreset: obj.permissionPreset || undefined,
+          reasoningEffort: obj.reasoningEffort || undefined,
+        };
+      });
+    } else {
+      const rawCliCount = options.cliCount === undefined || options.cliCount === null ? 1 : Number(options.cliCount);
+      const cliCount = Number.isFinite(rawCliCount) ? Math.max(0, Math.min(4, Math.floor(rawCliCount))) : 1;
+      for (let i = 0; i < cliCount; i++) {
+        const rolePreset = DEFAULT_CLI_ROLES[i % DEFAULT_CLI_ROLES.length];
+        cliSpecs.push({
+          name: '',
+          rolePreset,
+          provider: options.provider || 'auto',
+          model: options.model || undefined,
+          cwd: options.cwd || options.workspace || process.cwd(),
+          prompt: '',
+        });
+      }
+    }
+
+    let soulSpecs = [];
+    if (Array.isArray(options.soulExperts)) {
+      soulSpecs = options.soulExperts.slice(0, 8).map((item, idx) => {
+        const obj = item && typeof item === 'object' ? item : {};
+        return {
+          memberName: obj.memberName || obj.name ? String(obj.memberName || obj.name).trim() : '',
+          role: obj.role ? String(obj.role).trim() : DEFAULT_SOUL_ROLES[idx % DEFAULT_SOUL_ROLES.length],
+          model: obj.model ? String(obj.model).trim() : (options.model || undefined),
+          provider: obj.provider ? String(obj.provider).trim() : undefined,
+          preset: obj.preset ? String(obj.preset).trim() : undefined,
+          workspace: obj.workspace || obj.cwd || options.workspace || options.cwd || undefined,
+          prompt: obj.prompt ? String(obj.prompt).trim() : '',
+        };
+      });
+    } else {
+      const rawSoulCount = options.soulCount === undefined || options.soulCount === null ? 1 : Number(options.soulCount);
+      const soulCount = Number.isFinite(rawSoulCount) ? Math.max(0, Math.min(4, Math.floor(rawSoulCount))) : 1;
+      for (let i = 0; i < soulCount; i++) {
+        soulSpecs.push({
+          memberName: '',
+          role: DEFAULT_SOUL_ROLES[i % DEFAULT_SOUL_ROLES.length],
+          model: options.model || undefined,
+          workspace: options.workspace || options.cwd || undefined,
+          prompt: '',
+        });
+      }
+    }
+
+    if (cliSpecs.length + soulSpecs.length < 1) {
+      return { ok: false, status: 400, code: 'EMPTY_BATCH', message: '至少需要指定 1 名 CLI 专家或 Soul 本体专家' };
+    }
+
+    const sw = await ensureSwarmEngine();
+    if (!sw) {
+      return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪，无法发起双引擎联合作战' };
+    }
+
+    const reqSwarmId = options.swarmId ? String(options.swarmId).trim() : '';
+    let targetSwarmId = reqSwarmId;
+    let targetTitle = String(options.title || '').trim() || `双引擎群 · ${taskGoal.slice(0, 24)}`;
+
+    if (targetSwarmId) {
+      const mutableCheck = checkSwarmMutable(targetSwarmId);
+      if (!mutableCheck.ok) {
+        return mutableCheck;
+      }
+      targetTitle = mutableCheck.swarm.meta?.title || targetSwarmId;
+    } else {
+      const created = await sw.createSwarm({
+        title: targetTitle,
+        owner: String(options.owner || 'lead').trim() || 'lead',
+      });
+      if (!created || !created.ok) {
+        return {
+          ok: false,
+          status: 400,
+          code: (created && created.code) || 'SWARM_CREATE_FAILED',
+          message: (created && created.message) || '创建双引擎联合作战群失败',
+        };
+      }
+      targetSwarmId = created.swarmId;
+      targetTitle = created.meta?.title || targetTitle;
+      if (typeof sw.post === 'function') {
+        try {
+          await sw.post(targetSwarmId, {
+            agent: 'system',
+            channel: 'general',
+            kind: 'system',
+            text: `已发起双引擎联合作战：CLI 侧 ${cliSpecs.length} 名 + Soul 本体侧 ${soulSpecs.length} 名专家正在入群`,
+            meta: { event: 'dual_spawn_init', cliPlanned: cliSpecs.length, soulPlanned: soulSpecs.length },
+            autoWake: false,
+          });
+        } catch {}
+      }
+    }
+
+    const cx = getCodexEngine();
+    const codexAgents = [];
+    const soulMembers = [];
+    const errors = [];
+
+    const cliPromises = cliSpecs.map(async (spec, idx) => {
+      if (!cx || typeof cx.spawnAgent !== 'function') {
+        errors.push({ side: 'cli', index: idx, rolePreset: spec.rolePreset, code: 'CODEX_UNAVAILABLE', error: 'Codex CLI 引擎尚未就绪' });
+        return;
+      }
+      try {
+        const rolePrompt = spec.prompt
+          ? spec.prompt
+          : `${taskGoal}\n\n[双引擎联合作战 · CLI 侧分工 #${idx + 1} (${spec.rolePreset})] 请在工作区中专注完成你负责的分析/实现/验证任务，并输出清晰可核验的结论。`;
+        const agent = cx.spawnAgent({
+          name: spec.name || `[CLI·${spec.rolePreset}] ${taskGoal.slice(0, 18)}`,
+          rolePreset: spec.rolePreset,
+          provider: spec.provider || 'auto',
+          model: spec.model,
+          cwd: spec.cwd,
+          prompt: rolePrompt,
+          ...(spec.permissionPreset ? { permissionPreset: spec.permissionPreset } : {}),
+          ...(spec.reasoningEffort ? { reasoningEffort: spec.reasoningEffort } : {}),
+        });
+        linkCodexToSwarm(targetSwarmId, agent.id);
+        codexAgents.push(agent);
+        if (typeof sw.post === 'function') {
+          try {
+            await sw.post(targetSwarmId, {
+              agent: 'system',
+              channel: 'general',
+              kind: 'system',
+              text: `CLI 专家 ${agent.name} 已加入群聊（池: ${agent.provider}，角色: ${agent.rolePreset || spec.rolePreset}，id: ${agent.id}）`,
+              meta: { event: 'cli_joined', agentId: agent.id, provider: agent.provider, rolePreset: agent.rolePreset || spec.rolePreset },
+              autoWake: false,
+            });
+          } catch {}
+        }
+      } catch (err) {
+        errors.push({
+          side: 'cli',
+          index: idx,
+          rolePreset: spec.rolePreset,
+          code: err?.code || 'CLI_SPAWN_FAILED',
+          error: String((err && err.message) || err),
+        });
+      }
+    });
+
+    const soulPromises = soulSpecs.map(async (spec, idx) => {
+      try {
+        const soulPrompt = spec.prompt
+          ? spec.prompt
+          : `${taskGoal}\n\n[双引擎联合作战 · Soul 本体侧分工 #${idx + 1} (${spec.role})] 请结合 ECHO 记忆与当前项目上下文给出深度分析、风险点与可执行建议。`;
+        const res = await spawnSoulTeamMember({
+          swarmId: targetSwarmId,
+          title: targetTitle,
+          memberName: spec.memberName || undefined,
+          role: spec.role,
+          prompt: soulPrompt,
+          model: spec.model,
+          provider: spec.provider,
+          preset: spec.preset,
+          workspace: spec.workspace,
+        });
+        if (res && res.ok) {
+          soulMembers.push({
+            memberName: res.memberName,
+            role: spec.role,
+            host: 'soul',
+            queued: Boolean(res.queued),
+            member: res.member || null,
+          });
+        } else {
+          errors.push({
+            side: 'soul',
+            index: idx,
+            role: spec.role,
+            code: (res && res.code) || 'SOUL_SPAWN_FAILED',
+            error: (res && res.message) || 'Soul 分身唤起失败',
+          });
+        }
+      } catch (err) {
+        errors.push({
+          side: 'soul',
+          index: idx,
+          role: spec.role,
+          code: err?.code || 'SOUL_SPAWN_FAILED',
+          error: String((err && err.message) || err),
+        });
+      }
+    });
+
+    await Promise.allSettled([...cliPromises, ...soulPromises]);
+
+    if (codexAgents.length === 0 && soulMembers.length === 0) {
+      return {
+        ok: false,
+        status: 500,
+        code: 'DUAL_SPAWN_ALL_FAILED',
+        swarmId: targetSwarmId,
+        title: targetTitle,
+        cliCount: 0,
+        soulCount: 0,
+        codexAgents: [],
+        soulMembers: [],
+        errors,
+        message: '双引擎批量唤起全部失败，请查看 errors 详情',
+      };
+    }
+
+    emitLocal({
+      type: 'dual_spawn',
+      kind: 'swarm',
+      id: targetSwarmId,
+      swarmId: targetSwarmId,
+      cliCount: codexAgents.length,
+      soulCount: soulMembers.length,
+    });
+
+    return {
+      ok: true,
+      swarmId: targetSwarmId,
+      title: targetTitle,
+      cliCount: codexAgents.length,
+      soulCount: soulMembers.length,
+      codexAgents,
+      soulMembers,
+      errors,
+      message: `双引擎联合作战已就位：CLI 侧 ${codexAgents.length} 名 + Soul 本体侧 ${soulMembers.length} 名专家已入群`,
+    };
+  }
+
   function buildCommitteeToSwarmMap(cm) {
     const bySwarmId = new Map();
     if (!cm || !cm.state || !cm.state.committees) return bySwarmId;
@@ -379,6 +995,8 @@ export function createTeamHub(deps = {}) {
     const waitingCount = Number(s.waitingCount) || 0;
     const queuedCount = Number(s.queuedCount) || 0;
     const openAttentions = Number(s.openAttentions) || 0;
+    const linkedAgents = restricted ? [] : getLinkedCodexAgents(s.id);
+    const lastMessagePreview = restricted ? '' : buildSwarmLastMessagePreview(s.id, s, linkedAgents);
     return {
       kind: 'swarm',
       id: s.id,
@@ -395,6 +1013,8 @@ export function createTeamHub(deps = {}) {
       waitingCount,
       queuedCount,
       openAttentions,
+      linkedCodexCount: linkedAgents.length,
+      lastMessagePreview,
       boardSeq: Number(s.boardSeq) || 0,
       swarmId: s.id,
       linkedCommitteeId: (restriction && restriction.committeeId) || null,
@@ -879,6 +1499,8 @@ export function createTeamHub(deps = {}) {
           queuedMembers: Array.isArray(detail.queuedMembers)
             ? detail.queuedMembers.map((q, idx) => ({ key: `queued-${idx + 1}`, role: q.role || null, tier: q.tier ?? null, status: 'queued', sealed: true }))
             : [],
+          linkedCodexAgents: [],
+          linkedCodexCount: 0,
           dag: null,
           board: safeBoard,
           messages: safeBoard,
@@ -896,7 +1518,8 @@ export function createTeamHub(deps = {}) {
       }
 
       const board = Array.isArray(detail.board) ? detail.board : (detail.recentBoard || []);
-      const workers = Array.isArray(detail.workers) ? detail.workers : [];
+      const workers = enrichSwarmWorkersWithLastMessage(Array.isArray(detail.workers) ? detail.workers : [], board);
+      const linkedCodexAgents = getLinkedCodexAgents(normId);
       const recentLogs = extractRecentLogs(workers, board, logLimit * 2);
 
       return {
@@ -918,6 +1541,8 @@ export function createTeamHub(deps = {}) {
         workers,
         roster: detail.roster || [],
         queuedMembers: detail.queuedMembers || [],
+        linkedCodexAgents,
+        linkedCodexCount: linkedCodexAgents.length,
         dag: null,
         board,
         messages: board,
@@ -989,7 +1614,7 @@ export function createTeamHub(deps = {}) {
         } catch {}
       }
       boardView = (swDetail && (swDetail.board || swDetail.recentBoard)) || (statusView.swarm && statusView.swarm.recentBoard) || [];
-      workersView = (swDetail && swDetail.workers) || [];
+      workersView = enrichSwarmWorkersWithLastMessage((swDetail && swDetail.workers) || [], boardView);
       rosterView = (swDetail && swDetail.roster) || (statusView.swarm && statusView.swarm.roster) || [];
       attentionsView = (swDetail && swDetail.attentions) || (statusView.swarm && statusView.swarm.attentions) || [];
       recentLogsView = extractRecentLogs(workersView, boardView, logLimit * 2);
@@ -1081,6 +1706,35 @@ export function createTeamHub(deps = {}) {
 
     if (normKind === 'swarm') {
       if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
+
+      const targetCodexId = body.targetCodexId ? String(body.targetCodexId).trim() : '';
+      if (targetCodexId) {
+        const linkedSet = dualLinks.get(normId);
+        if (!linkedSet || !linkedSet.has(targetCodexId)) {
+          return {
+            ok: false,
+            status: 404,
+            code: 'CODEX_NOT_IN_SWARM',
+            message: `CLI 专家 ${targetCodexId} 未绑定到群聊 ${normId}，拒绝跨群追问`,
+          };
+        }
+        if (!cx || typeof cx.steerAgent !== 'function') {
+          return { ok: false, status: 503, code: 'CODEX_UNAVAILABLE', message: 'Codex 引擎尚未就绪，无法定向追问 CLI 专家' };
+        }
+        try {
+          const agent = cx.steerAgent(targetCodexId, text);
+          emitLocal({ type: 'steer', kind: 'swarm', id: normId, routed: 'codex', targetCodexId, text, agent });
+          return { ok: true, kind: 'swarm', id: normId, routed: 'codex', targetCodexId, agent };
+        } catch (e) {
+          return {
+            ok: false,
+            status: e?.status || 400,
+            code: e?.code || 'CODEX_STEER_FAILED',
+            message: String(e?.message || e),
+          };
+        }
+      }
+
       const r = await sw.steerControl(normId, {
         target: body.target || body.worker || body.member || null,
         broadcast: Boolean(body.broadcast),
@@ -1093,6 +1747,42 @@ export function createTeamHub(deps = {}) {
         const status = r.code === 'SWARM_NOT_FOUND' || r.code === 'MEMBER_NOT_FOUND' ? 404 : 400;
         return { ...r, status };
       }
+
+      const linkedAgents = Boolean(body.broadcast) ? getLinkedCodexAgents(normId) : [];
+      if (Boolean(body.broadcast) && linkedAgents.length > 0 && cx && typeof cx.steerAgent === 'function') {
+        let codexSteeredCount = 0;
+        const codexSteeredIds = [];
+        const codexSteerErrors = [];
+        for (const a of linkedAgents) {
+          if (!a || a.status === 'stopped' || a.status === 'killed') continue;
+          try {
+            cx.steerAgent(a.id, text);
+            codexSteeredCount += 1;
+            codexSteeredIds.push(a.id);
+          } catch (err) {
+            codexSteerErrors.push({ agentId: a.id, error: String((err && err.message) || err) });
+          }
+        }
+        emitLocal({
+          type: 'steer',
+          kind: 'swarm',
+          id: normId,
+          routed: 'dual',
+          codexSteeredCount,
+          mode: r.mode,
+          entry: r.entry,
+        });
+        return {
+          ...r,
+          kind: 'swarm',
+          id: normId,
+          routed: 'dual',
+          codexSteeredCount,
+          codexSteeredIds,
+          codexSteerErrors,
+        };
+      }
+
       emitLocal({ type: 'steer', kind: 'swarm', id: normId, target: body.target || null, mode: r.mode, entry: r.entry });
       return { ...r, kind: 'swarm', id: normId };
     }
@@ -1547,6 +2237,7 @@ export function createTeamHub(deps = {}) {
 
   return {
     ensureReady,
+    ensureSwarmEngine,
     getSwarm,
     getCommittee,
     getCodexEngine,
@@ -1556,6 +2247,11 @@ export function createTeamHub(deps = {}) {
     overview,
     listInstances,
     getInstanceDetail,
+    getLinkedCodexAgents,
+    checkSwarmMutable,
+    linkCodexToSwarm,
+    spawnSoulTeamMember,
+    spawnDualBatchTeam,
     steerInstance,
     killInstance,
     subscribeStream,

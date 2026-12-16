@@ -1,3 +1,24 @@
+## [4.2.8-preview.2] — 2026-12-16
+
+AgentSoul v4.2.8-preview.2（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **P0 修复：`codex exec resume` 多轮追问参数错误与真·多轮对话消息流**：
+  - 根因：`codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` 不支持 `--color`、`-C`、`--cd`、`-s`、`--sandbox`、`--add-dir`，旧版参数拼接在多轮 `steer` 追问时触发退出码 `2`（`error: unexpected argument '--color' found`）；且多轮追问仅覆写单条 `lastMessage`。
+  - 修复：重写 `src/team/codex-engine.mjs` `_buildCliArgs(resume)` 严禁传入上述不兼容标志（非 `bypassAll` 改用 `-c sandbox_mode=...` / `-c approval_policy=...`，末尾规范 `['--', sessionId, prompt]`，新增空 `sessionId` fail-fast 与单字符 `"-"` prompt 防误读 stdin 保护）；新增上限 40 条、全量脱敏且随 `agents-history.json` 持久化的 `agent.messages[]` 多轮对话流（兼容旧记录合成回退）。经本机真实 `codex.exe` 两轮 `spawn + exec resume` 实测 `exitCode=0` 一次打通。
+- **双引擎并发同时拉起（CLI 侧 + Soul 本体侧同群协作）**：
+  - `src/team/team-hub.mjs` 与 `src/team/team-http.mjs` 新增 `POST /api/team/soul/spawn` 与 `POST /api/team/dual-spawn`（均登记入 `src/security/write-manifest.mjs` 并严守回环 + `X-Soul-Token` + 只读 + 密封盲审委员会 `403 COMMITTEE_SEALED` 门禁）；支持一键并发拉起 Codex CLI 专家与 AgentSoul 原生会话分身（共享 ECHO 记忆、人格、技能与书房）进入同一联合作战群并维护持久化 `dualLinks`（`team-dual-links.json`）；
+  - `GET /api/team/instances/swarm/:id` 返回 `linkedCodexAgents` 与 `workers[].lastMessage` / `lastMessageAt`，`GET /api/team/instances` & `overview` 返回 `linkedCodexCount` 与 `lastMessagePreview`；`POST /api/team/codex/spawn` 支持传 `swarmId` 绑定入现有群聊并写入入群板报；
+  - 增强 `POST /api/team/instances/swarm/:id/steer`：支持 `targetCodexId` 跨群归属校验精准追问关联 CLI 专家，支持 `broadcast: true` 双边群发（覆盖 `running` 中 CLI 专家自动入队 `pendingSteers`，不再静默跳过）。
+- **主对话 × 团队页双聊天入口打通与安全红线加固**：
+  - 新建 `src/tools/team-tools.mjs` 并接入 `src/core-entry.mjs`，向主对话 `ToolRegistry` 注册 7 个原生团队工具（`team_dual_spawn`、`team_codex_spawn`、`team_soul_spawn`、`team_codex_council`、`team_codex_pipeline`、`team_steer`、`team_status`），显式声明 `effect`；
+  - 将全部 6 个写工具同时纳入 `src/harness/presets.mjs` `SOCIAL_READONLY_DENY` 与 `src/harness/ptc-runtime.mjs` `PTC_WRITE_TOOLS`（守住社交群聊零本机执行与 `ptc.allowWrite: false` / 自定义只读 Preset 红线）；
+  - Rust 桌面端 `workspace/mod.rs` 在主对话顶栏芯片区（非 Zen 态）新增「专家团队」快捷入口，一键直达团队页并展开双引擎并发派发工坊。
+- **微信 / 钉钉风格 IM 协作群聊界面（与 1-on-1 主对话清晰区隔）**：
+  - 重构 `panels/team_panel.rs`、`panels/codex_deck_panel.rs`、`models.rs`、`api.rs`、`main.rs` 与 `api_contract_gate.rs`：
+    - 左栏升级为 IM 群聊联系人列表（34×34 圆角方形群头像 `厅/双/魂/CLI/议` + 7px 呼吸在线点 + 成员构成计数 + 弱色最新消息预览 + 超紧凑 2 行三池省钱与路由微条 + `+ 发起群聊` 主按钮）；
+    - 中栏派发工坊支持 3 档引擎切换（默认 `双引擎并发 CLI + Soul 同时拉起` / `仅 Codex CLI` / `仅 Soul 本体会话`）；联合作战群同屏融合居中系统入群/分工胶囊、28×28 圆角头像限宽 IM 气泡（Soul 分身与 `linked_codex_agents` 多轮 `messages[]`）、右对齐 `"我"` 气泡（含 `team-mission-control` 纠偏正确右对齐与双重去重）以及底部 `@全体双引擎 / @CLI / @Soul` IM 工具栏输入区；
+    - 右栏「群信息」抽屉清晰分组展示 `CLI 侧专家` 与 `Soul 本体分身`（优先展示 `last_message`），`DualBatchSpawnResponse.errors` 通过宽容反序列化器 `de_error_strings_vec` 兼容后端对象数组与字符串数组，切群自动清空 `@` 路由状态，Swarm 终止杜绝误传 CLI 显示名，并清零全部编译器 warning。
+
 ## [4.2.8-preview.1] — 2026-12-16
 
 AgentSoul v4.2.8-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

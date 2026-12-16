@@ -10,8 +10,9 @@
 use super::{render_empty_glass_notice, render_semantic_accent_card, themed_glass_card, truncate_chars};
 use crate::api::ApiHub;
 use crate::models::{
-    CodexAgentDto, CodexDeckOverviewResponse, CodexDiffFileDto, CodexDiffResponse,
-    CodexPipelineDto, CodexPoolStatus, CodexRolePresetDto, CodexSessionSalvageDto,
+    CodexAgentDto, CodexChatMessageDto, CodexDeckOverviewResponse, CodexDiffFileDto,
+    CodexDiffResponse, CodexPipelineDto, CodexPoolStatus, CodexRolePresetDto,
+    CodexSessionSalvageDto, TeamLogEntry,
 };
 use crate::theme::{active_palette, palette, type_scale, ThemePalette};
 use crate::ui_kit::{
@@ -92,6 +93,18 @@ pub struct CodexDeckState {
 
     // 4 合 1 行内发起工坊状态
     pub workshop_mode: Option<CodexWorkshopMode>,
+    /// 派发引擎：`"dual"`（双引擎并发 CLI + Soul）| `"codex"`（仅 Codex CLI）| `"soul"`（仅 Soul 本体会话）
+    pub spawn_engine: String,
+    /// 可选绑定的现有 Swarm 群 ID（拉人入现有联合作战群时生效）
+    pub spawn_target_swarm_id: Option<String>,
+    /// 新建群聊时的可选群标题（留空自动生成）
+    pub spawn_swarm_title: String,
+    /// 双引擎并发模式：CLI 侧拉起人数（1/2/3）
+    pub dual_cli_count: u64,
+    /// 双引擎并发模式：Soul 本体侧拉起人数（1/2/3）
+    pub dual_soul_count: u64,
+    /// 联合作战群内定向 @CLI 专家时的目标 Codex ID（发往 targetCodexId）
+    pub swarm_steer_codex_id: Option<String>,
     pub spawn_role: String,
     pub spawn_name: String,
     pub spawn_cwd: String,
@@ -143,6 +156,12 @@ impl Default for CodexDeckState {
             overview: None,
 
             workshop_mode: None,
+            spawn_engine: "dual".to_string(),
+            spawn_target_swarm_id: None,
+            spawn_swarm_title: String::new(),
+            dual_cli_count: 1,
+            dual_soul_count: 1,
+            swarm_steer_codex_id: None,
             spawn_role: "coder".to_string(),
             spawn_name: String::new(),
             spawn_cwd: String::new(),
@@ -252,6 +271,43 @@ impl CodexDeckState {
                 Some(q.to_string())
             });
         }
+    }
+
+    /// 是否处于「双引擎并发 (CLI + Soul)」派发引擎模式。
+    pub fn is_dual_spawn_engine(&self) -> bool {
+        self.spawn_engine.trim().eq_ignore_ascii_case("dual")
+    }
+
+    /// 是否处于「Soul 本体会话」派发引擎模式。
+    pub fn is_soul_spawn_engine(&self) -> bool {
+        self.spawn_engine.trim().eq_ignore_ascii_case("soul")
+    }
+
+    /// 打开派发工坊并预选「双引擎并发 (CLI + Soul)」模式，可选绑定目标 Swarm 群 ID。
+    pub fn open_dual_spawn_workshop(&mut self, swarm_id: Option<String>) {
+        self.workshop_mode = Some(CodexWorkshopMode::Spawn);
+        self.spawn_engine = "dual".to_string();
+        self.spawn_target_swarm_id = swarm_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    /// 打开派发工坊并预选「仅 Codex CLI」引擎，可选绑定目标 Swarm 群 ID。
+    pub fn open_codex_spawn_workshop(&mut self, swarm_id: Option<String>) {
+        self.workshop_mode = Some(CodexWorkshopMode::Spawn);
+        self.spawn_engine = "codex".to_string();
+        self.spawn_target_swarm_id = swarm_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    /// 打开派发工坊并预选「Soul 本体会话」引擎，可选绑定目标 Swarm 群 ID。
+    pub fn open_soul_spawn_workshop(&mut self, swarm_id: Option<String>) {
+        self.workshop_mode = Some(CodexWorkshopMode::Spawn);
+        self.spawn_engine = "soul".to_string();
+        self.spawn_target_swarm_id = swarm_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 
     /// 聚焦某位 Codex 专家并打开源码 Diff 抽屉。
@@ -422,6 +478,7 @@ fn paint_quota_bar(ui: &mut Ui, tp: &ThemePalette, label: &str, pct: Option<f64>
 }
 
 /// 左栏顶部：紧凑「Codex 三池分时电价雷达」卡片。
+#[allow(dead_code)]
 pub fn render_pool_radar_card(
     ui: &mut Ui,
     api: &ApiHub,
@@ -551,6 +608,173 @@ pub fn render_pool_radar_card(
         });
 }
 
+/// 微信 / 钉钉风格圆角方形群/成员头像徽章（支持右上角 7px 呼吸在线圆点，字体严格 >= 11.0px）。
+pub fn paint_im_avatar_badge(
+    ui: &mut Ui,
+    size: f32,
+    label: &str,
+    accent: Color32,
+    online_dot: Option<Color32>,
+    clickable: bool,
+    elapsed: f32,
+) -> egui::Response {
+    let tp = active_palette();
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), sense);
+    let corner = if tp.use_chamfer {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same((size * 0.26).clamp(6.0, 10.0) as u8)
+    };
+    let bg = palette::mix_color(
+        tp.surface_2,
+        accent,
+        if tp.is_light { 0.18 } else { 0.30 },
+        245,
+    );
+    ui.painter().rect_filled(rect, corner, bg);
+    ui.painter().rect_stroke(
+        rect,
+        corner,
+        Stroke::new(1.0_f32, palette::with_alpha(accent, if tp.is_light { 165 } else { 200 })),
+        egui::StrokeKind::Inside,
+    );
+
+    let short = label.trim();
+    let char_cnt = short.chars().count();
+    let font_px = if char_cnt >= 3 {
+        11.0_f32
+    } else if size >= 32.0 {
+        13.0_f32
+    } else {
+        11.5_f32
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        short,
+        egui::FontId::proportional(font_px),
+        accent,
+    );
+
+    if let Some(dot_col) = online_dot {
+        let dot_center = egui::pos2(rect.max.x - 2.0, rect.min.y + 2.0);
+        let pulse = 0.5 + 0.5 * (elapsed * 4.2).sin();
+        ui.painter().circle_filled(
+            dot_center,
+            4.8 + pulse * 1.4,
+            palette::with_alpha(dot_col, 72),
+        );
+        ui.painter()
+            .circle_filled(dot_center, 3.5, dot_col);
+        ui.painter().circle_stroke(
+            dot_center,
+            3.5,
+            Stroke::new(1.0_f32, tp.surface_1),
+        );
+    }
+
+    if clickable && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 左栏顶部超紧凑「三池省钱与路由微条」（折叠成 2 紧凑行，不挤压下方 IM 群聊列表高度）。
+pub fn render_compact_pool_bar(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut CodexDeckState,
+    pool_fallback: Option<&CodexPoolStatus>,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let pool = state
+        .overview
+        .as_ref()
+        .map(|o| &o.pool)
+        .or(pool_fallback)
+        .cloned()
+        .unwrap_or_default();
+
+    let is_offpeak = pool.deepseek_pricing.is_offpeak();
+    let pricing_col = if is_offpeak {
+        tp.semantic_ok
+    } else {
+        tp.semantic_warn
+    };
+
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 244 } else { 222 },
+        ))
+        .stroke(Stroke::new(
+            0.9_f32,
+            palette::with_alpha(pricing_col, if tp.is_light { 105 } else { 130 }),
+        ))
+        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 8 }))
+        .inner_margin(Margin::symmetric(7, 6))
+        .show(ui, |ui| {
+            // 第 1 行：DS 峰/闲 · 省 ¥x.xx · 5h/7d 额度百分比 + 可选清冷却
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                let dp_short = if is_offpeak { "DS 闲时" } else { "DS 高峰" };
+                semantic_badge(ui, &tp, dp_short, pricing_col);
+                let saved_txt = format!("省 ¥{:.2}", pool.totals.total_saved_cny);
+                semantic_badge(ui, &tp, &saved_txt, tp.accent_highlight);
+                let q5 = pool
+                    .official_quota
+                    .primary_used_pct
+                    .map(|p| format!("{p:.0}%"))
+                    .unwrap_or_else(|| "--".to_string());
+                let q7 = pool
+                    .official_quota
+                    .secondary_used_pct
+                    .map(|p| format!("{p:.0}%"))
+                    .unwrap_or_else(|| "--".to_string());
+                ui.label(mono_meta(
+                    format!("5h {q5} / 7d {q7}"),
+                    type_scale::MICRO,
+                    tp.text_muted,
+                ));
+                if pool.is_official_cooling_down()
+                    && micro_pill_button(ui, "清冷却", tp.semantic_ok, true).clicked()
+                {
+                    state.busy = true;
+                    api.update_codex_pool(None, true);
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // 第 2 行：路由快切微芯片
+            let active_mode = pool.effective_routing_mode().to_ascii_lowercase();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                for (id, lbl, col) in [
+                    ("smart", "智能", tp.accent_primary),
+                    ("auto", "自动", tp.accent_secondary),
+                    ("official", "官方", tp.semantic_ok),
+                    ("ssll", "SSLL", tp.semantic_warn),
+                    ("deepseek", "DS", tp.accent_secondary),
+                ] {
+                    let selected = active_mode == id;
+                    if micro_pill_button(ui, lbl, col, selected).clicked() && !selected {
+                        state.busy = true;
+                        api.update_codex_pool(Some(id.to_string()), false);
+                    }
+                }
+            });
+
+            let _ = elapsed;
+        });
+}
+
 /// 主区顶部：可折叠 4 合 1 行内发起工坊（不弹窗遮挡视野）。
 pub fn render_workshop_drawer(
     ui: &mut Ui,
@@ -611,13 +835,212 @@ fn render_workshop_spawn(ui: &mut Ui, api: &ApiHub, state: &mut CodexDeckState, 
         .map(|o| o.role_presets.clone())
         .unwrap_or_else(default_role_presets);
 
-    // 5 大角色一键预设芯片
+    // 0. 三档引擎切换芯片（双引擎并发主推 / 仅 Codex CLI / 仅 Soul 本体会话）
+    let is_dual = state.is_dual_spawn_engine();
+    let is_soul = state.is_soul_spawn_engine();
+    let is_codex = !is_dual && !is_soul;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        ui.label(bold_text("开群引擎:", type_scale::MICRO, tp.text_secondary));
+        let dual_chip = interactive_chip(
+            ui,
+            &tp,
+            "双引擎并发 (CLI + Soul 同时拉起)",
+            is_dual,
+            tp.semantic_ok,
+        )
+        .on_hover_text("一键同时拉起 Codex CLI 专家与 Soul 本体分身进入同一个联合作战群讨论协作");
+        if dual_chip.clicked() && !is_dual {
+            state.spawn_engine = "dual".to_string();
+        }
+        let codex_chip = interactive_chip(
+            ui,
+            &tp,
+            "仅 Codex CLI (GPT / DeepSeek)",
+            is_codex,
+            tp.accent_primary,
+        )
+        .on_hover_text("走三池智能路由唤起本机 Codex CLI，强在全仓工程 / Diff / 省钱");
+        if codex_chip.clicked() && !is_codex {
+            state.spawn_engine = "codex".to_string();
+        }
+        let soul_chip = interactive_chip(
+            ui,
+            &tp,
+            "仅 Soul 本体会话 (共享 ECHO)",
+            is_soul,
+            tp.accent_secondary,
+        )
+        .on_hover_text("调用原生 /api/team/soul/spawn 唤起 AgentSoul 本体分身，共享记忆、人格、技能与书房上下文");
+        if soul_chip.clicked() && !is_soul {
+            state.spawn_engine = "soul".to_string();
+        }
+    });
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(if is_dual {
+            "联合作战群：填一个任务目标，同时拉起 CLI 侧（强工程/Diff）+ Soul 本体侧（共享 ECHO 记忆与人格）同群并发讨论。"
+        } else if is_soul {
+            "AgentSoul 本体分身：共享 ECHO 记忆、人格、技能与书房上下文，直接加入 Swarm 群聊协作。"
+        } else {
+            "本机 Codex CLI 三池路由：支持 Official / SSLL-GPT / DeepSeek 智能切换、源码 Diff 与看门狗护航。"
+        })
+        .size(type_scale::MICRO)
+        .color(tp.text_muted),
+    );
+    ui.add_space(6.0);
+
+    if is_dual {
+        // ── 模式 A：双引擎并发 (CLI + Soul 同时拉起) ──
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            if let Some(ref target_sid) = state.spawn_target_swarm_id.clone() {
+                semantic_badge(
+                    ui,
+                    &tp,
+                    &format!("并入现有群: {}", truncate_chars(target_sid, 16)),
+                    tp.semantic_ok,
+                );
+                if micro_pill_button(ui, "改为新建群", tp.text_secondary, false).clicked() {
+                    state.spawn_target_swarm_id = None;
+                }
+            } else {
+                ui.label(RichText::new("群标题").size(type_scale::MICRO).color(tp.text_muted));
+                ui.add_sized(
+                    vec2(170.0, 24.0),
+                    TextEdit::singleline(&mut state.spawn_swarm_title)
+                        .hint_text("任务群名称（留空自动生成）"),
+                );
+            }
+            ui.label(RichText::new("CLI 工作区").size(type_scale::MICRO).color(tp.text_muted));
+            let cwd_w = (ui.available_width() - 90.0).clamp(150.0, 300.0);
+            ui.add_sized(
+                vec2(cwd_w, 24.0),
+                TextEdit::singleline(&mut state.spawn_cwd).hint_text("可选工作目录（Soul 自动继承书房）"),
+            );
+        });
+        ui.add_space(5.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+            ui.label(bold_text("CLI 侧人数:", type_scale::MICRO, tp.accent_primary));
+            for n in [1u64, 2, 3] {
+                let lbl = format!("{n} 人");
+                if micro_pill_button(ui, &lbl, tp.accent_primary, state.dual_cli_count == n)
+                    .clicked()
+                {
+                    state.dual_cli_count = n;
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("算力池:").size(type_scale::MICRO).color(tp.text_muted));
+            for (id, lbl) in [
+                ("auto", "自动"),
+                ("official", "官方"),
+                ("ssll", "SSLL"),
+                ("deepseek", "DeepSeek"),
+            ] {
+                let sel = state.spawn_provider == id;
+                if micro_pill_button(ui, lbl, provider_accent(id), sel).clicked() {
+                    state.spawn_provider = id.to_string();
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(bold_text("Soul 侧人数:", type_scale::MICRO, tp.accent_secondary));
+            for n in [1u64, 2, 3] {
+                let lbl = format!("{n} 人");
+                if micro_pill_button(ui, &lbl, tp.accent_secondary, state.dual_soul_count == n)
+                    .clicked()
+                {
+                    state.dual_soul_count = n;
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        let prompt_w = ui.available_width().max(180.0);
+        ui.add_sized(
+            vec2(prompt_w, 54.0),
+            TextEdit::multiline(&mut state.spawn_prompt)
+                .desired_rows(2)
+                .hint_text("输入联合作战总目标（CLI 侧攻工程与 Diff，Soul 本体侧带 ECHO 记忆同群讨论）..."),
+        );
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            let can_send = !state.busy && !state.spawn_prompt.trim().is_empty();
+            let btn_lbl = if state.busy {
+                "并发拉起中..."
+            } else {
+                "同时拉起两批专家入群"
+            };
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                btn_lbl,
+                tp.semantic_ok,
+                can_send,
+                elapsed,
+            )
+            .clicked()
+                && can_send
+            {
+                let goal = state.spawn_prompt.trim().to_string();
+                let title = if !state.spawn_swarm_title.trim().is_empty() {
+                    state.spawn_swarm_title.trim().to_string()
+                } else {
+                    format!("联合作战 · {}", truncate_chars(&goal, 18))
+                };
+                let target_swarm = state.spawn_target_swarm_id.clone();
+                let room_key = target_swarm
+                    .as_deref()
+                    .map(|sid| format!("swarm:{sid}"))
+                    .unwrap_or_else(|| "lobby".to_string());
+                state.busy = true;
+                state.push_local_user_message(
+                    room_key,
+                    None,
+                    format!(
+                        "[双引擎并发 CLI {} + Soul {}] {goal}",
+                        state.dual_cli_count, state.dual_soul_count
+                    ),
+                );
+                api.spawn_dual_batch_team(
+                    title,
+                    goal,
+                    state.spawn_cwd.trim().to_string(),
+                    state.spawn_provider.trim().to_string(),
+                    state.dual_cli_count.clamp(1, 3),
+                    state.dual_soul_count.clamp(1, 3),
+                    target_swarm,
+                );
+                state.spawn_prompt.clear();
+                state.workshop_mode = None;
+            }
+            ui.label(mono_meta(
+                format!(
+                    "预计拉起: CLI {} 席 + Soul 本体 {} 席",
+                    state.dual_cli_count, state.dual_soul_count
+                ),
+                type_scale::MICRO,
+                tp.text_muted,
+            ));
+        });
+        return;
+    }
+
+    // ── 模式 B/C：仅 Codex CLI 或 仅 Soul 本体会话 ──
+    // 1. 5 大角色一键预设芯片（对双引擎均生效）
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         ui.label(bold_text("角色预设:", type_scale::MICRO, tp.text_secondary));
         for p in &presets {
             let active = state.spawn_role == p.id;
-            let col = provider_accent(&p.default_provider);
+            let col = if is_soul {
+                tp.accent_secondary
+            } else {
+                provider_accent(&p.default_provider)
+            };
             let resp = interactive_chip(ui, &tp, &p.name, active, col);
             if !p.description.is_empty() {
                 let _ = resp.clone().on_hover_text(&p.description);
@@ -629,72 +1052,135 @@ fn render_workshop_spawn(ui: &mut Ui, api: &ApiHub, state: &mut CodexDeckState, 
     });
     ui.add_space(6.0);
 
-    // 名称 + 工作区 + 三池/权限/深度微芯片
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-        ui.label(RichText::new("名称").size(type_scale::MICRO).color(tp.text_muted));
-        ui.add_sized(
-            vec2(120.0, 24.0),
-            TextEdit::singleline(&mut state.spawn_name).hint_text("自动命名"),
-        );
-        ui.label(RichText::new("工作区").size(type_scale::MICRO).color(tp.text_muted));
-        let cwd_w = (ui.available_width() - 120.0).clamp(150.0, 320.0);
-        ui.add_sized(
-            vec2(cwd_w, 24.0),
-            TextEdit::singleline(&mut state.spawn_cwd).hint_text("工作目录路径"),
-        );
-    });
-    ui.add_space(5.0);
+    // 2. 名称 + 工作区（Soul 引擎自动隐藏工作区输入并标明继承书房与记忆）
+    if is_soul {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.label(RichText::new("分身名").size(type_scale::MICRO).color(tp.text_muted));
+            ui.add_sized(
+                vec2(124.0, 24.0),
+                TextEdit::singleline(&mut state.spawn_name).hint_text("留空按角色命名"),
+            );
+            semantic_badge(ui, &tp, "自动继承当前 Soul 书房与记忆", tp.accent_secondary);
+            if let Some(ref target_sid) = state.spawn_target_swarm_id.clone() {
+                semantic_badge(
+                    ui,
+                    &tp,
+                    &format!("入现有群: {}", truncate_chars(target_sid, 16)),
+                    tp.semantic_ok,
+                );
+                if micro_pill_button(ui, "改为新建群", tp.text_secondary, false).clicked() {
+                    state.spawn_target_swarm_id = None;
+                }
+            } else {
+                ui.label(RichText::new("群标题").size(type_scale::MICRO).color(tp.text_muted));
+                let title_w = (ui.available_width() - 60.0).clamp(130.0, 240.0);
+                ui.add_sized(
+                    vec2(title_w, 24.0),
+                    TextEdit::singleline(&mut state.spawn_swarm_title)
+                        .hint_text("可选，留空自动生成"),
+                );
+            }
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.label(RichText::new("名称").size(type_scale::MICRO).color(tp.text_muted));
+            ui.add_sized(
+                vec2(120.0, 24.0),
+                TextEdit::singleline(&mut state.spawn_name).hint_text("自动命名"),
+            );
+            ui.label(RichText::new("工作区").size(type_scale::MICRO).color(tp.text_muted));
+            let cwd_w = (ui.available_width() - 120.0).clamp(150.0, 320.0);
+            ui.add_sized(
+                vec2(cwd_w, 24.0),
+                TextEdit::singleline(&mut state.spawn_cwd).hint_text("工作目录路径"),
+            );
+            if let Some(ref target_sid) = state.spawn_target_swarm_id.clone() {
+                semantic_badge(
+                    ui,
+                    &tp,
+                    &format!("关联群: {}", truncate_chars(target_sid, 14)),
+                    tp.semantic_ok,
+                );
+                if micro_pill_button(ui, "解绑群", tp.text_secondary, false).clicked() {
+                    state.spawn_target_swarm_id = None;
+                }
+            }
+        });
+        ui.add_space(5.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-        ui.label(RichText::new("算力池:").size(type_scale::MICRO).color(tp.text_muted));
-        for (id, lbl) in [
-            ("auto", "自动"),
-            ("official", "官方"),
-            ("ssll", "SSLL"),
-            ("deepseek", "DeepSeek"),
-        ] {
-            let sel = state.spawn_provider == id;
-            if micro_pill_button(ui, lbl, provider_accent(id), sel).clicked() {
-                state.spawn_provider = id.to_string();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+            ui.label(RichText::new("算力池:").size(type_scale::MICRO).color(tp.text_muted));
+            for (id, lbl) in [
+                ("auto", "自动"),
+                ("official", "官方"),
+                ("ssll", "SSLL"),
+                ("deepseek", "DeepSeek"),
+            ] {
+                let sel = state.spawn_provider == id;
+                if micro_pill_button(ui, lbl, provider_accent(id), sel).clicked() {
+                    state.spawn_provider = id.to_string();
+                }
             }
-        }
-        ui.add_space(6.0);
-        ui.label(RichText::new("权限:").size(type_scale::MICRO).color(tp.text_muted));
-        for (id, lbl) in [("readonly", "只读"), ("workspace", "工作区"), ("full", "全权限")] {
-            let sel = state.spawn_permission == id;
-            if micro_pill_button(ui, lbl, tp.accent_secondary, sel).clicked() {
-                state.spawn_permission = id.to_string();
+            ui.add_space(6.0);
+            ui.label(RichText::new("权限:").size(type_scale::MICRO).color(tp.text_muted));
+            for (id, lbl) in [("readonly", "只读"), ("workspace", "工作区"), ("full", "全权限")] {
+                let sel = state.spawn_permission == id;
+                if micro_pill_button(ui, lbl, tp.accent_secondary, sel).clicked() {
+                    state.spawn_permission = id.to_string();
+                }
             }
-        }
-        ui.add_space(6.0);
-        ui.label(RichText::new("深度:").size(type_scale::MICRO).color(tp.text_muted));
-        for (id, lbl) in [("medium", "中"), ("high", "高"), ("xhigh", "极深")] {
-            let sel = state.spawn_reasoning == id;
-            if micro_pill_button(ui, lbl, tp.accent_highlight, sel).clicked() {
-                state.spawn_reasoning = id.to_string();
+            ui.add_space(6.0);
+            ui.label(RichText::new("深度:").size(type_scale::MICRO).color(tp.text_muted));
+            for (id, lbl) in [("medium", "中"), ("high", "高"), ("xhigh", "极深")] {
+                let sel = state.spawn_reasoning == id;
+                if micro_pill_button(ui, lbl, tp.accent_highlight, sel).clicked() {
+                    state.spawn_reasoning = id.to_string();
+                }
             }
-        }
-    });
+        });
+    }
     ui.add_space(6.0);
 
     let prompt_w = ui.available_width().max(180.0);
+    let prompt_hint = if is_soul {
+        "输入交给 Soul 本体会话专家的任务或讨论议题（自动共享 ECHO 记忆与书房上下文）..."
+    } else {
+        "输入派发给 Codex 专家的任务指令（支持中文与文件路径）..."
+    };
     ui.add_sized(
         vec2(prompt_w, 54.0),
         TextEdit::multiline(&mut state.spawn_prompt)
             .desired_rows(2)
-            .hint_text("输入派发给 Codex 专家的任务指令（支持中文与文件路径）..."),
+            .hint_text(prompt_hint),
     );
     ui.add_space(6.0);
 
     ui.horizontal(|ui| {
         let can_send = !state.busy && !state.spawn_prompt.trim().is_empty();
+        let btn_label = if is_soul {
+            if state.busy {
+                "唤起中..."
+            } else {
+                "唤起 Soul 本体专家入群"
+            }
+        } else if state.busy {
+            "派发中..."
+        } else {
+            "立即派发专家"
+        };
+        let btn_accent = if is_soul {
+            tp.accent_secondary
+        } else {
+            tp.accent_primary
+        };
         if action_pill_button(
             ui,
             Some(IconKind::Sparkles),
-            if state.busy { "派发中..." } else { "立即派发专家" },
-            tp.accent_primary,
+            btn_label,
+            btn_accent,
             can_send,
             elapsed,
         )
@@ -702,20 +1188,63 @@ fn render_workshop_spawn(ui: &mut Ui, api: &ApiHub, state: &mut CodexDeckState, 
             && can_send
         {
             let prompt = state.spawn_prompt.trim().to_string();
-            let payload = json!({
-                "name": state.spawn_name.trim(),
-                "rolePreset": state.spawn_role.trim(),
-                "provider": state.spawn_provider.trim(),
-                "permissionPreset": state.spawn_permission.trim(),
-                "reasoningEffort": state.spawn_reasoning.trim(),
-                "cwd": state.spawn_cwd.trim(),
-                "prompt": prompt,
-            });
-            state.busy = true;
-            state.push_local_user_message("lobby", None, format!("[派发 {}] {prompt}", role_label_zh(&state.spawn_role)));
-            api.spawn_codex_agent(payload);
-            state.spawn_prompt.clear();
-            state.workshop_mode = None;
+            if is_soul {
+                let role_id = state.spawn_role.trim().to_string();
+                let role_zh = role_label_zh(&role_id);
+                let member_name = if !state.spawn_name.trim().is_empty() {
+                    state.spawn_name.trim().to_string()
+                } else {
+                    role_zh.to_string()
+                };
+                let title = if !state.spawn_swarm_title.trim().is_empty() {
+                    state.spawn_swarm_title.trim().to_string()
+                } else {
+                    format!("Soul 协作 · {}", truncate_chars(&prompt, 18))
+                };
+                let target_swarm = state.spawn_target_swarm_id.clone();
+                let room_key = target_swarm
+                    .as_deref()
+                    .map(|sid| format!("swarm:{sid}"))
+                    .unwrap_or_else(|| "lobby".to_string());
+                state.busy = true;
+                state.push_local_user_message(
+                    room_key,
+                    None,
+                    format!("[唤起 Soul {role_zh}] {prompt}"),
+                );
+                api.spawn_soul_team_member(title, member_name, role_id, prompt, target_swarm);
+                state.spawn_prompt.clear();
+                state.workshop_mode = None;
+            } else {
+                let mut payload = json!({
+                    "name": state.spawn_name.trim(),
+                    "rolePreset": state.spawn_role.trim(),
+                    "provider": state.spawn_provider.trim(),
+                    "permissionPreset": state.spawn_permission.trim(),
+                    "reasoningEffort": state.spawn_reasoning.trim(),
+                    "cwd": state.spawn_cwd.trim(),
+                    "prompt": prompt,
+                });
+                if let Some(ref target_sid) = state.spawn_target_swarm_id {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("swarmId".to_string(), serde_json::Value::String(target_sid.clone()));
+                    }
+                }
+                let room_key = state
+                    .spawn_target_swarm_id
+                    .as_deref()
+                    .map(|sid| format!("swarm:{sid}"))
+                    .unwrap_or_else(|| "lobby".to_string());
+                state.busy = true;
+                state.push_local_user_message(
+                    room_key,
+                    None,
+                    format!("[派发 {}] {prompt}", role_label_zh(&state.spawn_role)),
+                );
+                api.spawn_codex_agent(payload);
+                state.spawn_prompt.clear();
+                state.workshop_mode = None;
+            }
         }
     });
 }
@@ -918,7 +1447,7 @@ fn render_workshop_salvage(ui: &mut Ui, api: &ApiHub, state: &mut CodexDeckState
                         tp.surface_1
                     })
                     .stroke(Stroke::new(
-                        if sel { 1.25 } else { 0.85 },
+                        if sel { 1.25_f32 } else { 0.85_f32 },
                         palette::with_alpha(if sel { p_col } else { tp.hairline }, 180),
                     ))
                     .corner_radius(CornerRadius::same(7))
@@ -1018,7 +1547,7 @@ pub fn render_pipeline_progress_strip(ui: &mut Ui, pipeline: &CodexPipelineDto, 
             if tp.is_light { 0.05 } else { 0.09 },
             235,
         ))
-        .stroke(Stroke::new(0.9, palette::with_alpha(p_col, 150)))
+        .stroke(Stroke::new(0.9_f32, palette::with_alpha(p_col, 150)))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -1063,7 +1592,240 @@ pub fn render_pipeline_progress_strip(ui: &mut Ui, pipeline: &CodexPipelineDto, 
         });
 }
 
-/// 群聊消息流中的单条 Codex 专家气泡卡片（三池色柱 + 遥测微条 + Diff 徽章 + 卡顿看门狗一键升 GPT）。
+/// 专家气泡内部共享组件：顶行头像、名字、角色/三池/模型/回合标签与状态灯或时间戳。
+#[allow(dead_code, clippy::too_many_arguments)]
+fn render_codex_bubble_header(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    agent: &CodexAgentDto,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    turn_label: Option<&str>,
+    right_time_label: Option<&str>,
+    show_live_beacon: bool,
+    elapsed: f32,
+    act: &mut CodexBubbleAction,
+) {
+    let eff_provider = provider_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(agent.provider.as_str());
+    let eff_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(agent.model.as_str());
+    let p_col = provider_accent(eff_provider);
+    let st_col = codex_status_accent(&agent.status);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        let (av_rect, av_resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+        ui.painter()
+            .circle_filled(av_rect.center(), 10.5, palette::with_alpha(p_col, 48));
+        ui.painter().circle_stroke(
+            av_rect.center(),
+            10.5,
+            Stroke::new(1.1_f32, palette::with_alpha(p_col, 210)),
+        );
+        let initial = agent
+            .display_name()
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "C".to_string());
+        ui.painter().text(
+            av_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            egui::FontId::proportional(11.0),
+            p_col,
+        );
+        if av_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if av_resp.clicked() {
+            act.mention_agent_id = Some(agent.id.clone());
+        }
+
+        let name_resp = ui
+            .add(
+                egui::Label::new(bold_text(
+                    truncate_chars(agent.display_name(), 24),
+                    type_scale::CAPTION,
+                    tp.text_primary,
+                ))
+                .sense(Sense::click()),
+            )
+            .on_hover_text("点击在底部输入舱 @ 此专家");
+        if name_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if name_resp.clicked() {
+            act.mention_agent_id = Some(agent.id.clone());
+        }
+
+        if !agent.role_preset.trim().is_empty() {
+            semantic_badge(ui, tp, role_label_zh(&agent.role_preset), tp.accent_primary);
+        }
+        semantic_badge(ui, tp, provider_label_zh(eff_provider), p_col);
+        if let Some(tl) = turn_label.filter(|s| !s.is_empty()) {
+            semantic_badge(ui, tp, tl, tp.accent_highlight);
+        }
+        if !eff_model.trim().is_empty() {
+            ui.label(mono_meta(
+                truncate_chars(eff_model, 20),
+                type_scale::MICRO,
+                tp.text_muted,
+            ));
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if show_live_beacon {
+                let st_lbl = codex_status_label_zh(&agent.status, &agent.phase);
+                status_beacon(ui, &st_lbl, st_col, agent.is_running(), elapsed);
+            }
+            if let Some(ts) = right_time_label.filter(|s| !s.is_empty() && *s != "-") {
+                ui.label(mono_meta(ts, type_scale::MICRO, tp.text_muted));
+            }
+        });
+    });
+}
+
+/// 专家气泡底部共享组件：遥测微条 + 预算熔断 + 看门狗一键「升 GPT 接管」+ 近期工具轨迹 + Diff/日志/@Ta 按钮。
+fn render_codex_bubble_footer(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    api: &ApiHub,
+    agent: &CodexAgentDto,
+    elapsed: f32,
+    act: &mut CodexBubbleAction,
+) {
+    // 遥测微条：缓存命中% · 速度 tok/s · 花费/省钱 · 耗时
+    let dur_txt = if agent.duration_ms >= 60_000 {
+        format!("{:.1}m", agent.duration_ms as f64 / 60_000.0)
+    } else if agent.duration_ms >= 1000 {
+        format!("{:.1}s", agent.duration_ms as f64 / 1000.0)
+    } else {
+        "-".to_string()
+    };
+    let saved_seg = if agent.saved_cny > 0.0005 {
+        format!(" · 省 ¥{:.2}", agent.saved_cny)
+    } else {
+        String::new()
+    };
+    ui.label(mono_meta(
+        format!(
+            "缓存 {:.0}% · {:.1} tok/s · ¥{:.3}{} · {} · 权限 {}",
+            agent.cache_hit_pct,
+            agent.tok_per_sec,
+            agent.cost_cny,
+            saved_seg,
+            dur_txt,
+            if agent.permission_preset.is_empty() {
+                "default"
+            } else {
+                agent.permission_preset.as_str()
+            }
+        ),
+        type_scale::MICRO,
+        tp.text_muted,
+    ));
+
+    // 预算熔断提示
+    if agent.budget_exceeded {
+        ui.add_space(4.0);
+        semantic_badge(ui, tp, "已触发输出预算熔断保护", tp.semantic_err);
+    }
+
+    // 卡顿看门狗告警条 + 一键「升 GPT 接管」按钮
+    if let Some(ref warn) = agent.stall_warning {
+        ui.add_space(5.0);
+        Frame::NONE
+            .fill(palette::mix_color(
+                tp.surface_2,
+                tp.semantic_warn,
+                if tp.is_light { 0.14 } else { 0.22 },
+                245,
+            ))
+            .stroke(Stroke::new(1.0_f32, tp.semantic_warn))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    paint_icon(
+                        ui.painter(),
+                        ir.center(),
+                        13.0,
+                        IconKind::Warn,
+                        tp.semantic_warn,
+                        elapsed,
+                    );
+                    let msg = if agent.stall_seconds > 0 {
+                        format!(
+                            "看门狗告警 ({}s): {}",
+                            agent.stall_seconds,
+                            truncate_chars(warn, 54)
+                        )
+                    } else {
+                        format!("看门狗告警: {}", truncate_chars(warn, 60))
+                    };
+                    ui.label(bold_text(msg, type_scale::MICRO, tp.semantic_warn));
+                    if micro_pill_button(ui, "升 GPT 接管", tp.semantic_warn, true).clicked() {
+                        api.switch_codex_agent_provider(agent.id.clone(), "auto".to_string());
+                    }
+                });
+            });
+    }
+
+    // 近期工具轨迹微条（最后 2 条关键动作）
+    if !agent.timeline.is_empty() {
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
+            for ev in agent.timeline.iter().rev().take(2).rev() {
+                let ec = timeline_kind_color(&ev.kind, tp);
+                let txt = if !ev.title.trim().is_empty() {
+                    format!("{} {}", ev.kind, truncate_chars(&ev.title, 22))
+                } else {
+                    truncate_chars(&ev.detail, 26)
+                };
+                semantic_badge(ui, tp, &txt, ec);
+            }
+        });
+    }
+
+    // 底行动作：内嵌可点击「查看源码 Diff (+X/-Y)」徽章 + 查看日志 + @Ta
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        if let Some(ref ds) = agent.diff_summary {
+            if ds.changed_files > 0 || !ds.files.is_empty() {
+                let cf = ds.changed_files.max(ds.files.len());
+                let lbl = format!(
+                    "查看源码 Diff ({cf} 文件 +{} / -{})",
+                    ds.insertions, ds.deletions
+                );
+                if micro_pill_button(ui, &lbl, tp.semantic_ok, true).clicked() {
+                    act.open_diff_agent_id = Some(agent.id.clone());
+                }
+            }
+        } else if micro_pill_button(ui, "源码 Diff", tp.accent_secondary, false).clicked() {
+            act.open_diff_agent_id = Some(agent.id.clone());
+        }
+
+        if micro_pill_button(ui, "日志与轨迹", tp.text_secondary, false).clicked() {
+            act.inspect_logs_agent_id = Some(agent.id.clone());
+        }
+        if micro_pill_button(ui, "@Ta 追问", tp.accent_primary, false).clicked() {
+            act.mention_agent_id = Some(agent.id.clone());
+        }
+    });
+}
+
+/// 群聊消息流中的单条 Codex 专家气泡卡片（无多轮 `messages` 时的兼容视图）。
+#[allow(dead_code)]
 pub fn render_codex_agent_bubble(
     ui: &mut Ui,
     api: &ApiHub,
@@ -1074,152 +1836,11 @@ pub fn render_codex_agent_bubble(
     let mut act = CodexBubbleAction::default();
     let tp = active_palette();
     let p_col = provider_accent(&agent.provider);
-    let st_col = codex_status_accent(&agent.status);
 
     render_semantic_accent_card(ui, p_col, highlighted, |ui| {
-        // 顶行：头像圆徽 + 专家名（点按 @Ta） + 角色/三池/模型标签 + 右侧实时状态灯
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
-            let (av_rect, av_resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-            ui.painter()
-                .circle_filled(av_rect.center(), 10.5, palette::with_alpha(p_col, 48));
-            ui.painter().circle_stroke(
-                av_rect.center(),
-                10.5,
-                Stroke::new(1.1, palette::with_alpha(p_col, 210)),
-            );
-            let initial = agent
-                .display_name()
-                .chars()
-                .next()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "C".to_string());
-            ui.painter().text(
-                av_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                initial,
-                egui::FontId::proportional(11.0),
-                p_col,
-            );
-            if av_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if av_resp.clicked() {
-                act.mention_agent_id = Some(agent.id.clone());
-            }
-
-            let name_resp = ui
-                .add(
-                    egui::Label::new(bold_text(
-                        truncate_chars(agent.display_name(), 24),
-                        type_scale::CAPTION,
-                        tp.text_primary,
-                    ))
-                    .sense(Sense::click()),
-                )
-                .on_hover_text("点击在底部输入舱 @ 此专家");
-            if name_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if name_resp.clicked() {
-                act.mention_agent_id = Some(agent.id.clone());
-            }
-
-            if !agent.role_preset.trim().is_empty() {
-                semantic_badge(ui, &tp, role_label_zh(&agent.role_preset), tp.accent_primary);
-            }
-            semantic_badge(ui, &tp, provider_label_zh(&agent.provider), p_col);
-            if !agent.model.trim().is_empty() {
-                ui.label(mono_meta(
-                    truncate_chars(&agent.model, 20),
-                    type_scale::MICRO,
-                    tp.text_muted,
-                ));
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let st_lbl = codex_status_label_zh(&agent.status, &agent.phase);
-                status_beacon(ui, &st_lbl, st_col, agent.is_running(), elapsed);
-            });
-        });
-
-        ui.add_space(4.0);
-
-        // 遥测微条：缓存命中% · 速度 tok/s · 花费/省钱 · 耗时
-        let dur_txt = if agent.duration_ms >= 60_000 {
-            format!("{:.1}m", agent.duration_ms as f64 / 60_000.0)
-        } else if agent.duration_ms >= 1000 {
-            format!("{:.1}s", agent.duration_ms as f64 / 1000.0)
-        } else {
-            "-".to_string()
-        };
-        let saved_seg = if agent.saved_cny > 0.0005 {
-            format!(" · 省 ¥{:.2}", agent.saved_cny)
-        } else {
-            String::new()
-        };
-        ui.label(mono_meta(
-            format!(
-                "缓存 {:.0}% · {:.1} tok/s · ¥{:.3}{} · {} · 权限 {}",
-                agent.cache_hit_pct,
-                agent.tok_per_sec,
-                agent.cost_cny,
-                saved_seg,
-                dur_txt,
-                if agent.permission_preset.is_empty() {
-                    "default"
-                } else {
-                    agent.permission_preset.as_str()
-                }
-            ),
-            type_scale::MICRO,
-            tp.text_muted,
-        ));
-
-        // 预算熔断提示
-        if agent.budget_exceeded {
-            ui.add_space(4.0);
-            semantic_badge(ui, &tp, "已触发输出预算熔断保护", tp.semantic_err);
-        }
-
-        // 卡顿看门狗告警条 + 一键「升 GPT 接管」按钮
-        if let Some(ref warn) = agent.stall_warning {
-            ui.add_space(5.0);
-            Frame::NONE
-                .fill(palette::mix_color(
-                    tp.surface_2,
-                    tp.semantic_warn,
-                    if tp.is_light { 0.14 } else { 0.22 },
-                    245,
-                ))
-                .stroke(Stroke::new(1.0, tp.semantic_warn))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        paint_icon(
-                            ui.painter(),
-                            ir.center(),
-                            13.0,
-                            IconKind::Warn,
-                            tp.semantic_warn,
-                            elapsed,
-                        );
-                        let msg = if agent.stall_seconds > 0 {
-                            format!("看门狗告警 ({}s): {}", agent.stall_seconds, truncate_chars(warn, 54))
-                        } else {
-                            format!("看门狗告警: {}", truncate_chars(warn, 60))
-                        };
-                        ui.label(bold_text(msg, type_scale::MICRO, tp.semantic_warn));
-                        if micro_pill_button(ui, "升 GPT 接管", tp.semantic_warn, true).clicked() {
-                            api.switch_codex_agent_provider(agent.id.clone(), "auto".to_string());
-                        }
-                    });
-                });
-        }
-
+        render_codex_bubble_header(
+            ui, &tp, agent, None, None, None, None, true, elapsed, &mut act,
+        );
         ui.add_space(6.0);
 
         // 主体发言内容（优先 last_message，否则取 output_tail 末尾摘要）
@@ -1241,87 +1862,491 @@ pub fn render_codex_agent_bubble(
                 .color(tp.text_primary),
         );
 
-        // 近期工具轨迹微条（最后 2 条关键动作）
-        if !agent.timeline.is_empty() {
-            ui.add_space(5.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
-                for ev in agent.timeline.iter().rev().take(2).rev() {
-                    let ec = timeline_kind_color(&ev.kind, &tp);
-                    let txt = if !ev.title.trim().is_empty() {
-                        format!("{} {}", ev.kind, truncate_chars(&ev.title, 22))
-                    } else {
-                        truncate_chars(&ev.detail, 26)
-                    };
-                    semantic_badge(ui, &tp, &txt, ec);
-                }
-            });
-        }
-
-        // 底行动作：内嵌可点击「查看源码 Diff (+X/-Y)」徽章 + 查看日志 + @Ta
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-            if let Some(ref ds) = agent.diff_summary {
-                if ds.changed_files > 0 || !ds.files.is_empty() {
-                    let cf = ds.changed_files.max(ds.files.len());
-                    let lbl = format!("查看源码 Diff ({cf} 文件 +{} / -{})", ds.insertions, ds.deletions);
-                    if micro_pill_button(ui, &lbl, tp.semantic_ok, true).clicked() {
-                        act.open_diff_agent_id = Some(agent.id.clone());
-                    }
-                }
-            } else if micro_pill_button(ui, "源码 Diff", tp.accent_secondary, false).clicked() {
-                act.open_diff_agent_id = Some(agent.id.clone());
-            }
-
-            if micro_pill_button(ui, "日志与轨迹", tp.text_secondary, false).clicked() {
-                act.inspect_logs_agent_id = Some(agent.id.clone());
-            }
-            if micro_pill_button(ui, "@Ta 追问", tp.accent_primary, false).clicked() {
-                act.mention_agent_id = Some(agent.id.clone());
-            }
-        });
+        render_codex_bubble_footer(ui, &tp, api, agent, elapsed, &mut act);
     });
 
     act
 }
 
-/// 群聊右对齐的用户发言气泡。
-pub fn render_user_chat_bubble(ui: &mut Ui, msg: &LocalChatMessage) {
-    let tp = active_palette();
+/// 渲染居中浅色 IM 系统事件胶囊（对应 `agent.messages` 中 `role == "system"`，如入群/切池事件）。
+fn render_codex_system_strip(ui: &mut Ui, tp: &ThemePalette, msg: &CodexChatMessageDto) {
+    let text = msg.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let ts = short_time_text(&msg.at);
+    let label = if ts != "-" {
+        format!("--- {} ({ts}) ---", truncate_chars(text, 160))
+    } else {
+        format!("--- {} ---", truncate_chars(text, 160))
+    };
+    ui.horizontal(|ui| {
+        let avail = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(vec2(avail, 0.0), Layout::top_down(Align::Center), |ui| {
+            Frame::NONE
+                .fill(palette::with_alpha(
+                    tp.surface_2,
+                    if tp.is_light { 205 } else { 155 },
+                ))
+                .stroke(Stroke::new(0.8_f32, palette::with_alpha(tp.hairline, 115)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .size(type_scale::MICRO)
+                            .color(tp.text_muted),
+                    );
+                });
+        });
+    });
+}
+
+/// 微信 / 钉钉风格右对齐用户气泡（主色轻填充气泡 + 右侧 `"我"` 28×28 圆角头像）。
+fn render_im_user_bubble_inner(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    target_mention: Option<&str>,
+    turn_badge: Option<&str>,
+    time_label: &str,
+    text: &str,
+    elapsed: f32,
+) {
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-        let max_w = (ui.available_width() * 0.78).max(180.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        paint_im_avatar_badge(ui, 28.0, "我", tp.accent_primary, None, false, elapsed);
+        let max_w = (ui.available_width() * 0.76).max(180.0);
         ui.allocate_ui_with_layout(vec2(max_w, 0.0), Layout::top_down(Align::Max), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 2.0);
+                ui.label(bold_text("我", type_scale::MICRO, tp.accent_primary));
+                if let Some(tgt) = target_mention.filter(|s| !s.trim().is_empty()) {
+                    semantic_badge(ui, tp, &format!("@{tgt}"), tp.accent_highlight);
+                }
+                if let Some(tb) = turn_badge.filter(|s| !s.trim().is_empty()) {
+                    semantic_badge(ui, tp, tb, tp.accent_highlight);
+                }
+                if !time_label.trim().is_empty() && time_label != "-" {
+                    ui.label(mono_meta(time_label, type_scale::MICRO, tp.text_muted));
+                }
+            });
+            ui.add_space(3.0);
             Frame::NONE
                 .fill(palette::mix_color(
                     tp.surface_2,
                     tp.accent_primary,
-                    if tp.is_light { 0.14 } else { 0.22 },
-                    242,
+                    if tp.is_light { 0.14 } else { 0.24 },
+                    244,
                 ))
                 .stroke(Stroke::new(
-                    1.0,
+                    0.95_f32,
                     palette::with_alpha(tp.accent_primary, 175),
                 ))
                 .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 11 }))
                 .inner_margin(Margin::symmetric(11, 8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(bold_text("我", type_scale::MICRO, tp.accent_primary));
-                        if let Some(ref tgt) = msg.target_mention {
-                            semantic_badge(ui, &tp, &format!("@{tgt}"), tp.accent_highlight);
-                        }
-                        ui.label(mono_meta(&msg.at_label, type_scale::MICRO, tp.text_muted));
-                    });
-                    ui.add_space(3.0);
                     ui.label(
-                        RichText::new(&msg.text)
+                        RichText::new(text)
                             .size(type_scale::CAPTION)
                             .color(tp.text_primary),
                     );
                 });
         });
     });
+}
+
+/// 渲染后端 `role == "user"` 的右对齐用户气泡（标题严格为 `"我"`）。
+fn render_backend_user_bubble(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    msg: &CodexChatMessageDto,
+    elapsed: f32,
+) {
+    let ts = short_time_text(&msg.at);
+    let turn_badge = if msg.turn_index > 0 {
+        Some(format!("第 {} 轮", msg.turn_index))
+    } else {
+        None
+    };
+    render_im_user_bubble_inner(
+        ui,
+        tp,
+        None,
+        turn_badge.as_deref(),
+        &ts,
+        msg.text.trim(),
+        elapsed,
+    );
+}
+
+/// 微信 / 钉钉风格左对齐 CLI 专家单条消息气泡（左侧 28×28 圆角头像 + 上排昵称/CLI 徽章 + 76% 限宽柔和气泡框）。
+#[allow(clippy::too_many_arguments)]
+fn render_im_codex_left_bubble(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    api: &ApiHub,
+    agent: &CodexAgentDto,
+    provider_str: &str,
+    model_str: &str,
+    turn_label: Option<&str>,
+    time_label: Option<&str>,
+    body_text: &str,
+    highlighted: bool,
+    show_footer: bool,
+    elapsed: f32,
+    act: &mut CodexBubbleAction,
+) {
+    let p_col = provider_accent(provider_str);
+    let st_col = codex_status_accent(&agent.status);
+    let online_dot = if agent.is_running() {
+        Some(tp.semantic_ok)
+    } else {
+        None
+    };
+    let initial = agent
+        .display_name()
+        .chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "C".to_string());
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let av_resp =
+            paint_im_avatar_badge(ui, 28.0, &initial, p_col, online_dot, true, elapsed)
+                .on_hover_text("点击在底部输入区 @ 此 CLI 专家");
+        if av_resp.clicked() {
+            act.mention_agent_id = Some(agent.id.clone());
+        }
+
+        let max_w = (ui.available_width() * 0.78).max(210.0);
+        ui.allocate_ui_with_layout(vec2(max_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            // 上排：专家昵称 + CLI · 算力池徽章 + 角色 + 第 N 轮 + 时间/实时状态灯
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 2.0);
+                let name_resp = ui
+                    .add(
+                        egui::Label::new(bold_text(
+                            truncate_chars(agent.display_name(), 22),
+                            type_scale::MICRO + 0.5,
+                            tp.text_primary,
+                        ))
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text("点击在底部输入区 @ 此 CLI 专家");
+                if name_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if name_resp.clicked() {
+                    act.mention_agent_id = Some(agent.id.clone());
+                }
+
+                let cli_badge = format!("CLI · {}", provider_label_zh(provider_str));
+                semantic_badge(ui, tp, &cli_badge, p_col);
+                if !agent.role_preset.trim().is_empty() {
+                    semantic_badge(ui, tp, role_label_zh(&agent.role_preset), tp.accent_primary);
+                }
+                if let Some(tl) = turn_label.filter(|s| !s.is_empty()) {
+                    semantic_badge(ui, tp, tl, tp.accent_highlight);
+                }
+                if !model_str.trim().is_empty() {
+                    ui.label(mono_meta(
+                        truncate_chars(model_str, 18),
+                        type_scale::MICRO,
+                        tp.text_muted,
+                    ));
+                }
+                if let Some(ts) = time_label.filter(|s| !s.is_empty() && *s != "-") {
+                    ui.label(mono_meta(ts, type_scale::MICRO, tp.text_muted));
+                }
+                if show_footer {
+                    let st_lbl = codex_status_label_zh(&agent.status, &agent.phase);
+                    status_beacon(ui, &st_lbl, st_col, agent.is_running(), elapsed);
+                }
+            });
+            ui.add_space(3.0);
+
+            // 柔和 IM 气泡框
+            let fill = if highlighted {
+                palette::mix_color(
+                    tp.surface_2,
+                    p_col,
+                    if tp.is_light { 0.08 } else { 0.14 },
+                    244,
+                )
+            } else {
+                palette::with_alpha(tp.surface_1, if tp.is_light { 248 } else { 228 })
+            };
+            Frame::NONE
+                .fill(fill)
+                .stroke(Stroke::new(
+                    if highlighted { 1.15_f32 } else { 0.85_f32 },
+                    palette::with_alpha(
+                        if highlighted { p_col } else { tp.hairline },
+                        if highlighted { 195 } else { 145 },
+                    ),
+                ))
+                .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 11 }))
+                .inner_margin(Margin::symmetric(11, 8))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(truncate_chars(body_text, 2400))
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_primary),
+                    );
+                    if show_footer {
+                        ui.add_space(6.0);
+                        render_codex_bubble_footer(ui, tp, api, agent, elapsed, act);
+                    }
+                });
+        });
+    });
+}
+
+/// 完整渲染 Codex 专家的多轮交替 IM 对话流（`agent.messages`）；无 `messages` 时同样以 IM 气泡呈现。
+pub fn render_codex_agent_conversation(
+    ui: &mut Ui,
+    api: &ApiHub,
+    agent: &CodexAgentDto,
+    highlighted: bool,
+    elapsed: f32,
+) -> CodexBubbleAction {
+    let mut act = CodexBubbleAction::default();
+    let tp = active_palette();
+
+    if agent.messages.is_empty() {
+        let body = if !agent.last_message.trim().is_empty() {
+            agent.last_message.trim().to_string()
+        } else if !agent.output_tail.trim().is_empty() {
+            let tail = agent.output_tail.trim();
+            let lines: Vec<&str> = tail.lines().rev().take(6).collect();
+            lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+        } else if agent.is_running() {
+            "正在分析上下文并执行工具链...".to_string()
+        } else {
+            "任务已结束，可点击右侧「日志与轨迹」或「源码 Diff」查验完整输出。".to_string()
+        };
+        render_im_codex_left_bubble(
+            ui,
+            &tp,
+            api,
+            agent,
+            &agent.provider,
+            &agent.model,
+            None,
+            None,
+            &body,
+            highlighted,
+            true,
+            elapsed,
+            &mut act,
+        );
+        return act;
+    }
+
+    let last_assistant_idx = agent.messages.iter().rposition(|m| {
+        let r = m.role.trim();
+        r.is_empty() || r.eq_ignore_ascii_case("assistant")
+    });
+
+    let mut assistant_turn_seq: usize = 0;
+
+    for (idx, msg) in agent.messages.iter().enumerate() {
+        let role = msg.role.trim().to_ascii_lowercase();
+        if role == "user" {
+            let trimmed = msg.text.trim();
+            if trimmed.contains("\n\n[双引擎联合作战 · CLI 侧分工")
+                || trimmed.contains("[双引擎联合作战 · CLI 侧分工")
+            {
+                let dispatch_strip = CodexChatMessageDto {
+                    id: msg.id.clone(),
+                    role: "system".to_string(),
+                    text: format!("已派发分工给 {}", agent.display_name()),
+                    at: msg.at.clone(),
+                    turn_index: msg.turn_index,
+                    provider: msg.provider.clone(),
+                    model: msg.model.clone(),
+                };
+                render_codex_system_strip(ui, &tp, &dispatch_strip);
+                ui.add_space(5.0);
+            } else {
+                render_backend_user_bubble(ui, &tp, msg, elapsed);
+                ui.add_space(6.0);
+            }
+        } else if role == "system" {
+            render_codex_system_strip(ui, &tp, msg);
+            ui.add_space(5.0);
+        } else {
+            assistant_turn_seq += 1;
+            let turn_num = if msg.turn_index > 0 {
+                msg.turn_index
+            } else {
+                assistant_turn_seq
+            };
+            let turn_lbl = format!("第 {turn_num} 轮");
+            let is_last_assistant = Some(idx) == last_assistant_idx;
+            let eff_provider = if !msg.provider.trim().is_empty() {
+                msg.provider.as_str()
+            } else {
+                agent.provider.as_str()
+            };
+            let eff_model = if !msg.model.trim().is_empty() {
+                msg.model.as_str()
+            } else {
+                agent.model.as_str()
+            };
+            let ts = short_time_text(&msg.at);
+            let text_body = if !msg.text.trim().is_empty() {
+                msg.text.trim().to_string()
+            } else if is_last_assistant && agent.is_running() {
+                "正在分析上下文并执行工具链...".to_string()
+            } else {
+                "(无文本输出)".to_string()
+            };
+
+            render_im_codex_left_bubble(
+                ui,
+                &tp,
+                api,
+                agent,
+                eff_provider,
+                eff_model,
+                Some(&turn_lbl),
+                if ts == "-" { None } else { Some(ts.as_str()) },
+                &text_body,
+                highlighted && is_last_assistant,
+                is_last_assistant,
+                elapsed,
+                &mut act,
+            );
+            ui.add_space(6.0);
+        }
+    }
+
+    // 若消息流中尚未出现任何 assistant 回复（例如刚发送指令，专家正在执行），在末尾补一张活跃 IM 气泡保留遥测/看门狗/Diff
+    if last_assistant_idx.is_none() {
+        let body = if !agent.last_message.trim().is_empty() {
+            agent.last_message.trim().to_string()
+        } else if !agent.output_tail.trim().is_empty() {
+            let tail = agent.output_tail.trim();
+            let lines: Vec<&str> = tail.lines().rev().take(6).collect();
+            lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+        } else if agent.is_running() {
+            "正在分析上下文并执行工具链...".to_string()
+        } else {
+            "等待专家回复...".to_string()
+        };
+        render_im_codex_left_bubble(
+            ui,
+            &tp,
+            api,
+            agent,
+            &agent.provider,
+            &agent.model,
+            None,
+            None,
+            &body,
+            highlighted,
+            true,
+            elapsed,
+            &mut act,
+        );
+        ui.add_space(6.0);
+    }
+
+    act
+}
+
+/// 剥离本地乐观消息前缀（如 `[派发 全栈主力] xxx` / `[双引擎并发 ...]`）以便与后端 `agent.messages` 做正文去重。
+fn normalize_local_prompt_body(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(close_idx) = rest.find(']') {
+            let prefix = &rest[..close_idx];
+            if prefix.starts_with("派发 ")
+                || prefix.starts_with("唤起 ")
+                || prefix.starts_with("双引擎并发")
+                || prefix.starts_with("红蓝议会")
+                || prefix.starts_with("串联流水线")
+            {
+                return rest[close_idx + 1..].trim();
+            }
+        }
+    }
+    s
+}
+
+/// 比较后端消息正文是否已覆盖本地乐观消息（支持精确相等、去前缀匹配及核心正文前缀/包含匹配）。
+fn backend_text_covers_local(candidate: &str, raw_trimmed: &str, norm: &str) -> bool {
+    let mt = candidate.trim();
+    if mt.is_empty() {
+        return false;
+    }
+    if mt == raw_trimmed || (!norm.is_empty() && (mt == norm || mt.starts_with(norm))) {
+        return true;
+    }
+    if norm.chars().count() >= 4 && mt.contains(norm) {
+        return true;
+    }
+    false
+}
+
+/// 判断一条本地乐观用户消息是否已经出现在后端 `agent.messages`（按 `role == "user"` 正文去重）。
+pub fn is_local_msg_covered_by_agents(msg: &LocalChatMessage, agents: &[CodexAgentDto]) -> bool {
+    let raw_trimmed = msg.text.trim();
+    if raw_trimmed.is_empty() {
+        return true;
+    }
+    let norm = normalize_local_prompt_body(raw_trimmed);
+    agents.iter().any(|ag| {
+        ag.messages.iter().any(|m| {
+            m.role.trim().eq_ignore_ascii_case("user")
+                && backend_text_covers_local(&m.text, raw_trimmed, norm)
+        })
+    })
+}
+
+/// 判断一条本地乐观用户消息是否已经出现在后端 Swarm `board` / `recent_logs` 中（防双引擎或 Soul 群聊重复出现 `"我"` 气泡）。
+pub fn is_local_msg_covered_by_team_logs(msg: &LocalChatMessage, logs: &[TeamLogEntry]) -> bool {
+    let raw_trimmed = msg.text.trim();
+    if raw_trimmed.is_empty() {
+        return true;
+    }
+    let norm = normalize_local_prompt_body(raw_trimmed);
+    logs.iter().any(|entry| {
+        let sender_low = entry
+            .agent
+            .as_deref()
+            .or(entry.worker_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(entry.source.trim())
+            .to_ascii_lowercase();
+        let kind_low = entry.kind.trim().to_ascii_lowercase();
+        let is_user_or_dispatch = matches!(
+            sender_low.as_str(),
+            "team-mission-control" | "user" | "lead" | "me" | "system"
+        ) || matches!(
+            kind_low.as_str(),
+            "system" | "steer" | "broadcast" | "dispatch" | "user" | "post" | "message"
+        );
+        is_user_or_dispatch && backend_text_covers_local(&entry.text, raw_trimmed, norm)
+    })
+}
+
+/// 微信 / 钉钉风格右对齐用户发言气泡（右侧带 `"我"` 28×28 圆角头像）。
+pub fn render_user_chat_bubble(ui: &mut Ui, msg: &LocalChatMessage) {
+    let tp = active_palette();
+    render_im_user_bubble_inner(
+        ui,
+        &tp,
+        msg.target_mention.as_deref(),
+        None,
+        &msg.at_label,
+        &msg.text,
+        0.0,
+    );
 }
 
 /// 右栏「成员名册」里的单席 Codex 专家控制卡（支持跨池热切 / 停止 / 定向 @ / 查看 Diff）。
@@ -1344,7 +2369,7 @@ pub fn render_codex_member_control_card(
             tp.surface_1
         })
         .stroke(Stroke::new(
-            if is_selected { 1.25 } else { 0.85 },
+            if is_selected { 1.25_f32 } else { 0.85_f32 },
             palette::with_alpha(if is_selected { p_col } else { tp.hairline }, 175),
         ))
         .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 9 }))
@@ -1539,7 +2564,7 @@ pub fn render_codex_diff_drawer(
                         tp.surface_1
                     })
                     .stroke(Stroke::new(
-                        0.85,
+                        0.85_f32,
                         palette::with_alpha(
                             if is_sel { tp.accent_primary } else { tp.hairline },
                             170,
@@ -1617,7 +2642,7 @@ pub fn render_codex_diff_drawer(
 
     Frame::NONE
         .fill(tp.code_bg)
-        .stroke(Stroke::new(0.9, palette::with_alpha(tp.hairline, 160)))
+        .stroke(Stroke::new(0.9_f32, palette::with_alpha(tp.hairline, 160)))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(6, 6))
         .show(ui, |ui| {
@@ -1814,7 +2839,7 @@ pub fn render_codex_logs_and_timeline_drawer(
         };
         Frame::NONE
             .fill(tp.code_bg)
-            .stroke(Stroke::new(0.9, palette::with_alpha(tp.hairline, 160)))
+            .stroke(Stroke::new(0.9_f32, palette::with_alpha(tp.hairline, 160)))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(8, 7))
             .show(ui, |ui| {
@@ -1870,7 +2895,7 @@ pub fn render_codex_deck_standalone(
     let mut open_diff_for: Option<String> = None;
     for ag in &agents {
         let hi = state.selected_agent_id.as_deref() == Some(ag.id.as_str());
-        let act = render_codex_agent_bubble(ui, api, ag, hi, elapsed);
+        let act = render_codex_agent_conversation(ui, api, ag, hi, elapsed);
         if let Some(id) = act.open_diff_agent_id {
             open_diff_for = Some(id);
         }
@@ -2005,6 +3030,53 @@ mod tests {
                         title: "git diff --numstat".to_string(),
                         detail: "2 files changed, 48 insertions(+), 7 deletions(-)".to_string(),
                     }],
+                    messages: vec![
+                        CodexChatMessageDto {
+                            id: "m1".to_string(),
+                            role: "user".to_string(),
+                            text: "请核对三池聚合与 Diff 防穿越守卫".to_string(),
+                            at: "2026-12-16T08:38:10Z".to_string(),
+                            turn_index: 1,
+                            provider: String::new(),
+                            model: String::new(),
+                        },
+                        CodexChatMessageDto {
+                            id: "m2".to_string(),
+                            role: "assistant".to_string(),
+                            text: "已完成初稿扫描，未发现路径穿越漏洞，正在补充多轮消息流。".to_string(),
+                            at: "2026-12-16T08:38:45Z".to_string(),
+                            turn_index: 1,
+                            provider: "deepseek".to_string(),
+                            model: "deepseek-v4.1-flash".to_string(),
+                        },
+                        CodexChatMessageDto {
+                            id: "m3".to_string(),
+                            role: "system".to_string(),
+                            text: "算力池保持 DeepSeek 闲时 0.5x 路由".to_string(),
+                            at: "2026-12-16T08:39:00Z".to_string(),
+                            turn_index: 2,
+                            provider: "deepseek".to_string(),
+                            model: String::new(),
+                        },
+                        CodexChatMessageDto {
+                            id: "m4".to_string(),
+                            role: "user".to_string(),
+                            text: "请顺手检查卡顿看门狗告警交互".to_string(),
+                            at: "2026-12-16T08:39:05Z".to_string(),
+                            turn_index: 2,
+                            provider: String::new(),
+                            model: String::new(),
+                        },
+                        CodexChatMessageDto {
+                            id: "m5".to_string(),
+                            role: "assistant".to_string(),
+                            text: "已完成群聊消息流三池聚合方案初稿，正在校验 Diff 防穿越守卫。".to_string(),
+                            at: "2026-12-16T08:39:50Z".to_string(),
+                            turn_index: 2,
+                            provider: "deepseek".to_string(),
+                            model: "deepseek-v4.1-flash".to_string(),
+                        },
+                    ],
                     diff_summary: Some(CodexDiffSummaryDto {
                         is_repo: true,
                         branch: Some("main".to_string()),
@@ -2110,6 +3182,112 @@ mod tests {
                 });
             });
             assert!(!out_tl.shapes.is_empty());
+
+            // 4. 三档派发引擎切换（dual / codex / soul + 绑定现有 Swarm 群与新建群）无头渲染
+            active_st.open_dual_spawn_workshop(None);
+            assert!(active_st.is_dual_spawn_engine());
+            active_st.dual_cli_count = 2;
+            active_st.dual_soul_count = 2;
+            let out_dual = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_compact_pool_bar(ui, &api, &mut active_st, None, 1.7);
+                    render_workshop_drawer(ui, &api, &mut active_st, 1.7);
+                });
+            });
+            assert!(!out_dual.shapes.is_empty());
+
+            active_st.open_codex_spawn_workshop(Some("swarm-mix-1".to_string()));
+            assert!(!active_st.is_dual_spawn_engine() && !active_st.is_soul_spawn_engine());
+            let out_codex = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_workshop_drawer(ui, &api, &mut active_st, 1.75);
+                });
+            });
+            assert!(!out_codex.shapes.is_empty());
+
+            active_st.open_soul_spawn_workshop(Some("swarm-mix-1".to_string()));
+            assert!(active_st.is_soul_spawn_engine());
+            assert_eq!(
+                active_st.spawn_target_swarm_id.as_deref(),
+                Some("swarm-mix-1")
+            );
+            let out_soul_bound = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_workshop_drawer(ui, &api, &mut active_st, 1.8);
+                });
+            });
+            assert!(!out_soul_bound.shapes.is_empty());
+
+            active_st.open_soul_spawn_workshop(None);
+            let out_soul_new = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_workshop_drawer(ui, &api, &mut active_st, 2.0);
+                });
+            });
+            assert!(!out_soul_new.shapes.is_empty());
         }
+
+        // 5. 本地乐观用户消息按后端 agent.messages 正文去重校验
+        let st = sample_active_state();
+        let covered_exact = LocalChatMessage {
+            room_key: "codex:codex-alpha".to_string(),
+            target_mention: None,
+            text: "请顺手检查卡顿看门狗告警交互".to_string(),
+            at_label: "刚刚".to_string(),
+        };
+        assert!(is_local_msg_covered_by_agents(&covered_exact, st.agents()));
+
+        let covered_prefixed = LocalChatMessage {
+            room_key: "lobby".to_string(),
+            target_mention: None,
+            text: "[派发 架构总师] 请核对三池聚合与 Diff 防穿越守卫".to_string(),
+            at_label: "刚刚".to_string(),
+        };
+        assert!(is_local_msg_covered_by_agents(&covered_prefixed, st.agents()));
+
+        let uncovered = LocalChatMessage {
+            room_key: "codex:codex-alpha".to_string(),
+            target_mention: None,
+            text: "这条刚刚发出的追问还没回写到后端".to_string(),
+            at_label: "刚刚".to_string(),
+        };
+        assert!(!is_local_msg_covered_by_agents(&uncovered, st.agents()));
+
+        // 6. 双引擎并发前缀 + 后端附加 CLI 分工尾注 / Swarm board 去重校验
+        let dual_agent = CodexAgentDto {
+            id: "cx-dual-dup".to_string(),
+            name: "CLI-1".to_string(),
+            messages: vec![CodexChatMessageDto {
+                id: "dm1".to_string(),
+                role: "user".to_string(),
+                text: "重构群聊消息去重机制\n\n[双引擎联合作战 · CLI 侧分工] 请专注 Rust 代码改动"
+                    .to_string(),
+                at: "2026-12-16T08:50:00Z".to_string(),
+                turn_index: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let dual_local = LocalChatMessage {
+            room_key: "swarm:sw-1".to_string(),
+            target_mention: None,
+            text: "[双引擎并发 CLI 2 + Soul 2] 重构群聊消息去重机制".to_string(),
+            at_label: "刚刚".to_string(),
+        };
+        assert!(is_local_msg_covered_by_agents(&dual_local, &[dual_agent]));
+
+        let board_logs = vec![TeamLogEntry {
+            kind: "steer".to_string(),
+            agent: Some("team-mission-control".to_string()),
+            text: "请优先核对反序列化边界".to_string(),
+            ..Default::default()
+        }];
+        let soul_local = LocalChatMessage {
+            room_key: "swarm:sw-1".to_string(),
+            target_mention: None,
+            text: "请优先核对反序列化边界".to_string(),
+            at_label: "刚刚".to_string(),
+        };
+        assert!(is_local_msg_covered_by_team_logs(&soul_local, &board_logs));
     }
 }

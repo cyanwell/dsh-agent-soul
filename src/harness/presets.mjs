@@ -21,7 +21,7 @@ export const DEFAULT_PRESET_ID = 'yanqing-all';
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 
-const SOCIAL_READONLY_DENY = Object.freeze([
+export const SOCIAL_READONLY_DENY = Object.freeze([
   'run_shell',
   'run_command',
   'exec',
@@ -41,6 +41,12 @@ const SOCIAL_READONLY_DENY = Object.freeze([
   'soul_ledger_append',
   'soul_compact',
   'soul_cleanup',
+  'team_dual_spawn',
+  'team_codex_spawn',
+  'team_soul_spawn',
+  'team_codex_council',
+  'team_codex_pipeline',
+  'team_steer',
 ]);
 
 export const BUILTIN_PRESETS = Object.freeze([

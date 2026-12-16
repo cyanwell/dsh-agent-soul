@@ -13,7 +13,8 @@ use crate::models::{
     ContextVitalsResponse, CoreRestartResponse, DejaVuActionResponse, DejaVuCardsResponse,
     DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
     DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, DiagnoseResponse,
-    DiaryDocResponse, DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse,
+    DiaryDocResponse, DiaryListResponse, DshTurboStatusResponse, DualBatchSpawnResponse,
+    DualCoreStatusResponse,
     EchoAuthorityViewResponse, EchoDoctorResponse, EchoEmbedderActionResponse,
     EchoEmbedderStatusResponse, EchoGraphResponse, EchoIsotropyStatusResponse, EchoLiveResponse,
     EchoOpenResponse, EchoSearchResponse, EchoSentinelResponse, EchoV31HygienePurifyResponse,
@@ -35,7 +36,8 @@ use crate::models::{
     QqProbeResponse, QuestionsResponse, RewindResult, SearchResponse, SelectableModelsResponse,
     SessionCheckpoints, SessionCreateResponse, SessionEngineSnapshot, SessionFramesResponse,
     SessionPresetResponse, SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse,
-    SetupCompleteResponse, SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
+    SetupCompleteResponse, SetupSaveResponse, SetupStatusResponse, SoulArkResponse,
+    SoulTeamSpawnResponse, StatusResponse,
     StorageMaintainResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
     TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
     ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeDeleteResponse, ThemeImportResponse,
@@ -380,6 +382,8 @@ pub enum ApiEvent {
     },
     CodexSessions(Result<CodexSessionsResponse, String>),
     CodexReport(Result<CodexReportResponse, String>),
+    SoulTeamSpawned(Result<SoulTeamSpawnResponse, String>),
+    DualBatchSpawned(Result<DualBatchSpawnResponse, String>),
 }
 
 /// v1.6.0 全量主程序对齐扩展事件通道（含真 SSE 流式 `/api/turn`）。
@@ -5573,6 +5577,19 @@ impl ApiHub {
         target: Option<String>,
         broadcast: bool,
     ) {
+        self.steer_team_instance_ext(kind, id, text, target, None, broadcast);
+    }
+
+    /// 增强版团队群聊消息路由：支持定向 `@Soul`（`target`）、定向 `@CLI`（`targetCodexId`）与双引擎广播（`broadcast`）。
+    pub fn steer_team_instance_ext(
+        &self,
+        kind: String,
+        id: String,
+        text: String,
+        target: Option<String>,
+        target_codex_id: Option<String>,
+        broadcast: bool,
+    ) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -5582,18 +5599,28 @@ impl ApiHub {
                 encode_segment(&kind),
                 encode_segment(&id)
             );
-            let body = serde_json::to_vec(&json!({
-                "text": text,
-                "target": target,
-                "broadcast": broadcast,
-            }))
-            .unwrap_or_else(|_| b"{}".to_vec());
+            let mut map = serde_json::Map::new();
+            map.insert("text".to_string(), Value::String(text));
+            if let Some(t) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert("target".to_string(), Value::String(t.to_string()));
+            } else {
+                map.insert("target".to_string(), Value::Null);
+            }
+            if let Some(cid) = target_codex_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                map.insert("targetCodexId".to_string(), Value::String(cid.to_string()));
+            }
+            map.insert("broadcast".to_string(), Value::Bool(broadcast));
+            let body = serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<TeamActionResponse>(
                 &cfg,
                 Method::POST,
                 &ep,
                 Some(body),
-                Duration::from_secs(8),
+                Duration::from_secs(12),
             )
             .await;
             send_ext(
@@ -6958,6 +6985,99 @@ impl ApiHub {
             )
             .await;
             let _ = tx.send(ApiEvent::CodexReport(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 唤起 Soul 本体会话分身加入 Swarm 群聊（`POST /api/team/soul/spawn`，自动携带 `X-Soul-Token`）。
+    pub fn spawn_soul_team_member(
+        &self,
+        title: String,
+        member_name: String,
+        role: String,
+        prompt: String,
+        swarm_id: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut map = serde_json::Map::new();
+            let t = title.trim();
+            if !t.is_empty() {
+                map.insert("title".to_string(), Value::String(t.to_string()));
+            }
+            let mn = member_name.trim();
+            if !mn.is_empty() {
+                map.insert("memberName".to_string(), Value::String(mn.to_string()));
+            }
+            let r = role.trim();
+            if !r.is_empty() {
+                map.insert("role".to_string(), Value::String(r.to_string()));
+            }
+            map.insert("prompt".to_string(), Value::String(prompt));
+            if let Some(sid) = swarm_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert("swarmId".to_string(), Value::String(sid.to_string()));
+            }
+            let body = serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SoulTeamSpawnResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/soul/spawn",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::SoulTeamSpawned(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 双引擎并发同时拉起 CLI 侧 + Soul 本体侧专家入同一联合作战群（`POST /api/team/dual-spawn`，自动携带 `X-Soul-Token`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_dual_batch_team(
+        &self,
+        title: String,
+        goal: String,
+        cwd: String,
+        provider: String,
+        cli_count: u64,
+        soul_count: u64,
+        swarm_id: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut map = serde_json::Map::new();
+            let t = title.trim();
+            if !t.is_empty() {
+                map.insert("title".to_string(), Value::String(t.to_string()));
+            }
+            map.insert("goal".to_string(), Value::String(goal));
+            let c = cwd.trim();
+            if !c.is_empty() {
+                map.insert("cwd".to_string(), Value::String(c.to_string()));
+            }
+            let p = provider.trim();
+            if !p.is_empty() {
+                map.insert("provider".to_string(), Value::String(p.to_string()));
+            }
+            map.insert("cliCount".to_string(), Value::Number(cli_count.into()));
+            map.insert("soulCount".to_string(), Value::Number(soul_count.into()));
+            if let Some(sid) = swarm_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert("swarmId".to_string(), Value::String(sid.to_string()));
+            }
+            let body = serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<DualBatchSpawnResponse>(
+                &cfg,
+                Method::POST,
+                "/api/team/dual-spawn",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::DualBatchSpawned(res));
             notify_repaint(&repaint);
         });
     }

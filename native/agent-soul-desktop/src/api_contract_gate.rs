@@ -13,16 +13,17 @@
 
 use crate::models::{
     AutonomyResponse, AvatarsListResponse, CleanupResponse, CodexActionResponse,
-    CodexDeckOverviewResponse, CodexDiffResponse, CodexReportResponse, CodexSessionsResponse,
-    CommitteeGraphResponse, CommitteeOverviewResponse, ConfigViewResponse, ContextHuanqiResponse,
-    ContextVitalsResponse, EventsResponse, HarnessStatusResponse, HarnessesResponse, HealthResponse,
-    LlmModelsResponse, LlmProvidersResponse, MicroRigValidateResponse, OrgansResponse,
-    OutboxResponse, PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse,
-    ProbeModelsResponse, ProviderModelProfile, QuestionsResponse, SessionFramesResponse,
-    SessionsListResponse, SetupStatusResponse, StatusResponse, SwarmOverviewResponse,
-    TeamInstancesResponse, TeamOverviewResponse, ThemeDeleteResponse, ThemeImportResponse,
-    ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse, UpdateApplyResponse,
-    UpdateCheckResponse, UpdateDownloadStatus, VitalsResponse, WakerResponse,
+    CodexChatMessageDto, CodexDeckOverviewResponse, CodexDiffResponse, CodexReportResponse,
+    CodexSessionsResponse, CommitteeGraphResponse, CommitteeOverviewResponse, ConfigViewResponse,
+    ContextHuanqiResponse, ContextVitalsResponse, DualBatchSpawnResponse, EventsResponse,
+    HarnessStatusResponse, HarnessesResponse, HealthResponse, LlmModelsResponse,
+    LlmProvidersResponse, MicroRigValidateResponse, OrgansResponse, OutboxResponse,
+    PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse, ProbeModelsResponse,
+    ProviderModelProfile, QuestionsResponse, SessionFramesResponse, SessionsListResponse,
+    SetupStatusResponse, SoulTeamSpawnResponse, StatusResponse, SwarmOverviewResponse,
+    TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse, ThemeDeleteResponse, ThemeImportResponse, ThemePackageResponse,
+    ThemePreparePrResponse, ThemesCatalogResponse, UpdateApplyResponse, UpdateCheckResponse,
+    UpdateDownloadStatus, VitalsResponse, WakerResponse,
 };
 use serde::Deserialize;
 use std::env;
@@ -88,6 +89,8 @@ fn deserialize_by_model_name(rust_type: &str, raw_json: &str) -> Result<(), Stri
         "CodexSessionsResponse" => check_type!(CodexSessionsResponse),
         "CodexReportResponse" => check_type!(CodexReportResponse),
         "CodexActionResponse" => check_type!(CodexActionResponse),
+        "SoulTeamSpawnResponse" => check_type!(SoulTeamSpawnResponse),
+        "DualBatchSpawnResponse" => check_type!(DualBatchSpawnResponse),
         "ThemesCatalogResponse" => check_type!(ThemesCatalogResponse),
         "ProviderModelProfile" => check_type!(ProviderModelProfile),
         "ProbeModelsResponse" => check_type!(ProbeModelsResponse),
@@ -1197,10 +1200,248 @@ fn api_contract_gate_codex_deck_v3_and_null_resilience() {
         "/switch-provider",
         "/stop",
         "/diff",
+        "/api/team/soul/spawn",
     ] {
         assert!(
             api_src.contains(required),
             "src/api.rs missing required codex route fragment: {required}"
+        );
+    }
+}
+
+#[test]
+fn api_contract_gate_v428_codex_messages_and_soul_team_spawn() {
+    // 1. CodexAgentDto.messages 多轮结构（user / assistant / system + 数字时间戳/ID + 显式 null 抗性）
+    let ov_with_messages: CodexDeckOverviewResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "agents": [
+                {
+                    "id": "cx-multi-1",
+                    "name": "蓝方总师",
+                    "rolePreset": "architect",
+                    "provider": "deepseek",
+                    "model": "deepseek-v4.1-flash",
+                    "status": "running",
+                    "messages": [
+                        {
+                            "id": 101,
+                            "role": "user",
+                            "text": "请评估方案一的并发安全",
+                            "at": 1765845001000,
+                            "turnIndex": 1,
+                            "provider": null,
+                            "model": null
+                        },
+                        {
+                            "id": "m-102",
+                            "role": "assistant",
+                            "text": "已定位两处锁顺序问题，建议统一按 ID 排序加锁。",
+                            "at": "2026-12-16T08:50:12Z",
+                            "turnIndex": 1,
+                            "provider": "deepseek",
+                            "model": "deepseek-v4.1-flash"
+                        },
+                        {
+                            "id": "m-103",
+                            "role": "system",
+                            "text": "已切至官方池继续深挖",
+                            "at": "2026-12-16T08:51:00Z",
+                            "turnIndex": 2,
+                            "provider": "official",
+                            "model": "gpt-5.3"
+                        }
+                    ]
+                },
+                {
+                    "id": "cx-null-msgs",
+                    "messages": null
+                }
+            ]
+        }"#,
+    )
+    .expect("CodexAgentDto.messages multi-turn contract parse");
+    assert!(ov_with_messages.ok && ov_with_messages.agents.len() == 2);
+    let msgs: &[CodexChatMessageDto] = &ov_with_messages.agents[0].messages;
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[0].id, "101");
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].turn_index, 1);
+    assert_eq!(msgs[1].role, "assistant");
+    assert_eq!(msgs[1].provider, "deepseek");
+    assert_eq!(msgs[2].role, "system");
+    assert_eq!(msgs[2].turn_index, 2);
+    assert!(ov_with_messages.agents[1].messages.is_empty());
+
+    // 2. SoulTeamSpawnResponse 正常样本与显式 null 抗性
+    let spawn_ok: SoulTeamSpawnResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw-soul-01",
+            "title": "Soul 架构协作群",
+            "memberName": "架构总师",
+            "host": "soul",
+            "message": "已唤起 Soul 本体会话专家入群",
+            "error": null
+        }"#,
+    )
+    .expect("SoulTeamSpawnResponse normal contract parse");
+    assert!(spawn_ok.ok);
+    assert_eq!(spawn_ok.swarm_id, "sw-soul-01");
+    assert_eq!(spawn_ok.title, "Soul 架构协作群");
+    assert_eq!(spawn_ok.member_name, "架构总师");
+    assert_eq!(spawn_ok.host, "soul");
+    assert_eq!(
+        spawn_ok.message.as_deref(),
+        Some("已唤起 Soul 本体会话专家入群")
+    );
+    assert!(spawn_ok.error.is_none());
+
+    let spawn_null: SoulTeamSpawnResponse = serde_json::from_str(
+        r#"{"ok":null,"swarmId":null,"title":null,"memberName":null,"host":null,"message":null,"error":{"code":"BUSY","message":"队列满"}}"#,
+    )
+    .expect("SoulTeamSpawnResponse null stress parse");
+    assert!(!spawn_null.ok);
+    assert!(spawn_null.swarm_id.is_empty());
+    assert!(spawn_null.error.as_deref().is_some_and(|e| e.contains("队列满")));
+
+    // 3. DualBatchSpawnResponse 正常样本与显式 null 抗性
+    let dual_ok: DualBatchSpawnResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw-dual-01",
+            "title": "双引擎架构联合作战群",
+            "cliCount": 2,
+            "soulCount": 2,
+            "codexAgents": [
+                {
+                    "id": "cx-dual-1",
+                    "name": "CLI-1",
+                    "provider": "deepseek",
+                    "status": "running",
+                    "messages": [{ "id": "u1", "role": "user", "text": "评估架构", "turnIndex": 1 }]
+                }
+            ],
+            "soulMembers": [{ "name": "soul-1", "role": "architect", "status": "working" }],
+            "errors": [],
+            "message": "已同时拉起 CLI + Soul 两批专家入群",
+            "error": null
+        }"#,
+    )
+    .expect("DualBatchSpawnResponse normal contract parse");
+    assert!(dual_ok.ok);
+    assert_eq!(dual_ok.swarm_id, "sw-dual-01");
+    assert_eq!(dual_ok.cli_count, 2);
+    assert_eq!(dual_ok.soul_count, 2);
+    assert_eq!(dual_ok.codex_agents.len(), 1);
+    assert!(dual_ok.codex_agents[0].is_active());
+    assert_eq!(dual_ok.soul_members.len(), 1);
+    assert!(dual_ok.errors.is_empty());
+
+    let dual_null: DualBatchSpawnResponse = serde_json::from_str(
+        r#"{"ok":null,"swarmId":null,"title":null,"cliCount":null,"soulCount":null,"codexAgents":null,"soulMembers":null,"errors":null,"message":null,"error":"并发上限已满"}"#,
+    )
+    .expect("DualBatchSpawnResponse null stress parse");
+    assert!(!dual_null.ok && dual_null.error.as_deref() == Some("并发上限已满"));
+    assert!(dual_null.errors.is_empty());
+
+    // 3b. DualBatchSpawnResponse.errors 真实后端对象数组回归样本（防部分失败触发反序列化崩盘）
+    let dual_partial_err: DualBatchSpawnResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "swarmId": "sw-dual-partial",
+            "title": "部分成功联合作战群",
+            "cliCount": 0,
+            "soulCount": 1,
+            "codexAgents": [],
+            "soulMembers": [{ "name": "soul-1", "role": "architect" }],
+            "errors": [
+                {"side":"cli","index":0,"rolePreset":"coder","code":"CLI_SPAWN_FAILED","error":"binary missing"},
+                "plain warning string"
+            ],
+            "message": "部分拉起成功",
+            "error": {"code":"PARTIAL_FAILURE","message":"1 个 CLI 席位未启动"}
+        }"#,
+    )
+    .expect("DualBatchSpawnResponse structured errors array parse");
+    assert!(dual_partial_err.ok);
+    assert_eq!(dual_partial_err.errors.len(), 2);
+    assert!(dual_partial_err.errors[0].contains("cli"));
+    assert!(dual_partial_err.errors[0].contains("coder"));
+    assert!(dual_partial_err.errors[0].contains("binary missing"));
+    assert_eq!(dual_partial_err.errors[1], "plain warning string");
+    assert!(dual_partial_err
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("CLI 席位未启动")));
+
+    // 4. TeamInstanceItem.linkedCodexCount / lastMessagePreview 与 TeamInstanceDetailResponse.linkedCodexAgents / worker.lastMessage
+    let list_with_preview: TeamInstancesResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "count": 1,
+            "instances": [{
+                "kind": "swarm",
+                "id": "sw-dual-01",
+                "title": "双引擎架构联合作战群",
+                "status": "running",
+                "membersCount": 2,
+                "workingCount": 1,
+                "linkedCodexCount": 2,
+                "lastMessagePreview": "CLI 侧已提交初步方案"
+            }]
+        }"#,
+    )
+    .expect("TeamInstancesResponse with linkedCodexCount & lastMessagePreview");
+    assert_eq!(list_with_preview.instances[0].linked_codex_count, 2);
+    assert_eq!(
+        list_with_preview.instances[0].last_message_preview,
+        "CLI 侧已提交初步方案"
+    );
+
+    let detail_with_linked: TeamInstanceDetailResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "kind": "swarm",
+            "id": "sw-dual-01",
+            "title": "双引擎架构联合作战群",
+            "status": "running",
+            "workers": [{
+                "name": "soul-1",
+                "role": "architect",
+                "host": "soul",
+                "status": "working",
+                "lastMessage": "已同步书房架构笔记",
+                "lastMessageAt": "2026-12-16T08:55:00Z"
+            }],
+            "linkedCodexAgents": [{
+                "id": "cx-dual-1",
+                "name": "CLI-1",
+                "provider": "official",
+                "status": "running",
+                "messages": [{ "id": "m1", "role": "assistant", "text": "已完成接口核对", "turnIndex": 1 }]
+            }]
+        }"#,
+    )
+    .expect("TeamInstanceDetailResponse with linkedCodexAgents");
+    assert_eq!(detail_with_linked.linked_codex_agents.len(), 1);
+    assert!(detail_with_linked.linked_codex_agents[0].is_active());
+    assert_eq!(detail_with_linked.linked_codex_agents[0].messages.len(), 1);
+    assert_eq!(
+        detail_with_linked.workers[0].last_message,
+        "已同步书房架构笔记"
+    );
+    assert_eq!(
+        detail_with_linked.workers[0].last_message_at,
+        "2026-12-16T08:55:00Z"
+    );
+
+    // 5. 路由守门：确保 src/api.rs 已接通 POST /api/team/soul/spawn、POST /api/team/dual-spawn 与 targetCodexId
+    let api_src = include_str!("api.rs");
+    for required in ["/api/team/soul/spawn", "/api/team/dual-spawn", "targetCodexId"] {
+        assert!(
+            api_src.contains(required),
+            "src/api.rs must contain {required}"
         );
     }
 }

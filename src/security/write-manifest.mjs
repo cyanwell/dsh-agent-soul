@@ -494,6 +494,9 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/live2d/config': '更新 Live2D 与桌宠统一设置（同 PUT，兼容客户端）',
   'POST /api/live2d/active': '切换当前活动 Live2D / 桌宠模型（任一校验或落盘失败自动原子回滚）',
   'POST /api/live2d/import': '从 Creative Studio 启动异步角色模型导入与 QA Gate 任务（202 Accepted）',
+  // ★ v4.2.8-preview.2：原生专家团队 Soul 本体唤起与双引擎联合作战写面
+  'POST /api/team/soul/spawn': '在原生专家团队群聊中一键唤起 AgentSoul 本体会话分身',
+  'POST /api/team/dual-spawn': '双引擎并发拉起 CLI 侧与 Soul 本体侧两批专家进入联合作战群',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */

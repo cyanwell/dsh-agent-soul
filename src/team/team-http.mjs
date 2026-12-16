@@ -3,6 +3,8 @@
 // 暴露路由（全部本机回环校验；写路由需 X-Soul-Token 鉴权并在只读模式拒绝）：
 //   GET  /api/team/overview
 //   GET  /api/team/instances
+//   POST /api/team/soul/spawn
+//   POST /api/team/dual-spawn
 //   GET  /api/team/instances/:kind/:id
 //   POST /api/team/instances/:kind/:id/steer
 //   POST /api/team/instances/:kind/:id/kill
@@ -187,6 +189,52 @@ export async function handleTeamHttp(req, res, url, deps = {}) {
       return true;
     }
 
+    // 2.2 POST /api/team/soul/spawn —— 原生一键唤起 Soul 本体会话专家
+    if (p === '/api/team/soul/spawn') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+        return true;
+      }
+      if (!checkWriteAuth(req, res, url, deps)) return true;
+      if (isReadonlyMode(deps)) {
+        sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止唤起 Soul 专家' });
+        return true;
+      }
+      let body;
+      try { body = await readJsonBody(req); }
+      catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+      if (typeof hub.spawnSoulTeamMember !== 'function') {
+        sendJson(res, 503, { ok: false, code: 'SOUL_SPAWN_UNAVAILABLE', error: '团队内核未提供 Soul 专家唤起能力' });
+        return true;
+      }
+      const r = await hub.spawnSoulTeamMember(body);
+      sendJson(res, r.ok ? 200 : (r.status || 400), r);
+      return true;
+    }
+
+    // 2.3 POST /api/team/dual-spawn —— 双引擎并发拉起（CLI 侧 + Soul 本体侧同群协作）
+    if (p === '/api/team/dual-spawn') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' });
+        return true;
+      }
+      if (!checkWriteAuth(req, res, url, deps)) return true;
+      if (isReadonlyMode(deps)) {
+        sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: 'readonly', message: '只读模式下禁止发起双引擎联合作战' });
+        return true;
+      }
+      let body;
+      try { body = await readJsonBody(req); }
+      catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+      if (typeof hub.spawnDualBatchTeam !== 'function') {
+        sendJson(res, 503, { ok: false, code: 'DUAL_SPAWN_UNAVAILABLE', error: '团队内核未提供双引擎联合作战能力' });
+        return true;
+      }
+      const r = await hub.spawnDualBatchTeam(body);
+      sendJson(res, r.ok ? 200 : (r.status || 400), r);
+      return true;
+    }
+
     // 2.5 Codex 专家台原生路由 /api/team/codex/*
     if (p === '/api/team/codex' || p.startsWith('/api/team/codex/')) {
       const cx = typeof hub.getCodexEngine === 'function' ? hub.getCodexEngine() : hub.codexEngine || null;
@@ -257,9 +305,38 @@ export async function handleTeamHttp(req, res, url, deps = {}) {
         let body;
         try { body = await readJsonBody(req); }
         catch (e) { sendJson(res, 400, { ok: false, code: 'BAD_JSON', error: String(e.message || e) }); return true; }
+        const bindSwarmId = body && body.swarmId ? String(body.swarmId).trim() : '';
+        if (bindSwarmId) {
+          if (typeof hub.ensureSwarmEngine === 'function') {
+            await hub.ensureSwarmEngine();
+          }
+          if (typeof hub.checkSwarmMutable === 'function') {
+            const check = hub.checkSwarmMutable(bindSwarmId);
+            if (!check.ok) {
+              sendJson(res, check.status || 403, check);
+              return true;
+            }
+          }
+        }
         try {
           const agent = cx.spawnAgent(body);
-          sendJson(res, 200, { ok: true, agent });
+          let linked = false;
+          if (bindSwarmId && typeof hub.linkCodexToSwarm === 'function') {
+            const linkRes = hub.linkCodexToSwarm(bindSwarmId, agent.id);
+            linked = Boolean(linkRes && linkRes.ok);
+            const sw = typeof hub.getSwarm === 'function' ? hub.getSwarm() : null;
+            if (linked && sw && typeof sw.post === 'function') {
+              Promise.resolve(sw.post(bindSwarmId, {
+                agent: 'system',
+                channel: 'general',
+                kind: 'system',
+                text: `CLI 专家 ${agent.name} 已加入群聊（池: ${agent.provider}，角色: ${agent.rolePreset || 'custom'}，id: ${agent.id}）`,
+                meta: { event: 'cli_joined', agentId: agent.id, provider: agent.provider, rolePreset: agent.rolePreset || null },
+                autoWake: false,
+              })).catch(() => {});
+            }
+          }
+          sendJson(res, 200, { ok: true, agent, ...(bindSwarmId ? { swarmId: bindSwarmId, linked } : {}) });
         } catch (e) {
           sendJson(res, e?.status || 400, { ok: false, code: e?.code || 'SPAWN_FAILED', error: safeErr(e) });
         }
