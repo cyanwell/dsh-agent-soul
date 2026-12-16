@@ -1,7 +1,7 @@
 //! AgentSoulNative v2.6.0 旗舰四分页原生主题中心 (`theme_center.rs`)。
 //!
 //! 工业级旗舰原生 `egui` 主题工作台，顶部清晰 4 分页导航：
-//! 1. **旗舰十二曜 (`Flagship11`)**：展示全部 12 套原生旗舰主题（原有 11 套 + Tide R2）、
+//! 1. **旗舰十三曜 (`Flagship11`)**：展示全部 13 套原生旗舰主题（原有 12 套 + 终末纪元 Endfield）、
 //!    高定标本卡、P3R 18 张高清双画风壁纸速切黄金双栏舞台、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
 //! 2. **在线社区商店 (`OnlineStore`)**：对接 Core `GET /api/themes/store` 拉取 `v4main/themes/registry.json`，
 //!    支持拉取刷新、10 秒实时试穿（可 `Esc` 提前还原）、一键安装/卸载、按需下载 4K 扩展包（`externalAssetUrl`）及本地社区库管理；
@@ -42,18 +42,18 @@ use serde_json::Value;
 pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "原生主题中心",
     "整套界面壳模式",
-    "Tide Arc · 全十二曜通用",
+    "Tide Arc · 全十三曜通用",
     "沉浸航线壳 · Tide Arc",
     "经典工作台壳",
     "一键启用潮汐来信",
     "切回原界面",
-    "十二曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
-    "旗舰十二曜",
+    "十三曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
+    "旗舰十三曜",
     "在线社区商店",
     "五维深度工坊",
     "打包投稿与 PR",
-    "全部主题 (12)",
-    "深色静谧 (8)",
+    "全部主题 (13)",
+    "深色静谧 (9)",
     "浅色书房 (4)",
     "角色与联动 (3)",
     "深色静谧",
@@ -99,6 +99,7 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "手账书签",
     "极光双线",
     "纯色素面",
+    "战术终端",
     "主题工坊 · 自定义与打包投稿",
     "收起主题工坊",
     "同步社区主题",
@@ -167,7 +168,7 @@ impl ThemeCenterTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Flagship11 => "旗舰十二曜",
+            Self::Flagship11 => "旗舰十三曜",
             Self::OnlineStore => "在线社区商店",
             Self::FiveAxisWorkshop => "五维深度工坊",
             Self::PackageAndPr => "打包投稿与 PR",
@@ -176,7 +177,7 @@ impl ThemeCenterTab {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Flagship11 => "12 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
+            Self::Flagship11 => "13 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
             Self::OnlineStore => "v4main 商店清单 · 一键安装卸载 · 4K 扩展包",
             Self::FiveAxisWorkshop => "五维混搭 · 阅读降暗 · 流光边框 · 动态桌面",
             Self::PackageAndPr => "调色工坊 · .soultheme · .microrig · gh 一键提 PR",
@@ -209,9 +210,9 @@ impl ThemeFilterTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::All => "全部主题 (11)",
-            Self::Dark => "深色静谧 (8)",
-            Self::Light => "浅色书房 (3)",
+            Self::All => "全部主题 (13)",
+            Self::Dark => "深色静谧 (9)",
+            Self::Light => "浅色书房 (4)",
             Self::Character => "角色与联动 (3)",
         }
     }
@@ -303,7 +304,9 @@ impl ThemeWorkshopDraft {
             } else {
                 "dark".to_string()
             },
-            surface_style: if pal.use_chamfer {
+            surface_style: if pal.id == ThemeId::EndfieldIndustrial {
+                "tactical-hud".to_string()
+            } else if pal.use_chamfer {
                 "chamfer".to_string()
             } else if pal.floating_island_chrome {
                 "liquid-glass".to_string()
@@ -1458,6 +1461,9 @@ fn parse_store_theme_entry(
             obj.get("tags").and_then(|v| v.as_array()).and_then(|tags| {
                 tags.iter().filter_map(|t| t.as_str()).find_map(|tag| {
                     match tag.to_ascii_lowercase().as_str() {
+                        "tactical-hud" | "tacticalhud" | "tactical_hud" => {
+                            Some("tactical-hud".to_string())
+                        }
                         "chamfer" => Some("chamfer".to_string()),
                         "liquid-glass" => Some("liquid-glass".to_string()),
                         "paper" => Some("paper".to_string()),
@@ -1473,7 +1479,9 @@ fn parse_store_theme_entry(
         .or_else(|| {
             matched_builtin_theme.map(|t| {
                 let p = t.palette();
-                if p.use_chamfer {
+                if t == ThemeId::EndfieldIndustrial {
+                    "tactical-hud".to_string()
+                } else if p.use_chamfer {
                     "chamfer".to_string()
                 } else if p.floating_island_chrome {
                     "liquid-glass".to_string()
@@ -1700,9 +1708,16 @@ fn parse_theme_id_strict(raw: &str) -> Result<ThemeId, String> {
         "潮汐来信",
         "海岸邮局",
         "tide-letter-r2",
+        "endfield",
+        "endfield-industrial",
+        "终末纪元",
+        "终末地",
     ];
     if known.iter().any(|k| s.contains(k)) {
-        if s.contains("horizon") && (s.contains("void") || s.contains("黑洞") || s.contains("事件"))
+        if s.contains("endfield") || s.contains("终末纪元") || s.contains("终末地") {
+            Ok(ThemeId::EndfieldIndustrial)
+        } else if s.contains("horizon")
+            && (s.contains("void") || s.contains("黑洞") || s.contains("事件"))
         {
             Ok(ThemeId::HorizonVoid)
         } else if s.contains("void") || s.contains("黑洞") {
@@ -1737,6 +1752,7 @@ fn parse_overrides_lenient(val: &Value) -> Result<ThemeOverrides, String> {
             "bookmark" => Some("bookmark"),
             "double-rim" | "doublerim" | "double_rim" => Some("doubleRim"),
             "solid" => Some("solid"),
+            "tactical-hud" | "tacticalhud" | "tactical_hud" => Some("tacticalHud"),
             "" => None,
             other => return Err(format!("不支持的 surfaceStyle 值: {other}")),
         };
@@ -1763,6 +1779,9 @@ fn parse_surface_style_override_str(raw: &str) -> Option<SurfaceStyleOverride> {
         "bookmark" => Some(SurfaceStyleOverride::Bookmark),
         "double-rim" | "doublerim" | "double_rim" => Some(SurfaceStyleOverride::DoubleRim),
         "solid" => Some(SurfaceStyleOverride::Solid),
+        "tactical-hud" | "tacticalhud" | "tactical_hud" => {
+            Some(SurfaceStyleOverride::TacticalHud)
+        }
         _ => None,
     }
 }
@@ -1786,6 +1805,7 @@ fn theme_icon(theme: ThemeId) -> IconKind {
         ThemeId::HorizonPorcelain => IconKind::MoonGlass,
         ThemeId::HorizonVoid => IconKind::Galaxy,
         ThemeId::TideLetterR2 => IconKind::SearchEcho,
+        ThemeId::EndfieldIndustrial => IconKind::Layers,
     }
 }
 
@@ -1809,6 +1829,7 @@ fn widget_style_label(style: StageWidgetStyle) -> &'static str {
         StageWidgetStyle::StarcatConstellation => "异色瞳双星轨与四芒星极光弧",
         StageWidgetStyle::P3rTacticalSlash => "冰电青与绯红 45度 战术斜切仪轨",
         StageWidgetStyle::HorizonEventHorizon => "黑洞引力透镜光子环与戴森轨道细弧",
+        StageWidgetStyle::EndfieldTelemetry => "静态工业遥测电平条与斜纹微角饰",
     }
 }
 
@@ -1819,7 +1840,9 @@ fn surface_craft_label(
     if let Some(st) = override_style {
         return surface_override_label(st);
     }
-    if pal.use_chamfer && pal.double_border_inset > 0.5 {
+    if pal.id == ThemeId::EndfieldIndustrial {
+        "非对称切角 · 战术终端"
+    } else if pal.use_chamfer && pal.double_border_inset > 0.5 {
         "6px 菱形切角 · 双细线框"
     } else if pal.use_chamfer {
         "45度 战术斜切仪轨"
@@ -1845,6 +1868,7 @@ fn surface_override_label(st: SurfaceStyleOverride) -> &'static str {
         SurfaceStyleOverride::Bookmark => "手账书签",
         SurfaceStyleOverride::DoubleRim => "极光双线",
         SurfaceStyleOverride::Solid => "纯色素面",
+        SurfaceStyleOverride::TacticalHud => "战术终端",
     }
 }
 
@@ -3725,7 +3749,7 @@ fn render_five_axis_workshop_tab(
     render_v26_exclusive_switches_card(ui, state, tp, eff_pal, elapsed, out);
     ui.add_space(12.0);
 
-    // 3. P3R 高清双画风黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十二曜」，绝不重复铺排）
+    // 3. P3R 高清双画风黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十三曜」，绝不重复铺排）
     let p3r_accent = ThemeId::P3rReload.palette().accent_primary;
     themed_sdf_section(ui, tp, p3r_accent, 13, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3747,7 +3771,7 @@ fn render_five_axis_workshop_tab(
             semantic_badge(ui, tp, "黄金双栏舞台 · 9 角色 x 双画风", p3r_accent);
             ui.label(
                 RichText::new(
-                    "已在「旗舰十二曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
+                    "已在「旗舰十三曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
                 )
                 .size(scaled_px(type_scale::MICRO))
                 .color(tp.text_secondary),
@@ -4193,7 +4217,7 @@ fn render_five_axis_drawer(
                     changed = true;
                 }
             }
-            const ALL_SURFACES: [SurfaceStyleOverride; 7] = [
+            const ALL_SURFACES: [SurfaceStyleOverride; 8] = [
                 SurfaceStyleOverride::Glass,
                 SurfaceStyleOverride::LiquidGlass,
                 SurfaceStyleOverride::Paper,
@@ -4201,6 +4225,7 @@ fn render_five_axis_drawer(
                 SurfaceStyleOverride::Bookmark,
                 SurfaceStyleOverride::DoubleRim,
                 SurfaceStyleOverride::Solid,
+                SurfaceStyleOverride::TacticalHud,
             ];
             for s in ALL_SURFACES {
                 let active = ov.surface_style == Some(s);
@@ -4228,29 +4253,38 @@ fn render_five_axis_drawer(
                     .size(type_scale::CAPTION)
                     .color(tp.text_secondary),
             );
-            let default_blur_px = if eff_surface == SurfaceStyleOverride::Solid {
+            let blur_disabled = matches!(
+                eff_surface,
+                SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
+            );
+            let default_blur_px = if blur_disabled {
                 0u8
             } else {
                 (eff_pal_for_surface.glass_refraction / 0.06 * 48.0)
                     .round()
                     .clamp(0.0, 48.0) as u8
             };
-            let mut blur_f = if eff_surface == SurfaceStyleOverride::Solid {
+            let mut blur_f = if blur_disabled {
                 0.0
             } else {
                 ov.glass_blur_px.unwrap_or(default_blur_px) as f32
             };
             let blur_lbl = format!("{} px", blur_f.round() as u8);
-            if themed_range_slider(
-                ui,
-                tp,
-                &mut blur_f,
-                0.0,
-                48.0,
-                1.0,
-                &blur_lbl,
-                tp.accent_secondary,
-            ) {
+            let slider_changed = ui
+                .add_enabled_ui(!blur_disabled, |ui| {
+                    themed_range_slider(
+                        ui,
+                        tp,
+                        &mut blur_f,
+                        0.0,
+                        48.0,
+                        1.0,
+                        &blur_lbl,
+                        tp.accent_secondary,
+                    )
+                })
+                .inner;
+            if !blur_disabled && slider_changed {
                 ov.glass_blur_px = Some(blur_f.round().clamp(0.0, 48.0) as u8);
                 changed = true;
             }
@@ -4274,7 +4308,10 @@ fn render_five_axis_drawer(
         {
             let sample_pal = effective_palette_for(state.draft_theme, &ov);
             let sample_surface = crate::theme::effective_surface_style(&sample_pal, &ov);
-            let sample_blur_px = if sample_surface == SurfaceStyleOverride::Solid {
+            let sample_blur_px = if matches!(
+                sample_surface,
+                SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
+            ) {
                 0u8
             } else {
                 ov.glass_blur_px.unwrap_or_else(|| {
@@ -4361,6 +4398,10 @@ fn render_five_axis_drawer(
                 SurfaceStyleOverride::Solid => (
                     "Solid",
                     "纯色实底极简平面 · 零模糊 · 零折射 · 零阴影 · 零噪点",
+                ),
+                SurfaceStyleOverride::TacticalHud => (
+                    "TacticalHud",
+                    "非对称切角 · 24px 微点阵 · 顶缘刻度标尺与四角准星 · 零模糊 0Hz",
                 ),
             };
             let shape_badge = match sample_style.shape {
@@ -6492,6 +6533,24 @@ fn paint_miniature_desktop_mockup(
             Stroke::new(1.0_f32, pal.hairline),
             StrokeKind::Inside,
         );
+    } else if tid == ThemeId::EndfieldIndustrial {
+        let clipped = painter.with_clip_rect(rect);
+        soul_gfx::paint_endfield_industrial_backdrop(&clipped, rect, pal, false, false);
+        if let Some((tex_id, sz)) = bg_thumb {
+            let uv = compute_cover_uv(rect, sz, 0.5, 0.5);
+            clipped.image(
+                tex_id,
+                rect,
+                uv,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 96),
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.15_f32, pal.border_glass),
+            StrokeKind::Inside,
+        );
     } else if matches!(tid, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain) {
         let clipped = painter.with_clip_rect(rect);
         soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(&clipped, rect, pal.is_light);
@@ -6977,6 +7036,7 @@ const WORKSHOP_SURFACE_STYLES: &[(&str, &str)] = &[
     ("bookmark", "手账书签"),
     ("double-rim", "极光双线"),
     ("solid", "纯色素面"),
+    ("tactical-hud", "战术终端"),
 ];
 
 /// 自定义调色工坊 + `.soultheme` 打包导入 + `.microrig` 活体校验台 + GitHub CLI 一键提 PR。
@@ -8270,9 +8330,9 @@ mod tests {
     fn theme_center_filter_search_and_json_roundtrip() {
         let mut st = ThemeCenterState::new(ThemeId::GeminiStarcat, ThemeOverrides::default());
 
-        assert_eq!(st.filtered_themes().len(), 12);
+        assert_eq!(st.filtered_themes().len(), 13);
         st.filter = ThemeFilterTab::Dark;
-        assert_eq!(st.filtered_themes().len(), 8);
+        assert_eq!(st.filtered_themes().len(), 9);
         st.filter = ThemeFilterTab::Light;
         assert_eq!(st.filtered_themes().len(), 4);
         st.filter = ThemeFilterTab::Character;
@@ -8797,5 +8857,62 @@ mod tests {
             .expect("revert restores custom_abyssal");
         assert_eq!(restored.0, custom_abyssal);
         assert_eq!(st.draft_theme_key, custom_abyssal);
+    }
+
+    #[test]
+    fn v43_tactical_hud_export_import_roundtrip_and_store_workshop_mapping() {
+        let mut st = ThemeCenterState::new(ThemeId::AbyssalBiolume, ThemeOverrides::default());
+        let ov = ThemeOverrides {
+            surface_style: Some(SurfaceStyleOverride::TacticalHud),
+            ..ThemeOverrides::default()
+        };
+        st.enter_preview(ThemeId::EndfieldIndustrial, ov.clone());
+        let exported = st.export_config_json();
+
+        let mut target = ThemeCenterState::new(ThemeId::AbyssalBiolume, ThemeOverrides::default());
+        let (imp_theme, imp_ov) = target
+            .import_config_json(&exported)
+            .expect("TacticalHud exported JSON must roundtrip cleanly");
+        assert_eq!(imp_theme, ThemeId::EndfieldIndustrial);
+        assert_eq!(imp_ov.surface_style, Some(SurfaceStyleOverride::TacticalHud));
+
+        // 兼容 kebab-case 与 snake_case 表面工艺字段
+        for raw_style in ["tactical-hud", "tacticalHud", "tactical_hud"] {
+            let payload = format!(
+                r#"{{"activeThemeId":"endfield-industrial","overrides":{{"surfaceStyle":"{raw_style}"}}}}"#
+            );
+            let (t, parsed_ov) = target
+                .import_config_json(&payload)
+                .unwrap_or_else(|e| panic!("surfaceStyle={raw_style} 应成功导入: {e}"));
+            assert_eq!(t, ThemeId::EndfieldIndustrial);
+            assert_eq!(
+                parsed_ov.surface_style,
+                Some(SurfaceStyleOverride::TacticalHud)
+            );
+        }
+
+        // 商店目录映射：无显式 surfaceStyle 时，EndfieldIndustrial 默认回退 "tactical-hud"，标签 "tactical-hud" 也精确命中
+        let builtin_item = serde_json::json!({
+            "id": "endfield-industrial",
+            "name": "终末纪元 · Endfield",
+            "builtin": true
+        });
+        let entry = parse_store_theme_entry(&builtin_item, &[])
+            .expect("EndfieldIndustrial store entry must parse");
+        assert_eq!(entry.surface_style, "tactical-hud");
+
+        let tagged_item = serde_json::json!({
+            "id": "community-tactical-demo",
+            "name": "Community Tactical",
+            "tags": ["dark", "tactical-hud"]
+        });
+        let tagged_entry = parse_store_theme_entry(&tagged_item, &[])
+            .expect("tagged tactical-hud store entry must parse");
+        assert_eq!(tagged_entry.surface_style, "tactical-hud");
+
+        // 工坊表面风格列表包含战术终端
+        assert!(WORKSHOP_SURFACE_STYLES.contains(&("tactical-hud", "战术终端")));
+        assert_eq!(ThemeCenterTab::Flagship11.label_zh(), "旗舰十三曜");
+        assert!(ThemeCenterTab::Flagship11.subtitle_zh().contains("13 套原生旗舰"));
     }
 }

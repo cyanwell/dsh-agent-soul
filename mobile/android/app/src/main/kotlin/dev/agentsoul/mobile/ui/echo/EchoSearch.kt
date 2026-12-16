@@ -41,8 +41,11 @@ import dev.agentsoul.mobile.core.EchoHit
 import dev.agentsoul.mobile.core.EchoQuery
 import dev.agentsoul.mobile.core.EchoResult
 import dev.agentsoul.mobile.core.EchoSurface
+import dev.agentsoul.mobile.core.FederatedRecallHit
 import dev.agentsoul.mobile.core.SearchMode
 import dev.agentsoul.mobile.core.SoulException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import dev.agentsoul.mobile.ui.DEFAULT_LEDGER_NAME
 import dev.agentsoul.mobile.ui.EngineVm
 import dev.agentsoul.mobile.ui.components.CardTitle
@@ -76,8 +79,70 @@ enum class EchoRange(val label: String, val days: Long?) {
     MONTH("最近 30 天", 30),
 }
 
+/** 联邦检索范围：全部（本机 + 电脑主库融合）/ 仅电脑主库 / 仅本机。 */
+enum class EchoScope(val label: String) {
+    ALL("全部"),
+    PC("电脑主库"),
+    LOCAL("本机"),
+}
+
+/** 联邦融合后的单条命中视图：既承载本机 EchoHit，也承载电脑主库 FederatedRecallHit。 */
+data class UnifiedEchoHit(
+    val ptr: String,
+    val surface: EchoSurface,
+    val sessionId: String? = null,
+    val sessionTitle: String? = null,
+    val seq: ULong? = null,
+    val row: ULong? = null,
+    val kind: String = "",
+    val t: String? = null,
+    val snippet: String,
+    val score: Double,
+    val archived: Boolean = false,
+    val origin: String? = null,
+    val isRemote: Boolean = false,
+    val channels: List<String> = emptyList(),
+)
+
+private fun EchoHit.toUnified(): UnifiedEchoHit = UnifiedEchoHit(
+    ptr = ptr,
+    surface = surface,
+    sessionId = sessionId,
+    sessionTitle = sessionTitle,
+    seq = seq,
+    row = row,
+    kind = kind,
+    t = t,
+    snippet = snippet,
+    score = score,
+    archived = archived,
+    origin = origin,
+    isRemote = false,
+)
+
+private fun FederatedRecallHit.toUnified(): UnifiedEchoHit {
+    val surf = when {
+        ptr.startsWith("墨:") || source == "ledger" -> EchoSurface.LEDGER
+        ptr.startsWith("file:") || source == "docs" -> EchoSurface.DOCS
+        else -> EchoSurface.SESSIONS
+    }
+    return UnifiedEchoHit(
+        ptr = ptr,
+        surface = surf,
+        row = ptr.removePrefix("墨:").toULongOrNull(),
+        kind = source,
+        t = t,
+        snippet = snippet,
+        score = score,
+        origin = "电脑主库",
+        isRemote = true,
+        channels = channels,
+    )
+}
+
 /** 检索条件（关键词以外的部分）。[surfaces] 为空表示三个面都查。 */
 data class EchoForm(
+    val scope: EchoScope = EchoScope.ALL,
     val surfaces: Set<EchoSurface> = emptySet(),
     val mode: SearchMode = SearchMode.ALL,
     val range: EchoRange = EchoRange.ANY,
@@ -93,6 +158,12 @@ data class EchoSearchUi(
     val running: Boolean = false,
     val request: EchoRequest? = null,
     val result: EchoResult? = null,
+    /** 联邦融合后的最终命中列表（已按 scope 过滤、按 ptr 去重、按分值降序）。 */
+    val hits: List<UnifiedEchoHit> = emptyList(),
+    /** 电脑主库是否在线参与了本次召回。 */
+    val pcOnline: Boolean = false,
+    /** 电脑主库侧的状态提示（如离线/超时降级说明）。 */
+    val pcNote: String? = null,
     /** 界面自己量的耗时：从发出请求到拿到结果，毫秒。 */
     val elapsedMs: Long? = null,
     /** 失败时给人看的一句话；有它就显示失败卡。 */
@@ -173,8 +244,35 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
             val next = try {
                 val engine = holder.engine()
                 val started = SystemClock.elapsedRealtime()
-                val r = engine.echoSearch(req.toQuery())
-                EchoSearchUi(request = req, result = r, elapsedMs = SystemClock.elapsedRealtime() - started)
+                val wantLocal = req.form.scope == EchoScope.ALL || req.form.scope == EchoScope.LOCAL
+                val wantPc = (req.form.scope == EchoScope.ALL || req.form.scope == EchoScope.PC) && req.sessionId == null
+                val (localRes, pcRes) = coroutineScope {
+                    val localDef = if (wantLocal) async { engine.echoSearch(req.toQuery()) } else null
+                    val pcDef = if (wantPc) async { runCatching { engine.remoteEchoRecall(req.text, req.limit.coerceAtMost(20u)) }.getOrNull() } else null
+                    localDef?.await() to pcDef?.await()
+                }
+                val localHits = localRes?.hits.orEmpty().map { it.toUnified() }
+                val pcHits = pcRes?.items.orEmpty()
+                    .map { it.toUnified() }
+                    .filter { req.form.surfaces.isEmpty() || it.surface in req.form.surfaces }
+                val merged = when (req.form.scope) {
+                    EchoScope.LOCAL -> localHits
+                    EchoScope.PC -> pcHits
+                    EchoScope.ALL -> {
+                        val seen = HashSet<String>()
+                        (pcHits + localHits)
+                            .sortedByDescending { it.score }
+                            .filter { seen.add("${it.isRemote}|${it.ptr}") }
+                    }
+                }
+                EchoSearchUi(
+                    request = req,
+                    result = localRes ?: EchoResult(hits = emptyList(), indexedUnits = 0uL, indexUpdatedAt = null),
+                    hits = merged,
+                    pcOnline = pcRes?.online == true,
+                    pcNote = if (wantPc && pcRes?.online != true) (pcRes?.note ?: "电脑当前离线，已仅展示手机本地记忆") else null,
+                    elapsedMs = SystemClock.elapsedRealtime() - started,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -207,9 +305,10 @@ fun EchoSearchPanel(
 ) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val form by vm.form.collectAsStateWithLifecycle()
-    // 点开的门牌和它的标题（会话标题等，抽屉里显示用）
+    // 点开的门牌、标题与是否走电脑主库远端回取
     var openPtr by rememberSaveable { mutableStateOf<String?>(null) }
     var openTitle by rememberSaveable { mutableStateOf<String?>(null) }
+    var openRemote by rememberSaveable { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val go = {
         keyboard?.hide()
@@ -217,7 +316,7 @@ fun EchoSearchPanel(
     }
     val change: ((EchoForm) -> EchoForm) -> Unit = { vm.updateForm(currentSessionId, it) }
     val p = Soul.palette
-    val hits = ui.result?.hits.orEmpty()
+    val hits = ui.hits
     val req = ui.request
 
     LazyColumn(
@@ -244,6 +343,18 @@ fun EchoSearchPanel(
                         enabled = vm.text.isNotBlank(),
                         modifier = Modifier.testTag("echo_search"),
                     ) { Text("检索") }
+                }
+
+                Text("记忆来源（联邦视图）", style = Soul.type.caption)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
+                    EchoScope.entries.forEach { sc ->
+                        SoulChip(
+                            sc.label,
+                            selected = form.scope == sc,
+                            onClick = { change { it.copy(scope = sc) } },
+                            modifier = Modifier.testTag("echo_scope_${sc.name.lowercase()}"),
+                        )
+                    }
                 }
 
                 val onlySession = form.onlySession && currentSessionId != null
@@ -342,9 +453,10 @@ fun EchoSearchPanel(
             }
         }
 
-        itemsIndexed(hits, key = { i, h -> "$i|${h.ptr}" }) { i, h ->
+        itemsIndexed(hits, key = { i, h -> "$i|${h.isRemote}|${h.ptr}" }) { i, h ->
             HitCard(i, h, query = req?.text.orEmpty(), ledgerName = ledgerName, onOpen = {
                 openTitle = hitTitle(h, ledgerName)
+                openRemote = h.isRemote
                 openPtr = h.ptr
             })
         }
@@ -364,31 +476,39 @@ fun EchoSearchPanel(
             onDismiss = {
                 openPtr = null
                 openTitle = null
+                openRemote = false
             },
             title = openTitle,
             ledgerName = ledgerName,
+            isRemote = openRemote,
             onOpenSession = onOpenSession,
             onOpenLedgerRow = onOpenLedgerRow,
         )
     }
 }
 
-/** 命中数、耗时、索引规模。 */
+/** 命中数、耗时、索引规模与联邦状态。 */
 @Composable
 private fun StatsLine(ui: EchoSearchUi) {
     val r = ui.result ?: return
     val req = ui.request
-    val n = r.hits.size
+    val n = ui.hits.size
+    val pcCount = ui.hits.count { it.isRemote }
     val capped = req != null && n.toUInt() >= req.limit
     val index = if (r.indexedUnits == 0uL) {
-        "索引还是空的"
+        "本机索引为空"
     } else {
-        "索引 ${String.format(Locale.ROOT, "%,d", r.indexedUnits.toLong())} 条" +
+        "本机索引 ${String.format(Locale.ROOT, "%,d", r.indexedUnits.toLong())} 条" +
             (echoTime(r.indexUpdatedAt)?.let { "（更新于 $it）" } ?: "")
+    }
+    val pcTag = when {
+        ui.pcOnline -> " · 电脑主库在线（命中 $pcCount 条）"
+        ui.pcNote != null -> " · ${ui.pcNote}"
+        else -> ""
     }
     Text(
         "命中 $n 条" + (if (capped) "（只取了前 ${req.limit} 条）" else "") +
-            (ui.elapsedMs?.let { " · 用时 $it 毫秒" } ?: "") + " · " + index,
+            (ui.elapsedMs?.let { " · 用时 $it 毫秒" } ?: "") + " · " + index + pcTag,
         style = Soul.type.caption,
         modifier = Modifier.testTag("echo_stats"),
     )
@@ -428,25 +548,28 @@ private fun EmptyCard(req: EchoRequest, indexedUnits: ULong, onRelax: ((EchoForm
 }
 
 /** 结果的标题：会话标题、账本第几行、书房文件。 */
-private fun hitTitle(h: EchoHit, ledgerName: String): String = when (h.surface) {
-    EchoSurface.SESSIONS -> h.sessionTitle?.takeIf { it.isNotBlank() } ?: h.sessionId?.let { "会话 ${it.takeLast(10)}" } ?: "会话"
-    EchoSurface.LEDGER -> h.row?.let { "$ledgerName 第 $it 行" } ?: ledgerName
+private fun hitTitle(h: UnifiedEchoHit, ledgerName: String): String = when (h.surface) {
+    EchoSurface.SESSIONS -> h.sessionTitle?.takeIf { it.isNotBlank() } ?: h.sessionId?.let { "会话 ${it.takeLast(10)}" } ?: if (h.isRemote) "电脑端过往对话" else "会话"
+    EchoSurface.LEDGER -> h.row?.let { "${if (h.isRemote) "电脑账本" else ledgerName} 第 $it 行" } ?: if (h.isRemote) "电脑主库账本" else ledgerName
     EchoSurface.DOCS -> docOfPtr(h.ptr)?.let { (path, line) -> docDisplayPath(path) + (line?.let { " 第 $it 行" } ?: "") } ?: h.ptr
 }
 
-/** 一条命中：面、标题、分值；第几帧、类型、时间；片段（关键词高亮）；归档、来源。点开看原文。 */
+/** 一条命中：面、标题、分值；第几帧、类型、时间；片段（关键词高亮）；归档、来源（含电脑主库徽章）。点开看原文。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpen: () -> Unit) {
+private fun HitCard(i: Int, h: UnifiedEchoHit, query: String, ledgerName: String, onOpen: () -> Unit) {
     val p = Soul.palette
-    val color = surfaceColor(h.surface)
+    val color = if (h.isRemote) p.accentWarm else surfaceColor(h.surface)
     SoulCard(
         Modifier.fillMaxWidth().testTag("echo_hit_$i"),
         accentBar = if (h.archived) p.textMuted else color,
         onClick = onOpen,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-            SemanticBadge(surfaceLabel(h.surface), color)
+            if (h.isRemote) {
+                SemanticBadge("电脑主库", p.accentWarm, Modifier.testTag("echo_pc_badge_$i"))
+            }
+            SemanticBadge(surfaceLabel(h.surface), surfaceColor(h.surface))
             Text(
                 hitTitle(h, ledgerName),
                 style = Soul.type.body.copy(fontWeight = FontWeight.Medium),
@@ -459,6 +582,7 @@ private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpe
         val meta = listOfNotNull(
             h.seq?.takeIf { h.surface == EchoSurface.SESSIONS }?.let { "第 $it 帧" },
             h.kind.takeIf { it.isNotBlank() && h.surface != EchoSurface.DOCS }?.let { echoKindLabel(h.surface, it) },
+            if (h.isRemote && h.channels.isNotEmpty()) h.channels.joinToString("+") else null,
             echoTime(h.t),
         )
         if (meta.isNotEmpty()) Text(meta.joinToString(" · "), style = Soul.type.micro)
@@ -475,8 +599,7 @@ private fun HitCard(i: Int, h: EchoHit, query: String, ledgerName: String, onOpe
         if (h.archived || h.origin != null) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s), verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
                 if (h.archived) SemanticBadge("已归档", p.warn)
-                // 记忆同步进来的条目：引擎已经写成「来自 <电脑名>」
-                h.origin?.let { SemanticBadge(it, p.info) }
+                h.origin?.let { SemanticBadge(it, if (h.isRemote) p.accentWarm else p.info) }
             }
         }
     }

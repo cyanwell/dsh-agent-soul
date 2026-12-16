@@ -22,6 +22,7 @@
 
 export const HALF_PI = Math.PI / 2;
 export const MAX_SUPERSEDE_CHAIN_HOPS = 16;
+export const LEGACY_LEDGER_SCOPE = '__mo_ledger__';
 
 export const DEFAULT_SIGNED_RERANK_OPTS = Object.freeze({
   lambdaPos: 0.22,
@@ -117,6 +118,79 @@ function normalizeIdKey(rawId) {
   return s ? s : null;
 }
 
+/**
+ * Normalize an entity/edge supersession scope identifier.
+ * Fail-closed: returns null when scope is absent or blank.
+ *
+ * @param {object|string|null|undefined} item
+ * @returns {string|null}
+ */
+export function normalizeScope(item) {
+  if (item === null || item === undefined) return null;
+  const raw = typeof item === 'object'
+    ? (item.echoSourceId ?? item.sourceId ?? item.relationScopeId)
+    : item;
+  if (raw == null || String(raw).trim() === '') return null;
+  return String(raw).trim().toLowerCase();
+}
+
+/**
+ * Unified fail-closed supersession scope predicate (RFC v4.3 §1.1):
+ *   ∀ e=(n→o), scope(n)≠∅ ∧ scope(o)=scope(n) ∧ scope(e)∈{∅, scope(n)}
+ *   and explicit edge endpoint scopes (newEchoSourceId / oldEchoSourceId) must match.
+ *
+ * @param {object|null|undefined} edge
+ * @param {object|null|undefined} newer
+ * @param {object|null|undefined} older
+ * @returns {boolean}
+ */
+export function sameSupersessionScope(edge, newer, older) {
+  const ns = normalizeScope(newer);
+  const os = normalizeScope(older);
+  const es = normalizeScope(edge);
+
+  return ns !== null
+    && os !== null
+    && ns === os
+    && (es === null || es === ns)
+    && (!edge?.newEchoSourceId || normalizeScope({ sourceId: edge.newEchoSourceId }) === ns)
+    && (!edge?.oldEchoSourceId || normalizeScope({ sourceId: edge.oldEchoSourceId }) === os);
+}
+
+function normalizeAliasToken(alias, opts = {}) {
+  const raw = normalizeIdKey(alias);
+  if (!raw) return null;
+  const normPtr = normalizeExactPtr(raw, opts);
+  return normPtr || raw;
+}
+
+/**
+ * Unified fail-closed scoped alias resolver (RFC v4.3 §1.1).
+ * Never resolves any ID or pointer alias when expectedScope is missing.
+ * Rejects ambiguous multi-hit buckets instead of guessing.
+ *
+ * @param {string|number|null|undefined} alias
+ * @param {string|object|null|undefined} expectedScope
+ * @param {Map<string, Array<any>>} index
+ * @param {object} [opts]
+ * @returns {{ status: 'missing_scope'|'ok'|'ambiguous'|'not_found', candidate?: any }}
+ */
+export function resolveScopedAlias(alias, expectedScope, index, opts = {}) {
+  const scope = normalizeScope(expectedScope);
+  if (!scope) return { status: 'missing_scope' };
+
+  const rawKey = normalizeIdKey(alias);
+  if (!rawKey) return { status: 'not_found' };
+  const normKey = normalizeAliasToken(rawKey, opts);
+
+  const hits = (normKey ? index.get(`${scope}\u0000${normKey}`) : undefined)
+    ?? index.get(`${scope}\u0000${rawKey}`)
+    ?? [];
+  if (hits.length === 1) return { status: 'ok', candidate: hits[0] };
+  if (hits.length > 1) return { status: 'ambiguous' };
+  return { status: 'not_found' };
+}
+
 function isAppendOnlyCandidate(cand) {
   if (!cand || typeof cand !== 'object') return false;
   if (cand.mutability === 'append_only') return true;
@@ -132,59 +206,163 @@ function toStringArray(val) {
 }
 
 /**
- * Resolve transitive supersede chain (oldId -> ... -> finalNewId) with cycle detection
- * and strict hop limit (MAX_SUPERSEDE_CHAIN_HOPS = 16).
- * Returns `{ status: 'resolved', finalNewKey, record, hops }`,
- * `{ status: 'pure_retire', record }`, or `{ status: 'cycle' | 'hop_limit' }`.
+ * Validate that a single ledger supersede hop strictly belongs to `expectedScope`.
+ * Fail-closed: rejects cross-source hops, missing scopes under strict mode,
+ * or any transition out of/into the legacy ledger scope.
  */
-function resolveFinalTarget(lookupMap, startOldKey, maxHops = MAX_SUPERSEDE_CHAIN_HOPS) {
-  let cur = startOldKey;
-  const visited = new Set([cur]);
-  let lastRecord = null;
-  let hops = 0;
+function validateSupersededHopScope(rec, expectedScope, { requireExplicitScope = false, isMultiHop = false } = {}) {
+  if (!rec || !expectedScope) return 'missing_scope';
+  const oldSc = rec.oldEchoSourceId;
+  const newSc = rec.newEchoSourceId;
+  const edgeSc = rec.declaredEdgeScope;
 
-  while (lookupMap.has(cur)) {
-    const rec = lookupMap.get(cur);
-    if (!rec) break;
+  if (edgeSc !== null && edgeSc !== expectedScope) return 'cross_source';
+  if (oldSc !== null && oldSc !== expectedScope) return 'cross_source';
+  if (newSc !== null && newSc !== expectedScope) return 'cross_source';
+
+  if (expectedScope === LEGACY_LEDGER_SCOPE) {
+    if (requireExplicitScope) return 'missing_scope';
+    if (oldSc !== null || newSc !== null || edgeSc !== null) return 'cross_source';
+    return 'ok';
+  }
+
+  // Explicit scope chain: old endpoint must explicitly match expectedScope.
+  if (oldSc !== expectedScope) return 'missing_scope';
+  if (rec.newKey !== null) {
+    if (requireExplicitScope && newSc !== expectedScope) return 'missing_scope';
+    // Transitive multi-hop chains MUST declare matching scope on every hop endpoint.
+    if (isMultiHop && newSc !== expectedScope) return 'missing_scope';
+  }
+  return 'ok';
+}
+
+/**
+ * Resolve transitive supersede chain strictly within a single `(scope, normalizedId)` namespace
+ * with per-hop source validation, ambiguity rejection, cycle detection, and strict hop limit.
+ *
+ * Returns `{ status: 'resolved', finalNewKey, scope, record, hops }`,
+ * `{ status: 'pure_retire', record, hops }`,
+ * or `{ status: 'cross_source' | 'missing_scope' | 'ambiguous' | 'cycle' | 'hop_limit', record, hops }`.
+ */
+function resolveFinalTarget(byScopedKey, startRec, maxHops = MAX_SUPERSEDE_CHAIN_HOPS, opts = {}) {
+  const requireExplicitScope = opts.requireExplicitScope === true;
+  if (!startRec || !startRec.oldKey) return null;
+
+  const chainScope = startRec.lookupScope;
+  if (!chainScope || (requireExplicitScope && chainScope === LEGACY_LEDGER_SCOPE)) {
+    return { status: 'missing_scope', record: startRec, hops: 0 };
+  }
+
+  const startBucket = byScopedKey.get(`${chainScope}\u0000${startRec.oldKey}`);
+  if (startBucket && startBucket.length > 1) {
+    return { status: 'ambiguous', record: startRec, hops: 0 };
+  }
+
+  const firstHopCheck = validateSupersededHopScope(startRec, chainScope, {
+    requireExplicitScope,
+    isMultiHop: false,
+  });
+  if (firstHopCheck !== 'ok') {
+    return { status: firstHopCheck, record: startRec, hops: 0 };
+  }
+
+  if (startRec.newKey === null) {
+    return { status: 'pure_retire', record: startRec, hops: 0 };
+  }
+
+  const visited = new Set([`${chainScope}\u0000${startRec.oldKey}`]);
+  let curKey = startRec.newKey;
+  let lastRecord = startRec;
+  let hops = 1;
+
+  if (visited.has(`${chainScope}\u0000${curKey}`)) {
+    return { status: 'cycle', record: startRec, hops };
+  }
+  visited.add(`${chainScope}\u0000${curKey}`);
+
+  while (true) {
+    const scopedNextKey = `${chainScope}\u0000${curKey}`;
+    const nextBucket = byScopedKey.get(scopedNextKey);
+    if (!nextBucket || nextBucket.length === 0) break;
+    if (nextBucket.length > 1) {
+      return { status: 'ambiguous', record: lastRecord, hops };
+    }
+    const rec = nextBucket[0];
+    // Re-check previous hop as part of a multi-hop chain (must have explicit matching newEchoSourceId when scoped)
+    if (hops === 1) {
+      const prevCheck = validateSupersededHopScope(startRec, chainScope, {
+        requireExplicitScope,
+        isMultiHop: true,
+      });
+      if (prevCheck !== 'ok') {
+        return { status: prevCheck, record: startRec, hops };
+      }
+    }
+    const hopCheck = validateSupersededHopScope(rec, chainScope, {
+      requireExplicitScope,
+      isMultiHop: true,
+    });
+    if (hopCheck !== 'ok') {
+      return { status: hopCheck, record: rec, hops };
+    }
     if (rec.newKey === null) {
       return { status: 'pure_retire', record: rec, hops };
     }
     const nextKey = rec.newKey;
-    if (visited.has(nextKey)) {
+    const nextScoped = `${chainScope}\u0000${nextKey}`;
+    if (visited.has(nextScoped)) {
       return { status: 'cycle', record: rec, hops };
     }
     if (hops >= maxHops) {
       return { status: 'hop_limit', record: rec, hops };
     }
-    visited.add(nextKey);
+    visited.add(nextScoped);
     lastRecord = rec;
-    cur = nextKey;
+    curKey = nextKey;
     hops += 1;
   }
 
-  if (cur === startOldKey) return null;
-  return { status: 'resolved', finalNewKey: cur, record: lastRecord, hops };
+  return { status: 'resolved', finalNewKey: curKey, scope: chainScope, record: lastRecord, hops };
 }
 
 /**
- * Normalize supersededMap shapes (Map, Object, or Array) into Map<oldKey, record>.
- * Preserves pure retirements (`newId === null`) and optional `oldEchoSourceId` / `newEchoSourceId`.
+ * Normalize supersededMap shapes (Map, Object, or Array) into:
+ *   - `entries`: all normalized records (preserving duplicates/missing scopes for fail-closed checks)
+ *   - `byScopedKey`: Map<`${scope}\u0000${normalizedOldId}`, Array<record>>
+ *
+ * Keying strictly by `(scope, normalizedId)` eliminates cross-source overwrite & bounce-back chains.
  */
-function normalizeSupersededLookup(supersededMap, ptrOpts) {
-  const lookup = new Map();
-  if (!supersededMap) return lookup;
+function normalizeSupersededLookup(supersededMap, ptrOpts, opts = {}) {
+  const entries = [];
+  const byScopedKey = new Map();
+  const requireExplicitScope = opts.requireExplicitScope === true;
+  if (!supersededMap) return { entries, byScopedKey };
+
+  const pushRecord = (rec) => {
+    entries.push(rec);
+    if (!rec.lookupScope) return;
+    const sk = `${rec.lookupScope}\u0000${rec.oldKey}`;
+    let bucket = byScopedKey.get(sk);
+    if (!bucket) {
+      bucket = [];
+      byScopedKey.set(sk, bucket);
+    }
+    bucket.push(rec);
+  };
 
   const insertEntry = (rawOldKey, rawVal) => {
     const oldKey = normalizeIdKey(rawOldKey);
     if (!oldKey) return;
     if (rawVal === null) {
-      lookup.set(oldKey, {
+      pushRecord({
         oldKey,
         newKey: null,
         oldPtr: null,
         oldEchoSourceId: null,
         newPtr: null,
         newEchoSourceId: null,
+        declaredEdgeScope: null,
+        lookupScope: requireExplicitScope ? null : LEGACY_LEDGER_SCOPE,
         weight: 1.0,
       });
       return;
@@ -193,13 +371,15 @@ function normalizeSupersededLookup(supersededMap, ptrOpts) {
     if (typeof rawVal === 'string' || typeof rawVal === 'number') {
       const newKey = normalizeIdKey(rawVal);
       if (newKey && newKey !== oldKey) {
-        lookup.set(oldKey, {
+        pushRecord({
           oldKey,
           newKey,
           oldPtr: null,
           oldEchoSourceId: null,
           newPtr: null,
           newEchoSourceId: null,
+          declaredEdgeScope: null,
+          lookupScope: requireExplicitScope ? null : LEGACY_LEDGER_SCOPE,
           weight: 1.0,
         });
       }
@@ -208,20 +388,33 @@ function normalizeSupersededLookup(supersededMap, ptrOpts) {
     if (typeof rawVal === 'object') {
       const rawNew = rawVal.supersededBy ?? rawVal.newId ?? rawVal.targetId ?? rawVal.new_mo_id ?? rawVal.toId;
       const newKey = rawNew === null || rawNew === undefined || rawNew === '' ? null : normalizeIdKey(rawNew);
-      if (newKey !== null && newKey === oldKey) return;
       const wRaw = Number(rawVal.weight);
       const weight = Number.isFinite(wRaw) && wRaw > 0 ? wRaw : 1.0;
       const oldPtr = normalizeExactPtr(rawVal.oldRef ?? rawVal.oldPtr ?? rawVal.ref ?? rawVal.ptr, ptrOpts);
       const newPtr = normalizeExactPtr(rawVal.newRef ?? rawVal.newPtr, ptrOpts);
-      const oldEchoSourceId = normalizeIdKey(rawVal.oldEchoSourceId ?? rawVal.echoSourceId ?? rawVal.oldSourceId);
-      const newEchoSourceId = normalizeIdKey(rawVal.newEchoSourceId ?? rawVal.newSourceId);
-      lookup.set(oldKey, {
+
+      const declaredEdgeScope = normalizeScope(rawVal.echoSourceId ?? rawVal.sourceId ?? rawVal.relationScopeId);
+      const rawOldScope = normalizeScope(rawVal.oldEchoSourceId ?? rawVal.oldSourceId);
+      const rawNewScope = normalizeScope(rawVal.newEchoSourceId ?? rawVal.newSourceId);
+      const oldEchoSourceId = rawOldScope ?? declaredEdgeScope;
+      const newEchoSourceId = rawNewScope ?? declaredEdgeScope;
+
+      // Reject self-mapping within the same scope (or unscoped), keep cross-source same-id so cross_source gate flags it
+      if (newKey !== null && newKey === oldKey && oldEchoSourceId === newEchoSourceId) return;
+
+      const hasAnyDeclaredScope = oldEchoSourceId !== null || newEchoSourceId !== null || declaredEdgeScope !== null;
+      const lookupScope = oldEchoSourceId
+        ?? (!hasAnyDeclaredScope && !requireExplicitScope ? LEGACY_LEDGER_SCOPE : null);
+
+      pushRecord({
         oldKey,
         newKey,
         oldPtr,
-        oldEchoSourceId: oldEchoSourceId ? oldEchoSourceId.toLowerCase() : null,
+        oldEchoSourceId,
         newPtr,
-        newEchoSourceId: newEchoSourceId ? newEchoSourceId.toLowerCase() : null,
+        newEchoSourceId,
+        declaredEdgeScope,
+        lookupScope,
         weight,
       });
     }
@@ -238,7 +431,7 @@ function normalizeSupersededLookup(supersededMap, ptrOpts) {
   } else if (typeof supersededMap === 'object') {
     for (const [k, v] of Object.entries(supersededMap)) insertEntry(k, v);
   }
-  return lookup;
+  return { entries, byScopedKey };
 }
 
 /**
@@ -278,14 +471,31 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
     diag.skippedCycles = 0;
     diag.skippedHopLimit = 0;
     diag.skippedAmbiguousCrossSource = 0;
+    diag.skippedMissingScope = 0;
+    diag.skippedCrossSource = 0;
     diag.edgesBuilt = 0;
   }
 
   if (list.length < 2) return [];
 
-  const idxById = new Map();
-  const idxByPtr = new Map();       // unscoped normalized ptr -> idx[]
-  const idxByScopedPtr = new Map(); // `src:<sid>|<ns>:<sess>#<seq>` -> idx[]
+  const requireExplicitScope = opts.requireExplicitScope === true;
+
+  // Detect whether any candidate in the pool carries an explicit scope.
+  // Authoritative `mo_ledger` rows without an explicit `echoSourceId` belong to
+  // the internal ledger domain; unscoped non-ledger utterances may NEVER be matched
+  // when mixed with any explicitly scoped candidate or on candidate-alias paths.
+  let hasAnyExplicitScope = false;
+  for (let i = 0; i < list.length; i += 1) {
+    if (normalizeScope(list[i]) !== null) {
+      hasAnyExplicitScope = true;
+      break;
+    }
+  }
+
+  const scopedIndex = new Map();        // `${scope}\u0000${alias}` -> idx[]
+  const scopedPtrIndex = new Map();     // `${scope}\u0000${normPtr}` -> idx[]
+  const unscopedIdIndex = new Map();    // for diagnostics & legacy mo_ledger-only fixtures
+  const unscopedPtrIndex = new Map();   // for diagnostics & legacy mo_ledger-only fixtures
 
   const addIndex = (map, key, idx) => {
     if (!key) return;
@@ -301,6 +511,14 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
     const c = list[i];
     if (!c || typeof c !== 'object') continue;
 
+    const explicitScope = normalizeScope(c);
+    const ledgerImplicitScope = (!requireExplicitScope && explicitScope === null && c.kind === 'mo_ledger')
+      ? LEGACY_LEDGER_SCOPE
+      : null;
+    const indexScopes = [];
+    if (explicitScope) indexScopes.push(explicitScope);
+    else if (ledgerImplicitScope) indexScopes.push(ledgerImplicitScope);
+
     const idKeys = [
       normalizeIdKey(c.id),
       normalizeIdKey(c.key),
@@ -309,39 +527,55 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
     ];
     for (const k of idKeys) {
       if (!k) continue;
-      addIndex(idxById, k, i);
+      addIndex(unscopedIdIndex, k, i);
+      for (const sc of indexScopes) addIndex(scopedIndex, `${sc}\u0000${k}`, i);
       if (/^\d+$/.test(k)) {
-        addIndex(idxById, `mo:${k}`, i);
-        addIndex(idxById, `墨:${k}`, i);
+        addIndex(unscopedIdIndex, `mo:${k}`, i);
+        addIndex(unscopedIdIndex, `墨:${k}`, i);
+        for (const sc of indexScopes) {
+          addIndex(scopedIndex, `${sc}\u0000mo:${k}`, i);
+          addIndex(scopedIndex, `${sc}\u0000墨:${k}`, i);
+        }
       }
       const normK = normalizeExactPtr(k, ptrOpts);
       if (normK && normK !== k) {
-        addIndex(idxById, normK, i);
+        addIndex(unscopedIdIndex, normK, i);
+        for (const sc of indexScopes) addIndex(scopedIndex, `${sc}\u0000${normK}`, i);
       }
     }
 
     const rawPtrs = [c.ptr, c.ref];
-    const candSid = c.echoSourceId ? String(c.echoSourceId).trim().toLowerCase() : null;
     for (const rawP of rawPtrs) {
       const p = normalizeExactPtr(rawP, ptrOpts);
       if (!p) continue;
-      addIndex(idxByPtr, p, i);
-      if (candSid) {
-        addIndex(idxByScopedPtr, `src:${candSid}|${p}`, i);
+      addIndex(unscopedPtrIndex, p, i);
+      for (const sc of indexScopes) {
+        addIndex(scopedPtrIndex, `${sc}\u0000${p}`, i);
+        addIndex(scopedIndex, `${sc}\u0000${p}`, i);
       }
     }
     const scopedWord = buildScopedWordKey(c, ptrOpts);
     if (scopedWord) {
-      if (scopedWord.startsWith('src:')) addIndex(idxByScopedPtr, scopedWord, i);
-      else addIndex(idxByPtr, scopedWord, i);
+      if (scopedWord.startsWith('src:') && explicitScope) {
+        addIndex(scopedPtrIndex, `${explicitScope}\u0000${scopedWord}`, i);
+        addIndex(scopedIndex, `${explicitScope}\u0000${scopedWord}`, i);
+      } else {
+        addIndex(unscopedPtrIndex, scopedWord, i);
+        for (const sc of indexScopes) {
+          addIndex(scopedPtrIndex, `${sc}\u0000${scopedWord}`, i);
+          addIndex(scopedIndex, `${sc}\u0000${scopedWord}`, i);
+        }
+      }
     }
   }
 
   const edgeByPair = new Map();
-  const tryAddEdge = (fromIdx, toIdx, weight, source) => {
+  const tryAddEdge = (fromIdx, toIdx, weight, source, edgeMeta = null) => {
     if (fromIdx === toIdx) return;
     if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length) return;
+    const newCand = list[fromIdx];
     const oldCand = list[toIdx];
+
     if (isAppendOnlyCandidate(oldCand)) {
       if (diag) diag.skippedAppendOnly += 1;
       return;
@@ -350,6 +584,45 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
       if (diag) diag.skippedSharedActiveAnchor += 1;
       return;
     }
+
+    // Final fail-closed scope gate via unified sameSupersessionScope predicate (RFC v4.3 §1.1)
+    let gateNewer = newCand;
+    let gateOlder = oldCand;
+    let gateEdge = edgeMeta || null;
+    if (source === 'mo_ledger_supersede' && !requireExplicitScope) {
+      const ns = normalizeScope(newCand);
+      const os = normalizeScope(oldCand);
+      const declaredOldScope = edgeMeta?.oldEchoSourceId ? normalizeScope(edgeMeta.oldEchoSourceId) : null;
+      const declaredNewScope = edgeMeta?.newEchoSourceId ? normalizeScope(edgeMeta.newEchoSourceId) : null;
+
+      if (ns === null && os === null && newCand?.kind === 'mo_ledger' && oldCand?.kind === 'mo_ledger'
+        && !declaredNewScope && !declaredOldScope) {
+        // Authoritative ledger-to-ledger supersession inside the mo_ledger domain
+        gateNewer = { ...newCand, echoSourceId: LEGACY_LEDGER_SCOPE };
+        gateOlder = { ...oldCand, echoSourceId: LEGACY_LEDGER_SCOPE };
+      } else if (ns === null && newCand?.kind === 'mo_ledger' && os !== null && declaredOldScope === os
+        && (!declaredNewScope || declaredNewScope === os)) {
+        // Authoritative ledger entry targeting a specifically source-scoped utterance
+        gateNewer = { ...newCand, echoSourceId: os };
+      } else if (ns === null && os === null && !hasAnyExplicitScope && newCand?.kind === 'mo_ledger'
+        && oldCand?.kind === 'echo_word' && !declaredNewScope && !declaredOldScope) {
+        // Legacy unscoped single-source mo_ledger -> echo_word fixture (only when pool has zero scoped items)
+        gateNewer = { ...newCand, echoSourceId: LEGACY_LEDGER_SCOPE };
+        gateOlder = { ...oldCand, echoSourceId: LEGACY_LEDGER_SCOPE };
+      }
+    }
+
+    if (!sameSupersessionScope(gateEdge, gateNewer, gateOlder)) {
+      const ns = normalizeScope(gateNewer);
+      const os = normalizeScope(gateOlder);
+      if (diag) {
+        if (ns === null || os === null) diag.skippedMissingScope += 1;
+        else diag.skippedCrossSource += 1;
+        diag.skippedAmbiguousCrossSource += 1;
+      }
+      return;
+    }
+
     const w = Number.isFinite(Number(weight)) && Number(weight) > 0 ? Number(weight) : defaultWeight;
     const pairKey = `${fromIdx}->${toIdx}`;
     const prev = edgeByPair.get(pairKey);
@@ -361,82 +634,74 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
         polarity: -1,
         weight: w,
         source,
+        echoSourceId: normalizeScope(newCand) ?? normalizeScope(oldCand) ?? null,
       });
     }
   };
 
   /**
-   * Look up candidate indices for a pointer, respecting echoSourceId isolation (A1).
-   * - If `expectedSourceId` is specified, match ONLY scoped hits from that source (never cross-source).
-   * - If `expectedSourceId` is absent, look up unscoped ptr; if hits span multiple distinct non-empty
-   *   `echoSourceId` values, refuse to collaterally hit ambiguous multi-source candidates!
+   * Look up candidate index for a pointer using the unified fail-closed `resolveScopedAlias`.
+   * Returns at most one unambiguous same-scope index; missing scope or multi-hit returns [].
    */
   const lookupByPtrScoped = (normPtr, expectedSourceId = null) => {
     if (!normPtr) return [];
-    if (expectedSourceId) {
-      const scoped = idxByScopedPtr.get(`src:${expectedSourceId}|${normPtr}`);
-      return scoped ? scoped.slice() : [];
+    const scope = normalizeScope(expectedSourceId);
+    if (!scope) {
+      const rawHits = unscopedPtrIndex.get(normPtr);
+      if (rawHits && rawHits.length > 0 && diag) {
+        diag.skippedMissingScope += 1;
+        diag.skippedAmbiguousCrossSource += 1;
+      }
+      return [];
     }
-    const hits = idxByPtr.get(normPtr);
-    if (!hits || hits.length === 0) return [];
-    const distinctSources = new Set();
-    for (const idx of hits) {
-      const sid = list[idx] && list[idx].echoSourceId
-        ? String(list[idx].echoSourceId).trim().toLowerCase()
-        : null;
-      if (sid) distinctSources.add(sid);
+    const res = resolveScopedAlias(normPtr, scope, scopedPtrIndex, ptrOpts);
+    if (res.status === 'ok') return [res.candidate];
+    if (res.status === 'ambiguous' && diag) {
+      diag.skippedAmbiguousCrossSource += 1;
     }
-    if (distinctSources.size > 1) {
-      // Multiple distinct sources share the same (namespace, session, seq) without explicit sourceId:
-      // refuse ambiguous cross-source suppression per A1 invariant #1.
+    return [];
+  };
+
+  /**
+   * Look up candidate index by ID or pointer strictly via unified fail-closed `resolveScopedAlias`.
+   * Never resolves any ID or pointer alias when expectedSourceId is missing.
+   */
+  const lookupIndicesByIdOrPtr = (rawKey, expectedSourceId = null) => {
+    const key = normalizeIdKey(rawKey);
+    if (!key) return [];
+    const scope = normalizeScope(expectedSourceId);
+    if (!scope) {
+      const normPtr = normalizeExactPtr(key, ptrOpts);
+      const anyUnscoped = unscopedIdIndex.get(key) || (normPtr ? unscopedPtrIndex.get(normPtr) : null);
+      if (anyUnscoped && anyUnscoped.length > 0 && diag) {
+        diag.skippedMissingScope += 1;
+        diag.skippedAmbiguousCrossSource += 1;
+      }
+      return [];
+    }
+
+    const res = resolveScopedAlias(key, scope, scopedIndex, ptrOpts);
+    if (res.status === 'ok') return [res.candidate];
+    if (res.status === 'ambiguous') {
       if (diag) diag.skippedAmbiguousCrossSource += 1;
       return [];
     }
-    return hits.slice();
+    const normPtr = normalizeExactPtr(key, ptrOpts);
+    if (normPtr && normPtr !== key) {
+      const ptrRes = resolveScopedAlias(normPtr, scope, scopedPtrIndex, ptrOpts);
+      if (ptrRes.status === 'ok') return [ptrRes.candidate];
+      if (ptrRes.status === 'ambiguous' && diag) diag.skippedAmbiguousCrossSource += 1;
+    }
+    return [];
   };
 
-  const lookupIndicesByIdOrPtr = (rawKey, expectedSourceId = null) => {
-    const out = [];
-    const seen = new Set();
-    const pushAll = (arr) => {
-      if (!arr) return;
-      for (const idx of arr) {
-        if (!seen.has(idx)) {
-          seen.add(idx);
-          out.push(idx);
-        }
-      }
-    };
-    const key = normalizeIdKey(rawKey);
-    if (key) pushAll(idxById.get(key));
-    const normPtr = normalizeExactPtr(rawKey, ptrOpts);
-    if (normPtr) {
-      pushAll(idxById.get(normPtr));
-      pushAll(lookupByPtrScoped(normPtr, expectedSourceId));
-    }
-    // Scoped relations may only resolve inside their declared source. For an unscoped
-    // relation, refuse ambiguous IDs shared by multiple sources.
-    let scoped = out;
-    if (expectedSourceId) {
-      const sid = String(expectedSourceId).trim().toLowerCase();
-      scoped = out.filter((idx) => {
-        const candidateSid = list[idx]?.echoSourceId == null ? '' : String(list[idx].echoSourceId).trim().toLowerCase();
-        return candidateSid === sid;
-      });
-    } else {
-      const sourceIds = new Set(out.map((idx) => list[idx]?.echoSourceId == null ? '' : String(list[idx].echoSourceId).trim().toLowerCase()).filter(Boolean));
-      if (sourceIds.size > 1) {
-        if (diag) diag.skippedAmbiguousCrossSource += 1;
-        scoped = [];
-      }
-    }
-    return scoped;
-  };
-
-  // Source 1: Explicit mo_ledger_supersede map / chains
-  const lookup = normalizeSupersededLookup(supersededMap, ptrOpts);
-  for (const [oldKey, rec] of lookup.entries()) {
-    const resolved = resolveFinalTarget(lookup, oldKey, maxHops);
+  // Source 1: Explicit mo_ledger_supersede map / chains (strictly keyed by (scope, normalizedId))
+  const { entries: ledgerEntries, byScopedKey } = normalizeSupersededLookup(supersededMap, ptrOpts, {
+    requireExplicitScope,
+  });
+  for (const rec of ledgerEntries) {
+    const oldKey = rec.oldKey;
+    const resolved = resolveFinalTarget(byScopedKey, rec, maxHops, { requireExplicitScope });
     if (!resolved) continue;
     if (resolved.status === 'pure_retire') {
       if (diag) diag.skippedPureRetirements += 1;
@@ -450,44 +715,108 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
       if (diag) diag.skippedHopLimit += 1;
       continue;
     }
+    if (resolved.status === 'cross_source') {
+      if (diag) {
+        diag.skippedCrossSource += 1;
+        diag.skippedAmbiguousCrossSource += 1;
+      }
+      continue;
+    }
+    if (resolved.status === 'missing_scope') {
+      if (diag) {
+        diag.skippedMissingScope += 1;
+        diag.skippedAmbiguousCrossSource += 1;
+      }
+      continue;
+    }
+    if (resolved.status === 'ambiguous') {
+      if (diag) diag.skippedAmbiguousCrossSource += 1;
+      continue;
+    }
 
     const finalNewKey = resolved.finalNewKey;
-    const oldIndices = new Set(lookupIndicesByIdOrPtr(oldKey, rec.oldEchoSourceId));
-    if (rec.oldPtr) {
-      for (const idx of lookupByPtrScoped(rec.oldPtr, rec.oldEchoSourceId)) {
-        oldIndices.add(idx);
+    const chainScope = resolved.scope;
+    const effOldScope = rec.oldEchoSourceId
+      ?? (chainScope === LEGACY_LEDGER_SCOPE && !requireExplicitScope ? LEGACY_LEDGER_SCOPE : null);
+    const explicitNewScope = normalizeScope(resolved.record?.newEchoSourceId ?? rec.newEchoSourceId);
+    const effNewScope = explicitNewScope
+      ?? (!requireExplicitScope ? LEGACY_LEDGER_SCOPE : null);
+
+    // Record append-only diagnostics cleanly when an explicit ledger map targets an append-only row
+    const rawOldCheck = unscopedIdIndex.get(oldKey) || [];
+    for (const idx of rawOldCheck) {
+      if (isAppendOnlyCandidate(list[idx])) {
+        if (diag) diag.skippedAppendOnly += 1;
       }
+    }
+
+    const oldIndices = new Set();
+    if (rec.oldEchoSourceId) {
+      for (const idx of lookupIndicesByIdOrPtr(oldKey, rec.oldEchoSourceId)) oldIndices.add(idx);
+      if (rec.oldPtr) {
+        for (const idx of lookupByPtrScoped(rec.oldPtr, rec.oldEchoSourceId)) oldIndices.add(idx);
+      }
+    } else if (effOldScope === LEGACY_LEDGER_SCOPE) {
+      // Match authoritative mo_ledger row by ledger scope
+      for (const idx of lookupIndicesByIdOrPtr(oldKey, LEGACY_LEDGER_SCOPE)) oldIndices.add(idx);
+      if (rec.oldPtr) {
+        if (hasAnyExplicitScope) {
+          // Pool has explicit sources, yet record omitted oldEchoSourceId -> fail-closed!
+          const rawHits = unscopedPtrIndex.get(rec.oldPtr) || [];
+          if (rawHits.some((idx) => normalizeScope(list[idx]) !== null) && diag) {
+            diag.skippedMissingScope += 1;
+            diag.skippedAmbiguousCrossSource += 1;
+          }
+        } else {
+          // Pure legacy unscoped mo_ledger fixture: resolve unique exact-namespace echo_word anchor
+          const legacyHits = (unscopedPtrIndex.get(rec.oldPtr) || []).filter((idx) => list[idx]?.kind === 'echo_word');
+          if (legacyHits.length === 1) oldIndices.add(legacyHits[0]);
+        }
+      }
+    } else if (diag) {
+      diag.skippedMissingScope += 1;
     }
     if (oldIndices.size === 0) continue;
 
-    const newIndices = new Set(lookupIndicesByIdOrPtr(finalNewKey, rec.newEchoSourceId));
-    if (rec.newPtr) {
-      for (const idx of lookupByPtrScoped(rec.newPtr, rec.newEchoSourceId)) {
-        newIndices.add(idx);
+    const newIndices = new Set();
+    if (explicitNewScope) {
+      for (const idx of lookupIndicesByIdOrPtr(finalNewKey, explicitNewScope)) newIndices.add(idx);
+      if (rec.newPtr) {
+        for (const idx of lookupByPtrScoped(rec.newPtr, explicitNewScope)) newIndices.add(idx);
       }
-    }
-    if (resolved.record && resolved.record.newPtr) {
-      for (const idx of lookupByPtrScoped(resolved.record.newPtr, resolved.record.newEchoSourceId)) {
-        newIndices.add(idx);
+      if (resolved.record && resolved.record.newPtr) {
+        for (const idx of lookupByPtrScoped(resolved.record.newPtr, explicitNewScope)) newIndices.add(idx);
       }
+    } else if (effNewScope === LEGACY_LEDGER_SCOPE) {
+      for (const idx of lookupIndicesByIdOrPtr(finalNewKey, LEGACY_LEDGER_SCOPE)) newIndices.add(idx);
+    } else if (diag) {
+      diag.skippedMissingScope += 1;
     }
     if (newIndices.size === 0) continue;
 
+    const edgeMeta = {
+      echoSourceId: chainScope === LEGACY_LEDGER_SCOPE ? null : chainScope,
+      oldEchoSourceId: rec.oldEchoSourceId,
+      newEchoSourceId: explicitNewScope,
+    };
     for (const fromIdx of newIndices) {
       for (const toIdx of oldIndices) {
-        tryAddEdge(fromIdx, toIdx, rec.weight ?? defaultWeight, 'mo_ledger_supersede');
+        tryAddEdge(fromIdx, toIdx, rec.weight ?? defaultWeight, 'mo_ledger_supersede', edgeMeta);
       }
     }
   }
 
-  // Source 2: Explicit per-candidate exact pointer fields (`supersedesPtr` / `supersedesId` / `supersededBy`)
+  // Source 2: Explicit per-candidate exact pointer/ID fields (`supersedesPtr` / `supersedesPtrs` / `supersedesId` / `supersedesIds` / `supersedes` / `supersededBy`)
+  // Strictly fail-closed: preserves declared target scope (`supersedesEchoSourceId` / `supersededByEchoSourceId`) without overwriting it.
   for (let i = 0; i < list.length; i++) {
     const c = list[i];
     if (!c || typeof c !== 'object') continue;
-    const candSid = c.echoSourceId ? String(c.echoSourceId).trim().toLowerCase() : null;
-    const targetSid = c.supersedesEchoSourceId
-      ? String(c.supersedesEchoSourceId).trim().toLowerCase()
-      : candSid;
+    const candScope = normalizeScope(c);
+    const declaredTargetScope = normalizeScope({ sourceId: c.supersedesEchoSourceId });
+    const targetScope = declaredTargetScope ?? candScope;
+    const forwardEdgeMeta = declaredTargetScope
+      ? { echoSourceId: candScope, newEchoSourceId: candScope, oldEchoSourceId: declaredTargetScope }
+      : { echoSourceId: candScope };
 
     const targetPtrs = [
       ...toStringArray(c.supersedesPtr),
@@ -496,8 +825,16 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
     for (const rawPtr of targetPtrs) {
       const norm = normalizeExactPtr(rawPtr, ptrOpts);
       if (!norm) continue;
-      for (const toIdx of lookupByPtrScoped(norm, targetSid)) {
-        tryAddEdge(i, toIdx, defaultWeight, 'exact_supersedes_ptr');
+      if (!candScope || !targetScope || targetScope !== candScope) {
+        if (diag) {
+          if (!candScope || !targetScope) diag.skippedMissingScope += 1;
+          else diag.skippedCrossSource += 1;
+          diag.skippedAmbiguousCrossSource += 1;
+        }
+        continue;
+      }
+      for (const toIdx of lookupByPtrScoped(norm, targetScope)) {
+        tryAddEdge(i, toIdx, defaultWeight, 'exact_supersedes_ptr', forwardEdgeMeta);
       }
     }
 
@@ -507,15 +844,35 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
       ...toStringArray(c.supersedes),
     ];
     for (const rawTarget of targetIds) {
-      for (const toIdx of lookupIndicesByIdOrPtr(rawTarget, targetSid)) {
-        tryAddEdge(i, toIdx, defaultWeight, 'exact_supersedes_id');
+      if (!candScope || !targetScope || targetScope !== candScope) {
+        if (diag) {
+          if (!candScope || !targetScope) diag.skippedMissingScope += 1;
+          else diag.skippedCrossSource += 1;
+          diag.skippedAmbiguousCrossSource += 1;
+        }
+        continue;
+      }
+      for (const toIdx of lookupIndicesByIdOrPtr(rawTarget, targetScope)) {
+        tryAddEdge(i, toIdx, defaultWeight, 'exact_supersedes_id', forwardEdgeMeta);
       }
     }
 
     const newerKeys = toStringArray(c.supersededBy);
+    const declaredNewerScope = normalizeScope({ sourceId: c.supersededByEchoSourceId });
+    const reverseEdgeMeta = declaredNewerScope
+      ? { echoSourceId: candScope, newEchoSourceId: declaredNewerScope, oldEchoSourceId: candScope }
+      : { echoSourceId: candScope };
     for (const rawNew of newerKeys) {
-      for (const fromIdx of lookupIndicesByIdOrPtr(rawNew, candSid)) {
-        tryAddEdge(fromIdx, i, defaultWeight, 'exact_superseded_by');
+      if (!candScope || (declaredNewerScope && declaredNewerScope !== candScope)) {
+        if (diag) {
+          if (!candScope) diag.skippedMissingScope += 1;
+          else diag.skippedCrossSource += 1;
+          diag.skippedAmbiguousCrossSource += 1;
+        }
+        continue;
+      }
+      for (const fromIdx of lookupIndicesByIdOrPtr(rawNew, candScope)) {
+        tryAddEdge(fromIdx, i, defaultWeight, 'exact_superseded_by', reverseEdgeMeta);
       }
     }
   }
@@ -528,34 +885,183 @@ export function buildExactSupersedeEdges(candidates, supersededMap = null, opts 
 }
 
 /**
- * Compute topological ordering of acyclic dominance edges (`u -> v` meaning `u` must outrank `v`).
- * Detects and isolates cycles via Kahn's algorithm so cycles never loop or corrupt acyclic edges.
+ * Tarjan Strongly Connected Components (SCC) analyzer for directed supersession edges.
+ * Isolates cyclic components (|SCC| > 1 or self-loop u -> u) by stripping ONLY edges internal
+ * to cyclic SCCs and recording them as `unresolvedConflictCycles` (`CONFLICT_UNRESOLVED`),
+ * while preserving EVERY acyclic edge (including edges disjoint from or crossing between SCCs).
+ * Because the condensation graph of SCCs is strictly a DAG, `acyclicEdges` is mathematically
+ * guaranteed to be cycle-free.
+ *
+ * @param {number} n
+ * @param {Array<{fromIdx?: number, toIdx?: number, newIdx?: number, oldIdx?: number}>} edges
+ * @param {Array<object>} [candidates=[]]
+ * @returns {{ acyclicEdges: Array<object>, cyclicEdges: Array<object>, unresolvedConflictCycles: Array<object> }}
  */
-function buildAcyclicDominancePlan(n, dominanceEdges) {
-  if (dominanceEdges.length === 0) {
-    return { topoOrder: [], outgoing: null, cycleEdgesSkipped: 0 };
+export function analyzeSupersessionScc(n, edges, candidates = []) {
+  if (!Number.isInteger(n) || n <= 0 || !Array.isArray(edges) || edges.length === 0) {
+    return { acyclicEdges: [], cyclicEdges: [], unresolvedConflictCycles: [] };
   }
 
+  const adj = Array.from({ length: n }, () => []);
+  const hasSelfLoop = new Uint8Array(n);
+  for (let k = 0; k < edges.length; k += 1) {
+    const e = edges[k];
+    const u = e.newIdx !== undefined ? e.newIdx : e.fromIdx;
+    const v = e.oldIdx !== undefined ? e.oldIdx : e.toIdx;
+    if (!Number.isInteger(u) || !Number.isInteger(v) || u < 0 || u >= n || v < 0 || v >= n) continue;
+    if (u === v) {
+      hasSelfLoop[u] = 1;
+    } else {
+      adj[u].push(v);
+    }
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (adj[i].length > 1) adj[i].sort((a, b) => a - b);
+  }
+
+  // Iterative Tarjan SCC (immune to deep call-stack overflow, deterministic order)
+  const index = new Int32Array(n).fill(-1);
+  const lowlink = new Int32Array(n);
+  const onStack = new Uint8Array(n);
+  const compOf = new Int32Array(n).fill(-1);
+  const tarjanStack = [];
+  const sccs = [];
+  let nextIndex = 0;
+
+  for (let start = 0; start < n; start += 1) {
+    if (index[start] !== -1) continue;
+    const callStack = [{ u: start, edgePos: 0 }];
+    index[start] = lowlink[start] = nextIndex++;
+    tarjanStack.push(start);
+    onStack[start] = 1;
+
+    while (callStack.length > 0) {
+      const frame = callStack[callStack.length - 1];
+      const u = frame.u;
+      const neighbors = adj[u];
+      if (frame.edgePos < neighbors.length) {
+        const v = neighbors[frame.edgePos++];
+        if (index[v] === -1) {
+          index[v] = lowlink[v] = nextIndex++;
+          tarjanStack.push(v);
+          onStack[v] = 1;
+          callStack.push({ u: v, edgePos: 0 });
+        } else if (onStack[v] === 1) {
+          if (index[v] < lowlink[u]) lowlink[u] = index[v];
+        }
+      } else {
+        callStack.pop();
+        if (callStack.length > 0) {
+          const parent = callStack[callStack.length - 1].u;
+          if (lowlink[u] < lowlink[parent]) lowlink[parent] = lowlink[u];
+        }
+        if (lowlink[u] === index[u]) {
+          const compId = sccs.length;
+          const nodes = [];
+          while (true) {
+            const w = tarjanStack.pop();
+            onStack[w] = 0;
+            compOf[w] = compId;
+            nodes.push(w);
+            if (w === u) break;
+          }
+          nodes.sort((a, b) => a - b);
+          sccs.push(nodes);
+        }
+      }
+    }
+  }
+
+  const cyclicCompIds = new Set();
+  for (let cId = 0; cId < sccs.length; cId += 1) {
+    const nodes = sccs[cId];
+    if (nodes.length > 1 || (nodes.length === 1 && hasSelfLoop[nodes[0]] === 1)) {
+      cyclicCompIds.add(cId);
+    }
+  }
+
+  const acyclicEdges = [];
+  const cyclicEdges = [];
+  const edgesByCyclicComp = new Map();
+
+  for (let k = 0; k < edges.length; k += 1) {
+    const e = edges[k];
+    const u = e.newIdx !== undefined ? e.newIdx : e.fromIdx;
+    const v = e.oldIdx !== undefined ? e.oldIdx : e.toIdx;
+    const cu = compOf[u];
+    const cv = compOf[v];
+    if (cu >= 0 && cu === cv && cyclicCompIds.has(cu)) {
+      cyclicEdges.push(e);
+      let bucket = edgesByCyclicComp.get(cu);
+      if (!bucket) {
+        bucket = [];
+        edgesByCyclicComp.set(cu, bucket);
+      }
+      bucket.push(e);
+    } else {
+      acyclicEdges.push(e);
+    }
+  }
+
+  const unresolvedConflictCycles = [];
+  for (const cId of Array.from(cyclicCompIds).sort((a, b) => sccs[a][0] - sccs[b][0])) {
+    const nodes = sccs[cId];
+    const compEdges = edgesByCyclicComp.get(cId) || [];
+    unresolvedConflictCycles.push({
+      sccId: `scc-${cId}`,
+      state: 'CONFLICT_UNRESOLVED',
+      kind: nodes.length === 1 ? 'self_loop_conflict' : 'supersession_cycle_conflict',
+      nodeIndices: nodes,
+      nodeIds: nodes.map((idx) => {
+        const c = candidates[idx];
+        return c && (c.id ?? c.key ?? c.ptr) != null ? String(c.id ?? c.key ?? c.ptr) : String(idx);
+      }),
+      ptrs: nodes.map((idx) => candidates[idx]?.ptr ?? null).filter(Boolean),
+      edges: compEdges.map((e) => ({
+        newIdx: e.newIdx !== undefined ? e.newIdx : e.fromIdx,
+        oldIdx: e.oldIdx !== undefined ? e.oldIdx : e.toIdx,
+        sourceId: e.sourceId ?? e.echoSourceId ?? normalizeScope(candidates[e.newIdx !== undefined ? e.newIdx : e.fromIdx]) ?? null,
+      })),
+    });
+  }
+
+  return { acyclicEdges, cyclicEdges, unresolvedConflictCycles };
+}
+
+/**
+ * Compute topological ordering of acyclic dominance edges (`u -> v` meaning `u` must outrank `v`).
+ * Uses Tarjan SCC isolation so cyclic components never loop or corrupt acyclic edges.
+ */
+function buildAcyclicDominancePlan(n, dominanceEdges, candidates = []) {
+  if (dominanceEdges.length === 0) {
+    return {
+      topoOrder: [],
+      outgoing: null,
+      indeg: new Int32Array(n),
+      cycleEdgesSkipped: 0,
+      acyclicEdges: [],
+      unresolvedConflictCycles: [],
+    };
+  }
+
+  const scc = analyzeSupersessionScc(n, dominanceEdges, candidates);
   const indeg = new Int32Array(n);
   const outgoing = Array.from({ length: n }, () => []);
-  for (let k = 0; k < dominanceEdges.length; k++) {
-    const { fromIdx: u, toIdx: v } = dominanceEdges[k];
+  for (let k = 0; k < scc.acyclicEdges.length; k++) {
+    const { fromIdx: u, toIdx: v } = scc.acyclicEdges[k];
     outgoing[u].push(v);
     indeg[v] += 1;
   }
 
-  // Deterministic min-index queue (simple sorted priority via insertion for small n <= 64)
   const queue = [];
   for (let i = 0; i < n; i++) {
     if (indeg[i] === 0 && outgoing[i].length > 0) queue.push(i);
   }
   const topoOrder = [];
-  const inTopo = new Uint8Array(n);
   let head = 0;
   while (head < queue.length) {
     const u = queue[head++];
     topoOrder.push(u);
-    inTopo[u] = 1;
     const outs = outgoing[u];
     for (let j = 0; j < outs.length; j++) {
       const v = outs[j];
@@ -566,16 +1072,14 @@ function buildAcyclicDominancePlan(n, dominanceEdges) {
     }
   }
 
-  // Count any edges whose endpoints remained in a cycle (indeg > 0)
-  let cycleEdgesSkipped = 0;
-  for (let k = 0; k < dominanceEdges.length; k++) {
-    const { fromIdx: u, toIdx: v } = dominanceEdges[k];
-    if (indeg[u] > 0 || indeg[v] > 0) {
-      cycleEdgesSkipped += 1;
-    }
-  }
-
-  return { topoOrder, outgoing, indeg, cycleEdgesSkipped };
+  return {
+    topoOrder,
+    outgoing,
+    indeg,
+    cycleEdgesSkipped: scc.cyclicEdges.length,
+    acyclicEdges: scc.acyclicEdges,
+    unresolvedConflictCycles: scc.unresolvedConflictCycles,
+  };
 }
 
 /**
@@ -637,8 +1141,8 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     ? Number(opts.minScore)
     : DEFAULT_SIGNED_RERANK_OPTS.minScore;
   const enforceDominance = opts.enforceDominance !== false;
-  const dominanceRatio = parseFiniteNonNeg(opts.dominanceRatioThreshold, DEFAULT_SIGNED_RERANK_OPTS.dominanceRatioThreshold);
   const dominanceEpsilon = parseFinitePos(opts.dominanceEpsilon, DEFAULT_SIGNED_RERANK_OPTS.dominanceEpsilon);
+  const requireScope = opts.requireScope === true;
 
   if (n === 0) {
     return {
@@ -652,7 +1156,11 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
         negEdgesApplied: 0,
         skippedAppendOnly: 0,
         skippedInvalidEdges: 0,
+        skippedCrossSource: 0,
         cycleEdgesSkipped: 0,
+        cycleBroken: false,
+        unresolvedConflictCycles: [],
+        topologicalOrderApplied: true,
         projectedCount: 0,
         suppressedCount: 0,
         elapsedMs: performance.now() - t0,
@@ -670,16 +1178,25 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
   const touchedU8 = new Uint8Array(n);
   const appendOnlyU8 = new Uint8Array(n);
   const rawBase = new Array(n);
+  const evidenceScores = new Array(n);
 
   for (let i = 0; i < n; i++) {
     const c = list[i];
+    // P1-02: Separate current ranking base score from original immutable evidenceScore
     const rawCandidateScore = c && Number.isFinite(Number(c.baseScore))
       ? Number(c.baseScore)
-      : (c && Number.isFinite(Number(c.score)) ? Number(c.score) : 0);
+      : (c && Number.isFinite(Number(c.rankScore))
+        ? Number(c.rankScore)
+        : (c && Number.isFinite(Number(c.score))
+          ? Number(c.score)
+          : (c && Number.isFinite(Number(c.evidenceScore)) ? Number(c.evidenceScore) : 0)));
     const bVal = rawCandidateScore > 0 ? rawCandidateScore : 0;
     rawBase[i] = bVal;
     baseF64[i] = bVal;
     sqrtBaseF64[i] = Math.sqrt(bVal);
+
+    const hasExplicitEvidence = c && c.evidenceScore !== undefined && c.evidenceScore !== null && Number.isFinite(Number(c.evidenceScore));
+    evidenceScores[i] = hasExplicitEvidence ? Number(c.evidenceScore) : bVal;
 
     // Clamp negative / future / NaN ageHours strictly to >= 0 so tanh in [0, 1] and kappa >= 0
     const rawAge = c && Number.isFinite(Number(c.ageHours)) ? Number(c.ageHours) : 0;
@@ -692,11 +1209,12 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
 
   // Canonicalize & deduplicate edges for strict input-permutation invariance:
   //   - Positive edges: undirected dedup key `lo:hi`, keep max positive weight
-  //   - Negative edges: directed dedup key `u->v`, keep max positive weight
+  //   - Negative edges: directed dedup key `u->v` (INCLUDING self-loops u===v for Tarjan SCC unresolved conflict metadata)
   const posEdgeMap = new Map();
   const negEdgeMap = new Map();
   let skippedAppendOnly = 0;
   let skippedInvalidEdges = 0;
+  let skippedCrossSource = 0;
 
   for (let eIdx = 0; eIdx < edgeList.length; eIdx++) {
     const e = edgeList[eIdx];
@@ -712,7 +1230,7 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     }
     const u = rawU;
     const v = rawV;
-    if (u < 0 || u >= n || v < 0 || v >= n || u === v) {
+    if (u < 0 || u >= n || v < 0 || v >= n) {
       skippedInvalidEdges += 1;
       continue;
     }
@@ -725,6 +1243,10 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
 
     const pol = e.polarity;
     if (pol === 1) {
+      if (u === v) {
+        skippedInvalidEdges += 1;
+        continue;
+      }
       const lo = u < v ? u : v;
       const hi = u < v ? v : u;
       const key = lo * n + hi;
@@ -736,6 +1258,25 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
       if (appendOnlyU8[v] === 1) {
         skippedAppendOnly += 1;
         continue;
+      }
+      // P0-02: NO source === 'mo_ledger_supersede' bypass!
+      // Any edge whose endpoints carry different explicit scopes (or single-sided missing scope) is strictly rejected.
+      // Legacy compatibility only permits both endpoints having NO explicit scope when !requireScope
+      // and edge scope is absent or assigned the internal legacy ledger scope by the trusted adapter.
+      const ns = normalizeScope(list[u]);
+      const os = normalizeScope(list[v]);
+      const es = normalizeScope(e);
+      const hasAnyExplicitEndpointScope = ns !== null || os !== null;
+      const hasExplicitEdgeEndpointScope = Boolean(e.newEchoSourceId || e.oldEchoSourceId);
+      const isUnscopedLegacyPair = !requireScope
+        && !hasAnyExplicitEndpointScope
+        && !hasExplicitEdgeEndpointScope
+        && (es === null || es === LEGACY_LEDGER_SCOPE);
+      if (!isUnscopedLegacyPair) {
+        if (!sameSupersessionScope(e, list[u], list[v])) {
+          skippedCrossSource += 1;
+          continue;
+        }
       }
       const key = u * n + v;
       const prev = negEdgeMap.get(key);
@@ -772,19 +1313,43 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     posEdgesApplied += 1;
   }
 
-  const suppressedByIdx = new Int32Array(n);
-  suppressedByIdx.fill(-1);
-  const strongestSuppressW = new Float64Array(n);
-  const dominanceEdges = [];
-  const allNegEdges = [];
-  const isSupersederU8 = new Uint8Array(n);
-
-  let negEdgesApplied = 0;
+  // P1-01 & P1-10: Run Tarjan SCC FIRST on all validated negative edges (including self-loops)
+  // so cyclic SCC edges are isolated as unresolved conflict metadata and NEVER apply numeric suppression,
+  // confirmation, suppressedBy, or topological dominance projection.
+  // Only when explicit `skipSccCycleIsolation === true` (strictly for v4.2.9 pre-SCC ablation baseline A0)
+  // do we execute legacy pre-SCC non-self-loop negative edges so A5 measures true SCC + topo delta vs A0.
+  const skipSccCycleIsolation = opts.skipSccCycleIsolation === true;
+  const candidateNegEdges = [];
   for (let k = 0; k < negKeys.length; k++) {
     const key = negKeys[k];
     const u = Math.floor(key / n);
     const v = key - u * n;
     const w = negEdgeMap.get(key);
+    candidateNegEdges.push({ fromIdx: u, toIdx: v, weight: w });
+  }
+
+  const allNegPlan = skipSccCycleIsolation
+    ? {
+      acyclicEdges: candidateNegEdges.filter((e) => e.fromIdx !== e.toIdx),
+      cycleEdges: [],
+      cycleEdgeCount: 0,
+      unresolvedConflictCycles: [],
+      topoOrder: [],
+      outgoing: Array.from({ length: n }, () => []),
+    }
+    : buildAcyclicDominancePlan(n, candidateNegEdges, list);
+  const suppressedByIdx = new Int32Array(n);
+  suppressedByIdx.fill(-1);
+  const strongestSuppressW = new Float64Array(n);
+  const dominanceEdges = [];
+  const isSupersederU8 = new Uint8Array(n);
+
+  let negEdgesApplied = 0;
+  for (let k = 0; k < allNegPlan.acyclicEdges.length; k++) {
+    const edge = allNegPlan.acyclicEdges[k];
+    const u = edge.fromIdx;
+    const v = edge.toIdx;
+    const w = edge.weight;
     const geo = sqrtBaseF64[u] * sqrtBaseF64[v];
     const suppress = lambdaNeg * w * geo;
     const confirm = eta * w * geo;
@@ -802,26 +1367,22 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
       suppressedByIdx[v] = u;
     }
     isSupersederU8[u] = 1;
-    allNegEdges.push({ fromIdx: u, toIdx: v });
 
-    // Eligible for Phase 2 discrete order projection when base(new) >= dominanceRatio * base(old)
+    // Every verified acyclic supersession edge with positive new baseScore is eligible for Phase 2 projection
     if (baseF64[u] > 0) {
       dominanceEdges.push({ fromIdx: u, toIdx: v });
     }
     negEdgesApplied += 1;
   }
 
-  // Compute transitive suppressionTier on all acyclic negative edges so even equal/zero-score
-  // triples like [old: 0, irrelevant: 0, new: 0] satisfy a strict transitive total order (P0-3).
   const suppressionTier = new Int32Array(n);
-  if (allNegEdges.length > 0) {
-    const tierPlan = buildAcyclicDominancePlan(n, allNegEdges);
-    for (let t = 0; t < tierPlan.topoOrder.length; t++) {
-      const u = tierPlan.topoOrder[t];
-      const outs = tierPlan.outgoing[u];
+  if (allNegPlan.acyclicEdges.length > 0) {
+    for (let t = 0; t < allNegPlan.topoOrder.length; t++) {
+      const u = allNegPlan.topoOrder[t];
+      const outs = allNegPlan.outgoing[u];
       for (let j = 0; j < outs.length; j++) {
         const v = outs[j];
-        if (tierPlan.indeg[v] > 0 || appendOnlyU8[v] === 1) continue;
+        if (appendOnlyU8[v] === 1) continue;
         const nextTier = suppressionTier[u] + 1;
         if (nextTier > suppressionTier[v]) {
           suppressionTier[v] = nextTier;
@@ -830,8 +1391,7 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     }
   }
 
-  // Phase 1 synthesis: untouched nodes return bit-exact original baseScore
-  const evidenceScores = rawBase.slice();
+  // Phase 1 synthesis: untouched nodes return bit-exact original rank baseScore while evidenceScores stay untouched
   const rankScores = new Array(n);
   for (let i = 0; i < n; i++) {
     if (touchedU8[i] === 0) {
@@ -844,20 +1404,20 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
 
   // Phase 2: Acyclic discrete order projection (topological order: newest -> oldest).
   // Never inflates evidenceScore or new's score; only projects old's rankScore strictly below new's rankScore.
-  let cycleEdgesSkipped = 0;
+  let cycleEdgesSkipped = allNegPlan.cycleEdgesSkipped;
   let projectedCount = 0;
   const projectedU8 = new Uint8Array(n);
 
   if (enforceDominance && dominanceEdges.length > 0) {
-    const plan = buildAcyclicDominancePlan(n, dominanceEdges);
-    cycleEdgesSkipped = plan.cycleEdgesSkipped;
+    const plan = buildAcyclicDominancePlan(n, dominanceEdges, list);
+    cycleEdgesSkipped = Math.max(cycleEdgesSkipped, plan.cycleEdgesSkipped);
 
     for (let t = 0; t < plan.topoOrder.length; t++) {
       const u = plan.topoOrder[t];
       const outs = plan.outgoing[u];
       for (let j = 0; j < outs.length; j++) {
         const v = outs[j];
-        if (plan.indeg[v] > 0 || appendOnlyU8[v] === 1) continue;
+        if (appendOnlyU8[v] === 1) continue;
         // Require margin >= max(dominanceEpsilon, 1e-5) so even 6-decimal rounding keeps rankScore[u] > rankScore[v]
         const step = Math.max(dominanceEpsilon, 1e-5);
         const cap = rankScores[u] > minScore + step
@@ -876,7 +1436,7 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
   }
 
   let suppressedCount = 0;
-  const items = new Array(n);
+  const baseItems = new Array(n);
   for (let i = 0; i < n; i++) {
     const orig = list[i] || {};
     const supIdx = suppressedByIdx[i];
@@ -888,14 +1448,15 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     }
     const finalRankScore = rankScores[i];
     const evScore = evidenceScores[i];
-    items[i] = {
+    const rBase = rawBase[i];
+    baseItems[i] = {
       ...orig,
       originalIdx: i,
-      baseScore: evScore,
+      baseScore: rBase,
       evidenceScore: evScore,
       rankScore: finalRankScore,
       score: finalRankScore,
-      rerankDelta: finalRankScore - evScore,
+      rerankDelta: finalRankScore - rBase,
       posBoost: posDeltaF64[i],
       negPenalty: negSuppressF64[i],
       negConfirm: negConfirmF64[i],
@@ -906,20 +1467,53 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
     };
   }
 
-  // Strictly transitive total order comparator (P0-3):
-  //   1. rankScore descending (full IEEE-754 precision)
-  //   2. suppressionTier ascending (non-suppressed tier 0 strictly ahead of suppressed tier >= 1)
-  //   3. isSuperseder descending (active superseder ahead of unrelated equal-score nodes)
-  //   4. originalIdx ascending (deterministic tie-break)
-  items.sort((a, b) => {
+  // Phase 3 (RFC v4.3 §1.2 default main-path terminal topological order):
+  //   Guarantees EVERY verified acyclic supersession edge strictly satisfies pos(new) < pos(old)
+  //   even across extreme score gaps (e.g. 0.1 vs 1.0) or when enforceDominance=false, while
+  //   using the strictly transitive comparator for ready zero-indegree nodes and NEVER altering evidenceScore.
+  const cmpIdx = (i, j) => {
+    const a = baseItems[i];
+    const b = baseItems[j];
     if (b.rankScore !== a.rankScore) return b.rankScore - a.rankScore;
     if (a.suppressionTier !== b.suppressionTier) return a.suppressionTier - b.suppressionTier;
     if (a.isSuperseder !== b.isSuperseder) return a.isSuperseder ? -1 : 1;
     return a.originalIdx - b.originalIdx;
-  });
-  for (let r = 0; r < items.length; r++) {
-    items[r].signedRank = r;
+  };
+
+  let orderedIndices;
+  if (allNegPlan.acyclicEdges.length > 0) {
+    const indeg = new Int32Array(n);
+    const outgoing = Array.from({ length: n }, () => []);
+    for (let k = 0; k < allNegPlan.acyclicEdges.length; k += 1) {
+      const { fromIdx: u, toIdx: v } = allNegPlan.acyclicEdges[k];
+      outgoing[u].push(v);
+      indeg[v] += 1;
+    }
+    const ready = [];
+    for (let i = 0; i < n; i += 1) {
+      if (indeg[i] === 0) ready.push(i);
+    }
+    orderedIndices = [];
+    while (ready.length > 0) {
+      ready.sort(cmpIdx);
+      const u = ready.shift();
+      orderedIndices.push(u);
+      const outs = outgoing[u];
+      for (let j = 0; j < outs.length; j += 1) {
+        const v = outs[j];
+        indeg[v] -= 1;
+        if (indeg[v] === 0) ready.push(v);
+      }
+    }
+  } else {
+    orderedIndices = Array.from({ length: n }, (_, i) => i).sort(cmpIdx);
   }
+
+  const items = orderedIndices.map((idx, r) => {
+    const item = baseItems[idx];
+    item.signedRank = r;
+    return item;
+  });
 
   const elapsedMs = performance.now() - t0;
 
@@ -934,7 +1528,11 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
       negEdgesApplied,
       skippedAppendOnly,
       skippedInvalidEdges,
+      skippedCrossSource,
       cycleEdgesSkipped,
+      cycleBroken: allNegPlan.unresolvedConflictCycles.length > 0,
+      unresolvedConflictCycles: allNegPlan.unresolvedConflictCycles,
+      topologicalOrderApplied: true,
       projectedCount,
       suppressedCount,
       elapsedMs,
@@ -943,23 +1541,26 @@ export function signedEdgeRerank(candidates, edges = [], opts = {}) {
 }
 
 /**
- * Deterministic Kahn topological linearization for exact same-source `supersedes` DAG edges.
+ * Deterministic SCC-safe Kahn topological linearization for exact same-source `supersedes` DAG edges
+ * (RFC v4.3 §§1.1–1.2).
  *
  * Guarantees:
- *   - Enforces same-source identity verification (refuses cross-source and ambiguous multi-source edges).
+ *   - Uses unified fail-closed `normalizeScope`, `resolveScopedAlias`, and `sameSupersessionScope`
+ *     across ALL index and alias endpoints (missing scope, cross-source, or ambiguous hits are refused).
  *   - Accepts ONLY exact supersession directed edges (`kind: 'supersedes' | 'conflict_supersede'` or
  *     `polarity === -1`); ignores positive/topic/similarity edges so unrelated same-topic positive
  *     memories are never harmed or demoted.
  *   - Exempts `append_only` / `diary` / `experience` / `feeling` and shared active anchors from demotion.
- *   - Deterministic Kahn topological expansion guarantees every active new version ranks strictly
- *     before its superseded old version regardless of base score gap, while preserving `rankScore`
- *     ordering among unconstrained nodes.
- *   - Detects cycles and safely degrades back to `rankScore` descending order with `cycleBroken: true`.
- *   - Never mutates input candidates or alters `evidenceScore` / `rankScore`.
+ *   - Runs Tarjan SCC analysis to strip ONLY edges inside cyclic components (|SCC| > 1 or self-loops)
+ *     and reports them in `unresolvedConflictCycles` (`CONFLICT_UNRESOLVED`), NEVER wiping valid acyclic
+ *     edges elsewhere in the graph.
+ *   - Deterministic Kahn topological expansion guarantees every acyclic new version ranks strictly
+ *     before its superseded old version regardless of base score gap (e.g. 0.1 vs 1.0), without ever
+ *     mutating input candidates or altering `evidenceScore` / `rankScore`.
  *
  * @param {Array<object>} candidates
  * @param {Array<object>} [scopedEdges=[]]
- * @returns {{ items: Array<object>, order: Array<number>, appliedEdges: Array<object>, cycleBroken: boolean, stats: object }}
+ * @returns {{ items: Array<object>, order: Array<number>, appliedEdges: Array<object>, unresolvedConflictCycles: Array<object>, cycleBroken: boolean, stats: object }}
  */
 export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
   const list = Array.isArray(candidates) ? candidates : [];
@@ -971,6 +1572,7 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
       items: [],
       order: [],
       appliedEdges: [],
+      unresolvedConflictCycles: [],
       cycleBroken: false,
       stats: {
         candidateCount: 0,
@@ -978,17 +1580,16 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
         appliedEdgeCount: 0,
         skippedNonSupersede: 0,
         skippedCrossSource: 0,
+        skippedMissingScope: 0,
+        skippedAmbiguous: 0,
         skippedProtected: 0,
         skippedInvalid: 0,
+        cycleEdgesStripped: 0,
+        unresolvedConflictCycleCount: 0,
         cycleBroken: false,
       },
     };
   }
-
-  const normalizeSource = (val) => {
-    if (val === null || val === undefined) return '';
-    return String(val).trim().toLowerCase();
-  };
 
   const candRankScore = (c) => {
     if (!c || typeof c !== 'object') return 0;
@@ -1013,13 +1614,12 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
 
   for (let i = 0; i < n; i += 1) {
     const c = list[i] || {};
-    const sid = normalizeSource(c.echoSourceId ?? c.sourceId);
+    const sid = normalizeScope(c);
     sourceIds[i] = sid;
     rankScores[i] = candRankScore(c);
     const idToken = normalizeIdKey(c.id ?? c.key ?? c.ptr ?? c.ref) ?? String(i);
-    const sKey = `${sid}\u0000${idToken}`;
+    const sKey = `${sid ?? ''}\u0000${idToken}`;
     scopedKeys[i] = sKey;
-    pushBucket(byScopedKey, sKey, i);
 
     const aliases = [
       normalizeIdKey(c.id),
@@ -1032,16 +1632,18 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
     ];
     for (const alias of aliases) {
       if (!alias) continue;
-      pushBucket(byScopedKey, `${sid}\u0000${alias}`, i);
+      if (sid) pushBucket(byScopedKey, `${sid}\u0000${alias}`, i);
       pushBucket(byUnscopedId, alias, i);
     }
   }
 
-  const resolveEndpoint = (rawIdx, rawKey, expectedSid) => {
+  const resolveEndpoint = (rawIdx, rawKey, expectedScope) => {
     if (rawIdx !== undefined && rawIdx !== null && Number.isInteger(Number(rawIdx))) {
       const idx = Number(rawIdx);
       if (idx < 0 || idx >= n) return { status: 'invalid' };
-      if (expectedSid && sourceIds[idx] && sourceIds[idx] !== expectedSid) {
+      const candScope = sourceIds[idx];
+      if (!candScope) return { status: 'missing_scope' };
+      if (expectedScope && candScope !== expectedScope) {
         return { status: 'cross_source' };
       }
       return { status: 'ok', idx };
@@ -1049,30 +1651,21 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
     const keyStr = normalizeIdKey(rawKey);
     if (!keyStr) return { status: 'invalid' };
 
+    const res = resolveScopedAlias(keyStr, expectedScope, byScopedKey);
+    if (res.status === 'ok') return { status: 'ok', idx: res.candidate };
+    if (res.status === 'missing_scope') return { status: 'missing_scope' };
+    if (res.status === 'ambiguous') return { status: 'ambiguous' };
+    // Distinguish cross_source when alias exists under another scope
     const normPtr = normalizeExactPtr(keyStr);
-    if (expectedSid) {
-      const hits = byScopedKey.get(`${expectedSid}\u0000${keyStr}`)
-        ?? (normPtr ? byScopedKey.get(`${expectedSid}\u0000${normPtr}`) : undefined);
-      if (hits && hits.length === 1) return { status: 'ok', idx: hits[0] };
-      if (hits && hits.length > 1) return { status: 'invalid' };
-      // Check if it only exists in a different source -> cross_source
-      const otherHits = byUnscopedId.get(keyStr) ?? (normPtr ? byUnscopedId.get(normPtr) : undefined);
-      if (otherHits && otherHits.length > 0) return { status: 'cross_source' };
-      return { status: 'invalid' };
-    }
-
-    const hits = byUnscopedId.get(keyStr) ?? (normPtr ? byUnscopedId.get(normPtr) : undefined);
-    if (!hits || hits.length === 0) return { status: 'invalid' };
-    if (hits.length > 1) {
-      const distinctSources = new Set(hits.map((idx) => sourceIds[idx]).filter(Boolean));
-      if (distinctSources.size > 1) return { status: 'cross_source' };
-      return { status: 'invalid' };
-    }
-    return { status: 'ok', idx: hits[0] };
+    const otherHits = byUnscopedId.get(keyStr) ?? (normPtr ? byUnscopedId.get(normPtr) : undefined);
+    if (otherHits && otherHits.length > 0) return { status: 'cross_source' };
+    return { status: 'not_found' };
   };
 
   let skippedNonSupersede = 0;
   let skippedCrossSource = 0;
+  let skippedMissingScope = 0;
+  let skippedAmbiguous = 0;
   let skippedProtected = 0;
   let skippedInvalid = 0;
 
@@ -1097,29 +1690,38 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
       continue;
     }
 
-    const edgeSid = normalizeSource(e.echoSourceId ?? e.sourceId);
-    const newSid = normalizeSource(e.newEchoSourceId ?? e.newSourceId) || edgeSid;
-    const oldSid = normalizeSource(e.oldEchoSourceId ?? e.oldSourceId) || edgeSid;
-    if (newSid && oldSid && newSid !== oldSid) {
+    const edgeScope = normalizeScope(e);
+    const newScope = normalizeScope({ sourceId: e.newEchoSourceId ?? e.newSourceId }) ?? edgeScope;
+    const oldScope = normalizeScope({ sourceId: e.oldEchoSourceId ?? e.oldSourceId }) ?? edgeScope;
+    if (newScope && oldScope && newScope !== oldScope) {
       skippedCrossSource += 1;
       continue;
     }
 
-    const newRes = resolveEndpoint(e.newIdx ?? e.newIndex ?? e.fromIdx, e.newKey ?? e.newId ?? e.fromKey ?? e.fromId, newSid);
-    const oldRes = resolveEndpoint(e.oldIdx ?? e.oldIndex ?? e.toIdx, e.oldKey ?? e.oldId ?? e.toKey ?? e.toId, oldSid);
+    const newRes = resolveEndpoint(e.newIdx ?? e.newIndex ?? e.fromIdx, e.newKey ?? e.newId ?? e.fromKey ?? e.fromId, newScope);
+    const oldRes = resolveEndpoint(e.oldIdx ?? e.oldIndex ?? e.toIdx, e.oldKey ?? e.oldId ?? e.toKey ?? e.toId, oldScope);
     if (newRes.status === 'cross_source' || oldRes.status === 'cross_source') {
       skippedCrossSource += 1;
       continue;
     }
-    if (newRes.status !== 'ok' || oldRes.status !== 'ok' || newRes.idx === oldRes.idx) {
+    if (newRes.status === 'missing_scope' || oldRes.status === 'missing_scope') {
+      skippedMissingScope += 1;
+      continue;
+    }
+    if (newRes.status === 'ambiguous' || oldRes.status === 'ambiguous') {
+      skippedAmbiguous += 1;
+      continue;
+    }
+    if (newRes.status !== 'ok' || oldRes.status !== 'ok') {
       skippedInvalid += 1;
       continue;
     }
 
     const newIdx = newRes.idx;
     const oldIdx = oldRes.idx;
-    if (sourceIds[newIdx] && sourceIds[oldIdx] && sourceIds[newIdx] !== sourceIds[oldIdx]) {
-      skippedCrossSource += 1;
+    if (!sameSupersessionScope(e, list[newIdx], list[oldIdx])) {
+      if (!sourceIds[newIdx] || !sourceIds[oldIdx]) skippedMissingScope += 1;
+      else skippedCrossSource += 1;
       continue;
     }
 
@@ -1135,12 +1737,18 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
       dedupEdges.set(pairKey, {
         newIdx,
         oldIdx,
-        sourceId: sourceIds[newIdx] || sourceIds[oldIdx] || null,
+        sourceId: sourceIds[newIdx],
       });
     }
   }
 
   const validEdges = [...dedupEdges.values()].sort((a, b) => a.newIdx - b.newIdx || a.oldIdx - b.oldIdx);
+
+  // Tarjan SCC isolation: strip cyclic SCC internal edges only, keep all acyclic edges intact!
+  const scc = analyzeSupersessionScc(n, validEdges, list);
+  const appliedEdges = scc.acyclicEdges;
+  const unresolvedConflictCycles = scc.unresolvedConflictCycles;
+  const cycleBroken = unresolvedConflictCycles.length > 0;
 
   const cmp = (i, j) => {
     if (rankScores[j] !== rankScores[i]) return rankScores[j] - rankScores[i];
@@ -1151,7 +1759,7 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
 
   const indegree = new Int32Array(n);
   const outgoing = Array.from({ length: n }, () => []);
-  for (const e of validEdges) {
+  for (const e of appliedEdges) {
     outgoing[e.newIdx].push(e.oldIdx);
     indegree[e.oldIdx] += 1;
   }
@@ -1171,17 +1779,13 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
     }
   }
 
-  const cycleBroken = order.length !== n;
-  const finalOrder = cycleBroken
-    ? Array.from({ length: n }, (_, i) => i).sort(cmp)
-    : order;
-  const appliedEdges = cycleBroken ? [] : validEdges;
-  const items = finalOrder.map((idx) => (list[idx] && typeof list[idx] === 'object' ? { ...list[idx] } : list[idx]));
+  const items = order.map((idx) => (list[idx] && typeof list[idx] === 'object' ? { ...list[idx] } : list[idx]));
 
   return {
     items,
-    order: finalOrder,
+    order,
     appliedEdges,
+    unresolvedConflictCycles,
     cycleBroken,
     stats: {
       candidateCount: n,
@@ -1189,8 +1793,12 @@ export function linearizeExactSupersessionOrder(candidates, scopedEdges = []) {
       appliedEdgeCount: appliedEdges.length,
       skippedNonSupersede,
       skippedCrossSource,
+      skippedMissingScope,
+      skippedAmbiguous,
       skippedProtected,
       skippedInvalid,
+      cycleEdgesStripped: scc.cyclicEdges.length,
+      unresolvedConflictCycleCount: unresolvedConflictCycles.length,
       cycleBroken,
     },
   };

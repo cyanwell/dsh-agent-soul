@@ -532,20 +532,33 @@ pub fn paint_spatial_astral_halo(painter: &Painter, rect: Rect, tp: &ThemePalett
     );
 }
 
-/// 为卡片叠加当前「七大表面材质工艺 (`SurfaceStyleOverride`)」专属微观工艺饰件：
+/// 为卡片叠加当前「八大表面材质工艺 (`SurfaceStyleOverride`)」专属微观工艺饰件：
 /// - `Chamfer`：右上 / 左下锐利 L 形战术校准角标刻度；
 /// - `Bookmark`：卡片内部细腻手账虚线针脚框 + 右上角精致双色燕尾书签缎带；
 /// - `Paper`：四角宋韵书卷内折角线 + 右下角极小朱砂篆印方章（避开按钮区）；
 /// - `DoubleRim`：强化四角极光双线微芒；
 /// - `LiquidGlass`：顶棱液态镜面折射高光焦散弧线；
 /// - `Glass`：顶棱极轻磨砂白光细丝；
-/// - `Solid`：极致纯平零装饰。
+/// - `Solid`：极致纯平零装饰；
+/// - `TacticalHud`：顶缘工程刻度标尺（12px 短齿 / 48px 主齿）、四角 5px 十字准星 `+`、右上斜切工业编码微标（完全静止 0Hz，裁切保护绝不遮挡按钮）。
 pub fn paint_surface_style_craft_overlay(
     painter: &Painter,
     rect: Rect,
     tp: &ThemePalette,
     eff_surface: SurfaceStyleOverride,
     elapsed: f32,
+) {
+    paint_surface_style_craft_overlay_with_expand(painter, rect, tp, eff_surface, elapsed, 0.0);
+}
+
+/// 支持由闭式弹簧驱动四角准星微扩量（`reticle_expand` in `0.0..=4.0` px）的表面工艺饰件绘制入口。
+pub fn paint_surface_style_craft_overlay_with_expand(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    eff_surface: SurfaceStyleOverride,
+    elapsed: f32,
+    reticle_expand: f32,
 ) {
     if rect.width() < 48.0 || rect.height() < 24.0 || crate::theme::is_low_power_lite_mode() {
         return;
@@ -805,6 +818,106 @@ pub fn paint_surface_style_craft_overlay(
                 clipped.add(Shape::line(bl_arc, Stroke::new(1.25_f32, c2)));
             }
         }
+        SurfaceStyleOverride::TacticalHud => {
+            if active_motion_mode() == MotionMode::Off && reticle_expand > 0.0 {
+                paint_tactical_hud_craft_overlay(&clipped, rect, tp, 0.0);
+            } else {
+                paint_tactical_hud_craft_overlay(
+                    &clipped,
+                    rect,
+                    tp,
+                    reticle_expand.clamp(0.0, 4.0),
+                );
+            }
+        }
+    }
+}
+
+/// 终末地 `TacticalHud` 表面工艺饰件（零 `elapsed` 依赖、静止严格 0Hz）：
+/// 1. 顶缘工程刻度标尺（每 12px 短齿 / 每 48px 主齿，严格贴顶内缩，不侵占标题与按钮区）；
+/// 2. 四角 5px 十字准星 `+`（hover 边沿弹簧可平滑微扩 `reticle_expand` 像素，收敛即静息）；
+/// 3. 右上斜切工业编码微标（严格位于右上斜切边缘安全带内，裁切保护绝不遮挡按钮）。
+fn paint_tactical_hud_craft_overlay(
+    clipped: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    reticle_expand: f32,
+) {
+    let steel = palette::with_alpha(tp.border_glass, if tp.is_light { 180 } else { 155 });
+    let major_col = palette::mix_color(
+        tp.border_glass,
+        tp.accent_primary,
+        if reticle_expand > 0.05 { 0.55 } else { 0.28 },
+        if tp.is_light { 210 } else { 188 },
+    );
+    let accent_col = palette::with_alpha(tp.accent_primary, if tp.is_light { 215 } else { 205 });
+
+    // 1. 顶缘工程刻度标尺（每 12px 短齿 2.5px，每 48px 主齿 5.0px）
+    let ruler_x0 = rect.left() + 14.0;
+    let ruler_x1 = (rect.right() - 42.0).max(ruler_x0);
+    if ruler_x1 - ruler_x0 >= 24.0 {
+        let y_top = rect.top() + 1.5;
+        let mut step_idx = 0usize;
+        let mut x = ruler_x0;
+        while x <= ruler_x1 && step_idx < 96 {
+            let is_major = step_idx % 4 == 0;
+            let tick_h = if is_major { 4.8_f32 } else { 2.4_f32 };
+            let st = Stroke::new(
+                if is_major { 1.0_f32 } else { 0.75_f32 },
+                if is_major { major_col } else { steel },
+            );
+            clipped.line_segment([pos2(x, y_top), pos2(x, y_top + tick_h)], st);
+            x += 12.0;
+            step_idx += 1;
+        }
+    }
+
+    // 2. 四角 5px 十字准星 `+`（左顶/右底贴内角 7px，右顶/左底避让 14px 斜切肩）
+    let arm = 2.5_f32 + reticle_expand * 0.45;
+    let shift = reticle_expand * 0.35;
+    let cross_st = Stroke::new(
+        0.95_f32,
+        palette::mix_color(
+            tp.border_glass,
+            tp.accent_primary,
+            if reticle_expand > 0.05 { 0.72 } else { 0.38 },
+            if tp.is_light { 212 } else { 196 },
+        ),
+    );
+    let draw_cross = |c: Pos2| {
+        clipped.line_segment([pos2(c.x - arm, c.y), pos2(c.x + arm, c.y)], cross_st);
+        clipped.line_segment([pos2(c.x, c.y - arm), pos2(c.x, c.y + arm)], cross_st);
+    };
+    if rect.width() >= 64.0 && rect.height() >= 32.0 {
+        draw_cross(pos2(rect.left() + 7.5 - shift, rect.top() + 7.5 - shift));
+        draw_cross(pos2(rect.right() - 18.0 + shift, rect.top() + 7.5 - shift));
+        draw_cross(pos2(rect.right() - 7.5 + shift, rect.bottom() - 7.5 + shift));
+        draw_cross(pos2(rect.left() + 18.0 - shift, rect.bottom() - 7.5 + shift));
+    }
+
+    // 3. 右上斜切工业编码微标（紧贴右上斜切边上方安全条，高度 <= 4.5px，裁切保护绝不遮挡按钮）
+    if rect.width() >= 120.0 && rect.height() >= 32.0 {
+        let bx = rect.right() - 36.0;
+        let by = rect.top() + 2.5;
+        // 安全明黄平行四边形微块 + 战术青微型校验块
+        let tag_poly = vec![
+            pos2(bx, by),
+            pos2(bx + 12.0, by),
+            pos2(bx + 9.5, by + 3.5),
+            pos2(bx - 2.5, by + 3.5),
+        ];
+        clipped.add(Shape::convex_polygon(tag_poly, accent_col, Stroke::NONE));
+        let sub_poly = vec![
+            pos2(bx + 14.0, by),
+            pos2(bx + 18.0, by),
+            pos2(bx + 15.5, by + 3.5),
+            pos2(bx + 11.5, by + 3.5),
+        ];
+        clipped.add(Shape::convex_polygon(
+            sub_poly,
+            palette::with_alpha(tp.accent_secondary, 185),
+            Stroke::NONE,
+        ));
     }
 }
 
@@ -893,6 +1006,61 @@ pub fn paint_card_theme_ornament(painter: &Painter, rect: Rect, tp: &ThemePalett
         StageWidgetStyle::HorizonEventHorizon => {
             paint_horizon_mini_singularity_ornament(painter, rect, tp, elapsed);
         }
+        StageWidgetStyle::EndfieldTelemetry => {
+            paint_endfield_telemetry_ornament(painter, rect, tp);
+        }
+    }
+}
+
+/// 16 `EndfieldIndustrial`：静态低对比度分段电平条 + 工业斜纹微角饰（严禁靠 `elapsed` 无限重绘，严格 0Hz 守恒）。
+pub fn paint_endfield_telemetry_ornament(painter: &Painter, rect: Rect, tp: &ThemePalette) {
+    if rect.width() < 120.0
+        || rect.height() < 36.0
+        || crate::theme::is_low_power_lite_mode()
+    {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+
+    // 1. 右下静态低对比度 8 段工业遥测电平条（纯静态阶梯，不随时间抖动）
+    let seg_count = 8usize;
+    let seg_w = 3.2_f32;
+    let seg_gap = 2.0_f32;
+    let total_w = seg_count as f32 * seg_w + (seg_count - 1) as f32 * seg_gap;
+    let base_x = rect.right() - total_w - 14.0;
+    let base_y = rect.bottom() - 6.0;
+    const LEVELS: [f32; 8] = [0.38, 0.62, 0.82, 0.54, 0.92, 0.72, 0.44, 0.28];
+    let max_h = 9.0_f32;
+    for (i, &lv) in LEVELS.iter().enumerate() {
+        let h = (max_h * lv).max(2.0);
+        let x = base_x + i as f32 * (seg_w + seg_gap);
+        let col = if i == 4 {
+            palette::with_alpha(tp.accent_primary, 132)
+        } else if i == 5 {
+            palette::with_alpha(tp.accent_secondary, 112)
+        } else {
+            palette::with_alpha(tp.border_glass, 96)
+        };
+        clipped.rect_filled(
+            Rect::from_min_size(pos2(x, base_y - h), vec2(seg_w, h)),
+            CornerRadius::ZERO,
+            col,
+        );
+    }
+
+    // 2. 左下斜切安全带 3 道工业斜纹微角饰
+    let stripe_col = palette::with_alpha(tp.border_glass, 82);
+    let sx0 = rect.left() + 24.0;
+    let sy1 = rect.bottom() - 3.0;
+    for k in 0..3 {
+        let ox = sx0 + k as f32 * 6.0;
+        let poly = vec![
+            pos2(ox + 2.5, sy1 - 4.5),
+            pos2(ox + 5.0, sy1 - 4.5),
+            pos2(ox + 2.5, sy1),
+            pos2(ox, sy1),
+        ];
+        clipped.add(Shape::convex_polygon(poly, stripe_col, Stroke::NONE));
     }
 }
 
@@ -1093,6 +1261,7 @@ mod tests {
                     SurfaceStyleOverride::Bookmark,
                     SurfaceStyleOverride::DoubleRim,
                     SurfaceStyleOverride::Solid,
+                    SurfaceStyleOverride::TacticalHud,
                 ] {
                     paint_surface_style_craft_overlay(p, r, &sample_tp, surf, 1.25);
                 }
@@ -1115,5 +1284,58 @@ mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn endfield_tactical_hud_and_telemetry_stay_static_0hz_and_skip_in_low_power() {
+        let tp = ThemeId::EndfieldIndustrial.palette();
+        let rect = Rect::from_min_size(pos2(24.0, 24.0), vec2(280.0, 96.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+            ..Default::default()
+        };
+        let run_frame = |ctx: &egui::Context, elapsed: f32| {
+            ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let p = ui.painter();
+                    paint_surface_style_craft_overlay(
+                        p,
+                        rect,
+                        &tp,
+                        SurfaceStyleOverride::TacticalHud,
+                        elapsed,
+                    );
+                    paint_card_theme_ornament(p, rect, &tp, elapsed);
+                });
+            })
+        };
+
+        let ctx = egui::Context::default();
+        let out_a = run_frame(&ctx, 0.1);
+        let out_b = run_frame(&ctx, 42.7);
+        assert_eq!(
+            out_a.shapes.len(),
+            out_b.shapes.len(),
+            "TacticalHud & EndfieldTelemetry must remain strictly time-independent"
+        );
+        let delay = out_b
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert_eq!(
+            delay,
+            std::time::Duration::MAX,
+            "TacticalHud & EndfieldTelemetry must never request continuous repaints (0Hz idle)"
+        );
+
+        let low_power_ctx = egui::Context::default();
+        let low_power_out = crate::theme::with_test_low_power_lite_mode(true, || {
+            run_frame(&low_power_ctx, 1.0)
+        });
+        assert!(
+            low_power_out.shapes.len() < out_a.shapes.len(),
+            "low-power lite mode must skip TacticalHud & EndfieldTelemetry ornaments"
+        );
     }
 }

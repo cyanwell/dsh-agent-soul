@@ -13,6 +13,7 @@
 // ★ 只读模式（AGENT_SOUL_READONLY=1）下这些 POST 由 core-entry 外层按 write-manifest 拒绝。
 import { chatSettings, buildRemoteAcpStatus } from './mobile.mjs';
 import { createMemsync } from './memsync-http.mjs';
+import { buildPairingQrPayload } from './pairing.mjs';
 
 const PATHS = new Set(['/api/chat/status', '/api/chat/pair-code', '/api/chat/revoke', '/api/chat/memsync', '/api/chat/memsync/reset-epoch']);
 
@@ -121,7 +122,12 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
 
   if (p === '/api/chat/pair-code') {
     const c = pairing.newCode();
-    return send(res, 200, { ok: true, ...c, urls });
+    const qrPayload = buildPairingQrPayload({
+      code: c.code,
+      expiresAt: c.expiresAt,
+      urls,
+    });
+    return send(res, 200, { ok: true, ...c, urls, qrPayload });
   }
   if (p === '/api/chat/revoke') {
     let params = null;
@@ -129,12 +135,26 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
     const id = params ? String(params.get('id') || '').trim() : '';
     if (params && params.has('id') && !id) return send(res, 400, { ok: false, error: 'EMPTY_ID', hint: '要撤销全部设备就不要带 id 参数' });
     try {
+      const acpWs = mobileChat && mobileChat.server && mobileChat.server.acpWsServer;
       if (id) {
-        return pairing.revoke(id)
-          ? send(res, 200, { ok: true, revoked: 1, id })
-          : send(res, 404, { ok: false, error: 'NO_SUCH_DEVICE', id });
+        if (!pairing.revoke(id)) {
+          return send(res, 404, { ok: false, error: 'NO_SUCH_DEVICE', id });
+        }
+        // P0-19: 同步立即踢断该设备所有存量 ACP WS 连接
+        try {
+          if (acpWs && typeof acpWs.revokeDeviceConnections === 'function') {
+            acpWs.revokeDeviceConnections(id, 'device revoked');
+          }
+        } catch { /* ignore */ }
+        return send(res, 200, { ok: true, revoked: 1, id });
       }
-      return send(res, 200, { ok: true, revoked: pairing.revokeAll() });
+      const revoked = pairing.revokeAll();
+      try {
+        if (acpWs && typeof acpWs.closeAllRemoteConnections === 'function') {
+          acpWs.closeAllRemoteConnections('all devices revoked');
+        }
+      } catch { /* ignore */ }
+      return send(res, 200, { ok: true, revoked });
     } catch {
       return send(res, 500, { ok: false, error: 'PERSIST_FAILED', hint: '设备文件写不进去，撤销没有生效（设备仍然有效）。检查磁盘空间与 <dataDir> 的权限后重试。' });
     }

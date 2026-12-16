@@ -52,7 +52,16 @@ import {
   formatFoldedPointer,
   formatCounterfactualWarning,
 } from '../memory/huanqi/dsb-packer.mjs';
-import { arbitrateTurnBudget } from '../vctx/budget-arbiter.mjs';
+import {
+  BUDGET_ERROR_CODES,
+  resolveTokenizerSpec,
+  estimateTokensForTokenizer,
+  estimateMessageTokensForTokenizer,
+  estimateContextTokensForTokenizer,
+  arbitrateTurnBudget,
+  createTurnBudgetGeneration,
+  settleTurnBudgetGeneration,
+} from '../vctx/budget-arbiter.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -2477,6 +2486,9 @@ export function packMemoryCandidatesForContext(candidates, couplings = [], opts 
   const mode = (rawMode === 'dsb' || rawMode === 'greedy' || rawMode === 'knapsack-density') ? rawMode : null;
   if (!mode || !Array.isArray(candidates) || candidates.length === 0) return null;
 
+  const effectiveTokenizerId = opts.tokenizerId || 'estimate-tokens-v1';
+  const countText = (txt) => estimateTokensForTokenizer(txt, effectiveTokenizerId);
+
   const normalized = candidates.map((c, idx) => {
     const id = c?.id ?? `mem-${idx}`;
     const ptr = c?.ptr ? String(c.ptr).trim() : null;
@@ -2484,19 +2496,19 @@ export function packMemoryCandidatesForContext(candidates, couplings = [], opts 
     const body = text || `${id}${ptr ? ` (${ptr})` : ''}`;
     const renderedFullText = ptr ? `[${ptr}] ${body}` : body;
     // P0-5 / A4: measure ACTUAL serialized text (including formatted `[ptr] ` prefix), never body-only
-    const renderedFullTokens = Math.max(1, estimateTokens(renderedFullText));
+    const renderedFullTokens = Math.max(1, countText(renderedFullText));
     const callerCost = Number.isFinite(Number(c?.tokenCost)) && Number(c.tokenCost) > 0
       ? Math.round(Number(c.tokenCost))
       : 0;
     const tokenCost = Math.max(callerCost, renderedFullTokens);
 
-    const renderedPtrTokens = Math.max(1, estimateTokens(formatFoldedPointer({ ...c, id, ptr }) + ', '));
+    const renderedPtrTokens = Math.max(1, countText(formatFoldedPointer({ ...c, id, ptr }) + ', '));
     const callerPtrCost = Number.isFinite(Number(c?.pointerTokenCost)) && Number(c.pointerTokenCost) >= 0
       ? Math.round(Number(c.pointerTokenCost))
       : 0;
     const pointerTokenCost = Math.max(callerPtrCost, renderedPtrTokens);
 
-    const renderedWarnTokens = Math.max(1, estimateTokens(`- ${formatCounterfactualWarning({ ...c, id, ptr })}`));
+    const renderedWarnTokens = Math.max(1, countText(`- ${formatCounterfactualWarning({ ...c, id, ptr })}`));
     const callerWarnCost = Number.isFinite(Number(c?.warningTokenCost)) && Number(c.warningTokenCost) > 0
       ? Math.round(Number(c.warningTokenCost))
       : 0;
@@ -2525,6 +2537,30 @@ export function packMemoryCandidatesForContext(candidates, couplings = [], opts 
     };
   });
 
+  // P1-09: Forward ECHO candidate `atomicGroups` and `pairCouplings` into `packContextWithDsb`
+  let resolvedAtomicGroups = Array.isArray(opts.atomicGroups)
+    ? opts.atomicGroups
+    : (Array.isArray(candidates.atomicGroups) ? candidates.atomicGroups : null);
+  if (!resolvedAtomicGroups) {
+    const byGroupId = new Map();
+    for (let i = 0; i < normalized.length; i += 1) {
+      const gid = normalized[i]?.atomicGroupId ?? normalized[i]?.bundleId ?? null;
+      if (!gid) continue;
+      const key = String(gid);
+      let arr = byGroupId.get(key);
+      if (!arr) { arr = []; byGroupId.set(key, arr); }
+      arr.push(normalized[i].id);
+    }
+    const inferred = [];
+    for (const [groupId, memberIds] of byGroupId.entries()) {
+      if (memberIds.length >= 2) inferred.push({ groupId, memberIds });
+    }
+    if (inferred.length > 0) resolvedAtomicGroups = inferred;
+  }
+  const resolvedPairCouplings = Array.isArray(opts.pairCouplings)
+    ? opts.pairCouplings
+    : (Array.isArray(candidates.pairCouplings) ? candidates.pairCouplings : null);
+
   const envelopeTokens = Number.isFinite(Number(opts.envelopeTokens)) && Number(opts.envelopeTokens) >= 0
     ? Math.round(Number(opts.envelopeTokens))
     : 16;
@@ -2535,6 +2571,8 @@ export function packMemoryCandidatesForContext(candidates, couplings = [], opts 
     mode,
     budget,
     envelopeTokens,
+    ...(resolvedAtomicGroups && resolvedAtomicGroups.length > 0 ? { atomicGroups: resolvedAtomicGroups } : {}),
+    ...(resolvedPairCouplings && resolvedPairCouplings.length > 0 ? { pairCouplings: resolvedPairCouplings } : {}),
   });
 
   if (!packRes.ok && packRes.code === INFEASIBLE_HARD_BUDGET) {
@@ -2573,7 +2611,7 @@ export function packMemoryCandidatesForContext(candidates, couplings = [], opts 
 
   // Post-render token verification against budget (P0-5): trim non-hard items if formatting pushed over budget;
   // if hard constraints alone exceed budget after serialization, explicitly return INFEASIBLE_HARD_BUDGET.
-  const measureOut = (items) => (items.length > 0 ? estimateTokens(items.map((x) => x.text).join('\n\n')) : 0) + envelopeTokens;
+  const measureOut = (items) => (items.length > 0 ? countText(items.map((x) => x.text).join('\n\n')) : 0) + envelopeTokens;
   let renderedTotal = measureOut(outItems);
   while (renderedTotal > budget && outItems.some((x) => !x.pinnedHardConstraint)) {
     let dropIdx = -1;
@@ -2790,8 +2828,11 @@ export function buildSixSlotsTelemetry({
       vctxArbitration: {
         ok: Boolean(vctxArbitration.ok),
         mode: String(vctxArbitration.mode || 'unknown'),
+        generationId: vctxArbitration.generationId ?? null,
         B_total: Number(vctxArbitration.B_total) || effBudget,
         B_page_in: Number(vctxArbitration.B_page_in) || 0,
+        pageCap: Number(vctxArbitration.pageCap) || 0,
+        singlePageTokens: Number(vctxArbitration.singlePageTokens) || 0,
         halved: Boolean(vctxArbitration.halved),
         overflow: Boolean(vctxArbitration.overflow),
       },
@@ -2818,9 +2859,23 @@ export function assembleSixSlotMessages({
   packerMode = DEFAULT_CONTEXT_MANAGER_OPTS.packerMode,
   memoryCandidates = null,
   memoryCouplings = [],
+  memoryAtomicGroups = null,
+  memoryPairCouplings = null,
   memoryBudget = null,
   memoryEnvelopeTokens = 16,
   toolsTokens = 0,
+  sessionId = 'default',
+  generationId = null,
+  budgetGeneration = null,
+  pageCap = null,
+  pageInTokens = null,
+  singlePageTokens = null,
+  stagedPageIns = [],
+  activePtrs = null,
+  pagedOutPtrs = [],
+  onCommitActivePtrs = null,
+  deferCommit = false,
+  tokenizerId = 'estimate-tokens-v1',
 } = {}) {
   const s1 = String(persona || '').trim();
   const s2 = String(manual || '').trim();
@@ -2828,6 +2883,13 @@ export function assembleSixSlotMessages({
   const alerts = String(ephemeralSystemAlerts || '').trim();
   const tailText = String(ephemeralTail || '').trim();
   const tailMode = runtimeTail === true;
+
+  // P0-06: Bind real tokenizer specification so tokenizerId actually governs token accounting
+  const effectiveTokenizerId = String(budgetGeneration?.tokenizerId || tokenizerId || 'estimate-tokens-v1');
+  const tokenizerSpec = resolveTokenizerSpec(effectiveTokenizerId);
+  const countText = (txt) => estimateTokensForTokenizer(txt, effectiveTokenizerId);
+  const countMsg = (msg) => estimateMessageTokensForTokenizer(msg, effectiveTokenizerId);
+  const countCtx = (msgs) => estimateContextTokensForTokenizer(msgs, effectiveTokenizerId);
 
   // Slot ① → ② → ③ 固定顺序拼装 system 消息（按变化频率升序，严禁混入动态时钟/水位，保护前缀缓存）
   const stableSystemParts = [s1, s2, s3].filter(Boolean);
@@ -2839,9 +2901,16 @@ export function assembleSixSlotMessages({
 
   const systemMsg = { role: 'system', content: fullSystemContent };
 
-  const budget = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
+  const requestedBudget = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
     ? Number(maxTokens)
     : DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens;
+  // P1-05: Upstream generation budget is a strict ceiling; downstream callers may narrow it, NEVER expand it.
+  const upstreamGenBudget = (budgetGeneration && Number.isFinite(Number(budgetGeneration.budgetTokens)) && Number(budgetGeneration.budgetTokens) > 0)
+    ? Math.floor(Number(budgetGeneration.budgetTokens))
+    : null;
+  const budget = upstreamGenBudget !== null ? Math.min(requestedBudget, upstreamGenBudget) : requestedBudget;
+  const normalizedToolsTokens = Math.max(0, Math.round(Number(toolsTokens) || 0));
+  const toolsProtocolOverhead = normalizedToolsTokens > 0 ? 8 : 0;
   let memoryPackerResult = null;
   const effectiveMaterialItems = Array.isArray(materialItems) ? materialItems.slice() : [];
 
@@ -2905,9 +2974,11 @@ export function assembleSixSlotMessages({
     });
     return [systemMsg, ...dialog];
   };
-  // 预算口径 = 正文 + 包尾（包尾也是这次请求要付的 token）
-  const measure = (msgs) => estimateContextTokens(msgs)
-    + (builtTail ? estimateMessageTokens({ role: 'user', content: builtTail.text }) : 0);
+  // P0-06: 完整请求预算口径 = 正文消息 + 包尾（含角色信封） + 工具定义 + 工具协议封装
+  const measure = (msgs) => countCtx(msgs)
+    + (builtTail ? countMsg({ role: 'user', content: builtTail.text }) : 0)
+    + normalizedToolsTokens
+    + toolsProtocolOverhead;
 
   let assembled = buildCurrent();
   let totalTokens = measure(assembled);
@@ -3033,130 +3104,526 @@ export function assembleSixSlotMessages({
     ? null
     : (String(packerMode).trim().toLowerCase() || null);
   let vctxArbitration = null;
-  if (normalizedPackerMode && Array.isArray(memoryCandidates) && memoryCandidates.length > 0) {
+  let activeBudgetGeneration = null;
+  let budgetSettlement = null;
+
+  const hasExplicitSinglePage = (singlePageTokens !== null && singlePageTokens !== undefined && singlePageTokens !== '')
+    || (budgetGeneration && budgetGeneration.caps && Number.isFinite(Number(budgetGeneration.caps.singlePageTokens)));
+  const hasExplicitPageCap = (pageInTokens !== null && pageInTokens !== undefined && pageInTokens !== '')
+    || (pageCap !== null && pageCap !== undefined && pageCap !== '')
+    || (budgetGeneration && budgetGeneration.caps && Number.isFinite(Number(budgetGeneration.caps.pageInTokens)));
+  const rawPageCap = pageInTokens ?? pageCap ?? budgetGeneration?.caps?.pageInTokens;
+  const rawSinglePage = singlePageTokens ?? budgetGeneration?.caps?.singlePageTokens ?? (pageCap !== null && pageCap !== undefined && pageCap !== '' ? pageCap : undefined);
+  const resolvedGenId = (generationId != null && String(generationId).trim() !== '')
+    ? String(generationId).trim()
+    : (budgetGeneration?.generationId ?? null);
+  const hasStagedPages = Array.isArray(stagedPageIns) && stagedPageIns.length > 0;
+  const hasMemoryCands = Boolean(normalizedPackerMode && Array.isArray(memoryCandidates) && memoryCandidates.length > 0);
+  const runUnifiedBudgetAccount = hasMemoryCands || hasStagedPages || Boolean(budgetGeneration) || Boolean(resolvedGenId) || hasExplicitSinglePage || hasExplicitPageCap;
+
+  if (runUnifiedBudgetAccount) {
     const baseTotalTokens = totalTokens;
     const baseMaterialsSnapshot = keptMaterials.slice();
     const availableWindow = Math.max(0, budget - baseTotalTokens);
-    const estS123 = estimateTokens(s1) + estimateTokens(s2) + estimateTokens(s3) + Math.max(0, Math.round(Number(toolsTokens) || 0));
-    const estInputReserve = input != null ? estimateTokens(String(input)) : 0;
+    const estS123 = countText(s1) + countText(s2) + countText(s3) + normalizedToolsTokens + toolsProtocolOverhead;
+    const estInputReserve = input != null ? countText(String(input)) : 0;
     const estS4 = Math.max(0, baseTotalTokens - estS123 - estInputReserve);
+
+    // P1-05: Strict validation of upstream `budgetGeneration` consistency (`sessionId`, `generationId`, snapshot, budget ceiling)
+    const genIntegrityViolations = [];
+    if (budgetGeneration && typeof budgetGeneration === 'object') {
+      const genSid = budgetGeneration.sessionId != null ? String(budgetGeneration.sessionId) : null;
+      const reqSid = sessionId != null ? String(sessionId) : null;
+      if (genSid && reqSid && reqSid !== 'default' && reqSid !== genSid) {
+        genIntegrityViolations.push({
+          constraint: 'GENERATION_SESSION_MISMATCH',
+          code: 'GENERATION_SESSION_MISMATCH',
+          expectedSessionId: genSid,
+          actualSessionId: reqSid,
+          excessTokens: 0,
+        });
+      }
+      if (generationId != null && String(generationId).trim() !== ''
+        && budgetGeneration.generationId
+        && String(generationId).trim() !== String(budgetGeneration.generationId)) {
+        genIntegrityViolations.push({
+          constraint: 'GENERATION_ID_MISMATCH',
+          code: 'GENERATION_ID_MISMATCH',
+          expectedGenerationId: budgetGeneration.generationId,
+          actualGenerationId: String(generationId).trim(),
+          excessTokens: 0,
+        });
+      }
+      // Snapshot consistency: if caller supplies an explicit non-empty activePtrs array conflicting with generation snapshot
+      if (Array.isArray(activePtrs) && activePtrs.length > 0 && Array.isArray(budgetGeneration.activePtrSnapshot)) {
+        const snapSet = new Set(budgetGeneration.activePtrSnapshot.map((p) => String(typeof p === 'object' && p !== null ? p.ptr : p).trim()).filter(Boolean));
+        const callerList = activePtrs.map((p) => String(typeof p === 'object' && p !== null ? p.ptr : p).trim()).filter(Boolean);
+        const mismatch = callerList.length !== snapSet.size || callerList.some((p) => !snapSet.has(p));
+        if (mismatch) {
+          genIntegrityViolations.push({
+            constraint: 'ACTIVE_PTR_SNAPSHOT_MISMATCH',
+            code: 'ACTIVE_PTR_SNAPSHOT_MISMATCH',
+            excessTokens: 0,
+          });
+        }
+      }
+    }
+
+    const upstreamPageInCap = (budgetGeneration?.caps && Number.isFinite(Number(budgetGeneration.caps.pageInTokens)))
+      ? Math.max(0, Math.floor(Number(budgetGeneration.caps.pageInTokens)))
+      : null;
+    const upstreamSinglePageCap = (budgetGeneration?.caps && Number.isFinite(Number(budgetGeneration.caps.singlePageTokens)))
+      ? Math.max(0, Math.floor(Number(budgetGeneration.caps.singlePageTokens)))
+      : null;
+    const upstreamMemCap = (budgetGeneration?.caps && Number.isFinite(Number(budgetGeneration.caps.memoryTokens)))
+      ? Math.max(0, Math.floor(Number(budgetGeneration.caps.memoryTokens)))
+      : null;
+
+    const reqPageCapNum = (pageInTokens !== null && pageInTokens !== undefined && pageInTokens !== '' && Number.isFinite(Number(pageInTokens)))
+      ? Math.max(0, Math.floor(Number(pageInTokens)))
+      : ((pageCap !== null && pageCap !== undefined && pageCap !== '' && Number.isFinite(Number(pageCap)))
+        ? Math.max(0, Math.floor(Number(pageCap)))
+        : null);
+    const boundedPageCap = reqPageCapNum !== null
+      ? (upstreamPageInCap !== null ? Math.min(reqPageCapNum, upstreamPageInCap) : reqPageCapNum)
+      : upstreamPageInCap;
+
+    const reqSingleCapNum = (singlePageTokens !== null && singlePageTokens !== undefined && singlePageTokens !== '' && Number.isFinite(Number(singlePageTokens)))
+      ? Math.max(0, Math.floor(Number(singlePageTokens)))
+      : ((pageCap !== null && pageCap !== undefined && pageCap !== '' && Number.isFinite(Number(pageCap)))
+        ? Math.max(0, Math.floor(Number(pageCap)))
+        : null);
+    const boundedSingleCap = reqSingleCapNum !== null
+      ? (upstreamSinglePageCap !== null ? Math.min(reqSingleCapNum, upstreamSinglePageCap) : reqSingleCapNum)
+      : upstreamSinglePageCap;
+
     vctxArbitration = arbitrateTurnBudget({
       B_total: budget,
       C_S123: estS123,
       C_S4: estS4,
       C_nav: 0,
       C_S6_reserve: estInputReserve,
+      generationId: resolvedGenId,
+      ...(boundedPageCap !== null ? { pageCap: boundedPageCap } : {}),
+      ...(boundedSingleCap !== null ? { singlePageTokens: boundedSingleCap } : {}),
     });
-    // P1-7: only treat memoryBudget as explicit when NOT null/undefined/empty (avoid Number(null) === 0!)
+
+    const activeSnapshotList = Array.isArray(budgetGeneration?.activePtrSnapshot)
+      ? budgetGeneration.activePtrSnapshot
+      : (activePtrs instanceof Set
+        ? Array.from(activePtrs)
+        : (Array.isArray(activePtrs) ? activePtrs : []));
+    const pagedOutSnapshotList = Array.isArray(budgetGeneration?.pagedOutPtrSnapshot)
+      ? budgetGeneration.pagedOutPtrSnapshot
+      : (Array.isArray(pagedOutPtrs) ? pagedOutPtrs : []);
+
+    const effectivePageInCap = !vctxArbitration.ok
+      ? 0
+      : (boundedPageCap !== null
+        ? Math.min(boundedPageCap, budget)
+        : vctxArbitration.B_page_in);
+    const effectiveSinglePageCap = !vctxArbitration.ok
+      ? 0
+      : (boundedSingleCap !== null
+        ? Math.min(boundedSingleCap, effectivePageInCap)
+        : (vctxArbitration.singlePageTokens ?? effectivePageInCap));
+
     const hasExplicitMemBudget = memoryBudget !== null
       && memoryBudget !== undefined
       && memoryBudget !== ''
       && Number.isFinite(Number(memoryBudget))
       && Number(memoryBudget) >= 0;
-    const vctxSuggested = (vctxArbitration && vctxArbitration.ok && vctxArbitration.B_page_in > 0)
-      ? vctxArbitration.B_page_in
-      : availableWindow;
-    const requestedMemBudget = hasExplicitMemBudget
-      ? Math.floor(Number(memoryBudget))
-      : Math.min(6000, availableWindow, vctxSuggested);
-    const effectiveMemBudget = Math.min(requestedMemBudget, availableWindow);
+    const reqMemCap = hasExplicitMemBudget ? Math.floor(Number(memoryBudget)) : null;
+    const effectiveMemCap = reqMemCap !== null
+      ? (upstreamMemCap !== null ? Math.min(reqMemCap, upstreamMemCap, budget) : Math.min(reqMemCap, budget))
+      : (upstreamMemCap !== null ? Math.min(upstreamMemCap, budget) : budget);
 
-    // Measure exact runtimeTail envelope overhead when injecting a material section into tailMode
-    let tailEnvelopeDelta = 0;
-    if (tailMode) {
-      const probeTail = buildRuntimeTail([
-        keptTail ? { id: 'runtime-state', title: '本轮时空与运行态', text: keptTail } : null,
-        ...fixedTailSections,
-        { id: 'material', title: '本轮背景素材', text: keptMaterials.length > 0 ? `${keptMaterials.map((x) => x.text).join('\n\n')}\n\nPROBE` : 'PROBE' },
-        alerts ? { id: 'alerts', text: alerts } : null,
-      ]);
-      const probeTokens = probeTail ? estimateMessageTokens({ role: 'user', content: probeTail.text }) : 0;
-      const curTailTokens = builtTail ? estimateMessageTokens({ role: 'user', content: builtTail.text }) : 0;
-      tailEnvelopeDelta = Math.max(0, probeTokens - curTailTokens - estimateTokens('PROBE'));
-    }
-    const effEnvelope = Math.max(
-      Number.isFinite(Number(memoryEnvelopeTokens)) && Number(memoryEnvelopeTokens) >= 0 ? Math.round(Number(memoryEnvelopeTokens)) : 16,
-      tailEnvelopeDelta,
-    );
-
-    memoryPackerResult = packMemoryCandidatesForContext(memoryCandidates, memoryCouplings, {
-      packerMode: normalizedPackerMode,
-      budget: effectiveMemBudget,
-      envelopeTokens: effEnvelope,
+    activeBudgetGeneration = createTurnBudgetGeneration({
+      generationId: resolvedGenId ?? vctxArbitration.generationId,
+      sessionId: budgetGeneration?.sessionId ?? sessionId,
+      budgetTokens: budget,
+      tokenizerId: effectiveTokenizerId,
+      fixedCosts: {
+        s123: estS123,
+        history: estS4,
+        nav: 0,
+        inputReserve: estInputReserve,
+        total: Math.max(baseTotalTokens, vctxArbitration.fixedRequiredTotal),
+      },
+      caps: {
+        echoTokens: budgetGeneration?.caps?.echoTokens != null
+          ? Math.min(budgetGeneration.caps.echoTokens, budget)
+          : budget,
+        pageInTokens: effectivePageInCap,
+        singlePageTokens: effectiveSinglePageCap,
+        memoryTokens: effectiveMemCap,
+      },
+      activePtrSnapshot: activeSnapshotList,
+      pagedOutPtrSnapshot: pagedOutSnapshotList,
+      reservations: budgetGeneration?.reservations ?? [],
+      stagedPageIns: hasStagedPages ? stagedPageIns : (budgetGeneration?.stagedPageIns ?? []),
     });
 
-    if (memoryPackerResult && memoryPackerResult.ok && Array.isArray(memoryPackerResult.materialItems) && memoryPackerResult.materialItems.length > 0) {
-      const packedItems = memoryPackerResult.materialItems.map((item, idx) => ({
-        id: item.id || `mem-packed-${idx}`,
-        priority: Number.isFinite(Number(item.priority)) ? Number(item.priority) : 50,
-        pinnedHardConstraint: Boolean(item.pinnedHardConstraint === true),
-        order: keptMaterials.length + idx,
-        text: String(item.text || '').trim(),
-      })).filter((x) => x.text);
+    const normalizedStagedPages = (Array.isArray(activeBudgetGeneration.stagedPageIns) ? activeBudgetGeneration.stagedPageIns : [])
+      .map((p, idx) => {
+        if (!p || typeof p !== 'object') return null;
+        const ptr = p.ptr ? String(p.ptr).trim() : null;
+        const rawText = String(p.text ?? p.snippet ?? '').trim();
+        const renderedText = rawText
+          ? (ptr ? `[COLD_PAGE_IN ${ptr}] ${rawText}` : rawText)
+          : (ptr ? `[COLD_PAGE_IN ${ptr}]` : '');
+        const measured = renderedText ? countText(renderedText) : 0;
+        const callerTok = Number.isFinite(Number(p.tokens ?? p.tokenCost ?? p.tokenReservation))
+          ? Math.max(0, Math.round(Number(p.tokens ?? p.tokenCost ?? p.tokenReservation)))
+          : 0;
+        return {
+          ...p,
+          id: p.id != null ? String(p.id) : `pagein-${idx}`,
+          ptr,
+          renderedText,
+          tokens: Math.max(callerTok, measured),
+          priority: Number.isFinite(Number(p.priority)) ? Number(p.priority) : 35,
+          required: Boolean(p.required === true || p.isHardConstraint === true),
+        };
+      })
+      .filter(Boolean);
 
-      // Append packed items into material slot (in tailMode this goes strictly into runtimeTail,
-      // keeping `assembled` messages & `computePrefixFingerprint` 100% bit-identical!)
-      const tryRenderWithPacked = (items) => {
-        keptMaterials = [...baseMaterialsSnapshot, ...items];
+    const mergeRevokedList = (...lists) => {
+      const out = [];
+      const seenKey = new Set();
+      for (const lst of lists) {
+        if (!Array.isArray(lst)) continue;
+        for (const item of lst) {
+          if (!item || typeof item !== 'object') continue;
+          const k = `${item.id ?? ''}\u0000${item.ptr ?? ''}`;
+          if (seenKey.has(k)) continue;
+          seenKey.add(k);
+          out.push(item);
+        }
+      }
+      return out;
+    };
+
+    const failGenerationIntegrity = () => {
+      const fixedVal = Math.max(baseTotalTokens, vctxArbitration.fixedRequiredTotal);
+      const costs = Object.freeze({
+        fixed: fixedVal,
+        echo: 0,
+        pageIn: 0,
+        memory: 0,
+        tail: 0,
+        total: fixedVal,
+      });
+      const revokedAll = normalizedStagedPages.map((p) => ({
+        ...p,
+        revokedReason: genIntegrityViolations[0]?.code || 'GENERATION_MISMATCH',
+      }));
+      const certificate = Object.freeze({
+        code: BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET,
+        generationId: activeBudgetGeneration.generationId,
+        sessionId: activeBudgetGeneration.sessionId,
+        tokenizerId: effectiveTokenizerId,
+        tokenizerSpec,
+        budgetTokens: budget,
+        caps: { ...activeBudgetGeneration.caps },
+        costs,
+        excessTokens: Math.max(0, fixedVal - budget),
+        violations: genIntegrityViolations,
+      });
+      return {
+        ok: false,
+        infeasible: true,
+        code: genIntegrityViolations[0]?.code || BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET,
+        generationId: activeBudgetGeneration.generationId,
+        sessionId: activeBudgetGeneration.sessionId,
+        tokenizerId: effectiveTokenizerId,
+        tokenizerSpec,
+        budgetTokens: budget,
+        caps: { ...activeBudgetGeneration.caps },
+        costs,
+        committedPageIns: [],
+        revokedPageIns: revokedAll,
+        acceptedMemoryItems: [],
+        revokedMemoryItems: [],
+        acceptedEchoItems: [],
+        revokedEchoItems: [],
+        certificate,
+      };
+    };
+
+    if (genIntegrityViolations.length > 0) {
+      budgetSettlement = failGenerationIntegrity();
+      keptMaterials = baseMaterialsSnapshot;
+      assembled = buildCurrent();
+      totalTokens = measure(assembled);
+    } else if (!vctxArbitration.ok || vctxArbitration.infeasible === true) {
+      // P0-06: Fixed slots (including toolsTokens + protocol overhead) already exceed B_total.
+      // NEVER bypass with a smaller baseTotalTokens or commit any cold pages!
+      const trueFixed = Math.max(baseTotalTokens, vctxArbitration.fixedRequiredTotal);
+      budgetSettlement = settleTurnBudgetGeneration(activeBudgetGeneration, {
+        fixedTokens: trueFixed,
+        pageInItems: normalizedStagedPages,
+        memoryItems: [],
+        tailTokens: 0,
+        tokenizerId: effectiveTokenizerId,
+      });
+      keptMaterials = baseMaterialsSnapshot;
+      assembled = buildCurrent();
+      totalTokens = measure(assembled);
+    } else {
+      const vctxSuggested = (vctxArbitration && vctxArbitration.ok && vctxArbitration.B_page_in > 0)
+        ? vctxArbitration.B_page_in
+        : (boundedPageCap !== null || boundedSingleCap !== null ? 0 : availableWindow);
+      const requestedMemBudget = hasExplicitMemBudget
+        ? Math.min(Math.floor(Number(memoryBudget)), effectiveMemCap)
+        : Math.min(6000, availableWindow, vctxSuggested, effectiveMemCap);
+      const effectiveMemBudget = Math.min(
+        requestedMemBudget,
+        availableWindow,
+        effectiveMemCap,
+        (boundedPageCap !== null || boundedSingleCap !== null) && !hasExplicitMemBudget ? vctxSuggested : availableWindow,
+      );
+
+      if (hasMemoryCands) {
+        let tailEnvelopeDelta = 0;
+        if (tailMode) {
+          const probeTail = buildRuntimeTail([
+            keptTail ? { id: 'runtime-state', title: '本轮时空与运行态', text: keptTail } : null,
+            ...fixedTailSections,
+            { id: 'material', title: '本轮背景素材', text: keptMaterials.length > 0 ? `${keptMaterials.map((x) => x.text).join('\n\n')}\n\nPROBE` : 'PROBE' },
+            alerts ? { id: 'alerts', text: alerts } : null,
+          ]);
+          const probeTokens = probeTail ? countMsg({ role: 'user', content: probeTail.text }) : 0;
+          const curTailTokens = builtTail ? countMsg({ role: 'user', content: builtTail.text }) : 0;
+          tailEnvelopeDelta = Math.max(0, probeTokens - curTailTokens - countText('PROBE'));
+        }
+        const effEnvelope = Math.max(
+          Number.isFinite(Number(memoryEnvelopeTokens)) && Number(memoryEnvelopeTokens) >= 0 ? Math.round(Number(memoryEnvelopeTokens)) : 16,
+          tailEnvelopeDelta,
+        );
+
+        memoryPackerResult = packMemoryCandidatesForContext(memoryCandidates, memoryCouplings, {
+          packerMode: normalizedPackerMode,
+          budget: effectiveMemBudget,
+          envelopeTokens: effEnvelope,
+          tokenizerId: effectiveTokenizerId,
+          ...(memoryAtomicGroups ? { atomicGroups: memoryAtomicGroups } : {}),
+          ...(memoryPairCouplings ? { pairCouplings: memoryPairCouplings } : {}),
+        });
+      }
+
+      const packedMaterialItems = (memoryPackerResult && memoryPackerResult.ok && Array.isArray(memoryPackerResult.materialItems))
+        ? memoryPackerResult.materialItems.map((item, idx) => ({
+            id: item.id || `mem-packed-${idx}`,
+            priority: Number.isFinite(Number(item.priority)) ? Number(item.priority) : 50,
+            pinnedHardConstraint: Boolean(item.pinnedHardConstraint === true),
+            required: Boolean(item.pinnedHardConstraint === true),
+            order: baseMaterialsSnapshot.length + idx,
+            text: String(item.text || '').trim(),
+            tokens: countText(String(item.text || '').trim()),
+          })).filter((x) => x.text)
+        : [];
+
+      const renderWithSelection = (memItems, pageItems) => {
+        const pageMaterials = pageItems
+          .filter((p) => p.renderedText)
+          .map((p, idx) => ({
+            id: `pagein:${p.ptr || p.id || idx}`,
+            priority: p.priority,
+            pinnedHardConstraint: Boolean(p.required),
+            order: baseMaterialsSnapshot.length + memItems.length + idx,
+            text: p.renderedText,
+          }));
+        keptMaterials = [...baseMaterialsSnapshot, ...memItems, ...pageMaterials];
         assembled = buildCurrent();
         totalTokens = measure(assembled);
         return totalTokens;
       };
 
-      const workingPacked = packedItems.slice();
-      tryRenderWithPacked(workingPacked);
+      const preSettlement = settleTurnBudgetGeneration(activeBudgetGeneration, {
+        fixedTokens: baseTotalTokens,
+        pageInItems: normalizedStagedPages,
+        memoryItems: packedMaterialItems,
+        tailTokens: 0,
+        tokenizerId: effectiveTokenizerId,
+      });
 
-      // P0-5 post-assembly verification: trim non-hard packed items if final serialized message exceeds budget
-      while (totalTokens > budget && workingPacked.some((x) => !x.pinnedHardConstraint)) {
-        let dropIdx = -1;
-        for (let i = 0; i < workingPacked.length; i++) {
-          if (workingPacked[i].pinnedHardConstraint) continue;
-          if (dropIdx < 0 || workingPacked[i].priority >= workingPacked[dropIdx].priority) {
-            dropIdx = i;
-          }
-        }
-        if (dropIdx < 0) break;
-        const [removed] = workingPacked.splice(dropIdx, 1);
-        droppedMaterials.push(removed.id);
-        tryRenderWithPacked(workingPacked);
-      }
+      // P1-04: Transaction-scoped accumulated revocations shared across pre-settlement, serialization trim, and final settlement
+      const txnRevokedPages = Array.isArray(preSettlement.revokedPageIns) ? preSettlement.revokedPageIns.slice() : [];
+      const txnRevokedMem = Array.isArray(preSettlement.revokedMemoryItems) ? preSettlement.revokedMemoryItems.slice() : [];
+      const txnRevokedEcho = Array.isArray(preSettlement.revokedEchoItems) ? preSettlement.revokedEchoItems.slice() : [];
 
-      if (totalTokens > budget) {
-        // Hard constraints rendered into full message still exceed total `budget` -> roll back memory injection
-        // to preserve total budget compliance & prefix stability, and explicitly report INFEASIBLE_HARD_BUDGET (P0-5).
-        const overflowTokens = totalTokens;
+      if (memoryPackerResult && !memoryPackerResult.ok && memoryPackerResult.code === INFEASIBLE_HARD_BUDGET) {
+        // P1-03: Report TRUE minimum required tokens (NEVER fabricate `budget - baseTotalTokens + 1`)
+        // so MEMORY_CAP vs TOTAL_BUDGET violations are reported independently and accurately!
+        const trueRequiredHardTokens = Math.max(
+          1,
+          Math.round(Number(memoryPackerResult.minRequiredTokens ?? memoryPackerResult.usedTokens ?? 1)),
+        );
+        const memHardSettlement = settleTurnBudgetGeneration(
+          createTurnBudgetGeneration({
+            ...activeBudgetGeneration,
+            caps: {
+              ...activeBudgetGeneration.caps,
+              memoryTokens: Math.min(activeBudgetGeneration.caps.memoryTokens, effectiveMemBudget),
+            },
+          }),
+          {
+            fixedTokens: baseTotalTokens,
+            pageInItems: normalizedStagedPages,
+            memoryItems: [{ id: 'dsb-hard-constraints', tokens: trueRequiredHardTokens, required: true }],
+            tailTokens: 0,
+            tokenizerId: effectiveTokenizerId,
+          },
+        );
+        budgetSettlement = {
+          ...memHardSettlement,
+          revokedPageIns: mergeRevokedList(txnRevokedPages, memHardSettlement.revokedPageIns),
+          revokedMemoryItems: mergeRevokedList(txnRevokedMem, memHardSettlement.revokedMemoryItems),
+          revokedEchoItems: mergeRevokedList(txnRevokedEcho, memHardSettlement.revokedEchoItems),
+        };
         keptMaterials = baseMaterialsSnapshot;
         assembled = buildCurrent();
         totalTokens = measure(assembled);
-        memoryPackerResult = {
-          ...memoryPackerResult,
-          ok: false,
-          code: INFEASIBLE_HARD_BUDGET,
-          infeasible: true,
-          usedTokens: overflowTokens - baseTotalTokens,
-          totalTokens: overflowTokens,
-          budgetTokens: budget,
-          materialItems: [],
-          metrics: {
-            ...memoryPackerResult.metrics,
-            budgetCompliant: false,
-            infeasibleHardBudget: true,
-          },
-        };
+      } else if (!preSettlement.ok) {
+        budgetSettlement = preSettlement;
+        keptMaterials = baseMaterialsSnapshot;
+        assembled = buildCurrent();
+        totalTokens = measure(assembled);
+        if (memoryPackerResult) {
+          memoryPackerResult = {
+            ...memoryPackerResult,
+            ok: false,
+            code: INFEASIBLE_HARD_BUDGET,
+            infeasible: true,
+            materialItems: [],
+            certificate: preSettlement.certificate,
+            metrics: {
+              ...memoryPackerResult.metrics,
+              budgetCompliant: false,
+              infeasibleHardBudget: true,
+            },
+          };
+        }
       } else {
-        const actualMemoryDelta = Math.max(0, totalTokens - baseTotalTokens);
-        memoryPackerResult = {
-          ...memoryPackerResult,
-          usedTokens: Math.max(memoryPackerResult.usedTokens, actualMemoryDelta),
-          effectiveBudget: effectiveMemBudget,
-        };
+        let workingMem = packedMaterialItems.filter((m) => preSettlement.acceptedMemoryItems.some((a) => a.id === m.id));
+        let workingPages = preSettlement.committedPageIns.slice();
+        renderWithSelection(workingMem, workingPages);
+
+        while (totalTokens > budget && (workingPages.some((p) => !p.required) || workingMem.some((m) => !m.pinnedHardConstraint))) {
+          if (workingPages.some((p) => !p.required)) {
+            let dropIdx = -1;
+            for (let i = 0; i < workingPages.length; i += 1) {
+              if (workingPages[i].required) continue;
+              if (dropIdx < 0 || workingPages[i].priority >= workingPages[dropIdx].priority) dropIdx = i;
+            }
+            if (dropIdx >= 0) {
+              const [removed] = workingPages.splice(dropIdx, 1);
+              droppedMaterials.push(`pagein:${removed.ptr || removed.id}`);
+              txnRevokedPages.push({ ...removed, revokedReason: 'TOTAL_BUDGET_EXCEEDED', budgetTokens: budget });
+              renderWithSelection(workingMem, workingPages);
+              continue;
+            }
+          }
+          let dropIdx = -1;
+          for (let i = 0; i < workingMem.length; i += 1) {
+            if (workingMem[i].pinnedHardConstraint) continue;
+            if (dropIdx < 0 || workingMem[i].priority >= workingMem[dropIdx].priority) dropIdx = i;
+          }
+          if (dropIdx < 0) break;
+          const [removed] = workingMem.splice(dropIdx, 1);
+          droppedMaterials.push(removed.id);
+          txnRevokedMem.push({ ...removed, revokedReason: 'TOTAL_BUDGET_EXCEEDED', budgetTokens: budget });
+          renderWithSelection(workingMem, workingPages);
+        }
+
+        const serializedExtraTokens = Math.max(0, totalTokens - baseTotalTokens);
+        const sumPageTok = workingPages.reduce((acc, p) => acc + p.tokens, 0);
+        const sumMemTok = workingMem.reduce((acc, m) => acc + m.tokens, 0);
+        const envelopeTailDelta = Math.max(0, serializedExtraTokens - sumPageTok - sumMemTok);
+
+        let finalSettle = settleTurnBudgetGeneration(activeBudgetGeneration, {
+          fixedTokens: baseTotalTokens,
+          pageInItems: workingPages,
+          memoryItems: workingMem,
+          tailTokens: envelopeTailDelta,
+          tokenizerId: effectiveTokenizerId,
+        });
+
+        if (!finalSettle.ok || totalTokens > budget) {
+          const overflowTokens = totalTokens;
+          keptMaterials = baseMaterialsSnapshot;
+          assembled = buildCurrent();
+          totalTokens = measure(assembled);
+          if (finalSettle.ok) {
+            finalSettle = settleTurnBudgetGeneration(activeBudgetGeneration, {
+              fixedTokens: baseTotalTokens,
+              pageInItems: workingPages.map((p) => ({ ...p, required: true })),
+              memoryItems: workingMem.map((m) => ({ ...m, required: true })),
+              tailTokens: Math.max(envelopeTailDelta, overflowTokens - baseTotalTokens - sumPageTok - sumMemTok),
+              tokenizerId: effectiveTokenizerId,
+            });
+          }
+          budgetSettlement = {
+            ...finalSettle,
+            revokedPageIns: mergeRevokedList(txnRevokedPages, finalSettle.revokedPageIns),
+            revokedMemoryItems: mergeRevokedList(txnRevokedMem, finalSettle.revokedMemoryItems),
+            revokedEchoItems: mergeRevokedList(txnRevokedEcho, finalSettle.revokedEchoItems),
+          };
+          if (memoryPackerResult) {
+            memoryPackerResult = {
+              ...memoryPackerResult,
+              ok: false,
+              code: INFEASIBLE_HARD_BUDGET,
+              infeasible: true,
+              usedTokens: overflowTokens - baseTotalTokens,
+              totalTokens: overflowTokens,
+              budgetTokens: budget,
+              materialItems: [],
+              certificate: budgetSettlement.certificate,
+              metrics: {
+                ...memoryPackerResult.metrics,
+                budgetCompliant: false,
+                infeasibleHardBudget: true,
+              },
+            };
+          }
+        } else {
+          budgetSettlement = {
+            ...finalSettle,
+            revokedPageIns: mergeRevokedList(txnRevokedPages, finalSettle.revokedPageIns),
+            revokedMemoryItems: mergeRevokedList(txnRevokedMem, finalSettle.revokedMemoryItems),
+            revokedEchoItems: mergeRevokedList(txnRevokedEcho, finalSettle.revokedEchoItems),
+          };
+          if (memoryPackerResult) {
+            const actualMemoryDelta = Math.max(0, totalTokens - baseTotalTokens - sumPageTok);
+            memoryPackerResult = {
+              ...memoryPackerResult,
+              usedTokens: Math.max(memoryPackerResult.usedTokens, actualMemoryDelta),
+              effectiveBudget: effectiveMemBudget,
+            };
+          }
+          // P1-04: Only commit activePtrs when caller is NOT deferring commit until post-compaction finalization
+          if (!deferCommit && budgetSettlement.committedPageIns.length > 0) {
+            if (activePtrs instanceof Set) {
+              for (const p of budgetSettlement.committedPageIns) {
+                if (p.ptr) activePtrs.add(p.ptr);
+              }
+            } else if (activePtrs && typeof activePtrs.commitActivePtrs === 'function') {
+              activePtrs.commitActivePtrs(activeBudgetGeneration.sessionId, budgetSettlement);
+            }
+            if (typeof onCommitActivePtrs === 'function') {
+              onCommitActivePtrs(budgetSettlement.committedPageIns, budgetSettlement);
+            }
+          }
+        }
       }
     }
   }
 
   // 计算六槽位精确分布（无显式 input 时，从锚点/末条 user 分离出 Slot ⑥ input token，便于观测）
-  const rawHistoryTokens = keptHistory.reduce((acc, m) => acc + estimateMessageTokens(m), 0);
-  let inputTokens = input != null ? estimateTokens(String(input)) : 0;
+  const rawHistoryTokens = keptHistory.reduce((acc, m) => acc + countMsg(m), 0);
+  let inputTokens = input != null ? countText(String(input)) : 0;
   let historyTokens = rawHistoryTokens;
   if (input == null && keptHistory.length > 0) {
     const effAnchor = (Number.isInteger(anchorUserIndex) && anchorUserIndex >= 0)
@@ -3171,21 +3638,21 @@ export function assembleSixSlotMessages({
       }
     }
     if (userIdx >= 0) {
-      inputTokens = estimateMessageTokens(keptHistory[userIdx]);
+      inputTokens = countMsg(keptHistory[userIdx]);
       historyTokens = Math.max(0, rawHistoryTokens - inputTokens);
     }
   }
 
   // 包尾模式下 Slot ⑤ 的观测口径 = 整个包尾（素材 + 时空运行态 + 记忆召回 + 提醒）
   const materialTokens = tailMode
-    ? (builtTail ? estimateTokens(builtTail.text) : 0)
-    : keptMaterials.reduce((acc, x) => acc + estimateTokens(x.text), 0)
-      + (keptTail ? estimateTokens(keptTail) : 0);
+    ? (builtTail ? countText(builtTail.text) : 0)
+    : keptMaterials.reduce((acc, x) => acc + countText(x.text), 0)
+      + (keptTail ? countText(keptTail) : 0);
 
   const sixSlotBreakdown = {
-    persona: estimateTokens(s1),
-    manual: estimateTokens(s2),
-    index: estimateTokens(s3),
+    persona: countText(s1),
+    manual: countText(s2),
+    index: countText(s3),
     history: historyTokens,
     material: materialTokens,
     input: inputTokens,
@@ -3217,12 +3684,16 @@ export function assembleSixSlotMessages({
     sixSlots,
     totalTokens,
     budgetTokens: budget,
+    tokenizerId: effectiveTokenizerId,
+    tokenizerSpec,
     watermarkRatio: budget > 0 ? totalTokens / budget : 0,
     stableSystemPrefix: stableSystemContent,
     systemPrefixHash: sysPrefixHash,
     droppedMaterials,
     droppedHistoryMessages,
     runtimeTail: builtTail,
+    ...(activeBudgetGeneration ? { budgetGeneration: activeBudgetGeneration } : {}),
+    ...(budgetSettlement ? { budgetSettlement } : {}),
     ...(dsbDecisionSummary ? { dsbDecisionSummary } : {}),
     ...(memoryPackerResult ? { memoryPacker: memoryPackerResult } : {}),
   };
@@ -3280,15 +3751,32 @@ export function prepareHarnessContext({
   packerMode = DEFAULT_CONTEXT_MANAGER_OPTS.packerMode,
   memoryCandidates = null,
   memoryCouplings = [],
+  memoryAtomicGroups = null,
+  memoryPairCouplings = null,
   memoryBudget = null,
   memoryEnvelopeTokens = 16,
   toolsTokens = 0,
+  generationId = null,
+  budgetGeneration = null,
+  pageCap = null,
+  pageInTokens = null,
+  singlePageTokens = null,
+  stagedPageIns = [],
+  activePtrs = null,
+  pagedOutPtrs = [],
+  onCommitActivePtrs = null,
+  deferCommit = false,
+  tokenizerId = 'estimate-tokens-v1',
 } = {}) {
   const sid = String(sessionId || '');
   // maxFrames is a storage page hint. It must never truncate the active history
   // before checkpoint selection, otherwise the prefix slides on every turn.
   const fetchLimit = Number.MAX_SAFE_INTEGER;
-  const budget = Math.max(2000, Number(maxTokens) || DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens);
+  const effectiveTokenizerId = String(budgetGeneration?.tokenizerId || tokenizerId || 'estimate-tokens-v1');
+  const rawMaxTok = Math.max(2000, Number(maxTokens) || DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens);
+  const budget = (budgetGeneration && Number.isFinite(Number(budgetGeneration.budgetTokens)) && Number(budgetGeneration.budgetTokens) > 0)
+    ? Math.min(rawMaxTok, Math.floor(Number(budgetGeneration.budgetTokens)))
+    : rawMaxTok;
   const watermark = clamp(
     Number(compactWatermarkRatio) || DEFAULT_CONTEXT_MANAGER_OPTS.compactWatermarkRatio,
     0.4,
@@ -3345,9 +3833,13 @@ export function prepareHarnessContext({
       maxStickyImages,
       repairToolProtocol: true,
     });
-    const toolsEstimatedTokens = Array.isArray(tools) && tools.length > 0
-      ? estimateTokens(JSON.stringify(canonicalizeTools(tools)))
+    const computedToolsTokens = Array.isArray(tools) && tools.length > 0
+      ? estimateTokensForTokenizer(JSON.stringify(canonicalizeTools(tools)), effectiveTokenizerId)
       : 0;
+    const callerToolsTokens = Number.isFinite(Number(toolsTokens)) && Number(toolsTokens) > 0
+      ? Math.round(Number(toolsTokens))
+      : 0;
+    const toolsEstimatedTokens = Math.max(computedToolsTokens, callerToolsTokens);
     const assembled = assembleSixSlotMessages({
       persona,
       manual,
@@ -3365,9 +3857,24 @@ export function prepareHarnessContext({
       packerMode,
       memoryCandidates,
       memoryCouplings,
+      memoryAtomicGroups,
+      memoryPairCouplings,
       memoryBudget,
       memoryEnvelopeTokens,
       toolsTokens: toolsEstimatedTokens,
+      sessionId: sid || 'default',
+      generationId,
+      budgetGeneration,
+      pageCap,
+      pageInTokens,
+      singlePageTokens,
+      stagedPageIns,
+      activePtrs,
+      pagedOutPtrs,
+      onCommitActivePtrs,
+      // P1-04: Always defer activePtrs commit until auto-compaction & second pass have finalized
+      deferCommit: true,
+      tokenizerId: effectiveTokenizerId,
     });
     return { raw, win, folded: projected, dialogMeta, assembled };
   };
@@ -3407,6 +3914,22 @@ export function prepareHarnessContext({
         turnThinkingMap.clear();
       }
       pass = loadAndProject(true);
+    }
+  }
+
+  // P1-04: Single commit after auto-compaction / second assembly pass has completely finished
+  const finalSettlement = pass.assembled?.budgetSettlement || null;
+  const finalGen = pass.assembled?.budgetGeneration || null;
+  if (!deferCommit && finalSettlement && finalSettlement.ok === true && Array.isArray(finalSettlement.committedPageIns) && finalSettlement.committedPageIns.length > 0) {
+    if (activePtrs instanceof Set) {
+      for (const p of finalSettlement.committedPageIns) {
+        if (p.ptr) activePtrs.add(p.ptr);
+      }
+    } else if (activePtrs && typeof activePtrs.commitActivePtrs === 'function') {
+      activePtrs.commitActivePtrs(finalGen?.sessionId || sid || 'default', finalSettlement);
+    }
+    if (typeof onCommitActivePtrs === 'function') {
+      onCommitActivePtrs(finalSettlement.committedPageIns, finalSettlement);
     }
   }
 
@@ -3485,6 +4008,8 @@ export function prepareHarnessContext({
     droppedHistoryMessages: pass.assembled.droppedHistoryMessages,
     // 包尾（buildRuntimeTail 的产物；全空时为 null = 不发信封）。指纹只覆盖正文，包尾永远不进前缀统计。
     runtimeTail: pass.assembled.runtimeTail || null,
+    ...(pass.assembled.budgetGeneration ? { budgetGeneration: pass.assembled.budgetGeneration } : {}),
+    ...(pass.assembled.budgetSettlement ? { budgetSettlement: pass.assembled.budgetSettlement } : {}),
     ...(pass.assembled.dsbDecisionSummary ? { dsbDecisionSummary: pass.assembled.dsbDecisionSummary } : {}),
     ...(pass.assembled.memoryPacker ? { memoryPacker: pass.assembled.memoryPacker } : {}),
   };

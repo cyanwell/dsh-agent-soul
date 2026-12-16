@@ -850,6 +850,231 @@ export function ensureGraphSchema(db) {
   db.exec('CREATE INDEX IF NOT EXISTS ge_kind ON ge (kind, weight DESC)');
   db.exec('CREATE TABLE IF NOT EXISTS gstate (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID');
   ensureDampingSchema(db);
+  ensureHistoricalBridgeSchema(db);
+}
+
+export const HISTORICAL_BRIDGE_WEIGHTS = Object.freeze({
+  historical_bridge: 0.70,
+  same_group_adjacent_same_speaker: 0.95,
+  same_group_adjacent_diff_speaker: 0.55,
+  same_speaker_recent: 0.60,
+});
+
+/**
+ * 专用在线增量历史回连表（historical_bridge，RFC §2.2）。
+ * 物理隔离于 gn/ge 与 ge_conflict，绝不复制原文正文，仅存规范门牌、边型、权重与四时间/治理元数据。
+ */
+export function ensureHistoricalBridgeSchema(db) {
+  if (!db || typeof db.exec !== 'function') return;
+  const createTableSql = (tableName) => [
+    `CREATE TABLE IF NOT EXISTS ${tableName} (`,
+    '  echo_source_id TEXT NOT NULL,',
+    '  from_ptr TEXT NOT NULL,',
+    '  to_ptr TEXT NOT NULL,',
+    '  edge_kind TEXT NOT NULL,',
+    '  weight REAL NOT NULL CHECK (weight >= 0 AND weight <= 1),',
+    '  source_epoch INTEGER NOT NULL DEFAULT 0,',
+    '  valid_from_ms INTEGER,',
+    '  valid_until_ms INTEGER,',
+    '  recorded_at_ms INTEGER NOT NULL DEFAULT 0,',
+    '  governance_version INTEGER NOT NULL DEFAULT 1,',
+    '  PRIMARY KEY (echo_source_id, source_epoch, from_ptr, to_ptr, edge_kind)',
+    ') WITHOUT ROWID',
+  ].join(' ');
+
+  if (hasHistoricalBridgeTable(db)) {
+    // P1-08: Seamless schema upgrade when legacy historical_bridge lacks source_epoch in PRIMARY KEY
+    let epochInPk = false;
+    try {
+      const cols = db.prepare('PRAGMA table_info(historical_bridge)').all();
+      const epochCol = cols.find((c) => c && c.name === 'source_epoch');
+      epochInPk = Boolean(epochCol && Number(epochCol.pk) > 0);
+    } catch {
+      epochInPk = true;
+    }
+    if (!epochInPk) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec('DROP TABLE IF EXISTS historical_bridge__v43_mig');
+        db.exec(createTableSql('historical_bridge__v43_mig'));
+        db.exec(
+          'INSERT OR REPLACE INTO historical_bridge__v43_mig (' +
+          '  echo_source_id, from_ptr, to_ptr, edge_kind, weight, source_epoch,' +
+          '  valid_from_ms, valid_until_ms, recorded_at_ms, governance_version' +
+          ') SELECT ' +
+          '  echo_source_id, from_ptr, to_ptr, edge_kind, weight, COALESCE(source_epoch, 0),' +
+          '  valid_from_ms, valid_until_ms, COALESCE(recorded_at_ms, 0), COALESCE(governance_version, 1)' +
+          ' FROM historical_bridge'
+        );
+        db.exec('DROP TABLE historical_bridge');
+        db.exec('ALTER TABLE historical_bridge__v43_mig RENAME TO historical_bridge');
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    }
+  } else {
+    db.exec(createTableSql('historical_bridge'));
+  }
+
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_historical_bridge_to ON historical_bridge (echo_source_id, source_epoch, to_ptr)'
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_historical_bridge_epoch ON historical_bridge (echo_source_id, source_epoch, from_ptr)'
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_historical_bridge_kind ON historical_bridge (echo_source_id, edge_kind, recorded_at_ms DESC)'
+  );
+}
+
+function hasHistoricalBridgeTable(db) {
+  if (!db || typeof db.prepare !== 'function') return false;
+  try {
+    const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'historical_bridge'").get();
+    return Boolean(row && row.name === 'historical_bridge');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 批量写入 historical_bridge 专用表（绝不写入原文正文，绝不触碰 gn/ge/ge_conflict）。
+ */
+export function upsertHistoricalBridgeEdges(graphDb, edges = []) {
+  if (!graphDb || typeof graphDb.prepare !== 'function') {
+    return { ok: false, code: 'GRAPH_UNAVAILABLE', upserted: 0 };
+  }
+  const list = Array.isArray(edges) ? edges : [];
+  if (list.length === 0) return { ok: true, upserted: 0 };
+  ensureHistoricalBridgeSchema(graphDb);
+  const stmt = graphDb.prepare(
+    'INSERT INTO historical_bridge (' +
+    '  echo_source_id, from_ptr, to_ptr, edge_kind, weight, source_epoch,' +
+    '  valid_from_ms, valid_until_ms, recorded_at_ms, governance_version' +
+    ') VALUES (?,?,?,?,?,?,?,?,?,?) ' +
+    'ON CONFLICT(echo_source_id, source_epoch, from_ptr, to_ptr, edge_kind) DO UPDATE SET ' +
+    '  weight = MAX(historical_bridge.weight, excluded.weight), ' +
+    '  valid_from_ms = COALESCE(excluded.valid_from_ms, historical_bridge.valid_from_ms), ' +
+    '  valid_until_ms = COALESCE(excluded.valid_until_ms, historical_bridge.valid_until_ms), ' +
+    '  recorded_at_ms = MAX(historical_bridge.recorded_at_ms, excluded.recorded_at_ms), ' +
+    '  governance_version = MAX(historical_bridge.governance_version, excluded.governance_version)'
+  );
+  let upserted = 0;
+  graphDb.exec('BEGIN IMMEDIATE');
+  try {
+    for (const e of list) {
+      if (!e || typeof e !== 'object') continue;
+      const sid = String(e.echoSourceId ?? e.echo_source_id ?? '').trim();
+      const fromPtr = String(e.fromPtr ?? e.from_ptr ?? '').trim();
+      const toPtr = String(e.toPtr ?? e.to_ptr ?? '').trim();
+      const kind = String(e.edgeKind ?? e.edge_kind ?? 'historical_bridge').trim();
+      const w = Number(e.weight);
+      if (!sid || !fromPtr || !toPtr || fromPtr === toPtr || !kind) continue;
+      if (!Number.isFinite(w) || w < 0 || w > 1) continue;
+      const sourceEpoch = Number.isFinite(Number(e.sourceEpoch ?? e.source_epoch))
+        ? Math.trunc(Number(e.sourceEpoch ?? e.source_epoch))
+        : 0;
+      const validFromMs = (e.validFromMs ?? e.valid_from_ms) != null && Number.isFinite(Number(e.validFromMs ?? e.valid_from_ms))
+        ? Math.trunc(Number(e.validFromMs ?? e.valid_from_ms))
+        : null;
+      const validUntilMs = (e.validUntilMs ?? e.valid_until_ms) != null && Number.isFinite(Number(e.validUntilMs ?? e.valid_until_ms))
+        ? Math.trunc(Number(e.validUntilMs ?? e.valid_until_ms))
+        : null;
+      const recordedAtMs = Number.isFinite(Number(e.recordedAtMs ?? e.recorded_at_ms))
+        ? Math.trunc(Number(e.recordedAtMs ?? e.recorded_at_ms))
+        : 0;
+      const governanceVersion = Number.isFinite(Number(e.governanceVersion ?? e.governance_version))
+        ? Math.trunc(Number(e.governanceVersion ?? e.governance_version))
+        : 1;
+      stmt.run(sid, fromPtr, toPtr, kind, Math.round(w * 10000) / 10000, sourceEpoch, validFromMs, validUntilMs, recordedAtMs, governanceVersion);
+      upserted += 1;
+    }
+    graphDb.exec('COMMIT');
+  } catch (err) {
+    try { graphDb.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+  return { ok: true, upserted };
+}
+
+/**
+ * 只读加载 historical_bridge 边（兼容旧库无表零写入，支持门牌过滤与 (v, tau, g) 切片）。
+ */
+export function loadHistoricalBridgeEdges(graphDb, opts = {}) {
+  if (!graphDb || typeof graphDb.prepare !== 'function') return [];
+  if (!hasHistoricalBridgeTable(graphDb)) return [];
+  const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? opts.limit : 2000;
+  const where = [];
+  const params = [];
+
+  if (opts.echoSourceId) {
+    where.push('echo_source_id = ?');
+    params.push(String(opts.echoSourceId));
+  }
+  if (opts.sourceEpoch != null && Number.isFinite(Number(opts.sourceEpoch))) {
+    where.push('source_epoch = ?');
+    params.push(Math.trunc(Number(opts.sourceEpoch)));
+  }
+  if (opts.maxSourceEpoch != null && Number.isFinite(Number(opts.maxSourceEpoch))) {
+    where.push('source_epoch <= ?');
+    params.push(Math.trunc(Number(opts.maxSourceEpoch)));
+  }
+  if (Array.isArray(opts.edgeKinds) && opts.edgeKinds.length > 0) {
+    const cleanKinds = opts.edgeKinds.map(String).filter(Boolean);
+    if (cleanKinds.length > 0) {
+      where.push('edge_kind IN (' + cleanKinds.map(() => '?').join(',') + ')');
+      params.push(...cleanKinds);
+    }
+  }
+  if (Array.isArray(opts.ptrs) && opts.ptrs.length > 0) {
+    const uniqPtrs = Array.from(new Set(opts.ptrs.map((p) => String(p || '').trim()).filter(Boolean)));
+    if (uniqPtrs.length > 0) {
+      const ph = uniqPtrs.map(() => '?').join(',');
+      where.push('(from_ptr IN (' + ph + ') OR to_ptr IN (' + ph + '))');
+      params.push(...uniqPtrs, ...uniqPtrs);
+    }
+  }
+  if (opts.knownAtMs != null && Number.isFinite(Number(opts.knownAtMs))) {
+    where.push('recorded_at_ms <= ?');
+    params.push(Math.trunc(Number(opts.knownAtMs)));
+  }
+  if (opts.governanceVersion != null && Number.isFinite(Number(opts.governanceVersion))) {
+    where.push('governance_version <= ?');
+    params.push(Math.trunc(Number(opts.governanceVersion)));
+  }
+  if (opts.validAtMs != null && Number.isFinite(Number(opts.validAtMs))) {
+    const vMs = Math.trunc(Number(opts.validAtMs));
+    where.push('(valid_from_ms IS NULL OR valid_from_ms <= ?)');
+    where.push('(valid_until_ms IS NULL OR ? < valid_until_ms)');
+    params.push(vMs, vMs);
+  }
+
+  const sql =
+    'SELECT echo_source_id, from_ptr, to_ptr, edge_kind, weight, source_epoch,' +
+    ' valid_from_ms, valid_until_ms, recorded_at_ms, governance_version' +
+    ' FROM historical_bridge' +
+    (where.length > 0 ? ' WHERE ' + where.join(' AND ') : '') +
+    ' ORDER BY recorded_at_ms DESC, from_ptr ASC, to_ptr ASC LIMIT ?';
+  params.push(limit);
+
+  try {
+    return graphDb.prepare(sql).all(...params).map((r) => ({
+      echoSourceId: String(r.echo_source_id),
+      fromPtr: String(r.from_ptr),
+      toPtr: String(r.to_ptr),
+      edgeKind: String(r.edge_kind),
+      weight: Number(r.weight),
+      sourceEpoch: Number(r.source_epoch) || 0,
+      validFromMs: r.valid_from_ms == null ? null : Number(r.valid_from_ms),
+      validUntilMs: r.valid_until_ms == null ? null : Number(r.valid_until_ms),
+      recordedAtMs: Number(r.recorded_at_ms) || 0,
+      governanceVersion: Number(r.governance_version) || 1,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 /**

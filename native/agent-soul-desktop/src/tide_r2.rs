@@ -4268,7 +4268,8 @@ pub fn render_ui_preset_showcase_cards(
                 vec2(rect.width() - 24.0, 62.0),
             );
             let preview_r = match eff_surface {
-                crate::theme::SurfaceStyleOverride::Chamfer => 0u8,
+                crate::theme::SurfaceStyleOverride::Chamfer
+                | crate::theme::SurfaceStyleOverride::TacticalHud => 0u8,
                 crate::theme::SurfaceStyleOverride::Paper => 3u8,
                 crate::theme::SurfaceStyleOverride::LiquidGlass => 10u8,
                 crate::theme::SurfaceStyleOverride::Glass
@@ -4276,11 +4277,19 @@ pub fn render_ui_preset_showcase_cards(
                 crate::theme::SurfaceStyleOverride::Bookmark => 6u8,
                 crate::theme::SurfaceStyleOverride::Solid => 4u8,
             };
-            if eff_surface == crate::theme::SurfaceStyleOverride::Chamfer {
+            if matches!(
+                eff_surface,
+                crate::theme::SurfaceStyleOverride::Chamfer
+                    | crate::theme::SurfaceStyleOverride::TacticalHud
+            ) {
                 let pts = crate::soul_gfx::fallback_cpu::build_shape_perimeter_points(
                     preview_rect,
                     crate::soul_gfx::ClipShape::Chamfer45 {
-                        corners: [3.0, 9.0, 3.0, 9.0],
+                        corners: if eff_surface == crate::theme::SurfaceStyleOverride::TacticalHud {
+                            [2.0, 10.0, 2.0, 10.0]
+                        } else {
+                            [3.0, 9.0, 3.0, 9.0]
+                        },
                     },
                 );
                 p.add(Shape::convex_polygon(
@@ -4378,7 +4387,11 @@ pub fn render_ui_preset_showcase_cards(
                     pos2(rect.right() - 62.0, ty - 7.0),
                     vec2(50.0, 16.0),
                 );
-                let tag_r = if eff_surface == crate::theme::SurfaceStyleOverride::Chamfer {
+                let tag_r = if matches!(
+                eff_surface,
+                crate::theme::SurfaceStyleOverride::Chamfer
+                    | crate::theme::SurfaceStyleOverride::TacticalHud
+            ) {
                     0
                 } else {
                     preview_r.min(4)

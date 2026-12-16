@@ -69,13 +69,13 @@ prerequisite: Wave 2 审计通过并合入 v4-dev
 
 | 路径 | 归属 |
 |---|---|
-| `src/db/echo-signed-rerank.mjs`（新建） | GPT |
-| `src/db/echo-graph-builder.mjs` | GPT |
-| `src/db/echo-hybrid-search.mjs` | GPT |
-| `src/memory/huanqi/dsb-packer.mjs`（新建） | GPT |
-| `src/agent/context-manager.mjs`（仅限新增可选打包器钩子，严禁改动 tool_call 协议与消息配对逻辑） | GPT |
-| `tools/bench-w3-signed-dsb-ablation.mjs`（新建） | GPT |
-| `test/v4-w3-*.test.mjs`（新建） | GPT |
+| `src/db/echo-signed-rerank.mjs`（新建） | 实现工程师 |
+| `src/db/echo-graph-builder.mjs` | 实现工程师 |
+| `src/db/echo-hybrid-search.mjs` | 实现工程师 |
+| `src/memory/huanqi/dsb-packer.mjs`（新建） | 实现工程师 |
+| `src/agent/context-manager.mjs`（仅限新增可选打包器钩子，严禁改动 tool_call 协议与消息配对逻辑） | 实现工程师 |
+| `tools/bench-w3-signed-dsb-ablation.mjs`（新建） | 实现工程师 |
+| `test/v4-w3-*.test.mjs`（新建） | 实现工程师 |
 | `native/**`、`src/aurabot/**`、`src/agent/loop.mjs`、`test/v4-w0-audit-*.test.mjs` | ReadOnly |
 
 ## DS4 必须新增的测试

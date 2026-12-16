@@ -1,7 +1,7 @@
 # AgentSoul v4.0 · 开发者账号系统与一键提交 · 接口规格（草案 v0.1）
 
 status: draft（服务端需等管理员备好凭据后才动工）
-owner: lead（架构） / GPT-6.3 Astra（实现 + 审计）
+owner: lead（架构） / 工程实现与独立审计
 
 ## 1. 范围
 

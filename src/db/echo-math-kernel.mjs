@@ -3,10 +3,26 @@
  *
  * The module is deliberately side-effect free. Callers own any coefficient
  * reuse by passing a plan returned from precomputeChebyshevHeatCoefficients.
+ *
+ * v4.3 modular boundary:
+ *   - Low-level ternary encoding, soft-whitening, positive-edge Chebyshev heat
+ *     kernel, and PAC-Bayes paired bounds live here.
+ *   - High-level relational kernel / non-backtracking BP / marginal bundle
+ *     selection live in `echo-relational-operator.mjs` and are delegated cleanly.
  */
+
+import {
+  directionalSoftGate,
+  runEchoRelationalOperator,
+  buildEvidenceBundles,
+} from './echo-relational-operator.mjs';
+
+export { directionalSoftGate };
 
 const EPSILON = 1e-12;
 const MAX_SIMPLEX_DIMENSION = 8;
+/** Three-step contraction example constant: 0.21^3 / (1 - 0.21) = 0.01172278... -> 0.0117 */
+export const THREE_STEP_CONTRACTION_EXAMPLE_BOUND = 0.0117;
 
 function requireArrayLike(values, name = 'values') {
   if (!values || !Number.isSafeInteger(values.length) || values.length < 0) {
@@ -1098,9 +1114,15 @@ export function projectUnitSoftWhiteDirection(vec, frame) {
 }
 
 /**
- * Calibrated Z-score thresholded soft gate:
- *   g(z; tau, beta) = 1{z > tau} * sigmoid(beta * (z - tau))
- * Strictly zero below threshold tau; never applies a hard 0.5 floor.
+ * Backward-compatible wrapper over `directionalSoftGate` (RFC §2.1).
+ *
+ * Uses the continuous zero-anchored projection
+ *   g_compat(z; tau, beta) = max(0, 2 * directionalSoftGate(z, tau, beta).gate - 1)
+ * which is strictly 0 for z <= tau, smoothly increases in (0, 1) for z > tau,
+ * and eliminates the old discontinuous 0 -> 0.5 jump at z = tau.
+ *
+ * Reports standardized z-score and gate strength only (never a probability
+ * confidence or false-positive rate).
  */
 export function calibratedDirectionGate(cosVal, stats, { tau, beta } = {}) {
   const rawMean = stats?.mean ?? stats?.noiseMean ?? stats?.dirNoiseMean;
@@ -1110,32 +1132,46 @@ export function calibratedDirectionGate(cosVal, stats, { tau, beta } = {}) {
   const cos = Number(cosVal);
   const mean = Number(rawMean);
   const std = Number(rawStd);
+  const statsSource = String(stats?.statsSource ?? 'frame_or_pool_stats');
 
   if (!Number.isFinite(cos) || !Number.isFinite(mean) || !Number.isFinite(std) || !(std > 0)
     || !Number.isFinite(resolvedTau) || !Number.isFinite(resolvedBeta) || !(resolvedBeta > 0)) {
     return {
       value: 0,
+      gate: 0,
       z: 0,
+      zScore: 0,
       passed: false,
       mean: Number.isFinite(mean) ? mean : null,
       std: Number.isFinite(std) ? std : null,
       tau: Number.isFinite(resolvedTau) ? resolvedTau : null,
       beta: Number.isFinite(resolvedBeta) ? resolvedBeta : null,
+      statsSource: 'invalid',
     };
   }
   const safeStd = Math.max(std, 1e-4);
   const z = (cos - mean) / safeStd;
+  const soft = directionalSoftGate(z, resolvedTau, resolvedBeta, { statsSource });
   const passed = z > resolvedTau;
-  const value = passed ? stableSigmoid(resolvedBeta * (z - resolvedTau)) : 0;
+  // Continuous everywhere at z = tau: 2 * sigmoid(0) - 1 === 0 (zero 0 -> 0.5 jump)
+  const value = passed ? Math.max(0, 2 * soft.gate - 1) : 0;
   return {
     value,
+    gate: value,
     z,
+    zScore: z,
     passed,
     mean,
     std: safeStd,
     tau: resolvedTau,
     beta: resolvedBeta,
+    statsSource,
   };
+}
+
+function normalizeScopeId(raw) {
+  if (raw === undefined || raw === null) return '';
+  return String(raw).trim().toLowerCase();
 }
 
 function candidateScopedKey(candidate, fallbackIndex) {
@@ -1153,20 +1189,47 @@ function candidateClueGroup(candidate, scopedKey) {
   return scopedKey;
 }
 
-function resolveCandidateIndex(rawKey, byKey, byId, expectedSourceId = null) {
+function resolveCandidateIndex(rawKey, byKey, byId, expectedSourceId = null, n = Infinity, sourceIds = null, byScopedAlias = null) {
   if (rawKey === undefined || rawKey === null) return undefined;
-  if (typeof rawKey === 'number' && Number.isInteger(rawKey) && rawKey >= 0) {
+  const expectedScope = normalizeScopeId(expectedSourceId);
+  if (typeof rawKey === 'number') {
+    if (!Number.isInteger(rawKey) || rawKey < 0 || rawKey >= n) return undefined;
+    if (expectedScope && Array.isArray(sourceIds)) {
+      if (normalizeScopeId(sourceIds[rawKey]) !== expectedScope) return undefined;
+    }
     return rawKey;
   }
   const str = String(rawKey);
-  if (byKey.has(str)) return byKey.get(str);
-  if (expectedSourceId !== null && expectedSourceId !== undefined && String(expectedSourceId) !== '') {
-    const scoped = `${String(expectedSourceId)}\u0000${str}`;
-    return byKey.has(scoped) ? byKey.get(scoped) : undefined;
+  if (expectedScope) {
+    if (byScopedAlias) {
+      const scopedHits = byScopedAlias.get(`${expectedScope}\u0000${str}`);
+      if (Array.isArray(scopedHits)) {
+        return scopedHits.length === 1 ? scopedHits[0] : undefined;
+      }
+    }
+    const rawScoped = `${String(expectedSourceId)}\u0000${str}`;
+    if (byKey.has(rawScoped)) {
+      const hit = byKey.get(rawScoped);
+      if (Number.isInteger(hit) && hit >= 0 && hit < n) return hit;
+    }
+    const sep = str.indexOf('\u0000');
+    if (sep >= 0 && normalizeScopeId(str.slice(0, sep)) === expectedScope && byKey.has(str)) {
+      const hit = byKey.get(str);
+      if (Number.isInteger(hit) && hit >= 0 && hit < n) return hit;
+    }
+    // Fail-closed (P0-08): never fall back to global unqualified ID index when sourceId/echoSourceId is specified.
+    return undefined;
+  }
+  if (byKey.has(str)) {
+    const hit = byKey.get(str);
+    if (Number.isInteger(hit) && hit >= 0 && hit < n) return hit;
   }
   const matches = byId.get(str);
   if (!matches || matches.length === 0) return undefined;
-  if (matches.length === 1) return matches[0];
+  if (matches.length === 1) {
+    const hit = matches[0];
+    return (Number.isInteger(hit) && hit >= 0 && hit < n) ? hit : undefined;
+  }
   return undefined;
 }
 
@@ -1276,6 +1339,7 @@ export function buildRelationalKernel(candidatesArg, queryVecArg, edgesArg = [],
   const activeMask = new Uint8Array(n);
   const byKey = new Map();
   const byId = new Map();
+  const byScopedAlias = new Map();
 
   for (let i = 0; i < n; i += 1) {
     const c = list[i] || {};
@@ -1284,12 +1348,19 @@ export function buildRelationalKernel(candidatesArg, queryVecArg, edgesArg = [],
     byKey.set(key, i);
     keys[i] = key;
     const sid = c.sourceId ?? c.echoSourceId ?? '';
+    const normSid = normalizeScopeId(sid);
     sourceIds[i] = String(sid);
     clueGroups[i] = candidateClueGroup(c, key);
 
     for (const alias of [c.id, c.key, c.ptr]) {
       if (alias === undefined || alias === null || alias === '') continue;
       const aKey = String(alias);
+      if (normSid) {
+        const sKey = `${normSid}\u0000${aKey}`;
+        let sBucket = byScopedAlias.get(sKey);
+        if (!sBucket) { sBucket = []; byScopedAlias.set(sKey, sBucket); }
+        if (!sBucket.includes(i)) sBucket.push(i);
+      }
       let bucket = byId.get(aKey);
       if (!bucket) { bucket = []; byId.set(aKey, bucket); }
       if (!bucket.includes(i)) bucket.push(i);
@@ -1319,7 +1390,7 @@ export function buildRelationalKernel(candidatesArg, queryVecArg, edgesArg = [],
       .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < n && activeMask[idx] === 1);
   } else if (Array.isArray(opts.anchorKeys)) {
     anchorIndices = [...new Set(opts.anchorKeys)]
-      .map((k) => resolveCandidateIndex(k, byKey, byId))
+      .map((k) => resolveCandidateIndex(k, byKey, byId, null, n, sourceIds, byScopedAlias))
       .filter((idx) => idx !== undefined && activeMask[idx] === 1);
   } else {
     anchorIndices = [];
@@ -1368,11 +1439,20 @@ export function buildRelationalKernel(candidatesArg, queryVecArg, edgesArg = [],
       if (!e || typeof e !== 'object') continue;
       if (e.polarity === -1 || e.kind === 'supersedes' || e.kind === 'conflict_supersede') continue;
       const edgeSid = e.sourceId ?? e.echoSourceId ?? null;
-      const a = resolveCandidateIndex(e.fromIdx ?? e.fromKey ?? e.fromId ?? e.from ?? e.source, byKey, byId, edgeSid);
-      const j = resolveCandidateIndex(e.toIdx ?? e.toKey ?? e.toId ?? e.to ?? e.target, byKey, byId, edgeSid);
+      const edgeScope = normalizeScopeId(edgeSid);
+      const fromSid = e.fromSourceId ?? e.fromEchoSourceId ?? edgeSid;
+      const toSid = e.toSourceId ?? e.toEchoSourceId ?? edgeSid;
+      const fromScope = normalizeScopeId(fromSid);
+      const toScope = normalizeScopeId(toSid);
+      if (fromScope && toScope && fromScope !== toScope) continue;
+      const a = resolveCandidateIndex(e.fromIdx ?? e.fromKey ?? e.fromId ?? e.from ?? e.source, byKey, byId, fromSid, n, sourceIds, byScopedAlias);
+      const j = resolveCandidateIndex(e.toIdx ?? e.toKey ?? e.toId ?? e.to ?? e.target, byKey, byId, toSid, n, sourceIds, byScopedAlias);
       if (a === undefined || j === undefined || a === j) continue;
       if (activeMask[a] !== 1 || activeMask[j] !== 1) continue;
-      if (sourceIds[a] && sourceIds[j] && sourceIds[a] !== sourceIds[j]) continue;
+      const sa = normalizeScopeId(sourceIds[a]);
+      const sj = normalizeScopeId(sourceIds[j]);
+      if (edgeScope && (sa !== edgeScope || sj !== edgeScope)) continue;
+      if (sa !== sj && (sa || sj)) continue;
 
       const conf = finiteUnitInterval(e.confidence ?? e.weight ?? 1, 0);
       if (!(conf > 0)) continue;
@@ -1396,11 +1476,20 @@ export function buildRelationalKernel(candidatesArg, queryVecArg, edgesArg = [],
       for (const h of heatPairsInput) {
         if (!h || typeof h !== 'object') continue;
         const hSid = h.sourceId ?? h.echoSourceId ?? null;
-        const a = resolveCandidateIndex(h.fromIdx ?? h.fromKey ?? h.fromId ?? h.from, byKey, byId, hSid);
-        const j = resolveCandidateIndex(h.toIdx ?? h.toKey ?? h.toId ?? h.to, byKey, byId, hSid);
+        const hScope = normalizeScopeId(hSid);
+        const fromSid = h.fromSourceId ?? h.fromEchoSourceId ?? hSid;
+        const toSid = h.toSourceId ?? h.toEchoSourceId ?? hSid;
+        const fromScope = normalizeScopeId(fromSid);
+        const toScope = normalizeScopeId(toSid);
+        if (fromScope && toScope && fromScope !== toScope) continue;
+        const a = resolveCandidateIndex(h.fromIdx ?? h.fromKey ?? h.fromId ?? h.from, byKey, byId, fromSid, n, sourceIds, byScopedAlias);
+        const j = resolveCandidateIndex(h.toIdx ?? h.toKey ?? h.toId ?? h.to, byKey, byId, toSid, n, sourceIds, byScopedAlias);
         if (a === undefined || j === undefined || a === j) continue;
         if (activeMask[a] !== 1 || activeMask[j] !== 1) continue;
-        if (sourceIds[a] && sourceIds[j] && sourceIds[a] !== sourceIds[j]) continue;
+        const sa = normalizeScopeId(sourceIds[a]);
+        const sj = normalizeScopeId(sourceIds[j]);
+        if (hScope && (sa !== hScope || sj !== hScope)) continue;
+        if (sa !== sj && (sa || sj)) continue;
         const hw = finiteUnitInterval(h.weight, 0);
         if (!(hw > 0)) continue;
         const g = calibratedDirectionGate(dotF64(projectedVectors[a], projectedVectors[j]), implicitStats);
@@ -1523,6 +1612,7 @@ export function buildRelationalKernel(candidatesArg, queryVecArg, edgesArg = [],
     clueGroups,
     byKey,
     byId,
+    byScopedAlias,
     activeMask,
     projectedQuery,
     projectedVectors,
@@ -1551,6 +1641,7 @@ export function buildRelationalKernel(candidatesArg, queryVecArg, edgesArg = [],
  *   W^(t+1) = (1 - omega) * W^(t) + omega * clip_{[0,1]}( b + eta * F_p(W^(t)) )
  * Guarantees contraction rate rho = 1 - omega * (1 - eta * kappa_in) < 1
  * and returns certified Banach residual error bounds.
+ * Example (rho = 0.21, 3 hops, d1 = 1): 0.21^3 / (1 - 0.21) = 0.01172... (reported as 0.0117).
  */
 export function iterateRelationalActivation(w0Arg, kernelArg, optsArg = {}) {
   let w0 = w0Arg;
@@ -1664,17 +1755,119 @@ export function iterateRelationalActivation(w0Arg, kernelArg, optsArg = {}) {
   };
 }
 
+function isolateSupersessionCycles(n, directedEdges) {
+  const validEdges = [];
+  const cyclicEdges = [];
+  let skippedInvalid = 0;
+  const seen = new Set();
+
+  for (const e of (Array.isArray(directedEdges) ? directedEdges : [])) {
+    const u = e?.newIndex;
+    const v = e?.oldIndex;
+    if (!Number.isInteger(u) || !Number.isInteger(v) || u < 0 || u >= n || v < 0 || v >= n) {
+      skippedInvalid += 1;
+      continue;
+    }
+    const key = `${u}->${v}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (u === v) {
+      cyclicEdges.push(e);
+      continue;
+    }
+    validEdges.push(e);
+  }
+
+  if (validEdges.length === 0) {
+    return {
+      acyclicEdges: [],
+      cyclicEdges,
+      skippedInvalid,
+      cyclic: cyclicEdges.length > 0,
+    };
+  }
+
+  const adj = Array.from({ length: n }, () => []);
+  for (const e of validEdges) {
+    adj[e.newIndex].push(e.oldIndex);
+  }
+
+  // Tarjan SCC decomposition (P1-06): strip only intra-cycle SCC edges, preserving all unrelated acyclic supersessions
+  let timer = 0;
+  const disc = new Int32Array(n).fill(-1);
+  const low = new Int32Array(n);
+  const onStack = new Uint8Array(n);
+  const stack = [];
+  const compId = new Int32Array(n).fill(-1);
+  const compSize = [];
+
+  const dfs = (u) => {
+    disc[u] = low[u] = timer++;
+    stack.push(u);
+    onStack[u] = 1;
+    for (const v of adj[u]) {
+      if (disc[v] === -1) {
+        dfs(v);
+        if (low[v] < low[u]) low[u] = low[v];
+      } else if (onStack[v]) {
+        if (disc[v] < low[u]) low[u] = disc[v];
+      }
+    }
+    if (low[u] === disc[u]) {
+      const cid = compSize.length;
+      let sz = 0;
+      while (true) {
+        const w = stack.pop();
+        onStack[w] = 0;
+        compId[w] = cid;
+        sz += 1;
+        if (w === u) break;
+      }
+      compSize.push(sz);
+    }
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    if (disc[i] === -1) dfs(i);
+  }
+
+  const acyclicEdges = [];
+  for (const e of validEdges) {
+    const cu = compId[e.newIndex];
+    const cv = compId[e.oldIndex];
+    if (cu >= 0 && cu === cv && compSize[cu] > 1) {
+      cyclicEdges.push(e);
+    } else {
+      acyclicEdges.push(e);
+    }
+  }
+
+  return {
+    acyclicEdges,
+    cyclicEdges,
+    skippedInvalid,
+    cyclic: cyclicEdges.length > 0,
+  };
+}
+
 function kahnLinearizeIndices(rows, directedEdges) {
   const n = rows.length;
   const indegree = new Int32Array(n);
   const outgoing = Array.from({ length: n }, () => []);
   const seen = new Set();
-  for (const e of directedEdges) {
-    const key = `${e.newIndex}->${e.oldIndex}`;
+  let skippedInvalid = 0;
+  for (const e of (Array.isArray(directedEdges) ? directedEdges : [])) {
+    const u = e?.newIndex;
+    const v = e?.oldIndex;
+    if (!Number.isInteger(u) || !Number.isInteger(v) || u < 0 || u >= n || v < 0 || v >= n || u === v) {
+      skippedInvalid += 1;
+      continue;
+    }
+    const key = `${u}->${v}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    outgoing[e.newIndex].push(e.oldIndex);
-    indegree[e.oldIndex] += 1;
+    outgoing[u].push(v);
+    indegree[v] += 1;
   }
 
   const cmp = (i, j) => (rows[j].rankScore - rows[i].rankScore)
@@ -1696,18 +1889,19 @@ function kahnLinearizeIndices(rows, directedEdges) {
     }
   }
   if (order.length === n) {
-    return { order, cyclic: false };
+    return { order, cyclic: false, skippedInvalid };
   }
   const fallback = rows.map((_, i) => i).sort(cmp);
-  return { order: fallback, cyclic: true };
+  return { order: fallback, cyclic: true, skippedInvalid };
 }
 
 /**
- * Full ECHO v4.3 self-driving relational reranking orchestrator:
- *   1. Positive 3-channel soft-whitened calibrated kernel + dual norm bounding
- *   2. Source-deduplicated L_p Banach contraction fixed-point iteration
- *   3. Preserves original evidenceScore untouched; emits rankScore & direct/relational_support role
- *   4. Terminal exact supersession decay + deterministic Kahn topological linearization (cycle-safe)
+ * Full ECHO v4.3 self-driving relational reranking orchestrator.
+ *
+ * Delegates the v4.3 non-backtracking BP & evidence-bundle operator cleanly to
+ * `echo-relational-operator.mjs` when `operatorMode: 'non_backtracking'` (or
+ * explicit `queryStats`) is requested, while preserving 100% backward-compatible
+ * input/output contracts for legacy Banach callers (`maxHops`, `rho`, etc.).
  */
 export function selfDrivingRelationalRerank({
   queryVec,
@@ -1719,6 +1913,7 @@ export function selfDrivingRelationalRerank({
   supersedes = [],
   isotropyFrame,
   frame,
+  queryStats,
   opts = {},
   ...topLevelOpts
 } = {}) {
@@ -1728,9 +1923,17 @@ export function selfDrivingRelationalRerank({
   const list = Array.isArray(candidates) ? candidates : [];
   const allEdges = Array.isArray(directedEdges) ? directedEdges : (Array.isArray(edges) ? edges : []);
   const explicitSupersedes = Array.isArray(supersedes) ? supersedes : [];
+  const resolvedQueryStats = queryStats ?? mergedOpts.queryStats ?? null;
+  const useNonBacktracking = mergedOpts.operatorMode === 'non_backtracking'
+    || mergedOpts.useNonBacktrackingOperator === true
+    || (resolvedQueryStats !== null && mergedOpts.operatorMode !== 'banach');
 
-  const validAtMs = mergedOpts.validAtMs !== undefined ? Number(mergedOpts.validAtMs) : Date.now();
-  const knownAtMs = mergedOpts.knownAtMs !== undefined ? Number(mergedOpts.knownAtMs) : Date.now();
+  const fallbackNowMs = mergedOpts.nowMs !== undefined ? Number(mergedOpts.nowMs) : Date.now();
+  if (!Number.isFinite(fallbackNowMs)) {
+    throw new TypeError('nowMs must be a finite timestamp');
+  }
+  const validAtMs = mergedOpts.validAtMs !== undefined ? Number(mergedOpts.validAtMs) : fallbackNowMs;
+  const knownAtMs = mergedOpts.knownAtMs !== undefined ? Number(mergedOpts.knownAtMs) : fallbackNowMs;
   if (!Number.isFinite(validAtMs) || !Number.isFinite(knownAtMs)) {
     throw new TypeError('validAtMs and knownAtMs must be finite timestamps');
   }
@@ -1743,6 +1946,7 @@ export function selfDrivingRelationalRerank({
       status: 'empty_candidates',
       ranked: [],
       activeSupersedes: [],
+      bundles: null,
       diagnostics: {
         frameId: activeFrame?.frameId ?? null,
         inputNormalized: Boolean(activeFrame?.inputNormalized),
@@ -1755,6 +1959,201 @@ export function selfDrivingRelationalRerank({
         localEdges: 0,
         dedupedEdges: 0,
         cycleBroken: false,
+      },
+    };
+  }
+
+  // Primary v4.3 delegation path: pure-function non-backtracking relational operator
+  if (useNonBacktracking) {
+    const opRes = runEchoRelationalOperator({
+      nodes: list,
+      edges: allEdges,
+      queryStats: resolvedQueryStats,
+      protectedSet: mergedOpts.protectedSet ?? null,
+      hardGroups: mergedOpts.hardGroups ?? [],
+      budget: mergedOpts.budget ?? { maxSlots: list.length },
+      opts: {
+        ...mergedOpts,
+        isotropyFrame: activeFrame,
+      },
+    });
+    const opDiag = opRes.diagnostics || {};
+    const byOrig = new Map();
+    const keys = list.map((c, i) => candidateScopedKey(c, i));
+    const byKey = new Map();
+    const byId = new Map();
+    const byScopedAlias = new Map();
+    const sourceIds = list.map((c) => String(c?.sourceId ?? c?.echoSourceId ?? ''));
+    for (let i = 0; i < list.length; i += 1) {
+      byKey.set(keys[i], i);
+      const normSid = normalizeScopeId(sourceIds[i]);
+      for (const alias of [list[i]?.id, list[i]?.key, list[i]?.ptr]) {
+        if (alias === undefined || alias === null || alias === '') continue;
+        const aKey = String(alias);
+        if (normSid) {
+          const sKey = `${normSid}\u0000${aKey}`;
+          let sBucket = byScopedAlias.get(sKey);
+          if (!sBucket) { sBucket = []; byScopedAlias.set(sKey, sBucket); }
+          if (!sBucket.includes(i)) sBucket.push(i);
+        }
+        let bucket = byId.get(aKey);
+        if (!bucket) { bucket = []; byId.set(aKey, bucket); }
+        if (!bucket.includes(i)) bucket.push(i);
+      }
+    }
+    for (const item of opRes.ranked) byOrig.set(item.originalIndex, item);
+
+    const rawSupersedes = [...explicitSupersedes];
+    for (const e of allEdges) {
+      if (e && (e.polarity === -1 || e.kind === 'supersedes' || e.kind === 'conflict_supersede')) {
+        rawSupersedes.push(e);
+      }
+    }
+    const activeSupersedes = [];
+    let skippedInvalidSupersedes = 0;
+    if (terminalSupersede && rawSupersedes.length > 0) {
+      for (const e of rawSupersedes) {
+        if (!e || typeof e !== 'object') {
+          skippedInvalidSupersedes += 1;
+          continue;
+        }
+        if (e.recordedAtMs != null && Number(e.recordedAtMs) > knownAtMs) continue;
+        if (e.validFromMs != null && Number(e.validFromMs) > validAtMs) continue;
+        if (e.validUntilMs != null && validAtMs >= Number(e.validUntilMs)) continue;
+        const sid = e.sourceId ?? e.echoSourceId ?? null;
+        const edgeScope = normalizeScopeId(sid);
+        const newSid = e.newSourceId ?? e.newEchoSourceId ?? e.fromSourceId ?? e.fromEchoSourceId ?? sid;
+        const oldSid = e.oldSourceId ?? e.oldEchoSourceId ?? e.toSourceId ?? e.toEchoSourceId ?? sid;
+        const newScope = normalizeScopeId(newSid);
+        const oldScope = normalizeScopeId(oldSid);
+        if (newScope && oldScope && newScope !== oldScope) continue;
+        const newIdx = resolveCandidateIndex(
+          e.newIndex ?? e.fromIdx ?? e.newKey ?? e.newId ?? e.fromId ?? e.fromKey,
+          byKey, byId, newSid, list.length, sourceIds, byScopedAlias,
+        );
+        const oldIdx = resolveCandidateIndex(
+          e.oldIndex ?? e.toIdx ?? e.oldKey ?? e.oldId ?? e.toId ?? e.toKey,
+          byKey, byId, oldSid, list.length, sourceIds, byScopedAlias,
+        );
+        if (newIdx === undefined || oldIdx === undefined || newIdx === oldIdx) {
+          skippedInvalidSupersedes += 1;
+          continue;
+        }
+        const sNew = normalizeScopeId(sourceIds[newIdx]);
+        const sOld = normalizeScopeId(sourceIds[oldIdx]);
+        if (edgeScope && (sNew !== edgeScope || sOld !== edgeScope)) {
+          skippedInvalidSupersedes += 1;
+          continue;
+        }
+        if (sNew !== sOld && (sNew || sOld)) {
+          skippedInvalidSupersedes += 1;
+          continue;
+        }
+        const oldCand = list[oldIdx];
+        const oldLedgerType = String(oldCand?.ledgerType ?? oldCand?.type ?? '').trim().toLowerCase();
+        if (
+          oldCand?.appendOnly === true
+          || oldCand?.mutability === 'append_only'
+          || oldLedgerType === 'diary'
+          || oldLedgerType === 'experience'
+          || oldLedgerType === 'feeling'
+          || oldCand?.isSharedActiveAnchor === true
+        ) continue;
+        const conf = finiteUnitInterval(e.confidence ?? e.weight ?? 1.0, 0);
+        if (!(conf > 0)) continue;
+        activeSupersedes.push({ newIndex: newIdx, oldIndex: oldIdx, confidence: conf });
+      }
+    }
+
+    const sccRes = isolateSupersessionCycles(list.length, activeSupersedes);
+    const validDagEdges = sccRes.acyclicEdges;
+    const penalty = new Float64Array(list.length);
+    penalty.fill(1);
+    for (const e of validDagEdges) {
+      penalty[e.oldIndex] = Math.min(penalty[e.oldIndex], 1 - e.confidence);
+    }
+
+    const scored = list.map((c, i) => {
+      const opItem = byOrig.get(i) || {};
+      const baseScore = Number.isFinite(Number(c?.score)) ? Number(c.score) : 0;
+      const evidenceScore = c?.evidenceScore !== undefined && Number.isFinite(Number(c.evidenceScore))
+        ? Number(c.evidenceScore)
+        : baseScore;
+      const baseAct = Number(opItem.directSeed ?? 0);
+      const posAct = Number(opItem.utilityScore ?? opItem.rankScore ?? 0);
+      const rankScore = posAct * penalty[i];
+      return {
+        ...c,
+        key: keys[i],
+        originalIndex: i,
+        score: baseScore,
+        evidenceScore,
+        rankScore,
+        baseActivation: baseAct,
+        positiveActivation: posAct,
+        activation: rankScore,
+        relationalGain: Number(opItem.propagatedZ ?? 0),
+        terminalPenalty: penalty[i],
+        retrievalRole: opItem.retrievalRole || 'direct',
+        protectedSeat: Boolean(opItem.protectedSeat),
+        bundleRank: opItem.bundleRank ?? null,
+        relationalProvenance: {
+          retrievalRole: opItem.retrievalRole || 'direct',
+          hops: Number(opDiag.rounds ?? 0),
+          rho: Number(opDiag.gamma ?? 0.7),
+          certifiedErrorBound: Number(opDiag.errorBound ?? 0),
+          topContributors: [],
+        },
+      };
+    });
+
+    const orderRes = kahnLinearizeIndices(scored, validDagEdges);
+    const ranked = orderRes.order.map((idx, rankPos) => ({
+      ...scored[idx],
+      relationalRank: rankPos,
+    }));
+
+    return {
+      status: 'ok',
+      ranked,
+      activeSupersedes: validDagEdges,
+      bundles: opRes.bundles,
+      diagnostics: {
+        frameId: activeFrame?.frameId ?? null,
+        inputNormalized: Boolean(activeFrame?.inputNormalized),
+        directionStatsSource: opDiag.hardNegativeStats?.statsSource ?? 'query_pool_hard_negatives',
+        anchorCount: opDiag.candidateCount ?? list.length,
+        localEdges: opDiag.edgeCount ?? 0,
+        dedupedEdges: 0,
+        truncatedEdges: 0,
+        rawMaxIn: opRes.kernel?.diagnostics?.maxRawColSum ?? 0,
+        rawMaxOut: opRes.kernel?.diagnostics?.maxRawRowSum ?? 0,
+        actualKappaIn: opRes.kernel?.diagnostics?.maxColSumK ?? 0,
+        actualKappaOut: opRes.kernel?.diagnostics?.maxRowSumK ?? 0,
+        scale: opDiag.legacyGlobalScaleC ?? 1,
+        legacyGlobalScaleC: opDiag.legacyGlobalScaleC ?? 1,
+        globalVsLocalDiffRatio: opDiag.globalVsLocalDiffRatio ?? 0,
+        lowDegreeCollateralFree: opDiag.lowDegreeCollateralFree ?? true,
+        gateClosedRate: opDiag.gateClosedRate ?? 0,
+        implicitEdgesDisabled: opDiag.implicitEdgesDisabled ?? false,
+        implicitDisableReason: opDiag.implicitDisableReason ?? null,
+        rho: Number(opDiag.gamma ?? 0.7),
+        hops: Number(opDiag.rounds ?? 0),
+        maxHops: Number(opRes.bp?.maxRounds ?? 8),
+        residual: Number(opDiag.deltaL1 ?? 0),
+        certifiedErrorBound: Number(opDiag.errorBound ?? 0),
+        posteriorErrorBound: Number(opDiag.errorBound ?? 0),
+        aPrioriErrorBound: Number(opDiag.errorBound ?? 0),
+        converged: Boolean(opDiag.converged),
+        truncated: !opDiag.converged,
+        orderChangeRate: opDiag.orderChangeRate ?? 0,
+        top10Displacement: opDiag.top10Displacement ?? 0,
+        activeSupersedesCount: validDagEdges.length,
+        cycleEdgesStripped: sccRes.cyclicEdges.length,
+        skippedInvalid: skippedInvalidSupersedes + sccRes.skippedInvalid + orderRes.skippedInvalid,
+        cycleBroken: sccRes.cyclic || orderRes.cyclic,
+        cyclicSupersessionIgnored: sccRes.cyclic || orderRes.cyclic,
+        operatorMode: 'non_backtracking',
       },
     };
   }
@@ -1826,24 +2225,44 @@ export function selfDrivingRelationalRerank({
   }
 
   const activeSupersedes = [];
+  let skippedInvalidSupersedes = 0;
   if (terminalSupersede && rawSupersedes.length > 0) {
     for (const e of rawSupersedes) {
-      if (!e || typeof e !== 'object') continue;
+      if (!e || typeof e !== 'object') {
+        skippedInvalidSupersedes += 1;
+        continue;
+      }
       if (e.recordedAtMs != null && Number(e.recordedAtMs) > knownAtMs) continue;
       if (e.validFromMs != null && Number(e.validFromMs) > validAtMs) continue;
       if (e.validUntilMs != null && validAtMs >= Number(e.validUntilMs)) continue;
 
       const sid = e.sourceId ?? e.echoSourceId ?? null;
+      const edgeScope = normalizeScopeId(sid);
+      const newSid = e.newSourceId ?? e.newEchoSourceId ?? e.fromSourceId ?? e.fromEchoSourceId ?? sid;
+      const oldSid = e.oldSourceId ?? e.oldEchoSourceId ?? e.toSourceId ?? e.toEchoSourceId ?? sid;
+      const newScope = normalizeScopeId(newSid);
+      const oldScope = normalizeScopeId(oldSid);
+      if (newScope && oldScope && newScope !== oldScope) continue;
       const newIdx = resolveCandidateIndex(
         e.newIndex ?? e.fromIdx ?? e.newKey ?? e.newId ?? e.fromId ?? e.fromKey,
-        kernel.byKey, kernel.byId, sid,
+        kernel.byKey, kernel.byId, newSid, list.length, kernel.sourceIds, kernel.byScopedAlias,
       );
       const oldIdx = resolveCandidateIndex(
         e.oldIndex ?? e.toIdx ?? e.oldKey ?? e.oldId ?? e.toId ?? e.toKey,
-        kernel.byKey, kernel.byId, sid,
+        kernel.byKey, kernel.byId, oldSid, list.length, kernel.sourceIds, kernel.byScopedAlias,
       );
-      if (newIdx === undefined || oldIdx === undefined || newIdx === oldIdx) continue;
-      if (kernel.sourceIds[newIdx] && kernel.sourceIds[oldIdx] && kernel.sourceIds[newIdx] !== kernel.sourceIds[oldIdx]) {
+      if (newIdx === undefined || oldIdx === undefined || newIdx === oldIdx) {
+        skippedInvalidSupersedes += 1;
+        continue;
+      }
+      const sNew = normalizeScopeId(kernel.sourceIds[newIdx]);
+      const sOld = normalizeScopeId(kernel.sourceIds[oldIdx]);
+      if (edgeScope && (sNew !== edgeScope || sOld !== edgeScope)) {
+        skippedInvalidSupersedes += 1;
+        continue;
+      }
+      if (sNew !== sOld && (sNew || sOld)) {
+        skippedInvalidSupersedes += 1;
         continue;
       }
       const oldCand = list[oldIdx];
@@ -1864,10 +2283,9 @@ export function selfDrivingRelationalRerank({
     }
   }
 
-  // Validate acyclicity of supersession DAG before applying terminal decay
-  const probeRows = list.map((_, i) => ({ rankScore: 0, key: kernel.keys[i] }));
-  const dagCheck = kahnLinearizeIndices(probeRows, activeSupersedes);
-  const validDagEdges = dagCheck.cyclic ? [] : activeSupersedes;
+  // Isolate cyclic supersession SCCs via Tarjan SCC before applying terminal decay (P1-06)
+  const sccRes = isolateSupersessionCycles(list.length, activeSupersedes);
+  const validDagEdges = sccRes.acyclicEdges;
   const penalty = new Float64Array(list.length);
   penalty.fill(1);
   for (const e of validDagEdges) {
@@ -1931,10 +2349,25 @@ export function selfDrivingRelationalRerank({
     relationalRank: rankPos,
   }));
 
+  const bundles = buildEvidenceBundles(
+    scored.map((s) => ({
+      id: s.key,
+      echoSourceId: s.echoSourceId ?? s.sourceId ?? null,
+      v: s.positiveActivation,
+      u: s.positiveActivation,
+      directScore: s.baseActivation,
+    })),
+    allEdges.filter((e) => e && e.polarity !== -1 && e.kind !== 'supersedes' && e.kind !== 'conflict_supersede'),
+    mergedOpts.protectedSet ?? null,
+    mergedOpts.hardGroups ?? [],
+    mergedOpts.budget ?? { maxSlots: list.length },
+  );
+
   return {
     status: 'ok',
     ranked,
     activeSupersedes: validDagEdges,
+    bundles,
     diagnostics: {
       frameId: activeFrame?.frameId ?? null,
       inputNormalized: Boolean(activeFrame?.inputNormalized),
@@ -1958,8 +2391,10 @@ export function selfDrivingRelationalRerank({
       converged: iter.converged,
       truncated: iter.truncated,
       activeSupersedesCount: validDagEdges.length,
-      cycleBroken: dagCheck.cyclic || orderRes.cyclic,
-      cyclicSupersessionIgnored: dagCheck.cyclic || orderRes.cyclic,
+      cycleEdgesStripped: sccRes.cyclicEdges.length,
+      skippedInvalid: skippedInvalidSupersedes + sccRes.skippedInvalid + orderRes.skippedInvalid,
+      cycleBroken: sccRes.cyclic || orderRes.cyclic,
+      cyclicSupersessionIgnored: sccRes.cyclic || orderRes.cyclic,
     },
   };
 }
@@ -1968,6 +2403,9 @@ export function selfDrivingRelationalRerank({
  * Paired loss-difference PAC-Bayes-kl upper bound on D_i = L_{E,i} - L_{A,i} in [-1, 1].
  * Affinely maps [-1, 1] -> [0, 1], computes the Bernoulli-KL upper bound via pacBayesRiskUpper,
  * and maps the upper bound back to [-1, 1].
+ *
+ * Supports `hypothesisCount: 6` for the v4.3 six-arm pre-registered ablation matrix while
+ * retaining the legacy default `5` for backward compatibility with five-arm callers.
  */
 export function pacBayesPairedUpperBound(diffs, { hypothesisCount = 5, delta = 0.05 } = {}) {
   requireArrayLike(diffs, 'diffs');

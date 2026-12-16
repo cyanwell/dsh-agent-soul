@@ -47,8 +47,10 @@ pub use callbacks::{EngineEvents, SecretCipher, TurnObserver};
 pub use engine::SoulEngine;
 pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
 pub use feedback::{FeedbackCategory, FeedbackDraft, FeedbackInput};
-pub use link::{LinkCheck, LinkItem, LinkKind, LinkRecent, LinkSendResult, LinkStatus, LinkTarget};
-pub use memsync::{MemorySyncMode, MemorySyncPreview, MemorySyncReport, MemorySyncStatus, SyncSample, SyncSide, SyncSkip};
+pub use link::{
+    FederatedRecallHit, FederatedRecallResult, LinkCheck, LinkItem, LinkKind, LinkRecent, LinkSendResult, LinkStatus, LinkTarget, PairingQrInfo,
+};
+pub use memsync::{AutoPushReport, MemorySyncMode, MemorySyncPreview, MemorySyncReport, MemorySyncStatus, SyncSample, SyncSide, SyncSkip};
 pub use harness::{CompactReport, ContextLevel, ContextVitals, HuanqiSettings, ModelOverride, ModelProfileView, ToolLogSlice, VitalsView, WindowSource};
 pub use pull::{EngineEvent, EngineEventQueue, TurnEvent, TurnEventQueue, memory_key_cipher};
 pub use remote::{RemoteEvent, RemoteEventQueue, RemoteObserver};
@@ -74,7 +76,9 @@ pub use types::*;
 /// 拉取式事件队列与内存密钥加密器（`memory_key_cipher`、`TurnEventQueue`、`EngineEventQueue`，给鸿蒙 NEXT 用）为 16；
 /// 检索与门牌、回合控制与会话级模型、用量与价格、导出与还原、账本与洞察、引擎关闭，
 /// 以及 `TurnObserver.on_memory_recall`（破坏性）为 17（UI-CONTRACT §1.17）；
-/// 远程灵魂（ACP：`remote_*`、`RemoteObserver`、`RemoteEventQueue`，`LinkTarget.url` / `pin`）为 18（§1.18）。
-pub const FFI_API_VERSION: u32 = 18;
+/// 远程灵魂（ACP：`remote_*`、`RemoteObserver`、`RemoteEventQueue`，`LinkTarget.url` / `pin`）为 18（§1.18）；
+/// v4.3 联邦记忆召回、静默自动上行同步与 QR 一键配对（`remote_echo_recall`、`remote_pointer_open`、
+/// `memory_sync_auto_push`、`parse_pairing_qr`、`federated_recall_enabled`、`set_federated_recall_enabled`）为 19。
+pub const FFI_API_VERSION: u32 = 19;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

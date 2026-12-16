@@ -132,6 +132,18 @@ pub struct MemorySyncReport {
     pub desktop_accept: MemorySyncMode,
 }
 
+/// FFI 19：静默单向上行同步报告（以电脑端为主，仅增量上行 push，绝不从电脑全量 pull 覆盖手机）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AutoPushReport {
+    /// `"pushed"` | `"no_changes"` | `"epoch_changed"` | `"desktop_disabled"` | `"offline"` | `"not_paired"` | `"readonly"`
+    pub status: String,
+    pub pushed: u32,
+    pub skipped: u32,
+    pub pending_more: bool,
+    pub detail: Option<String>,
+    pub synced_at: Option<String>,
+}
+
 fn gate(code: &str, detail: impl Into<String>) -> SoulError {
     SoulError::Gate { code: code.into(), detail: detail.into() }
 }
@@ -152,7 +164,7 @@ fn link_err(e: soul_llm::link::LinkError) -> SoulError {
 /// 电脑端回来的 hint 不再拼进来：旧版电脑端的说法会把人指到桌面版设置里。
 fn push_err(e: soul_llm::link::LinkError) -> SoulError {
     match link_err(e) {
-        SoulError::Gate { code, .. } if code == "MEMSYNC_ORIGIN_CHANGED" => gate(
+        SoulError::Gate { code, .. } if code == "MEMSYNC_ORIGIN_CHANGED" || code == "MEMSYNC_DESKTOP_EPOCH" => gate(
             "MEMSYNC_DESKTOP_EPOCH",
             "电脑端认为这台手机的账本换了：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里点「重置这台手机的同步纪元」，手机上「从头对一遍」没用",
         ),
@@ -526,5 +538,192 @@ impl SoulEngine {
             log::warn!("记不下这次同步的结果：{e}");
         }
         r
+    }
+
+    /// FFI 19：定时静默单向上行同步（以电脑端记忆为主，仅推手机新增条目到电脑，绝不从电脑全量拉取覆盖手机）。
+    /// - 无新增条目时快速短路返回 `status = "no_changes"`；
+    /// - 遇 `MEMSYNC_DESKTOP_EPOCH` / `MEMSYNC_ORIGIN_CHANGED` 纪元变更安全停手返回 `status = "epoch_changed"` 供 UI 提示，绝不强推；
+    /// - 未配对、只读或离线时优雅返回对应状态，绝不报错打断后台 Worker 或本机对话。
+    pub async fn memory_sync_auto_push(&self, max_pages: u32) -> Result<AutoPushReport, SoulError> {
+        self.inner.alive()?;
+        if self.inner.writable().is_err() {
+            return Ok(AutoPushReport {
+                status: "readonly".into(),
+                pushed: 0,
+                skipped: 0,
+                pending_more: false,
+                detail: Some("当前处于只读模式，跳过自动上行同步".into()),
+                synced_at: None,
+            });
+        }
+        let Ok((link, token)) = connect(&self.inner) else {
+            return Ok(AutoPushReport {
+                status: "not_paired".into(),
+                pushed: 0,
+                skipped: 0,
+                pending_more: false,
+                detail: Some("未配对电脑，手机以离线独立模式运行".into()),
+                synced_at: None,
+            });
+        };
+        let Ok(guard) = self.inner.memsync_run.clone().try_lock_owned() else {
+            return Ok(AutoPushReport {
+                status: "no_changes".into(),
+                pushed: 0,
+                skipped: 0,
+                pending_more: false,
+                detail: Some("已有同步任务正在运行，跳过本轮自动上行".into()),
+                synced_at: None,
+            });
+        };
+        let me = ms::ensure_instance_id(&self.inner.paths, &now_iso())?;
+        let inner = self.inner.clone();
+        let pages = max_pages.clamp(1, MAX_PAGES) as usize;
+        let report = self
+            .inner
+            .run_cancellable(move |cancel| async move {
+                let _guard = guard;
+                let keys = inner.llm.vault.reveal_all();
+                let secrets: Vec<&str> = keys.iter().map(|k| k.as_str()).collect();
+                let origin = my_origin(&inner, &me);
+                let map_transport = |e: soul_llm::link::LinkError| -> ms::AutoPushTransportError {
+                    match push_err(e) {
+                        SoulError::Gate { code, detail } if code == "MEMSYNC_DESKTOP_EPOCH" || code == "MEMSYNC_ORIGIN_CHANGED" => {
+                            ms::AutoPushTransportError::EpochChanged(detail)
+                        }
+                        SoulError::Gate { code, detail } if code == "MEMSYNC_DESKTOP_DISABLED" || code == "MEMSYNC_READONLY" => {
+                            ms::AutoPushTransportError::DesktopDisabled(detail)
+                        }
+                        other => ms::AutoPushTransportError::Offline(other.to_string()),
+                    }
+                };
+                // 1) 先问电脑端状态（收到哪了、允不允许 push）
+                let status_val = match link.memory_status(&token, &me, &cancel).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let te = map_transport(e);
+                        let (st, det) = match te {
+                            ms::AutoPushTransportError::EpochChanged(d) => ("epoch_changed", d),
+                            ms::AutoPushTransportError::DesktopDisabled(d) => ("desktop_disabled", d),
+                            ms::AutoPushTransportError::Offline(d) | ms::AutoPushTransportError::Other(d) => ("offline", d),
+                        };
+                        return Ok(AutoPushReport { status: st.into(), pushed: 0, skipped: 0, pending_more: false, detail: Some(det), synced_at: None });
+                    }
+                };
+                let desk = match desk_of(&status_val, &me) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return Ok(AutoPushReport {
+                            status: "offline".into(),
+                            pushed: 0,
+                            skipped: 0,
+                            pending_more: false,
+                            detail: Some(e.to_string()),
+                            synced_at: None,
+                        });
+                    }
+                };
+                // 2) 不在 .await 跨越期间持有账本 Mutex：先生成最多 `pages` 页增量包
+                let mut queued_pages: Vec<(Vec<u8>, u64)> = Vec::new();
+                let mut skipped_local = 0u64;
+                let mut pending_more = false;
+                if desk.accept.push() {
+                    let ledger = inner.ledger();
+                    let mut after = desk.received_last_row.unwrap_or(0);
+                    while queued_pages.len() < pages {
+                        let page = ledger.export_sync_page(after, ms::LIMIT_DEFAULT, ms::PAGE_MAX_BYTES, &secrets, &origin);
+                        skipped_local = skipped_local.saturating_add(page.skipped.len() as u64);
+                        if !page.rows.is_empty() {
+                            let body = serde_json::to_vec(&page).map_err(|e| SoulError::internal(e.to_string()))?;
+                            queued_pages.push((body, page.next));
+                        }
+                        after = page.next;
+                        if !page.has_more {
+                            pending_more = false;
+                            break;
+                        }
+                        pending_more = true;
+                    }
+                } else {
+                    return Ok(AutoPushReport {
+                        status: "desktop_disabled".into(),
+                        pushed: 0,
+                        skipped: 0,
+                        pending_more: false,
+                        detail: Some("电脑端未开启接收手机推送（请在电脑端 /pairing 选 push 或 both）".into()),
+                        synced_at: None,
+                    });
+                }
+
+                // 无待上行新增条目：快速短路返回 no_changes
+                if queued_pages.is_empty() {
+                    let at = now_iso();
+                    let _ = update_state(&inner, |s| {
+                        s.last_run_at = Some(at.clone());
+                        s.last_error = None;
+                    });
+                    return Ok(AutoPushReport {
+                        status: "no_changes".into(),
+                        pushed: 0,
+                        skipped: u32_of(skipped_local),
+                        pending_more,
+                        detail: None,
+                        synced_at: Some(at),
+                    });
+                }
+
+                // 3) 逐页静默 POST /api/memory/import，遇纪元变更立刻安全停手绝不强推
+                let mut pushed = 0u64;
+                let mut skipped = skipped_local;
+                for (body, _next) in queued_pages {
+                    match link.memory_import(&token, body, &cancel).await {
+                        Ok(v) => {
+                            let imp = v.get("imported").and_then(Value::as_u64).unwrap_or(0);
+                            if let Some(sk) = v.get("skipped").and_then(|x| serde_json::from_value::<Vec<ms::SyncSkip>>(x.clone()).ok()) {
+                                skipped = skipped.saturating_add(sk.len() as u64);
+                            }
+                            pushed = pushed.saturating_add(imp);
+                        }
+                        Err(e) => {
+                            let te = map_transport(e);
+                            let at = now_iso();
+                            let (st, det) = match te {
+                                ms::AutoPushTransportError::EpochChanged(d) => ("epoch_changed", d),
+                                ms::AutoPushTransportError::DesktopDisabled(d) => ("desktop_disabled", d),
+                                ms::AutoPushTransportError::Offline(d) | ms::AutoPushTransportError::Other(d) => ("offline", d),
+                            };
+                            let _ = update_state(&inner, |s| {
+                                s.pushed_total = s.pushed_total.saturating_add(pushed);
+                                s.last_run_at = Some(at.clone());
+                                s.last_error = Some(det.clone());
+                            });
+                            return Ok(AutoPushReport {
+                                status: st.into(),
+                                pushed: u32_of(pushed),
+                                skipped: u32_of(skipped),
+                                pending_more: true,
+                                detail: Some(det),
+                                synced_at: Some(at),
+                            });
+                        }
+                    }
+                }
+                let at = now_iso();
+                let _ = update_state(&inner, |s| {
+                    s.pushed_total = s.pushed_total.saturating_add(pushed);
+                    s.last_run_at = Some(at.clone());
+                    s.last_error = None;
+                });
+                Ok(AutoPushReport {
+                    status: if pushed > 0 { "pushed" } else { "no_changes" }.into(),
+                    pushed: u32_of(pushed),
+                    skipped: u32_of(skipped),
+                    pending_more,
+                    detail: None,
+                    synced_at: Some(at),
+                })
+            })
+            .await?;
+        Ok(report)
     }
 }

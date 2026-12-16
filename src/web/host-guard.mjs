@@ -81,14 +81,80 @@ export function hostAllowed(hostHeader, { port, includeLan = false, extra = [] }
   return Boolean(includeLan) && localLanNames().has(h.host);
 }
 
+/** 解析标准浏览器 Origin 为严格三元组 { scheme, host, port }；非法返回 null。 */
+export function parseOriginTuple(origin) {
+  if (origin === undefined || origin === null) return null;
+  const raw = String(Array.isArray(origin) ? origin[0] : origin).trim();
+  if (!raw) return null;
+  let u;
+  try { u = new URL(raw); } catch { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password || u.search || u.hash) return null;
+  if (u.pathname && u.pathname !== '/') return null;
+  const parsedHost = parseHostHeader(u.host);
+  if (!parsedHost) return null;
+  const scheme = u.protocol;
+  const port = parsedHost.port !== null ? parsedHost.port : (scheme === 'https:' ? 443 : 80);
+  return { scheme, host: parsedHost.host, port };
+}
+
+function sameOriginTuple(a, b) {
+  return Boolean(a && b && a.scheme === b.scheme && a.host === b.host && a.port === b.port);
+}
+
 /**
- * WebSocket 握手的 Origin：没带 → 放行（非浏览器自家客户端）；带了 → 必须是同样被允许的本机/代理地址。
+ * 浏览器 CSRF / CSWSH 同源策略（与 Host 防重绑定白名单严格分离）：
+ * - 未带 Origin（原生客户端 / 脚本）：放行；
+ * - 带了 Origin：强制校验完整 (scheme, hostname, effectivePort) 三元组与当前请求 Host + 协议一致；
+ * - 否则仅当显式配置了精确 allowedOrigins（含协议与端口）且三元组完全匹配时才放行，
+ *   绝不把不限端口/协议的 allowedHosts 当作同源 Origin 放行！
  */
-export function originAllowed(origin, opts) {
+export function isOriginAllowedForRequest(req, { allowedOrigins = [] } = {}) {
+  const origin = req && req.headers && req.headers.origin;
   if (origin === undefined || origin === null || origin === '') return true;
+  const origTuple = parseOriginTuple(origin);
+  if (!origTuple) return false;
+
+  const hostHeader = req && req.headers && req.headers.host;
+  const parsedHost = parseHostHeader(Array.isArray(hostHeader) ? hostHeader[0] : hostHeader);
+  if (parsedHost) {
+    const reqScheme = (req && req.socket && req.socket.encrypted) ? 'https:' : 'http:';
+    const reqPort = parsedHost.port !== null ? parsedHost.port : (reqScheme === 'https:' ? 443 : 80);
+    if (sameOriginTuple(origTuple, { scheme: reqScheme, host: parsedHost.host, port: reqPort })) {
+      return true;
+    }
+  }
+
+  if (Array.isArray(allowedOrigins)) {
+    for (const item of allowedOrigins) {
+      const allowedTuple = parseOriginTuple(item);
+      if (allowedTuple && sameOriginTuple(origTuple, allowedTuple)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 兼容旧签名的 Origin 校验：
+ * - 若传入 `opts.req` 或显式 `opts.allowedOrigins`，强制走严格 (scheme, hostname, effectivePort) 三元组校验；
+ * - 未传 `req` / `allowedOrigins` 的遗留调用保留向后兼容（新代码请直接使用 isOriginAllowedForRequest）。
+ */
+export function originAllowed(origin, opts = {}) {
+  if (origin === undefined || origin === null || origin === '') return true;
+  if (opts && opts.req) {
+    return isOriginAllowedForRequest(opts.req, { allowedOrigins: opts.allowedOrigins });
+  }
+  const origTuple = parseOriginTuple(origin);
+  if (!origTuple) return false;
+  if (opts && Array.isArray(opts.allowedOrigins)) {
+    for (const item of opts.allowedOrigins) {
+      const allowedTuple = parseOriginTuple(item);
+      if (allowedTuple && sameOriginTuple(origTuple, allowedTuple)) return true;
+    }
+    return false;
+  }
   let u;
   try { u = new URL(String(Array.isArray(origin) ? origin[0] : origin)); } catch { return false; }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
   return hostAllowed(u.host, opts);
 }
 

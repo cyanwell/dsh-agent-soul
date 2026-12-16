@@ -254,7 +254,9 @@ pub fn render_right_inspector(
             | ThemeId::GoldenDuskStudy
             | ThemeId::GeminiStarcat
             | ThemeId::HorizonVoid => palette::with_alpha(tp.bg_chrome, 120),
-            ThemeId::ObsidianPrism | ThemeId::P3rReload => palette::with_alpha(tp.surface_0, 215),
+            ThemeId::ObsidianPrism | ThemeId::P3rReload | ThemeId::EndfieldIndustrial => {
+                palette::with_alpha(tp.surface_0, 215)
+            }
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
             | ThemeId::HorizonPorcelain
@@ -1343,6 +1345,14 @@ fn render_soulrig_wide_stage_tab(
                 palette::with_alpha(tp.bg_deep, 0),
             );
         }
+    } else if cur_theme == ThemeId::EndfieldIndustrial {
+        crate::soul_gfx::paint_endfield_industrial_backdrop(
+            &stage_painter,
+            stage_rect,
+            &tp,
+            false,
+            false,
+        );
     } else {
         // 无 2K 背景资产时的七曜氛围底光优雅回退
         crate::ui_kit::paint_ambient_panel_backdrop(

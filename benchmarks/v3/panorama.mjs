@@ -14,7 +14,7 @@ const palette=t=>{
   const [bg,panel,ink,muted,line,blue,teal,amber,violet,tint,sea,sand]=themes[t];
   return {bg,panel,ink,muted,line,blue,teal,amber,violet,tint,sea,sand};
 };
-const labels={live:'本批实测',history:'历史参考',paper:'外部报告'};
+const labels={live:'本批实测',history:'历史参考',paper:'历史转录 (2025)',paper_2025:'历史转录 (2025)',vendor_2026:'厂商自报 (2026)'};
 export function panorama(v,theme){
   const P=palette(theme),{bg,panel,ink,muted,line,blue,teal,amber,violet,tint,sea,sand}=P;
   const colors={[flag]:blue,[fast]:teal,[ling]:violet,[dsb]:amber};
@@ -169,6 +169,8 @@ function record(b){
     fmt(m.recall),fmt(m.falseAbstain),fmt(m.negative),fmt(m.stale),fmt(m.negation),fmt(m.groupRecall[3]),fmt(m.mrr),num(m.p95,3)]);
   if(b.type==='legacy')body=grid(['历史原报值'],m=>[fmt(m.reported,1)]);
   if(b.type==='wave')body=grid(['轮数','请求','前缀复用','回查','隐式写回','泄漏检出'],m=>[m.turns,m.requests,fmt(m.prefix),m.verified+'/'+m.roundTrips,m.pollutions+'/'+m.feedback,m.detected+'/'+m.leaks]);
+  if(b.type==='extended')body=grid(['BEAM 1M','BEAM 10M','BEAM 100K','BEAM 500K','PersonaMem-32K','LifeBench-EN','SDE-Bench','1M tok','10M tok'],m=>[
+    fmt(m.beam1m,1),fmt(m.beam10m,1),fmt(m.beam100k,1),fmt(m.beam500k,1),fmt(m.personaMem32k,1),fmt(m.lifeBenchEn,1),fmt(m.sdeBench,1),token(m.beam1mTokens),token(m.beam10mTokens)]);
   return `<details ${b.scope==='live'?'open':''}><summary><b>${labels[b.scope]}</b> ${esc(b.ruler)}　<span>${esc(b.id)} · ${rows.length} 组</span></summary>
     <p>${esc(b.protocol)}　${esc(ref)}</p>${body}<ul>${b.notes.map(n=>'<li>'+esc(n)+'</li>').join('')}</ul>
     <small>依据　${esc(b.sources.join(' · '))}</small></details>`;

@@ -10,7 +10,11 @@
 
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
-import { extractTemporalQuerySpec, computeBitemporalBoost, computeBitemporalConflictProvenance } from './echo-temporal.mjs';
+import * as echoTemporal from './echo-temporal.mjs';
+const { extractTemporalQuerySpec, computeBitemporalBoost, computeBitemporalConflictProvenance } = echoTemporal;
+const resolveBitemporalOptional = typeof echoTemporal.resolveBitemporal === 'function'
+  ? echoTemporal.resolveBitemporal
+  : null;
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import {
   buildNormalizedLaplacianCSR,
@@ -18,6 +22,16 @@ import {
   selfDrivingRelationalRerank,
   projectUnitSoftWhiteDirection,
 } from './echo-math-kernel.mjs';
+import { runEchoRelationalOperator } from './echo-relational-operator.mjs';
+import {
+  computeOrthogonalResidualQuery,
+  scoreResidualSecondHop,
+  calibrateEvidenceFeatures,
+  extractRareTermsFromText,
+  extractExactSymbolsFromText,
+  extractUncoveredQueryTerms,
+} from './echo-residual-hop.mjs';
+import { loadHistoricalBridgeEdges } from './echo-graph.mjs';
 import {
   signedEdgeRerank,
   buildExactSupersedeEdges,
@@ -84,11 +98,31 @@ export function resolveRelationalMode(opts = {}) {
     const m = opts.relationalMode.trim().toLowerCase();
     if (m === 'off' || m === 'shadow' || m === 'on') return m;
   }
-  if (opts && opts.enableSelfDrivingRelational === true) return 'on';
-  if (opts && opts.enableSelfDrivingRelational === false) return 'off';
+  if (opts && (opts.enableSelfDrivingRelational === true || opts.enableRelational === true)) return 'on';
+  if (opts && (opts.enableSelfDrivingRelational === false || opts.enableRelational === false)) return 'off';
   const envVal = String(process.env.AGENT_SOUL_ECHO_RELATIONAL || '').trim().toLowerCase();
   if (envVal === 'off' || envVal === 'shadow' || envVal === 'on') return envVal;
   return 'off';
+}
+
+/**
+ * 解析正交残差二跳检索开关（默认 false，零回归）：
+ *   1) 显式 `opts.enableResidualSecondHop === false` 强制关闭；
+ *   2) 显式 `opts.enableResidualSecondHop === true` 直接开启；
+ *   3) 环境变量 `AGENT_SOUL_ECHO_RESIDUAL_HOP=on|1|true` 开启；
+ *   4) 可选联动：当 `opts.autoResidualSecondHop === true` 且开启关系算子或命中多跳复杂查询时自动开启。
+ */
+export function isResidualSecondHopEnabled(opts = {}, intent = null, query = '') {
+  if (opts && opts.enableResidualSecondHop === false) return false;
+  if (opts && opts.enableResidualSecondHop === true) return true;
+  const rawEnv = String(process.env.AGENT_SOUL_ECHO_RESIDUAL_HOP || '').trim().toLowerCase();
+  if (rawEnv === 'on' || rawEnv === '1' || rawEnv === 'true') return true;
+  if (opts && opts.autoResidualSecondHop === true) {
+    const relOn = resolveRelationalMode(opts) === 'on' || opts.enableRelational === true;
+    const isComplexMultiHop = MULTIHOP_REL_RE.test(String(query || '')) || intent?.intent === 'semantic';
+    if (relOn && isComplexMultiHop) return true;
+  }
+  return false;
 }
 
 let defaultEchoGenome = null;
@@ -2293,6 +2327,572 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
   }
 }
 
+// ── 路 5b：正交残差二跳检索（Blueprint §2.1）+ 同源实体闭合构造 ─────────────────
+async function runResidualSecondHopStage(
+  db,
+  query,
+  intent,
+  units,
+  rankedCandidates,
+  vecRes,
+  opts,
+  viewerCtx,
+  hygieneCtx,
+  conditionCtx,
+) {
+  const anchorLimit = Math.max(1, Math.min(8, Number(opts.residualAnchorLimit) || 4));
+  const scanLimit = Math.max(8, Math.min(48, Number(opts.residualScanLimit) || 24));
+  const maxBridged = Math.max(1, Math.min(16, Number(opts.residualMaxBridged) || 8));
+  const minBridgeScore = Number.isFinite(Number(opts.residualMinBridgeScore))
+    ? Number(opts.residualMinBridgeScore)
+    : 0.10;
+  const residualOpts = opts.residualHopOpts && typeof opts.residualHopOpts === 'object' ? opts.residualHopOpts : {};
+
+  const relCtx = vecRes?.relationalContext || null;
+  const hCtx = vecRes?.hopfieldContext || null;
+  const qVec = relCtx?.qVec || hCtx?.qVec || opts.queryVector || null;
+  const dim = qVec && Number.isFinite(Number(qVec.length)) ? Number(qVec.length) : 0;
+  const modelKey = hCtx?.modelKey || vecRes?.status?.modelKey || opts.modelKey || null;
+  const projRefs = relCtx?.projectedRefsBySource || null;
+
+  let ownedExtStore = null;
+  let extVecDb = null;
+
+  const residualScoreByKey = new Map();
+  const entityClosureByPair = new Map();
+  const bridgeEdges = [];
+
+  try {
+    if (opts.vectorDb) {
+      extVecDb = opts.vectorDb;
+    } else if (opts.preferMetaOnly !== true && modelKey) {
+      const vecPath = resolveVectorsDbForMetaDb(db);
+      if (vecPath) {
+        try {
+          ownedExtStore = openVectorsStore(vecPath, { readOnly: true, timeoutMs: 0 });
+          extVecDb = ownedExtStore.db;
+        } catch (err) {
+          if (isEchoReadLocked(err)) throw err;
+          extVecDb = null;
+        }
+      }
+    }
+
+    // 1. Collect Top-M first-hop anchors (preferring candidates with non-empty echoSourceId)
+    const anchorCandidates = [];
+    for (const c of rankedCandidates) {
+      if (!c) continue;
+      if (anchorCandidates.length >= anchorLimit) break;
+      anchorCandidates.push(c);
+    }
+
+    // Load exact window vectors for top-48 candidates when not already attached (enables accurate residual scoring & peer redundancy)
+    const poolLookupTargets = [];
+    for (const c of rankedCandidates.slice(0, 48)) {
+      if (c && c.echoSourceId && Number.isInteger(c.wordOrd) && c.wordOrd >= 0) {
+        poolLookupTargets.push({
+          echoSourceId: c.echoSourceId,
+          wordOrd: c.wordOrd,
+          windowOrd: Number.isInteger(c.windowOrd) && c.windowOrd >= 0 ? c.windowOrd : null,
+        });
+      }
+    }
+    const anchorVecMap = (modelKey && dim > 0 && poolLookupTargets.length > 0)
+      ? loadExactWindowVectors(db, extVecDb, modelKey, dim, poolLookupTargets)
+      : new Map();
+    const candidateVectorsByKey = new Map();
+    for (const c of rankedCandidates.slice(0, 48)) {
+      if (!c) continue;
+      const scope = String(c.echoSourceId || '').trim();
+      const k = String(c.key || c.ptr || '');
+      if (!k || dim <= 0) continue;
+      let vec = (c.vector && c.vector.length === dim)
+        ? c.vector
+        : ((c.projectedVector && c.projectedVector.length === dim) ? c.projectedVector : null);
+      if (!vec && scope && Number.isInteger(c.wordOrd)) {
+        const wKey = `${scope}\u0000${c.wordOrd}\u0000${Number.isInteger(c.windowOrd) && c.windowOrd >= 0 ? c.windowOrd : '*'}`;
+        vec = anchorVecMap.get(wKey) || null;
+      }
+      if (vec) candidateVectorsByKey.set(k, vec);
+    }
+
+    const anchorVectors = [];
+    const anchorRecords = [];
+    const anchorScopes = new Set();
+    for (let i = 0; i < anchorCandidates.length; i += 1) {
+      const a = anchorCandidates[i];
+      const scope = String(a.echoSourceId || '').trim();
+      if (scope) anchorScopes.add(scope);
+
+      let vec = null;
+      if (dim > 0) {
+        if (a.vector && a.vector.length === dim) vec = a.vector;
+        else if (a.projectedVector && a.projectedVector.length === dim) vec = a.projectedVector;
+        else if (scope && Number.isInteger(a.wordOrd)) {
+          const wKey = `${scope}\u0000${a.wordOrd}\u0000${Number.isInteger(a.windowOrd) && a.windowOrd >= 0 ? a.windowOrd : '*'}`;
+          vec = anchorVecMap.get(wKey) || null;
+          if (!vec && projRefs && Number.isInteger(a.windowOrd)) {
+            const ref = projRefs.get(scope);
+            if (ref && typeof ref.lookup === 'function') {
+              try {
+                const looked = ref.lookup(a.wordOrd, a.windowOrd);
+                if (looked && looked.length === dim) vec = looked;
+              } catch { /* ignore */ }
+            }
+          }
+        }
+      }
+      if (vec) anchorVectors.push(vec);
+      anchorRecords.push({
+        id: String(a.key || a.ptr || `anchor-${i}`),
+        key: String(a.key || a.ptr || `anchor-${i}`),
+        ptr: a.ptr || null,
+        echoSourceId: scope || null,
+        text: String(a.text || a.snippet || ''),
+        vector: vec,
+      });
+    }
+
+    // 2. Compute orthogonal residual query via Modified Gram-Schmidt
+    const residualState = computeOrthogonalResidualQuery(qVec, anchorVectors, residualOpts);
+
+    // 3. Gather novel same-source candidates using residual vector (or FTS fallback when degenerate)
+    const existingWordKeys = new Set();
+    const existingKeys = new Set();
+    const existingPtrs = new Set();
+    for (const c of rankedCandidates) {
+      if (c?.key) existingKeys.add(String(c.key));
+      if (c?.ptr) existingPtrs.add(String(c.ptr));
+      if (c?.echoSourceId && Number.isInteger(c.wordOrd)) {
+        existingWordKeys.add(`${String(c.echoSourceId).trim()}\u0000${c.wordOrd}`);
+      }
+    }
+
+    const novelRawHits = [];
+    let scannedCount = 0;
+    const seenNovelWords = new Set();
+
+    // Path A: non-degenerate orthogonal residual vector scan strictly within same non-empty anchor sources
+    if (!residualState.degenerate && residualState.residualVec && modelKey && anchorScopes.size > 0) {
+      const residualQueryF32 = Float32Array.from(residualState.residualVec);
+      for (const srcId of anchorScopes) {
+        try {
+          const res = await searchWindowVectorsAsync(db, residualQueryF32, {
+            modelKey,
+            echoSourceId: srcId,
+            limit: scanLimit,
+            includeNonDialogue: opts.includeNonDialogue === true || opts.includeInjected === true,
+            useIsotropy: false,
+            vectorDb: opts.vectorDb || null,
+            preferMetaOnly: opts.preferMetaOnly === true,
+            kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
+            disableTernary: opts.disableTernary === true,
+          });
+          scannedCount += Number(res?.scanned) || 0;
+          const rows = Array.isArray(res?.results) ? res.results : [];
+          for (const hit of rows) {
+            const sid = String(hit.echoSourceId || srcId).trim();
+            const ord = hit.wordOrd !== undefined && hit.wordOrd !== null ? Number(hit.wordOrd) : null;
+            if (!sid || !anchorScopes.has(sid) || !Number.isInteger(ord) || ord < 0) continue;
+            const wk = `${sid}\u0000${ord}`;
+            if (existingWordKeys.has(wk) || seenNovelWords.has(wk)) continue;
+            seenNovelWords.add(wk);
+            novelRawHits.push({
+              echoSourceId: sid,
+              wordOrd: ord,
+              windowOrd: hit.windowOrd !== undefined && hit.windowOrd !== null ? Number(hit.windowOrd) : null,
+              charStart: hit.charStart !== undefined && hit.charStart !== null ? Number(hit.charStart) : null,
+              charEnd: hit.charEnd !== undefined && hit.charEnd !== null ? Number(hit.charEnd) : null,
+              ptr: hit.ptr || null,
+              namespace: hit.namespace || null,
+              session: hit.session || null,
+              seq: hit.seq,
+              t: hit.t || null,
+              role: hit.role || null,
+              text: hit.text || hit.snippet || '',
+            });
+          }
+        } catch (err) {
+          if (isEchoReadLocked(err)) throw err;
+        }
+      }
+    }
+
+    // Path B: degenerate fallback or lexical bridge supplement strictly within same non-empty anchor sources
+    if ((residualState.degenerate || novelRawHits.length === 0) && anchorScopes.size > 0 && tableExists(db, 'echo_words_fts', true)) {
+      const anchorTexts = anchorRecords.map((a) => a.text);
+      const uncoveredTerms = extractUncoveredQueryTerms(query, anchorTexts);
+      const bridgeQueryTokens = new Set(uncoveredTerms);
+      for (const a of anchorRecords) {
+        for (const s of extractExactSymbolsFromText(a.text)) bridgeQueryTokens.add(s);
+        for (const r of extractRareTermsFromText(a.text)) {
+          if (bridgeQueryTokens.size < 16) bridgeQueryTokens.add(r);
+        }
+      }
+      const clauses = [];
+      for (const tok of bridgeQueryTokens) {
+        if (clauses.length >= 12) break;
+        const built = buildSearchText(tok);
+        if (built.tokens.length === 1) {
+          clauses.push(quoteFtsToken(built.tokens[0].t));
+        } else if (built.tokens.length >= 2 && built.tokens.length <= 4) {
+          clauses.push('(' + built.tokens.map((x) => quoteFtsToken(x.t)).join(' AND ') + ')');
+        }
+      }
+      if (clauses.length > 0) {
+        const ftsExpr = clauses.join(' OR ');
+        for (const srcId of anchorScopes) {
+          try {
+            const ftsRows = db.prepare(
+              'SELECT echo_source_id, word_ord, session, seq, raw_text FROM echo_words_fts '
+              + 'WHERE echo_words_fts MATCH ? AND echo_source_id = ? LIMIT ?',
+            ).all(ftsExpr, srcId, scanLimit);
+            scannedCount += ftsRows.length;
+            for (const row of ftsRows) {
+              const sid = String(row.echo_source_id || srcId).trim();
+              const ord = Number(row.word_ord);
+              if (!sid || !anchorScopes.has(sid) || !Number.isInteger(ord) || ord < 0) continue;
+              const wk = `${sid}\u0000${ord}`;
+              if (existingWordKeys.has(wk) || seenNovelWords.has(wk)) continue;
+              seenNovelWords.add(wk);
+              novelRawHits.push({
+                echoSourceId: sid,
+                wordOrd: ord,
+                windowOrd: null,
+                charStart: null,
+                charEnd: null,
+                ptr: null,
+                namespace: null,
+                session: row.session || null,
+                seq: row.seq,
+                t: null,
+                role: null,
+                text: String(row.raw_text || ''),
+              });
+            }
+          } catch (err) {
+            if (isEchoReadLocked(err)) throw err;
+          }
+        }
+      }
+    }
+
+    // Hydrate novel same-source candidates and load their exact vectors
+    const novelCandVecMap = (modelKey && dim > 0 && novelRawHits.length > 0)
+      ? loadExactWindowVectors(db, extVecDb, modelKey, dim, novelRawHits)
+      : new Map();
+    const sourceNsById = new Map();
+    if (novelRawHits.length > 0 && tableExists(db, 'echo_index_sources', true)) {
+      try {
+        for (const s of db.prepare('SELECT echo_source_id, namespace FROM echo_index_sources').all()) {
+          sourceNsById.set(String(s.echo_source_id), String(s.namespace || 'log'));
+        }
+      } catch (err) {
+        if (isEchoReadLocked(err)) throw err;
+      }
+    }
+    const wordMetaByKey = new Map();
+    if (novelRawHits.length > 0 && tableExists(db, 'echo_words', true)) {
+      const audCols = optionalAudienceCols(db, 'echo_words', 'w');
+      const bySource = new Map();
+      for (const h of novelRawHits) {
+        if (!bySource.has(h.echoSourceId)) bySource.set(h.echoSourceId, new Set());
+        bySource.get(h.echoSourceId).add(h.wordOrd);
+      }
+      for (const [sid, ordSet] of bySource) {
+        const ords = Array.from(ordSet);
+        const ph = ords.map(() => '?').join(',');
+        try {
+          const rows = db.prepare(
+            'SELECT w.echo_source_id, w.word_ord, w.session, w.ws, w.seq, w.t, w.role, w.kind, w.text' + audCols
+            + ' FROM echo_words w WHERE w.echo_source_id = ? AND w.word_ord IN (' + ph + ')',
+          ).all(sid, ...ords);
+          for (const r of rows) {
+            wordMetaByKey.set(`${sid}\u0000${Number(r.word_ord)}`, r);
+          }
+        } catch (err) {
+          if (isEchoReadLocked(err)) throw err;
+        }
+      }
+    }
+
+    const qUnit = qVec ? l2NormalizeCopy(qVec) : null;
+    const hydratedNovel = [];
+    for (const h of novelRawHits) {
+      const hydrated = wordMetaByKey.get(`${h.echoSourceId}\u0000${h.wordOrd}`) || null;
+      if (hydrated && viewerCtx.hasExplicitViewer && !allowed(inferAudienceFromStorageRow(hydrated), viewerCtx.viewer)) {
+        continue;
+      }
+      const fullText = hydrated ? String(hydrated.text || '') : String(h.text || '');
+      let windowText = fullText;
+      if (
+        fullText
+        && h.charStart !== null
+        && h.charEnd !== null
+        && h.charStart >= 0
+        && h.charEnd > h.charStart
+        && h.charEnd <= fullText.length
+      ) {
+        windowText = fullText.slice(h.charStart, h.charEnd);
+      }
+      const safeFullText = viewerCtx.nonOwner ? redactForViewer(fullText, viewerCtx.viewer) : fullText;
+      const safeWindowText = viewerCtx.nonOwner ? redactForViewer(windowText, viewerCtx.viewer) : windowText;
+      const realNs = sourceNsById.get(String(h.echoSourceId))
+        || (h.namespace ? String(h.namespace) : null)
+        || (h.ptr && String(h.ptr).includes(':') ? String(h.ptr).split(':', 1)[0] : 'log');
+      const ptr = h.ptr || (hydrated ? makePtr(realNs, hydrated.session, Number(hydrated.seq)) : null);
+      if (ptr && existingPtrs.has(ptr)) continue;
+      if (!shouldKeepByHygiene(ptr, fullText || windowText, hygieneCtx)) continue;
+      if (checkNegativeConditionForCandidate(ptr || '', null, fullText || windowText, query, conditionCtx)) continue;
+      if (opts.bitemporalCut && hydrated && typeof echoTemporal.visibleAt === 'function' && !echoTemporal.visibleAt(hydrated, opts.bitemporalCut)) {
+        continue;
+      }
+
+      const winKey = `${h.echoSourceId}\u0000${h.wordOrd}\u0000${Number.isInteger(h.windowOrd) && h.windowOrd >= 0 ? h.windowOrd : '*'}`;
+      const candVec = novelCandVecMap.get(winKey) || null;
+      const rawQueryCos = (qUnit && candVec && qUnit.length === candVec.length)
+        ? dotProductF32(qUnit, candVec)
+        : null;
+      const key = `w:${h.echoSourceId}:${h.wordOrd}`;
+      if (existingKeys.has(key)) continue;
+
+      hydratedNovel.push({
+        key,
+        kind: 'echo_word',
+        surface: 'residual_2hop',
+        ptr,
+        echoSourceId: h.echoSourceId,
+        namespace: realNs,
+        wordOrd: h.wordOrd,
+        windowOrd: h.windowOrd,
+        charStart: h.charStart,
+        charEnd: h.charEnd,
+        hitWindowText: safeWindowText,
+        session: hydrated ? hydrated.session : (h.session || null),
+        seq: hydrated ? Number(hydrated.seq) : (h.seq !== undefined ? Number(h.seq) : null),
+        t: hydrated ? hydrated.t : (h.t || null),
+        role: hydrated ? (hydrated.role || null) : (h.role || null),
+        text: safeFullText,
+        snippet: safeWindowText.length > 280 ? safeWindowText.slice(0, 280) + '…' : safeWindowText,
+        authority: 'echo_residual_2hop',
+        superseded: false,
+        supersededBy: null,
+        validUntil: null,
+        vectorScore: Number.isFinite(rawQueryCos) ? Number(rawQueryCos.toFixed(6)) : null,
+        rawScore: Number.isFinite(rawQueryCos) ? Number(rawQueryCos.toFixed(6)) : null,
+        rerankScore: null,
+        overlap: evaluateTextOverlap(safeFullText || safeWindowText, intent, units),
+        channels: ['residual_second_hop'],
+        ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
+        retrievalRole: 'residual_bridge',
+        ...(candVec ? { vector: candVec } : {}),
+        _isNovelResidual: true,
+      });
+    }
+
+    // 4. Score both existing pool and hydrated novel candidates via pure scoreResidualSecondHop
+    const existingPoolForScore = rankedCandidates.slice(0, 48).map((c, idx) => {
+      const scope = String(c.echoSourceId || '').trim();
+      let vec = c.vector || c.projectedVector || null;
+      if (!vec && dim > 0 && scope && Number.isInteger(c.wordOrd)) {
+        const wKey = `${scope}\u0000${c.wordOrd}\u0000${Number.isInteger(c.windowOrd) && c.windowOrd >= 0 ? c.windowOrd : '*'}`;
+        vec = anchorVecMap.get(wKey) || null;
+      }
+      return {
+        id: String(c.key || c.ptr || `cand-${idx}`),
+        key: String(c.key || c.ptr || `cand-${idx}`),
+        ptr: c.ptr || null,
+        echoSourceId: scope || null,
+        text: String(c.text || c.snippet || ''),
+        vector: vec,
+        _isNovelResidual: false,
+      };
+    });
+
+    const combinedPool = [
+      ...existingPoolForScore,
+      ...hydratedNovel.map((c) => ({
+        id: c.key,
+        key: c.key,
+        ptr: c.ptr,
+        echoSourceId: c.echoSourceId,
+        text: c.text,
+        vector: c.vector || null,
+        _isNovelResidual: true,
+      })),
+    ];
+
+    const scoreOut = scoreResidualSecondHop(combinedPool, residualState, anchorRecords, {
+      queryText: query,
+      requireSameNonEmptyScope: true,
+      ...residualOpts,
+    });
+
+    for (const rec of scoreOut.items) {
+      residualScoreByKey.set(rec.id, rec);
+    }
+
+    const maxExistingScore = rankedCandidates.reduce((m, c) => Math.max(m, Number(c?.score) || 0), 0);
+    const baseBridgeScale = maxExistingScore > 0 ? maxExistingScore : (1 / (RRF_K + 1));
+
+    const scoredNovel = [];
+    for (const cand of hydratedNovel) {
+      const rec = residualScoreByKey.get(cand.key);
+      if (!rec || !rec.sameScope || !(rec.score > minBridgeScore)) continue;
+      const normS2 = Math.max(0.05, Math.min(0.95, rec.score));
+      const bridgeScore = Number((baseBridgeScale * (0.45 + 0.45 * normS2)).toFixed(6));
+      scoredNovel.push({
+        ...cand,
+        rrfScore: bridgeScore,
+        score: bridgeScore,
+        evidenceScore: bridgeScore,
+        rankScore: bridgeScore,
+        residualSecondHopScore: Number(rec.score.toFixed(6)),
+        residualCosine: Number(rec.residualCosine.toFixed(6)),
+        residualERare: Number(rec.eRare.toFixed(6)),
+        residualSExact: Number(rec.sExact.toFixed(6)),
+        _residualSort: rec.score,
+      });
+    }
+    scoredNovel.sort((a, b) => (b._residualSort - a._residualSort) || String(a.key).localeCompare(String(b.key)));
+    const bridgedItems = scoredNovel.slice(0, maxBridged).map(({ _residualSort, _isNovelResidual, ...rest }) => rest);
+    for (const bi of bridgedItems) {
+      if (bi.vector && bi.key) candidateVectorsByKey.set(String(bi.key), bi.vector);
+    }
+
+    // 5. Compute same-source entity closure for queryConditioning and anchor -> residual bridge edges
+    const anchorMeta = anchorRecords.map((a) => ({
+      key: a.key,
+      ptr: a.ptr,
+      scope: String(a.echoSourceId || '').trim().toLowerCase(),
+      rare: extractRareTermsFromText(a.text),
+      exact: extractExactSymbolsFromText(a.text),
+    }));
+
+    const computePairClosure = (metaA, metaB) => {
+      if (!metaA.scope || !metaB.scope || metaA.scope !== metaB.scope) return 0;
+      let sharedRare = 0;
+      const minRare = Math.min(metaA.rare.size, metaB.rare.size);
+      if (minRare > 0) {
+        for (const t of metaA.rare) if (metaB.rare.has(t)) sharedRare += 1;
+      }
+      let sharedExact = 0;
+      const minExact = Math.min(metaA.exact.size, metaB.exact.size);
+      if (minExact > 0) {
+        for (const s of metaA.exact) if (metaB.exact.has(s)) sharedExact += 1;
+      }
+      const rareRatio = minRare > 0 ? sharedRare / minRare : 0;
+      const exactRatio = minExact > 0 ? sharedExact / minExact : 0;
+      return Math.max(0, Math.min(1, 0.6 * rareRatio + 0.4 * exactRatio));
+    };
+
+    const anchorKeySet = new Set(anchorMeta.map((a) => a.key));
+    const existingTailTargets = rankedCandidates
+      .slice(anchorLimit, 48)
+      .filter((c) => {
+        const k = String(c?.key || c?.ptr || '');
+        if (!k || anchorKeySet.has(k)) return false;
+        const rec = residualScoreByKey.get(k);
+        return Boolean(rec && rec.sameScope && rec.score > minBridgeScore);
+      })
+      .map((b) => ({
+        key: String(b.key || b.ptr || ''),
+        ptr: b.ptr || null,
+        scope: String(b.echoSourceId || '').trim().toLowerCase(),
+        rare: extractRareTermsFromText(b.text || b.snippet || ''),
+        exact: extractExactSymbolsFromText(b.text || b.snippet || ''),
+      }));
+
+    const allClosureNodes = [
+      ...anchorMeta,
+      ...bridgedItems.map((b) => ({
+        key: String(b.key || b.ptr || ''),
+        ptr: b.ptr || null,
+        scope: String(b.echoSourceId || '').trim().toLowerCase(),
+        rare: extractRareTermsFromText(b.text || b.snippet || ''),
+        exact: extractExactSymbolsFromText(b.text || b.snippet || ''),
+      })),
+      ...existingTailTargets,
+    ];
+
+    for (let i = 0; i < anchorMeta.length; i += 1) {
+      const a = anchorMeta[i];
+      if (!a.scope) continue;
+      for (let j = anchorMeta.length; j < allClosureNodes.length; j += 1) {
+        const b = allClosureNodes[j];
+        if (!b.scope || a.scope !== b.scope || a.key === b.key) continue;
+        const closure = computePairClosure(a, b);
+        const resRec = residualScoreByKey.get(b.key);
+        const s2 = resRec ? resRec.score : 0;
+        if (closure > 0 || s2 > minBridgeScore) {
+          entityClosureByPair.set(`${a.key}\u0000${b.key}`, closure);
+          bridgeEdges.push({
+            fromKey: a.key,
+            fromPtr: a.ptr,
+            toKey: b.key,
+            toPtr: b.ptr,
+            directed: true,
+            echoSourceId: b.scope,
+            weight: Number(Math.max(0.55, Math.min(0.95, 0.55 + 0.40 * Math.max(closure, Math.max(0, s2)))).toFixed(6)),
+            entityClosure: closure,
+            relationMatch: Math.max(0, Math.min(1, s2)),
+          });
+        }
+      }
+    }
+
+    return {
+      bridgedItems,
+      residualScoreByKey,
+      entityClosureByPair,
+      bridgeEdges,
+      candidateVectorsByKey,
+      diagnostics: {
+        enabled: true,
+        basisRank: residualState.basisRank,
+        residualNorm: Number(residualState.residualNorm.toFixed(6)),
+        coveredEnergyRatio: Number(residualState.coveredEnergyRatio.toFixed(6)),
+        degenerate: Boolean(residualState.degenerate),
+        fallbackMode: residualState.fallbackMode ?? null,
+        anchorCount: anchorRecords.length,
+        anchorVectorCount: anchorVectors.length,
+        scannedCount,
+        bridgedCount: bridgedItems.length,
+        blockedCrossScopeCount: scoreOut.blockedCrossScopeCount,
+        sameScopeScoredCount: scoreOut.sameScopeScoredCount,
+      },
+    };
+  } catch (err) {
+    if (isEchoReadLocked(err)) throw err;
+    return {
+      bridgedItems: [],
+      residualScoreByKey,
+      entityClosureByPair,
+      bridgeEdges,
+      candidateVectorsByKey: new Map(),
+      diagnostics: {
+        enabled: true,
+        basisRank: 0,
+        residualNorm: 0,
+        coveredEnergyRatio: 0,
+        degenerate: true,
+        fallbackMode: 'error_fallback',
+        anchorCount: 0,
+        anchorVectorCount: 0,
+        scannedCount: 0,
+        bridgedCount: 0,
+        blockedCrossScopeCount: 0,
+        sameScopeScoredCount: 0,
+        error: String(err?.code || err?.message || 'residual_hop_failed'),
+      },
+    };
+  } finally {
+    if (ownedExtStore) {
+      try { ownedExtStore.close(); } catch { /* ignore */ }
+    }
+  }
+}
+
 // ── 路 3：《墨》结构化账本检索 + 双时态废止链压制 + 条件级负路由 ──────────────
 function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx) {
   const status = { available: false, degraded: false, count: 0, supersededCount: 0, reason: null };
@@ -3361,7 +3961,344 @@ function effectiveCragGeometry(candidates, fallback) {
   return candidates?.find(c => c && !c.superseded && !isHopfieldWithoutVector(c) && c.geometry)?.geometry ?? fallback;
 }
 
-// ── CRAG 三态自纠偏门控（high / ambiguous / abstain）──────────────────────────
+export const CRAG_STATES = Object.freeze({
+  ANSWER: 'ANSWER',
+  NEEDS_VERIFICATION: 'NEEDS_VERIFICATION',
+  ABSTAIN_NO_EVIDENCE: 'ABSTAIN_NO_EVIDENCE',
+  CONFLICT_UNRESOLVED: 'CONFLICT_UNRESOLVED',
+});
+
+function pickDefinedValue(...vals) {
+  for (const v of vals) {
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return null;
+}
+
+function extractFourTimeMeta(cand) {
+  if (!cand || typeof cand !== 'object') {
+    return {
+      eventTime: { validFrom: null, validUntil: null },
+      utteredAt: null,
+      knownAt: null,
+      governanceVersion: null,
+    };
+  }
+  const validFrom = pickDefinedValue(cand.validFrom, cand.validFromMs, cand.valid_from_ms, cand.eventTime, cand.eventAt, cand.t);
+  const validUntil = pickDefinedValue(cand.validUntil, cand.validUntilMs, cand.valid_until_ms, cand.validTo);
+  const utteredAt = pickDefinedValue(cand.utteredAt, cand.utteredAtMs, cand.uttered_at_ms, cand.t, cand.eventAt);
+  const knownAt = pickDefinedValue(cand.knownAt, cand.knownAtMs, cand.recordedAt, cand.recordedAtMs, cand.recorded_at_ms, cand.t);
+  const rawGov = pickDefinedValue(cand.governanceVersion, cand.governance_version);
+  const governanceVersion = rawGov !== null ? rawGov : 1;
+  return {
+    eventTime: { validFrom, validUntil },
+    utteredAt,
+    knownAt,
+    governanceVersion,
+  };
+}
+
+function normalizeConflictSourceId(raw) {
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw).trim();
+  return s ? s : null;
+}
+
+function lookupConflictCandidate(ref, sourceId, candByScopedKey, candByKey) {
+  if (ref === undefined || ref === null || ref === '') return null;
+  const key = String(ref);
+  const normSrc = sourceId ? String(sourceId).trim().toLowerCase() : '';
+  if (normSrc && candByScopedKey) {
+    const scopedHits = candByScopedKey.get(`${normSrc}\u0000${key}`);
+    if (Array.isArray(scopedHits) && scopedHits.length === 1) return scopedHits[0];
+    return null;
+  }
+  const globalHits = candByKey.get(key);
+  if (Array.isArray(globalHits)) {
+    return globalHits.length === 1 ? globalHits[0] : null;
+  }
+  return globalHits || null;
+}
+
+function normalizeConflictMember(rawMember, fallbackSourceId, fallbackSccId, candByScopedKey, candByKey) {
+  if (!rawMember || typeof rawMember !== 'object') return null;
+  const declaredSource = normalizeConflictSourceId(
+    rawMember.echoSourceId ?? rawMember.sourceId ?? rawMember.scope ?? fallbackSourceId,
+  );
+  const cand = lookupConflictCandidate(rawMember.ptr, declaredSource, candByScopedKey, candByKey)
+    || lookupConflictCandidate(rawMember.id ?? rawMember.key, declaredSource, candByScopedKey, candByKey)
+    || null;
+  const echoSourceId = declaredSource
+    ?? normalizeConflictSourceId(cand?.echoSourceId ?? cand?.sourceId ?? cand?.scope)
+    ?? null;
+  const ptr = rawMember.ptr ?? cand?.ptr ?? null;
+  const id = rawMember.id ?? rawMember.key ?? cand?.id ?? cand?.key ?? null;
+  const sccId = rawMember.sccId ?? fallbackSccId ?? null;
+  const mergedForTime = cand ? { ...cand, ...rawMember } : rawMember;
+  return {
+    ptr,
+    id,
+    echoSourceId,
+    sccId,
+    fourTime: extractFourTimeMeta(mergedForTime),
+  };
+}
+
+function normalizeConflictEntry(raw, candByScopedKey, candByKey) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawSourceId = normalizeConflictSourceId(raw.echoSourceId ?? raw.sourceId ?? raw.scope);
+  const sccId = raw.sccId ?? raw.cycleId ?? null;
+  const reason = String(raw.reason || 'mutually_exclusive_unresolved');
+  const claimKey = raw.claimKey ?? null;
+
+  // P1-07: Full adapter supporting both `items: [...]` (from resolveBitemporal / SCC cycles) and `left/right/a/b`
+  if (Array.isArray(raw.items) && raw.items.length > 0) {
+    const members = raw.items
+      .map((item) => normalizeConflictMember(item, rawSourceId, sccId, candByScopedKey, candByKey))
+      .filter(Boolean);
+    if (members.length === 0) return null;
+    const first = members[0] || null;
+    const second = members[1] || null;
+    const entrySourceId = rawSourceId ?? first?.echoSourceId ?? second?.echoSourceId ?? null;
+    return {
+      ptrA: first?.ptr ?? null,
+      ptrB: second?.ptr ?? null,
+      idA: first?.id ?? null,
+      idB: second?.id ?? null,
+      echoSourceId: entrySourceId,
+      sccId,
+      ...(claimKey !== null ? { claimKey } : {}),
+      reason,
+      items: members,
+      fourTimeA: first ? first.fourTime : extractFourTimeMeta(null),
+      fourTimeB: second ? second.fourTime : extractFourTimeMeta(null),
+    };
+  }
+
+  const srcA = normalizeConflictSourceId(raw.echoSourceIdA ?? raw.sourceIdA ?? raw.a?.echoSourceId ?? raw.left?.echoSourceId ?? rawSourceId);
+  const srcB = normalizeConflictSourceId(raw.echoSourceIdB ?? raw.sourceIdB ?? raw.b?.echoSourceId ?? raw.right?.echoSourceId ?? rawSourceId);
+  const candA = raw.a || raw.left
+    || lookupConflictCandidate(raw.idA, srcA, candByScopedKey, candByKey)
+    || lookupConflictCandidate(raw.ptrA ?? raw.leftPtr, srcA, candByScopedKey, candByKey);
+  const candB = raw.b || raw.right
+    || lookupConflictCandidate(raw.idB, srcB, candByScopedKey, candByKey)
+    || lookupConflictCandidate(raw.ptrB ?? raw.rightPtr, srcB, candByScopedKey, candByKey);
+
+  const memberA = normalizeConflictMember({
+    ...(candA || {}),
+    ...(raw.metaA || {}),
+    ptr: raw.ptrA ?? candA?.ptr ?? raw.leftPtr ?? null,
+    id: raw.idA ?? candA?.id ?? candA?.key ?? null,
+    echoSourceId: srcA ?? candA?.echoSourceId ?? candA?.sourceId ?? null,
+    sccId: raw.sccIdA ?? sccId,
+  }, rawSourceId, sccId, candByScopedKey, candByKey);
+
+  const hasB = Boolean(candB || raw.ptrB != null || raw.idB != null || raw.rightPtr != null || raw.metaB);
+  const memberB = hasB ? normalizeConflictMember({
+    ...(candB || {}),
+    ...(raw.metaB || {}),
+    ptr: raw.ptrB ?? candB?.ptr ?? raw.rightPtr ?? null,
+    id: raw.idB ?? candB?.id ?? candB?.key ?? null,
+    echoSourceId: srcB ?? candB?.echoSourceId ?? candB?.sourceId ?? null,
+    sccId: raw.sccIdB ?? sccId,
+  }, rawSourceId, sccId, candByScopedKey, candByKey) : null;
+
+  const members = [memberA, memberB].filter((m) => m && (m.ptr !== null || m.id !== null));
+  const entrySourceId = rawSourceId ?? memberA?.echoSourceId ?? memberB?.echoSourceId ?? null;
+  return {
+    ptrA: memberA?.ptr ?? null,
+    ptrB: memberB?.ptr ?? null,
+    idA: memberA?.id ?? null,
+    idB: memberB?.id ?? null,
+    echoSourceId: entrySourceId,
+    sccId,
+    ...(claimKey !== null ? { claimKey } : {}),
+    reason,
+    items: members,
+    fourTimeA: memberA ? memberA.fourTime : extractFourTimeMeta(null),
+    fourTimeB: memberB ? memberB.fourTime : extractFourTimeMeta(null),
+  };
+}
+
+function resolveBitemporalEvidencePool(candidates, opts = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (opts.bitemporalResolution && typeof opts.bitemporalResolution === 'object') {
+    if (opts.bitemporalResolution.failed === true) {
+      return {
+        active: true,
+        failed: true,
+        state: null,
+        evidence: [],
+        conflicts: [],
+        error: String(opts.bitemporalResolution.error || 'bitemporal_resolution_failed'),
+        resolution: opts.bitemporalResolution,
+      };
+    }
+    const evidence = Array.isArray(opts.bitemporalResolution.evidence)
+      ? opts.bitemporalResolution.evidence
+      : list;
+    return {
+      active: true,
+      failed: false,
+      state: opts.bitemporalResolution.state ?? null,
+      evidence,
+      conflicts: Array.isArray(opts.bitemporalResolution.conflicts) ? opts.bitemporalResolution.conflicts : [],
+      error: null,
+      resolution: opts.bitemporalResolution,
+    };
+  }
+
+  if (opts.bitemporalCut) {
+    const resolver = typeof opts.bitemporalResolver === 'function'
+      ? opts.bitemporalResolver
+      : resolveBitemporalOptional;
+    if (typeof resolver !== 'function') {
+      return {
+        active: true,
+        failed: true,
+        state: null,
+        evidence: [],
+        conflicts: [],
+        error: 'bitemporal_resolver_unavailable',
+        resolution: null,
+      };
+    }
+    try {
+      const res = resolver(list, Array.isArray(opts.bitemporalEdges) ? opts.bitemporalEdges : [], opts.bitemporalCut);
+      if (!res || typeof res !== 'object') {
+        throw new Error('invalid_bitemporal_resolution_result');
+      }
+      return {
+        active: true,
+        failed: false,
+        state: res.state || null,
+        evidence: Array.isArray(res.evidence) ? res.evidence : [],
+        conflicts: Array.isArray(res.conflicts) ? res.conflicts : [],
+        error: null,
+        resolution: res,
+      };
+    } catch (err) {
+      return {
+        active: true,
+        failed: true,
+        state: null,
+        evidence: [],
+        conflicts: [],
+        error: String(err?.message || err || 'bitemporal_resolution_threw'),
+        resolution: null,
+      };
+    }
+  }
+
+  return {
+    active: false,
+    failed: false,
+    state: null,
+    evidence: list,
+    conflicts: [],
+    error: null,
+    resolution: null,
+  };
+}
+
+function detectUnresolvedConflicts(candidates, opts = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  const candByScopedKey = new Map();
+  const candByKey = new Map();
+  const pushMap = (map, k, item) => {
+    let bucket = map.get(k);
+    if (!bucket) { bucket = []; map.set(k, bucket); }
+    if (!bucket.includes(item)) bucket.push(item);
+  };
+  for (const c of list) {
+    if (!c || typeof c !== 'object') continue;
+    const normSrc = String(c.echoSourceId ?? c.sourceId ?? c.scope ?? '').trim().toLowerCase();
+    for (const k of [c.id, c.key, c.ptr]) {
+      if (k === undefined || k === null || k === '') continue;
+      const ks = String(k);
+      if (normSrc) pushMap(candByScopedKey, `${normSrc}\u0000${ks}`, c);
+      pushMap(candByKey, ks, c);
+    }
+  }
+
+  const out = [];
+  const seen = new Set();
+  const pushConflict = (entry) => {
+    const norm = normalizeConflictEntry(entry, candByScopedKey, candByKey);
+    if (!norm) return;
+    const entrySrc = String(norm.echoSourceId ?? '').trim().toLowerCase();
+    const memberTokens = Array.isArray(norm.items) && norm.items.length > 0
+      ? norm.items
+        .map((m) => `${String(m.echoSourceId ?? entrySrc).trim().toLowerCase()}#${String(m.ptr ?? m.id ?? '')}`)
+        .sort()
+      : [
+        `${entrySrc}#${String(norm.ptrA ?? norm.idA ?? '')}`,
+        `${entrySrc}#${String(norm.ptrB ?? norm.idB ?? '')}`,
+      ].sort();
+    const key = `${entrySrc}|${String(norm.sccId ?? '')}|${memberTokens.join('|')}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(norm);
+  };
+
+  // 1. Explicit unresolved conflicts or pre-computed bitemporalResolution
+  if (Array.isArray(opts.unresolvedConflicts)) {
+    for (const item of opts.unresolvedConflicts) pushConflict(item);
+  }
+  if (Array.isArray(opts.conflicts)) {
+    for (const item of opts.conflicts) pushConflict(item);
+  }
+  if (opts.bitemporalResolution?.state === CRAG_STATES.CONFLICT_UNRESOLVED
+    && Array.isArray(opts.bitemporalResolution.conflicts)) {
+    for (const item of opts.bitemporalResolution.conflicts) pushConflict(item);
+  }
+
+  const bitemporalState = opts.bitemporalResolution?.state ?? null;
+
+  // 2. Candidate-level unresolved mutual-exclusion flags (same scope, both active / not superseded)
+  for (let i = 0; i < list.length; i += 1) {
+    const c = list[i];
+    if (!c || c.superseded) continue;
+    if (c.conflictState === CRAG_STATES.CONFLICT_UNRESOLVED || c.unresolvedConflict === true) {
+      const peers = Array.isArray(c.unresolvedConflictWith)
+        ? c.unresolvedConflictWith
+        : (Array.isArray(c.conflictWithIds) ? c.conflictWithIds : (c.conflictPeer ? [c.conflictPeer] : []));
+      if (peers.length === 0) {
+        pushConflict({ a: c, b: null, reason: c.conflictReason || 'candidate_marked_unresolved_conflict' });
+      } else {
+        const sidA = normalizeConflictSourceId(c.echoSourceId ?? c.sourceId ?? c.scope);
+        for (const pRef of peers) {
+          const peer = lookupConflictCandidate(pRef, sidA, candByScopedKey, candByKey);
+          if (peer && peer.superseded) continue;
+          const sidB = normalizeConflictSourceId(peer?.echoSourceId ?? peer?.sourceId ?? peer?.scope);
+          if (peer && sidA && sidB && sidA.toLowerCase() !== sidB.toLowerCase()) continue;
+          pushConflict({
+            a: c,
+            b: peer,
+            ptrB: peer?.ptr ?? null,
+            idB: peer?.id ?? String(pRef),
+            echoSourceId: sidA ?? sidB ?? null,
+            reason: c.conflictReason || 'same_scope_active_mutual_exclusion',
+          });
+        }
+      }
+    }
+  }
+
+  return { conflicts: out, bitemporalState };
+}
+
+function finalizeCragResult(payload, cragState, conflicts = []) {
+  return {
+    ...payload,
+    decision: payload.verdict,
+    cragState,
+    conflicts,
+  };
+}
+
+// ── CRAG 四态自纠偏门控（ANSWER / NEEDS_VERIFICATION / ABSTAIN_NO_EVIDENCE / CONFLICT_UNRESOLVED）──
+// 同时严格保留旧版三态字段 `verdict` / `decision`: 'high' | 'ambiguous' | 'abstain' 向后兼容。
 export function evaluateCragGate({
   query,
   intent = classifyQueryIntent(query),
@@ -3371,11 +4308,65 @@ export function evaluateCragGate({
   rerankerApplied = false,
   thresholds = {},
   k = RRF_K,
+  unresolvedConflicts,
+  conflicts: explicitConflicts,
+  bitemporalCut,
+  bitemporalEdges,
+  bitemporalResolution,
+  bitemporalResolver,
 }) {
   const th = Object.assign({}, DEFAULT_CRAG_THRESHOLDS, thresholds || {});
-  const geometry = effectiveCragGeometry(candidates, geometryFallback);
+
+  // P0-09: Resolve (v, tau, g) bitemporal slice FIRST to produce the single filtered visible evidence pool.
+  const bitemp = resolveBitemporalEvidencePool(candidates, {
+    bitemporalCut,
+    bitemporalEdges,
+    bitemporalResolution,
+    bitemporalResolver,
+  });
+
+  if (bitemp.failed) {
+    const locks = {
+      oovLock: false,
+      geometryZLock: false,
+      rerankLock: false,
+      bitemporalErrorLock: true,
+      bitemporalError: bitemp.error,
+      topZScore: null,
+      geometryMode: 'raw',
+    };
+    return finalizeCragResult({
+      verdict: 'ambiguous',
+      confidence: 0,
+      abstained: false,
+      abstainReason: null,
+      needsVerification: true,
+      verificationHint: `双时态切片解析异常，已拒绝强答并降级为人工核验：${bitemp.error}`,
+      locks,
+      bitemporalDiagnostics: {
+        active: true,
+        failed: true,
+        error: bitemp.error,
+      },
+      signals: {
+        top1Score: 0,
+        top1Norm: 0,
+        lexicalCoverage: 0,
+        exactSymbolCoverage: 0,
+        vectorCosine: null,
+        rerankScore: null,
+        margin: 0,
+        multiChannelHits: 0,
+        top1Superseded: false,
+      },
+    }, CRAG_STATES.NEEDS_VERIFICATION, []);
+  }
+
+  const effectiveCandidates = bitemp.active ? bitemp.evidence : (Array.isArray(candidates) ? candidates : []);
+
+  const geometry = effectiveCragGeometry(effectiveCandidates, geometryFallback);
   const geometryFor = c => c?.geometry ?? geometryFallback ?? geometry;
-  const soft = geometryFor(candidates?.[0])?.mode === 'softwhite';
+  const soft = geometryFor(effectiveCandidates?.[0])?.mode === 'softwhite';
   const locks = { oovLock: false, geometryZLock: false, rerankLock: false,
     topZScore: null, geometryMode: soft ? 'softwhite' : 'raw' };
   function zFor(c) {
@@ -3388,17 +4379,51 @@ export function evaluateCragGate({
     }
     return null;
   }
-  for (const c of candidates || []) {
+  for (const c of effectiveCandidates) {
     const z = zFor(c);
     if (z !== null && (locks.topZScore === null || z > locks.topZScore)) locks.topZScore = z;
   }
 
-  if (!candidates || candidates.length === 0) {
-    return {
+  const conflictCheck = detectUnresolvedConflicts(effectiveCandidates, {
+    unresolvedConflicts,
+    conflicts: explicitConflicts,
+    bitemporalResolution: bitemp.resolution,
+  });
+
+  if (conflictCheck.conflicts.length > 0 || conflictCheck.bitemporalState === CRAG_STATES.CONFLICT_UNRESOLVED) {
+    locks.conflictLock = true;
+    const top1 = effectiveCandidates?.[0] || null;
+    return finalizeCragResult({
       verdict: 'abstain',
       confidence: 0,
       abstained: true,
-      abstainReason: '三路检索均未命中任何相关记忆证据（零召回），已弃权不强推',
+      abstainReason: `检测到 ${Math.max(1, conflictCheck.conflicts.length)} 组同作用域未决冲突，已拒绝强答并透传冲突门牌与四时间元数据`,
+      needsVerification: true,
+      verificationHint: '存在同作用域同有效时间的互斥证据且缺乏唯一合法废止决议，请人工核对冲突双方门牌。',
+      locks,
+      signals: {
+        top1Score: Number(top1?.score || 0),
+        top1Norm: 0,
+        lexicalCoverage: Number(top1?.overlap?.lexicalCoverage || 0),
+        exactSymbolCoverage: Number(top1?.overlap?.exactSymbolCoverage || 0),
+        vectorCosine: null,
+        rerankScore: null,
+        margin: 0,
+        multiChannelHits: 0,
+        top1Superseded: Boolean(top1?.superseded),
+        unresolvedConflictCount: conflictCheck.conflicts.length,
+      },
+    }, CRAG_STATES.CONFLICT_UNRESOLVED, conflictCheck.conflicts);
+  }
+
+  if (!effectiveCandidates || effectiveCandidates.length === 0 || conflictCheck.bitemporalState === CRAG_STATES.ABSTAIN_NO_EVIDENCE) {
+    return finalizeCragResult({
+      verdict: 'abstain',
+      confidence: 0,
+      abstained: true,
+      abstainReason: conflictCheck.bitemporalState === CRAG_STATES.ABSTAIN_NO_EVIDENCE || bitemp.active
+        ? '当前双时态 (v, τ, g) 切片内无可见原文证据，已弃权不强推'
+        : '三路检索均未命中任何相关记忆证据（零召回），已弃权不强推',
       needsVerification: false,
       verificationHint: null,
       locks,
@@ -3413,11 +4438,11 @@ export function evaluateCragGate({
         multiChannelHits: 0,
         top1Superseded: false,
       },
-    };
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
-  const top1 = candidates[0];
-  const top2 = candidates.length > 1 ? candidates[1] : null;
+  const top1 = effectiveCandidates[0];
+  const top2 = effectiveCandidates.length > 1 ? effectiveCandidates[1] : null;
   const maxTheoreticalRrf = 1 / (k + 1);
   const top1Norm = Math.min(1.5, top1.score / maxTheoreticalRrf);
   // Explicit L0 results can reach the kernel without a hybrid overlap record.
@@ -3494,7 +4519,7 @@ export function evaluateCragGate({
   if (domainTerms.length >= 2) {
     top3DomainBestCov = 0;
     top3DomainMinMissing = domainTerms.length;
-    for (const cand of candidates.slice(0, 3)) {
+    for (const cand of effectiveCandidates.slice(0, 3)) {
       if (!cand) continue;
       const low = String(cand.text || cand.snippet || '').toLowerCase();
       let matched = 0;
@@ -3543,7 +4568,7 @@ export function evaluateCragGate({
     && (onlyGenericHits || weightedLexicalCoverage < th.minLexicalForKeep)
     && !(rerankProb >= th.highRerankMin);
   if (locks.oovLock) {
-    return {
+    return finalizeCragResult({
       verdict: 'abstain',
       confidence: Math.min(confidence, 0.22),
       abstained: true,
@@ -3551,17 +4576,17 @@ export function evaluateCragGate({
       needsVerification: false,
       verificationHint: null,
       signals, locks,
-    };
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
   if (locks.geometryZLock || locks.rerankLock) {
-    return { verdict: 'abstain', confidence: Math.min(confidence, 0.22), abstained: true,
+    return finalizeCragResult({ verdict: 'abstain', confidence: Math.min(confidence, 0.22), abstained: true,
       abstainReason: locks.rerankLock ? 'CRAG 精排概率低于 0.10' : 'CRAG Z-score 与词面证据不足',
-      needsVerification: false, verificationHint: null, signals, locks };
+      needsVerification: false, verificationHint: null, signals, locks }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
   // 1. 判定 abstain（宁缺毋滥，阻断低重叠/全泛词噪音强推；同时检查 Top-3 防止单条噪声占住 Top-1 导致误弃权）
-  const hasStrongTop3Support = candidates.slice(1, 3).some((c) => {
+  const hasStrongTop3Support = effectiveCandidates.slice(1, 3).some((c) => {
     if (!c || c.superseded) return false;
     const cLex = c.overlap && c.overlap.weightedLexicalCoverage !== undefined
       ? Number(c.overlap.weightedLexicalCoverage)
@@ -3584,7 +4609,7 @@ export function evaluateCragGate({
   const noStrongRerank = rerankScore === null || rerankScore < th.abstainRerankMin;
 
   if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support && !softMultichannelSupport) {
-    return {
+    return finalizeCragResult({
       verdict: 'abstain',
       confidence,
       abstained: true,
@@ -3592,7 +4617,7 @@ export function evaluateCragGate({
       needsVerification: false,
       verificationHint: null,
       signals, locks,
-    };
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
   // 全泛词问句护栏（如“日志报错了怎么处理”“配置修改后界面加载慢怎么办”）：零专有实体且无高语义/精排支撑 → 果断弃权
@@ -3605,7 +4630,7 @@ export function evaluateCragGate({
     && !highVector
     && (rerankScore === null || rerankScore < th.highRerankMin)
   ) {
-    return {
+    return finalizeCragResult({
       verdict: 'abstain',
       confidence: Math.min(confidence, 0.24),
       abstained: true,
@@ -3613,7 +4638,7 @@ export function evaluateCragGate({
       needsVerification: false,
       verificationHint: null,
       signals, locks,
-    };
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
   if (
@@ -3626,7 +4651,7 @@ export function evaluateCragGate({
     && !highVector
     && (rerankScore === null || rerankScore < th.highRerankMin)
   ) {
-    return {
+    return finalizeCragResult({
       verdict: 'abstain',
       confidence,
       abstained: true,
@@ -3634,11 +4659,11 @@ export function evaluateCragGate({
       needsVerification: false,
       verificationHint: null,
       signals, locks,
-    };
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
   if (confidence < th.abstainConfidence && !hasStrongTop3Support && !softMultichannelSupport) {
-    return {
+    return finalizeCragResult({
       verdict: 'abstain',
       confidence,
       abstained: true,
@@ -3646,10 +4671,10 @@ export function evaluateCragGate({
       needsVerification: false,
       verificationHint: null,
       signals, locks,
-    };
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
-  // 2. 判定 high（高置信直出）
+  // 2. 判定 high（高置信直出 -> ANSWER）
   const strongExactHit = intent.hasExactSymbols && exactSymbolCoverage >= 0.5 && lexicalCoverage >= 0.35;
   const strongMultiChannel = multiChannelHits >= 2 && (lexicalCoverage >= 0.45 || (soft ? highVector : vectorCosine >= 0.62));
   const strongSingleChannel = lexicalCoverage >= th.highLexicalMin
@@ -3658,7 +4683,7 @@ export function evaluateCragGate({
 
   const confidenceHigh = confidence >= th.highConfidence && (!soft || weightedLexicalCoverage >= th.minLexicalForKeep);
   if (!top1Superseded && (strongExactHit || strongMultiChannel || strongSingleChannel || confidenceHigh)) {
-    return {
+    return finalizeCragResult({
       verdict: 'high',
       confidence,
       abstained: false,
@@ -3666,15 +4691,15 @@ export function evaluateCragGate({
       needsVerification: false,
       verificationHint: null,
       signals, locks,
-    };
+    }, CRAG_STATES.ANSWER, []);
   }
 
-  // 3. 判定 ambiguous（弱相关或仅剩已废止旧结论，提示二次核实）
+  // 3. 判定 ambiguous（弱相关或仅剩已废止旧结论 -> NEEDS_VERIFICATION）
   const verificationHint = top1Superseded
     ? '最接近的历史记录已被双时态废止链标记为失效（validUntil=' + (top1.validUntil || 'unknown') + '），建议核实最新状态。'
     : '命中证据相关度中等（confidence=' + confidence + '），建议打开原门牌核实上下文或补充精确关键词。';
 
-  return {
+  return finalizeCragResult({
     verdict: 'ambiguous',
     confidence,
     abstained: false,
@@ -3682,6 +4707,301 @@ export function evaluateCragGate({
     needsVerification: true,
     verificationHint,
     signals, locks,
+  }, CRAG_STATES.NEEDS_VERIFICATION, []);
+}
+
+// ── 默认关闭的轻量派生线索层（derivedClueLayer，RFC §3.3）────────────────────────
+// 铁律：认识卡/派生线索只作门牌候选路由提示，绝不替代原文交付；必须经 ECHO 按门牌取回原文。
+
+function estimateRoughTokens(text) {
+  const s = String(text || '');
+  if (!s) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x4e00 && c <= 0x9fff) cjk += 1;
+    else other += 1;
+  }
+  return Math.ceil(cjk * 0.65 + other * 0.28);
+}
+
+function cluePassesTimeCut(clue, cut = {}) {
+  const vMs = cut.validAtMs != null && Number.isFinite(Number(cut.validAtMs)) ? Number(cut.validAtMs) : null;
+  const kMs = cut.knownAtMs != null && Number.isFinite(Number(cut.knownAtMs)) ? Number(cut.knownAtMs) : null;
+  const gVer = cut.governanceVersion != null && Number.isFinite(Number(cut.governanceVersion)) ? Number(cut.governanceVersion) : null;
+
+  const toMs = (x) => {
+    if (x == null) return null;
+    if (typeof x === 'number' && Number.isFinite(x)) return x;
+    const p = Date.parse(String(x));
+    return Number.isFinite(p) ? p : null;
+  };
+
+  if (kMs !== null) {
+    const known = toMs(clue.knownAt ?? clue.known_at ?? clue.updated_at);
+    if (known !== null && known > kMs) return false;
+  }
+  if (gVer !== null) {
+    const gv = Number(clue.governanceVersion ?? clue.governance_version ?? 1);
+    if (Number.isFinite(gv) && gv > gVer) return false;
+  }
+  if (vMs !== null) {
+    const vf = toMs(clue.validFrom ?? clue.valid_from);
+    const vu = toMs(clue.validUntil ?? clue.valid_until);
+    if (vf !== null && vf > vMs) return false;
+    if (vu !== null && vMs >= vu) return false;
+  }
+  return true;
+}
+
+function loadBeliefCardClues(clueDb, limit = 128) {
+  if (!clueDb || typeof clueDb.prepare !== 'function') return [];
+  if (!tableExists(clueDb, 'belief_cards')) return [];
+  try {
+    const rows = clueDb.prepare(
+      "SELECT card_id, topic, scope, updated_at, evidence_ptrs, status FROM belief_cards WHERE status = 'active' ORDER BY updated_at DESC LIMIT ?"
+    ).all(limit);
+    const out = [];
+    for (const r of rows) {
+      let ptrs = [];
+      try {
+        const parsed = JSON.parse(String(r.evidence_ptrs || '[]'));
+        if (Array.isArray(parsed)) ptrs = parsed.map((p) => String(p || '').trim()).filter(Boolean);
+      } catch {}
+      if (ptrs.length === 0) continue;
+      out.push({
+        clueId: `card:${r.card_id}`,
+        cardId: String(r.card_id),
+        queryTerms: [String(r.topic || ''), String(r.scope || '')].filter(Boolean),
+        evidencePtrs: ptrs,
+        validFrom: null,
+        validUntil: null,
+        utteredAt: r.updated_at || null,
+        knownAt: r.updated_at || null,
+        cardVersion: 1,
+        governanceVersion: 1,
+        contentHash: null,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function resolveOriginalByPtrOnDb(db, rawPtr, opts = {}) {
+  const ptr = String(rawPtr || '').trim();
+  if (!ptr || !db || typeof db.prepare !== 'function') return null;
+
+  // 1. Ledger pointer: 墨:<row_id>
+  const moMatch = /^墨:([1-9]\d{0,11})$/.exec(ptr);
+  if (moMatch && tableExists(db, 'mo_ledger')) {
+    const rowId = Number(moMatch[1]);
+    try {
+      const row = db.prepare('SELECT row_id, t, type, text, ref FROM mo_ledger WHERE row_id = ?').get(rowId);
+      if (!row || !row.text) return null;
+      return {
+        key: `mo:${row.row_id}`,
+        kind: 'mo_ledger',
+        ptr: `墨:${row.row_id}`,
+        rowId: Number(row.row_id),
+        ledgerType: row.type || null,
+        ref: row.ref || null,
+        t: row.t || null,
+        text: String(row.text),
+        snippet: String(row.text).slice(0, 280),
+        echoSourceId: 'mo',
+        session: 'mo_ledger',
+        seq: Number(row.row_id),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // 2. Log/v4log pointer: <ns>:<session>#seq=<seq>
+  const parsed = parseExactScopedPtr(ptr);
+  if (!parsed || !tableExists(db, 'echo_words')) return null;
+  try {
+    const hasSources = tableExists(db, 'echo_index_sources');
+    let row = null;
+    if (hasSources) {
+      const rows = db.prepare(
+        'SELECT w.echo_source_id, w.word_ord, w.t, w.session, w.ws, w.seq, w.text, s.namespace' +
+        ' FROM echo_words w JOIN echo_index_sources s ON s.echo_source_id = w.echo_source_id' +
+        ' WHERE LOWER(s.namespace) = ? AND LOWER(w.session) = ? AND w.seq = ? LIMIT 4'
+      ).all(parsed.namespace.toLowerCase(), parsed.session.toLowerCase(), parsed.seq);
+      const filtered = opts.echoSourceId
+        ? rows.filter((r) => String(r.echo_source_id) === String(opts.echoSourceId))
+        : rows;
+      const distinctSids = new Set(filtered.map((r) => String(r.echo_source_id)));
+      // Fail-closed on cross-source ambiguity
+      if (distinctSids.size === 1) row = filtered[0];
+    } else {
+      const rows = db.prepare(
+        'SELECT echo_source_id, word_ord, t, session, ws, seq, text FROM echo_words WHERE LOWER(session) = ? AND seq = ? LIMIT 4'
+      ).all(parsed.session.toLowerCase(), parsed.seq);
+      const filtered = opts.echoSourceId
+        ? rows.filter((r) => String(r.echo_source_id) === String(opts.echoSourceId))
+        : rows;
+      const distinctSids = new Set(filtered.map((r) => String(r.echo_source_id)));
+      if (distinctSids.size === 1) row = filtered[0];
+    }
+    if (!row || !row.text) return null;
+    const ns = row.namespace || parsed.namespace || 'log';
+    const canonicalPtr = makePtr(ns, row.session, row.seq);
+    return {
+      key: `${row.echo_source_id}:w:${row.word_ord}`,
+      kind: 'word',
+      ptr: canonicalPtr,
+      echoSourceId: String(row.echo_source_id),
+      namespace: ns,
+      wordOrd: Number(row.word_ord),
+      session: String(row.session || ''),
+      seq: Number(row.seq || 0),
+      t: row.t || null,
+      text: String(row.text),
+      snippet: String(row.text).slice(0, 280),
+      ws: row.ws || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 可选轻派生线索层（默认关闭，RFC §3.3）：
+ *   认识卡/只读线索召回 -> 按规范门牌回源 ECHO 取回原文 -> 返回原文候选与节流诊断。
+ *   绝不把派生线索摘要正文作为交付内容，仅输出 ECHO 真实原文。
+ */
+export function resolveDerivedClueLayer(dbOrStore, query, opts = {}) {
+  const db = dbOrStore ? unwrapDb(dbOrStore) : null;
+  const rawQuery = String(query || '').trim();
+  const intent = opts.intent || classifyQueryIntent(rawQuery);
+  const units = extractQueryUnits(rawQuery, intent);
+  const maxCluePtrs = Number.isInteger(opts.maxCluePtrs) && opts.maxCluePtrs > 0 ? opts.maxCluePtrs : 24;
+  const clueDb = opts.clueDb || opts.graphDb || db;
+
+  const rawClues = [];
+  if (Array.isArray(opts.derivedClues)) {
+    for (const c of opts.derivedClues) {
+      if (c && typeof c === 'object') rawClues.push(c);
+    }
+  }
+  if (clueDb && opts.readBeliefCards !== false) {
+    for (const c of loadBeliefCardClues(clueDb)) rawClues.push(c);
+  }
+
+  const timeCut = {
+    validAtMs: opts.validAtMs ?? opts.bitemporalCut?.validAt ?? null,
+    knownAtMs: opts.knownAtMs ?? opts.bitemporalCut?.knownAt ?? null,
+    governanceVersion: opts.governanceVersion ?? opts.bitemporalCut?.governanceVersion ?? null,
+  };
+
+  const qLow = rawQuery.toLowerCase();
+  const qTokens = [
+    ...(intent.exactSymbols || []).map((s) => s.toLowerCase()),
+    ...(units.asciiWords || []),
+    ...(units.zhBigrams || []),
+  ];
+
+  const matchedClues = [];
+  for (const clue of rawClues) {
+    if (!cluePassesTimeCut(clue, timeCut)) continue;
+    const ptrs = Array.isArray(clue.evidencePtrs) ? clue.evidencePtrs.map((p) => String(p || '').trim()).filter(Boolean) : [];
+    if (ptrs.length === 0) continue;
+    const terms = Array.isArray(clue.queryTerms)
+      ? clue.queryTerms.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean)
+      : (typeof clue.topic === 'string' ? [clue.topic.trim().toLowerCase()] : []);
+    let hits = 0;
+    for (const t of terms) {
+      if (qLow.includes(t)) hits += 2;
+      else if (qTokens.some((qt) => t.includes(qt) || qt.includes(t))) hits += 1;
+    }
+    if (hits > 0) {
+      matchedClues.push({
+        clueId: String(clue.clueId ?? clue.cardId ?? `clue-${matchedClues.length}`),
+        cardId: clue.cardId ?? null,
+        hits,
+        ptrs,
+      });
+    }
+  }
+
+  matchedClues.sort((a, b) => b.hits - a.hits || a.clueId.localeCompare(b.clueId));
+
+  const ptrToClueIds = new Map();
+  const routedPtrs = [];
+  for (const mc of matchedClues) {
+    for (const ptr of mc.ptrs) {
+      if (!ptrToClueIds.has(ptr)) {
+        if (routedPtrs.length >= maxCluePtrs) break;
+        ptrToClueIds.set(ptr, []);
+        routedPtrs.push(ptr);
+      }
+      ptrToClueIds.get(ptr).push(mc.clueId);
+    }
+    if (routedPtrs.length >= maxCluePtrs) break;
+  }
+
+  const resolvedOriginals = [];
+  const unresolvedPtrs = [];
+  const hasExplicitViewer = Object.prototype.hasOwnProperty.call(opts, 'viewer') && opts.viewer !== undefined;
+  const viewer = resolveViewerOrDefault(opts.viewer);
+  const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
+
+  for (const ptr of routedPtrs) {
+    const orig = typeof opts.resolveOriginalFn === 'function'
+      ? opts.resolveOriginalFn(ptr)
+      : resolveOriginalByPtrOnDb(db, ptr, opts);
+    if (!orig || !orig.text) {
+      unresolvedPtrs.push(ptr);
+      continue;
+    }
+    if (hasExplicitViewer) {
+      const rec = inferAudienceFromStorageRow(orig);
+      if (!allowed(rec, viewer)) {
+        unresolvedPtrs.push(ptr);
+        continue;
+      }
+    }
+    const text = nonOwner ? redactForViewer(orig.text, viewer) : orig.text;
+    const overlap = evaluateTextOverlap(text, intent, units);
+    resolvedOriginals.push({
+      ...orig,
+      text,
+      snippet: text.slice(0, 280),
+      overlap,
+      channels: ['derived_clue_routed'],
+      routedFromClueIds: ptrToClueIds.get(ptr) || [],
+      deliveredFromOriginal: true,
+    });
+  }
+
+  const clueFocusedTokens = resolvedOriginals.reduce((acc, it) => acc + estimateRoughTokens(it.text), 0);
+  const baselineTokens = Number.isFinite(Number(opts.baselineInjectedTokens))
+    ? Math.max(0, Math.round(Number(opts.baselineInjectedTokens)))
+    : clueFocusedTokens;
+  const clueTokensSaved = Math.max(0, baselineTokens - clueFocusedTokens);
+  const clueOriginalResolutionRate = routedPtrs.length > 0
+    ? Number((resolvedOriginals.length / routedPtrs.length).toFixed(4))
+    : 1;
+
+  return {
+    enabled: true,
+    deliveredOriginalsOnly: true,
+    cluesScanned: rawClues.length,
+    cluesMatched: matchedClues.length,
+    routedPtrCount: routedPtrs.length,
+    resolvedOriginalCount: resolvedOriginals.length,
+    unresolvedPtrCount: unresolvedPtrs.length,
+    unresolvedPtrs,
+    clueOriginalResolutionRate,
+    baselineInjectedTokens: baselineTokens,
+    clueFocusedTokens,
+    clueTokensSaved,
+    items: resolvedOriginals,
   };
 }
 
@@ -4484,11 +5804,69 @@ async function searchHybridOnConnection(db, q, options) {
   }
 
   // 3b. 融合后对全渠道候选补扫内联负路由条件（保证含内联 "不适用于:" 的对话/级联晋升条目也严格遵守条件级负路由）
-  const fusedCandidates = rawFusedCandidates.filter((item) => {
+  let fusedCandidates = rawFusedCandidates.filter((item) => {
     const ptr = item.ptr || item.key || '';
     const moId = item.kind === 'mo_ledger' ? item.rowId : null;
     return !checkNegativeConditionForCandidate(ptr, moId, String(item.text || item.snippet || ''), q, conditionCtx);
   });
+
+  // 3c. 可选轻派生线索层（默认关闭；仅作门牌路由提示，必须按门牌回源 ECHO 原文，绝不替代原文交付）
+  let derivedClueLayerDiag = null;
+  if (opts.enableDerivedClueLayer === true) {
+    const baselineTokens = fusedCandidates.reduce((acc, c) => acc + estimateRoughTokens(c.text || c.snippet || ''), 0);
+    const clueRes = resolveDerivedClueLayer(db, q, {
+      ...opts,
+      intent,
+      baselineInjectedTokens: baselineTokens,
+    });
+    const existingByPtr = new Map();
+    for (const c of fusedCandidates) {
+      if (c.ptr) existingByPtr.set(normalizeAnchorPtr(c.ptr) || c.ptr, c);
+    }
+    const maxFusedScore = fusedCandidates.reduce((m, c) => Math.max(m, Number(c.score) || 0), 0);
+    const clueBaseScore = maxFusedScore > 0 ? Number((maxFusedScore * 0.85).toFixed(6)) : Number((1 / (effRrfK + 1)).toFixed(6));
+    let injectedNewOriginals = 0;
+    for (const orig of clueRes.items) {
+      const normP = normalizeAnchorPtr(orig.ptr) || orig.ptr;
+      if (existingByPtr.has(normP)) {
+        const cur = existingByPtr.get(normP);
+        if (Array.isArray(cur.channels) && !cur.channels.includes('derived_clue_routed')) {
+          cur.channels = [...cur.channels, 'derived_clue_routed'];
+        }
+        cur.routedFromClueIds = orig.routedFromClueIds;
+      } else if (shouldKeepByHygiene(orig.ptr, orig.text, hygieneCtx)
+        && !checkNegativeConditionForCandidate(orig.ptr, orig.rowId ?? null, orig.text, q, conditionCtx)) {
+        fusedCandidates.push({
+          ...orig,
+          surface: 'derived_clue_original',
+          ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
+          rrfScore: clueBaseScore,
+          score: clueBaseScore,
+          vectorScore: null,
+          rerankScore: null,
+        });
+        existingByPtr.set(normP, fusedCandidates[fusedCandidates.length - 1]);
+        injectedNewOriginals += 1;
+      }
+    }
+    if (injectedNewOriginals > 0) {
+      fusedCandidates.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+    }
+    derivedClueLayerDiag = {
+      enabled: true,
+      deliveredOriginalsOnly: true,
+      cluesScanned: clueRes.cluesScanned,
+      cluesMatched: clueRes.cluesMatched,
+      routedPtrCount: clueRes.routedPtrCount,
+      resolvedOriginalCount: clueRes.resolvedOriginalCount,
+      unresolvedPtrCount: clueRes.unresolvedPtrCount,
+      injectedNewOriginals,
+      clueOriginalResolutionRate: clueRes.clueOriginalResolutionRate,
+      baselineInjectedTokens: clueRes.baselineInjectedTokens,
+      clueFocusedTokens: clueRes.clueFocusedTokens,
+      clueTokensSaved: clueRes.clueTokensSaved,
+    };
+  }
 
   // 4. 可选 P1 Cross-Encoder 精排插件槽（含 30ms 强符号高置信快轨）
   const rerankOut = await collectRerankScores(q, fusedCandidates, opts.rerankerFn, { ...opts, intent });
@@ -4505,6 +5883,41 @@ async function searchHybridOnConnection(db, q, options) {
     // Keep newly historical items behind active evidence, even across the rerank cutoff.
     rankedCandidates = opts.excludeSuperseded === true ? rankedCandidates.filter(c => !c.superseded)
       : rankedCandidates.sort((a, b) => Number(Boolean(a.superseded)) - Number(Boolean(b.superseded)));
+  }
+
+  // 4d. P0-09: When (v, tau, g) bitemporal cut / resolution is enabled, produce the single
+  //     visible, non-superseded effective evidence pool BEFORE CRAG, signed rerank, expansion, and final slice.
+  let bitemporalDiagnostics = null;
+  let resolvedBitemporalForCrag = opts.bitemporalResolution ?? null;
+  if (opts.bitemporalCut || opts.bitemporalResolution) {
+    const bitempPool = resolveBitemporalEvidencePool(rankedCandidates, {
+      bitemporalCut: opts.bitemporalCut,
+      bitemporalEdges: opts.bitemporalEdges,
+      bitemporalResolution: opts.bitemporalResolution,
+      bitemporalResolver: opts.bitemporalResolver,
+    });
+    if (bitempPool.failed) {
+      bitemporalDiagnostics = {
+        active: true,
+        failed: true,
+        error: bitempPool.error,
+        inputCount: rankedCandidates.length,
+        visibleCount: 0,
+      };
+      rankedCandidates = [];
+      resolvedBitemporalForCrag = { failed: true, error: bitempPool.error };
+    } else {
+      bitemporalDiagnostics = {
+        active: true,
+        failed: false,
+        state: bitempPool.state,
+        inputCount: rankedCandidates.length,
+        visibleCount: bitempPool.evidence.length,
+        conflictCount: bitempPool.conflicts.length,
+      };
+      rankedCandidates = bitempPool.evidence;
+      resolvedBitemporalForCrag = bitempPool.resolution;
+    }
   }
 
   // 5. CRAG 三态自纠偏门控 — STRICT A3 / P0-4 INVARIANT:
@@ -4527,7 +5940,15 @@ async function searchHybridOnConnection(db, q, options) {
     ...(Number.isFinite(Number(genome.cragAbstainConf)) ? { abstainConfidence: Number(genome.cragAbstainConf) } : {}),
     ...(Number.isFinite(Number(genome.cragMinLexical)) ? { minLexicalForKeep: Number(genome.cragMinLexical) } : {}),
   } : null;
-  const cragContext = { thresholds: { ...genomeCrag, ...opts.cragThresholds }, k: effRrfK };
+  const cragContext = {
+    thresholds: { ...genomeCrag, ...opts.cragThresholds },
+    k: effRrfK,
+    ...(opts.unresolvedConflicts ? { unresolvedConflicts: opts.unresolvedConflicts } : {}),
+    ...(opts.bitemporalCut ? { bitemporalCut: opts.bitemporalCut } : {}),
+    ...(opts.bitemporalEdges ? { bitemporalEdges: opts.bitemporalEdges } : {}),
+    ...(resolvedBitemporalForCrag ? { bitemporalResolution: resolvedBitemporalForCrag } : {}),
+    ...(typeof opts.bitemporalResolver === 'function' ? { bitemporalResolver: opts.bitemporalResolver } : {}),
+  };
   const preSignedCandidates = rankedCandidates;
   const geometry = effectiveCragGeometry(preSignedCandidates);
   const crag = evaluateCragGate({ query: q, intent, candidates: preSignedCandidates, geometry, ...cragContext });
@@ -4726,25 +6147,97 @@ async function searchHybridOnConnection(db, q, options) {
     }
   }
 
-  // 5b-rel: ECHO v4.3 Self-Driving Relational Rerank (默认灰度 'off'，零行为变更)
+  // 5b-residual: ECHO v4.3 Orthogonal Residual Second-Hop Retrieval (默认关闭，显式或联动开启)
+  const residualSecondHopEnabled = isResidualSecondHopEnabled(opts, intent, q);
+  let residualHopDiagnostics = null;
+  let residualScoreByKey = new Map();
+  let residualEntityClosureByPair = new Map();
+  let residualBridgeEdges = [];
+  let residualCandidateVectorsByKey = new Map();
+
+  if (residualSecondHopEnabled && rankedCandidates.length > 0) {
+    const resStage = await runResidualSecondHopStage(
+      db,
+      q,
+      intent,
+      units,
+      rankedCandidates,
+      vecRes,
+      opts,
+      viewerCtx,
+      hygieneCtx,
+      conditionCtx,
+    );
+    residualHopDiagnostics = resStage.diagnostics;
+    residualScoreByKey = resStage.residualScoreByKey;
+    residualEntityClosureByPair = resStage.entityClosureByPair;
+    residualBridgeEdges = resStage.bridgeEdges;
+    residualCandidateVectorsByKey = resStage.candidateVectorsByKey || new Map();
+
+    if (resStage.bridgedItems.length > 0) {
+      // Keep direct top-1 anchor intact while placing high-scoring residual bridges inside the relational head window
+      const insertAt = Math.min(rankedCandidates.length, Math.max(1, Number(opts.residualAnchorLimit) || 4));
+      rankedCandidates = [
+        ...rankedCandidates.slice(0, insertAt),
+        ...resStage.bridgedItems,
+        ...rankedCandidates.slice(insertAt),
+      ];
+    }
+    // Annotate existing candidates with residual score metadata (non-mutating copy)
+    if (residualScoreByKey.size > 0) {
+      rankedCandidates = rankedCandidates.map((item) => {
+        const key = String(item.key || item.ptr || '');
+        const rec = residualScoreByKey.get(key);
+        if (!rec) return item;
+        return {
+          ...item,
+          residualSecondHopScore: Number(rec.score.toFixed(6)),
+          residualCosine: Number(rec.residualCosine.toFixed(6)),
+          residualERare: Number(rec.eRare.toFixed(6)),
+          residualSExact: Number(rec.sExact.toFixed(6)),
+        };
+      });
+    }
+  }
+
+  // 5b-rel: ECHO v4.3 Self-Driving Relational Rerank & Independent Non-Backtracking Operator (默认灰度 'off'，零行为变更)
+  const effectiveRelationalMode = (relationalMode === 'off' && residualSecondHopEnabled && opts.relationalMode !== 'off')
+    ? 'on'
+    : relationalMode;
   let relationalRerankSummary = {
-    mode: relationalMode,
+    mode: effectiveRelationalMode,
     applied: false,
     candidateCount: 0,
+    expandedSubgraphNodes: 0,
+    historicalBridgeEdgesLoaded: 0,
     vectorizedCount: 0,
     hops: 0,
+    rounds: 0,
     rho: 0,
+    gamma: 0.70,
     residual: 0,
+    deltaL1: 0,
     certifiedErrorBound: 0,
+    errorBound: 0,
     directionStatsSource: null,
+    orderChangeRate: 0,
+    top10Displacement: 0,
+    legacyGlobalScaleC: 1,
+    globalVsLocalDiffRatio: 0,
+    lowDegreeCollateralFree: true,
+    gateClosedRate: 0,
+    implicitEdgesDisabled: false,
+    implicitDisableReason: null,
+    atomicGroupCount: 0,
+    pairCouplingCount: 0,
     top1Changed: false,
     orderChanged: false,
     elapsedMs: 0,
   };
-  if ((relationalMode === 'shadow' || relationalMode === 'on') && rankedCandidates.length > 0) {
+  if ((effectiveRelationalMode === 'shadow' || effectiveRelationalMode === 'on') && rankedCandidates.length > 0) {
     const relT0 = performance.now();
     const relTopN = Math.min(48, rankedCandidates.length);
-    const relHead = rankedCandidates.slice(0, relTopN);
+    let relHead = rankedCandidates.slice(0, relTopN);
     const relTail = rankedCandidates.slice(relTopN);
     const relCtx = vecRes.relationalContext || null;
     const relQueryVec = relCtx?.qVec || opts.queryVector || null;
@@ -4755,15 +6248,96 @@ async function searchHybridOnConnection(db, q, options) {
       ? rawActiveFrame
       : null;
 
-    relationalRerankSummary.candidateCount = relHead.length;
+    // 48 -> 320 local subgraph expansion along authorized historical_bridge edges (when graphDb or historicalBridgeEdges supplied)
+    const maxSubgraphNodes = Math.max(48, Math.min(320, Number(opts.relationalOpts?.maxSubgraphNodes) || 320));
+    let bridgeEdgesRaw = Array.isArray(opts.historicalBridgeEdges) ? opts.historicalBridgeEdges.slice() : [];
+    const seedPtrs = relHead.map((c) => c.ptr).filter(Boolean);
+    if (opts.graphDb && seedPtrs.length > 0) {
+      const dbBridges = loadHistoricalBridgeEdges(opts.graphDb, {
+        echoSourceId: opts.echoSourceId || null,
+        ptrs: seedPtrs,
+        validAtMs: opts.bitemporalCut?.validAt ?? opts.validAtMs ?? null,
+        knownAtMs: opts.bitemporalCut?.knownAt ?? opts.knownAtMs ?? null,
+        governanceVersion: opts.bitemporalCut?.governanceVersion ?? opts.governanceVersion ?? null,
+        limit: 640,
+      });
+      if (dbBridges.length > 0) bridgeEdgesRaw = bridgeEdgesRaw.concat(dbBridges);
+    }
 
-    if (relQueryVec && relQueryDim > 0) {
+    const headPtrIndex = new Map();
+    for (let i = 0; i < relHead.length; i += 1) {
+      if (relHead[i]?.ptr) headPtrIndex.set(String(relHead[i].ptr), i);
+    }
+    const expandedHead = relHead.slice();
+    const expandedBridgeEdges = [];
+    for (const be of bridgeEdgesRaw) {
+      if (!be || typeof be !== 'object') continue;
+      const fPtr = String(be.fromPtr ?? be.from_ptr ?? '').trim();
+      const tPtr = String(be.toPtr ?? be.to_ptr ?? '').trim();
+      if (!fPtr || !tPtr || fPtr === tPtr) continue;
+      const ensurePtrInSubgraph = (ptr) => {
+        if (headPtrIndex.has(ptr)) return headPtrIndex.get(ptr);
+        if (expandedHead.length >= maxSubgraphNodes) return undefined;
+        const orig = resolveOriginalByPtrOnDb(db, ptr, { echoSourceId: be.echoSourceId || opts.echoSourceId || null });
+        if (!orig) return undefined;
+        if (opts.bitemporalCut && typeof echoTemporal.visibleAt === 'function' && !echoTemporal.visibleAt(orig, opts.bitemporalCut)) {
+          return undefined;
+        }
+        if (hasExplicitViewer && !allowed(inferAudienceFromStorageRow(orig), viewer)) return undefined;
+        if (!shouldKeepByHygiene(orig.ptr, orig.text, hygieneCtx)) return undefined;
+        const nextIdx = expandedHead.length;
+        const text = nonOwner ? redactForViewer(orig.text, viewer) : orig.text;
+        expandedHead.push({
+          ...orig,
+          text,
+          snippet: text.slice(0, 280),
+          overlap: evaluateTextOverlap(text, intent, units),
+          channels: ['historical_bridge_expanded'],
+          ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
+          rrfScore: 0,
+          score: 0,
+          evidenceScore: 0,
+          rankScore: 0,
+          vectorScore: null,
+          rerankScore: null,
+        });
+        headPtrIndex.set(ptr, nextIdx);
+        return nextIdx;
+      };
+      const fIdx = ensurePtrInSubgraph(fPtr);
+      const tIdx = ensurePtrInSubgraph(tPtr);
+      if (fIdx !== undefined && tIdx !== undefined && fIdx !== tIdx) {
+        expandedBridgeEdges.push({
+          fromIdx: fIdx,
+          toIdx: tIdx,
+          kind: String(be.edgeKind ?? be.edge_kind ?? 'historical_bridge'),
+          polarity: 1,
+          weight: Number.isFinite(Number(be.weight)) ? Number(be.weight) : 0.70,
+          echoSourceId: be.echoSourceId ?? be.echo_source_id ?? null,
+        });
+      }
+    }
+    const expandedSubgraphNodes = expandedHead.length - relHead.length;
+    if (expandedSubgraphNodes > 0) relHead = expandedHead;
+
+    relationalRerankSummary.candidateCount = relHead.length;
+    relationalRerankSummary.expandedSubgraphNodes = expandedSubgraphNodes;
+    relationalRerankSummary.historicalBridgeEdgesLoaded = expandedBridgeEdges.length;
+
+    const useOperatorPrimary = opts.useRelationalOperator === true
+      || opts.relationalOpts?.operatorMode === 'non_backtracking'
+      || residualSecondHopEnabled
+      || (expandedBridgeEdges.length > 0 && (!relQueryVec || relQueryDim === 0));
+
+    if ((relQueryVec && relQueryDim > 0) || useOperatorPrimary) {
       const idToRelIdx = new Map();
       const usedScopedKeys = new Set();
       let vectorizedCount = 0;
       const headForRel = relHead.map((c, idx) => {
         const baseId = String(c._mathKernelNodeId ?? c.key ?? c.ptr ?? `cand-${idx}`);
         if (!idToRelIdx.has(baseId)) idToRelIdx.set(baseId, idx);
+        if (c.key && !idToRelIdx.has(String(c.key))) idToRelIdx.set(String(c.key), idx);
+        if (c.ptr && !idToRelIdx.has(String(c.ptr))) idToRelIdx.set(String(c.ptr), idx);
         const sidStr = String(c.echoSourceId || '');
         let uniqueId = baseId;
         while (usedScopedKeys.has(`${sidStr}\u0000${uniqueId}`)) {
@@ -4773,7 +6347,7 @@ async function searchHybridOnConnection(db, q, options) {
 
         let projVec = null;
         let rawVec = null;
-        if (projRefs && c.echoSourceId && Number.isInteger(c.wordOrd) && Number.isInteger(c.windowOrd)) {
+        if (relQueryDim > 0 && projRefs && c.echoSourceId && Number.isInteger(c.wordOrd) && Number.isInteger(c.windowOrd)) {
           const ref = projRefs.get(c.echoSourceId);
           if (ref && typeof ref.lookup === 'function') {
             try {
@@ -4782,11 +6356,15 @@ async function searchHybridOnConnection(db, q, options) {
             } catch { /* ignore */ }
           }
         }
-        if (!projVec && c.projectedVector && c.projectedVector.length === relQueryDim) {
+        if (relQueryDim > 0 && !projVec && c.projectedVector && c.projectedVector.length === relQueryDim) {
           projVec = c.projectedVector;
         }
-        if (!projVec && c.vector && c.vector.length === relQueryDim) {
+        if (relQueryDim > 0 && !projVec && c.vector && c.vector.length === relQueryDim) {
           rawVec = c.vector;
+        }
+        if (relQueryDim > 0 && !projVec && !rawVec && c.key && residualCandidateVectorsByKey.has(String(c.key))) {
+          const cached = residualCandidateVectorsByKey.get(String(c.key));
+          if (cached && cached.length === relQueryDim) rawVec = cached;
         }
         if (projVec || rawVec) vectorizedCount += 1;
 
@@ -4808,10 +6386,28 @@ async function searchHybridOnConnection(db, q, options) {
 
       relationalRerankSummary.vectorizedCount = vectorizedCount;
 
-      if (vectorizedCount >= 2) {
-        const posEdges = [];
+      const hasResidualGraphSignal = residualSecondHopEnabled && (residualBridgeEdges.length > 0 || residualScoreByKey.size > 0);
+      if (vectorizedCount >= 2 || (useOperatorPrimary && (expandedBridgeEdges.length > 0 || hasResidualGraphSignal))) {
+        const posEdges = [...expandedBridgeEdges];
         const negEdges = [];
         const resolveRelIdx = (rawId) => (rawId !== undefined && rawId !== null ? idToRelIdx.get(String(rawId)) : undefined);
+        for (const rbe of residualBridgeEdges) {
+          const fIdx = resolveRelIdx(rbe.fromKey) ?? resolveRelIdx(rbe.fromPtr);
+          const tIdx = resolveRelIdx(rbe.toKey) ?? resolveRelIdx(rbe.toPtr);
+          if (fIdx !== undefined && tIdx !== undefined && fIdx !== tIdx) {
+            posEdges.push({
+              fromIdx: fIdx,
+              toIdx: tIdx,
+              directed: rbe.directed === true,
+              kind: 'residual_bridge',
+              polarity: 1,
+              weight: rbe.weight,
+              echoSourceId: rbe.echoSourceId,
+              entityClosure: rbe.entityClosure,
+              relationMatch: rbe.relationMatch ?? 0,
+            });
+          }
+        }
         for (const e of signedEdgesById) {
           const fromIdx = resolveRelIdx(e.fromId);
           const toIdx = resolveRelIdx(e.toId);
@@ -4849,15 +6445,75 @@ async function searchHybridOnConnection(db, q, options) {
           }
         }
 
+        // Build queryConditioning for runEchoRelationalOperator when residual second-hop is enabled
+        let queryConditioning = opts.relationalOpts?.queryConditioning ?? null;
+        if (residualSecondHopEnabled && !queryConditioning) {
+          const residualScoreArr = new Float64Array(relHead.length);
+          for (let i = 0; i < relHead.length; i += 1) {
+            const c = relHead[i];
+            const k = String(c.key || c.ptr || '');
+            const rec = residualScoreByKey.get(k);
+            residualScoreArr[i] = rec
+              ? rec.score
+              : (Number.isFinite(Number(c.residualSecondHopScore)) ? Number(c.residualSecondHopScore) : 0);
+          }
+          const closureMap = new Map();
+          for (const [pairKey, closureVal] of residualEntityClosureByPair.entries()) {
+            const [kA, kB] = pairKey.split('\u0000');
+            const idxA = resolveRelIdx(kA);
+            const idxB = resolveRelIdx(kB);
+            if (idxA !== undefined && idxB !== undefined && idxA !== idxB) {
+              const lo = Math.min(idxA, idxB);
+              const hi = Math.max(idxA, idxB);
+              closureMap.set(`${lo}:${hi}`, closureVal);
+            }
+          }
+          queryConditioning = {
+            residualScores: residualScoreArr,
+            entityClosure: closureMap,
+            relationMatch: opts.relationalOpts?.relationMatch ?? null,
+          };
+        }
+
         try {
-          const relRes = selfDrivingRelationalRerank({
-            queryVec: relQueryVec,
-            candidates: headForRel,
+          // Run pure-function v4.3 non-backtracking relational operator for full shadow diagnostics & bundle extraction
+          const opQueryStats = opts.relationalOpts?.queryStats ?? (activeFrame && Number.isFinite(activeFrame.noiseMean) && Number.isFinite(activeFrame.noiseStd)
+            ? { mean: activeFrame.noiseMean, std: activeFrame.noiseStd, sampleCount: activeFrame.sampleCount || 32, statsSource: 'isotropy_frame' }
+            : null);
+          const opRes = runEchoRelationalOperator({
+            nodes: headForRel,
             edges: posEdges,
-            supersedes: negEdges,
-            isotropyFrame: activeFrame,
-            opts: opts.relationalOpts || {},
+            queryStats: opQueryStats,
+            ...(queryConditioning ? { queryConditioning } : {}),
+            opts: {
+              ...(opts.relationalOpts || {}),
+              isotropyFrame: activeFrame,
+              maxSubgraphNodes,
+              ...(queryConditioning ? { queryConditioning } : {}),
+            },
           });
+          const opDiag = opRes?.diagnostics || {};
+
+          const relRes = useOperatorPrimary
+            ? {
+              status: opRes.status,
+              ranked: opRes.ranked,
+              diagnostics: {
+                hops: opDiag.rounds ?? 0,
+                rho: opDiag.gamma ?? 0.70,
+                residual: opDiag.deltaL1 ?? 0,
+                certifiedErrorBound: opDiag.errorBound ?? 0,
+                directionStatsSource: opDiag.hardNegativeStats?.statsSource ?? 'query_pool_hard_negatives',
+              },
+            }
+            : selfDrivingRelationalRerank({
+              queryVec: relQueryVec,
+              candidates: headForRel,
+              edges: posEdges,
+              supersedes: negEdges,
+              isotropyFrame: activeFrame,
+              opts: opts.relationalOpts || {},
+            });
 
           if (relRes && relRes.status === 'ok' && Array.isArray(relRes.ranked) && relRes.ranked.length === relHead.length) {
             // 终态精确替代 Kahn 线性化（复用 echo-signed-rerank.linearizeExactSupersessionOrder）
@@ -4884,30 +6540,75 @@ async function searchHybridOnConnection(db, q, options) {
             const orderChanged = finalOrigOrder.some((origIdx, pos) => origIdx !== pos);
             const diag = relRes.diagnostics || {};
 
+            const cleanAtomicGroups = Array.isArray(opRes?.bundles?.atomicGroups)
+              ? opRes.bundles.atomicGroups.map((g) => ({
+                groupId: String(g.groupId),
+                memberIndices: g.memberIndices.slice(),
+                memberIds: g.memberIds.slice(),
+                kind: String(g.kind),
+                isHard: Boolean(g.isHard),
+                couplingWeight: Number(g.couplingWeight || 0),
+              }))
+              : [];
+            const cleanPairCouplings = Array.isArray(opRes?.bundles?.pairCouplings)
+              ? opRes.bundles.pairCouplings.map((p) => ({
+                uIdx: p.uIdx,
+                vIdx: p.vIdx,
+                uId: String(p.uId),
+                vId: String(p.vId),
+                weight: Number(p.weight || 0),
+                kind: String(p.kind || 'explicit'),
+              }))
+              : [];
+
             relationalRerankSummary = {
-              mode: relationalMode,
-              applied: relationalMode === 'on',
+              mode: effectiveRelationalMode,
+              applied: effectiveRelationalMode === 'on',
+              operatorPrimary: useOperatorPrimary,
+              queryConditioned: Boolean(opDiag.queryConditioned),
+              subStochasticRowNorm: Boolean(opDiag.subStochasticRowNorm ?? true),
               candidateCount: relHead.length,
+              expandedSubgraphNodes,
+              historicalBridgeEdgesLoaded: expandedBridgeEdges.length,
               vectorizedCount,
-              hops: Number(diag.hops ?? 0),
-              rho: Number(diag.rho ?? 0),
-              residual: Number(diag.residual ?? 0),
-              certifiedErrorBound: Number(diag.certifiedErrorBound ?? 0),
-              directionStatsSource: diag.directionStatsSource ?? null,
+              hops: Number(diag.hops ?? opDiag.rounds ?? 0),
+              rounds: Number(opDiag.rounds ?? 0),
+              rho: Number(diag.rho ?? opDiag.gamma ?? 0),
+              gamma: Number(opDiag.gamma ?? 0.70),
+              residual: Number(diag.residual ?? opDiag.deltaL1 ?? 0),
+              deltaL1: Number(opDiag.deltaL1 ?? 0),
+              certifiedErrorBound: Number(diag.certifiedErrorBound ?? opDiag.errorBound ?? 0),
+              errorBound: Number(opDiag.errorBound ?? 0),
+              directionStatsSource: diag.directionStatsSource ?? opDiag.hardNegativeStats?.statsSource ?? null,
+              orderChangeRate: Number(opDiag.orderChangeRate ?? 0),
+              top10Displacement: Number(opDiag.top10Displacement ?? 0),
+              legacyGlobalScaleC: Number(opDiag.legacyGlobalScaleC ?? 1),
+              globalVsLocalDiffRatio: Number(opDiag.globalVsLocalDiffRatio ?? 0),
+              lowDegreeCollateralFree: Boolean(opDiag.lowDegreeCollateralFree ?? true),
+              gateClosedRate: Number(opDiag.gateClosedRate ?? 0),
+              implicitEdgesDisabled: Boolean(opDiag.implicitEdgesDisabled),
+              implicitDisableReason: opDiag.implicitDisableReason ?? null,
+              atomicGroupCount: cleanAtomicGroups.length,
+              pairCouplingCount: cleanPairCouplings.length,
+              bundles: {
+                atomicGroups: cleanAtomicGroups,
+                pairCouplings: cleanPairCouplings,
+              },
               top1Changed,
               orderChanged,
               elapsedMs: Number((performance.now() - relT0).toFixed(4)),
             };
 
-            if (relationalMode === 'on') {
+            if (effectiveRelationalMode === 'on') {
               const reorderedRelHead = finalRelItems.map((relItem) => {
                 const orig = relHead[relItem.originalIndex];
                 // 严格保留 evidenceScore 与 score 不被覆盖，所有关系重排诊断字段纯 JSON 可克隆
                 const cleanProv = relItem.relationalProvenance ? {
                   retrievalRole: relItem.relationalProvenance.retrievalRole,
-                  hops: Number(relItem.relationalProvenance.hops ?? 0),
-                  rho: Number(relItem.relationalProvenance.rho ?? 0),
-                  certifiedErrorBound: Number(relItem.relationalProvenance.certifiedErrorBound ?? 0),
+                  hops: Number(relItem.relationalProvenance.hops ?? relItem.relationalProvenance.rounds ?? 0),
+                  rho: Number(relItem.relationalProvenance.rho ?? relItem.relationalProvenance.gamma ?? 0),
+                  certifiedErrorBound: Number(relItem.relationalProvenance.certifiedErrorBound ?? relItem.relationalProvenance.errorBound ?? 0),
+                  propagatedZ: Number(relItem.relationalProvenance.propagatedZ ?? relItem.propagatedZ ?? 0),
                   topContributors: Array.isArray(relItem.relationalProvenance.topContributors)
                     ? relItem.relationalProvenance.topContributors.map((tc) => ({
                       fromIndex: tc.fromIndex,
@@ -4922,7 +6623,7 @@ async function searchHybridOnConnection(db, q, options) {
                   evidenceScore: orig.evidenceScore ?? orig.score,
                   score: orig.score,
                   rankScore: relItem.rankScore,
-                  retrievalRole: relItem.retrievalRole || 'direct',
+                  retrievalRole: orig.retrievalRole === 'residual_bridge' ? 'residual_bridge' : (relItem.retrievalRole || 'direct'),
                   ...(cleanProv ? { relationalProvenance: cleanProv } : {}),
                 };
               });
@@ -4940,6 +6641,51 @@ async function searchHybridOnConnection(db, q, options) {
         }
       }
     }
+  }
+
+  // 5b-cal: Unified 6-D Evidence Feature Vector & Calibration Scale (active when residualSecondHop or explicit calibration requested)
+  const emitEvidenceCalibration = residualSecondHopEnabled || opts.includeEvidenceCalibration === true || Boolean(opts.calibrationProfile);
+  let calibrationScale = null;
+  if (emitEvidenceCalibration) {
+    const calProfile = opts.calibrationProfile || null;
+    const probeCal = calibrateEvidenceFeatures([0, 0, 0, 0, 0, 0], calProfile);
+    calibrationScale = probeCal.scale;
+    rankedCandidates = rankedCandidates.map((item) => {
+      const lexicalFeat = Math.max(
+        0,
+        Math.min(1, Math.max(
+          Number(item.overlap?.weightedLexicalCoverage ?? item.overlap?.lexicalCoverage ?? 0) || 0,
+          Number(item.overlap?.exactSymbolCoverage ?? 0) || 0,
+        )),
+      );
+      const rawSem = item.rerankScore ?? item.vectorScore ?? item.rawScore ?? 0;
+      const semanticFeat = Math.max(0, Math.min(1, Number.isFinite(Number(rawSem)) ? Number(rawSem) : 0));
+      const rawGraph = item.relationalProvenance?.propagatedZ
+        ?? (Array.isArray(item.channels) && (item.channels.includes('bridge') || item.channels.includes('historical_bridge_expanded')) ? 0.5 : 0);
+      const graphFeat = Math.max(0, Math.min(1, Number.isFinite(Number(rawGraph)) ? Number(rawGraph) : 0));
+      const key = String(item.key || item.ptr || '');
+      const rawRes = item.residualSecondHopScore ?? residualScoreByKey.get(key)?.score ?? 0;
+      const residualFeat = Math.max(-1, Math.min(1, Number.isFinite(Number(rawRes)) ? Number(rawRes) : 0));
+      const temporalFeat = item.superseded
+        ? -0.5
+        : Math.max(-1, Math.min(1, Number.isFinite(Number(item.temporalBoost)) ? Number(item.temporalBoost) : 0));
+      const hasGroundedProvenance = Boolean(item.echoSourceId && item.ptr);
+      const provenanceFeat = item.kind === 'mo_ledger'
+        ? (item.superseded ? 0.15 : 0.95)
+        : (hasGroundedProvenance ? 0.70 : 0.30);
+
+      const cal = calibrateEvidenceFeatures(
+        [lexicalFeat, semanticFeat, graphFeat, residualFeat, temporalFeat, provenanceFeat],
+        calProfile,
+      );
+      return {
+        ...item,
+        evidenceFeatures: cal.features.map((x) => Number(x.toFixed(6))),
+        evidenceLogOddsNats: Number(cal.logOddsNats.toFixed(6)),
+        evidenceProb: Number(cal.prob.toFixed(6)),
+        calibrationScale: cal.scale,
+      };
+    });
   }
 
   const mathKernelOut = applyCoherentInterferenceRerank(rankedCandidates, mathKernelEdges, opts);
@@ -4977,6 +6723,14 @@ async function searchHybridOnConnection(db, q, options) {
     ...(item.rankScore !== undefined ? { rankScore: item.rankScore } : {}),
     ...(item.retrievalRole ? { retrievalRole: item.retrievalRole } : {}),
     ...(item.relationalProvenance ? { relationalProvenance: item.relationalProvenance } : {}),
+    ...(item.residualSecondHopScore !== undefined ? { residualSecondHopScore: item.residualSecondHopScore } : {}),
+    ...(item.residualCosine !== undefined ? { residualCosine: item.residualCosine } : {}),
+    ...(item.residualERare !== undefined ? { residualERare: item.residualERare } : {}),
+    ...(item.residualSExact !== undefined ? { residualSExact: item.residualSExact } : {}),
+    ...(Array.isArray(item.evidenceFeatures) ? { evidenceFeatures: item.evidenceFeatures } : {}),
+    ...(item.evidenceLogOddsNats !== undefined ? { evidenceLogOddsNats: item.evidenceLogOddsNats } : {}),
+    ...(item.evidenceProb !== undefined ? { evidenceProb: item.evidenceProb } : {}),
+    ...(item.calibrationScale ? { calibrationScale: item.calibrationScale } : {}),
     ...(item.fallbackFromModelKey !== undefined ? { fallbackFromModelKey: item.fallbackFromModelKey } : {}),
     ...(item.signedScore !== undefined ? { signedScore: item.signedScore, signedDelta: item.signedDelta } : {}),
     ...(item.signedRank !== undefined ? { signedRank: item.signedRank } : {}),
@@ -5042,10 +6796,17 @@ async function searchHybridOnConnection(db, q, options) {
     l0BoostApplied: rankedCandidates.some(c => c.l0Boost > 0),
     reranker: rerankOut.meta,
     signedRerank: signedRerankSummary,
-    ...(relationalMode !== 'off' || opts.includeRelationalDiagnostics === true ? { relationalRerank: relationalRerankSummary } : {}),
+    ...(effectiveRelationalMode !== 'off' || opts.includeRelationalDiagnostics === true ? { relationalRerank: relationalRerankSummary } : {}),
+    ...(residualHopDiagnostics ? { residualHopDiagnostics } : {}),
+    ...(calibrationScale ? { calibrationScale } : {}),
+    ...(derivedClueLayerDiag ? { derivedClueLayer: derivedClueLayerDiag } : {}),
+    ...(bitemporalDiagnostics ? { bitemporalDiagnostics } : {}),
     mathKernelProvenance: mathKernelOut.summary,
     crag,
     verdict: crag.verdict,
+    decision: crag.decision ?? crag.verdict,
+    cragState: crag.cragState,
+    conflicts: crag.conflicts || [],
     confidence: crag.confidence,
     abstained: crag.abstained,
     abstainReason: crag.abstainReason,

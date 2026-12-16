@@ -30,5 +30,6 @@ pub mod window;
 
 pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, StepProfile, ToolCallReq};
 pub use io::{ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, RecallNote, ToolNote, ToolPhase, TurnIo};
+pub use recall::{FederatedHit, RemoteRecallConfig, RemoteRecallProvider};
 pub use run::{AgentLoop, ContextSample, LoopConfig, LoopStats, Outcome, RecallConfig, StallConfig, SystemPrompt, TurnInput, TurnResult};
 pub use turn::{Pending, PendingKind, Resolution};

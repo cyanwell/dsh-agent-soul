@@ -968,6 +968,211 @@ pub fn paint_p3r_prism_wipe(
     }
 }
 
+/// 3e. 终末纪元 · Endfield 程序化高精工业坐标网 + 斜切光影底板（100% 静态零 `elapsed`，无外置壁纸图时默认激活）。
+pub fn paint_endfield_industrial_backdrop(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    is_reading_surface: bool,
+    reading_dim_backdrop: bool,
+) {
+    if rect.width() < 16.0 || rect.height() < 16.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(rect, CornerRadius::ZERO, tp.surface_0);
+
+    if crate::theme::is_low_power_lite_mode() {
+        return;
+    }
+
+    let dim_mul = if is_reading_surface && reading_dim_backdrop {
+        0.52_f32
+    } else {
+        1.0_f32
+    };
+
+    // 1. 45° 大尺度工业斜切光影底板（右上与左下低对比度钛灰几何斜切块）
+    let w = rect.width();
+    let h = rect.height();
+    let tr_cut = (w.min(h) * 0.34).clamp(120.0, 420.0);
+    let tr_poly = vec![
+        pos2(rect.right() - tr_cut, rect.top()),
+        rect.right_top(),
+        pos2(rect.right(), rect.top() + tr_cut),
+    ];
+    clipped.add(Shape::convex_polygon(
+        tr_poly,
+        palette::with_alpha(tp.surface_2, (118.0 * dim_mul) as u8),
+        Stroke::NONE,
+    ));
+
+    let bl_cut = (w.min(h) * 0.26).clamp(96.0, 320.0);
+    let bl_poly = vec![
+        pos2(rect.left(), rect.bottom() - bl_cut),
+        pos2(rect.left() + bl_cut, rect.bottom()),
+        rect.left_bottom(),
+    ];
+    clipped.add(Shape::convex_polygon(
+        bl_poly,
+        palette::with_alpha(tp.surface_1, (148.0 * dim_mul) as u8),
+        Stroke::NONE,
+    ));
+
+    // 斜切锋线：右上安全明黄微光细线 + 左下战术青微光细线
+    clipped.line_segment(
+        [
+            pos2(rect.right() - tr_cut, rect.top()),
+            pos2(rect.right(), rect.top() + tr_cut),
+        ],
+        Stroke::new(
+            1.1_f32,
+            palette::with_alpha(tp.accent_primary, (42.0 * dim_mul) as u8),
+        ),
+    );
+    clipped.line_segment(
+        [
+            pos2(rect.left(), rect.bottom() - bl_cut),
+            pos2(rect.left() + bl_cut, rect.bottom()),
+        ],
+        Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.accent_secondary, (34.0 * dim_mul) as u8),
+        ),
+    );
+
+    // 2. 48px 次坐标网 + 192px 主工业标尺网格与十字准星（纯静态算术，严控图元量）
+    let minor_step = 48.0_f32;
+    let minor_col = palette::with_alpha(tp.hairline, (26.0 * dim_mul) as u8);
+    let major_col = palette::with_alpha(tp.border_glass, (54.0 * dim_mul) as u8);
+    let cross_col = palette::with_alpha(tp.accent_primary, (74.0 * dim_mul) as u8);
+
+    let max_cols = ((w / minor_step).ceil() as usize).min(64);
+    let max_rows = ((h / minor_step).ceil() as usize).min(40);
+    for c in 1..max_cols {
+        let x = rect.left() + c as f32 * minor_step;
+        let is_major = c % 4 == 0;
+        clipped.line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            Stroke::new(if is_major { 0.85_f32 } else { 0.5_f32 }, if is_major { major_col } else { minor_col }),
+        );
+    }
+    for r in 1..max_rows {
+        let y = rect.top() + r as f32 * minor_step;
+        let is_major = r % 4 == 0;
+        clipped.line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(if is_major { 0.85_f32 } else { 0.5_f32 }, if is_major { major_col } else { minor_col }),
+        );
+    }
+    // 主网格交点 5px 准星 `+`
+    let cross_st = Stroke::new(0.95_f32, cross_col);
+    for c in (4..max_cols).step_by(4) {
+        let x = rect.left() + c as f32 * minor_step;
+        for r in (4..max_rows).step_by(4) {
+            let y = rect.top() + r as f32 * minor_step;
+            clipped.line_segment([pos2(x - 3.5, y), pos2(x + 3.5, y)], cross_st);
+            clipped.line_segment([pos2(x, y - 3.5), pos2(x, y + 3.5)], cross_st);
+        }
+    }
+
+    // 3. 底缘工业工程标尺细刻度（纯装饰，不占布局）
+    let tick_y = rect.bottom() - 2.0;
+    let tick_col = palette::with_alpha(tp.border_glass, (68.0 * dim_mul) as u8);
+    let tick_count = ((w / 24.0).floor() as usize).min(96);
+    for i in 1..tick_count {
+        let x = rect.left() + i as f32 * 24.0;
+        let th = if i % 4 == 0 { 6.0_f32 } else { 3.0_f32 };
+        clipped.line_segment(
+            [pos2(x, tick_y), pos2(x, tick_y - th)],
+            Stroke::new(0.8_f32, tick_col),
+        );
+    }
+}
+
+/// 3f. 终末纪元 · Endfield 240ms 精密刻度栅格切页转场（仅在切页或切至 `EndfieldIndustrial` 弹簧活跃时触发）。
+///
+/// 严守静止 0Hz：`progress_0_to_1 <= 0.001` 或 `>= 0.999` 或低功耗极简模式立即返回零绘制。
+pub fn paint_endfield_tactical_grid_wipe(
+    painter: &Painter,
+    rect: Rect,
+    progress_0_to_1: f32,
+    tp: &ThemePalette,
+) {
+    if !progress_0_to_1.is_finite()
+        || progress_0_to_1 <= 0.001
+        || progress_0_to_1 >= 0.999
+        || rect.width() < 16.0
+        || rect.height() < 16.0
+        || crate::theme::is_low_power_lite_mode()
+    {
+        return;
+    }
+
+    let p = progress_0_to_1.clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - p).powi(3);
+    let env = (p * PI).sin().powf(0.68);
+    let clipped = painter.with_clip_rect(rect);
+
+    let w = rect.width();
+    let h = rect.height();
+    let scan_x = rect.left() + (w + 120.0) * ease - 60.0;
+    let band_w = (w * 0.14).clamp(48.0, 140.0);
+
+    // 1. 深钛扫描栅格尾迹幕
+    let veil_rect = Rect::from_min_max(
+        pos2((scan_x - band_w).max(rect.left()), rect.top()),
+        pos2(scan_x.min(rect.right()), rect.bottom()),
+    );
+    if veil_rect.width() > 1.0 {
+        clipped.rect_filled(
+            veil_rect,
+            CornerRadius::ZERO,
+            palette::with_alpha(tp.surface_0, (112.0 * env) as u8),
+        );
+        // 尾迹内部精密横向刻度栅格线（每 24px）
+        let grid_st = Stroke::new(
+            0.75_f32,
+            palette::with_alpha(tp.border_glass, (96.0 * env) as u8),
+        );
+        let rows = ((h / 24.0).floor() as usize).min(48);
+        for r in 1..rows {
+            let y = rect.top() + r as f32 * 24.0;
+            clipped.line_segment([pos2(veil_rect.left(), y), pos2(veil_rect.right(), y)], grid_st);
+        }
+    }
+
+    // 2. 工业安全明黄前导主扫描刃 + 战术青副校验线
+    if scan_x >= rect.left() - 8.0 && scan_x <= rect.right() + 8.0 {
+        clipped.line_segment(
+            [pos2(scan_x, rect.top()), pos2(scan_x, rect.bottom())],
+            Stroke::new(
+                2.2_f32,
+                palette::with_alpha(tp.accent_primary, (228.0 * env) as u8),
+            ),
+        );
+        clipped.line_segment(
+            [pos2(scan_x - 6.0, rect.top()), pos2(scan_x - 6.0, rect.bottom())],
+            Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.accent_secondary, (165.0 * env) as u8),
+            ),
+        );
+
+        // 沿主扫描刃分布的精密标尺短齿（每 32px）
+        let tick_st = Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.accent_primary, (196.0 * env) as u8),
+        );
+        let ticks = ((h / 32.0).floor() as usize).min(40);
+        for i in 1..ticks {
+            let ty = rect.top() + i as f32 * 32.0;
+            let len = if i % 4 == 0 { 10.0_f32 } else { 5.0_f32 };
+            clipped.line_segment([pos2(scan_x, ty), pos2(scan_x - len, ty)], tick_st);
+        }
+    }
+}
+
 /// 3c. JOUSKA v3.2 输入框角色同步边缘流光束（柔和呼吸、不刺眼、不挡文字）。
 ///
 /// - `focus_strength` in `0.0..=1.0`：聚焦/流式生成/拖拽活跃态渐强；
@@ -1442,6 +1647,14 @@ mod tests {
                     1.6,
                     MotionMode::Full,
                 );
+
+                // 6. Endfield Industrial procedural backdrop + 240ms tactical grid wipe
+                let ef = ThemeId::EndfieldIndustrial.palette();
+                paint_endfield_industrial_backdrop(p, screen, &ef, false, true);
+                paint_endfield_industrial_backdrop(p, screen, &ef, true, true);
+                paint_endfield_tactical_grid_wipe(p, screen, 0.0, &ef);
+                paint_endfield_tactical_grid_wipe(p, screen, 0.45, &ef);
+                paint_endfield_tactical_grid_wipe(p, screen, 1.0, &ef);
             });
         });
         assert!(!out.shapes.is_empty());

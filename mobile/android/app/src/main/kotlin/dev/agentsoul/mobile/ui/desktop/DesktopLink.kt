@@ -7,8 +7,29 @@ import kotlinx.coroutines.flow.asStateFlow
 // 「连接电脑」的界面侧模型。真正的配对和收发由核心层做（任务2，FFI 13，契约写进 UI-CONTRACT）。
 // 契约到之前，界面只依赖下面这个接口；默认实现 [DesktopLinkNotReady] 一律报「还没做好」，不造假数据。
 
-/** 连接方式：先只有局域网；远程是预留的（界面上显示成灰的「以后支持」）。 */
+/** 连接方式：局域网直连（LAN）或公网加密隧道（REMOTE，支持 https:// 与 wss://）。 */
 enum class LinkMode { LAN, REMOTE }
+
+/** v4.3 三态连接状态（顶栏常驻紧凑胶囊）。 */
+enum class ConnectionTriState(val shortLabel: String, val detailLabel: String) {
+    LAN_ONLINE("局域网直连", "局域网直连（PC主库在线）"),
+    TUNNEL_ONLINE("公网隧道", "公网隧道（PC主库在线）"),
+    OFFLINE_LOCAL("离线独立", "离线独立（本机记忆）"),
+}
+
+/** PC 端 `/api/chat/pair-code` 生成的结构化配对 QR 载荷解析结果。 */
+data class ParsedQrPayload(
+    val version: Int,
+    val code: String,
+    val urls: List<String>,
+    val lanAddress: String?,
+    val remoteUrl: String?,
+    val wsPath: String,
+    val recallPath: String,
+    val memsyncPath: String,
+    val syncRole: String,
+    val expiresAt: String?,
+)
 
 sealed interface LinkStatus {
     /** 没配对。 */
@@ -61,6 +82,14 @@ interface DesktopLinkApi {
     suspend fun send(text: String): DesktopSendOutcome
     /** 访问一次电脑端，看连不连得上、配对还有没有效；返回给人看的一句话。 */
     suspend fun check(): String
+    /** v4.3：解析 PC 端生成的配对 QR 载荷 JSON。 */
+    suspend fun parsePairingQr(payload: String): ParsedQrPayload = throw DesktopLinkException("当前连接实现不支持解析 QR 载荷")
+    /** v4.3：查询联网联邦召回开关状态。 */
+    suspend fun federatedRecallEnabled(): Boolean = true
+    /** v4.3：切换联网联邦召回开关。 */
+    suspend fun setFederatedRecallEnabled(enabled: Boolean): Boolean = enabled
+    /** v4.3：探测当前三态连接状态（局域网直连 → 公网隧道 → 离线独立）。 */
+    suspend fun probeTriState(): ConnectionTriState = ConnectionTriState.OFFLINE_LOCAL
 }
 
 /** 核心层接口到之前的占位：状态是「没配对」，其余操作报「还没做好」。 */
@@ -82,8 +111,25 @@ object DesktopLinkState {
     private val _status = MutableStateFlow<LinkStatus>(LinkStatus.Unpaired)
     val status: StateFlow<LinkStatus> = _status.asStateFlow()
 
+    private val _triState = MutableStateFlow(ConnectionTriState.OFFLINE_LOCAL)
+    val triState: StateFlow<ConnectionTriState> = _triState.asStateFlow()
+
+    private val _federatedEnabled = MutableStateFlow(true)
+    val federatedEnabled: StateFlow<Boolean> = _federatedEnabled.asStateFlow()
+
     fun publish(s: LinkStatus) {
         _status.value = s
+        if (s !is LinkStatus.Paired) {
+            _triState.value = ConnectionTriState.OFFLINE_LOCAL
+        }
+    }
+
+    fun publishTriState(t: ConnectionTriState) {
+        _triState.value = t
+    }
+
+    fun publishFederated(enabled: Boolean) {
+        _federatedEnabled.value = enabled
     }
 }
 
@@ -124,3 +170,17 @@ fun normalizeAddress(raw: String): String? {
 
 /** 配对码：6 位数字。 */
 fun validPairCode(code: String): Boolean = Regex("^\\d{6}$").matches(code.trim())
+
+/**
+ * 远程隧道地址校验与规范化（支持 `https://` 与 `wss://`，拒绝明文、凭据与查询串）。
+ * 返回规范化后的地址；不合规返回 null。
+ */
+fun normalizeRemoteUrl(raw: String): String? {
+    val s = raw.trim().trimEnd('/')
+    if (s.isEmpty() || s.contains(' ') || s.contains('?') || s.contains('#') || s.contains('@')) return null
+    val okScheme = s.startsWith("https://", ignoreCase = true) || s.startsWith("wss://", ignoreCase = true)
+    if (!okScheme) return null
+    val hostPart = s.substringAfter("://").substringBefore('/')
+    if (hostPart.isEmpty()) return null
+    return s
+}

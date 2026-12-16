@@ -15,13 +15,70 @@
 //!
 //! 只读：只检索，不写任何东西。整体只读时不扫尾帧（扫尾帧要读各会话的索引，索引对不上时会重建、要写盘），只查已经建好的索引。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use futures_util::future::BoxFuture;
+use tokio_util::sync::CancellationToken;
 
 use super::io::RecallNote;
 use super::run::RecallConfig;
 use crate::echo::ngram::{self, Hit, SearchMode, SearchOpts, Surface};
 use crate::tools::ToolEnv;
+
+/// 联网联邦召回配置（v4.3：联网且已配对时并行直查 PC 端 `/api/memory/recall`，严格 1.5s 短超时，只读引用不灌入本机磁盘）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRecallConfig {
+    pub enabled: bool,
+    pub timeout_ms: u64,
+    pub max_items: usize,
+}
+
+impl Default for RemoteRecallConfig {
+    fn default() -> Self {
+        Self { enabled: true, timeout_ms: 1500, max_items: 6 }
+    }
+}
+
+/// 电脑主库返回的只读联邦召回片段（绝不写进手机本地磁盘）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FederatedHit {
+    pub ptr: String,
+    pub snippet: String,
+    /// 统一校准后的相关度分数（`[0, 1]`，与本地 2-gram 评分同量纲）。
+    pub score: f64,
+    /// PC 端原始检索分（如 RRF ~0.016），供审计与调试保留。
+    pub raw_score: Option<f64>,
+    /// PC 端显式下发的归一化校准相关度（`[0, 1]`）。
+    pub normalized_score: Option<f64>,
+    pub source: String,
+    pub channels: Vec<String>,
+    pub t: Option<String>,
+    /// 来源标签：固定 `"pc"`（来自电脑主库）。
+    pub origin: String,
+}
+
+impl FederatedHit {
+    /// 返回与手机端本地 2-gram 分数统一 `[0, 1]` 量纲的相关度分数。
+    pub fn effective_score(&self) -> f64 {
+        if let Some(n) = self.normalized_score.filter(|v| v.is_finite()) {
+            return n.clamp(0.0, 1.0);
+        }
+        if self.score.is_finite() {
+            return self.score.clamp(0.0, 1.0);
+        }
+        0.0
+    }
+}
+
+/// 联邦远端召回提供者（由 `soul-ffi` 注入 `soul-llm::remote_memory_recall` 实现；`soul-core` 保持零网络依赖）。
+pub trait RemoteRecallProvider: Send + Sync {
+    /// 是否当前允许发远端查询（已配对 + 联网联邦开关开）。
+    fn is_enabled(&self) -> bool;
+    /// 并行查询 PC 端主库：超时/断网/401 必须返回空 `Vec`，绝不阻塞本机对话。
+    fn recall<'a>(&'a self, query: &'a str, limit: usize, cancel: &'a CancellationToken) -> BoxFuture<'a, Vec<FederatedHit>>;
+}
 
 /// 当前会话最近多少帧里的命中不算（另外本回合的帧、活跃窗口里的帧也不算，见回合循环）。
 pub const EXCLUDE_RECENT_FRAMES: u64 = 40;
@@ -103,7 +160,11 @@ impl RecallPick {
         meta.push_str(&format!("，相关度 {:.2}", self.score));
         if let Some(o) = &self.origin {
             meta.push('，');
-            meta.push_str(o);
+            if o == "pc" {
+                meta.push_str("来自电脑主库·只读引用");
+            } else {
+                meta.push_str(o);
+            }
         }
         meta.push('）');
         let meta = cap_chars(&meta, 120);
@@ -248,6 +309,162 @@ impl Recaller {
         Some(RecallPick { origin, session_title, ..pick })
     }
 
+    /// 一个用户回合的第 1 步调一次（v4.3 联邦增强版）：
+    /// - 联网且已配对并开启联邦召回时，并行查询本机 2-gram 索引与 PC 主库 `/api/memory/recall`（1.5s 硬超时）；
+    /// - PC 命中打上 `origin: Some("pc")` 与本地命中去重排序融合，只读引用绝不写入手机本地磁盘；
+    /// - 离线或超时时无缝退回纯本机记忆库，行为 100% 独立。
+    pub async fn observe_federated(
+        &self,
+        cfg: &RecallConfig,
+        env: &ToolEnv,
+        sid: &str,
+        user_text: &str,
+        exclude_from_seq: u64,
+        cancel: &CancellationToken,
+    ) -> Option<RecallPick> {
+        let terms = ngram::tokenize(user_text);
+        let (turn, dwell) = self.advance(cfg, sid, &terms)?;
+        let opts = SearchOpts { mode: SearchMode::Any, surfaces: SURFACES, fresh: !env.whole_read_only, limit: SEARCH_LIMIT, ..Default::default() };
+
+        let remote_enabled = cfg.remote.enabled && env.remote_recall.as_ref().is_some_and(|r| r.is_enabled());
+        // P1-20：使用单次绝对截止时间覆盖整个联邦召回，绝不叠加超时
+        let total_budget = Duration::from_millis(cfg.remote.timeout_ms.clamp(200, 1500));
+        let deadline = Instant::now() + total_budget;
+
+        let local_hits = match ngram::search_opts(&env.paths, user_text, &opts) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("主动想起检索失败（不影响回合）：{e}");
+                Vec::new()
+            }
+        };
+
+        // 若本地已有合格候选，检查剩余预算并严格在剩余截止时间内等待远端（不阻塞本轮）
+        let has_local_qualified = {
+            let states = self.states();
+            let st = states.get(sid);
+            local_hits.iter().any(|h| {
+                h.score >= cfg.min_score
+                    && !is_recent_here(&h.ptr, sid, exclude_from_seq)
+                    && st.is_none_or(|s| !s.pushed.contains_key(&h.ptr))
+            })
+        };
+
+        let remote_hits = if remote_enabled {
+            if let Some(provider) = env.remote_recall.as_ref() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait_budget = if has_local_qualified {
+                    remaining.min(Duration::from_millis(450))
+                } else {
+                    remaining
+                };
+                if wait_budget >= Duration::from_millis(20) {
+                    let lim = cfg.remote.max_items.clamp(1, 20);
+                    let remote_cancel = cancel.child_token();
+                    match tokio::time::timeout(wait_budget, provider.recall(user_text, lim, &remote_cancel)).await {
+                        Ok(items) => items,
+                        Err(_) => {
+                            remote_cancel.cancel();
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        // 融合去重排序（按 ptr 去重，保留高分；远程只读引用按统一 [0,1] 量纲比较并带 origin = "pc"）
+        enum Candidate {
+            Local(Hit),
+            Remote(FederatedHit),
+        }
+        impl Candidate {
+            fn ptr(&self) -> &str {
+                match self {
+                    Self::Local(h) => &h.ptr,
+                    Self::Remote(r) => &r.ptr,
+                }
+            }
+            fn score(&self) -> f64 {
+                match self {
+                    Self::Local(h) => h.score,
+                    Self::Remote(r) => r.effective_score(),
+                }
+            }
+        }
+
+        let mut merged: Vec<Candidate> = Vec::with_capacity(local_hits.len() + remote_hits.len());
+        for h in local_hits {
+            merged.push(Candidate::Local(h));
+        }
+        for r in remote_hits {
+            if !r.ptr.is_empty() && !r.snippet.is_empty() {
+                merged.push(Candidate::Remote(r));
+            }
+        }
+        merged.sort_by(|a, b| b.score().total_cmp(&a.score()));
+        let mut seen = HashSet::new();
+        merged.retain(|c| seen.insert(c.ptr().to_string()));
+
+        let chosen = {
+            let mut states = self.states();
+            let st = states.entry(sid.to_string()).or_default();
+            let idx = merged.iter().position(|c| match c {
+                Candidate::Local(h) => !is_recent_here(&h.ptr, sid, exclude_from_seq) && !st.pushed.contains_key(&h.ptr),
+                Candidate::Remote(r) => !st.pushed.contains_key(&r.ptr),
+            })?;
+            if merged[idx].score() < cfg.min_score {
+                return None;
+            }
+            st.pushed.insert(merged[idx].ptr().to_string(), turn);
+            merged.swap_remove(idx)
+        };
+
+        match chosen {
+            Candidate::Local(h) => {
+                let origin = origin_of(env, &h.ptr);
+                let session_id = session_ptr(&h.ptr).map(|(s, _)| s.to_string());
+                let session_title = session_id.as_deref().and_then(|s| session_title(env, s));
+                Some(RecallPick {
+                    ptr: h.ptr,
+                    snippet: snippet(&h.text, &terms, SNIPPET_MAX_CHARS),
+                    score: h.score,
+                    surface: Surface::of_source(&h.source).unwrap_or(Surface::Sessions),
+                    origin,
+                    session_id,
+                    session_title,
+                    t: local_time(h.t),
+                    dwell,
+                })
+            }
+            Candidate::Remote(r) => {
+                let surface = if r.ptr.starts_with("墨:") || r.source == "ledger" {
+                    Surface::Ledger
+                } else if r.ptr.starts_with("file:") || r.source == "docs" {
+                    Surface::Docs
+                } else {
+                    Surface::Sessions
+                };
+                Some(RecallPick {
+                    ptr: r.ptr.clone(),
+                    snippet: cap_chars(&r.snippet, SNIPPET_MAX_CHARS),
+                    score: r.effective_score(),
+                    surface,
+                    origin: Some(if r.origin.is_empty() { "pc".into() } else { r.origin }),
+                    session_id: None,
+                    session_title: Some("电脑主库".into()),
+                    t: r.t,
+                    dwell,
+                })
+            }
+        }
+    }
+
     /// 记一个用户回合、更新话题驻留、清掉过了冷却的门牌；驻留够了返回（第几个用户回合，驻留轮数）。
     fn advance(&self, cfg: &RecallConfig, sid: &str, terms: &[String]) -> Option<(u64, u32)> {
         let mut states = self.states();
@@ -294,7 +511,7 @@ mod tests {
     use super::*;
 
     fn cfg(dwell: u32, cooldown: u32) -> RecallConfig {
-        RecallConfig { enabled: true, min_score: 0.6, dwell_turns: dwell, cooldown_turns: cooldown }
+        RecallConfig { enabled: true, min_score: 0.6, dwell_turns: dwell, cooldown_turns: cooldown, remote: RemoteRecallConfig::default() }
     }
 
     fn hit(ptr: &str, score: f64, source: &str) -> Hit {

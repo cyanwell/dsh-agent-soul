@@ -308,11 +308,16 @@ test('device labels: every invisible / format character goes, truncation keeps w
   assert.ok(cleanLabel(long).endsWith(String.fromCodePoint(0x1f600)), '不截出半个 emoji');
 });
 
-test('mobile server behind a reverse proxy: allowedHosts name passes the Host check and the cross-origin check', async () => {
+test('mobile server behind a reverse proxy: allowedHosts guards Host while explicit allowedOrigins guards CSRF Origin', async () => {
   const dir = tmp();
   const store = { list: () => [], dir: (id) => path.join(dir, String(id)) };
   const pairing = createChatPairing({ dataDir: dir });
-  const server = createMobileServer({ store, loop: null, config: { chat: { allowedHosts: ['phone.example'] } }, pairing });
+  const server = createMobileServer({
+    store,
+    loop: null,
+    config: { chat: { allowedHosts: ['phone.example'], allowedOrigins: ['https://phone.example'] } },
+    pairing,
+  });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
   try {
@@ -320,8 +325,12 @@ test('mobile server behind a reverse proxy: allowedHosts name passes the Host ch
     assert.match(page, /^HTTP\/1\.1 200/, '代理保留原 Host（不带端口）也要能打开');
     const code = pairing.newCode().code;
     const body = JSON.stringify({ code, label: 'proxied' });
+    const wrongPort = await rawHttp(port, 'POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: https://phone.example:8443\r\nContent-Type: application/json\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body);
+    assert.match(wrongPort, /^HTTP\/1\.1 403/, '端口不匹配的 Origin 绝不能借 allowedHosts 绕过 CSRF');
+    const wrongScheme = await rawHttp(port, 'POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: http://phone.example\r\nContent-Type: application/json\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body);
+    assert.match(wrongScheme, /^HTTP\/1\.1 403/, '协议不匹配的 Origin 绝不能绕过 CSRF');
     const pair = await rawHttp(port, 'POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: https://phone.example\r\nContent-Type: application/json\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body);
-    assert.match(pair, /^HTTP\/1\.1 200/, '浏览器经代理带的 Origin 是对外名字，不能判成跨源');
+    assert.match(pair, /^HTTP\/1\.1 200/, '显式配置精确 allowedOrigins（含协议与端口）的代理 Origin 应放行');
     const evil = await rawHttp(port, 'POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}');
     assert.match(evil, /^HTTP\/1\.1 403/);
   } finally {

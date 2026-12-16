@@ -5,6 +5,8 @@
 //   - 手机端远程灵魂契约 v1（_dev.agentsoul/* 扩展方法、dev.agentsoul/* _meta 键、错误码规范）
 
 import os from 'node:os';
+import { redactBeforePersist } from '../security/audience-policy.mjs';
+import { redactHome } from '../util/redact-home.mjs';
 
 const FALLBACK_PERMISSION_MODE_META = Object.freeze([
   { id: 'default', label: '默认审批', shortLabel: '默认审批', description: '写入文件与执行命令前均弹出审批确认，最稳妥。' },
@@ -75,17 +77,97 @@ export function isValidRpcId(v) {
   return v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
 }
 
-/** 脱敏错误文本：避免在 JSON-RPC error.message 中泄露本机绝对路径或凭据。 */
-export function sanitizePublicMessage(raw, maxLen = 280) {
+const OUTBOUND_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+
+/** 统一出站文本脱敏（先完整脱敏再截断）：清除所有凭据字面量、JWT、Cookie、Bearer 与本机路径。 */
+export function sanitizePublicMessage(raw, maxLen = 280, extraDirs = []) {
   let s = String(raw == null ? '' : raw).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ' ').trim();
+  // 1) 凭据与密钥统一脱敏（先脱敏，避免截断后残片逃逸正则）
+  s = redactBeforePersist(s).replace(OUTBOUND_JWT_RE, '[REDACTED_TOKEN]');
+  s = redactHome(s);
   const home = os.homedir();
   if (home) {
     const escaped = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     s = s.replace(new RegExp(escaped, 'gi'), '~');
   }
-  s = s.replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._~+/-]{12,})\b/gi, '[REDACTED]');
+  for (const d of extraDirs || []) {
+    const clean = String(d || '').trim();
+    if (!clean || clean.length < 4) continue;
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const variants = new Set([clean, clean.replace(/\\/g, '/'), clean.replace(/\//g, '\\')]);
+    for (const v of variants) {
+      s = s.replace(new RegExp(esc(v), process.platform === 'win32' ? 'gi' : 'g'), '<data>');
+    }
+  }
+  s = s.replace(/[A-Za-z]:\\Users\\[^\\\s"'`<>|]+/gi, '~');
   s = s.replace(/[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\){2,}/g, '<path>/');
-  return s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
+  s = s.replace(/\/(?:Users|home)\/[^/\s"'`<>|]+/g, '~');
+  // 2) 后截断
+  return maxLen > 0 && s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
+}
+
+const NON_SENSITIVE_TOKEN_METRIC_KEYS = new Set([
+  'tokens', 'tokencount', 'maxtokens', 'tokenbudget', 'budgettokens',
+  'avgtokens', 'avg_tokens', 'injectedtokens', 'injected_tokens', 'tokencost',
+  'token_cost', 'tokensperquery', 'tokens_per_query', 'tokenizerid', 'tokenizer_id',
+  'tokenizerspec', 'tokenizer_spec', 'tokenreservation', 'token_reservation',
+  'inputtokens', 'outputtokens', 'prompttokens', 'completiontokens', 'totaltokens',
+  'fixedtokens', 'toolstokens', 'memorytokens', 'echotokens', 'pageintokens',
+  'singlepagetokens', 'recoveredgoldtokens', 'goldtotaltokens',
+]);
+
+function isSensitiveOutboundKey(key) {
+  const k = String(key || '').trim();
+  if (!k) return false;
+  const low = k.toLowerCase();
+  if (NON_SENSITIVE_TOKEN_METRIC_KEYS.has(low)) return false;
+  if (/(?:secret|password|passwd|apikey|api_key|authorization|cookie|credential|private_key|privatekey|signing_key|as_chat|x_chat_token|x_soul_token)/i.test(k)) {
+    return true;
+  }
+  if (/(?:^|[_-])(?:token|auth|bearer|pwd)(?:$|[_-])|token$/i.test(k) && !/tokens$/i.test(k)) {
+    return true;
+  }
+  return false;
+}
+
+/** 结构化出站脱敏：递归清理对象/数组中的所有键与值（按敏感键名联动脱敏，先脱敏再截断，超深度上限 fail-closed），严防凭据与本机路径外泄。 */
+export function sanitizeOutboundValue(val, { extraDirs = [], maxStringLen = null, _depth = 0 } = {}) {
+  if (val === null || val === undefined) return val;
+  if (_depth > 20) return '[TRUNCATED_DEPTH]';
+  if (typeof val === 'string') {
+    let s = redactBeforePersist(val).replace(OUTBOUND_JWT_RE, '[REDACTED_TOKEN]');
+    s = redactHome(s);
+    for (const d of extraDirs || []) {
+      const clean = String(d || '').trim();
+      if (!clean || clean.length < 4) continue;
+      const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const variants = new Set([clean, clean.replace(/\\/g, '/'), clean.replace(/\//g, '\\')]);
+      for (const v of variants) {
+        s = s.replace(new RegExp(esc(v), process.platform === 'win32' ? 'gi' : 'g'), '<data>');
+      }
+    }
+    s = s.replace(/[A-Za-z]:\\Users\\[^\\\s"'`<>|]+/gi, '~');
+    s = s.replace(/\/(?:Users|home)\/[^/\s"'`<>|]+/g, '~');
+    if (Number.isInteger(maxStringLen) && maxStringLen > 0 && s.length > maxStringLen) {
+      return truncateMobileText(s, maxStringLen);
+    }
+    return s;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeOutboundValue(item, { extraDirs, maxStringLen, _depth: _depth + 1 }));
+  }
+  if (isPlainObject(val)) {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (isSensitiveOutboundKey(k)) {
+        out[k] = (v === null || v === undefined) ? v : '[REDACTED]';
+      } else {
+        out[k] = sanitizeOutboundValue(v, { extraDirs, maxStringLen, _depth: _depth + 1 });
+      }
+    }
+    return out;
+  }
+  return val;
 }
 
 export function truncateMobileText(raw, maxChars = ACP_MAX_TOOL_TEXT_CHARS) {
@@ -115,8 +197,11 @@ export function formatError(id, code, message, dataCode = null, extraData = null
     message: sanitizePublicMessage(message || 'Internal error'),
   };
   if (dataCode || (extraData && isPlainObject(extraData))) {
+    const safeExtra = extraData && isPlainObject(extraData)
+      ? sanitizeOutboundValue(extraData)
+      : {};
     err.data = {
-      ...(extraData && isPlainObject(extraData) ? extraData : {}),
+      ...safeExtra,
       ...(dataCode ? { code: String(dataCode).toUpperCase() } : {}),
     };
   }

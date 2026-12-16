@@ -44,14 +44,15 @@ import { FRAME } from '../session/frame.mjs';
 // ★ 2026-11-10（G2a）：写面判据只有一份 —— 手机通道也问它，不自己判。
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
 import { createChatPairing, presentedChatTokens, chatCookieHeader } from './pairing.mjs';
-import { hostAllowed, originAllowed, rejectHost } from '../web/host-guard.mjs';
+import { hostAllowed, isOriginAllowedForRequest, rejectHost } from '../web/host-guard.mjs';
 // ★ 2026-12：Powertools 请求遥测按来源归类 —— 手机通道的回合记为 source=chat
 import { withRequestContext } from '../powertools/telemetry.mjs';
 // ★ 2.6 记忆同步（agent-soul-memsync/v1）：/api/memory/status|export|import，默认关，见 README「记忆同步」
 import { createMemsync, registerSyncOriginLabels } from './memsync-http.mjs';
 import { IMPORT_MAX_BODY_BYTES } from './memsync.mjs';
 import { createAcpWsServer, ACP_WS_PATH } from '../acp-server/ws-endpoint.mjs';
-import { ACP_PROTOCOL_VERSION } from '../acp-server/protocol.mjs';
+import { ACP_PROTOCOL_VERSION, sanitizeOutboundValue, sanitizePublicMessage } from '../acp-server/protocol.mjs';
+import { createExtensionsHandler } from '../acp-server/extensions.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PHONE_HTML = path.join(HERE, '..', 'web', 'phone.html');
@@ -195,6 +196,8 @@ export function chatSettings(config) {
     },
     /** 额外允许的 Host 名（反向代理 / 隧道）；本机地址与回环名字不用写。见 src/web/host-guard.mjs */
     allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts.map((x) => String(x)).filter(Boolean) : [],
+    /** 显式精确允许的浏览器跨源 Origin（必须含完整协议与端口，例如 https://phone.example.com）；与 allowedHosts 严格分离。 */
+    allowedOrigins: Array.isArray(c.allowedOrigins) ? c.allowedOrigins.map((x) => String(x).trim()).filter(Boolean) : [],
     /** 这些值是哪儿来的 —— status 里要能说清「你改的那行到底生效了没有」 */
     sources: {
       enabled: envOff ? 'env' : (c.enabled === undefined ? 'default' : 'config'),
@@ -529,6 +532,7 @@ const REMOVED = new Map([
 const ROUTES = Object.freeze([
   'GET /', 'POST /api/pair', 'GET /api/recent', 'POST /api/send', 'GET /api/status',
   'GET /api/memory/status', 'GET /api/memory/export', 'POST /api/memory/import',
+  'POST /api/memory/recall', 'GET /api/pointer/open',
   'WS ' + ACP_WS_PATH,
 ]);
 
@@ -550,21 +554,26 @@ export function createMobileServer({
     ? { id: 'loopback', label: 'loopback' }
     : (pairing ? pairing.verify(presentedChatTokens(req)) : null));
   const memsync = createMemsync({ config, ledgerService, log });
+  const federatedExt = createExtensionsHandler({
+    store,
+    ledgerService: ledgerService || globalThis.__ledgerService || null,
+    config,
+    docRoots,
+  });
   const pairingRequired = (res) => json(res, 401, {
     ok: false, error: 'PAIRING_REQUIRED',
     hint: '这台设备还没配对。在电脑上打开 AgentSoul → 设置 → 手机配对，生成 6 位配对码，再在手机上打开本页输入。',
   });
+  const extraRedactDirs = [
+    ...(config && config.dataDir ? [String(config.dataDir)] : []),
+    ...(Array.isArray(docRoots) ? docRoots : []),
+  ].filter(Boolean);
   const hostOpts = () => {
     const addr = server.address() || {};
     return { port: addr.port || S.port, includeLan: !isLoopbackHost(addr.address || S.host), extra: S.allowedHosts };
   };
-  const crossOrigin = (req) => {
-    const origin = req.headers.origin;
-    if (!origin) return false;
-    const host = req.headers.host || '';
-    if (origin === 'http://' + host || origin === 'https://' + host) return false;
-    return !originAllowed(origin, hostOpts());
-  };
+  // P0-24: 严格 (scheme, hostname, effectivePort) 三元组同源策略，不复用不限端口的 allowedHosts
+  const crossOrigin = (req) => !isOriginAllowedForRequest(req, { allowedOrigins: S.allowedOrigins });
   const queue = loop && typeof loop.turn === 'function' ? makeTurnQueue({ store, loop, onError: (m) => log('turn 失败：' + m) }) : null;
   const state = {
     startedAt: new Date().toISOString(),
@@ -592,7 +601,7 @@ export function createMobileServer({
     //   ★ 行为边界（只读模式才有）：非 GET/HEAD 一律 403 + reason=UNAVAILABLE；
     //     已下线路由此刻也回 403 而不是 410 —— 只读模式本来就不该指望任何写动作有区分度。
     //   ★ 没有 AGENT_SOUL_READONLY=1 时这一段不执行，8901 的行为一个字都不变。
-    if (readonlyEnabled()) {
+    if (readonlyEnabled() && !(req.method === 'POST' && p === '/api/memory/recall')) {
       const v = classifyHttp(req.method, p);
       if (v.verdict !== 'read' && v.verdict !== 'control' && v.verdict !== 'delegate') {
         return json(res, 403, rejection('http', v, { method: req.method, path: p, via: 'chat-8901' }));
@@ -640,9 +649,10 @@ export function createMobileServer({
         let html;
         try { html = fs.readFileSync(PHONE_HTML, 'utf8'); }
         catch (e) {
+          try { log('读取手机页失败：' + sanitizePublicMessage((e && e.message) || e, 240, extraRedactDirs)); } catch {}
           return json(res, 500, {
             ok: false, error: 'MOBILE_PAGE_MISSING',
-            path: 'src/web/phone.html', detail: String((e && e.message) || e),
+            path: 'src/web/phone.html',
             hint: '页面文件和 src/chat/mobile.mjs 是配套的，缺一个这个端口就只剩 JSON 接口。',
           });
         }
@@ -731,7 +741,8 @@ export function createMobileServer({
         try {
           frame = store.append(r0.id, FRAME.USER, { text });
         } catch (e) {
-          return json(res, 500, { ok: false, error: 'APPEND_FAILED', detail: String((e && e.message) || e), hint: '消息没写进会话 —— 这次发送真的失败了，可以重试。' });
+          try { log('写入会话帧失败：' + sanitizePublicMessage((e && e.message) || e, 240, extraRedactDirs)); } catch {}
+          return json(res, 500, { ok: false, error: 'APPEND_FAILED', hint: '消息没写进会话 —— 这次发送真的失败了，可以重试。' });
         }
 
         state.sends++;
@@ -791,6 +802,12 @@ export function createMobileServer({
           routes: [...ROUTES],
           remoteAcp: acpWsServer.status(),
           memorySync: { accept: memsync.acceptNow().accept, ledgerAttached: Boolean(ledgerService) },
+          federatedMemory: {
+            enabled: true,
+            authority: 'pc',
+            recallPath: '/api/memory/recall',
+            pointerOpenPath: '/api/pointer/open',
+          },
           stats: {
             sends: state.sends, turnsStarted: state.turnsStarted, turnErrors: state.turnErrors,
             lastSendAt: state.lastSendAt, lastSendSeq: state.lastSendSeq, lastError: state.lastError,
@@ -846,6 +863,107 @@ export function createMobileServer({
         return json(res, r.status, r.body);
       }
 
+      // —— v4.3 联邦只读记忆召回（以 PC 端为主库，只读、零写盘、2500ms 硬超时保护、出站隐私脱敏）——
+      if (p === '/api/memory/recall' && req.method === 'POST') {
+        if (crossOrigin(req)) {
+          return json(res, 403, {
+            ok: false, error: 'CROSS_ORIGIN',
+            hint: '这个端口只接受本页面或原生客户端发来的 POST。脚本/移动端调用请带 X-Chat-Token 或 Authorization: Bearer 头（不带 Origin）。',
+          });
+        }
+        if (!authed) return pairingRequired(res);
+        const body = await readJsonBody(req, 16 * 1024);
+        if (body.error === 'BODY_TOO_LARGE') {
+          res.setHeader('Connection', 'close');
+          return json(res, 413, { ok: false, error: 'BODY_TOO_LARGE', bytes: body.bytes, limit: body.limit });
+        }
+        if (body.error) return json(res, 400, { ok: false, error: body.error, detail: body.message });
+        const v = body.value && typeof body.value === 'object' ? body.value : {};
+        const query = typeof v.query === 'string' ? v.query.trim() : '';
+        if (!query) return json(res, 400, { ok: false, error: 'INVALID_QUERY', hint: 'query 必须是非空字符串' });
+        const rawLim = Number(v.limit);
+        const limit = Number.isFinite(rawLim) && rawLim > 0 ? Math.min(20, Math.max(1, Math.floor(rawLim))) : 6;
+        const rawMode = String(v.mode || 'hybrid').trim().toLowerCase();
+        const mode = ['hybrid', 'lexical', 'all', 'any'].includes(rawMode) ? rawMode : 'hybrid';
+        const includeNonDialogue = v.includeNonDialogue === true;
+        const t0 = Date.now();
+        try {
+          const out = await federatedExt.handleEchoSearchHybrid(
+            { query, limit, mode, includeNonDialogue, surfaces: ['sessions', 'ledger'] },
+            { timeoutMs: 2500, includeNonDialogue, allowDocPointers: false },
+          );
+          const items = (out.items || [])
+            .filter((it) => it && typeof it.ptr === 'string' && !it.ptr.startsWith('file:'))
+            .map((it) => {
+              const normScore = Number.isFinite(Number(it.normalizedScore))
+                ? Number(it.normalizedScore)
+                : (Number.isFinite(Number(it.score)) ? Number(it.score) : 0);
+              const rawScore = Number.isFinite(Number(it.rawScore))
+                ? Number(it.rawScore)
+                : (Number.isFinite(Number(it.score)) ? Number(it.score) : 0);
+              return {
+                ptr: String(it.ptr || ''),
+                snippet: String(it.snippet || ''),
+                score: normScore,
+                rawScore,
+                normalizedScore: normScore,
+                source: String(it.source || 'sessions'),
+                channels: Array.isArray(it.channels) ? it.channels : ['fts'],
+                t: it.t || null,
+                attributedTo: 'pc',
+              };
+            });
+          return json(res, 200, sanitizeOutboundValue({
+            ok: true,
+            authority: 'pc',
+            mode: out.mode || mode,
+            crag: out.crag || null,
+            items,
+            ms: Date.now() - t0,
+          }, { extraDirs: extraRedactDirs }));
+        } catch (e) {
+          try { log('联邦召回异常：' + sanitizePublicMessage((e && e.message) || e, 240, extraRedactDirs)); } catch {}
+          return json(res, 500, { ok: false, error: 'RECALL_FAILED', hint: '联邦记忆检索暂时不可用' });
+        }
+      }
+
+      // —— v4.3 联邦只读门牌查看（仅允许 log:/v4log:/idx:/墨:，严防路径穿越，零写盘、不暴露本机绝对路径）——
+      if (p === '/api/pointer/open' && req.method === 'GET') {
+        if (!authed) return pairingRequired(res);
+        const ptr = String(url.searchParams.get('ptr') || '').trim();
+        if (!ptr) return json(res, 400, { ok: false, error: 'INVALID_POINTER', hint: '缺少 ptr 参数' });
+        const rawCtx = url.searchParams.get('context');
+        const ctxNum = rawCtx != null && rawCtx !== '' ? Number(rawCtx) : 1;
+        const context = Number.isInteger(ctxNum) ? Math.max(0, Math.min(20, ctxNum)) : 1;
+        try {
+          const opened = federatedExt.openFederatedPointer(ptr, context);
+          return json(res, 200, sanitizeOutboundValue({
+            ok: true,
+            authority: 'pc',
+            ptr: opened.ptr,
+            text: opened.text,
+            meta: opened.meta,
+          }, { extraDirs: extraRedactDirs }));
+        } catch (e) {
+          const code = (e && e.dataCode) || '';
+          const safeHint = sanitizePublicMessage((e && e.message) || '', 200, extraRedactDirs);
+          if (code === 'INVALID_POINTER') {
+            return json(res, 400, { ok: false, error: code, hint: safeHint || '门牌不合法' });
+          }
+          if (code === 'FORBIDDEN_PATH') {
+            return json(res, 403, { ok: false, error: code, hint: safeHint || '无权访问该门牌' });
+          }
+          if (code === 'AMBIGUOUS_POINTER') {
+            return json(res, 409, { ok: false, error: code, hint: safeHint || '门牌存在多个候选来源，存在歧义' });
+          }
+          if (code === 'NOT_FOUND') {
+            return json(res, 404, { ok: false, error: 'NOT_FOUND', hint: safeHint || '未找到门牌' });
+          }
+          try { log('门牌读取异常：' + safeHint); } catch {}
+          return json(res, 500, { ok: false, error: 'POINTER_OPEN_FAILED', hint: '门牌读取失败' });
+        }
+      }
+
       if (p === ACP_WS_PATH) {
         if (!S.remoteAcp.enabled) return json(res, 404, { code: 'NOT_FOUND' });
         return json(res, 426, { code: 'UPGRADE_REQUIRED', message: '请使用 WebSocket 升级连接 ' + ACP_WS_PATH });
@@ -864,9 +982,9 @@ export function createMobileServer({
         routes: [...ROUTES],
       });
     } catch (e) {
-      const msg = String((e && e.message) || e);
+      const msg = sanitizePublicMessage((e && e.message) || e, 240, extraRedactDirs);
       try { log('handler 异常：' + msg); } catch {}
-      if (!res.headersSent) return json(res, 500, { ok: false, error: 'INTERNAL', detail: msg });
+      if (!res.headersSent) return json(res, 500, { ok: false, error: 'INTERNAL', hint: '服务内部异常' });
       try { res.end(); } catch {}
     }
   });
@@ -883,6 +1001,7 @@ export function createMobileServer({
     endpointEnabled: () => S.remoteAcp.enabled,
     remoteDisabled: () => S.remoteAcp.disabled,
     getHostOpts: hostOpts,
+    getAllowedOrigins: () => S.allowedOrigins,
     docRoots,
     approvalTimeoutMs: S.remoteAcp.approvalTimeoutMs,
     log,
@@ -921,6 +1040,10 @@ export function createMobileServer({
       if (!config.chat || typeof config.chat !== 'object') config.chat = {};
       if (!config.chat.remoteAcp || typeof config.chat.remoteAcp !== 'object') config.chat.remoteAcp = {};
       config.chat.remoteAcp.enabled = next;
+    }
+    // P0-19: 禁用远程 ACP 时同步断开所有存量远端 WS 连接
+    if (!next) {
+      try { acpWsServer.closeAllRemoteConnections('remote acp disabled'); } catch { /* ignore */ }
     }
     return { persisted, remoteAcp: getAcpStatus() };
   };

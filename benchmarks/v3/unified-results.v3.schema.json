@@ -373,6 +373,68 @@
         "p50": { "$ref": "#/$defs/ms" }
       }
     },
+    "claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "answerModel",
+        "judge",
+        "protocol",
+        "tokensPerQuery",
+        "disclosure",
+        "publishedAt",
+        "reproducible",
+        "sourceRef",
+        "sourceUrl"
+      ],
+      "properties": {
+        "answerModel": { "$ref": "#/$defs/txt" },
+        "judge": { "$ref": "#/$defs/txt" },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "tokensPerQuery": { "$ref": "#/$defs/tokens" },
+        "disclosure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "answerModel",
+            "judge",
+            "tokens",
+            "date",
+            "label"
+          ],
+          "properties": {
+            "answerModel": { "type": "boolean" },
+            "judge": { "type": "boolean" },
+            "tokens": { "enum": ["yes", "partial", "no"] },
+            "date": { "type": "boolean" },
+            "label": { "$ref": "#/$defs/txt" }
+          }
+        },
+        "publishedAt": { "$ref": "#/$defs/txt" },
+        "reproducible": {
+          "enum": [
+            "vendor_claim",
+            "claim_unverified",
+            "self_hosted_amb",
+            "third_party_eval"
+          ]
+        },
+        "sourceRef": { "$ref": "#/$defs/txt" },
+        "sourceUrl": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 240,
+              "pattern": "^https://(?:www\\.)?(?:mem0\\.ai|getzep\\.com|supermemory\\.ai|benchmarks\\.hindsight\\.vectorize\\.io)(?:/[A-Za-z0-9._~/%-]*)?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
     "orow": {
       "type": "object",
       "additionalProperties": false,
@@ -392,7 +454,8 @@
         "abstention": { "$ref": "#/$defs/rate" },
         "tokens": { "$ref": "#/$defs/tokens" },
         "p50": { "$ref": "#/$defs/ms" },
-        "slice101": { "$ref": "#/$defs/rate" }
+        "slice101": { "$ref": "#/$defs/rate" },
+        "claim": { "$ref": "#/$defs/claim" }
       }
     },
     "cat": {
@@ -513,7 +576,37 @@
               "type": "null"
             }
           ]
-        }
+        },
+        "claim": { "$ref": "#/$defs/claim" }
+      }
+    },
+    "erow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "beam1m",
+        "beam10m",
+        "beam100k",
+        "beam500k",
+        "personaMem32k",
+        "lifeBenchEn",
+        "sdeBench",
+        "beam1mTokens",
+        "beam10mTokens"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "beam1m": { "$ref": "#/$defs/rate" },
+        "beam10m": { "$ref": "#/$defs/rate" },
+        "beam100k": { "$ref": "#/$defs/rate" },
+        "beam500k": { "$ref": "#/$defs/rate" },
+        "personaMem32k": { "$ref": "#/$defs/rate" },
+        "lifeBenchEn": { "$ref": "#/$defs/rate" },
+        "sdeBench": { "$ref": "#/$defs/rate" },
+        "beam1mTokens": { "$ref": "#/$defs/tokens" },
+        "beam10mTokens": { "$ref": "#/$defs/tokens" },
+        "claim": { "$ref": "#/$defs/claim" }
       }
     },
     "grow": {
@@ -664,6 +757,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -766,6 +861,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -853,6 +950,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -945,6 +1044,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -1046,6 +1147,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -1148,6 +1251,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -1210,6 +1315,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -1288,6 +1395,8 @@
             "live",
             "history",
             "paper",
+            "paper_2025",
+            "vendor_2026",
             "run"
           ]
         },
@@ -1323,6 +1432,70 @@
         }
       }
     },
+    "extended": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "track",
+        "type",
+        "scope",
+        "ruler",
+        "protocol",
+        "sources",
+        "notes",
+        "rows"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "track": {
+          "const": "EN-Extended"
+        },
+        "type": {
+          "const": "extended"
+        },
+        "scope": {
+          "enum": [
+            "live",
+            "history",
+            "paper",
+            "paper_2025",
+            "vendor_2026",
+            "run"
+          ]
+        },
+        "ruler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "protocol": { "$ref": "#/$defs/txt" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 110,
+            "pattern": "\\S"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/txt" }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/erow" }
+        }
+      }
+    },
     "batch": {
       "oneOf": [
         { "$ref": "#/$defs/hive" },
@@ -1332,7 +1505,8 @@
         { "$ref": "#/$defs/core" },
         { "$ref": "#/$defs/golden" },
         { "$ref": "#/$defs/legacy" },
-        { "$ref": "#/$defs/wave" }
+        { "$ref": "#/$defs/wave" },
+        { "$ref": "#/$defs/extended" }
       ]
     }
   }

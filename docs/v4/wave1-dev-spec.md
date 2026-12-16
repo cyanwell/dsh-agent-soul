@@ -55,25 +55,25 @@ prerequisite: Wave 0 审计通过并合入 v4-dev
 
 | 路径 | 归属 |
 |---|---|
-| `tools/bench-ternary-recall.mjs` | GPT |
-| `tools/echo-golden-benchmark.mjs` | GPT |
-| `tools/bench-huanqi-prefix-reuse.mjs`（新建） | GPT |
-| `tools/bench-public-runner.mjs`（新建） | GPT |
-| `tools/echo-rsi-feedback-audit.mjs`（新建） | GPT |
-| `tools/echo-rsi-audit-splits.mjs`（新建） | GPT |
-| `tools/darwin-echo-evolve.mjs` | GPT |
-| `src/memory/echo-kernel.mjs` | GPT |
-| `src/db/echo-fitness.mjs` | GPT |
-| `src/db/echo-graph.mjs`（Round 2 授权：`useLegacyImplicitFitness=false` 默认中性图排序） | GPT |
-| `src/db/echo-graph-hmm.mjs` | GPT |
-| `src/memory/echo-hygiene.mjs`（Round 2 授权：自净默认不绕过人工确认静默沉降） | GPT |
-| `src/adapters/mcp-tools.mjs`（Round 2 授权：仅限确保模型侧 `acknowledgePush` 默认不带 `verifiedHumanAction`） | GPT |
-| `src/organs/hmm-active-dispatcher.mjs` | GPT |
-| `src/db/echo-evolution.mjs` | GPT |
-| `src/memory/darwin-evaluator.mjs` | GPT |
-| `src/web/echo-query-http.mjs` | GPT |
-| `CHANGELOG.md` | GPT |
-| `test/v4-w1-*.test.mjs`（新建）及受影响的既有测试（仅限因自指默认关闭而需适配显式开关的旧测试，须写明理由） | GPT |
+| `tools/bench-ternary-recall.mjs` | 实现工程师 |
+| `tools/echo-golden-benchmark.mjs` | 实现工程师 |
+| `tools/bench-huanqi-prefix-reuse.mjs`（新建） | 实现工程师 |
+| `tools/bench-public-runner.mjs`（新建） | 实现工程师 |
+| `tools/echo-rsi-feedback-audit.mjs`（新建） | 实现工程师 |
+| `tools/echo-rsi-audit-splits.mjs`（新建） | 实现工程师 |
+| `tools/darwin-echo-evolve.mjs` | 实现工程师 |
+| `src/memory/echo-kernel.mjs` | 实现工程师 |
+| `src/db/echo-fitness.mjs` | 实现工程师 |
+| `src/db/echo-graph.mjs`（Round 2 授权：`useLegacyImplicitFitness=false` 默认中性图排序） | 实现工程师 |
+| `src/db/echo-graph-hmm.mjs` | 实现工程师 |
+| `src/memory/echo-hygiene.mjs`（Round 2 授权：自净默认不绕过人工确认静默沉降） | 实现工程师 |
+| `src/adapters/mcp-tools.mjs`（Round 2 授权：仅限确保模型侧 `acknowledgePush` 默认不带 `verifiedHumanAction`） | 实现工程师 |
+| `src/organs/hmm-active-dispatcher.mjs` | 实现工程师 |
+| `src/db/echo-evolution.mjs` | 实现工程师 |
+| `src/memory/darwin-evaluator.mjs` | 实现工程师 |
+| `src/web/echo-query-http.mjs` | 实现工程师 |
+| `CHANGELOG.md` | 实现工程师 |
+| `test/v4-w1-*.test.mjs`（新建）及受影响的既有测试（仅限因自指默认关闭而需适配显式开关的旧测试，须写明理由） | 实现工程师 |
 | `native/**`、`src/aurabot/**`、`src/agent/context-manager.mjs`、`package.json` | ReadOnly |
 
 ## DS4 必须新增的测试

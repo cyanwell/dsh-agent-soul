@@ -752,6 +752,7 @@ fn theme_icon_for(theme: ThemeId) -> IconKind {
         ThemeId::HorizonPorcelain => IconKind::MoonGlass,
         ThemeId::HorizonVoid => IconKind::Galaxy,
         ThemeId::TideLetterR2 => IconKind::SearchEcho,
+        ThemeId::EndfieldIndustrial => IconKind::Layers,
     }
 }
 
@@ -2540,6 +2541,9 @@ impl AgentSoulApp {
             self.custom_scene_home_tex = None;
         }
         self.begin_theme_crossfade(ctx, target, &clean);
+        if target != ThemeId::EndfieldIndustrial {
+            self.spring_pool.snap("endfield_grid_wipe", 1.0);
+        }
         if clean.sync_avatar_on_theme_change {
             self.live2d_state.sync_theme(target);
             self.live2d_bank.sync_theme(ctx, target);
@@ -3435,6 +3439,7 @@ impl AgentSoulApp {
                     }
                     return;
                 }
+                let was_endfield = active_theme() == ThemeId::EndfieldIndustrial;
                 if theme == ThemeId::P3rReload
                     && (active_theme() != ThemeId::P3rReload
                         || overrides.p3r_wallpaper_slug != self.last_p3r_slug
@@ -3448,6 +3453,13 @@ impl AgentSoulApp {
                     self.last_p3r_cast = overrides.p3r_cast_id.clone();
                 }
                 self.apply_theme_live(ctx, theme, &overrides);
+                if !was_endfield
+                    && theme == ThemeId::EndfieldIndustrial
+                    && overrides.motion_mode == theme::MotionMode::Full
+                    && !self.low_power_lite_mode
+                {
+                    ui_motion::trigger_one_shot_sweep(&mut self.spring_pool, "endfield_grid_wipe");
+                }
             }
             ThemeCenterAction::PreviewStore {
                 theme,
@@ -3598,6 +3610,7 @@ impl AgentSoulApp {
                     return;
                 }
 
+                let was_endfield = active_theme() == ThemeId::EndfieldIndustrial;
                 if theme == ThemeId::P3rReload
                     && (active_theme() != ThemeId::P3rReload
                         || clean.p3r_wallpaper_slug != self.last_p3r_slug
@@ -3612,6 +3625,13 @@ impl AgentSoulApp {
                 }
                 self.committed_custom_snapshot = None;
                 self.apply_theme_live(ctx, theme, &clean);
+                if !was_endfield
+                    && theme == ThemeId::EndfieldIndustrial
+                    && clean.motion_mode == theme::MotionMode::Full
+                    && !self.low_power_lite_mode
+                {
+                    ui_motion::trigger_one_shot_sweep(&mut self.spring_pool, "endfield_grid_wipe");
+                }
                 if theme == ThemeId::TideLetterR2 {
                     self.tide_r2.set_view(tide_r2::TideR2View::Home);
                 }
@@ -5285,8 +5305,12 @@ impl AgentSoulApp {
                     ui_motion::SpringConfig::SNAPPY_TAB,
                     ui_motion::MotionChannel::SpatialGeometry,
                 );
+                if active_theme() == ThemeId::EndfieldIndustrial {
+                    ui_motion::trigger_one_shot_sweep(&mut self.spring_pool, "endfield_grid_wipe");
+                }
             } else {
                 self.spring_pool.snap("tab_enter_t", 1.0);
+                self.spring_pool.snap("endfield_grid_wipe", 1.0);
             }
         }
         self.tab = tab;
@@ -12421,6 +12445,11 @@ impl AgentSoulApp {
                         ThemeId::HorizonVoid => {
                             modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.48);
                         }
+                        ThemeId::EndfieldIndustrial => {
+                            modal_style.border_color = tp.border_glass;
+                            modal_style.border_width = 1.15;
+                            modal_style.blur_layer = soul_gfx::BlurSourceLayer::None;
+                        }
                         ThemeId::NeoCeladonEditorial
                         | ThemeId::SunlitConservatory
                         | ThemeId::HorizonPorcelain
@@ -14236,6 +14265,34 @@ impl eframe::App for AgentSoulApp {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 4),
                                 );
                             }
+                            ThemeId::EndfieldIndustrial => {
+                                // 16 终末纪元 · Endfield：程序化高精工业坐标网 + 斜切光影底板（静态 0Hz，外置壁纸可选叠加）
+                                soul_gfx::paint_endfield_industrial_backdrop(
+                                    &bg_painter,
+                                    panel_full_rect,
+                                    &tp,
+                                    is_reading_surface,
+                                    overrides.reading_dim_backdrop,
+                                );
+                                if let Some((bg_id, bg_sz)) = effective_bg_src {
+                                    let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                    let img_a = (56.0 * bg_opacity * xfade_t)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    bg_painter.image(
+                                        bg_id,
+                                        screen_rect,
+                                        uv,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                                    );
+                                }
+                                bg_painter.image(
+                                    micro_tex_id,
+                                    panel_full_rect,
+                                    tile_uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 4),
+                                );
+                            }
                             ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
                                 // 03 暖宣纸 / 08 奶油纸：全面跟随 tp.surface_0（兼容 5 轴混搭）
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
@@ -15339,6 +15396,24 @@ impl eframe::App for AgentSoulApp {
                     );
                     ctx.request_repaint();
                 }
+            }
+            let endfield_wipe_p =
+                ui_motion::one_shot_sweep_progress(&self.spring_pool, "endfield_grid_wipe");
+            if cur_theme_fg == ThemeId::EndfieldIndustrial
+                && endfield_wipe_p >= 0.0
+                && motion_mode == theme::MotionMode::Full
+                && !self.low_power_lite_mode
+            {
+                let wipe_painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::new("endfield_tactical_grid_wipe_layer"),
+                ));
+                soul_gfx::paint_endfield_tactical_grid_wipe(
+                    &wipe_painter,
+                    ctx.screen_rect(),
+                    endfield_wipe_p,
+                    &tp,
+                );
             }
         }
 

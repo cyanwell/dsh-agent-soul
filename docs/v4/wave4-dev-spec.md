@@ -65,16 +65,16 @@ prerequisite: Wave 3 审计通过并合入 v4-dev
 
 | 路径 | 归属 |
 |---|---|
-| `src/memory/echo-gene-vault.mjs`（新建） | GPT |
-| `src/memory/darwin-search.mjs`（新建） | GPT |
-| `src/db/echo-evolution.mjs`（对接 GeneVault 与发布票校验） | GPT |
-| `src/memory/echo-kernel.mjs`（接入 GeneVault 只读版本快照绑定与原子重载） | GPT |
-| `src/web/echo-query-http.mjs`（暴露只读 GeneVault 历史、提案列表与受门禁保护的签认/回滚接口） | GPT |
-| `tools/echo-rsi-merge-gate.mjs`（新建） | GPT |
-| `tools/echo-rsi-shadow.mjs`（新建） | GPT |
-| `tools/echo-rsi-rollback-drill.mjs`（新建） | GPT |
-| `tools/echo-rsi-ablation.mjs`（新建） | GPT |
-| `test/v4-w4-*.test.mjs`（新建） | GPT |
+| `src/memory/echo-gene-vault.mjs`（新建） | 实现工程师 |
+| `src/memory/darwin-search.mjs`（新建） | 实现工程师 |
+| `src/db/echo-evolution.mjs`（对接 GeneVault 与发布票校验） | 实现工程师 |
+| `src/memory/echo-kernel.mjs`（接入 GeneVault 只读版本快照绑定与原子重载） | 实现工程师 |
+| `src/web/echo-query-http.mjs`（暴露只读 GeneVault 历史、提案列表与受门禁保护的签认/回滚接口） | 实现工程师 |
+| `tools/echo-rsi-merge-gate.mjs`（新建） | 实现工程师 |
+| `tools/echo-rsi-shadow.mjs`（新建） | 实现工程师 |
+| `tools/echo-rsi-rollback-drill.mjs`（新建） | 实现工程师 |
+| `tools/echo-rsi-ablation.mjs`（新建） | 实现工程师 |
+| `test/v4-w4-*.test.mjs`（新建） | 实现工程师 |
 | `native/**`、`src/aurabot/**`、`src/agent/loop.mjs`、`test/v4-w0-audit-*.test.mjs` | ReadOnly |
 
 ## DS4 必须新增的测试

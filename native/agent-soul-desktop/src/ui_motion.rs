@@ -147,6 +147,18 @@ impl SpringConfig {
         damping_ratio: 1.0,
     };
 
+    /// 终末地精密仪器快门吸附（~95ms 临界零过冲，144Hz 刻度锁止手感）
+    pub const INSTRUMENT_SNAP: Self = Self {
+        stiffness: 680.0,
+        damping_ratio: 1.0,
+    };
+
+    /// 终末地单次 45° 精密扫光脉冲（~220ms 轻阻尼平滑收尾，收敛即休眠 0Hz）
+    pub const SCANLINE_SWEEP: Self = Self {
+        stiffness: 290.0,
+        damping_ratio: 0.96,
+    };
+
     // ── 向后兼容旧常量别名 ──
     pub const SNAPPY: Self = Self::SNAPPY_TAB;
     pub const SMOOTH: Self = Self::DRAWER_SLIDE;
@@ -770,6 +782,35 @@ impl SpringPool {
     }
 }
 
+/// 触发一次有限时单次扫光脉冲（`0.0 -> 1.0`，由 `SpringConfig::SCANLINE_SWEEP` 闭式阻尼弹簧驱动）：
+/// - `MotionMode::Full`：~220ms 单次扫描，收敛后自动移出 `SpringPool` 活跃集合回落严格 0Hz；
+/// - `MotionMode::Reduced`：走 `OpacityOrColor` 90ms 轻短渐变；
+/// - `MotionMode::Off` 或低功耗极简模式：0ms 瞬切至 `1.0`（关闭态），0 唤醒、0 活跃弹簧。
+pub fn trigger_one_shot_sweep(pool: &mut SpringPool, key: &str) {
+    if crate::theme::is_low_power_lite_mode()
+        || crate::theme::active_motion_mode() == MotionMode::Off
+    {
+        pool.snap(key, 1.0);
+        return;
+    }
+    pool.restart_channel(
+        key,
+        0.0,
+        1.0,
+        SpringConfig::SCANLINE_SWEEP,
+        MotionChannel::OpacityOrColor,
+    );
+}
+
+/// 读取 `trigger_one_shot_sweep` 对应的单次扫光进度：仅在未收敛且处于 `(0.001..0.999)` 返回有效值，其余返回 `-1.0`（着色器关闭态）。
+#[inline]
+pub fn one_shot_sweep_progress(pool: &SpringPool, key: &str) -> f32 {
+    match pool.state(key) {
+        Some(st) if !st.settled && st.value > 0.001 && st.value < 0.999 => st.value.clamp(0.0, 1.0),
+        _ => -1.0,
+    }
+}
+
 #[inline]
 fn sanitize_f32(v: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -1083,5 +1124,74 @@ mod v422_hover_spring_tests {
             assert!(!spring.step_with_mode(1.0 / 60.0, mode));
             assert_eq!(spring.value, 1.0);
         }
+    }
+
+    #[test]
+    fn v43_endfield_instrument_snap_scanline_sweep_and_one_shot_converge_to_0hz_idle() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
+        // 1. INSTRUMENT_SNAP (~95ms 临界零过冲，144Hz 步进稳定收敛)
+        assert_eq!(SpringConfig::INSTRUMENT_SNAP.stiffness, 680.0);
+        assert_eq!(SpringConfig::INSTRUMENT_SNAP.damping_ratio, 1.0);
+        let mut snap_sp = SpringState::new(0.0, 1.0, SpringConfig::INSTRUMENT_SNAP);
+        let mut snap_settled = None;
+        for f in 0..144 {
+            let active = snap_sp.step(1.0 / 144.0);
+            assert!(
+                snap_sp.value <= 1.0005,
+                "INSTRUMENT_SNAP must be critically damped without overshoot: {}",
+                snap_sp.value
+            );
+            if !active {
+                snap_settled = Some(f);
+                break;
+            }
+        }
+        assert!(snap_settled.is_some(), "INSTRUMENT_SNAP must settle within 1s");
+        assert!(!snap_sp.step(1.0 / 144.0));
+
+        // 2. SCANLINE_SWEEP + trigger_one_shot_sweep 在有限时间收敛并移出活跃集合（静止 0Hz 守恒）
+        assert_eq!(SpringConfig::SCANLINE_SWEEP.stiffness, 290.0);
+        assert_eq!(SpringConfig::SCANLINE_SWEEP.damping_ratio, 0.96);
+        let mut pool = SpringPool::new();
+        trigger_one_shot_sweep(&mut pool, "hud_card_sweep");
+        assert!(pool.is_active());
+        assert_eq!(pool.active_count(), 1);
+        let mut saw_mid = false;
+        let mut settled_at = None;
+        for f in 0..240 {
+            let active = pool.tick_with_mode(1.0 / 144.0, MotionMode::Full);
+            let p = one_shot_sweep_progress(&pool, "hud_card_sweep");
+            if p > 0.05 && p < 0.95 {
+                saw_mid = true;
+            }
+            if !active {
+                settled_at = Some(f);
+                break;
+            }
+        }
+        assert!(saw_mid, "one-shot sweep should progress smoothly through 0..1");
+        assert!(settled_at.is_some(), "one-shot sweep must settle cleanly");
+        assert_eq!(pool.active_count(), 0);
+        assert!(!pool.is_active());
+        assert!(one_shot_sweep_progress(&pool, "hud_card_sweep") < 0.0);
+        assert!(!pool.tick_with_mode(1.0 / 144.0, MotionMode::Full));
+
+        // 3. MotionMode::Off 与低功耗极简模式：0 唤醒、0 活跃弹簧
+        let mut off_ov = prev.clone();
+        off_ov.motion_mode = MotionMode::Off;
+        crate::theme::set_active_theme_overrides(off_ov);
+        trigger_one_shot_sweep(&mut pool, "hud_card_sweep_off");
+        assert_eq!(pool.active_count(), 0);
+        assert!(!pool.is_active());
+        assert!(one_shot_sweep_progress(&pool, "hud_card_sweep_off") < 0.0);
+
+        crate::theme::set_active_theme_overrides(prev);
     }
 }

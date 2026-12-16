@@ -354,6 +354,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let v_p3r = build_visuals_for(ThemeId::P3rReload);
     let v_porcelain = build_visuals_for(ThemeId::HorizonPorcelain);
     let v_void = build_visuals_for(ThemeId::HorizonVoid);
+    let v_endfield = build_visuals_for(ThemeId::EndfieldIndustrial);
     let wcag_res = verify_all_themes_wcag_compliance();
     let celadon_contrast = v_celadon
         .override_text_color
@@ -362,7 +363,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let theme_ok = visuals.dark_mode
         && visuals.panel_fill == ThemeId::default().palette().surface_0
         && visuals.window_fill == ThemeId::default().palette().surface_1
-        && ThemeId::ALL.len() == 12
+        && ThemeId::ALL.len() == ThemeId::COUNT
         && check_visuals_dark_luma(&v_astral)
         && check_visuals_dark_luma(&v_monolith)
         && check_visuals_dark_luma(&v_whale)
@@ -371,6 +372,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && check_visuals_dark_luma(&v_starcat)
         && check_visuals_dark_luma(&v_p3r)
         && check_visuals_dark_luma(&v_void)
+        && check_visuals_dark_luma(&v_endfield)
         && check_visuals_light_contrast(&v_celadon)
         && check_visuals_light_contrast(&v_sunlit)
         && check_visuals_light_contrast(&v_porcelain)
@@ -1016,7 +1018,7 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
-        assert_eq!(ThemeId::ALL.len(), 12);
+        assert_eq!(ThemeId::ALL.len(), ThemeId::COUNT);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
             if theme.is_light() {
@@ -2204,7 +2206,7 @@ mod tests {
 
         // 行为校验 4: 版本号与 Cargo.toml 同步及悬浮桌宠 144Hz / 静止零定时帧门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.2.8-preview.2");
+        assert_eq!(APP_VERSION, "4.3.0");
         assert_eq!(
             crate::compute_floating_repaint_interval_us(
                 false, false, false, false, false, 0.0, false, false

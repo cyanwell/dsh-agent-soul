@@ -34,6 +34,10 @@ pub mod weburl;
 
 pub use client::{CallOpts, ChatResult, ClientSettings, ClientStats, KeySource, LlmClient};
 pub use error::{LlmError, SendPhase};
+pub use link::{
+    FEDERATED_OPEN_TIMEOUT, FEDERATED_RECALL_TIMEOUT, HttpsLink, RemotePointerOpened, RemotePointerSegment,
+    RemoteRecallItem, RemoteRecallResponse, normalize_federated_base_url, remote_memory_recall, remote_pointer_open,
+};
 
 /// TLS 自检的结果。
 #[derive(Debug, Clone)]

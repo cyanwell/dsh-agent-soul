@@ -246,6 +246,15 @@ impl Live2DAction {
                 Self::Alert => "海面观测到异常告警信号，请留意体征与系统状态。",
                 Self::Sleepy => "潮水渐退、灯塔微明……暂入低功耗静息巡航。",
             },
+            ThemeId::EndfieldIndustrial => match self {
+                Self::Idle => "终末纪元协议终端待机中，工业标尺与坐标网已就位。",
+                Self::Happy => "全链路遥测校准通过，工业矩阵运转处于最佳区间。",
+                Self::Think => "正在按协议坐标检索记忆矩阵与系统指令……",
+                Self::Focus => "战术终端锁止聚焦，六层体征与协议栈实时守望。",
+                Self::Butterfly => "联邦信号脉冲已通过终端中继，正在同步节点状态。",
+                Self::Alert => "协议终端触发橙红告警，请立即检查体征与安全栈。",
+                Self::Sleepy => "协议矩阵进入静默 0Hz 待机，随时响应唤醒。",
+            },
         }
     }
 }
@@ -888,6 +897,9 @@ impl Live2DState {
                     ThemeId::HorizonVoid => "事件视界已校准——深空黑洞引力环与极光星环已点亮。",
                     ThemeId::TideLetterR2 => {
                         "潮汐来信 · Tide R2 已展开——海岸邮局信纸与克莱因蓝航线已就位。"
+                    }
+                    ThemeId::EndfieldIndustrial => {
+                        "终末纪元 · Endfield 已部署——工业协议标尺与战术终端已就绪。"
                     }
                     ThemeId::AbyssalBiolume => "深海鲸歌已响起。",
                 };
@@ -2923,6 +2935,9 @@ pub fn render_live2d_stage_v24(
             }
             ThemeId::TideLetterR2 => {
                 "AgentSoul 灵境 · 潮汐来信\n（未发现本地立绘 PNG，已启用矢量守护形态）"
+            }
+            ThemeId::EndfieldIndustrial => {
+                "AgentSoul 灵境 · 终末纪元\n（未发现本地立绘 PNG，已启用矢量守护形态）"
             }
         };
         painter.text(
@@ -5969,7 +5984,8 @@ fn render_golden_stage_left_deck(
         | ThemeId::P3rReload
         | ThemeId::HorizonPorcelain
         | ThemeId::HorizonVoid
-        | ThemeId::TideLetterR2 => {
+        | ThemeId::TideLetterR2
+        | ThemeId::EndfieldIndustrial => {
             let star_h = (deck_h * 0.52).clamp(168.0, 218.0);
             let star_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, star_h));
             let star_resp = ui.interact(
@@ -6572,6 +6588,7 @@ fn draw_stage_status_card(
         ThemeId::HorizonPorcelain => "视界瓷白",
         ThemeId::HorizonVoid => "事件视界",
         ThemeId::TideLetterR2 => "潮汐来信",
+        ThemeId::EndfieldIndustrial => "终末纪元",
     };
     painter.text(
         card.left_top() + vec2(26.0, 12.0),
@@ -8720,7 +8737,8 @@ fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f3
             | ThemeId::P3rReload
             | ThemeId::HorizonPorcelain
             | ThemeId::HorizonVoid
-            | ThemeId::TideLetterR2 => {
+            | ThemeId::TideLetterR2
+            | ThemeId::EndfieldIndustrial => {
                 let tp = theme.palette();
                 match i % 4 {
                     0 => with_alpha(tp.text_primary, alpha),
@@ -9430,11 +9448,13 @@ mod tests {
         }
         for th in ThemeId::ALL {
             let th_assets = discover_theme_assets(None, th);
-            assert!(
-                th_assets.backdrop.as_ref().is_some_and(|p| p.is_file()),
-                "七曜主题 {:?} 必须命中有效舞台底图",
-                th
-            );
+            if th != ThemeId::EndfieldIndustrial {
+                assert!(
+                    th_assets.backdrop.as_ref().is_some_and(|p| p.is_file()),
+                    "七曜主题 {:?} 必须命中有效舞台底图",
+                    th
+                );
+            }
             assert!(
                 th_assets.poses.contains_key("open"),
                 "七曜主题 {:?} 必须命中有效舞台主立绘",

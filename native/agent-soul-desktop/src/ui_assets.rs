@@ -2132,6 +2132,7 @@ impl V22AssetLocator {
                 | ThemeId::P3rReload
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
+                | ThemeId::EndfieldIndustrial
         ) {
             if let Some(ov) = &self.skin_override {
                 if let Some(mapped) = ov.manifest.assets.stage_backgrounds.get(slug) {
@@ -2166,10 +2167,12 @@ impl V22AssetLocator {
         }
 
         let legacy = theme.legacy_backdrop_filename();
-        for dir in &self.fallback_dirs {
-            let p = dir.join(legacy);
-            if p.is_file() {
-                return Some(p);
+        if !legacy.is_empty() {
+            for dir in &self.fallback_dirs {
+                let p = dir.join(legacy);
+                if p.is_file() {
+                    return Some(p);
+                }
             }
         }
         None
@@ -2219,6 +2222,7 @@ impl V22AssetLocator {
                 | ThemeId::P3rReload
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
+                | ThemeId::EndfieldIndustrial
         ) {
             if let Some(ov) = &self.skin_override {
                 if let Some(mapped) = ov
@@ -2296,6 +2300,7 @@ impl V22AssetLocator {
                 | ThemeId::P3rReload
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
+                | ThemeId::EndfieldIndustrial
         ) {
             if let Some(ov) = &self.skin_override {
                 push_unique(ov.base_dir.clone());
@@ -2325,7 +2330,7 @@ impl V22AssetLocator {
             | ThemeId::SunlitConservatory
             | ThemeId::HorizonPorcelain
             | ThemeId::TideLetterR2 => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
-            ThemeId::ObsidianPrism | ThemeId::P3rReload => {
+            ThemeId::ObsidianPrism | ThemeId::P3rReload | ThemeId::EndfieldIndustrial => {
                 &["tex-slate-matte.png", "tex-obsidian-grain.png"]
             }
             ThemeId::AbyssalBiolume
@@ -2372,7 +2377,9 @@ impl V22AssetLocator {
         let slug = theme.as_str();
         let legacy_key = match theme {
             ThemeId::AbyssalBiolume => "deep-whale",
-            ThemeId::ObsidianPrism | ThemeId::P3rReload => "kinetic-monolith",
+            ThemeId::ObsidianPrism | ThemeId::P3rReload | ThemeId::EndfieldIndustrial => {
+                "kinetic-monolith"
+            }
             ThemeId::SpatialAstralStudy
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy
@@ -2391,6 +2398,7 @@ impl V22AssetLocator {
                 | ThemeId::HorizonPorcelain
                 | ThemeId::HorizonVoid
                 | ThemeId::TideLetterR2
+                | ThemeId::EndfieldIndustrial
         ) {
             if let Some(ov) = &self.skin_override {
                 let fallback_key = if theme.is_light() {

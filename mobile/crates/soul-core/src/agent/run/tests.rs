@@ -94,7 +94,7 @@ pub(crate) fn harness_with(llm: ScriptedLlm, tools: ToolRegistry, providers: Vec
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only, charter_judge: None, post_turn: Default::default() });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only, charter_judge: None, post_turn: Default::default(), remote_recall: None });
     let llm = Arc::new(llm);
     let lp = AgentLoop::new(
         sessions,
@@ -832,7 +832,7 @@ fn loop_with(llm: Arc<dyn LlmBackend>, cfg: LoopConfig) -> (tempfile::TempDir, A
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None, post_turn: Default::default() });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None, post_turn: Default::default(), remote_recall: None });
     let lp = AgentLoop::new(
         sessions,
         llm,
@@ -1030,7 +1030,7 @@ async fn recall_pushes_one_memory_into_tail() {
 /// 再发一句含「青瓷灯塔」的话，第 1 步就推出这条 `墨:<行>`（用户这句自己刚写进帧，不算）；冷却 0 时下一轮可以再推。
 #[tokio::test]
 async fn recall_ledger_entry_on_first_turn() {
-    let cfg = LoopConfig { recall: RecallConfig { enabled: true, min_score: 0.34, dwell_turns: 1, cooldown_turns: 0 }, ..Default::default() };
+    let cfg = LoopConfig { recall: RecallConfig { enabled: true, min_score: 0.34, dwell_turns: 1, cooldown_turns: 0, ..Default::default() }, ..Default::default() };
     let h = harness_with(ScriptedLlm::new([Script::text("记得"), Script::text("还在")]), ToolRegistry::standard(), vec![], cfg, false);
     let req = crate::ledger::AppendRequest {
         entry_type: "fact".into(),

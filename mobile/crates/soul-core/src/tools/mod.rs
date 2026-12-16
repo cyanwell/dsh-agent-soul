@@ -59,22 +59,45 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub ok: bool,
-    /// 成功时是结果正文，失败时是原因。
+    /// 成功时是模型本轮可见的结果正文，失败时是原因。
     pub content: String,
+    /// P0-22：可选的落盘净化版内容。为 `Some` 时写入本地会话文件（`frames.jsonl` / `index.jsonl`），
+    /// 而 `content` 仅进入当轮纯内存模型上下文，回合结束后自动释放、绝不落盘。
+    pub persisted_content: Option<String>,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { ok: true, content: content.into() }
+        Self { ok: true, content: content.into(), persisted_content: None }
+    }
+
+    /// 成功且分离「模型临时可见内容」与「本地可落盘净化内容」（远端联邦片段严禁落盘原文）。
+    pub fn ok_ephemeral(model_content: impl Into<String>, persisted_content: impl Into<String>) -> Self {
+        Self { ok: true, content: model_content.into(), persisted_content: Some(persisted_content.into()) }
     }
 
     pub fn fail(reason: impl Into<String>) -> Self {
-        Self { ok: false, content: reason.into() }
+        Self { ok: false, content: reason.into(), persisted_content: None }
     }
 
-    /// 落进 tool_result 帧的内容（仓库：`r.ok ? content : '[失败] ' + reason`）。
+    /// 当轮喂给模型的 tool_result 内容（仓库：`r.ok ? content : '[失败] ' + reason`）。
     pub fn frame_content(&self) -> String {
         if self.ok { self.content.clone() } else { format!("[失败] {}", self.content) }
+    }
+
+    /// 实际写入磁盘 `FrameType::ToolResult`（`frames.jsonl` / `index.jsonl`）的内容。
+    /// 若设置了 `persisted_content`，则仅落盘净化版，绝不落盘远端临时原文。
+    pub fn persisted_frame_content(&self) -> String {
+        if self.ok {
+            self.persisted_content.clone().unwrap_or_else(|| self.content.clone())
+        } else {
+            format!("[失败] {}", self.content)
+        }
+    }
+
+    /// 是否存在仅限当轮内存模型可见的临时覆写内容。
+    pub fn has_ephemeral_override(&self) -> bool {
+        self.ok && self.persisted_content.is_some()
     }
 }
 
@@ -90,6 +113,8 @@ pub struct ToolEnv {
     pub charter_judge: Option<Arc<dyn crate::events::charter::CharterJudge>>,
     /// 回合结束后要做的事（`soul_compact` 登记的压缩）。运行时（soul-ffi）在回合收尾时按会话取走执行，见 [`post_turn`]。
     pub post_turn: post_turn::PostTurnQueue,
+    /// v4.3 联网联邦召回提供者（由 soul-ffi 注入；None 或未配对/离线时完全走本地独立记忆库）。
+    pub remote_recall: Option<Arc<dyn crate::agent::recall::RemoteRecallProvider>>,
 }
 
 impl ToolEnv {

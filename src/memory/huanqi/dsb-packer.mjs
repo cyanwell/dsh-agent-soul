@@ -17,6 +17,8 @@
 //   5. Unified A/B interface: `mode: 'dsb' | 'greedy' | 'knapsack-density'`, plus transparent raw-dSB vs
 //      optional greedy-feasible fallback accounting (`rawDsbObjectiveValue`, `usedGreedyFallback`).
 
+import { estimateSegmentedTokens } from '../../llm/token-estimate.mjs';
+
 export const INFEASIBLE_HARD_BUDGET = 'INFEASIBLE_HARD_BUDGET';
 
 export const DEFAULT_DSB_PACKER_OPTS = Object.freeze({
@@ -1040,12 +1042,426 @@ function runDsbPacker(n, scores, fullCosts, warnCosts, ptrCosts, warnVals, hardF
   return { states, omitted, steps };
 }
 
+function resolveCandidateIndexForPacker(ref, n, idToIdx) {
+  if (typeof ref === 'number' && Number.isInteger(ref) && ref >= 0 && ref < n) return ref;
+  if (ref !== undefined && ref !== null && idToIdx.has(String(ref))) return idToIdx.get(String(ref));
+  return undefined;
+}
+
+/**
+ * Normalize optional `atomicGroups` into disjoint connected components so every
+ * atomic evidence group is selected or downgraded homomorphically (never split).
+ */
+function normalizeAtomicGroups(list, rawGroups, hardFlags) {
+  const n = list.length;
+  if (!Array.isArray(rawGroups) || rawGroups.length === 0 || n === 0) return [];
+  const idToIdx = new Map();
+  for (let i = 0; i < n; i += 1) {
+    const c = list[i] || {};
+    for (const k of [c.id, c.key, c.ptr]) {
+      if (k !== undefined && k !== null && k !== '' && !idToIdx.has(String(k))) {
+        idToIdx.set(String(k), i);
+      }
+    }
+  }
+
+  // Union-Find to merge overlapping atomic groups cleanly
+  const parent = new Int32Array(n);
+  for (let i = 0; i < n; i += 1) parent[i] = i;
+  const find = (x) => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    let cur = x;
+    while (parent[cur] !== r) {
+      const nxt = parent[cur];
+      parent[cur] = r;
+      cur = nxt;
+    }
+    return r;
+  };
+  const unite = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) {
+      if (ra < rb) parent[rb] = ra;
+      else parent[ra] = rb;
+    }
+  };
+
+  const touched = new Set();
+  const hardRootHint = new Set();
+  const groupIdByMember = new Map();
+
+  for (let gIdx = 0; gIdx < rawGroups.length; gIdx += 1) {
+    const g = rawGroups[gIdx];
+    const rawMembers = Array.isArray(g)
+      ? g
+      : (Array.isArray(g?.memberIndices) ? g.memberIndices
+        : (Array.isArray(g?.members) ? g.members
+          : (Array.isArray(g?.memberIds) ? g.memberIds : [])));
+    const resolved = [];
+    const seen = new Set();
+    for (const m of rawMembers) {
+      const idx = resolveCandidateIndexForPacker(m, n, idToIdx);
+      if (idx !== undefined && !seen.has(idx)) {
+        seen.add(idx);
+        resolved.push(idx);
+      }
+    }
+    if (resolved.length < 2 && !(g && g.isHard === true && resolved.length === 1)) continue;
+    resolved.sort((a, b) => a - b);
+    const base = resolved[0];
+    const gid = String(g?.groupId ?? `atomic-${gIdx}`);
+    const isHard = Boolean(g && g.isHard === true) || resolved.some((idx) => Boolean(hardFlags[idx]));
+    for (const idx of resolved) {
+      touched.add(idx);
+      unite(base, idx);
+      if (!groupIdByMember.has(idx)) groupIdByMember.set(idx, gid);
+    }
+    if (isHard) hardRootHint.add(base);
+  }
+
+  const byRoot = new Map();
+  for (const idx of touched) {
+    const r = find(idx);
+    let bucket = byRoot.get(r);
+    if (!bucket) {
+      bucket = { root: r, groupId: groupIdByMember.get(r) || groupIdByMember.get(idx) || `atomic-${r}`, members: [], isHard: false };
+      byRoot.set(r, bucket);
+    }
+    bucket.members.push(idx);
+  }
+  for (const b of hardRootHint) {
+    const r = find(b);
+    if (byRoot.has(r)) byRoot.get(r).isHard = true;
+  }
+
+  const groups = [];
+  for (const bucket of byRoot.values()) {
+    bucket.members.sort((a, b) => a - b);
+    if (bucket.members.some((idx) => Boolean(hardFlags[idx]))) bucket.isHard = true;
+    groups.push({
+      groupId: bucket.groupId,
+      memberIndices: bucket.members,
+      isHard: bucket.isHard,
+    });
+  }
+  groups.sort((a, b) => a.memberIndices[0] - b.memberIndices[0]);
+  return groups;
+}
+
+/**
+ * Enforce homomorphic state assignment for every atomicGroup:
+ *   - All members share identical (state, omitted) tuple:
+ *       all full (+1, omitted=0), OR all folded pointer (0, omitted=0), OR all omitted (0, omitted=1).
+ *   - Strictly preserves `usedTokens <= budget` and hard-locked groups.
+ */
+function enforceAtomicGroupsHomomorphism(
+  n, states, omitted, locked, scores, fullCosts, warnCosts, ptrCosts, graph, atomicGroups, envelopeTokens, budget
+) {
+  if (!Array.isArray(atomicGroups) || atomicGroups.length === 0) return;
+  const { rowPtr, colIdx, colW } = graph;
+
+  const computeUsed = () => {
+    let total = envelopeTokens;
+    for (let i = 0; i < n; i += 1) {
+      total += nodeCurrentCost(i, states, omitted, fullCosts, warnCosts, ptrCosts);
+    }
+    return total;
+  };
+
+  let used = computeUsed();
+
+  // 1. Align every atomic group's primary state (+1 vs 0)
+  for (const grp of atomicGroups) {
+    const members = grp.memberIndices;
+    if (grp.isHard) {
+      for (const idx of members) {
+        states[idx] = 1;
+        omitted[idx] = 0;
+        locked[idx] = 1;
+      }
+      continue;
+    }
+
+    let fullCount = 0;
+    for (const idx of members) {
+      if (states[idx] === 1) fullCount += 1;
+    }
+    if (fullCount === 0) {
+      // Collapse any stray -1 inside a non-hard atomic group to uniform 0 so states remain strictly homomorphic
+      for (const idx of members) {
+        if (states[idx] !== 0) {
+          used -= nodeCurrentCost(idx, states, omitted, fullCosts, warnCosts, ptrCosts);
+          states[idx] = 0;
+          omitted[idx] = 1;
+        }
+      }
+      continue;
+    }
+    if (fullCount === members.length) {
+      for (const idx of members) omitted[idx] = 0;
+      continue;
+    }
+
+    // Split group: attempt promoting missing members to +1 if budget allows and group value is positive
+    let addCost = 0;
+    for (const idx of members) {
+      if (states[idx] !== 1) {
+        addCost += fullCosts[idx] - nodeCurrentCost(idx, states, omitted, fullCosts, warnCosts, ptrCosts);
+      }
+    }
+    if (used + addCost <= budget) {
+      let groupGain = 0;
+      for (const idx of members) {
+        groupGain += scores[idx];
+      }
+      // Include internal positive couplings
+      const memberSet = new Set(members);
+      for (const idx of members) {
+        for (let p = rowPtr[idx]; p < rowPtr[idx + 1]; p += 1) {
+          const nb = colIdx[p];
+          if (memberSet.has(nb) && idx < nb) groupGain += colW[p];
+          else if (!memberSet.has(nb) && states[nb] === 1) groupGain += colW[p];
+        }
+      }
+      if (groupGain > 0) {
+        for (const idx of members) {
+          states[idx] = 1;
+          omitted[idx] = 0;
+        }
+        used += addCost;
+        continue;
+      }
+    }
+
+    // Otherwise downgrade entire group homomorphically to 0 (omitted first, pointers settled below)
+    for (const idx of members) {
+      if (states[idx] !== 0 || omitted[idx] === 0) {
+        used -= nodeCurrentCost(idx, states, omitted, fullCosts, warnCosts, ptrCosts);
+        states[idx] = 0;
+        omitted[idx] = 1;
+      }
+    }
+  }
+
+  // 2. If total exceeds budget (e.g. after hard-group lock), drop lowest-density non-hard units (group or singleton)
+  const memberToGroup = new Map();
+  for (const grp of atomicGroups) {
+    for (const idx of grp.memberIndices) memberToGroup.set(idx, grp);
+  }
+  used = computeUsed();
+  while (used > budget) {
+    let bestUnit = null;
+    let bestRatio = Infinity;
+    const visitedGroups = new Set();
+
+    for (let i = 0; i < n; i += 1) {
+      if (locked[i] || states[i] === 0) continue;
+      const grp = memberToGroup.get(i);
+      if (grp) {
+        if (grp.isHard || visitedGroups.has(grp.groupId)) continue;
+        visitedGroups.add(grp.groupId);
+        let unitCost = 0;
+        let unitGain = 0;
+        for (const m of grp.memberIndices) {
+          unitCost += nodeCurrentCost(m, states, omitted, fullCosts, warnCosts, ptrCosts);
+          unitGain += scores[m];
+        }
+        if (unitCost <= 0) continue;
+        const ratio = unitGain / unitCost;
+        if (ratio < bestRatio) {
+          bestRatio = ratio;
+          bestUnit = grp.memberIndices;
+        }
+      } else {
+        const c = nodeCurrentCost(i, states, omitted, fullCosts, warnCosts, ptrCosts);
+        if (c <= 0) continue;
+        const mg = marginalGainOfCurrentState(i, states, scores, new Float32Array(n), rowPtr, colIdx, colW);
+        const ratio = mg / c;
+        if (ratio < bestRatio) {
+          bestRatio = ratio;
+          bestUnit = [i];
+        }
+      }
+    }
+    if (!bestUnit) break;
+    for (const idx of bestUnit) {
+      used -= nodeCurrentCost(idx, states, omitted, fullCosts, warnCosts, ptrCosts);
+      states[idx] = 0;
+      omitted[idx] = 1;
+    }
+  }
+
+  // 3. Homomorphic 0-state pointer budget settlement (whole atomic group either all foldedPointers or all omittedPointers)
+  for (let i = 0; i < n; i += 1) {
+    if (states[i] === 0) omitted[i] = 1;
+  }
+  used = computeUsed();
+  const pointerUnits = [];
+  const seenZeroGroups = new Set();
+  for (let i = 0; i < n; i += 1) {
+    if (states[i] !== 0) continue;
+    const grp = memberToGroup.get(i);
+    if (grp) {
+      if (seenZeroGroups.has(grp.groupId)) continue;
+      seenZeroGroups.add(grp.groupId);
+      let pCost = 0;
+      let scoreSum = 0;
+      for (const m of grp.memberIndices) {
+        pCost += ptrCosts[m];
+        scoreSum += scores[m];
+      }
+      pointerUnits.push({ members: grp.memberIndices, pCost, score: scoreSum / grp.memberIndices.length, key: grp.memberIndices[0] });
+    } else {
+      pointerUnits.push({ members: [i], pCost: ptrCosts[i], score: scores[i], key: i });
+    }
+  }
+  pointerUnits.sort((a, b) => (b.score - a.score) || (a.pCost - b.pCost) || (a.key - b.key));
+  for (const unit of pointerUnits) {
+    if (used + unit.pCost <= budget) {
+      for (const m of unit.members) omitted[m] = 0;
+      used += unit.pCost;
+    }
+  }
+}
+
+function mergeCouplingsWithPairCouplings(list, couplings, pairCouplings) {
+  const base = Array.isArray(couplings) ? couplings : [];
+  if (!Array.isArray(pairCouplings) || pairCouplings.length === 0) return base;
+  const n = list.length;
+  const idToIdx = new Map();
+  for (let i = 0; i < n; i += 1) {
+    const c = list[i] || {};
+    for (const k of [c.id, c.key, c.ptr]) {
+      if (k !== undefined && k !== null && k !== '' && !idToIdx.has(String(k))) {
+        idToIdx.set(String(k), i);
+      }
+    }
+  }
+  const merged = base.slice();
+  for (const p of pairCouplings) {
+    if (!p || typeof p !== 'object') continue;
+    const uIdx = resolveCandidateIndexForPacker(p.uIdx ?? p.fromIdx ?? p.uId ?? p.u, n, idToIdx);
+    const vIdx = resolveCandidateIndexForPacker(p.vIdx ?? p.toIdx ?? p.vId ?? p.v, n, idToIdx);
+    const w = Number(p.weight);
+    if (uIdx !== undefined && vIdx !== undefined && uIdx !== vIdx && Number.isFinite(w) && w !== 0) {
+      merged.push({ uIdx, vIdx, weight: w });
+    }
+  }
+  return merged;
+}
+
+function renderCandidateFullText(cand, idx) {
+  if (typeof cand?.renderedFullText === 'string' && cand.renderedFullText.length > 0) {
+    return cand.renderedFullText;
+  }
+  const id = cand?.id ?? `cand-${idx}`;
+  const ptr = cand?.ptr ? String(cand.ptr).trim() : null;
+  const text = String(cand?.text ?? cand?.snippet ?? '').trim();
+  const body = text || `${id}${ptr ? ` (${ptr})` : ''}`;
+  return ptr ? `[${ptr}] ${body}` : body;
+}
+
+function buildSerializedMaterialItemsFromStates(list, statesTyped, omittedTyped, hardFlags) {
+  const n = list.length;
+  const items = [];
+  const warningLines = [];
+  const warningIndices = [];
+  const pointerRefs = [];
+  const pointerIndices = [];
+
+  for (let i = 0; i < n; i += 1) {
+    const c = list[i] || {};
+    const st = statesTyped[i] | 0;
+    const id = c.id ?? `cand-${i}`;
+    if (st === 1) {
+      items.push({
+        id: `mem-full:${id}`,
+        originalIdx: i,
+        candidateId: id,
+        ptr: c.ptr ?? null,
+        kind: 'full',
+        priority: hardFlags[i] ? 0 : 20,
+        pinnedHardConstraint: Boolean(hardFlags[i]),
+        text: renderCandidateFullText(c, i),
+      });
+    } else if (st === -1) {
+      warningLines.push(`- ${formatCounterfactualWarning(c)}`);
+      warningIndices.push(i);
+    } else if (!(omittedTyped && omittedTyped[i])) {
+      pointerRefs.push(formatFoldedPointer(c));
+      pointerIndices.push(i);
+    }
+  }
+
+  if (warningLines.length > 0) {
+    items.push({
+      id: 'mem-counterfactuals',
+      kind: 'counterfactuals',
+      memberIndices: warningIndices,
+      priority: 15,
+      pinnedHardConstraint: false,
+      text: warningLines.join('\n'),
+    });
+  }
+  if (pointerRefs.length > 0) {
+    items.push({
+      id: 'mem-folded-pointers',
+      kind: 'folded_pointers',
+      memberIndices: pointerIndices,
+      priority: 80,
+      pinnedHardConstraint: false,
+      text: `Folded memory pointers: ${pointerRefs.join(', ')}`,
+    });
+  }
+  return items;
+}
+
+function buildAtomicGroupReport(atomicGroups, states, omittedTyped, selected, materialItems) {
+  const selectedSet = new Set((selected || []).map((s) => s.originalIdx));
+  const deliveredFullSet = Array.isArray(materialItems)
+    ? new Set(materialItems.filter((m) => m && m.kind === 'full' && Number.isInteger(m.originalIdx)).map((m) => m.originalIdx))
+    : selectedSet;
+
+  let atomicGroupsIntact = true;
+  const groups = atomicGroups.map((grp) => {
+    const firstIdx = grp.memberIndices[0];
+    const refSt = states[firstIdx];
+    const refOm = omittedTyped ? Boolean(omittedTyped[firstIdx]) : false;
+    const stateHomomorphic = grp.memberIndices.every(
+      (idx) => states[idx] === refSt && Boolean(omittedTyped ? omittedTyped[idx] : false) === refOm,
+    );
+    const deliveryConsistent = refSt === 1
+      ? grp.memberIndices.every((idx) => selectedSet.has(idx) && deliveredFullSet.has(idx))
+      : grp.memberIndices.every((idx) => !selectedSet.has(idx) && !deliveredFullSet.has(idx));
+    const intact = stateHomomorphic && deliveryConsistent;
+    if (!intact) atomicGroupsIntact = false;
+    return {
+      groupId: grp.groupId,
+      memberIndices: grp.memberIndices.slice(),
+      isHard: grp.isHard,
+      state: refSt,
+      omitted: refOm,
+      intact,
+    };
+  });
+
+  return {
+    count: groups.length,
+    intact: atomicGroupsIntact,
+    groups,
+  };
+}
+
 /**
  * Pack context candidates into tri-state memory slots {-1, 0, +1} under the A4 unified cost model.
  *
- * Supports `mode: 'dsb' | 'greedy' | 'knapsack-density'`.
+ * Supports `mode: 'dsb' | 'greedy' | 'knapsack-density'`, plus optional v4.3
+ * `opts.atomicGroups` (homomorphic all-or-nothing group selection) and
+ * `opts.pairCouplings` (marginal pair bonuses from `buildEvidenceBundles`).
  * Returns `{ ok: false, code: 'INFEASIBLE_HARD_BUDGET' }` if `envelopeTokens + sum(hard fullCost) > budget`
- * (NEVER silently drops hard constraints).
+ * (NEVER silently drops hard constraints or splits hard atomic groups).
  */
 export function packContextWithDsb(candidates, couplings = [], opts = {}) {
   const t0 = performance.now();
@@ -1059,7 +1475,8 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
   const budget = Math.max(0, Math.floor(Number.isFinite(Number(opts.budget)) ? Number(opts.budget) : DEFAULT_DSB_PACKER_OPTS.budget));
   const envelopeTokens = Math.max(0, Math.round(Number(opts.envelopeTokens) || 0));
 
-  const graph = buildCouplingGraph(n, couplings);
+  const effectiveCouplings = mergeCouplingsWithPairCouplings(list, couplings, opts.pairCouplings);
+  const graph = buildCouplingGraph(n, effectiveCouplings);
 
   if (n === 0) {
     const feasible = envelopeTokens <= budget;
@@ -1146,8 +1563,23 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     }
   }
 
-  // A4 invariant #3: Hard constraints are locked first; if minimum feasible hard cost exceeds budget,
-  // explicitly return INFEASIBLE_HARD_BUDGET and NEVER silently drop hard constraints.
+  const atomicGroups = normalizeAtomicGroups(list, opts.atomicGroups, hardFlags);
+  if (atomicGroups.length > 0) {
+    // Hard atomic groups lock all their members together before hard-budget feasibility verification
+    for (const grp of atomicGroups) {
+      if (!grp.isHard) continue;
+      for (const idx of grp.memberIndices) {
+        if (!hardFlags[idx]) {
+          hardFlags[idx] = 1;
+          hardConstraintCount += 1;
+          hardConstraintTokens += fullCosts[idx];
+        }
+      }
+    }
+  }
+
+  // A4 invariant #3: Hard constraints (and hard atomic groups) are locked first; if minimum feasible
+  // hard cost exceeds budget, explicitly return INFEASIBLE_HARD_BUDGET and NEVER silently drop or split.
   const minHardRequiredTokens = envelopeTokens + hardConstraintTokens;
   if (minHardRequiredTokens > budget) {
     const states = new Array(n);
@@ -1224,6 +1656,12 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     const bRes = runBaselinePacker(mode, n, scores, fullCosts, ptrCosts, hardFlags, envelopeTokens, budget);
     statesTyped = bRes.states;
     omittedTyped = bRes.omitted;
+    if (atomicGroups.length > 0) {
+      const lockCopy = new Uint8Array(hardFlags);
+      enforceAtomicGroupsHomomorphism(
+        n, statesTyped, omittedTyped, lockCopy, scores, fullCosts, warnCosts, ptrCosts, graph, atomicGroups, envelopeTokens, budget
+      );
+    }
   } else {
     const dRes = runDsbPacker(
       n,
@@ -1244,7 +1682,14 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     omittedTyped = dRes.omitted;
     steps = dRes.steps;
 
-    const rawEval = evaluatePackingObjective(list, couplings, statesTyped, {
+    if (atomicGroups.length > 0) {
+      const lockCopy = new Uint8Array(hardFlags);
+      enforceAtomicGroupsHomomorphism(
+        n, statesTyped, omittedTyped, lockCopy, scores, fullCosts, warnCosts, ptrCosts, graph, atomicGroups, envelopeTokens, budget
+      );
+    }
+
+    const rawEval = evaluatePackingObjective(list, effectiveCouplings, statesTyped, {
       ...opts,
       envelopeTokens,
       _graph: graph,
@@ -1255,7 +1700,13 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     // A4 spec patch: optional greedy-feasible fallback safety net (transparently reported via rawDsbObjectiveValue & usedGreedyFallback)
     if (opts.greedyFallback !== false) {
       const gRes = runBaselinePacker('greedy', n, scores, fullCosts, ptrCosts, hardFlags, envelopeTokens, budget);
-      const gEval = evaluatePackingObjective(list, couplings, gRes.states, {
+      if (atomicGroups.length > 0) {
+        const lockCopy = new Uint8Array(hardFlags);
+        enforceAtomicGroupsHomomorphism(
+          n, gRes.states, gRes.omitted, lockCopy, scores, fullCosts, warnCosts, ptrCosts, graph, atomicGroups, envelopeTokens, budget
+        );
+      }
+      const gEval = evaluatePackingObjective(list, effectiveCouplings, gRes.states, {
         ...opts,
         envelopeTokens,
         _graph: graph,
@@ -1269,7 +1720,227 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     }
   }
 
-  const evalRes = evaluatePackingObjective(list, couplings, statesTyped, {
+  // P1-09: Post-serialization budget reconciliation with atomic-group-synchronized eviction.
+  // When candidates carry real serialized text (or caller requests serialized budget verification),
+  // measure the actual joined materialItems payload; if it exceeds budget, evict/downgrade any affected
+  // atomicGroup WHOLE (never splitting a group), then rebuild selected / materialItems / atomicGroupReport.
+  const hasSerializedText = list.some(
+    (c) => (typeof c?.renderedFullText === 'string' && c.renderedFullText.length > 0)
+      || (typeof c?.text === 'string' && c.text.trim().length > 0),
+  );
+  const runSerializedCheck = opts.verifySerializedBudget === true
+    || typeof opts.tokenEstimator === 'function'
+    || typeof opts.estimateTokensFn === 'function'
+    || (opts.verifySerializedBudget !== false && hasSerializedText);
+
+  const customEstimator = typeof opts.tokenEstimator === 'function'
+    ? opts.tokenEstimator
+    : (typeof opts.estimateTokensFn === 'function' ? opts.estimateTokensFn : null);
+  const measureSerialized = (items) => {
+    if (!items || items.length === 0) return envelopeTokens;
+    const joined = items.map((x) => x.text).join('\n\n');
+    if (customEstimator) {
+      return Math.max(0, Math.round(Number(customEstimator(joined)) || 0)) + envelopeTokens;
+    }
+    return Math.max(approximateTextTokens(joined), estimateSegmentedTokens(joined)) + envelopeTokens;
+  };
+
+  let serializedEvictedCount = 0;
+  let serializedTokens = null;
+  let materialItems = null;
+
+  if (runSerializedCheck) {
+    const memberToGroup = new Map();
+    for (const grp of atomicGroups) {
+      for (const idx of grp.memberIndices) memberToGroup.set(idx, grp);
+    }
+
+    materialItems = buildSerializedMaterialItemsFromStates(list, statesTyped, omittedTyped, hardFlags);
+    serializedTokens = measureSerialized(materialItems);
+
+    while (serializedTokens > budget) {
+      let changed = false;
+
+      // Phase A: Drop lowest-score non-hard folded pointers (whole atomicGroup if grouped)
+      let pointerUnit = null;
+      let pointerScore = Infinity;
+      const seenPtrGrp = new Set();
+      for (let i = 0; i < n; i += 1) {
+        if (statesTyped[i] !== 0 || (omittedTyped && omittedTyped[i])) continue;
+        const grp = memberToGroup.get(i);
+        if (grp) {
+          if (grp.isHard || seenPtrGrp.has(grp.groupId)) continue;
+          seenPtrGrp.add(grp.groupId);
+          let sSum = 0;
+          for (const m of grp.memberIndices) sSum += scores[m];
+          const avgS = sSum / grp.memberIndices.length;
+          if (avgS < pointerScore) {
+            pointerScore = avgS;
+            pointerUnit = grp.memberIndices;
+          }
+        } else if (!hardFlags[i]) {
+          if (scores[i] < pointerScore) {
+            pointerScore = scores[i];
+            pointerUnit = [i];
+          }
+        }
+      }
+      if (pointerUnit) {
+        for (const idx of pointerUnit) {
+          if (omittedTyped) omittedTyped[idx] = 1;
+        }
+        serializedEvictedCount += pointerUnit.length;
+        changed = true;
+      }
+
+      // Phase B: Drop lowest-score non-hard counterfactuals (whole atomicGroup if grouped)
+      if (!changed) {
+        let warnUnit = null;
+        let warnScore = Infinity;
+        const seenWarnGrp = new Set();
+        for (let i = 0; i < n; i += 1) {
+          if (statesTyped[i] !== -1 || hardFlags[i]) continue;
+          const grp = memberToGroup.get(i);
+          if (grp) {
+            if (grp.isHard || seenWarnGrp.has(grp.groupId)) continue;
+            seenWarnGrp.add(grp.groupId);
+            let sSum = 0;
+            for (const m of grp.memberIndices) sSum += scores[m];
+            const avgS = sSum / grp.memberIndices.length;
+            if (avgS < warnScore) {
+              warnScore = avgS;
+              warnUnit = grp.memberIndices;
+            }
+          } else if (scores[i] < warnScore) {
+            warnScore = scores[i];
+            warnUnit = [i];
+          }
+        }
+        if (warnUnit) {
+          for (const idx of warnUnit) {
+            statesTyped[idx] = 0;
+            if (omittedTyped) omittedTyped[idx] = 1;
+          }
+          serializedEvictedCount += warnUnit.length;
+          changed = true;
+        }
+      }
+
+      // Phase C: Evict lowest-value non-hard full (+1) unit — WHOLE atomicGroup synchronously if member belongs to one
+      if (!changed) {
+        let fullUnit = null;
+        let fullRatio = Infinity;
+        const seenFullGrp = new Set();
+        for (let i = 0; i < n; i += 1) {
+          if (statesTyped[i] !== 1 || hardFlags[i]) continue;
+          const grp = memberToGroup.get(i);
+          if (grp) {
+            if (grp.isHard || seenFullGrp.has(grp.groupId)) continue;
+            seenFullGrp.add(grp.groupId);
+            let uScore = 0;
+            let uCost = 0;
+            for (const m of grp.memberIndices) {
+              uScore += scores[m];
+              uCost += fullCosts[m];
+            }
+            const r = uScore / Math.max(1, uCost);
+            if (r < fullRatio) {
+              fullRatio = r;
+              fullUnit = grp.memberIndices;
+            }
+          } else {
+            const r = scores[i] / Math.max(1, fullCosts[i]);
+            if (r < fullRatio) {
+              fullRatio = r;
+              fullUnit = [i];
+            }
+          }
+        }
+        if (fullUnit) {
+          for (const idx of fullUnit) {
+            statesTyped[idx] = 0;
+            if (omittedTyped) omittedTyped[idx] = 1;
+          }
+          serializedEvictedCount += fullUnit.length;
+          changed = true;
+        }
+      }
+
+      if (!changed) break;
+      materialItems = buildSerializedMaterialItemsFromStates(list, statesTyped, omittedTyped, hardFlags);
+      serializedTokens = measureSerialized(materialItems);
+    }
+
+    if (serializedTokens > budget) {
+      const failStates = Array.from(statesTyped, (x) => x | 0);
+      const failSelected = [];
+      for (let i = 0; i < n; i += 1) {
+        if (failStates[i] === 1) {
+          const c = list[i] || {};
+          failSelected.push({
+            originalIdx: i,
+            id: c.id ?? `cand-${i}`,
+            ptr: c.ptr ?? null,
+            score: Number(c.score) || 0,
+            tokenCost: fullCosts[i],
+            isHardConstraint: Boolean(hardFlags[i]),
+            state: 1,
+          });
+        }
+      }
+      const failReport = buildAtomicGroupReport(atomicGroups, failStates, omittedTyped, failSelected, materialItems);
+      return {
+        ok: false,
+        code: INFEASIBLE_HARD_BUDGET,
+        infeasible: true,
+        mode,
+        states: failStates,
+        selected: failSelected,
+        foldedPointers: [],
+        omittedPointers: [],
+        counterfactuals: [],
+        materialItems: [],
+        ...(atomicGroups.length > 0 ? { atomicGroupStates: failReport.groups, atomicGroupReport: failReport } : {}),
+        usedTokens: serializedTokens,
+        serializedTokens,
+        minRequiredTokens: serializedTokens,
+        hardConstraintTokens,
+        envelopeTokens,
+        budget,
+        objectiveValue: 0,
+        rawDsbObjectiveValue: rawDsbObjectiveValue ?? 0,
+        usedGreedyFallback,
+        metrics: {
+          linearValue: 0,
+          warningValue: 0,
+          positiveCouplingValue: 0,
+          negativeCouplingPenalty: 0,
+          envelopeTokens,
+          fullTokens: hardConstraintTokens,
+          warningTokens: 0,
+          pointerTokens: 0,
+          fullCount: hardConstraintCount,
+          foldedCount: 0,
+          omittedCount: n - hardConstraintCount,
+          warningCount: 0,
+          hardConstraintCount,
+          hardConstraintKept: hardConstraintCount,
+          positivePairsTotal: 0,
+          positivePairsKept: 0,
+          negativePairsTotal: 0,
+          negativePairsTriggered: 0,
+          ...(atomicGroups.length > 0 ? { atomicGroupCount: atomicGroups.length, atomicGroupsIntact: failReport.intact } : {}),
+          serializedEvictedCount,
+          budgetCompliant: false,
+          infeasibleHardBudget: true,
+          steps,
+          elapsedMs: performance.now() - t0,
+        },
+      };
+    }
+  }
+
+  const evalRes = evaluatePackingObjective(list, effectiveCouplings, statesTyped, {
     ...opts,
     envelopeTokens,
     _graph: graph,
@@ -1336,6 +2007,12 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
   }
 
   const elapsedMs = performance.now() - t0;
+  const atomicGroupReport = buildAtomicGroupReport(atomicGroups, states, omittedTyped, selected, materialItems);
+  const atomicGroupStates = atomicGroupReport.groups;
+  const atomicGroupsIntact = atomicGroupReport.intact;
+  const finalUsedTokens = serializedTokens !== null
+    ? Math.max(evalRes.usedTokens, serializedTokens)
+    : evalRes.usedTokens;
 
   return {
     ok: true,
@@ -1345,7 +2022,10 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
     foldedPointers,
     omittedPointers,
     counterfactuals,
-    usedTokens: evalRes.usedTokens,
+    ...(materialItems !== null ? { materialItems } : {}),
+    ...(atomicGroups.length > 0 ? { atomicGroupStates, atomicGroupReport } : {}),
+    usedTokens: finalUsedTokens,
+    ...(serializedTokens !== null ? { serializedTokens } : {}),
     envelopeTokens,
     budget,
     objectiveValue: evalRes.objectiveValue,
@@ -1370,10 +2050,14 @@ export function packContextWithDsb(candidates, couplings = [], opts = {}) {
       positivePairsKept: evalRes.positivePairsKept,
       negativePairsTotal: evalRes.negativePairsTotal,
       negativePairsTriggered: evalRes.negativePairsTriggered,
-      budgetCompliant: evalRes.usedTokens <= budget,
+      ...(atomicGroups.length > 0 ? { atomicGroupCount: atomicGroups.length, atomicGroupsIntact } : {}),
+      ...(runSerializedCheck ? { serializedEvictedCount } : {}),
+      budgetCompliant: finalUsedTokens <= budget,
       infeasibleHardBudget: false,
       steps,
       elapsedMs,
     },
   };
 }
+
+export { packContextWithDsb as packWithDsb };

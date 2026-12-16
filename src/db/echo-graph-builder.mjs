@@ -26,8 +26,12 @@ import { parsePtr } from './ptr.mjs';
 import {
   MO_GRAPH_SID,
   ensureGraphSchema,
+  ensureHistoricalBridgeSchema,
+  upsertHistoricalBridgeEdges,
+  HISTORICAL_BRIDGE_WEIGHTS,
   encodeEdgeTarget,
 } from './echo-graph.mjs';
+import { quantizeToBalancedTernary } from './echo-math-kernel.mjs';
 import { classifyEchoWordContent } from './echo-content-class.mjs';
 
 const DEFAULT_MO_WEIGHT = 0.90;
@@ -1732,6 +1736,436 @@ export function loadConflictSupersedeEdges(graphDb, opts = {}) {
   } catch {
     return [];
   }
+}
+
+// ============================================================================
+// ⑤ 在线增量 O(nK) 历史回连（historical_bridge，零 LLM，RFC §2.2）
+// ============================================================================
+
+const DEFAULT_BRIDGE_TOP_K = 32;
+const DEFAULT_BRIDGE_MIN_SIM = 0.1;
+const DEFAULT_BRIDGE_MAX_DF_RATIO = 0.20;
+const DEFAULT_BRIDGE_MAX_GROUPS = 2;
+const DEFAULT_BRIDGE_BUCKET_CAP = 64;
+
+const BRIDGE_TERM_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'are', 'was', 'were',
+  'not', 'but', 'you', 'your', 'can', 'will', 'about', 'into', 'our', 'has', 'had',
+  '我们', '你们', '他们', '这个', '那个', '什么', '怎么', '可以', '已经', '因为', '所以',
+]);
+
+function extractBridgeTerms(text) {
+  const src = String(text == null ? '' : text).trim();
+  if (!src) return [];
+  const terms = new Set();
+  const ascii = src.toLowerCase().match(/[a-z0-9][a-z0-9_.-]{1,40}/g) || [];
+  for (const tok of ascii) {
+    if (tok.length < 2 || BRIDGE_TERM_STOPWORDS.has(tok) || /^\d+$/.test(tok)) continue;
+    terms.add(tok);
+  }
+  const cjkRuns = src.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const run of cjkRuns) {
+    for (let i = 0; i + 1 < run.length; i += 1) {
+      const bg = run.slice(i, i + 2);
+      if (!BRIDGE_TERM_STOPWORDS.has(bg)) terms.add(bg);
+    }
+  }
+  return Array.from(terms);
+}
+
+function normalizeBridgeVector(vec) {
+  if (!vec || !Number.isSafeInteger(vec.length) || vec.length === 0) return null;
+  let sq = 0;
+  for (let i = 0; i < vec.length; i += 1) {
+    const v = Number(vec[i]);
+    if (!Number.isFinite(v)) return null;
+    sq += v * v;
+  }
+  if (!(sq > 1e-12)) return null;
+  const inv = 1 / Math.sqrt(sq);
+  const out = new Float32Array(vec.length);
+  for (let i = 0; i < vec.length; i += 1) out[i] = Number(vec[i]) * inv;
+  return out;
+}
+
+function computeTernarySignatureBuckets(unitVec, maxBuckets = 8) {
+  if (!unitVec || unitVec.length === 0) return [];
+  const q = quantizeToBalancedTernary(unitVec);
+  const buckets = [];
+  const bands = Math.min(maxBuckets, Math.max(1, Math.ceil(unitVec.length / 8)));
+  const bandSize = Math.max(1, Math.floor(unitVec.length / bands));
+  for (let b = 0; b < bands; b += 1) {
+    let h = 2166136261 >>> 0;
+    let nz = 0;
+    const start = b * bandSize;
+    const end = Math.min(unitVec.length, start + bandSize);
+    for (let i = start; i < end; i += 1) {
+      const t = q.trits[i];
+      if (t !== 0) nz += 1;
+      h ^= ((t + 1) + (i & 31) * 3);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    if (nz > 0) buckets.push(`tb:${b}:${(h & 0x3ff).toString(16)}`);
+  }
+  return buckets;
+}
+
+function cosineUnit(a, b) {
+  if (!a || !b || a.length !== b.length) return null;
+  let s = 0;
+  for (let i = 0; i < a.length; i += 1) s += a[i] * b[i];
+  return Math.max(-1, Math.min(1, s));
+}
+
+function lexicalSimilarity(termsA, termsB) {
+  if (!termsA.length || !termsB.length) return 0;
+  const setB = new Set(termsB);
+  let inter = 0;
+  for (const t of termsA) if (setB.has(t)) inter += 1;
+  return inter / Math.sqrt(termsA.length * termsB.length);
+}
+
+/**
+ * 创建在线增量历史回连的有界索引状态（按 echoSourceId 严格隔离，单条查询严格 O(K)）。
+ */
+export function createIncrementalBridgeIndex(opts = {}) {
+  const bucketCap = Number.isInteger(opts.bucketCap) && opts.bucketCap >= 4
+    ? opts.bucketCap
+    : DEFAULT_BRIDGE_BUCKET_CAP;
+  return {
+    bucketCap,
+    bySource: new Map(),
+  };
+}
+
+function getOrCreateSourceState(indexState, sid) {
+  let st = indexState.bySource.get(sid);
+  if (!st) {
+    st = {
+      docCount: 0,
+      dfMap: new Map(),          // term -> document frequency within source
+      termBuckets: new Map(),    // term -> bounded recent list of entry refs
+      sigBuckets: new Map(),     // ternary band sig -> bounded recent list of entry refs
+      lastByGroup: new Map(),    // groupId -> last entry ref
+      lastBySpeaker: new Map(),  // speaker -> last entry ref
+      recentEntries: [],         // bounded recent fallback ring
+      entriesByPtr: new Map(),   // ptr -> entry ref
+    };
+    indexState.bySource.set(sid, st);
+  }
+  return st;
+}
+
+function pushBounded(map, key, item, cap) {
+  let arr = map.get(key);
+  if (!arr) {
+    arr = [];
+    map.set(key, arr);
+  }
+  arr.push(item);
+  if (arr.length > cap) arr.shift();
+}
+
+function normalizeBridgeEntry(raw, fallbackSourceId, ord) {
+  const echoSourceId = String(raw.echoSourceId ?? raw.echo_source_id ?? raw.sourceId ?? fallbackSourceId ?? 'default').trim();
+  const ptr = String(raw.ptr ?? raw.id ?? `log:${raw.session ?? raw.groupId ?? 'g'}#seq=${raw.seq ?? ord}`).trim();
+  const groupId = String(raw.groupId ?? raw.session ?? raw.sessionId ?? `grp:${ptr}`).trim();
+  const speaker = String(raw.speaker ?? raw.role ?? 'unknown').trim().toLowerCase();
+  const text = String(raw.text ?? '');
+  const terms = Array.isArray(raw.terms) ? raw.terms.map(String) : extractBridgeTerms(text);
+  const vector = normalizeBridgeVector(raw.vector ?? null);
+  const sigBuckets = vector ? computeTernarySignatureBuckets(vector) : [];
+  const recordedAtMs = Number.isFinite(Number(raw.recordedAtMs ?? raw.recorded_at_ms))
+    ? Math.trunc(Number(raw.recordedAtMs ?? raw.recorded_at_ms))
+    : (raw.t && Number.isFinite(Date.parse(raw.t)) ? Date.parse(raw.t) : ord);
+  const validFromMs = (raw.validFromMs ?? raw.valid_from_ms) != null && Number.isFinite(Number(raw.validFromMs ?? raw.valid_from_ms))
+    ? Math.trunc(Number(raw.validFromMs ?? raw.valid_from_ms))
+    : recordedAtMs;
+  const validUntilMs = (raw.validUntilMs ?? raw.valid_until_ms) != null && Number.isFinite(Number(raw.validUntilMs ?? raw.valid_until_ms))
+    ? Math.trunc(Number(raw.validUntilMs ?? raw.valid_until_ms))
+    : null;
+  const sourceEpoch = Number.isFinite(Number(raw.sourceEpoch ?? raw.source_epoch))
+    ? Math.trunc(Number(raw.sourceEpoch ?? raw.source_epoch))
+    : 0;
+  const governanceVersion = Number.isFinite(Number(raw.governanceVersion ?? raw.governance_version))
+    ? Math.trunc(Number(raw.governanceVersion ?? raw.governance_version))
+    : 1;
+
+  return {
+    ord,
+    echoSourceId,
+    ptr,
+    groupId,
+    speaker,
+    terms,
+    termSet: new Set(terms),
+    vector,
+    sigBuckets,
+    sourceEpoch,
+    validFromMs,
+    validUntilMs,
+    recordedAtMs,
+    governanceVersion,
+  };
+}
+
+function bridgeEntryCompositeKey(entry) {
+  return `${entry.echoSourceId}\u0000${entry.sourceEpoch}\u0000${entry.ptr}`;
+}
+
+function insertIntoSourceIndex(st, entry, bucketCap) {
+  const compositeKey = bridgeEntryCompositeKey(entry);
+  if (st.entriesByPtr.has(compositeKey)) return;
+  st.entriesByPtr.set(compositeKey, entry);
+  st.docCount += 1;
+  for (const term of entry.terms) {
+    st.dfMap.set(term, (st.dfMap.get(term) || 0) + 1);
+    pushBounded(st.termBuckets, term, entry, bucketCap);
+  }
+  for (const sig of entry.sigBuckets) {
+    pushBounded(st.sigBuckets, sig, entry, bucketCap);
+  }
+  st.lastByGroup.set(entry.groupId, entry);
+  if (entry.speaker && entry.speaker !== 'unknown') {
+    st.lastBySpeaker.set(entry.speaker, entry);
+  }
+  st.recentEntries.push(entry);
+  if (st.recentEntries.length > bucketCap * 2) st.recentEntries.shift();
+}
+
+/**
+ * 零 LLM 在线增量 O(nK) 历史回连建边（RFC §2.2）：
+ *   1. 使用有界签名倒排桶（三进制签名桶 + 低频词倒排桶），每条最多精排 K=32 个历史候选；
+ *   2. 过滤保留 S_{ij} >= 0.1、共享至少一个低频词 (DF(w)/N <= 0.20) 且跨组 (groupId 不同) 的历史原文；
+ *   3. 按确定性顺序取至多 2 个不同历史组，建立权重 0.70 的 `historical_bridge` 边；
+ *   4. 同时支持写入同组相邻边（0.95 同说话人 / 0.55 异说话人）与同说话人最近边（0.60）；
+ *   5. 仅写入隔离专用表 `historical_bridge`，绝不复制原文正文，绝不触碰 `gn/ge` 或 `ge_conflict`。
+ */
+export function linkHistoricalBridgeIncremental(arg1, arg2, arg3) {
+  const t0 = Date.now();
+  let params;
+  if (arg1 && typeof arg1.prepare === 'function') {
+    params = Object.assign({}, arg3 || {}, { graphDb: arg1, entries: Array.isArray(arg2) ? arg2 : [] });
+  } else {
+    params = Object.assign({}, arg1 || {}, arg2 && typeof arg2 === 'object' ? arg2 : {});
+  }
+
+  const graphDb = params.graphDb || null;
+  const entries = Array.isArray(params.entries) ? params.entries : [];
+  const history = Array.isArray(params.history) ? params.history : [];
+  const defaultSourceId = params.echoSourceId || 'default';
+  const topK = Number.isInteger(params.topK) && params.topK >= 1 ? params.topK : DEFAULT_BRIDGE_TOP_K;
+  const minSimilarity = Number.isFinite(Number(params.minSimilarity)) ? Number(params.minSimilarity) : DEFAULT_BRIDGE_MIN_SIM;
+  const maxDfRatio = Number.isFinite(Number(params.maxDfRatio)) ? Number(params.maxDfRatio) : DEFAULT_BRIDGE_MAX_DF_RATIO;
+  const maxCrossGroupLinks = Number.isInteger(params.maxCrossGroupLinks) && params.maxCrossGroupLinks >= 1
+    ? params.maxCrossGroupLinks
+    : DEFAULT_BRIDGE_MAX_GROUPS;
+  const writeIntraGroupEdges = params.writeIntraGroupEdges !== false;
+  const dryRun = Boolean(params.dryRun);
+  const indexState = params.indexState || createIncrementalBridgeIndex({ bucketCap: Math.max(topK * 2, DEFAULT_BRIDGE_BUCKET_CAP) });
+
+  // Preload historical records into bounded index without emitting edges for already-indexed history
+  let ordCounter = 0;
+  for (const h of history) {
+    if (!h || typeof h !== 'object') continue;
+    ordCounter += 1;
+    const norm = normalizeBridgeEntry(h, defaultSourceId, ordCounter);
+    const st = getOrCreateSourceState(indexState, norm.echoSourceId);
+    insertIntoSourceIndex(st, norm, indexState.bucketCap);
+  }
+
+  const plannedEdges = [];
+  const edgeDedup = new Set();
+  const pushPlanned = (edge) => {
+    const k = `${edge.echoSourceId}\u0000${edge.sourceEpoch}\u0000${edge.fromPtr}\u0000${edge.toPtr}\u0000${edge.edgeKind}`;
+    if (edgeDedup.has(k)) return false;
+    edgeDedup.add(k);
+    plannedEdges.push(edge);
+    return true;
+  };
+
+  let historicalBridgeCount = 0;
+  let intraGroupEdgeCount = 0;
+  let sameSpeakerEdgeCount = 0;
+  let totalCandidatesEvaluated = 0;
+  let maxCandidatesPerItem = 0;
+
+  for (const raw of entries) {
+    if (!raw || typeof raw !== 'object') continue;
+    ordCounter += 1;
+    const item = normalizeBridgeEntry(raw, defaultSourceId, ordCounter);
+    const st = getOrCreateSourceState(indexState, item.echoSourceId);
+
+    // 1. Intra-group adjacent edge (0.95 same speaker / 0.55 different speaker) & same-speaker recent edge (0.60)
+    const prevInGroup = st.lastByGroup.get(item.groupId) || null;
+    if (writeIntraGroupEdges && prevInGroup && prevInGroup.ptr !== item.ptr) {
+      const sameSpk = item.speaker !== 'unknown' && item.speaker === prevInGroup.speaker;
+      const edgeKind = sameSpk ? 'same_group_adjacent_same_speaker' : 'same_group_adjacent_diff_speaker';
+      const w = HISTORICAL_BRIDGE_WEIGHTS[edgeKind];
+      if (pushPlanned({
+        echoSourceId: item.echoSourceId,
+        fromPtr: item.ptr,
+        toPtr: prevInGroup.ptr,
+        edgeKind,
+        weight: w,
+        sourceEpoch: item.sourceEpoch,
+        validFromMs: item.validFromMs,
+        validUntilMs: item.validUntilMs,
+        recordedAtMs: item.recordedAtMs,
+        governanceVersion: item.governanceVersion,
+      })) {
+        intraGroupEdgeCount += 1;
+      }
+    }
+
+    const prevBySpeaker = (item.speaker !== 'unknown') ? (st.lastBySpeaker.get(item.speaker) || null) : null;
+    if (writeIntraGroupEdges && prevBySpeaker && prevBySpeaker.ptr !== item.ptr
+      && (!prevInGroup || prevBySpeaker.ptr !== prevInGroup.ptr)) {
+      if (pushPlanned({
+        echoSourceId: item.echoSourceId,
+        fromPtr: item.ptr,
+        toPtr: prevBySpeaker.ptr,
+        edgeKind: 'same_speaker_recent',
+        weight: HISTORICAL_BRIDGE_WEIGHTS.same_speaker_recent,
+        sourceEpoch: item.sourceEpoch,
+        validFromMs: item.validFromMs,
+        validUntilMs: item.validUntilMs,
+        recordedAtMs: item.recordedAtMs,
+        governanceVersion: item.governanceVersion,
+      })) {
+        sameSpeakerEdgeCount += 1;
+      }
+    }
+
+    // 2. Bounded O(K) reverse lookup for cross-group historical_bridge edges (weight = 0.70)
+    //    Projected total doc count N including current item for DF(w)/N <= 0.20 check
+    const projectedN = st.docCount + 1;
+    const isLowDfTerm = (term) => {
+      const df = (st.dfMap.get(term) || 0) + 1;
+      return (df / projectedN) <= maxDfRatio;
+    };
+
+    const lowDfItemTerms = item.terms.filter(isLowDfTerm);
+    const candidateMap = new Map(); // ptr -> entry (bounded strictly to topK)
+
+    const addCandidate = (cand) => {
+      if (candidateMap.size >= topK) return;
+      if (!cand || cand.ptr === item.ptr) return;
+      if (cand.groupId === item.groupId) return; // strict cross-group filter
+      const cKey = bridgeEntryCompositeKey(cand);
+      if (!candidateMap.has(cKey)) candidateMap.set(cKey, cand);
+    };
+
+    // Pass A: Ternary signature inverted buckets (reverse chronological order)
+    if (item.sigBuckets.length > 0) {
+      for (const sig of item.sigBuckets) {
+        if (candidateMap.size >= topK) break;
+        const bucket = st.sigBuckets.get(sig);
+        if (!bucket) continue;
+        for (let i = bucket.length - 1; i >= 0 && candidateMap.size < topK; i -= 1) {
+          addCandidate(bucket[i]);
+        }
+      }
+    }
+
+    // Pass B: Low-DF term inverted buckets (reverse chronological order, rarest terms first)
+    if (lowDfItemTerms.length > 0 && candidateMap.size < topK) {
+      const sortedTerms = lowDfItemTerms
+        .slice()
+        .sort((a, b) => ((st.dfMap.get(a) || 0) - (st.dfMap.get(b) || 0)) || a.localeCompare(b));
+      for (const term of sortedTerms) {
+        if (candidateMap.size >= topK) break;
+        const bucket = st.termBuckets.get(term);
+        if (!bucket) continue;
+        for (let i = bucket.length - 1; i >= 0 && candidateMap.size < topK; i -= 1) {
+          addCandidate(bucket[i]);
+        }
+      }
+    }
+
+    const candidates = Array.from(candidateMap.values());
+    totalCandidatesEvaluated += candidates.length;
+    if (candidates.length > maxCandidatesPerItem) maxCandidatesPerItem = candidates.length;
+
+    const scoredMatches = [];
+    for (const cand of candidates) {
+      // Must share at least one low-DF term (DF(w)/N <= 0.20)
+      let sharedLowDf = 0;
+      for (const term of lowDfItemTerms) {
+        if (cand.termSet.has(term)) sharedLowDf += 1;
+      }
+      if (sharedLowDf < 1) continue;
+
+      const sim = (item.vector && cand.vector)
+        ? cosineUnit(item.vector, cand.vector)
+        : lexicalSimilarity(item.terms, cand.terms);
+      if (sim === null || sim < minSimilarity) continue;
+
+      scoredMatches.push({
+        cand,
+        sim,
+        sharedLowDf,
+      });
+    }
+
+    // Deterministic order: similarity desc -> sharedLowDf desc -> recordedAtMs desc -> ptr asc
+    scoredMatches.sort((a, b) => (b.sim - a.sim)
+      || (b.sharedLowDf - a.sharedLowDf)
+      || (b.cand.recordedAtMs - a.cand.recordedAtMs)
+      || a.cand.ptr.localeCompare(b.cand.ptr));
+
+    const pickedGroups = new Set();
+    for (const m of scoredMatches) {
+      if (pickedGroups.size >= maxCrossGroupLinks) break;
+      if (pickedGroups.has(m.cand.groupId)) continue;
+      pickedGroups.add(m.cand.groupId);
+      if (pushPlanned({
+        echoSourceId: item.echoSourceId,
+        fromPtr: item.ptr,
+        toPtr: m.cand.ptr,
+        edgeKind: 'historical_bridge',
+        weight: HISTORICAL_BRIDGE_WEIGHTS.historical_bridge,
+        sourceEpoch: item.sourceEpoch,
+        validFromMs: item.validFromMs,
+        validUntilMs: item.validUntilMs,
+        recordedAtMs: item.recordedAtMs,
+        governanceVersion: item.governanceVersion,
+      })) {
+        historicalBridgeCount += 1;
+      }
+    }
+
+    // Insert current item into bounded index after reverse lookup
+    insertIntoSourceIndex(st, item, indexState.bucketCap);
+  }
+
+  let upserted = 0;
+  if (graphDb && !dryRun && plannedEdges.length > 0) {
+    ensureHistoricalBridgeSchema(graphDb);
+    const res = upsertHistoricalBridgeEdges(graphDb, plannedEdges);
+    upserted = Number(res?.upserted || 0);
+  } else if (graphDb && !dryRun) {
+    ensureHistoricalBridgeSchema(graphDb);
+  }
+
+  return {
+    ok: true,
+    dryRun,
+    processed: entries.length,
+    edges: plannedEdges,
+    upserted,
+    historicalBridgeCount,
+    intraGroupEdgeCount,
+    sameSpeakerEdgeCount,
+    topK,
+    minSimilarity,
+    maxDfRatio,
+    maxCrossGroupLinks,
+    maxCandidatesPerItem,
+    totalCandidatesEvaluated,
+    indexState,
+    ms: Date.now() - t0,
+  };
 }
 
 /**

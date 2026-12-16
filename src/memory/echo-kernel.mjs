@@ -72,6 +72,13 @@ import {
 } from './echo-embedder-manager.mjs';
 import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
+import { estimateTokens } from '../agent/context-budget.mjs';
+import {
+  createPtrResolutionRecord,
+  computePtrContentHash,
+  parseBoundPtr,
+  verifyPtrEpochBinding,
+} from '../vctx/corpus-ptr.mjs';
 
 export { stripPromptWrappers, classifyEchoText, isInjectedText, isSecondhandTranscript };
 
@@ -197,10 +204,31 @@ function normalizePtr(ptr) {
   return String(ptr || '').trim();
 }
 
-function canonicalPtrKey(ptr) {
+/**
+ * 保留完整命名空间的精确门牌键（P0-07）：绝不把 `v4log:` 与 `log:` 混为一谈！
+ */
+function exactPtrKey(ptr) {
   const s = normalizePtr(ptr);
   if (!s) return '';
+  const colonIdx = s.indexOf(':');
+  if (colonIdx > 0) {
+    return s.slice(0, colonIdx).toLowerCase() + s.slice(colonIdx);
+  }
+  return s;
+}
+
+/**
+ * 仅用于热工作集 `activePtrs` 保守避让去重（避免库内 `log:` 镜像重复灌入已有 `v4log:` 热帧）；
+ * 严禁用于冷回页绑定匹配或授权校验！
+ */
+function activeAvoidancePtrKey(ptr) {
+  const s = exactPtrKey(ptr);
+  if (!s) return '';
   return s.replace(/^(?:v4log|log):/i, 'log:');
+}
+
+function canonicalPtrKey(ptr) {
+  return exactPtrKey(ptr);
 }
 
 function compactForOverlap(text) {
@@ -337,8 +365,10 @@ export function isMemoryCitedInReply(item, replyText, replyTokens = null, queryT
 
 /**
  * 渲染注入 <runtime_tail> 的紧凑 ECHO 反射弧记忆段（不污损前缀缓存）。
+ * 当 `opts.excludeStagedColdPageIns === true` 时（AgentLoop 单一代际预算账户模式，P0-05），
+ * 冷回页条目仅走 `stagedPageIns` 统一预算结算通道，不经由固定 ECHO 尾段重复注入。
  */
-export function formatReflexTailSection(recallResult) {
+export function formatReflexTailSection(recallResult, opts = {}) {
   if (!recallResult) return null;
   if (recallResult.abstained) {
     if (recallResult.blindspotAdvisory) {
@@ -350,12 +380,20 @@ export function formatReflexTailSection(recallResult) {
     }
     return null;
   }
-  if (!Array.isArray(recallResult.results) || recallResult.results.length === 0) {
+  const rawResults = Array.isArray(recallResult.results) ? recallResult.results : [];
+  const excludeCold = opts && opts.excludeStagedColdPageIns === true;
+  const stagedPtrSet = excludeCold && Array.isArray(recallResult.stagedPageIns)
+    ? new Set(recallResult.stagedPageIns.map((p) => exactPtrKey(p?.ptr)).filter(Boolean))
+    : null;
+  const eligibleResults = excludeCold
+    ? rawResults.filter((it) => !(it && (it.pagedInFromCold === true || it.stagedColdPageIn === true || (stagedPtrSet && stagedPtrSet.has(exactPtrKey(it.ptr))))))
+    : rawResults;
+  if (eligibleResults.length === 0) {
     return null;
   }
   const stage = recallResult.stage || 'L1';
   const verdict = recallResult.verdict || 'high';
-  const topItems = recallResult.results.slice(0, verdict === 'ambiguous' ? 2 : 3);
+  const topItems = eligibleResults.slice(0, verdict === 'ambiguous' ? 2 : 3);
 
   const lines = [];
   if (stage === 'L0') {
@@ -710,6 +748,13 @@ export function createEchoMemoryKernel(options = {}) {
     dedupedByActivePtrs: 0,
     selfEchoFiltered: 0,
     coldPageIns: 0,
+    acceptedEchoItems: 0,
+    stagedColdPageIns: 0,
+    committedColdPageIns: 0,
+    revokedColdPageIns: 0,
+    rejectedColdPageIns: 0,
+    ptrFlipCount: 0,
+    duplicateInjectionCount: 0,
     rerankerApplied: 0,
     outcomesObserved: 0,
     citationsRecorded: 0,
@@ -1173,6 +1218,207 @@ export function createEchoMemoryKernel(options = {}) {
     if (typeof prewarmTimer.unref === 'function') prewarmTimer.unref();
   }
 
+  // ── RFC v4.3 §1.3 ECHO × 换气 4 步 Round-Trip 抖动遥测状态 ──────────────────
+  const thrashWindowMs = Number.isFinite(Number(options.thrashWindowMs)) && Number(options.thrashWindowMs) > 0
+    ? Number(options.thrashWindowMs)
+    : 5 * 60 * 1000;
+  const thrashBySession = new Map();
+  function ensureThrashState(sid) {
+    const key = String(sid || 'default');
+    let st = thrashBySession.get(key);
+    if (!st) {
+      st = {
+        acceptedEchoItems: 0,
+        pagedInFromCold: 0,
+        pageInCount: 0,
+        pageOutCount: 0,
+        ptrFlipCount: 0,
+        duplicateInjectionCount: 0,
+        flipsByPtr: new Map(),
+        lastEventByPtr: new Map(),
+        events: [],
+        tokenCostSamples: [],
+      };
+      thrashBySession.set(key, st);
+    }
+    return st;
+  }
+  function pushThrashEvent(st, kind, ptr) {
+    const canon = canonicalPtrKey(ptr);
+    if (!canon) return;
+    const prev = st.lastEventByPtr.get(canon);
+    if (prev && prev !== kind) {
+      st.ptrFlipCount += 1;
+      counters.ptrFlipCount += 1;
+      st.flipsByPtr.set(canon, (st.flipsByPtr.get(canon) || 0) + 1);
+    }
+    st.lastEventByPtr.set(canon, kind);
+    st.events.push({ kind, canon, ptr, at: nowMsFn() });
+    if (st.events.length > 2000) st.events.splice(0, st.events.length - 2000);
+  }
+  function computePercentile(vals, q) {
+    if (!Array.isArray(vals) || vals.length === 0) return 0;
+    const sorted = vals.slice().sort((a, b) => a - b);
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * q) - 1));
+    return sorted[idx];
+  }
+  function recordPageOut({ sessionId = 'default', ptrs = [] } = {}) {
+    const st = ensureThrashState(sessionId);
+    let count = 0;
+    for (const p of Array.isArray(ptrs) ? ptrs : []) {
+      const s = normalizePtr(typeof p === 'object' && p !== null ? p.ptr : p);
+      if (!s) continue;
+      pushThrashEvent(st, 'pageOut', s);
+      st.pageOutCount += 1;
+      count += 1;
+    }
+    return count;
+  }
+  function getThrashDiagnostics(sessionId = null, { windowMs = thrashWindowMs } = {}) {
+    const win = Math.max(1, Number(windowMs) || thrashWindowMs);
+    const cutoff = nowMsFn() - win;
+    const targetStates = sessionId != null
+      ? (thrashBySession.has(String(sessionId)) ? [thrashBySession.get(String(sessionId))] : [])
+      : Array.from(thrashBySession.values());
+
+    let acceptedEchoItems = 0;
+    let pagedInFromCold = 0;
+    let pageInCount = 0;
+    let pageOutCount = 0;
+    let ptrFlipCount = 0;
+    let duplicateInjectionCount = 0;
+    const flipsByPtr = {};
+    const recentIn = new Set();
+    const recentOut = new Set();
+    let windowPageIns = 0;
+    const allCosts = [];
+
+    for (const st of targetStates) {
+      acceptedEchoItems += st.acceptedEchoItems;
+      pagedInFromCold += st.pagedInFromCold;
+      pageInCount += st.pageInCount;
+      pageOutCount += st.pageOutCount;
+      ptrFlipCount += st.ptrFlipCount;
+      duplicateInjectionCount += st.duplicateInjectionCount;
+      for (const [k, v] of st.flipsByPtr.entries()) {
+        flipsByPtr[k] = (flipsByPtr[k] || 0) + v;
+      }
+      for (const ev of st.events) {
+        if (ev.at < cutoff) continue;
+        if (ev.kind === 'pageIn') {
+          recentIn.add(ev.canon);
+          windowPageIns += 1;
+        } else if (ev.kind === 'pageOut') {
+          recentOut.add(ev.canon);
+        }
+      }
+      for (const c of st.tokenCostSamples) allCosts.push(c);
+    }
+
+    let repagedPtrCount = 0;
+    for (const p of recentIn) {
+      if (recentOut.has(p)) repagedPtrCount += 1;
+    }
+
+    const r_cold = pagedInFromCold / Math.max(1, acceptedEchoItems);
+    const r_repage = repagedPtrCount / Math.max(1, windowPageIns || pageInCount);
+    return {
+      sessionId: sessionId != null ? String(sessionId) : null,
+      r_cold: Number(r_cold.toFixed(6)),
+      r_repage: Number(r_repage.toFixed(6)),
+      pagedInFromCold,
+      acceptedEchoItems,
+      pageInCount,
+      pageOutCount,
+      repagedPtrCount,
+      ptrFlipCount,
+      flipsByPtr,
+      duplicateInjectionCount,
+      tokenCosts: {
+        p50: computePercentile(allCosts, 0.50),
+        p95: computePercentile(allCosts, 0.95),
+        samples: allCosts.length,
+      },
+    };
+  }
+  function commitPageIns({
+    sessionId = 'default',
+    generationId = null,
+    settlement = null,
+    workingSetRegistry = null,
+    acceptedEchoItems = null,
+  } = {}) {
+    const sid = String(sessionId || 'default');
+    if (!settlement || typeof settlement !== 'object' || Array.isArray(settlement) || settlement.ok !== true) {
+      const revoked = Array.isArray(settlement?.revokedPageIns) ? settlement.revokedPageIns.length : 0;
+      counters.revokedColdPageIns += revoked;
+      return {
+        committed: false,
+        code: settlement?.code || 'INFEASIBLE_HARD_BUDGET',
+        generationId: settlement?.generationId ?? generationId,
+        committedPtrs: [],
+      };
+    }
+    if (settlement.sessionId != null && String(settlement.sessionId) !== '' && String(settlement.sessionId) !== sid) {
+      return {
+        committed: false,
+        code: 'SESSION_MISMATCH',
+        generationId: settlement.generationId ?? generationId,
+        committedPtrs: [],
+      };
+    }
+    if (generationId && settlement.generationId && String(generationId) !== String(settlement.generationId)) {
+      return {
+        committed: false,
+        code: 'GENERATION_MISMATCH',
+        generationId: settlement.generationId,
+        committedPtrs: [],
+      };
+    }
+
+    let registryRes = null;
+    if (workingSetRegistry && typeof workingSetRegistry.commitActivePtrs === 'function') {
+      registryRes = workingSetRegistry.commitActivePtrs(sid, settlement, {
+        generationId: settlement.generationId ?? generationId,
+        acceptedEchoItems: acceptedEchoItems ?? undefined,
+      });
+      if (!registryRes || registryRes.committed !== true) {
+        return {
+          committed: false,
+          code: registryRes?.code || 'REGISTRY_COMMIT_REJECTED',
+          generationId: settlement.generationId ?? generationId,
+          committedPtrs: [],
+          registryResult: registryRes,
+        };
+      }
+    }
+
+    const st = ensureThrashState(sid);
+    const pages = Array.isArray(settlement.committedPageIns) ? settlement.committedPageIns : [];
+    const committedPtrs = [];
+    for (const p of pages) {
+      const ptr = normalizePtr(typeof p === 'object' && p !== null ? p.ptr : p);
+      if (!ptr) continue;
+      committedPtrs.push(ptr);
+      st.pageInCount += 1;
+      counters.committedColdPageIns += 1;
+      pushThrashEvent(st, 'pageIn', ptr);
+    }
+    if (Array.isArray(settlement.revokedPageIns)) {
+      counters.revokedColdPageIns += settlement.revokedPageIns.length;
+    }
+    if (Number.isFinite(Number(settlement.costs?.total))) {
+      st.tokenCostSamples.push(Number(settlement.costs.total));
+      if (st.tokenCostSamples.length > 500) st.tokenCostSamples.shift();
+    }
+    return {
+      committed: true,
+      generationId: settlement.generationId ?? generationId,
+      committedPtrs,
+      registryResult: registryRes,
+    };
+  }
+
   function recordTrace(trace) {
     recentTraces.unshift(trace);
     if (recentTraces.length > MAX_RECENT_TRACES) recentTraces.length = MAX_RECENT_TRACES;
@@ -1194,6 +1440,12 @@ export function createEchoMemoryKernel(options = {}) {
     limit = 6,
     activePtrs = [],
     pagedOutPtrs = [],
+    generationId = null,
+    budgetGeneration = null,
+    activePtrSnapshot = null,
+    pagedOutPtrSnapshot = null,
+    pagedOutBindings = null,
+    aclScope = null,
     embedder = options.embedder || null,
     vectorDb = options.vectorDb || null,
     viewer = undefined,
@@ -1225,8 +1477,51 @@ export function createEchoMemoryKernel(options = {}) {
     }
 
     counters.totalRecalls += 1;
-    const activeSet = new Set((Array.isArray(activePtrs) ? activePtrs : []).map(canonicalPtrKey).filter(Boolean));
-    const pagedOutSet = new Set((Array.isArray(pagedOutPtrs) ? pagedOutPtrs : []).map(canonicalPtrKey).filter(Boolean));
+    const effectiveGenId = (generationId != null && String(generationId).trim() !== '')
+      ? String(generationId).trim()
+      : (budgetGeneration?.generationId ?? null);
+    const effectiveActiveInput = Array.isArray(activePtrSnapshot)
+      ? activePtrSnapshot
+      : (Array.isArray(budgetGeneration?.activePtrSnapshot) ? budgetGeneration.activePtrSnapshot : activePtrs);
+    const effectivePagedOutInput = Array.isArray(pagedOutPtrSnapshot)
+      ? pagedOutPtrSnapshot
+      : (Array.isArray(budgetGeneration?.pagedOutPtrSnapshot) ? budgetGeneration.pagedOutPtrSnapshot : pagedOutPtrs);
+    // 热工作集避让去重（允许 v4log:/log: 保守避让，防止同帧重复灌入）
+    const activeExactSet = new Set();
+    const activeAvoidSet = new Set();
+    for (const x of Array.isArray(effectiveActiveInput) ? effectiveActiveInput : []) {
+      const raw = typeof x === 'object' && x !== null ? x.ptr : x;
+      const ex = exactPtrKey(raw);
+      const av = activeAvoidancePtrKey(raw);
+      if (ex) activeExactSet.add(ex);
+      if (av) activeAvoidSet.add(av);
+    }
+    const activeSet = activeAvoidSet;
+    // 冷回页匹配严格保留命名空间（P0-07：绝不把 v4log: 与 log: 混为一谈）
+    const pagedOutExactSet = new Set();
+    for (const x of Array.isArray(effectivePagedOutInput) ? effectivePagedOutInput : []) {
+      const raw = typeof x === 'object' && x !== null ? x.ptr : x;
+      const ex = exactPtrKey(raw);
+      if (ex) pagedOutExactSet.add(ex);
+    }
+    const bindingByExactPtr = new Map();
+    const bindingByCrossNsProbe = new Map();
+    const hasExplicitBindings = Array.isArray(pagedOutBindings) && pagedOutBindings.length > 0;
+    for (const b of Array.isArray(pagedOutBindings) ? pagedOutBindings : []) {
+      if (!b || typeof b !== 'object' || !b.ptr) continue;
+      const rec = createPtrResolutionRecord(b);
+      const ex = exactPtrKey(rec.ptr);
+      if (ex) {
+        bindingByExactPtr.set(ex, rec);
+        pagedOutExactSet.add(ex);
+      }
+      const probe = activeAvoidancePtrKey(rec.ptr);
+      if (probe && !bindingByCrossNsProbe.has(probe)) {
+        bindingByCrossNsProbe.set(probe, rec);
+      }
+    }
+    const requestedAcl = aclScope != null && String(aclScope).trim() !== '' ? String(aclScope).trim() : null;
+    const thrashState = ensureThrashState(sessionId);
     // A5 & P0-08 不变量：在首个异步操作前同步获取不可变 RecallSnapshot 版本束（含深拷贝冻结的真实几何帧），确保整轮召回零混读
     let initialPinnedFrame = isotropyFrame || null;
     if (!initialPinnedFrame && useIsotropy === true && options.db) {
@@ -1406,23 +1701,148 @@ export function createEchoMemoryKernel(options = {}) {
       let deduped = 0;
       let selfEchoDropped = 0;
       let coldIns = 0;
+      let dupInTurn = 0;
+      const seenDeliveredPtr = new Set();
       const filtered = [];
+      const stagedPageIns = [];
+      const rejectedColdPageIns = [];
       for (const item of rawItems) {
-        const p = canonicalPtrKey(item.ptr);
-        if (p && activeSet.has(p)) {
+        const exactP = exactPtrKey(item.ptr);
+        const avoidP = activeAvoidancePtrKey(item.ptr);
+        if ((exactP && activeExactSet.has(exactP)) || (avoidP && activeAvoidSet.has(avoidP))) {
           deduped += 1;
+          continue;
+        }
+        if (exactP && seenDeliveredPtr.has(exactP)) {
+          dupInTurn += 1;
           continue;
         }
         if (isSelfEchoMemory(item, q)) {
           selfEchoDropped += 1;
           continue;
         }
-        const pagedInFromCold = Boolean(p && pagedOutSet.has(p));
-        if (pagedInFromCold) coldIns += 1;
+
+        // P0-07: 以服务端原始绑定为唯一基准强制执行 verifyPtrEpochBinding() 校验
+        const rawBinding = exactP ? (bindingByExactPtr.get(exactP) || null) : null;
+        if (!rawBinding && avoidP && bindingByCrossNsProbe.has(avoidP)) {
+          // 命中跨命名空间同会话同 seq（例如服务端绑定为 v4log: 而召回为 log:）-> 严禁混用，拒绝作为冷回页！
+          const crossBind = bindingByCrossNsProbe.get(avoidP);
+          rejectedColdPageIns.push({
+            ptr: item.ptr,
+            code: 'NAMESPACE_MISMATCH',
+            reason: 'namespace_mismatch',
+            expectedNamespace: crossBind.namespace,
+            actualNamespace: parseBoundPtr(item.ptr)?.namespace ?? null,
+          });
+          counters.rejectedColdPageIns += 1;
+          continue;
+        }
+
+        const pagedInFromCold = Boolean(rawBinding || (exactP && pagedOutExactSet.has(exactP)));
+        const rawBody = String(item.text || item.snippet || '');
+        let verifiedBinding = null;
+        if (pagedInFromCold) {
+          if (rawBinding) {
+            if (requestedAcl && rawBinding.aclScope && rawBinding.aclScope !== requestedAcl) {
+              rejectedColdPageIns.push({
+                ptr: item.ptr,
+                code: 'ACL_SCOPE_MISMATCH',
+                reason: 'acl_scope_mismatch',
+                expectedAclScope: rawBinding.aclScope,
+                actualAclScope: requestedAcl,
+              });
+              counters.rejectedColdPageIns += 1;
+              continue;
+            }
+            const parsedItemPtr = parseBoundPtr(item.ptr);
+            const candidateForVerify = {
+              ptr: item.ptr,
+              namespace: item.namespace ?? parsedItemPtr?.namespace ?? null,
+              sourceId: item.echoSourceId ?? item.sourceId ?? null,
+              aclScope: item.aclScope ?? requestedAcl ?? rawBinding.aclScope ?? 'default',
+              contentEpoch: item.contentEpoch !== undefined && item.contentEpoch !== null
+                ? item.contentEpoch
+                : (parsedItemPtr?.contentEpoch !== null && parsedItemPtr?.contentEpoch !== undefined
+                  ? parsedItemPtr.contentEpoch
+                  : rawBinding.contentEpoch),
+              seqStart: item.seqStart ?? item.seq ?? parsedItemPtr?.seqStart ?? null,
+              seqEnd: item.seqEnd ?? item.seq ?? parsedItemPtr?.seqEnd ?? null,
+              byteStart: item.byteStart !== undefined ? item.byteStart : null,
+              byteEnd: item.byteEnd !== undefined ? item.byteEnd : null,
+              ...(item.contentHash !== undefined && item.contentHash !== null ? { contentHash: item.contentHash } : {}),
+              content: rawBody,
+            };
+            const verifyRes = verifyPtrEpochBinding(candidateForVerify, rawBinding);
+            if (!verifyRes.ok) {
+              rejectedColdPageIns.push({
+                ptr: item.ptr,
+                code: verifyRes.code,
+                reason: verifyRes.reason,
+              });
+              counters.rejectedColdPageIns += 1;
+              continue;
+            }
+            verifiedBinding = rawBinding;
+          } else if (hasExplicitBindings) {
+            // 调用方提供了显式服务端绑定表，但该冷页缺少对应绑定记录 -> fail-closed 拒收
+            rejectedColdPageIns.push({
+              ptr: item.ptr,
+              code: 'MISSING_SERVER_BINDING',
+              reason: 'missing_server_binding',
+            });
+            counters.rejectedColdPageIns += 1;
+            continue;
+          } else {
+            // 纯旧式无绑定表的只读回页兼容路径（如 v300 旧单测仅传裸 pagedOutPtrs）
+            verifiedBinding = createPtrResolutionRecord({
+              ptr: item.ptr,
+              sourceId: item.echoSourceId ?? item.sourceId ?? null,
+              contentEpoch: item.contentEpoch ?? 1,
+              sessionId: item.session ?? String(sessionId),
+              seqStart: item.seqStart ?? item.seq ?? null,
+              seqEnd: item.seqEnd ?? item.seq ?? null,
+              aclScope: requestedAcl ?? item.aclScope ?? 'default',
+              contentHash: rawBody ? computePtrContentHash(rawBody) : null,
+            });
+          }
+        }
+
+        if (exactP) seenDeliveredPtr.add(exactP);
+        const tokenReservation = Math.max(1, estimateTokens(rawBody || String(item.ptr || '')));
+        if (pagedInFromCold && verifiedBinding) {
+          coldIns += 1;
+          stagedPageIns.push({
+            id: item.key || item.id || item.ptr,
+            ptr: verifiedBinding.ptr || item.ptr,
+            namespace: verifiedBinding.namespace,
+            contentEpoch: verifiedBinding.contentEpoch,
+            contentHash: verifiedBinding.contentHash,
+            seqStart: verifiedBinding.seqStart,
+            seqEnd: verifiedBinding.seqEnd,
+            byteStart: verifiedBinding.byteStart,
+            byteEnd: verifiedBinding.byteEnd,
+            aclScope: verifiedBinding.aclScope,
+            sourceId: verifiedBinding.sourceId,
+            generationId: effectiveGenId,
+            tokens: tokenReservation,
+            tokenReservation,
+            text: rawBody,
+            pagedInFromCold: true,
+          });
+        }
         const fitEntry = recallFitness.get?.(item.ptr || item.key);
         filtered.push({
           ...item,
           pagedInFromCold,
+          ...(pagedInFromCold && verifiedBinding ? {
+            stagedColdPageIn: true,
+            namespace: verifiedBinding.namespace,
+            contentEpoch: verifiedBinding.contentEpoch,
+            contentHash: verifiedBinding.contentHash,
+            aclScope: verifiedBinding.aclScope,
+            tokenReservation,
+            generationId: effectiveGenId,
+          } : {}),
           fitnessScore: fitEntry ? fitEntry.fitness : (item.fitness?.score ?? item.fitnessScore ?? 0.5),
           fitnessTier: fitEntry ? fitEntry.tier : (item.fitness?.tier || item.fitnessTier || FITNESS_TIERS.L1),
         });
@@ -1432,6 +1852,9 @@ export function createEchoMemoryKernel(options = {}) {
       counters.dedupedByActivePtrs += deduped;
       counters.selfEchoFiltered += selfEchoDropped;
       counters.coldPageIns += coldIns;
+      counters.stagedColdPageIns += stagedPageIns.length;
+      counters.duplicateInjectionCount += dupInTurn;
+      thrashState.duplicateInjectionCount += dupInTurn;
 
       const resolvedStage = String(res?.levelUsed || res?.level || res?.stage || (effectiveMode === REFLEX_MODES.DEEP ? 'L2' : 'L1')).toUpperCase();
       if (resolvedStage.startsWith('L0')) counters.l0ShortCircuits += 1;
@@ -1468,6 +1891,14 @@ export function createEchoMemoryKernel(options = {}) {
       if (abstained) counters.cragAbstain += 1;
       else if (verdict === 'ambiguous') counters.cragAmbiguous += 1;
       else counters.cragHigh += 1;
+
+      const acceptedCountThisTurn = abstained ? 0 : filtered.length;
+      if (acceptedCountThisTurn > 0) {
+        counters.acceptedEchoItems += acceptedCountThisTurn;
+        thrashState.acceptedEchoItems += acceptedCountThisTurn;
+        thrashState.pagedInFromCold += coldIns;
+      }
+      const turnThrashDiag = getThrashDiagnostics(sessionId);
 
       const resolvedReranker = res?.reranker || res?.l2?.reranker || null;
       if (resolvedReranker?.applied || res?.trace?.reranked) counters.rerankerApplied += 1;
@@ -1609,6 +2040,12 @@ export function createEchoMemoryKernel(options = {}) {
         blindspotAdvisory,
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
+        generationId: effectiveGenId,
+        stagedPageIns: abstained ? [] : stagedPageIns,
+        rejectedColdPageIns,
+        atomicGroups: res?.meta?.relational?.atomicGroups ?? res?.l1?.hybridMeta?.relational?.atomicGroups ?? null,
+        pairCouplings: res?.meta?.relational?.pairCouplings ?? res?.l1?.hybridMeta?.relational?.pairCouplings ?? null,
+        thrashDiagnostics: turnThrashDiag,
         supersededWarnings,
         crag,
         supersededWarning: res?.supersededWarning ?? null,
@@ -2112,6 +2549,7 @@ export function createEchoMemoryKernel(options = {}) {
       ok: true,
       version: 'echo-kernel/3.0',
       counters: { ...counters },
+      thrashDiagnostics: getThrashDiagnostics(),
       fitness: fit.counts,
       darwin: {
         generation: activeGenomeState.generation || 0,
@@ -2632,6 +3070,9 @@ export function createEchoMemoryKernel(options = {}) {
   return {
     recall,
     observeOutcome,
+    recordPageOut,
+    commitPageIns,
+    getThrashDiagnostics,
     getOutcomeDiagnostics: () => structuredClone(outcomeDiagnostics),
     applyFitnessAction,
     evolveNow,

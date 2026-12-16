@@ -6,6 +6,7 @@
 //
 // 独立模块设计：供合流阶段由 src/db/ptr.mjs 1 行重导出，错误码严格复用 CODES.PTR_MALFORMED。
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fail, CODES } from '../db/errors.mjs';
@@ -226,6 +227,8 @@ export function tryParseCorpusPtr(ptr) {
       kind: 'page',
       page,
       resultHash: null,
+      contentEpoch: null,
+      contentHash: null,
     };
   }
 
@@ -240,6 +243,8 @@ export function tryParseCorpusPtr(ptr) {
       kind: 'result',
       page: null,
       resultHash,
+      contentEpoch: null,
+      contentHash: null,
     };
   }
 
@@ -278,6 +283,388 @@ export function isCorpusResultPtr(value) {
   return parsed !== null && parsed.kind === 'result';
 }
 
+// ── RFC v4.3 §1.3 门牌服务端解析记录（contentEpoch + contentHash 绑定） ────────────
+
+const PTR_CONTENT_HASH_RE = /^[a-f0-9]{8,64}$/i;
+const V4LOG_PTR_RE = /^(v4log|log):([^#?]+)#(?:seq=)?(\d+)(?:-(\d+))?$/i;
+const MO_PTR_RE = /^(?:mo|ledger|墨):(\d+)$/i;
+
+export function computePtrContentHash(content) {
+  if (content === null || content === undefined) return null;
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function normalizeEpochValue(raw, fallback = 1) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  if (typeof raw === 'number') {
+    const intVal = normalizeOptionalInt(raw);
+    return intVal !== null ? intVal : fallback;
+  }
+  const s = String(raw).trim();
+  if (!s) return fallback;
+  if (/^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(s)) {
+    const intVal = normalizeOptionalInt(s);
+    return intVal !== null ? intVal : fallback;
+  }
+  return s;
+}
+
+function normalizeOptionalHash(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const s = String(raw).trim().toLowerCase();
+  return PTR_CONTENT_HASH_RE.test(s) ? s : null;
+}
+
+function normalizeOptionalInt(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+/**
+ * 解析兼容旧门牌字符串与带 `?e=<contentEpoch>&h=<contentHash>` 绑定参数的门牌或解析记录对象。
+ * 绝不破坏 `tryParseCorpusPtr` 对旧畸形串的严格拒收规则。
+ */
+export function parseBoundPtr(ptrOrRecord) {
+  if (ptrOrRecord && typeof ptrOrRecord === 'object') {
+    const basePtr = String(ptrOrRecord.ptr ?? ptrOrRecord.canonical ?? ptrOrRecord.ref ?? '').trim();
+    const parsedBase = basePtr ? parseBoundPtr(basePtr) : null;
+    const contentEpoch = ptrOrRecord.contentEpoch !== undefined && ptrOrRecord.contentEpoch !== null
+      ? normalizeEpochValue(ptrOrRecord.contentEpoch, parsedBase?.contentEpoch ?? 1)
+      : (parsedBase?.contentEpoch ?? null);
+    const contentHash = normalizeOptionalHash(ptrOrRecord.contentHash)
+      ?? (ptrOrRecord.content !== undefined ? computePtrContentHash(ptrOrRecord.content) : null)
+      ?? (parsedBase?.contentHash ?? null);
+    return {
+      ptr: parsedBase?.ptr ?? (basePtr || null),
+      namespace: ptrOrRecord.namespace ?? parsedBase?.namespace ?? null,
+      sessionId: ptrOrRecord.sessionId ?? ptrOrRecord.corpusId ?? parsedBase?.sessionId ?? null,
+      seqStart: normalizeOptionalInt(ptrOrRecord.seqStart) ?? parsedBase?.seqStart ?? null,
+      seqEnd: normalizeOptionalInt(ptrOrRecord.seqEnd) ?? parsedBase?.seqEnd ?? null,
+      byteStart: normalizeOptionalInt(ptrOrRecord.byteStart),
+      byteEnd: normalizeOptionalInt(ptrOrRecord.byteEnd),
+      sourceId: ptrOrRecord.sourceId ?? ptrOrRecord.echoSourceId ?? null,
+      aclScope: ptrOrRecord.aclScope ?? 'default',
+      contentEpoch,
+      contentHash,
+    };
+  }
+
+  if (typeof ptrOrRecord !== 'string') return null;
+  const raw = ptrOrRecord.trim();
+  if (!raw || raw.includes('\0')) return null;
+
+  let base = raw;
+  let contentEpoch = null;
+  let contentHash = null;
+  const qIdx = raw.indexOf('?');
+  if (qIdx > 0) {
+    // Reject extra '?' query markers
+    if (raw.indexOf('?', qIdx + 1) >= 0) return null;
+    base = raw.slice(0, qIdx);
+    const qs = raw.slice(qIdx + 1);
+    const params = new URLSearchParams(qs);
+    // P2-01: Reject duplicate binding parameters (`e` / `h`) and enforce symmetric safe-integer epoch bounds
+    const eVals = params.getAll('e');
+    const hVals = params.getAll('h');
+    if (eVals.length > 1 || hVals.length > 1) return null;
+    if (eVals.length === 1) {
+      const rawE = eVals[0];
+      if (!/^\d+$/.test(rawE || '')) return null;
+      const parsedEpoch = normalizeOptionalInt(rawE);
+      if (parsedEpoch === null) return null;
+      contentEpoch = parsedEpoch;
+    }
+    if (hVals.length === 1) {
+      const h = normalizeOptionalHash(hVals[0]);
+      if (!h) return null;
+      contentHash = h;
+    }
+  }
+
+  const corpusParsed = tryParseCorpusPtr(base);
+  if (corpusParsed) {
+    return {
+      ptr: corpusParsed.canonical,
+      raw,
+      namespace: CORPUS_NAMESPACE,
+      sessionId: corpusParsed.corpusId,
+      seqStart: corpusParsed.page,
+      seqEnd: corpusParsed.page,
+      byteStart: null,
+      byteEnd: null,
+      sourceId: null,
+      aclScope: 'default',
+      contentEpoch,
+      contentHash: contentHash ?? corpusParsed.resultHash ?? null,
+    };
+  }
+
+  const logMatch = V4LOG_PTR_RE.exec(base);
+  if (logMatch) {
+    const seqStart = Number(logMatch[3]);
+    const seqEnd = logMatch[4] !== undefined ? Number(logMatch[4]) : seqStart;
+    if (!Number.isSafeInteger(seqStart) || !Number.isSafeInteger(seqEnd) || seqEnd < seqStart) return null;
+    const ns = logMatch[1].toLowerCase();
+    const sess = logMatch[2];
+    const canonical = seqEnd === seqStart ? `${ns}:${sess}#seq=${seqStart}` : `${ns}:${sess}#seq=${seqStart}-${seqEnd}`;
+    return {
+      ptr: canonical,
+      raw,
+      namespace: ns,
+      sessionId: sess,
+      seqStart,
+      seqEnd,
+      byteStart: null,
+      byteEnd: null,
+      sourceId: null,
+      aclScope: 'default',
+      contentEpoch,
+      contentHash,
+    };
+  }
+
+  const moMatch = MO_PTR_RE.exec(base);
+  if (moMatch) {
+    const rowId = Number(moMatch[1]);
+    return {
+      ptr: `mo:${rowId}`,
+      raw,
+      namespace: 'mo',
+      sessionId: null,
+      seqStart: rowId,
+      seqEnd: rowId,
+      byteStart: null,
+      byteEnd: null,
+      sourceId: null,
+      aclScope: 'default',
+      contentEpoch,
+      contentHash,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 构造携带可选 `contentEpoch` 与 `contentHash` 绑定的 corpus 页门牌（不传时退化为标准旧门牌）。
+ */
+export function makeBoundCorpusPagePtr(corpusId, page, { contentEpoch = null, contentHash = null } = {}) {
+  const base = makeCorpusPagePtr(corpusId, page);
+  const parts = [];
+  if (contentEpoch !== null && contentEpoch !== undefined) {
+    const ep = normalizeOptionalInt(contentEpoch);
+    if (ep === null) {
+      fail(CODES.PTR_MALFORMED, `contentEpoch must be a non-negative safe integer: ${String(contentEpoch)}`, { contentEpoch });
+    }
+    parts.push(`e=${ep}`);
+  }
+  if (contentHash !== null && contentHash !== undefined) {
+    const h = normalizeOptionalHash(contentHash);
+    if (!h) {
+      fail(CODES.PTR_MALFORMED, `contentHash must be 8..64 hex characters: ${String(contentHash)}`, { contentHash });
+    }
+    parts.push(`h=${h}`);
+  }
+  return parts.length > 0 ? `${base}?${parts.join('&')}` : base;
+}
+
+/**
+ * 构造符合 RFC v4.3 §1.3 契约的服务端不可变门牌解析记录：
+ * `{ ptr, sourceId, contentEpoch, namespace, sessionId, seqStart, seqEnd, byteStart, byteEnd, aclScope, contentHash }`
+ */
+export function createPtrResolutionRecord(spec = {}) {
+  const parsed = parseBoundPtr(spec);
+  const rawPtr = typeof spec === 'string'
+    ? (parsed?.ptr ?? spec.trim())
+    : String(spec.ptr ?? parsed?.ptr ?? '').trim();
+  const contentHash = normalizeOptionalHash(spec?.contentHash)
+    ?? (spec?.content !== undefined ? computePtrContentHash(spec.content) : null)
+    ?? (parsed?.contentHash ?? null);
+  const contentEpoch = normalizeEpochValue(
+    spec?.contentEpoch ?? parsed?.contentEpoch,
+    1,
+  );
+  const seqStart = normalizeOptionalInt(spec?.seqStart ?? spec?.seq ?? spec?.page) ?? parsed?.seqStart ?? null;
+  const seqEnd = normalizeOptionalInt(spec?.seqEnd ?? spec?.seq ?? spec?.page) ?? parsed?.seqEnd ?? seqStart;
+  const byteStart = normalizeOptionalInt(spec?.byteStart);
+  const byteEnd = normalizeOptionalInt(spec?.byteEnd);
+  const sourceId = spec?.sourceId ?? spec?.echoSourceId ?? parsed?.sourceId ?? null;
+  const aclScope = spec?.aclScope != null && String(spec.aclScope).trim() !== ''
+    ? String(spec.aclScope).trim()
+    : 'default';
+
+  return Object.freeze({
+    ptr: rawPtr || null,
+    sourceId: sourceId != null && String(sourceId).trim() !== '' ? String(sourceId).trim().toLowerCase() : null,
+    contentEpoch,
+    namespace: spec?.namespace ?? parsed?.namespace ?? null,
+    sessionId: spec?.sessionId ?? spec?.corpusId ?? parsed?.sessionId ?? null,
+    seqStart,
+    seqEnd,
+    byteStart,
+    byteEnd,
+    aclScope,
+    contentHash,
+  });
+}
+
+/**
+ * 校验门牌记录的 `sourceId`、`namespace`、`aclScope`、`contentEpoch`、区间（seq/byte）
+ * 与（重新计算的）`contentHash` 是否与服务端原始绑定 `expected` 完全一致（P0-07）。
+ * 绝不把 `v4log:` 与 `log:` 混为一谈；若 `record` 自带 `content`，强制重算哈希并拒绝任何篡改。
+ */
+export function verifyPtrEpochBinding(record, expected = {}, opts = {}) {
+  if (!record || typeof record !== 'object') {
+    return { ok: false, code: 'PTR_RECORD_INVALID', reason: 'missing_ptr_record' };
+  }
+  const parsedRawPtr = typeof record.ptr === 'string' ? parseBoundPtr(record.ptr) : null;
+  const rawRecordEpoch = record.contentEpoch !== undefined && record.contentEpoch !== null && record.contentEpoch !== ''
+    ? record.contentEpoch
+    : (parsedRawPtr?.contentEpoch ?? null);
+  const rec = createPtrResolutionRecord(record);
+  if (!rec || !rec.ptr) {
+    return { ok: false, code: 'PTR_RECORD_INVALID', reason: 'missing_ptr_record' };
+  }
+
+  // 1. Namespace exact check (`v4log` !== `log`)
+  const expNamespace = expected.namespace != null && String(expected.namespace).trim() !== ''
+    ? String(expected.namespace).trim().toLowerCase()
+    : (typeof expected.ptr === 'string' ? parseBoundPtr(expected.ptr)?.namespace ?? null : null);
+  const actualNamespace = rec.namespace != null && String(rec.namespace).trim() !== ''
+    ? String(rec.namespace).trim().toLowerCase()
+    : (parsedRawPtr?.namespace ?? null);
+  if (expNamespace !== null) {
+    if (!actualNamespace || actualNamespace !== expNamespace) {
+      return {
+        ok: false,
+        code: 'NAMESPACE_MISMATCH',
+        reason: 'namespace_mismatch',
+        expectedNamespace: expNamespace,
+        actualNamespace,
+      };
+    }
+  }
+
+  // 2. SourceId exact check
+  if (expected.sourceId !== undefined && expected.sourceId !== null && String(expected.sourceId).trim() !== '') {
+    const expSrc = String(expected.sourceId).trim().toLowerCase();
+    if (!rec.sourceId || rec.sourceId !== expSrc) {
+      return {
+        ok: false,
+        code: 'SOURCE_SCOPE_MISMATCH',
+        reason: 'source_scope_mismatch',
+        expectedSourceId: expSrc,
+        actualSourceId: rec.sourceId,
+      };
+    }
+  }
+
+  // 3. ACL scope exact check
+  if (expected.aclScope !== undefined && expected.aclScope !== null && String(expected.aclScope).trim() !== '') {
+    const expAcl = String(expected.aclScope).trim();
+    if (!rec.aclScope || rec.aclScope !== expAcl) {
+      return {
+        ok: false,
+        code: 'ACL_SCOPE_MISMATCH',
+        reason: 'acl_scope_mismatch',
+        expectedAclScope: expAcl,
+        actualAclScope: rec.aclScope,
+      };
+    }
+  }
+
+  // 4. Content epoch check (rejects tampered or out-of-range epochs)
+  if (expected.contentEpoch !== undefined && expected.contentEpoch !== null && expected.contentEpoch !== '') {
+    const expEpoch = normalizeEpochValue(expected.contentEpoch, null);
+    if (expEpoch !== null) {
+      if (rawRecordEpoch !== null) {
+        const normalizedRawEpoch = normalizeEpochValue(rawRecordEpoch, null);
+        if (normalizedRawEpoch === null || normalizedRawEpoch !== expEpoch) {
+          return {
+            ok: false,
+            code: 'CONTENT_EPOCH_MISMATCH',
+            reason: 'content_epoch_mismatch',
+            expectedEpoch: expEpoch,
+            actualEpoch: normalizedRawEpoch ?? rawRecordEpoch,
+          };
+        }
+      } else if (opts.requireExplicitEpoch === true || rec.contentEpoch !== expEpoch) {
+        return {
+          ok: false,
+          code: 'CONTENT_EPOCH_MISMATCH',
+          reason: 'content_epoch_mismatch',
+          expectedEpoch: expEpoch,
+          actualEpoch: rawRecordEpoch,
+        };
+      }
+    }
+  }
+
+  // 5. Interval checks (seqStart / seqEnd / byteStart / byteEnd)
+  for (const field of ['seqStart', 'seqEnd', 'byteStart', 'byteEnd']) {
+    const expVal = normalizeOptionalInt(expected[field]);
+    if (expVal !== null) {
+      const actVal = normalizeOptionalInt(rec[field]);
+      if (actVal === null || actVal !== expVal) {
+        return {
+          ok: false,
+          code: 'RANGE_MISMATCH',
+          reason: 'range_mismatch',
+          field,
+          expectedValue: expVal,
+          actualValue: actVal,
+        };
+      }
+    }
+  }
+
+  // 6. Content hash check with mandatory recomputation whenever payload text/content is supplied
+  const recomputedFromRecord = record.content !== undefined && record.content !== null
+    ? computePtrContentHash(record.content)
+    : null;
+  const declaredRecordHash = record.contentHash !== undefined && record.contentHash !== null && record.contentHash !== ''
+    ? normalizeOptionalHash(record.contentHash)
+    : null;
+  // Reject malformed or self-contradictory declared contentHash on incoming record
+  if (record.contentHash !== undefined && record.contentHash !== null && record.contentHash !== '' && !declaredRecordHash) {
+    return {
+      ok: false,
+      code: 'CONTENT_HASH_MISMATCH',
+      reason: 'invalid_declared_content_hash',
+      expectedHash: normalizeOptionalHash(expected.contentHash),
+      actualHash: String(record.contentHash),
+    };
+  }
+  if (recomputedFromRecord !== null && declaredRecordHash !== null && declaredRecordHash !== recomputedFromRecord) {
+    return {
+      ok: false,
+      code: 'CONTENT_HASH_MISMATCH',
+      reason: 'tampered_content_hash',
+      expectedHash: recomputedFromRecord,
+      actualHash: declaredRecordHash,
+    };
+  }
+
+  const expHash = normalizeOptionalHash(expected.contentHash)
+    ?? (expected.content !== undefined && expected.content !== null ? computePtrContentHash(expected.content) : null);
+  const actualHash = recomputedFromRecord ?? declaredRecordHash ?? rec.contentHash;
+  if (expHash !== null) {
+    if (!actualHash || actualHash !== expHash) {
+      return {
+        ok: false,
+        code: 'CONTENT_HASH_MISMATCH',
+        reason: 'content_hash_mismatch',
+        expectedHash: expHash,
+        actualHash,
+      };
+    }
+  }
+
+  return { ok: true, code: null, record: rec };
+}
+
 export default {
   CORPUS_NAMESPACE,
   MAX_CORPUS_PAGE,
@@ -288,10 +675,15 @@ export default {
   formatCorpusPage,
   formatCorpusPtr,
   makeCorpusPagePtr,
+  makeBoundCorpusPagePtr,
   makeCorpusResultPtr,
   makeCorpusPtr,
   tryParseCorpusPtr,
   parseCorpusPtr,
+  parseBoundPtr,
+  computePtrContentHash,
+  createPtrResolutionRecord,
+  verifyPtrEpochBinding,
   isCorpusPtr,
   isCorpusPagePtr,
   isCorpusResultPtr,

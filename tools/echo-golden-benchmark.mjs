@@ -1119,12 +1119,29 @@ export async function evaluateMode(env, fixture, mode, options = {}) {
 
   const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
 
+  // P1-18: Strict separation of Abstention Recall (TP / (TP + FN)) and Abstention Precision (TP / (TP + FP)).
+  // Zero denominator (TP + FP === 0) reports null (N/A), never fabricated 0 or 1.
+  const abstentionTp = abstainCases.filter((x) => x.abstained).length;
+  const abstentionFn = abstainCases.length - abstentionTp;
+  const abstentionFp = positive.filter((x) => x.abstained).length;
+  const abstentionTn = positive.length - abstentionFp;
+  const abstentionRecall = (abstentionTp + abstentionFn) > 0
+    ? round4(abstentionTp / (abstentionTp + abstentionFn))
+    : null;
+  const abstentionPrecision = (abstentionTp + abstentionFp) > 0
+    ? round4(abstentionTp / (abstentionTp + abstentionFp))
+    : null;
+
   const metrics = {
     RecallAt5: round4(avg(positive.map((x) => x.recallAt5))),
     MRRAt10: round4(avg(positive.map((x) => x.rrAt10))),
     StaleFactSuppressionRate: round4(avg(staleCases.map((x) => (x.staleSuppressed ? 1 : 0)))),
     NegationTop1Acc: round4(avg(negationCases.map((x) => (x.top1Hit ? 1 : 0)))),
-    AbstainPrecision: round4(avg(abstainCases.map((x) => (x.abstainCorrect ? 1 : 0)))),
+    // True abstention metrics:
+    abstentionRecall,
+    abstentionPrecision,
+    // Backward-compatible legacy alias (historical name for TP / (TP + FN) = abstentionRecall):
+    AbstainPrecision: abstentionRecall ?? 0,
     P95LatencyMs: round3(percentile(latencies, 95)),
   };
 
@@ -1135,6 +1152,10 @@ export async function evaluateMode(env, fixture, mode, options = {}) {
     OverallTop1Acc: round4(avg(positive.map((x) => (x.top1Hit ? 1 : 0)))),
     FalseAbstainRate: round4(avg(positive.map((x) => (x.falseAbstain ? 1 : 0)))),
     AbstainRate: round4(avg(perQuery.map((x) => Number(x.abstained)))),
+    abstentionCounts: { tp: abstentionTp, fp: abstentionFp, fn: abstentionFn, tn: abstentionTn },
+    abstentionRecall,
+    abstentionPrecision,
+    legacyAbstainPrecisionAlias: 'metrics.AbstainPrecision is a backward-compatible alias for abstentionRecall (TP/(TP+FN)); true precision TP/(TP+FP) is metrics.abstentionPrecision (null when TP+FP=0).',
     AvgLatencyMs: round3(avg(latencies)),
   };
 
@@ -1150,12 +1171,15 @@ export async function evaluateMode(env, fixture, mode, options = {}) {
     const rows = perQuery.filter((x) => x.category === cat);
     const catLats = rows.map((x) => x.latencyMs);
     if (cat === 'negative_abstain') {
+      const catRec = round4(avg(rows.map((x) => (x.abstainCorrect ? 1 : 0))));
       byCategory[cat] = {
         count: rows.length,
         RecallAt5: null,
         MRRAt10: null,
         Top1Acc: null,
-        AbstainPrecision: round4(avg(rows.map((x) => (x.abstainCorrect ? 1 : 0)))),
+        abstentionRecall: catRec,
+        abstentionPrecision,
+        AbstainPrecision: catRec,
         AvgLatencyMs: round3(avg(catLats)),
         P95LatencyMs: round3(percentile(catLats, 95)),
       };
@@ -1275,7 +1299,10 @@ function parseScales(value) {
 }
 
 export async function runBenchmark(options = {}) {
-  const { path: fixturePath, data: fixture } = loadBenchmarkFixture(options.fixturePath || DEFAULT_FIXTURE_PATH);
+  const loaded = (options.fixture && typeof options.fixture === 'object')
+    ? { path: options.fixtureSourceLabel || 'in-memory-frozen-fixture', data: options.fixture, isInMemory: true }
+    : { ...loadBenchmarkFixture(options.fixturePath || DEFAULT_FIXTURE_PATH), isInMemory: false };
+  const { path: fixturePath, data: fixture, isInMemory } = loaded;
   const scales = parseScales(options.scaleCurve);
   const embedder = await resolveBenchmarkEmbedder(options);
   const diagnosticSyntheticEmbedder = isSyntheticBenchmarkEmbedder(embedder);
@@ -1288,7 +1315,7 @@ export async function runBenchmark(options = {}) {
   if (warning) (options.warn || console.error)(`\x1b[31m${warning}\x1b[0m`);
   const runs = [];
   for (const scale of scales) {
-    runs.push(await runAtScale(options, fixturePath, scaleFixture(fixture, scale), embedder));
+    runs.push(await runAtScale(options, fixturePath, scaleFixture(fixture, scale), embedder, { isInMemory }));
   }
   const main = runs[scales.indexOf(1) >= 0 ? scales.indexOf(1) : 0];
   return {
@@ -1315,7 +1342,7 @@ export async function runBenchmark(options = {}) {
   };
 }
 
-async function runAtScale(options, fixturePath, fixture, embedder) {
+async function runAtScale(options, fixturePath, fixture, embedder, { isInMemory = false } = {}) {
   const mode = options.mode || 'compare';
   if (!['legacy', 'hybrid', 'compare'].includes(mode)) {
     throw new Error(`Unsupported --mode=${mode}. Expected legacy | hybrid | compare`);
@@ -1325,7 +1352,7 @@ async function runAtScale(options, fixturePath, fixture, embedder) {
     const baseMeta = {
       benchmark: fixture.name,
       version: fixture.version,
-      fixturePath: path.relative(REPO_ROOT, fixturePath).replace(/\\/g, '/'),
+      fixturePath: isInMemory ? String(fixturePath) : path.relative(REPO_ROOT, fixturePath).replace(/\\/g, '/'),
       embedder: embedder.modelId || embedder.modelSpec?.modelId || embedder.fingerprint?.modelId,
       embedderModel: {
         kind: embedder.kind || 'external',
@@ -1356,6 +1383,12 @@ async function runAtScale(options, fixturePath, fixture, embedder) {
       MRRAt10: round4(hybrid.metrics.MRRAt10 - legacy.metrics.MRRAt10),
       StaleFactSuppressionRate: round4(hybrid.metrics.StaleFactSuppressionRate - legacy.metrics.StaleFactSuppressionRate),
       NegationTop1Acc: round4(hybrid.metrics.NegationTop1Acc - legacy.metrics.NegationTop1Acc),
+      abstentionRecall: (hybrid.metrics.abstentionRecall != null && legacy.metrics.abstentionRecall != null)
+        ? round4(hybrid.metrics.abstentionRecall - legacy.metrics.abstentionRecall)
+        : null,
+      abstentionPrecision: (hybrid.metrics.abstentionPrecision != null && legacy.metrics.abstentionPrecision != null)
+        ? round4(hybrid.metrics.abstentionPrecision - legacy.metrics.abstentionPrecision)
+        : null,
       AbstainPrecision: round4(hybrid.metrics.AbstainPrecision - legacy.metrics.AbstainPrecision),
       P95LatencyMs: round3(hybrid.metrics.P95LatencyMs - legacy.metrics.P95LatencyMs),
     };
@@ -1401,38 +1434,43 @@ export function formatBenchmarkReport(report) {
     lines.push(`  MRR@10                     | ${pct(report.legacy.metrics.MRRAt10)}  | ${pct(report.hybrid.metrics.MRRAt10)}  | ${deltaPct(report.delta.MRRAt10)}`);
     lines.push(`  StaleFactSuppressionRate   | ${pct(report.legacy.metrics.StaleFactSuppressionRate)}  | ${pct(report.hybrid.metrics.StaleFactSuppressionRate)}  | ${deltaPct(report.delta.StaleFactSuppressionRate)}`);
     lines.push(`  NegationTop1Acc            | ${pct(report.legacy.metrics.NegationTop1Acc)}  | ${pct(report.hybrid.metrics.NegationTop1Acc)}  | ${deltaPct(report.delta.NegationTop1Acc)}`);
-    lines.push(`  AbstainPrecision           | ${pct(report.legacy.metrics.AbstainPrecision)}  | ${pct(report.hybrid.metrics.AbstainPrecision)}  | ${deltaPct(report.delta.AbstainPrecision)}`);
+    const pctOrNa = (v) => (v === null || v === undefined || !Number.isFinite(v)) ? '    N/A' : pct(v);
+    const deltaPctOrNa = (a, b) => (a === null || a === undefined || b === null || b === undefined || !Number.isFinite(a) || !Number.isFinite(b)) ? '     N/A' : deltaPct(b - a);
+    lines.push(`  AbstentionRecall           | ${pct(report.legacy.metrics.abstentionRecall ?? report.legacy.metrics.AbstainPrecision)}  | ${pct(report.hybrid.metrics.abstentionRecall ?? report.hybrid.metrics.AbstainPrecision)}  | ${deltaPct((report.hybrid.metrics.abstentionRecall ?? report.hybrid.metrics.AbstainPrecision) - (report.legacy.metrics.abstentionRecall ?? report.legacy.metrics.AbstainPrecision))} (legacy recall alias: AbstainPrecision)`);
+    lines.push(`  AbstentionPrecision        | ${pctOrNa(report.legacy.metrics.abstentionPrecision)}  | ${pctOrNa(report.hybrid.metrics.abstentionPrecision)}  | ${deltaPctOrNa(report.legacy.metrics.abstentionPrecision, report.hybrid.metrics.abstentionPrecision)}`);
     lines.push(`  P95LatencyMs               | ${String(report.legacy.metrics.P95LatencyMs + 'ms').padStart(7)} | ${String(report.hybrid.metrics.P95LatencyMs + 'ms').padStart(7)} | ${(report.delta.P95LatencyMs >= 0 ? '+' : '') + report.delta.P95LatencyMs}ms`);
     lines.push(`  (Diag) FalseAbstainRate    | ${pct(report.legacy.diagnostics.FalseAbstainRate)}  | ${pct(report.hybrid.diagnostics.FalseAbstainRate)}  | ${deltaPct(report.hybrid.diagnostics.FalseAbstainRate - report.legacy.diagnostics.FalseAbstainRate)}`);
     lines.push('');
     lines.push('5-Category Breakdown (Legacy -> Hybrid):');
-    lines.push('  Category              | N  | Recall@5          | MRR@10            | Top1 / Abstain');
+    lines.push('  Category              | N  | Recall@5          | MRR@10            | Top1 / AbstRec');
     lines.push('  ----------------------+----+-------------------+-------------------+-------------------');
     for (const cat of Object.keys(report.legacy.byCategory)) {
       const l = report.legacy.byCategory[cat];
       const h = report.hybrid.byCategory[cat];
       const primary = cat === 'negative_abstain'
-        ? `${pct(l.AbstainPrecision)} -> ${pct(h.AbstainPrecision)}`
+        ? `${pct(l.abstentionRecall ?? l.AbstainPrecision)} -> ${pct(h.abstentionRecall ?? h.AbstainPrecision)}`
         : `${pct(l.Top1Acc)} -> ${pct(h.Top1Acc)}`;
       lines.push(`  ${cat.padEnd(21)} | ${String(l.count).padStart(2)} | ${pct(l.RecallAt5)} -> ${pct(h.RecallAt5)} | ${pct(l.MRRAt10)} -> ${pct(h.MRRAt10)} | ${primary}`);
     }
   } else {
+    const pctOrNa = (v) => (v === null || v === undefined || !Number.isFinite(v)) ? 'N/A' : pct(v);
     lines.push(`Mode: ${report.mode} | Impl: ${report.implementation}`);
     lines.push('');
-    lines.push('Core 6 Metrics:');
+    lines.push('Core Metrics:');
     lines.push(`  Recall@5                 : ${pct(report.metrics.RecallAt5)} (${report.metrics.RecallAt5})`);
     lines.push(`  MRR@10                   : ${pct(report.metrics.MRRAt10)} (${report.metrics.MRRAt10})`);
     lines.push(`  StaleFactSuppressionRate : ${pct(report.metrics.StaleFactSuppressionRate)} (${report.metrics.StaleFactSuppressionRate})`);
     lines.push(`  NegationTop1Acc          : ${pct(report.metrics.NegationTop1Acc)} (${report.metrics.NegationTop1Acc})`);
-    lines.push(`  AbstainPrecision         : ${pct(report.metrics.AbstainPrecision)} (${report.metrics.AbstainPrecision})`);
+    lines.push(`  AbstentionRecall         : ${pct(report.metrics.abstentionRecall ?? report.metrics.AbstainPrecision)} (${report.metrics.abstentionRecall ?? report.metrics.AbstainPrecision}) [legacy alias: AbstainPrecision]`);
+    lines.push(`  AbstentionPrecision      : ${pctOrNa(report.metrics.abstentionPrecision)} (${report.metrics.abstentionPrecision ?? 'N/A'})`);
     lines.push(`  P95LatencyMs             : ${report.metrics.P95LatencyMs} ms`);
     lines.push(`  (Diag) FalseAbstainRate  : ${pct(report.diagnostics.FalseAbstainRate)}`);
     lines.push('');
     lines.push('5-Category Breakdown:');
-    lines.push('  Category              | N  | Recall@5 | MRR@10  | Top1/Abstain | P95ms');
+    lines.push('  Category              | N  | Recall@5 | MRR@10  | Top1/AbstRec | P95ms');
     lines.push('  ----------------------+----+----------+---------+--------------+--------');
     for (const [cat, row] of Object.entries(report.byCategory)) {
-      const third = cat === 'negative_abstain' ? pct(row.AbstainPrecision) : pct(row.Top1Acc);
+      const third = cat === 'negative_abstain' ? pct(row.abstentionRecall ?? row.AbstainPrecision) : pct(row.Top1Acc);
       lines.push(`  ${cat.padEnd(21)} | ${String(row.count).padStart(2)} | ${pct(row.RecallAt5)}   | ${pct(row.MRRAt10)}  | ${third.padStart(12)} | ${String(row.P95LatencyMs).padStart(6)}`);
     }
   }

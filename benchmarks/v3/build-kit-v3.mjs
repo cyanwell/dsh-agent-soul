@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { cli, main, here, atomic, hash, requireThat as check } from './io.mjs';
 import { generate } from './pareto-radar-v3.mjs';
 import { selfCheck } from './self-check.mjs';
+import { validate, release } from './validate-benchmark-v3.mjs';
 
 export const archive='agentsoul-benchmark-kit-v3.zip';
 export const manifest=[
@@ -62,6 +63,7 @@ export async function build(){
   generate(true);
   const data=zip(manifest);
   atomic(here(archive),data);
+  validate(release(),{zipFile:here(archive)});
   console.log('OK  '+manifest.length+' files · '+archive+' · sha256 '+hash(data));
 }
 if(main(import.meta.url))cli(build);

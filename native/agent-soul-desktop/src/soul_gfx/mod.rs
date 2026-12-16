@@ -21,6 +21,7 @@ pub mod stencil;
 
 #[allow(unused_imports)]
 pub use aesthetics::{
+    paint_endfield_industrial_backdrop, paint_endfield_tactical_grid_wipe,
     paint_horizon_event_horizon_backdrop, paint_mood_border_beam, paint_p3r_diagonal_wipe,
     paint_rack_focus_scrim, MoodBeamState,
 };
@@ -119,6 +120,10 @@ pub struct SdfSurfaceStyle {
     pub refraction_strength: f32,
     pub blur_layer: BlurSourceLayer,
     pub noise_amount: f32,
+    /// `TacticalHud` 纯算术 24px 微点阵透明度（默认 `0.0`，仅 `TacticalHud` 为 `0.06`）
+    pub hud_grid_alpha: f32,
+    /// 单次 45° 精密扫光带进度（默认 `-1.0` 关闭，`0.0..=1.0` 仅在交互/入场弹簧活跃期间显示）
+    pub sweep_progress: f32,
     pub is_light: bool,
 }
 
@@ -177,8 +182,10 @@ impl SdfSurfaceStyle {
         });
         let [_, _, _, raw_a] = raw_fill.to_srgba_unmultiplied();
 
-        let blur_ratio = if eff_surface == SurfaceStyleOverride::Solid
-            || crate::theme::is_low_power_lite_mode()
+        let blur_ratio = if matches!(
+            eff_surface,
+            SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
+        ) || crate::theme::is_low_power_lite_mode()
         {
             0.0_f32
         } else if let Some(px) = ov.glass_blur_px {
@@ -246,6 +253,7 @@ impl SdfSurfaceStyle {
         let refraction_strength: f32;
         let blur_layer: BlurSourceLayer;
         let noise_amount: f32;
+        let mut hud_grid_alpha: f32 = 0.0;
 
         let explicit_surface = ov.surface_style;
         match eff_surface {
@@ -526,6 +534,50 @@ impl SdfSurfaceStyle {
                 refraction_strength = 0.0;
                 noise_amount = 0.0;
             }
+            SurfaceStyleOverride::TacticalHud => {
+                let corners = if ov.surface_style == Some(SurfaceStyleOverride::TacticalHud) {
+                    [2.0, 14.0, 2.0, 14.0]
+                } else if tp.use_chamfer && tp.chamfer_corners.iter().any(|&v| v > 0.25) {
+                    tp.chamfer_corners
+                } else {
+                    [2.0, 14.0, 2.0, 14.0]
+                };
+                shape = ClipShape::Chamfer45 { corners };
+                fa = if tp.is_light {
+                    raw_a.max(242)
+                } else {
+                    raw_a.max(232)
+                };
+                fill_top = palette::shift_rgb(raw_fill, 4, 5, 6, fa);
+                fill_bottom = palette::shift_rgb(raw_fill, -3, -3, -2, fa);
+                border_width = 1.15;
+                border_color = palette::mix_color(
+                    tp.border_glass,
+                    accent_col,
+                    if near_mouse { 0.44 } else { 0.24 },
+                    if tp.is_light { 228 } else { 216 },
+                );
+                border_color_alt = Color32::TRANSPARENT;
+                dual_rail_glow = 0.0;
+                double_border_inset = 0.0;
+                double_border_color = Color32::TRANSPARENT;
+                shadow_color = if tp.is_light {
+                    palette::mix_color(tp.text_primary, tp.bg_deep, 0.30, 24)
+                } else {
+                    palette::with_alpha(tp.bg_deep, 118)
+                };
+                shadow_blur = if tp.is_light { 5.0 } else { 6.5 };
+                shadow_offset = vec2(0.0, 2.0);
+                shimmer_strength = if top_shimmer { 0.48 } else { 0.22 };
+                blur_layer = BlurSourceLayer::None;
+                refraction_strength = 0.0;
+                noise_amount = tp.noise_amount.max(0.014);
+                hud_grid_alpha = if crate::theme::is_low_power_lite_mode() {
+                    0.0
+                } else {
+                    0.06
+                };
+            }
         }
         let _ = fa;
 
@@ -551,6 +603,8 @@ impl SdfSurfaceStyle {
             refraction_strength,
             blur_layer,
             noise_amount,
+            hud_grid_alpha,
+            sweep_progress: -1.0,
             is_light: tp.is_light,
         }
     }
@@ -574,6 +628,17 @@ impl SdfSurfaceStyle {
     pub fn with_dual_rail(mut self, alt: Color32, glow: f32) -> Self {
         self.border_color_alt = alt;
         self.dual_rail_glow = glow.clamp(0.0, 2.0);
+        self
+    }
+
+    /// 链式写入单次 45° 精密扫光进度（仅 `0.001..0.999` 有效，其余自动置 `-1.0` 休眠关闭）。
+    #[inline]
+    pub fn with_sweep_progress(mut self, progress: f32) -> Self {
+        self.sweep_progress = if progress.is_finite() && progress > 0.001 && progress < 0.999 {
+            progress.clamp(0.0, 1.0)
+        } else {
+            -1.0
+        };
         self
     }
 }
@@ -873,6 +938,9 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
             info.screen_size_px[1].max(1) as f32,
         );
     }
+    if let Some(loc) = &u.ppp {
+        gl.uniform_1_f32(Some(loc), ppp);
+    }
     if let Some(loc) = &u.shape_kind {
         gl.uniform_1_i32(Some(loc), shape_kind);
     }
@@ -966,6 +1034,17 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     }
     if let Some(loc) = &u.noise_amt {
         gl.uniform_1_f32(Some(loc), style.noise_amount);
+    }
+    if let Some(loc) = &u.hud_grid_alpha {
+        gl.uniform_1_f32(Some(loc), style.hud_grid_alpha.clamp(0.0, 0.35));
+    }
+    if let Some(loc) = &u.sweep_progress {
+        let p = if style.sweep_progress.is_finite() {
+            style.sweep_progress
+        } else {
+            -1.0
+        };
+        gl.uniform_1_f32(Some(loc), p);
     }
     if let Some(loc) = &u.refract_gain {
         gl.uniform_1_f32(Some(loc), style.refraction_strength);
@@ -1221,5 +1300,28 @@ mod tests {
         assert_eq!(solid.shimmer_strength, 0.0);
         assert_eq!(solid.fill_top, solid.fill_bottom);
         assert_eq!(solid.fill_top.a(), 255);
+
+        // 8. TacticalHud: 非对称微切角 [2,14,2,14] + 1.15px 锐利边线 + 0 Kawase 模糊 + 0.06 微点阵 + 单次扫光可控
+        let tactical = build_for(SurfaceStyleOverride::TacticalHud);
+        assert_eq!(
+            tactical.shape,
+            ClipShape::Chamfer45 {
+                corners: [2.0, 14.0, 2.0, 14.0]
+            }
+        );
+        assert!((tactical.border_width - 1.15).abs() < 1e-4);
+        assert_eq!(tactical.blur_layer, BlurSourceLayer::None);
+        assert_eq!(tactical.refraction_strength, 0.0);
+        assert!((tactical.hud_grid_alpha - 0.06).abs() < 1e-5);
+        assert!(tactical.sweep_progress < 0.0);
+
+        let swept = tactical.with_sweep_progress(0.42);
+        assert!((swept.sweep_progress - 0.42).abs() < 1e-5);
+        assert!(tactical.with_sweep_progress(1.0).sweep_progress < 0.0);
+        assert!(tactical.with_sweep_progress(0.0).sweep_progress < 0.0);
+
+        let rect = Rect::from_min_size(pos2(16.0, 16.0), vec2(240.0, 120.0));
+        let tactical_shapes = build_sdf_surface_shapes(rect, &swept);
+        assert!(!tactical_shapes.is_empty());
     }
 }

@@ -158,6 +158,14 @@ impl GalaxyDimension {
                 Self::Ops => Color32::from_rgb(0x10, 0x23, 0x2C),
                 Self::Events => Color32::from_rgb(0x98, 0x26, 0x23),
             },
+            ThemeId::EndfieldIndustrial => match self {
+                Self::Echo => Color32::from_rgb(0xFF, 0xE1, 0x00),
+                Self::Vital => Color32::from_rgb(0x00, 0xD4, 0xAA),
+                Self::Capability => Color32::from_rgb(0x5C, 0xC8, 0xFF),
+                Self::Archive => Color32::from_rgb(0x9A, 0xA5, 0xB1),
+                Self::Ops => Color32::from_rgb(0xFF, 0xEE, 0x55),
+                Self::Events => Color32::from_rgb(0xFF, 0x6B, 0x4A),
+            },
         }
     }
 }

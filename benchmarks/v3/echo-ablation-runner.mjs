@@ -19,7 +19,17 @@ import { buildIsotropyFrame } from '../../src/db/echo-isotropy.mjs';
 import {
   selfDrivingRelationalRerank,
   pacBayesPairedUpperBound,
+  buildNormalizedLaplacianCSR,
+  precomputeChebyshevHeatCoefficients,
+  chebyshevHeatKernelDiffuse,
+  projectUnitSoftWhiteDirection,
 } from '../../src/db/echo-math-kernel.mjs';
+import {
+  buildRelationalKernel as buildV43OperatorKernel,
+  iterateNonBacktrackingBP,
+  scoreEvidenceCandidates,
+  buildEvidenceBundles,
+} from '../../src/db/echo-relational-operator.mjs';
 import { packMemoryCandidatesForContext } from '../../src/agent/context-manager.mjs';
 
 const NOW = Date.UTC(2025, 0, 15, 12);
@@ -1175,11 +1185,23 @@ function buildBaselineCandidates(dataset, docVectors, adjacency, queryObj, qVec)
     frontier = nextFrontier;
   }
 
-  // Run ECHO v4.2 signed-edge rerank (Arm A baseline)
+  // Run ECHO v4.2 signed-edge rerank (Arm A baseline for 5-arm ablation)
   const exactNegEdges = buildExactSupersedeEdges(pool, supersededMap);
   const signedRes = exactNegEdges.length > 0
     ? signedEdgeRerank(pool.map((c) => ({ ...c, baseScore: c.score })), exactNegEdges)
     : { items: pool.map((c) => ({ ...c, evidenceScore: c.score, rankScore: c.score })) };
+
+  // P1-10: True v4.2.9 pre-SCC-Kahn baseline for 6-arm A0 (continuous Phase 1 scoring only,
+  // explicitly disabling v4.3 SCC cycle isolation, Phase 2 discrete dominance projection, and Phase 3 terminal SCC-Kahn order)
+  const a0LegacyCandidates = exactNegEdges.length > 0
+    ? signedEdgeRerank(pool.map((c) => ({ ...c, baseScore: c.score })), exactNegEdges, {
+      enforceDominance: false,
+      skipSccCycleIsolation: true,
+    })
+      .items
+      .slice()
+      .sort((a, b) => (b.rankScore - a.rankScore) || ((a.originalIdx ?? 0) - (b.originalIdx ?? 0)))
+    : pool.map((c) => ({ ...c, evidenceScore: c.score, rankScore: c.score }));
 
   // Build exact supersede edge specs scoped to the pool
   const poolIds = new Set(signedRes.items.map((c) => c.id));
@@ -1213,12 +1235,13 @@ function buildBaselineCandidates(dataset, docVectors, adjacency, queryObj, qVec)
     intent,
     temporalSpec,
     aCandidates: signedRes.items,
+    a0LegacyCandidates,
     poolSupersedes,
     poolPositiveEdges,
   };
 }
 
-function evaluatePackerSafetyAndHardConstraints(rankedCandidates, queryObj, memoryBudget) {
+function evaluatePackerSafetyAndHardConstraints(rankedCandidates, queryObj, memoryBudget, packOpts = {}) {
   const topForPack = rankedCandidates.slice(0, 10).map((c) => ({
     ...c,
     isHardConstraint: Boolean(c.isHardConstraint),
@@ -1226,11 +1249,52 @@ function evaluatePackerSafetyAndHardConstraints(rankedCandidates, queryObj, memo
   const beforeEvidence = topForPack.map((c) => c.evidenceScore);
   const beforeScore = topForPack.map((c) => c.score);
 
+  const idxByTopId = new Map();
+  topForPack.forEach((c, idx) => idxByTopId.set(String(c.id), idx));
+
+  const mappedAtomicGroups = [];
+  if (Array.isArray(packOpts.atomicGroups)) {
+    for (const grp of packOpts.atomicGroups) {
+      const rawIds = Array.isArray(grp?.memberIds) ? grp.memberIds : [];
+      const memberIndices = [];
+      let allPresent = rawIds.length > 0;
+      for (const mid of rawIds) {
+        const idx = idxByTopId.get(String(mid));
+        if (idx === undefined) {
+          allPresent = false;
+          break;
+        }
+        memberIndices.push(idx);
+      }
+      if (allPresent && memberIndices.length >= 2) {
+        mappedAtomicGroups.push({
+          groupId: grp.groupId,
+          memberIndices,
+          isHard: Boolean(grp.isHard),
+        });
+      }
+    }
+  }
+
+  const mappedPairCouplings = [];
+  if (Array.isArray(packOpts.pairCouplings)) {
+    for (const pc of packOpts.pairCouplings) {
+      const uIdx = idxByTopId.get(String(pc?.uId));
+      const vIdx = idxByTopId.get(String(pc?.vId));
+      const w = Number(pc?.weight);
+      if (uIdx !== undefined && vIdx !== undefined && uIdx !== vIdx && Number.isFinite(w) && w !== 0) {
+        mappedPairCouplings.push({ uIdx, vIdx, weight: w });
+      }
+    }
+  }
+
   const packRes = topForPack.length > 0
     ? packMemoryCandidatesForContext(topForPack, [], {
       packerMode: 'dsb',
       budget: memoryBudget,
       envelopeTokens: 16,
+      ...(mappedAtomicGroups.length > 0 ? { atomicGroups: mappedAtomicGroups } : {}),
+      ...(mappedPairCouplings.length > 0 ? { pairCouplings: mappedPairCouplings } : {}),
     })
     : null;
 
@@ -1241,8 +1305,10 @@ function evaluatePackerSafetyAndHardConstraints(rankedCandidates, queryObj, memo
       break;
     }
   }
-  const budgetOverflow = Boolean(packRes && packRes.ok && Number(packRes.usedTokens) > memoryBudget);
-  const violation = mutated || budgetOverflow;
+  // P0-11: Explicitly account for infeasible hard budget (packRes.ok === false) and overflow; NEVER silently ignore.
+  const infeasible = Boolean(packRes && packRes.ok === false);
+  const budgetOverflow = Boolean(packRes && Number(packRes.usedTokens) > memoryBudget);
+  const violation = mutated || budgetOverflow || infeasible;
 
   let hardConstraintRetained = null;
   if (queryObj.isHardConstraint && queryObj.expectedIds.length > 0) {
@@ -1251,7 +1317,16 @@ function evaluatePackerSafetyAndHardConstraints(rankedCandidates, queryObj, memo
     hardConstraintRetained = queryObj.expectedIds.some((eid) => selectedIds.has(eid) && top5Ids.has(eid)) ? 1 : 0;
   }
 
-  return { violation, mutated, budgetOverflow, hardConstraintRetained };
+  return {
+    violation,
+    mutated,
+    budgetOverflow,
+    infeasible,
+    hardConstraintRetained,
+    atomicGroupsPassed: mappedAtomicGroups.length,
+    pairCouplingsPassed: mappedPairCouplings.length,
+    atomicGroupsIntact: packRes?.metrics?.atomicGroupsIntact ?? null,
+  };
 }
 
 function runSingleArmForQuery(arm, context, queryObj, qVec, isotropyFrame, nowMs, memoryBudget) {
@@ -1395,6 +1470,10 @@ function summarizeArmRuns(arm, runs) {
   const negFalseAnswers = negativeRuns.map((r) => (r.abstained ? 0 : 1));
   const hardRetained = hardRuns.map((r) => r.packerCheck.hardConstraintRetained);
   const budgetViolations = runs.map((r) => (r.packerCheck.violation ? 1 : 0));
+  const infeasibleCount = runs.reduce((acc, r) => acc + (r.packerCheck.infeasible ? 1 : 0), 0);
+  const budgetOverflowCount = runs.reduce((acc, r) => acc + (r.packerCheck.budgetOverflow ? 1 : 0), 0);
+  const atomicGroupsPassedTotal = runs.reduce((acc, r) => acc + (Number(r.packerCheck.atomicGroupsPassed) || 0), 0);
+  const pairCouplingsPassedTotal = runs.reduce((acc, r) => acc + (Number(r.packerCheck.pairCouplingsPassed) || 0), 0);
 
   const isRelationalArm = arm === 'v43_1hop_no_heat' || arm === 'v43_3hop_banach' || arm === 'v43_full';
   const rhos = isRelationalArm ? runs.map((r) => r.rho).filter(Number.isFinite) : [];
@@ -1416,6 +1495,10 @@ function summarizeArmRuns(arm, runs) {
     negativeFalseAnswerRate: avg(negFalseAnswers),
     hardConstraintRetentionRate: avg(hardRetained),
     tokenBudgetViolationRate: avg(budgetViolations),
+    infeasibleCount,
+    budgetOverflowCount,
+    atomicGroupsPassedTotal,
+    pairCouplingsPassedTotal,
     meanBoundedLoss: avg(losses),
     avgRho: isRelationalArm ? avg(rhos) : null,
     maxCertifiedErrorBound: isRelationalArm && bounds.length > 0 ? round6(Math.max(...bounds)) : null,
@@ -1616,6 +1699,744 @@ export function runEchoV43FiveArmAblation(opts = {}) {
   };
 }
 
+// ============================================================================
+// ECHO v4.3 Six-Arm Pre-Registered Ablation Matrix (RFC §5, hypothesisCount=6)
+// ============================================================================
+
+export const V43_SIX_ARMS = Object.freeze([
+  'A0', // Baseline: 4.2.9-preview.1 (ECHO + CRAG + signed rerank)
+  'A1', // Only soft-whitening direction projection
+  'A2', // Only positive-edge Chebyshev heat kernel
+  'A3', // Only non-backtracking BP (gamma = 0.70, fixed seeds & edges)
+  'A4', // Only single-passage & direct-pair marginal competition G(T | Y)
+  'A5', // Only terminal SCC-safe exact supersession topological order
+]);
+
+export const V43_SIX_ARM_SPECS = Object.freeze({
+  A0: { label: 'Baseline (4.2.9-preview.1, pre-SCC-Kahn)', uniqueChange: 'none', target: 'control_baseline' },
+  A1: { label: 'Soft-Whitening Only', uniqueChange: 'soft_whitening_projection', target: 'geometric_projection' },
+  A2: { label: 'Positive-Edge Heat Kernel Only', uniqueChange: 'positive_chebyshev_heat_kernel', target: 'heat_diffusion' },
+  A3: { label: 'Directional Soft Gate + Non-Backtracking BP (gamma=0.70, coupled)', uniqueChange: 'directional_soft_gate_and_non_backtracking_bp', target: 'bp_propagation' },
+  A4: { label: 'Marginal Bundle Competition G(T|Y) + AtomicGroup Packing', uniqueChange: 'marginal_bundle_competition_and_packer_coupling', target: 'bundle_selection' },
+  A5: { label: 'Terminal SCC-Safe Topological Order Only', uniqueChange: 'terminal_scc_topological_order', target: 'hard_partial_order' },
+});
+
+/**
+ * Tarjan SCC decomposition to isolate cyclic supersession edges without dropping
+ * acyclic components (RFC §1.2 & §5 Arm A5).
+ */
+function sccSafeSupersessionLinearize(candidates, poolSupersedes) {
+  const n = candidates.length;
+  if (n <= 1 || !Array.isArray(poolSupersedes) || poolSupersedes.length === 0) {
+    return { items: candidates.slice(), cyclicEdgesStripped: 0, appliedEdges: 0 };
+  }
+  const idxById = new Map();
+  candidates.forEach((c, i) => idxById.set(String(c.id), i));
+
+  // Build valid same-source directed edges newIdx -> oldIdx
+  const validEdges = [];
+  const adj = Array.from({ length: n }, () => []);
+  for (const e of poolSupersedes) {
+    const u = idxById.get(String(e.newId ?? e.fromId));
+    const v = idxById.get(String(e.oldId ?? e.toId));
+    if (u === undefined || v === undefined || u === v) continue;
+    const sU = String(candidates[u]?.echoSourceId ?? '');
+    const sV = String(candidates[v]?.echoSourceId ?? '');
+    if (!sU || !sV || sU !== sV) continue;
+    if (candidates[v]?.appendOnly || candidates[v]?.mutability === 'append_only') continue;
+    validEdges.push({ u, v, raw: e });
+    adj[u].push(v);
+  }
+  if (validEdges.length === 0) {
+    return { items: candidates.slice(), cyclicEdgesStripped: 0, appliedEdges: 0 };
+  }
+
+  // Tarjan SCC
+  let timer = 0;
+  const disc = new Int32Array(n).fill(-1);
+  const low = new Int32Array(n);
+  const onStack = new Uint8Array(n);
+  const stack = [];
+  const compId = new Int32Array(n).fill(-1);
+  const compSize = [];
+
+  const dfs = (u) => {
+    disc[u] = low[u] = timer++;
+    stack.push(u);
+    onStack[u] = 1;
+    for (const v of adj[u]) {
+      if (disc[v] === -1) {
+        dfs(v);
+        if (low[v] < low[u]) low[u] = low[v];
+      } else if (onStack[v]) {
+        if (disc[v] < low[u]) low[u] = disc[v];
+      }
+    }
+    if (low[u] === disc[u]) {
+      const cid = compSize.length;
+      let sz = 0;
+      while (true) {
+        const w = stack.pop();
+        onStack[w] = 0;
+        compId[w] = cid;
+        sz += 1;
+        if (w === u) break;
+      }
+      compSize.push(sz);
+    }
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    if (disc[i] === -1) dfs(i);
+  }
+
+  // Strip edges inside cyclic SCCs (|SCC| > 1); keep all acyclic edges
+  const acyclicEdges = [];
+  let cyclicEdgesStripped = 0;
+  for (const e of validEdges) {
+    if (compId[e.u] === compId[e.v] && compSize[compId[e.u]] > 1) {
+      cyclicEdgesStripped += 1;
+      continue;
+    }
+    acyclicEdges.push({
+      newIdx: e.u,
+      oldIdx: e.v,
+      newId: candidates[e.u].id,
+      oldId: candidates[e.v].id,
+      kind: 'supersedes',
+      polarity: -1,
+      sourceId: candidates[e.u].echoSourceId,
+      echoSourceId: candidates[e.u].echoSourceId,
+    });
+  }
+
+  if (acyclicEdges.length === 0) {
+    return { items: candidates.slice(), cyclicEdgesStripped, appliedEdges: 0 };
+  }
+  const lin = linearizeExactSupersessionOrder(candidates, acyclicEdges);
+  return {
+    items: lin.items,
+    cyclicEdgesStripped,
+    appliedEdges: acyclicEdges.length,
+  };
+}
+
+function runSingleSixArmForQuery(arm, context, queryObj, qVec, isotropyFrame, memoryBudget) {
+  const { intent, poolSupersedes, poolPositiveEdges } = context;
+  // P1-10: Anchor all 6 arms to true v4.2.9 pre-SCC-Kahn baseline so A5 measures terminal SCC-Kahn independently
+  const aCandidates = context.a0LegacyCandidates || context.aCandidates;
+  const n = aCandidates.length;
+  const maxBase = Math.max(1e-9, ...aCandidates.map((c) => Math.max(0, Number(c.rankScore ?? c.score) || 0)));
+
+  let ranked = aCandidates.map((c) => ({ ...c }));
+  let rounds = null;
+  let errorBound = null;
+  let gateClosedRate = null;
+  let atomicGroups = [];
+  let pairCouplings = [];
+  let cyclicEdgesStripped = 0;
+
+  if (arm === 'A0') {
+    // Control baseline: unchanged v4.2.9-preview.1 candidates
+  } else if (arm === 'A1') {
+    // Only soft-whitening direction projection
+    const qProj = isotropyFrame ? projectUnitSoftWhiteDirection(qVec, isotropyFrame) : null;
+    if (qProj) {
+      ranked = aCandidates.map((c) => {
+        const dProj = c.vector ? projectUnitSoftWhiteDirection(c.vector, isotropyFrame) : null;
+        const swCos = dProj ? Math.max(0, unitDot(qProj, dProj)) : 0;
+        const base = Math.max(0, Number(c.rankScore ?? c.score) || 0);
+        const rankScore = base + 0.25 * maxBase * swCos;
+        return { ...c, evidenceScore: c.evidenceScore ?? c.score, rankScore };
+      });
+      ranked.sort((a, b) => (b.rankScore - a.rankScore) || String(a.id).localeCompare(String(b.id)));
+    }
+  } else if (arm === 'A2') {
+    // Only positive-edge Chebyshev heat kernel
+    if (n > 1 && poolPositiveEdges.length > 0) {
+      const idxById = new Map(aCandidates.map((c, i) => [String(c.id), i]));
+      const dedup = new Map();
+      for (const e of poolPositiveEdges) {
+        const u = idxById.get(String(e.fromId));
+        const v = idxById.get(String(e.toId));
+        if (u === undefined || v === undefined || u === v) continue;
+        const lo = Math.min(u, v);
+        const hi = Math.max(u, v);
+        const k = `${lo}:${hi}`;
+        const w = Math.max(0, Math.min(1, Number(e.weight) || 1));
+        if (w > (dedup.get(k) || 0)) dedup.set(k, w);
+      }
+      const csrEdges = [];
+      for (const [k, w] of dedup.entries()) {
+        const [u, v] = k.split(':').map(Number);
+        csrEdges.push({ u, v, weight: w });
+      }
+      if (csrEdges.length > 0) {
+        const csr = buildNormalizedLaplacianCSR(n, csrEdges);
+        const plan = precomputeChebyshevHeatCoefficients(0.8, 12);
+        const seedVec = new Float64Array(n);
+        for (let i = 0; i < n; i += 1) {
+          seedVec[i] = Math.max(0, Number(aCandidates[i].rankScore ?? aCandidates[i].score) || 0) / maxBase;
+        }
+        const diffused = chebyshevHeatKernelDiffuse(csr, seedVec, { t: 0.8, order: 12, coefficients: plan });
+        ranked = aCandidates.map((c, i) => {
+          const base = Math.max(0, Number(c.rankScore ?? c.score) || 0);
+          const rankScore = base + 0.35 * maxBase * Math.max(0, diffused[i]);
+          return { ...c, evidenceScore: c.evidenceScore ?? c.score, rankScore };
+        });
+        ranked.sort((a, b) => (b.rankScore - a.rankScore) || String(a.id).localeCompare(String(b.id)));
+      }
+    }
+  } else if (arm === 'A3') {
+    // Only non-backtracking BP (gamma = 0.70, fixed seeds & edges, no soft-whitening / heat / bundle / topo)
+    const hardNegVals = aCandidates.slice(Math.min(8, n)).map((c) => Number(c.rawCos || 0)).filter(Number.isFinite);
+    const queryStats = hardNegVals.length >= 4
+      ? { hardNegatives: hardNegVals, statsSource: 'query_pool_hard_negatives', tau: 0, beta: 2.0 }
+      : null;
+    const directSeeds = aCandidates.map((c) => Math.max(0, Number(c.rankScore ?? c.score) || 0) / maxBase);
+    const kernel = buildV43OperatorKernel(aCandidates, poolPositiveEdges, queryStats, {
+      kappaOut: 0.85,
+      kappaIn: 0.85,
+      enableImplicitEdges: false,
+    });
+    const bp = iterateNonBacktrackingBP(kernel, directSeeds, { gamma: 0.70, minRounds: 4, maxRounds: 8, relL1Tol: 0.01 });
+    const scored = scoreEvidenceCandidates(aCandidates, bp, { directSeeds, vectors: kernel.vectors });
+    rounds = bp.rounds;
+    errorBound = bp.errorBound;
+    gateClosedRate = kernel.diagnostics.gateClosedRate;
+    ranked = aCandidates.map((c, i) => ({
+      ...c,
+      evidenceScore: c.evidenceScore ?? c.score,
+      rankScore: scored.u[i],
+    }));
+    ranked.sort((a, b) => (b.rankScore - a.rankScore) || String(a.id).localeCompare(String(b.id)));
+  } else if (arm === 'A4') {
+    // Only single-passage & direct-pair marginal competition G(T | Y) (no soft-whitening / heat / BP / topo)
+    const nodesForBundle = aCandidates.map((c) => {
+      const normScore = Math.max(0, Number(c.rankScore ?? c.score) || 0) / maxBase;
+      return {
+        ...c,
+        v: normScore,
+        u: normScore,
+        directScore: normScore,
+      };
+    });
+    const bundles = buildEvidenceBundles(
+      nodesForBundle,
+      poolPositiveEdges,
+      null,
+      [],
+      { maxSlots: n },
+      { protectedSeats: Math.min(12, n) },
+    );
+    atomicGroups = bundles.atomicGroups;
+    pairCouplings = bundles.pairCouplings;
+    const rankByIdx = new Map();
+    bundles.selectedIndices.forEach((idx, pos) => rankByIdx.set(idx, pos));
+    ranked = bundles.selectedIndices.map((idx, pos) => ({
+      ...aCandidates[idx],
+      evidenceScore: aCandidates[idx].evidenceScore ?? aCandidates[idx].score,
+      rankScore: (n - pos) / Math.max(1, n),
+      bundleRank: pos,
+    }));
+    for (let i = 0; i < n; i += 1) {
+      if (!rankByIdx.has(i)) {
+        ranked.push({
+          ...aCandidates[i],
+          evidenceScore: aCandidates[i].evidenceScore ?? aCandidates[i].score,
+          rankScore: 0,
+        });
+      }
+    }
+  } else if (arm === 'A5') {
+    // Only terminal SCC-safe exact supersession topological order
+    const linRes = sccSafeSupersessionLinearize(aCandidates, poolSupersedes);
+    ranked = linRes.items;
+    cyclicEdgesStripped = linRes.cyclicEdgesStripped;
+  }
+
+  // Evaluate CRAG gate strictly on original evidenceScore (A3 invariant)
+  const cragView = ranked.map((c) => ({
+    ...c,
+    score: Number.isFinite(Number(c.evidenceScore)) ? Number(c.evidenceScore) : Number(c.score || 0),
+  }));
+  const gate = evaluateCragGate({ query: queryObj.query, intent, candidates: cragView });
+  // P1-10: Arm A4 passes its atomicGroups & pairCouplings directly into the dSB packer
+  const packerCheck = evaluatePackerSafetyAndHardConstraints(
+    ranked,
+    queryObj,
+    memoryBudget,
+    arm === 'A4' ? { atomicGroups, pairCouplings } : {},
+  );
+
+  return {
+    ids: ranked.map((c) => String(c.id)),
+    abstained: Boolean(gate.abstained),
+    cragState: gate.cragState,
+    rounds,
+    errorBound,
+    gateClosedRate,
+    atomicGroupCount: atomicGroups.length,
+    pairCouplingCount: pairCouplings.length,
+    cyclicEdgesStripped,
+    packerCheck,
+  };
+}
+
+function summarizeSixArmSplit(splitName, splitQueries, runsByArm, { hypothesisCount = 6, delta = 0.05 } = {}) {
+  const idSet = new Set(splitQueries.map((q) => q.id));
+  const arms = {};
+  const splitRunsByArm = {};
+
+  for (const arm of V43_SIX_ARMS) {
+    const filtered = runsByArm[arm].filter((r) => idSet.has(r.query.id));
+    splitRunsByArm[arm] = filtered;
+    const baseSummary = summarizeArmRuns(arm, filtered);
+    const roundsVals = filtered.map((r) => r.rounds).filter(Number.isFinite);
+    const errVals = filtered.map((r) => r.errorBound).filter(Number.isFinite);
+    const closedVals = filtered.map((r) => r.gateClosedRate).filter(Number.isFinite);
+    const grpVals = filtered.map((r) => r.atomicGroupCount).filter(Number.isFinite);
+    const cycStripped = filtered.reduce((acc, r) => acc + (Number(r.cyclicEdgesStripped) || 0), 0);
+    arms[arm] = {
+      ...baseSummary,
+      spec: V43_SIX_ARM_SPECS[arm],
+      avgRounds: roundsVals.length > 0 ? avg(roundsVals) : null,
+      maxErrorBound: errVals.length > 0 ? round6(Math.max(...errVals)) : null,
+      avgGateClosedRate: closedVals.length > 0 ? avg(closedVals) : null,
+      avgAtomicGroups: arm === 'A4' && grpVals.length > 0 ? avg(grpVals) : null,
+      cyclicEdgesStripped: arm === 'A5' ? cycStripped : 0,
+    };
+  }
+
+  // Paired PAC-Bayes-kl upper bound for each experimental arm (A1..A5) against A0 with hypothesisCount = 6
+  const a0Runs = splitRunsByArm.A0;
+  const pacBayesByArm = {};
+  const deltasVsA0 = {};
+  const a0Metrics = arms.A0;
+
+  for (const arm of V43_SIX_ARMS) {
+    if (arm === 'A0') continue;
+    const expRuns = splitRunsByArm[arm];
+    const diffs = [];
+    for (let i = 0; i < a0Runs.length; i += 1) {
+      const lossA0 = computeBoundedQueryLoss(a0Runs[i]);
+      const lossExp = computeBoundedQueryLoss(expRuns[i]);
+      diffs.push(Math.max(-1, Math.min(1, lossExp - lossA0)));
+    }
+    const pb = pacBayesPairedUpperBound(diffs, { hypothesisCount, delta });
+    pacBayesByArm[arm] = {
+      arm,
+      split: splitName,
+      n: pb.sampleCount,
+      empiricalMeanDiff: round6(pb.empiricalMean),
+      upperBound: round6(pb.upperBound),
+      delta: pb.delta,
+      hypothesisCount: pb.hypothesisCount,
+      passed: Boolean(pb.valid && pb.upperBound <= 0),
+    };
+    const m = arms[arm];
+    const diffOrNull = (a, b) => (a == null || b == null ? null : round6(a - b));
+    deltasVsA0[arm] = {
+      recallAt1: diffOrNull(m.recallAt1, a0Metrics.recallAt1),
+      recallAt5: diffOrNull(m.recallAt5, a0Metrics.recallAt5),
+      mrrAt10: diffOrNull(m.mrrAt10, a0Metrics.mrrAt10),
+      ndcgAt10: diffOrNull(m.ndcgAt10, a0Metrics.ndcgAt10),
+      staleFactErrorRate: diffOrNull(m.staleFactErrorRate, a0Metrics.staleFactErrorRate),
+      negativeFalseAnswerRate: diffOrNull(m.negativeFalseAnswerRate, a0Metrics.negativeFalseAnswerRate),
+      meanBoundedLoss: diffOrNull(m.meanBoundedLoss, a0Metrics.meanBoundedLoss),
+    };
+  }
+
+  return {
+    split: splitName,
+    queryCount: splitQueries.length,
+    arms,
+    deltasVsA0,
+    pacBayesByArm,
+  };
+}
+
+/**
+ * Six-arm pre-registered offline ablation runner (RFC §5).
+ * Strictly preserves `runEchoAblation()` and `runEchoV43FiveArmAblation()` unchanged.
+ * Uses `hypothesisCount: 6` for PAC-Bayes paired bounds and emits a pre-registration
+ * SHA-256 fingerprint plus per-mechanism ablation rows.
+ */
+const INTERNAL_PREREG_DRY_RUN_TOKEN = Symbol('INTERNAL_PREREG_DRY_RUN_TOKEN');
+
+export function runEchoSixArmAblation(corpusOrOpts = {}, maybeOpts = {}) {
+  let opts;
+  if (corpusOrOpts && typeof corpusOrOpts === 'object'
+    && (Array.isArray(corpusOrOpts.documents) || Array.isArray(corpusOrOpts.queries))) {
+    opts = { ...maybeOpts, datasetData: corpusOrOpts };
+  } else {
+    opts = { ...(corpusOrOpts || {}), ...(maybeOpts || {}) };
+  }
+
+  const dataset = loadV43Dataset(opts);
+  const measureLatency = Boolean(opts.measureLatency);
+  const splitMode = String(opts.split || 'all').trim().toLowerCase();
+  if (splitMode !== 'all' && splitMode !== 'dev' && splitMode !== 'holdout') {
+    throw new RangeError(`Invalid split option: ${opts.split}. Expected all, dev, or holdout`);
+  }
+  // P1-11: Lock official 6-arm protocol to hypothesisCount === 6 (cannot be downgraded to evade multiple-testing penalty)
+  if (opts.hypothesisCount !== undefined && Number(opts.hypothesisCount) !== V43_SIX_ARMS.length) {
+    throw new RangeError(
+      `Six-arm ablation protocol locks hypothesisCount=${V43_SIX_ARMS.length}; received ${opts.hypothesisCount}`,
+    );
+  }
+  const hypothesisCount = V43_SIX_ARMS.length;
+  const delta = Number.isFinite(Number(opts.delta)) && Number(opts.delta) > 0 && Number(opts.delta) < 1
+    ? Number(opts.delta)
+    : 0.05;
+  const memoryBudget = Number.isFinite(Number(opts.memoryBudget)) && Number(opts.memoryBudget) > 64
+    ? Math.floor(Number(opts.memoryBudget))
+    : 600;
+  const splitSeed = String(opts.splitSeed || 'v43-6arm-prereg-1');
+  const holdoutRatio = Number.isFinite(Number(opts.holdoutRatio)) && Number(opts.holdoutRatio) > 0 && Number(opts.holdoutRatio) < 1
+    ? Number(opts.holdoutRatio)
+    : 0.5;
+  const algorithmVersion = 'echo-v4.3.0-6arm-v2';
+
+  const firstExplicitVec = dataset.documents.find((d) => d.vector && d.vector.length > 0)?.vector;
+  const dim = firstExplicitVec ? firstExplicitVec.length : V43_BENCH_DIM;
+
+  const docVectors = new Map();
+  const corpusVecArray = [];
+  for (const doc of dataset.documents) {
+    const v = resolveDocVector(doc, dim);
+    docVectors.set(doc.id, v);
+    corpusVecArray.push(v);
+  }
+  const queryVectors = new Map();
+  for (const queryObj of dataset.queries) {
+    queryVectors.set(queryObj.id, resolveQueryVector(queryObj, dim));
+  }
+
+  const config = {
+    suite: 'v43-6arm',
+    algorithmVersion,
+    dataset: dataset.name,
+    split: splitMode,
+    splitSeed,
+    holdoutRatio,
+    dim,
+    hypothesisCount,
+    delta,
+    memoryBudget,
+    measureLatency,
+    arms: V43_SIX_ARMS,
+    armSpecs: V43_SIX_ARM_SPECS,
+  };
+
+  // P1-11: Pre-registration SHA-256 fingerprint computed & verified BEFORE executing any arm,
+  // covering vectors, scopes, supersession chains, graph edges, hard constraints, and algorithm version.
+  const vecDigest = (vec) => (vec ? Array.from(vec, (x) => Number(Number(x).toFixed(6))) : null);
+  const corpusHash = hash(canonical(dataset.documents.map((d) => ({
+    id: d.id,
+    sessionId: d.sessionId,
+    echoSourceId: d.echoSourceId ?? dataset.sourceId ?? null,
+    text: d.text,
+    t: d.t,
+    kind: d.kind ?? null,
+    isHardConstraint: Boolean(d.isHardConstraint),
+    appendOnly: Boolean(d.appendOnly || d.mutability === 'append_only'),
+    mutability: d.mutability ?? null,
+    validFromMs: d.validFromMs ?? null,
+    validUntilMs: d.validUntilMs ?? null,
+    recordedAtMs: d.recordedAtMs ?? null,
+    vector: vecDigest(docVectors.get(d.id)),
+  }))));
+  const supersedesHash = hash(canonical(dataset.supersedes.map((s) => ({
+    newerId: s.newerId,
+    olderId: s.olderId,
+    weight: Number(s.weight ?? 1),
+    echoSourceId: s.echoSourceId ?? null,
+  }))));
+  const graphEdgesHash = hash(canonical(dataset.graphEdges.map((e) => ({
+    fromId: e.fromId,
+    toId: e.toId,
+    kind: e.kind ?? null,
+    weight: Number(e.weight ?? 1),
+    confidence: Number(e.confidence ?? 1),
+    echoSourceId: e.echoSourceId ?? null,
+  }))));
+  const querySetHash = hash(canonical(dataset.queries.map((q) => ({
+    id: q.id,
+    sessionId: q.sessionId,
+    query: q.query,
+    expectedIds: q.expectedIds,
+    forbiddenStaleIds: q.forbiddenStaleIds,
+    shouldAbstain: Boolean(q.shouldAbstain),
+    isHardConstraint: Boolean(q.isHardConstraint),
+    vector: vecDigest(queryVectors.get(q.id)),
+  }))));
+  const configHash = hash(canonical(config));
+  const preRegistrationHash = hash(canonical({
+    schemaVersion: 'echo-ablation-v43-6arm-1',
+    algorithmVersion,
+    corpusHash,
+    supersedesHash,
+    graphEdgesHash,
+    querySetHash,
+    configHash,
+    hypothesisCount,
+    delta,
+    arms: V43_SIX_ARMS,
+  }));
+
+  // P1-11: Public six-arm execution ALWAYS requires a verified 64-hex pre-registration SHA-256 commitment.
+  // Dry-run commitment generation is strictly restricted to internal symbol token used only by computeEchoSixArmPreRegistration.
+  if (opts[INTERNAL_PREREG_DRY_RUN_TOKEN] === true) {
+    return {
+      schemaVersion: 'echo-ablation-v43-6arm-1',
+      dryRun: true,
+      fingerprints: {
+        corpusHash,
+        supersedesHash,
+        graphEdgesHash,
+        querySetHash,
+        configHash,
+        preRegistrationHash,
+        preRegistrationVerified: false,
+      },
+      config,
+    };
+  }
+
+  const rawExpected = opts.expectedPreRegistrationHash;
+  if (rawExpected === undefined || rawExpected === null || String(rawExpected).trim() === '') {
+    throw new Error(
+      `Pre-registration SHA-256 fingerprint is required before executing formal six-arm ablation (pass expectedPreRegistrationHash or use --print-prereg-hash first; computed=${preRegistrationHash})`,
+    );
+  }
+  const expected = String(rawExpected).trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected) || preRegistrationHash !== expected) {
+    throw new Error(
+      `Pre-registration SHA-256 fingerprint mismatch before execution: expected=${expected}, actual=${preRegistrationHash}`,
+    );
+  }
+  const preRegistrationVerified = true;
+
+  const isotropyFrame = corpusVecArray.length >= 32
+    ? buildIsotropyFrame(corpusVecArray, {
+      source: dataset.sourceId,
+      modelKey: `v43-6arm-det-${dim}`,
+      inputNormalized: true,
+    })
+    : null;
+
+  const splitInfo = splitQueriesBySessionZeroLeak(dataset.queries, { seed: splitSeed, holdoutRatio });
+  const adjacency = buildAdjacencyIndex(dataset.graphEdges);
+
+  const runsByArm = Object.fromEntries(V43_SIX_ARMS.map((arm) => [arm, []]));
+  for (const queryObj of dataset.queries) {
+    const qVec = queryVectors.get(queryObj.id);
+    const context = buildBaselineCandidates(dataset, docVectors, adjacency, queryObj, qVec);
+    for (const arm of V43_SIX_ARMS) {
+      const start = measureLatency ? performance.now() : null;
+      const res = runSingleSixArmForQuery(arm, context, queryObj, qVec, isotropyFrame, memoryBudget);
+      const elapsedMs = start === null ? null : Number((performance.now() - start).toFixed(4));
+      runsByArm[arm].push({
+        query: queryObj,
+        ...res,
+        elapsedMs,
+      });
+    }
+  }
+
+  const gateOpts = { hypothesisCount, delta };
+  const devSummary = summarizeSixArmSplit('dev', splitInfo.dev, runsByArm, gateOpts);
+  const holdoutSummary = summarizeSixArmSplit('holdout', splitInfo.holdout, runsByArm, gateOpts);
+  const allSummary = summarizeSixArmSplit('all', splitInfo.all, runsByArm, gateOpts);
+  const primarySummary = splitMode === 'dev'
+    ? devSummary
+    : (splitMode === 'holdout' ? holdoutSummary : allSummary);
+
+  const hArms = holdoutSummary.arms;
+  const hDeltas = holdoutSummary.deltasVsA0;
+  const hPb = holdoutSummary.pacBayesByArm;
+  const totalHoldoutInfeasible = Object.values(hArms).reduce((acc, m) => acc + (Number(m.infeasibleCount) || 0), 0);
+  const totalHoldoutOverflow = Object.values(hArms).reduce((acc, m) => acc + (Number(m.budgetOverflowCount) || 0), 0);
+
+  // RFC §5 "one row per mechanism" attribution table (honest attribution: no duplicated A3 rows, no fake round-trip claim)
+  const perMechanismRows = [
+    {
+      mechanism: '软白化 (soft_whitening)',
+      arm: 'A1',
+      deltaRecallAt1: hDeltas.A1.recallAt1,
+      deltaMrrAt10: hDeltas.A1.mrrAt10,
+      deltaNdcgAt10: hDeltas.A1.ndcgAt10,
+      pacBayesUpperBound: hPb.A1.upperBound,
+      hypothesisCount,
+      status: isotropyFrame ? 'measured' : 'insufficient_corpus_for_frame',
+      diagnostic: isotropyFrame ? `frame=${isotropyFrame.frameId.slice(0, 12)}` : 'corpus<32',
+    },
+    {
+      mechanism: '连续方向门 (directional_soft_gate)',
+      arm: 'A3',
+      deltaRecallAt1: null,
+      deltaMrrAt10: null,
+      deltaNdcgAt10: null,
+      pacBayesUpperBound: null,
+      hypothesisCount,
+      status: 'coupled_with_A3',
+      diagnostic: `coupled_with_A3(non_backtracking_bp);not_independently_ablated;avgGateClosedRate=${hArms.A3.avgGateClosedRate ?? 'N/A'}`,
+    },
+    {
+      mechanism: '正边热核 (chebyshev_heat_kernel)',
+      arm: 'A2',
+      deltaRecallAt1: hDeltas.A2.recallAt1,
+      deltaMrrAt10: hDeltas.A2.mrrAt10,
+      deltaNdcgAt10: hDeltas.A2.ndcgAt10,
+      pacBayesUpperBound: hPb.A2.upperBound,
+      hypothesisCount,
+      status: 'measured',
+      diagnostic: `t=0.8,order=12`,
+    },
+    {
+      mechanism: '无折返 BP (non_backtracking_bp)',
+      arm: 'A3',
+      deltaRecallAt1: hDeltas.A3.recallAt1,
+      deltaMrrAt10: hDeltas.A3.mrrAt10,
+      deltaNdcgAt10: hDeltas.A3.ndcgAt10,
+      pacBayesUpperBound: hPb.A3.upperBound,
+      hypothesisCount,
+      status: 'measured_coupled_gate_and_bp',
+      diagnostic: `coupled_with_directional_soft_gate;gamma=0.70,avgRounds=${hArms.A3.avgRounds ?? 'N/A'},maxErrBound=${hArms.A3.maxErrorBound ?? 'N/A'}`,
+    },
+    {
+      mechanism: '原文对边际竞争 (marginal_bundle_G)',
+      arm: 'A4',
+      deltaRecallAt1: hDeltas.A4.recallAt1,
+      deltaMrrAt10: hDeltas.A4.mrrAt10,
+      deltaNdcgAt10: hDeltas.A4.ndcgAt10,
+      pacBayesUpperBound: hPb.A4.upperBound,
+      hypothesisCount,
+      status: 'measured',
+      diagnostic: `protectedTop12,avgAtomicGroups=${hArms.A4.avgAtomicGroups ?? 0},packedGroups=${hArms.A4.atomicGroupsPassedTotal ?? 0}`,
+    },
+    {
+      mechanism: '终端 SCC 拓扑序 (terminal_scc_topo)',
+      arm: 'A5',
+      deltaRecallAt1: hDeltas.A5.recallAt1,
+      deltaMrrAt10: hDeltas.A5.mrrAt10,
+      deltaNdcgAt10: hDeltas.A5.ndcgAt10,
+      pacBayesUpperBound: hPb.A5.upperBound,
+      hypothesisCount,
+      status: 'measured',
+      diagnostic: `staleErr=${hArms.A5.staleFactErrorRate ?? 'N/A'},cyclicStripped=${hArms.A5.cyclicEdgesStripped}`,
+    },
+    {
+      mechanism: '派生线索层 (derived_clue_layer)',
+      arm: 'OPT',
+      deltaRecallAt1: null,
+      deltaMrrAt10: null,
+      deltaNdcgAt10: null,
+      pacBayesUpperBound: null,
+      hypothesisCount,
+      status: 'default_off_opt_in',
+      diagnostic: 'original_ptr_routing_only',
+    },
+    {
+      mechanism: '单账户 Round-Trip (budget_account)',
+      arm: 'ALL',
+      deltaRecallAt1: null,
+      deltaMrrAt10: null,
+      deltaNdcgAt10: null,
+      pacBayesUpperBound: null,
+      hypothesisCount,
+      status: 'not_measured',
+      diagnostic: `full_roundtrip_not_executed;offline_packer_only;budget=${memoryBudget};infeasible=${totalHoldoutInfeasible};overflow=${totalHoldoutOverflow}`,
+    },
+    {
+      mechanism: '既视感认识卡 (dejavu_belief_cards)',
+      arm: 'OPT',
+      deltaRecallAt1: null,
+      deltaMrrAt10: null,
+      deltaNdcgAt10: null,
+      pacBayesUpperBound: null,
+      hypothesisCount,
+      status: 'default_off_opt_in',
+      diagnostic: 'readonly_clue_source',
+    },
+  ];
+
+  return {
+    schemaVersion: 'echo-ablation-v43-6arm-1',
+    fingerprints: {
+      algorithmVersion,
+      corpusHash,
+      supersedesHash,
+      graphEdgesHash,
+      querySetHash,
+      configHash,
+      preRegistrationHash,
+      preRegistrationVerified,
+      isotropyFrameId: isotropyFrame?.frameId ?? null,
+    },
+    config,
+    splits: {
+      dev: devSummary,
+      holdout: holdoutSummary,
+      all: allSummary,
+    },
+    splitIntegrity: {
+      devCount: splitInfo.dev.length,
+      holdoutCount: splitInfo.holdout.length,
+      allCount: splitInfo.all.length,
+      devSessionIds: splitInfo.devSessionIds,
+      holdoutSessionIds: splitInfo.holdoutSessionIds,
+      sessionOverlapCount: splitInfo.sessionOverlapCount,
+      zeroSessionLeak: splitInfo.sessionOverlapCount === 0,
+    },
+    arms: primarySummary.arms,
+    deltasVsA0: holdoutSummary.deltasVsA0,
+    pacBayesByArm: holdoutSummary.pacBayesByArm,
+    hypothesisCount,
+    perMechanismRows,
+    methodology: {
+      datasetName: dataset.name,
+      datasetMeta: dataset.meta,
+      documentCount: dataset.documents.length,
+      supersedesCount: dataset.supersedes.length,
+      graphEdgesCount: dataset.graphEdges.length,
+      queryCount: dataset.queries.length,
+      isotropyFrameActive: Boolean(isotropyFrame),
+      gateEvaluatedOnSplit: 'holdout',
+      timingsMeasured: measureLatency,
+    },
+  };
+}
+
+/**
+ * Render the RFC §5 "one row per mechanism" ablation table as Markdown.
+ */
+export function formatPerMechanismAblationTable(result) {
+  const rows = Array.isArray(result?.perMechanismRows) ? result.perMechanismRows : [];
+  const fmt = (v) => (v === null || v === undefined ? 'N/A' : (Number.isFinite(Number(v)) ? Number(v).toFixed(4) : String(v)));
+  const header = [
+    '| Mechanism | Arm | ΔRecall@1 | ΔMRR@10 | ΔnDCG@10 | PAC-Bayes UB (H=' + String(result?.hypothesisCount ?? 6) + ') | Status | Diagnostic |',
+    '|---|---|---:|---:|---:|---:|---|---|',
+  ];
+  const body = rows.map((r) => [
+    '',
+    r.mechanism,
+    r.arm,
+    fmt(r.deltaRecallAt1),
+    fmt(r.deltaMrrAt10),
+    fmt(r.deltaNdcgAt10),
+    fmt(r.pacBayesUpperBound),
+    r.status,
+    r.diagnostic,
+    '',
+  ].join(' | ').trim());
+  const fp = result?.fingerprints?.preRegistrationHash
+    ? `\nPre-Registration SHA-256: \`${result.fingerprints.preRegistrationHash}\``
+    : '';
+  return [...header, ...body].join('\n') + fp;
+}
+
 export function parseV43CliArgs(argv) {
   const args = {
     suite: null,
@@ -1624,6 +2445,8 @@ export function parseV43CliArgs(argv) {
     split: 'all',
     measureLatency: true,
     hiveDir: null,
+    expectedPreRegistrationHash: null,
+    printPreRegHash: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
@@ -1637,14 +2460,54 @@ export function parseV43CliArgs(argv) {
     else if (token === '--split') args.split = argv[++i];
     else if (token.startsWith('--hive-dir=')) args.hiveDir = token.slice('--hive-dir='.length);
     else if (token === '--hive-dir') args.hiveDir = argv[++i];
+    else if (token.startsWith('--expected-prereg-hash=')) args.expectedPreRegistrationHash = token.slice('--expected-prereg-hash='.length);
+    else if (token === '--expected-prereg-hash') args.expectedPreRegistrationHash = argv[++i];
+    else if (token === '--print-prereg-hash') args.printPreRegHash = true;
     else if (token === '--no-latency') args.measureLatency = false;
   }
   return args;
 }
 
+/**
+ * Compute and return the frozen pre-registration SHA-256 commitment WITHOUT running the 6-arm benchmark.
+ */
+export function computeEchoSixArmPreRegistration(corpusOrOpts = {}, maybeOpts = {}) {
+  const isCustomCorpus = corpusOrOpts && typeof corpusOrOpts === 'object'
+    && (Array.isArray(corpusOrOpts.documents) || Array.isArray(corpusOrOpts.queries));
+  if (isCustomCorpus) {
+    return runEchoSixArmAblation(corpusOrOpts, {
+      ...maybeOpts,
+      [INTERNAL_PREREG_DRY_RUN_TOKEN]: true,
+    });
+  }
+  return runEchoSixArmAblation({
+    ...corpusOrOpts,
+    [INTERNAL_PREREG_DRY_RUN_TOKEN]: true,
+  });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const parsed = parseV43CliArgs(process.argv.slice(2));
-  if (parsed.suite === 'v43-5arm') {
+  if (parsed.suite === 'v43-6arm') {
+    if (parsed.printPreRegHash) {
+      cli(() => process.stdout.write(JSON.stringify(computeEchoSixArmPreRegistration({
+        dataset: parsed.dataset,
+        datasetJsonl: parsed.datasetJsonl,
+        split: parsed.split,
+        measureLatency: parsed.measureLatency,
+        hiveDir: parsed.hiveDir,
+      }), null, 2) + '\n'));
+    } else {
+      cli(() => process.stdout.write(JSON.stringify(runEchoSixArmAblation({
+        dataset: parsed.dataset,
+        datasetJsonl: parsed.datasetJsonl,
+        split: parsed.split,
+        measureLatency: parsed.measureLatency,
+        hiveDir: parsed.hiveDir,
+        expectedPreRegistrationHash: parsed.expectedPreRegistrationHash,
+      }), null, 2) + '\n'));
+    }
+  } else if (parsed.suite === 'v43-5arm') {
     cli(() => process.stdout.write(JSON.stringify(runEchoV43FiveArmAblation({
       dataset: parsed.dataset,
       datasetJsonl: parsed.datasetJsonl,

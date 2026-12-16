@@ -49,14 +49,14 @@ prerequisite: Wave 4 审计通过并合入 v4-dev
 
 | 路径 | 归属 |
 |---|---|
-| `src/vctx/corpus-pager.mjs`（新建） | GPT |
-| `src/vctx/struct-tree.mjs`（新建） | GPT |
-| `src/vctx/budget-arbiter.mjs`（新建） | GPT |
-| `src/vctx/corpus-mmu.mjs`（新建） | GPT |
-| `src/db/ptr.mjs`（新增 `corpus:` 门牌解析，保持既有 `log:/v4log:/idx:/tool:/墨:` 100% 兼容） | GPT |
-| `src/ptc/`（如存在 PTC runtime，补全异步 `scanLines` 与跨 realm 克隆及三级输出契约；具体路径以实现前核对为准） | GPT |
-| `tools/bench-vctx-100m.mjs`（新建） | GPT |
-| `test/v4-w5-*.test.mjs`（新建） | GPT |
+| `src/vctx/corpus-pager.mjs`（新建） | 实现工程师 |
+| `src/vctx/struct-tree.mjs`（新建） | 实现工程师 |
+| `src/vctx/budget-arbiter.mjs`（新建） | 实现工程师 |
+| `src/vctx/corpus-mmu.mjs`（新建） | 实现工程师 |
+| `src/db/ptr.mjs`（新增 `corpus:` 门牌解析，保持既有 `log:/v4log:/idx:/tool:/墨:` 100% 兼容） | 实现工程师 |
+| `src/ptc/`（如存在 PTC runtime，补全异步 `scanLines` 与跨 realm 克隆及三级输出契约；具体路径以实现前核对为准） | 实现工程师 |
+| `tools/bench-vctx-100m.mjs`（新建） | 实现工程师 |
+| `test/v4-w5-*.test.mjs`（新建） | 实现工程师 |
 | `native/**`、`src/aurabot/**`、`src/agent/loop.mjs`、`test/v4-w0-audit-*.test.mjs` | ReadOnly |
 
 ## DS4 必须新增的测试

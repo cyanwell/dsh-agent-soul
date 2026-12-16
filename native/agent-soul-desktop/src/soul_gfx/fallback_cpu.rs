@@ -162,6 +162,34 @@ pub fn build_sdf_surface_cpu_shapes(
             style.fill_top,
             style.fill_bottom,
         ));
+
+        // 终末地 TacticalHud 纯算术 24px 微点阵 CPU 回退（严控顶点数，零纹理采样）
+        if style.hud_grid_alpha > 0.001 && rect.width() >= 24.0 && rect.height() >= 24.0 {
+            let dot_col = palette::mix_color(
+                style.specular_rim,
+                style.accent_color,
+                0.25,
+                (style.hud_grid_alpha.clamp(0.0, 0.35) * 255.0).round() as u8,
+            );
+            if dot_col.a() > 0 {
+                let inset = 12.0_f32;
+                let cols = (((rect.width() - inset * 2.0) / 24.0).floor().max(0.0) as usize).min(24);
+                let rows = (((rect.height() - inset * 2.0) / 24.0).floor().max(0.0) as usize).min(16);
+                for r_idx in 0..=rows {
+                    let y = rect.top() + inset + r_idx as f32 * 24.0;
+                    if y >= rect.bottom() - 4.0 {
+                        break;
+                    }
+                    for c_idx in 0..=cols {
+                        let x = rect.left() + inset + c_idx as f32 * 24.0;
+                        if x >= rect.right() - 4.0 {
+                            break;
+                        }
+                        out.push(Shape::circle_filled(pos2(x, y), 0.9, dot_col));
+                    }
+                }
+            }
+        }
     }
 
     // ── 2. 左侧 3px 抗锯齿色柱、内缩双细线、外描边与顶部迎光高光阶段 ─────────
@@ -224,6 +252,37 @@ pub fn build_sdf_surface_cpu_shapes(
                     rect.top() + 1.0,
                     palette::with_alpha(style.specular_rim, rim_a),
                 ));
+            }
+        }
+
+        // 单次 45° 精密扫光带 CPU 回退（仅在 0.001..0.999 弹簧活跃区间绘制）
+        if style.sweep_progress.is_finite()
+            && style.sweep_progress > 0.001
+            && style.sweep_progress < 0.999
+            && rect.width() > 24.0
+            && rect.height() > 16.0
+        {
+            let p = style.sweep_progress.clamp(0.0, 1.0);
+            let env = (p * PI).sin();
+            let sweep_a = (env * if style.is_light { 36.0 } else { 54.0 }).clamp(0.0, 72.0) as u8;
+            if sweep_a > 2 {
+                let sweep_col = palette::mix_color(
+                    style.accent_color,
+                    style.specular_rim,
+                    0.45,
+                    sweep_a,
+                );
+                let cx = rect.left() + rect.width() * (-0.1 + 1.2 * p);
+                let half_span = (rect.height() * 0.42).min(rect.width() * 0.35);
+                let p0 = pos2(
+                    (cx + half_span).clamp(rect.left() + 4.0, rect.right() - 4.0),
+                    rect.top() + 2.0,
+                );
+                let p1 = pos2(
+                    (cx - half_span).clamp(rect.left() + 4.0, rect.right() - 4.0),
+                    rect.bottom() - 2.0,
+                );
+                out.push(Shape::line_segment([p0, p1], Stroke::new(8.0_f32, sweep_col)));
             }
         }
 

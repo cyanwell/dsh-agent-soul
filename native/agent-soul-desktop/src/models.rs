@@ -10312,6 +10312,9 @@ impl ThemeOverridesRemoteDto {
                     Some(crate::theme::SurfaceStyleOverride::DoubleRim)
                 }
                 "solid" => Some(crate::theme::SurfaceStyleOverride::Solid),
+                "tactical-hud" | "tactical_hud" | "tacticalhud" => {
+                    Some(crate::theme::SurfaceStyleOverride::TacticalHud)
+                }
                 _ => None,
             }
         });
@@ -10350,6 +10353,7 @@ impl ThemeOverridesRemoteDto {
             crate::theme::SurfaceStyleOverride::Bookmark => "bookmark".to_string(),
             crate::theme::SurfaceStyleOverride::DoubleRim => "double-rim".to_string(),
             crate::theme::SurfaceStyleOverride::Solid => "solid".to_string(),
+            crate::theme::SurfaceStyleOverride::TacticalHud => "tactical-hud".to_string(),
         });
         let motion_mode = match clean.motion_mode {
             crate::theme::MotionMode::Full => "full",
@@ -10485,6 +10489,7 @@ impl ThemeOverridesRemoteDto {
             crate::theme::SurfaceStyleOverride::Bookmark => "bookmark".to_string(),
             crate::theme::SurfaceStyleOverride::DoubleRim => "double-rim".to_string(),
             crate::theme::SurfaceStyleOverride::Solid => "solid".to_string(),
+            crate::theme::SurfaceStyleOverride::TacticalHud => "tactical-hud".to_string(),
         });
         let motion_mode = explicit.motion_mode.map(|m| match m {
             crate::theme::MotionMode::Full => "full".to_string(),

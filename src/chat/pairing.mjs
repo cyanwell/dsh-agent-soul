@@ -42,7 +42,7 @@ export function cleanLabel(label) {
   return Array.from(s).slice(0, 60).join('').trim() || '手机';
 }
 
-/** 从请求里取所有候选凭证：每一个 as_chat Cookie 与 X-Chat-Token 头。任何一个有效就算认证通过。 */
+/** 从请求里取所有候选凭证：每一个 as_chat Cookie、X-Chat-Token 头与 Authorization: Bearer 头。任何一个有效就算认证通过。 */
 export function presentedChatTokens(req) {
   const h = (req && req.headers) || {};
   const out = [];
@@ -55,7 +55,38 @@ export function presentedChatTokens(req) {
   }
   const x = h['x-chat-token'];
   if (x) out.push(String(Array.isArray(x) ? x[0] : x).trim());
+  const auth = h.authorization;
+  if (auth) {
+    const first = String(Array.isArray(auth) ? auth[0] : auth).trim();
+    const m = /^Bearer\s+(.+)$/i.exec(first);
+    if (m && m[1] && m[1].trim()) out.push(m[1].trim());
+  }
   return out.filter(Boolean);
+}
+
+/** 构造配对 QR 载荷（供桌面端/网页渲染二维码及手机端一键解析配对，含「电脑为主」推荐）。 */
+export function buildPairingQrPayload({
+  code,
+  expiresAt,
+  urls = [],
+  wsPath = '/api/acp/ws',
+  recallPath = '/api/memory/recall',
+  memsyncPath = '/api/memory',
+  syncRole = 'pc-primary',
+} = {}) {
+  const cleanUrls = Array.isArray(urls)
+    ? urls.map((u) => String(u || '').trim()).filter(Boolean)
+    : [];
+  return {
+    v: 1,
+    code: String(code || '').trim(),
+    urls: cleanUrls,
+    wsPath: String(wsPath || '/api/acp/ws'),
+    recallPath: String(recallPath || '/api/memory/recall'),
+    memsyncPath: String(memsyncPath || '/api/memory'),
+    syncRole: String(syncRole || 'pc-primary'),
+    expiresAt: expiresAt ? String(expiresAt) : null,
+  };
 }
 
 /** 兼容旧调用：第一个候选。 */
@@ -74,6 +105,27 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
   let devices = load();
   let pending = null;   // { code, expiresAt, perIp: Map<ip, n>, total }
   let lastBurnedAt = null;
+  const revokeListeners = new Set();
+
+  function notifyRevoke(event) {
+    for (const fn of [...revokeListeners]) {
+      try { fn(event); } catch {}
+    }
+  }
+
+  function onRevoke(fn) {
+    if (typeof fn !== 'function') return () => {};
+    revokeListeners.add(fn);
+    return () => { revokeListeners.delete(fn); };
+  }
+
+  function isDeviceValid(deviceId) {
+    retryLoad();
+    if (loadError) return false;
+    const target = String(deviceId || '').trim();
+    if (!target) return false;
+    return devices.some((d) => d.id === target);
+  }
 
   function load() {
     let text = null;
@@ -189,21 +241,25 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
 
   function revokeAll() {
     const n = devices.length;
+    const ids = devices.map((d) => d.id);
     save([], { force: true });
     loadError = null;
     devices = [];
     pending = null;
     log('已撤销全部手机配对（' + n + ' 台）');
+    notifyRevoke({ type: 'all', ids });
     return n;
   }
 
   function revoke(id) {
     retryLoad();
-    const next = devices.filter((d) => d.id !== String(id || ''));
+    const targetId = String(id || '');
+    const next = devices.filter((d) => d.id !== targetId);
     if (next.length === devices.length) return false;
     save(next);
     devices = next;
-    log('已撤销手机：' + id);
+    log('已撤销手机：' + targetId);
+    notifyRevoke({ type: 'device', id: targetId });
     return true;
   }
 
@@ -219,5 +275,5 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
     };
   }
 
-  return { newCode, redeem, verify, revoke, revokeAll, view, file };
+  return { newCode, redeem, verify, isDeviceValid, onRevoke, revoke, revokeAll, view, file };
 }

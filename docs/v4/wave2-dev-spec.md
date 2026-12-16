@@ -80,15 +80,15 @@ prerequisite: Wave 1 审计通过并合入 v4-dev
 
 | 路径 | 归属 |
 |---|---|
-| `src/db/echo-isotropy.mjs`（新建） | GPT |
-| `src/db/echo-vector-cache.mjs` | GPT |
-| `src/db/echo-window-search.mjs` | GPT |
-| `src/db/echo-hybrid-search.mjs` | GPT |
-| `src/db/echo-reflex.mjs` | GPT |
-| `src/db/echo-query-worker.mjs` | GPT |
-| `src/memory/echo-kernel.mjs` | GPT |
-| `tools/bench-isotropy-ab.mjs`（新建） | GPT |
-| `test/v4-w2-*.test.mjs`（新建）及因 L0 默认改为 `boost_only` 或双锁 CRAG 收紧需更新显式对照的旧测试（含 `test/v330-echo-hopfield-crag-guard.test.mjs`，须逐条说明且同步强化高分 Hopfield 不可豁免断言） | GPT |
+| `src/db/echo-isotropy.mjs`（新建） | 实现工程师 |
+| `src/db/echo-vector-cache.mjs` | 实现工程师 |
+| `src/db/echo-window-search.mjs` | 实现工程师 |
+| `src/db/echo-hybrid-search.mjs` | 实现工程师 |
+| `src/db/echo-reflex.mjs` | 实现工程师 |
+| `src/db/echo-query-worker.mjs` | 实现工程师 |
+| `src/memory/echo-kernel.mjs` | 实现工程师 |
+| `tools/bench-isotropy-ab.mjs`（新建） | 实现工程师 |
+| `test/v4-w2-*.test.mjs`（新建）及因 L0 默认改为 `boost_only` 或双锁 CRAG 收紧需更新显式对照的旧测试（含 `test/v330-echo-hopfield-crag-guard.test.mjs`，须逐条说明且同步强化高分 Hopfield 不可豁免断言） | 实现工程师 |
 | `native/**`、`src/aurabot/**`、`src/agent/loop.mjs`、`src/agent/context-manager.mjs`、`test/v4-w0-audit-*.test.mjs` | ReadOnly |
 
 ## DS4 必须新增的测试

@@ -372,6 +372,205 @@ pub fn origin_ptr(name: &str, row: u64) -> String {
     format!("墨@{name}:{row}")
 }
 
+// —— v4.3 定时静默单向上行同步（以电脑端记忆为主） ——
+
+/// 静默自动上行同步结果状态码（供 Rust Core、FFI 19 与 Android WorkManager 共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPushStatus {
+    /// 成功上行推送了新增条目到电脑主库。
+    Pushed,
+    /// 本机账本无新增可同步条目，快速短路返回。
+    NoChanges,
+    /// 电脑端返回纪元变更（MEMSYNC_DESKTOP_EPOCH / MEMSYNC_ORIGIN_CHANGED），已安全停手绝不强推。
+    EpochChanged,
+    /// 电脑端未开启接收手机上行（accept 不含 push）。
+    DesktopDisabled,
+    /// 当前离线或无法连通电脑（不影响手机独立运行）。
+    Offline,
+    /// 本机只读状态，不写游标与实例 ID。
+    ReadOnly,
+}
+
+impl AutoPushStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pushed => "pushed",
+            Self::NoChanges => "no_changes",
+            Self::EpochChanged => "epoch_changed",
+            Self::DesktopDisabled => "desktop_disabled",
+            Self::Offline => "offline",
+            Self::ReadOnly => "readonly",
+        }
+    }
+}
+
+/// 定时自动上行同步的返回摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoPushResult {
+    pub status: AutoPushStatus,
+    pub pushed: u64,
+    pub skipped: u64,
+    pub pending_more: bool,
+    pub last_row: u64,
+    pub detail: Option<String>,
+}
+
+/// 电脑端 `/api/memory/status` 的精简摘要（供 `auto_push_to_desktop` 判定上行起点与权限）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopPushTarget {
+    pub instance_id: String,
+    pub accept_push: bool,
+    pub received_last_row: u64,
+}
+
+/// 单页上行时的错误分类（隔离网络实现，让 `soul-core` 零网络依赖即可完整单测）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoPushTransportError {
+    EpochChanged(String),
+    DesktopDisabled(String),
+    Offline(String),
+    Other(String),
+}
+
+/// v4.3 静默单向上行同步（**以电脑端记忆为主，只做 push，绝不从电脑全量 pull 覆盖手机**）：
+///
+/// 1. 问电脑端 `/api/memory/status` 拿到 `received.lastRow` 与是否允许 `push`；
+/// 2. 逐页从本机账本导出增量页（自动脱敏 + 跳过导入行防回声）；
+/// 3. **无待上行新增条目时快速短路返回 `AutoPushStatus::NoChanges`**（不发 `POST /api/memory/import`）；
+/// 4. 如遇 `MEMSYNC_DESKTOP_EPOCH` / `MEMSYNC_ORIGIN_CHANGED`，立刻安全停手返回 `AutoPushStatus::EpochChanged`，绝不强推；
+/// 5. 离线/网络失败安全返回 `AutoPushStatus::Offline`，不报错打断手机独立运行。
+pub async fn auto_push_to_desktop<FStatus, FutStatus, FImport, FutImport>(
+    ledger: &crate::ledger::Ledger,
+    origin: &SyncOrigin,
+    secrets: &[&str],
+    max_pages: usize,
+    fetch_status: FStatus,
+    post_import: FImport,
+) -> AutoPushResult
+where
+    FStatus: FnOnce() -> FutStatus,
+    FutStatus: std::future::Future<Output = Result<DesktopPushTarget, AutoPushTransportError>>,
+    FImport: Fn(Vec<u8>) -> FutImport,
+    FutImport: std::future::Future<Output = Result<SyncImportReport, AutoPushTransportError>>,
+{
+    let target = match fetch_status().await {
+        Ok(t) => t,
+        Err(AutoPushTransportError::EpochChanged(d)) => {
+            return AutoPushResult { status: AutoPushStatus::EpochChanged, pushed: 0, skipped: 0, pending_more: false, last_row: 0, detail: Some(d) };
+        }
+        Err(AutoPushTransportError::DesktopDisabled(d)) => {
+            return AutoPushResult { status: AutoPushStatus::DesktopDisabled, pushed: 0, skipped: 0, pending_more: false, last_row: 0, detail: Some(d) };
+        }
+        Err(AutoPushTransportError::Offline(d)) | Err(AutoPushTransportError::Other(d)) => {
+            return AutoPushResult { status: AutoPushStatus::Offline, pushed: 0, skipped: 0, pending_more: false, last_row: 0, detail: Some(d) };
+        }
+    };
+
+    if !target.accept_push {
+        return AutoPushResult {
+            status: AutoPushStatus::DesktopDisabled,
+            pushed: 0,
+            skipped: 0,
+            pending_more: false,
+            last_row: target.received_last_row,
+            detail: Some("电脑端未开启接收手机上行（accept 需为 push 或 both）".into()),
+        };
+    }
+
+    let limit_pages = max_pages.clamp(1, 50);
+    let mut after = target.received_last_row;
+    let mut pushed = 0u64;
+    let mut skipped = 0u64;
+    let mut posted_pages = 0usize;
+    let mut pending_more = false;
+
+    while posted_pages < limit_pages {
+        let page = ledger.export_sync_page(after, LIMIT_DEFAULT, PAGE_MAX_BYTES, secrets, origin);
+        skipped = skipped.saturating_add(page.skipped.len() as u64);
+        if !page.rows.is_empty() {
+            let body = match serde_json::to_vec(&page) {
+                Ok(b) => b,
+                Err(e) => {
+                    return AutoPushResult {
+                        status: AutoPushStatus::Offline,
+                        pushed,
+                        skipped,
+                        pending_more: true,
+                        last_row: after,
+                        detail: Some(format!("序列化同步页失败：{e}")),
+                    };
+                }
+            };
+            match post_import(body).await {
+                Ok(rep) => {
+                    pushed = pushed.saturating_add(rep.imported);
+                    skipped = skipped.saturating_add(rep.skipped.len() as u64);
+                    after = rep.last_row.max(page.next);
+                    posted_pages += 1;
+                }
+                Err(AutoPushTransportError::EpochChanged(d)) => {
+                    return AutoPushResult {
+                        status: AutoPushStatus::EpochChanged,
+                        pushed,
+                        skipped,
+                        pending_more: true,
+                        last_row: after,
+                        detail: Some(d),
+                    };
+                }
+                Err(AutoPushTransportError::DesktopDisabled(d)) => {
+                    return AutoPushResult {
+                        status: AutoPushStatus::DesktopDisabled,
+                        pushed,
+                        skipped,
+                        pending_more: true,
+                        last_row: after,
+                        detail: Some(d),
+                    };
+                }
+                Err(AutoPushTransportError::Offline(d)) | Err(AutoPushTransportError::Other(d)) => {
+                    return AutoPushResult {
+                        status: AutoPushStatus::Offline,
+                        pushed,
+                        skipped,
+                        pending_more: true,
+                        last_row: after,
+                        detail: Some(d),
+                    };
+                }
+            }
+        } else {
+            after = page.next;
+        }
+        if !page.has_more {
+            pending_more = false;
+            break;
+        }
+        pending_more = true;
+    }
+
+    if posted_pages == 0 && pushed == 0 {
+        AutoPushResult {
+            status: AutoPushStatus::NoChanges,
+            pushed: 0,
+            skipped,
+            pending_more,
+            last_row: after,
+            detail: None,
+        }
+    } else {
+        AutoPushResult {
+            status: AutoPushStatus::Pushed,
+            pushed,
+            skipped,
+            pending_more,
+            last_row: after,
+            detail: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +676,60 @@ mod tests {
         back.reset_peer();
         assert_eq!(back.peer, None);
         assert_eq!((back.peers[id].pull_after, back.peers[id].first_row_hash.as_deref(), back.peers[id].label.as_deref()), (None, None, Some("书房电脑")));
+    }
+
+    #[tokio::test]
+    async fn auto_push_to_desktop_short_circuits_pushes_and_stops_on_epoch() {
+        use crate::ledger::{AppendRequest, Ledger};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_d, p) = paths();
+        let mut ledger = Ledger::open(&p.ledger_dir(), &p.import_batches()).unwrap();
+        let origin = SyncOrigin { instance_id: "a".repeat(32), kind: KIND_MOBILE.into(), label: Some("Fold5".into()), first_row_hash: String::new() };
+
+        // 1) 空账本：快速短路 no_changes，不调用 post_import
+        let calls = AtomicUsize::new(0);
+        let r0 = auto_push_to_desktop(
+            &ledger,
+            &origin,
+            &[],
+            5,
+            || async { Ok(DesktopPushTarget { instance_id: "b".repeat(32), accept_push: true, received_last_row: 0 }) },
+            |_body| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(SyncImportReport { ok: true, imported: 0, skipped: vec![], last_row: 0, replayed: false }) }
+            },
+        )
+        .await;
+        assert_eq!(r0.status, AutoPushStatus::NoChanges);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2) 新增条目：单向上行 push
+        ledger
+            .append(AppendRequest { entry_type: "fact".into(), text: "手机新增一条增量事实".into(), session_id: Some("11111111-1111-4111-8111-111111111111".into()), ..Default::default() })
+            .unwrap();
+        let r1 = auto_push_to_desktop(
+            &ledger,
+            &origin,
+            &[],
+            5,
+            || async { Ok(DesktopPushTarget { instance_id: "b".repeat(32), accept_push: true, received_last_row: 0 }) },
+            |_body| async { Ok(SyncImportReport { ok: true, imported: 1, skipped: vec![], last_row: 1, replayed: false }) },
+        )
+        .await;
+        assert_eq!(r1.status, AutoPushStatus::Pushed);
+        assert_eq!(r1.pushed, 1);
+
+        // 3) 纪元变更安全停手
+        let r2 = auto_push_to_desktop(
+            &ledger,
+            &origin,
+            &[],
+            5,
+            || async { Ok(DesktopPushTarget { instance_id: "b".repeat(32), accept_push: true, received_last_row: 0 }) },
+            |_body| async { Err(AutoPushTransportError::EpochChanged("纪元变了".into())) },
+        )
+        .await;
+        assert_eq!(r2.status, AutoPushStatus::EpochChanged);
+        assert_eq!(r2.pushed, 0);
     }
 }

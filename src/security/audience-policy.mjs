@@ -327,8 +327,14 @@ const PERSIST_SECRET_RULES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
   [/\b(?:sk-ant-|sk-|rk-|pk-)[A-Za-z0-9._-]{8,}\b/g, 'sk-***'],
   [/\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat[-_][A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_TOKEN]'],
-  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1***'],
-  [/(\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|token|secret|password|passwd|authorization|cookie)\s*[:=]\s*["']?)(?!Bearer\b|\*{3,}|\[REDACTED)([^\s"',;}\]]{4,})(["']?)/gi, '$1***$3'],
+  // Authorization: Bearer <token>（兼容普通文本、HTTP 头与 JSON 带双引号键值）
+  [/(["']?\bauthorization\b["']?\s*[:=]\s*["']?Bearer\s+)(?!\*{3,}|\[REDACTED)([^\s"',;}\]]{4,})(["']?)/gi, '$1***$3'],
+  [/\b(Bearer\s+)(?!\*{3,}|\[REDACTED)[A-Za-z0-9._~+/=-]{6,}/gi, '$1***'],
+  // 设备 Cookie（as_chat=<token>）与 X-Chat-Token（兼容 JSON 带引号键与 HTTP 头）
+  [/\b(as_chat\s*=\s*)(?!\*{3,}|\[REDACTED)([^\s;"',}\]]{4,})/gi, '$1***'],
+  [/(["']?\bx[-_]chat[-_]token\b["']?\s*[:=]\s*["']?)(?!\*{3,}|\[REDACTED)([^\s"',;}\]]{4,})(["']?)/gi, '$1***$3'],
+  // 通用键值凭据（兼容裸键、单引号/双引号 JSON 键，例如 {"token":"..."} / {"apiKey":"..."}）
+  [/(["']?\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|device[_-]?token|session[_-]?token|chat[_-]?token|token|secret|password|passwd|authorization|cookie)\b["']?\s*[:=]\s*["']?)(?!Bearer\b|\*{3,}|\[REDACTED)([^\s"',;}\]]{4,})(["']?)/gi, '$1***$3'],
   [/(https?:\/\/)[^/\s@:]+:[^/\s@]+@/gi, '$1***@'],
 ];
 

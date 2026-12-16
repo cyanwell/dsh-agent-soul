@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { accept } from '../control/ws.mjs';
 import { presentedChatTokens } from '../chat/pairing.mjs';
-import { hostAllowed, originAllowed } from '../web/host-guard.mjs';
+import { hostAllowed, isOriginAllowedForRequest } from '../web/host-guard.mjs';
 import {
   ACP_MAX_FRAME_BYTES,
   ACP_PROTOCOL_VERSION,
@@ -23,6 +23,8 @@ import {
   formatResult,
   isPlainObject,
   parseJsonRpcFrame,
+  sanitizeOutboundValue,
+  sanitizePublicMessage,
 } from './protocol.mjs';
 import { createApprovalBridge, DEFAULT_APPROVAL_TIMEOUT_MS } from './approval-bridge.mjs';
 import { createExtensionsHandler } from './extensions.mjs';
@@ -75,6 +77,7 @@ export function createAcpWsServer({
   endpointEnabled = true,
   remoteDisabled = false,
   getHostOpts = () => ({}),
+  getAllowedOrigins = null,
   title = '',
   version = '2.6.0',
   defaultCwd = '',
@@ -84,7 +87,13 @@ export function createAcpWsServer({
   log = () => {},
 } = {}) {
   const dataDir = String((config && config.dataDir) || (store && store.dataDir) || '').trim();
+  const extraRedactDirs = [
+    ...(dataDir ? [dataDir] : []),
+    ...(Array.isArray(docRoots) ? docRoots : []),
+  ].filter(Boolean);
   const connections = new Set();
+  // P0-19: 按 deviceId 索引的活跃连接表，支持撤销时即时精准踢断
+  const connectionsByDevice = new Map();
 
   let sessionBridge = null;
   const approvalBridge = createApprovalBridge({
@@ -113,17 +122,141 @@ export function createAcpWsServer({
     log,
   });
 
-  const isCrossOrigin = (req) => {
-    const origin = req.headers && req.headers.origin;
-    if (!origin) return false; // 草案 §1.2：必须放行不带 Origin 的原生客户端
-    const host = (req.headers && req.headers.host) || '';
-    if (origin === 'http://' + host || origin === 'https://' + host) return false;
-    return !originAllowed(origin, getHostOpts());
+  function registerConnection(conn) {
+    connections.add(conn);
+    const did = String(conn.deviceId || '');
+    if (did) {
+      let bucket = connectionsByDevice.get(did);
+      if (!bucket) {
+        bucket = new Set();
+        connectionsByDevice.set(did, bucket);
+      }
+      bucket.add(conn);
+    }
+  }
+
+  function unregisterConnection(conn) {
+    connections.delete(conn);
+    const did = String(conn.deviceId || '');
+    if (did) {
+      const bucket = connectionsByDevice.get(did);
+      if (bucket) {
+        bucket.delete(conn);
+        if (bucket.size === 0) connectionsByDevice.delete(did);
+      }
+    }
+  }
+
+  function forceCloseConn(conn, code = 1008, reason = 'revoked') {
+    if (!conn) return;
+    conn.revoked = true;
+    unregisterConnection(conn);
+    try { sessionBridge.onConnectionClosed(conn); } catch { /* ignore */ }
+    try { approvalBridge.onConnectionClosed(conn); } catch { /* ignore */ }
+    try { conn.close(code, reason); } catch { /* ignore */ }
+    try {
+      if (conn.socket && !conn.socket.destroyed) {
+        setTimeout(() => { try { if (conn.socket && !conn.socket.destroyed) conn.socket.destroy(); } catch {} }, 30).unref();
+      }
+    } catch { /* ignore */ }
+  }
+
+  /** P0-19: 立即踢断指定 deviceId 的所有存量 ACP WebSocket 连接并清理关联状态。 */
+  function revokeDeviceConnections(deviceId, reason = 'device revoked') {
+    const did = String(deviceId || '').trim();
+    if (!did) return 0;
+    const bucket = connectionsByDevice.get(did);
+    const list = bucket ? [...bucket] : [...connections].filter((c) => c && c.deviceId === did);
+    let closed = 0;
+    for (const conn of list) {
+      forceCloseConn(conn, 1008, reason);
+      closed += 1;
+    }
+    if (closed > 0) {
+      log(`ACP 已踢断被撤销设备的存量连接：deviceId=${did}（${closed} 条）`);
+    }
+    return closed;
+  }
+
+  /** P0-19: 立即踢断全部存量远端 ACP WebSocket 连接（全部撤销或禁用远程 ACP 时调用）。 */
+  function closeAllRemoteConnections(reason = 'remote acp disabled') {
+    const list = [...connections];
+    let closed = 0;
+    for (const conn of list) {
+      forceCloseConn(conn, 1008, reason);
+      closed += 1;
+    }
+    connections.clear();
+    connectionsByDevice.clear();
+    if (closed > 0) {
+      log(`ACP 已关闭全部存量连接（${closed} 条，原因：${reason}）`);
+    }
+    return closed;
+  }
+
+  function isDeviceAuthorized(deviceId) {
+    if (authMode === 'off') return true;
+    if (!pairing) return false;
+    if (typeof pairing.isDeviceValid === 'function') {
+      return Boolean(pairing.isDeviceValid(deviceId));
+    }
+    if (typeof pairing.view === 'function') {
+      const v = pairing.view();
+      return Array.isArray(v && v.devices) && v.devices.some((d) => d && d.id === String(deviceId || ''));
+    }
+    return false;
+  }
+
+  // 自动订阅 pairing 的撤销事件：无论通过 admin-http 还是直接调 pairing.revoke/revokeAll 都立刻踢断
+  let unsubPairingRevoke = null;
+  if (pairing && typeof pairing.onRevoke === 'function') {
+    unsubPairingRevoke = pairing.onRevoke((ev) => {
+      if (!ev) return;
+      if (ev.type === 'all') closeAllRemoteConnections('all devices revoked');
+      else if (ev.type === 'device' && ev.id) revokeDeviceConnections(ev.id, 'device revoked');
+    });
+  }
+
+  const resolveAllowedOrigins = () => {
+    if (typeof getAllowedOrigins === 'function') {
+      const list = getAllowedOrigins();
+      if (Array.isArray(list)) return list;
+    }
+    const ho = getHostOpts();
+    if (ho && Array.isArray(ho.allowedOrigins)) return ho.allowedOrigins;
+    const co = config && config.chat && config.chat.allowedOrigins;
+    return Array.isArray(co) ? co : [];
   };
+
+  // P0-24: 严格 (scheme, hostname, effectivePort) 三元组同源策略，与 allowedHosts 完全分离
+  const isCrossOrigin = (req) => !isOriginAllowedForRequest(req, { allowedOrigins: resolveAllowedOrigins() });
 
   function handleRpcMessage(conn, rawText) {
     const parsed = parseJsonRpcFrame(rawText);
     if (parsed.kind === 'empty') return;
+
+    // P0-19: 每次入站 JSON-RPC 分发前实时复验端点开关与设备配对授权状态
+    const enabledNow = typeof endpointEnabled === 'function' ? Boolean(endpointEnabled()) : Boolean(endpointEnabled);
+    const disabledNow = typeof remoteDisabled === 'function' ? Boolean(remoteDisabled()) : Boolean(remoteDisabled);
+    if (!enabledNow || disabledNow) {
+      if (parsed.kind === 'request') {
+        try {
+          conn.send(formatError(parsed.id, RPC_ERR.AUTH_BACKEND_REQUIRED, '远程 ACP 已被管理员关闭', 'REMOTE_DISABLED'));
+        } catch { /* ignore */ }
+      }
+      closeAllRemoteConnections('remote acp disabled');
+      return;
+    }
+    if (conn.revoked || !isDeviceAuthorized(conn.deviceId)) {
+      if (parsed.kind === 'request') {
+        try {
+          conn.send(formatError(parsed.id, RPC_ERR.AUTH_BACKEND_REQUIRED, '设备配对已撤销，请重新配对', 'PAIRING_REQUIRED'));
+        } catch { /* ignore */ }
+      }
+      revokeDeviceConnections(conn.deviceId, 'device revoked');
+      return;
+    }
+
     if (parsed.kind === 'error') {
       conn.send(parsed.frame);
       return;
@@ -139,6 +272,9 @@ export function createAcpWsServer({
     }
 
     const { id, method, params } = parsed;
+    const sendSafeResult = (resObj) => {
+      conn.send(formatResult(id, sanitizeOutboundValue(resObj, { extraDirs: extraRedactDirs })));
+    };
     try {
       if (method === 'initialize') {
         const pv = isPlainObject(params) ? params.protocolVersion : undefined;
@@ -158,23 +294,23 @@ export function createAcpWsServer({
       }
 
       if (method === 'session/list') {
-        conn.send(formatResult(id, sessionBridge.listSessions(params)));
+        sendSafeResult(sessionBridge.listSessions(params));
         return;
       }
       if (method === 'session/new') {
-        conn.send(formatResult(id, sessionBridge.newSession(conn, params)));
+        sendSafeResult(sessionBridge.newSession(conn, params));
         return;
       }
       if (method === 'session/load') {
-        conn.send(formatResult(id, sessionBridge.loadSession(conn, params)));
+        sendSafeResult(sessionBridge.loadSession(conn, params));
         return;
       }
       if (method === 'session/resume') {
-        conn.send(formatResult(id, sessionBridge.resumeSession(conn, params)));
+        sendSafeResult(sessionBridge.resumeSession(conn, params));
         return;
       }
       if (method === 'session/set_config_option') {
-        conn.send(formatResult(id, sessionBridge.setConfigOption(conn, params)));
+        sendSafeResult(sessionBridge.setConfigOption(conn, params));
         return;
       }
       if (method === 'session/prompt') {
@@ -183,15 +319,19 @@ export function createAcpWsServer({
       }
       if (method.startsWith('_dev.agentsoul/')) {
         const extRes = extensions.handleExtensionRequest(method, params);
-        conn.send(formatResult(id, extRes));
+        sendSafeResult(extRes);
         return;
       }
 
       conn.send(formatError(id, RPC_ERR.METHOD_NOT_FOUND, `Method not found: ${method}`, 'METHOD_NOT_FOUND'));
     } catch (err) {
-      const code = Number(err && err.rpcCode) || RPC_ERR.INTERNAL;
+      const hasKnownCode = Boolean(err && Number.isInteger(err.rpcCode));
+      const code = hasKnownCode ? Number(err.rpcCode) : RPC_ERR.INTERNAL;
       const dataCode = (err && err.dataCode) || 'INTERNAL_ERROR';
-      conn.send(formatError(id, code, String((err && err.message) || 'Internal error'), dataCode));
+      const msg = hasKnownCode
+        ? sanitizePublicMessage(err && err.message ? err.message : 'Request failed', 280, extraRedactDirs)
+        : 'Internal server error';
+      conn.send(formatError(id, code, msg, dataCode));
     }
   }
 
@@ -262,7 +402,8 @@ export function createAcpWsServer({
     conn.connectedAt = Date.now();
     conn.lastActivityAt = Date.now();
     conn.initialized = false;
-    connections.add(conn);
+    conn.revoked = false;
+    registerConnection(conn);
 
     conn.onactivity = () => {
       conn.lastActivityAt = Date.now();
@@ -272,7 +413,7 @@ export function createAcpWsServer({
       handleRpcMessage(conn, text);
     };
     conn.onclose = () => {
-      connections.delete(conn);
+      unregisterConnection(conn);
       sessionBridge.onConnectionClosed(conn);
       approvalBridge.onConnectionClosed(conn);
     };
@@ -332,15 +473,22 @@ export function createAcpWsServer({
 
   function dispose() {
     clearInterval(idleTimer);
+    if (typeof unsubPairingRevoke === 'function') {
+      try { unsubPairingRevoke(); } catch { /* ignore */ }
+      unsubPairingRevoke = null;
+    }
     for (const conn of [...connections]) {
       try { conn.close(1001, 'server shutdown'); } catch { /* ignore */ }
     }
     connections.clear();
+    connectionsByDevice.clear();
     approvalBridge.dispose();
   }
 
   return {
     handleUpgrade,
+    revokeDeviceConnections,
+    closeAllRemoteConnections,
     status,
     getAcpStatus,
     dispose,

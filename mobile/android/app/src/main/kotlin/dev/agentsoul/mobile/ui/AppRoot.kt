@@ -5,10 +5,18 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Badge
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,6 +100,8 @@ class RootVm(app: Application) : EngineVm(app) {
     fun refresh() = io { e ->
         // 配对状态（本地记录，不联网）：配对了会话抽屉里才出现「电脑上的灵魂」
         runCatching { dev.agentsoul.mobile.ui.desktop.DesktopLinkState.publish(dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api.status()) }
+        runCatching { dev.agentsoul.mobile.ui.desktop.DesktopLinkState.publishFederated(dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api.federatedRecallEnabled()) }
+        runCatching { dev.agentsoul.mobile.ui.desktop.DesktopLinkState.publishTriState(dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api.probeTriState()) }
         val s = e.status()
         _onboarded.value = s.onboardingDone
         _unread.value = s.unreadInbox.toInt()
@@ -195,7 +205,10 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
     val ctx = LocalContext.current
     val remote = remember(ctx) { RemoteSoulStore.get(ctx) }
     val remoteMode by remote.prefs.remoteMode.collectAsStateWithLifecycle()
+    val triState by dev.agentsoul.mobile.ui.desktop.DesktopLinkState.triState.collectAsStateWithLifecycle()
+    val autoSync by dev.agentsoul.mobile.engine.AutoSyncState.snapshot.collectAsStateWithLifecycle()
     val openRemote: () -> Unit = remember(nav) { { nav.open(Routes.REMOTE) } }
+    val openDesktopLink: () -> Unit = remember(nav) { { nav.open(Routes.DESKTOP_LINK) } }
     val motion = Soul.motion
     Scaffold(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -211,6 +224,15 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Soul.palette.surface1),
                 )
+            } ?: run {
+                if (isTop) {
+                    ConnectionTriStatePillBar(
+                        triState = triState,
+                        autoSync = autoSync,
+                        onOpenLink = openDesktopLink,
+                        onRefresh = { vm.refresh() },
+                    )
+                }
             }
         },
         bottomBar = {
@@ -276,7 +298,11 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
                             )
                         }
                     } else {
-                        ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }, onOpenDesktop = { nav.open(Routes.DESKTOP_CHAT) })
+                        ChatScreen(
+                            onOpenModels = { nav.open(Routes.PROVIDERS) },
+                            onOpenDesktop = { nav.open(Routes.DESKTOP_CHAT) },
+                            onOpenRemote = openRemote,
+                        )
                     }
                 }
             }
@@ -330,3 +356,58 @@ private fun NavHostController.open(route: String) = navigate(route) { launchSing
 /** 阅读页：对话（含电脑上的灵魂）、记忆、事件。灵境和设置（含各二级页）保持全画幅背景。 */
 fun isReadingRoute(route: String?): Boolean = route == null || route == Routes.CHAT || route == Routes.DESKTOP_CHAT ||
     route == Routes.MEMORY || route == Routes.EVENTS
+
+/** v4.3 顶栏常驻紧凑三态连接胶囊：局域网直连（PC主库在线）/ 公网隧道（PC主库在线）/ 离线独立（本机记忆）。 */
+@Composable
+private fun ConnectionTriStatePillBar(
+    triState: dev.agentsoul.mobile.ui.desktop.ConnectionTriState,
+    autoSync: dev.agentsoul.mobile.engine.AutoSyncSnapshot,
+    onOpenLink: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val p = Soul.palette
+    val dotColor = when (triState) {
+        dev.agentsoul.mobile.ui.desktop.ConnectionTriState.LAN_ONLINE -> p.ok
+        dev.agentsoul.mobile.ui.desktop.ConnectionTriState.TUNNEL_ONLINE -> p.accentPrimary
+        dev.agentsoul.mobile.ui.desktop.ConnectionTriState.OFFLINE_LOCAL -> p.textMuted
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(p.surface1.copy(alpha = 0.92f))
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .testTag("tri_state_bar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(dotColor.copy(alpha = 0.14f))
+                .clickable(onClick = onOpenLink)
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .testTag("tri_state_pill"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            dev.agentsoul.mobile.ui.components.Dot(dotColor)
+            Text(
+                triState.detailLabel,
+                style = Soul.type.micro.copy(color = p.textPrimary),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(Modifier.weight(1f))
+        Text(
+            autoSync.shortLabel(),
+            style = Soul.type.micro.copy(color = if (autoSync.isEpochChanged) p.err else p.textMuted),
+            maxLines = 1,
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onRefresh)
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+                .testTag("tri_state_sync_status"),
+        )
+    }
+}

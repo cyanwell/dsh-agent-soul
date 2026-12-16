@@ -64,6 +64,9 @@ import kotlinx.coroutines.withContext
 
 class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
     val status: StateFlow<LinkStatus> = DesktopLinkState.status
+    val triState: StateFlow<ConnectionTriState> = DesktopLinkState.triState
+    val federatedEnabled: StateFlow<Boolean> = DesktopLinkState.federatedEnabled
+    val autoSync: StateFlow<dev.agentsoul.mobile.engine.AutoSyncSnapshot> = dev.agentsoul.mobile.engine.AutoSyncState.snapshot
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
     private val _error = MutableStateFlow<String?>(null)
@@ -116,13 +119,66 @@ class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
         _errorField.value = null
     }
 
-    fun refresh() = run { api -> DesktopLinkState.publish(api.status()) }
+    fun refresh() = run { api ->
+        DesktopLinkState.publish(api.status())
+        runCatching { DesktopLinkState.publishFederated(api.federatedRecallEnabled()) }
+        runCatching { DesktopLinkState.publishTriState(api.probeTriState()) }
+    }
 
     fun pair(mode: LinkMode, address: String, code: String) = run { api ->
         _error.value = null
         val s = api.pair(mode, address, code.trim())
         DesktopLinkState.publish(s)
-        if (s is LinkStatus.Paired) Toasts.show("已和电脑配对")
+        if (s is LinkStatus.Paired) {
+            runCatching { DesktopLinkState.publishTriState(api.probeTriState()) }
+            // 配对成功后默认按「以电脑为主」开启联邦召回与上行同步
+            runCatching { DesktopLinkState.publishFederated(api.setFederatedRecallEnabled(true)) }
+            runCatching {
+                dev.agentsoul.mobile.ui.memsync.MemorySyncState.api.setMode(dev.agentsoul.mobile.ui.memsync.SyncMode.PUSH)
+            }
+            Toasts.show("已和电脑配对，已开启电脑主库联邦记忆与增量上行同步")
+        }
+    }
+
+    /** 粘贴或扫码解析 PC 端生成的 qrPayload JSON 并一键完成配对 + 开启电脑主库同步。 */
+    fun importAndPairQr(rawPayload: String, onParsed: (LinkMode, String, String) -> Unit = { _, _, _ -> }) = run { api ->
+        _error.value = null
+        val qr = api.parsePairingQr(rawPayload)
+        val (targetMode, targetAddr) = when {
+            qr.lanAddress != null -> LinkMode.LAN to qr.lanAddress
+            qr.remoteUrl != null -> LinkMode.REMOTE to qr.remoteUrl
+            else -> throw DesktopLinkException("二维码中未包含可用的局域网或公网隧道地址")
+        }
+        onParsed(targetMode, targetAddr, qr.code)
+        val s = api.pair(targetMode, targetAddr, qr.code)
+        DesktopLinkState.publish(s)
+        if (s is LinkStatus.Paired) {
+            runCatching { DesktopLinkState.publishFederated(api.setFederatedRecallEnabled(true)) }
+            runCatching {
+                dev.agentsoul.mobile.ui.memsync.MemorySyncState.api.setMode(dev.agentsoul.mobile.ui.memsync.SyncMode.PUSH)
+            }
+            runCatching { DesktopLinkState.publishTriState(api.probeTriState()) }
+            Toasts.show("QR 一键配对成功（${qr.syncRole}），已开启定时上行同步")
+        }
+    }
+
+    fun toggleFederated(enabled: Boolean) = run { api ->
+        val next = api.setFederatedRecallEnabled(enabled)
+        DesktopLinkState.publishFederated(next)
+        Toasts.show(if (next) "已开启：联网时直查电脑主库记忆" else "已关闭：仅使用手机本机记忆")
+    }
+
+    fun triggerAutoPushNow() = run {
+        val app = getApplication<dev.agentsoul.mobile.AgentSoulApp>()
+        val rep = dev.agentsoul.mobile.engine.AutoSyncState.runOnce(app)
+        val msg = when (rep?.status) {
+            "pushed" -> "已上行 ${rep.pushed} 条新记忆到电脑主库"
+            "no_changes" -> "手机暂无新增记忆，与电脑主库已对齐"
+            "epoch_changed" -> "电脑端检测到账本纪元变更，已安全暂停，请在电脑 /pairing 页重置纪元"
+            "desktop_disabled" -> "电脑端未开启接收手机推送（请在电脑 /pairing 选 push 或 both）"
+            else -> "当前离线或未连接电脑，手机继续独立运行"
+        }
+        Toasts.show(msg, ok = rep?.status == "pushed" || rep?.status == "no_changes")
     }
 
     fun unpair() = run { api ->
@@ -272,6 +328,9 @@ private const val PULL_MAX_MS = 20_000L
 @Composable
 fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
     val status by vm.status.collectAsStateWithLifecycle()
+    val triState by vm.triState.collectAsStateWithLifecycle()
+    val federated by vm.federatedEnabled.collectAsStateWithLifecycle()
+    val autoSync by vm.autoSync.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
     val errField by vm.errorField.collectAsStateWithLifecycle()
@@ -280,14 +339,24 @@ fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
     var mode by rememberSaveable { mutableStateOf(LinkMode.LAN) }
     var address by rememberSaveable { mutableStateOf("") }
     // 配对码不进可保存的界面状态（转屏会丢，重新填就是）
-    var code by androidx.compose.runtime.remember { mutableStateOf("") }
-    val normalized = normalizeAddress(address)
+    var code by remember { mutableStateOf("") }
+    var qrInput by remember { mutableStateOf("") }
+    val normalized = if (mode == LinkMode.LAN) normalizeAddress(address) else normalizeRemoteUrl(address)
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(SoulSpacing.l).testTag("desktop_link_page"),
         verticalArrangement = Arrangement.spacedBy(SoulSpacing.gutter),
     ) {
         SoulCard(Modifier.fillMaxWidth(), accentBar = statusColor(status)) {
-            CardTitle("状态") { SemanticBadge(statusLabel(status), statusColor(status)) }
+            CardTitle("三态连接与电脑主库") {
+                SemanticBadge(
+                    triState.detailLabel,
+                    when (triState) {
+                        ConnectionTriState.LAN_ONLINE -> p.ok
+                        ConnectionTriState.TUNNEL_ONLINE -> p.accentPrimary
+                        ConnectionTriState.OFFLINE_LOCAL -> p.textMuted
+                    },
+                )
+            }
             // 状态单独一行文字（所有分支都有），测试和读屏都从这里读
             Text("状态：${statusLabel(status)}", style = Soul.type.body.copy(color = statusColor(status)), modifier = Modifier.testTag("desktop_link_status"))
             when (val s = status) {
@@ -298,6 +367,31 @@ fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
                     s.lastError?.let { Text("最近一次失败：$it", style = Soul.type.caption.copy(color = p.warn)) }
                     if (s.plaintext) {
                         Text("局域网明文传输，只在自己信得过的网络里用。", style = Soul.type.caption.copy(color = p.warn), modifier = Modifier.testTag("desktop_plaintext"))
+                    } else {
+                        Text("已通过公网 TLS 加密隧道连接（HTTPS / WSS）。", style = Soul.type.caption.copy(color = p.ok))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s), verticalAlignment = Alignment.CenterVertically) {
+                        SoulChip(
+                            if (federated) "联邦召回电脑主库：开" else "联邦召回电脑主库：关",
+                            selected = federated,
+                            onClick = { vm.toggleFederated(!federated) },
+                            enabled = !busy,
+                            modifier = Modifier.testTag("desktop_federated_toggle"),
+                        )
+                        OutlinedButton(
+                            onClick = { vm.triggerAutoPushNow() },
+                            enabled = !busy && !autoSync.running,
+                            modifier = Modifier.testTag("desktop_push_now"),
+                        ) { Text(autoSync.shortLabel()) }
+                    }
+                    autoSync.syncedAt?.let {
+                        Text("最近自动上行：$it（状态：${autoSync.shortLabel()}）", style = Soul.type.micro)
+                    }
+                    if (autoSync.isEpochChanged) {
+                        Text(
+                            autoSync.detail ?: "电脑端检测到手机账本纪元变更，已安全停止推送。请在电脑 /pairing 页点「重置纪元」。",
+                            style = Soul.type.caption.copy(color = p.err),
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
                         Button(onClick = { vm.check() }, enabled = !busy, modifier = Modifier.testTag("desktop_check")) { Text("测试连接") }
@@ -308,24 +402,71 @@ fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
                     Text("和 ${s.address} 的配对失效了：${s.reason}。请在电脑上重新生成配对码，再配一次。", style = Soul.type.body.copy(color = p.err))
                     OutlinedButton(onClick = { vm.unpair() }, enabled = !busy) { Text("清掉旧的配对") }
                 }
-                LinkStatus.Unpaired -> Text("还没和电脑配对。", style = Soul.type.body)
+                LinkStatus.Unpaired -> Text("还没和电脑配对。当前以离线独立模式运行（仅使用手机本机记忆）。", style = Soul.type.body)
             }
         }
 
         SoulCard(Modifier.fillMaxWidth()) {
-            CardTitle("配对")
+            CardTitle("扫码 / 粘贴 QR 一键配对")
+            Text(
+                "在电脑端「设置 → 手机配对」生成配对码后，粘贴或扫入配对 QR 载荷，一键完成配对并启用「以电脑为主」定时增量上行。",
+                style = Soul.type.caption,
+            )
+            OutlinedTextField(
+                value = qrInput,
+                onValueChange = { qrInput = it },
+                label = { Text("粘贴配对 QR 载荷 JSON 或 agentsoul://pair?data=…") },
+                maxLines = 3,
+                modifier = Modifier.fillMaxWidth().testTag("desktop_qr_input"),
+            )
+            Button(
+                onClick = {
+                    val raw = qrInput
+                    vm.importAndPairQr(raw) { parsedMode, parsedAddr, _ ->
+                        mode = parsedMode
+                        address = parsedAddr
+                        qrInput = ""
+                    }
+                },
+                enabled = !busy && qrInput.isNotBlank(),
+                modifier = Modifier.testTag("desktop_qr_pair"),
+            ) { Text(if (busy) "解析配对中…" else "解析并一键配对") }
+        }
+
+        SoulCard(Modifier.fillMaxWidth()) {
+            CardTitle("手动配对")
             Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-                SoulChip("局域网", selected = mode == LinkMode.LAN, onClick = { mode = LinkMode.LAN }, modifier = Modifier.testTag("desktop_mode_lan"))
-                SoulChip("远程（以后支持）", selected = false, onClick = {}, enabled = false, modifier = Modifier.testTag("desktop_mode_remote"))
+                SoulChip("局域网直连", selected = mode == LinkMode.LAN, onClick = { mode = LinkMode.LAN }, modifier = Modifier.testTag("desktop_mode_lan"))
+                SoulChip("公网隧道（HTTPS/WSS）", selected = mode == LinkMode.REMOTE, onClick = { mode = LinkMode.REMOTE }, enabled = true, modifier = Modifier.testTag("desktop_mode_remote"))
             }
             OutlinedTextField(
                 value = address,
                 onValueChange = { address = it.trim() },
-                label = { Text("电脑地址（局域网 IP:端口，端口默认 $DEFAULT_DESKTOP_PORT）") },
-                placeholder = { Text("192.168.1.10:$DEFAULT_DESKTOP_PORT") },
+                label = {
+                    Text(
+                        if (mode == LinkMode.LAN) {
+                            "电脑地址（局域网 IP:端口，端口默认 $DEFAULT_DESKTOP_PORT）"
+                        } else {
+                            "公网隧道地址（https:// 或 wss:// 域名）"
+                        },
+                    )
+                },
+                placeholder = { Text(if (mode == LinkMode.LAN) "192.168.1.10:$DEFAULT_DESKTOP_PORT" else "https://soul.example.com") },
                 singleLine = true,
                 isError = (address.isNotEmpty() && normalized == null) || errField == "address",
-                supportingText = { if (address.isNotEmpty() && normalized == null) Text("只填 IP，例如 192.168.1.10 或 192.168.1.10:8898；IPv6 写 [地址]:端口；不收主机名") else normalized?.let { Text("将连接 http://$it") } },
+                supportingText = {
+                    if (address.isNotEmpty() && normalized == null) {
+                        Text(
+                            if (mode == LinkMode.LAN) {
+                                "局域网模式只填 IP，例如 192.168.1.10:8898；IPv6 写 [地址]:端口"
+                            } else {
+                                "公网隧道模式必须以 https:// 或 wss:// 开头，且不能带查询串或用户名密码"
+                            },
+                        )
+                    } else {
+                        normalized?.let { Text(if (mode == LinkMode.LAN) "将连接 http://$it" else "将经加密隧道连接 $it") }
+                    }
+                },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth().testTag("desktop_address"),
             )
@@ -343,7 +484,7 @@ fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
                     vm.pair(mode, normalized ?: return@Button, code)
                     code = ""
                 },
-                enabled = !busy && normalized != null && validPairCode(code) && mode == LinkMode.LAN,
+                enabled = !busy && normalized != null && validPairCode(code),
                 modifier = Modifier.testTag("desktop_pair"),
             ) { Text(if (busy) "配对中…" else "配对") }
             err?.let {
@@ -353,7 +494,11 @@ fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
                 }
             }
             Text(
-                "电脑端：设置 → 手机配对 → 生成配对码。手机和电脑要在同一个局域网。局域网明文传输（http），只在自己信得过的网络里用，别在公共 Wi-Fi 上配对。",
+                if (mode == LinkMode.LAN) {
+                    "电脑端：设置 → 手机配对 → 生成配对码。局域网明文传输（http），只在自己信得过的网络里用。"
+                } else {
+                    "公网隧道支持 Cloudflare Tunnel / Tailscale / 反向代理的 https:// 或 wss:// 入口，请确保电脑端 config.chat.allowedHosts 已放行该域名。"
+                },
                 style = Soul.type.caption,
             )
         }

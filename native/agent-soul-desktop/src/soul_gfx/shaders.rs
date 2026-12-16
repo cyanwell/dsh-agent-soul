@@ -23,6 +23,7 @@ out vec4 frag_color;
 uniform vec2 u_outer_size;
 uniform vec2 u_inner_size;
 uniform vec2 u_screen_px;
+uniform float u_ppp;
 uniform int u_shape_kind;       // 0 = RoundedRect, 1 = Chamfer45, 2 = Hexagon
 uniform float u_radius;
 uniform vec4 u_chamfer;         // (tl, tr, br, bl) in pixels
@@ -52,6 +53,8 @@ uniform vec2 u_mouse_px;
 uniform float u_has_mouse;
 uniform float u_is_light;
 uniform float u_noise_amt;
+uniform float u_hud_grid_alpha;
+uniform float u_sweep_progress;
 
 uniform float u_refract_gain;
 uniform float u_has_blur_tex;
@@ -175,6 +178,17 @@ void main() {
             body_rgb = clamp(body_rgb + vec3(grain), 0.0, 1.0);
         }
 
+        // 终末地 TacticalHud 纯算术 24pt 微点阵（按 u_ppp 缩放，零纹理采样，HiDPI 下与 CPU 回退保持 24pt 逻辑间距一致）
+        if (u_hud_grid_alpha > 0.001) {
+            float ppp = max(u_ppp, 0.5);
+            float step_px = 24.0 * ppp;
+            float half_step = 12.0 * ppp;
+            vec2 cell = mod(inner_px + vec2(half_step), vec2(step_px)) - vec2(half_step);
+            float dot_mask = 1.0 - smoothstep(0.65 * ppp, 1.35 * ppp, length(cell));
+            vec3 grid_rgb = mix(u_rim_col, u_accent_col, 0.25);
+            body_rgb = mix(body_rgb, grid_rgb, clamp(dot_mask * u_hud_grid_alpha, 0.0, 0.35));
+        }
+
         float body_a = clamp(fill_c.a * fill_aa, 0.0, 1.0);
         vec4 body_pm = vec4(body_rgb * body_a, body_a);
         accum = body_pm + accum * (1.0 - body_pm.a);
@@ -243,6 +257,22 @@ void main() {
                 vec3 m_col = mix(u_accent_col, u_rim_col, 0.42);
                 vec4 m_pm = vec4(m_col * tot_m, tot_m);
                 accum = m_pm + accum * (1.0 - m_pm.a);
+            }
+
+            // 3c-2. 单次 45° 精密扫光带（仅在交互/入场弹簧活跃期间 0.0..=1.0 显示，落稳回 -1.0 归零）
+            if (u_sweep_progress >= 0.0 && u_sweep_progress <= 1.0) {
+                vec2 norm_p = clamp(inner_px / max(u_inner_size, vec2(1.0)), vec2(0.0), vec2(1.0));
+                float diag = (norm_p.x + norm_p.y) * 0.5;
+                float band_center = mix(-0.16, 1.16, u_sweep_progress);
+                float band_d = (diag - band_center) / 0.08;
+                float band = exp(-(band_d * band_d));
+                float env = sin(u_sweep_progress * 3.14159265);
+                float sweep_a = clamp(band * env * ((u_is_light > 0.5) ? 0.14 : 0.22), 0.0, 0.30) * fill_aa;
+                if (sweep_a > 0.002) {
+                    vec3 sweep_col = mix(u_accent_col, u_rim_col, 0.45);
+                    vec4 sweep_pm = vec4(sweep_col * sweep_a, sweep_a);
+                    accum = sweep_pm + accum * (1.0 - sweep_pm.a);
+                }
             }
         }
 
@@ -591,6 +621,7 @@ pub struct SdfUniforms {
     pub outer_size: Option<glow::UniformLocation>,
     pub inner_size: Option<glow::UniformLocation>,
     pub screen_px: Option<glow::UniformLocation>,
+    pub ppp: Option<glow::UniformLocation>,
     pub shape_kind: Option<glow::UniformLocation>,
     pub radius: Option<glow::UniformLocation>,
     pub chamfer: Option<glow::UniformLocation>,
@@ -617,6 +648,8 @@ pub struct SdfUniforms {
     pub has_mouse: Option<glow::UniformLocation>,
     pub is_light: Option<glow::UniformLocation>,
     pub noise_amt: Option<glow::UniformLocation>,
+    pub hud_grid_alpha: Option<glow::UniformLocation>,
+    pub sweep_progress: Option<glow::UniformLocation>,
     pub refract_gain: Option<glow::UniformLocation>,
     pub has_blur_tex: Option<glow::UniformLocation>,
     pub blur_tex: Option<glow::UniformLocation>,
@@ -715,6 +748,7 @@ impl SoulGfxPrograms {
             outer_size: gl.get_uniform_location(sdf_prog, "u_outer_size"),
             inner_size: gl.get_uniform_location(sdf_prog, "u_inner_size"),
             screen_px: gl.get_uniform_location(sdf_prog, "u_screen_px"),
+            ppp: gl.get_uniform_location(sdf_prog, "u_ppp"),
             shape_kind: gl.get_uniform_location(sdf_prog, "u_shape_kind"),
             radius: gl.get_uniform_location(sdf_prog, "u_radius"),
             chamfer: gl.get_uniform_location(sdf_prog, "u_chamfer"),
@@ -741,6 +775,8 @@ impl SoulGfxPrograms {
             has_mouse: gl.get_uniform_location(sdf_prog, "u_has_mouse"),
             is_light: gl.get_uniform_location(sdf_prog, "u_is_light"),
             noise_amt: gl.get_uniform_location(sdf_prog, "u_noise_amt"),
+            hud_grid_alpha: gl.get_uniform_location(sdf_prog, "u_hud_grid_alpha"),
+            sweep_progress: gl.get_uniform_location(sdf_prog, "u_sweep_progress"),
             refract_gain: gl.get_uniform_location(sdf_prog, "u_refract_gain"),
             has_blur_tex: gl.get_uniform_location(sdf_prog, "u_has_blur_tex"),
             blur_tex: gl.get_uniform_location(sdf_prog, "u_blur_tex"),
@@ -873,5 +909,8 @@ mod tests {
         assert!(FRAG_SDF_SURFACE.contains("u_dual_rail_glow"));
         assert!(FRAG_SDF_SURFACE.contains("1.16"));
         assert!(FRAG_SDF_SURFACE.contains("1.06"));
+        assert!(FRAG_SDF_SURFACE.contains("uniform float u_ppp;"));
+        assert!(FRAG_SDF_SURFACE.contains("exp(-(band_d * band_d))"));
+        assert!(!FRAG_SDF_SURFACE.contains("pow((diag - band_center)"));
     }
 }

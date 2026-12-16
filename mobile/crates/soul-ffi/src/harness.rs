@@ -474,6 +474,7 @@ fn apply_to(mut c: soul_core::agent::LoopConfig, s: &HuanqiSettings) -> soul_cor
         min_score: s.recall_min_score,
         dwell_turns: s.recall_dwell_turns,
         cooldown_turns: s.recall_cooldown_turns,
+        remote: soul_core::agent::RemoteRecallConfig::default(),
     };
     c
 }

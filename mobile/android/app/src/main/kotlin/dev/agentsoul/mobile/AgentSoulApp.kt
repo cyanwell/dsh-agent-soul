@@ -10,6 +10,7 @@ import dev.agentsoul.mobile.core.HeartbeatTrigger
 import dev.agentsoul.mobile.core.TurnBrief
 import dev.agentsoul.mobile.core.TurnOrigin
 import dev.agentsoul.mobile.core.TurnOutcome
+import dev.agentsoul.mobile.engine.AutoSyncState
 import dev.agentsoul.mobile.engine.EngineEventsBridge
 import dev.agentsoul.mobile.engine.EngineHolder
 import dev.agentsoul.mobile.engine.Notifier
@@ -91,6 +92,10 @@ class AgentSoulApp : Application() {
 
             override fun turnFinished(turnId: String, outcome: TurnOutcome) {
                 notifier.onTurnFinished(turnId, outcome)
+                // 本机回合结束后 15 秒防抖静默上行新增记忆至电脑主库（离线/未配对自动短路）
+                if (outcome == TurnOutcome.COMPLETED) {
+                    AutoSyncState.scheduleDebouncedPush(this@AgentSoulApp)
+                }
             }
 
             override fun attention(item: AttentionItem) {

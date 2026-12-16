@@ -500,6 +500,11 @@ impl SoulEngine {
             // 用户之后配好模型不用重开引擎
             charter_judge: Some(Arc::new(crate::p4::LlmJudge { llm: llm.clone() })),
             post_turn: Default::default(),
+            remote_recall: Some(Arc::new(crate::link::LinkRemoteRecallProvider::new(
+                paths.clone(),
+                llm.clone(),
+                config.debug_tools,
+            ))),
         });
         let agent = Arc::new(AgentLoop::new(
             sessions.clone(),

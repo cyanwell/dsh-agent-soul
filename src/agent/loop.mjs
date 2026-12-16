@@ -1788,10 +1788,16 @@ export class AgentLoop {
     // 本回合内缓存规范化工具定义，避免 120 步长循环每步重复深拷贝排序 JSON Schema（降 CPU 与 GC 分配）
     let cachedToolsKey = '';
     let cachedCanonicalSpecs = [];
-    // ★ v3.0 / v3.1 ECHO 统一神经记忆总线 + 插件尾注整轮冻结态（Step 1 采集后整轮冻结，避免 Step 2 起丢失 dejavu-card / 情绪尾注）
+    // ★ v3.0 / v3.1 / v4.3 ECHO 统一神经记忆总线 + 单一代际预算账户整轮冻结态（Step 1 创建唯一代际并贯通至最终发送前一次性提交）
     let frozenEchoKernelSection = null;
     let turnEchoTraceId = null;
     let turnEchoTrace = null;
+    let turnBudgetSnapshot = null;
+    let turnStagedPageIns = [];
+    let turnPageInsCommitted = false;
+    let turnEchoAcceptedCount = 0;
+    let turnEchoAtomicGroups = null;
+    let turnEchoPairCouplings = null;
     let frozenPluginTailSections = [];
     let currentFocusState = loadFocusState(this.store, sessionId);
     const workspaceRoot = (this.config && (this.config.workspaceRoot || this.config.workspace)) || '';
@@ -2264,37 +2270,94 @@ export class AgentLoop {
       const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
       lateSteerCount = 0;
 
-      // ★ v3.0：ECHO 统一神经记忆总线（L0 脊髓反射 <5ms -> L1 四路 RRF+CRAG -> 避让热工作集，整轮冻结不破缓存）
-      if (steps === 1 && this.__echoKernel && typeof this.__echoKernel.recall === 'function') {
+      // ★ v4.3 P0-05：回合开始创建唯一单一代际预算快照，贯通 ECHO recall -> prepareHarnessContext -> 最终发送前一次性提交
+      if (steps === 1) {
         try {
+          if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
+          const liveParamsForGen = resolveLiveCtxParams();
+          const initWinInfo = resolveEffectiveContextWindow({
+            config: this.config,
+            llm: this.llm,
+            providerId: effectiveProfile.id,
+            modelId: effectiveProfile.model,
+          });
+          const initBudgetCalc = computeEffectiveContextBudget({
+            contextWindow: initWinInfo.contextWindow,
+            maxOutputTokens: Number(effectiveProfile.maxTokens) || Number(this.config?.llm?.maxTokens) || 4096,
+            userMaxTokens: explicitTurnBudget ?? liveParamsForGen.explicitCfgBudget,
+            budgetRatio: liveParamsForGen.ctxCfg.budgetRatio,
+            safetyMargin: liveParamsForGen.ctxCfg.safetyMargin,
+          });
+
           const tailForEcho = this.store.recent(sessionId, 24);
           let latestUserText = '';
-          const activePtrs = [];
+          const pagedOutExactSet = new Set(this.__pagedOutRegistry.list(sessionId));
+          const mergedActive = new Set(this.__pagedOutRegistry.getActivePtrs(sessionId));
+          // 仅合并最近检查点之后的热帧门牌，并避让已换出到冷库的门牌
+          let startIdxAfterCk = 0;
+          for (let i = tailForEcho.length - 1; i >= 0; i--) {
+            if (tailForEcho[i] && tailForEcho[i].type === (FRAME.SUMMARY || 'summary')) {
+              startIdxAfterCk = i + 1;
+              break;
+            }
+          }
           for (let i = tailForEcho.length - 1; i >= 0; i--) {
             const f = tailForEcho[i];
             if (!f) continue;
             if (!latestUserText && f.type === FRAME.USER && f.text) {
               latestUserText = String(f.text);
             }
-            if (f.toolPtr) activePtrs.push(String(f.toolPtr));
-            if (f.seq != null) activePtrs.push(`v4log:${sessionId}#seq=${f.seq}`);
+            if (i >= startIdxAfterCk) {
+              if (f.toolPtr && !pagedOutExactSet.has(String(f.toolPtr))) {
+                mergedActive.add(String(f.toolPtr));
+              }
+              if (f.seq != null) {
+                const v4p = `v4log:${sessionId}#seq=${f.seq}`;
+                if (!pagedOutExactSet.has(v4p)) mergedActive.add(v4p);
+              }
+            }
           }
-          if (latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
-            if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
-            const pagedOutPtrs = this.__pagedOutRegistry.list(sessionId);
+          this.__pagedOutRegistry.setActivePtrs(sessionId, Array.from(mergedActive));
+
+          const genCaps = {};
+          if (turnOpts?.pageInTokens != null) genCaps.pageInTokens = turnOpts.pageInTokens;
+          else if (turnOpts?.pageCap != null) genCaps.pageInTokens = turnOpts.pageCap;
+          if (turnOpts?.singlePageTokens != null) genCaps.singlePageTokens = turnOpts.singlePageTokens;
+          if (turnOpts?.memoryBudget != null) genCaps.memoryTokens = turnOpts.memoryBudget;
+
+          turnBudgetSnapshot = this.__pagedOutRegistry.snapshotGeneration(sessionId, {
+            ...(turnOpts?.generationId ? { generationId: turnOpts.generationId } : {}),
+            budgetTokens: initBudgetCalc.budgetTokens,
+            tokenizerId: turnOpts?.tokenizerId || 'estimate-tokens-v1',
+            caps: genCaps,
+          });
+
+          // ★ v3.0 / v4.3：ECHO 统一神经记忆总线（共享同一预算代际、完整 pagedOutBindings 与暂存回页通道）
+          if (this.__echoKernel && typeof this.__echoKernel.recall === 'function'
+            && latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
             const kRes = await Promise.resolve(this.__echoKernel.recall({
               sessionId,
               query: latestUserText,
               stage: 'auto',
               limit: 4,
-              activePtrs,
-              pagedOutPtrs,
+              generationId: turnBudgetSnapshot.generationId,
+              budgetGeneration: turnBudgetSnapshot.budgetGeneration,
+              activePtrSnapshot: turnBudgetSnapshot.activePtrSnapshot,
+              pagedOutPtrSnapshot: turnBudgetSnapshot.pagedOutPtrSnapshot,
+              pagedOutBindings: turnBudgetSnapshot.pagedOutBindings,
+              activePtrs: turnBudgetSnapshot.activePtrSnapshot,
+              pagedOutPtrs: turnBudgetSnapshot.pagedOutPtrSnapshot,
+              ...(turnOpts?.aclScope != null ? { aclScope: turnOpts.aclScope } : {}),
               signal,
             })).catch(() => null);
             if (signal?.aborted) return finishAborted('during-recall');
             if (kRes && kRes.ok) {
               turnEchoTraceId = kRes.traceId || null;
               turnEchoTrace = kRes.trace || null;
+              turnStagedPageIns = Array.isArray(kRes.stagedPageIns) ? kRes.stagedPageIns.slice() : [];
+              turnEchoAcceptedCount = Array.isArray(kRes.results) ? kRes.results.length : 0;
+              turnEchoAtomicGroups = Array.isArray(kRes.atomicGroups) ? kRes.atomicGroups : null;
+              turnEchoPairCouplings = Array.isArray(kRes.pairCouplings) ? kRes.pairCouplings : null;
               if (kRes.trace) {
                 emit({
                   kind: 'echo_trace',
@@ -2304,7 +2367,8 @@ export class AgentLoop {
                   trace: kRes.trace,
                 });
               }
-              const sec = formatReflexTailSection(kRes);
+              // P0-05: 冷回页只走 stagedPageIns 统一预算结算通道，绝不通过固定 frozenEchoKernelSection 重复注入！
+              const sec = formatReflexTailSection(kRes, { excludeStagedColdPageIns: true });
               if (sec) frozenEchoKernelSection = sec;
             }
           }
@@ -2630,6 +2694,13 @@ export class AgentLoop {
         ? turnOpts.memoryBudget
         : (ctxCfg && ctxCfg.memoryBudget !== undefined ? ctxCfg.memoryBudget : null);
 
+      const effectiveMemoryAtomicGroups = Array.isArray(turnOpts?.memoryAtomicGroups)
+        ? turnOpts.memoryAtomicGroups
+        : turnEchoAtomicGroups;
+      const effectiveMemoryPairCouplings = Array.isArray(turnOpts?.memoryPairCouplings)
+        ? turnOpts.memoryPairCouplings
+        : turnEchoPairCouplings;
+
       const buildPrepared = (allowSyncAutoCompact = false) => prepareHarnessContext({
         store: this.store,
         sessionId,
@@ -2668,7 +2739,20 @@ export class AgentLoop {
         packerMode: effectivePackerMode,
         memoryCandidates: effectiveMemoryCandidates,
         memoryCouplings: effectiveMemoryCouplings,
+        memoryAtomicGroups: effectiveMemoryAtomicGroups,
+        memoryPairCouplings: effectiveMemoryPairCouplings,
         memoryBudget: effectiveMemoryBudget,
+        // P0-05: 贯通同一预算代际快照、暂存冷回页与延迟提交（最终发送前校验结算成功后一次性提交）
+        generationId: turnBudgetSnapshot?.generationId ?? null,
+        budgetGeneration: turnBudgetSnapshot?.budgetGeneration ?? null,
+        pageCap: turnOpts?.pageCap ?? null,
+        pageInTokens: turnOpts?.pageInTokens ?? null,
+        singlePageTokens: turnOpts?.singlePageTokens ?? null,
+        stagedPageIns: (!turnPageInsCommitted && turnStagedPageIns.length > 0) ? turnStagedPageIns : [],
+        activePtrs: this.__pagedOutRegistry || null,
+        pagedOutPtrs: turnBudgetSnapshot?.pagedOutPtrSnapshot ?? [],
+        tokenizerId: turnBudgetSnapshot?.budgetGeneration?.tokenizerId ?? (turnOpts?.tokenizerId || 'estimate-tokens-v1'),
+        deferCommit: true,
       });
 
       // 先做无副作用装配，再结合真实 usage 校准值与切模型窗口变化决定是否触发异步两段式检查点压缩
@@ -2722,10 +2806,17 @@ export class AgentLoop {
         });
         if (cRes && cRes.ok && cRes.compacted) {
           asyncCompacted = cRes;
-          // 换气 × ECHO 双向契约：把本次换出到冷库的门牌记入 pagedOutRegistry，供后续 ECHO 精准冷库回页
+          // P0-07: 换气 × ECHO 双向契约——向工作集传完整 pagedOutBindings（含 epoch/sourceId/namespace/acl/contentHash）而非裸门牌
           if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
-          const pagedContract = extractPagedOutContract(preCompactFrames, sessionId);
-          this.__pagedOutRegistry.record(sessionId, pagedContract.pagedOutPtrs);
+          const pagedContract = extractPagedOutContract(preCompactFrames, sessionId, {
+            aclScope: turnOpts?.aclScope ?? 'default',
+            ...(turnOpts?.contentEpoch != null ? { contentEpoch: turnOpts.contentEpoch } : {}),
+            ...(turnOpts?.sourceId != null ? { sourceId: turnOpts.sourceId } : {}),
+          });
+          this.__pagedOutRegistry.record(sessionId, pagedContract.pagedOutBindings);
+          if (this.__echoKernel && typeof this.__echoKernel.recordPageOut === 'function') {
+            this.__echoKernel.recordPageOut({ sessionId, ptrs: pagedContract.pagedOutBindings });
+          }
           if (!shrunkByModelSwitch) {
             lastAutoCompactStep = steps;
           }
@@ -2829,6 +2920,7 @@ export class AgentLoop {
         stability,
         compacted: Boolean(compactedInfo && compactedInfo.compacted),
         overflowRetried: false,
+        thrashDiagnostics: this.__pagedOutRegistry ? this.__pagedOutRegistry.getThrashDiagnostics(sessionId) : null,
       });
 
       const persistStepManifest = (status, extra = {}) => {
@@ -2860,6 +2952,40 @@ export class AgentLoop {
       if (signal && signal.aborted) {
         persistStepManifest('aborted', { errorCode: String((signal && signal.reason) || 'aborted_before_llm') });
         return finishAborted('before-llm');
+      }
+
+      // ★ P0-05：最终发送前校验单一代际预算结算结果；仅当结算 ok === true 时一次性提交工作集 activePtrs！
+      if (!turnPageInsCommitted && turnBudgetSnapshot && prepared?.budgetSettlement) {
+        const finalSettle = prepared.budgetSettlement;
+        if (finalSettle.ok === true) {
+          let commitRes = null;
+          if (this.__echoKernel && typeof this.__echoKernel.commitPageIns === 'function') {
+            commitRes = this.__echoKernel.commitPageIns({
+              sessionId,
+              generationId: turnBudgetSnapshot.generationId,
+              settlement: finalSettle,
+              workingSetRegistry: this.__pagedOutRegistry,
+              acceptedEchoItems: turnEchoAcceptedCount,
+            });
+          } else if (this.__pagedOutRegistry && typeof this.__pagedOutRegistry.commitActivePtrs === 'function') {
+            commitRes = this.__pagedOutRegistry.commitActivePtrs(sessionId, finalSettle, {
+              generationId: turnBudgetSnapshot.generationId,
+              acceptedEchoItems: turnEchoAcceptedCount,
+            });
+          }
+          if (commitRes && commitRes.committed === true) {
+            turnPageInsCommitted = true;
+          }
+        } else if (this.__echoKernel && typeof this.__echoKernel.commitPageIns === 'function') {
+          // 结算不可行（INFEASIBLE_HARD_BUDGET）：只记录撤销，绝不污染工作集热页
+          this.__echoKernel.commitPageIns({
+            sessionId,
+            generationId: turnBudgetSnapshot.generationId,
+            settlement: finalSettle,
+            workingSetRegistry: this.__pagedOutRegistry,
+            acceptedEchoItems: turnEchoAcceptedCount,
+          });
+        }
       }
 
       lastLlmStartAt = Date.now();

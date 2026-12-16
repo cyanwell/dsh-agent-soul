@@ -43,7 +43,7 @@ use super::context::{
 use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold};
 use super::guard::{GuardVerdict, ProcessGuard};
 use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
-use super::recall::{self, Recaller};
+use super::recall::{self, Recaller, RemoteRecallConfig};
 use super::runtime_tail::{TailSection, js_trim};
 use super::stall::{StallDetector, StallVerdict};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
@@ -161,11 +161,13 @@ pub struct RecallConfig {
     pub dwell_turns: u32,
     /// 同一条记忆放过以后，几轮之内不再放。
     pub cooldown_turns: u32,
+    /// 联网联邦召回配置（v4.3：联网且已配对时并行直查电脑主库，1.5s 短超时优雅降级本地）。
+    pub remote: RemoteRecallConfig,
 }
 
 impl Default for RecallConfig {
     fn default() -> Self {
-        Self { enabled: true, min_score: 0.60, dwell_turns: 2, cooldown_turns: 4 }
+        Self { enabled: true, min_score: 0.60, dwell_turns: 2, cooldown_turns: 4, remote: RemoteRecallConfig::default() }
     }
 }
 
@@ -782,6 +784,8 @@ impl AgentLoop {
         // 轮内思考回传：工具调用 id → 那一步的思考原文。只在本回合内存里；换了模型或挡位就清空。
         let mut turn_thinking: HashMap<String, Value> = HashMap::new();
         let mut thinking_key = String::new();
+        // P0-22：轮内临时工具可见内容（call_id -> model_content），绝不落盘，仅在当轮纯内存投影给模型。
+        let mut ephemeral_tool_results: HashMap<String, String> = HashMap::new();
         // 上一步的预算：本步变小（中途换了窗口更小的模型）且估算已经超过它，就算「换模型缩窗」，强制压缩
         let mut prev_step_budget: Option<u64> = None;
         // 防空压④：本回合上一次水位压缩在第几步、当时历史有多少 token
@@ -822,7 +826,7 @@ impl AgentLoop {
                 let window_start = select_active_window(&frames).first().map(|f| f.seq);
                 let exclude_from =
                     [anchor, window_start, Some(next_seq.saturating_sub(recall::EXCLUDE_RECENT_FRAMES))].into_iter().flatten().min().unwrap_or(0);
-                if let Some(pick) = self.recaller.observe(&cfg.recall, &self.env, sid, text, exclude_from) {
+                if let Some(pick) = self.recaller.observe_federated(&cfg.recall, &self.env, sid, text, exclude_from, cancel).await {
                     self.recall_pushes.fetch_add(1, Ordering::Relaxed);
                     io.memory_recall(pick.note());
                     recall_block = Some(pick.tail_text());
@@ -877,7 +881,18 @@ impl AgentLoop {
             // 一步之内最多两次重来：水位到了先压缩再装配；服务商回「上下文超长」时压缩后只重发一次
             let (reply, partial_reasoning, raw_estimate) = 'attempt: loop {
                 // turn-fold：过往回合的工具结果折成「摘要 + 门牌」，当前回合原文（超巨型照样截断）；纯内存投影
-                let window: Vec<Frame> = project_turn_fold(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
+                let mut window: Vec<Frame> = project_turn_fold(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
+                // P0-22：把本回合带远端临时内容的 tool_result 在纯内存中恢复为模型可见正文，磁盘帧始终只有净化元信息
+                if !ephemeral_tool_results.is_empty() {
+                    for f in &mut window {
+                        if f.kind == "tool_result"
+                            && let Some(cid) = f.str_field("callId")
+                            && let Some(model_content) = ephemeral_tool_results.get(cid)
+                        {
+                            f.fields.insert("content".into(), Value::String(model_content.clone()));
+                        }
+                    }
+                }
                 let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
                 let assembled = assemble(SlotInputs {
                     persona: prompt.persona.clone(),
@@ -1167,7 +1182,21 @@ impl AgentLoop {
                         turn_thinking.insert(c.id.clone(), p.clone());
                     }
                 }
-                let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel, cfg.parallel_readonly, &mut tool_batches).await {
+                let outs = match self
+                    .run_tools(
+                        sid,
+                        step,
+                        &calls,
+                        input.origin,
+                        io,
+                        &notes,
+                        cancel,
+                        cfg.parallel_readonly,
+                        &mut tool_batches,
+                        &mut ephemeral_tool_results,
+                    )
+                    .await
+                {
                     Ok(o) => o,
                     Err(stage) => return self.aborted_with(sid, acc, stage, abandon),
                 };
@@ -1287,6 +1316,7 @@ impl AgentLoop {
         cancel: &CancellationToken,
         parallel_readonly: bool,
         batches: &mut u32,
+        ephemeral_tool_results: &mut HashMap<String, String>,
     ) -> Result<Vec<ToolOutput>, &'static str> {
         let parallel = parallel_readonly && calls.len() > 1 && calls.iter().all(|c| self.tools.parallel_safe(&c.name, &c.args));
         let batch = if parallel {
@@ -1301,13 +1331,13 @@ impl AgentLoop {
             level: self.tools.required_level(&c.name, &c.args),
             phase,
             args_preview: args_preview(&c.args),
-            result_preview: out.map(|o| o.frame_content().chars().take(400).collect()),
+            result_preview: out.map(|o| o.persisted_frame_content().chars().take(400).collect()),
             duration_ms: ms,
             batch,
         };
         let write_call = |c: &ToolCallReq| self.append(sid, FrameType::ToolCall, json!({"callId": c.id, "name": c.name, "args": c.args}));
         let write_result = |c: &ToolCallReq, o: &ToolOutput| {
-            self.append(sid, FrameType::ToolResult, json!({"callId": c.id, "name": c.name, "content": o.frame_content()}))
+            self.append(sid, FrameType::ToolResult, json!({"callId": c.id, "name": c.name, "content": o.persisted_frame_content()}))
         };
         let mut outs = Vec::with_capacity(calls.len());
         if parallel {
@@ -1321,6 +1351,9 @@ impl AgentLoop {
             io.phase(Phase::RunningTool { step, tool: names.join("、") });
             let results = futures_util::future::join_all(calls.iter().map(|c| self.exec_one(sid, step, c, origin, io, notes, cancel))).await;
             for (c, (o, phase, ms)) in calls.iter().zip(results) {
+                if o.has_ephemeral_override() {
+                    ephemeral_tool_results.insert(c.id.clone(), o.frame_content());
+                }
                 if let Err(e) = write_result(c, &o) {
                     tracing::warn!("{e}");
                 }
@@ -1338,6 +1371,9 @@ impl AgentLoop {
                 io.tool(note(c, ToolPhase::Started, None, None));
                 io.phase(Phase::RunningTool { step, tool: c.name.clone() });
                 let (o, phase, ms) = self.exec_one(sid, step, c, origin, io, notes, cancel).await;
+                if o.has_ephemeral_override() {
+                    ephemeral_tool_results.insert(c.id.clone(), o.frame_content());
+                }
                 if let Err(e) = write_result(c, &o) {
                     tracing::warn!("{e}");
                 }

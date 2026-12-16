@@ -9,7 +9,8 @@ export const definitions={
   'CN-LongDoc':['中文长文多跳','真章达成率','找出正确章节后，能答到直接给出真章时的几成？'],
   'EN-LongMem':['国际长程记忆','共同有效净胜','大家都交了答卷的题里，查记忆比翻全文多答对多少？'],
   'EN-MultiSession':['国际多会话记忆','Core J-Score','跨好几次聊天，最后答对了多少？'],
-  'Local-Governance':['本地治理','Golden 80','该找的能找到，该拒绝的能停住吗？']
+  'Local-Governance':['本地治理','Golden 80','该找的能找到，该拒绝的能停住吗？'],
+  'EN-Extended':['2026 扩展赛道（缺测登记）','BEAM 1M / 10M · PersonaMem · LifeBench','超长上下文与人设/生活记忆新基准：ECHO 当前标 N/A（未测），单列竞品 2026 自报与缺测原因。']
 };
 
 const count=(s,c)=>s.split(c).length-1;
@@ -76,9 +77,15 @@ export function measure(b,r){
         groupRecall:r.recall,groupFalse:r.falseAbstain,certified:r.certified};
     case 'wave':return {...r,pollution:r.pollutions===0&&r.detected===r.leaks&&r.verified===r.roundTrips};
     case 'legacy':return {reported:r.reported};
+    case 'extended':
+      return {
+        beam1m:r.beam1m,beam10m:r.beam10m,beam100k:r.beam100k,beam500k:r.beam500k,
+        personaMem32k:r.personaMem32k,lifeBenchEn:r.lifeBenchEn,sdeBench:r.sdeBench,
+        beam1mTokens:r.beam1mTokens,beam10mTokens:r.beam10mTokens
+      };
   }
 }
-export const objectives={hive:['attainment','chars'],decoyOnly:[null,null],paired:['deltaPp','tokens'],overall:['overall','tokens'],core:['j','tokens'],golden:['recall',null],legacy:[null,null],wave:[null,null]};
+export const objectives={hive:['attainment','chars'],decoyOnly:[null,null],paired:['deltaPp','tokens'],overall:['overall','tokens'],core:['j','tokens'],golden:['recall',null],legacy:[null,null],wave:[null,null],extended:['beam1m','beam1mTokens']};
 export const missing='N/A · 此配置在该批未测、未披露或缺少同批对照，保留缺口。';
 export const axes=[
   ['zh','中文长文','两组合并后相对真章的得分，上限 100。','看长书能答对多少？'],
@@ -145,9 +152,10 @@ export function model(data){
         else if(key==='relative'||key==='full')na[key]='没有同批全文分母。';
         else if(key==='saving')na[key]='缺成对的材料用量。';
         else if(ids.includes('echo-v401-dsb-2050'))na[key]='消融仅覆盖 Core，打包时间不等于完整检索时间。';
+        else if(b.type==='extended'&&ids.includes('echo-v401-flagship'))na[key]='ECHO 尚未跑测此 2026 扩展基准（N/A）；47.8 万窗常驻内存压测≠BEAM 问答，BEAM 正处修订期。';
         else na[key]='该来源未提供此项同口径观测。';
       }
-      return {ids,id:ids[0],name,metrics,na,value,score:b.scope==='history'||ids.length>1?null:value};
+      return {ids,id:ids[0],name,metrics,na,value,score:b.scope==='history'||b.scope==='vendor_2026'||ids.length>1?null:value,...(r.claim?{claim:r.claim}:{})};
     });
     if(measured.filter(r=>finite(r.score)).length<2) measured.forEach(r=>r.score=null);
     const ordered=rank(measured);
@@ -190,6 +198,16 @@ export const metrics={
   mrr:['MRR@10','可答题首个正确结果的排名倒数均值，前十未中取零。','正确线索是不是排得靠前？'],
   prefix:['前缀复用','跨轮共同字节前缀占上一请求长度的平均比例。','接着聊时，前面的内容有多少能接着用？'],
   pollution:['防污染','隐式写回次数与注入泄漏检出数分报，须零写回且全部检出。','会把自己说的话误当事实存起来吗？'],
-  locality:['零云写','写入路径是否依赖云端模型或托管存储，架构声明单列。','记下来时需要传到云上吗？']
+  locality:['零云写','写入路径是否依赖云端模型或托管存储，架构声明单列。','记下来时需要传到云上吗？'],
+  tokens:['检索 Token','每查询注入答题模型的平均或中位上下文 Token 数。','每道题要读多少 Token？'],
+  beam1m:['BEAM 1M','BEAM 100 万 Token 超长上下文问答准确率。','一百万 Token 历史里还能答对多少？'],
+  beam10m:['BEAM 10M','BEAM 1,000 万 Token 超长上下文问答准确率。','一千万 Token 历史里还能答对多少？'],
+  beam100k:['BEAM 100K','BEAM 10 万 Token 档位问答准确率。','十万 Token 历史里答对多少？'],
+  beam500k:['BEAM 500K','BEAM 50 万 Token 档位问答准确率。','五十万 Token 历史里答对多少？'],
+  personaMem32k:['PersonaMem-32K','人设偏好与长期个体记忆 32K 基准得分。','记住用户人设和长期偏好了吗？'],
+  lifeBenchEn:['LifeBench-EN','跨生活场景英文长期记忆基准得分。','跨生活事件记忆能答对多少？'],
+  sdeBench:['SDE-Bench','软件工程长程记忆基准得分。','跨软件工程任务的长期记忆表现如何？'],
+  beam1mTokens:['BEAM 1M Token','BEAM 1M 档位每查询平均注入 Token 数。','1M 档位每题注入多少 Token？'],
+  beam10mTokens:['BEAM 10M Token','BEAM 10M 档位每查询平均注入 Token 数。','10M 档位每题注入多少 Token？']
 
 };

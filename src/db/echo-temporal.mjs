@@ -1,5 +1,19 @@
-// Pure bilingual temporal query parsing and bounded bitemporal ranking helpers.
+// Pure bilingual temporal query parsing, four-time bitemporal resolution, and bounded ranking helpers.
+import {
+  normalizeScope,
+  sameSupersessionScope,
+  resolveScopedAlias,
+  analyzeSupersessionScc,
+  normalizeExactPtr,
+  buildScopedWordKey,
+} from './echo-signed-rerank.mjs';
+
 const DAY = 86_400_000;
+export const BITEMPORAL_STATES = Object.freeze({
+  ABSTAIN_NO_EVIDENCE: 'ABSTAIN_NO_EVIDENCE',
+  CONFLICT_UNRESOLVED: 'CONFLICT_UNRESOLVED',
+  EVIDENCE_RESOLVED: 'EVIDENCE_RESOLVED',
+});
 const MONTHS = Object.freeze({ january: 0, jan: 0, february: 1, feb: 1, march: 2, mar: 2, april: 3, apr: 3, may: 4, june: 5, jun: 5, july: 6, jul: 6, august: 7, aug: 7, september: 8, sep: 8, sept: 8, october: 9, oct: 9, november: 10, nov: 10, december: 11, dec: 11 });
 const MONTH_RE = /\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept?|october|oct|november|nov|december|dec)\s+(\d{4})\b/gi;
 const ABSOLUTE_RES = [
@@ -191,4 +205,494 @@ export function computeBitemporalConflictProvenance(candidates, temporalSpec, op
       reason,
     };
   });
+}
+
+// ============================================================================
+// RFC v4.3 §1.2 Four-Time Bitemporal Visibility & Resolution
+// Dimensions:
+//   - eventTime (validFrom / validUntil): real-world validity interval [validFrom, validUntil)
+//   - utteredAt: utterance origin timestamp (provenance/ordering only; NEVER replaces eventTime or knownAt)
+//   - knownAt (recordedAt): transaction time when system recorded the evidence
+//   - governanceVersion: governance policy/rule version
+// ============================================================================
+
+function parseBoundTimestamp(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (value === Infinity || value === -Infinity) return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseGovernanceVersion(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (value === Infinity || value === -Infinity) return value;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function extractFourTimeFields(row) {
+  if (!row || typeof row !== 'object') {
+    return {
+      validFrom: -Infinity,
+      validUntil: Infinity,
+      eventTime: null,
+      utteredAt: null,
+      knownAt: -Infinity,
+      governanceVersion: 0,
+    };
+  }
+  const eventTime = firstDate(row.eventTime, row.eventAt, row.validAt, row.eventTs, row.t);
+  const validFrom = parseBoundTimestamp(
+    row.validFrom ?? row.valid_from_ms ?? row.eventTime ?? row.eventAt ?? row.validAt ?? row.eventTs ?? row.t,
+    -Infinity,
+  );
+  const validUntil = parseBoundTimestamp(
+    row.validUntil ?? row.valid_until_ms ?? row.validTo,
+    Infinity,
+  );
+  // utteredAt is strictly for provenance/audit and NEVER substitutes for eventTime or knownAt
+  const utteredAt = firstDate(row.utteredAt, row.uttered_at_ms);
+  const knownAt = parseBoundTimestamp(
+    row.knownAt ?? row.recordedAt ?? row.recorded_at_ms ?? row.ts ?? row.createdAt,
+    -Infinity,
+  );
+  const governanceVersion = parseGovernanceVersion(
+    row.governanceVersion ?? row.governance_version,
+    0,
+  );
+  return {
+    validFrom,
+    validUntil,
+    eventTime: eventTime ?? (Number.isFinite(validFrom) ? validFrom : null),
+    utteredAt,
+    knownAt,
+    governanceVersion,
+  };
+}
+
+function normalizeBitemporalCut(cut = {}) {
+  const validAt = parseBoundTimestamp(cut.validAt ?? cut.v ?? cut.validTime, Date.now());
+  const knownAt = parseBoundTimestamp(cut.knownAt ?? cut.tau ?? cut.recordedAt ?? cut.asOf, Infinity);
+  const governanceVersion = parseGovernanceVersion(cut.governanceVersion ?? cut.g ?? cut.govVersion, Infinity);
+  return { validAt, knownAt, governanceVersion };
+}
+
+/**
+ * Evaluate whether an evidence or edge row is visible at slice (v, tau, g):
+ *   row.knownAt <= tau && row.governanceVersion <= g && row.validFrom <= v && v < row.validUntil
+ *
+ * Strictly enforces half-open validity interval [validFrom, validUntil) and never uses `utteredAt`
+ * as a substitute for `eventTime` or `knownAt`.
+ *
+ * @param {object} row
+ * @param {{ validAt?: number|string, knownAt?: number|string, governanceVersion?: number }} [cut]
+ * @returns {boolean}
+ */
+export function visibleAt(row, cut = {}) {
+  if (!row || typeof row !== 'object') return false;
+  const { validAt: v, knownAt: tau, governanceVersion: g } = normalizeBitemporalCut(cut);
+  const times = extractFourTimeFields(row);
+  if (times.validUntil <= times.validFrom) return false;
+  return times.knownAt <= tau
+    && times.governanceVersion <= g
+    && times.validFrom <= v
+    && v < times.validUntil;
+}
+
+function normalizeClaimValue(row) {
+  const raw = row?.claimValue ?? row?.value ?? row?.object ?? row?.answer ?? row?.text;
+  if (raw === undefined || raw === null) return '';
+  return String(raw).trim().toLowerCase();
+}
+
+function normalizeClaimKey(row) {
+  const raw = row?.claimKey ?? row?.factKey ?? row?.subjectKey ?? row?.slotKey;
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw).trim().toLowerCase();
+  return s || null;
+}
+
+function summarizeConflictItem(row, idx) {
+  const times = extractFourTimeFields(row);
+  const normScope = normalizeScope(row);
+  const rawSource = sourceId(row);
+  return {
+    id: candidateId(row) ?? String(idx),
+    ptr: row?.ptr ?? row?.ref ?? null,
+    scope: normScope,
+    echoSourceId: rawSource ?? normScope,
+    sourceId: normScope,
+    claimKey: normalizeClaimKey(row),
+    claimValue: row?.claimValue ?? row?.value ?? row?.object ?? null,
+    eventTime: times.eventTime,
+    validFrom: Number.isFinite(times.validFrom) ? times.validFrom : null,
+    validUntil: Number.isFinite(times.validUntil) ? times.validUntil : null,
+    utteredAt: times.utteredAt,
+    knownAt: Number.isFinite(times.knownAt) ? times.knownAt : null,
+    governanceVersion: times.governanceVersion,
+  };
+}
+
+function canReach(start, target, adj) {
+  if (start === target) return true;
+  const visited = new Set([start]);
+  const stack = [start];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    const nexts = adj[cur] || [];
+    for (const nxt of nexts) {
+      if (nxt === target) return true;
+      if (!visited.has(nxt)) {
+        visited.add(nxt);
+        stack.push(nxt);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Four-time bitemporal evidence resolution under slice (v, tau, g) (RFC v4.3 §1.2).
+ * Never mutates input arrays or records.
+ *
+ * Returns one of:
+ *   - `{ state: 'ABSTAIN_NO_EVIDENCE', evidence: [], conflicts: [] }`
+ *   - `{ state: 'CONFLICT_UNRESOLVED', evidence: visible, conflicts: unresolved }`
+ *   - `{ state: 'EVIDENCE_RESOLVED', evidence: selectedValidVersions, conflicts: [] }`
+ *
+ * @param {Array<object>} candidates
+ * @param {Array<object>} [edges=[]]
+ * @param {{ validAt?: number|string, knownAt?: number|string, governanceVersion?: number }} [cut={}]
+ * @returns {object}
+ */
+export function resolveBitemporal(candidates, edges = [], cut = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  const edgeList = Array.isArray(edges) ? edges : [];
+  const normalizedCut = normalizeBitemporalCut(cut);
+
+  // P0-03: Build explicit originalIndex -> visibleIndex map during visibility filtering so edges
+  // referencing filtered-out original indices are strictly dropped instead of remapping onto wrong visible rows.
+  const visible = [];
+  const originalToVisible = new Map();
+  for (let i = 0; i < list.length; i += 1) {
+    const row = list[i];
+    if (visibleAt(row, normalizedCut)) {
+      originalToVisible.set(i, visible.length);
+      visible.push(row);
+    }
+  }
+
+  if (visible.length === 0) {
+    return {
+      state: BITEMPORAL_STATES.ABSTAIN_NO_EVIDENCE,
+      evidence: [],
+      conflicts: [],
+      activeEdges: [],
+      cut: normalizedCut,
+    };
+  }
+
+  // Build scope-qualified index over visible candidates aligned with buildExactSupersedeEdges aliases (P0-04)
+  const scopedIndex = new Map();
+  const pushScoped = (scope, alias, idx) => {
+    if (!scope || !alias) return;
+    const key = `${scope}\u0000${alias}`;
+    let bucket = scopedIndex.get(key);
+    if (!bucket) {
+      bucket = [];
+      scopedIndex.set(key, bucket);
+    }
+    if (!bucket.includes(idx)) bucket.push(idx);
+  };
+
+  for (let i = 0; i < visible.length; i += 1) {
+    const row = visible[i];
+    const scope = normalizeScope(row);
+    if (!scope) continue;
+    const idAliases = [candidateId(row), row?.key, row?.rowId, row?.moId];
+    for (const alias of idAliases) {
+      if (alias == null) continue;
+      const s = String(alias).trim();
+      if (!s) continue;
+      pushScoped(scope, s, i);
+      if (/^\d+$/.test(s)) {
+        pushScoped(scope, `mo:${s}`, i);
+        pushScoped(scope, `墨:${s}`, i);
+      }
+      const normPtr = normalizeExactPtr(s);
+      if (normPtr && normPtr !== s) pushScoped(scope, normPtr, i);
+    }
+    for (const rawP of [row?.ptr, row?.ref]) {
+      if (rawP == null) continue;
+      const s = String(rawP).trim();
+      if (s) pushScoped(scope, s, i);
+      const normPtr = normalizeExactPtr(rawP);
+      if (normPtr) pushScoped(scope, normPtr, i);
+    }
+    const scopedWord = buildScopedWordKey(row);
+    if (scopedWord) pushScoped(scope, scopedWord, i);
+  }
+
+  const resolveEdgeEndpoint = (rawIdx, rawKey, expectedScope) => {
+    if (rawIdx !== undefined && rawIdx !== null && Number.isInteger(Number(rawIdx))) {
+      const origIdx = Number(rawIdx);
+      const visIdx = originalToVisible.get(origIdx);
+      if (visIdx === undefined) return null;
+      const sc = normalizeScope(visible[visIdx]);
+      if (!sc || (expectedScope && sc !== expectedScope)) return null;
+      return visIdx;
+    }
+    if (rawKey === undefined || rawKey === null) return null;
+    const res = resolveScopedAlias(rawKey, expectedScope, scopedIndex);
+    return res.status === 'ok' ? res.candidate : null;
+  };
+
+  const rawSupersedeMap = new Map();
+  const explicitConflictPairs = new Map();
+
+  const addConflictPair = (i, j, reason, claimKey = null) => {
+    if (i === j) return;
+    const lo = i < j ? i : j;
+    const hi = i < j ? j : i;
+    const key = `${lo}<->${hi}`;
+    if (!explicitConflictPairs.has(key)) {
+      explicitConflictPairs.set(key, { aIdx: lo, bIdx: hi, reason, claimKey });
+    }
+  };
+
+  const tryAcceptSupersede = (edgeObj, newIdx, oldIdx) => {
+    if (newIdx === null || oldIdx === null) return;
+    const newer = visible[newIdx];
+    const older = visible[oldIdx];
+    if (!sameSupersessionScope(edgeObj, newer, older)) return;
+    if (appendOnly(older)) return;
+    const pairKey = `${newIdx}->${oldIdx}`;
+    if (!rawSupersedeMap.has(pairKey)) {
+      rawSupersedeMap.set(pairKey, {
+        newIdx,
+        oldIdx,
+        newId: candidateId(newer) ?? String(newIdx),
+        oldId: candidateId(older) ?? String(oldIdx),
+        sourceId: normalizeScope(newer),
+      });
+    }
+  };
+
+  // 1. Filter explicit edges by four-time visibility AND unified sameSupersessionScope
+  for (let k = 0; k < edgeList.length; k += 1) {
+    const e = edgeList[k];
+    if (!e || typeof e !== 'object') continue;
+    if (!visibleAt(e, normalizedCut)) continue;
+
+    const kind = e.kind != null ? String(e.kind).trim().toLowerCase() : null;
+    const edgeScope = normalizeScope(e);
+    const newScope = normalizeScope({ sourceId: e.newEchoSourceId ?? e.newSourceId }) ?? edgeScope;
+    const oldScope = normalizeScope({ sourceId: e.oldEchoSourceId ?? e.oldSourceId }) ?? edgeScope;
+
+    if (kind === 'conflict' || kind === 'contradicts' || kind === 'mutual_exclusion') {
+      const aIdx = resolveEdgeEndpoint(e.aIdx ?? e.fromIdx ?? e.newIdx, e.aId ?? e.fromId ?? e.newId ?? e.a, newScope);
+      const bIdx = resolveEdgeEndpoint(e.bIdx ?? e.toIdx ?? e.oldIdx, e.bId ?? e.toId ?? e.oldId ?? e.b, oldScope);
+      if (aIdx !== null && bIdx !== null && sameSupersessionScope(e, visible[aIdx], visible[bIdx])) {
+        addConflictPair(aIdx, bIdx, kind, e.claimKey ?? null);
+      }
+      continue;
+    }
+
+    const isSupersede = kind === 'supersedes'
+      || kind === 'conflict_supersede'
+      || e.polarity === -1
+      || (kind === null && e.polarity === undefined && (e.newId !== undefined || e.oldId !== undefined || e.new !== undefined || e.old !== undefined));
+    if (!isSupersede || e.polarity === 1) continue;
+
+    const newIdx = resolveEdgeEndpoint(e.newIdx ?? e.fromIdx, e.newId ?? e.new ?? e.fromId ?? e.newKey, newScope);
+    const oldIdx = resolveEdgeEndpoint(e.oldIdx ?? e.toIdx, e.oldId ?? e.old ?? e.toId ?? e.oldKey, oldScope);
+    tryAcceptSupersede(e, newIdx, oldIdx);
+  }
+
+  // 2. Also inspect inline candidate supersede/conflict pointers (strictly same-scope & both visible; P0-04)
+  //    Preserves target scope declarations (`supersedesEchoSourceId`, `supersededByEchoSourceId`, `conflictsWithEchoSourceId`),
+  //    supports singular/plural pointer & ID aliases identically to `buildExactSupersedeEdges`, and enforces `sameSupersessionScope`.
+  for (let i = 0; i < visible.length; i += 1) {
+    const row = visible[i];
+    const scope = normalizeScope(row);
+    if (!scope) continue;
+
+    const declaredTargetScope = normalizeScope({ sourceId: row.supersedesEchoSourceId });
+    const targetScope = declaredTargetScope ?? scope;
+    const forwardEdgeObj = declaredTargetScope
+      ? { echoSourceId: scope, newEchoSourceId: scope, oldEchoSourceId: declaredTargetScope }
+      : { echoSourceId: scope };
+
+    const targetPtrs = [
+      ...listedIds(row.supersedesPtr),
+      ...listedIds(row.supersedesPtrs),
+    ];
+    for (const rawPtr of targetPtrs) {
+      if (declaredTargetScope && declaredTargetScope !== scope) continue;
+      const normPtr = normalizeExactPtr(rawPtr);
+      if (!normPtr) continue;
+      const res = resolveScopedAlias(normPtr, targetScope, scopedIndex);
+      if (res.status === 'ok') tryAcceptSupersede(forwardEdgeObj, i, res.candidate);
+    }
+
+    const targetIds = [
+      ...listedIds(row.supersedesId),
+      ...listedIds(row.supersedesIds),
+      ...listedIds(row.supersedes),
+    ];
+    for (const oldAlias of targetIds) {
+      if (declaredTargetScope && declaredTargetScope !== scope) continue;
+      const res = resolveScopedAlias(oldAlias, targetScope, scopedIndex);
+      if (res.status === 'ok') tryAcceptSupersede(forwardEdgeObj, i, res.candidate);
+    }
+
+    const declaredNewerScope = normalizeScope({ sourceId: row.supersededByEchoSourceId });
+    const reverseEdgeObj = declaredNewerScope
+      ? { echoSourceId: scope, newEchoSourceId: declaredNewerScope, oldEchoSourceId: scope }
+      : { echoSourceId: scope };
+    for (const newAlias of listedIds(row.supersededBy)) {
+      if (declaredNewerScope && declaredNewerScope !== scope) continue;
+      const res = resolveScopedAlias(newAlias, scope, scopedIndex);
+      if (res.status === 'ok') tryAcceptSupersede(reverseEdgeObj, res.candidate, i);
+    }
+
+    const declaredConflictScope = normalizeScope({ sourceId: row.conflictsWithEchoSourceId });
+    const conflictEdgeObj = declaredConflictScope
+      ? { echoSourceId: scope, newEchoSourceId: scope, oldEchoSourceId: declaredConflictScope }
+      : { echoSourceId: scope };
+    for (const confAlias of listedIds(row.conflictsWith)) {
+      if (declaredConflictScope && declaredConflictScope !== scope) continue;
+      const res = resolveScopedAlias(confAlias, scope, scopedIndex);
+      if (res.status === 'ok' && sameSupersessionScope(conflictEdgeObj, visible[i], visible[res.candidate])) {
+        addConflictPair(i, res.candidate, 'explicit_conflict_with', normalizeClaimKey(row));
+      }
+    }
+  }
+
+  // 3. Isolate cyclic supersession SCCs via Tarjan SCC: cycles are unresolved conflicts!
+  const allActiveEdges = Array.from(rawSupersedeMap.values()).sort((a, b) => a.newIdx - b.newIdx || a.oldIdx - b.oldIdx);
+  const scc = analyzeSupersessionScc(visible.length, allActiveEdges, visible);
+  const acyclicEdges = scc.acyclicEdges;
+
+  // Build reachability adjacency from acyclic same-scope supersession edges
+  const adj = Array.from({ length: visible.length }, () => []);
+  for (const e of acyclicEdges) {
+    adj[e.newIdx].push(e.oldIdx);
+  }
+
+  // 4. Find mutually exclusive claims within the same scope & visible slice
+  const byScopeClaim = new Map();
+  for (let i = 0; i < visible.length; i += 1) {
+    const row = visible[i];
+    const ck = normalizeClaimKey(row);
+    if (!ck) continue;
+    const scope = normalizeScope(row) ?? '__unscoped__';
+    const key = `${scope}\u0000${ck}`;
+    let bucket = byScopeClaim.get(key);
+    if (!bucket) {
+      bucket = [];
+      byScopeClaim.set(key, bucket);
+    }
+    bucket.push(i);
+  }
+  for (const indices of byScopeClaim.values()) {
+    if (indices.length < 2) continue;
+    for (let p = 0; p < indices.length; p += 1) {
+      for (let q = p + 1; q < indices.length; q += 1) {
+        const i = indices[p];
+        const j = indices[q];
+        if (normalizeClaimValue(visible[i]) !== normalizeClaimValue(visible[j])) {
+          addConflictPair(i, j, 'mutually_exclusive_claim', normalizeClaimKey(visible[i]));
+        }
+      }
+    }
+  }
+
+  // 5. Check whether each mutually exclusive pair is uniquely resolved by acyclic activeEdges
+  //    P1-07: Emit standardized `left`/`right`/`a`/`b` + `ptrA`/`ptrB`/`idA`/`idB`/`echoSourceId`/`sccId`
+  //    alongside `items` so downstream CRAG reads complete four-time & pointer metadata with zero nulls.
+  const unresolved = [];
+  for (let cIdx = 0; cIdx < scc.unresolvedConflictCycles.length; cIdx += 1) {
+    const cyc = scc.unresolvedConflictCycles[cIdx];
+    const cycItems = cyc.nodeIndices.map((idx) => summarizeConflictItem(visible[idx], idx));
+    const leftItem = cycItems[0] ?? null;
+    const rightItem = cycItems[1] ?? cycItems[0] ?? null;
+    unresolved.push({
+      sccId: cyc.sccId ?? `scc-${cIdx}`,
+      reason: cyc.kind,
+      state: BITEMPORAL_STATES.CONFLICT_UNRESOLVED,
+      items: cycItems,
+      left: leftItem,
+      right: rightItem,
+      a: leftItem,
+      b: rightItem,
+      ptrA: leftItem?.ptr ?? null,
+      ptrB: rightItem?.ptr ?? null,
+      idA: leftItem?.id ?? null,
+      idB: rightItem?.id ?? null,
+      echoSourceId: leftItem?.echoSourceId ?? rightItem?.echoSourceId ?? null,
+      edges: cyc.edges,
+    });
+  }
+  for (const pair of explicitConflictPairs.values()) {
+    const aResolvesB = canReach(pair.aIdx, pair.bIdx, adj);
+    const bResolvesA = canReach(pair.bIdx, pair.aIdx, adj);
+    const uniquelyResolved = (aResolvesB && !bResolvesA) || (bResolvesA && !aResolvesB);
+    if (!uniquelyResolved) {
+      const leftItem = summarizeConflictItem(visible[pair.aIdx], pair.aIdx);
+      const rightItem = summarizeConflictItem(visible[pair.bIdx], pair.bIdx);
+      unresolved.push({
+        sccId: null,
+        reason: pair.reason,
+        claimKey: pair.claimKey,
+        state: BITEMPORAL_STATES.CONFLICT_UNRESOLVED,
+        items: [leftItem, rightItem],
+        left: leftItem,
+        right: rightItem,
+        a: leftItem,
+        b: rightItem,
+        ptrA: leftItem.ptr,
+        ptrB: rightItem.ptr,
+        idA: leftItem.id,
+        idB: rightItem.id,
+        echoSourceId: leftItem.echoSourceId ?? rightItem.echoSourceId ?? null,
+      });
+    }
+  }
+
+  if (unresolved.length > 0) {
+    return {
+      state: BITEMPORAL_STATES.CONFLICT_UNRESOLVED,
+      evidence: visible.map((row) => ({ ...row })),
+      conflicts: unresolved,
+      activeEdges: acyclicEdges,
+      cut: normalizedCut,
+    };
+  }
+
+  // 6. Select valid non-superseded versions (keep append_only entries intact)
+  const supersededSet = new Set();
+  for (const e of acyclicEdges) {
+    if (!appendOnly(visible[e.oldIdx])) {
+      supersededSet.add(e.oldIdx);
+    }
+  }
+
+  const validVersions = [];
+  const retiredVersions = [];
+  for (let i = 0; i < visible.length; i += 1) {
+    const copy = { ...visible[i] };
+    if (supersededSet.has(i)) retiredVersions.push(copy);
+    else validVersions.push(copy);
+  }
+
+  return {
+    state: BITEMPORAL_STATES.EVIDENCE_RESOLVED,
+    evidence: validVersions,
+    superseded: retiredVersions,
+    conflicts: [],
+    activeEdges: acyclicEdges,
+    cut: normalizedCut,
+  };
 }

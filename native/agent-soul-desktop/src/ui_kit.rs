@@ -719,7 +719,7 @@ pub fn block_card(
         .filter(|&m| rect.expand(56.0).contains(m));
     let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
     let eff_surface = crate::theme::effective_surface_style(tp, &active_ov);
-    let style = SdfSurfaceStyle::from_theme_with_overrides(
+    let mut style = SdfSurfaceStyle::from_theme_with_overrides(
         tp,
         &active_ov,
         None,
@@ -729,14 +729,65 @@ pub fn block_card(
         true,
         hover_pos,
     );
+    let mut reticle_expand = 0.0_f32;
+    if eff_surface == crate::theme::SurfaceStyleOverride::TacticalHud
+        && !crate::theme::is_low_power_lite_mode()
+    {
+        let motion_mode = active_motion_mode();
+        let is_hovered = hover_pos.is_some_and(|m| rect.contains(m));
+        let card_id = inner.response.id;
+        let (snap_val, _) = ui_motion::spring_value(
+            ui.ctx(),
+            card_id.with("endfield_hud_snap"),
+            if is_hovered { 1.0 } else { 0.0 },
+            0.0,
+            ui_motion::SpringConfig::INSTRUMENT_SNAP,
+            motion_mode,
+        );
+        reticle_expand = snap_val * 2.4;
+
+        let prev_hov_id = card_id.with("endfield_hud_prev_hov");
+        let was_hovered = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(prev_hov_id).unwrap_or(false));
+        if is_hovered != was_hovered {
+            ui.ctx().data_mut(|d| d.insert_temp(prev_hov_id, is_hovered));
+        }
+        let sweep_id = card_id.with("endfield_hud_sweep");
+        if is_hovered && !was_hovered && motion_mode == MotionMode::Full {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    sweep_id,
+                    ui_motion::SpringState::new_with_channel(
+                        0.0,
+                        1.0,
+                        ui_motion::SpringConfig::SCANLINE_SWEEP,
+                        ui_motion::MotionChannel::OpacityOrColor,
+                    ),
+                );
+            });
+        }
+        let (sweep_val, sweep_active) = ui_motion::spring_value(
+            ui.ctx(),
+            sweep_id,
+            1.0,
+            1.0,
+            ui_motion::SpringConfig::SCANLINE_SWEEP,
+            motion_mode,
+        );
+        if sweep_active {
+            style = style.with_sweep_progress(sweep_val);
+        }
+    }
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
     let elapsed = ui.ctx().input(|i| i.time as f32);
-    soul_gfx::stage_widgets::paint_surface_style_craft_overlay(
+    soul_gfx::stage_widgets::paint_surface_style_craft_overlay_with_expand(
         ui.painter(),
         rect,
         tp,
         eff_surface,
         elapsed,
+        reticle_expand,
     );
     // ST-LG-2 / LG-001: 卡片角标/斜切装饰严格读取 tp.use_chamfer，圆角/液璃模式下零切角、零 `- //` 装饰
     if tp.use_chamfer && tp.id == ThemeId::ObsidianPrism {
@@ -2969,6 +3020,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.38, 255)
         }
+        ThemeId::EndfieldIndustrial => {
+            palette::mix_color(tp.accent_primary, tp.border_glass, 0.45, 255)
+        }
     };
     let tl_alpha = if is_light {
         (14.0 + 6.0 * breath_a).round() as u8
@@ -3014,6 +3068,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::P3rReload => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255),
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.40, 255)
+        }
+        ThemeId::EndfieldIndustrial => {
+            palette::mix_color(tp.accent_secondary, tp.border_glass, 0.42, 255)
         }
     };
     let br_alpha = if is_light {
@@ -3061,6 +3118,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.accent_primary, tp.accent_warm, 0.24, 255)
         }
+        ThemeId::EndfieldIndustrial => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.32, 255)
+        }
     };
     let tr_alpha = if is_light {
         (9.0 + 4.0 * breath_c).round() as u8
@@ -3104,6 +3164,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::P3rReload => palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255),
         ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
             palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.32, 255)
+        }
+        ThemeId::EndfieldIndustrial => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.28, 255)
         }
     };
     let bl_alpha = if is_light {
@@ -3977,6 +4040,37 @@ pub fn action_pill_button_enabled(
                         fg,
                     );
                 }
+            }
+            return response;
+        }
+        // 终末纪元 · Endfield 主 CTA：高对比实心斜切钮 + 基于实底背景动态计算的 WCAG 对比前景文字
+        if tp.id == ThemeId::EndfieldIndustrial && primary && enabled && accent != tp.semantic_err && accent != tp.seal_red {
+            let cut = (rect.height() * 0.28).clamp(4.0, 8.0);
+            let bg = if response.hovered() {
+                palette::mix_color(accent, Color32::WHITE, 0.14, 255)
+            } else {
+                accent
+            };
+            let fg = crate::theme::contrast_on(bg);
+            let pts = soul_gfx::fallback_cpu::build_shape_perimeter_points(
+                rect,
+                soul_gfx::ClipShape::Chamfer45 {
+                    corners: [2.0, cut, 2.0, cut],
+                },
+            );
+            p.add(Shape::convex_polygon(pts, bg, Stroke::NONE));
+            let mut cursor_x = rect.left() + pad_x;
+            if let Some(kind) = icon {
+                let ic = pos2(cursor_x + icon_sz * 0.5, rect.center().y);
+                paint_icon(p, ic, icon_sz, kind, fg, elapsed);
+                cursor_x += icon_sz + gap;
+            }
+            if !label.is_empty() {
+                p.galley(
+                    pos2(cursor_x, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    fg,
+                );
             }
             return response;
         }

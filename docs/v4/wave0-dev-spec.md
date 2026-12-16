@@ -48,16 +48,16 @@ round_limit: 3
 
 | 路径 | 归属 |
 |---|---|
-| `src/db/echo-vector-cache.mjs` | GPT |
-| `src/db/vectors-store.mjs` | GPT（Round 3 授权：仅限修复 A1 分库连接配置抛错关句柄与显式超时透传） |
-| `src/db/echo-reflex.mjs` | GPT |
-| `src/db/echo-query-worker.mjs` | GPT |
-| `src/db/echo-hybrid-search.mjs` | GPT（只允许为 worker 化及显式分库连接/取消检查做最小改动） |
-| `src/memory/echo-kernel.mjs` | GPT（Round 2/3 授权：仅限 `recall()` 召回入口、冷启动 L0 非阻塞化、自动模型选择与 `signal` 中止传播，不得改动 Darwin / fitness / genome 逻辑） |
-| `src/agent/context-manager.mjs` | GPT |
-| `src/agent/loop.mjs` | GPT（Round 3 授权：允许接入发送前幂等校验、向 `recall()` 透传 `signal` 修 A4、为新持久化的 assistant/tool_call/tool_result 帧写入稳定 `step` 标识修 B1） |
+| `src/db/echo-vector-cache.mjs` | 实现工程师 |
+| `src/db/vectors-store.mjs` | 实现工程师（Round 3 授权：仅限修复 A1 分库连接配置抛错关句柄与显式超时透传） |
+| `src/db/echo-reflex.mjs` | 实现工程师 |
+| `src/db/echo-query-worker.mjs` | 实现工程师 |
+| `src/db/echo-hybrid-search.mjs` | 实现工程师（只允许为 worker 化及显式分库连接/取消检查做最小改动） |
+| `src/memory/echo-kernel.mjs` | 实现工程师（Round 2/3 授权：仅限 `recall()` 召回入口、冷启动 L0 非阻塞化、自动模型选择与 `signal` 中止传播，不得改动 Darwin / fitness / genome 逻辑） |
+| `src/agent/context-manager.mjs` | 实现工程师 |
+| `src/agent/loop.mjs` | 实现工程师（Round 3 授权：允许接入发送前幂等校验、向 `recall()` 透传 `signal` 修 A4、为新持久化的 assistant/tool_call/tool_result 帧写入稳定 `step` 标识修 B1） |
 | `test/v4-w0-audit-*.test.mjs` | ReadOnly（独立审计员的对抗测试，实现者**严禁修改**，必须让它们原样跑绿） |
-| `test/**`（除 `v4-w0-audit-*.test.mjs` 外与本 spec 相关的用例） | GPT |
+| `test/**`（除 `v4-w0-audit-*.test.mjs` 外与本 spec 相关的用例） | 实现工程师 |
 | `src/aurabot/**`、`native/**`、`src/web/**` 其余文件 | ReadOnly（需要改时返回 `NEEDS_SPEC_UPDATE`） |
 | `.githooks/**`、`package.json`、版本号文件 | ReadOnly |
 

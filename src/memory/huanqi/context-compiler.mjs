@@ -225,6 +225,7 @@ export function buildCcpReport({
   stability = null,
   compacted = false,
   overflowRetried = false,
+  thrashDiagnostics = null,
 } = {}) {
   const slots = (prepared && prepared.sixSlotBreakdown) || {};
   const s0 = (Number(slots.persona) || 0) + (Number(slots.manual) || 0) + (Number(slots.index) || 0);
@@ -292,7 +293,25 @@ export function buildCcpReport({
       overflowRetried: Boolean(overflowRetried),
       middleSystemCount: invariants.middleSystemCount,
       consecutiveUserCount: invariants.consecutiveUserCount,
+      ...(prepared?.budgetGeneration?.generationId ? { budgetGenerationId: prepared.budgetGeneration.generationId } : {}),
+      ...(prepared?.budgetSettlement ? { budgetFeasible: Boolean(prepared.budgetSettlement.ok) } : {}),
     },
+    ...(prepared?.budgetSettlement ? {
+      budgetAccount: {
+        generationId: prepared.budgetSettlement.generationId,
+        ok: Boolean(prepared.budgetSettlement.ok),
+        code: prepared.budgetSettlement.code || null,
+        tokenizerId: prepared.budgetSettlement.tokenizerId || null,
+        costs: prepared.budgetSettlement.costs,
+        committedPageInCount: Array.isArray(prepared.budgetSettlement.committedPageIns)
+          ? prepared.budgetSettlement.committedPageIns.length
+          : 0,
+        revokedPageInCount: Array.isArray(prepared.budgetSettlement.revokedPageIns)
+          ? prepared.budgetSettlement.revokedPageIns.length
+          : 0,
+      },
+    } : {}),
+    ...(thrashDiagnostics ? { thrashDiagnostics } : {}),
   };
 
   return {
@@ -305,6 +324,9 @@ export function buildCcpReport({
     foldedSteps,
     focusState: focusState || null,
     focusRender: focusRender || { text: '', tokens: 0, truncated: false, pinnedCount: 0, hash: '' },
+    ...(prepared?.budgetGeneration ? { budgetGeneration: prepared.budgetGeneration } : {}),
+    ...(prepared?.budgetSettlement ? { budgetSettlement: prepared.budgetSettlement } : {}),
+    ...(thrashDiagnostics ? { thrashDiagnostics } : {}),
     manifestDraft,
   };
 }
@@ -330,6 +352,7 @@ export function compileCcpContext({
   latestUserText = '',
   hasPriorHistory = true,
   forRuntimeTail = false,
+  thrashDiagnostics = null,
   ...prepareOpts
 } = {}) {
   const resolvedFocus = focusState || (store && sessionId ? loadFocusState(store, sessionId) : null);
@@ -373,6 +396,7 @@ export function compileCcpContext({
     echoTrace,
     sessionId,
     prefixFingerprint: fp,
+    thrashDiagnostics,
   });
 
   return {
@@ -383,6 +407,7 @@ export function compileCcpContext({
     segments: report.segments,
     invariants: report.invariants,
     manifestDraft: report.manifestDraft,
+    ...(thrashDiagnostics ? { thrashDiagnostics } : {}),
   };
 }
 

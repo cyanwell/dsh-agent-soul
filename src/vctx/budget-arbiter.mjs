@@ -9,7 +9,89 @@
 //          remaining' < 512 → B_page_in = 0（回退纯路标，若仍超总预算则压减导航/历史确保零溢出）
 //   2. 零新增 LLM 工具声明：VCTX_ADDED_LLM_TOOLS 恒为空数组，完全复用既有 ECHO 召回与 PTC 执行入口。
 
+import crypto from 'node:crypto';
 import { fail, CODES } from '../db/errors.mjs';
+import { estimateSegmentedTokens } from '../llm/token-estimate.mjs';
+
+export const TOKENIZER_SPECS = Object.freeze({
+  'estimate-tokens-v1': Object.freeze({ id: 'estimate-tokens-v1', scale: 1.0, mode: 'segmented', charsPerToken: 2.2 }),
+  'cl100k_base': Object.freeze({ id: 'cl100k_base', scale: 1.06, mode: 'segmented', charsPerToken: 2.05 }),
+  'o200k_base': Object.freeze({ id: 'o200k_base', scale: 0.94, mode: 'segmented', charsPerToken: 2.35 }),
+  'claude-v3': Object.freeze({ id: 'claude-v3', scale: 1.12, mode: 'segmented', charsPerToken: 1.95 }),
+  'deepseek-v3': Object.freeze({ id: 'deepseek-v3', scale: 0.92, mode: 'segmented', charsPerToken: 2.4 }),
+  'conservative-char-v1': Object.freeze({ id: 'conservative-char-v1', scale: 1.35, mode: 'char_conservative', charsPerToken: 1.6 }),
+  'char-div-2': Object.freeze({ id: 'char-div-2', scale: 1.25, mode: 'char_conservative', charsPerToken: 2.0 }),
+});
+
+/**
+ * 解析 tokenizerId 到真实计费器规格（P0-06）：不同 tokenizerId 绑定差异化系数与模式，并记录真实计费器。
+ */
+export function resolveTokenizerSpec(tokenizerId = 'estimate-tokens-v1') {
+  const raw = String(tokenizerId || 'estimate-tokens-v1').trim() || 'estimate-tokens-v1';
+  if (TOKENIZER_SPECS[raw]) return TOKENIZER_SPECS[raw];
+  const low = raw.toLowerCase();
+  if (TOKENIZER_SPECS[low]) return TOKENIZER_SPECS[low];
+  const scaleMatch = /^scale:(\d+(?:\.\d+)?)$/i.exec(raw);
+  if (scaleMatch) {
+    const scale = Math.max(0.25, Math.min(4.0, Number(scaleMatch[1])));
+    return Object.freeze({
+      id: raw,
+      scale,
+      mode: 'segmented',
+      charsPerToken: Number((2.2 / scale).toFixed(4)),
+    });
+  }
+  return Object.freeze({ id: raw, scale: 1.0, mode: 'segmented', charsPerToken: 2.2 });
+}
+
+/**
+ * 按指定 tokenizerId 估算文本 token 数。
+ */
+export function estimateTokensForTokenizer(text, tokenizerId = 'estimate-tokens-v1') {
+  const s = String(text == null ? '' : text);
+  if (!s) return 0;
+  const spec = resolveTokenizerSpec(tokenizerId);
+  if (spec.mode === 'char_conservative') {
+    return Math.max(1, Math.ceil(s.length / spec.charsPerToken));
+  }
+  return estimateSegmentedTokens(s, { calibrationFactor: spec.scale });
+}
+
+/**
+ * 按指定 tokenizerId 估算单条消息（含角色与工具调用信封）token 数。
+ */
+export function estimateMessageTokensForTokenizer(msg, tokenizerId = 'estimate-tokens-v1') {
+  if (!msg || typeof msg !== 'object') return 0;
+  const spec = resolveTokenizerSpec(tokenizerId);
+  let chars = 0;
+  if (typeof msg.content === 'string') {
+    chars += msg.content.length;
+  } else if (Array.isArray(msg.content)) {
+    for (const part of msg.content) {
+      if (!part) continue;
+      if (part.type === 'text' && part.text != null) chars += String(part.text).length;
+      else if (part.type === 'image' || part.type === 'image_url') chars += 512;
+    }
+  }
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      if (!tc) continue;
+      chars += String((tc.function && tc.function.name) || '').length;
+      chars += String((tc.function && tc.function.arguments) || '').length;
+    }
+  }
+  return Math.ceil(chars / spec.charsPerToken) + 4;
+}
+
+/**
+ * 按指定 tokenizerId 估算消息数组总 token 数。
+ */
+export function estimateContextTokensForTokenizer(messages, tokenizerId = 'estimate-tokens-v1') {
+  if (!Array.isArray(messages)) return 0;
+  let total = 0;
+  for (const m of messages) total += estimateMessageTokensForTokenizer(m, tokenizerId);
+  return total;
+}
 
 export const DEFAULT_B_TOTAL = 20_000;
 export const MIN_PAGE_IN_FLOOR = 512;
@@ -23,6 +105,9 @@ export const MACRO_DUAL_BRANCH_BUDGET = 3450;
 
 export const BUDGET_ERROR_CODES = Object.freeze({
   FIXED_SLOTS_EXCEED_BUDGET: 'VCTX_FIXED_SLOTS_EXCEED_BUDGET',
+  INFEASIBLE_HARD_BUDGET: 'INFEASIBLE_HARD_BUDGET',
+  SINGLE_PAGE_EXCEEDS_CAP: 'VCTX_SINGLE_PAGE_EXCEEDS_CAP',
+  PAGE_IN_EXCEEDS_CAP: 'VCTX_PAGE_IN_EXCEEDS_CAP',
 });
 
 /**
@@ -59,6 +144,15 @@ export function arbitrateTurnBudget(params = {}) {
   const C_nav_before = nonNegInt(params.C_nav, 0);
   const C_S6_reserve = nonNegInt(params.C_S6_reserve, 0);
   const pageCap = Math.min(MAX_PAGE_IN_CAP, Math.max(0, nonNegInt(params.pageCap, MAX_PAGE_IN_CAP)));
+  const hasExplicitSinglePage = params.singlePageTokens !== undefined && params.singlePageTokens !== null
+    || params.singlePageCap !== undefined && params.singlePageCap !== null;
+  const rawSinglePage = params.singlePageTokens ?? params.singlePageCap;
+  const singlePageTokens = hasExplicitSinglePage
+    ? Math.min(pageCap, Math.max(0, nonNegInt(rawSinglePage, pageCap)))
+    : pageCap;
+  const generationId = params.generationId != null && String(params.generationId).trim() !== ''
+    ? String(params.generationId).trim()
+    : null;
   const minPageIn = Math.max(1, nonNegInt(params.minPageIn, MIN_PAGE_IN_FLOOR));
   const comfortFloor = Math.max(minPageIn, nonNegInt(params.comfortFloor, COMFORT_PAGE_IN_THRESHOLD));
   const slot4Watermark = Number.isFinite(Number(params.slot4Watermark))
@@ -74,6 +168,7 @@ export function arbitrateTurnBudget(params = {}) {
       ok: false,
       infeasible: true,
       code: BUDGET_ERROR_CODES.FIXED_SLOTS_EXCEED_BUDGET,
+      generationId,
       B_total,
       phase1Remaining: B_total - fixedRequiredTotal - C_S4_before - C_nav_before,
       remainingAfter: 0,
@@ -87,6 +182,8 @@ export function arbitrateTurnBudget(params = {}) {
       C_nav_after: 0,
       C_S6_reserve,
       B_page_in: 0,
+      pageCap,
+      singlePageTokens,
       pageSlots: 0,
       mode: 'infeasible_fixed_budget',
       total: B_total,
@@ -154,7 +251,8 @@ export function arbitrateTurnBudget(params = {}) {
       B_page_in = Math.min(pageCap, remainingAfter);
       mode = 'halved_recovered_multi_page';
     } else if (remainingAfter >= minPageIn) {
-      B_page_in = Math.min(pageCap, remainingAfter);
+      // 单页恢复分支同样严守 singlePageTokens 上界（修复剩余 800 vs pageCap=100 脱节）
+      B_page_in = Math.min(pageCap, singlePageTokens, remainingAfter);
       mode = 'halved_recovered_single_page';
     } else {
       B_page_in = 0;
@@ -164,7 +262,8 @@ export function arbitrateTurnBudget(params = {}) {
     B_page_in = Math.min(pageCap, phase1Remaining);
     mode = 'full_page_in';
   } else {
-    B_page_in = Math.min(pageCap, phase1Remaining);
+    // 单页降级分支严守 singlePageTokens 上界（修复剩余 800 vs pageCap=100 脱节）
+    B_page_in = Math.min(pageCap, singlePageTokens, phase1Remaining);
     mode = 'degraded_single_page';
   }
 
@@ -174,16 +273,18 @@ export function arbitrateTurnBudget(params = {}) {
   }
   const total = fixedSum + B_page_in;
   const overflow = total > B_total;
+  const effectiveSlotUnit = singlePageTokens > 0 ? Math.min(DEFAULT_PAGE_TOKENS, singlePageTokens) : DEFAULT_PAGE_TOKENS;
 
   return {
     ok: !overflow,
     infeasible: false,
     code: null,
+    generationId,
     B_total,
     phase1Remaining,
     remainingAfter,
     halved,
-    recoveredPageIn: halved && B_page_in >= minPageIn,
+    recoveredPageIn: halved && B_page_in >= Math.min(minPageIn, singlePageTokens > 0 ? singlePageTokens : minPageIn),
     slot4WatermarkRatio: Math.round(slot4WatermarkRatio * 10000) / 10000,
     C_S123,
     C_S4_before,
@@ -192,7 +293,9 @@ export function arbitrateTurnBudget(params = {}) {
     C_nav_after,
     C_S6_reserve,
     B_page_in,
-    pageSlots: Math.floor(B_page_in / DEFAULT_PAGE_TOKENS),
+    pageCap,
+    singlePageTokens,
+    pageSlots: effectiveSlotUnit > 0 ? Math.floor(B_page_in / effectiveSlotUnit) : 0,
     mode,
     total,
     allocatedTotal: total,
@@ -335,6 +438,388 @@ export function routeCorpusQuery(query) {
   };
 }
 
+// ── RFC v4.3 §1.3 单一代际预算账户（ECHO × 换气共享不可变代际与终态结算） ──────────
+
+function generateBudgetGenerationId(sessionId = 'default') {
+  const safeSess = String(sessionId || 'default').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 24) || 'default';
+  return `tbg_${safeSess}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function normalizeFixedCosts(fixedCosts) {
+  if (typeof fixedCosts === 'number') {
+    const total = nonNegInt(fixedCosts, 0);
+    return Object.freeze({ s123: total, history: 0, nav: 0, inputReserve: 0, total });
+  }
+  const fc = fixedCosts && typeof fixedCosts === 'object' ? fixedCosts : {};
+  const s123 = nonNegInt(fc.s123 ?? fc.C_S123, 0);
+  const history = nonNegInt(fc.history ?? fc.C_S4, 0);
+  const nav = nonNegInt(fc.nav ?? fc.C_nav, 0);
+  const inputReserve = nonNegInt(fc.inputReserve ?? fc.C_S6_reserve, 0);
+  const explicitTotal = fc.total !== undefined && fc.total !== null ? nonNegInt(fc.total, -1) : -1;
+  const total = explicitTotal >= 0 ? explicitTotal : (s123 + history + nav + inputReserve);
+  return Object.freeze({ s123, history, nav, inputReserve, total });
+}
+
+function freezeListItems(list) {
+  if (!Array.isArray(list) || list.length === 0) return Object.freeze([]);
+  return Object.freeze(list.map((item) => (item && typeof item === 'object' ? Object.freeze({ ...item }) : item)));
+}
+
+/**
+ * 创建单轮不可变预算代际对象（RFC v4.3 §1.3）。
+ * 同一回合内的 ECHO 召回、冷回页预留、dSB 打包与换气结算必须共享同一 `generationId`。
+ */
+export function createTurnBudgetGeneration({
+  generationId = null,
+  sessionId = 'default',
+  budgetTokens = DEFAULT_B_TOTAL,
+  tokenizerId = 'estimate-tokens-v1',
+  fixedCosts = 0,
+  caps = {},
+  activePtrSnapshot = [],
+  pagedOutPtrSnapshot = [],
+  reservations = [],
+  stagedPageIns = [],
+} = {}) {
+  const sid = String(sessionId || 'default');
+  const genId = generationId != null && String(generationId).trim() !== ''
+    ? String(generationId).trim()
+    : generateBudgetGenerationId(sid);
+  const totalBudget = Math.max(1, nonNegInt(budgetTokens, DEFAULT_B_TOTAL));
+  const rawCaps = caps && typeof caps === 'object' ? caps : {};
+  const pageInTokens = Math.min(
+    MAX_PAGE_IN_CAP,
+    Math.min(totalBudget, nonNegInt(rawCaps.pageInTokens ?? rawCaps.pageCap, Math.min(MAX_PAGE_IN_CAP, totalBudget))),
+  );
+  const singlePageTokens = rawCaps.singlePageTokens !== undefined && rawCaps.singlePageTokens !== null
+    ? Math.min(pageInTokens, nonNegInt(rawCaps.singlePageTokens, pageInTokens))
+    : pageInTokens;
+  const echoTokens = rawCaps.echoTokens !== undefined && rawCaps.echoTokens !== null
+    ? Math.min(totalBudget, nonNegInt(rawCaps.echoTokens, totalBudget))
+    : totalBudget;
+  const memoryTokens = rawCaps.memoryTokens !== undefined && rawCaps.memoryTokens !== null
+    ? Math.min(totalBudget, nonNegInt(rawCaps.memoryTokens, totalBudget))
+    : totalBudget;
+
+  const tokSpec = resolveTokenizerSpec(tokenizerId);
+
+  return Object.freeze({
+    generationId: genId,
+    sessionId: sid,
+    budgetTokens: totalBudget,
+    tokenizerId: tokSpec.id,
+    tokenizerSpec: tokSpec,
+    fixedCosts: normalizeFixedCosts(fixedCosts),
+    caps: Object.freeze({
+      echoTokens,
+      pageInTokens,
+      singlePageTokens,
+      memoryTokens,
+    }),
+    activePtrSnapshot: freezeListItems(activePtrSnapshot),
+    pagedOutPtrSnapshot: freezeListItems(pagedOutPtrSnapshot),
+    reservations: freezeListItems(reservations),
+    stagedPageIns: freezeListItems(stagedPageIns),
+  });
+}
+
+function normalizeCostItem(item, idx, fallbackKind) {
+  if (!item || typeof item !== 'object') return null;
+  const tokens = nonNegInt(item.tokens ?? item.tokenCost ?? item.tokenReservation, 0);
+  return {
+    ...item,
+    id: item.id != null ? String(item.id) : `${fallbackKind}-${idx}`,
+    ptr: item.ptr != null ? String(item.ptr).trim() : null,
+    tokens,
+    priority: Number.isFinite(Number(item.priority)) ? Number(item.priority) : 50,
+    required: Boolean(item.required === true || item.isHardConstraint === true || item.pinnedHardConstraint === true),
+    order: idx,
+  };
+}
+
+/**
+ * 全材料序列化后对同一预算代际执行最终硬约束校验与复算结算（RFC v4.3 §1.3）。
+ *
+ * 强制校验三条硬方程：
+ *   1. C_fixed + C_echo + C_page + C_memory + C_tail <= budgetTokens
+ *   2. C_page <= caps.pageInTokens
+ *   3. forall p in pageIns, C_p <= caps.singlePageTokens
+ *
+ * 超限时按优先级撤销可选暂存回页与可选记忆注入并复算；
+ * 若硬约束仍不可行，返回结构化 `{ ok: false, infeasible: true, code: 'INFEASIBLE_HARD_BUDGET', committedPageIns: [], certificate }`。
+ */
+export function settleTurnBudgetGeneration(generation, serialized = {}) {
+  const gen = (generation && typeof generation === 'object' && generation.caps && generation.generationId)
+    ? generation
+    : createTurnBudgetGeneration(generation || {});
+  const s = serialized && typeof serialized === 'object' ? serialized : {};
+
+  const budgetTokens = gen.budgetTokens;
+  const caps = gen.caps;
+  const tokSpec = resolveTokenizerSpec(s.tokenizerId || gen.tokenizerId || 'estimate-tokens-v1');
+  const tokenizerId = tokSpec.id;
+
+  const fixedTokens = s.fixedTokens !== undefined && s.fixedTokens !== null
+    ? nonNegInt(s.fixedTokens, gen.fixedCosts.total)
+    : gen.fixedCosts.total;
+  const tailTokens = nonNegInt(s.tailTokens, 0);
+
+  // ECHO 费用：支持直接传标量或条目列表（可按优先级撤销可选 ECHO 注入）
+  let echoItems = [];
+  let fixedEchoTokens = 0;
+  if (Array.isArray(s.echoItems)) {
+    echoItems = s.echoItems.map((it, i) => normalizeCostItem(it, i, 'echo')).filter(Boolean);
+  } else if (s.echoTokens !== undefined && s.echoTokens !== null) {
+    fixedEchoTokens = nonNegInt(s.echoTokens, 0);
+  } else {
+    for (const r of gen.reservations) {
+      if (r && r.kind === 'echo') fixedEchoTokens += nonNegInt(r.tokens, 0);
+    }
+  }
+
+  // 暂存冷回页条目
+  const rawPages = Array.isArray(s.pageInItems)
+    ? s.pageInItems
+    : (Array.isArray(s.stagedPageIns) ? s.stagedPageIns : gen.stagedPageIns);
+  let activePages = rawPages.map((p, i) => normalizeCostItem(p, i, 'page')).filter(Boolean);
+
+  // 记忆候选条目（或标量 memoryTokens）
+  let activeMemory = [];
+  let fixedMemoryTokens = 0;
+  if (Array.isArray(s.memoryItems)) {
+    activeMemory = s.memoryItems.map((m, i) => normalizeCostItem(m, i, 'mem')).filter(Boolean);
+  } else if (s.memoryTokens !== undefined && s.memoryTokens !== null) {
+    fixedMemoryTokens = nonNegInt(s.memoryTokens, 0);
+  } else {
+    for (const r of gen.reservations) {
+      if (r && r.kind === 'memory') fixedMemoryTokens += nonNegInt(r.tokens, 0);
+    }
+  }
+
+  const revokedPageIns = [];
+  const revokedMemoryItems = [];
+  const revokedEchoItems = [];
+  const violations = [];
+
+  // ── 方程 3：forall p, C_p <= caps.singlePageTokens ──
+  const nextPages = [];
+  for (const p of activePages) {
+    if (p.tokens > caps.singlePageTokens) {
+      if (p.required) {
+        violations.push({
+          constraint: 'SINGLE_PAGE_CAP',
+          code: BUDGET_ERROR_CODES.SINGLE_PAGE_EXCEEDS_CAP,
+          ptr: p.ptr,
+          id: p.id,
+          tokens: p.tokens,
+          cap: caps.singlePageTokens,
+          excessTokens: p.tokens - caps.singlePageTokens,
+        });
+        nextPages.push(p);
+      } else {
+        revokedPageIns.push({
+          ...p,
+          revokedReason: BUDGET_ERROR_CODES.SINGLE_PAGE_EXCEEDS_CAP,
+          cap: caps.singlePageTokens,
+        });
+      }
+    } else {
+      nextPages.push(p);
+    }
+  }
+  activePages = nextPages;
+
+  const pickDropIndex = (arr) => {
+    let dropIdx = -1;
+    for (let i = 0; i < arr.length; i += 1) {
+      const a = arr[i];
+      if (a.required) continue;
+      if (dropIdx < 0) {
+        dropIdx = i;
+        continue;
+      }
+      const b = arr[dropIdx];
+      if (a.priority > b.priority || (a.priority === b.priority && a.order > b.order)) {
+        dropIdx = i;
+      }
+    }
+    return dropIdx;
+  };
+
+  const sumTokens = (arr) => arr.reduce((acc, x) => acc + x.tokens, 0);
+
+  // ── 方程 2：C_page <= caps.pageInTokens ──
+  while (sumTokens(activePages) > caps.pageInTokens) {
+    const dropIdx = pickDropIndex(activePages);
+    if (dropIdx < 0) break;
+    const [removed] = activePages.splice(dropIdx, 1);
+    revokedPageIns.push({
+      ...removed,
+      revokedReason: BUDGET_ERROR_CODES.PAGE_IN_EXCEEDS_CAP,
+      cap: caps.pageInTokens,
+    });
+  }
+
+  // 分项上限裁剪：C_echo <= caps.echoTokens、C_memory <= caps.memoryTokens
+  while (fixedEchoTokens + sumTokens(echoItems) > caps.echoTokens) {
+    const dropIdx = pickDropIndex(echoItems);
+    if (dropIdx < 0) break;
+    const [removed] = echoItems.splice(dropIdx, 1);
+    revokedEchoItems.push({ ...removed, revokedReason: 'ECHO_CAP_EXCEEDED', cap: caps.echoTokens });
+  }
+  while (fixedMemoryTokens + sumTokens(activeMemory) > caps.memoryTokens) {
+    const dropIdx = pickDropIndex(activeMemory);
+    if (dropIdx < 0) break;
+    const [removed] = activeMemory.splice(dropIdx, 1);
+    revokedMemoryItems.push({ ...removed, revokedReason: 'MEMORY_CAP_EXCEEDED', cap: caps.memoryTokens });
+  }
+
+  // ── 方程 1：C_fixed + C_echo + C_page + C_memory + C_tail <= budgetTokens ──
+  const computeTotal = () => fixedTokens
+    + fixedEchoTokens + sumTokens(echoItems)
+    + sumTokens(activePages)
+    + fixedMemoryTokens + sumTokens(activeMemory)
+    + tailTokens;
+
+  while (computeTotal() > budgetTokens) {
+    // 先撤销可选暂存回页，再撤销可选记忆条目，再撤销可选 ECHO 条目
+    const pageDrop = pickDropIndex(activePages);
+    if (pageDrop >= 0) {
+      const [removed] = activePages.splice(pageDrop, 1);
+      revokedPageIns.push({ ...removed, revokedReason: 'TOTAL_BUDGET_EXCEEDED', budgetTokens });
+      continue;
+    }
+    const memDrop = pickDropIndex(activeMemory);
+    if (memDrop >= 0) {
+      const [removed] = activeMemory.splice(memDrop, 1);
+      revokedMemoryItems.push({ ...removed, revokedReason: 'TOTAL_BUDGET_EXCEEDED', budgetTokens });
+      continue;
+    }
+    const echoDrop = pickDropIndex(echoItems);
+    if (echoDrop >= 0) {
+      const [removed] = echoItems.splice(echoDrop, 1);
+      revokedEchoItems.push({ ...removed, revokedReason: 'TOTAL_BUDGET_EXCEEDED', budgetTokens });
+      continue;
+    }
+    break;
+  }
+
+  const finalEchoTokens = fixedEchoTokens + sumTokens(echoItems);
+  const finalPageInTokens = sumTokens(activePages);
+  const finalMemoryTokens = fixedMemoryTokens + sumTokens(activeMemory);
+  const finalTotalTokens = fixedTokens + finalEchoTokens + finalPageInTokens + finalMemoryTokens + tailTokens;
+
+  if (finalPageInTokens > caps.pageInTokens) {
+    violations.push({
+      constraint: 'PAGE_IN_CAP',
+      code: BUDGET_ERROR_CODES.PAGE_IN_EXCEEDS_CAP,
+      tokens: finalPageInTokens,
+      cap: caps.pageInTokens,
+      excessTokens: finalPageInTokens - caps.pageInTokens,
+    });
+  }
+  if (finalEchoTokens > caps.echoTokens) {
+    violations.push({
+      constraint: 'ECHO_CAP',
+      code: BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET,
+      tokens: finalEchoTokens,
+      cap: caps.echoTokens,
+      excessTokens: finalEchoTokens - caps.echoTokens,
+    });
+  }
+  if (finalMemoryTokens > caps.memoryTokens) {
+    violations.push({
+      constraint: 'MEMORY_CAP',
+      code: BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET,
+      tokens: finalMemoryTokens,
+      cap: caps.memoryTokens,
+      excessTokens: finalMemoryTokens - caps.memoryTokens,
+    });
+  }
+  if (finalTotalTokens > budgetTokens) {
+    violations.push({
+      constraint: 'TOTAL_BUDGET',
+      code: BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET,
+      tokens: finalTotalTokens,
+      cap: budgetTokens,
+      excessTokens: finalTotalTokens - budgetTokens,
+    });
+  }
+
+  const costs = Object.freeze({
+    fixed: fixedTokens,
+    echo: finalEchoTokens,
+    pageIn: finalPageInTokens,
+    memory: finalMemoryTokens,
+    tail: tailTokens,
+    total: finalTotalTokens,
+  });
+
+  if (violations.length > 0) {
+    // 硬不可行：回滚全部暂存回页，绝不污染热集 activePtrs，返回逐项费用证书！
+    const allRevokedPages = [
+      ...revokedPageIns,
+      ...activePages.map((p) => ({ ...p, revokedReason: BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET })),
+    ];
+    const certificate = Object.freeze({
+      code: BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET,
+      generationId: gen.generationId,
+      sessionId: gen.sessionId,
+      tokenizerId,
+      tokenizerSpec: tokSpec,
+      budgetTokens,
+      caps: { ...caps },
+      costs,
+      excessTokens: Math.max(
+        0,
+        finalTotalTokens - budgetTokens,
+        finalPageInTokens - caps.pageInTokens,
+        ...violations.map((v) => Number(v.excessTokens) || 0),
+      ),
+      violations,
+    });
+    return {
+      ok: false,
+      infeasible: true,
+      code: BUDGET_ERROR_CODES.INFEASIBLE_HARD_BUDGET,
+      generationId: gen.generationId,
+      sessionId: gen.sessionId,
+      tokenizerId,
+      tokenizerSpec: tokSpec,
+      budgetTokens,
+      caps: { ...caps },
+      costs,
+      committedPageIns: [],
+      revokedPageIns: allRevokedPages,
+      acceptedMemoryItems: [],
+      revokedMemoryItems: [...revokedMemoryItems, ...activeMemory],
+      acceptedEchoItems: [],
+      revokedEchoItems: [...revokedEchoItems, ...echoItems],
+      certificate,
+    };
+  }
+
+  return {
+    ok: true,
+    infeasible: false,
+    code: null,
+    generationId: gen.generationId,
+    sessionId: gen.sessionId,
+    tokenizerId,
+    tokenizerSpec: tokSpec,
+    budgetTokens,
+    caps: { ...caps },
+    costs,
+    committedPageIns: activePages,
+    revokedPageIns,
+    acceptedMemoryItems: activeMemory,
+    revokedMemoryItems,
+    acceptedEchoItems: echoItems,
+    revokedEchoItems,
+    certificate: null,
+  };
+}
+
 export default {
   DEFAULT_B_TOTAL,
   MIN_PAGE_IN_FLOOR,
@@ -347,7 +832,14 @@ export default {
   MACRO_DUAL_BRANCH_BUDGET,
   BUDGET_ERROR_CODES,
   VCTX_ADDED_LLM_TOOLS,
+  TOKENIZER_SPECS,
+  resolveTokenizerSpec,
+  estimateTokensForTokenizer,
+  estimateMessageTokensForTokenizer,
+  estimateContextTokensForTokenizer,
   arbitrateTurnBudget,
+  createTurnBudgetGeneration,
+  settleTurnBudgetGeneration,
   simulateBudgetTurns,
   assertZeroAddedTools,
   routeCorpusQuery,

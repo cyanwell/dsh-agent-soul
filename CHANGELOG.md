@@ -1,3 +1,26 @@
+## [4.3.0] — 2026-12-17
+
+AgentSoul v4.3.0（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+
+- **正确性三洞精确闭环与 ECHO×换气单一代际预算账户**：
+  - **统一 fail-closed 来源身份谓词**：`src/db/echo-signed-rerank.mjs` 落地 `normalizeScope` / `sameSupersessionScope` / `resolveScopedAlias`，覆盖全部指针/ID/账本多跳链入口与 `tryAddEdge` 最终守门，彻底消除跨来源绕回、`mo_ledger_supersede` 来源免检与缺失来源别名误绑；
+  - **四时间双时态切片 + 默认主线 Tarjan SCC 拓扑序**：`src/db/echo-temporal.mjs` 新增 `(v, τ, g)` `visibleAt` / `resolveBitemporal` 三态解析（带 `originalIndex → visibleIndex` 严格映射、保留目标来源声明与标准化 `conflicts` 四时间元数据）；`echo-signed-rerank.mjs` 默认主线先运行 Tarjan SCC（含自环识别），仅对无环合法边执行数值抑制与 Kahn 严格拓扑线性化且保持原始 `evidenceScore` 不变；
+  - **单一代际预算账户与 4 步 Round-Trip**：`src/vctx/budget-arbiter.mjs`、`src/vctx/corpus-ptr.mjs`、`src/agent/context-manager.mjs`、`src/agent/loop.mjs`、`src/memory/echo-kernel.mjs` 与 `src/memory/huanqi/{working-set,context-compiler}.mjs` 贯通单轮不可变 `generationId`（真实 `tokenizerId` 计费、完整计入 `toolsTokens` 与协议封装、`C_p ≤ singlePageTokens` 硬限、序列化复算与 `INFEASIBLE_HARD_BUDGET` 真实费用证书、延迟至压缩与最终结算后一次性提交 `activePtrs`、回页强制 `verifyPtrEpochBinding` 验签内容哈希与代际），并锁死 v3 换气常青退路契约。
+- **ECHO v4.3 纯数理统一内核、算法极限引擎与六臂预注册消融**：
+  - **独立纯函数关系算子（`src/db/echo-relational-operator.mjs`）**：处处连续软门 `directionalSoftGate`、100-Hub 零连坐局部 $\sqrt{\deg_C(j)}$ 阻尼 + 次随机行列交替封顶（$P_{ij} = K_{ij} / \max(\kappa_{\mathrm{out}}, \sum_k K_{ik})$）、查询条件化无折返消息传播（严格 $L_1$ 收缩界 $\|m^r - m^\star\|_1 \le \frac{\gamma}{1-\gamma}\Delta_r$）、前 12 保护席位与边际竞争 $G(T \mid Y)$；
+  - **明鉴在线增量 $O(nK)$ 历史回连**：`src/db/echo-graph.mjs` & `echo-graph-builder.mjs` 新增按 `(echo_source_id, source_epoch, from_ptr, to_ptr, edge_kind)` 物理隔离的 `historical_bridge` 表，零 LLM 倒序回查建边（每条候选评估数 $\le 32$）；
+  - **CRAG 四态分离 + 可选轻派生线索层 + dSB 原子组同态**：`src/db/echo-hybrid-search.mjs` 拆出 `ANSWER` / `NEEDS_VERIFICATION` / `ABSTAIN_NO_EVIDENCE` / `CONFLICT_UNRESOLVED`（兼容旧版 `verdict`/`decision`），严格消费双时态有效证据池，并内置默认关闭的轻派生线索层（严守仅门牌路由、必回源原文）；`dsb-packer.mjs` 支持原子充分证据组全员同态交付与序列化后整组同步撤销；
+  - **三大极限数理模块**：新建 `src/db/echo-residual-hop.mjs`（MGS2 正交残差二跳 + 6 维证据校准 + 单调子模覆盖）、`src/db/echo-structural-anchors.mjs`（100% 领域无关的双通道公式 `rawCanonical + ASTSkeleton` + 表格行列结构键 + 同文档引文共指屏障 + 6 域 BM25F + 无隐藏顺序 Kahn/Beam/2-opt 局部路径重建）、`src/memory/echo-offline-rsi.mjs`（簇级三分零泄漏 + 封闭白名单防安全参数绕过 + Maurer-Pontil 经验 Bernstein / PAC-Bayes 晋级门 + `lockedHoldout` 防重解封 + 原子落盘回滚），并在 `working-set.mjs` 落地工作集新颖度 $\nu(q \mid H)$ 与 Schmitt 双阈值滞回防振荡；
+  - **六臂预注册消融**：`benchmarks/v3/echo-ablation-runner.mjs` 新增 `runEchoSixArmAblation`（`A0` 真 pre-SCC 基线 + `A1..A5`，锁死 `H=6` 与强制预注册 SHA-256 校验，保留旧 `runEchoAblation` 零破坏）。
+- **Unified Benchmark v4.0（3,000 题国际六赛道 + 整篇真实 arXiv 论文无文件纯记忆重拼）与同尺开源竞品框架**：
+  - `benchmarks/v4/` 完整落地 3,000 题六赛道编译器、冻结语料校验器（`T1 LongMemEval 500 + T2 LoCoMo 1,986 + T3 CN-CausalChain 300 + T4 Golden 80 + T5 BEAM 100K 80 + T6 Paper-Reconstruct 54`）、真闭包防作弊沙箱 + 全文接地评测器（RFC §4 完整五维指标）与同尺开源竞品框架（`rank-bm25 0.2.2` / `qdrant-client 1.20.1` / `mem0ai 2.2.1` 共享真实 `BAAI/bge-small-zh-v1.5` 512d 本地向量）；
+  - 100% 通用学术骨架同尺实测（`v4-competitors-final-430.json`）：T6 整篇论文无文件重拼 **5 维综合 `98.06%`**（覆盖 / `C_micro` / `FullRec` `100%`、顺序 $\tau$ `98.41%`、ROUGE-L `91.91%`、公式+数字 `100%`、三模态 `F_joint` `97.23%`、溯源 `100%`、跨论文串味 `0%`，对照竞品 `bm25 48.44%` / `hybrid_rrf 40.76%` / `mem0_local 35.34%`）；T6-54Q **`87.04%`**（D6 拒答 100% 召回 / 100% 精确）；T4 Golden 80 **`MRR@10 98.44% / StaleSup 93.75% / NegTop1 100% / AbsRec 100% / 真 AbsPrec 94.12%`**；同步更新 `benchmarks/v3` 35 批审定数据与 ZIP 内外一致性门禁。
+- **桌面端终末纪元 · Endfield 工业战术美学与 144Hz 零空转微动效**：
+  - 新增第 13 旗舰主题 `ThemeId::EndfieldIndustrial`（`16 终末`）、第 8 通用表面工艺 `SurfaceStyleOverride::TacticalHud`（非对称微切角 `[2, 14, 2, 14]`、1.15px 锐利边线、0 Kawase 模糊、HiDPI 24pt 纯算术 SDF 微点阵与单次 45° 扫光，修复 GLSL 330 Core `pow` UB）及 `StageWidgetStyle::EndfieldTelemetry`；新增 `INSTRUMENT_SNAP` / `SCANLINE_SWEEP` 闭式弹簧与 240ms 栅格切页转场，严格收敛回落 **0Hz 静止守恒**（桌面端单测 473/473 PASS，0 warnings，独立红队 0 P0 / 0 P1 放行）。
+- **独立轻量 Headless `echo-mcp` stdio Server 与手机端联邦记忆同步（FFI 19）**：
+  - 新建零第三方依赖 `bin/echo-mcp.mjs` + `src/mcp/echo-standalone-server.mjs`（支持 NDJSON / `Content-Length` 双帧 JSON-RPC 2.0、6 大工具、`--read-only` 零写盘与路径穿越严防）；
+  - 手机端升级 `FFI_API_VERSION = 19` 与 Android Kotlin/Compose 竖屏 + Z Fold5 折叠屏双栏适配：支持在线联邦召回电脑主库（`POST /api/memory/recall`、`GET /api/pointer/open`、共享 1500ms 绝对截止、归一化相关度、远端原文 `ok_ephemeral` 零落盘手机本地会话）、WorkManager 30 分钟后台静默上行与双 409 纪元停手、离线独立运行、重配对清旧端点、撤销配对实时踢断 ACP WS、ACP `file:` `realpathSync` 防 junction 逃逸、结构化敏感键与超深 fail-closed 出站脱敏以及三元组 CSRF 同源保护。
+
 ## [4.2.9-preview.1] — 2026-12-16
 
 AgentSoul v4.2.9-preview.1（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：

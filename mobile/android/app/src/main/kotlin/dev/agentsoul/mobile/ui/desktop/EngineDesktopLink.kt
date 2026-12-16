@@ -19,8 +19,12 @@ class EngineDesktopLink(private val holder: EngineHolder) : DesktopLinkApi {
     override suspend fun status(): LinkStatus = guard { map(holder.engine().linkStatus()) }
 
     override suspend fun pair(mode: LinkMode, address: String, code: String): LinkStatus = guard {
-        val kind = if (mode == LinkMode.LAN) LinkKind.LAN else LinkKind.REMOTE
-        map(holder.engine().linkPair(LinkTarget(kind, address), code))
+        val target = if (mode == LinkMode.LAN) {
+            LinkTarget(kind = LinkKind.LAN, address = address)
+        } else {
+            LinkTarget(kind = LinkKind.REMOTE, address = "", url = address)
+        }
+        map(holder.engine().linkPair(target, code))
     }
 
     override suspend fun unpair() = guard { holder.engine().linkUnpair() }
@@ -46,6 +50,55 @@ class EngineDesktopLink(private val holder: EngineHolder) : DesktopLinkApi {
             !c.reachable -> "连不上电脑"
             !c.paired -> "连得上，但电脑已经不认这台手机了，请重新配对"
             else -> "连接正常" + (c.service?.let { "（$it）" } ?: "")
+        }
+    }
+
+    override suspend fun parsePairingQr(payload: String): ParsedQrPayload = guard {
+        val qr = holder.engine().parsePairingQr(payload)
+        ParsedQrPayload(
+            version = qr.version.toInt(),
+            code = qr.code,
+            urls = qr.urls,
+            lanAddress = qr.lanAddress,
+            remoteUrl = qr.remoteUrl,
+            wsPath = qr.wsPath,
+            recallPath = qr.recallPath,
+            memsyncPath = qr.memsyncPath,
+            syncRole = qr.syncRole,
+            expiresAt = qr.expiresAt,
+        )
+    }
+
+    override suspend fun federatedRecallEnabled(): Boolean = guard {
+        holder.engine().federatedRecallEnabled()
+    }
+
+    override suspend fun setFederatedRecallEnabled(enabled: Boolean): Boolean = guard {
+        holder.engine().setFederatedRecallEnabled(enabled)
+    }
+
+    override suspend fun probeTriState(): ConnectionTriState {
+        return try {
+            val e = holder.engine()
+            val st = e.linkStatus()
+            if (!st.paired || st.needsRepair) {
+                ConnectionTriState.OFFLINE_LOCAL
+            } else {
+                val chk = runCatching { e.linkCheck() }.getOrNull()
+                if (chk != null && chk.reachable && chk.paired) {
+                    if (st.kind == LinkKind.REMOTE) ConnectionTriState.TUNNEL_ONLINE else ConnectionTriState.LAN_ONLINE
+                } else {
+                    // 局域网不可达时，检查远程 ACP/隧道是否在线
+                    val rStatus = runCatching { e.remoteStatus() }.getOrNull()
+                    if (rStatus != null && rStatus.state == dev.agentsoul.mobile.core.RemoteState.CONNECTED) {
+                        ConnectionTriState.TUNNEL_ONLINE
+                    } else {
+                        ConnectionTriState.OFFLINE_LOCAL
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            ConnectionTriState.OFFLINE_LOCAL
         }
     }
 
@@ -77,7 +130,9 @@ class EngineDesktopLink(private val holder: EngineHolder) : DesktopLinkApi {
             is SoulException.Invalid -> when (e.code) {
                 "LINK_ADDRESS_INVALID" -> DesktopLinkException("地址格式不对：只填 IP:端口，IPv6 写 [地址]:端口", field = "address")
                 "LINK_ADDRESS_NOT_LAN" -> DesktopLinkException("只能连局域网地址（10.x、172.16–31.x、192.168.x）", field = "address")
-                "LINK_REMOTE_NOT_IMPLEMENTED" -> DesktopLinkException("远程连接以后支持，先用局域网")
+                "LINK_URL_INVALID" -> DesktopLinkException("公网隧道地址格式不对：请填写 https:// 或 wss:// 开头且不含查询串的地址", field = "address")
+                "INVALID_QR_PAYLOAD" -> DesktopLinkException("无法解析配对二维码 JSON：${e.detail}")
+                "LINK_REMOTE_NOT_IMPLEMENTED" -> DesktopLinkException("请填写公网隧道地址（https:// 或 wss://）后再配对", field = "address")
                 else -> if (e.field == "code") DesktopLinkException("配对码要是 6 位数字", field = "code") else DesktopLinkException(e.detail, field = e.field)
             }
             is SoulException.NotConfigured -> if (e.code == "LINK_NOT_PAIRED") DesktopLinkException("还没和电脑配对") else DesktopLinkException(e.detail)

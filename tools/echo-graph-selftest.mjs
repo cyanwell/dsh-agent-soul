@@ -32,7 +32,8 @@ t('[A] 内部双引号被转义', toMatchExpr('a"b') === '"a""b"', toMatchExpr('
 t('[A] 空查询不炸', toMatchExpr('') === '""' && toMatchExpr(null) === '""');
 
 // ── 2. 权重函数 ────────────────────────────────────────────────────────
-t('[B] 权重和为 1', Math.abs(Object.values(GRAPH_WEIGHTS).reduce((a, b) => a + b, 0) - 1) < 1e-9,
+const scalarGraphWeights = Object.values(GRAPH_WEIGHTS).filter((v) => typeof v === 'number');
+t('[B] 权重和为 1', Math.abs(scalarGraphWeights.reduce((a, b) => a + b, 0) - 1) < 1e-9,
   JSON.stringify(GRAPH_WEIGHTS));
 t('[B] 时间分：刚发生 = 1', timeScore(Date.now(), Date.now(), 180) === 1);
 t('[B] 时间分：一个半衰期 ≈ 0.5',

@@ -1111,17 +1111,25 @@ fn resolve_manifest_core(
     // Apply surface parameters back into ThemePalette so legacy painters match v1.1 geometry
     pal.card_radius = surface.radius_px;
     pal.border_width = surface.border_width_px;
-    pal.use_chamfer = surface.style == SurfaceStyleOverride::Chamfer;
+    pal.use_chamfer = matches!(
+        surface.style,
+        SurfaceStyleOverride::Chamfer | SurfaceStyleOverride::TacticalHud
+    );
     pal.chamfer_px = surface.chamfer_px;
     pal.chamfer_corners = surface.chamfer_corners;
     pal.double_border_inset = surface.double_rim_inset_px;
     pal.noise_amount = surface.noise_amount;
     pal.floating_island_chrome =
         surface.floating_island || surface.style == SurfaceStyleOverride::LiquidGlass;
-    if surface.style == SurfaceStyleOverride::Solid {
+    if matches!(
+        surface.style,
+        SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
+    ) {
         pal.glass_refraction = 0.0;
-        pal.bg_glass = pal.surface_1;
-        pal.bg_glass_strong = pal.surface_1;
+        if surface.style == SurfaceStyleOverride::Solid {
+            pal.bg_glass = pal.surface_1;
+            pal.bg_glass_strong = pal.surface_1;
+        }
     }
 
     // Resolve manifest's own motion & typography first
@@ -1155,7 +1163,10 @@ fn resolve_manifest_core(
             if !st.trim().is_empty() {
                 let parsed = parse_surface_style(st);
                 surface.style = parsed;
-                pal.use_chamfer = parsed == SurfaceStyleOverride::Chamfer;
+                pal.use_chamfer = matches!(
+                    parsed,
+                    SurfaceStyleOverride::Chamfer | SurfaceStyleOverride::TacticalHud
+                );
             }
         }
         if let Some(blur) = rov.glass_blur_px {
@@ -1171,7 +1182,10 @@ fn resolve_manifest_core(
         }
         if let Some(st) = clean.surface_style {
             surface.style = st;
-            pal.use_chamfer = st == SurfaceStyleOverride::Chamfer;
+            pal.use_chamfer = matches!(
+                st,
+                SurfaceStyleOverride::Chamfer | SurfaceStyleOverride::TacticalHud
+            );
         }
         if let Some(blur) = clean.glass_blur_px {
             surface.glass_blur_px = (blur as f32).clamp(0.0, 48.0);
@@ -2730,7 +2744,9 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn surface_from_palette(pal: &ThemePalette) -> RuntimeSurface {
-    let style = if pal.use_chamfer {
+    let style = if pal.id == ThemeId::EndfieldIndustrial {
+        SurfaceStyleOverride::TacticalHud
+    } else if pal.use_chamfer {
         SurfaceStyleOverride::Chamfer
     } else if pal.floating_island_chrome {
         SurfaceStyleOverride::LiquidGlass
@@ -2762,6 +2778,7 @@ fn parse_surface_style(raw: &str) -> SurfaceStyleOverride {
         "bookmark" => SurfaceStyleOverride::Bookmark,
         "double-rim" | "doublerim" => SurfaceStyleOverride::DoubleRim,
         "solid" => SurfaceStyleOverride::Solid,
+        "tactical-hud" | "tactical_hud" | "tacticalhud" => SurfaceStyleOverride::TacticalHud,
         _ => SurfaceStyleOverride::Glass,
     }
 }

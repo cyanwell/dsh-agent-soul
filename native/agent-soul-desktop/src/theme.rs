@@ -161,6 +161,8 @@ pub enum StageWidgetStyle {
     P3rTacticalSlash,
     /// 13 / 14 HORIZON 视界瓷白 & 事件视界：引力透镜黑洞光子环与戴森轨道细弧
     HorizonEventHorizon,
+    /// 16 终末纪元 · Endfield：静态低对比度分段电平条 + 工业斜纹微角饰
+    EndfieldTelemetry,
 }
 
 /// AgentSoulNative 八曜旗舰主题枚举（默认 `AbyssalBiolume` 开源大肥鱼，100% 向后兼容旧版 JSON 配置名）。
@@ -288,6 +290,15 @@ pub enum ThemeId {
         alias = "TideLetterR2"
     )]
     TideLetterR2,
+    /// 16 · 终末纪元 · Endfield（工业协议蓝图：深钛炭黑 + 安全明黄 + 战术青 + 非对称切角）
+    #[serde(
+        rename = "endfield-industrial",
+        alias = "endfield_industrial",
+        alias = "EndfieldIndustrial",
+        alias = "endfield",
+        alias = "arknights-endfield"
+    )]
+    EndfieldIndustrial,
 }
 
 /// 统一单一真相源 `ThemePalette`：涵盖 5 级表面阶梯、深浅自适应 WCAG 语义色、`decor_*` 非文本装饰色与 `soul-gfx` SDF 材质特征。
@@ -434,7 +445,7 @@ impl ThemeId {
     #[allow(non_upper_case_globals, dead_code)]
     pub const CeladonLight: Self = Self::NeoCeladonEditorial;
 
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
 
     pub const ALL: [ThemeId; Self::COUNT] = [
         ThemeId::AbyssalBiolume,
@@ -449,6 +460,7 @@ impl ThemeId {
         ThemeId::HorizonPorcelain,
         ThemeId::HorizonVoid,
         ThemeId::TideLetterR2,
+        ThemeId::EndfieldIndustrial,
     ];
 
     #[inline]
@@ -466,6 +478,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => 9,
             ThemeId::HorizonVoid => 10,
             ThemeId::TideLetterR2 => 11,
+            ThemeId::EndfieldIndustrial => 12,
         }
     }
 
@@ -484,6 +497,7 @@ impl ThemeId {
             9 => ThemeId::HorizonPorcelain,
             10 => ThemeId::HorizonVoid,
             11 => ThemeId::TideLetterR2,
+            12 => ThemeId::EndfieldIndustrial,
             _ => ThemeId::AbyssalBiolume,
         }
     }
@@ -503,6 +517,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "13",
             ThemeId::HorizonVoid => "14",
             ThemeId::TideLetterR2 => "15",
+            ThemeId::EndfieldIndustrial => "16",
         }
     }
 
@@ -531,13 +546,21 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "horizon-porcelain",
             ThemeId::HorizonVoid => "horizon-void",
             ThemeId::TideLetterR2 => "tide-letter-r2",
+            ThemeId::EndfieldIndustrial => "endfield-industrial",
         }
     }
 
     /// 100% 向后兼容字符串解析（覆盖全部 v2.0..v2.6 新旧配置名与中文别名，未知值回退开源默认 `AbyssalBiolume`）。
     pub fn from_str_id(raw: &str) -> Self {
         let s = raw.trim().to_ascii_lowercase();
-        if s.contains("p3r")
+        if s.contains("endfield")
+            || s.contains("终末纪元")
+            || s.contains("终末地")
+            || s == "16"
+            || s == "16 终末"
+        {
+            ThemeId::EndfieldIndustrial
+        } else if s.contains("p3r")
             || s.contains("persona3")
             || s.contains("reload")
             || s.contains("午夜电青")
@@ -653,6 +676,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "视界瓷白 · Horizon Porcelain",
             ThemeId::HorizonVoid => "事件视界 · Horizon Void",
             ThemeId::TideLetterR2 => "潮汐来信 · Tide R2",
+            ThemeId::EndfieldIndustrial => "终末纪元 · Endfield",
         }
     }
 
@@ -670,6 +694,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "视界瓷白",
             ThemeId::HorizonVoid => "事件视界",
             ThemeId::TideLetterR2 => "潮汐来信",
+            ThemeId::EndfieldIndustrial => "16 终末",
         }
     }
 
@@ -687,6 +712,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "瓷白晴空液态玻璃 · 深渊钴蓝水墨 · 悬浮灵动岛与内棱镜",
             ThemeId::HorizonVoid => "深空黑洞引力视界 · 极光星环青紫 · 液态折射与内棱镜高光",
             ThemeId::TideLetterR2 => "海岸邮局 · 克莱因蓝与信纸纸面",
+            ThemeId::EndfieldIndustrial => "深钛炭黑基底 · 安全明黄协议标尺 · 非对称切角战术美学",
         }
     }
 
@@ -704,6 +730,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "astral_study",
             ThemeId::HorizonVoid => "echo_constellation",
             ThemeId::TideLetterR2 => "coastal_postmark",
+            ThemeId::EndfieldIndustrial => "kinetic_monolith",
         }
     }
 
@@ -721,6 +748,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain | ThemeId::HorizonVoid | ThemeId::TideLetterR2 => {
                 StageWidgetStyle::HorizonEventHorizon
             }
+            ThemeId::EndfieldIndustrial => StageWidgetStyle::EndfieldTelemetry,
         }
     }
 
@@ -735,8 +763,9 @@ impl ThemeId {
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy
             | ThemeId::HorizonPorcelain
-            | ThemeId::HorizonVoid => "yanqing-obsidian",
-            ThemeId::TideLetterR2 => "yanqing-obsidian",
+            | ThemeId::HorizonVoid
+            | ThemeId::TideLetterR2
+            | ThemeId::EndfieldIndustrial => "yanqing-obsidian",
         }
     }
 
@@ -755,6 +784,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "themes/horizon-porcelain/backdrop-2k.webp",
             ThemeId::HorizonVoid => "themes/horizon-void/backdrop-2k.webp",
             ThemeId::TideLetterR2 => "",
+            ThemeId::EndfieldIndustrial => "themes/endfield-industrial/backdrop-2k.webp",
         }
     }
 
@@ -773,6 +803,7 @@ impl ThemeId {
             ThemeId::HorizonPorcelain => "themes/horizon-porcelain/stage-mascot.png",
             ThemeId::HorizonVoid => "themes/horizon-void/stage-mascot.png",
             ThemeId::TideLetterR2 => "",
+            ThemeId::EndfieldIndustrial => "themes/endfield-industrial/stage-mascot.png",
         }
     }
 
@@ -812,6 +843,7 @@ impl ThemeId {
                 "bg-astral-study-v22.webp",
                 "bg-astral-study-v22.png",
             ],
+            ThemeId::EndfieldIndustrial => &[],
         }
     }
 
@@ -820,7 +852,7 @@ impl ThemeId {
         match self {
             ThemeId::AbyssalBiolume | ThemeId::P3rReload => "bg-whale-abyss.jpg",
             ThemeId::GeminiStarcat | ThemeId::HorizonVoid => "bg-nebula-ink.jpg",
-            ThemeId::TideLetterR2 => "",
+            ThemeId::TideLetterR2 | ThemeId::EndfieldIndustrial => "",
             ThemeId::ObsidianPrism
             | ThemeId::SpatialAstralStudy
             | ThemeId::NeoCeladonEditorial
@@ -1455,6 +1487,60 @@ impl ThemeId {
                 ambient_screen: [0.02, 0.07, 0.16],
             },
             ThemeId::TideLetterR2 => tide_r2_palette_for(self),
+
+            // ── 16 · 终末纪元 · Endfield（工业协议蓝图：深钛炭黑 #0B0D10/#121519/#191D23 + 安全明黄 #FFE100 + 战术青 #00D4AA） ──
+            ThemeId::EndfieldIndustrial => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0x0B, 0x0D, 0x10),
+                surface_1: Color32::from_rgb(0x12, 0x15, 0x19),
+                surface_2: Color32::from_rgb(0x19, 0x1D, 0x23),
+                surface_3: Color32::from_rgb(0x1E, 0x23, 0x2A),
+                surface_4: Color32::from_rgb(0x23, 0x29, 0x31),
+                bg_void: Color32::from_rgb(0x0B, 0x0D, 0x10),
+                bg_deep: Color32::from_rgb(0x07, 0x09, 0x0B),
+                bg_card: Color32::from_rgb(0x12, 0x15, 0x19),
+                bg_elevated: Color32::from_rgb(0x19, 0x1D, 0x23),
+                bg_input: Color32::from_rgb(0x0E, 0x11, 0x15),
+                bg_chrome: Color32::from_rgba_unmultiplied(11, 13, 16, 246),
+                bg_glass: Color32::from_rgba_unmultiplied(18, 21, 25, 224),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(22, 26, 32, 238),
+                bg_tray: Color32::from_rgba_unmultiplied(11, 13, 16, 238),
+                hairline: Color32::from_rgb(0x3A, 0x43, 0x4E), // 建筑钢灰标尺边线 (>= 1.83:1 on surface_1)
+                specular_rim: Color32::from_rgb(0xE8, 0xEC, 0xF0),
+                border_glass: Color32::from_rgb(0x4F, 0x5A, 0x66), // 建筑钢灰强标尺边线
+                border_glow: Color32::from_rgba_unmultiplied(255, 225, 0, 152),
+                accent_primary: Color32::from_rgb(0xFF, 0xE1, 0x00), // 工业安全明黄 (> 14:1 on #0B0D10, > 11:1 on surface_4)
+                accent_secondary: Color32::from_rgb(0x00, 0xD4, 0xAA), // 战术青 (> 7.7:1 on surface_4)
+                accent_highlight: Color32::from_rgb(0xFF, 0xEE, 0x55),
+                accent_warm: Color32::from_rgb(0xFF, 0xE1, 0x00),
+                semantic_ok: Color32::from_rgb(0x00, 0xD4, 0xAA), // 战术青
+                semantic_warn: Color32::from_rgb(0xFF, 0xE1, 0x00), // 安全明黄
+                semantic_err: Color32::from_rgb(0xFF, 0x6B, 0x4A), // 警报橙红高亮前景 (>= 5.1:1 on surface_4)
+                semantic_info: Color32::from_rgb(0x5C, 0xC8, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(255, 225, 0, 34),
+                seal_red: Color32::from_rgb(0xFF, 0x6B, 0x4A),
+                decor_seal: Color32::from_rgb(0xFF, 0x4D, 0x2D), // 原生终末地警报橙红印记 (#FF4D2D)
+                decor_bookmark_primary: Color32::from_rgb(0xFF, 0xE1, 0x00),
+                decor_bookmark_secondary: Color32::from_rgb(0x00, 0xD4, 0xAA),
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0x0B, 0x0D, 0x10),
+                code_text: Color32::from_rgb(0xE8, 0xEC, 0xF0),
+                text_primary: Color32::from_rgb(0xE8, 0xEC, 0xF0), // 冷白钛灰 (> 11.4:1 on surface_4)
+                text_secondary: Color32::from_rgb(0x9A, 0xA5, 0xB1), // 次正文 (> 5.4:1 on surface_4)
+                text_muted: Color32::from_rgb(0x8B, 0x97, 0xA4),   // 弱元信息 (>= 4.9:1 on surface_4)
+                is_light: false,
+                use_chamfer: true,
+                chamfer_px: 14.0,
+                chamfer_corners: [2.0, 14.0, 2.0, 14.0],
+                card_radius: 0.0,
+                border_width: 1.15,
+                double_border_inset: 0.0,
+                glass_refraction: 0.0,
+                noise_amount: 0.014,
+                floating_island_chrome: false,
+                ambient_mult: [0.97, 0.98, 0.99],
+                ambient_screen: [0.03, 0.03, 0.01],
+            },
         }
     }
 }
@@ -1542,6 +1628,8 @@ pub enum SurfaceStyleOverride {
     Bookmark,
     DoubleRim,
     Solid,
+    #[serde(alias = "tactical-hud", alias = "tactical_hud", alias = "TacticalHud")]
+    TacticalHud,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2719,6 +2807,7 @@ pub fn effective_surface_style(
         ThemeId::SunlitConservatory => SurfaceStyleOverride::Bookmark,
         ThemeId::AstrolabeLattice | ThemeId::GeminiStarcat => SurfaceStyleOverride::DoubleRim,
         ThemeId::AbyssalBiolume | ThemeId::GoldenDuskStudy => SurfaceStyleOverride::Glass,
+        ThemeId::EndfieldIndustrial => SurfaceStyleOverride::TacticalHud,
     }
 }
 
@@ -2851,12 +2940,29 @@ pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> Them
                 p.bg_glass = p.surface_1;
                 p.bg_glass_strong = p.surface_2;
             }
+            SurfaceStyleOverride::TacticalHud => {
+                p.use_chamfer = true;
+                p.chamfer_px = 14.0;
+                p.chamfer_corners = [2.0, 14.0, 2.0, 14.0];
+                p.card_radius = 0.0;
+                p.border_width = 1.15;
+                p.double_border_inset = 0.0;
+                p.glass_refraction = 0.0;
+                p.noise_amount = p.noise_amount.max(0.014);
+                p.floating_island_chrome = false;
+            }
         }
     }
 
-    if overrides.surface_style == Some(SurfaceStyleOverride::Solid) {
+    let eff_surface = effective_surface_style(&p, overrides);
+    if matches!(
+        eff_surface,
+        SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
+    ) {
         p.glass_refraction = 0.0;
-        p.noise_amount = 0.0;
+        if eff_surface == SurfaceStyleOverride::Solid {
+            p.noise_amount = 0.0;
+        }
     } else if let Some(blur_px) = overrides.glass_blur_px {
         let clamped = blur_px.min(48) as f32;
         p.glass_refraction = if clamped <= 0.5 {
@@ -2977,11 +3083,28 @@ pub fn effective_palette_for_runtime_theme(
                         p.bg_glass = p.surface_1;
                         p.bg_glass_strong = p.surface_2;
                     }
+                    SurfaceStyleOverride::TacticalHud => {
+                        p.use_chamfer = true;
+                        p.chamfer_px = resolved.surface.chamfer_px.max(14.0);
+                        p.chamfer_corners = [2.0, 14.0, 2.0, 14.0];
+                        p.card_radius = 0.0;
+                        p.border_width = 1.15;
+                        p.double_border_inset = 0.0;
+                        p.glass_refraction = 0.0;
+                        p.noise_amount = p.noise_amount.max(0.014);
+                        p.floating_island_chrome = false;
+                    }
                 }
             }
-            if overrides.surface_style == Some(SurfaceStyleOverride::Solid) {
+            let eff_surface = effective_surface_style(&p, overrides);
+            if matches!(
+                eff_surface,
+                SurfaceStyleOverride::Solid | SurfaceStyleOverride::TacticalHud
+            ) {
                 p.glass_refraction = 0.0;
-                p.noise_amount = 0.0;
+                if eff_surface == SurfaceStyleOverride::Solid {
+                    p.noise_amount = 0.0;
+                }
             } else if let Some(blur_px) = overrides.glass_blur_px {
                 let clamped = blur_px.min(48) as f32;
                 p.glass_refraction = if clamped <= 0.5 {
@@ -3991,8 +4114,8 @@ mod tests {
     #[test]
     fn default_theme_is_open_source_abyssal_biolume() {
         assert_eq!(ThemeId::default(), ThemeId::AbyssalBiolume);
-        assert_eq!(ThemeId::COUNT, 12);
-        assert_eq!(ThemeId::ALL.len(), 12);
+        assert_eq!(ThemeId::COUNT, 13);
+        assert_eq!(ThemeId::ALL.len(), 13);
         assert_eq!(
             ThemeId::from_str_id("unknown-random-theme"),
             ThemeId::AbyssalBiolume
@@ -4359,7 +4482,7 @@ mod tests {
     #[test]
     fn p3r_all_nine_cast_palettes_pass_wcag_and_auto_switch_light_dark() {
         assert_eq!(P3R_CAST_THEMES.len(), 9);
-        assert_eq!(ThemeId::COUNT, 12);
+        assert_eq!(ThemeId::COUNT, 13);
 
         let mut violations = Vec::new();
         for spec in &P3R_CAST_THEMES {
@@ -4530,6 +4653,85 @@ mod tests {
         assert_eq!(
             active_palette().surface_0,
             effective_palette_for(prev_theme, &prev_ov).surface_0
+        );
+    }
+
+    #[test]
+    fn v43_endfield_industrial_tokens_wcag_serde_and_tactical_hud_mapping() {
+        let tid = ThemeId::EndfieldIndustrial;
+        assert_eq!(tid.code_num(), "16");
+        assert_eq!(tid.display_name(), "终末纪元 · Endfield");
+        assert_eq!(tid.short_label_zh(), "16 终末");
+        assert_eq!(tid.as_str(), "endfield-industrial");
+        assert_eq!(tid.widget_style(), StageWidgetStyle::EndfieldTelemetry);
+        assert!(!tid.is_light());
+
+        let tp = tid.palette();
+        assert_eq!(tp.surface_0, Color32::from_rgb(0x0B, 0x0D, 0x10));
+        assert_eq!(tp.surface_1, Color32::from_rgb(0x12, 0x15, 0x19));
+        assert_eq!(tp.surface_2, Color32::from_rgb(0x19, 0x1D, 0x23));
+        assert_eq!(tp.accent_primary, Color32::from_rgb(0xFF, 0xE1, 0x00));
+        assert_eq!(tp.accent_secondary, Color32::from_rgb(0x00, 0xD4, 0xAA));
+        assert_eq!(tp.text_primary, Color32::from_rgb(0xE8, 0xEC, 0xF0));
+        assert_eq!(tp.text_secondary, Color32::from_rgb(0x9A, 0xA5, 0xB1));
+        assert_eq!(tp.decor_seal, Color32::from_rgb(0xFF, 0x4D, 0x2D));
+        assert!(tp.use_chamfer);
+        assert_eq!(tp.chamfer_corners, [2.0, 14.0, 2.0, 14.0]);
+        assert!((tp.border_width - 1.15).abs() < 1e-4);
+        assert_eq!(tp.glass_refraction, 0.0);
+
+        // #FFE100 安全明黄上深炭黑反色文字对比度必须 > 14:1
+        let on_yellow = contrast_on(tp.accent_primary);
+        let ratio_on_yellow = wcag_contrast_ratio(on_yellow, tp.accent_primary);
+        assert!(
+            ratio_on_yellow > 14.0,
+            "contrast on #FFE100 must exceed 14:1, got {ratio_on_yellow:.2}:1"
+        );
+
+        // 全 13 套主题 WCAG 对比度门禁 100% 通过
+        verify_all_themes_wcag_compliance().expect("all 13 themes must pass WCAG gate");
+
+        // 默认表面工艺映射为 TacticalHud
+        assert_eq!(
+            effective_surface_style(&tp, &ThemeOverrides::default()),
+            SurfaceStyleOverride::TacticalHud
+        );
+
+        // ThemeId 与 SurfaceStyleOverride::TacticalHud 序列化/反序列化往返
+        let encoded_tid = serde_json::to_string(&tid).unwrap();
+        assert_eq!(encoded_tid, "\"endfield-industrial\"");
+        assert_eq!(serde_json::from_str::<ThemeId>(&encoded_tid).unwrap(), tid);
+        assert_eq!(ThemeId::from_str_id("endfield"), tid);
+        assert_eq!(ThemeId::from_str_id("终末纪元"), tid);
+        assert_eq!(ThemeId::from_str_id("终末仪轨"), ThemeId::ObsidianPrism);
+
+        let encoded_surf = serde_json::to_string(&SurfaceStyleOverride::TacticalHud).unwrap();
+        assert_eq!(encoded_surf, "\"tacticalHud\"");
+        assert_eq!(
+            serde_json::from_str::<SurfaceStyleOverride>(&encoded_surf).unwrap(),
+            SurfaceStyleOverride::TacticalHud
+        );
+        assert_eq!(
+            serde_json::from_str::<SurfaceStyleOverride>("\"tactical-hud\"").unwrap(),
+            SurfaceStyleOverride::TacticalHud
+        );
+    }
+
+    #[test]
+    fn v43_endfield_default_surface_blocks_glass_blur_px_leakage() {
+        let overrides = ThemeOverrides {
+            surface_style: None,
+            glass_blur_px: Some(28),
+            ..ThemeOverrides::default()
+        };
+        let eff = effective_palette_for(ThemeId::EndfieldIndustrial, &overrides);
+        assert_eq!(
+            effective_surface_style(&eff, &overrides),
+            SurfaceStyleOverride::TacticalHud
+        );
+        assert_eq!(
+            eff.glass_refraction, 0.0,
+            "default EndfieldIndustrial (surface_style: None) must suppress glass_blur_px leakage"
         );
     }
 }

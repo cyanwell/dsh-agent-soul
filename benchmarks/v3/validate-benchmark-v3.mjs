@@ -1,9 +1,39 @@
 import fs from 'node:fs';
+import { inflateRawSync } from 'node:zlib';
 import { isDeepStrictEqual as same } from 'node:util';
 import { cli, main, here, read, json, canonical, hash, requireThat as check } from './io.mjs';
 import { model, rank, website, slice, matched, measure, finite, ratio, round } from './standard.mjs';
 
-const doc='unified-results.v3.json', schemaDoc='unified-results.v3.schema.json';
+const doc='unified-results.v3.json', schemaDoc='unified-results.v3.schema.json', kitZip='agentsoul-benchmark-kit-v3.zip';
+function readZipEntry(zipPath,targetName){
+  const buf=fs.readFileSync(zipPath);
+  let eocd=-1;
+  for(let i=buf.length-22;i>=Math.max(0,buf.length-65557);i--){
+    if(buf.readUInt32LE(i)===0x06054b50){eocd=i;break;}
+  }
+  check(eocd>=0,'ZIP 缺少 EOCD 记录');
+  const cdCount=buf.readUInt16LE(eocd+10);
+  let off=buf.readUInt32LE(eocd+16);
+  for(let idx=0;idx<cdCount;idx++){
+    check(buf.readUInt32LE(off)===0x02014b50,'ZIP 中央目录损坏');
+    const method=buf.readUInt16LE(off+10);
+    const compSize=buf.readUInt32LE(off+20);
+    const nameLen=buf.readUInt16LE(off+28);
+    const extraLen=buf.readUInt16LE(off+30);
+    const commentLen=buf.readUInt16LE(off+32);
+    const localOff=buf.readUInt32LE(off+42);
+    const name=buf.subarray(off+46,off+46+nameLen).toString('utf8');
+    off+=46+nameLen+extraLen+commentLen;
+    if(name!==targetName)continue;
+    check(buf.readUInt32LE(localOff)===0x04034b50,'ZIP 本地头损坏');
+    const lNameLen=buf.readUInt16LE(localOff+26);
+    const lExtraLen=buf.readUInt16LE(localOff+28);
+    const dataStart=localOff+30+lNameLen+lExtraLen;
+    const raw=buf.subarray(dataStart,dataStart+compSize);
+    return method===0?raw:method===8?inflateRawSync(raw):(()=>{throw new Error('不支持的 ZIP 压缩方式 '+method);})();
+  }
+  throw new Error('ZIP 内缺失 '+targetName);
+}
 const seals=Object.fromEntries(read(here('reviewed-v3.sha256')).trim().split(/\r?\n/).map(x=>x.trim().split(/\s+/).reverse()));
 const schema=json(here(schemaDoc));
 const unique=a=>a.length===new Set(a).size;
@@ -45,15 +75,17 @@ function schemaCheck(v,s=schema,p='$'){
     default:throw new Error('未支持的 Schema 约束');
   }
 }
+const PUBLIC_BENCH_URL=/^https:\/\/(?:www\.)?(?:mem0\.ai|getzep\.com|supermemory\.ai|benchmarks\.hindsight\.vectorize\.io)(?:\/[A-Za-z0-9._~/%-]*)?$/u;
 export function privacy(obj){
   visit(obj,s=>{
     if(typeof s!=='string')return;
-    check(!/(?:[a-z]:[\\/]|\\\\|\/(?:home|users|root|tmp|mnt|var|private|data)\/|file:|https?:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|bearer\s+|sk-[\w-]{8,}|api[_-]?key|password|authorization|cookie|(?:^|\W)1[3-9]\d{9}(?:$|\W)|[\u0000-\u001f<>]|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})/iu.test(s)&&
+    const subject=PUBLIC_BENCH_URL.test(s)?s.slice(8):s;
+    check(!/(?:[a-z]:[\\/]|\\\\|\/(?:home|users|root|tmp|mnt|var|private|data)\/|file:|https?:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|bearer\s+|sk-[\w-]{8,}|api[_-]?key|password|authorization|cookie|(?:^|\W)1[3-9]\d{9}(?:$|\W)|[\u0000-\u001f<>]|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})/iu.test(subject)&&
       !/^(?:pred|prompt|query|question|questionId|judgeRaw|sessionId|roleText|answer|raw|secret|userId|payload|email)$/i.test(s)&&!/override/i.test(s),'出现私密内容、原始答卷、路径或覆写');
   });
 }
 function verifyRank(board){
-  const eligible=board.rows.filter(r=>finite(r.value)&&r.ids.length===1&&board.scope!=='history');
+  const eligible=board.rows.filter(r=>finite(r.value)&&r.ids.length===1&&!['history','vendor_2026'].includes(board.scope));
   let previous=Infinity;
   for(const row of board.rows){
     const active=eligible.length>=2&&eligible.includes(row);
@@ -73,7 +105,7 @@ function verifyPlane(b){
     check(r?.rank>0&&p.x===r.metrics[b.cost]&&p.y===r.metrics[b.primary],'错误坐标或混入锚点');
   }
 }
-export function validate(data,{fragment=false,verbose=false,compiled=null}={}){
+export function validate(data,{fragment=false,verbose=false,compiled=null,zipFile=null}={}){
   let n=0,view;
   const step=(label,fn)=>{
     const tag=String(++n).padStart(2,'0')+' '+label;
@@ -90,7 +122,7 @@ export function validate(data,{fragment=false,verbose=false,compiled=null}={}){
     visit(data,v=>check(typeof v!=='number'||finite(v),'非有限数'));
     check(new Date(data.asOf).toISOString().slice(0,10)===data.asOf,'日期无效');
     check(unique(data.evidence.map(e=>e.file)),'证据文件重复');
-    if(!fragment)check(new Set(bs.map(b=>b.track)).size===4,'缺赛道');
+    if(!fragment)check(new Set(bs.map(b=>b.track)).size===5,'缺赛道');
   });
   step('配置唯一与来源可追溯',()=>{
     const names=data.systems.map(s=>s.id),used=new Set();
@@ -107,7 +139,7 @@ export function validate(data,{fragment=false,verbose=false,compiled=null}={}){
   step('同批锚与量纲',()=>{
     for(const b of bs){
       const a=b.anchor,valid=(x,n)=>b.scale==='hits'?isHit(x,n):x<=100;
-      if(b.type==='hive'&&a)check(valid(a.a,552)&&(a.b===null?b.scope==='paper'&&b.rows.every(r=>r.b===null):valid(a.b,476)),'真章上限异常');
+      if(b.type==='hive'&&a)check(valid(a.a,552)&&(a.b===null?['paper','paper_2025'].includes(b.scope)&&b.rows.every(r=>r.b===null):valid(a.b,476)),'真章上限异常');
       if(b.type==='decoyOnly')check(b.scope==='history'&&b.rows.every(r=>r.top1<=r.top3),'诱饵专项异常');
       if(b.type==='core'&&a)check(valid(a.score,1540),'全文异常');
       if(['live','run'].includes(b.scope)&&['hive','core','paired'].includes(b.type)){
@@ -186,10 +218,17 @@ export function validate(data,{fragment=false,verbose=false,compiled=null}={}){
         check(!r.certified,'禁止自动签发生产认证');
       }
       if(b.type==='wave')for(const r of b.rows)check(r.requests>=r.turns&&r.roundTrips>0&&measure(b,r).pollution,'治理红线失败');
+      if(b.scope==='vendor_2026'){
+        for(const r of b.rows){
+          check(r.claim&&typeof r.claim==='object','厂商自报缺四元组 claim 元数据');
+          const rowTokens=b.type==='extended'?r.beam1mTokens:r.tokens;
+          check(r.claim.tokensPerQuery===rowTokens,'厂商自报 tokensPerQuery 与主表不一致');
+        }
+      }
     }
     if(!fragment){
       const notes=bs.flatMap(b=>b.notes).join(' ');
-      for(const word of ['错章','空材料','三章','502','共同有效','软白化','假阳性','1339','误弃权','未获生产认证','未重测','零云写','消融'])
+      for(const word of ['错章','空材料','三章','502','共同有效','软白化','假阳性','1339','误弃权','未获生产认证','未重测','零云写','消融','厂商自报','BEAM','51 处缺陷'])
         check(notes.includes(word),'缺披露 '+word);
     }
   });
@@ -213,6 +252,10 @@ export function validate(data,{fragment=false,verbose=false,compiled=null}={}){
     privacy(data);privacy(view);
     if(!fragment)check(hash(canonical(data))===seals[doc],'与已审定证据不一致，禁止发布');
     if(compiled!==null)check(compiled===website(view),'官网数据过期或被手改');
+    if(!fragment&&zipFile&&fs.existsSync(zipFile)){
+      const zipped=JSON.parse(readZipEntry(zipFile,doc).toString('utf8'));
+      check(hash(canonical(zipped))===hash(canonical(data)),'ZIP 内 '+doc+' 摘要与散装 JSON 不一致（请重跑 build-kit-v3.mjs）');
+    }
   });
   return view;
 }
@@ -221,8 +264,8 @@ if(main(import.meta.url))cli(async()=>{
   const args=process.argv.slice(2), fragment=args.includes('--fragment');
   const files=args.filter(x=>x!=='--fragment');
   check(files.length<=1&&(!fragment||files.length===1),'用法 node validate-benchmark-v3.mjs [--fragment] [file]');
-  const file=files[0]?.replace(/^--input=/,''), js=here('bench-viz-v3.generated.js');
-  const view=validate(file?json(file):release(),{fragment,verbose:true,compiled:!fragment&&fs.existsSync(js)?read(js):null});
+  const file=files[0]?.replace(/^--input=/,''), js=here('bench-viz-v3.generated.js'), zipPath=here(kitZip);
+  const view=validate(file?json(file):release(),{fragment,verbose:true,compiled:!fragment&&fs.existsSync(js)?read(js):null,zipFile:!fragment&&!file&&fs.existsSync(zipPath)?zipPath:null});
   if(!fragment&&fs.existsSync(js)){
     const {artifacts}=await import('./pareto-radar-v3.mjs');
     for(const [name,text] of Object.entries(artifacts(file?json(file):release())))

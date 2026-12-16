@@ -1,7 +1,7 @@
 {
   "standard": "agentsoul-memory/3.0",
   "kind": "release",
-  "asOf": "2026-12-14",
+  "asOf": "2026-12-16",
   "evidence": [
     {
       "file": "v401_benchmark_audit_report.md",
@@ -58,6 +58,10 @@
     {
       "file": "v410_golden80_real.json",
       "sha256": "e291509ab0fc58ad2cd2943c1fba0de326fcd95ea0a57022b510ea64b16692cc"
+    },
+    {
+      "file": "ECHO-竞品对照更新-2026.md",
+      "sha256": "4ab899f5ef507003cacbe38bfee2fe985b91ced82582f673bd853d723514ffa3"
     }
   ],
   "systems": [
@@ -348,6 +352,78 @@
       "verbatim": null,
       "reversible": null,
       "negative": null
+    },
+    {
+      "id": "mem0-2026",
+      "name": "Mem0 2026 (token-efficient 算法 · 厂商自报)",
+      "role": "entry",
+      "tier": "cloud_light_extract",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
+    },
+    {
+      "id": "hindsight-2026",
+      "name": "Hindsight 2026 (Gemini 3.1 Pro · 厂商自报)",
+      "role": "entry",
+      "tier": "cloud_heavy_reflect",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
+    },
+    {
+      "id": "zep-2026",
+      "name": "Zep 2026 (gpt-5.4 medium · 厂商自报)",
+      "role": "entry",
+      "tier": "cloud_light_extract",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
+    },
+    {
+      "id": "zep-2026-auto",
+      "name": "Zep 2026 auto search (gpt-5.4 medium · 厂商自报)",
+      "role": "entry",
+      "tier": "cloud_light_extract",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
+    },
+    {
+      "id": "supermemory-2026",
+      "name": "Supermemory 2026 (GPT-4o · 官网自报)",
+      "role": "entry",
+      "tier": "cloud_closed_saas",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
+    },
+    {
+      "id": "honcho-2026",
+      "name": "Honcho 2026 (Claude Haiku 4.5 · 厂商自报)",
+      "role": "entry",
+      "tier": "cloud_closed_saas",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
+    },
+    {
+      "id": "memmachine-v02-41mini",
+      "name": "MemMachine v0.2 (gpt-4.1-mini · 排除 Cat-5)",
+      "role": "entry",
+      "tier": "cloud_light_extract",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
+    },
+    {
+      "id": "memmachine-v02-4omini",
+      "name": "MemMachine v0.2 (gpt-4o-mini · 排除 Cat-5)",
+      "role": "entry",
+      "tier": "cloud_light_extract",
+      "verbatim": false,
+      "reversible": false,
+      "negative": false
     }
   ],
   "batches": [
@@ -615,7 +691,7 @@
       "id": "chat-main",
       "track": "CN-LongDoc",
       "type": "hive",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "deepseek-chat",
       "protocol": "上游 README · 单断言 T=0",
       "sources": [
@@ -729,7 +805,7 @@
       "id": "chat-supplement",
       "track": "CN-LongDoc",
       "type": "hive",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "deepseek-chat",
       "protocol": "上游 2026-11-09 补测",
       "sources": [
@@ -852,7 +928,7 @@
       "id": "hindsight-gem3",
       "track": "EN-LongMem",
       "type": "overall",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "gemini-3",
       "protocol": "Hindsight arXiv 2512.12818 表 3",
       "sources": [
@@ -887,7 +963,7 @@
       "id": "hindsight-oss",
       "track": "EN-LongMem",
       "type": "overall",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "oss-20b",
       "protocol": "Hindsight arXiv 2512.12818 表 3",
       "sources": [
@@ -919,7 +995,7 @@
       "id": "hindsight-4o",
       "track": "EN-LongMem",
       "type": "overall",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "gpt-4o",
       "protocol": "Hindsight arXiv 2512.12818 表 3",
       "sources": [
@@ -951,7 +1027,7 @@
       "id": "zep-4o",
       "track": "EN-LongMem",
       "type": "overall",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "gpt-4o",
       "protocol": "Zep arXiv 2501.13956 表 2、3",
       "sources": [
@@ -983,7 +1059,7 @@
       "id": "zep-mini",
       "track": "EN-LongMem",
       "type": "overall",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "4o-mini",
       "protocol": "Zep arXiv 2501.13956 表 2、3",
       "sources": [
@@ -1154,7 +1230,7 @@
       "id": "mem0-mini",
       "track": "EN-MultiSession",
       "type": "core",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "4o-mini",
       "protocol": "Mem0 arXiv 2504.19413 表 1、2",
       "sources": [
@@ -1231,7 +1307,7 @@
       "id": "core-hindsight-gem3",
       "track": "EN-MultiSession",
       "type": "core",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "gemini-3",
       "protocol": "Hindsight arXiv 2512.12818 表 4",
       "sources": [
@@ -1258,7 +1334,7 @@
       "id": "core-hindsight-oss20b",
       "track": "EN-MultiSession",
       "type": "core",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "oss-20b",
       "protocol": "Hindsight arXiv 2512.12818 表 4",
       "sources": [
@@ -1285,7 +1361,7 @@
       "id": "core-memobase",
       "track": "EN-MultiSession",
       "type": "core",
-      "scope": "paper",
+      "scope": "paper_2025",
       "ruler": "other",
       "protocol": "Hindsight arXiv 2512.12818 表 4",
       "sources": [
@@ -1441,6 +1517,593 @@
           "pollutions": 0,
           "leaks": 225,
           "detected": 225
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-lme-mem0",
+      "track": "EN-LongMem",
+      "type": "overall",
+      "scope": "vendor_2026",
+      "ruler": "未披露",
+      "protocol": "厂商自报 · Mem0 2026 token-efficient 算法 · LLM grading（裁判未披露）",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：Mem0 2026 报告未披露答题模型与裁判型号，每查询均值注入 6,787 tokens。按 Mem0 报告自身口径，裁判型号不披露即不可独立复算，仅作 claim 参照。",
+        "与 ECHO v4.0.1（deepseek-v4.1-flash，79.2% / 79.6%，16,228 / 16,651 tokens）跨模型跨裁判，不折算净胜；但 Token 预算与纸面分差均清晰呈列。"
+      ],
+      "anchor": null,
+      "rows": [
+        {
+          "id": "mem0-2026",
+          "overall": 94.4,
+          "pref": null,
+          "abstention": null,
+          "tokens": 6787,
+          "p50": null,
+          "slice101": null,
+          "claim": {
+            "answerModel": "未披露",
+            "judge": "LLM grading（未披露裁判型号）",
+            "protocol": "LongMemEval 500 · 2026 token-efficient 算法 · 每查询均值 token",
+            "tokensPerQuery": 6787,
+            "disclosure": {
+              "answerModel": false,
+              "judge": false,
+              "tokens": "yes",
+              "date": true,
+              "label": "答题✗ 裁判✗ token✓ 日期✓"
+            },
+            "publishedAt": "2026-04-01（2026-10-10 更新）",
+            "reproducible": "claim_unverified",
+            "sourceRef": "Mem0 · State of AI Agent Memory 2026 (mem0.ai)",
+            "sourceUrl": "https://mem0.ai/blog/state-of-ai-agent-memory-2026"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-lme-hindsight",
+      "track": "EN-LongMem",
+      "type": "overall",
+      "scope": "vendor_2026",
+      "ruler": "Gemini 3.1 Pro",
+      "protocol": "厂商自报（自跑 AMB）· Gemini 3.1 Pro 答题 / Gemini 2.5 Flash-Lite 裁判",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：源自 benchmarks.hindsight.vectorize.io（agent-memory-benchmark@9905feb，2026-12-16 访问）。未单列本次每查询 token（旧 91.4 批次报 8,192 预算）。",
+        "与 ECHO v4.0.1 答题模型、裁判均不同，不折算净胜。"
+      ],
+      "anchor": null,
+      "rows": [
+        {
+          "id": "hindsight-2026",
+          "overall": 94.6,
+          "pref": null,
+          "abstention": null,
+          "tokens": null,
+          "p50": null,
+          "slice101": null,
+          "claim": {
+            "answerModel": "Gemini 3.1 Pro",
+            "judge": "Gemini 2.5 Flash-Lite",
+            "protocol": "LongMemEval 500 · 自跑 AMB 同设（旧 91.4 报 8,192 预算，本次未单列）",
+            "tokensPerQuery": null,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "partial",
+              "date": true,
+              "label": "答题✓ 裁判✓ token△ 日期✓"
+            },
+            "publishedAt": "2026-12-16 访问（agent-memory-benchmark@9905feb）",
+            "reproducible": "self_hosted_amb",
+            "sourceRef": "Hindsight Benchmarks (benchmarks.hindsight.vectorize.io)",
+            "sourceUrl": "https://benchmarks.hindsight.vectorize.io/benchmarks"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-lme-zep",
+      "track": "EN-LongMem",
+      "type": "overall",
+      "scope": "vendor_2026",
+      "ruler": "gpt-5.4 (reasoning=medium)",
+      "protocol": "厂商自报 · gpt-5.4 medium 答题 / gpt-5.4 CoT 裁判 · 多作用域检索",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：451/500 = 90.2%，中位注入 4,408 tokens，答题模型、裁判、Token 与访问日期四项完整披露。",
+        "与 ECHO v4.0.1 跨模型跨裁判，不折算净胜；但 4,408 tokens vs ECHO 16,228 tokens 的上下文效率差距须直面。"
+      ],
+      "anchor": null,
+      "rows": [
+        {
+          "id": "zep-2026",
+          "overall": 90.2,
+          "pref": null,
+          "abstention": null,
+          "tokens": 4408,
+          "p50": null,
+          "slice101": null,
+          "claim": {
+            "answerModel": "gpt-5.4 (reasoning=medium)",
+            "judge": "gpt-5.4 + CoT grading",
+            "protocol": "LongMemEval 500 · 451/500 · 多作用域检索 · 中位 token",
+            "tokensPerQuery": 4408,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "yes",
+              "date": true,
+              "label": "答题✓ 裁判✓ token✓ 日期✓"
+            },
+            "publishedAt": "2026-12-16 访问",
+            "reproducible": "vendor_claim",
+            "sourceRef": "Zep · Benchmarks for agent memory (getzep.com)",
+            "sourceUrl": "https://www.getzep.com/research/memory-benchmarks/"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-lme-supermemory",
+      "track": "EN-LongMem",
+      "type": "overall",
+      "scope": "vendor_2026",
+      "ruler": "GPT-4o",
+      "protocol": "厂商自报 · LME-S GPT-4o（裁判与 Token 未披露；并列 Hindsight 代评 85.2% / 81.6%）",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：Supermemory 官网宣称 LME-S 97%（GPT-4o），未披露裁判型号与每查询 Token。",
+        "方差并列提醒：第三方 Hindsight 基准页代评 Supermemory 为 85.2%（Gemini-3 Pro / GPT-OSS-120B 裁判）与 81.6%（GPT-4o），同系统跨协议方差超 10 个百分点，页面应并列展示而非单摘 97%。"
+      ],
+      "anchor": null,
+      "rows": [
+        {
+          "id": "supermemory-2026",
+          "overall": 97,
+          "pref": null,
+          "abstention": null,
+          "tokens": null,
+          "p50": null,
+          "slice101": null,
+          "claim": {
+            "answerModel": "GPT-4o",
+            "judge": "未披露（第三方 Hindsight 代评用 GPT-OSS-120B：85.2% / 81.6%）",
+            "protocol": "LongMemEval-S · 官网自报 97%（并列第三方代评 85.2% / 81.6% 提示方差）",
+            "tokensPerQuery": null,
+            "disclosure": {
+              "answerModel": true,
+              "judge": false,
+              "tokens": "no",
+              "date": true,
+              "label": "答题✓ 裁判✗ token✗（并列代评 85.2% / 81.6%）"
+            },
+            "publishedAt": "2026-12-16 访问",
+            "reproducible": "claim_unverified",
+            "sourceRef": "Supermemory 官网 (supermemory.ai) / Hindsight 基准页",
+            "sourceUrl": "https://supermemory.ai/"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-lme-honcho",
+      "track": "EN-LongMem",
+      "type": "overall",
+      "scope": "vendor_2026",
+      "ruler": "Claude Haiku 4.5",
+      "protocol": "厂商自报（转列）· LME-S Claude Haiku 4.5（裁判与 Token 未披露）",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报（Hindsight 基准页转列）：LongMemEval-S 90.4%、LongMem-M 88.8%，答题模型 Claude Haiku 4.5，裁判与注入 Token 未披露。"
+      ],
+      "anchor": null,
+      "rows": [
+        {
+          "id": "honcho-2026",
+          "overall": 90.4,
+          "pref": null,
+          "abstention": null,
+          "tokens": null,
+          "p50": null,
+          "slice101": null,
+          "claim": {
+            "answerModel": "Claude Haiku 4.5",
+            "judge": "未披露",
+            "protocol": "LongMemEval-S 90.4%（同页另列 LongMem-M 88.8%）",
+            "tokensPerQuery": null,
+            "disclosure": {
+              "answerModel": true,
+              "judge": false,
+              "tokens": "no",
+              "date": true,
+              "label": "答题✓ 裁判✗ token✗"
+            },
+            "publishedAt": "2026-12-16 访问",
+            "reproducible": "claim_unverified",
+            "sourceRef": "Hindsight Benchmarks 转列 (benchmarks.hindsight.vectorize.io)",
+            "sourceUrl": "https://benchmarks.hindsight.vectorize.io/benchmarks"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-locomo-mem0",
+      "track": "EN-MultiSession",
+      "type": "core",
+      "scope": "vendor_2026",
+      "ruler": "未披露",
+      "protocol": "厂商自报 · Mem0 2026 token-efficient 算法（未披露答题模型与裁判）",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：LoCoMo Core 92.5%，每查询均值注入 6,956 tokens；未披露答题模型与裁判型号，且未公布 Cat-5 对抗题成绩。",
+        "对比 ECHO v4.0.1 旗舰（88.18% @ 3,265 tokens，另公开 Cat-5 直接弃权 40 次）：跨模型不折算净胜，ECHO 注入 Token 少约 53%。"
+      ],
+      "scale": "percent",
+      "anchor": null,
+      "rows": [
+        {
+          "id": "mem0-2026",
+          "score": 92.5,
+          "parts": null,
+          "tokens": 6956,
+          "p50": null,
+          "cat5": null,
+          "crag": null,
+          "claim": {
+            "answerModel": "未披露",
+            "judge": "LLM grading（未披露裁判型号）",
+            "protocol": "LoCoMo 1,540 Core · 2026 token-efficient 算法 · 未计 Cat-5",
+            "tokensPerQuery": 6956,
+            "disclosure": {
+              "answerModel": false,
+              "judge": false,
+              "tokens": "yes",
+              "date": true,
+              "label": "答题✗ 裁判✗ token✓ 日期✓"
+            },
+            "publishedAt": "2026-04-01（2026-10-10 更新）",
+            "reproducible": "claim_unverified",
+            "sourceRef": "Mem0 · State of AI Agent Memory 2026 (mem0.ai)",
+            "sourceUrl": "https://mem0.ai/blog/state-of-ai-agent-memory-2026"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-locomo-hindsight",
+      "track": "EN-MultiSession",
+      "type": "core",
+      "scope": "vendor_2026",
+      "ruler": "Gemini 3.1 Pro",
+      "protocol": "厂商自报（自跑 AMB）· Gemini 3.1 Pro / Gemini 2.5 Flash-Lite 裁判",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：LoCoMo 92.0%，未单列每查询 Token 及 Cat-5 对抗成绩，与 ECHO 跨模型不折算净胜。"
+      ],
+      "scale": "percent",
+      "anchor": null,
+      "rows": [
+        {
+          "id": "hindsight-2026",
+          "score": 92,
+          "parts": null,
+          "tokens": null,
+          "p50": null,
+          "cat5": null,
+          "crag": null,
+          "claim": {
+            "answerModel": "Gemini 3.1 Pro",
+            "judge": "Gemini 2.5 Flash-Lite",
+            "protocol": "LoCoMo 1,540 · 自跑 AMB 同设 · Token 与 Cat-5 未单列",
+            "tokensPerQuery": null,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "partial",
+              "date": true,
+              "label": "答题✓ 裁判✓ token△ 日期✓"
+            },
+            "publishedAt": "2026-12-16 访问（agent-memory-benchmark@9905feb）",
+            "reproducible": "self_hosted_amb",
+            "sourceRef": "Hindsight Benchmarks (benchmarks.hindsight.vectorize.io)",
+            "sourceUrl": "https://benchmarks.hindsight.vectorize.io/benchmarks"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-locomo-zep",
+      "track": "EN-MultiSession",
+      "type": "core",
+      "scope": "vendor_2026",
+      "ruler": "gpt-5.4 (reasoning=medium)",
+      "protocol": "厂商自报 · gpt-5.4 medium / gpt-5.4 CoT 裁判 · 标准档 vs auto search 档",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：标准档 1,459/1,540 = 94.7%（中位 5,760 tokens），同厂自动检索档 auto search 为 86.5%（中位 2,680 tokens）。",
+        "同厂两档差异说明 Token 预算档位必须与分数同列：Zep auto search（86.5% @ 2,680 tok）低于 ECHO v4.0.1 旗舰（88.18% @ 3,265 tok），跨模型仅作帕累托参考。"
+      ],
+      "scale": "percent",
+      "anchor": null,
+      "rows": [
+        {
+          "id": "zep-2026",
+          "score": 94.7,
+          "parts": null,
+          "tokens": 5760,
+          "p50": null,
+          "cat5": null,
+          "crag": null,
+          "claim": {
+            "answerModel": "gpt-5.4 (reasoning=medium)",
+            "judge": "gpt-5.4 + CoT grading",
+            "protocol": "LoCoMo 1,540 · 1,459/1,540 · 标准多作用域检索 · 中位 token",
+            "tokensPerQuery": 5760,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "yes",
+              "date": true,
+              "label": "答题✓ 裁判✓ token✓ 日期✓"
+            },
+            "publishedAt": "2026-12-16 访问",
+            "reproducible": "vendor_claim",
+            "sourceRef": "Zep · Benchmarks for agent memory (getzep.com)",
+            "sourceUrl": "https://www.getzep.com/research/memory-benchmarks/"
+          }
+        },
+        {
+          "id": "zep-2026-auto",
+          "score": 86.5,
+          "parts": null,
+          "tokens": 2680,
+          "p50": null,
+          "cat5": null,
+          "crag": null,
+          "claim": {
+            "answerModel": "gpt-5.4 (reasoning=medium)",
+            "judge": "gpt-5.4 + CoT grading",
+            "protocol": "LoCoMo 1,540 · auto search 自动检索低预算档 · 中位 token",
+            "tokensPerQuery": 2680,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "yes",
+              "date": true,
+              "label": "答题✓ 裁判✓ token✓ 日期✓（auto search 档）"
+            },
+            "publishedAt": "2026-12-16 访问",
+            "reproducible": "vendor_claim",
+            "sourceRef": "Zep · Benchmarks for agent memory (getzep.com)",
+            "sourceUrl": "https://www.getzep.com/research/memory-benchmarks/"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-locomo-memmachine-41mini",
+      "track": "EN-MultiSession",
+      "type": "core",
+      "scope": "vendor_2026",
+      "ruler": "gpt-4.1-mini",
+      "protocol": "厂商自报（转列）· gpt-4.1-mini / GPT-4o-mini 裁判 · 明确排除 Cat-5",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：MemMachine v0.2（gpt-4.1-mini）报 91.7%，GPT-4o-mini 裁判，明确排除 Cat-5 对抗题，每查询 Token 未披露。"
+      ],
+      "scale": "percent",
+      "anchor": null,
+      "rows": [
+        {
+          "id": "memmachine-v02-41mini",
+          "score": 91.7,
+          "parts": null,
+          "tokens": null,
+          "p50": null,
+          "cat5": null,
+          "crag": null,
+          "claim": {
+            "answerModel": "gpt-4.1-mini",
+            "judge": "GPT-4o-mini 裁判（排除 Cat-5）",
+            "protocol": "LoCoMo Core · 排除 Cat-5 对抗题 · Token 未披露",
+            "tokensPerQuery": null,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "no",
+              "date": true,
+              "label": "答题✓ 裁判✓ token✗（排除 Cat-5）"
+            },
+            "publishedAt": "2026-12-16 访问",
+            "reproducible": "vendor_claim",
+            "sourceRef": "Hindsight Benchmarks 转列 (benchmarks.hindsight.vectorize.io)",
+            "sourceUrl": "https://benchmarks.hindsight.vectorize.io/benchmarks"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-locomo-memmachine-4omini",
+      "track": "EN-MultiSession",
+      "type": "core",
+      "scope": "vendor_2026",
+      "ruler": "gpt-4o-mini",
+      "protocol": "厂商自报（转列）· gpt-4o-mini / GPT-4o-mini 裁判 · 明确排除 Cat-5",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：MemMachine v0.2（gpt-4o-mini）报 88.1%，GPT-4o-mini 裁判，明确排除 Cat-5 对抗题，每查询 Token 未披露。"
+      ],
+      "scale": "percent",
+      "anchor": null,
+      "rows": [
+        {
+          "id": "memmachine-v02-4omini",
+          "score": 88.1,
+          "parts": null,
+          "tokens": null,
+          "p50": null,
+          "cat5": null,
+          "crag": null,
+          "claim": {
+            "answerModel": "gpt-4o-mini",
+            "judge": "GPT-4o-mini 裁判（排除 Cat-5）",
+            "protocol": "LoCoMo Core · 排除 Cat-5 对抗题 · Token 未披露",
+            "tokensPerQuery": null,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "no",
+              "date": true,
+              "label": "答题✓ 裁判✓ token✗（排除 Cat-5）"
+            },
+            "publishedAt": "2026-12-16 访问",
+            "reproducible": "vendor_claim",
+            "sourceRef": "Hindsight Benchmarks 转列 (benchmarks.hindsight.vectorize.io)",
+            "sourceUrl": "https://benchmarks.hindsight.vectorize.io/benchmarks"
+          }
+        }
+      ]
+    },
+    {
+      "id": "extended-echo-na",
+      "track": "EN-Extended",
+      "type": "extended",
+      "scope": "live",
+      "ruler": "deepseek-v4.1-flash",
+      "protocol": "2026 扩展新基准缺测登记 · BEAM 1M/10M · PersonaMem-32K · LifeBench-EN · SDE-Bench",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "ECHO 缺测声明（N/A）：BEAM 1M / 10M、PersonaMem-32K、LifeBench-EN、SDE-Bench 当前均未跑测，严格保留 N/A，不留空也不借用旧压测顶替。",
+        "官网已公开的 47.8 万窗常驻内存（RSS 71MB / 冷启 420.8ms）属于容量与冷启物理压测，不是 BEAM 问答基准，不可替代。",
+        "另需注明：Supermemory 于 2026-12-08 公开指出 BEAM 存在 51 处缺陷，该基准本身正处修订期；后续补跑须锁定题集版本并同时披露四元组协议。"
+      ],
+      "rows": [
+        {
+          "id": "echo-v401-flagship",
+          "beam1m": null,
+          "beam10m": null,
+          "beam100k": null,
+          "beam500k": null,
+          "personaMem32k": null,
+          "lifeBenchEn": null,
+          "sdeBench": null,
+          "beam1mTokens": null,
+          "beam10mTokens": null
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-beam-mem0",
+      "track": "EN-Extended",
+      "type": "extended",
+      "scope": "vendor_2026",
+      "ruler": "未披露",
+      "protocol": "厂商自报 · BEAM 1M / 10M（答题模型与裁判未披露）",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：Mem0 2026 报告 BEAM 1M 64.1%（6,719 tok）、BEAM 10M 48.6%（6,914 tok），未披露答题模型与裁判型号；PersonaMem / LifeBench / SDE-Bench 未报。"
+      ],
+      "rows": [
+        {
+          "id": "mem0-2026",
+          "beam1m": 64.1,
+          "beam10m": 48.6,
+          "beam100k": null,
+          "beam500k": null,
+          "personaMem32k": null,
+          "lifeBenchEn": null,
+          "sdeBench": null,
+          "beam1mTokens": 6719,
+          "beam10mTokens": 6914,
+          "claim": {
+            "answerModel": "未披露",
+            "judge": "LLM grading（未披露裁判型号）",
+            "protocol": "BEAM 1M (6,719 tok) / 10M (6,914 tok) · 2026 token-efficient 算法",
+            "tokensPerQuery": 6719,
+            "disclosure": {
+              "answerModel": false,
+              "judge": false,
+              "tokens": "yes",
+              "date": true,
+              "label": "答题✗ 裁判✗ token✓ 日期✓"
+            },
+            "publishedAt": "2026-04-01（2026-10-10 更新）",
+            "reproducible": "claim_unverified",
+            "sourceRef": "Mem0 · State of AI Agent Memory 2026 (mem0.ai)",
+            "sourceUrl": "https://mem0.ai/blog/state-of-ai-agent-memory-2026"
+          }
+        }
+      ]
+    },
+    {
+      "id": "vendor-2026-beam-hindsight",
+      "track": "EN-Extended",
+      "type": "extended",
+      "scope": "vendor_2026",
+      "ruler": "Gemini 3.1 Pro",
+      "protocol": "厂商自报（自跑 AMB）· BEAM 100K/500K/1M/10M · PersonaMem-32K · LifeBench-EN",
+      "sources": [
+        "ECHO-竞品对照更新-2026.md"
+      ],
+      "notes": [
+        "厂商自报：Hindsight 报 BEAM 100K 73.4% / 500K 71.1% / 1M 73.9% / 10M 64.1%，PersonaMem-32K 86.6%，LifeBench-EN 71.5%；每查询 Token 未单列，SDE-Bench 缺测。"
+      ],
+      "rows": [
+        {
+          "id": "hindsight-2026",
+          "beam1m": 73.9,
+          "beam10m": 64.1,
+          "beam100k": 73.4,
+          "beam500k": 71.1,
+          "personaMem32k": 86.6,
+          "lifeBenchEn": 71.5,
+          "sdeBench": null,
+          "beam1mTokens": null,
+          "beam10mTokens": null,
+          "claim": {
+            "answerModel": "Gemini 3.1 Pro",
+            "judge": "Gemini 2.5 Flash-Lite",
+            "protocol": "自跑 AMB 同设 · BEAM 100K/500K/1M/10M + PersonaMem-32K + LifeBench-EN",
+            "tokensPerQuery": null,
+            "disclosure": {
+              "answerModel": true,
+              "judge": true,
+              "tokens": "partial",
+              "date": true,
+              "label": "答题✓ 裁判✓ token△ 日期✓"
+            },
+            "publishedAt": "2026-12-16 访问（agent-memory-benchmark@9905feb）",
+            "reproducible": "self_hosted_amb",
+            "sourceRef": "Hindsight Benchmarks (benchmarks.hindsight.vectorize.io)",
+            "sourceUrl": "https://benchmarks.hindsight.vectorize.io/benchmarks"
+          }
         }
       ]
     }

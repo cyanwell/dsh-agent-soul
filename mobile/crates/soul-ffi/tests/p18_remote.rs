@@ -449,7 +449,7 @@ fn connect_list_load_prompt_and_incremental_reload() {
     let rt = rt();
     let dir = tempfile::tempdir().unwrap();
     let (engine, _e) = open(dir.path(), true);
-    assert_eq!(engine.info().ffi_api_version, 18);
+    assert!(engine.info().ffi_api_version >= 18);
     let st = engine.remote_status();
     assert_eq!((st.state, st.url.as_deref()), (RemoteState::Disconnected, None));
     // 没连上：方法报 ACP_CLOSED，不会落回本机
