@@ -178,15 +178,37 @@ void main() {
             body_rgb = clamp(body_rgb + vec3(grain), 0.0, 1.0);
         }
 
-        // 终末地 TacticalHud 纯算术 24pt 微点阵（按 u_ppp 缩放，零纹理采样，HiDPI 下与 CPU 回退保持 24pt 逻辑间距一致）
+        // 终末地 TacticalHud 纯算术 24pt 微点阵 + 48pt 精密次标尺微节点（按 u_ppp 精确缩放，零纹理采样，严守 GLSL 330 Core）
         if (u_hud_grid_alpha > 0.001) {
-            float ppp = max(u_ppp, 0.5);
+            float ppp = clamp(u_ppp, 0.5, 4.0);
             float step_px = 24.0 * ppp;
             float half_step = 12.0 * ppp;
             vec2 cell = mod(inner_px + vec2(half_step), vec2(step_px)) - vec2(half_step);
-            float dot_mask = 1.0 - smoothstep(0.65 * ppp, 1.35 * ppp, length(cell));
-            vec3 grid_rgb = mix(u_rim_col, u_accent_col, 0.25);
-            body_rgb = mix(body_rgb, grid_rgb, clamp(dot_mask * u_hud_grid_alpha, 0.0, 0.35));
+            float dot_mask = 1.0 - smoothstep(0.62 * ppp, 1.30 * ppp, length(cell));
+
+            // 48pt 工业主标尺极细十字刻点（极克制低对比，增强仪表盘空间精密感）
+            float major_step = 48.0 * ppp;
+            float major_half = 24.0 * ppp;
+            vec2 mcell = mod(inner_px + vec2(major_half), vec2(major_step)) - vec2(major_half);
+            float arm_len = 2.2 * ppp;
+            float arm_th = 0.55 * ppp;
+            float cx = (1.0 - smoothstep(arm_th, arm_th + 0.45 * ppp, abs(mcell.y)))
+                * (1.0 - smoothstep(arm_len, arm_len + 0.5 * ppp, abs(mcell.x)));
+            float cy = (1.0 - smoothstep(arm_th, arm_th + 0.45 * ppp, abs(mcell.x)))
+                * (1.0 - smoothstep(arm_len, arm_len + 0.5 * ppp, abs(mcell.y)));
+            float cross_mask = max(cx, cy) * 0.48;
+
+            // 极轻工业顶棱双轨微反射（琥珀黄×冰青，仅占顶部 2.5pt 倒角内缘）
+            float top_band = 1.0 - smoothstep(0.0, 2.5 * ppp, inner_px.y);
+            float nx = clamp(inner_px.x / max(u_inner_size.x, 1.0), 0.0, 1.0);
+            vec3 ice_tint = vec3(0.220, 0.910, 1.000);
+            vec3 amber_tint = vec3(0.961, 0.847, 0.000);
+            vec3 rail_tint = mix(amber_tint, ice_tint, smoothstep(0.18, 0.82, nx));
+            vec3 grid_rgb = mix(u_rim_col, u_accent_col, 0.28);
+
+            float grid_k = clamp((dot_mask + cross_mask) * u_hud_grid_alpha, 0.0, 0.32);
+            body_rgb = mix(body_rgb, grid_rgb, grid_k);
+            body_rgb = mix(body_rgb, rail_tint, clamp(top_band * u_hud_grid_alpha * 0.85, 0.0, 0.14));
         }
 
         float body_a = clamp(fill_c.a * fill_aa, 0.0, 1.0);
@@ -471,14 +493,15 @@ vec4 eval_accretion_disk(
     float n1 = eh_fbm(vec2(cos(rot1 + log_r * 2.8), sin(rot1 + log_r * 2.8)) * (2.0 + log_r * 1.2) + drift1);
     float n2 = eh_fbm(vec2(cos(rot2 * 2.0 + log_r * 3.8), sin(rot2 * 2.0 + log_r * 3.8)) * 2.4 + drift2);
 
-    float silk1 = pow(0.5 + 0.5 * sin(sp1 + n1 * 3.0), 1.9);
-    float silk2 = pow(0.5 + 0.5 * cos(sp2 + n2 * 2.6), 2.3);
+    float silk1 = pow(max(0.0, 0.5 + 0.5 * sin(sp1 + n1 * 3.0)), 1.9);
+    float silk2 = pow(max(0.0, 0.5 + 0.5 * cos(sp2 + n2 * 2.6)), 2.3);
     float mist = smoothstep(0.30, 0.86, n1 * 0.62 + n2 * 0.38) * 0.30;
     float wisps = clamp(silk1 * 0.58 + silk2 * 0.42 + mist, 0.0, 1.35);
 
     float inner_fade = smoothstep(r_inner * 0.94, r_inner + 0.022, disk_r);
-    float outer_fade = pow(smoothstep(r_outer, r_horizon * 1.48, disk_r), 1.50);
-    float inner_collar = exp(-pow((disk_r - (r_inner + 0.022)) / 0.036, 2.0)) * 0.95;
+    float outer_fade = pow(max(0.0, smoothstep(r_outer, r_horizon * 1.48, disk_r)), 1.50);
+    float collar_u = (disk_r - (r_inner + 0.022)) / 0.036;
+    float inner_collar = exp(-(collar_u * collar_u)) * 0.95;
 
     // 相对论多普勒增亮（左侧迎向观测者略亮）
     float doppler = 0.88 + 0.20 * (-disk_p.x / max(0.08, disk_r));
@@ -537,18 +560,22 @@ void main() {
 
     // ── Layer 2: 双层爱因斯坦光子环 + 3 道锐利引力透镜弯折星光弧 + 深蓝日冕 ──
     if (dr > -0.015) {
-        float photon_core = exp(-pow((dr - 0.003) / 0.0075, 2.0)) * 1.32;
+        float pc_u = (dr - 0.003) / 0.0075;
+        float photon_core = exp(-(pc_u * pc_u)) * 1.32;
         float photon_bloom = exp(-pow(max(0.0, dr) / 0.044, 1.60)) * 0.58;
 
         float swirl_a = eh_fbm(
             vec2(cos(ang * 2.0 - t * 0.18), sin(ang * 2.0 - t * 0.18)) * 2.2
             + vec2(r * 5.0, sin(t * 0.14) * 1.2)
         );
-        float arc1 = exp(-pow((dr - 0.068) / 0.0052, 2.0))
+        float a1_u = (dr - 0.068) / 0.0052;
+        float arc1 = exp(-(a1_u * a1_u))
             * smoothstep(0.34, 0.86, sin(ang * 2.0 + 0.6 + t * 0.22 + swirl_a * 2.2) * 0.5 + 0.5);
-        float arc2 = exp(-pow((dr - 0.122) / 0.0062, 2.0))
+        float a2_u = (dr - 0.122) / 0.0062;
+        float arc2 = exp(-(a2_u * a2_u))
             * smoothstep(0.40, 0.88, cos(ang * 3.0 - 0.9 - t * 0.16 + swirl_a * 2.4) * 0.5 + 0.5);
-        float arc3 = exp(-pow((dr - 0.178) / 0.0070, 2.0))
+        float a3_u = (dr - 0.178) / 0.0070;
+        float arc3 = exp(-(a3_u * a3_u))
             * smoothstep(0.46, 0.90, sin(ang * 2.0 - 1.4 + t * 0.11) * 0.5 + 0.5);
         float lensing_arcs = (arc1 * 0.64 + arc2 * 0.42 + arc3 * 0.26) * smoothstep(0.55, 0.18, r);
 
@@ -578,8 +605,9 @@ void main() {
         float dark_tide = eh_noise(sp_uv * 2.2) * 0.62 + eh_noise(sp_uv * 3.8 + vec2(t * 0.14)) * 0.38;
 
         // 1.5px 锋利冰青 Fresnel 光边 (#7AEBFF)
-        float fresnel_px = exp(-pow(max(0.0, r_horizon - r) / max(px_unit * 1.65, 0.0022), 2.0));
-        float fresnel_soft = pow(1.0 - ndv, 3.2);
+        float fp_u = max(0.0, r_horizon - r) / max(px_unit * 1.65, 0.0022);
+        float fresnel_px = exp(-(fp_u * fp_u));
+        float fresnel_soft = pow(max(0.0, 1.0 - ndv), 3.2);
         vec3 fresnel_cyan = mix(vec3(0.478, 0.922, 1.00), vec3(1.00, 0.72, 0.44), rm * 0.70);
 
         if (u_is_light > 0.5) {

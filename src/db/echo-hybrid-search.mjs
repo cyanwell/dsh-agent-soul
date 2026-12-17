@@ -10,8 +10,16 @@
 
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
+import {
+  EXTENDED_EN_STOP_WORDS,
+  computeChannelSharpness,
+  adaptChannelWeights,
+  normalizeEnglishStemLite,
+  scoreMonotonicBm25Coord,
+  scoreDualFieldBm25f,
+} from './echo-adaptive-fusion.mjs';
 import * as echoTemporal from './echo-temporal.mjs';
-const { extractTemporalQuerySpec, computeBitemporalBoost, computeBitemporalConflictProvenance } = echoTemporal;
+const { extractTemporalQuerySpec, filterByOrdinalVisibility, computeBitemporalBoost, computeBitemporalConflictProvenance } = echoTemporal;
 const resolveBitemporalOptional = typeof echoTemporal.resolveBitemporal === 'function'
   ? echoTemporal.resolveBitemporal
   : null;
@@ -249,12 +257,7 @@ const LEDGER_HINT_TERMS = Object.freeze([
 
 // 中文停用词/疑问词/纯时态引导词（仅用于切分检索词与覆盖率计算，不影响原始精确匹配与 intent.temporalTerms 识别）
 const ZH_STOP_RE = /(?:现在|目前|当前|最新|之前|以前|曾经|原来|请问|帮我|查一下|查下|找一下|找下|看看|告诉我|什么|怎么|如何|为什么|哪儿|哪里|哪个|哪些|是否|能不能|可以|一下|已经|就是|还是|或者|以及|因为|所以|如果|但是|而且|并且|关于|针对|[的了吗呢吧啊哦嘛呀么])+/g;
-const EN_STOP_WORDS = new Set([
-  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-  'to', 'of', 'in', 'on', 'at', 'for', 'with', 'by', 'from', 'about',
-  'as', 'into', 'how', 'what', 'which', 'who', 'when', 'where', 'why',
-  'this', 'that', 'these', 'those', 'it', 'its', 'and', 'or', 'if', 'then',
-]);
+const EN_STOP_WORDS = EXTENDED_EN_STOP_WORDS;
 
 function unwrapDb(dbOrStore) {
   if (!dbOrStore) throw new TypeError('dbOrStore is required');
@@ -598,7 +601,6 @@ function buildHybridFtsExpression(query, intent, units) {
 
   // 英文实词
   for (const w of units.asciiWords) {
-    if (clauses.length >= 16) break;
     const built = buildSearchText(w);
     if (built.tokens.length === 1) {
       addClause(quoteFtsToken(built.tokens[0].t));
@@ -609,7 +611,6 @@ function buildHybridFtsExpression(query, intent, units) {
 
   // 中文语义段：短段（2-4字）优先整段 bigram AND，更精准；同时补关键 bigram 保证召回
   for (const seg of units.zhSegments) {
-    if (clauses.length >= 20) break;
     const built = buildSearchText(seg);
     if (built.tokens.length === 1) {
       addClause(quoteFtsToken(built.tokens[0].t));
@@ -618,13 +619,12 @@ function buildHybridFtsExpression(query, intent, units) {
     }
   }
   for (const bg of units.zhBigrams) {
-    if (clauses.length >= 24) break;
     addClause(quoteFtsToken(bg));
   }
 
   if (clauses.length === 0) {
     const built = buildSearchText(query);
-    for (const tk of built.tokens.slice(0, 12)) {
+    for (const tk of built.tokens) {
       addClause(quoteFtsToken(tk.t));
     }
   }
@@ -652,9 +652,14 @@ function splitIdentifierStems(sym) {
 /**
  * 评估单条文本与查询的精确符号覆盖率、词面覆盖率、去泛词加权覆盖率及否定词对齐情况。
  */
-export function evaluateTextOverlap(text, intent, units) {
+export function evaluateTextOverlap(text, intent = null, units = null) {
   const raw = String(text || '');
   const low = raw.toLowerCase();
+  intent = intent || classifyQueryIntent('');
+  units = units || extractQueryUnits(intent.query || '', intent);
+  const dualField = scoreDualFieldBm25f(intent.query || '', [raw])[0] || null;
+  const asciiTokenSet = new Set(low.match(/[a-z]+/g) || []);
+  const asciiStemSet = new Set(Array.from(asciiTokenSet, normalizeEnglishStemLite));
 
   // 1. 精确符号覆盖（支持完全字面命中 1.0 + 跨命名规范词根全命中 0.78）
   const exactSymbols = intent.strongSymbols || intent.exactSymbols || [];
@@ -690,6 +695,8 @@ export function evaluateTextOverlap(text, intent, units) {
   let weightedMatched = 0;
   let nonGenericZhTotal = 0;
   let nonGenericZhMatched = 0;
+  let exactAsciiMatched = 0;
+  let stemAsciiMatched = 0;
 
   for (const sym of exactSymbols) {
     totalUnits += 2;
@@ -714,9 +721,17 @@ export function evaluateTextOverlap(text, intent, units) {
     const uWeight = isWeakPort ? 0.55 : (isGenericEn ? 0.35 : 1.6);
     totalUnits += isWeakPort ? 0.6 : 1.5;
     weightedTotal += uWeight;
-    if (low.includes(w)) {
-      matchedUnits += isWeakPort ? 0.6 : 1.5;
-      weightedMatched += uWeight;
+    const exactMatch = /^[a-z]+$/.test(w)
+      ? asciiTokenSet.has(w)
+      : low.includes(w);
+    const stem = /^[a-z]+$/.test(w) ? normalizeEnglishStemLite(w) : null;
+    const stemMatch = !exactMatch && stem !== null && asciiStemSet.has(stem);
+    const matchWeight = exactMatch ? 1 : stemMatch ? 0.40 : 0;
+    if (matchWeight > 0) {
+      matchedUnits += (isWeakPort ? 0.6 : 1.5) * matchWeight;
+      weightedMatched += uWeight * matchWeight;
+      if (exactMatch) exactAsciiMatched += 1;
+      else stemAsciiMatched += 1;
     }
   }
 
@@ -769,6 +784,9 @@ export function evaluateTextOverlap(text, intent, units) {
     matchedWeakSymbols,
     lexicalCoverage,
     weightedLexicalCoverage,
+    exactAsciiMatched,
+    stemAsciiMatched,
+    dualFieldBm25fScore: dualField?.score ?? 0,
     onlyGenericHits,
     negationMatched,
   };
@@ -801,6 +819,15 @@ function optionalAudienceCols(db, table, alias) {
   } catch {
     return '';
   }
+}
+
+function bm25IdfCoordScore(bm25, overlap) {
+  const coordinateCoverage = Math.max(
+    Number(overlap?.weightedLexicalCoverage || 0),
+    Number(overlap?.exactSymbolCoverage || 0),
+  );
+  const idfField = 1 + Math.log1p(Math.max(0, Number(overlap?.dualFieldBm25fScore || 0)));
+  return scoreMonotonicBm25Coord(bm25, coordinateCoverage * idfField);
 }
 
 function shouldKeepByHygiene(ptr, rawText, hygieneCtx) {
@@ -963,7 +990,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
           validUntil: null,
           bm25,
           overlap,
-          channelScore: (overlap.exactSymbolCoverage * 4.0) + ((overlap.weakSymbolCoverage || 0) * 1.1) + (overlap.lexicalCoverage * 2.0) + (1 / (1 + Math.max(0, 10 + bm25))),
+          channelScore: (overlap.exactSymbolCoverage * 4.0) + ((overlap.weakSymbolCoverage || 0) * 1.1) + (overlap.lexicalCoverage * 2.0) + bm25IdfCoordScore(bm25, overlap),
         });
       }
     }
@@ -1039,7 +1066,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
             validUntil: null,
             bm25,
             overlap,
-            channelScore: (overlap.exactSymbolCoverage * 3.6) + (overlap.lexicalCoverage * 1.8) + (1 / (1 + Math.max(0, 10 + bm25))),
+            channelScore: (overlap.exactSymbolCoverage * 3.6) + (overlap.lexicalCoverage * 1.8) + bm25IdfCoordScore(bm25, overlap),
           });
         }
       }
@@ -3643,8 +3670,45 @@ export function fuseHybridCandidates({
   query = intent?.query || '',
   temporalSpec = null,
   enableBitemporalConflictProvenance = true,
+  adaptiveFusion = true,
   selectionLimit = 10,
 }) {
+  const baseWeights = weights || intent?.weights || INTENT_WEIGHTS[intent?.intent] || INTENT_WEIGHTS.balanced;
+  const channelLists = { fts: ftsItems, vector: vectorItems, ledger: ledgerItems, bridge: bridgeItems, hopfield: hopfieldItems };
+  const channelScores = {
+    fts: ftsItems.map((item, index) => Number.isFinite(Number(item?.channelScore))
+      ? Number(item.channelScore)
+      : Number.isFinite(Number(item?.overlap?.weightedLexicalCoverage))
+        ? Number(item.overlap.weightedLexicalCoverage)
+        : Number.isFinite(Number(item?.bm25)) ? Math.log1p(Math.max(0, -Number(item.bm25))) : 1 / (index + 1)),
+    vector: vectorItems.map((item, index) => Number(item?.vectorScore ?? item?.cosine ?? item?.score ?? (1 / (index + 1)))),
+    ledger: ledgerItems.map((item, index) => Number(item?.ledgerScore ?? item?.channelScore ?? item?.score ?? (1 / (index + 1)))),
+    bridge: bridgeItems.map((item, index) => Number(item?.channelScore ?? item?.score ?? (1 / (index + 1)))),
+    hopfield: hopfieldItems.map((item, index) => Number(item?.hopfieldScore ?? item?.score ?? (1 / (index + 1)))),
+  };
+  const channelStats = Object.fromEntries(Object.entries(channelScores).map(([name, values]) => [name, computeChannelSharpness(values)]));
+  const activePriors = Object.fromEntries(['fts', 'vector', 'ledger']
+    .filter((name) => channelLists[name].length > 0)
+    .map((name) => [name, baseWeights[name] ?? 0]));
+  const adaptive = adaptChannelWeights(activePriors, channelStats, { topK: selectionLimit, maxRadiusFactor: 4 });
+  const extraChannels = ['bridge', 'hopfield'].filter((name) => channelLists[name].length > 0);
+  const extraRadii = extraChannels.length > 0
+    ? adaptChannelWeights(Object.fromEntries(extraChannels.map((name) => [name, 1])), channelStats, {
+      topK: selectionLimit,
+      maxRadiusFactor: 4,
+    }).radii
+    : {};
+  const activePriorTotal = Object.values(activePriors).reduce((sum, weight) =>
+    sum + (Number.isFinite(Number(weight)) ? Math.max(0, Number(weight)) : 0), 0);
+  const calibratedWeights = Object.fromEntries(Object.entries(adaptive.weights)
+    .map(([name, weight]) => [name, weight * activePriorTotal]));
+  const activeLists = Object.fromEntries(Object.keys(channelLists).map((name) => [
+    name,
+    adaptiveFusion ? channelLists[name].slice(0, adaptive.radii[name] ?? extraRadii[name] ?? channelLists[name].length) : channelLists[name],
+  ]));
+  const activeWeights = adaptiveFusion ? { ...baseWeights, ...calibratedWeights } : baseWeights;
+  const effectiveBridgeWeight = bridgeWeight;
+  const effectiveHopfieldWeight = hopfieldWeight;
   const map = new Map();
 
   const touch = (item, channelName, rank) => {
@@ -3721,6 +3785,9 @@ export function fuseHybridCandidates({
           matchedWeakSymbols: Array.from(new Set([...(entry.overlap?.matchedWeakSymbols || []), ...(item.overlap.matchedWeakSymbols || [])])),
           lexicalCoverage: Math.max(entry.overlap?.lexicalCoverage || 0, item.overlap.lexicalCoverage || 0),
           weightedLexicalCoverage: Math.max(entry.overlap?.weightedLexicalCoverage || 0, item.overlap.weightedLexicalCoverage || 0),
+          exactAsciiMatched: Math.max(entry.overlap?.exactAsciiMatched || 0, item.overlap.exactAsciiMatched || 0),
+          stemAsciiMatched: Math.max(entry.overlap?.stemAsciiMatched || 0, item.overlap.stemAsciiMatched || 0),
+          dualFieldBm25fScore: Math.max(entry.overlap?.dualFieldBm25fScore || 0, item.overlap.dualFieldBm25fScore || 0),
           onlyGenericHits: Boolean((entry.overlap?.onlyGenericHits ?? true) && (item.overlap.onlyGenericHits ?? true)),
           negationMatched: Boolean(entry.overlap?.negationMatched || item.overlap.negationMatched),
         };
@@ -3733,11 +3800,11 @@ export function fuseHybridCandidates({
     }
   };
 
-  ftsItems.forEach((item, idx) => touch(item, 'fts', idx + 1));
-  vectorItems.forEach((item, idx) => touch(item, 'vector', idx + 1));
-  ledgerItems.forEach((item, idx) => touch(item, 'ledger', idx + 1));
-  bridgeItems.forEach((item, idx) => touch(item, 'bridge', idx + 1));
-  hopfieldItems.forEach((item, idx) => touch(item, 'hopfield', idx + 1));
+  activeLists.fts.forEach((item, idx) => touch(item, 'fts', idx + 1));
+  activeLists.vector.forEach((item, idx) => touch(item, 'vector', idx + 1));
+  activeLists.ledger.forEach((item, idx) => touch(item, 'ledger', idx + 1));
+  activeLists.bridge.forEach((item, idx) => touch(item, 'bridge', idx + 1));
+  activeLists.hopfield.forEach((item, idx) => touch(item, 'hopfield', idx + 1));
 
   // 预计算候选时间范围（供 temporalBias === 'latest' 时对对话原文施加相对时效偏置）
   let minTs = Infinity;
@@ -3755,11 +3822,17 @@ export function fuseHybridCandidates({
 
   const fused = [];
   for (const entry of map.values()) {
+    if (!entry.overlap && (entry.text || entry.snippet || entry.hitWindowText)) {
+      entry.overlap = evaluateTextOverlap(entry.text || entry.snippet || entry.hitWindowText, intent, extractQueryUnits(query, intent));
+    }
     const lexCov = entry.overlap ? Number(entry.overlap.lexicalCoverage || 0) : 0;
     const weightedLex = entry.overlap && entry.overlap.weightedLexicalCoverage !== undefined
       ? Number(entry.overlap.weightedLexicalCoverage)
       : lexCov;
     const symCov = entry.overlap ? Number(entry.overlap.exactSymbolCoverage || 0) : 0;
+    const vectorRankZ = entry.ranks.vector !== null
+      ? (Number.isFinite(entry.zScore) ? entry.zScore : channelStats.vector?.candidateZScores?.[entry.ranks.vector - 1] ?? 0)
+      : 0;
 
     const isHardQuotedTwoHop = Boolean(
       entry.ranks.bridge !== null
@@ -3774,48 +3847,56 @@ export function fuseHybridCandidates({
       const ftsMod = (symCov > 0 || weightedLex >= 0.22 || isHardQuotedTwoHop)
         ? 1.0
         : (0.35 + 2.95 * Math.max(0, weightedLex));
-      rrf += (weights.fts * ftsMod) / (k + entry.ranks.fts);
+      const safeFtsMod = !adaptiveFusion || entry.overlap || weightedLex > 0 || symCov > 0 ? ftsMod : 1.0;
+      rrf += ((activeWeights.fts ?? 0) * safeFtsMod) / (k + entry.ranks.fts);
     }
     if (entry.ranks.vector !== null) {
       const vecScore = entry.geometry?.mode === 'softwhite'
         ? (entry.zScore ?? computeZScore(entry.vectorScore, entry.geometry)) / DEFAULT_CRAG_THRESHOLDS.highZMin
         : Number(entry.vectorScore ?? 0);
-      const vecMod = (symCov > 0 || weightedLex >= 0.18 || vecScore >= 0.50)
-        ? 1.0
-        : (0.45 + 1.10 * Math.max(0, vecScore));
-      rrf += (weights.vector * vecMod) / (k + entry.ranks.vector);
+      const vecMod = adaptiveFusion
+        ? channelStats.vector.count < 3
+          ? 1.0
+          : (symCov > 0 || weightedLex >= 0.18 || vectorRankZ >= 1.5)
+            ? 1.0 : (0.45 + 0.35 * Math.max(0, Math.min(1, vectorRankZ / 1.5)))
+        : (symCov > 0 || weightedLex >= 0.18 || vecScore >= 0.50)
+          ? 1.0 : (0.45 + 1.10 * Math.max(0, vecScore));
+      rrf += ((activeWeights.vector ?? 0) * vecMod) / (k + entry.ranks.vector);
     }
     if (entry.ranks.bridge !== null) {
       // bridge 仅对「硬核代码/路径实体从引号专名起跳」的真 2-hop 闭合赋予高提权；
       // 弱叙事书名号跳板仅做轻量补充，严禁抢占强语义向量 Top-1。
       if (isHardQuotedTwoHop) {
-        rrf += (bridgeWeight * 3.2) / (k + entry.ranks.bridge);
+         rrf += (effectiveBridgeWeight * 3.2) / (k + entry.ranks.bridge);
       } else if (entry.ranks.fts === null) {
         const bBoost = entry.bridgeHardEntity === false
           ? (weightedLex >= 0.14 ? 0.75 : 0.45)
           : (weightedLex >= 0.08 ? 1.15 : 0.75);
-        rrf += (bridgeWeight * bBoost) / (k + entry.ranks.bridge);
+         rrf += (effectiveBridgeWeight * bBoost) / (k + entry.ranks.bridge);
       } else {
-        rrf += (bridgeWeight * 0.20) / (k + entry.ranks.bridge);
+         rrf += (effectiveBridgeWeight * 0.20) / (k + entry.ranks.bridge);
       }
     }
     if (entry.ranks.hopfield !== null) {
       // CRAG 铁律 3：独立第 5 路权重严格克制在 hopfieldWeight=0.14（低于 bridgeWeight=0.22），
       // 仅按原始查询余弦 rawQueryCos 温和调制，且绝不计入 independentSources 多路共振。
+      const hopRankZ = channelStats.hopfield?.candidateZScores?.[entry.ranks.hopfield - 1] ?? 0;
       const rawCos = entry.rawScore ?? entry.vectorScore ?? 0;
-      const hopMod = (symCov > 0 || weightedLex >= 0.18 || rawCos >= 0.45)
-        ? 1.0
-        : (0.50 + 1.00 * Math.max(0, rawCos));
-      rrf += (hopfieldWeight * hopMod) / (k + entry.ranks.hopfield);
+      const hopMod = adaptiveFusion
+        ? (symCov > 0 || weightedLex >= 0.18 || hopRankZ >= 1.5)
+          ? 1.0 : (0.50 + 0.10 * Math.max(0, Math.min(1.5, hopRankZ)))
+        : (symCov > 0 || weightedLex >= 0.18 || rawCos >= 0.45)
+          ? 1.0 : (0.50 + 1.00 * Math.max(0, rawCos));
+      rrf += (effectiveHopfieldWeight * hopMod) / (k + entry.ranks.hopfield);
     }
     if (entry.ranks.ledger !== null) {
-      let ledgerW = weights.ledger;
+      let ledgerW = activeWeights.ledger ?? 0;
       if (entry.kind === 'mo_ledger' && !entry.superseded) {
         const matchStrength = (symCov > 0 && !entry.promotedFromSupersede)
           ? Math.min(1, 0.55 * lexCov + 0.45 * symCov)
           : Math.max(lexCov, symCov);
         if (matchStrength >= 0.25 || entry.promotedFromSupersede) {
-          const dualSpan = (weights.fts || 0) + (weights.vector || 0);
+          const dualSpan = (activeWeights.fts || 0) + (activeWeights.vector || 0);
           const normWeight = dualSpan * (ledgerNormFloor + ledgerNormSlope * Math.min(1, matchStrength));
           ledgerW = Math.max(ledgerW, normWeight);
         }
@@ -3831,12 +3912,19 @@ export function fuseHybridCandidates({
       + (entry.ranks.vector !== null ? 1 : 0)
       + (entry.ranks.ledger !== null ? 1 : 0)
       + ((isHardQuotedTwoHop && entry.ranks.fts !== null) ? 1 : 0);
+    const resonantSources = [
+      ['fts', entry.ranks.fts],
+      ['vector', entry.ranks.vector],
+      ['ledger', entry.ranks.ledger],
+      ['bridge', entry.ranks.bridge],
+    ].filter(([name, rank]) => rank !== null
+      && (channelStats[name]?.candidateZScores?.[rank - 1] ?? 0) >= 1.5).length;
     const hasSubstantialRelevance = symCov > 0
       || weightedLex >= 0.16
-      || (entry.vectorScore !== null && entry.vectorScore >= 0.52)
+      || vectorRankZ >= 1.5
       || entry.kind === 'mo_ledger'
       || Boolean(entry.bridgedVia && entry.bridgedVia.length > 0);
-    if (independentSources >= 2 && hasSubstantialRelevance) {
+    if (independentSources >= 2 && (!adaptiveFusion || resonantSources >= 2) && hasSubstantialRelevance) {
       multiplier *= independentSources >= 3 ? 1.28 : 1.15;
     }
 
@@ -3897,8 +3985,19 @@ export function fuseHybridCandidates({
 
     const tBoost = temporalSpec ? computeBitemporalBoost(entry, temporalSpec) : 0;
     const score = rrf * multiplier * (1 + tBoost);
+    const channelZScores = {};
+    for (const channelName of ['fts', 'vector', 'ledger', 'bridge', 'hopfield']) {
+      const rank = entry.ranks[channelName];
+      if (rank === null) continue;
+      const z = channelStats[channelName]?.candidateZScores?.[rank - 1];
+      if (Number.isFinite(z)) channelZScores[channelName] = z;
+    }
+    if (entry.geometry?.mode === 'softwhite' && Number.isFinite(entry.zScore)) {
+      channelZScores.vector = entry.zScore;
+    }
     fused.push({
       ...entry,
+      channelZScores,
       rrfScore: Number(rrf.toFixed(6)),
       score: Number(score.toFixed(6)),
       batchTemplateDemoted,
@@ -4367,6 +4466,15 @@ export function evaluateCragGate({
   const geometry = effectiveCragGeometry(effectiveCandidates, geometryFallback);
   const geometryFor = c => c?.geometry ?? geometryFallback ?? geometry;
   const soft = geometryFor(effectiveCandidates?.[0])?.mode === 'softwhite';
+  const rawVectorCandidates = effectiveCandidates.filter((candidate) =>
+    !candidate?.superseded
+    && !isHopfieldWithoutVector(candidate)
+    && (Number.isFinite(candidate?.vectorScore)
+      || (Array.isArray(candidate?.channels) && candidate.channels.includes('vector') && Number.isFinite(candidate?.rawScore))),
+  );
+  const rawVectorStats = computeChannelSharpness(rawVectorCandidates.map((candidate) => candidate.vectorScore ?? candidate.rawScore));
+  const rawVectorZByCandidate = new Map(rawVectorCandidates.map((candidate, index) => [candidate, rawVectorStats.candidateZScores[index]]));
+  const rawVectorCalibrationAvailable = rawVectorCandidates.length >= 3;
   const locks = { oovLock: false, geometryZLock: false, rerankLock: false,
     topZScore: null, geometryMode: soft ? 'softwhite' : 'raw' };
   function zFor(c) {
@@ -4453,13 +4561,15 @@ export function evaluateCragGate({
   const onlyGenericHits = Boolean(overlap?.onlyGenericHits);
   const exactSymbolCoverage = Number(overlap?.exactSymbolCoverage ?? 0);
   const vectorCosine = soft ? top1.vectorScore ?? null : top1.rawScore ?? top1.vectorScore ?? null;
+  const rawVectorZ = rawVectorZByCandidate.get(top1) ?? null;
   const verifiedRerank = top1.reranked === true || (top1.reranked !== false && rerankerApplied === true);
   const rerankProb = verifiedRerank && Number.isFinite(top1.rerankProb) && top1.rerankProb >= 0 && top1.rerankProb <= 1
     ? top1.rerankProb : null;
   const rerankScore = rerankProb ?? (Number.isFinite(top1.rerankScore) ? top1.rerankScore : null);
   const topZ = zFor(top1);
   const highVector = soft ? topZ !== null && topZ >= th.highZMin
-    : vectorCosine !== null && vectorCosine >= th.highVectorMin;
+    : rawVectorCalibrationAvailable ? rawVectorZ !== null && rawVectorZ >= th.highZMin
+      : vectorCosine !== null && vectorCosine >= th.highVectorMin;
   const margin = top2 && top1.score > 0
     ? Math.max(0, (top1.score - top2.score) / top1.score)
     : 1;
@@ -4473,7 +4583,10 @@ export function evaluateCragGate({
     && nonHopfieldChannels.length >= 2
     && !top1Superseded
     && (exactSymbolCoverage >= 0.5 || extractQueryDomainTerms(query, intent).length > 0 || Boolean(top1.temporalBoost > 0))
-    && (lexicalCoverage >= 0.12 || exactSymbolCoverage >= 0.5 || Boolean(top1.temporalBoost > 0));
+    && (lexicalCoverage >= 0.12
+      || exactSymbolCoverage >= 0.5
+      || Boolean(top1.temporalBoost > 0)
+      || (top1BridgeHit && weightedLexicalCoverage >= 0.05));
   const top1PromotedLedger = Boolean(
     top1.kind === 'mo_ledger'
     && !top1.superseded
@@ -4484,7 +4597,8 @@ export function evaluateCragGate({
   // 综合信心分 [0, 1]（使用去泛词加权覆盖率防止泛化问句靠通用词虚高）
   const lexPart = weightedLexicalCoverage;
   const symPart = intent.hasExactSymbols ? exactSymbolCoverage : weightedLexicalCoverage;
-  const vecPart = soft ? Math.max(0, Math.min(1, (topZ ?? 0) / th.highZMin))
+  const vecPart = soft || rawVectorCalibrationAvailable
+    ? Math.max(0, Math.min(1, ((soft ? topZ : rawVectorZ) ?? 0) / th.highZMin))
     : Math.max(0, Math.min(1, vectorCosine));
   const rerankPart = rerankScore !== null ? Math.max(0, Math.min(1, rerankScore)) : 0;
 
@@ -4544,6 +4658,7 @@ export function evaluateCragGate({
     top3DomainCoverage: Number(top3DomainBestCov.toFixed(4)),
     top3DomainMissing: top3DomainMinMissing,
     vectorCosine: vectorCosine !== null ? Number(vectorCosine.toFixed(4)) : null,
+    vectorZScore: rawVectorZ !== null ? Number(rawVectorZ.toFixed(4)) : null,
     rerankScore: rerankScore !== null ? Number(rerankScore.toFixed(4)) : null,
     margin: Number(margin.toFixed(4)),
     multiChannelHits,
@@ -4560,9 +4675,21 @@ export function evaluateCragGate({
   // Only the retrieved, verified bridge evidence can release this lock. A quote
   // in user text alone is insufficient.
   const verifiedQuotedBridge = top1BridgeHit && /["“”‘’「」『』]/u.test(String(query || ''));
+  const calibratedCrossChannelSupport = effectiveCandidates.slice(0, 3).some((candidate) => {
+    const channels = new Set((Array.isArray(candidate?.channels) ? candidate.channels : [])
+      .filter((name) => name === 'fts' || name === 'vector' || name === 'ledger'));
+    const overlap = candidate?.overlap;
+    const weightedLex = Number(overlap?.weightedLexicalCoverage ?? overlap?.lexicalCoverage ?? 0);
+    const channelZScores = candidate?.channelZScores || {};
+    const sharpIndependentChannel = Array.from(channels).some((name) => Number(channelZScores[name]) >= 1.5);
+    return channels.size >= 2
+      && weightedLex >= 0.22
+      && !overlap?.onlyGenericHits
+      && sharpIndependentChannel;
+  });
   locks.oovLock = domainTerms.length >= 2 && top3DomainBestCov < 0.35 && top3DomainMinMissing >= 2
     && !(rerankProb >= 0.85 && !isHopfieldWithoutVector(top1))
-    && !strongSymbol && !verifiedQuotedBridge;
+    && !strongSymbol && !verifiedQuotedBridge && !calibratedCrossChannelSupport;
   locks.rerankLock = !strongSymbol && verifiedRerank && Number.isFinite(rerankScore) && rerankScore < 0.10;
   locks.geometryZLock = soft && !strongSymbol && (locks.topZScore ?? -Infinity) < th.abstainZMin
     && (onlyGenericHits || weightedLexicalCoverage < th.minLexicalForKeep)
@@ -4599,13 +4726,19 @@ export function evaluateCragGate({
     if (isHopfieldWithoutVector(c)) return false;
     if (geometryFor(c)?.mode === 'softwhite') return (zFor(c) ?? -Infinity) >= th.abstainZMin;
     const score = c.rawScore ?? c.vectorScore;
+    if (rawVectorCalibrationAvailable && rawVectorZByCandidate.has(c)) {
+      return rawVectorZByCandidate.get(c) >= th.abstainZMin && (cLex >= 0.12 || rawVectorZByCandidate.get(c) >= th.highZMin);
+    }
     return score >= 0.52 && (cLex >= 0.12 || score >= 0.60);
   });
 
   const noLexical = weightedLexicalCoverage < th.minLexicalForKeep && !top1PromotedLedger && !top1BridgeHit;
   const zeroLexical = lexicalCoverage === 0 && exactSymbolCoverage === 0 && !top1PromotedLedger && !top1BridgeHit;
   const effectiveVecMin = zeroLexical ? Math.max(th.abstainVectorMin, 0.62) : th.abstainVectorMin;
-  const noStrongVector = soft ? locks.topZScore < th.abstainZMin : vectorCosine === null || vectorCosine < effectiveVecMin;
+  const noStrongVector = soft ? locks.topZScore < th.abstainZMin
+    : rawVectorCalibrationAvailable && rawVectorZByCandidate.has(top1)
+      ? rawVectorZ < th.abstainZMin
+      : vectorCosine === null || vectorCosine < effectiveVecMin;
   const noStrongRerank = rerankScore === null || rerankScore < th.abstainRerankMin;
 
   if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support && !softMultichannelSupport) {
@@ -4676,7 +4809,8 @@ export function evaluateCragGate({
 
   // 2. 判定 high（高置信直出 -> ANSWER）
   const strongExactHit = intent.hasExactSymbols && exactSymbolCoverage >= 0.5 && lexicalCoverage >= 0.35;
-  const strongMultiChannel = multiChannelHits >= 2 && (lexicalCoverage >= 0.45 || (soft ? highVector : vectorCosine >= 0.62));
+  const strongMultiChannel = multiChannelHits >= 2 && (lexicalCoverage >= 0.45
+    || (soft || rawVectorCalibrationAvailable ? highVector : vectorCosine >= 0.62));
   const strongSingleChannel = lexicalCoverage >= th.highLexicalMin
     || highVector
     || (rerankScore !== null && rerankScore >= th.highRerankMin);
@@ -5030,6 +5164,11 @@ export function canFastTrackSkipRerank(intent, candidates = []) {
   const lexicalCov = Number(top1.overlap?.weightedLexicalCoverage ?? top1.overlap?.lexicalCoverage ?? 0);
 
   const vecScore = top1.vectorScore !== null && top1.vectorScore !== undefined ? Number(top1.vectorScore) : null;
+  const vectorCandidates = candidates.filter((candidate) => Number.isFinite(candidate?.vectorScore));
+  const vectorSharpness = computeChannelSharpness(vectorCandidates.map((candidate) => candidate.vectorScore));
+  const vectorIndex = vectorCandidates.indexOf(top1);
+  const vectorZ = vectorIndex >= 0 ? vectorSharpness.candidateZScores[vectorIndex] : null;
+  const vectorCalibrationAvailable = vectorCandidates.length >= 3;
   const multiCh = Array.isArray(top1.channels) ? top1.channels.filter((c) => c !== 'hopfield').length : 1;
   const top2 = candidates.length > 1 ? candidates[1] : null;
   const margin = top2 && top1.score > 0 ? Math.max(0, (top1.score - top2.score) / top1.score) : 1;
@@ -5038,9 +5177,12 @@ export function canFastTrackSkipRerank(intent, candidates = []) {
   if (hasConflict || top1.signedDelta < 0) return { skip: false, reason: 'signed_conflict' };
 
   const highVector = top1.geometry?.mode === 'softwhite'
-    ? top1.zScore >= DEFAULT_CRAG_THRESHOLDS.highZMin : vecScore >= DEFAULT_CRAG_THRESHOLDS.highVectorMin;
+    ? top1.zScore >= DEFAULT_CRAG_THRESHOLDS.highZMin
+    : vectorCalibrationAvailable ? vectorZ !== null && vectorZ >= DEFAULT_CRAG_THRESHOLDS.highZMin
+      : vecScore >= DEFAULT_CRAG_THRESHOLDS.highVectorMin;
   if ((strongSyms.length > 0 && symCov >= 0.99 && (highVector || (multiCh >= 2 && margin >= 0.25)))
-      || (strongSyms.length === 0 && !intent.hasTemporal && !intent.multiSessionAggregate && multiCh >= 2 && margin >= 0.38 && lexicalCov >= 0.5 && (vecScore === null || vecScore >= 0.62))) {
+      || (strongSyms.length === 0 && !intent.hasTemporal && !intent.multiSessionAggregate && multiCh >= 2 && margin >= 0.38 && lexicalCov >= 0.5
+        && (vecScore === null || (vectorCalibrationAvailable ? vectorZ >= DEFAULT_CRAG_THRESHOLDS.abstainZMin : vecScore >= 0.62)))) {
     return {
       skip: true,
       reason: strongSyms.length ? (highVector ? 'strong_symbol_high_vector_fast_track' : 'strong_symbol_dual_channel_margin_fast_track') : 'safe_single_peak_fast_track',
@@ -5731,6 +5873,17 @@ async function searchHybridOnConnection(db, q, options) {
     }
   }
 
+  if (temporalSpec.ordinalAnchor) {
+    const visibilityOptions = {
+      topK: Number.MAX_SAFE_INTEGER,
+      keepUnknown: opts.strictOrdinalCut !== true,
+    };
+    ftsRes.items = filterByOrdinalVisibility(ftsRes.items, temporalSpec, visibilityOptions);
+    vecRes.items = filterByOrdinalVisibility(vecRes.items, temporalSpec, visibilityOptions);
+    ledgerRes.items = filterByOrdinalVisibility(ledgerRes.items, temporalSpec, visibilityOptions);
+    hopfieldRes.items = filterByOrdinalVisibility(hopfieldRes.items, temporalSpec, visibilityOptions);
+  }
+
   const cascadeStats = applyCascadingSupersede(
     ftsRes.items,
     vecRes.items,
@@ -5749,6 +5902,12 @@ async function searchHybridOnConnection(db, q, options) {
 
   const seedForBridge = [...ftsRes.items.slice(0, 4), ...vecRes.items.slice(0, 2)];
   const bridgeRes = searchBridgeTwoHopChannel(db, q, intent, units, seedForBridge, opts, viewerCtx, hygieneCtx);
+  if (temporalSpec.ordinalAnchor) {
+    bridgeRes.items = filterByOrdinalVisibility(bridgeRes.items, temporalSpec, {
+      topK: Number.MAX_SAFE_INTEGER,
+      keepUnknown: opts.strictOrdinalCut !== true,
+    });
+  }
 
   const activeFlags = {
     fts: ftsRes.status.available,
@@ -5866,6 +6025,17 @@ async function searchHybridOnConnection(db, q, options) {
       clueFocusedTokens: clueRes.clueFocusedTokens,
       clueTokensSaved: clueRes.clueTokensSaved,
     };
+  }
+
+  if (temporalSpec.ordinalAnchor) {
+    const keepUnknown = opts.strictOrdinalCut !== true;
+    const ordinalFiltered = filterByOrdinalVisibility(fusedCandidates, temporalSpec, {
+      topK: Math.min(6, limit),
+      keepUnknown,
+    });
+    if (ordinalFiltered.length > 0 || fusedCandidates.length === 0 || opts.strictOrdinalCut === true) {
+      fusedCandidates = ordinalFiltered;
+    }
   }
 
   // 4. 可选 P1 Cross-Encoder 精排插件槽（含 30ms 强符号高置信快轨）

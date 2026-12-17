@@ -8,10 +8,11 @@ use crate::soul_gfx::blur_cache::paint_rack_focus_backdrop_alpha;
 use crate::soul_gfx::gl_state::{is_gl_ready, FastCallbackGuard};
 use crate::soul_gfx::{with_global_gl_engine, SoulGfxGlEngine};
 use crate::theme::{palette, MotionMode, ThemeId, ThemePalette};
+use crate::ui_motion::{SpringConfig, SpringState};
 use eframe::glow::{self, HasContext};
 use egui::{
-    pos2, vec2, Color32, CornerRadius, PaintCallbackInfo, Painter, Pos2, Rect, Shape, Stroke,
-    StrokeKind,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, PaintCallbackInfo, Painter, Pos2, Rect,
+    Shape, Stroke, StrokeKind,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
@@ -1090,9 +1091,805 @@ pub fn paint_endfield_industrial_backdrop(
     }
 }
 
-/// 3f. 终末纪元 · Endfield 240ms 精密刻度栅格切页转场（仅在切页或切至 `EndfieldIndustrial` 弹簧活跃时触发）。
+/// 3e-2. 终末纪元 · Endfield 壁纸前景高可读性战术暗角与人物面部黄金避让框架（纯静态 0Hz）：
+/// - 四周克制电影战术暗角（左阅读侧与底边柔暗护栏），**严格保留中偏上人物脸部区域通透明亮、不糊脸**；
+/// - 叠加极细 45° 琥珀黄×冰青工业斜切锋线与底缘工程标尺，令终末纪元 P3R 海报与工业战术 UI 浑然一体。
+pub fn paint_endfield_wallpaper_tactical_frame(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    is_reading_surface: bool,
+    reading_dim_backdrop: bool,
+) {
+    if rect.width() < 24.0 || rect.height() < 24.0 || crate::theme::is_low_power_lite_mode() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    let w = rect.width();
+    let h = rect.height();
+    let amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+    let ice = Color32::from_rgb(0x38, 0xE8, 0xFF);
+
+    let read_gain = if is_reading_surface && reading_dim_backdrop {
+        1.18_f32
+    } else if is_reading_surface {
+        0.92_f32
+    } else {
+        0.58_f32
+    };
+
+    // 1. 左侧阶梯暗角（护航导航栏与对话阅读流，绝不压黑右侧/中上人物面部）
+    let left_bands = 5usize;
+    let left_span = (w * 0.36).clamp(160.0, 520.0);
+    for b in 0..left_bands {
+        let u = (b + 1) as f32 / left_bands as f32;
+        let bw = left_span * u;
+        let a = ((1.0 - u * 0.72) * 34.0 * read_gain).clamp(2.0, 62.0) as u8;
+        clipped.rect_filled(
+            Rect::from_min_size(rect.left_top(), vec2(bw, h)),
+            CornerRadius::ZERO,
+            palette::with_alpha(tp.bg_void, a),
+        );
+    }
+
+    // 2. 底缘阶梯暗角（护航输入框与底栏可读性）
+    let bot_bands = 4usize;
+    let bot_span = (h * 0.28).clamp(96.0, 280.0);
+    for b in 0..bot_bands {
+        let u = (b + 1) as f32 / bot_bands as f32;
+        let bh = bot_span * u;
+        let a = ((1.0 - u * 0.68) * 38.0 * read_gain).clamp(2.0, 68.0) as u8;
+        clipped.rect_filled(
+            Rect::from_min_size(pos2(rect.left(), rect.bottom() - bh), vec2(w, bh)),
+            CornerRadius::ZERO,
+            palette::with_alpha(tp.bg_void, a),
+        );
+    }
+
+    // 3. 顶缘与右缘极轻收边暗角（增强海报纵深感，不遮挡头冠与脸部）
+    let top_h = (h * 0.09).clamp(32.0, 88.0);
+    clipped.rect_filled(
+        Rect::from_min_size(rect.left_top(), vec2(w, top_h)),
+        CornerRadius::ZERO,
+        palette::with_alpha(tp.bg_void, (42.0 * read_gain).clamp(8.0, 74.0) as u8),
+    );
+    let right_w = (w * 0.08).clamp(36.0, 110.0);
+    clipped.rect_filled(
+        Rect::from_min_size(pos2(rect.right() - right_w, rect.top()), vec2(right_w, h)),
+        CornerRadius::ZERO,
+        palette::with_alpha(tp.bg_void, (28.0 * read_gain).clamp(4.0, 52.0) as u8),
+    );
+
+    // 4. 极克制的 45° 工业斜切锋线与底缘精密工程标尺
+    let tr_cut = (w.min(h) * 0.26).clamp(96.0, 320.0);
+    clipped.line_segment(
+        [
+            pos2(rect.right() - tr_cut, rect.top()),
+            pos2(rect.right(), rect.top() + tr_cut),
+        ],
+        Stroke::new(1.0_f32, palette::with_alpha(amber, 48)),
+    );
+    let bl_cut = (w.min(h) * 0.20).clamp(72.0, 240.0);
+    clipped.line_segment(
+        [
+            pos2(rect.left(), rect.bottom() - bl_cut),
+            pos2(rect.left() + bl_cut, rect.bottom()),
+        ],
+        Stroke::new(0.95_f32, palette::with_alpha(ice, 42)),
+    );
+    let tick_y = rect.bottom() - 2.0;
+    let tick_col = palette::with_alpha(tp.border_glass, 74);
+    let tick_count = ((w / 24.0).floor() as usize).min(96);
+    for i in 1..tick_count {
+        let x = rect.left() + i as f32 * 24.0;
+        let th = if i % 4 == 0 { 6.0_f32 } else { 2.8_f32 };
+        clipped.line_segment(
+            [pos2(x, tick_y), pos2(x, tick_y - th)],
+            Stroke::new(0.8_f32, if i % 16 == 0 { palette::with_alpha(amber, 118) } else { tick_col }),
+        );
+    }
+}
+
+/// 第 13 主题电影级战术光幕切屏总时长（Full 模式：420ms）。
+pub const ENDFIELD_TRANSITION_FULL_DURATION_SEC: f32 = 0.42;
+/// 第 13 主题轻量淡入扫线切屏时长（Reduced 模式：180ms）。
+pub const ENDFIELD_TRANSITION_REDUCED_DURATION_SEC: f32 = 0.18;
+/// Phase 1 斜切裂隙展开主窗结束时间（140ms）。
+#[allow(dead_code)]
+pub const ENDFIELD_PHASE1_END_SEC: f32 = 0.14;
+/// Phase 2 战术栅格重构与光学折射残影时间窗（100ms..320ms）。
+pub const ENDFIELD_PHASE2_START_SEC: f32 = 0.10;
+pub const ENDFIELD_PHASE2_END_SEC: f32 = 0.32;
+/// Phase 3 精密收敛锁定起始时间（280ms..420ms，由 `INSTRUMENT_SNAP` 闭式阻尼弹簧收尾）。
+pub const ENDFIELD_PHASE3_START_SEC: f32 = 0.28;
+
+/// 终末纪元 × P3R 多阶段电影级战术光幕切屏状态机（144Hz 丝滑 + 严格收敛 0Hz 静止守恒）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndfieldTransitionState {
+    active: bool,
+    elapsed_sec: f32,
+    duration_sec: f32,
+    motion_mode: MotionMode,
+    sector_code: &'static str,
+    direction: f32,
+    settle_spring: SpringState,
+}
+
+impl Default for EndfieldTransitionState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            elapsed_sec: 0.0,
+            duration_sec: ENDFIELD_TRANSITION_FULL_DURATION_SEC,
+            motion_mode: MotionMode::Full,
+            sector_code: "SEC-13 // ENDFIELD",
+            direction: 1.0,
+            settle_spring: SpringState::new(1.0, 1.0, SpringConfig::INSTRUMENT_SNAP),
+        }
+    }
+}
+
+impl EndfieldTransitionState {
+    /// 触发一次多阶段终末纪元 × P3R 战术光幕切屏：
+    /// - `Full`：420ms 全华丽三阶段转场；
+    /// - `Reduced`：180ms 轻量淡入扫线（零晕动症大位移）；
+    /// - `Off` 或低功耗极简模式：0ms 瞬切，立即清零零唤醒。
+    pub fn trigger(
+        &mut self,
+        sector_code: &'static str,
+        direction: f32,
+        motion_mode: MotionMode,
+        low_power: bool,
+    ) {
+        if low_power || motion_mode == MotionMode::Off {
+            self.reset();
+            return;
+        }
+        self.active = true;
+        self.elapsed_sec = 0.0;
+        self.motion_mode = motion_mode;
+        self.duration_sec = match motion_mode {
+            MotionMode::Full => ENDFIELD_TRANSITION_FULL_DURATION_SEC,
+            MotionMode::Reduced => ENDFIELD_TRANSITION_REDUCED_DURATION_SEC,
+            MotionMode::Off => 0.0,
+        };
+        self.sector_code = if sector_code.trim().is_empty() {
+            "SEC-13 // ENDFIELD"
+        } else {
+            sector_code
+        };
+        self.direction = if direction.is_finite() && direction < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        self.settle_spring = SpringState::new(0.0, 1.0, SpringConfig::INSTRUMENT_SNAP);
+    }
+
+    /// 瞬时干净归零（切出第 13 主题 / 开启低功耗 / 切 `MotionMode::Off` 时调用，确保零残留与 0Hz 静止）。
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.elapsed_sec = 0.0;
+        self.settle_spring.snap(1.0);
+    }
+
+    /// 推进一帧转场时钟与 Phase 3 闭式阻尼弹簧：
+    /// 返回 `true` 仅当转场尚未结束、需要请求下一帧；`t >= duration` 时自动 `reset()` 并返回 `false`（100% 释放重绘回归 0Hz）。
+    pub fn advance(&mut self, raw_dt: f32, motion_mode: MotionMode, low_power: bool) -> bool {
+        if !self.active {
+            return false;
+        }
+        if low_power || motion_mode == MotionMode::Off || self.duration_sec <= 0.001 {
+            self.reset();
+            return false;
+        }
+        let dt = if raw_dt.is_finite() {
+            raw_dt.clamp(0.0, 0.05)
+        } else {
+            0.0
+        };
+        self.elapsed_sec += dt;
+        if self.motion_mode == MotionMode::Full && self.elapsed_sec >= ENDFIELD_PHASE3_START_SEC {
+            let _ = self.settle_spring.step(dt);
+        }
+        if self.elapsed_sec >= self.duration_sec {
+            self.reset();
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn elapsed_sec(&self) -> f32 {
+        self.elapsed_sec
+    }
+
+    #[inline]
+    pub fn duration_sec(&self) -> f32 {
+        self.duration_sec
+    }
+
+    #[inline]
+    pub fn motion_mode(&self) -> MotionMode {
+        self.motion_mode
+    }
+
+    #[inline]
+    pub fn sector_code(&self) -> &'static str {
+        self.sector_code
+    }
+
+    #[inline]
+    pub fn normalized_progress(&self) -> f32 {
+        if !self.active || self.duration_sec <= 0.001 {
+            1.0
+        } else {
+            (self.elapsed_sec / self.duration_sec).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Phase 3 闭式阻尼弹簧收敛进度（`0.0..=1.0`，仅在 280–420ms 活跃）。
+    #[inline]
+    pub fn phase3_lock_progress(&self) -> f32 {
+        if !self.active {
+            return 1.0;
+        }
+        if self.elapsed_sec < ENDFIELD_PHASE3_START_SEC {
+            return 0.0;
+        }
+        let linear = ((self.elapsed_sec - ENDFIELD_PHASE3_START_SEC)
+            / (self.duration_sec - ENDFIELD_PHASE3_START_SEC).max(0.01))
+        .clamp(0.0, 1.0);
+        self.settle_spring.value.clamp(linear * 0.85, 1.0)
+    }
+}
+
+/// 3f. 终末纪元 × P3R 电影级多阶段「战术光幕切屏」转场（~420ms Full / 180ms Reduced / 0ms Off）：
+/// - **Phase 1（0–140ms）斜切裂隙展开**：45° 双层反相位战术快门光刃（主刃工业高亮黄 `#F5D800` + 副刃电光青 `#22D3EE`）自左下向右上高速劈开视口，伴随细密斜纹警戒带（Hazard Chevron）脉冲闪过；
+/// - **Phase 2（100–320ms）战术栅格重构与光学折射残影**：纯算术 24pt 精密点阵波纹 + 中心十字准星 + 水平扫描线簇 + 切屏目标页极简工业角标（如 `SEC-01 // CHAT`）；
+/// - **Phase 3（280–420ms）精密收敛锁定**：闭式阻尼弹簧 `INSTRUMENT_SNAP` 四角瞄准锁定收尾，透明度与位移严格归零；
+/// - 结束后 100% 停止绘制与重绘请求，严守 **0Hz 静止守恒**。
+pub fn paint_endfield_tactical_curtain_transition(
+    painter: &Painter,
+    rect: Rect,
+    state: &EndfieldTransitionState,
+    tp: &ThemePalette,
+) {
+    if !state.is_active()
+        || rect.width() < 16.0
+        || rect.height() < 16.0
+        || crate::theme::is_low_power_lite_mode()
+    {
+        return;
+    }
+
+    let p = state.normalized_progress();
+    if !p.is_finite() || p <= 0.0005 || p >= 0.9995 {
+        return;
+    }
+
+    let clipped = painter.with_clip_rect(rect);
+    let w = rect.width();
+    let h = rect.height();
+    let amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+    let amber_hi = Color32::from_rgb(0xFF, 0xF3, 0x80);
+    let cyan = Color32::from_rgb(0x22, 0xD3, 0xEE);
+    let cyan_hi = Color32::from_rgb(0x7A, 0xF4, 0xFF);
+    let diamond = Color32::from_rgb(0xF8, 0xFC, 0xFF);
+    let obsidian = Color32::from_rgb(0x08, 0x0A, 0x0F);
+    let alert_orange = Color32::from_rgb(0xFF, 0x4D, 0x2D);
+
+    // ── MotionMode::Reduced：180ms 轻量淡入扫线（防晕动症大位移） ───────────
+    if state.motion_mode() == MotionMode::Reduced {
+        let env = (p * PI).sin().powf(0.75);
+        clipped.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            palette::with_alpha(obsidian, (52.0 * env).clamp(0.0, 64.0) as u8),
+        );
+        let line_y = rect.top() + h * (0.12 + 0.76 * (1.0 - (1.0 - p).powi(2)));
+        clipped.line_segment(
+            [pos2(rect.left(), line_y), pos2(rect.right(), line_y)],
+            Stroke::new(2.0_f32, palette::with_alpha(amber, (190.0 * env) as u8)),
+        );
+        clipped.line_segment(
+            [pos2(rect.left(), line_y + 3.0), pos2(rect.right(), line_y + 3.0)],
+            Stroke::new(1.0_f32, palette::with_alpha(cyan, (145.0 * env) as u8)),
+        );
+        paint_endfield_sector_badge(
+            &clipped,
+            rect,
+            state.sector_code(),
+            env,
+            0.0,
+            amber,
+            cyan,
+            obsidian,
+            tp.text_primary,
+        );
+        return;
+    }
+
+    // ── MotionMode::Full：420ms 三阶段电影级战术光幕 ─────────────────────────
+    let t = state.elapsed_sec().clamp(0.0, state.duration_sec());
+    let p3_lock = state.phase3_lock_progress();
+    // Phase 3 全局淡出收敛系数（280ms 后随阻尼弹簧精密归零）
+    let master_fade = if t >= ENDFIELD_PHASE3_START_SEC {
+        (1.0 - p3_lock).max(0.0).powf(1.35)
+    } else {
+        1.0
+    };
+    if master_fade <= 0.002 {
+        return;
+    }
+
+    // 0. 底层战术景深柔暗光幕（快速建立高对比舞台，Phase 2 后半平滑消退）
+    let veil_in = (t / 0.055).clamp(0.0, 1.0);
+    let veil_out = (1.0 - ((t - 0.16) / 0.24).clamp(0.0, 1.0)).powf(1.4);
+    let veil_a = (84.0 * veil_in * veil_out * master_fade).clamp(0.0, 96.0) as u8;
+    if veil_a > 1 {
+        clipped.rect_filled(rect, CornerRadius::ZERO, palette::with_alpha(obsidian, veil_a));
+    }
+
+    // ── Phase 1（0–140ms，余韵拖尾至 230ms）：斜切裂隙展开 ────────────────────
+    // 45° 双层反相位战术快门光刃（主刃工业高亮黄自左下->右上高速劈开，副刃电光青反相位交锋）
+    if t <= 0.25 {
+        let p1_raw = (t / 0.165).clamp(0.0, 1.0);
+        let p1_ease = 1.0 - (1.0 - p1_raw).powi(3);
+        let p1_in = (t / 0.025).clamp(0.0, 1.0);
+        let p1_tail = (1.0 - ((t - 0.115) / 0.135).clamp(0.0, 1.0)).powf(1.35);
+        let p1_env = (p1_in * p1_tail * master_fade).clamp(0.0, 1.0);
+
+        if p1_env > 0.005 {
+            // 45° 斜切：左下向右上劈开（top 处向右偏移 +slant，bottom 处向左偏移 -slant，使光刃呈 / 45° 角）
+            let slant = h * 0.72;
+            let travel = w + slant * 1.45;
+            let primary_x = if state.direction >= 0.0 {
+                rect.left() - slant * 0.65 + travel * p1_ease
+            } else {
+                rect.right() + slant * 0.65 - travel * p1_ease
+            };
+            // 反相位电光青副刃（自对向高速掠回交汇）
+            let counter_raw = ((t - 0.015) / 0.175).clamp(0.0, 1.0);
+            let counter_ease = 1.0 - (1.0 - counter_raw).powi(3);
+            let counter_x = if state.direction >= 0.0 {
+                rect.right() + slant * 0.45 - travel * 0.88 * counter_ease
+            } else {
+                rect.left() - slant * 0.45 + travel * 0.88 * counter_ease
+            };
+
+            let push_slash_band = |cx: f32, band_w: f32, col: Color32, slope_sign: f32| {
+                let half = band_w * 0.5;
+                let dx = slant * 0.5 * slope_sign;
+                let pts = vec![
+                    pos2(cx - half + dx, rect.top() - 6.0),
+                    pos2(cx + half + dx, rect.top() - 6.0),
+                    pos2(cx + half - dx, rect.bottom() + 6.0),
+                    pos2(cx - half - dx, rect.bottom() + 6.0),
+                ];
+                clipped.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+            };
+
+            // 1a. 深钛快门后翼暗带
+            let wing_w = (w * 0.22).clamp(84.0, 260.0);
+            let trail_sign = if state.direction >= 0.0 { -1.0 } else { 1.0 };
+            push_slash_band(
+                primary_x + trail_sign * wing_w * 0.48,
+                wing_w,
+                palette::with_alpha(obsidian, (164.0 * p1_env) as u8),
+                1.0,
+            );
+
+            // 1b. 细密斜纹警戒带（Hazard Chevron，沿主刃后缘 45° 斜切带脉冲闪过）
+            let chevron_strip_x = primary_x + trail_sign * (wing_w * 0.20 + 26.0);
+            let chevron_count = ((h / 52.0).ceil() as usize).clamp(5, 14);
+            let chevron_h = h / chevron_count as f32;
+            let chev_w = (w * 0.042).clamp(18.0, 44.0);
+            let chev_col = palette::with_alpha(amber, (158.0 * p1_env) as u8);
+            for i in 0..chevron_count {
+                if i % 2 != 0 {
+                    continue;
+                }
+                let y0 = rect.top() + i as f32 * chevron_h;
+                let y1 = (y0 + chevron_h * 0.62).min(rect.bottom());
+                let frac0 = ((y0 - rect.top()) / h.max(1.0)).clamp(0.0, 1.0);
+                let frac1 = ((y1 - rect.top()) / h.max(1.0)).clamp(0.0, 1.0);
+                let x0 = chevron_strip_x + slant * (0.5 - frac0);
+                let x1 = chevron_strip_x + slant * (0.5 - frac1);
+                let poly = vec![
+                    pos2(x0 - chev_w * 0.5, y0),
+                    pos2(x0 + chev_w * 0.5, y0),
+                    pos2(x1 + chev_w * 0.5, y1),
+                    pos2(x1 - chev_w * 0.5, y1),
+                ];
+                clipped.add(Shape::convex_polygon(poly, chev_col, Stroke::NONE));
+            }
+
+            // 1c. 反相位电光青副刃（#22D3EE + 冰青高光芯 + 双高速折射细线）
+            let cyan_w = (w * 0.044).clamp(16.0, 46.0);
+            push_slash_band(
+                counter_x,
+                cyan_w,
+                palette::with_alpha(cyan, (198.0 * p1_env) as u8),
+                1.0,
+            );
+            push_slash_band(
+                counter_x - trail_sign * cyan_w * 0.22,
+                (cyan_w * 0.22).clamp(2.5, 7.0),
+                palette::with_alpha(cyan_hi, (226.0 * p1_env) as u8),
+                1.0,
+            );
+
+            // 1d. 主刃：工业高亮琥珀黄 (#F5D800) + 极细橙红校验丝 + 钻石白核心锋线
+            let primary_w = (w * 0.072).clamp(26.0, 74.0);
+            push_slash_band(
+                primary_x + trail_sign * (primary_w * 0.54),
+                (primary_w * 0.14).clamp(3.0, 8.0),
+                palette::with_alpha(alert_orange, (148.0 * p1_env) as u8),
+                1.0,
+            );
+            push_slash_band(
+                primary_x,
+                primary_w,
+                palette::with_alpha(amber, (234.0 * p1_env) as u8),
+                1.0,
+            );
+            push_slash_band(
+                primary_x - trail_sign * (primary_w * 0.18),
+                (primary_w * 0.34).clamp(6.0, 18.0),
+                palette::with_alpha(amber_hi, (224.0 * p1_env) as u8),
+                1.0,
+            );
+            push_slash_band(
+                primary_x - trail_sign * (primary_w * 0.36),
+                (primary_w * 0.14).clamp(2.8, 7.5),
+                palette::with_alpha(diamond, (242.0 * p1_env) as u8),
+                1.0,
+            );
+
+            // 1e. 前导 3 道高速斜切折射速度线
+            for (offset, col, mul) in [
+                (28.0_f32, amber, 0.85_f32),
+                (52.0_f32, cyan, 0.72_f32),
+                (78.0_f32, diamond, 0.45_f32),
+            ] {
+                let sx = primary_x - trail_sign * offset;
+                clipped.line_segment(
+                    [
+                        pos2(sx + slant * 0.5, rect.top()),
+                        pos2(sx - slant * 0.5, rect.bottom()),
+                    ],
+                    Stroke::new(
+                        1.25_f32,
+                        palette::with_alpha(col, (205.0 * p1_env * mul) as u8),
+                    ),
+                );
+            }
+        }
+    }
+
+    // ── Phase 2（100–320ms，柔和收尾至 380ms）：战术栅格重构与光学折射残影 ──
+    if t >= ENDFIELD_PHASE2_START_SEC && t <= 0.39 {
+        let p2 = ((t - ENDFIELD_PHASE2_START_SEC)
+            / (ENDFIELD_PHASE2_END_SEC - ENDFIELD_PHASE2_START_SEC))
+            .clamp(0.0, 1.0);
+        let p2_in = ((t - ENDFIELD_PHASE2_START_SEC) / 0.045).clamp(0.0, 1.0);
+        let p2_out = (1.0 - ((t - 0.255) / 0.135).clamp(0.0, 1.0)).powf(1.25);
+        let p2_env = (p2_in * p2_out * master_fade).clamp(0.0, 1.0);
+
+        if p2_env > 0.005 {
+            let center = rect.center();
+            let max_r = (w * 0.5).hypot(h * 0.5).max(80.0);
+            let wave_r = max_r * (0.12 + 0.96 * (1.0 - (1.0 - p2).powi(2)));
+            let band_half = (max_r * 0.16).clamp(56.0, 148.0);
+
+            // 2a. 24pt 精密点阵径向波纹（自适应网格上限保证 144Hz 零负担）
+            let dot_step = if w * h > 1_800_000.0 {
+                48.0_f32
+            } else {
+                24.0_f32
+            };
+            let cols = ((w / dot_step).floor() as usize).clamp(4, 56);
+            let rows = ((h / dot_step).floor() as usize).clamp(4, 34);
+            let start_x = center.x - (cols as f32 * 0.5) * dot_step;
+            let start_y = center.y - (rows as f32 * 0.5) * dot_step;
+            let mut drawn_dots = 0usize;
+            for r_idx in 0..=rows {
+                let y = start_y + r_idx as f32 * dot_step;
+                if y < rect.top() + 8.0 || y > rect.bottom() - 8.0 {
+                    continue;
+                }
+                for c_idx in 0..=cols {
+                    if drawn_dots >= 180 {
+                        break;
+                    }
+                    let x = start_x + c_idx as f32 * dot_step;
+                    if x < rect.left() + 8.0 || x > rect.right() - 8.0 {
+                        continue;
+                    }
+                    let dist = (x - center.x).hypot(y - center.y);
+                    let delta = (dist - wave_r).abs();
+                    if delta < band_half {
+                        let ring_k = (1.0 - delta / band_half).powf(1.6);
+                        let is_major = (r_idx + c_idx) % 2 == 0;
+                        let col = if is_major { amber } else { cyan };
+                        let a = ((if is_major { 172.0 } else { 142.0 }) * ring_k * p2_env)
+                            .clamp(0.0, 210.0) as u8;
+                        if a > 6 {
+                            let rad = if is_major { 1.45 } else { 1.15 };
+                            clipped.circle_filled(pos2(x, y), rad, palette::with_alpha(col, a));
+                            drawn_dots += 1;
+                        }
+                    }
+                }
+            }
+
+            // 2b. 中心精密战术十字准星 + 四象限收缩对焦框
+            let focus_r = (w.min(h) * (0.20 - 0.065 * p2)).clamp(48.0, 170.0);
+            let bracket_len = (focus_r * 0.28).clamp(14.0, 34.0);
+            let ret_st = Stroke::new(1.15_f32, palette::with_alpha(cyan, (148.0 * p2_env) as u8));
+            let amb_st = Stroke::new(1.25_f32, palette::with_alpha(amber, (176.0 * p2_env) as u8));
+            // 中心准星十字（中间留 10px 透空呼吸眼）
+            let gap = 10.0_f32;
+            let cross_ext = (focus_r * 0.42).clamp(22.0, 56.0);
+            clipped.line_segment(
+                [pos2(center.x - cross_ext, center.y), pos2(center.x - gap, center.y)],
+                amb_st,
+            );
+            clipped.line_segment(
+                [pos2(center.x + gap, center.y), pos2(center.x + cross_ext, center.y)],
+                amb_st,
+            );
+            clipped.line_segment(
+                [pos2(center.x, center.y - cross_ext), pos2(center.x, center.y - gap)],
+                ret_st,
+            );
+            clipped.line_segment(
+                [pos2(center.x, center.y + gap), pos2(center.x, center.y + cross_ext)],
+                ret_st,
+            );
+            // 四象限 L 校准角
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = pos2(center.x + sx * focus_r, center.y + sy * focus_r);
+                let st = if sx * sy > 0.0 { amb_st } else { ret_st };
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(corner.x - sx * bracket_len, corner.y),
+                        corner,
+                        pos2(corner.x, corner.y - sy * bracket_len),
+                    ],
+                    st,
+                ));
+            }
+
+            // 2c. 水平光学折射扫描线簇（8 条高速错落电光青×琥珀黄残影线）
+            const SCAN_ROWS: [(f32, f32, f32, bool); 8] = [
+                (0.14, 0.36, 0.00, true),
+                (0.24, 0.52, 0.18, false),
+                (0.37, 0.44, -0.10, true),
+                (0.49, 0.62, 0.08, false),
+                (0.61, 0.38, -0.16, true),
+                (0.73, 0.56, 0.12, false),
+                (0.82, 0.42, -0.06, true),
+                (0.90, 0.30, 0.22, false),
+            ];
+            for &(y_frac, len_frac, phase_off, is_amber) in &SCAN_ROWS {
+                let sy = rect.top() + h * y_frac;
+                let scan_u = (p2 * 1.35 + phase_off).clamp(0.0, 1.0);
+                let seg_w = w * len_frac;
+                let sx0 = if state.direction >= 0.0 {
+                    rect.left() - seg_w * 0.4 + (w + seg_w * 0.8) * scan_u
+                } else {
+                    rect.right() + seg_w * 0.4 - (w + seg_w * 0.8) * scan_u - seg_w
+                };
+                let sx1 = sx0 + seg_w;
+                let main_c = if is_amber { amber } else { cyan };
+                let echo_c = if is_amber { cyan } else { amber };
+                let line_a = (152.0 * p2_env) as u8;
+                clipped.line_segment(
+                    [pos2(sx0, sy), pos2(sx1, sy)],
+                    Stroke::new(1.35_f32, palette::with_alpha(main_c, line_a)),
+                );
+                // 光学色散微错位残影线（+2px 垂直偏移）
+                clipped.line_segment(
+                    [pos2(sx0 + 18.0, sy + 2.0), pos2(sx1 - 12.0, sy + 2.0)],
+                    Stroke::new(0.8_f32, palette::with_alpha(echo_c, (line_a as f32 * 0.55) as u8)),
+                );
+            }
+
+            // 2d. 目标页极简工业代号角标（如 SEC-01 // CHAT、SEC-03 // MEMORY）
+            let slide_px = (1.0 - (1.0 - p2).powi(3)) * 18.0 - 18.0;
+            paint_endfield_sector_badge(
+                &clipped,
+                rect,
+                state.sector_code(),
+                p2_env,
+                slide_px * state.direction,
+                amber,
+                cyan,
+                obsidian,
+                tp.text_primary,
+            );
+        }
+    }
+
+    // ── Phase 3（280–420ms）：闭式阻尼弹簧 INSTRUMENT_SNAP 四角精密锁定收敛 ──
+    if t >= ENDFIELD_PHASE3_START_SEC {
+        let lock_env = ((1.0 - p3_lock).max(0.0).powf(1.25)).clamp(0.0, 1.0);
+        if lock_env > 0.005 {
+            // 四角大瞄准括弧从 30px 快速向视口边缘 10px 锁止收敛并淡出
+            let margin = 30.0 - 20.0 * p3_lock;
+            let arm = (34.0 - 8.0 * p3_lock).clamp(18.0, 38.0);
+            let outer_st = Stroke::new(
+                1.8_f32,
+                palette::with_alpha(amber, (224.0 * lock_env) as u8),
+            );
+            let inner_st = Stroke::new(
+                1.0_f32,
+                palette::with_alpha(cyan, (186.0 * lock_env) as u8),
+            );
+            let r_out = rect.shrink(margin.min(w * 0.2).min(h * 0.2));
+            let r_in = r_out.shrink(4.0);
+            if r_in.width() > 24.0 && r_in.height() > 24.0 {
+                // 左上
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_out.left(), r_out.top() + arm),
+                        r_out.left_top(),
+                        pos2(r_out.left() + arm, r_out.top()),
+                    ],
+                    outer_st,
+                ));
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_in.left(), r_in.top() + arm * 0.62),
+                        r_in.left_top(),
+                        pos2(r_in.left() + arm * 0.62, r_in.top()),
+                    ],
+                    inner_st,
+                ));
+                // 右上
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_out.right() - arm, r_out.top()),
+                        r_out.right_top(),
+                        pos2(r_out.right(), r_out.top() + arm),
+                    ],
+                    outer_st,
+                ));
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_in.right() - arm * 0.62, r_in.top()),
+                        r_in.right_top(),
+                        pos2(r_in.right(), r_in.top() + arm * 0.62),
+                    ],
+                    inner_st,
+                ));
+                // 右下
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_out.right() - arm, r_out.bottom()),
+                        r_out.right_bottom(),
+                        pos2(r_out.right(), r_out.bottom() - arm),
+                    ],
+                    outer_st,
+                ));
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_in.right() - arm * 0.62, r_in.bottom()),
+                        r_in.right_bottom(),
+                        pos2(r_in.right(), r_in.bottom() - arm * 0.62),
+                    ],
+                    inner_st,
+                ));
+                // 左下
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_out.left(), r_out.bottom() - arm),
+                        r_out.left_bottom(),
+                        pos2(r_out.left() + arm, r_out.bottom()),
+                    ],
+                    outer_st,
+                ));
+                clipped.add(Shape::line(
+                    vec![
+                        pos2(r_in.left(), r_in.bottom() - arm * 0.62),
+                        r_in.left_bottom(),
+                        pos2(r_in.left() + arm * 0.62, r_in.bottom()),
+                    ],
+                    inner_st,
+                ));
+            }
+
+            // 顶/底 1px 冰青收尾锁止脉冲细线
+            let bar_half = (w * 0.42 * (1.0 - 0.35 * p3_lock)).max(24.0);
+            let cx = rect.center().x;
+            clipped.line_segment(
+                [
+                    pos2(cx - bar_half, rect.top() + 3.0),
+                    pos2(cx + bar_half, rect.top() + 3.0),
+                ],
+                Stroke::new(1.2_f32, palette::with_alpha(cyan, (168.0 * lock_env) as u8)),
+            );
+            clipped.line_segment(
+                [
+                    pos2(cx - bar_half * 0.72, rect.bottom() - 3.0),
+                    pos2(cx + bar_half * 0.72, rect.bottom() - 3.0),
+                ],
+                Stroke::new(1.2_f32, palette::with_alpha(amber, (168.0 * lock_env) as u8)),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_endfield_sector_badge(
+    clipped: &Painter,
+    rect: Rect,
+    sector_code: &str,
+    env: f32,
+    dx: f32,
+    amber: Color32,
+    cyan: Color32,
+    obsidian: Color32,
+    text_primary: Color32,
+) {
+    if env <= 0.02 || rect.width() < 260.0 || rect.height() < 120.0 {
+        return;
+    }
+    let badge_w = 218.0_f32.min(rect.width() * 0.48);
+    let badge_h = 34.0_f32;
+    let right = rect.right() - 28.0 + dx;
+    let bottom = rect.bottom() - 36.0;
+    let r = Rect::from_min_max(pos2(right - badge_w, bottom - badge_h), pos2(right, bottom));
+    let cut = 10.0_f32;
+    let poly = vec![
+        r.left_top(),
+        pos2(r.right() - cut, r.top()),
+        pos2(r.right(), r.top() + cut),
+        r.right_bottom(),
+        pos2(r.left() + cut, r.bottom()),
+        pos2(r.left(), r.bottom() - cut),
+    ];
+    clipped.add(Shape::convex_polygon(
+        poly.clone(),
+        palette::with_alpha(obsidian, (218.0 * env) as u8),
+        Stroke::new(1.15_f32, palette::with_alpha(amber, (215.0 * env) as u8)),
+    ));
+    // 左侧 3px 工业琥珀黄竖标 + 顶部冰青微线
+    clipped.rect_filled(
+        Rect::from_min_size(pos2(r.left() + 2.0, r.top() + 3.0), vec2(3.0, r.height() - 13.0)),
+        CornerRadius::ZERO,
+        palette::with_alpha(amber, (238.0 * env) as u8),
+    );
+    clipped.line_segment(
+        [pos2(r.left() + 8.0, r.top() + 1.5), pos2(r.right() - cut - 4.0, r.top() + 1.5)],
+        Stroke::new(1.0_f32, palette::with_alpha(cyan, (195.0 * env) as u8)),
+    );
+    clipped.text(
+        pos2(r.left() + 14.0, r.center().y),
+        Align2::LEFT_CENTER,
+        sector_code,
+        FontId::monospace(12.5),
+        palette::with_alpha(text_primary, (240.0 * env) as u8),
+    );
+    // 右侧微校验方块
+    clipped.rect_filled(
+        Rect::from_min_size(pos2(r.right() - 14.0, r.bottom() - 10.0), vec2(6.0, 4.0)),
+        CornerRadius::ZERO,
+        palette::with_alpha(cyan, (210.0 * env) as u8),
+    );
+}
+
+/// 3f-compat. 终末纪元 · Endfield 兼容切页转场入口（按归一化进度 `progress_0_to_1` 代理至新版三阶段战术光幕引擎）。
 ///
 /// 严守静止 0Hz：`progress_0_to_1 <= 0.001` 或 `>= 0.999` 或低功耗极简模式立即返回零绘制。
+#[allow(dead_code)]
 pub fn paint_endfield_tactical_grid_wipe(
     painter: &Painter,
     rect: Rect,
@@ -1108,69 +1905,19 @@ pub fn paint_endfield_tactical_grid_wipe(
     {
         return;
     }
-
-    let p = progress_0_to_1.clamp(0.0, 1.0);
-    let ease = 1.0 - (1.0 - p).powi(3);
-    let env = (p * PI).sin().powf(0.68);
-    let clipped = painter.with_clip_rect(rect);
-
-    let w = rect.width();
-    let h = rect.height();
-    let scan_x = rect.left() + (w + 120.0) * ease - 60.0;
-    let band_w = (w * 0.14).clamp(48.0, 140.0);
-
-    // 1. 深钛扫描栅格尾迹幕
-    let veil_rect = Rect::from_min_max(
-        pos2((scan_x - band_w).max(rect.left()), rect.top()),
-        pos2(scan_x.min(rect.right()), rect.bottom()),
-    );
-    if veil_rect.width() > 1.0 {
-        clipped.rect_filled(
-            veil_rect,
-            CornerRadius::ZERO,
-            palette::with_alpha(tp.surface_0, (112.0 * env) as u8),
-        );
-        // 尾迹内部精密横向刻度栅格线（每 24px）
-        let grid_st = Stroke::new(
-            0.75_f32,
-            palette::with_alpha(tp.border_glass, (96.0 * env) as u8),
-        );
-        let rows = ((h / 24.0).floor() as usize).min(48);
-        for r in 1..rows {
-            let y = rect.top() + r as f32 * 24.0;
-            clipped.line_segment([pos2(veil_rect.left(), y), pos2(veil_rect.right(), y)], grid_st);
-        }
+    let mut temp_state = EndfieldTransitionState::default();
+    temp_state.active = true;
+    temp_state.motion_mode = MotionMode::Full;
+    temp_state.duration_sec = ENDFIELD_TRANSITION_FULL_DURATION_SEC;
+    temp_state.elapsed_sec =
+        progress_0_to_1.clamp(0.0, 1.0) * ENDFIELD_TRANSITION_FULL_DURATION_SEC;
+    if temp_state.elapsed_sec >= ENDFIELD_PHASE3_START_SEC {
+        let p3 = ((temp_state.elapsed_sec - ENDFIELD_PHASE3_START_SEC)
+            / (ENDFIELD_TRANSITION_FULL_DURATION_SEC - ENDFIELD_PHASE3_START_SEC))
+            .clamp(0.0, 1.0);
+        temp_state.settle_spring.snap(p3);
     }
-
-    // 2. 工业安全明黄前导主扫描刃 + 战术青副校验线
-    if scan_x >= rect.left() - 8.0 && scan_x <= rect.right() + 8.0 {
-        clipped.line_segment(
-            [pos2(scan_x, rect.top()), pos2(scan_x, rect.bottom())],
-            Stroke::new(
-                2.2_f32,
-                palette::with_alpha(tp.accent_primary, (228.0 * env) as u8),
-            ),
-        );
-        clipped.line_segment(
-            [pos2(scan_x - 6.0, rect.top()), pos2(scan_x - 6.0, rect.bottom())],
-            Stroke::new(
-                1.0_f32,
-                palette::with_alpha(tp.accent_secondary, (165.0 * env) as u8),
-            ),
-        );
-
-        // 沿主扫描刃分布的精密标尺短齿（每 32px）
-        let tick_st = Stroke::new(
-            1.0_f32,
-            palette::with_alpha(tp.accent_primary, (196.0 * env) as u8),
-        );
-        let ticks = ((h / 32.0).floor() as usize).min(40);
-        for i in 1..ticks {
-            let ty = rect.top() + i as f32 * 32.0;
-            let len = if i % 4 == 0 { 10.0_f32 } else { 5.0_f32 };
-            clipped.line_segment([pos2(scan_x, ty), pos2(scan_x - len, ty)], tick_st);
-        }
-    }
+    paint_endfield_tactical_curtain_transition(painter, rect, &temp_state, tp);
 }
 
 /// 3c. JOUSKA v3.2 输入框角色同步边缘流光束（柔和呼吸、不刺眼、不挡文字）。
@@ -1648,15 +2395,128 @@ mod tests {
                     MotionMode::Full,
                 );
 
-                // 6. Endfield Industrial procedural backdrop + 240ms tactical grid wipe
+                // 6. Endfield Industrial procedural backdrop + tactical frame + 420ms tactical curtain wipe
                 let ef = ThemeId::EndfieldIndustrial.palette();
                 paint_endfield_industrial_backdrop(p, screen, &ef, false, true);
                 paint_endfield_industrial_backdrop(p, screen, &ef, true, true);
+                paint_endfield_wallpaper_tactical_frame(p, screen, &ef, false, false);
+                paint_endfield_wallpaper_tactical_frame(p, screen, &ef, true, true);
                 paint_endfield_tactical_grid_wipe(p, screen, 0.0, &ef);
                 paint_endfield_tactical_grid_wipe(p, screen, 0.45, &ef);
                 paint_endfield_tactical_grid_wipe(p, screen, 1.0, &ef);
             });
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn v431_endfield_tactical_curtain_transition_phases_0hz_convergence_and_motion_tiers() {
+        let ef = ThemeId::EndfieldIndustrial.palette();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let raw = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        // 1. Full 模式：420ms 三阶段推进（144Hz 步进），Phase 1/2/3 全部产出图元，t >= 420ms 严格停止归零
+        let mut st = EndfieldTransitionState::default();
+        st.trigger("SEC-01 // CHAT", 1.0, MotionMode::Full, false);
+        assert!(st.is_active());
+        assert!((st.duration_sec() - ENDFIELD_TRANSITION_FULL_DURATION_SEC).abs() < 1e-5);
+        assert_eq!(st.sector_code(), "SEC-01 // CHAT");
+
+        let mut saw_phase1 = false;
+        let mut saw_phase2 = false;
+        let mut saw_phase3 = false;
+        let mut settled_step = None;
+        let ctx = egui::Context::default();
+        for step in 0..120 {
+            let active = st.advance(1.0 / 144.0, MotionMode::Full, false);
+            if !active {
+                settled_step = Some(step);
+                break;
+            }
+            let t = st.elapsed_sec();
+            let out = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_endfield_tactical_curtain_transition(ui.painter(), screen, &st, &ef);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+            if t < ENDFIELD_PHASE1_END_SEC {
+                saw_phase1 = true;
+            } else if t < ENDFIELD_PHASE3_START_SEC {
+                saw_phase2 = true;
+            } else {
+                saw_phase3 = true;
+                assert!(st.phase3_lock_progress() >= 0.0 && st.phase3_lock_progress() <= 1.0);
+            }
+        }
+        assert!(saw_phase1 && saw_phase2 && saw_phase3, "must traverse all 3 phases");
+        assert!(
+            settled_step.is_some(),
+            "Full 420ms transition must settle cleanly within 120 frames at 144Hz"
+        );
+        assert!(!st.is_active(), "settled transition must be inactive");
+        assert!(!st.advance(1.0 / 144.0, MotionMode::Full, false));
+
+        // 验证收敛后绘制不再请求任何重绘（100% 回归 0Hz 静止守恒；egui 新建 Context 首帧自动布局预热，校验第 2 帧）
+        let idle_ctx = egui::Context::default();
+        let _warmup = idle_ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_endfield_tactical_curtain_transition(ui.painter(), screen, &st, &ef);
+            });
+        });
+        let idle_out = idle_ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_endfield_tactical_curtain_transition(ui.painter(), screen, &st, &ef);
+            });
+        });
+        let delay = idle_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert_eq!(
+            delay,
+            std::time::Duration::MAX,
+            "completed Endfield transition must never request continuous repaints (0Hz idle)"
+        );
+
+        // 2. 切出第 13 主题瞬时清零零残留
+        st.trigger("SEC-03 // MEMORY", -1.0, MotionMode::Full, false);
+        assert!(st.advance(0.08, MotionMode::Full, false));
+        assert!(st.is_active());
+        st.reset();
+        assert!(!st.is_active());
+        assert_eq!(st.elapsed_sec(), 0.0);
+        assert!(!st.advance(0.016, MotionMode::Full, false));
+
+        // 3. MotionMode::Reduced：180ms 轻量淡入扫线且按时归零
+        st.trigger("SEC-02 // STAGE", 1.0, MotionMode::Reduced, false);
+        assert!(st.is_active());
+        assert!((st.duration_sec() - ENDFIELD_TRANSITION_REDUCED_DURATION_SEC).abs() < 1e-5);
+        assert!(st.advance(0.05, MotionMode::Reduced, false));
+        let red_out = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_endfield_tactical_curtain_transition(ui.painter(), screen, &st, &ef);
+            });
+        });
+        assert!(!red_out.shapes.is_empty());
+        for _ in 0..8 {
+            st.advance(0.03, MotionMode::Reduced, false);
+        }
+        assert!(!st.is_active(), "Reduced 180ms transition must settle cleanly");
+
+        // 4. MotionMode::Off 与低功耗模式：0ms 瞬切、零唤醒
+        st.trigger("SEC-07 // SYSTEM", 1.0, MotionMode::Off, false);
+        assert!(!st.is_active());
+        st.trigger("SEC-07 // SYSTEM", 1.0, MotionMode::Full, true);
+        assert!(!st.is_active());
+        // 运行中切至 Off 或低功耗立即归零
+        st.trigger("SEC-13 // ENDFIELD", 1.0, MotionMode::Full, false);
+        assert!(st.is_active());
+        assert!(!st.advance(0.016, MotionMode::Off, false));
+        assert!(!st.is_active());
     }
 }

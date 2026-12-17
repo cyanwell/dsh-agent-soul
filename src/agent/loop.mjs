@@ -494,6 +494,9 @@ export class AgentLoop {
     this.__sessionModelConfigs = new Map();
     this.__sessionPrefixFingerprints = new Map();
     this.__sessionEngineSnapshots = new Map();
+    this.__maxSessionModelConfigs = 512;
+    this.__maxSessionPrefixFingerprints = 256;
+    this.__maxSessionEngineSnapshots = 256;
     // ★ v4.1：按 sessionId 隔离的有界预算快照 Map（上限 64 条 LRU），根治多会话并发覆写 /api/context/vitals；
     //   同时保留 __lastBudget / __budgetSession 字段用于向后兼容旧调用方。
     this.__sessionBudgets = new Map();
@@ -515,6 +518,18 @@ export class AgentLoop {
     }), { pinned: Boolean(pinNativePressure === true) });
   }
 
+  /** 有界 LRU 写入，防止数百轮/数千会话长程运行导致 Map 无界增长。 */
+  #setBoundedMap(map, key, value, maxSize) {
+    if (!(map instanceof Map)) return;
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
   /** 释放当前 AgentLoop 注册的进程级水位读取器句柄。 */
   dispose() {
     const unregister = this.__unregisterNativePressure;
@@ -522,6 +537,10 @@ export class AgentLoop {
     if (typeof unregister === 'function') {
       try { unregister(); } catch {}
     }
+    this.__lastRuntimeTails?.clear?.();
+    this.__sessionPrefixFingerprints?.clear?.();
+    this.__sessionEngineSnapshots?.clear?.();
+    this.__sessionBudgets?.clear?.();
   }
 
   /** 写入一条完整工具调用输出至内存 LRU（保留最近 200 条且 ≤16 MiB，跨轮同名 callId 零覆写）。 */
@@ -718,7 +737,7 @@ export class AgentLoop {
         : normalizeReasoningEffort(patch.reasoningEffort);
     }
     next.updatedAt = new Date().toISOString();
-    this.__sessionModelConfigs.set(sid, next);
+    this.#setBoundedMap(this.__sessionModelConfigs, sid, next, this.__maxSessionModelConfigs);
     return { ...next };
   }
 
@@ -3006,7 +3025,7 @@ export class AgentLoop {
       let currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
       const prevFp = this.__sessionPrefixFingerprints.get(sessionId) || null;
       let stability = analyzePrefixCacheStability(prevFp, currFp);
-      this.__sessionPrefixFingerprints.set(sessionId, currFp);
+      this.#setBoundedMap(this.__sessionPrefixFingerprints, sessionId, currFp, this.__maxSessionPrefixFingerprints);
 
       let ccpReport = buildCcpReport({
         prepared,
@@ -3183,7 +3202,7 @@ export class AgentLoop {
               runtimeTail = prepared.runtimeTail || null;
               currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
               stability = analyzePrefixCacheStability(prevFp, currFp);
-              this.__sessionPrefixFingerprints.set(sessionId, currFp);
+              this.#setBoundedMap(this.__sessionPrefixFingerprints, sessionId, currFp, this.__maxSessionPrefixFingerprints);
               ccpReport = buildCcpReport({
                 prepared,
                 focusState: currentFocusState,
@@ -3421,7 +3440,7 @@ export class AgentLoop {
         focusState: currentFocusState,
         at: telemetryAt,
       };
-      this.__sessionEngineSnapshots.set(sessionId, {
+      this.#setBoundedMap(this.__sessionEngineSnapshots, sessionId, {
         sessionId,
         step: steps,
         sixSlotBreakdown: prepared.sixSlotBreakdown,
@@ -3450,7 +3469,7 @@ export class AgentLoop {
         latestManifest: recordedManifest,
         focusState: currentFocusState,
         updatedAt: telemetryEvent.at,
-      });
+      }, this.__maxSessionEngineSnapshots);
       emit(telemetryEvent);
 
       if (signal && signal.aborted) {
@@ -3800,7 +3819,7 @@ export class AgentLoop {
           const wdStats = typeof activeWatchdog.getStats === 'function' ? activeWatchdog.getStats() : null;
           const prevSnap = this.__sessionEngineSnapshots.get(sessionId);
           if (prevSnap && wdStats) {
-            this.__sessionEngineSnapshots.set(sessionId, { ...prevSnap, watchdog: wdStats });
+            this.#setBoundedMap(this.__sessionEngineSnapshots, sessionId, { ...prevSnap, watchdog: wdStats }, this.__maxSessionEngineSnapshots);
           }
           const stopReason = activeWatchdog.stopReason || 'watchdog_behavior_break';
           const reason = (wdStats && wdStats.lastBehaviorSignal && wdStats.lastBehaviorSignal.summary)

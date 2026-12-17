@@ -534,6 +534,16 @@ try {
 // —— 器官：换气（huanqi）——
 // ★ 这不是复制粘贴：它挂在 loop 的观察点上，用新运行时自己的流做判定。
 const huanqiByRound = new Map();
+const MAX_HUANQI_SESSIONS = 256;
+function touchHuanqiSession(sid, detector) {
+  if (huanqiByRound.has(sid)) huanqiByRound.delete(sid);
+  huanqiByRound.set(sid, detector);
+  while (huanqiByRound.size > MAX_HUANQI_SESSIONS) {
+    const oldest = huanqiByRound.keys().next().value;
+    if (oldest === undefined) break;
+    huanqiByRound.delete(oldest);
+  }
+}
 // ★★ 2026-11-10（三项死读数修复之一）：**把判定表挂到 loop 上**。
 //   在这之前，server.mjs 的 /api/organs 读 `loop.__huanqiByRound`，而全库没有一处给它赋值 ——
 //   于是那张卡永远读到空表、再取一个不存在的字段，界面上长期写着「0 / 3」。
@@ -546,10 +556,12 @@ loop.organs.push({
     const hqCfg = (config.organs && config.organs.huanqi) || {};
     if (hqCfg.enabled === false) return;
     if (!huanqiByRound.has(obs.sessionId)) {
-      huanqiByRound.set(obs.sessionId, new HuanqiDetector({
+      touchHuanqiSession(obs.sessionId, new HuanqiDetector({
         stallThreshold: Number(hqCfg.stallThreshold) || 3,
         containmentMin: Number.isFinite(Number(hqCfg.containmentMin)) ? Number(hqCfg.containmentMin) : 0.85,
       }));
+    } else {
+      touchHuanqiSession(obs.sessionId, huanqiByRound.get(obs.sessionId));
     }
   },
   afterCall: (obs) => {
@@ -1913,6 +1925,13 @@ server.on('request', (req, res) => {
     let u0 = null;
     let p0 = '';
     try { u0 = new URL(req.url, 'http://localhost'); p0 = u0.pathname; } catch { p0 = ''; }
+    // ★ v4.3.1 /api/health 极速快车道：通过 hostAllowed 校验后，跳过外层 30+ 路由与鉴权开销直通内层健康检查
+    if (p0 === '/api/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+      for (const fn of baseRouteListeners) {
+        try { fn.call(server, req, res); } catch { /* ignore */ }
+      }
+      return;
+    }
     if (outerAuthGate(req, res, p0)) return;
     if (readonlyEnabled() && req.method !== 'GET' && req.method !== 'HEAD' && p0 !== '/api/shutdown' && p0 !== '/mcp') {
       const v0 = classifyHttp(req.method, p0);

@@ -136,6 +136,8 @@ export function configureConnection(db, options) {
       // WAL 是持久属性，只在可写连接上设；只读连接设它会报错。
       db.exec('PRAGMA journal_mode = WAL');
       execPragmaSafe('PRAGMA wal_autocheckpoint = 1000');
+      // 限制 checkpoint 后 WAL 留存上限（64 MiB），避免长程高频写入导致 -wal 文件长期膨胀拖慢读放大。
+      execPragmaSafe('PRAGMA journal_size_limit = 67108864');
     }
   }
   return {
@@ -146,6 +148,76 @@ export function configureConnection(db, options) {
     tempStore: readPragmaSafe('PRAGMA temp_store', 'temp_store'),
     mmapSize: readPragmaSafe('PRAGMA mmap_size', 'mmap_size'),
     walAutocheckpoint: !readOnly && !isMemory ? readPragmaSafe('PRAGMA wal_autocheckpoint', 'wal_autocheckpoint') : null,
+    journalSizeLimit: !readOnly && !isMemory ? readPragmaSafe('PRAGMA journal_size_limit', 'journal_size_limit') : null,
     readOnly,
   };
+}
+
+const ALLOWED_WAL_CHECKPOINT_MODES = new Set(['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE']);
+
+/**
+ * 安全的非阻塞 WAL checkpoint 助手：
+ * - 只读连接或内存库严格跳过（0 写盘）；
+ * - 默认使用 PASSIVE 模式，不等待/不阻塞并发活跃读者；
+ * - 任何异常均安全降级返回，绝不拖垮主流程或关闭流程。
+ */
+export function checkpointWal(db, options = {}) {
+  const o = options || {};
+  if (!db || typeof db.prepare !== 'function') {
+    return { ok: false, skipped: true, reason: 'invalid-db' };
+  }
+  if (db.__readOnly === true || o.readOnly === true) {
+    return { ok: true, skipped: true, reason: 'readonly' };
+  }
+  const rawMode = String(o.mode || 'PASSIVE').trim().toUpperCase();
+  const mode = ALLOWED_WAL_CHECKPOINT_MODES.has(rawMode) ? rawMode : 'PASSIVE';
+  try {
+    const jm = db.prepare('PRAGMA journal_mode').get();
+    const journalMode = jm && typeof jm.journal_mode === 'string' ? jm.journal_mode.toLowerCase() : '';
+    if (journalMode !== 'wal') {
+      return { ok: true, skipped: true, reason: 'not-wal', journalMode };
+    }
+    const row = db.prepare('PRAGMA wal_checkpoint(' + mode + ')').get();
+    return {
+      ok: true,
+      skipped: false,
+      mode,
+      busy: row ? Number(row.busy) || 0 : 0,
+      log: row ? Number(row.log) || 0 : 0,
+      checkpointed: row ? Number(row.checkpointed) || 0 : 0,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      mode,
+      error: String((err && err.message) || err),
+    };
+  }
+}
+
+/**
+ * 针对异步 SQLite 写路径的瞬时 SQLITE_BUSY / database is locked 轻量退避重试。
+ */
+export async function withSqliteBusyRetry(fn, options = {}) {
+  const maxRetries = Math.max(0, Math.min(8, Math.floor(Number(options.maxRetries ?? 3))));
+  const baseDelayMs = Math.max(5, Math.min(500, Math.floor(Number(options.baseDelayMs ?? 15))));
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      const msg = String((err && err.message) || err || '');
+      const code = String((err && err.code) || '');
+      const isBusy = /SQLITE_BUSY|database is locked|database table is locked/i.test(msg)
+        || code === 'SQLITE_BUSY'
+        || code === 'ERR_SQLITE_ERROR' && /locked|busy/i.test(msg);
+      if (!isBusy || attempt >= maxRetries) throw err;
+      const jitter = Math.floor(Math.random() * baseDelayMs);
+      const waitMs = baseDelayMs * (1 << attempt) + jitter;
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+  throw lastErr;
 }

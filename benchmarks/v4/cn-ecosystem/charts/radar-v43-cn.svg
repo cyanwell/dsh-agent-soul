@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720">
 <rect width="1200" height="720" fill="#FAF8F4"/>
-<text x="48" y="40" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="22" font-weight="700" fill="#1C1B18">多维能力剖面雷达图：AgentSoul ECHO v4.3 vs 头部开源记忆系统</text>
-<text x="48" y="64" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12.5" fill="#645F55">六维全量同尺实测（0%–100%）· 展示 ECHO v4.3、综合前 4 名国内/社区插件与国际基线对比</text>
+<text x="48" y="40" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="22" font-weight="700" fill="#1C1B18">多维能力剖面雷达图：AgentSoul ECHO v4.3.1 vs 头部开源记忆系统</text>
+<text x="48" y="64" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12.5" fill="#645F55">六维全量同尺实测（0%–100%）· 展示 ECHO v4.3.1、综合前 4 名国内/社区插件与国际基线对比</text>
 <polygon points="365.0,338.0 405.7,361.5 405.7,408.5 365.0,432.0 324.3,408.5 324.3,361.5" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
 <text x="371.0" y="342.0" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">20%</text>
 <polygon points="365.0,291.0 446.4,338.0 446.4,432.0 365.0,479.0 283.6,432.0 283.6,338.0" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
@@ -65,13 +65,13 @@
 <circle cx="365.0" cy="447.7" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
 <circle cx="282.3" cy="432.8" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
 <circle cx="248.0" cy="317.4" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
-<polygon points="365.0,254.8 423.7,351.1 563.2,499.4 365.0,565.0 176.6,493.7 249.7,318.4" fill="rgba(29, 78, 216, 0.20)" stroke="#1D4ED8" stroke-width="3" stroke-linejoin="round"/>
-<circle cx="365.0" cy="254.8" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<polygon points="365.0,237.9 423.7,351.1 563.2,499.4 365.0,560.5 176.6,493.7 248.0,317.4" fill="rgba(29, 78, 216, 0.20)" stroke="#1D4ED8" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="365.0" cy="237.9" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
 <circle cx="423.7" cy="351.1" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
 <circle cx="563.2" cy="499.4" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="365.0" cy="565.0" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="365.0" cy="560.5" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
 <circle cx="176.6" cy="493.7" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="249.7" cy="318.4" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="248.0" cy="317.4" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
 <rect x="710" y="96" width="452" height="572" rx="10" fill="#FFFFFF" stroke="#E6E0D4" stroke-width="1.2"/>
 <text x="730" y="126" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="14.5" font-weight="700" fill="#1C1B18">六维精确分值对照表</text>
 <text x="730" y="152" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">系统 / 版本</text>
@@ -84,14 +84,14 @@
 <line x1="726" y1="164" x2="1146" y2="164" stroke="#E6E0D4" stroke-width="1"/>
 <rect x="722" y="178" width="428" height="44" rx="6" fill="#EFF6FF"/>
 <rect x="730" y="190" width="10" height="10" rx="2" fill="#1D4ED8"/>
-<text x="746" y="199" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="700" fill="#1D4ED8">ECHO v4.3</text>
-<text x="746" y="214" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">4.3.0 @1947776</text>
-<text x="912" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">55.4</text>
+<text x="746" y="199" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="700" fill="#1D4ED8">ECHO v4.3.1</text>
+<text x="746" y="214" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">4.3.1 @1947776</text>
+<text x="912" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">62.6</text>
 <text x="954" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">28.8</text>
 <text x="996" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">97.4</text>
-<text x="1038" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">76.6</text>
+<text x="1038" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">74.7</text>
 <text x="1080" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">92.5</text>
-<text x="1124" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">56.7</text>
+<text x="1124" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">57.5</text>
 <line x1="730" y1="224" x2="1142" y2="224" stroke="#E6E0D4" stroke-width="0.7"/>
 <rect x="730" y="250" width="10" height="10" rx="2" fill="#0F766E"/>
 <text x="746" y="259" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">Meow Memory</text>
@@ -143,8 +143,8 @@
 <text x="1080" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">20.4</text>
 <text x="1124" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">44.2</text>
 <text x="730" y="550" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" font-weight="700" fill="#1C1B18">核心洞见</text>
-<text x="730" y="569" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">• ECHO v4.3 在治理(97.4)、重拼(92.5)、拒答(76.6) 三维领跑全场。</text>
-<text x="730" y="587" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">• 头部开源插件在英文长程召回(70%+)表现强劲，但在抗过期拒答与</text>
-<text x="730" y="603" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">  零文件论文重拼维度存在明显结构性短板。</text>
+<text x="730" y="569" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">• ECHO v4.3.1 在治理(97.4)、重拼(92.5)、拒答(74.7) 三维领跑全场。</text>
+<text x="730" y="587" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">• 长程召回已跃升至 62.6%（T1 82.9% 全场第一），头部开源插件在</text>
+<text x="730" y="603" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">  抗过期拒答与零文件论文重拼维度仍存在明显结构性短板。</text>
 <text x="48" y="702" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">注：各维度均由对应赛道实测分严格映射（单位：%），原始四元组数据见 v43-cn-ecosystem-academic-report.json</text>
 </svg>

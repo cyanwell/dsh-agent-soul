@@ -138,6 +138,7 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "本地尚未安装 P3R 高清壁纸",
     "前往在线商店一键下载",
     "前往 P3R 高清双画风速切舞台",
+    "终末纪元 P3R",
     "深色战术",
     "浅色高调",
     "生效中",
@@ -175,6 +176,7 @@ impl ThemeCenterTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn subtitle_zh(self) -> &'static str {
         match self {
             Self::Flagship11 => "13 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
@@ -5098,7 +5100,20 @@ fn render_p3r_stage_top_bar(
         P3rWallpaperStyle::Portrait => "2:3 负空间立绘",
     };
 
-    let (status_label, status_col) = if state.draft_theme == ThemeId::P3rReload {
+    let endfield_slug = crate::ui_assets::P3R_ENDFIELD_SLUG;
+    let is_endfield_p3r_active = state.draft_theme == ThemeId::P3rReload
+        && state
+            .draft_overrides
+            .p3r_wallpaper_slug
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(endfield_slug));
+
+    let (status_label, status_col) = if is_endfield_p3r_active {
+        (
+            "当前生效：终末纪元 · P3R 专属壁纸".to_string(),
+            Color32::from_rgb(0xF5, 0xD8, 0x00),
+        )
+    } else if state.draft_theme == ThemeId::P3rReload {
         if let Some(ref cid) = state.draft_overrides.p3r_cast_id {
             if let Some(spec) = p3r_cast_spec(cid) {
                 let (nm, _) = p3r_cast_display_meta(spec);
@@ -5167,6 +5182,26 @@ fn render_p3r_stage_top_bar(
                 state.enter_preview(ThemeId::P3rReload, clean.clone());
                 state.p3r_slash_wipe_until = Some(elapsed + 0.28);
                 state.set_feedback("已还原 P3R 默认配色与默认背景", true, elapsed);
+                out.action = Some(ThemeCenterAction::Preview {
+                    theme: ThemeId::P3rReload,
+                    overrides: clean,
+                });
+            }
+
+            // 特约芯片：终末纪元 · P3R 专属壁纸一键选用
+            let endfield_amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+            if interactive_chip(ui, tp, "终末纪元 P3R", is_endfield_p3r_active, endfield_amber)
+                .on_hover_text("选用终末纪元 · P3R 专属壁纸（endfield_s2）作为当前 P3R 舞台背景")
+                .clicked()
+            {
+                let mut next_ov = state.draft_overrides.clone();
+                next_ov.p3r_wallpaper_slug = Some(endfield_slug.to_string());
+                next_ov.backdrop_mode = BackdropMode::Image;
+                let clean = next_ov.sanitized();
+                state.p3r_style_filter = P3rWallpaperStyle::AllOut;
+                state.enter_preview(ThemeId::P3rReload, clean.clone());
+                state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                state.set_feedback("已切换至终末纪元 · P3R 专属壁纸", true, elapsed);
                 out.action = Some(ThemeCenterAction::Preview {
                     theme: ThemeId::P3rReload,
                     overrides: clean,
@@ -5640,15 +5675,31 @@ fn render_p3r_live_stage_preview(
     let cast_pal = p3r_cast_palette(spec.id).unwrap_or_else(|| ThemeId::P3rReload.palette());
     let (display_zh, sub_en) = p3r_cast_display_meta(spec);
 
+    let endfield_slug = crate::ui_assets::P3R_ENDFIELD_SLUG;
+    let is_endfield_override = state.draft_theme == ThemeId::P3rReload
+        && state
+            .draft_overrides
+            .p3r_wallpaper_slug
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(endfield_slug));
+
     let catalog_owned_has_any = assets
         .as_ref()
         .and_then(|a| a.p3r_catalog)
         .is_some_and(|c| !c.entries().is_empty());
-    let exact_entry: Option<P3rWallpaperEntry> = assets
-        .as_ref()
-        .and_then(|a| a.p3r_catalog)
-        .and_then(|c| find_p3r_wallpaper_exact_style(Some(c), spec.id, state.p3r_style_filter))
-        .cloned();
+    let exact_entry: Option<P3rWallpaperEntry> = if is_endfield_override {
+        assets
+            .as_ref()
+            .and_then(|a| a.p3r_catalog)
+            .and_then(|c| c.find_endfield_p3r())
+            .cloned()
+    } else {
+        assets
+            .as_ref()
+            .and_then(|a| a.p3r_catalog)
+            .and_then(|c| find_p3r_wallpaper_exact_style(Some(c), spec.id, state.p3r_style_filter))
+            .cloned()
+    };
 
     let is_persisted_exact = state.persisted_theme == ThemeId::P3rReload
         && !state.is_previewing()
@@ -6537,19 +6588,38 @@ fn paint_miniature_desktop_mockup(
         let clipped = painter.with_clip_rect(rect);
         soul_gfx::paint_endfield_industrial_backdrop(&clipped, rect, pal, false, false);
         if let Some((tex_id, sz)) = bg_thumb {
-            let uv = compute_cover_uv(rect, sz, 0.5, 0.5);
+            // 人物脸部黄金避让构图（不裁头、通透克制战术暗角）
+            let uv = compute_cover_uv(rect, sz, 0.56, 0.16);
             clipped.image(
                 tex_id,
                 rect,
                 uv,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 96),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 218),
             );
+            soul_gfx::paint_endfield_wallpaper_tactical_frame(&clipped, rect, pal, false, false);
         }
+        // 工业琥珀黄 × 冰青双轨斜切装饰边框
+        let amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+        let ice = Color32::from_rgb(0x38, 0xE8, 0xFF);
         painter.rect_stroke(
             rect,
             cr,
-            Stroke::new(1.15_f32, pal.border_glass),
+            Stroke::new(1.15_f32, palette::mix_color(pal.border_glass, amber, 0.42, 224)),
             StrokeKind::Inside,
+        );
+        clipped.line_segment(
+            [
+                pos2(rect.left() + 8.0, rect.top() + 1.5),
+                pos2(rect.left() + rect.width() * 0.42, rect.top() + 1.5),
+            ],
+            Stroke::new(1.2_f32, palette::with_alpha(amber, 210)),
+        );
+        clipped.line_segment(
+            [
+                pos2(rect.left() + rect.width() * 0.45, rect.top() + 1.5),
+                pos2(rect.right() - 12.0, rect.top() + 1.5),
+            ],
+            Stroke::new(1.0_f32, palette::with_alpha(ice, 185)),
         );
     } else if matches!(tid, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain) {
         let clipped = painter.with_clip_rect(rect);

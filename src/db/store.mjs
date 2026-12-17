@@ -4,7 +4,7 @@
 // 只读模式（mode: 'readonly'）永远不迁移；库没迁移就抛 MIGRATION_REQUIRED；
 // 库比代码新（v99）时读和写都抛 SCHEMA_TOO_NEW —— 不降级、也不引导人去迁移。
 
-import { openDatabase, configureConnection, engineInfo, assertEngine } from './engine.mjs';
+import { openDatabase, configureConnection, checkpointWal, engineInfo, assertEngine } from './engine.mjs';
 import { readSchemaState, migrate as runMigrations } from './migrate.mjs';
 import { ingestRecord, hashFrame } from './ingest.mjs';
 import { parsePtr, makePtr, DSH_NAMESPACE, V4_NAMESPACE } from './ptr.mjs';
@@ -1606,10 +1606,19 @@ export function openMetaStore(options) {
       };
     },
 
+    checkpointWal(opts = {}) {
+      store.assertOpen();
+      if (readOnly || isMemory) return { ok: true, skipped: true, reason: readOnly ? 'readonly' : 'memory' };
+      return checkpointWal(db, opts);
+    },
+
     close() {
       if (closed) return false;
       echoProofCache = null;
       closed = true;
+      if (!readOnly && !isMemory) {
+        try { checkpointWal(db, { mode: 'PASSIVE' }); } catch { /* ignore */ }
+      }
       db.close();
       return true;
     },

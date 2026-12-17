@@ -21,9 +21,10 @@ pub mod stencil;
 
 #[allow(unused_imports)]
 pub use aesthetics::{
-    paint_endfield_industrial_backdrop, paint_endfield_tactical_grid_wipe,
+    paint_endfield_industrial_backdrop, paint_endfield_tactical_curtain_transition,
+    paint_endfield_tactical_grid_wipe, paint_endfield_wallpaper_tactical_frame,
     paint_horizon_event_horizon_backdrop, paint_mood_border_beam, paint_p3r_diagonal_wipe,
-    paint_rack_focus_scrim, MoodBeamState,
+    paint_rack_focus_scrim, EndfieldTransitionState, MoodBeamState,
 };
 #[allow(unused_imports)]
 pub use blur_cache::{
@@ -543,32 +544,55 @@ impl SdfSurfaceStyle {
                     [2.0, 14.0, 2.0, 14.0]
                 };
                 shape = ClipShape::Chamfer45 { corners };
+                // 保持人物周围通透克制且严守暗底高可读性
                 fa = if tp.is_light {
-                    raw_a.max(242)
+                    raw_a.max(240)
                 } else {
-                    raw_a.max(232)
+                    raw_a.max(216)
                 };
-                fill_top = palette::shift_rgb(raw_fill, 4, 5, 6, fa);
+                fill_top = palette::shift_rgb(raw_fill, 5, 6, 8, fa);
                 fill_bottom = palette::shift_rgb(raw_fill, -3, -3, -2, fa);
                 border_width = 1.15;
+                let endfield_amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+                let endfield_ice = Color32::from_rgb(0x38, 0xE8, 0xFF);
+                let amber_anchor = if tp.id == crate::theme::ThemeId::EndfieldIndustrial {
+                    endfield_amber
+                } else {
+                    accent_col
+                };
+                let ice_anchor = if tp.id == crate::theme::ThemeId::EndfieldIndustrial {
+                    endfield_ice
+                } else {
+                    tp.accent_secondary
+                };
                 border_color = palette::mix_color(
                     tp.border_glass,
-                    accent_col,
-                    if near_mouse { 0.44 } else { 0.24 },
-                    if tp.is_light { 228 } else { 216 },
+                    amber_anchor,
+                    if near_mouse { 0.56 } else { 0.34 },
+                    if tp.is_light { 228 } else { 222 },
                 );
-                border_color_alt = Color32::TRANSPARENT;
+                // 工业琥珀黄 × 冰青克制双轨边线渐变（dual_rail_glow = 0.0 保持硬朗精密边缘、零廉价霓虹）
+                border_color_alt = if top_shimmer || near_mouse || accent.is_some() {
+                    palette::mix_color(
+                        tp.border_glass,
+                        ice_anchor,
+                        if near_mouse { 0.52 } else { 0.32 },
+                        if tp.is_light { 216 } else { 214 },
+                    )
+                } else {
+                    Color32::TRANSPARENT
+                };
                 dual_rail_glow = 0.0;
                 double_border_inset = 0.0;
                 double_border_color = Color32::TRANSPARENT;
                 shadow_color = if tp.is_light {
                     palette::mix_color(tp.text_primary, tp.bg_deep, 0.30, 24)
                 } else {
-                    palette::with_alpha(tp.bg_deep, 118)
+                    palette::with_alpha(tp.bg_deep, 126)
                 };
-                shadow_blur = if tp.is_light { 5.0 } else { 6.5 };
+                shadow_blur = if tp.is_light { 5.0 } else { 7.0 };
                 shadow_offset = vec2(0.0, 2.0);
-                shimmer_strength = if top_shimmer { 0.48 } else { 0.22 };
+                shimmer_strength = if top_shimmer { 0.54 } else { 0.26 };
                 blur_layer = BlurSourceLayer::None;
                 refraction_strength = 0.0;
                 noise_amount = tp.noise_amount.max(0.014);

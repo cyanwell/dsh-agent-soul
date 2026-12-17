@@ -15,10 +15,14 @@ import {
   searchEchoSourceVectors,
 } from '../../../src/db/index.mjs';
 import {
+  classifyQueryIntent,
+  evaluateTextOverlap,
   fuseHybridCandidates,
   evaluateCragGate,
   INTENT_WEIGHTS,
 } from '../../../src/db/echo-hybrid-search.mjs';
+import { EXTENDED_EN_STOP_WORDS, normalizeEnglishStemLite, scoreDualFieldBm25f } from '../../../src/db/echo-adaptive-fusion.mjs';
+import { extractTemporalQuerySpec, filterByOrdinalVisibility } from '../../../src/db/echo-temporal.mjs';
 import {
   createStructuralBm25fIndex,
   inferDocumentIdFromEnvelope,
@@ -60,12 +64,6 @@ import {
 
 const PAPER_SOURCE_ID = 'v4-comp-paper-pool';
 const PAPER_SESSION_ID = 'paper-memory-pool';
-
-const EN_STOP = new Set([
-  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were', 'have',
-  'has', 'been', 'their', 'which', 'also', 'into', 'than', 'more', 'most', 'only',
-  'can', 'may', 'our', 'not', 'but', 'all', 'any', 'one', 'two', 'use', 'using',
-]);
 
 // Identical 15 domain-agnostic academic section queries as paper-reconstruct-eval.mjs (zero paper-specific terms)
 const GENERIC_SECTION_QUERIES = Object.freeze([
@@ -1137,8 +1135,9 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
   function buildFtsOrQuery(queryText) {
     const terms = (String(queryText ?? '').match(/[A-Za-z0-9][A-Za-z0-9._-]{1,}|[\u4e00-\u9fff]{2,}/g) || [])
       .map((t) => t.replace(/"/g, '').trim())
-      .filter((t) => t.length >= 2 && !EN_STOP.has(t.toLowerCase()));
-    const uniq = Array.from(new Set(terms)).slice(0, 14);
+      .filter((t) => t.length >= 2 && !EXTENDED_EN_STOP_WORDS.has(t.toLowerCase())
+        && !( /^[a-z]+$/i.test(t) && EXTENDED_EN_STOP_WORDS.has(normalizeEnglishStemLite(t))));
+    const uniq = Array.from(new Set(terms));
     if (!uniq.length) return null;
     return uniq.map((t) => `"${t}"`).join(' OR ');
   }
@@ -1166,6 +1165,7 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
           wordOrd: Number(r.word_ord),
           bm25: Number(r.bm25_score),
           score: Number((1 / (1 + Math.max(0, -Number(r.bm25_score) > 0 ? 0 : 1) + Math.exp(Number(r.bm25_score) / 6))).toFixed(6)),
+          seq: Number(r.seq),
           rawText: r.text,
         }));
       } catch {
@@ -1190,6 +1190,7 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
         const w = m ? getBySeqStmt.get(PAPER_SOURCE_ID, m[1], Number(m[2])) : null;
         return {
           ptr,
+          seq: Number(m?.[2] || 0),
           wordOrd: w ? Number(w.word_ord) : -1,
           score: Number(r.score ?? 0),
           rawText: w ? w.text : '',
@@ -1223,6 +1224,8 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
       searchEchoHybrid(query, { limit = 8, targetPaperId = null } = {}) {
         telemetry.retrievalSteps += 1;
         telemetry.hybridCalls += 1;
+        const temporalSpec = extractTemporalQuerySpec(query);
+        const packedLimit = temporalSpec.ordinalAnchor ? Math.min(6, limit) : limit;
 
         let ftsQueryStr = String(query ?? '');
         if (targetPaperId) {
@@ -1233,9 +1236,9 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
           if (stripped.length >= 2) ftsQueryStr = stripped;
         }
 
-        const ftsRaw = runBm25Internal(ftsQueryStr, Math.max(limit * 2, 16));
-        const vecRaw = runVectorInternal(query, Math.max(limit * 2, 16));
-        const structRaw = structuralIndex.scoreQuery(query, {
+        let ftsRaw = runBm25Internal(ftsQueryStr, Math.max(limit * 2, 16));
+        let vecRaw = runVectorInternal(query, Math.max(limit * 2, 16));
+        let structRaw = structuralIndex.scoreQuery(query, {
           limit: Math.max(limit * 3, 24),
           sourceId: PAPER_SOURCE_ID,
           documentId: targetPaperId || '',
@@ -1244,30 +1247,47 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
           multiAnchor: true,
         });
 
-        const ftsItems = ftsRaw.map((h) => ({
+        if (temporalSpec.ordinalAnchor) {
+          const visibilityOptions = { topK: Number.MAX_SAFE_INTEGER };
+          ftsRaw = filterByOrdinalVisibility(ftsRaw, temporalSpec, visibilityOptions);
+          vecRaw = filterByOrdinalVisibility(vecRaw, temporalSpec, visibilityOptions);
+          structRaw = filterByOrdinalVisibility(structRaw.map((hit) => {
+            const seqMatch = /#seq=(\d+)/.exec(String(hit.id || hit.ptr || ''));
+            return { ...hit, ...(seqMatch ? { seq: Number(seqMatch[1]) } : {}) };
+          }), temporalSpec, visibilityOptions);
+        }
+
+        const ftsDualScores = scoreDualFieldBm25f(query, ftsRaw.map((hit) => hit.rawText));
+        const ftsDualScoreByIndex = new Map(ftsDualScores.map((item) => [item.index, item.score]));
+
+        const ftsItems = ftsRaw.map((h, index) => {
+          const overlap = evaluateTextOverlap(h.rawText, classifyQueryIntent(query));
+          return ({
           key: h.ptr, id: h.ptr, ptr: h.ptr, echoSourceId: PAPER_SOURCE_ID,
-          text: h.rawText, bm25: h.bm25, channelScore: h.score,
-        }));
-        const vectorItems = vecRaw.map((h) => ({
+          seq: h.seq, text: h.rawText, bm25: h.bm25, overlap,
+          channelScore: Number(overlap.weightedLexicalCoverage || 0) + Math.log1p(ftsDualScoreByIndex.get(index) || 0),
+        });
+        });
+        const vectorItems = vecRaw.map((h) => {
+          const overlap = evaluateTextOverlap(h.rawText, classifyQueryIntent(query));
+          return ({
           key: h.ptr, id: h.ptr, ptr: h.ptr, echoSourceId: PAPER_SOURCE_ID,
-          text: h.rawText, cosine: h.score, channelScore: h.score,
-        }));
+          seq: h.seq, text: h.rawText, cosine: h.score, vectorScore: h.score, overlap,
+        });
+        });
 
         const exactSymbols = targetPaperId ? [targetPaperId] : [];
         const intent = {
-          query,
+          ...classifyQueryIntent(query),
           hasExactSymbols: exactSymbols.length > 0,
           exactSymbols,
-          weakSymbols: [],
-          hasNegation: false,
-          temporalBias: null,
-          hasTemporal: false,
+          strongSymbols: exactSymbols,
           weights: exactSymbols.length > 0 ? INTENT_WEIGHTS.exact_symbol : INTENT_WEIGHTS.balanced,
         };
 
         const fused = fuseHybridCandidates({
           ftsItems, vectorItems, weights: intent.weights, intent, query,
-          selectionLimit: Math.max(limit * 2, 20),
+          selectionLimit: temporalSpec.ordinalAnchor ? packedLimit : Math.max(limit * 2, 20),
         });
 
         // Fuse generic BM25F structural anchor channel with FTS5+Dense candidates via RRF
@@ -1280,6 +1300,7 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
             key: ptr,
             id: ptr,
             ptr,
+            seq: c.seq,
             text: c.text,
             baseScore: Number(c.score || 0),
             vectorScore: c.vectorScore ?? null,
@@ -1307,6 +1328,7 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
                 key: ptr,
                 id: ptr,
                 ptr,
+                seq: sh.seq ?? (Number(/#seq=(\d+)/.exec(String(ptr))?.[1] || 0) || null),
                 text: rawText,
                 baseScore: 0,
                 vectorScore: null,
@@ -1325,8 +1347,12 @@ async function createSharedVectorPaperSandbox(shuffledChunks, sharedEmbedder, { 
           }))
           .sort((a, b) => b.score - a.score || b.structScore - a.structScore || a.ptr.localeCompare(b.ptr));
 
-        const gate = evaluateCragGate({ query, candidates: merged });
-        const kept = merged.slice(0, limit).map((c) => {
+        const packed = temporalSpec.ordinalAnchor
+          ? filterByOrdinalVisibility(merged, temporalSpec, { topK: packedLimit })
+          : merged.slice(0, packedLimit);
+
+        const gate = evaluateCragGate({ query, intent, candidates: packed });
+        const kept = packed.map((c) => {
           const snippet = truncateSnippet(c.text, snippetChars);
           telemetry.injectedTokens += estimateTokens(snippet);
           return {

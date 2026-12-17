@@ -39,8 +39,74 @@ function findAbsoluteDates(text, nowMs) {
   return hits.sort((a, b) => a.start - b.start);
 }
 
+const CHINESE_DIGITS = Object.freeze({ 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 });
+const ORDINAL_EN_UNITS = new Set(['chapter', 'turn', 'session', 'round', 'step', 'commit', 'phase', 'episode', 'version']);
+const ORDINAL_ZH_UNITS = new Set(['章', '轮', '次', '回', '步', '阶段', '节', '期']);
+const ORDINAL_ZH_BARE_UNITS = new Set(['阶段', '章']);
+
+function parseChineseOrdinal(value) {
+  const text = String(value ?? '');
+  if (!text || !/^[零〇一二两三四五六七八九十百]+$/.test(text)) return null;
+  let total = 0;
+  let digit = 0;
+  for (const char of text) {
+    if (Object.hasOwn(CHINESE_DIGITS, char)) {
+      digit = CHINESE_DIGITS[char];
+      continue;
+    }
+    if (char === '十') {
+      total += (digit || 1) * 10;
+      digit = 0;
+      continue;
+    }
+    if (char === '百') {
+      total += (digit || 1) * 100;
+      digit = 0;
+    }
+  }
+  const result = total + digit;
+  return result >= 1 && result <= 999 ? result : null;
+}
+
+function parseOrdinalNumber(value) {
+  if (/^\d{1,3}$/.test(String(value ?? ''))) {
+    const number = Number(value);
+    return number >= 1 && number <= 999 ? number : null;
+  }
+  return parseChineseOrdinal(value);
+}
+
+function extractOrdinalAnchor(text) {
+  const english = /\b(at|by|before|after)\s+(chapter|turn|sessions?|round|steps?|commits?|phases?|episodes?|versions?)\s+(\d{1,3})\b/iu.exec(text);
+  if (english) {
+    const value = parseOrdinalNumber(english[3]);
+    if (value !== null) {
+      const unit = english[2].toLowerCase().replace(/s$/, '');
+      if (ORDINAL_EN_UNITS.has(unit)) return { value, operator: english[1].toLowerCase(), unit, raw: english[0] };
+    }
+  }
+
+  const zhRe = /(?:(截至|截止至|截止到|截止)\s*)?第\s*(\d{1,3}|[零〇一二两三四五六七八九十百]+)\s*(阶段|章|轮|次|回|步|节|期)(?:\s*(之前|以前|之后|以后|为止|结束前|结束时))?/gu;
+  for (const chinese of text.matchAll(zhRe)) {
+    const prefix = chinese[1] || '';
+    const unit = chinese[3];
+    const suffix = chinese[4] || '';
+    if (!ORDINAL_ZH_UNITS.has(unit)) continue;
+    if (!prefix && !suffix && !ORDINAL_ZH_BARE_UNITS.has(unit)) continue;
+    const value = parseOrdinalNumber(chinese[2]);
+    if (value === null) continue;
+    let operator = 'at';
+    if (/^(?:之前|以前|结束前)$/.test(suffix)) operator = 'before';
+    else if (/^(?:之后|以后)$/.test(suffix)) operator = 'after';
+    else if (prefix || /^(?:为止|结束时)$/.test(suffix)) operator = 'by';
+    return { value, operator, unit, raw: chinese[0] };
+  }
+  return null;
+}
+
 export function extractTemporalQuerySpec(query, nowMs = Date.now()) {
   const text = String(query ?? ''); const low = text.toLowerCase(); const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const ordinalAnchor = extractOrdinalAnchor(text);
   const dates = findAbsoluteDates(text, now); let window = dates.length ? { startMs: dates[0].startMs, endMs: dates[0].endMs } : null;
   if (dates.length >= 2 && /\bbetween\b|介于|从.{0,12}到/u.test(low)) {
     window = { startMs: Math.min(dates[0].startMs, dates[1].startMs), endMs: Math.max(dates[0].endMs, dates[1].endMs) };
@@ -77,8 +143,33 @@ export function extractTemporalQuerySpec(query, nowMs = Date.now()) {
     : /\b(latest|most recent|newest|current|now)\b|最新|最近|目前|当前/u.test(low) ? 'latest'
     : /\b(earliest|oldest|first|chronological|before)\b|最早|先后|之前/u.test(low) ? 'earliest'
       : null;
-  const relative = Boolean(ago || zhAgo || /\b(before|after|between|how long ago)\b|之前|之后|多久以前/u.test(low));
-  return { query: text, nowMs: now, window, anchors: dates.map(({ startMs, endMs, text: label }) => ({ startMs, endMs, label })), direction, relative, hasTemporal: Boolean(window || dates.length || relative || direction), bitemporal: true };
+  const relative = Boolean(ago || zhAgo || ordinalAnchor || /\b(before|after|between|how long ago)\b|之前|之后|多久以前/u.test(low));
+  return { query: text, nowMs: now, window, anchors: dates.map(({ startMs, endMs, text: label }) => ({ startMs, endMs, label })), ordinalAnchor, direction, relative, hasTemporal: Boolean(window || dates.length || relative || direction), bitemporal: true };
+}
+
+/** Apply a logical sequence cut and retain the highest ranked visible items. */
+export function filterByOrdinalVisibility(items, spec, opts = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const anchor = spec?.ordinalAnchor;
+  if (!anchor || !Number.isFinite(Number(anchor.value))) return list;
+  const topK = Number.isFinite(Number(opts.topK)) ? Math.max(0, Math.floor(Number(opts.topK))) : 6;
+  const keepUnknown = opts.keepUnknown === true;
+  const getSeq = typeof opts.getSeq === 'function' ? opts.getSeq : (item) => {
+    const direct = item?.seq ?? item?.ordinal ?? item?.sequence;
+    if (direct !== undefined && direct !== null && String(direct).trim() !== '' && Number.isFinite(Number(direct))) return Number(direct);
+    const match = /(?:#|\b)seq[=:](\d+)/i.exec(String(item?.ptr ?? item?.id ?? item?.key ?? ''));
+    return match ? Number(match[1]) : null;
+  };
+  const boundary = Number(anchor.value);
+  const visible = list.filter((item) => {
+    const rawSeq = getSeq(item);
+    const seq = Number(rawSeq);
+    if (rawSeq == null || String(rawSeq).trim() === '' || !Number.isFinite(seq)) return keepUnknown;
+    if (anchor.operator === 'before') return seq < boundary;
+    if (anchor.operator === 'after') return seq > boundary;
+    return seq <= boundary;
+  });
+  return topK === 0 ? [] : visible.slice(0, topK);
 }
 
 export function computeBitemporalBoost(candidate, spec) {

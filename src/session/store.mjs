@@ -104,6 +104,26 @@ function readFirstLineWithStat(fp) {
 }
 
 /**
+ * 全异步版 readFirstLineWithStat：彻底避免在 listAsync / buildIndexAsync 扫盘期间
+ * 用几十次连续同步 openSync/readSync/fstatSync 把主线程事件循环钉死。
+ */
+async function readFirstLineWithStatAsync(fp) {
+  let fh;
+  try {
+    fh = await fs.promises.open(fp, 'r');
+    const buf = Buffer.allocUnsafe(4096);
+    const rd = await fh.read(buf, 0, 4096, 0);
+    const st = await fh.stat();
+    const n = rd && Number.isFinite(rd.bytesRead) ? rd.bytesRead : 0;
+    if (n <= 0) return { line: '', size: st.size, mtimeMs: st.mtimeMs };
+    const str = buf.subarray(0, n).toString('utf8');
+    const i = str.indexOf('\n');
+    return { line: i >= 0 ? str.slice(0, i) : str, size: st.size, mtimeMs: st.mtimeMs };
+  } catch { return null; }
+  finally { if (fh !== undefined) try { await fh.close(); } catch { /* ignore */ } }
+}
+
+/**
  * 让出事件循环一次，让排队中的 I/O（HTTP 请求 / 定时器）先跑完它们的回调。
  * ★ setImmediate 走 libuv 的 check 阶段：让出一次几十微秒；setTimeout(0) 在 Windows
  *   上有 ~1ms 的定时器粒度，几百次让出就是几百毫秒 —— 所以优先用前者。
@@ -173,8 +193,17 @@ export class SessionStore {
     this.overlayFile = path.join(dataDir, '_sessions.overlay.json');
     this.overlayMap = null;
     this.overlayStamp = null;
+    this.overlayCheckedAt = 0;
+    this.overlayStatTtlMs = 500;
+    /** listAsync 单飞行句柄，避免并发列表请求同时全量扫盘 */
+    this._listInflight = null;
+    /** 关闭标记：closeAll() 时置 true 并递增 ixBuildToken，确保后台分片任务立即停止不泄漏 libuv I/O */
+    this._closed = false;
     /** 首条用户消息启发式标题的内存缓存（key=sid, value={ mtime, title }） */
     this.heuristicTitleCache = new Map();
+    /** 大容器尾部 nextSeq 缓存（key=sid, value={ size, nextSeq }），按文件字节长度精确校验跨进程安全，消除每帧重读 64KB 尾部 */
+    this.tailSeqCache = new Map();
+    this.maxTailSeqCache = 256;
   }
 
   attachKernel(kernel) {
@@ -206,14 +235,20 @@ export class SessionStore {
     }
     if (o.source && String(o.source).trim()) {
       header.source = String(o.source).trim();
+    } else if (!o.id) {
+      header.source = 'native';
     }
-    fs.writeFileSync(path.join(d, 'frames.jsonl'), JSON.stringify(header) + '\n', 'utf8');
+    const headerLine = JSON.stringify(header) + '\n';
+    fs.writeFileSync(path.join(d, 'frames.jsonl'), headerLine, 'utf8');
     fs.writeFileSync(path.join(d, 'index.jsonl'), '', 'utf8');
 
-    this.cache.set(id, { header, frames: [header], nextSeq: 1, stamp: this.#stamp(id) });
+    const headerBytes = Buffer.byteLength(headerLine, 'utf8');
+    this.cache.set(id, { header, frames: [header], nextSeq: 1, stamp: this.#stamp(id), bytes: headerBytes, used: Date.now() });
+    this.#evict();
     this.listCache = null;
 
-    // 同步落盘会话元信息 overlay（若指定了 title 或 source，或显式标记原生来源）
+    // 仅当存在显式标题或非默认 source 时同步落盘 overlay（默认 native 已写入 frames.jsonl 首行，
+    // 避免高频派生子会话时反复全量重写 _sessions.overlay.json 造成磁盘写放大）。
     try {
       const patch = {};
       if (o.title && String(o.title).trim()) {
@@ -221,10 +256,8 @@ export class SessionStore {
         patch.titleLocked = o.titleLocked !== false;
         patch.autoTitled = false;
       }
-      if (o.source && String(o.source).trim()) {
+      if (o.source && String(o.source).trim() && String(o.source).trim().toLowerCase() !== 'native') {
         patch.source = String(o.source).trim();
-      } else if (!o.id) {
-        patch.source = 'native';
       }
       if (Object.keys(patch).length > 0) {
         this.updateSessionMeta(id, patch);
@@ -284,6 +317,98 @@ export class SessionStore {
     return out;
   }
 
+  /**
+   * 异步分片版 list()：全程异步 I/O（fs.promises.open/read/stat + 8 并发分批 + 事件循环让出），
+   * 防止千级会话冷扫阻塞 /api/health 与 SSE 实时推送，并内置单飞行去重。
+   */
+  async listAsync(opts) {
+    const o = opts || {};
+    const fresh = Boolean(o.fresh);
+    const now = Date.now();
+    if (!fresh && this.listCache && now - this.listAt < 30000) return this.listCache;
+
+    if (!fresh && this._listInflight) return this._listInflight;
+
+    const run = (async () => {
+      const { stamp, names } = await this.#rootStampAndNamesAsync();
+      if (!fresh && stamp && this.metaStamp === stamp && this.listCache) {
+        this.listAt = Date.now();
+        return this.listCache;
+      }
+      if (!fresh) {
+        const cached = await this.#loadMetaCacheAsync(stamp);
+        if (cached) {
+          this.listCache = cached;
+          this.listAt = Date.now();
+          this.metaStamp = stamp;
+          return cached;
+        }
+      }
+      if (!Array.isArray(names) || names.length === 0) {
+        this.listCache = [];
+        this.listAt = Date.now();
+        this.metaStamp = stamp;
+        return [];
+      }
+      const out = [];
+      const BATCH = 8;
+      for (let base = 0; base < names.length; base += BATCH) {
+        if (this._closed) break;
+        const slice = names.slice(base, base + BATCH);
+        const batchMetas = await Promise.all(slice.map((name) => this.#metaOfAsync(name)));
+        for (const m of batchMetas) {
+          if (m) out.push(m);
+        }
+        await yieldToLoop();
+      }
+      out.sort((a, b) => b.mtime - a.mtime);
+      this.listCache = out;
+      this.listAt = Date.now();
+      this.metaStamp = stamp;
+      await this.#saveMetaCacheAsync(out, stamp);
+      return out;
+    })();
+
+    if (!fresh) {
+      this._listInflight = run;
+      try { return await run; } finally {
+        if (this._listInflight === run) this._listInflight = null;
+      }
+    }
+    return run;
+  }
+
+  /**
+   * 轻量只读会话头（仅读首行 <= 4KB + fstat，绝不整读几百 MB 的 frames.jsonl）。
+   * 返回 { header, bytes, mtime } 或 null（会话不存在）。
+   */
+  readHeader(id) {
+    const f = path.join(this.dir(id), 'frames.jsonl');
+    const cached = this.cache.get(id);
+    if (cached && cached.header) {
+      const st = this.#stamp(id);
+      if (st === null) return null;
+      if (cached.stamp === st) {
+        cached.used = Date.now();
+        return {
+          header: cached.header,
+          bytes: Number(cached.bytes) || 0,
+          mtime: Number(st.split(':')[1]) || Date.now(),
+        };
+      }
+    }
+    const got = readFirstLineWithStat(f);
+    if (!got) return null;
+    let header = null;
+    if (got.line) {
+      try {
+        const h = JSON.parse(got.line);
+        if (h && h.type === FRAME.SESSION) header = h;
+      } catch { header = null; }
+    }
+    return { header, bytes: got.size, mtime: got.mtimeMs };
+  }
+
   /** data/sessions 这一层目录的「形状戳」：条目数 + 自己的 mtime。变了就说明有人新建/删了会话。 */
   #rootStamp() {
     try {
@@ -293,7 +418,37 @@ export class SessionStore {
     } catch { return null; }
   }
 
+  async #rootStampAndNamesAsync() {
+    try {
+      const [st, names] = await Promise.all([
+        fs.promises.stat(this.root),
+        fs.promises.readdir(this.root),
+      ]);
+      return { stamp: names.length + '@' + Math.round(st.mtimeMs), names };
+    } catch {
+      return { stamp: null, names: [] };
+    }
+  }
+
   #metaCacheFile() { return path.join(this.dataDir || path.dirname(this.root), '_sessions.meta.jsonl'); }
+
+  #parseMetaCacheText(text, stamp) {
+    const nl = text.indexOf('\n');
+    if (nl < 0) return null;
+    const head = JSON.parse(text.slice(0, nl));
+    if (!head || head.stamp !== stamp || !Number.isFinite(head.n)) return null;
+    const out = [];
+    let pos = nl + 1;
+    const n = text.length;
+    while (pos < n) {
+      const e = text.indexOf('\n', pos);
+      const end = e < 0 ? n : e;
+      if (end > pos) { try { out.push(JSON.parse(text.slice(pos, end))); } catch { /* 坏行跳过 */ } }
+      pos = e < 0 ? n : e + 1;
+    }
+    if (out.length !== head.n) return null;
+    return out;
+  }
 
   /** 读清单缓存。戳对不上 / 文件不在 / 读坏 → null（回落到逐目录扫）。 */
   #loadMetaCache(stamp) {
@@ -301,23 +456,28 @@ export class SessionStore {
     try {
       const f = this.#metaCacheFile();
       const text = fs.readFileSync(f, 'utf8');
-      const nl = text.indexOf('\n');
-      if (nl < 0) return null;
-      const head = JSON.parse(text.slice(0, nl));
-      if (!head || head.stamp !== stamp || !Number.isFinite(head.n)) return null;
-      const out = [];
-      let pos = nl + 1;
-      const n = text.length;
-      while (pos < n) {
-        const e = text.indexOf('\n', pos);
-        const end = e < 0 ? n : e;
-        if (end > pos) { try { out.push(JSON.parse(text.slice(pos, end))); } catch { /* 坏行跳过 */ } }
-        pos = e < 0 ? n : e + 1;
-      }
-      // 条数对不上 = 文件被写了一半 → 不采信
-      if (out.length !== head.n) return null;
-      return out;
+      return this.#parseMetaCacheText(text, stamp);
     } catch { return null; }
+  }
+
+  async #loadMetaCacheAsync(stamp) {
+    if (!stamp) return null;
+    try {
+      const f = this.#metaCacheFile();
+      const text = await fs.promises.readFile(f, 'utf8');
+      return this.#parseMetaCacheText(text, stamp);
+    } catch { return null; }
+  }
+
+  async #saveMetaCacheAsync(metas, stamp) {
+    if (!stamp || process.env.AGENT_SOUL_READONLY === '1' || this._closed) return;
+    try {
+      const f = this.#metaCacheFile();
+      await fs.promises.mkdir(path.dirname(f), { recursive: true });
+      const head = JSON.stringify({ v: 1, stamp, n: metas.length, at: new Date().toISOString() });
+      const body = metas.map((m) => JSON.stringify(m)).join('\n');
+      await fs.promises.writeFile(f, head + '\n' + body, 'utf8');
+    } catch { /* ignore */ }
   }
 
   /**
@@ -344,16 +504,9 @@ export class SessionStore {
   }
 
   /** 会话目录 → 一条 meta。不是会话目录 / 坏目录 → null。list 与 buildIndex* 共用一份判定。 */
-  #metaOf(name) {
-    const f = path.join(this.root, name, 'frames.jsonl');
-    // ★ 2026-11-17（阶段 1）：一次 open + 一次 read + 一次 fstat，取代原来的
-    //   existsSync + open/read/close + statSync（每个会话少两次系统调用）。
-    const got = readFirstLineWithStat(f);
+  #metaFromFirstLine(got) {
     if (!got || !got.line) return null;
     try {
-      // ★ 只读头部 4KB —— 原来写的是 readFileSync(f) 然后取第一行，
-      //   那是**读整个文件**。实测：1006 个会话 list 一次 6.3 秒，
-      //   因为其中一个会话是 308MB。改成只读头 4KB 后掉到 130ms。
       const h = JSON.parse(got.line);
       if (h.type !== FRAME.SESSION) return null;
       return {
@@ -367,6 +520,16 @@ export class SessionStore {
         bytes: got.size,
       };
     } catch { return null; }
+  }
+
+  #metaOf(name) {
+    const f = path.join(this.root, name, 'frames.jsonl');
+    return this.#metaFromFirstLine(readFirstLineWithStat(f));
+  }
+
+  async #metaOfAsync(name) {
+    const f = path.join(this.root, name, 'frames.jsonl');
+    return this.#metaFromFirstLine(await readFirstLineWithStatAsync(f));
   }
 
   /** 每个会话 index.jsonl 的指纹 size:mtime。缺失记 '0:0'。 */
@@ -588,6 +751,7 @@ export class SessionStore {
   async buildIndexAsync(opts) {
     const o = opts || {};
     const yieldMs = Number(o.yieldMs) > 0 ? Number(o.yieldMs) : 8;
+    if (this._closed) return { size: this.ix.size, aborted: true, yields: 0, phases: {}, why: 'closed' };
     if (this.ixBuilt) return { size: this.ix.size, aborted: false, yields: 0, phases: {} };
     if (this.ixBuilding) return this.ixBuilding;   // 同时只允许一路在分片建
     if (!o.force && this.kernel && typeof this.kernel.isReady === 'function' && this.kernel.isReady()) {
@@ -608,11 +772,12 @@ export class SessionStore {
       //   现在的口径：每段自己记（段结束时间 − 段开始时间），让出的时间不再重复计入。
       //   ★ 留着 yields 与 last 只为控制让出节奏，不再当计时器。
       const pace = async (phase) => {
+        if (this._closed || this.ixBuildToken !== token || this.ixBuilt) return false;
         if (Date.now() - last < yieldMs) return true;
         await yieldToLoop();
         yields++;
         last = Date.now();
-        return this.ixBuildToken === token && !this.ixBuilt;
+        return !this._closed && this.ixBuildToken === token && !this.ixBuilt;
       };
       const stop = (why) => ({ size: this.ix.size, aborted: true, yields, phases, why });
 
@@ -620,51 +785,22 @@ export class SessionStore {
       //   我们这份没人看见过的半成品直接丢掉即可：谁也不会读到「半个索引」。
       const ix = new Map();
 
-      // ① 会话清单
-      // ★★ 2026-11-17（阶段 1）：这里原来自己**又扫一遍目录**，不经过 list() 的清单缓存 ——
-      //   于是「已经算好的清单」在建库时白算第二次。现在三级：内存 → 磁盘清单 → 逐目录扫。
+      // ① 会话清单（全异步，不阻塞主事件循环）
       let tp = Date.now();
       let metas;
-      const stamp = this.#rootStamp();
       const fromMem = (!o.fresh && this.listCache && Date.now() - this.listAt < 30000) ? this.listCache : null;
       if (fromMem) metas = fromMem;
       else {
-        const fromDisk = (!o.fresh && stamp && this.metaStamp === stamp && this.listCache)
-          ? this.listCache
-          : this.#loadMetaCache(stamp);
-        if (fromDisk) {
-          metas = fromDisk;
-          this.listCache = metas;
-          this.listAt = Date.now();
-          this.metaStamp = stamp;
-        } else {
-          metas = [];
-          let seen = 0;
-          for (const name of fs.readdirSync(this.root)) {
-            const m = this.#metaOf(name);
-            if (m) metas.push(m);
-            if ((++seen & 31) === 0 && !(await pace('list'))) return stop('list');
-          }
-          metas.sort((a, b) => b.mtime - a.mtime);
-          this.listCache = metas;
-          this.listAt = Date.now();
-          this.metaStamp = stamp;
-          this.#saveMetaCache(metas, stamp);
-        }
+        metas = await this.listAsync({ fresh: Boolean(o.fresh) });
+        if (this._closed || this.ixBuildToken !== token || this.ixBuilt) return stop('list');
       }
       phases.scan = Date.now() - tp;
 
-      // ② 指纹
-      // ★★ 2026-11-17（阶段 1）：逐个 statSync 在 1,408 个会话上是 869ms。
-      //   实测同一批（3,810 个文件）逐个 await 2,695ms / Promise.all 一次性 924ms /
-      //   **分批 64 并发 985ms** —— 分批既省 1.7 秒，又不会一次性把 1,408 个请求
-      //   全压给 libuv（那样峰值内存与 fd 都会跳）。
-      //   ★ 为什么用 stat 而不从清单缓存里拿：mtime 会变（会话还在写），
-      //     而这条指纹是**唯一**判定「这个会话的索引要不要重读」的依据。缓存它 = 漏读新帧。
+      // ② 指纹（控制 16 并发避免把 4 线程 libuv 池占满影响 HTTP 静态文件/健康响应）
       tp = Date.now();
       const now = {};
       {
-        const BATCH = 64;
+        const BATCH = 16;
         for (let base = 0; base < metas.length; base += BATCH) {
           const slice = metas.slice(base, base + BATCH);
           const got = await Promise.all(slice.map(async (m) => {
@@ -679,11 +815,12 @@ export class SessionStore {
       }
       phases.stat = Date.now() - tp;
 
-      // ③ 试缓存
+      // ③ 试缓存（异步读取，不阻塞主线程）
       tp = Date.now();
       let fp = null;
-      try { fp = JSON.parse(fs.readFileSync(this.fpFile, 'utf8')); } catch {}
-      if (fp && fs.existsSync(this.cacheFile)) {
+      try { fp = JSON.parse(await fs.promises.readFile(this.fpFile, 'utf8')); } catch {}
+      const hasCacheFile = fp ? Boolean(await fs.promises.stat(this.cacheFile).catch(() => null)) : false;
+      if (fp && hasCacheFile) {
         let same = 0, k = 0, aborted = false;
         // ★★ 2026-11-17（阶段 1）：逐行流式，不再把 111M 字符拼成一整串（理由见 #scanTextLines）。
         //   顺带：这里原来又做了一次 text.toLowerCase() —— 24.5 万行。
@@ -712,16 +849,15 @@ export class SessionStore {
           // ④ 只重读变过 / 没出现过的会话
           tp = Date.now();
           const need = metas.filter(m => fp[m.id] !== now[m.id]);
-          let rd = 0;
           for (const m of need) {
             const ok = await this.#readOneAsync(m.id, ix, pace);
             if (ok === false) return stop('reread');
-            if ((++rd & 15) === 0 && !(await pace('reread'))) return stop('reread');
+            if (!(await pace('reread'))) return stop('reread');
           }
           phases.reread = Date.now() - tp;
 
           for (const m of metas) if (!ix.has(m.id)) ix.set(m.id, []);
-          if (this.ixBuildToken !== token) return stop('raced');   // 中途有人同步建完了
+          if (this._closed || this.ixBuildToken !== token) return stop('raced');   // 中途有人同步建完了
           this.ix = ix;
           this.ixBuilt = true;
           this.ixCacheMs = Date.now() - t0;
@@ -733,14 +869,13 @@ export class SessionStore {
 
       // ⑤ 全量建
       tp = Date.now();
-      let fd = 0;
       for (const m of metas) {
         const ok = await this.#readOneAsync(m.id, ix, pace);
         if (ok === false) return stop('full');
-        if ((++fd & 15) === 0 && !(await pace('full'))) return stop('full');
+        if (!(await pace('full'))) return stop('full');
       }
       phases.full = Date.now() - tp;
-      if (this.ixBuildToken !== token) return stop('raced');
+      if (this._closed || this.ixBuildToken !== token) return stop('raced');
       this.ix = ix;
       this.ixBuilt = true;
       this.ixCacheMs = 0;
@@ -1228,12 +1363,6 @@ export class SessionStore {
 
   /** 追加一帧 + 立刻写索引（同一次调用） */
   append(id, type, payload) {
-    // ★ 2026-11-07：list() 的 TTL 从 5 秒提到 30 秒（1006 个会话重读首行要 1.26 秒，
-    //   5 秒等于「几乎每次都重算」）。但那是缓存的代价必须在这里付 ——
-    //   **刚写进去的帧，list() 必须立刻看得见**，否则「写完立即搜」会命中 0。
-    //   实测踩过：live-smoke 的「写入即索引」就是这条。
-    this.listCache = null;
-
     // ★ payload 里显式写了 undefined 的键要剔掉 ——
     //   否则 { ...payload } 会把 seq / t / type 抹成 undefined，
     //   然后 extractText 拿到 undefined 走 default，索引一条都不写，而且不报错。
@@ -1265,7 +1394,12 @@ export class SessionStore {
     const useTailSeq = !cachedEntry && sz >= APPEND_TAIL_MIN_BYTES;
     let seq;
     if (useTailSeq) {
-      seq = this.#tailNextSeq(id, sz);
+      const hitTail = this.tailSeqCache.get(id);
+      if (hitTail && hitTail.size === sz) {
+        seq = hitTail.nextSeq;
+      } else {
+        seq = this.#tailNextSeq(id, sz);
+      }
     } else {
       const e = this.load(id);
       if (!e) throw new Error('会话不存在: ' + id);
@@ -1273,10 +1407,41 @@ export class SessionStore {
     }
 
     const frame = { seq, t: nowMs(), type, ...clean };
-    this.#appendFrame(id, frame);
-    if (!useTailSeq) {
+    const writtenBytes = this.#appendFrame(id, frame);
+    if (useTailSeq) {
+      this.tailSeqCache.delete(id);
+      this.tailSeqCache.set(id, { size: sz + writtenBytes, nextSeq: seq + 1 });
+      while (this.tailSeqCache.size > this.maxTailSeqCache) {
+        const oldestKey = this.tailSeqCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.tailSeqCache.delete(oldestKey);
+      }
+    } else {
       const e = this.cache.get(id);
-      if (e) { e.frames.push(frame); e.nextSeq = seq + 1; e.stamp = this.#stamp(id); }
+      if (e) {
+        e.frames.push(frame);
+        e.nextSeq = seq + 1;
+        e.stamp = this.#stamp(id);
+        e.bytes = (Number(e.bytes) || sz) + writtenBytes;
+        e.used = Date.now();
+      }
+    }
+
+    // ★ v4.3.1 写穿维护 listCache：已存在的会话原地更新 mtime/bytes 并置顶，
+    //   既保证刚写入的帧立刻在 list() 排序与体量中可见，又避免边对话边轮询触发全目录磁盘风暴。
+    if (Array.isArray(this.listCache)) {
+      const idx = this.listCache.findIndex((item) => item && item.id === id);
+      if (idx >= 0) {
+        const cur = this.listCache[idx];
+        cur.mtime = frame.t;
+        cur.bytes = sz + writtenBytes;
+        if (idx > 0) {
+          this.listCache.splice(idx, 1);
+          this.listCache.unshift(cur);
+        }
+      } else {
+        this.listCache = null;
+      }
     }
 
     // ★★★ 2026-11-18 04:10 修「写入即索引」在检索层不成立。
@@ -1378,6 +1543,7 @@ export class SessionStore {
 
   #invalidateSessionCaches(sid) {
     this.cache.delete(sid);
+    this.tailSeqCache.delete(sid);
     this.ix.delete(sid);
     this.dirtySessions.delete(sid);
     this.listCache = null;
@@ -1540,13 +1706,17 @@ export class SessionStore {
 
   /** 关掉全部写句柄（进程退出前调） */
   closeAll() {
+    this._closed = true;
+    this.ixBuildToken += 1;
+    this._listInflight = null;
     try { this.saveIndexCache(); } catch {}
     for (const [, h] of this.fds) { try { fs.closeSync(h.fd); } catch {} }
     this.fds.clear();
   }
 
   #appendFrame(id, frame) {
-    fs.writeSync(this.#wfd(id, 'frames'), JSON.stringify(frame) + '\n');
+    const line = JSON.stringify(frame) + '\n';
+    fs.writeSync(this.#wfd(id, 'frames'), line);
 
     // ★ 索引就在这一步产生 —— 同一次写入，不是事后扫描
     // ★ 截断到 500 字符：索引是「门牌」，不是原文。
@@ -1561,6 +1731,7 @@ export class SessionStore {
       this.#ixPush(id, row);
       this.ixDirty = true;
     }
+    return Buffer.byteLength(line, 'utf8');
   }
 
   /** 取最近 n 帧（上下文组装用；大会话走轻量尾读，不把整文件加载进 V8 堆） */
@@ -1664,12 +1835,17 @@ export class SessionStore {
   // Harness 会话元信息覆盖（标题 / 自动起标题 / 置顶 / 来源分类）
   // ═══════════════════════════════════════════════════════════════════════
 
-  #loadOverlayMap() {
+  #loadOverlayMap(forceStat = false) {
+    const now = Date.now();
+    if (!forceStat && this.overlayMap && this.overlayCheckedAt > 0 && (now - this.overlayCheckedAt) < this.overlayStatTtlMs) {
+      return this.overlayMap;
+    }
     let stamp = 'missing';
     try {
       const st = fs.statSync(this.overlayFile);
       stamp = st.size + ':' + st.mtimeMs;
     } catch { stamp = 'missing'; }
+    this.overlayCheckedAt = now;
     if (this.overlayMap && this.overlayStamp === stamp) return this.overlayMap;
     const map = new Map();
     if (stamp !== 'missing') {
@@ -1709,12 +1885,13 @@ export class SessionStore {
       try {
         const st = fs.statSync(this.overlayFile);
         this.overlayStamp = st.size + ':' + st.mtimeMs;
+        this.overlayCheckedAt = Date.now();
       } catch {}
     } catch { /* 写不进去不抛错 */ }
   }
 
   #deleteOverlayEntry(sid) {
-    const map = this.#loadOverlayMap();
+    const map = this.#loadOverlayMap(true);
     if (map.delete(sid)) {
       this.#saveOverlayMap();
     }
@@ -1794,7 +1971,7 @@ export class SessionStore {
     const where = this.locateSession(sid);
     if (!where) return null;
     const archived = where === 'archive';
-    const map = this.#loadOverlayMap();
+    const map = this.#loadOverlayMap(true);
     const prev = { ...(this.#readSidecarMeta(sid, archived) || {}), ...(map.get(sid) || {}) };
     const next = { ...prev };
 
@@ -1857,7 +2034,7 @@ export class SessionStore {
     const sid = String(raw.id || '').trim();
     if (!sid) return null;
     const archived = Boolean(opts.archived || raw.archived);
-    const map = this.#loadOverlayMap();
+    const map = (opts._overlayMap instanceof Map) ? opts._overlayMap : this.#loadOverlayMap();
     const ov = map.get(sid) || {};
     const cls = classifySessionSource({
       id: sid,
@@ -1927,6 +2104,8 @@ export class SessionStore {
     const arr = Array.isArray(rawList) ? rawList : [];
     const maxFallbackScan = Number.isFinite(Number(opts.maxFallbackScan)) ? Number(opts.maxFallbackScan) : 40;
     const scanBudget = { remaining: Math.max(0, maxFallbackScan) };
+    // 整批只读一次 overlayMap，避免 1000+ 会话循环内触发 1000 次连续 fs.statSync 风暴
+    const overlayMap = this.#loadOverlayMap();
     const out = [];
     for (const item of arr) {
       const enriched = this.enrichSession(item, {
@@ -1934,6 +2113,7 @@ export class SessionStore {
         allowFallbackScan: opts.allowFallbackScan !== false,
         scanExternal: Boolean(opts.scanExternal),
         _scanBudget: scanBudget,
+        _overlayMap: overlayMap,
       });
       if (enriched) out.push(enriched);
     }

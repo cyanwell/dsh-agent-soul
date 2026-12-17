@@ -834,36 +834,54 @@ pub fn paint_surface_style_craft_overlay_with_expand(
 }
 
 /// 终末地 `TacticalHud` 表面工艺饰件（零 `elapsed` 依赖、静止严格 0Hz）：
-/// 1. 顶缘工程刻度标尺（每 12px 短齿 / 每 48px 主齿，严格贴顶内缩，不侵占标题与按钮区）；
-/// 2. 四角 5px 十字准星 `+`（hover 边沿弹簧可平滑微扩 `reticle_expand` 像素，收敛即静息）；
-/// 3. 右上斜切工业编码微标（严格位于右上斜切边缘安全带内，裁切保护绝不遮挡按钮）。
+/// 1. 顶缘工程刻度标尺（12px 短齿 / 48px 工业琥珀黄主齿 + 极细冰青底轨，严格贴顶内缩，不侵占标题与按钮区）；
+/// 2. 精密 L 形四角瞄准刻痕 + 微十字准星（工业琥珀黄 `#F5D800` × 冰青 `#38E8FF` 双轨，hover 边沿弹簧可平滑微扩 `reticle_expand` 像素，收敛即静息）；
+/// 3. 左上微编号编码微标条 + 右上斜线警戒纹装饰条（Hazard Chevron，高度 <= 4.0px，裁切保护绝不遮挡按钮）。
 fn paint_tactical_hud_craft_overlay(
     clipped: &Painter,
     rect: Rect,
     tp: &ThemePalette,
     reticle_expand: f32,
 ) {
-    let steel = palette::with_alpha(tp.border_glass, if tp.is_light { 180 } else { 155 });
+    let endfield_amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+    let endfield_ice = Color32::from_rgb(0x38, 0xE8, 0xFF);
+    let primary_amber = if tp.id == crate::theme::ThemeId::EndfieldIndustrial {
+        endfield_amber
+    } else {
+        tp.accent_primary
+    };
+    let secondary_ice = if tp.id == crate::theme::ThemeId::EndfieldIndustrial {
+        endfield_ice
+    } else {
+        tp.accent_secondary
+    };
+
+    let steel = palette::with_alpha(tp.border_glass, if tp.is_light { 172 } else { 142 });
     let major_col = palette::mix_color(
         tp.border_glass,
-        tp.accent_primary,
-        if reticle_expand > 0.05 { 0.55 } else { 0.28 },
-        if tp.is_light { 210 } else { 188 },
+        primary_amber,
+        if reticle_expand > 0.05 { 0.68 } else { 0.42 },
+        if tp.is_light { 216 } else { 202 },
     );
-    let accent_col = palette::with_alpha(tp.accent_primary, if tp.is_light { 215 } else { 205 });
+    let accent_col = palette::with_alpha(primary_amber, if tp.is_light { 218 } else { 212 });
+    let ice_col = palette::with_alpha(secondary_ice, if tp.is_light { 196 } else { 188 });
 
-    // 1. 顶缘工程刻度标尺（每 12px 短齿 2.5px，每 48px 主齿 5.0px）
-    let ruler_x0 = rect.left() + 14.0;
-    let ruler_x1 = (rect.right() - 42.0).max(ruler_x0);
+    // 1. 顶缘工程刻度标尺（每 12px 短齿 2.4px，每 48px 琥珀黄主齿 5.0px，带 0.6px 冰青基准细轨）
+    let ruler_x0 = rect.left() + 34.0;
+    let ruler_x1 = (rect.right() - 56.0).max(ruler_x0);
     if ruler_x1 - ruler_x0 >= 24.0 {
         let y_top = rect.top() + 1.5;
+        clipped.line_segment(
+            [pos2(ruler_x0, y_top), pos2(ruler_x1, y_top)],
+            Stroke::new(0.65_f32, palette::with_alpha(secondary_ice, 56)),
+        );
         let mut step_idx = 0usize;
         let mut x = ruler_x0;
         while x <= ruler_x1 && step_idx < 96 {
             let is_major = step_idx % 4 == 0;
-            let tick_h = if is_major { 4.8_f32 } else { 2.4_f32 };
+            let tick_h = if is_major { 5.0_f32 } else { 2.3_f32 };
             let st = Stroke::new(
-                if is_major { 1.0_f32 } else { 0.75_f32 },
+                if is_major { 1.05_f32 } else { 0.72_f32 },
                 if is_major { major_col } else { steel },
             );
             clipped.line_segment([pos2(x, y_top), pos2(x, y_top + tick_h)], st);
@@ -872,52 +890,140 @@ fn paint_tactical_hud_craft_overlay(
         }
     }
 
-    // 2. 四角 5px 十字准星 `+`（左顶/右底贴内角 7px，右顶/左底避让 14px 斜切肩）
-    let arm = 2.5_f32 + reticle_expand * 0.45;
-    let shift = reticle_expand * 0.35;
-    let cross_st = Stroke::new(
-        0.95_f32,
+    // 2. 精密 L 形四角瞄准刻痕 + 微十字准星（左上/右下工业琥珀黄 L 刻痕，右上/左下贴 14px 斜切肩冰青校准折线）
+    let shift = reticle_expand * 0.40;
+    let l_arm = (7.5_f32 + reticle_expand * 0.75)
+        .min(rect.width() * 0.14)
+        .min(rect.height() * 0.24);
+    let amber_st = Stroke::new(
+        1.15_f32,
         palette::mix_color(
             tp.border_glass,
-            tp.accent_primary,
-            if reticle_expand > 0.05 { 0.72 } else { 0.38 },
-            if tp.is_light { 212 } else { 196 },
+            primary_amber,
+            if reticle_expand > 0.05 { 0.85 } else { 0.58 },
+            if tp.is_light { 224 } else { 218 },
         ),
     );
-    let draw_cross = |c: Pos2| {
-        clipped.line_segment([pos2(c.x - arm, c.y), pos2(c.x + arm, c.y)], cross_st);
-        clipped.line_segment([pos2(c.x, c.y - arm), pos2(c.x, c.y + arm)], cross_st);
-    };
+    let ice_st = Stroke::new(
+        1.05_f32,
+        palette::mix_color(
+            tp.border_glass,
+            secondary_ice,
+            if reticle_expand > 0.05 { 0.82 } else { 0.52 },
+            if tp.is_light { 214 } else { 206 },
+        ),
+    );
     if rect.width() >= 64.0 && rect.height() >= 32.0 {
-        draw_cross(pos2(rect.left() + 7.5 - shift, rect.top() + 7.5 - shift));
-        draw_cross(pos2(rect.right() - 18.0 + shift, rect.top() + 7.5 - shift));
-        draw_cross(pos2(rect.right() - 7.5 + shift, rect.bottom() - 7.5 + shift));
-        draw_cross(pos2(rect.left() + 18.0 - shift, rect.bottom() - 7.5 + shift));
+        let inset = 3.2_f32;
+        // 左上精密 L 形瞄准刻痕（琥珀黄）
+        let tl = pos2(rect.left() + inset, rect.top() + inset);
+        clipped.add(Shape::line(
+            vec![
+                pos2(tl.x, tl.y + l_arm),
+                tl,
+                pos2(tl.x + l_arm, tl.y),
+            ],
+            amber_st,
+        ));
+        // 右下精密 L 形瞄准刻痕（琥珀黄）
+        let br = pos2(rect.right() - inset, rect.bottom() - inset);
+        clipped.add(Shape::line(
+            vec![
+                pos2(br.x - l_arm, br.y),
+                br,
+                pos2(br.x, br.y - l_arm),
+            ],
+            amber_st,
+        ));
+        // 右上 45° 斜切肩瞄准折线（冰青）
+        let tr_shoulder = 15.5_f32;
+        clipped.add(Shape::line(
+            vec![
+                pos2(rect.right() - tr_shoulder - l_arm * 0.85, rect.top() + inset),
+                pos2(rect.right() - tr_shoulder, rect.top() + inset),
+                pos2(rect.right() - inset, rect.top() + tr_shoulder),
+                pos2(rect.right() - inset, rect.top() + tr_shoulder + l_arm * 0.65),
+            ],
+            ice_st,
+        ));
+        // 左下 45° 斜切肩瞄准折线（冰青）
+        clipped.add(Shape::line(
+            vec![
+                pos2(rect.left() + inset, rect.bottom() - tr_shoulder - l_arm * 0.65),
+                pos2(rect.left() + inset, rect.bottom() - tr_shoulder),
+                pos2(rect.left() + tr_shoulder, rect.bottom() - inset),
+                pos2(rect.left() + tr_shoulder + l_arm * 0.85, rect.bottom() - inset),
+            ],
+            ice_st,
+        ));
+
+        // 四角微型对焦准星 `+`（hover 展开锁定）
+        let cross_arm = 2.2_f32 + reticle_expand * 0.42;
+        let cross_st = Stroke::new(
+            0.85_f32,
+            palette::with_alpha(
+                primary_amber,
+                if reticle_expand > 0.05 { 215 } else { 132 },
+            ),
+        );
+        let draw_cross = |c: Pos2| {
+            clipped.line_segment([pos2(c.x - cross_arm, c.y), pos2(c.x + cross_arm, c.y)], cross_st);
+            clipped.line_segment([pos2(c.x, c.y - cross_arm), pos2(c.x, c.y + cross_arm)], cross_st);
+        };
+        draw_cross(pos2(rect.left() + 8.5 - shift, rect.top() + 8.5 - shift));
+        draw_cross(pos2(rect.right() - 19.0 + shift, rect.top() + 8.5 - shift));
+        draw_cross(pos2(rect.right() - 8.5 + shift, rect.bottom() - 8.5 + shift));
+        draw_cross(pos2(rect.left() + 19.0 - shift, rect.bottom() - 8.5 + shift));
     }
 
-    // 3. 右上斜切工业编码微标（紧贴右上斜切边上方安全条，高度 <= 4.5px，裁切保护绝不遮挡按钮）
-    if rect.width() >= 120.0 && rect.height() >= 32.0 {
-        let bx = rect.right() - 36.0;
-        let by = rect.top() + 2.5;
-        // 安全明黄平行四边形微块 + 战术青微型校验块
-        let tag_poly = vec![
-            pos2(bx, by),
-            pos2(bx + 12.0, by),
-            pos2(bx + 9.5, by + 3.5),
-            pos2(bx - 2.5, by + 3.5),
+    // 3. 左上微编号工业标签条（紧贴顶缘内安全带，绝不侵入正文或标题区）
+    if rect.width() >= 110.0 && rect.height() >= 32.0 {
+        let lx = rect.left() + 13.5;
+        let ly = rect.top() + 2.2;
+        clipped.rect_filled(
+            Rect::from_min_size(pos2(lx, ly), vec2(9.0, 2.8)),
+            CornerRadius::ZERO,
+            accent_col,
+        );
+        clipped.rect_filled(
+            Rect::from_min_size(pos2(lx + 11.0, ly), vec2(3.0, 2.8)),
+            CornerRadius::ZERO,
+            ice_col,
+        );
+        clipped.rect_filled(
+            Rect::from_min_size(pos2(lx + 15.5, ly), vec2(2.0, 2.8)),
+            CornerRadius::ZERO,
+            palette::with_alpha(tp.text_muted, 150),
+        );
+    }
+
+    // 4. 右上斜线警戒纹装饰条（Hazard Chevron，3 道 45° 琥珀黄微斜纹 + 1 道冰青校验块，高度 <= 3.8px）
+    if rect.width() >= 124.0 && rect.height() >= 32.0 {
+        let bx = rect.right() - 48.0;
+        let by = rect.top() + 2.2;
+        for k in 0..3 {
+            let ox = bx + k as f32 * 6.8;
+            let chevron = vec![
+                pos2(ox + 2.4, by),
+                pos2(ox + 6.0, by),
+                pos2(ox + 3.6, by + 3.6),
+                pos2(ox, by + 3.6),
+            ];
+            let alpha = if k == 0 { 222 } else if k == 1 { 176 } else { 132 };
+            clipped.add(Shape::convex_polygon(
+                chevron,
+                palette::with_alpha(primary_amber, alpha),
+                Stroke::NONE,
+            ));
+        }
+        let check_x = bx + 22.0;
+        let check_poly = vec![
+            pos2(check_x + 2.4, by),
+            pos2(check_x + 7.2, by),
+            pos2(check_x + 4.8, by + 3.6),
+            pos2(check_x, by + 3.6),
         ];
-        clipped.add(Shape::convex_polygon(tag_poly, accent_col, Stroke::NONE));
-        let sub_poly = vec![
-            pos2(bx + 14.0, by),
-            pos2(bx + 18.0, by),
-            pos2(bx + 15.5, by + 3.5),
-            pos2(bx + 11.5, by + 3.5),
-        ];
-        clipped.add(Shape::convex_polygon(
-            sub_poly,
-            palette::with_alpha(tp.accent_secondary, 185),
-            Stroke::NONE,
-        ));
+        clipped.add(Shape::convex_polygon(check_poly, ice_col, Stroke::NONE));
     }
 }
 
@@ -1012,7 +1118,7 @@ pub fn paint_card_theme_ornament(painter: &Painter, rect: Rect, tp: &ThemePalett
     }
 }
 
-/// 16 `EndfieldIndustrial`：静态低对比度分段电平条 + 工业斜纹微角饰（严禁靠 `elapsed` 无限重绘，严格 0Hz 守恒）。
+/// 16 `EndfieldIndustrial`：高精度矢量分段电平刻度 + 稳态指示菱徽 + 工业斜纹警戒微角饰（严禁靠 `elapsed` 无限重绘，严格 0Hz 守恒）。
 pub fn paint_endfield_telemetry_ornament(painter: &Painter, rect: Rect, tp: &ThemePalette) {
     if rect.width() < 120.0
         || rect.height() < 36.0
@@ -1021,46 +1127,162 @@ pub fn paint_endfield_telemetry_ornament(painter: &Painter, rect: Rect, tp: &The
         return;
     }
     let clipped = painter.with_clip_rect(rect);
+    let amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+    let ice = Color32::from_rgb(0x38, 0xE8, 0xFF);
 
-    // 1. 右下静态低对比度 8 段工业遥测电平条（纯静态阶梯，不随时间抖动）
-    let seg_count = 8usize;
-    let seg_w = 3.2_f32;
-    let seg_gap = 2.0_f32;
+    // 1. 右下高精度 10 段工业遥测矢量刻度 + 50% 基准参考细线（纯静态阶梯，0Hz 静止守恒）
+    let seg_count = 10usize;
+    let seg_w = 2.8_f32;
+    let seg_gap = 1.8_f32;
     let total_w = seg_count as f32 * seg_w + (seg_count - 1) as f32 * seg_gap;
-    let base_x = rect.right() - total_w - 14.0;
+    let base_x = rect.right() - total_w - 22.0;
     let base_y = rect.bottom() - 6.0;
-    const LEVELS: [f32; 8] = [0.38, 0.62, 0.82, 0.54, 0.92, 0.72, 0.44, 0.28];
-    let max_h = 9.0_f32;
+    let max_h = 10.5_f32;
+
+    // 水平基线与 50% 参考标尺线
+    clipped.line_segment(
+        [pos2(base_x - 3.0, base_y + 1.0), pos2(base_x + total_w + 2.0, base_y + 1.0)],
+        Stroke::new(0.75_f32, palette::with_alpha(tp.border_glass, 118)),
+    );
+    clipped.line_segment(
+        [
+            pos2(base_x - 2.0, base_y - max_h * 0.5),
+            pos2(base_x + total_w + 1.0, base_y - max_h * 0.5),
+        ],
+        Stroke::new(0.6_f32, palette::with_alpha(ice, 46)),
+    );
+
+    const LEVELS: [f32; 10] = [0.32, 0.56, 0.78, 0.48, 0.94, 0.76, 0.62, 0.84, 0.46, 0.28];
     for (i, &lv) in LEVELS.iter().enumerate() {
         let h = (max_h * lv).max(2.0);
         let x = base_x + i as f32 * (seg_w + seg_gap);
         let col = if i == 4 {
-            palette::with_alpha(tp.accent_primary, 132)
-        } else if i == 5 {
-            palette::with_alpha(tp.accent_secondary, 112)
+            palette::with_alpha(amber, 198)
+        } else if i == 5 || i == 7 {
+            palette::with_alpha(ice, 162)
+        } else if i == 2 {
+            palette::with_alpha(amber, 128)
         } else {
-            palette::with_alpha(tp.border_glass, 96)
+            palette::with_alpha(tp.border_glass, 108)
         };
         clipped.rect_filled(
             Rect::from_min_size(pos2(x, base_y - h), vec2(seg_w, h)),
             CornerRadius::ZERO,
             col,
         );
+        // 顶部 1px 高亮封顶刻帽
+        if i == 4 || i == 7 {
+            clipped.rect_filled(
+                Rect::from_min_size(pos2(x, base_y - h - 1.5), vec2(seg_w, 1.0)),
+                CornerRadius::ZERO,
+                palette::with_alpha(tp.specular_rim, 185),
+            );
+        }
     }
 
-    // 2. 左下斜切安全带 3 道工业斜纹微角饰
-    let stripe_col = palette::with_alpha(tp.border_glass, 82);
-    let sx0 = rect.left() + 24.0;
+    // 右侧稳态菱形指示徽点（工业琥珀黄外框 + 冰青核点）
+    let dc = pos2(rect.right() - 12.0, base_y - max_h * 0.48);
+    let dr = 3.6_f32;
+    let diamond = vec![
+        pos2(dc.x, dc.y - dr),
+        pos2(dc.x + dr, dc.y),
+        pos2(dc.x, dc.y + dr),
+        pos2(dc.x - dr, dc.y),
+    ];
+    clipped.add(Shape::convex_polygon(
+        diamond,
+        palette::with_alpha(amber, 42),
+        Stroke::new(0.95_f32, palette::with_alpha(amber, 192)),
+    ));
+    clipped.circle_filled(dc, 1.3, palette::with_alpha(ice, 215));
+
+    // 2. 左下斜切安全带 4 道精密工业斜线警戒纹 + 微型坐标校准横标
+    let sx0 = rect.left() + 22.0;
     let sy1 = rect.bottom() - 3.0;
-    for k in 0..3 {
-        let ox = sx0 + k as f32 * 6.0;
+    for k in 0..4 {
+        let ox = sx0 + k as f32 * 5.8;
         let poly = vec![
-            pos2(ox + 2.5, sy1 - 4.5),
-            pos2(ox + 5.0, sy1 - 4.5),
-            pos2(ox + 2.5, sy1),
+            pos2(ox + 2.4, sy1 - 4.4),
+            pos2(ox + 5.0, sy1 - 4.4),
+            pos2(ox + 2.6, sy1),
             pos2(ox, sy1),
         ];
+        let stripe_col = if k == 0 {
+            palette::with_alpha(amber, 142)
+        } else if k == 3 {
+            palette::with_alpha(ice, 118)
+        } else {
+            palette::with_alpha(tp.border_glass, 92)
+        };
         clipped.add(Shape::convex_polygon(poly, stripe_col, Stroke::NONE));
+    }
+}
+
+/// 16 `EndfieldIndustrial` 活跃舞台遥测指示条（带高精度矢量标尺与柔和实时呼吸指示，仅在外部已处于活跃帧时调用，严守 `MotionMode`）。
+#[allow(dead_code)]
+pub fn paint_endfield_telemetry_live_strip(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    load_ratio: f32,
+    elapsed: f32,
+) {
+    if rect.width() < 64.0 || rect.height() < 14.0 || crate::theme::is_low_power_lite_mode() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    let ratio = if load_ratio.is_finite() {
+        load_ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let eff_t = effective_elapsed(elapsed);
+    let breath = if active_motion_mode() == MotionMode::Off {
+        0.78
+    } else {
+        0.58 + 0.42 * (eff_t * 2.6).sin().abs()
+    };
+    let amber = Color32::from_rgb(0xF5, 0xD8, 0x00);
+    let ice = Color32::from_rgb(0x38, 0xE8, 0xFF);
+
+    // 左侧实时呼吸指示菱标
+    let ind_c = pos2(rect.left() + 6.0, rect.center().y);
+    clipped.circle_filled(
+        ind_c,
+        4.6,
+        palette::with_alpha(ice, (48.0 * breath).clamp(0.0, 72.0) as u8),
+    );
+    clipped.circle_filled(
+        ind_c,
+        2.3,
+        palette::with_alpha(amber, (185.0 + 65.0 * breath).clamp(0.0, 255.0) as u8),
+    );
+
+    // 右侧精密分段刻度轨
+    let track_x0 = rect.left() + 16.0;
+    let track_x1 = rect.right() - 4.0;
+    let track_w = (track_x1 - track_x0).max(20.0);
+    let bar_y = rect.center().y;
+    let segs = 12usize;
+    let gap = 2.0_f32;
+    let sw = ((track_w - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+    let lit = ((segs as f32) * ratio).round() as usize;
+    for i in 0..segs {
+        let sx = track_x0 + i as f32 * (sw + gap);
+        let active_seg = i < lit;
+        let col = if !active_seg {
+            palette::with_alpha(tp.border_glass, 68)
+        } else if i >= 9 {
+            palette::with_alpha(amber, (195.0 + 50.0 * breath).clamp(0.0, 255.0) as u8)
+        } else {
+            palette::with_alpha(ice, 196)
+        };
+        let sh = if i % 4 == 0 { 6.0_f32 } else { 4.2_f32 };
+        clipped.rect_filled(
+            Rect::from_min_size(pos2(sx, bar_y - sh * 0.5), vec2(sw, sh)),
+            CornerRadius::ZERO,
+            col,
+        );
     }
 }
 

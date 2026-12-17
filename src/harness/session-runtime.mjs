@@ -62,6 +62,13 @@ import {
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
 const MAX_SUBTASKS_RETAINED = 200;
+const MAX_SESSION_TELEMETRY = 256;
+const MAX_SESSION_PERMISSION_GRANTS = 256;
+const MAX_PENDING_STEER_SESSIONS = 256;
+const MAX_PENDING_STEERS_PER_SESSION = 100;
+const MAX_SESSION_TOOL_VIEWS = 256;
+const MAX_NON_ISOLATED_SECURITY_CONTEXTS = 512;
+const MAX_ISOLATED_SECURITY_CONTEXTS = 2048;
 
 function makeId(prefix) {
   return prefix + '_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
@@ -356,6 +363,51 @@ export function createHarnessRuntime({
   }
   /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
   const sessionTelemetry = new Map();
+
+  function setBoundedSessionMap(map, sid, value, maxSize) {
+    if (map.has(sid)) map.delete(sid);
+    map.set(sid, value);
+    if (map.size <= maxSize) return;
+    for (const k of map.keys()) {
+      if (map.size <= maxSize) break;
+      if (k === sid || activeTurns.has(k)) continue;
+      map.delete(k);
+    }
+  }
+
+  // 安全上下文单调继承护栏：只淘汰超限的已结束非隔离会话；隔离域上下文独立高上限，绝不误降权。
+  function rememberSessionSecurityContext(sid, sec) {
+    if (!sid || !sec) return;
+    if (sessionSecurityContexts.has(sid)) sessionSecurityContexts.delete(sid);
+    sessionSecurityContexts.set(sid, sec);
+    let nonIsolatedCount = 0;
+    let isolatedCount = 0;
+    for (const v of sessionSecurityContexts.values()) {
+      if (isIsolatedSecurityContext(v)) isolatedCount += 1;
+      else nonIsolatedCount += 1;
+    }
+    if (nonIsolatedCount > MAX_NON_ISOLATED_SECURITY_CONTEXTS) {
+      for (const [k, v] of sessionSecurityContexts.entries()) {
+        if (nonIsolatedCount <= MAX_NON_ISOLATED_SECURITY_CONTEXTS) break;
+        if (k === sid || activeTurns.has(k) || isIsolatedSecurityContext(v)) continue;
+        sessionSecurityContexts.delete(k);
+        nonIsolatedCount -= 1;
+      }
+    }
+    if (isolatedCount > MAX_ISOLATED_SECURITY_CONTEXTS) {
+      for (const [k, v] of sessionSecurityContexts.entries()) {
+        if (isolatedCount <= MAX_ISOLATED_SECURITY_CONTEXTS) break;
+        if (k === sid || activeTurns.has(k) || !isIsolatedSecurityContext(v)) continue;
+        sessionSecurityContexts.delete(k);
+        isolatedCount -= 1;
+      }
+    }
+  }
+
+  function rememberSessionToolView(sid, toolView) {
+    if (!sid || !toolView) return;
+    setBoundedSessionMap(sessionToolViews, sid, toolView, MAX_SESSION_TOOL_VIEWS);
+  }
 
   function listPresets() {
     return presetStore.list();
@@ -701,6 +753,12 @@ export function createHarnessRuntime({
         set.delete(oldest.id);
         if (!set.size) childrenByParent.delete(oldest.parentSessionId);
       }
+      // 回收已淘汰且非活跃子任务的闭包/遥测/权限缓存，保留隔离安全上下文以防多跳降权
+      if (!activeTurns.has(oldest.sessionId)) {
+        sessionToolViews.delete(oldest.sessionId);
+        sessionTelemetry.delete(oldest.sessionId);
+        sessionPermissionGrants.delete(oldest.sessionId);
+      }
     }
   }
 
@@ -800,9 +858,12 @@ export function createHarnessRuntime({
     let q = pendingSteers.get(sid);
     if (!q) {
       q = [];
-      pendingSteers.set(sid, q);
+      setBoundedSessionMap(pendingSteers, sid, q, MAX_PENDING_STEER_SESSIONS);
     }
     q.push(item);
+    if (q.length > MAX_PENDING_STEERS_PER_SESSION) {
+      q.splice(0, q.length - MAX_PENDING_STEERS_PER_SESSION);
+    }
     safeAppendFrame(store, sid, FRAME.EVENT, {
       kind: 'harness-steer-pending',
       steerId: item.id,
@@ -1027,7 +1088,7 @@ export function createHarnessRuntime({
       if (ev && (ev.kind || ev.type)) turnState.lastEventKind = String(ev.kind || ev.type);
       if (ev && (ev.type === 'cache_telemetry' || ev.kind === 'cache_telemetry')) {
         turnState.lastCacheTelemetry = ev;
-        sessionTelemetry.set(sid, ev);
+        setBoundedSessionMap(sessionTelemetry, sid, ev, MAX_SESSION_TELEMETRY);
       }
       if (ev && ev.kind === 'step') {
         turnState.stepFromEvent = true;
@@ -1098,13 +1159,13 @@ export function createHarnessRuntime({
       turnOpts: mergedSecurityOpts,
       preset: effectivePreset,
     });
-    sessionSecurityContexts.set(sid, turnSecurityContext);
+    rememberSessionSecurityContext(sid, turnSecurityContext);
     turnState.securityContext = turnSecurityContext;
 
     let sessionGrants = sessionPermissionGrants.get(sid);
     if (!sessionGrants) {
       sessionGrants = new Set();
-      sessionPermissionGrants.set(sid, sessionGrants);
+      setBoundedSessionMap(sessionPermissionGrants, sid, sessionGrants, MAX_SESSION_PERMISSION_GRANTS);
     }
     const baseTurnTools = (opts && opts.tools) || sessionToolViews.get(sid) || tools;
     const activeTools = wrapToolsForTurn(baseTurnTools, turnState, effectivePreset, emitUserEvent, {
@@ -1220,20 +1281,34 @@ export function createHarnessRuntime({
       if (explicitText || explicitImages.length) {
         return { text: explicitText, images: explicitImages };
       }
+      const pickLatestUserFrame = (frames) => {
+        for (let i = frames.length - 1; i >= 0; i--) {
+          if (frames[i] && frames[i].type === FRAME.USER) {
+            return {
+              text: String(frames[i].text ?? frames[i].payload?.text ?? ''),
+              images: Array.isArray(frames[i].images)
+                ? frames[i].images
+                : (Array.isArray(frames[i].payload?.images) ? frames[i].payload.images : []),
+            };
+          }
+        }
+        return null;
+      };
+      if (store && typeof store.tailFrames === 'function') {
+        try {
+          const tailed = store.tailFrames(sid, 40);
+          const tailFrames = Array.isArray(tailed?.frames) ? tailed.frames : [];
+          const hit = pickLatestUserFrame(tailFrames);
+          if (hit) return hit;
+          if (!tailed || !tailed.truncated) return { text: '', images: [] };
+        } catch { /* fallback to full load below */ }
+      }
       if (store && typeof store.load === 'function') {
         try {
           const loaded = store.load(sid);
           const frames = Array.isArray(loaded?.frames) ? loaded.frames : [];
-          for (let i = frames.length - 1; i >= 0; i--) {
-            if (frames[i] && frames[i].type === FRAME.USER) {
-              return {
-                text: String(frames[i].text ?? frames[i].payload?.text ?? ''),
-                images: Array.isArray(frames[i].images)
-                  ? frames[i].images
-                  : (Array.isArray(frames[i].payload?.images) ? frames[i].payload.images : []),
-              };
-            }
-          }
+          const hit = pickLatestUserFrame(frames);
+          if (hit) return hit;
         } catch { /* ignore */ }
       }
       return { text: '', images: [] };
@@ -1597,12 +1672,12 @@ export function createHarnessRuntime({
       preset: (preset && typeof preset === 'object') ? preset : null,
     });
     // 立即同步登记子会话权威安全上下文与受限工具视图，保障并发/N跳孙子会话零窗口继承
-    sessionSecurityContexts.set(childSid, childSecurityContext);
+    rememberSessionSecurityContext(childSid, childSecurityContext);
     const inheritedTools = (suppliedTools && typeof suppliedTools.execute === 'function')
       ? suppliedTools
       : (sessionToolViews.get(parentSid) || null);
     if (inheritedTools) {
-      sessionToolViews.set(childSid, inheritedTools);
+      rememberSessionToolView(childSid, inheritedTools);
     }
 
     const subtaskId = makeId('subtask');
@@ -2117,6 +2192,24 @@ export function createHarnessRuntime({
     pinFocusItem,
     unpinFocusItem,
     listCompileManifests,
+    getCacheStats: () => ({
+      activeTurns: activeTurns.size,
+      pendingSteers: pendingSteers.size,
+      subtasks: subtasks.size,
+      sessionTelemetry: sessionTelemetry.size,
+      sessionPermissionGrants: sessionPermissionGrants.size,
+      sessionToolViews: sessionToolViews.size,
+      sessionSecurityContexts: sessionSecurityContexts.size,
+      limits: {
+        subtasks: MAX_SUBTASKS_RETAINED,
+        sessionTelemetry: MAX_SESSION_TELEMETRY,
+        sessionPermissionGrants: MAX_SESSION_PERMISSION_GRANTS,
+        pendingSteerSessions: MAX_PENDING_STEER_SESSIONS,
+        sessionToolViews: MAX_SESSION_TOOL_VIEWS,
+        nonIsolatedSecurityContexts: MAX_NON_ISOLATED_SECURITY_CONTEXTS,
+        isolatedSecurityContexts: MAX_ISOLATED_SECURITY_CONTEXTS,
+      },
+    }),
     view,
     dispose,
   };

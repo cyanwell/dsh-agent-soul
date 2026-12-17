@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { openDatabase, configureConnection } from '../db/engine.mjs';
+import { openDatabase, configureConnection, checkpointWal } from '../db/engine.mjs';
 
 export const TERMINAL_TOOL_PHASES = Object.freeze(
   new Set(['completed', 'failed', 'cancelled', 'timed_out', 'outcome_unknown']),
@@ -254,6 +254,8 @@ export class RunStore {
       this.db.exec(SCHEMA_SQL);
     }
     this._closed = false;
+    this._writeOpsSinceCheckpoint = 0;
+    this._checkpointEveryWrites = Math.max(50, Math.floor(Number(options.checkpointEveryWrites) || 200));
   }
 
   getJournalPath(runId) {
@@ -270,14 +272,22 @@ export class RunStore {
 
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
+    let result;
     try {
-      const result = fn();
+      result = fn();
       this.db.exec('COMMIT');
-      return result;
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
+    if (!this.isMemory && !this.readOnly) {
+      this._writeOpsSinceCheckpoint += 1;
+      if (this._writeOpsSinceCheckpoint >= this._checkpointEveryWrites) {
+        this._writeOpsSinceCheckpoint = 0;
+        try { checkpointWal(this.db, { mode: 'PASSIVE' }); } catch { /* ignore */ }
+      }
+    }
+    return result;
   }
 
   _mapRunRow(row) {
@@ -1174,9 +1184,19 @@ export class RunStore {
     });
   }
 
+  checkpointWal(opts = {}) {
+    if (this._closed || this.isMemory || this.readOnly) {
+      return { ok: true, skipped: true, reason: this._closed ? 'closed' : (this.readOnly ? 'readonly' : 'memory') };
+    }
+    return checkpointWal(this.db, opts);
+  }
+
   close() {
     if (this._closed) return;
     this._closed = true;
+    if (!this.isMemory && !this.readOnly) {
+      try { checkpointWal(this.db, { mode: 'PASSIVE' }); } catch { /* ignore */ }
+    }
     try {
       this.db.close();
     } catch { /* ignore */ }

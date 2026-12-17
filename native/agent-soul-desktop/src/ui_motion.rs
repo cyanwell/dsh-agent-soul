@@ -786,6 +786,7 @@ impl SpringPool {
 /// - `MotionMode::Full`：~220ms 单次扫描，收敛后自动移出 `SpringPool` 活跃集合回落严格 0Hz；
 /// - `MotionMode::Reduced`：走 `OpacityOrColor` 90ms 轻短渐变；
 /// - `MotionMode::Off` 或低功耗极简模式：0ms 瞬切至 `1.0`（关闭态），0 唤醒、0 活跃弹簧。
+#[allow(dead_code)]
 pub fn trigger_one_shot_sweep(pool: &mut SpringPool, key: &str) {
     if crate::theme::is_low_power_lite_mode()
         || crate::theme::active_motion_mode() == MotionMode::Off
@@ -803,6 +804,7 @@ pub fn trigger_one_shot_sweep(pool: &mut SpringPool, key: &str) {
 }
 
 /// 读取 `trigger_one_shot_sweep` 对应的单次扫光进度：仅在未收敛且处于 `(0.001..0.999)` 返回有效值，其余返回 `-1.0`（着色器关闭态）。
+#[allow(dead_code)]
 #[inline]
 pub fn one_shot_sweep_progress(pool: &SpringPool, key: &str) -> f32 {
     match pool.state(key) {

@@ -29,6 +29,8 @@ import {
   gitTrackedSet,
   trackedMatcher,
   P3R_WALLPAPER_FILES,
+  OPTIONAL_CURATED_WALLPAPER_FILES,
+  OPTIONAL_V22_ASSET_FILES,
   shouldSkipModelAsset,
   writeTextOnlySharpStub,
   copyModelTreeFiltered,
@@ -177,22 +179,34 @@ for (const legal of ['LICENSE', 'THIRD-PARTY-NOTICES.txt']) {
 log('  壳 5 个文件（含 exe.config）+ LICENSE + THIRD-PARTY-NOTICES.txt');
 log('  runtime ' + copyDir(path.join(SHELL, 'runtime'), path.join(STAGE, 'runtime')) + ' 个文件');
 
-// 根目录壁纸供安装根下的原生 P3R 目录发现器直接读取。
+// 根目录壁纸供安装根下的原生 P3R 目录发现器直接读取（含 18 张必备双画风壁纸 + 可选终末纪元 · P3R 专属壁纸）。
 {
   const wallpaperRoot = path.join(DEV, 'wallpapers', 'p3r-4k');
-  const expected = new Set(P3R_WALLPAPER_FILES.map((rel) => rel.replace(/\\/g, '/')));
+  const requiredSet = new Set(P3R_WALLPAPER_FILES.map((rel) => rel.replace(/\\/g, '/')));
+  const optionalSet = new Set(OPTIONAL_CURATED_WALLPAPER_FILES.map((rel) => rel.replace(/\\/g, '/')));
   const actual = walk(wallpaperRoot).map((item) => 'wallpapers/p3r-4k/' + item.r.replace(/\\/g, '/'));
-  if (actual.length !== P3R_WALLPAPER_FILES.length || actual.some((rel) => !expected.has(rel))) {
-    die('wallpapers/p3r-4k 必须恰好包含 style1/style2 各 9 张指定 JPEG');
+  const actualSet = new Set(actual);
+  const missingReq = [...requiredSet].filter((rel) => !actualSet.has(rel));
+  const unexpected = actual.filter((rel) => !requiredSet.has(rel) && !optionalSet.has(rel));
+  if (missingReq.length || unexpected.length) {
+    die(
+      'wallpapers/p3r-4k 文件清单异常（必备 18 张 + 可选专属壁纸）：'
+      + (missingReq.length ? '缺失=' + missingReq.slice(0, 6).join(',') + ' ' : '')
+      + (unexpected.length ? '多余=' + unexpected.slice(0, 6).join(',') : ''),
+    );
   }
-  for (const rel of P3R_WALLPAPER_FILES) {
+  const toCopy = [
+    ...P3R_WALLPAPER_FILES,
+    ...OPTIONAL_CURATED_WALLPAPER_FILES.filter((rel) => actualSet.has(rel)),
+  ];
+  for (const rel of toCopy) {
     const src = path.join(DEV, ...rel.split('/'));
     if (!fs.statSync(src).isFile()) die('P3R 壁纸缺失: ' + rel);
     const dst = path.join(STAGE, ...rel.split('/'));
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
   }
-  log('  wallpapers/p3r-4k/ 18 张高清双画风壁纸复制到安装根');
+  log('  wallpapers/p3r-4k/ ' + toCopy.length + ' 张高清壁纸复制到安装根');
 }
 
 const MODEL_SRC = path.join(DEV, 'models');
@@ -286,7 +300,22 @@ if (fs.existsSync(V22_ASSETS_SRC)) {
     return n;
   };
   const assetN = copyAssetTree(V22_ASSETS_SRC, dstAssets);
-  log('  assets/v22/ ' + assetN + ' 个文件（公开七曜主题 2K 底图、大肥鱼 .microrig 活体与通用质感资产包）');
+  let extraV22 = 0;
+  for (const rel of OPTIONAL_V22_ASSET_FILES) {
+    const candidates = [
+      path.join(DEV, 'assets', 'v22', ...rel.split('/')),
+      path.join(V22_ASSETS_SRC, ...rel.split('/')),
+    ];
+    const picked = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!picked) continue;
+    const dst = path.join(dstAssets, ...rel.split('/'));
+    if (!fs.existsSync(dst)) {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(picked, dst);
+      extraV22 += 1;
+    }
+  }
+  log('  assets/v22/ ' + (assetN + extraV22) + ' 个文件（公开旗舰主题 2K 底图、终末纪元 · P3R 专属壁纸与大肥鱼 .microrig 活体资产包）');
   const badAssets = findForbiddenPayloadEntries(dstAssets);
   if (badAssets.length) die('assets/v22/ 包含禁用条目，拒绝打包：' + badAssets.slice(0, 10).join(', '));
 }

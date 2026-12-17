@@ -843,7 +843,13 @@ impl ThemeId {
                 "bg-astral-study-v22.webp",
                 "bg-astral-study-v22.png",
             ],
-            ThemeId::EndfieldIndustrial => &[],
+            ThemeId::EndfieldIndustrial => &[
+                "endfield-p3r.jpg",
+                "endfield-p3r.webp",
+                "endfield-p3r.png",
+                "themes/endfield-industrial/backdrop-2k.webp",
+                "bg-kinetic-monolith-v22.webp",
+            ],
         }
     }
 
@@ -1502,8 +1508,8 @@ impl ThemeId {
                 bg_elevated: Color32::from_rgb(0x19, 0x1D, 0x23),
                 bg_input: Color32::from_rgb(0x0E, 0x11, 0x15),
                 bg_chrome: Color32::from_rgba_unmultiplied(11, 13, 16, 246),
-                bg_glass: Color32::from_rgba_unmultiplied(18, 21, 25, 224),
-                bg_glass_strong: Color32::from_rgba_unmultiplied(22, 26, 32, 238),
+                bg_glass: Color32::from_rgba_unmultiplied(15, 18, 23, 214),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(19, 23, 29, 228),
                 bg_tray: Color32::from_rgba_unmultiplied(11, 13, 16, 238),
                 hairline: Color32::from_rgb(0x3A, 0x43, 0x4E), // 建筑钢灰标尺边线 (>= 1.83:1 on surface_1)
                 specular_rim: Color32::from_rgb(0xE8, 0xEC, 0xF0),

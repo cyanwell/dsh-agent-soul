@@ -1,3 +1,18 @@
+## [4.3.1] — 2026-12-17
+
+AgentSoul v4.3.1（正式稳定版，同步发布至 `ASstable` 与 `v4main`，附带 Android 手机端 `AgentSoul-Mobile-4.3.1-universal.apk`）：
+
+- **ECHO v4.3.1 五大纯数理通用检索升级与 17 系统同尺全量复测突破**：
+  - 新建纯数理模块 `src/db/echo-adaptive-fusion.mjs`：落地通道分布信息熵与稳健 $Z$-score 锐度自适应融合（`computeChannelSharpness` / `adaptChannelWeights`）、高熵噪声半径动态收缩、120+ 通用英文停用词表与无前缀截断 IDF 保留、双字段精确表层 + 折价轻词干 BM25F（`scoreDualFieldBm25f`）与严格单调永不饱和 `BM25 × IDF-Coord` 重排；
+  - `src/db/echo-hybrid-search.mjs` 与 `src/db/echo-temporal.mjs` 贯通缺失 `overlap` 契约兜底、基于分布 $Z$-score 的多路共振与 CRAG 校准、以及中英文广义序数时间锚点（含中文数字至 999）因果可见性截断 `filterByOrdinalVisibility`（回归测试 70/70 + 图自检 19/19 PASS）；
+  - 同尺 17 系统学术复测（共享 ONNX `BAAI/bge-small-zh-v1.5` 512d + SSLL `deepseek-v4.1-flash` `thinking=off`, `T=0`）：**T1 LongMemEval `R@5` `68.29% → 82.87%`（+14.58 pp，登顶全场第 1，Hit@5 95.00%）**、**T5 BEAM 100K `R@8` `46.83% → 53.61%`（+6.78 pp）**、**T6 120Q E2E `60% → 75%`（+15 pp 断层第 1）**、**120Q E2E 拒答 F1 `53.16% → 55.56%`（登顶全场第 1）**、**误拒率 `36.73% → 30.61%`（全场最低）**、**六维综合指数 `67.91% → 68.93%`（领先第 2 名扩大至 +21.47 pp）**，并同步更新学术论文 `docs/v4/echo-v43-academic-benchmark-paper.md` 与三张瓷白出版级大图；
+- **第 13 旗舰主题「终末纪元 · Endfield」超级美化、2K 纯血 P3R 专属壁纸与电影级华丽切屏**：
+  - 绑定 2K 纯血 P3R 硬边赛璐珞终末纪元专属壁纸（`native/agent-soul-desktop/assets/v22/endfield-p3r.jpg` & `wallpapers/p3r-4k/style2/endfield_p3r.jpg`，人物面部黄金避让构图 + 四周战术暗角护栏），并在主题中心新增「终末纪元 P3R」一键切换芯片；
+  - 将第 13 主题切屏特效升级为 420ms 三阶段「终末地 × P3R 战术光幕切屏」（45° 工业亮黄×电光青双刃快门 + 警戒斜纹 → 24pt 点阵波纹 + 四象限准星 + 扇区代号角标 → `INSTRUMENT_SNAP` 阻尼锁止并 100% 回归 **0Hz 静止守恒**）；精修 `TacticalHud` 双轨斜切描边与 `EndfieldTelemetry` 10 段矢量电平条并加固 GLSL 330 Core（桌面单测 475/475 PASS，0 warnings）；
+- **AgentSoul Core 响应速度与长程繁忙稳定性深度强化**：
+  - 新建 `src/util/event-loop-guard.mjs`（原生 `monitorEventLoopDelay` 零唤醒开销），为 `GET/HEAD /api/health` 建立内外双层毫秒快车道（`GET P95=1.23ms`, `HEAD P95=0.01ms`），取消 SSE `/api/turn` 5 分钟默认强杀并补齐 15s `: keepalive` 心跳保活，大容器发消息改走 `readHeader()` 彻底免整读（`store.load=0`）；
+  - 全异步 `SessionStore.listAsync()` + 单飞行去重 + 静态热缓存 + `tailSeqCache` + 写穿 `listCache`，高并发繁忙 RTT `P95` 降 **79.0%**、`P99` 降 **84.9%**，长程 320 轮提速 **3.7×**（`SessionStore` 提速 **7.3×**），全部内存缓存有界封顶且 CUA 多跳隔离零退化，SQLite WAL 增设 64MiB 上限与自动 `PASSIVE` checkpoint（压测与回归 41/41 PASS）。
+
 ## [4.3.0] — 2026-12-17
 
 AgentSoul v4.3.0（正式稳定版，同步发布至 `ASstable` 与 `v4main`，附带 Android 手机端 `AgentSoul-Mobile-4.3.0-universal.apk`）：

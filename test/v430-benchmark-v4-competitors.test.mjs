@@ -358,6 +358,8 @@ test('End-to-end frozen corpus smoke run across T3, T4, T6 with deterministic sh
   // Verify ECHO v4.3 outperforms naive baselines on governance & whole-paper reconstruction
   const t4Echo = report.tracks.T4_Local_Governance_80.arms.echo_v43.metrics;
   const t4Bm25 = report.tracks.T4_Local_Governance_80.arms.bm25.metrics;
+  assert.equal(t4Echo.abstentionRecall, 1, 'ECHO must retain 100% T4 abstention recall');
+  assert.equal(t4Echo.abstentionPrecision, 0.9412, 'ECHO must retain the frozen T4 abstention precision');
   assert.ok(t4Echo.StaleFactSuppressionRate > t4Bm25.StaleFactSuppressionRate, 'ECHO must outperform BM25 on StaleFactSuppressionRate');
   assert.ok(t4Echo.abstentionRecall > t4Bm25.abstentionRecall, 'ECHO must outperform BM25 on abstentionRecall');
   assert.ok(t4Echo.abstentionPrecision === null || t4Echo.abstentionPrecision > 0);

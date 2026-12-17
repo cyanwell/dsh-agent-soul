@@ -118,6 +118,7 @@ import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.
 import { createUpdateChecker } from './update-checker.mjs';
 import { openDatabase, openExternalReadonly } from '../db/engine.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
+import { createEventLoopGuard } from '../util/event-loop-guard.mjs';
 // ★★ 2026-11-12：session 能力的出口。上一轮宿主已经举手（caps 里有 session、notWired 为空），
 //   而这边 createSessionDispatch 写好了却**一处调用都没有** —— 门开了、门外没路。
 //   这里给它一条具体的路，判据分两半：
@@ -236,32 +237,46 @@ export function echoHealthSummary(store, unavailableReason = 'Store unavailable'
 
 function readBody(req, maxBytes = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
     let bytes = 0;
-    let rejected = false;
+    let settled = false;
+    const failWith = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (c) => {
-      if (rejected) return;
-      bytes += Buffer.isBuffer(c) ? c.length : Buffer.byteLength(c);
+      if (settled) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8');
+      bytes += buf.length;
       if (bytes > maxBytes) {
-        rejected = true;
         const err = new Error('请求体过大');
         err.statusCode = 413;
-        reject(err);
-        req.destroy();
+        failWith(err);
+        try { req.destroy(); } catch { /* ignore */ }
         return;
       }
-      raw += c;
+      chunks.push(buf);
     });
     req.on('end', () => {
-      if (rejected) return;
-      if (!raw) return resolve({});
-      try { resolve(JSON.parse(raw)); } catch {
+      if (settled) return;
+      settled = true;
+      if (bytes === 0) return resolve({});
+      try {
+        const raw = Buffer.concat(chunks, bytes).toString('utf8');
+        resolve(JSON.parse(raw));
+      } catch {
         const err = new Error('JSON 解析失败');
         err.statusCode = 400;
         reject(err);
       }
     });
-    req.on('error', (err) => { if (!rejected) reject(err); });
+    req.on('aborted', () => {
+      const err = new Error('请求体传输被中断');
+      err.statusCode = 400;
+      failWith(err);
+    });
+    req.on('error', (err) => failWith(err));
   });
 }
 
@@ -1436,9 +1451,138 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
       : (info && typeof info.path === 'string' ? (info.path.trim() || null) : null)
   );
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
-  //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
-  let ovCache = null, ovAt = 0;
+  //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算；并发请求共享单飞行 ovInflight。
+  let ovCache = null, ovAt = 0, ovInflight = null;
   const OV_TTL = 30000;
+  // ★ v4.3.1：轻量事件循环延迟监测与繁忙期协作让出守卫（零 JS 定时轮询，server.close 时自动关闭）
+  const eventLoopGuard = createEventLoopGuard({ resolution: 20, busyThresholdMs: 50, windowMs: 15000 });
+  // ★ v4.3.1：静态文件异步有界热缓存（上限 64 文件 / 16 MiB，2s stat 防抖 + mtime:size 精确校验），
+  //   消除每次页面/JS/CSS/背景图请求在主线程执行同步 fs.readFileSync 阻塞 /api/health。
+  const STATIC_CACHE_MAX_ITEMS = 64;
+  const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+  const STATIC_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024;
+  const STATIC_STAT_TTL_MS = 2000;
+  const staticFileCache = new Map();
+  let staticFileCacheBytes = 0;
+  const readStaticFileCached = async (filePath, { asUtf8 = false } = {}) => {
+    const now = Date.now();
+    const hit = staticFileCache.get(filePath);
+    if (hit && (now - hit.checkedAt) < STATIC_STAT_TTL_MS) {
+      // LRU refresh
+      staticFileCache.delete(filePath);
+      staticFileCache.set(filePath, hit);
+      if (asUtf8) {
+        if (hit.utf8 === null) hit.utf8 = hit.buf.toString('utf8');
+        return hit.utf8;
+      }
+      return hit.buf;
+    }
+    let st;
+    try {
+      st = await fs.promises.stat(filePath);
+      if (!st.isFile()) {
+        if (hit) { staticFileCache.delete(filePath); staticFileCacheBytes = Math.max(0, staticFileCacheBytes - hit.bytes); }
+        return null;
+      }
+    } catch {
+      if (hit) { staticFileCache.delete(filePath); staticFileCacheBytes = Math.max(0, staticFileCacheBytes - hit.bytes); }
+      return null;
+    }
+    const stamp = st.size + ':' + st.mtimeMs;
+    if (hit && hit.stamp === stamp) {
+      hit.checkedAt = now;
+      staticFileCache.delete(filePath);
+      staticFileCache.set(filePath, hit);
+      if (asUtf8) {
+        if (hit.utf8 === null) hit.utf8 = hit.buf.toString('utf8');
+        return hit.utf8;
+      }
+      return hit.buf;
+    }
+    let buf;
+    try {
+      buf = await fs.promises.readFile(filePath);
+    } catch {
+      return null;
+    }
+    if (hit) {
+      staticFileCache.delete(filePath);
+      staticFileCacheBytes = Math.max(0, staticFileCacheBytes - hit.bytes);
+    }
+    if (buf.length <= STATIC_CACHE_MAX_ITEM_BYTES) {
+      const entry = { buf, utf8: asUtf8 ? buf.toString('utf8') : null, bytes: buf.length, stamp, checkedAt: now };
+      staticFileCache.set(filePath, entry);
+      staticFileCacheBytes += entry.bytes;
+      while (staticFileCache.size > STATIC_CACHE_MAX_ITEMS || staticFileCacheBytes > STATIC_CACHE_MAX_BYTES) {
+        const oldestKey = staticFileCache.keys().next().value;
+        if (oldestKey === undefined || oldestKey === filePath) break;
+        const oldest = staticFileCache.get(oldestKey);
+        staticFileCache.delete(oldestKey);
+        staticFileCacheBytes = Math.max(0, staticFileCacheBytes - (oldest ? oldest.bytes : 0));
+      }
+      return asUtf8 ? entry.utf8 : entry.buf;
+    }
+    return asUtf8 ? buf.toString('utf8') : buf;
+  };
+  // ★ v4.3.1：per-server 会话列表缓存 + 单飞行合并，防并发轮询穿透与多实例测试串扰
+  let sessCache = null, sessCacheAt = 0, sessInflight = null;
+  // ★ v4.3.1：/api/vitals sync-state.json 异步微缓存（2s 防抖 + mtime 校验 + 单飞行防冷态竞态）
+  let vitalsSyncCache = { checkedAt: 0, stamp: null, value: null };
+  let vitalsSyncInflight = null;
+  // ★ v4.3.1：/api/health 次级子系统与预序列化响应微缓存（250ms 零拷贝 Buffer，?fresh=1 绕过），
+  //   避免桌面端/守护进程/面板并发高频轮询时重复构造对象、排序与 JSON.stringify。
+  let healthSubsysCache = { at: 0, plugins: null, federation: null };
+  let healthBodyCache = { at: 0, sessions: -1, buf: null };
+  const sampleHealthSubsystems = (fresh = false) => {
+    const now = Date.now();
+    if (!fresh && healthSubsysCache.at > 0 && (now - healthSubsysCache.at) < 1000) {
+      return healthSubsysCache;
+    }
+    const plugins = pluginHost && typeof pluginHost.view === 'function'
+      ? (() => { try { return pluginHost.view().summary; } catch { return null; } })()
+      : null;
+    const federation = federationMesh && typeof federationMesh.listPeers === 'function'
+      ? (() => { try { const ps = federationMesh.listPeers(); return { peers: ps.length, online: ps.filter((x) => x.status === 'online').length }; } catch { return null; } })()
+      : null;
+    healthSubsysCache = { at: now, plugins, federation };
+    return healthSubsysCache;
+  };
+  const llmUsability = (llmClient) => {
+    try {
+      if (!llmClient || typeof llmClient.stats !== 'function') return { llmUsable: null, llmLastError: null };
+      const s = llmClient.stats() || {};
+      const okAt = s.lastOkAt ? Date.parse(s.lastOkAt) : 0;
+      const errAt = s.lastErrorAt ? Date.parse(s.lastErrorAt) : 0;
+      const usable = Boolean(s.ready) && (!errAt || okAt > errAt);
+      return {
+        llmUsable: usable,
+        llmLastError: (usable ? null : (s.lastError || null)),
+        llmLastErrorAt: (usable ? null : (s.lastErrorAt || null)),
+        llmCalls: s.calls ?? null,
+        llmFailures: s.failures ?? null,
+      };
+    } catch { return { llmUsable: null, llmLastError: null }; }
+  };
+  const PAGE_OF = Object.freeze({
+    '/settings': 'settings.html',
+    '/organs': 'organs.html',
+    '/context': 'context.html',
+    '/diary': 'diary.html',
+    '/yantai': 'yantai.html',
+    '/aurabot': 'aurabot.html',
+    '/echo': 'echo.html',
+    '/waker': 'waker.html',
+    '/vital': 'vital.html',
+    '/lumen': 'vital.html',
+    '/lumen.html': 'vital.html',
+    '/events': 'events.html',
+    '/plugins': 'plugins.html',
+    '/setup': 'setup.html',
+    '/pairing': 'pairing.html',
+    '/ask': 'ask.html',
+    '/status': 'status.html',
+    '/themes': 'themes.html',
+  });
   // ★ 2026-11-10（概览状态面板）：四块只读状态 —— 控制通道 / MCP Hub / DSH 心跳 / 模型。
   //   在 createServer 里只建一次，是为了让「上次读到的值」能跨请求活下来：
   //   DSH 重启的那几十秒里，面板不该从「有数」瞬间变「全空」—— 那会让人以为是自己这边坏了。
@@ -1872,6 +2016,9 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const live2dPetCtrl = live2dPetController || ownedLive2dPetController;
   const HARNESS_ONBOARDING_PROMPT_RE = /^\/api\/harnesses\/([^/]+)\/onboarding-prompt$/;
   const invalidateSessionListCache = () => {
+    sessCache = null;
+    sessCacheAt = 0;
+    sessInflight = null;
     globalThis.__sessCache = null;
     globalThis.__sessCacheAt = 0;
   };
@@ -1936,8 +2083,7 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
 //   ★ 判据：**注入不是某个页面的特权，是所有 HTML 出口的共同义务。**
 //     写成每一处各贴一遍，就一定会漏 —— 而漏掉的那处不会报错，只会静默地不带 token。
 const PAGE_INJECT = (() => {
-  let ver = '';
-  try { ver = JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version || '' } catch {}
+  const ver = HEALTH_APP_VERSION || '';
   return '<script>window.__SOUL_TOKEN=' + JSON.stringify(auth.token)
     + ';window.__SOUL_VERSION=' + JSON.stringify(ver) + ';</script>';
 })();
@@ -1984,6 +2130,125 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
       rejectHost(res);
       return;
     }
+
+    // ★ v4.3.1 /api/health 最高优先级快车道：紧跟 hostAllowed，跳过 mcpHandler / 50+ 路由与磁盘 I/O，
+    //   确保桌面端心跳与活跃度探测在长程繁忙/重活扫描期间稳定保持极低 P99 延迟、零误判离线。
+    const rawReqUrl = String(req.url || '');
+    const qIdxFast = rawReqUrl.indexOf('?');
+    const fastPath = qIdxFast >= 0 ? rawReqUrl.slice(0, qIdxFast) : rawReqUrl;
+    if (fastPath === '/api/health' && isGetOrHead) {
+      const p = fastPath;
+      if (p === '/api/health') {
+        const healthT0 = performance.now();
+        if (isHead) {
+          const hMs = Math.round((performance.now() - healthT0) * 100) / 100;
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Core-Health-Ms': String(hMs),
+          });
+          return res.end();
+        }
+        const wantFresh = qIdxFast >= 0 && /(?:^|&)fresh=1(?:&|$)/.test(rawReqUrl.slice(qIdxFast + 1));
+        const kStat = kernel && typeof kernel.status === 'function' ? kernel.status() : null;
+        const fastSessions = (kStat && kStat.ready && Number.isFinite(kStat.sessions) && kStat.sessions > 0)
+          ? kStat.sessions
+          : (Array.isArray(store.listCache) ? store.listCache.length : 0);
+        const nowH = Date.now();
+        if (!wantFresh && healthBodyCache.buf && healthBodyCache.sessions === fastSessions && (nowH - healthBodyCache.at) < 250) {
+          const hMs = Math.round((performance.now() - healthT0) * 100) / 100;
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': healthBodyCache.buf.length,
+            'Cache-Control': 'no-store',
+            'X-Core-Health-Ms': String(hMs),
+          });
+          return res.end(healthBodyCache.buf);
+        }
+        const subsys = sampleHealthSubsystems(wantFresh);
+        const refDesc = describeApiKeyRef(config.llm.apiKeyRef);
+        const healthPayload = {
+          ok: true,
+          service: 'agent-soul-core',
+          version: HEALTH_APP_VERSION,
+          pid: process.pid,
+          port: config.port,
+          kernel: kStat,
+          aurabot: typeof aurabotStatus === 'function' ? aurabotStatus() : null,
+          plugins: subsys.plugins,
+          federation: subsys.federation,
+          dshTurbo: dshTurbo && typeof dshTurbo.isAvailable === 'function' ? { kernelReady: dshTurbo.isAvailable() } : null,
+          llmReady: loop.llm.ready(),
+          ...llmUsability(loop.llm),
+          model: config.llm.model,
+          protocol: loop.llm.protocol,
+          provider: config.llm.provider,
+          providerName: config.llm.providerName,
+          baseUrl: loop.llm.baseUrl,
+          keySource: config.llm.apiKeySource,
+          apiKeyRef: refDesc.kind === 'empty' ? null : refDesc.display,
+          apiKeyRefKind: refDesc.kind,
+          apiKeyRefValid: refDesc.valid,
+          tools: healthToolsSnapshot,
+          harness: {
+            maxSteps: (config && config.harness && config.harness.maxSteps !== undefined) ? config.harness.maxSteps : 120,
+            parallelReadOnlyTools: !(config && config.harness && config.harness.parallelReadOnlyTools === false),
+            bridgeSoulTools: !(config && config.harness && config.harness.bridgeSoulTools === false),
+          },
+          sessions: fastSessions,
+          control: (() => {
+            try {
+              const snap = typeof control?.snapshot === 'function' ? control.snapshot() : null;
+              const hosts = Array.isArray(snap) ? snap : (snap && Array.isArray(snap.hosts) ? snap.hosts : []);
+              if (!Array.isArray(hosts)) return { ok: false, reason: '控制通道快照形状不认识（不是数组）' };
+              const withState = hosts.filter((h) => h && h.state && typeof h.state === 'object');
+              const latest = withState.sort((a, b) => {
+                const ta = Number(a.state.atMs) || 0;
+                const tb = Number(b.state.atMs) || 0;
+                return tb - ta;
+              })[0] || null;
+              return {
+                ok: true,
+                hostCount: hosts.length,
+                hosts: hosts.map((h) => ({
+                  id: h.id || null,
+                  host: h.host || null,
+                  caps: Array.isArray(h.caps) ? h.caps.slice() : [],
+                  stubs: Array.isArray(h.stubs) ? h.stubs.slice() : [],
+                  version: (h.meta && h.meta.version) || null,
+                  calls: Number.isFinite(h.calls) ? h.calls : null,
+                  failures: Number.isFinite(h.failures) ? h.failures : null,
+                  lastError: h.lastError || null,
+                  connectedAt: h.connectedAt || null,
+                  lastSessionId: (h.state && h.state.sessionId) || null,
+                })),
+                lastState: latest ? {
+                  hostId: latest.id || null,
+                  sessionId: latest.state.sessionId || null,
+                  turnId: latest.state.turnId || null,
+                  via: latest.state.stateVia || null,
+                  fallback: latest.state.fallback === true,
+                } : null,
+              };
+            } catch (e) { return { ok: false, reason: String((e && e.message) || e).slice(0, 160) }; }
+          })(),
+          echoIndex: echoHealthSummary(null, 'not sampled by liveness probe'),
+          eventLoop: eventLoopGuard.snapshot(wantFresh),
+          dataDirTail: String(config.dataDir || '').split(/[\\/]/).filter(Boolean).slice(-2).join('/'),
+        };
+        const healthBuf = Buffer.from(JSON.stringify(healthPayload), 'utf8');
+        healthBodyCache = { at: nowH, sessions: fastSessions, buf: healthBuf };
+        const hMs = Math.round((performance.now() - healthT0) * 100) / 100;
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': healthBuf.length,
+          'Cache-Control': 'no-store',
+          'X-Core-Health-Ms': String(hMs),
+        });
+        return res.end(healthBuf);
+      }
+    }
+
     // MCP over HTTP 先试（它认 /mcp，其余交回下面）
     if (mcpHandler) {
       try { if (await mcpHandler(req, res)) return; } catch { /* 落到 UI 路由 */ }
@@ -2387,11 +2652,11 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         // ★ v2.5：Web 侧不再强制依赖废弃的星系首页；优先返回轻量对话壳（shell.html），降级诊断面板（dashboard.html）。
         const primary = path.join(HERE, 'shell.html');
         const fallback = path.join(HERE, 'dashboard.html');
-        let html = fs.readFileSync(fs.existsSync(primary) ? primary : fallback).toString('utf8');
+        let html = (await readStaticFileCached(primary, { asUtf8: true }))
+          ?? (await readStaticFileCached(fallback, { asUtf8: true }));
+        if (html == null) return json(res, 404, { error: '页面文件缺失：src/web/shell.html' });
         try {
-          const pkgVer = (() => {
-            try { return JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version || ''; } catch { return ''; }
-          })();
+          const pkgVer = HEALTH_APP_VERSION || '';
           if (pkgVer && html.indexOf('agentsoul-build') >= 0) {
             html = html.replace(/(<meta name='agentsoul-build' content=')[^']*(')/, '$1' + pkgVer + '$2');
           } else if (pkgVer) {
@@ -2404,101 +2669,23 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
       // ★ v2.5：保留 /dashboard 完整诊断兼容路由（不再跳回废弃星系）。
       if (isGetOrHead && (p === '/dashboard' || p === '/dashboard.html')) {
         const f = path.join(HERE, 'dashboard.html');
-        if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/dashboard.html' });
-        let html = fs.readFileSync(f, 'utf8');
+        let html = await readStaticFileCached(f, { asUtf8: true });
+        if (html == null) return json(res, 404, { error: '页面文件缺失：src/web/dashboard.html' });
         try {
           const cfgForVer = (typeof config === 'object' && config) || {};
           const ver = String((cfgForVer.releaseVersion || cfgForVer.version || '') || '');
-          const pkgVer = (() => {
-            try {
-              const pk = path.join(HERE, '..', '..', 'package.json');
-              return JSON.parse(fs.readFileSync(pk, 'utf8')).version || '';
-            } catch { return ''; }
-          })();
-          const real = ver || pkgVer;
+          const real = ver || HEALTH_APP_VERSION || '';
           if (real) html = html.replace(/(<meta name='agentsoul-build' content=')[^']*(')/, '$1' + real + '$2');
         } catch { /* ignore */ }
         html = injectPageForReq(html, req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
       if (isGetOrHead && p === '/chat') {
-        const html = injectPageForReq(fs.readFileSync(path.join(HERE, 'shell.html'), 'utf8'), req);
+        const rawShell = await readStaticFileCached(path.join(HERE, 'shell.html'), { asUtf8: true });
+        if (rawShell == null) return json(res, 404, { error: '页面文件缺失：src/web/shell.html' });
+        const html = injectPageForReq(rawShell, req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
-      // ★ 参数 / 设置 / 器官三页：同一个壳，三块面板。
-      //   缺文件时明确报 404 并说缺哪个 —— 不要让浏览器拿到一屏 404 HTML 再猜。
-      // ★ 2026-11-12：从一串三元改成表 —— 加第六页时那行已经长到看不清了。
-      //   ★ 表还有一个好处：加了页面但没加进表里，比三元写漏更容易看出来（几行并列，一眼能比对）。
-      /**
- * ★ 2026-11-13：判断 LLM **真能不能用**（不只是 key 在不在）。
- *
- *   起因：health 显示 llmReady:true，而实际调用返回 HTTP 402 Insufficient Balance。
- *   `ready()` 只查 baseUrl 和 apiKey 有没有 —— 那是**配置**，不是**能力**。
- *
- *   这里用已有统计（stats）推：最近一次真实调用的结果是成功还是失败。
- *   ★ 不额外发请求（health 会被轮询，探一次就多一次外网开销 + 一次计费）。
- *   ★ 从没调用过 = usable（不知道 ≠ 不可用，别一上来就报错）。
- */
-function llmUsability (llm) {
-  try {
-    if (!llm || typeof llm.stats !== 'function') return { llmUsable: null, llmLastError: null }
-    const s = llm.stats() || {}
-    const okAt = s.lastOkAt ? Date.parse(s.lastOkAt) : 0
-    const errAt = s.lastErrorAt ? Date.parse(s.lastErrorAt) : 0
-    // 从没失败过，或最后一次成功晚于最后一次失败 → 可用
-    const usable = Boolean(s.ready) && (!errAt || okAt > errAt)
-    return {
-      llmUsable: usable,
-      // ★ 最近一次失败原文（已脱敏，客户端会截断显示）—— 402 会带 Insufficient Balance
-      llmLastError: (usable ? null : (s.lastError || null)),
-      llmLastErrorAt: (usable ? null : (s.lastErrorAt || null)),
-      llmCalls: s.calls ?? null,
-      llmFailures: s.failures ?? null,
-    }
-  } catch { return { llmUsable: null, llmLastError: null } }
-}
-
-const PAGE_OF = {
-        // ★ 2026-11-13：/params 合并进 /settings（见下面 302 重定向）。
-  //   理由：/params 是只读看生效值，/settings 是可编辑 —— 而设置的输入框本来就显示当前值，
-  //   两页可以合成一页。params 独有的四个统计数（总数/改动/环境变量/重启）已搬进 settings 顶部。
-        '/settings': 'settings.html',
-        '/organs': 'organs.html',
-  // ★ 2026-11-18：上下文成分视图（开发者：「要展示上下文具体的内容才行」）
-  '/context': 'context.html',
-        '/diary': 'diary.html',
-        '/yantai': 'yantai.html',
-        // ★ 2026-11-12：换成 aurabot **自己的面板**（整个插件搬进 v4 之后）。
-        //   旧的 aurabot.html 是我手写的只读仪表盘，留着当兜底。
-        // ★ 2026-11-13（发布前清死链）：原来指向 aurabot-panel.html ——
-  //   那一版依赖 /vendor/react.min.js、/vendor/react-dom.min.js、/aurabot-client.js，
-  //   **aurabot-client.js 在磁盘上不存在**（实测），所以那一页的脚本永远是 404。
-  //   aurabot.html 是自包含的新版（只依赖 aurora.css/js + 内联脚本），指向它。
-  //   ★ 旧的 aurabot-panel.html 保留在仓库里（可能有人手敲过那个路径），但不再挂路由。
-  // ★★★ 2026-11-13 23:32（第 14 代）：改回 **aurabot 自带的面板**。
-  //   13 代 22:19 把这里从 aurabot-panel.html 换成 aurabot.html，理由是
-  //   「aurabot-client.js 在磁盘上不存在（实测）」—— **那条实测是错的**：
-  //     ① src/aurabot/client/client.js 在，260931 字节；
-  //     ② GET /aurabot-client.js → 200；
-  //     ③ /vendor/react.min.js 10751B、/vendor/react-dom.min.js 131835B、/aurora.css、/aurora.js 全部 200。
-  //   所以那一版不是「脚本永远 404」，是能跑的。开发者 23:30 报「自带界面丢了」指的就是这一行。
-  //   ★ 教训：写「实测不存在」时把命令和输出一起留下 —— 否则后来的人没法复核那句话。
-  //   旧的 aurabot.html（自包含只读仪表盘）仍在磁盘上，手敲 /aurabot.html 还能看。
-  // ★ 纯 Rust AuraBot 统一控制面：/aurabot 直达统一工坊，/aurabot-legacy 已退役并 302 跳转至 /aurabot。
-  '/aurabot': 'aurabot.html',
-        '/echo': 'echo.html',
-        '/waker': 'waker.html',
-        '/vital': 'vital.html',
-        '/lumen': 'vital.html',
-        '/lumen.html': 'vital.html',
-        '/events': 'events.html',
-        '/plugins': 'plugins.html',
-        '/setup': 'setup.html',
-        '/pairing': 'pairing.html',
-        '/ask': 'ask.html',
-        '/status': 'status.html',
-        '/themes': 'themes.html',
-      };
       // 单跳 302 兼容旧书签（/lumen 直接 200 渲染带统一 shell.js 顶栏的灵境/体征总览页；/sphere /galaxy 兼容跳转至 /lumen）
       if (isGetOrHead && (p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
         res.writeHead(302, { Location: '/lumen' });
@@ -2515,8 +2702,9 @@ const PAGE_OF = {
       if (isGetOrHead && PAGE_OF[p]) {
         const name = PAGE_OF[p];
         const f = path.join(HERE, name);
-        if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/' + name });
-        const html = injectPageForReq(fs.readFileSync(f, 'utf8'), req);
+        const rawPage = await readStaticFileCached(f, { asUtf8: true });
+        if (rawPage == null) return json(res, 404, { error: '页面文件缺失：src/web/' + name });
+        const html = injectPageForReq(rawPage, req);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
 
@@ -2528,16 +2716,11 @@ const PAGE_OF = {
         if (await handlePowertoolsHttp(req, res, url, { config, loop, harnessRuntime, store, injectHtml: (h) => injectPageForReq(h, req), tokenOk: () => auth.ok(req, url) })) return;
       }
 
-      // ★ 2026-11-11：three.js 走本地 vendor。
-      // ★ 2026-11-13：从「白名单两个文件名」放宽到「vendor 下的 .js」——
-      //   星系页要用 three 的后处理链（postprocessing/ + shaders/ 共 8 个模块），
-      //   白名单漏一个，动态 import 整条就 404（实测就是这个原因 bloom 起不来）。
-      //   仍然只放 .js，并挡掉 .. —— 不是通用静态目录。
       if (isGetOrHead && p.startsWith('/vendor/') && p.endsWith('.js') && p.indexOf('..') < 0) {
         const name = p.slice('/vendor/'.length);
         const f = path.join(HERE, 'vendor', name);
-        if (!fs.existsSync(f)) return json(res, 404, { error: '静态文件缺失：src/web/vendor/' + name });
-        const buf = fs.readFileSync(f);
+        const buf = await readStaticFileCached(f);
+        if (!buf) return json(res, 404, { error: '静态文件缺失：src/web/vendor/' + name });
         return sendBody(res, 200, {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Content-Length': buf.length,
@@ -2545,15 +2728,11 @@ const PAGE_OF = {
         }, buf, isHead);
       }
 
-      // ★ 2026-11-10 新增：极光设计系统的两份共享文件（aurora.css / aurora.js）。
-      //   八页都靠 <link href='/aurora.css'> 与 <script src='/aurora.js'> 引用它们，
-      //   所以这两个路径必须有人应答 —— 否则页面拿到 404，整页退回无样式。
-      //   只放行这两个文件名（白名单，不做通用静态目录）：少一个可遍历的面。
       if (isGetOrHead && p.startsWith('/shared/') && /\.(css|js)$/i.test(p) && p.indexOf('..') < 0) {
         const rel = p.slice('/shared/'.length);
         const f = path.join(HERE, 'shared', rel);
-        if (!fs.existsSync(f) || !fs.statSync(f).isFile()) return json(res, 404, { error: '静态文件缺失：src/web/shared/' + rel });
-        const buf = fs.readFileSync(f);
+        const buf = await readStaticFileCached(f);
+        if (!buf) return json(res, 404, { error: '静态文件缺失：src/web/shared/' + rel });
         return sendBody(res, 200, {
           'Content-Type': rel.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
           'Content-Length': buf.length,
@@ -2570,10 +2749,13 @@ const PAGE_OF = {
         if (!mime) return json(res, 404, { error: '不支持的静态资源类型：' + rel });
         const assetsDir = path.resolve(HERE, 'assets');
         const f = path.resolve(assetsDir, rel);
-        if (!f.startsWith(assetsDir + path.sep) || !fs.existsSync(f) || !fs.statSync(f).isFile()) {
+        if (!f.startsWith(assetsDir + path.sep)) {
           return json(res, 404, { error: '静态文件缺失：src/web/assets/' + rel });
         }
-        const buf = fs.readFileSync(f);
+        const buf = await readStaticFileCached(f);
+        if (!buf) {
+          return json(res, 404, { error: '静态文件缺失：src/web/assets/' + rel });
+        }
         return sendBody(res, 200, {
           'Content-Type': mime,
           'Content-Length': buf.length,
@@ -2582,11 +2764,9 @@ const PAGE_OF = {
       }
 
       if (isGetOrHead && p === '/favicon.ico') {
-        const f1 = path.join(HERE, 'favicon.ico');
-        const f2 = path.join(HERE, 'assets', 'favicon.ico');
-        const hit = fs.existsSync(f1) ? f1 : (fs.existsSync(f2) ? f2 : null);
-        if (hit) {
-          const buf = fs.readFileSync(hit);
+        const buf = (await readStaticFileCached(path.join(HERE, 'favicon.ico')))
+          || (await readStaticFileCached(path.join(HERE, 'assets', 'favicon.ico')));
+        if (buf) {
           return sendBody(res, 200, { 'Content-Type': 'image/x-icon', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=3600' }, buf, isHead);
         }
         res.writeHead(204, { 'Content-Length': 0 });
@@ -2596,8 +2776,8 @@ const PAGE_OF = {
       if (isGetOrHead && (p === '/aurora.css' || p === '/aurora.js')) {
         const name = p.slice(1);
         const f = path.join(HERE, name);
-        if (!fs.existsSync(f)) return json(res, 404, { error: '静态文件缺失：src/web/' + name });
-        const buf = fs.readFileSync(f);
+        const buf = await readStaticFileCached(f);
+        if (!buf) return json(res, 404, { error: '静态文件缺失：src/web/' + name });
         return sendBody(res, 200, {
           'Content-Type': name.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
           'Content-Length': buf.length,
@@ -2660,151 +2840,164 @@ const PAGE_OF = {
 
       if (p === '/api/overview' && req.method === 'GET') {
         const fresh = url.searchParams.get('fresh') === '1';
+        const wantProf = url.searchParams.get('prof') === '1';
         if (!fresh && ovCache && Date.now() - ovAt < OV_TTL) {
           // ★ 缓存命中也要给最新趋势：采样窗口会随别的请求往前走，
           //   把旧 payload 里的 series 原样返回 = 趋势看上去卡住了。
           return json(res, 200, { ...ovCache, series: getSeries(), cached: true, cacheAgeMs: Date.now() - ovAt });
         }
-        const t0 = Date.now();
-        const prof = [];
-        const mark = (n, t) => prof.push(n + ':' + (Date.now() - t));
-        const kr = (kernel && kernel.isReady && kernel.isReady())
-          ? await kernel.overview(fresh, 4000).catch(() => null)
-          : null;
-
-        let metas = [];
-        let indexRows = 0;
-        let dataBytes = 0, cacheBytes = 0;
-        let searchMs = null, searchHits = 0;
-
-        if (kr && kr.ok) {
-          mark('rustKernel', t0);
-          indexRows = kr.indexRows || 0;
-          dataBytes = kr.dataBytes || 0;
-          cacheBytes = kr.cacheBytes != null ? kr.cacheBytes : null;
-          searchMs = kr.searchMs != null ? kr.searchMs : null;
-          searchHits = kr.searchHits || 0;
-          metas = { length: kr.sessions || 0 };
-        } else {
-          const _t1 = Date.now();
-          metas = fresh ? store.list({ fresh: true }) : store.list();
-          mark('list', _t1);
-          const _t2 = Date.now();
-          if (!store.ixBuilt) {
-            try {
-              if (typeof store.buildIndexAsync === 'function') store.buildIndexAsync({ yieldMs: 8 }).catch(() => {});
-            } catch { /* 拉不起来也不挡这一页 */ }
-          }
-          mark('buildIndex', _t2);
-
-          const _t3 = Date.now();
-          if (store.ix && typeof store.ix.forEach === 'function') {
-            for (const [, arr] of store.ix) indexRows += Array.isArray(arr) ? arr.length : 0;
-          }
-
-          const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
-          mark('indexRows', _t3);
-          const _t4 = Date.now();
-          if (!diskCache || Date.now() - diskAt > DISK_TTL) {
-            try { for (const m of metas) dataBytes += sizeOf(path.join(store.root, m.id, 'frames.jsonl')) + sizeOf(path.join(store.root, m.id, 'index.jsonl')); } catch {}
-            cacheBytes = measureCacheBytes();
-            diskCache = { dataBytes, cacheBytes }; diskAt = Date.now();
-          } else { dataBytes = diskCache.dataBytes; cacheBytes = diskCache.cacheBytes; }
-
-          mark('disk', _t4);
-          const _t5 = Date.now();
-          try {
-            if (metas.length) {
-              const probe = metas[0].id;
-              const t1 = Date.now();
-              searchHits = store.search(probe, '会话').length;
-              searchMs = Date.now() - t1;
-            }
-          } catch { /* 量不到就 null */ }
-          mark('search', _t5);
+        if (!fresh && !wantProf && ovInflight) {
+          const shared = await ovInflight;
+          return json(res, 200, { ...shared, series: getSeries(), cached: true, cacheAgeMs: Math.max(0, Date.now() - ovAt) });
         }
-        const _t6 = Date.now();
-        const mem = process.memoryUsage();
-        const pr = (() => { try { return persona && persona.render(); } catch { return null; } })();
+        const computeOverview = async () => {
+          const t0 = Date.now();
+          const prof = [];
+          const mark = (n, t) => prof.push(n + ':' + (Date.now() - t));
+          const kr = (kernel && kernel.isReady && kernel.isReady())
+            ? await kernel.overview(fresh, 4000).catch(() => null)
+            : null;
 
-        const payload = {
-          at: new Date().toISOString(),
-          tookMs: Date.now() - t0,
-          sessions: metas.length,
-          indexRows,
-          dataMB: Math.round(dataBytes / 1048576 * 10) / 10,
-          // ★ 取不到就是 null（= 未知），不是 0 —— 0 与「文件不存在」必须可区分。
-          cacheMB: cacheBytes === null ? null : Math.round(cacheBytes / 1048576 * 10) / 10,
-          cacheAvailable: cacheBytes !== null,
-          searchMs,
-          searchHits,
-          memMB: Math.round(mem.rss / 1048576),
-          heapMB: Math.round(mem.heapUsed / 1048576),
-          uptimeSec: Math.round(process.uptime()),
-          node: process.version,
-          llmReady: loop.llm.ready(),
-          // ★ 2026-11-13：`llmReady` 只证明「key 解得开」，不证明「账户有钱」。
-          //   今天的教训：health 显示 llmReady:true，实际每次调用都 HTTP 402 Insufficient Balance。
-          //   → 加 llmUsable：**最近一次真实调用的结果**（不额外探，只用已有统计）。
-          //   判据：ready && （从没失败过 或 最后一次成功晚于最后一次失败）
-          ...llmUsability(loop.llm),
-          // ★ 2026-11-07 加：**缺模型时告诉用户去哪填**，而不只是「未配」。
-          //   开发者定：「发布的时候可以留空，要求用户填写」——
-          //   那就必须有一句话说清怎么填，否则「留空」等于「坏了」。
-          llmHint: loop.llm.ready() ? null : {
-            what: '还差一个 API Key',
-            where: [
-              '运行一次 AgentSoul-Setup 安装向导，在「API 配置」页填（推荐；key 会用 DPAPI 收起来）',
-              '或在本页「设置」里改「API Key」那一项',
-              '或在 config.json 里配 llm.apiKeyRef = dpapi:<providerId> / env:<变量名>',
-              '或设环境变量 AGENT_SOUL_KEY（优先级最高）',
-            ],
-            effect: '不填也能用：检索、心跳、审核的规则层都正常。只有需要模型的部分会降级 —— 审核的模糊判断转人工，换气诊断做不了。',
-            restart: '填完要重启才生效（key 是启动时读的）',
-          },
-          model: config.llm.model,
-          kernel: kernel && typeof kernel.status === 'function' ? kernel.status() : null,
-          plugins: pluginHost && typeof pluginHost.view === 'function' ? (() => { try { return pluginHost.view().summary; } catch { return null; } })() : null,
-          federation: federationMesh && typeof federationMesh.listPeers === 'function' ? (() => { try { const ps = federationMesh.listPeers(); return { peers: ps.length, online: ps.filter((x) => x.status === 'online').length }; } catch { return null; } })() : null,
-          harness: harnessRuntime && typeof harnessRuntime.view === 'function' ? (() => { try { const hv = harnessRuntime.view(); return { activeTurns: (hv.activeTurns || []).length, subtasks: (hv.subtasks || []).length }; } catch { return null; } })() : null,
-          tools: tools.tools.size,
-          persona: pr ? { used: pr.used, budget: pr.budget, dropped: pr.dropped } : null,
-          events: { rules: sched ? sched.rules.length : 0, ticks: sched ? sched.stats().ticks : 0 },
-          // ★ 2026-11-07 加：概览页要能看见「谁连着」。
-          //   原来这件事只能翻 gui.log 猜，而那是 >> 重定向的 stdout（块缓冲），
-          //   连接建立了日志也可能几十分钟不出现 —— 会骗人。
-          // ★★ 2026-11-10 修（原 bug：868-870 行）：这里原来只抄 id/host/caps/stubs/connectedAt，
-          //   **把 hello.meta 整块丢了** —— 桥接报的 pid / plugin / version / contextWindow /
-          //   contextTokens / watermarkSource 一个都没到过界面。丢字段不报错，只会让人以为
-          //   「宿主没报」，是最难查的那一类。现在走同一份 buildControlView（与 /api/runtime-status
-          //   一字不差），旧字段一个不少，新字段只增不减。
-          control: control ? (() => {
+          let metas = [];
+          let indexRows = 0;
+          let dataBytes = 0, cacheBytes = 0;
+          let searchMs = null, searchHits = 0;
+
+          if (kr && kr.ok) {
+            mark('rustKernel', t0);
+            indexRows = kr.indexRows || 0;
+            dataBytes = kr.dataBytes || 0;
+            cacheBytes = kr.cacheBytes != null ? kr.cacheBytes : null;
+            searchMs = kr.searchMs != null ? kr.searchMs : null;
+            searchHits = kr.searchHits || 0;
+            metas = { length: kr.sessions || 0 };
+          } else {
+            const _t1 = Date.now();
+            metas = typeof store.listAsync === 'function'
+              ? await store.listAsync({ fresh, eventLoopGuard })
+              : (fresh ? store.list({ fresh: true }) : store.list());
+            mark('list', _t1);
+            const _t2 = Date.now();
+            if (!store.ixBuilt) {
+              try {
+                if (typeof store.buildIndexAsync === 'function') store.buildIndexAsync({ yieldMs: 4 }).catch(() => {});
+              } catch { /* 拉不起来也不挡这一页 */ }
+            }
+            mark('buildIndex', _t2);
+
+            const _t3 = Date.now();
+            if (store.ix && typeof store.ix.forEach === 'function') {
+              for (const [, arr] of store.ix) indexRows += Array.isArray(arr) ? arr.length : 0;
+            }
+            mark('indexRows', _t3);
+
+            const _t4 = Date.now();
+            if (!diskCache || Date.now() - diskAt > DISK_TTL) {
+              try {
+                const STAT_BATCH = 8;
+                let sliceStart = Date.now();
+                for (let base = 0; base < metas.length; base += STAT_BATCH) {
+                  const batch = metas.slice(base, base + STAT_BATCH);
+                  const sums = await Promise.all(batch.map(async (m) => {
+                    const s1 = Number.isFinite(Number(m && m.bytes)) && Number(m.bytes) >= 0
+                      ? Number(m.bytes)
+                      : await fs.promises.stat(path.join(store.root, m.id, 'frames.jsonl')).then((st) => st.size).catch(() => 0);
+                    const s2 = await fs.promises.stat(path.join(store.root, m.id, 'index.jsonl')).then((st) => st.size).catch(() => 0);
+                    return s1 + s2;
+                  }));
+                  for (const n of sums) dataBytes += n;
+                  sliceStart = await eventLoopGuard.yieldIfNeeded(sliceStart, 4);
+                }
+              } catch {}
+              cacheBytes = measureCacheBytes();
+              diskCache = { dataBytes, cacheBytes }; diskAt = Date.now();
+            } else { dataBytes = diskCache.dataBytes; cacheBytes = diskCache.cacheBytes; }
+
+            mark('disk', _t4);
+            const _t5 = Date.now();
             try {
-              const v = buildControlView(control.snapshot());
-              return {
-                enabled: true,
-                connected: v.connected,
-                hosts: v.hosts.map((h) => ({
-                  // —— 旧字段（1.0.4 之前就有的，一个都不许少）——
-                  id: h.id, host: h.host, caps: h.caps, stubs: h.stubs, connectedAt: h.connectedAt,
-                  // —— 新增：meta 与排障字段 ——
-                  transport: h.transport, meta: h.meta, state: h.state, capabilities: h.capabilities,
-                  lastError: h.lastError, lastErrorAt: h.lastErrorAt,
-                  calls: h.calls, failures: h.failures, failureRate: h.failureRate,
-                })),
-              };
-            } catch (e) { return { enabled: true, error: String(e && e.message || e) }; }
-          })() : { enabled: false, connected: 0, hosts: [] },
+              // 仅在索引已就绪时抽样测检索延迟，绝不在 /api/overview 同步触发 buildIndex() 阻塞事件循环
+              if (metas.length && store.ixBuilt) {
+                const probe = metas[0].id;
+                const t1 = Date.now();
+                searchHits = store.search(probe, '会话').length;
+                searchMs = Date.now() - t1;
+              }
+            } catch { /* 量不到就 null */ }
+            mark('search', _t5);
+          }
+          const _t6 = Date.now();
+          const mem = process.memoryUsage();
+          const pr = (() => { try { return persona && persona.render(); } catch { return null; } })();
+
+          const payload = {
+            at: new Date().toISOString(),
+            tookMs: Date.now() - t0,
+            sessions: metas.length,
+            indexRows,
+            dataMB: Math.round(dataBytes / 1048576 * 10) / 10,
+            cacheMB: cacheBytes === null ? null : Math.round(cacheBytes / 1048576 * 10) / 10,
+            cacheAvailable: cacheBytes !== null,
+            searchMs,
+            searchHits,
+            memMB: Math.round(mem.rss / 1048576),
+            heapMB: Math.round(mem.heapUsed / 1048576),
+            uptimeSec: Math.round(process.uptime()),
+            node: process.version,
+            llmReady: loop.llm.ready(),
+            ...llmUsability(loop.llm),
+            llmHint: loop.llm.ready() ? null : {
+              what: '还差一个 API Key',
+              where: [
+                '运行一次 AgentSoul-Setup 安装向导，在「API 配置」页填（推荐；key 会用 DPAPI 收起来）',
+                '或在本页「设置」里改「API Key」那一项',
+                '或在 config.json 里配 llm.apiKeyRef = dpapi:<providerId> / env:<变量名>',
+                '或设环境变量 AGENT_SOUL_KEY（优先级最高）',
+              ],
+              effect: '不填也能用：检索、心跳、审核的规则层都正常。只有需要模型的部分会降级 —— 审核的模糊判断转人工，换气诊断做不了。',
+              restart: '填完要重启才生效（key 是启动时读的）',
+            },
+            model: config.llm.model,
+            kernel: kernel && typeof kernel.status === 'function' ? kernel.status() : null,
+            plugins: pluginHost && typeof pluginHost.view === 'function' ? (() => { try { return pluginHost.view().summary; } catch { return null; } })() : null,
+            federation: federationMesh && typeof federationMesh.listPeers === 'function' ? (() => { try { const ps = federationMesh.listPeers(); return { peers: ps.length, online: ps.filter((x) => x.status === 'online').length }; } catch { return null; } })() : null,
+            harness: harnessRuntime && typeof harnessRuntime.view === 'function' ? (() => { try { const hv = harnessRuntime.view(); return { activeTurns: (hv.activeTurns || []).length, subtasks: (hv.subtasks || []).length }; } catch { return null; } })() : null,
+            tools: tools.tools.size,
+            persona: pr ? { used: pr.used, budget: pr.budget, dropped: pr.dropped } : null,
+            events: { rules: sched ? sched.rules.length : 0, ticks: sched ? sched.stats().ticks : 0 },
+            control: control ? (() => {
+              try {
+                const v = buildControlView(control.snapshot());
+                return {
+                  enabled: true,
+                  connected: v.connected,
+                  hosts: v.hosts.map((h) => ({
+                    id: h.id, host: h.host, caps: h.caps, stubs: h.stubs, connectedAt: h.connectedAt,
+                    transport: h.transport, meta: h.meta, state: h.state, capabilities: h.capabilities,
+                    lastError: h.lastError, lastErrorAt: h.lastErrorAt,
+                    calls: h.calls, failures: h.failures, failureRate: h.failureRate,
+                  })),
+                };
+              } catch (e) { return { enabled: true, error: String(e && e.message || e) }; }
+            })() : { enabled: false, connected: 0, hosts: [] },
+          };
+          mark('rest', _t6);
+          if (wantProf) payload.prof = prof;
+          payload.series = recordOverview({
+            sessions: payload.sessions, indexRows: payload.indexRows,
+            dataMB: payload.dataMB, memMB: payload.memMB, searchMs: payload.searchMs,
+          });
+          ovCache = payload; ovAt = Date.now();
+          return payload;
         };
-        mark('rest', _t6);
-        if (url.searchParams.get('prof') === '1') payload.prof = prof;
-        // ★ 2026-11-11：采样一次趋势（进程内环形缓冲，不落盘）。
-        //   放在缓存赋值**之前** —— 缓存里也带 series，这样缓存命中时趋势仍然看得到。
-        payload.series = recordOverview({
-          sessions: payload.sessions, indexRows: payload.indexRows,
-          dataMB: payload.dataMB, memMB: payload.memMB, searchMs: payload.searchMs,
-        });
-        ovCache = payload; ovAt = Date.now();
+
+        let payload;
+        if (!fresh && !wantProf) {
+          ovInflight = computeOverview();
+          try { payload = await ovInflight; } finally { ovInflight = null; }
+        } else {
+          payload = await computeOverview();
+        }
         return json(res, 200, { ...payload, cached: false });
       }
 
@@ -3741,126 +3934,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         await handleThemesApi(req, res, p, { dataDir: config.dataDir });
         return;
       }
-      if (p === '/api/health') {
-        const refDesc = describeApiKeyRef(config.llm.apiKeyRef);
-        const kStat = kernel && typeof kernel.status === 'function' ? kernel.status() : null;
-        const fastSessions = (kStat && kStat.ready && Number.isFinite(kStat.sessions) && kStat.sessions > 0)
-          ? kStat.sessions
-          : (Array.isArray(store.listCache) ? store.listCache.length : 0);
-        return json(res, 200, {
-          ok: true,
-          service: 'agent-soul-core',
-          version: HEALTH_APP_VERSION,
-          pid: process.pid,
-          port: config.port,
-          kernel: kStat,
-          aurabot: typeof aurabotStatus === 'function' ? aurabotStatus() : null,
-          plugins: pluginHost && typeof pluginHost.view === 'function' ? (() => { try { return pluginHost.view().summary; } catch { return null; } })() : null,
-          federation: federationMesh && typeof federationMesh.listPeers === 'function' ? (() => { try { const ps = federationMesh.listPeers(); return { peers: ps.length, online: ps.filter((x) => x.status === 'online').length }; } catch { return null; } })() : null,
-          dshTurbo: dshTurbo && typeof dshTurbo.isAvailable === 'function' ? { kernelReady: dshTurbo.isAvailable() } : null,
-          llmReady: loop.llm.ready(),
-          ...llmUsability(loop.llm),
-          model: config.llm.model,
-          // ★ 1.0.2：这两组字段是**自述**，验收与排障靠它们证明「协议和来源是不是预期的」。
-          //   ★ 不含任何秘密：protocol/provider 是配置值，keySource 是引用串（只有 provider id）。
-          protocol: loop.llm.protocol,
-          provider: config.llm.provider,
-          providerName: config.llm.providerName,
-          baseUrl: loop.llm.baseUrl,
-          keySource: config.llm.apiKeySource,
-          // ★ 1.0.3（P2-1）：只回白名单内的合法引用（dpapi:deepseek-official 原样兼容）；
-          //   其余给 'invalid' / 'unknown' —— 手改 config.json 把 key 粘进 apiKeyRef 时，
-          //   health 不再成为它的出口。空值保持旧行为：null。
-          apiKeyRef: refDesc.kind === 'empty' ? null : refDesc.display,
-          apiKeyRefKind: refDesc.kind,
-          apiKeyRefValid: refDesc.valid,
-          tools: healthToolsSnapshot,
-          harness: {
-            maxSteps: (config && config.harness && config.harness.maxSteps !== undefined) ? config.harness.maxSteps : 120,
-            parallelReadOnlyTools: !(config && config.harness && config.harness.parallelReadOnlyTools === false),
-            bridgeSoulTools: !(config && config.harness && config.harness.bridgeSoulTools === false),
-          },
-          sessions: fastSessions,
-      // ★★★ 2026-11-21：把「无宿主」与「有宿主但无会话」分开（用户报告 #1 的建议 2）。
-      //
-      //   报告的痛点原话：sessions=0 无法区分三种情况 ——
-      //     a) 插件没装/没被加载；b) 插件加载了但没连上；c) 连上了但没有会话清单来源。
-      //   而 sessions 的聚合与 hosts 表**本来就是分离的两处**（hub.attach 时 hosts.set，
-      //   sessions 来自会话清单），所以只看 sessions 永远是两种世界的同一个读数。
-      //
-      //   这里只加**只读**的两个字段，不改任何既有语义：
-      //     hosts          —— 此刻有几个宿主连在控制通道上（0 就是「根本没有宿主」）
-      //     hostDetail     —— 每个宿主的 id / 自称 / caps / 桩 / 最后上报的会话与时刻
-      //   ★ 失败一律 null，不许编。拿不到就说明拿不到。
-      control: (() => {
-        try {
-          const snap = typeof control?.snapshot === 'function' ? control.snapshot() : null;
-          // ★★★ 2026-11-21 修（我自己写错的第一版）：`hub.snapshot()` 返回的是**数组**
-          //   （hub.mjs:278 → `[...this.hosts.values()].map(...)`），**不是** { hosts, state }。
-          //   第一版按 `snap.hosts` 读 → 恒 undefined → hostCount 恒 0，
-          //   而实际上 DSH 的 ws 连接明明 Established。
-          //   ★ 教训与「派生表证明不了为什么没写」同族：**字段名猜错不会报错，只会永远给 0**。
-          const hosts = Array.isArray(snap) ? snap : (snap && Array.isArray(snap.hosts) ? snap.hosts : []);
-          if (!Array.isArray(hosts)) return { ok: false, reason: '控制通道快照形状不认识（不是数组）' };
-          // 每个 host 自带 state（hub 把 rec.state 挂在 host 上），不在顶层。
-          const withState = hosts.filter((h) => h && h.state && typeof h.state === 'object');
-          const latest = withState.sort((a, b) => {
-            const ta = Number(a.state.atMs) || 0;
-            const tb = Number(b.state.atMs) || 0;
-            return tb - ta;
-          })[0] || null;
-          return {
-            ok: true,
-            hostCount: hosts.length,
-            hosts: hosts.map((h) => ({
-              id: h.id || null,
-              host: h.host || null,
-              caps: Array.isArray(h.caps) ? h.caps.slice() : [],
-              stubs: Array.isArray(h.stubs) ? h.stubs.slice() : [],
-              version: (h.meta && h.meta.version) || null,
-              calls: Number.isFinite(h.calls) ? h.calls : null,
-              failures: Number.isFinite(h.failures) ? h.failures : null,
-              lastError: h.lastError || null,
-              connectedAt: h.connectedAt || null,
-              // 每个宿主自己最近一条 state 的会话（多宿主时各有各的）
-              lastSessionId: (h.state && h.state.sessionId) || null,
-            })),
-            // 全机器**最近**的一条按会话上报的 state —— 报告里「只上报一个会话」正是靠这个看出来的
-            lastState: latest ? {
-              hostId: latest.id || null,
-              sessionId: latest.state.sessionId || null,
-              turnId: latest.state.turnId || null,
-              // ★ 0.1.7 起桥会带这两个：stateVia=走哪条钩子，fallback=是不是拿不到 agent 时的兜底
-              via: latest.state.stateVia || null,
-              fallback: latest.state.fallback === true,
-            } : null,
-          };
-        } catch (e) { return { ok: false, reason: String((e && e.message) || e).slice(0, 160) }; }
-      })(),
-          // Additive subsystem health: ECHO never changes the core liveness `ok` contract.
-          // ★★★ 2026-11-22：**传进来的 store 是 SessionStore，它没有 echoStats()。**
-          //   SessionStore 管的是 frames（会话帧），MetaStore 管的是 meta.sqlite
-          //   （《墨》/ ECHO 索引 / 迁移史）—— 是两个东西，两个文件。
-          //   这里一直传 SessionStore，于是 echoHealthSummary 的
-          //   `typeof store.echoStats !== 'function'` 恒真 → 永远 "Store unavailable"。
-          //   ★ 症状：面板说"索引不可用"，而库里索引完好（实测 136,756 词 / aligned=true）。
-          //   ★ 判据：**"读不到"分两种 —— 数据没有，和我拿错了对象。**
-          //     这次的报错文案（Store unavailable）把人往第一种引，而真相是第二种。
-          // The unauthenticated liveness probe must never open/migrate the ECHO DB.
-          // Detailed ECHO routes open the store explicitly in read-only mode.
-          echoIndex: echoHealthSummary(null, 'not sampled by liveness probe'),
-          // ★ 2026-11-12：加 dataDir —— 但要**只给尾部两段**。
-          //
-          //   为什么要它：打包新版本时如果 cwd 错了，dataDir 会指到 app/<版本>/data（空目录），
-          //   于是 sessions=0，而症状看起来像「升级把数据弄丢了」。
-          //   **有这一个字段，一眼就能看出「看错目录」和「真的没有」。**
-          //
-          //   ★ 为什么不给全路径：/api/health **不设卡**（谁都能读），
-          //     全路径会带出用户名和安装位置。尾部两段（如 agent soul/data）
-          //     足够定位，又不泄露完整路径。
-          dataDirTail: String(config.dataDir || '').split(/[\\/]/).filter(Boolean).slice(-2).join('/'),
-        });
-      }
+      // (/api/health 已提升至请求入口 hostAllowed 后最高优先级快车道)
 
       // —— 事件与心跳 ——
       if (p === '/api/events' && req.method === 'GET') {
@@ -4322,20 +4396,33 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return json(res, 200, { sessions: archived, archived: true });
         }
         const nowMs = Date.now();
-        if (!globalThis.__sessCache || nowMs - globalThis.__sessCacheAt > 3000) {
-          let rawList;
-          if (kernel && kernel.isReady && kernel.isReady()) {
-            const ks = await kernel.sessions(false, 2500).catch(() => null);
-            rawList = (ks && ks.ok && Array.isArray(ks.sessions)) ? ks.sessions : store.list();
-          } else {
-            rawList = store.list();
+        if (!sessCache || nowMs - sessCacheAt > 3000) {
+          if (!sessInflight) {
+            sessInflight = (async () => {
+              let rawList;
+              if (kernel && kernel.isReady && kernel.isReady()) {
+                const ks = await kernel.sessions(false, 2500).catch(() => null);
+                rawList = (ks && ks.ok && Array.isArray(ks.sessions))
+                  ? ks.sessions
+                  : (typeof store.listAsync === 'function' ? await store.listAsync({ eventLoopGuard }) : store.list());
+              } else {
+                rawList = typeof store.listAsync === 'function' ? await store.listAsync({ eventLoopGuard }) : store.list();
+              }
+              const enriched = typeof store.enrichSessions === 'function'
+                ? store.enrichSessions(rawList, { archived: false, maxFallbackScan: 40 })
+                : rawList;
+              sessCache = enriched;
+              sessCacheAt = Date.now();
+              globalThis.__sessCache = enriched;
+              globalThis.__sessCacheAt = sessCacheAt;
+              return enriched;
+            })().finally(() => {
+              sessInflight = null;
+            });
           }
-          globalThis.__sessCache = typeof store.enrichSessions === 'function'
-            ? store.enrichSessions(rawList, { archived: false, maxFallbackScan: 40 })
-            : rawList;
-          globalThis.__sessCacheAt = nowMs;
+          await sessInflight;
         }
-        const allSessions = Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : [];
+        const allSessions = Array.isArray(sessCache) ? sessCache : [];
         let nativeCount = 0;
         let externalCount = 0;
         for (const item of allSessions) {
@@ -5283,19 +5370,57 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       let sessions = 0;
       try {
         if (kStat && kStat.ready && Number.isFinite(kStat.sessions) && kStat.sessions > 0) sessions = kStat.sessions;
-        else if (store.listCache) sessions = store.listCache.length;
-        else sessions = store.list().length;
+        else if (Array.isArray(store.listCache)) sessions = store.listCache.length;
+        else if (Array.isArray(sessCache)) sessions = sessCache.length;
+        else if (typeof store.listAsync === 'function') {
+          // 非阻塞预热清单缓存，绝不在 5s 高频心跳路径上同步扫盘
+          store.listAsync({ eventLoopGuard }).catch(() => {});
+          sessions = 0;
+        } else {
+          sessions = store.list().length;
+        }
       } catch { sessions = 0; }
       let openQ = 0;
       try { const st = globalThis.__questionStore; if (st && st.digestAll) openQ = st.digestAll({ answeredLimit: 0 }).open.length; } catch { openQ = 0; }
-      let sync = null;
-      try {
-        const sp = path.join(config.dataDir, 'sync-state.json');
-        if (fs.existsSync(sp)) {
-          const j = JSON.parse(fs.readFileSync(sp, 'utf8'));
-          sync = { at: j.at || null, files: j.files == null ? null : j.files, frames: j.frames == null ? null : j.frames };
-        }
-      } catch { sync = null; }
+      const nowV = Date.now();
+      const refreshVitalsSync = () => {
+        if (vitalsSyncInflight) return vitalsSyncInflight;
+        vitalsSyncInflight = (async () => {
+          try {
+            const sp = path.join(config.dataDir, 'sync-state.json');
+            const st = await fs.promises.stat(sp).catch(() => null);
+            if (!st || !st.isFile()) {
+              vitalsSyncCache = { checkedAt: Date.now(), stamp: null, value: null };
+              return null;
+            }
+            const stamp = st.size + ':' + st.mtimeMs;
+            if (stamp !== vitalsSyncCache.stamp) {
+              const raw = await fs.promises.readFile(sp, 'utf8');
+              const j = JSON.parse(raw);
+              vitalsSyncCache = {
+                checkedAt: Date.now(),
+                stamp,
+                value: { at: j.at || null, files: j.files == null ? null : j.files, frames: j.frames == null ? null : j.frames },
+              };
+            } else {
+              vitalsSyncCache.checkedAt = Date.now();
+            }
+            return vitalsSyncCache.value;
+          } catch {
+            vitalsSyncCache = { checkedAt: Date.now(), stamp: null, value: null };
+            return null;
+          }
+        })().finally(() => {
+          vitalsSyncInflight = null;
+        });
+        return vitalsSyncInflight;
+      };
+      let sync = vitalsSyncCache.value;
+      if (vitalsSyncCache.checkedAt === 0) {
+        sync = await refreshVitalsSync();
+      } else if (nowV - vitalsSyncCache.checkedAt >= 2000) {
+        sync = await refreshVitalsSync();
+      }
       let pv = null;
       try { pv = typeof globalThis.__vitals === 'function' ? globalThis.__vitals() : null; } catch { pv = null; }
       return json(res, 200, {
@@ -5305,9 +5430,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         kernelRssMB: (kStat && kStat.ready && Number.isFinite(kStat.rssMb)) ? kStat.rssMb : null,
         kernelReady: Boolean(kStat && kStat.ready),
         sessions, openQuestions: openQ, sync,
+        eventLoop: eventLoopGuard.snapshot(false),
         persona: pv ? { chars: pv.personaChars, budget: pv.personaBudget } : null,
         context: pv ? (pv.context || null) : null,
-      });
+      }, { 'Cache-Control': 'no-store' });
     }
 
     // ★ 2026-11-11：只读回显 —— v4 这一轮到底给模型喂了什么（前 1200 字符 + 长度）。
@@ -5455,7 +5581,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           parsedMaxSteps = Math.floor(n);
         }
 
-        const s = store.load(sessionId);
+        // ★ v4.3.1：优先使用只读首行（<= 4KB）的 readHeader 校验存在与标题，绝不在发消息入口整读数百 MB 大容器
+        const s = typeof store.readHeader === 'function' ? store.readHeader(sessionId) : store.load(sessionId);
         if (!s) return json(res, 404, { error: '会话不存在' });
 
         if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(sessionId)) {
@@ -5507,15 +5634,51 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ? parsedMaxSteps
           : ((config && config.harness && config.harness.maxSteps !== undefined) ? Number(config.harness.maxSteps) : 120);
 
+        if (typeof req.setTimeout === 'function') req.setTimeout(0);
+        if (typeof res.setTimeout === 'function') res.setTimeout(0);
+        if (req.socket && typeof req.socket.setNoDelay === 'function') {
+          try { req.socket.setNoDelay(true); } catch { /* ignore */ }
+        }
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
           'Connection': 'keep-alive',
+          'X-Accel-Buffering': 'no',
         });
+        let lastSseWriteAt = Date.now();
         const send = (obj) => {
           if (res.writableEnded || res.destroyed) return;
-          try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { /* 客户端断了 */ }
+          try {
+            res.write('data: ' + JSON.stringify(obj) + '\n\n');
+            lastSseWriteAt = Date.now();
+          } catch { /* 客户端断了 */ }
         };
+        // ★ v4.3.1 SSE 长程心跳保活：15 秒无事件流出时发轻量注释帧，防代理/WebView2 误判断连；结束或断连必清理
+        const sseHeartbeatMs = Number(config && config.web && config.web.sseHeartbeatMs) > 0
+          ? Number(config.web.sseHeartbeatMs)
+          : 15000;
+        let sseHeartbeatTimer = setInterval(() => {
+          if (res.writableEnded || res.destroyed) {
+            if (sseHeartbeatTimer) { clearInterval(sseHeartbeatTimer); sseHeartbeatTimer = null; }
+            return;
+          }
+          if (Date.now() - lastSseWriteAt >= sseHeartbeatMs - 500) {
+            try {
+              res.write(': keepalive\n\n');
+              lastSseWriteAt = Date.now();
+            } catch {
+              if (sseHeartbeatTimer) { clearInterval(sseHeartbeatTimer); sseHeartbeatTimer = null; }
+            }
+          }
+        }, Math.max(200, Math.min(sseHeartbeatMs, 5000)));
+        if (sseHeartbeatTimer.unref) sseHeartbeatTimer.unref();
+        const stopSseHeartbeat = () => {
+          if (sseHeartbeatTimer) {
+            clearInterval(sseHeartbeatTimer);
+            sseHeartbeatTimer = null;
+          }
+        };
+        res.once('close', stopSseHeartbeat);
         send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn });
         if (immediateAutoTitle) {
           send({ kind: 'session_title', sessionId, title: immediateAutoTitle, autoTitled: true });
@@ -5619,6 +5782,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             }
           }
         } finally {
+          stopSseHeartbeat();
           if (typeof offArtifactBus === 'function') {
             try { offArtifactBus(); } catch { /* ignore */ }
           }
@@ -5671,6 +5835,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       else try { res.end(); } catch { /* ignore */ }
     }
   });
+
+  // ★ v4.3.1 HTTP 连接与超时治理：
+  //   · keepAliveTimeout=65s / headersTimeout=66s：消除 Node 默认 5s 短连接在高频心跳/桌面端轮询下的 TCP 半关闭竞态；
+  //   · requestTimeout=0：避免 5 分钟以上长程 SSE /api/turn 被 Node 默认 300s requestTimeout 强杀。
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 0;
+  server.maxRequestsPerSocket = 0;
+  server.eventLoopGuard = eventLoopGuard;
 
   /**
    * 预热 —— 启动时把「第一次访问才会算」的慢活先干完。
@@ -5822,6 +5995,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
   const cleanupOwnedResources = () => {
     if (ownedCleanedUp) return;
     ownedCleanedUp = true;
+    try { eventLoopGuard.stop(); } catch {}
+    try { staticFileCache.clear(); staticFileCacheBytes = 0; } catch {}
     try { disposeTeamSse(); } catch {}
     if (ownedTeamHub) { try { ownedTeamHub.dispose()?.catch?.(() => {}); } catch {} }
     if (ownedCognitiveHub) { try { ownedCognitiveHub.dispose(); } catch {} }

@@ -94,6 +94,7 @@ function retrieve(corpus, query, arm) {
     ftsItems, weights: INTENT_WEIGHTS.balanced, intent, query: query.query,
     temporalSpec: querySpec,
     enableBitemporalConflictProvenance: arm !== 'no_bitemporal_conflict',
+    adaptiveFusion: false,
     selectionLimit: corpus.length,
   });
   const signedOn = arm !== 'no_signed_rerank';
@@ -1132,6 +1133,7 @@ function buildBaselineCandidates(dataset, docVectors, adjacency, queryObj, qVec)
     query,
     temporalSpec,
     enableBitemporalConflictProvenance: true,
+    adaptiveFusion: false,
     selectionLimit: 64,
   });
 

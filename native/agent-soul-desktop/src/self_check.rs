@@ -2206,7 +2206,7 @@ mod tests {
 
         // 行为校验 4: 版本号与 Cargo.toml 同步及悬浮桌宠 144Hz / 静止零定时帧门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.3.0");
+        assert_eq!(APP_VERSION, "4.3.1");
         assert_eq!(
             crate::compute_floating_repaint_interval_us(
                 false, false, false, false, false, 0.0, false, false

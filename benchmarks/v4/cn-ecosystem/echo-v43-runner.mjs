@@ -19,9 +19,12 @@ import {
 import {
   classifyQueryIntent,
   fuseHybridCandidates,
+  evaluateTextOverlap,
   evaluateCragGate,
   INTENT_WEIGHTS,
 } from '../../../src/db/echo-hybrid-search.mjs';
+import { EXTENDED_EN_STOP_WORDS, scoreDualFieldBm25f } from '../../../src/db/echo-adaptive-fusion.mjs';
+import { extractTemporalQuerySpec, filterByOrdinalVisibility } from '../../../src/db/echo-temporal.mjs';
 import { sha256Text, mulberry32 } from '../v4-utils.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -32,30 +35,23 @@ const WORK_TMP_ROOT = path.join(BENCH_ROOT, '.tmp', 'cn-echo-runs');
 function round3(n) { return Number(Number(n || 0).toFixed(3)); }
 function round4(n) { return Number(Number(n || 0).toFixed(4)); }
 
-const EN_STOP = new Set([
-  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were', 'have',
-  'has', 'been', 'their', 'which', 'also', 'into', 'than', 'more', 'most', 'only',
-  'can', 'may', 'our', 'not', 'but', 'all', 'any', 'one', 'two', 'use', 'using',
-  'what', 'when', 'where', 'who', 'why', 'how', 'did', 'does', 'about', 'would', 'could',
-]);
-
 function buildFtsOrQuery(queryText) {
   const s = String(queryText ?? '');
   const terms = [];
   for (const m of s.matchAll(/[A-Za-z0-9][A-Za-z0-9._:/-]{1,}/g)) {
     const low = m[0].toLowerCase();
-    if (!EN_STOP.has(low) && low.length >= 2) terms.push(low);
+    if (!EXTENDED_EN_STOP_WORDS.has(low) && low.length >= 2) terms.push(low);
   }
   for (const m of s.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
     const run = m[0];
     if (run.length <= 4) terms.push(run);
     else {
-      for (let i = 0; i < run.length - 1; i += 2) {
+      for (let i = 0; i < run.length - 1; i += 1) {
         terms.push(run.slice(i, i + 2));
       }
     }
   }
-  const uniq = Array.from(new Set(terms)).slice(0, 14);
+  const uniq = Array.from(new Set(terms));
   if (!uniq.length) return null;
   return uniq.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
 }
@@ -177,6 +173,8 @@ export async function runEchoV43GenericTrack({
       }
 
       const intent = classifyQueryIntent(q.query);
+      const temporalSpec = extractTemporalQuerySpec(q.query, Date.parse(now));
+      const packedTopK = temporalSpec.ordinalAnchor ? Math.min(6, topK) : topK;
 
       // Channel 1: Scope-exact FTS5 BM25
       const matchExpr = buildFtsOrQuery(q.query);
@@ -186,7 +184,8 @@ export async function runEchoV43GenericTrack({
           const rows = ctx.ftsStmt.all(matchExpr, SRC_ID, poolK);
           ftsItems = rows.map((r) => {
             const ptr = `log:${r.session}#seq=${r.seq}`;
-            return { key: ptr, ptr, text: r.text || ctx.textByPtr.get(ptr) || '', bm25: Number(r.score) };
+            const text = r.text || ctx.textByPtr.get(ptr) || '';
+            return { key: ptr, ptr, seq: Number(r.seq), text, bm25: Number(r.score), overlap: evaluateTextOverlap(text, intent) };
           });
         } catch { /* ignore FTS syntax edge */ }
       }
@@ -203,9 +202,23 @@ export async function runEchoV43GenericTrack({
         });
         for (const r of Array.isArray(vRes?.results) ? vRes.results : []) {
           const ptr = String(r.ptr || '');
-          vectorItems.push({ key: ptr, ptr, text: ctx.textByPtr.get(ptr) || '', vectorScore: Number(r.score ?? 0) });
+          const text = ctx.textByPtr.get(ptr) || '';
+          const seqMatch = /#seq=(\d+)/.exec(ptr);
+          vectorItems.push({ key: ptr, ptr, ...(seqMatch ? { seq: Number(seqMatch[1]) } : {}), text, vectorScore: Number(r.score ?? 0), overlap: evaluateTextOverlap(text, intent) });
         }
       }
+
+      if (temporalSpec.ordinalAnchor) {
+        const visibilityOptions = { topK: Number.MAX_SAFE_INTEGER };
+        ftsItems = filterByOrdinalVisibility(ftsItems, temporalSpec, visibilityOptions);
+        vectorItems = filterByOrdinalVisibility(vectorItems, temporalSpec, visibilityOptions);
+      }
+      const ftsDualScores = scoreDualFieldBm25f(q.query, ftsItems.map((item) => item.text));
+      const ftsDualScoreByIndex = new Map(ftsDualScores.map((item) => [item.index, item.score]));
+      ftsItems = ftsItems.map((item, index) => ({
+        ...item,
+        channelScore: Number(item.overlap?.weightedLexicalCoverage || 0) + Math.log1p(ftsDualScoreByIndex.get(index) || 0),
+      }));
 
       // Production Intent-Aware RRF Fusion (fuseHybridCandidates)
       const weights = INTENT_WEIGHTS[intent?.intent] || INTENT_WEIGHTS.balanced;
@@ -215,9 +228,12 @@ export async function runEchoV43GenericTrack({
         intent,
         weights,
         query: q.query,
-        selectionLimit: topK,
+        selectionLimit: packedTopK,
       });
-      const items = Array.isArray(fused) ? fused : (fused?.items || []);
+      const fusedItems = Array.isArray(fused) ? fused : (fused?.items || []);
+      const items = temporalSpec.ordinalAnchor
+        ? filterByOrdinalVisibility(fusedItems, temporalSpec, { topK: packedTopK })
+        : fusedItems.slice(0, packedTopK);
       const topVecScore = vectorItems.length ? vectorItems[0].vectorScore : 0;
 
       // Production CRAG gate evaluation
@@ -244,7 +260,7 @@ export async function runEchoV43GenericTrack({
       // Verbatim provenance verification via store.echoOpen(ptr)
       const hits = [];
       if (!cragAbstained) {
-        for (const it of items.slice(0, topK)) {
+        for (const it of items.slice(0, packedTopK)) {
           const ptr = it.ptr || it.key;
           const origId = ctx.ptrToDocId.get(ptr);
           if (!origId) continue;

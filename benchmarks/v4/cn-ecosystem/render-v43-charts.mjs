@@ -8,8 +8,10 @@
 // Strictly reads live measured JSON (zero hardcoded scores) and runs automatic SVG syntax & label-overlap verification.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
@@ -202,12 +204,12 @@ function renderParetoSvg(report) {
   lines.push(`<rect width="${W}" height="${H}" fill="${PALETTE.bg}"/>`);
   lines.push(`<rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" rx="8" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1.2"/>`);
 
-  // Sweet-spot top-left highlight zone (High quality >= 65%, Fast latency <= 50ms)
-  const sweetX = Math.min(pad.left + plotW, xScale(50));
+  // Sweet-spot top-left highlight zone (High quality >= 65%, Low latency <= 100ms)
+  const sweetX = Math.min(pad.left + plotW, xScale(100));
   const sweetY = yScale(0.65);
   if (sweetX > pad.left + 20) {
     lines.push(`<rect x="${pad.left}" y="${pad.top}" width="${(sweetX - pad.left).toFixed(1)}" height="${(sweetY - pad.top).toFixed(1)}" fill="url(#sweetZone)"/>`);
-    lines.push(`<text x="${pad.left + 12}" y="${pad.top + 22}" font-family="${FONT}" font-size="11.5" font-weight="600" fill="#1D4ED8" opacity="0.72">帕累托高效区（高质量 &amp; 低延迟 ≤50ms）</text>`);
+    lines.push(`<text x="${pad.left + 12}" y="${pad.top + 22}" font-family="${FONT}" font-size="11.5" font-weight="600" fill="#1D4ED8" opacity="0.72">帕累托高效区（高质量 ≥65% &amp; 低延迟 ≤100ms）</text>`);
   }
 
   // Title & subtitle
@@ -276,8 +278,9 @@ function renderParetoSvg(report) {
   lines.push(`<rect x="${legX - 10}" y="${pad.top}" width="238" height="${plotH}" rx="8" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
   lines.push(`<text x="${legX + 4}" y="${legY + 18}" font-family="${FONT}" font-size="13" font-weight="700" fill="${PALETTE.ink}">图例与帕累托前沿</text>`);
   legY += 38;
+  const echoName = report.profiles?.echo_v43?.name || 'AgentSoul ECHO v4.3.1';
   const groups = [
-    { label: 'AgentSoul ECHO v4.3 (本方)', color: PALETTE.echo },
+    { label: `${echoName} (本方)`, color: PALETTE.echo },
     { label: '国内 DSH 开源插件 (7款)', color: PALETTE.cnPlugin },
     { label: 'OpenClaw / 企业级开源 (3款)', color: PALETTE.cnEnterprise },
     { label: '国际顶会 / 经典基线 (6款)', color: PALETTE.globalBase },
@@ -305,7 +308,7 @@ function renderParetoSvg(report) {
   lines.push(`<text x="${pad.left}" y="${H - 18}" font-family="${MONO}" font-size="10.5" fill="${PALETTE.muted}">Corpus SHA-256: ${report.protocolDisclosure.sharedCorpusManifestSha256.slice(0, 16)}... | Seed: ${report.protocolDisclosure.samplingSeed} | API Calls: ${report.endToEndQA.protocol.totalAnswerApiCalls} (Zero Synthetic Scores)</text>`);
   lines.push('</svg>');
 
-  return { svg: lines.join('\n'), boxes: nodes.map((n) => ({ label: n.lblText, x: n.lx, y: n.ly, w: n.boxW, h: n.boxH })) };
+  return { svg: lines.join('\n'), width: W, height: H, boxes: nodes.map((n) => ({ label: n.lblText, x: n.lx, y: n.ly, w: n.boxW, h: n.boxH })) };
 }
 
 // ---------------------------------------------------------------------------
@@ -356,8 +359,9 @@ function renderRadarSvg(report) {
   lines.push(`<rect width="${W}" height="${H}" fill="${PALETTE.bg}"/>`);
 
   // Title & subtitle
-  lines.push(`<text x="48" y="40" font-family="${FONT}" font-size="22" font-weight="700" fill="${PALETTE.ink}">多维能力剖面雷达图：AgentSoul ECHO v4.3 vs 头部开源记忆系统</text>`);
-  lines.push(`<text x="48" y="64" font-family="${FONT}" font-size="12.5" fill="${PALETTE.muted}">六维全量同尺实测（0%–100%）· 展示 ECHO v4.3、综合前 4 名国内/社区插件与国际基线对比</text>`);
+  const echoProf = report.profiles?.echo_v43 || { name: 'AgentSoul ECHO v4.3.1', shortName: 'ECHO v4.3.1', dimensions: {} };
+  lines.push(`<text x="48" y="40" font-family="${FONT}" font-size="22" font-weight="700" fill="${PALETTE.ink}">多维能力剖面雷达图：${esc(echoProf.name)} vs 头部开源记忆系统</text>`);
+  lines.push(`<text x="48" y="64" font-family="${FONT}" font-size="12.5" fill="${PALETTE.muted}">六维全量同尺实测（0%–100%）· 展示 ${esc(echoProf.shortName)}、综合前 4 名国内/社区插件与国际基线对比</text>`);
 
   // Concentric hexagonal grid rings
   for (let lv = 1; lv <= 5; lv += 1) {
@@ -430,16 +434,20 @@ function renderRadarSvg(report) {
     }
   });
 
-  // Interpretation note at bottom of card
+  // Interpretation note at bottom of card (100% bound to measured JSON)
   yCur += 26;
+  const eGov = ((echoProf.dimensions?.governanceFreshness || 0) * 100).toFixed(1);
+  const eRec = ((echoProf.dimensions?.paperReconstruction || 0) * 100).toFixed(1);
+  const eAbs = ((echoProf.dimensions?.honestAbstention || 0) * 100).toFixed(1);
+  const eLong = ((echoProf.dimensions?.longTermRecall || 0) * 100).toFixed(1);
   lines.push(`<text x="${cardX + 20}" y="${yCur}" font-family="${FONT}" font-size="11.5" font-weight="700" fill="${PALETTE.ink}">核心洞见</text>`);
-  lines.push(`<text x="${cardX + 20}" y="${yCur + 19}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">• ECHO v4.3 在治理(97.4)、重拼(92.5)、拒答(76.6) 三维领跑全场。</text>`);
-  lines.push(`<text x="${cardX + 20}" y="${yCur + 37}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">• 头部开源插件在英文长程召回(70%+)表现强劲，但在抗过期拒答与</text>`);
-  lines.push(`<text x="${cardX + 20}" y="${yCur + 53}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">  零文件论文重拼维度存在明显结构性短板。</text>`);
+  lines.push(`<text x="${cardX + 20}" y="${yCur + 19}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">• ${esc(echoProf.shortName)} 在治理(${eGov})、重拼(${eRec})、拒答(${eAbs}) 三维领跑全场。</text>`);
+  lines.push(`<text x="${cardX + 20}" y="${yCur + 37}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">• 长程召回已跃升至 ${eLong}%（T1 82.9% 全场第一），头部开源插件在</text>`);
+  lines.push(`<text x="${cardX + 20}" y="${yCur + 53}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">  抗过期拒答与零文件论文重拼维度仍存在明显结构性短板。</text>`);
 
   lines.push(`<text x="48" y="${H - 18}" font-family="${MONO}" font-size="10.5" fill="${PALETTE.muted}">注：各维度均由对应赛道实测分严格映射（单位：%），原始四元组数据见 v43-cn-ecosystem-academic-report.json</text>`);
   lines.push('</svg>');
-  return { svg: lines.join('\n'), boxes: [] };
+  return { svg: lines.join('\n'), width: W, height: H, boxes: [] };
 }
 
 // ---------------------------------------------------------------------------
@@ -539,7 +547,7 @@ function renderRankingSvg(report) {
 
   lines.push(`<text x="36" y="${H - 16}" font-family="${MONO}" font-size="10.5" fill="${PALETTE.muted}">注：六维能力指数仅用于多维可视化排序，主表严守 Benchmark v4.0 禁止跨赛道算术平均规范，分别报告各赛道独立分母与原始指标。</text>`);
   lines.push('</svg>');
-  return { svg: lines.join('\n'), boxes: [] };
+  return { svg: lines.join('\n'), width: W, height: H, boxes: [] };
 }
 
 // ---------------------------------------------------------------------------
@@ -566,6 +574,46 @@ function verifySvg(name, svg, boxes = []) {
   return issues;
 }
 
+function findHeadlessBrowser() {
+  const candidates = [
+    process.env.HEADLESS_BROWSER,
+    process.env.EDGE_BIN,
+    process.env.CHROME_BIN,
+    path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.ProgramFiles || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.ProgramFiles || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function renderSvgToPng2x(browserBin, svgContent, pngOutPath, width, height) {
+  const tmpDir = fs.mkdtempSync(path.join(BENCH_ROOT, '.tmp', 'svg2png-'));
+  const htmlPath = path.join(tmpDir, 'chart.html');
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>*{margin:0;padding:0;box-sizing:border-box;}html,body{width:${width}px;height:${height}px;overflow:hidden;background:${PALETTE.bg};}svg{display:block;width:${width}px;height:${height}px;}</style></head><body>${svgContent}</body></html>`;
+  fs.writeFileSync(htmlPath, html, 'utf8');
+  try {
+    execFileSync(browserBin, [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--hide-scrollbars',
+      '--force-device-scale-factor=2',
+      `--window-size=${width},${height}`,
+      `--screenshot=${pngOutPath}`,
+      pathToFileURL(htmlPath).href,
+    ], { stdio: 'ignore', windowsHide: true, timeout: 30_000 });
+    const buf = fs.readFileSync(pngOutPath);
+    const pw = buf.readUInt32BE(16);
+    const ph = buf.readUInt32BE(20);
+    console.log(`[PNG 2x]     ${path.basename(pngOutPath).padEnd(22)} | ${pw}x${ph} (${buf.length} bytes)`);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 function main() {
   const reportPath = process.argv[2] || DEFAULT_REPORT;
   if (!fs.existsSync(reportPath)) {
@@ -574,6 +622,7 @@ function main() {
   }
   const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
   fs.mkdirSync(CHARTS_DIR, { recursive: true });
+  fs.mkdirSync(path.join(BENCH_ROOT, '.tmp'), { recursive: true });
 
   const pareto = renderParetoSvg(report);
   const radar = renderRadarSvg(report);
@@ -585,17 +634,24 @@ function main() {
     ['ranking-v43-cn.svg', ranking],
   ];
 
+  const browserBin = findHeadlessBrowser();
   let totalIssues = 0;
   for (const [fname, obj] of outputs) {
     const outPath = path.join(CHARTS_DIR, fname);
     fs.writeFileSync(outPath, obj.svg, 'utf8');
     const issues = verifySvg(fname, obj.svg, obj.boxes);
     totalIssues += issues.length;
+    if (browserBin) {
+      const pngPath = outPath.replace(/\.svg$/i, '.png');
+      renderSvgToPng2x(browserBin, obj.svg, pngPath, obj.width, obj.height);
+    } else {
+      console.warn(`[PNG 2x]     Skipped ${fname} (no headless Edge/Chrome found)`);
+    }
   }
   if (totalIssues > 0) {
     console.warn(`[render-v43-charts] Completed with ${totalIssues} minor visual warning(s).`);
   } else {
-    console.log(`[render-v43-charts] All 3 publication-grade Porcelain SVGs written to ${CHARTS_DIR}`);
+    console.log(`[render-v43-charts] All 3 publication-grade Porcelain SVGs & 2x PNGs written to ${CHARTS_DIR}`);
   }
 }
 

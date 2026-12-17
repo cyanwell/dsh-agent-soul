@@ -91,6 +91,16 @@ export const P3R_WALLPAPER_FILES = Object.freeze(
   ),
 );
 
+/** Optional flagship curated wallpapers (shipped automatically whenever present on disk). */
+export const OPTIONAL_CURATED_WALLPAPER_FILES = Object.freeze([
+  'wallpapers/p3r-4k/style2/endfield_p3r.jpg',
+]);
+
+/** Optional v22 root artwork copied into STAGE/assets/v22/ whenever present on disk (even before first git commit). */
+export const OPTIONAL_V22_ASSET_FILES = Object.freeze([
+  'endfield-p3r.jpg',
+]);
+
 /**
  * 使用者要自己跑的命令行工具（文档 / howToFix / 迁移说明点名的）。
  */
@@ -176,7 +186,12 @@ export function referencedFiles(devRoot, rel) {
  */
 export function listPayloadFiles(devRoot, { trackedOnly = true } = {}) {
   const isTracked = trackedOnly ? trackedMatcher(gitTrackedSet(devRoot)) : null;
-  const allowed = (rel) => !isTracked || isTracked(rel) || BUILD_ARTIFACTS.includes(rel) || P3R_WALLPAPER_FILES.includes(rel);
+  const allowed = (rel) =>
+    !isTracked
+    || isTracked(rel)
+    || BUILD_ARTIFACTS.includes(rel)
+    || P3R_WALLPAPER_FILES.includes(rel)
+    || OPTIONAL_CURATED_WALLPAPER_FILES.includes(rel);
   const files = new Set();
   for (const top of PAYLOAD_TREES) for (const rel of walkTree(devRoot, top, [])) if (allowed(rel)) files.add(rel);
   const queue = [...files].filter((r) => CODE_EXT.test(r));

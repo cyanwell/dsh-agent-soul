@@ -1870,6 +1870,7 @@ pub struct V22AssetLocator {
     search_dirs: Vec<PathBuf>,
     fallback_dirs: Vec<PathBuf>,
     web_roots: Vec<PathBuf>,
+    wallpaper_roots: Vec<PathBuf>,
     skin_override: Option<DiscoveredSkinOverride>,
 }
 
@@ -1899,12 +1900,30 @@ impl V22AssetLocator {
         let mut search_dirs = Vec::new();
         let mut fallback_dirs = Vec::new();
         let mut web_roots = Vec::new();
+        let mut wallpaper_roots = Vec::new();
         let mut config_candidates = Vec::new();
         let mut push_web_root = |p: PathBuf| {
             if p.is_dir() && !web_roots.contains(&p) {
                 web_roots.push(p);
             }
         };
+        let mut push_wallpaper_root = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && !wallpaper_roots.contains(&p) {
+                wallpaper_roots.push(p);
+            }
+        };
+
+        if let Some(env_dir) = std::env::var_os("AGENT_SOUL_P3R_WALLPAPERS_DIR") {
+            push_wallpaper_root(PathBuf::from(env_dir));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            push_wallpaper_root(
+                PathBuf::from(home)
+                    .join("AgentSoulData")
+                    .join("wallpapers")
+                    .join("p3r-4k"),
+            );
+        }
 
         if let Some(root) = app_root {
             let code_dir = resolve_code_dir(root);
@@ -1920,6 +1939,8 @@ impl V22AssetLocator {
             fallback_dirs.push(code_dir.join("src").join("web").join("assets"));
             push_web_root(code_dir.join("src").join("web"));
             push_web_root(code_dir.clone());
+            push_wallpaper_root(code_dir.join("wallpapers").join("p3r-4k"));
+            push_wallpaper_root(root.join("wallpapers").join("p3r-4k"));
             config_candidates.push(code_dir.join("config.json"));
             config_candidates.push(code_dir.join("data").join("config.json"));
             if code_dir != root {
@@ -1941,6 +1962,7 @@ impl V22AssetLocator {
             if let Some(dir) = exe.parent() {
                 search_dirs.push(dir.join("assets").join("v22"));
                 fallback_dirs.push(dir.join("assets"));
+                push_wallpaper_root(dir.join("wallpapers").join("p3r-4k"));
             }
             let mut cur = exe.parent();
             for _ in 0..5 {
@@ -1956,6 +1978,7 @@ impl V22AssetLocator {
         }
         if let Ok(cwd) = std::env::current_dir() {
             search_dirs.push(cwd.join("assets").join("v22"));
+            push_wallpaper_root(cwd.join("wallpapers").join("p3r-4k"));
             search_dirs.push(
                 cwd.join("native")
                     .join("agent-soul-desktop")
@@ -2051,6 +2074,7 @@ impl V22AssetLocator {
             search_dirs,
             fallback_dirs,
             web_roots,
+            wallpaper_roots,
             skin_override,
         }
     }
@@ -2062,6 +2086,22 @@ impl V22AssetLocator {
         explicit_skin_dir: Option<&Path>,
         explicit_soul_root: Option<&Path>,
     ) -> Self {
+        Self::from_dirs_and_wallpapers_for_test(
+            public_v22_dir,
+            Vec::new(),
+            explicit_skin_dir,
+            explicit_soul_root,
+        )
+    }
+
+    /// 供纯单元测试构造同时可控 `assets/v22` 与 `wallpapers/p3r-4k` 根目录的定位器。
+    #[cfg(test)]
+    pub(crate) fn from_dirs_and_wallpapers_for_test(
+        public_v22_dir: PathBuf,
+        wallpaper_roots: Vec<PathBuf>,
+        explicit_skin_dir: Option<&Path>,
+        explicit_soul_root: Option<&Path>,
+    ) -> Self {
         let skin_override = explicit_skin_dir
             .and_then(load_skin_manifest_with_v23_upgrade)
             .or_else(|| explicit_soul_root.and_then(scan_soul_root_skin_override));
@@ -2069,6 +2109,7 @@ impl V22AssetLocator {
             search_dirs: vec![public_v22_dir],
             fallback_dirs: Vec::new(),
             web_roots: Vec::new(),
+            wallpaper_roots,
             skin_override,
         }
     }
@@ -2116,12 +2157,49 @@ impl V22AssetLocator {
         })
     }
 
+    /// 定位第 13 旗舰主题（终末纪元 · `EndfieldIndustrial`）的 P3R 风格专属壁纸：
+    /// 1) 首选：`assets/v22/endfield-p3r.{jpg,webp,png}`；
+    /// 2) 备选：`wallpapers/p3r-4k/style2/endfield_p3r.{jpg,webp,png}`（及 `endfield_s2.*`）；
+    /// 3) 均缺失时返回 `None`，由 `resolve_theme_backdrop` 优雅回退既有默认图/程序化工业坐标网底板，零 panic。
+    pub fn resolve_endfield_p3r_wallpaper(&self) -> Option<PathBuf> {
+        for cand in [
+            "endfield-p3r.jpg",
+            "endfield-p3r.webp",
+            "endfield-p3r.png",
+        ] {
+            if let Some(p) = self.resolve_v22(cand) {
+                return Some(p);
+            }
+        }
+        for root in &self.wallpaper_roots {
+            for rel in [
+                "style2/endfield_p3r.jpg",
+                "style2/endfield_p3r.webp",
+                "style2/endfield_p3r.png",
+                "style2/endfield_s2.jpg",
+                "style2/endfield_s2.webp",
+                "endfield_p3r.jpg",
+            ] {
+                if let Some(p) = resolve_safe_child(root, rel) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
     /// 定位八曜旗舰高清舞台背景图：
-    /// 优先级：1) 私享 `themes/<slug>/backdrop-2k.webp`（04 深海鲸歌与 11 星语猫娘除外）
+    /// 优先级：0) `EndfieldIndustrial` 终末纪元 · P3R 专属壁纸优先（`assets/v22/endfield-p3r.jpg` -> `wallpapers/p3r-4k/style2/endfield_p3r.jpg`）
+    /// -> 1) 私享 `themes/<slug>/backdrop-2k.webp`（04 深海鲸歌与 11 星语猫娘除外）
     /// -> 2) 公版 `assets/v22/themes/<slug>/backdrop-2k.webp`
     /// -> 3) Web 主题目录 `src/web/themes/<slug>/backdrop.webp`
     /// -> 4) 公版 `assets/v22/bg-*-v22.webp` -> 5) 旧版兜底资产。
     pub fn resolve_theme_backdrop(&self, theme: ThemeId) -> Option<PathBuf> {
+        if theme == ThemeId::EndfieldIndustrial {
+            if let Some(p) = self.resolve_endfield_p3r_wallpaper() {
+                return Some(p);
+            }
+        }
         let slug = theme.as_str();
         let theme_rel = theme.backdrop_filename();
 
@@ -2744,6 +2822,19 @@ pub const P3R_CHARACTER_SPECS: [P3rCharacterSpec; 9] = [
     },
 ];
 
+/// 第 13 旗舰主题 · 终末纪元 · P3R 专属壁纸识别元数据（独立于九角色 `P3R_CHARACTER_SPECS` 以保持 9 人索引兼容）。
+pub const P3R_ENDFIELD_SPEC: P3rCharacterSpec = P3rCharacterSpec {
+    order: 10,
+    id: "endfield",
+    display_name_zh: "终末纪元 · P3R",
+    short_name_zh: "终末",
+    accent_rgb: [0xF5, 0xD8, 0x00],
+    match_keywords: &["endfield", "endfield_p3r", "endfield-p3r"],
+};
+
+/// 终末纪元 · P3R 专属壁纸规范 slug。
+pub const P3R_ENDFIELD_SLUG: &str = "endfield_s2";
+
 /// 单张已发现的 P3R 高清壁纸条目（仅保存轻量路径元数据，按需延迟加载纹理）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct P3rWallpaperEntry {
@@ -2804,7 +2895,53 @@ impl P3rWallpaperCatalog {
                     .join("wallpapers"),
             );
         }
-        Self::discover_in_dirs(&roots)
+        let mut catalog = Self::discover_in_dirs(&roots);
+        // 若 `wallpapers/p3r-4k` 未含 `endfield_s2`，补充探测 `assets/v22/endfield-p3r.*`
+        if catalog.find_by_slug(P3R_ENDFIELD_SLUG).is_none() {
+            let mut v22_cands: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    v22_cands.push(dir.join("assets").join("v22"));
+                }
+            }
+            if let Some(app_root) = discover_app_root() {
+                let code_dir = resolve_code_dir(&app_root);
+                v22_cands.push(app_root.join("assets").join("v22"));
+                v22_cands.push(
+                    code_dir
+                        .join("native")
+                        .join("agent-soul-desktop")
+                        .join("assets")
+                        .join("v22"),
+                );
+                v22_cands.push(code_dir.join("assets").join("v22"));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                v22_cands.push(cwd.join("assets").join("v22"));
+                v22_cands.push(
+                    cwd.join("native")
+                        .join("agent-soul-desktop")
+                        .join("assets")
+                        .join("v22"),
+                );
+            }
+            'outer: for dir in v22_cands {
+                for fname in [
+                    "endfield-p3r.jpg",
+                    "endfield-p3r.webp",
+                    "endfield-p3r.png",
+                ] {
+                    let cand = dir.join(fname);
+                    if cand.is_file() {
+                        if let Some(entry) = classify_p3r_wallpaper_file(&cand) {
+                            catalog.entries.push(entry);
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        catalog
     }
 
     /// 在指定目录列表中递归扫描（深度上限 3 层）并识别 P3R 9 角色 × 2 画风壁纸。
@@ -2901,6 +3038,12 @@ impl P3rWallpaperCatalog {
             .collect()
     }
 
+    /// 返回终末纪元 · P3R 专属壁纸（若已在本地壁纸目录或 `assets/v22/` 中就绪）。
+    pub fn find_endfield_p3r(&self) -> Option<&P3rWallpaperEntry> {
+        self.find_by_slug(P3R_ENDFIELD_SLUG)
+            .or_else(|| self.find_by_slug("endfield"))
+    }
+
     /// 返回默认推荐壁纸（优先 DeepSeek 鲸禾 16:9 总攻击 `"deepseek_s2"`，否则任意首张 16:9，否则首张）。
     pub fn default_allout_or_first(&self) -> Option<&P3rWallpaperEntry> {
         self.find_by_slug("deepseek_s2")
@@ -2951,11 +3094,20 @@ fn classify_p3r_wallpaper_file(path: &Path) -> Option<P3rWallpaperEntry> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let spec = P3R_CHARACTER_SPECS.iter().find(|spec| {
-        spec.match_keywords
-            .iter()
-            .any(|kw| fname_lower.contains(kw))
-    })?;
+    let spec = P3R_CHARACTER_SPECS
+        .iter()
+        .find(|spec| {
+            spec.match_keywords
+                .iter()
+                .any(|kw| fname_lower.contains(kw))
+        })
+        .or_else(|| {
+            P3R_ENDFIELD_SPEC
+                .match_keywords
+                .iter()
+                .any(|kw| fname_lower.contains(kw))
+                .then_some(&P3R_ENDFIELD_SPEC)
+        })?;
 
     let is_allout = fname_lower.contains("总攻击")
         || fname_lower.contains("allout")
@@ -3890,6 +4042,69 @@ mod tests {
             .expect("NeoCeladonEditorial 应命中私享欢迎图");
         assert!(is_priv_cel);
         assert_eq!(resolved_cel, private_celadon);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v431_endfield_p3r_wallpaper_resolution_priority_and_fallback() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(431);
+        let base = std::env::temp_dir().join(format!("agentsoul_endfield_wp_test_{nonce}"));
+        let _ = fs::remove_dir_all(&base);
+        let v22_dir = base.join("assets").join("v22");
+        let wp_dir = base.join("wallpapers").join("p3r-4k");
+        let style2_dir = wp_dir.join("style2");
+        fs::create_dir_all(&v22_dir).unwrap();
+        fs::create_dir_all(&style2_dir).unwrap();
+
+        // 1. 文件全缺时安全返回 None，绝不 panic
+        let loc_empty = V22AssetLocator::from_dirs_and_wallpapers_for_test(
+            v22_dir.clone(),
+            vec![wp_dir.clone()],
+            None,
+            None,
+        );
+        assert!(loc_empty.resolve_endfield_p3r_wallpaper().is_none());
+        assert!(loc_empty
+            .resolve_theme_backdrop(ThemeId::EndfieldIndustrial)
+            .is_none());
+
+        // 2. 仅存在通用默认底图时优雅回退既有默认图
+        let default_fallback = v22_dir.join("bg-kinetic-monolith-v22.webp");
+        fs::write(&default_fallback, b"stub-fallback").unwrap();
+        assert_eq!(
+            loc_empty.resolve_theme_backdrop(ThemeId::EndfieldIndustrial),
+            Some(default_fallback.clone())
+        );
+
+        // 3. 放入备选 wallpapers/p3r-4k/style2/endfield_p3r.jpg 后优先命中备选壁纸，
+        //    且 P3rWallpaperCatalog 同步发现为 endfield_s2
+        let p3r_alt = style2_dir.join("endfield_p3r.jpg");
+        fs::write(&p3r_alt, b"stub-endfield-p3r").unwrap();
+        assert_eq!(
+            loc_empty.resolve_theme_backdrop(ThemeId::EndfieldIndustrial),
+            Some(p3r_alt.clone())
+        );
+        let catalog = P3rWallpaperCatalog::discover_in_dirs(&[wp_dir.clone()]);
+        let ef = catalog
+            .find_endfield_p3r()
+            .expect("P3rWallpaperCatalog must discover endfield_p3r.jpg as endfield_s2");
+        assert_eq!(ef.slug, P3R_ENDFIELD_SLUG);
+        assert_eq!(ef.character_id, "endfield");
+        assert_eq!(ef.character_name_zh, "终末纪元 · P3R");
+        assert_eq!(ef.style, P3rWallpaperStyle::AllOut);
+        assert_eq!(ef.path, p3r_alt);
+
+        // 4. 放入首选 assets/v22/endfield-p3r.jpg 后严格优先于备选与回退
+        let primary_v22 = v22_dir.join("endfield-p3r.jpg");
+        fs::write(&primary_v22, b"stub-endfield-primary").unwrap();
+        assert_eq!(
+            loc_empty.resolve_theme_backdrop(ThemeId::EndfieldIndustrial),
+            Some(primary_v22)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

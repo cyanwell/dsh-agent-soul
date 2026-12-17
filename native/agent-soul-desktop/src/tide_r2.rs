@@ -374,6 +374,7 @@ pub enum ArcDomainIcon {
     Lingxi,
     Plugins,
     Settings,
+    #[allow(dead_code)]
     SwallowMail,
 }
 
@@ -2976,6 +2977,7 @@ fn rebuild_lightweight_wave_mesh(mesh: &mut Mesh, rect: Rect, tokens: &ArcBluepr
 }
 
 /// Returns how many times the cached echo wave mesh was rebuilt in this `egui::Context`.
+#[allow(dead_code)]
 pub fn echo_wave_cache_rebuilds(ctx: &egui::Context) -> u64 {
     ctx.data(|d| {
         d.get_temp::<u64>(egui::Id::new("tide_arc_echo_wave_rebuilds"))
@@ -3614,6 +3616,7 @@ pub fn render_character_archive(
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// Prompt suggestion item for [`render_chat_welcome_letter_deck`].
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct WelcomePromptItem<'a> {
     pub code: &'a str,
@@ -3625,6 +3628,7 @@ pub struct WelcomePromptItem<'a> {
 /// JOUSKA `frame_010` Dialogue Welcome Letter Deck:
 /// left close-up portrait plate + diagonal light beam + blueprint crosshair,
 /// right `AGENT SOUL / OUTGOING` + `写一封信` + swallow mail seal + 3 chamfered prompt strips.
+#[allow(dead_code)]
 pub fn render_chat_welcome_letter_deck(
     ui: &mut Ui,
     assets: &mut TideR2Assets,
@@ -3854,6 +3858,7 @@ pub fn render_chat_welcome_letter_deck(
 
 /// JOUSKA `frame_010` razor-thin 2px breathing & cache telemetry strip (`Cache XX% · 省 X · 肺活量 XX% · 换气`).
 /// Returns `true` when the user clicks the inline `换气` action.
+#[allow(dead_code)]
 pub fn render_chat_breathing_bar(
     ui: &mut Ui,
     cache_hit_pct: f32,
