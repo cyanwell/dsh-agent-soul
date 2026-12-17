@@ -188,9 +188,23 @@ function parseLeaseStoreFile(fp, defaultTtlMs, maxTtlMs) {
   if (!fs.existsSync(fp)) {
     return { ok: true, exists: false, storeVersion: 0, channels: new Map() };
   }
+  let buf;
+  try {
+    buf = fs.readFileSync(fp);
+  } catch {
+    return { ok: false, code: 'LEASE_STORE_CORRUPT', error: '通道租约账本不可读，拒绝授租' };
+  }
+  if (buf.length > 0 && buf.every((b) => b === 0)) {
+    return {
+      ok: false,
+      code: 'LEASE_STORE_CORRUPT',
+      powerLossZeroFilled: true,
+      error: '通道租约账本为断电全零截断文件',
+    };
+  }
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, ''));
+    raw = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, ''));
   } catch {
     return { ok: false, code: 'LEASE_STORE_CORRUPT', error: '通道租约账本损坏，拒绝授租' };
   }
@@ -308,7 +322,18 @@ export function createChannelLeaseManager({
     const lockPath = leasesLockPathOf(dataDir);
     try {
       return withFileLock(lockPath, () => {
-        const disk = parseLeaseStoreFile(fp, defaultTtlMs, maxTtlMs);
+        let disk = parseLeaseStoreFile(fp, defaultTtlMs, maxTtlMs);
+        if (!disk.ok && disk.powerLossZeroFilled === true) {
+          // NTFS 强制断电全零易失租约文件：隔离备份后自愈重建，防止重启后 AuraBot 静默失联
+          // （非全零篡改/非法 JSON 仍严格 fail-closed 返回 503 LEASE_STORE_CORRUPT）
+          try {
+            const quarantine = `${fp}.corrupt-powerloss-${Date.now()}`;
+            fs.renameSync(fp, quarantine);
+            disk = { ok: true, exists: false, storeVersion: 0, channels: new Map() };
+          } catch {
+            return { ok: false, statusCode: 503, code: disk.code, error: disk.error };
+          }
+        }
         if (!disk.ok) {
           return { ok: false, statusCode: 503, code: disk.code, error: disk.error };
         }

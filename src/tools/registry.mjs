@@ -118,6 +118,10 @@ const SOUL_READ_ONLY_TOOLS = new Set([
   'soul_telemetry_status',
   'soul_telemetry_ping',
   'soul_ptc_catalog',
+  'soul_cua_status',
+  'soul_cua_list_windows',
+  'soul_cua_inspect_window',
+  'soul_cua_capture_window',
 ]);
 
 /**

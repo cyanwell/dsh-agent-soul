@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 
 const SENSITIVE_TARGET = /(?:payment|pay|wallet|bank|banking|credential|password|passkey|vault|keepass|1password|bitwarden|credentialui|consent\.exe|winlogon|logonui|regedit|registry|支付宝|微信支付|网银|银行|密码|凭据|注册表)/iu;
-const SOCIAL_CHANNEL = /(?:qq|onebot|social|group|guild|external)/iu;
+const SOCIAL_CHANNEL = /(?:qq|onebot|social|group|guild|external|aurabot|telegram|discord|webhook|wechat|dingtalk|federation)/iu;
 const MUTATING_ACTIONS = new Set(['focusWindow', 'clickPoint', 'typeText', 'pressHotkey', 'scroll']);
 
 export class CuaPermissionError extends Error {
@@ -28,7 +28,15 @@ function assertTrustedOwner(context) {
   const channel = String(context?.channel ?? context?.sourceChannel ?? '');
   const domain = String(context?.identityDomain ?? '');
   const trust = String(context?.sourceTrust ?? '');
-  if (domain === 'social_isolated' || context?.isExternal === true || trust === 'untrusted' || SOCIAL_CHANNEL.test(channel)) {
+  const channelCandidates = [context?.channel, context?.sourceChannel, context?.origin]
+    .map((v) => String(v ?? '').trim())
+    .filter(Boolean);
+  if (
+    domain === 'social_isolated'
+    || context?.isExternal === true
+    || trust === 'untrusted'
+    || channelCandidates.some((v) => SOCIAL_CHANNEL.test(v))
+  ) {
     throw new CuaPermissionError('CUA_SOCIAL_DOMAIN_DENIED', 'Computer Use is physically unavailable to social or external sessions');
   }
   if (domain !== 'owner_private' || channel !== 'primary' || typeof context?.sessionId !== 'string' || !context.sessionId.trim()) {

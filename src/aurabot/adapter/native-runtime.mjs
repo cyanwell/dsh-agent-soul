@@ -268,6 +268,19 @@ export function createGlobalAurabotToolsAdapter(baseTools, { log = () => {} } = 
 }
 
 /**
+ * Computer Use 桌面控制工具：QQ 侧分身（含群聊与 QQ 私聊）一律物理屏蔽，仅本机受信任 Soul 会话可用。
+ */
+export const CUA_FORBIDDEN_TOOLS = new Set([
+  'soul_cua_status',
+  'soul_cua_list_windows',
+  'soul_cua_inspect_window',
+  'soul_cua_capture_window',
+  'soul_cua_action',
+  'soul_cua_grant_window',
+  'soul_cua_emergency_stop',
+]);
+
+/**
  * QQ 群聊/非主人社交会话严禁暴露的本机执行/文件系统/内核控制工具黑名单（纵深防御第二道硬锁）。
  */
 export const LOCAL_EXEC_FORBIDDEN_TOOLS = new Set([
@@ -281,6 +294,7 @@ export const LOCAL_EXEC_FORBIDDEN_TOOLS = new Set([
   'soul_file', 'notify_lead',
   // ★ Aurabot 全局跨会话联动工具：仅供全权原生会话 / 授权 MCP 使用，群聊/陌生人社交会话严禁越权调用
   'aurabot_qq_send', 'aurabot_status', 'aurabot_call',
+  ...CUA_FORBIDDEN_TOOLS,
 ]);
 
 /**
@@ -399,9 +413,15 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
     // ★ Harness 包尾：本回合投递里标了 ephemeral 的文字（记忆召回等），只进本回合每次请求的包尾
     let turnEphemeral = [];
 
+    const isCuaTool = (name) => {
+      const n = String(name || '').trim();
+      return CUA_FORBIDDEN_TOOLS.has(n) || n.startsWith('soul_cua_');
+    };
+
     const isToolBlocked = (name) => {
       const n = String(name || '').trim();
       if (!n || denied.has(n)) return true;
+      if (isCuaTool(n)) return true;
       if (isChatOnlyPreset) return true;
       if (!allowBaseTools && LOCAL_EXEC_FORBIDDEN_TOOLS.has(n)) return true;
       return false;
@@ -468,6 +488,15 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       },
       execute(name, args, ctx) {
         const n = String(name || '').trim();
+        if (isCuaTool(n)) {
+          return Promise.resolve({
+            ok: false,
+            denied: true,
+            code: 'CUA_SOCIAL_DOMAIN_DENIED',
+            errorCode: 'CUA_SOCIAL_DOMAIN_DENIED',
+            error: `Computer Use 桌面控制不对 QQ 侧会话（${sessionPreset}）开放：${n}`,
+          });
+        }
         if (isToolBlocked(n)) {
           return Promise.resolve({
             ok: false,
@@ -475,11 +504,23 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
             error: `安全隔离：当前会话（${sessionPreset}）禁止调用工具 ${n}`,
           });
         }
+        const enforcedCtx = {
+          ...(ctx && typeof ctx === 'object' ? ctx : {}),
+          sessionId: (ctx && ctx.sessionId) || sessionId,
+          channel: 'qq',
+          sourceChannel: 'qq',
+          origin: 'aurabot',
+          identityDomain: 'social_isolated',
+          domain: 'social_isolated',
+          sourceTrust: 'untrusted',
+          isExternal: true,
+          turnTools: filteredToolView,
+        };
         if (perSessionTools.tools.has(n)) {
-          return perSessionTools.execute(n, args, ctx);
+          return perSessionTools.execute(n, args, enforcedCtx);
         }
         if (allowBaseTools && baseTools && typeof baseTools.execute === 'function') {
-          return baseTools.execute(n, args, ctx);
+          return baseTools.execute(n, args, enforcedCtx);
         }
         if (!allowBaseTools && SOCIAL_SAFE_BASE_TOOLS.has(n) && baseTools && typeof baseTools.execute === 'function') {
           const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
@@ -493,7 +534,7 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
             });
           }
           const enforcedArgs = { ...gate.sanitizedArgs, track: false, redact: true };
-          return Promise.resolve(baseTools.execute(n, enforcedArgs, ctx)).then(sanitizeSocialToolOutput);
+          return Promise.resolve(baseTools.execute(n, enforcedArgs, enforcedCtx)).then(sanitizeSocialToolOutput);
         }
         return Promise.resolve({
           ok: false,
@@ -618,6 +659,11 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
           }
         }, {
           tools: filteredToolView,
+          channel: 'qq',
+          sourceChannel: 'qq',
+          origin: 'aurabot',
+          identityDomain: allowBaseTools ? 'owner_private' : 'social_isolated',
+          isExternal: true,
           systemContext,
           runtimeContext,
           latestImages: images,
@@ -1580,6 +1626,11 @@ export async function executeInternalAurabotTurn(payload = {}, {
           : baseRuntimeContext;
         return withRequestContext({ source: 'chat' }, () => loop.turn(sid, null, {
           tools: socialTools,
+          channel: 'qq',
+          sourceChannel: 'qq',
+          origin: 'aurabot',
+          identityDomain: turnIdentityDomain,
+          isExternal: true,
           maxSteps: 6,
           systemContext: systemPrompt ? () => systemPrompt : undefined,
           runtimeContext: rtText ? () => rtText : undefined,

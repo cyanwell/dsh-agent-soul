@@ -653,7 +653,16 @@ export function enforceToolAccess(authorityContext, toolCall = {}) {
     };
   }
 
-  // owner_private：事件层仍拦截直通宿主执行类工具
+  // owner_private：事件层仍拦截直通宿主执行类工具与桌面 CUA 工具（QQ/外部通道绝不可触发 CUA）
+  if (toolName.startsWith('soul_cua_')) {
+    return {
+      allowed: false,
+      code: 'CUA_SOCIAL_DOMAIN_DENIED',
+      domain: 'owner_private',
+      toolName,
+      error: '外部通道（含 QQ 私聊）严禁调用 Computer Use 桌面控制工具',
+    };
+  }
   const hostExecBlocked = new Set(['run_command', 'shell_exec', 'bash', 'powershell', 'harness_exec', 'direct_outbox_send', 'write_file', 'edit_file']);
   if (hostExecBlocked.has(toolName)) {
     return {

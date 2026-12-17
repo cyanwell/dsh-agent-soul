@@ -16,6 +16,52 @@
 //   现在加一个没人用的异步接口，等于给自己留一个没验证过的分支。
 
 import { FRAME } from '../session/frame.mjs';
+import { resolveTurnSecurityContext } from '../agent/loop.mjs';
+
+const isCuaToolName = (name) => String(name || '').trim().startsWith('soul_cua_');
+
+function wrapIsolatedDelegateTools(baseTools, securityOverlay) {
+  if (!baseTools || typeof baseTools.execute !== 'function') return baseTools;
+  const view = {
+    get defaultTimeoutMs() { return baseTools.defaultTimeoutMs; },
+    get defaultPolicy() { return baseTools.defaultPolicy; },
+    get tools() {
+      const m = new Map();
+      if (baseTools.tools && typeof baseTools.tools.entries === 'function') {
+        for (const [k, v] of baseTools.tools.entries()) {
+          if (!isCuaToolName(k)) m.set(k, v);
+        }
+      }
+      return m;
+    },
+    specs(scope) {
+      const raw = typeof baseTools.specs === 'function' ? baseTools.specs(scope) : [];
+      return (Array.isArray(raw) ? raw : []).filter((sp) => {
+        const n = (sp && sp.function && sp.function.name) || (sp && sp.name) || '';
+        return !isCuaToolName(n);
+      });
+    },
+    execute(name, args, callCtx = {}) {
+      const n = String(name || '').trim();
+      if (isCuaToolName(n)) {
+        return Promise.resolve({
+          ok: false,
+          denied: true,
+          code: 'CUA_SOCIAL_DOMAIN_DENIED',
+          errorCode: 'CUA_SOCIAL_DOMAIN_DENIED',
+          error: 'Computer Use is physically unavailable to social or external sessions',
+        });
+      }
+      return baseTools.execute(n, args, {
+        ...(callCtx && typeof callCtx === 'object' ? callCtx : {}),
+        ...securityOverlay,
+        sessionId: (callCtx && callCtx.sessionId) || securityOverlay.sessionId,
+        turnTools: view,
+      });
+    },
+  };
+  return view;
+}
 
 // 正在被当作「委派目标」跑的会话 —— 它们内部不许再委派。
 const delegating = new Set();
@@ -54,6 +100,19 @@ export function registerDelegateTools(registry, { store, loop, config, log = () 
       if (!body) throw new Error('task 是空的');
       const briefText = String(brief || '').trim();
 
+      const parentSec = resolveTurnSecurityContext({
+        sessionId: sid0,
+        turnOpts: (ctx && typeof ctx === 'object') ? ctx : {},
+        preset: (ctx && ctx.preset && typeof ctx.preset === 'object') ? ctx.preset : null,
+      });
+      const isParentIsolated = Boolean(
+        parentSec.identityDomain === 'social_isolated'
+        || parentSec.isExternal === true
+        || parentSec.sourceTrust === 'untrusted'
+        || (ctx && ctx.readonly === true)
+        || (ctx && ctx.preset && ctx.preset.readonly === true)
+      );
+
       const cwd = (config && config.workspace) || process.cwd();
       const header = store.create(cwd, null);
       const sid = header && header.id;
@@ -62,10 +121,38 @@ export function registerDelegateTools(registry, { store, loop, config, log = () 
       const userText = (briefText ? '【背景 / 约束】\n' + briefText + '\n\n【任务】\n' : '') + body;
       store.append(sid, FRAME.USER, { text: userText });
 
+      const parentOrigin = (ctx && ctx.origin) || parentSec.origin || (isParentIsolated ? parentSec.channel : undefined);
+      const childSecurityOverlay = {
+        ...(sid0 || (ctx && ctx.parentSessionId) ? { parentSessionId: sid0 || String(ctx.parentSessionId) } : {}),
+        channel: parentSec.channel || (ctx && ctx.channel) || (isParentIsolated ? 'qq' : 'primary'),
+        sourceChannel: parentSec.sourceChannel || (ctx && ctx.sourceChannel) || parentSec.channel || (isParentIsolated ? 'qq' : 'primary'),
+        ...(parentOrigin ? { origin: String(parentOrigin) } : {}),
+        identityDomain: parentSec.identityDomain,
+        domain: parentSec.domain,
+        sourceTrust: parentSec.sourceTrust,
+        isExternal: parentSec.isExternal,
+        ...(ctx && (ctx.readonly === true || (ctx.preset && ctx.preset.readonly === true)) ? { readonly: true } : {}),
+        ...(ctx && ctx.preset ? { preset: ctx.preset } : {}),
+      };
+      const parentToolView = (ctx && ctx.turnTools && typeof ctx.turnTools.execute === 'function')
+        ? ctx.turnTools
+        : null;
+      const inheritedTools = isParentIsolated
+        ? wrapIsolatedDelegateTools(parentToolView || (loop && loop.tools) || null, {
+            ...childSecurityOverlay,
+            sessionId: sid,
+          })
+        : parentToolView;
+      const childTurnOpts = {
+        ...childSecurityOverlay,
+        ...(inheritedTools ? { tools: inheritedTools } : {}),
+        ...(Number.isFinite(Number(maxSteps)) && Number(maxSteps) > 0 ? { maxSteps: Math.floor(Number(maxSteps)) } : {}),
+      };
+
       const t0 = Date.now();
       delegating.add(sid);
       try {
-        const r = await loop.turn(sid, () => {});
+        const r = await loop.turn(sid, () => {}, childTurnOpts);
         const ms = Date.now() - t0;
         // 门牌：这个子会话从头到尾的帧范围。主会话要看细节就按它回取。
         let from = 1; let to = null;

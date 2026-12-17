@@ -21,6 +21,16 @@ export const DEFAULT_PRESET_ID = 'yanqing-all';
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 
+export const COMPUTER_USE_TOOLS = Object.freeze([
+  'soul_cua_status',
+  'soul_cua_list_windows',
+  'soul_cua_inspect_window',
+  'soul_cua_capture_window',
+  'soul_cua_action',
+  'soul_cua_grant_window',
+  'soul_cua_emergency_stop',
+]);
+
 export const SOCIAL_READONLY_DENY = Object.freeze([
   'run_shell',
   'run_command',
@@ -47,6 +57,7 @@ export const SOCIAL_READONLY_DENY = Object.freeze([
   'team_codex_council',
   'team_codex_pipeline',
   'team_steer',
+  ...COMPUTER_USE_TOOLS,
 ]);
 
 export const BUILTIN_PRESETS = Object.freeze([
@@ -323,6 +334,10 @@ export function createPresetStore({ dataDir = '', log = () => {} } = {}) {
       if (isSocialReadonly) {
         merged.readonly = true;
         merged.ptc = { ...(merged.ptc || {}), enabled: false, maxToolCalls: 0, allowWrite: false };
+        merged.toolPolicy = {
+          ...(merged.toolPolicy || { allow: null, deny: [] }),
+          deny: [...new Set([...SOCIAL_READONLY_DENY, ...(Array.isArray(merged.toolPolicy?.deny) ? merged.toolPolicy.deny : [])])],
+        };
       }
       customMap.set(id, merged);
     }
@@ -396,13 +411,16 @@ export function createPresetStore({ dataDir = '', log = () => {} } = {}) {
         ? Number(input.compaction.compactRatio)
         : (base?.compaction?.compactRatio ?? 0.50),
     };
+    const rawDeny = input.toolPolicy && Array.isArray(input.toolPolicy.deny)
+      ? input.toolPolicy.deny
+      : (base?.toolPolicy?.deny ?? []);
     const mergedPolicy = {
       allow: input.toolPolicy && 'allow' in input.toolPolicy
         ? (Array.isArray(input.toolPolicy.allow) ? input.toolPolicy.allow : null)
         : (base?.toolPolicy?.allow ?? null),
-      deny: input.toolPolicy && Array.isArray(input.toolPolicy.deny)
-        ? input.toolPolicy.deny
-        : (base?.toolPolicy?.deny ?? []),
+      deny: isSocialReadonly
+        ? [...new Set([...SOCIAL_READONLY_DENY, ...rawDeny])]
+        : rawDeny,
     };
 
     const next = clonePreset({

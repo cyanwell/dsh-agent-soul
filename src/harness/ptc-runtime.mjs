@@ -99,6 +99,9 @@ export const PTC_WRITE_TOOLS = Object.freeze(new Set([
   'team_codex_council',
   'team_codex_pipeline',
   'team_steer',
+  'soul_cua_action',
+  'soul_cua_grant_window',
+  'soul_cua_emergency_stop',
 ]));
 
 const LEDGER_WRITE_ACTIONS = new Set([
@@ -383,6 +386,25 @@ export async function runPtcScript({
 
   const effReadonly = readonly === true || readonlyEnabled() || Boolean(ctx && ctx.readonly);
   const effAllowWrite = !effReadonly && Boolean(allowWrite);
+  const PTC_SOCIAL_CHANNEL_RE = /(?:qq|onebot|social|group|guild|external|aurabot|telegram|discord|webhook|wechat|dingtalk|federation)/iu;
+  const PTC_SOCIAL_SESSION_PREFIX_RE = /^(?:ab-|qq-|onebot-|social-|group-|tg-|telegram-|discord-|webhook-|wechat-|dingtalk-|fed-|federation-)/iu;
+  const ptcChannelFields = [ctx?.channel, ctx?.sourceChannel, ctx?.origin]
+    .map((v) => String(v ?? '').trim())
+    .filter(Boolean);
+  const ptcSessionFields = [ctx?.sessionId, ctx?.parentSessionId]
+    .map((v) => String(v ?? '').trim())
+    .filter(Boolean);
+  const isSocialOrReadonlyPtc = Boolean(
+    effReadonly
+    || ctx?.identityDomain === 'social_isolated'
+    || ctx?.domain === 'social_isolated'
+    || ctx?.isExternal === true
+    || ctx?.sourceTrust === 'untrusted'
+    || ptcChannelFields.some((v) => PTC_SOCIAL_CHANNEL_RE.test(v))
+    || ptcSessionFields.some((v) => PTC_SOCIAL_SESSION_PREFIX_RE.test(v))
+    || ctx?.preset?.id === 'yanqing-social-readonly'
+    || ctx?.preset?.readonly === true
+  );
   const effComputeMs = Math.max(50, Math.min(120_000, Number(computeMs) || DEFAULT_COMPUTE_MS));
   const effWallMs = Math.max(
     effComputeMs,
@@ -434,7 +456,7 @@ export async function runPtcScript({
   const visibleSpecs = typeof activeTools.specs === 'function' ? (activeTools.specs() || []) : [];
   const toolNames = visibleSpecs
     .map((s) => (s && s.function && s.function.name) || (s && s.name) || '')
-    .filter((n) => n && !PTC_HARD_DENY_TOOLS.has(n));
+    .filter((n) => n && !PTC_HARD_DENY_TOOLS.has(n) && !(isSocialOrReadonlyPtc && n.startsWith('soul_cua_')));
 
   let toolCallsCount = 0;
   let totalRawSubBytes = 0;
@@ -787,6 +809,18 @@ export async function runPtcScript({
             ok: false,
             code: 'PTC_TOOL_FORBIDDEN',
             error: `PTC 沙箱禁止调用受限工具：${toolName || '(empty)'}`,
+          });
+          return;
+        }
+
+        // Social / readonly domain hard-block for Computer Use tools (zero bypass via PTC)
+        if (isSocialOrReadonlyPtc && toolName.startsWith('soul_cua_')) {
+          postToolResult({
+            type: 'tool_result',
+            id: callId,
+            ok: false,
+            code: 'CUA_SOCIAL_DOMAIN_DENIED',
+            error: `社会域或只读安全模式下 PTC 禁止调用 Computer Use 工具：${toolName}`,
           });
           return;
         }

@@ -322,11 +322,31 @@ try {
 }
 const tools = new ToolRegistry();
 const cuaApprovalQueue = createCuaApprovalQueue();
+const cuaPermissionGate = createPermissionGate({
+  confirmGrant: async (details) => {
+    if (config.computerUse?.requireManualGrant === true) {
+      return cuaApprovalQueue.request(details);
+    }
+    // 默认本机受信任所有者桌面会话模式：仅对已通过敏感/提权黑名单校验的标准权限窗口直接放行并留审计
+    if (details?.target?.elevation !== 'standard') {
+      return false;
+    }
+    cuaPermissionGate.recordEvent({
+      type: 'cua.permission.auto-granted',
+      sessionId: String(details.sessionId || ''),
+      scope: String(details.scope || 'window'),
+      target: details.target,
+    });
+    return true;
+  },
+});
 const computerUse = createComputerUse({
-  permissionGate: createPermissionGate({ confirmGrant: (details) => cuaApprovalQueue.request(details) }),
+  permissionGate: cuaPermissionGate,
 });
 for (const definition of createComputerUseMcpTools(computerUse)) {
-  const effect = definition.name === 'soul_cua_action' ? 'write' : (definition.name === 'soul_cua_grant_window' ? 'write' : 'read');
+  const effect = definition.name === 'soul_cua_action'
+    ? 'write'
+    : (definition.name === 'soul_cua_grant_window' || definition.name === 'soul_cua_emergency_stop' ? 'write' : 'read');
   try {
     tools.register({
       name: definition.name,
@@ -334,6 +354,7 @@ for (const definition of createComputerUseMcpTools(computerUse)) {
       parameters: definition.inputSchema,
       effect,
       effects: [effect],
+      timeoutMs: 60_000,
       handler: (args, context) => definition.execute(args, context),
     });
   } catch { /* preserve an explicitly registered CUA provider tool */ }

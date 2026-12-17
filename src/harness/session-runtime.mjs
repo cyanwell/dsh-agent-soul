@@ -17,6 +17,7 @@ import { FRAME } from '../session/frame.mjs';
 import { RunStore } from './run-store.mjs';
 import { TaskRunManager } from './task-run.mjs';
 import { createRunContextV1, ephemeralRunId } from './run-context.mjs';
+import { resolveTurnSecurityContext, SOCIAL_SESSION_PREFIX_RE } from '../agent/loop.mjs';
 import { createPromptTraceStore } from './prompt-trace.mjs';
 import { createSessionBranchStore } from './session-branches.mjs';
 import {
@@ -75,31 +76,46 @@ function safeAppendFrame(store, sessionId, type, payload) {
   }
 }
 
-function buildFilteredToolsMap(baseMap, effectivePreset) {
+const isCuaToolName = (name) => String(name || '').trim().startsWith('soul_cua_');
+
+function isIsolatedSecurityContext(sec) {
+  if (!sec || typeof sec !== 'object') return false;
+  return sec.identityDomain === 'social_isolated'
+    || sec.domain === 'social_isolated'
+    || sec.isExternal === true
+    || sec.sourceTrust === 'untrusted'
+    || sec.readonly === true;
+}
+
+function buildFilteredToolsMap(baseMap, effectivePreset, securityContext = null) {
   if (!baseMap || typeof baseMap.entries !== 'function') return baseMap;
-  if (!effectivePreset) return baseMap;
+  const blockCua = isIsolatedSecurityContext(securityContext);
+  if (!effectivePreset && !blockCua) return baseMap;
   const filtered = new Map();
   for (const [k, v] of baseMap.entries()) {
-    if (evaluateToolAgainstPreset(k, effectivePreset).allowed) {
+    if (blockCua && isCuaToolName(k)) continue;
+    if (!effectivePreset || evaluateToolAgainstPreset(k, effectivePreset).allowed) {
       filtered.set(k, v);
     }
   }
   return filtered;
 }
 
-function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEvent = null, { questionStore = null, sessionGrants = null } = {}) {
+function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEvent = null, { questionStore = null, sessionGrants = null, securityContext = null } = {}) {
   if (!baseTools || typeof baseTools.execute !== 'function') return baseTools;
+  const blockCua = isIsolatedSecurityContext(securityContext);
   const wrapped = {
     get defaultTimeoutMs() { return baseTools.defaultTimeoutMs; },
     get tools() {
-      return buildFilteredToolsMap(baseTools.tools, effectivePreset);
+      return buildFilteredToolsMap(baseTools.tools, effectivePreset, securityContext);
     },
     specs(scope) {
       const raw = typeof baseTools.specs === 'function' ? baseTools.specs(scope) : [];
-      if (!effectivePreset) return raw;
+      if (!effectivePreset && !blockCua) return raw;
       return raw.filter((s) => {
         const name = (s && s.function && s.function.name) || (s && s.name) || '';
-        return evaluateToolAgainstPreset(name, effectivePreset).allowed;
+        if (blockCua && isCuaToolName(name)) return false;
+        return !effectivePreset || evaluateToolAgainstPreset(name, effectivePreset).allowed;
       });
     },
     async execute(name, args, ctx = {}) {
@@ -108,6 +124,15 @@ function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEven
           ok: false,
           aborted: true,
           error: '回合已中止（' + (turnState.abortReason || 'aborted') + '），取消工具调用: ' + name,
+        };
+      }
+      if (blockCua && isCuaToolName(name)) {
+        return {
+          ok: false,
+          denied: true,
+          code: 'CUA_SOCIAL_DOMAIN_DENIED',
+          errorCode: 'CUA_SOCIAL_DOMAIN_DENIED',
+          error: 'Computer Use is physically unavailable to social or external sessions',
         };
       }
       if (effectivePreset) {
@@ -156,10 +181,12 @@ function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEven
       }
       return baseTools.execute(name, args, {
         ...ctx,
+        ...(securityContext ? securityContext : {}),
         sessionId: ctx.sessionId || turnState.sessionId,
         turnId: turnState.turnId,
         signal: turnState.abortController.signal,
         activeTools: ctx.activeTools || wrapped,
+        turnTools: ctx.turnTools || wrapped,
         onEvent: ctx.onEvent || emitEvent || undefined,
         ...(effectivePreset ? {
           preset: effectivePreset,
@@ -236,6 +263,10 @@ export function createHarnessRuntime({
   const subtaskBySession = new Map();
   /** @type {Map<string, Set<string>>} parentSessionId -> Set<subtaskId> */
   const childrenByParent = new Map();
+  /** @type {Map<string, object>} sessionId -> 权威安全上下文（供多跳子任务单调继承，严禁降权） */
+  const sessionSecurityContexts = new Map();
+  /** @type {Map<string, object>} sessionId -> 隔离/受限会话继承的工具视图 */
+  const sessionToolViews = new Map();
   /** @type {Map<string, { provider: string, model: string, reasoningEffort: string, permissionMode?: string, updatedAt: string }>} */
   const sessionModelConfigs = new Map();
   /** @type {Map<string, Set<string>>} sessionId -> 已授予的同类权限集合（edit | execute） */
@@ -1028,14 +1059,58 @@ export function createHarnessRuntime({
       ? opts.preset
       : presetStore.resolveEffective(turnPresetId, { ptcEnabled: turnPtcOverride });
 
+    const inheritedSec = findAncestorIsolatedSecurityContext(sid, opts && opts.parentSessionId);
+    const mergedSecurityOpts = {
+      ...(opts && opts.turnOpts ? opts.turnOpts : {}),
+      ...(inheritedSec ? {
+        channel: inheritedSec.channel,
+        sourceChannel: inheritedSec.sourceChannel,
+        ...(inheritedSec.origin ? { origin: inheritedSec.origin } : {}),
+        identityDomain: inheritedSec.identityDomain,
+        domain: inheritedSec.domain,
+        sourceTrust: inheritedSec.sourceTrust,
+        isExternal: inheritedSec.isExternal,
+        ...(inheritedSec.readonly ? { readonly: true } : {}),
+      } : {}),
+      ...(opts && opts.channel !== undefined ? { channel: opts.channel } : {}),
+      ...(opts && opts.sourceChannel !== undefined ? { sourceChannel: opts.sourceChannel } : {}),
+      ...(opts && opts.origin !== undefined ? { origin: opts.origin } : {}),
+      ...(opts && opts.identityDomain !== undefined ? { identityDomain: opts.identityDomain } : {}),
+      ...(opts && opts.domain !== undefined ? { domain: opts.domain } : {}),
+      ...(opts && opts.sourceTrust !== undefined ? { sourceTrust: opts.sourceTrust } : {}),
+      ...(opts && opts.isExternal !== undefined ? { isExternal: opts.isExternal } : {}),
+      ...(opts && opts.readonly === true ? { readonly: true } : {}),
+      ...(opts && opts.parentSessionId !== undefined ? { parentSessionId: opts.parentSessionId } : {}),
+      // 单调不降权：若自身或任意祖先已处于隔离/外部域，本次 opts 绝不能洗白为 owner_private
+      ...(inheritedSec && isIsolatedSecurityContext(inheritedSec) ? {
+        identityDomain: 'social_isolated',
+        domain: 'social_isolated',
+        sourceTrust: 'untrusted',
+        isExternal: true,
+        channel: inheritedSec.channel || 'qq',
+        sourceChannel: inheritedSec.sourceChannel || inheritedSec.channel || 'qq',
+        ...(inheritedSec.origin ? { origin: inheritedSec.origin } : {}),
+        ...(inheritedSec.readonly ? { readonly: true } : {}),
+      } : {}),
+    };
+    const turnSecurityContext = resolveTurnSecurityContext({
+      sessionId: sid,
+      turnOpts: mergedSecurityOpts,
+      preset: effectivePreset,
+    });
+    sessionSecurityContexts.set(sid, turnSecurityContext);
+    turnState.securityContext = turnSecurityContext;
+
     let sessionGrants = sessionPermissionGrants.get(sid);
     if (!sessionGrants) {
       sessionGrants = new Set();
       sessionPermissionGrants.set(sid, sessionGrants);
     }
-    const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState, effectivePreset, emitUserEvent, {
+    const baseTurnTools = (opts && opts.tools) || sessionToolViews.get(sid) || tools;
+    const activeTools = wrapToolsForTurn(baseTurnTools, turnState, effectivePreset, emitUserEvent, {
       questionStore,
       sessionGrants,
+      securityContext: turnSecurityContext,
     });
     const baseSystemContext = opts ? opts.systemContext : null;
 
@@ -1070,6 +1145,15 @@ export function createHarnessRuntime({
 
     const turnOpts = {
       ...(opts && opts.turnOpts ? opts.turnOpts : {}),
+      ...(opts && opts.parentSessionId ? { parentSessionId: String(opts.parentSessionId) } : {}),
+      domain: turnSecurityContext.identityDomain,
+      identityDomain: turnSecurityContext.identityDomain,
+      channel: turnSecurityContext.channel,
+      sourceChannel: turnSecurityContext.sourceChannel,
+      ...(turnSecurityContext.origin ? { origin: turnSecurityContext.origin } : {}),
+      ...(turnSecurityContext.readonly ? { readonly: true } : {}),
+      sourceTrust: turnSecurityContext.sourceTrust,
+      isExternal: turnSecurityContext.isExternal,
       ...(hasExplicitMaxSteps ? { maxSteps: explicitMaxSteps } : {}),
       ...(effectiveProvider ? { provider: effectiveProvider } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -1086,7 +1170,7 @@ export function createHarnessRuntime({
         stepId: `${turnId}:step-0`,
         workspaceId: String(opts.workspaceId || opts.turnOpts?.workspaceId || opts.turnOpts?.workspace || `session_${sid}`),
         leaseEpoch: turnTaskRunManager?.store?.getRun(turnRunId)?.leaseEpoch || 1,
-        domain: String(opts.domain || opts.turnOpts?.domain || 'unknown'),
+        domain: turnSecurityContext.identityDomain,
         permissionMode: effectivePermissionMode,
         budgets: opts.budget || opts.turnOpts?.budget || {},
       }),
@@ -1363,6 +1447,42 @@ export function createHarnessRuntime({
     }
   }
 
+  function findAncestorIsolatedSecurityContext(sessionId, explicitParentId = null) {
+    const queue = [];
+    if (sessionId) queue.push(String(sessionId).trim());
+    if (explicitParentId) queue.push(String(explicitParentId).trim());
+    const seen = new Set();
+    let fallbackSec = null;
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || seen.has(cur)) continue;
+      seen.add(cur);
+      const sec = sessionSecurityContexts.get(cur) || activeTurns.get(cur)?.securityContext || null;
+      if (sec) {
+        if (isIsolatedSecurityContext(sec)) return sec;
+        if (!fallbackSec) fallbackSec = sec;
+      }
+      if (SOCIAL_SESSION_PREFIX_RE.test(cur)) {
+        return resolveTurnSecurityContext({ sessionId: cur, turnOpts: {} });
+      }
+      const subId = subtaskBySession.get(cur);
+      if (subId) {
+        const rec = subtasks.get(subId);
+        if (rec) {
+          if (rec.securityContext && isIsolatedSecurityContext(rec.securityContext)) {
+            return rec.securityContext;
+          }
+          if (rec.parentSessionId) queue.push(String(rec.parentSessionId).trim());
+        }
+      }
+      const active = activeTurns.get(cur);
+      if (active && active.parentSessionId) {
+        queue.push(String(active.parentSessionId).trim());
+      }
+    }
+    return fallbackSec;
+  }
+
   function computeDepth(parentSessionId) {
     let depth = 0;
     let cur = parentSessionId ? String(parentSessionId) : '';
@@ -1413,6 +1533,16 @@ export function createHarnessRuntime({
     cwd = process.cwd(),
     systemContext = '',
     llmCall = null,
+    channel = undefined,
+    sourceChannel = undefined,
+    origin = undefined,
+    identityDomain = undefined,
+    domain = undefined,
+    sourceTrust = undefined,
+    isExternal = undefined,
+    readonly = undefined,
+    preset = undefined,
+    tools: suppliedTools = undefined,
   } = {}) {
     const taskText = String(task || '').trim();
     if (!taskText) throw new Error('spawnSubtask 需要非空 task');
@@ -1428,6 +1558,51 @@ export function createHarnessRuntime({
       childSid = header && header.id ? String(header.id) : makeId('sub');
     } else {
       childSid = sessionId ? String(sessionId) : makeId('sub');
+    }
+
+    const ancestorSec = findAncestorIsolatedSecurityContext(parentSid, null);
+    const childSecurityContext = resolveTurnSecurityContext({
+      sessionId: childSid,
+      turnOpts: {
+        parentSessionId: parentSid,
+        ...(ancestorSec ? {
+          channel: ancestorSec.channel,
+          sourceChannel: ancestorSec.sourceChannel,
+          ...(ancestorSec.origin ? { origin: ancestorSec.origin } : {}),
+          identityDomain: ancestorSec.identityDomain,
+          domain: ancestorSec.domain,
+          sourceTrust: ancestorSec.sourceTrust,
+          isExternal: ancestorSec.isExternal,
+          ...(ancestorSec.readonly ? { readonly: true } : {}),
+        } : {}),
+        ...(channel !== undefined ? { channel } : {}),
+        ...(sourceChannel !== undefined ? { sourceChannel } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(identityDomain !== undefined ? { identityDomain } : {}),
+        ...(domain !== undefined ? { domain } : {}),
+        ...(sourceTrust !== undefined ? { sourceTrust } : {}),
+        ...(isExternal !== undefined ? { isExternal } : {}),
+        ...(readonly === true ? { readonly: true } : {}),
+        ...(ancestorSec && isIsolatedSecurityContext(ancestorSec) ? {
+          identityDomain: 'social_isolated',
+          domain: 'social_isolated',
+          sourceTrust: 'untrusted',
+          isExternal: true,
+          channel: ancestorSec.channel || 'qq',
+          sourceChannel: ancestorSec.sourceChannel || ancestorSec.channel || 'qq',
+          ...(ancestorSec.origin ? { origin: ancestorSec.origin } : {}),
+          ...(ancestorSec.readonly ? { readonly: true } : {}),
+        } : {}),
+      },
+      preset: (preset && typeof preset === 'object') ? preset : null,
+    });
+    // 立即同步登记子会话权威安全上下文与受限工具视图，保障并发/N跳孙子会话零窗口继承
+    sessionSecurityContexts.set(childSid, childSecurityContext);
+    const inheritedTools = (suppliedTools && typeof suppliedTools.execute === 'function')
+      ? suppliedTools
+      : (sessionToolViews.get(parentSid) || null);
+    if (inheritedTools) {
+      sessionToolViews.set(childSid, inheritedTools);
     }
 
     const subtaskId = makeId('subtask');
@@ -1451,6 +1626,7 @@ export function createHarnessRuntime({
       sessionId: childSid,
       depth,
       task: taskText.slice(0, 240),
+      securityContext: childSecurityContext,
       status: 'running',
       createdAt: nowIso,
       createdAtMs: nowMs,
@@ -1479,6 +1655,16 @@ export function createHarnessRuntime({
       ...(maxSteps !== undefined ? { maxSteps } : {}),
       systemContext,
       llmCall,
+      channel: childSecurityContext.channel,
+      sourceChannel: childSecurityContext.sourceChannel,
+      ...(childSecurityContext.origin ? { origin: childSecurityContext.origin } : {}),
+      identityDomain: childSecurityContext.identityDomain,
+      domain: childSecurityContext.domain,
+      sourceTrust: childSecurityContext.sourceTrust,
+      isExternal: childSecurityContext.isExternal,
+      ...(childSecurityContext.readonly ? { readonly: true } : {}),
+      ...(preset && typeof preset === 'object' ? { preset } : {}),
+      ...(inheritedTools ? { tools: inheritedTools } : {}),
     }).then((turnRes) => {
       const endMs = Date.now();
       rec.finishedAtMs = endMs;

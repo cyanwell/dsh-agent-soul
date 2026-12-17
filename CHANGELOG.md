@@ -1,6 +1,14 @@
 ## [4.3.0] — 2026-12-17
 
-AgentSoul v4.3.0（`v4main` 预览轨；稳定轨 `ASstable` 维持 `v4.1.2`）：
+AgentSoul v4.3.0（正式稳定版，同步发布至 `ASstable` 与 `v4main`，附带 Android 手机端 `AgentSoul-Mobile-4.3.0-universal.apk`）：
+
+- **Computer Use 全会话权限打通与 AuraBot / 灵犀断电自愈加固**：
+  - **Computer Use 权威安全域透传**：`src/agent/loop.mjs` 与 `src/harness/session-runtime.mjs` 新增权威 `resolveTurnSecurityContext`，放通全部本机受信任 Soul 会话（桌面 `s_*`、Web 回环、ACP 本地、团队子任务），并在 `presets.mjs`（`SOCIAL_READONLY_DENY`）、`aurabot/adapter/native-runtime.mjs`（QQ 群聊 + 私聊）、`presence/envelope.mjs`、`ptc-runtime.mjs` 四层物理屏蔽全部 7 个 `soul_cua_*` 工具；`core-entry.mjs` 解除标准权限普通窗口无人审批 10 分钟死锁，支付/密码/注册表/提权窗口保持 100% 硬拦（回归与真机 Windows UIA 实测 59/59 PASS）；
+  - **AuraBot / 灵犀防断电全零租约自愈**：`src/presence/config.mjs` `atomicWriteFile` 增加 `fs.fsyncSync(fd)` 落盘保障，`src/presence/lease.mjs` 对 NTFS 断电产生的全 `0x00` 易失租约文件自动隔离自愈，同时对非全零篡改严格保持 `503 LEASE_STORE_CORRUPT` fail-closed；
+- **17 系统国内与国际主流记忆插件论文级同尺全量实测（`deepseek-v4.1-flash` `thinking=off` + 共享 `BAAI/bge-small-zh-v1.5` 512d）**：
+  - 完整拉取并真实跑通 11 款最新国内外开源记忆插件（含 `jiunian920/dsh-local-memory v2.0.0`、`FuRongJun-1999/dsh-memory` 灵枢 `v0.12.1`、`EternalNight996/memory-eternal v0.61.25`、`slow-stack/mneme v0.18.1`、`Phant0Meow/dsh-meow-memory v0.35.0`、`diqierjia/StrataGate-AgentMemory v0.4.19`、`omdsh-dev/dsh-mnemon v0.5.70`、`CortexReach/memory-lancedb-pro v1.1.0-beta.11`、`agentscope-ai/ReMe v0.4.3`、`zilliztech/memsearch v0.4.30`、`aiming-lab/SimpleMem`）+ 5 基线 + `ECHO v4.3`，完成 2,040 次统一底模主答 + 489 次盲审，归档学术论文报告 `docs/v4/echo-v43-academic-benchmark-paper.md` 与类帕累托/多维雷达/综合排名三张出版级图表（`ECHO v4.3` 六维综合指数 `67.91%` 断层居首，领先第二名 `+20.45 pp`）；
+- **Android 手机版正式 APK 发布（`dev.agentsoul.mobile` `v4.3.0`）**：
+  - 产出 `AgentSoul-Mobile-4.3.0-universal.apk`（`arm64-v8a` + `x86_64` 双 ABI，内嵌 UniFFI Rust 核心 `libsoul_ffi.so`，16KB 页对齐 `0x4000`，0 本机路径泄露，APK v2/v3 签名验真）；
 
 - **正确性三洞精确闭环与 ECHO×换气单一代际预算账户**：
   - **统一 fail-closed 来源身份谓词**：`src/db/echo-signed-rerank.mjs` 落地 `normalizeScope` / `sameSupersessionScope` / `resolveScopedAlias`，覆盖全部指针/ID/账本多跳链入口与 `tryAddEdge` 最终守门，彻底消除跨来源绕回、`mo_ledger_supersede` 来源免检与缺失来源别名误绑；

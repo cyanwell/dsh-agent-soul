@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 740" width="1220" height="740">
+<defs>
+    <linearGradient id="sweetZone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D4ED8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0F766E" stop-opacity="0.01"/>
+    </linearGradient>
+    <filter id="echoGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#1D4ED8" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+<rect width="1220" height="740" fill="#FAF8F4"/>
+<rect x="92" y="96" width="858" height="548" rx="8" fill="#FFFFFF" stroke="#E6E0D4" stroke-width="1.2"/>
+<rect x="92" y="96" width="643.3" height="191.8" fill="url(#sweetZone)"/>
+<text x="104" y="118" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" font-weight="600" fill="#1D4ED8" opacity="0.72">帕累托高效区（高质量 &amp; 低延迟 ≤50ms）</text>
+<text x="92" y="38" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="22" font-weight="700" fill="#1C1B18">AI 记忆系统帕累托前沿：六维综合质量 vs 检索延迟（全 17 系统实测）</text>
+<text x="92" y="62" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12.5" fill="#645F55">Unified Benchmark v4.0（T1–T6 + 120Q E2E）· 统一向量 BAAI/bge-small-zh-v1.5 (512d) · 统一底模 deepseek-v4.1-flash (thinking=off, T=0) · 气泡大小 = 平均 Prompt Tokens</text>
+<line x1="92" y1="644.0" x2="950" y2="644.0" stroke="#E6E0D4" stroke-width="1.4" stroke-dasharray=""/>
+<text x="80" y="648.0" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">0%</text>
+<line x1="92" y1="534.4" x2="950" y2="534.4" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="80" y="538.4" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">20%</text>
+<line x1="92" y1="424.8" x2="950" y2="424.8" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="80" y="428.8" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">40%</text>
+<line x1="92" y1="315.2" x2="950" y2="315.2" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="80" y="319.2" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">60%</text>
+<line x1="92" y1="205.6" x2="950" y2="205.6" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="80" y="209.6" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">80%</text>
+<line x1="92" y1="96.0" x2="950" y2="96.0" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="80" y="100.0" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">100%</text>
+<line x1="147.6" y1="96" x2="147.6" y2="644" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="147.6" y="666" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">0.01ms</text>
+<line x1="306.5" y1="96" x2="306.5" y2="644" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="306.5" y="666" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">0.1ms</text>
+<line x1="465.4" y1="96" x2="465.4" y2="644" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="465.4" y="666" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">1ms</text>
+<line x1="624.3" y1="96" x2="624.3" y2="644" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="624.3" y="666" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">10ms</text>
+<line x1="783.2" y1="96" x2="783.2" y2="644" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="783.2" y="666" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">100ms</text>
+<line x1="942.1" y1="96" x2="942.1" y2="644" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="4 4"/>
+<text x="942.1" y="666" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.5" fill="#645F55">1s</text>
+<text x="521.0" y="694" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="600" fill="#1C1B18">六赛道中位 P95 检索延迟（ms，对数刻度，越左越快 ←）</text>
+<text x="28" y="370.0" text-anchor="middle" transform="rotate(-90 28 370.0)" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="600" fill="#1C1B18">六维综合能力指数（%，越高越强 ↑）</text>
+<path d="M 132.2 578.0 L 476.9 424.5 L 491.4 400.9 L 546.9 384.0 L 654.9 383.9 L 675.5 271.9" fill="none" stroke="#C2410C" stroke-width="2.4" stroke-dasharray="7 5" opacity="0.88"/>
+<circle cx="675.5" cy="271.9" r="24.0" fill="none" stroke="#1D4ED8" stroke-width="2" stroke-dasharray="3 2" opacity="0.65"/>
+<circle cx="675.5" cy="271.9" r="18.0" fill="#1D4ED8" fill-opacity="0.92" stroke="#C2410C" stroke-width="2.4" filter="url(#echoGlow)"/>
+<circle cx="665.9" cy="441.7" r="10.1" fill="#0F766E" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="654.6" cy="411.9" r="12.1" fill="#0F766E" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="707.3" cy="388.2" r="9.9" fill="#0F766E" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="686.2" cy="423.2" r="9.9" fill="#0F766E" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="654.9" cy="383.9" r="11.0" fill="#0F766E" fill-opacity="0.78" stroke="#C2410C" stroke-width="2.4" />
+<circle cx="546.9" cy="384.0" r="11.3" fill="#0F766E" fill-opacity="0.78" stroke="#C2410C" stroke-width="2.4" />
+<circle cx="876.4" cy="449.0" r="11.2" fill="#0F766E" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="753.7" cy="449.8" r="9.6" fill="#B45309" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="476.9" cy="424.5" r="10.7" fill="#B45309" fill-opacity="0.78" stroke="#C2410C" stroke-width="2.4" />
+<circle cx="766.6" cy="400.2" r="10.7" fill="#B45309" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="654.9" cy="470.1" r="10.1" fill="#64748B" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="636.6" cy="470.2" r="10.1" fill="#64748B" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="637.4" cy="421.0" r="10.7" fill="#64748B" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="637.0" cy="470.4" r="10.1" fill="#64748B" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.5" />
+<circle cx="491.4" cy="400.9" r="11.1" fill="#64748B" fill-opacity="0.78" stroke="#C2410C" stroke-width="2.4" />
+<circle cx="132.2" cy="578.0" r="8.5" fill="#64748B" fill-opacity="0.78" stroke="#C2410C" stroke-width="2.4" />
+<line x1="675.5" y1="271.9" x2="711.5" y2="271.9" stroke="#1D4ED8" stroke-width="0.9" opacity="0.45"/>
+<rect x="711.5" y="261.9" width="134.4" height="20" rx="4" fill="#EFF6FF" fill-opacity="0.93" stroke="#1D4ED8" stroke-width="1.2"/>
+<text x="717.5" y="275.9" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" font-weight="700" fill="#1D4ED8">ECHO v4.3 (67.9%)</text>
+<line x1="665.9" y1="441.7" x2="711.6" y2="456.3" stroke="#0F766E" stroke-width="0.9" opacity="0.45"/>
+<rect x="711.6" y="446.3" width="163.2" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="717.6" y="460.3" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">dsh-local-mem (36.9%)</text>
+<rect x="504.8" y="394.8" width="141.6" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="510.8" y="408.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">灵枢 Lingshu (42.4%)</text>
+<line x1="707.3" y1="388.2" x2="779.4" y2="381.2" stroke="#0F766E" stroke-width="0.9" opacity="0.45"/>
+<rect x="779.4" y="371.2" width="98.4" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="785.4" y="385.2" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">记忆核心 (46.7%)</text>
+<line x1="686.2" y1="423.2" x2="735.5" y2="431.3" stroke="#0F766E" stroke-width="0.9" opacity="0.45"/>
+<rect x="735.5" y="421.3" width="134.4" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="741.5" y="435.3" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">dsh-mneme (40.3%)</text>
+<line x1="654.9" y1="383.9" x2="731.3" y2="354.2" stroke="#0F766E" stroke-width="0.9" opacity="0.45"/>
+<rect x="731.3" y="344.2" width="148.8" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="737.3" y="358.2" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">Meow Memory (47.5%)</text>
+<line x1="546.9" y1="384.0" x2="513.6" y2="350.8" stroke="#0F766E" stroke-width="0.9" opacity="0.45"/>
+<rect x="372.0" y="340.8" width="141.6" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="378.0" y="354.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">StrataGate (47.4%)</text>
+<line x1="876.4" y1="449.0" x2="853.2" y2="481.3" stroke="#0F766E" stroke-width="0.9" opacity="0.45"/>
+<rect x="711.6" y="471.3" width="141.6" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="717.6" y="485.3" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">DSH Mnemon (35.6%)</text>
+<line x1="753.7" y1="449.8" x2="785.3" y2="506.3" stroke="#B45309" stroke-width="0.9" opacity="0.45"/>
+<rect x="785.3" y="496.3" width="148.8" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="791.3" y="510.3" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">LanceDB-Pro (35.4%)</text>
+<line x1="476.9" y1="424.5" x2="444.2" y2="458.8" stroke="#B45309" stroke-width="0.9" opacity="0.45"/>
+<rect x="302.6" y="448.8" width="141.6" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="308.6" y="462.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">ReMe (Ali) (40.1%)</text>
+<line x1="766.6" y1="400.2" x2="799.3" y2="406.3" stroke="#B45309" stroke-width="0.9" opacity="0.45"/>
+<rect x="799.3" y="396.3" width="134.4" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="805.3" y="410.3" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">memsearch (44.5%)</text>
+<line x1="654.9" y1="470.1" x2="593.7" y2="485.8" stroke="#64748B" stroke-width="0.9" opacity="0.45"/>
+<rect x="459.3" y="475.8" width="134.4" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="465.3" y="489.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">SimpleMem (31.7%)</text>
+<line x1="636.6" y1="470.2" x2="593.7" y2="512.8" stroke="#64748B" stroke-width="0.9" opacity="0.45"/>
+<rect x="452.1" y="502.8" width="141.6" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="458.1" y="516.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">Mem0 Local (31.7%)</text>
+<line x1="637.4" y1="421.0" x2="623.8" y2="431.8" stroke="#64748B" stroke-width="0.9" opacity="0.45"/>
+<rect x="482.2" y="421.8" width="141.6" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="488.2" y="435.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">Hybrid RRF (40.7%)</text>
+<line x1="637.0" y1="470.4" x2="593.7" y2="539.8" stroke="#64748B" stroke-width="0.9" opacity="0.45"/>
+<rect x="437.7" y="529.8" width="156.0" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="443.7" y="543.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">Dense Qdrant (31.7%)</text>
+<line x1="491.4" y1="400.9" x2="458.3" y2="377.8" stroke="#64748B" stroke-width="0.9" opacity="0.45"/>
+<rect x="323.9" y="367.8" width="134.4" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="329.9" y="381.8" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">rank-bm25 (44.4%)</text>
+<line x1="132.2" y1="578.0" x2="152.7" y2="578.0" stroke="#64748B" stroke-width="0.9" opacity="0.45"/>
+<rect x="152.7" y="568.0" width="148.8" height="20" rx="4" fill="#FAF8F4" fill-opacity="0.93" stroke="#E2DCD0" stroke-width="0.8"/>
+<text x="158.7" y="582.0" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" font-weight="500" fill="#1C1B18">Sliding-Win (12.0%)</text>
+<rect x="962" y="96" width="238" height="548" rx="8" fill="#FFFFFF" stroke="#E6E0D4" stroke-width="1"/>
+<text x="976" y="122" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">图例与帕累托前沿</text>
+<circle cx="982" cy="142" r="6" fill="#1D4ED8"/>
+<text x="996" y="146" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" fill="#1C1B18">AgentSoul ECHO v4.3 (本方)</text>
+<circle cx="982" cy="168" r="6" fill="#0F766E"/>
+<text x="996" y="172" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" fill="#1C1B18">国内 DSH 开源插件 (7款)</text>
+<circle cx="982" cy="194" r="6" fill="#B45309"/>
+<text x="996" y="198" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" fill="#1C1B18">OpenClaw / 企业级开源 (3款)</text>
+<circle cx="982" cy="220" r="6" fill="#64748B"/>
+<text x="996" y="224" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" fill="#1C1B18">国际顶会 / 经典基线 (6款)</text>
+<line x1="974" y1="252" x2="998" y2="252" stroke="#C2410C" stroke-width="2.4" stroke-dasharray="6 4"/>
+<text x="1006" y="256" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" font-weight="600" fill="#C2410C">实测帕累托前沿</text>
+<line x1="972" y1="280" x2="1188" y2="280" stroke="#E6E0D4" stroke-width="1"/>
+<text x="976" y="300" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="700" fill="#1C1B18">前沿占优系统（Pareto）</text>
+<text x="976" y="322" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="500" fill="#1C1B18">• Sliding-Win</text>
+<text x="1188" y="322" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">12.0% / 0.008ms</text>
+<text x="976" y="343" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="500" fill="#1C1B18">• ReMe (Ali)</text>
+<text x="1188" y="343" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">40.1% / 1.181ms</text>
+<text x="976" y="364" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="500" fill="#1C1B18">• rank-bm25</text>
+<text x="1188" y="364" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">44.4% / 1.457ms</text>
+<text x="976" y="385" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="500" fill="#1C1B18">• StrataGate</text>
+<text x="1188" y="385" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">47.4% / 3.259ms</text>
+<text x="976" y="406" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="500" fill="#1C1B18">• Meow Memory</text>
+<text x="1188" y="406" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">47.5% / 15.583ms</text>
+<text x="976" y="427" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="700" fill="#1D4ED8">• ECHO v4.3</text>
+<text x="1188" y="427" text-anchor="end" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">67.9% / 21.015ms</text>
+<text x="92" y="722" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">Corpus SHA-256: 2de78b51980e3cd4... | Seed: 20261217 | API Calls: 2040 (Zero Synthetic Scores)</text>
+</svg>

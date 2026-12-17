@@ -132,7 +132,8 @@ export function registerSoulToolsBridge(toolRegistry, {
       },
       timeoutMs: 300000,
       handler: async (args, ctx = {}) => {
-        if (isReadonly()) {
+        const ctxReadonly = Boolean(ctx && (ctx.readonly === true || (ctx.preset && ctx.preset.readonly === true)));
+        if (isReadonly() || ctxReadonly) {
           return makeReadonlyBlocked('harness_spawn_subtask', '只读模式禁止派生子会话任务');
         }
         const a = normalizeObjectArgs(args);
@@ -148,6 +149,16 @@ export function registerSoulToolsBridge(toolRegistry, {
           ...(a.maxSteps !== undefined && a.maxSteps !== null ? { maxSteps: Number(a.maxSteps) } : {}),
           ...(Number.isFinite(Number(a.timeoutMs)) && Number(a.timeoutMs) > 0 ? { timeoutMs: Number(a.timeoutMs) } : {}),
           ...(a.systemContext ? { systemContext: String(a.systemContext) } : {}),
+          ...(ctx && ctx.channel !== undefined ? { channel: ctx.channel } : {}),
+          ...(ctx && ctx.sourceChannel !== undefined ? { sourceChannel: ctx.sourceChannel } : {}),
+          ...(ctx && ctx.origin !== undefined ? { origin: ctx.origin } : {}),
+          ...(ctx && ctx.identityDomain !== undefined ? { identityDomain: ctx.identityDomain } : {}),
+          ...(ctx && ctx.domain !== undefined ? { domain: ctx.domain } : {}),
+          ...(ctx && ctx.sourceTrust !== undefined ? { sourceTrust: ctx.sourceTrust } : {}),
+          ...(ctx && ctx.isExternal !== undefined ? { isExternal: ctx.isExternal } : {}),
+          ...(ctxReadonly ? { readonly: true } : {}),
+          ...(ctx && ctx.preset && typeof ctx.preset === 'object' ? { preset: ctx.preset } : {}),
+          ...(ctx && ctx.turnTools && typeof ctx.turnTools.execute === 'function' ? { tools: ctx.turnTools } : {}),
         };
         const res = await harnessRuntime.spawnSubtask(spawnOpts);
         if (background && res && typeof res === 'object') {

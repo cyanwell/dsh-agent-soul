@@ -145,15 +145,35 @@ export function atomicWriteFile(filePath, content, { mode = PRIVATE_FILE_MODE } 
   const dir = path.dirname(filePath);
   ensurePrivateDir(dir);
   const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  if (Buffer.isBuffer(content)) {
-    fs.writeFileSync(tmp, content, { mode });
-  } else {
-    fs.writeFileSync(tmp, String(content), { encoding: 'utf8', mode });
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'w', mode);
+    fs.writeFileSync(fd, buf);
+    try {
+      fs.fsyncSync(fd);
+    } catch { /* ignore on virtual/in-memory filesystems without fsync */ }
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+      fd = null;
+    }
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
   try {
     fs.chmodSync(tmp, mode);
   } catch { /* ignore on platforms without POSIX mode bits */ }
-  fs.renameSync(tmp, filePath);
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 }
 
 export function atomicWriteJson(filePath, data, { mode = PRIVATE_FILE_MODE } = {}) {

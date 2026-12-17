@@ -93,6 +93,98 @@ export const TOOL_RESULT_PREVIEW_CHARS = 800;
 /** 进程内完整工具输出 LRU 保留条数上限 */
 export const TOOL_OUTPUT_LRU_MAX = 200;
 /** 进程内完整工具输出 LRU 总字节上限（16 MiB，DS7 W6-J） */
+
+export const SOCIAL_CHANNEL_RE = /(?:qq|onebot|social|group|guild|external|aurabot|telegram|discord|webhook|wechat|dingtalk|federation)/iu;
+export const SOCIAL_SESSION_PREFIX_RE = /^(?:ab-|qq-|onebot-|social-|group-|tg-|telegram-|discord-|webhook-|wechat-|dingtalk-|fed-|federation-)/iu;
+
+/**
+ * Resolve authoritative security domain and channel context for a turn.
+ * Any social / QQ / OneBot / external / readonly / aurabot session fails closed
+ * into `social_isolated`, while normal local trusted AgentSoul sessions receive
+ * `owner_private` + `primary`. Tool arguments must NEVER be allowed to override this.
+ */
+export function resolveTurnSecurityContext({ sessionId = '', turnOpts = {}, preset = null } = {}) {
+  const cleanSid = typeof sessionId === 'string' ? sessionId.trim() : '';
+  const opts = turnOpts && typeof turnOpts === 'object' ? turnOpts : {};
+  const runCtx = opts.runContext && typeof opts.runContext === 'object' ? opts.runContext : {};
+  const effectivePreset = (preset && typeof preset === 'object')
+    ? preset
+    : (opts.preset && typeof opts.preset === 'object' ? opts.preset : null);
+
+  const channelCandidates = [
+    opts.channel,
+    opts.sourceChannel,
+    opts.origin,
+    runCtx.channel,
+    runCtx.sourceChannel,
+    runCtx.origin,
+  ].map((v) => String(v ?? '').trim()).filter(Boolean);
+
+  const matchedSocialChannel = channelCandidates.find((v) => SOCIAL_CHANNEL_RE.test(v)) || '';
+  const explicitOrigin = String(opts.origin ?? runCtx.origin ?? '').trim();
+  const isSocialDomain = opts.identityDomain === 'social_isolated'
+    || opts.domain === 'social_isolated'
+    || runCtx.identityDomain === 'social_isolated'
+    || runCtx.domain === 'social_isolated';
+  const isExternalOrUntrusted = opts.isExternal === true
+    || opts.sourceTrust === 'untrusted'
+    || runCtx.isExternal === true
+    || runCtx.sourceTrust === 'untrusted';
+  const isReadonlyTurn = effectivePreset?.readonly === true || opts.readonly === true;
+  const isSocialOrReadonlyPreset = effectivePreset?.id === 'yanqing-social-readonly'
+    || isReadonlyTurn;
+  const parentSid = String(opts.parentSessionId ?? runCtx.parentSessionId ?? '').trim();
+  const hasSocialSessionPrefix = SOCIAL_SESSION_PREFIX_RE.test(cleanSid)
+    || (parentSid ? SOCIAL_SESSION_PREFIX_RE.test(parentSid) : false);
+
+  if (
+    matchedSocialChannel
+    || isSocialDomain
+    || isExternalOrUntrusted
+    || isSocialOrReadonlyPreset
+    || hasSocialSessionPrefix
+  ) {
+    const socialChannel = matchedSocialChannel || channelCandidates[0] || 'qq';
+    return Object.freeze({
+      sessionId: cleanSid,
+      domain: 'social_isolated',
+      identityDomain: 'social_isolated',
+      channel: socialChannel,
+      sourceChannel: socialChannel,
+      ...(explicitOrigin ? { origin: explicitOrigin } : {}),
+      ...(parentSid ? { parentSessionId: parentSid } : {}),
+      ...(isReadonlyTurn ? { readonly: true } : {}),
+      sourceTrust: 'untrusted',
+      isExternal: true,
+    });
+  }
+
+  if (!cleanSid) {
+    return Object.freeze({
+      sessionId: '',
+      domain: 'unknown',
+      identityDomain: 'unknown',
+      channel: '',
+      sourceChannel: '',
+      ...(explicitOrigin ? { origin: explicitOrigin } : {}),
+      ...(parentSid ? { parentSessionId: parentSid } : {}),
+      sourceTrust: 'untrusted',
+      isExternal: false,
+    });
+  }
+
+  return Object.freeze({
+    sessionId: cleanSid,
+    domain: 'owner_private',
+    identityDomain: 'owner_private',
+    channel: 'primary',
+    sourceChannel: 'primary',
+    ...(explicitOrigin ? { origin: explicitOrigin } : {}),
+    ...(parentSid ? { parentSessionId: parentSid } : {}),
+    sourceTrust: 'owner',
+    isExternal: false,
+  });
+}
 export const TOOL_OUTPUT_LRU_MAX_BYTES = 16 * 1024 * 1024;
 /** 单条完整工具输出内存缓存硬上限（512KB，HTTP 读取口再按 256KB 安全封顶） */
 export const TOOL_OUTPUT_RECORD_MAX_CHARS = 512 * 1024;
@@ -1046,6 +1138,11 @@ export class AgentLoop {
       && typeof taskRunManager.store.getRun === 'function'
     ) ? taskRunManager.store.getRun(activeRunId) : null;
     const hasTrackedRun = Boolean(trackedRun);
+    const turnSecurityContext = resolveTurnSecurityContext({
+      sessionId,
+      turnOpts,
+      preset: (turnOpts && turnOpts.preset) || null,
+    });
     const suppliedToolExecutor = (turnOpts && turnOpts.toolExecutor) instanceof ToolExecutor;
     const executionToolExecutor = suppliedToolExecutor
       ? turnOpts.toolExecutor
@@ -1067,7 +1164,9 @@ export class AgentLoop {
             name: toolName,
             handler: (args, executionCtx) => activeTools.execute(toolName, args, {
               ...executionCtx,
+              ...turnSecurityContext,
               activeTools: executionCtx.activeTools || activeTools,
+              turnTools: executionCtx.turnTools || activeTools,
               toolPolicy: turnOpts.toolPolicy || activeTools.defaultPolicy || DEFAULT_POLICY,
             }),
           });
@@ -1262,7 +1361,9 @@ export class AgentLoop {
             name: call.name,
             handler: (args, executionCtx) => activeTools.execute(call.name, args, {
               ...executionCtx,
+              ...turnSecurityContext,
               activeTools: executionCtx.activeTools || activeTools,
+              turnTools: executionCtx.turnTools || activeTools,
               toolPolicy: activeToolPolicy,
             }),
           });
@@ -2033,7 +2134,9 @@ export class AgentLoop {
               name: call.name,
               handler: (args, executionCtx) => activeTools.execute(call.name, args, {
                 ...executionCtx,
+                ...turnSecurityContext,
                 activeTools: executionCtx.activeTools || activeTools,
+                turnTools: executionCtx.turnTools || activeTools,
                 toolPolicy: activeToolPolicy,
               }),
             });
@@ -2050,12 +2153,13 @@ export class AgentLoop {
           workspaceId: turnOpts.runContext?.workspaceId || effectiveWorkspace || `session_${sessionId}`,
           leaseEpoch: trackedRun?.leaseEpoch || turnOpts.runContext?.leaseEpoch || 1,
           execKey,
-          domain: turnOpts.domain || turnOpts.runContext?.domain || 'unknown',
+          domain: turnSecurityContext.identityDomain,
           signal,
         });
         r = await executionToolExecutor.execute(call.name, call.args, {
           ...runContext,
-          sessionId,
+          ...turnSecurityContext,
+          sessionId: turnSecurityContext.sessionId,
           turnId: currentTurnId,
           step: steps,
           stepId: runContext.stepId,
@@ -2065,11 +2169,13 @@ export class AgentLoop {
           signal,
           runtimeTailSink,
           activeTools: executionToolExecutor,
+          turnTools: activeTools,
           onEvent: emit,
           toolPolicy: activeToolPolicy,
           approved: true,
           ...(effectiveWorkspace ? { workspace: effectiveWorkspace } : {}),
-          ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
+          ...(turnOpts && turnOpts.readonly === true ? { readonly: true } : {}),
+          ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly || turnOpts.readonly) } : {}),
         });
         if (!r || typeof r !== 'object') {
           r = { ok: false, error: '未知工具返回' };
