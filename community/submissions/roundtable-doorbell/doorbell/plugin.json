@@ -1,0 +1,16 @@
+{
+  "id": "doorbell",
+  "name": "敲门 · 双向讨论",
+  "version": "2.3.0",
+  "description": "启用后在本队 Steer 输入 /to alice bob. 多人点名，/to all. 广播，/list 查名单，/stop 停止本场。点名不限制板报可见范围。",
+  "category": "orchestration",
+  "main": "index.mjs",
+  "requires": [
+    "soul-swarm"
+  ],
+  "capabilities": [
+    "services",
+    "events"
+  ],
+  "enabled": false
+}

@@ -1,0 +1,21 @@
+{
+  "id": "roundtable",
+  "name": "圆桌管理 · 会议档案",
+  "version": "1.0.0",
+  "description": "查看会议与原始发言，一键生成可追溯的摘要，归档和还原已结束的圆桌，按成员唤起原席位。",
+  "category": "orchestration",
+  "main": "index.mjs",
+  "requires": [
+    "soul-swarm"
+  ],
+  "capabilities": [
+    "routes",
+    "services"
+  ],
+  "meta": {
+    "ui": {
+      "webUrl": "/api/p/roundtable/ui",
+      "navLabel": "圆桌管理"
+    }
+  }
+}
