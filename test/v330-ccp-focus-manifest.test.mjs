@@ -484,7 +484,7 @@ test('4. FocusState：零 LLM 四源维护 / mo_ledger 废止移除 / 400 token 
 
     // 4b. 四条确定性零 LLM 来源同步
     const frames = [
-      { seq: 1, t: 1000, type: FRAME.USER, text: '完成 Wave 3 上下文编译协议改造。严禁修改 native/ 任何 Rust 文件。' },
+      { seq: 1, t: 1000, type: FRAME.USER, inputOrigin: 'chat', text: '完成 Wave 3 上下文编译协议改造。严禁修改 native/ 任何 Rust 文件。' },
       { seq: 2, t: 1100, type: FRAME.TOOL_CALL, name: 'read_file', args: { path: ['C:', 'Users', 'Demo', 'repo', 'src', 'a.mjs'].join('\\') } },
       { seq: 3, t: 1200, type: FRAME.TOOL_CALL, name: 'read_file', args: { path: 'src/b.mjs' } },
       { seq: 4, t: 1300, type: FRAME.TOOL_CALL, name: 'edit_file', args: { path: [wsRoot, 'src', 'c_edited.mjs'].join('\\') } },
@@ -515,6 +515,12 @@ test('4. FocusState：零 LLM 四源维护 / mo_ledger 废止移除 / 400 token 
     assert.ok(st.goal.text.includes('Wave 3'), 'goal 应从首轮自动提炼');
     assert.ok(st.constraints.length <= DEFAULT_MAX_CONSTRAINTS, 'constraints 上限为 6');
     assert.ok(st.constraints.some((c) => c.source === 'mo_ledger' && c.moRowId === 101));
+    assert.equal(st.constraints.some(c => c.text.includes('严禁修改 native')), false);
+    const review = st.constraintCandidates.find(c => c.text.includes('严禁修改 native'));
+    assert.ok(review, '聊天输入中的规则应先进入候选区');
+    const confirmed = applyPinToFocusState(st, { kind: 'constraint', id: review.id });
+    assert.equal(confirmed.ok, true);
+    st = confirmed.state;
     assert.ok(st.constraints.some((c) => c.text.includes('严禁修改 native')));
     assert.equal(st.activeFiles.length, DEFAULT_MAX_ACTIVE_FILES, 'activeFiles 上限为 8');
     assert.equal(st.activeFiles[0].path, 'src/c_edited.mjs', '写操作文件必须优先排在读操作之前');
