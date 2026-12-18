@@ -361,12 +361,7 @@ impl NotifyService {
         let (ui_tx, ui_rx) = std_mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
-            api: ApiClientConfig {
-                base_url: safe_base,
-                token: token
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty()),
-            },
+            api: ApiClientConfig::new(safe_base, token, crate::config::discover_app_root()),
             opts,
             backend,
             shared: Mutex::new(Shared::default()),
@@ -998,8 +993,11 @@ async fn open_request(
             .header("Accept", accept)
             .header("Cache-Control", "no-cache")
             .header("Connection", "close");
-        if let Some(tok) = cfg.token.as_deref().filter(|t| !t.is_empty()) {
-            builder = builder.header("X-Soul-Token", tok);
+        // 只读 GET 通知流/音频请求遵循显式配置的令牌：未配置令牌时不自动附带宿主机磁盘令牌头
+        if let Some(tok) = cfg.current_token() {
+            if !tok.is_empty() {
+                builder = builder.header("X-Soul-Token", tok.as_str());
+            }
         }
         let req = builder
             .body(Full::new(Bytes::new()))

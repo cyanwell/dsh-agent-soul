@@ -1,3 +1,27 @@
+## [4.3.2] — 2026-12-19
+
+AgentSoul v4.3.2（正式稳定版，同步发布至 `ASstable` 与 `v4main`，附带 Android 手机端 `AgentSoul-Mobile-4.3.2-universal.apk`）：
+
+- **ECHO × 换气有向信息继承数理内核（GPT-MAX Math Kernel）与 17 系统同尺突破**：
+  - 新建零外部依赖数理内核 `src/memory/echo-information-inheritance.mjs` 与形式化研究文档 `docs/echo-huanqi-directed-inheritance-math.md`、`docs/echo-math-deep-research/`，并在 `src/db/echo-adaptive-fusion.mjs`、`src/db/echo-hybrid-search.mjs` 与 `src/agent/context-manager.mjs` 全面实装：落地有向查询覆盖 $I(Q \to D)$ 与三态演进测度 $C = (C_{\text{con}}, C_{\text{cor}}, C_{\text{sup}})$（解救千单元长文档埋针查询，严守零覆盖永不加分与废止候选永不反转）、有向继承去重打包与换气压缩保真门控（`applyHuanqiCompactionFidelityGate` + `CONSERVATION_ANCHORS_HEADER`，自动捕获丢失路径/指标/错误码并挂回主源 `seq` 锚点）；
+  - 强化高负载 ECHO 检索与增量同步稳定性（`src/db/echo-integrity.mjs`、`src/db/echo-query-worker.mjs`、`src/web/echo-query-http.mjs`、`src/organs/echo-live.mjs`、`tools/echo-v4-sync.mjs`），解决 FTS 超时退化与增量追加恢复边界问题；
+  - 共享 BGE-512d 17 系统同尺实测（`v43-cn-ecosystem-academic-report.json`，16 款外部竞品字节零改动）：**六维综合能力指数升至 `69.24%`（#1 / 17，领先第 2 名 `+21.78 pp`）**、**T1 LongMemEval `R@5 = 85.38%`（`Hit@5 = 95.00%`, `MRR = 80.29%`，登顶全场第一）**、**T2 LoCoMo `Core R@5 = 58.82%`（较 v4.3.0 `+7.71 pp`）**、**T4 `R@5 = 98.44%` / `StaleSup = 93.75%` / `NegTop1 = 100.00%`**、**T5 `R@8 = 53.61%`**、**T6 `54Q = 87.04%` / `WholePaper = 98.06%`**、**120Q E2E `57.50%`（`AbsF1 = 52.63%`）**、**中位 P95 延迟收敛至 `61.71 ms`**；
+- **自研多语种弹性本地向量底座 `ECHO-Qwen3-Elastic-Public`（Matryoshka 1024d / 512d / 256d / 128d）与独立旗舰实测**：
+  - 全链打通 `tools/echo-embed.mjs`、`src/memory/echo-embedder-manager.mjs`、`src/db/model-downloader.mjs` 与硬件自适应一键下载工具 `tools/fetch-echo-qwen3-elastic.mjs`，支持 4 档弹性 ONNX 权重（`tier-mobile-lite` 14L INT8 / `tier-balanced-q4` 28L Q4 / `tier-standard-int8` 28L INT8 / `tier-flagship-fp16` 28L FP16）从官方 GitHub Releases 受控拉取与 SHA-256 校验，保持安装包 0 体积增量与双底座物理隔离无缝回落；
+  - 独立分轨旗舰评测（`v432-elastic-flagship-report.json`，同冻结语料、同种子、同 `deepseek-v4.1-flash` `thinking=off`, `T=0`，0 错误、0 私有数据、0 基准泄漏，不混入共享 BGE 主榜）：**`28L INT8 512d Matryoshka` 旗舰推荐档**取得**六维指数 `71.41%`（`+2.17 pp`）**、**120Q E2E `63.33%`（`+5.83 pp`，95% CI `[55.0%, 71.7%]`）**、**E2E 拒答 F1 `56.34%`（误拒率降至 `29.59%`）**、**T1 `R@5 = 90.88%`（`Hit@5 = 97.50%`）**、**T2 `Core R@5 = 73.68%`（`+14.86 pp`, `MRR = 65.22%`）**、**T5 `R@8 = 61.41%`**、**T6 WholePaper `98.06%`**、**中位 P95 `43.59 ms`（提速 29.4%）**；同模型 `1024d`（`71.29%` / `E2E 60.83%` / `66.13 ms`）与 `256d`（`71.01%` / `E2E 61.67%` / **`T5 R@8 = 62.85%`** / `57.15 ms`）验证 Matryoshka 降维高保真；同步更新学术论文 `docs/v4/echo-v43-academic-benchmark-paper.md` 与三张瓷白出版级大图；
+- **双轨版本更新检测与设置中心（Stable / Preview Dual-Channel Updater）**：
+  - 新建零外部依赖 `src/update/dual-channel-updater.mjs`、`src/web/public/update-center.js` 与桌面原生模块 `native/agent-soul-desktop/src/updater_ui.rs`：支持严格 SemVer 2.0.0 比较、三源容错拉取（`agentsoul.ink/version.json` → `/api/releases-channels` → GitHub Releases）、`<dataDir>/update-prefs.json` 原子持久化（默认仅稳定轨，可随时开关预览版更新检测）、`GET/POST /api/update/{prefs,check,dismiss}` 路由及非侵入式 `[稳定版]`/`[预览版]` 更新弹窗与版本忽略；
+- **开发者账号、插件工坊（Plugin Workshop）全链路与插件热加载隔离加固**：
+  - 扩展 `src/web/dev-account-http.mjs` 与 `src/harness/package-publisher.mjs`：贯通开发者注册申请、审批登录自动解锁开发者模式、本地隐私预检与规范化 Manifest、一键投稿至插件工坊审批队列、以及 SHA-256 校验安全安装（严格 DPAPI/Vault 凭据托管 + 回环 + `X-Soul-Token` + 只读门禁）；
+  - 加固 `src/kernel/plugin-host.mjs`：引入 staging 隔离加载、逃逸相对 import 自动改写为绝对 `file://` URL、`package.json` ESM 语义保持、`node_modules` junction 零复制挂载及加载失败 100% 清理回收；
+- **AuraBot / QQ 分身慢响应、群生图吞图与租约掉线全链路根治（Wave 11）**：
+  - 依据取证诊断 `docs/aurabot-v432-diagnosis.md` 全面闭环 7 项生产根因：`src/aurabot/adapter/native-runtime.mjs` 新增按 `chatKey` 隔离的串行队列 `enqueueChatTurn`、QQ 社交预算上限（群聊 `42K` / 私聊 `56K`、`compactWatermarkRatio=0.72`）与重复历史去重、150s 总预算 + **28s 出图后快速收尾看门狗**、降级路径保图与非 ASCII 文件名自动切安全 ASCII 副本、真实 `token_usage` / `cachedTokens` 事件流统计；
+  - `src/presence/{config,lease,http,coordination-bridge}.mjs` 与 `src/aurabot/qq-connect.mjs` 落地零锁零写盘快速验租 `verifyActiveLease()`、易失状态原子写跳过同步 `fsyncSync` 并容忍 Windows 瞬态 `EPERM/EBUSY` 重试、出站图片 `file://` 拒收后受控 `base64://`（4MB 护栏 + 压缩钩子，严守 `unconfirmed` 墓碑绝不重试）以及指数退避 + 僵尸 socket 心跳自愈 `createWsReconnectWatchdog`；
+- **重型开发工作区原语（Heavy-Dev Harness）、首次引导与 Companion 原生适配层**：
+  - 新建 `src/harness/heavy-dev-tools.mjs` 并接入 Harness 工具链：提供真实 Git 根目录探测（含 Windows 缺 PATH 寻址 `git.exe`）、零 shell 拼接白名单测试门 `harness_run_test_gate`（屏蔽危险注入标志）、无污染本地检查点与显式确认回滚 `harness_git_checkpoint` 及重启排空自检 `harness_core_readiness`；
+  - 加固首次引导与认证体验（`src/web/auth.mjs`、`src/web/setup.html`、`src/web/shared/api.js`、`native/agent-soul-desktop/src/setup_wizard.rs`）：支持磁盘 Token 热重载与前端自动续刷、集成弹性向量模型硬件推荐与一键安装；
+  - 新增独立零副作用 Companion / Zhixin v0.1 原生适配包 `src/companion/`（多角色作用域记忆、场景状态机、边界净化 Prompt 组装与预设路由，默认零挂载、100% 保持原版桌面单用户行为）。
+
 ## [4.3.1] — 2026-12-17
 
 AgentSoul v4.3.1（正式稳定版，同步发布至 `ASstable` 与 `v4main`，附带 Android 手机端 `AgentSoul-Mobile-4.3.1-universal.apk`）：

@@ -6,11 +6,48 @@
 export function getToken() {
   try {
     return typeof window !== 'undefined' && typeof window.__SOUL_TOKEN === 'string'
-      ? window.__SOUL_TOKEN
+      ? window.__SOUL_TOKEN.trim()
       : '';
   } catch {
     return '';
   }
+}
+
+let _tokenRefreshInFlight = null;
+
+/**
+ * 同源回环页面安全自愈刷新内联 token：
+ * 绝不依赖裸 /api/token 接口，而是通过同源 GET /setup（受 hostAllowed + isLoopbackReq 严格保护，
+ * 浏览器同源策略阻止跨站读取）提取最新内联的 window.__SOUL_TOKEN，解决服务重启或 token 轮换后的 401。
+ */
+export async function refreshInjectedToken({ fetchImpl = null } = {}) {
+  if (_tokenRefreshInFlight) return _tokenRefreshInFlight;
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return '';
+  _tokenRefreshInFlight = (async () => {
+    try {
+      const res = await doFetch('/setup', {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { Accept: 'text/html' },
+      });
+      if (!res || !res.ok) return '';
+      const html = await res.text();
+      const m = /window\.__SOUL_TOKEN\s*=\s*("(?:[^"\\]|\\.)*")/.exec(html);
+      if (!m) return '';
+      const fresh = String(JSON.parse(m[1]) || '').trim();
+      if (fresh && typeof window !== 'undefined') {
+        window.__SOUL_TOKEN = fresh;
+      }
+      return fresh;
+    } catch {
+      return '';
+    } finally {
+      _tokenRefreshInFlight = null;
+    }
+  })();
+  return _tokenRefreshInFlight;
 }
 
 export async function apiFetch(url, opts = {}) {
@@ -19,11 +56,22 @@ export async function apiFetch(url, opts = {}) {
     headers: customHeaders = {},
     signal: externalSignal,
     body: rawBody,
+    _retriedAuth = false,
     ...rest
   } = opts || {};
 
   const headers = new Headers(customHeaders);
-  const token = getToken();
+  let token = getToken();
+  const reqMethod = String((rest && rest.method) || 'GET').toUpperCase();
+  const isProtectedPath = typeof url === 'string' && (
+    url.startsWith('/api/setup')
+    || url.startsWith('/api/echo/embedder')
+    || url.startsWith('/api/echo/reranker')
+    || reqMethod !== 'GET'
+  );
+  if (!token && isProtectedPath && !_retriedAuth && typeof window !== 'undefined') {
+    token = await refreshInjectedToken();
+  }
   if (token && !headers.has('X-Soul-Token')) {
     headers.set('X-Soul-Token', token);
   }
@@ -76,6 +124,19 @@ export async function apiFetch(url, opts = {}) {
       signal: controller.signal,
     });
 
+    if (res.status === 401 && !_retriedAuth && typeof window !== 'undefined') {
+      const fresh = await refreshInjectedToken();
+      if (fresh && fresh !== token) {
+        const nextHeaders = new Headers(customHeaders);
+        nextHeaders.set('X-Soul-Token', fresh);
+        return apiFetch(url, {
+          ...opts,
+          headers: nextHeaders,
+          _retriedAuth: true,
+        });
+      }
+    }
+
     const ct = String(res.headers.get('content-type') || '').toLowerCase();
     let parsed = null;
     let rawText = '';
@@ -98,6 +159,7 @@ export async function apiFetch(url, opts = {}) {
         ok: false,
         status: res.status,
         error: String(errMsg),
+        hint: parsed && typeof parsed === 'object' && parsed.hint ? String(parsed.hint) : undefined,
         data: parsed,
       };
     }

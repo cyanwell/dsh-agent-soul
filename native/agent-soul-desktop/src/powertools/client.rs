@@ -193,10 +193,11 @@ impl PtClient {
         let (tx, rx) = mpsc::channel();
         Self {
             rt,
-            cfg: Arc::new(ApiClientConfig {
-                base_url: base_url.to_string(),
+            cfg: Arc::new(ApiClientConfig::new(
+                base_url.to_string(),
                 token,
-            }),
+                crate::config::discover_app_root(),
+            )),
             tx,
             rx,
             repaint: Arc::new(Mutex::new(None)),

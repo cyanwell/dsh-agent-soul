@@ -8,6 +8,7 @@
 //   5. 观测视图严格脱敏：不暴露本机绝对用户路径或密钥。
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -31,6 +32,231 @@ const LOOPBACK_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 const MAX_HTML_INJECT_BYTES = 4 * 1024 * 1024;
 const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|cjs|css|json|png|jpe?g|gif|webp|svg|ico|woff2?|map|wasm)$/i;
+const RELOAD_CACHE_DIR_NAME = '.reload-cache';
+const MAX_STAGE_FILE_BYTES = 8 * 1024 * 1024;
+const SKIP_STAGE_DIRS = new Set(['data', 'node_modules', '.git', RELOAD_CACHE_DIR_NAME]);
+const REWRITE_MODULE_EXTS = new Set(['.mjs', '.js']);
+
+function isSameOrSubPath(rootDir, targetPath) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(targetPath);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (!rel) return true;
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function splitSpecifierSuffix(spec) {
+  const idx = spec.search(/[?#]/);
+  if (idx < 0) return { base: spec, suffix: '' };
+  return { base: spec.slice(0, idx), suffix: spec.slice(idx) };
+}
+
+function resolveExistingModuleTarget(baseDir, relSpec) {
+  const rawAbs = path.resolve(baseDir, relSpec);
+  if (fs.existsSync(rawAbs)) {
+    try {
+      const st = fs.statSync(rawAbs);
+      if (st.isFile()) return rawAbs;
+      if (st.isDirectory()) {
+        for (const idxName of ['index.mjs', 'index.js', 'index.cjs']) {
+          const idxFile = path.join(rawAbs, idxName);
+          if (fs.existsSync(idxFile)) return idxFile;
+        }
+      }
+    } catch {}
+  }
+  for (const ext of ['.mjs', '.js', '.cjs', '.json']) {
+    if (fs.existsSync(rawAbs + ext)) return rawAbs + ext;
+  }
+  return rawAbs;
+}
+
+/**
+ * 仅对逃出 stageRootAbs 边界的相对 import（如 `../../src/foo.mjs`）改写为原磁盘绝对 file:// URL；
+ * 插件目录内部的 `./lib/*.mjs` 全部保持相对路径不变，由新 revision staging 目录自然接管，实现全子模块穿透热重载。
+ */
+function rewriteEscapingRelativeImports(sourceCode, srcFileAbs, stageRootAbs) {
+  if (typeof sourceCode !== 'string' || !sourceCode.includes('.')) return sourceCode;
+  const srcDir = path.dirname(srcFileAbs);
+  const rewriteSpec = (spec) => {
+    if (!spec.startsWith('./') && !spec.startsWith('../')) return spec;
+    const { base, suffix } = splitSpecifierSuffix(spec);
+    if (!base) return spec;
+    const resolvedAbs = resolveExistingModuleTarget(srcDir, base);
+    if (isSameOrSubPath(stageRootAbs, resolvedAbs)) {
+      return spec;
+    }
+    return pathToFileURL(resolvedAbs).href + suffix;
+  };
+
+  let out = sourceCode.replace(
+    /\b((?:import|export)\b[^;'"`]*?\bfrom\s*)(['"])(\.\.?\/[^'"]+)\2/g,
+    (full, prefix, quote, spec) => {
+      const next = rewriteSpec(spec);
+      return next === spec ? full : `${prefix}${quote}${next}${quote}`;
+    },
+  );
+  out = out.replace(
+    /(^|[;\n\r{}]\s*)(import\s*)(['"])(\.\.?\/[^'"]+)\3/gm,
+    (full, lead, kw, quote, spec) => {
+      const next = rewriteSpec(spec);
+      return next === spec ? full : `${lead}${kw}${quote}${next}${quote}`;
+    },
+  );
+  out = out.replace(
+    /\b(import\s*\(\s*)(['"])(\.\.?\/[^'"]+)\2(\s*\))/g,
+    (full, prefix, quote, spec, tail) => {
+      const next = rewriteSpec(spec);
+      return next === spec ? full : `${prefix}${quote}${next}${quote}${tail}`;
+    },
+  );
+  return out;
+}
+
+function extractRelativeImportSpecs(sourceCode) {
+  const specs = new Set();
+  if (typeof sourceCode !== 'string' || !sourceCode.includes('.')) return specs;
+  const patterns = [
+    /\b(?:import|export)\b[^;'"`]*?\bfrom\s*['"](\.\.?\/[^'"]+)['"]/g,
+    /(?:^|[;\n\r{}]\s*)import\s*['"](\.\.?\/[^'"]+)['"]/gm,
+    /\bimport\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(sourceCode)) !== null) {
+      if (m[1]) specs.add(m[1]);
+    }
+  }
+  return specs;
+}
+
+function findNearestPackageType(startDir) {
+  let cur = path.resolve(startDir);
+  for (let depth = 0; depth < 12; depth++) {
+    const pkgPath = path.join(cur, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = safeReadJson(pkgPath);
+      if (pkg && typeof pkg.type === 'string') return pkg.type;
+      return null;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function stageDirectoryTree(srcRootAbs, stageDirAbs) {
+  let realSrcRoot = srcRootAbs;
+  try { realSrcRoot = fs.realpathSync(srcRootAbs); } catch {}
+  fs.mkdirSync(stageDirAbs, { recursive: true });
+  const normDirKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const visitedDirs = new Set([normDirKey(realSrcRoot)]);
+
+  // 若插件自带 node_modules，通过 junction/symlink 挂载，避免大体积复制且保持依赖解析可用
+  const srcNodeModules = path.join(srcRootAbs, 'node_modules');
+  if (fs.existsSync(srcNodeModules)) {
+    try {
+      const nmType = process.platform === 'win32' ? 'junction' : 'dir';
+      fs.symlinkSync(srcNodeModules, path.join(stageDirAbs, 'node_modules'), nmType);
+    } catch {}
+  }
+
+  const walk = (curSrc, curDst) => {
+    let entries;
+    try { entries = fs.readdirSync(curSrc, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const name = ent.name;
+      if (SKIP_STAGE_DIRS.has(name)) continue;
+      const srcFull = path.join(curSrc, name);
+      const dstFull = path.join(curDst, name);
+
+      let isDir = ent.isDirectory();
+      let isFile = ent.isFile();
+      if (ent.isSymbolicLink()) {
+        try {
+          const realTarget = fs.realpathSync(srcFull);
+          if (!isSameOrSubPath(realSrcRoot, realTarget)) continue;
+          const st = fs.statSync(realTarget);
+          isDir = st.isDirectory();
+          isFile = st.isFile();
+        } catch {
+          continue;
+        }
+      }
+
+      if (isDir) {
+        let realDir;
+        try {
+          realDir = fs.realpathSync(srcFull);
+        } catch {
+          continue;
+        }
+        const dirKey = normDirKey(realDir);
+        if (visitedDirs.has(dirKey)) continue;
+        visitedDirs.add(dirKey);
+        fs.mkdirSync(dstFull, { recursive: true });
+        walk(srcFull, dstFull);
+        continue;
+      }
+      if (!isFile) continue;
+
+      let st;
+      try { st = fs.statSync(srcFull); } catch { continue; }
+      if (st.size > MAX_STAGE_FILE_BYTES) continue;
+
+      const ext = path.extname(name).toLowerCase();
+      if (REWRITE_MODULE_EXTS.has(ext)) {
+        const raw = fs.readFileSync(srcFull, 'utf8');
+        const rewritten = rewriteEscapingRelativeImports(raw, srcFull, srcRootAbs);
+        fs.writeFileSync(dstFull, rewritten, 'utf8');
+      } else {
+        fs.copyFileSync(srcFull, dstFull);
+      }
+    }
+  };
+
+  walk(srcRootAbs, stageDirAbs);
+}
+
+function stageSingleEntryClosure(entryAbs, rootDirAbs, stageDirAbs) {
+  fs.mkdirSync(stageDirAbs, { recursive: true });
+  const visited = new Set();
+  const queue = [path.resolve(entryAbs)];
+
+  while (queue.length > 0) {
+    const curFile = queue.shift();
+    const key = process.platform === 'win32' ? curFile.toLowerCase() : curFile;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    if (!fs.existsSync(curFile)) continue;
+    let st;
+    try { st = fs.statSync(curFile); } catch { continue; }
+    if (!st.isFile() || st.size > MAX_STAGE_FILE_BYTES) continue;
+
+    const rel = path.relative(rootDirAbs, curFile);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    const dstFile = path.join(stageDirAbs, rel);
+    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+
+    const ext = path.extname(curFile).toLowerCase();
+    if (REWRITE_MODULE_EXTS.has(ext)) {
+      const raw = fs.readFileSync(curFile, 'utf8');
+      for (const spec of extractRelativeImportSpecs(raw)) {
+        const { base } = splitSpecifierSuffix(spec);
+        if (!base) continue;
+        const nextAbs = resolveExistingModuleTarget(path.dirname(curFile), base);
+        if (isSameOrSubPath(rootDirAbs, nextAbs) && fs.existsSync(nextAbs)) {
+          queue.push(nextAbs);
+        }
+      }
+      const rewritten = rewriteEscapingRelativeImports(raw, curFile, rootDirAbs);
+      fs.writeFileSync(dstFile, rewritten, 'utf8');
+    } else {
+      fs.copyFileSync(curFile, dstFile);
+    }
+  }
+}
 
 function sanitizeUiWebUrl(raw) {
   if (typeof raw !== 'string') return null;
@@ -800,6 +1026,8 @@ export class PluginHost {
     this._rev = 0;
     this._routeSeq = 0;
     this._tailProviderSeq = 0;
+    this._ownedStageDirs = new Set();
+    this._reloadCacheRoot = this.#resolveReloadCacheRoot();
     this._state = this.#loadState();
     this._snapshots = this.#loadSnapshots();
 
@@ -960,6 +1188,7 @@ export class PluginHost {
       moduleRef,
       lastGoodModuleRef: null,
       activeCtx: null,
+      activeStageDir: null,
       logs: [],
     };
     this._plugins.set(id, record);
@@ -991,6 +1220,7 @@ export class PluginHost {
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const dirName = ent.name;
+      if (dirName === RELOAD_CACHE_DIR_NAME) continue;
       if (!PLUGIN_ID_RE.test(dirName)) {
         errors.push({ id: sanitizePluginText(dirName, 64), error: '插件目录名不符合 id 规范' });
         continue;
@@ -1088,6 +1318,7 @@ export class PluginHost {
           moduleRef: null,
           lastGoodModuleRef: null,
           activeCtx: null,
+          activeStageDir: null,
           logs: [],
         };
         this._plugins.set(id, record);
@@ -1143,7 +1374,71 @@ export class PluginHost {
     return { ok: true, scan, activated, disabled, faulted };
   }
 
-  /** 原生 ESM 缓存穿透加载磁盘入口 */
+  #resolveReloadCacheRoot() {
+    if (!this.readonly && this.pluginsRootDir) {
+      return path.join(this.pluginsRootDir, RELOAD_CACHE_DIR_NAME);
+    }
+    if (!this.readonly && this.userPluginsDir) {
+      return path.join(this.userPluginsDir, RELOAD_CACHE_DIR_NAME);
+    }
+    return path.join(os.tmpdir(), 'agentsoul-plugin-reload-cache');
+  }
+
+  #cleanupStageDir(stageDir) {
+    if (!stageDir || typeof stageDir !== 'string') return;
+    this._ownedStageDirs.delete(stageDir);
+    try {
+      if (fs.existsSync(stageDir)) {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+
+  async #importWithSubmoduleReload(record, absEntry) {
+    const revNum = ++this._rev;
+    const cacheRoot = this._reloadCacheRoot || this.#resolveReloadCacheRoot();
+    const safePluginId = String(record.id || 'plugin').replace(/[^a-z0-9_-]+/gi, '_');
+    const stageDir = path.join(
+      cacheRoot,
+      `${safePluginId}-rev${revNum}-${crypto.randomBytes(3).toString('hex')}`,
+    );
+    const srcRootAbs = record.dirPath ? path.resolve(record.dirPath) : path.dirname(absEntry);
+    const relEntry = path.relative(srcRootAbs, absEntry);
+    if (!relEntry || relEntry.startsWith('..') || path.isAbsolute(relEntry)) {
+      throw new Error('插件入口相对路径解析失败');
+    }
+
+    try {
+      fs.mkdirSync(cacheRoot, { recursive: true });
+      if (record.dirPath) {
+        stageDirectoryTree(srcRootAbs, stageDir);
+      } else {
+        stageSingleEntryClosure(absEntry, srcRootAbs, stageDir);
+      }
+
+      // 确保 .js 插件在 staging 目录中保留原始 package.json 的 ESM type=module 语义
+      const entryExt = path.extname(absEntry).toLowerCase();
+      const stagePkgPath = path.join(stageDir, 'package.json');
+      if (entryExt === '.js' && !fs.existsSync(stagePkgPath)) {
+        const nearestType = findNearestPackageType(srcRootAbs);
+        if (nearestType === 'module') {
+          fs.writeFileSync(stagePkgPath, JSON.stringify({ type: 'module' }) + '\n', 'utf8');
+        }
+      }
+
+      this._ownedStageDirs.add(stageDir);
+      const stagedEntryAbs = path.join(stageDir, relEntry);
+      const stagedUrl = pathToFileURL(stagedEntryAbs).href;
+      const mod = await import(stagedUrl);
+      const lifecycle = extractModuleLifecycle(mod, record.id);
+      return { ...lifecycle, _stageDir: stageDir };
+    } catch (e) {
+      this.#cleanupStageDir(stageDir);
+      throw e;
+    }
+  }
+
+  /** 原生 ESM 缓存穿透加载磁盘入口（支持全插件目录及嵌套子模块完整热重载） */
   async #loadModuleFromDisk(record) {
     let absEntry = record.entryPath;
     if (record.source === 'user' && record.dirPath) {
@@ -1233,9 +1528,7 @@ export class PluginHost {
         },
       };
     }
-    const cacheBustUrl = pathToFileURL(absEntry).href + '?v=' + (++this._rev) + '&t=' + Date.now();
-    const mod = await import(cacheBustUrl);
-    return extractModuleLifecycle(mod, record.id);
+    return await this.#importWithSubmoduleReload(record, absEntry);
   }
 
   /** 创建独立作用域 PluginContext（卸载时 100% 清理） */
@@ -1693,9 +1986,15 @@ export class PluginHost {
     const ctxHandle = this.#createContext(record);
     try {
       await mod.activate(ctxHandle.api);
+      const prevStageDir = record.activeStageDir;
+      const nextStageDir = mod._stageDir || null;
       record.moduleRef = mod;
       record.lastGoodModuleRef = mod;
       record.activeCtx = ctxHandle;
+      record.activeStageDir = nextStageDir;
+      if (prevStageDir && prevStageDir !== nextStageDir) {
+        this.#cleanupStageDir(prevStageDir);
+      }
       record.enabled = true;
       record.status = 'active';
       record.rev += 1;
@@ -1707,6 +2006,9 @@ export class PluginHost {
       return { ok: true, id, status: 'active', rev: record.rev };
     } catch (e) {
       await ctxHandle.dispose();
+      if (mod._stageDir && mod._stageDir !== record.activeStageDir) {
+        this.#cleanupStageDir(mod._stageDir);
+      }
       record.activeCtx = null;
       record.status = 'faulted';
       record.lastError = sanitizePluginText((e && e.message) || e);
@@ -1834,12 +2136,18 @@ export class PluginHost {
     }
 
     // 阶段 4：激活新实例
+    const prevStageDir = record.activeStageDir;
     const newCtx = this.#createContext(record);
     try {
       await nextMod.activate(newCtx.api);
+      const nextStageDir = nextMod._stageDir || null;
       record.moduleRef = nextMod;
       record.lastGoodModuleRef = nextMod;
       record.activeCtx = newCtx;
+      record.activeStageDir = nextStageDir;
+      if (prevStageDir && prevStageDir !== nextStageDir) {
+        this.#cleanupStageDir(prevStageDir);
+      }
       record.enabled = true;
       record.status = 'active';
       record.rev += 1;
@@ -1862,8 +2170,11 @@ export class PluginHost {
         snapshotId: snap.id,
       };
     } catch (e) {
-      // 阶段 5：故障隔离 —— 100% 回收半激活资源
+      // 阶段 5：故障隔离 —— 100% 回收半激活资源与失败 staging 目录
       await newCtx.dispose();
+      if (nextMod && nextMod._stageDir && nextMod._stageDir !== prevStageDir) {
+        this.#cleanupStageDir(nextMod._stageDir);
+      }
       const errMsg = sanitizePluginText((e && e.message) || e);
       const errStack = sanitizeStack(e);
       record.lastError = errMsg;
@@ -2569,7 +2880,7 @@ export class PluginHost {
     };
   }
 
-  /** 进程退出时逆序停用全部已激活插件，确保定时器与句柄全部释放 */
+  /** 进程退出时逆序停用全部已激活插件，确保定时器、句柄与热重载暂存目录全部释放 */
   async disposeAll() {
     const ids = [...this._plugins.keys()].reverse();
     for (const id of ids) {
@@ -2577,7 +2888,20 @@ export class PluginHost {
       if (rec && rec.activeCtx) {
         await this.deactivate(id);
       }
+      if (rec && rec.activeStageDir) {
+        this.#cleanupStageDir(rec.activeStageDir);
+        rec.activeStageDir = null;
+      }
     }
+    for (const dir of [...this._ownedStageDirs]) {
+      this.#cleanupStageDir(dir);
+    }
+    try {
+      if (this._reloadCacheRoot && fs.existsSync(this._reloadCacheRoot)) {
+        const left = fs.readdirSync(this._reloadCacheRoot);
+        if (left.length === 0) fs.rmdirSync(this._reloadCacheRoot);
+      }
+    } catch {}
   }
 }
 

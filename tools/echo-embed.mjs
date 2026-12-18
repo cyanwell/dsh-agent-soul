@@ -14,6 +14,69 @@ const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：'
 
 export const DEFAULT_EMBEDDER_TIER = 'bge-small-zh';
 export const EMBEDDER_TIER_IDS = Object.freeze(['bge-small-zh', 'qwen3-0.6b']);
+export const ELASTIC_EMBEDDER_TIER_ID = 'echo-qwen3-elastic';
+export const ELASTIC_MATRYOSHKA_DIMS = Object.freeze([1024, 512, 256, 128]);
+export const ELASTIC_SUBTIER_IDS = Object.freeze([
+  'tier-mobile-lite',
+  'tier-balanced-q4',
+  'tier-standard-int8',
+  'tier-flagship-fp16',
+]);
+
+export const ELASTIC_SUBTIER_PROFILES = Object.freeze({
+  'tier-mobile-lite': Object.freeze({
+    id: 'tier-mobile-lite',
+    displayName: '轻快省电档 · 14L INT8 (256d)',
+    shortName: '14L · INT8 · 256d',
+    layers: 14,
+    dtype: 'int8',
+    dimension: 256,
+    approxSizeMb: 310,
+    sizeHint: '~310 MB',
+    onnxCandidates: Object.freeze(['onnx/model_14l_int8.onnx', 'onnx/model_int8.onnx', 'onnx/model_quantized.onnx', 'onnx/model.onnx']),
+    recommendedFor: '轻薄本 / 核显 / 内存 < 8 GB',
+    tagline: '极速省内存，低配设备也能流畅语义检索',
+  }),
+  'tier-balanced-q4': Object.freeze({
+    id: 'tier-balanced-q4',
+    displayName: '均衡主力档 · 28L Q4/INT8 (512d)',
+    shortName: '28L · Q4/INT8 · 512d',
+    layers: 28,
+    dtype: 'q4',
+    dimension: 512,
+    approxSizeMb: 450,
+    sizeHint: '~330–600 MB',
+    onnxCandidates: Object.freeze(['onnx/model_q4.onnx', 'onnx/model_q4f16.onnx', 'onnx/model_int8.onnx', 'onnx/model.onnx']),
+    recommendedFor: '主流笔记本 / 8–15 GB 内存',
+    tagline: '体积与精度兼得，日常办公与编码主力档位',
+  }),
+  'tier-standard-int8': Object.freeze({
+    id: 'tier-standard-int8',
+    displayName: '标准高精度 · 28L INT8 (1024d)',
+    shortName: '28L · INT8 · 1024d',
+    layers: 28,
+    dtype: 'int8',
+    dimension: 1024,
+    approxSizeMb: 600,
+    sizeHint: '~600 MB',
+    onnxCandidates: Object.freeze(['onnx/model_int8.onnx', 'onnx/model_quantized.onnx', 'onnx/model.onnx']),
+    recommendedFor: '16 GB+ 内存 或 4–7 GB 独显',
+    tagline: '完整 28 层 + 1024 维满血精度，中高端电脑首选',
+  }),
+  'tier-flagship-fp16': Object.freeze({
+    id: 'tier-flagship-fp16',
+    displayName: '旗舰全精度 · 28L FP16 (1024d)',
+    shortName: '28L · FP16 · 1024d',
+    layers: 28,
+    dtype: 'fp16',
+    dimension: 1024,
+    approxSizeMb: 1200,
+    sizeHint: '~1.2 GB',
+    onnxCandidates: Object.freeze(['onnx/model_fp16.onnx', 'onnx/model.onnx', 'onnx/model_int8.onnx']),
+    recommendedFor: '≥ 8 GB 独立显卡工作站',
+    tagline: 'GPU 全精度加速，最高语义保真度',
+  }),
+});
 
 export const EMBEDDER_PROFILES = Object.freeze({
   'bge-small-zh': Object.freeze({
@@ -62,12 +125,215 @@ export const EMBEDDER_PROFILES = Object.freeze({
       Object.freeze({ remotePath: 'onnx/model_int8.onnx', localPath: 'onnx/model_int8.onnx', approxBytes: 604 * 1024 * 1024, required: true }),
     ]),
   }),
+  'echo-qwen3-elastic': Object.freeze({
+    tier: 'echo-qwen3-elastic',
+    modelId: 'agentsoul/ECHO-Qwen3-Elastic-ONNX',
+    modelRevision: 'local-elastic-matryoshka',
+    dirName: 'echo-qwen3-elastic',
+    onnxFile: 'onnx/model_int8.onnx',
+    dimension: 1024,
+    supportedDims: ELASTIC_MATRYOSHKA_DIMS,
+    matryoshka: true,
+    dtype: 'int8',
+    pooling: 'last_token',
+    normalized: true,
+    queryPrefix: 'Instruct: Given a query, retrieve relevant passages\nQuery: ',
+    documentPrefix: '',
+    maxInputChars: 1500,
+    truncation: 'slice-code-units-before-tokenization',
+    displayName: '硬件自适应 · ECHO-Qwen3-Elastic (128d–1024d)',
+    approxSizeMb: 600,
+    contextTokens: 32768,
+    bundled: false,
+    requiredFiles: Object.freeze(['tokenizer.json', 'config.json']),
+    subtiers: ELASTIC_SUBTIER_PROFILES,
+  }),
 });
 
 export const EMBEDDER_TIERS = EMBEDDER_PROFILES;
 
+export function normalizeMatryoshkaDim(dim, fallback = 1024) {
+  if (dim === undefined || dim === null || dim === '') return fallback;
+  const n = Number(dim);
+  if (Number.isInteger(n) && ELASTIC_MATRYOSHKA_DIMS.includes(n)) return n;
+  const err = new Error('不支持的 Matryoshka 维度：' + String(dim) + '（仅支持 1024 / 512 / 256 / 128）');
+  err.code = 'INVALID_MATRYOSHKA_DIM';
+  throw err;
+}
+
+/**
+ * Matryoshka 维度截断 + L2 重新归一化：
+ * 在 last_token pooling 之后取前 targetDim 维并严格归一化为单位向量（|norm - 1| < 1e-5）。
+ */
+export function truncateAndNormalizeMatryoshka(sourceVector, targetDim) {
+  if (!sourceVector || typeof sourceVector.length !== 'number' || sourceVector.length === 0) {
+    throw new TypeError('sourceVector must be a non-empty typed array or array');
+  }
+  const dim = normalizeMatryoshkaDim(targetDim, sourceVector.length);
+  if (dim > sourceVector.length) {
+    const err = new Error(`MATRYOSHKA_DIM_EXCEEDS_SOURCE: requested ${dim} > source ${sourceVector.length}`);
+    err.code = 'EMBED_DIMENSION_MISMATCH';
+    throw err;
+  }
+  const out = new Float32Array(dim);
+  let normSq = 0;
+  for (let i = 0; i < dim; i += 1) {
+    const v = Number(sourceVector[i]);
+    if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE');
+    out[i] = v;
+    normSq += v * v;
+  }
+  const norm = Math.sqrt(normSq);
+  if (!Number.isFinite(norm) || norm <= 1e-12) {
+    throw new Error('EMBED_ZERO_NORM');
+  }
+  for (let i = 0; i < dim; i += 1) {
+    out[i] = out[i] / norm;
+  }
+  return out;
+}
+
+export function getElasticSubtierProfile(subtier = 'tier-balanced-q4') {
+  const key = String(subtier || 'tier-balanced-q4').trim();
+  const sub = ELASTIC_SUBTIER_PROFILES[key];
+  if (!sub) {
+    const err = new Error('不支持的 ECHO-Qwen3-Elastic 子档位：' + key);
+    err.code = 'UNKNOWN_ELASTIC_SUBTIER';
+    throw err;
+  }
+  return sub;
+}
+
+export function readElasticManifest(dir) {
+  if (!dir || typeof dir !== 'string') return null;
+  const abs = path.resolve(dir);
+  const candidates = [
+    path.join(abs, 'elastic_manifest.json'),
+    path.join(path.dirname(abs), 'elastic_manifest.json'),
+  ];
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\ufeff/, ''));
+      if (raw && typeof raw === 'object') return raw;
+    } catch { /* next */ }
+  }
+  return null;
+}
+
+export function resolveElasticManifestPath({ dataDir = null, modelsRoot = null, modelDir = null } = {}) {
+  const candidates = [];
+  const push = (p) => {
+    if (!p || typeof p !== 'string' || !p.trim()) return;
+    const abs = path.resolve(p.trim());
+    if (!candidates.includes(abs)) candidates.push(abs);
+  };
+  if (modelDir) {
+    push(path.join(String(modelDir), 'elastic_manifest.json'));
+    push(path.join(path.dirname(path.resolve(String(modelDir))), 'elastic_manifest.json'));
+  }
+  if (process.env.ECHO_QWEN3_ELASTIC_DIR) {
+    push(path.join(process.env.ECHO_QWEN3_ELASTIC_DIR, 'elastic_manifest.json'));
+    push(path.join(path.dirname(path.resolve(process.env.ECHO_QWEN3_ELASTIC_DIR)), 'elastic_manifest.json'));
+  }
+  if (modelsRoot) push(path.join(String(modelsRoot), 'echo-qwen3-elastic', 'elastic_manifest.json'));
+  push(path.join(path.dirname(DEFAULT_MODEL_DIR), 'echo-qwen3-elastic', 'elastic_manifest.json'));
+  push(path.resolve(HERE, '..', 'models', 'echo-qwen3-elastic', 'elastic_manifest.json'));
+  push(path.resolve(HERE, '..', '..', 'models', 'echo-qwen3-elastic', 'elastic_manifest.json'));
+  push(path.resolve(HERE, '..', '..', '..', 'models', 'echo-qwen3-elastic', 'elastic_manifest.json'));
+  if (dataDir) push(path.join(String(dataDir), 'models', 'embedder', 'echo-qwen3-elastic', 'elastic_manifest.json'));
+
+  for (const fp of candidates) {
+    try {
+      if (fs.statSync(fp).isFile()) return fp;
+    } catch { /* next */ }
+  }
+  return null;
+}
+
+function resolveElasticOnnxFileInSingleDir(absDir, { subtier = null, manifest = null } = {}) {
+  const mf = manifest || readElasticManifest(absDir);
+  const candidates = [];
+  const push = (rel) => {
+    if (!rel || typeof rel !== 'string') return;
+    const clean = rel.trim().replace(/^[/\\]+/, '');
+    if (clean && !clean.includes('..') && !candidates.includes(clean)) candidates.push(clean);
+  };
+  if (mf && mf.tiers && subtier && mf.tiers[subtier]) {
+    push(mf.tiers[subtier].onnxFile);
+    push(mf.tiers[subtier].fallbackOnnxFile);
+  }
+  if (subtier && ELASTIC_SUBTIER_PROFILES[subtier]) {
+    for (const c of ELASTIC_SUBTIER_PROFILES[subtier].onnxCandidates) push(c);
+  }
+  if (mf && mf.tiers && mf.defaultSubtier && mf.tiers[mf.defaultSubtier]) {
+    push(mf.tiers[mf.defaultSubtier].onnxFile);
+  }
+  for (const fallback of ['onnx/model_int8.onnx', 'onnx/model_q4.onnx', 'onnx/model_14l_int8.onnx', 'onnx/model_fp16.onnx', 'onnx/model_quantized.onnx', 'onnx/model.onnx']) {
+    push(fallback);
+  }
+  for (const rel of candidates) {
+    try {
+      const st = fs.statSync(path.join(absDir, rel));
+      if (st.isFile() && st.size > 0) return rel;
+    } catch { /* next */ }
+  }
+  return null;
+}
+
+function isElasticSingleDirReady(absDir, { subtier = null, manifest = null } = {}) {
+  const profile = EMBEDDER_PROFILES[ELASTIC_EMBEDDER_TIER_ID];
+  for (const rel of profile.requiredFiles) {
+    try {
+      const st = fs.statSync(path.join(absDir, rel));
+      if (!st.isFile() || st.size <= 0) return false;
+    } catch {
+      return false;
+    }
+  }
+  return Boolean(resolveElasticOnnxFileInSingleDir(absDir, { subtier, manifest }));
+}
+
+export function resolveElasticOnnxFile(dir, { subtier = null, manifest = null } = {}) {
+  const abs = path.resolve(String(dir || '.'));
+  const mf = manifest || readElasticManifest(abs);
+  if (subtier && ELASTIC_SUBTIER_PROFILES[subtier]) {
+    const subDir = path.join(abs, subtier);
+    const subHit = resolveElasticOnnxFileInSingleDir(subDir, { subtier, manifest: mf });
+    if (subHit) return `${subtier}/${subHit}`.replace(/\\/g, '/');
+  }
+  const direct = resolveElasticOnnxFileInSingleDir(abs, { subtier, manifest: mf });
+  if (direct) return direct;
+  if (!subtier) {
+    const order = [];
+    if (mf && mf.defaultSubtier && ELASTIC_SUBTIER_PROFILES[mf.defaultSubtier]) order.push(mf.defaultSubtier);
+    for (const id of ELASTIC_SUBTIER_IDS) {
+      if (!order.includes(id)) order.push(id);
+    }
+    for (const st of order) {
+      const subHit = resolveElasticOnnxFileInSingleDir(path.join(abs, st), { subtier: st, manifest: mf });
+      if (subHit) return `${st}/${subHit}`.replace(/\\/g, '/');
+    }
+  }
+  return null;
+}
+
+export function resolvePipelineOnnxOptions(onnxRelPath, fallbackDtype = 'int8') {
+  const base = path.basename(String(onnxRelPath || 'model.onnx'), '.onnx');
+  if (base === 'model_int8') return { dtype: 'int8', model_file_name: 'model' };
+  if (base === 'model_fp16') return { dtype: 'fp16', model_file_name: 'model' };
+  if (base === 'model_q4') return { dtype: 'q4', model_file_name: 'model' };
+  if (base === 'model_q4f16') return { dtype: 'q4f16', model_file_name: 'model' };
+  if (base === 'model_quantized') return { dtype: 'q8', model_file_name: 'model' };
+  if (base === 'model') return { dtype: 'fp32', model_file_name: 'model' };
+  return { dtype: 'fp32', model_file_name: base || fallbackDtype };
+}
+
 export function getEmbedderProfile(tier = DEFAULT_EMBEDDER_TIER) {
   const key = String(tier || DEFAULT_EMBEDDER_TIER).trim();
+  if (ELASTIC_SUBTIER_PROFILES[key]) {
+    return EMBEDDER_PROFILES[ELASTIC_EMBEDDER_TIER_ID];
+  }
   const profile = EMBEDDER_PROFILES[key];
   if (!profile) {
     const err = new Error('不支持的 Embedding 档位：' + key);
@@ -119,10 +385,25 @@ const DEFAULT_MODEL_DIR = pickModelDir();
  */
 export { DEFAULT_MODEL_DIR };
 
-export function isEmbedderDirReady(dir, tier = DEFAULT_EMBEDDER_TIER) {
+export function isEmbedderDirReady(dir, tier = DEFAULT_EMBEDDER_TIER, opts = {}) {
   if (!dir || typeof dir !== 'string') return false;
   const profile = getEmbedderProfile(tier);
   const abs = path.resolve(dir);
+  if (profile.tier === ELASTIC_EMBEDDER_TIER_ID) {
+    const subtier = opts && opts.subtier ? opts.subtier : (ELASTIC_SUBTIER_PROFILES[tier] ? tier : null);
+    const mf = readElasticManifest(abs);
+    if (subtier && ELASTIC_SUBTIER_PROFILES[subtier]) {
+      const subDir = path.join(abs, subtier);
+      if (isElasticSingleDirReady(subDir, { subtier, manifest: mf })) return true;
+      if (isElasticSingleDirReady(abs, { subtier, manifest: mf })) return true;
+      return false;
+    }
+    if (isElasticSingleDirReady(abs, { subtier: null, manifest: mf })) return true;
+    for (const st of ELASTIC_SUBTIER_IDS) {
+      if (isElasticSingleDirReady(path.join(abs, st), { subtier: st, manifest: mf })) return true;
+    }
+    return false;
+  }
   for (const rel of profile.requiredFiles) {
     try {
       const st = fs.statSync(path.join(abs, rel));
@@ -134,18 +415,27 @@ export function isEmbedderDirReady(dir, tier = DEFAULT_EMBEDDER_TIER) {
   return true;
 }
 
-export function resolveEmbedderInstallDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir = null, modelsRoot = null } = {}) {
+export function resolveEmbedderInstallDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir = null, modelsRoot = null, subtier = null } = {}) {
   const profile = getEmbedderProfile(tier);
+  let baseDir;
   if (modelsRoot && String(modelsRoot).trim()) {
-    return path.resolve(String(modelsRoot).trim(), profile.dirName);
+    baseDir = path.resolve(String(modelsRoot).trim(), profile.dirName);
+  } else if (dataDir && String(dataDir).trim()) {
+    baseDir = path.resolve(String(dataDir).trim(), 'models', 'embedder', profile.dirName);
+  } else {
+    baseDir = path.resolve(path.dirname(DEFAULT_MODEL_DIR), profile.dirName);
   }
-  if (dataDir && String(dataDir).trim()) {
-    return path.resolve(String(dataDir).trim(), 'models', 'embedder', profile.dirName);
+  if (profile.tier === ELASTIC_EMBEDDER_TIER_ID) {
+    const effectiveSubtier = subtier || (ELASTIC_SUBTIER_PROFILES[tier] ? tier : null);
+    if (effectiveSubtier) {
+      const cleanSub = getElasticSubtierProfile(effectiveSubtier).id;
+      return path.join(baseDir, cleanSub);
+    }
   }
-  return path.resolve(path.dirname(DEFAULT_MODEL_DIR), profile.dirName);
+  return baseDir;
 }
 
-export function resolveEmbedderModelDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir = null, modelsRoot = null, modelDir = null } = {}) {
+export function resolveEmbedderModelDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir = null, modelsRoot = null, modelDir = null, subtier = null } = {}) {
   const profile = getEmbedderProfile(tier);
   const candidates = [];
   const push = (p) => {
@@ -164,6 +454,38 @@ export function resolveEmbedderModelDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir 
       if (isEmbedderDirReady(cand, 'bge-small-zh')) return cand;
     }
     return DEFAULT_MODEL_DIR;
+  }
+
+  if (profile.tier === ELASTIC_EMBEDDER_TIER_ID) {
+    const effectiveSubtier = subtier || (ELASTIC_SUBTIER_PROFILES[tier] ? tier : null);
+    push(modelDir);
+    push(process.env.ECHO_QWEN3_ELASTIC_DIR);
+    if (modelsRoot) push(path.join(String(modelsRoot), profile.dirName));
+    push(path.join(path.dirname(DEFAULT_MODEL_DIR), profile.dirName));
+    push(path.resolve(HERE, '..', 'models', profile.dirName));
+    push(path.resolve(HERE, '..', '..', 'models', profile.dirName));
+    push(path.resolve(HERE, '..', '..', '..', 'models', profile.dirName));
+    if (dataDir) push(path.join(String(dataDir), 'models', 'embedder', profile.dirName));
+    for (const cand of candidates) {
+      const mf = readElasticManifest(cand);
+      if (effectiveSubtier && ELASTIC_SUBTIER_PROFILES[effectiveSubtier]) {
+        const subDir = path.join(cand, effectiveSubtier);
+        if (isElasticSingleDirReady(subDir, { subtier: effectiveSubtier, manifest: mf })) return subDir;
+        if (isElasticSingleDirReady(cand, { subtier: effectiveSubtier, manifest: mf })) return cand;
+      } else {
+        if (isElasticSingleDirReady(cand, { subtier: null, manifest: mf })) return cand;
+        const order = [];
+        if (mf && mf.defaultSubtier && ELASTIC_SUBTIER_PROFILES[mf.defaultSubtier]) order.push(mf.defaultSubtier);
+        for (const st of ELASTIC_SUBTIER_IDS) {
+          if (!order.includes(st)) order.push(st);
+        }
+        for (const st of order) {
+          const subDir = path.join(cand, st);
+          if (isElasticSingleDirReady(subDir, { subtier: st, manifest: mf })) return subDir;
+        }
+      }
+    }
+    return null;
   }
 
   // qwen3-0.6b 按优先级探测：显式 → 环境变量 → modelsRoot → <installRoot>/models → <dataDir>/models/embedder
@@ -189,23 +511,34 @@ export function buildEmbedderFingerprint({
   tokenizerBytes,
   configBytes,
   transformersVersion = TRANSFORMERS_VERSION,
+  dimension = null,
+  dtype = null,
+  modelId = null,
+  modelRevision = null,
+  queryPrefix = null,
+  elasticSubtier = null,
 }) {
   const profile = getEmbedderProfile(tier);
+  const resolvedDim = dimension !== null && dimension !== undefined
+    ? normalizeMatryoshkaDim(dimension, profile.dimension)
+    : profile.dimension;
+  const resolvedDtype = dtype || profile.dtype;
   return Object.freeze({
-    modelId: profile.modelId,
-    modelRevision: profile.modelRevision,
+    modelId: modelId || profile.modelId,
+    modelRevision: modelRevision || (elasticSubtier ? `${profile.modelRevision}:${elasticSubtier}` : profile.modelRevision),
     transformersVersion,
     modelSha256: sha256(modelBytes),
     tokenizerSha256: sha256(tokenizerBytes),
     configSha256: sha256(configBytes),
-    dimension: profile.dimension,
-    dtype: profile.dtype,
+    dimension: resolvedDim,
+    dtype: resolvedDtype,
     pooling: profile.pooling,
     normalized: profile.normalized,
-    queryPrefix: profile.queryPrefix,
+    queryPrefix: queryPrefix !== null && queryPrefix !== undefined ? queryPrefix : profile.queryPrefix,
     documentPrefix: profile.documentPrefix,
     maxInputChars: profile.maxInputChars,
     truncation: profile.truncation,
+    ...(elasticSubtier ? { elasticSubtier } : {}),
   });
 }
 
@@ -483,24 +816,37 @@ export function loadOrComputeEmbedderFingerprint({
   transformersVersion = TRANSFORMERS_VERSION,
   readModelFile = null,
   useCache = true,
+  onnxFile = null,
+  dimension = null,
+  dtype = null,
+  modelId = null,
+  modelRevision = null,
+  queryPrefix = null,
+  elasticSubtier = null,
 }) {
   const profile = getEmbedderProfile(tier);
   const absDir = path.resolve(modelDir);
-  const onnxPath = path.join(absDir, profile.onnxFile);
+  const resolvedOnnxRel = onnxFile || (profile.tier === ELASTIC_EMBEDDER_TIER_ID ? (resolveElasticOnnxFile(absDir, { subtier: elasticSubtier }) || profile.onnxFile) : profile.onnxFile);
+  const onnxPath = path.join(absDir, resolvedOnnxRel);
   const tokenizerPath = path.join(absDir, 'tokenizer.json');
   const configPath = path.join(absDir, 'config.json');
+  const resolvedDim = dimension !== null && dimension !== undefined
+    ? normalizeMatryoshkaDim(dimension, profile.dimension)
+    : profile.dimension;
+  const resolvedDtype = dtype || profile.dtype;
 
   const canCache = useCache && !readModelFile;
+  const cacheKey = `${profile.tier}|${elasticSubtier || ''}|${resolvedOnnxRel}|${resolvedDim}|${resolvedDtype}`;
   const cacheFile = path.join(absDir, '.embedder-fingerprint-cache.json');
   let fpInputs = null;
   if (canCache) {
     try {
-      fpInputs = [profile.onnxFile, 'tokenizer.json', 'config.json'].map((rel) => {
+      fpInputs = [resolvedOnnxRel, 'tokenizer.json', 'config.json'].map((rel) => {
         const st = fs.statSync(path.join(absDir, rel));
         return rel + ':' + st.size + ':' + st.mtimeMs;
       }).join('|');
       const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-      if (cached && cached.tier === profile.tier && cached.inputs === fpInputs && cached.transformersVersion === transformersVersion && cached.fp) {
+      if (cached && cached.cacheKey === cacheKey && cached.tier === profile.tier && cached.inputs === fpInputs && cached.transformersVersion === transformersVersion && cached.fp) {
         return Object.freeze(cached.fp);
       }
     } catch { /* cache miss */ }
@@ -517,11 +863,17 @@ export function loadOrComputeEmbedderFingerprint({
     tokenizerBytes,
     configBytes,
     transformersVersion,
+    dimension: resolvedDim,
+    dtype: resolvedDtype,
+    modelId,
+    modelRevision,
+    queryPrefix,
+    elasticSubtier,
   });
 
   if (canCache && fpInputs) {
     try {
-      fs.writeFileSync(cacheFile, JSON.stringify({ tier: profile.tier, inputs: fpInputs, transformersVersion, fp }), 'utf8');
+      fs.writeFileSync(cacheFile, JSON.stringify({ cacheKey, tier: profile.tier, inputs: fpInputs, transformersVersion, fp }), 'utf8');
     } catch { /* cache write is best-effort */ }
   }
   return fp;
@@ -578,16 +930,61 @@ export async function createEchoEmbedder(options = {}) {
     });
   }
 
-  // qwen3-0.6b (1024d · INT8 · last_token)
-  const resolvedDir = options.modelDir
+  // qwen3-0.6b & echo-qwen3-elastic (last_token + 可选 Matryoshka 1024/512/256/128 截断与 L2 重归一化)
+  const isElastic = profile.tier === ELASTIC_EMBEDDER_TIER_ID;
+  const requestedRawTier = String(options.tier || DEFAULT_EMBEDDER_TIER).trim();
+  const explicitSubtier = options.elasticSubtier || options.subtier || (ELASTIC_SUBTIER_PROFILES[requestedRawTier] ? requestedRawTier : null);
+
+  let resolvedDir = options.modelDir
     ? path.resolve(options.modelDir)
-    : resolveEmbedderModelDir(profile.tier, { dataDir: options.dataDir, modelsRoot: options.modelsRoot });
-  if (!resolvedDir || !isEmbedderDirReady(resolvedDir, profile.tier)) {
-    const err = new Error('旗舰向量底座尚未安装：' + profile.modelId);
+    : resolveEmbedderModelDir(profile.tier, {
+        dataDir: options.dataDir,
+        modelsRoot: options.modelsRoot,
+        subtier: explicitSubtier,
+      });
+  if (!resolvedDir || !isEmbedderDirReady(resolvedDir, profile.tier, { subtier: explicitSubtier })) {
+    const err = new Error((isElastic ? '弹性向量底座尚未安装：' : '旗舰向量底座尚未安装：') + profile.modelId);
     err.code = 'MODEL_NOT_INSTALLED';
     err.tier = profile.tier;
     throw err;
   }
+
+  const manifest = isElastic ? readElasticManifest(resolvedDir) : null;
+  const elasticSubtier = isElastic
+    ? (explicitSubtier || (ELASTIC_SUBTIER_PROFILES[path.basename(resolvedDir)] ? path.basename(resolvedDir) : null) || (manifest && manifest.defaultSubtier) || 'tier-standard-int8')
+    : null;
+  if (isElastic && elasticSubtier && ELASTIC_SUBTIER_PROFILES[elasticSubtier]) {
+    const nestedTierDir = path.join(resolvedDir, elasticSubtier);
+    if (isElasticSingleDirReady(nestedTierDir, { subtier: elasticSubtier, manifest })) {
+      resolvedDir = nestedTierDir;
+    }
+  }
+  const subProfile = elasticSubtier && ELASTIC_SUBTIER_PROFILES[elasticSubtier]
+    ? ELASTIC_SUBTIER_PROFILES[elasticSubtier]
+    : null;
+  const manifestTier = (manifest && manifest.tiers && elasticSubtier && manifest.tiers[elasticSubtier]) || null;
+
+  const envDimRaw = isElastic ? process.env.ECHO_EMBEDDER_DIM : null;
+  const rawRequestedDim = options.dim !== undefined && options.dim !== null
+    ? options.dim
+    : (options.dimension !== undefined && options.dimension !== null
+      ? options.dimension
+      : (envDimRaw && String(envDimRaw).trim()
+        ? Number(String(envDimRaw).trim())
+        : (manifestTier && manifestTier.dimension)
+          || (subProfile && subProfile.dimension)
+          || (manifest && manifest.defaultDim)
+          || profile.dimension));
+  const dimExpected = isElastic || options.dim !== undefined || options.dimension !== undefined
+    ? normalizeMatryoshkaDim(rawRequestedDim, profile.dimension)
+    : profile.dimension;
+
+  const resolvedOnnxRel = isElastic
+    ? (resolveElasticOnnxFile(resolvedDir, { subtier: elasticSubtier, manifest }) || profile.onnxFile)
+    : profile.onnxFile;
+  const resolvedDtype = (manifestTier && manifestTier.dtype) || (subProfile && subProfile.dtype) || profile.dtype;
+  const resolvedModelId = (manifest && manifest.modelId) || profile.modelId;
+  const resolvedQueryPrefix = (manifest && typeof manifest.queryPrefix === 'string') ? manifest.queryPrefix : profile.queryPrefix;
 
   const fileReader = options.readModelFile || ((p) => fs.readFileSync(p));
   const runtimeDir = path.resolve(options.runtimeModelDir || DEFAULT_MODEL_DIR);
@@ -606,6 +1003,12 @@ export async function createEchoEmbedder(options = {}) {
     transformersVersion: rt.transformersVersion,
     readModelFile: options.readModelFile || null,
     useCache: options.useFingerprintCache !== false,
+    onnxFile: resolvedOnnxRel,
+    dimension: dimExpected,
+    dtype: resolvedDtype,
+    modelId: resolvedModelId,
+    queryPrefix: resolvedQueryPrefix,
+    elasticSubtier,
   });
   if (options.expectedModelFingerprint) {
     assertFingerprint(actual, options.expectedModelFingerprint);
@@ -628,8 +1031,11 @@ export async function createEchoEmbedder(options = {}) {
     env.localModelPath = path.dirname(resolvedDir);
     env.useBrowserCache = false;
     const modelName = path.basename(resolvedDir);
+    const pipeOnnxOpts = isElastic
+      ? resolvePipelineOnnxOptions(resolvedOnnxRel, resolvedDtype)
+      : { dtype: resolvedDtype };
     const build = (dev) => pipeline('feature-extraction', modelName, {
-      dtype: profile.dtype,
+      ...pipeOnnxOpts,
       device: dev,
       local_files_only: true,
     });
@@ -661,18 +1067,19 @@ export async function createEchoEmbedder(options = {}) {
   try {
     pipe = await makePipeline({
       tier: profile.tier,
+      elasticSubtier,
       modelDir: resolvedDir,
       runtimeModelDir: runtimeDir,
-      dtype: profile.dtype,
+      onnxFile: resolvedOnnxRel,
+      dtype: resolvedDtype,
       pooling: profile.pooling,
-      dimension: profile.dimension,
+      dimension: dimExpected,
       fingerprint: actual,
     });
   } catch (err) {
     throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
   }
 
-  const dimExpected = profile.dimension;
   async function embed(texts, kind) {
     if (!Array.isArray(texts) || texts.length === 0 || texts.some((x) => typeof x !== 'string' || !x.trim())) {
       throw new TypeError('texts must be a non-empty array of non-blank strings');
@@ -682,22 +1089,29 @@ export async function createEchoEmbedder(options = {}) {
     }
     const prepared = texts.map((text) => {
       const cut = text.length > actual.maxInputChars ? text.slice(0, actual.maxInputChars) : text;
-      return kind === 'query' ? profile.queryPrefix + cut : cut;
+      return kind === 'query' ? resolvedQueryPrefix + cut : cut;
     });
     const out = await pipe(prepared, { pooling: profile.pooling, normalize: true });
-    const dim = out.dims[out.dims.length - 1];
-    if (dim !== dimExpected || out.data.length !== texts.length * dimExpected) {
+    const rawDim = out.dims[out.dims.length - 1];
+    if (!Number.isInteger(rawDim) || rawDim < dimExpected || out.data.length !== texts.length * rawDim) {
       throw new Error('EMBED_DIMENSION_MISMATCH');
     }
+    const needsMatryoshkaTrunc = rawDim > dimExpected;
     const vectors = [];
     for (let i = 0; i < texts.length; i += 1) {
-      const vector = Float32Array.from(out.data.slice(i * dimExpected, (i + 1) * dimExpected));
-      let normSq = 0;
-      for (const v of vector) {
-        if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE');
-        normSq += v * v;
+      const rawSlice = out.data.slice(i * rawDim, (i + 1) * rawDim);
+      let vector;
+      if (needsMatryoshkaTrunc) {
+        vector = truncateAndNormalizeMatryoshka(rawSlice, dimExpected);
+      } else {
+        vector = Float32Array.from(rawSlice);
+        let normSq = 0;
+        for (const v of vector) {
+          if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE');
+          normSq += v * v;
+        }
+        if (Math.abs(Math.sqrt(normSq) - 1) > 0.02) throw new Error('EMBED_NOT_NORMALIZED');
       }
-      if (Math.abs(Math.sqrt(normSq) - 1) > 0.02) throw new Error('EMBED_NOT_NORMALIZED');
       vectors.push(vector);
     }
     return vectors.map((vector, i) => ({
@@ -711,7 +1125,8 @@ export async function createEchoEmbedder(options = {}) {
   const modelSpec = buildVectorSpecFromFingerprint(actual);
   return Object.freeze({
     tier: profile.tier,
-    dimension: profile.dimension,
+    ...(elasticSubtier ? { elasticSubtier } : {}),
+    dimension: dimExpected,
     fingerprint: actual,
     modelSpec,
     device: () => deviceNote || wantDevice,

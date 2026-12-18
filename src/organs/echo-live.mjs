@@ -99,6 +99,12 @@ function isEmptySourceFailure(code, errorMsg) {
   return /E_NO_SESSIONS|ZERO_ROWS|no indexable rows|no session\[|no user\/assistant/i.test(msg);
 }
 
+function isAppendMismatchFailure(code, errorMsg) {
+  const c = String(code || '').trim().toUpperCase();
+  if (c === 'APPEND_COUNT_MISMATCH' || c === 'APPEND_GAP') return true;
+  return /APPEND_COUNT_MISMATCH|APPEND_GAP/i.test(String(errorMsg || ''));
+}
+
 function isValidSqliteFile(filePath) {
   if (!filePath) return false;
   let fd = null;
@@ -166,8 +172,18 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
   // ★ 2026-12-02：图记忆库（独立小文件）。给了才补图；没给就完全不碰。
   const graphPath = String(opts.graphPath || '');
   const syncGraphOn = opts.syncGraph !== false;
-  const v4ScriptPath = scriptPath ? path.join(path.dirname(scriptPath), 'echo-v4-sync.mjs') : '';
-  const v4SessionsRoot = dataDir ? path.join(dataDir, 'sessions') : '';
+  const v4ScriptPath = opts.v4ScriptPath
+    ? String(opts.v4ScriptPath)
+    : (scriptPath ? path.join(path.dirname(scriptPath), 'echo-v4-sync.mjs') : '');
+  const v4SessionsRoot = opts.v4SessionsRoot
+    ? String(opts.v4SessionsRoot)
+    : (dataDir ? path.join(dataDir, 'sessions') : '');
+  const appendRecoveryCooldownMs = Number.isFinite(Number(opts.appendRecoveryCooldownMs))
+    ? Math.max(0, Math.floor(Number(opts.appendRecoveryCooldownMs)))
+    : 300_000;
+  const appendRecoveryMaxPerSig = Number.isFinite(Number(opts.appendRecoveryMaxPerSig))
+    ? Math.max(1, Math.floor(Number(opts.appendRecoveryMaxPerSig)))
+    : 1;
   // ★ 2026-11-17：把「正在跑 ECHO 子进程」这一段标进阻塞探针的 phase，
   //   否则它造成的同步阻塞在 loop-stall.log 里会被记成 running，归不了因。
   const setPhase = typeof opts.setPhase === 'function' ? opts.setPhase : () => {};
@@ -196,6 +212,104 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
     lastBackoffSec: 0,
   };
   let lastV4Signature = null;
+  const bySource = {};
+  const sourceRecoveryGuard = new Map();
+
+  function v4SourceKeyOf(prefix) {
+    const p = String(prefix || 'v4');
+    return p === 'dsh' ? 'v4:dsh' : p;
+  }
+
+  function snapshotBySource() {
+    const out = {};
+    for (const [k, v] of Object.entries(bySource)) {
+      out[k] = Object.assign({}, v);
+    }
+    return out;
+  }
+
+  function deriveOverallHealth() {
+    const entries = Object.values(bySource);
+    const failed = entries.filter((e) => e && e.ok === false);
+    const recovered = entries.filter((e) => e && e.recoveredAt);
+    return {
+      ok: failed.length === 0,
+      totalSources: entries.length,
+      healthySources: entries.length - failed.length,
+      failedSources: failed.map((e) => ({
+        source: e.source,
+        kind: e.kind,
+        code: e.code || null,
+        lastError: e.lastError || null,
+        lastSuccessAt: e.lastSuccessAt || null,
+        recoveredAt: e.recoveredAt || null,
+      })),
+      recoveredSources: recovered.map((e) => e.source),
+    };
+  }
+
+  function recordSourceResult(sourceKey, kind, result) {
+    const at = new Date(nowFn()).toISOString();
+    const prev = bySource[sourceKey] || {
+      source: sourceKey,
+      kind,
+      ok: true,
+      code: null,
+      generation: null,
+      lastAttemptAt: null,
+      lastSuccessAt: null,
+      lastErrorAt: null,
+      lastError: null,
+      recoveredAt: null,
+      recoveryCount: 0,
+      consecutiveFailures: 0,
+    };
+    const isOk = Boolean(result && result.ok !== false);
+    const errText = isOk
+      ? null
+      : String((result && (result.error || result.message || result.code)) || 'sync failed').slice(0, 300);
+    const next = Object.assign({}, prev, {
+      source: sourceKey,
+      kind,
+      ok: isOk,
+      code: (result && result.code) || prev.code || null,
+      generation: (result && result.generation !== undefined && result.generation !== null)
+        ? result.generation
+        : prev.generation,
+      lastAttemptAt: at,
+      lastSuccessAt: isOk ? at : prev.lastSuccessAt,
+      lastErrorAt: isOk ? prev.lastErrorAt : at,
+      lastError: errText,
+      recoveredAt: (isOk && result && result.recovered === true) ? at : prev.recoveredAt,
+      recoveryCount: (isOk && result && result.recovered === true) ? (prev.recoveryCount + 1) : prev.recoveryCount,
+      consecutiveFailures: isOk ? 0 : (prev.consecutiveFailures + 1),
+    });
+    bySource[sourceKey] = next;
+    return next;
+  }
+
+  function canAttemptAppendRecovery(sourceKey, sig) {
+    const now = nowFn();
+    const g = sourceRecoveryGuard.get(sourceKey);
+    if (!g) return true;
+    if (g.sig === sig && g.attempts >= appendRecoveryMaxPerSig && now < g.cooldownUntil) {
+      return false;
+    }
+    return true;
+  }
+
+  function markAppendRecoveryAttempt(sourceKey, sig) {
+    const now = nowFn();
+    const prev = sourceRecoveryGuard.get(sourceKey);
+    const sameSig = prev && prev.sig === sig && now < prev.cooldownUntil;
+    sourceRecoveryGuard.set(sourceKey, {
+      sig,
+      attempts: sameSig ? (prev.attempts + 1) : 1,
+      lastAt: now,
+      cooldownUntil: now + appendRecoveryCooldownMs,
+    });
+  }
+
   const stats = {
     rounds: 0, imported: 0, unchanged: 0, failed: 0, lockSkipped: 0,
     lastCode: null, lastAt: null, lastMs: null, lastError: null,
@@ -408,36 +522,121 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
    * 补图（异步、不阻塞、失败只记一条日志）。
    * ★ 单飞：上一轮还没跑完就跳过 —— 补图是幂等的（rowid 水位），跳过不会有洞。
    */
-  function runV4Sync() {
+  async function runV4Sync(v4Sig = null) {
     if (!v4ScriptPath || !v4SessionsRoot || !fs.existsSync(v4ScriptPath) || !fs.existsSync(v4SessionsRoot)) {
-      return Promise.resolve(null);
+      return null;
     }
-    // 逐个前缀串行同步；合并所有前缀结果，确保任一前缀 IMPORTED 不会被后续 UNCHANGED 覆盖
-    return v4Prefixes.reduce((p, pre) => p.then((acc) => runV4SyncOne(pre).then(
-      (r) => {
-        if (!r) return acc;
-        if (!acc) return r;
-        const rImported = Boolean(r.ok && r.code === 'IMPORTED');
-        const accImported = Boolean(acc.ok && acc.code === 'IMPORTED');
-        if (rImported && accImported) {
-          return Object.assign({}, r, {
-            code: 'IMPORTED',
-            wrote: true,
-            ms: (Number(acc.ms) || 0) + (Number(r.ms) || 0),
-            tail: {
-              skippedUnchanged: (Number(acc.tail?.skippedUnchanged) || 0) + (Number(r.tail?.skippedUnchanged) || 0),
-              appended: (Number(acc.tail?.appended) || 0) + (Number(r.tail?.appended) || 0),
-              words: (Number(acc.tail?.words) || 0) + (Number(r.tail?.words) || 0),
-              summaries: (Number(acc.tail?.summaries) || 0) + (Number(r.tail?.summaries) || 0),
-            },
+    const perSource = {};
+    const failedSources = [];
+    const importedSources = [];
+    const recoveredSources = [];
+    let totalMs = 0;
+    let totalSkippedUnchanged = 0;
+    let totalAppended = 0;
+    let totalWords = 0;
+    let totalSummaries = 0;
+    let latestGeneration = null;
+    let anyResult = false;
+
+    for (const pre of v4Prefixes) {
+      const sourceKey = v4SourceKeyOf(pre);
+      let r;
+      try {
+        r = await runV4SyncOne(pre, { fullRebuild: false });
+      } catch (e) {
+        r = { ok: false, code: 'V4_SYNC_ERROR', error: String((e && e.message) || e).slice(0, 200), ms: 0 };
+      }
+      if (!r) continue;
+      anyResult = true;
+
+      // ★ v4.3.2 自愈护栏：若子进程报 APPEND_COUNT_MISMATCH / APPEND_GAP（例如自定义/旧脚本未内部自愈），
+      //   在防死循环护栏允许下自动单次降级为该单源 --full-rebuild 干净重导。
+      if (r.ok === false && isAppendMismatchFailure(r.code, r.error || r.message)) {
+        const sigKey = String(v4Sig || 'v4') + ':' + sourceKey;
+        if (canAttemptAppendRecovery(sourceKey, sigKey)) {
+          markAppendRecoveryAttempt(sourceKey, sigKey);
+          log('[echo-live] v4(' + pre + ') 检测到 ' + (r.code || 'APPEND_COUNT_MISMATCH') + '，自动触发单源干净全量恢复');
+          let recRes;
+          try {
+            recRes = await runV4SyncOne(pre, { fullRebuild: true });
+          } catch (e) {
+            recRes = { ok: false, code: 'V4_RECOVERY_ERROR', error: String((e && e.message) || e).slice(0, 200), ms: 0 };
+          }
+          if (recRes && recRes.ok !== false) {
+            r = Object.assign({}, recRes, {
+              recovered: true,
+              recoveryReason: r.code || 'APPEND_COUNT_MISMATCH',
+              ms: (Number(r.ms) || 0) + (Number(recRes.ms) || 0),
+            });
+          } else {
+            r = Object.assign({}, recRes || r, {
+              ok: false,
+              recoveryAttempted: true,
+              recoveryReason: r.code || 'APPEND_COUNT_MISMATCH',
+              ms: (Number(r.ms) || 0) + (Number(recRes && recRes.ms) || 0),
+            });
+          }
+        } else {
+          r = Object.assign({}, r, {
+            ok: false,
+            recoveryBlocked: 'loop-guard',
           });
+          log('[echo-live] v4(' + pre + ') 已触发自愈冷却护栏，跳过重复全量重建以防死循环');
         }
-        if (rImported) return r;
-        if (accImported) return acc;
-        return r.ok ? r : (acc.ok ? acc : r);
+      }
+
+      const entry = recordSourceResult(sourceKey, 'v4', r);
+      perSource[sourceKey] = entry;
+      totalMs += Number(r.ms) || 0;
+      if (r.generation !== undefined && r.generation !== null) latestGeneration = r.generation;
+      if (r.tail) {
+        totalSkippedUnchanged += Number(r.tail.skippedUnchanged) || 0;
+        totalAppended += Number(r.tail.appended) || 0;
+        totalWords += Number(r.tail.words) || 0;
+        totalSummaries += Number(r.tail.summaries) || 0;
+      }
+      if (r.ok === false) {
+        failedSources.push({
+          source: sourceKey,
+          prefix: pre,
+          code: r.code || 'V4_SYNC_FAILED',
+          error: entry.lastError,
+          recoveryBlocked: r.recoveryBlocked || null,
+        });
+      } else {
+        if (r.code === 'IMPORTED') importedSources.push(sourceKey);
+        if (r.recovered === true) recoveredSources.push(sourceKey);
+      }
+    }
+
+    if (!anyResult) return null;
+
+    // ★★ Bug 2 根治：绝不让后续成功源（如 ab-）覆盖先前失败源（如 agy-）的状态！
+    //   只要任一前缀失败，汇总结果 v4Res.ok 必须为 false，并完整暴露 failedSources 与 bySource。
+    const allOk = failedSources.length === 0;
+    const anyImported = importedSources.length > 0;
+    const firstFailed = failedSources[0] || null;
+    return {
+      ok: allOk,
+      code: allOk ? (anyImported ? 'IMPORTED' : 'UNCHANGED') : (firstFailed.code || 'V4_PARTIAL_FAILURE'),
+      wrote: anyImported,
+      generation: latestGeneration,
+      ms: totalMs,
+      recovered: recoveredSources.length > 0,
+      recoveredSources,
+      importedSources,
+      failedSources,
+      error: allOk
+        ? null
+        : failedSources.map((f) => '[' + f.source + '] ' + f.code + ': ' + (f.error || 'failed')).join('; ').slice(0, 400),
+      tail: {
+        skippedUnchanged: totalSkippedUnchanged,
+        appended: totalAppended,
+        words: totalWords,
+        summaries: totalSummaries,
       },
-      () => acc
-    )), Promise.resolve(null));
+      bySource: perSource,
+    };
   }
 
   function scheduleWindowizeAsync(why = 'v4-imported') {
@@ -468,12 +667,14 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
     });
   }
 
-  function runV4SyncOne(v4Prefix) {
+  function runV4SyncOne(v4Prefix, options = {}) {
     return new Promise((resolve) => {
       const t0 = Date.now();
       let vChild;
+      const args = [v4ScriptPath, '--db', dbPath, '--sessions-root', v4SessionsRoot, '--prefix', v4Prefix, '--json'];
+      if (options && options.fullRebuild === true) args.push('--full-rebuild');
       try {
-        vChild = spawn(nodePath, [v4ScriptPath, '--db', dbPath, '--sessions-root', v4SessionsRoot, '--prefix', v4Prefix, '--json'], {
+        vChild = spawn(nodePath, args, {
           windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
           env: Object.assign({}, process.env, { AGENT_SOUL_ECHO_LIVE: '1' }),
         });
@@ -486,8 +687,8 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
       vChild.stderr.on('data', (d) => { vErr = (vErr + d.toString('utf8')).slice(-4096); });
       vChild.on('error', (e) => resolve({ ok: false, code: 'V4_CHILD_ERROR', error: String((e && e.message) || e), ms: Date.now() - t0 }));
       vChild.on('close', (code) => {
-        const j = lastJsonLine(vOut);
-        if (j) resolve(j);
+        const j = lastJsonLine(vOut) || lastJsonLine(vErr);
+        if (j) resolve(Object.assign({ ms: Date.now() - t0 }, j));
         else resolve({ ok: false, code: 'V4_EXIT_' + code, error: String(vErr || vOut).slice(-200) || 'no output', ms: Date.now() - t0 });
       });
     });
@@ -607,13 +808,27 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
     activeMetaLock = v4Lock;
     stats.v4Runs += 1;
     try {
-      const v4Res = await runV4Sync();
+      const v4Res = await runV4Sync(v4Sig);
       if (v4Res) {
         stats.lastV4 = v4Res;
-        if (v4Res.ok !== false) lastV4Signature = v4Sig;
-        try { const cur = lastReceipt() || {}; cur.v4 = v4Res; writeReceipt(cur); } catch {}
+        if (v4Res.ok === true) lastV4Signature = v4Sig;
+        try {
+          const cur = lastReceipt() || {};
+          const health = deriveOverallHealth();
+          cur.v4 = v4Res;
+          cur.bySource = snapshotBySource();
+          cur.health = health;
+          // 顶层健康由 ALL sources 派生：只要任一源失败，绝不显示 ok:true 掩盖故障
+          cur.ok = health.ok;
+          if (!health.ok && !cur.error) {
+            cur.error = v4Res.error || health.failedSources.map((f) => '[' + f.source + '] ' + (f.lastError || f.code)).join('; ');
+          }
+          writeReceipt(cur);
+        } catch {}
         if (v4Res.ok && v4Res.code === 'IMPORTED') {
-          log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
+          log('[echo-live] v4 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
+        } else if (!v4Res.ok) {
+          log('[echo-live] v4 存在失败源（未掩盖）：' + String(v4Res.error || v4Res.code || 'failed').slice(0, 200));
         }
       }
       return v4Res;
@@ -738,9 +953,21 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
         const ms = Date.now() - t0;
         stats.lastAt = new Date().toISOString();
         stats.lastMs = ms;
+        const dshOk = r.ok !== false;
+        recordSourceResult('dsh', 'dsh', {
+          ok: dshOk,
+          code: r.code || null,
+          generation: r.generation === undefined ? null : r.generation,
+          error: r.error || r.message || null,
+          recovered: Boolean(r.recovered),
+        });
+        const healthAfterDsh = deriveOverallHealth();
         const rec = {
           at: stats.lastAt, why: why || 'timer', ms,
-          code: r.code || null, ok: r.ok !== false,
+          code: r.code || null, ok: healthAfterDsh.ok,
+          dshOk,
+          recovered: Boolean(r.recovered),
+          recoveryReason: r.recoveryReason || null,
           generation: r.generation === undefined ? null : r.generation,
           // Keep attempt/commit authority visible to the parent organ; old fields remain below.
           attemptId: r.attemptId === undefined ? null : r.attemptId,
@@ -755,12 +982,14 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
           skippedUnchanged: r.tail ? r.tail.skippedUnchanged : null,
           error: r.error || r.message || null,
           stage: r.stage || null,
+          bySource: snapshotBySource(),
+          health: healthAfterDsh,
         };
         stats.lastCode = rec.code;
         stats.lastError = rec.error;
         if (rec.code) stats.lastGeneration = rec.generation;
         if (rec.words !== null) stats.lastWords = rec.words;
-        if (rec.ok) {
+        if (dshOk) {
           stats.consecutiveFailures = 0;
           nextTimerAllowedAt = 0;
           resetEmptySourceBackoff('succeeded');
@@ -786,7 +1015,7 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
         }
         try { setPhase('running'); } catch { /* ignore */ }
         writeReceipt(rec);
-        if (!rec.ok) log('[echo-live] ' + (rec.code || 'FAILED') + '（' + (rec.stage || '?') + '，' + ms + 'ms）：' + String(rec.error || '').slice(0, 200));
+        if (!dshOk) log('[echo-live] ' + (rec.code || 'FAILED') + '（' + (rec.stage || '?') + '，' + ms + 'ms）：' + String(rec.error || '').slice(0, 200));
         else if (rec.code === 'IMPORTED') log('[echo-live] 第 ' + rec.generation + ' 代 · ' + rec.words + ' 词 · 读 ' + rec.bytesRead + 'B · ' + ms + 'ms');
 
         // ★ P1-1 解耦：DSH 源 WAL 收口后立刻释放 meta.sqlite 写锁；
@@ -812,21 +1041,29 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
                 })
                 .then((v4Res) => {
                   running = false;
-                  const shouldGraphSync = Boolean((rec && rec.ok) || (v4Res && v4Res.ok));
+                  const finalHealth = deriveOverallHealth();
+                  const shouldGraphSync = Boolean((rec && rec.dshOk) || (v4Res && v4Res.ok));
                   if (shouldGraphSync && graphPath && syncGraphOn) scheduleGraphSync();
                   if (v4Res && v4Res.ok && v4Res.code === 'IMPORTED' && windowVectorizeScriptPath) {
                     scheduleWindowizeAsync('v4-imported');
                   }
-                  resolve(v4Res ? Object.assign({}, finalPayload, { v4: v4Res }) : finalPayload);
+                  const enriched = Object.assign({}, finalPayload, {
+                    ok: finalHealth.ok,
+                    error: finalPayload.error || (!finalHealth.ok && v4Res && v4Res.error ? v4Res.error : null),
+                    bySource: snapshotBySource(),
+                    health: finalHealth,
+                    ...(v4Res ? { v4: v4Res } : {}),
+                  });
+                  resolve(enriched);
                 });
             });
         };
 
         // ★ 2026-11-20：同步成功且确实进了新词才补向量；全程在同一个 meta.sqlite 写锁保护下完成再释放。
-        if (rec.ok && rec.code === 'IMPORTED' && vectorizeScriptPath) {
+        if (dshOk && rec.code === 'IMPORTED' && vectorizeScriptPath) {
           const finishAll = () => {
             finalizeDshThenV4(
-              rec.ok,
+              dshOk,
               {
                 code: rec.code,
                 generation: rec.generation,
@@ -894,7 +1131,7 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
           return;
         }
         finalizeDshThenV4(
-          rec.ok,
+          dshOk,
           {
             code: rec.code,
             generation: rec.generation,
@@ -978,8 +1215,12 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
   }
 
   function view() {
+    const health = deriveOverallHealth();
     return {
       enabled: Boolean(timer), intervalSec,
+      ok: health.ok,
+      health,
+      bySource: snapshotBySource(),
       dbPath: dbPath || null, sourceRoot: sourceRoot || null,
       v4Prefixes: v4Prefixes.slice(),
       receiptFile: receiptFile || null,

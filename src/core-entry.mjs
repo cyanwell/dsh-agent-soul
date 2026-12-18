@@ -2026,7 +2026,15 @@ server.on('request', (req, res) => {
       return;
     }
     if (isHarnessPath(p0)) {
-      Promise.resolve(handleHarnessApi(req, res, p0, { harnessRuntime, mcpHub: mcpClientHub, computerUse, cuaApprovalQueue, auth: outerAuth }))
+      Promise.resolve(handleHarnessApi(req, res, p0, {
+        harnessRuntime,
+        mcpHub: mcpClientHub,
+        pluginHost,
+        workspace: (config && (config.workspace || config.repoRoot)) || appRoot(),
+        computerUse,
+        cuaApprovalQueue,
+        auth: outerAuth,
+      }))
         .catch(() => { try { res.destroy(); } catch {} });
       return;
     }

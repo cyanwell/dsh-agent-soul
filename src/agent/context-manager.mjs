@@ -62,6 +62,7 @@ import {
   createTurnBudgetGeneration,
   settleTurnBudgetGeneration,
 } from '../vctx/budget-arbiter.mjs';
+import { auditHuanqiCompression } from '../memory/echo-information-inheritance.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -1500,6 +1501,376 @@ function findSafeCutIndex(activeFrames, targetCut, minTail) {
  */
 export const DEFAULT_MIN_COMPACT_TOKENS = 2000;
 export const DEFAULT_MIN_SAVED_TOKENS = 1000;
+export const CONSERVATION_ANCHORS_HEADER = '【关键信息守恒锚点（Conservation Anchors）】';
+
+/**
+ * 解析 Huanqi 压缩保真度与密度门控开关（v4.3.2 默认 true；
+ * 传 disableFidelityGate: true / enableFidelityGate: false 可干净切回 A0 基线）。
+ */
+export function isHuanqiFidelityGateEnabled(opts = {}) {
+  if (opts && (opts.disableFidelityGate === true || opts.enableFidelityGate === false || opts.disableDirectedInheritance === true)) {
+    return false;
+  }
+  if (opts && opts.enableFidelityGate === true) return true;
+  const raw = String(process.env.AGENT_SOUL_HUANQI_FIDELITY_GATE || '').trim().toLowerCase();
+  if (raw === 'off' || raw === '0' || raw === 'false') return false;
+  return true;
+}
+
+function stripRuntimeInjectForFidelity(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  return s
+    .split('\n')
+    .filter((line) => !INJECT_NOISE_RE.test(line.trim()))
+    .join('\n')
+    .trim();
+}
+
+function extractCompactionSourceEntries(frames) {
+  const list = Array.isArray(frames) ? frames : [];
+  const entries = [];
+  for (const f of list) {
+    if (!f || typeof f !== 'object') continue;
+    if (f.type === FRAME.SESSION) continue;
+    if (f.type === SUMMARY_FRAME_TYPE) continue;
+    if (f.kind === 'dejavu-continuity') continue;
+    if (f.type === FRAME.EVENT && (f.eventType === 'checkpoint_control' || f.eventType === 'checkpoint_rewind')) continue;
+    let raw = '';
+    if (f.type === FRAME.TOOL_RESULT) {
+      raw = frameToolText(f).slice(0, 2000);
+    } else if (typeof f.text === 'string') {
+      raw = f.text;
+    } else if (typeof f.content === 'string') {
+      raw = f.content;
+    }
+    const cleaned = stripRuntimeInjectForFidelity(raw);
+    if (!cleaned) continue;
+    entries.push({
+      seq: Number.isFinite(Number(f.seq)) ? Number(f.seq) : null,
+      type: f.type || 'unknown',
+      text: cleaned,
+    });
+  }
+  return entries;
+}
+
+function locateSourcePointerForUnit(unit, frameEntries, sessionId, coveredFromSeq, coveredToSeq) {
+  const sid = String(sessionId || 'unknown');
+  const fallbackPtr = Number.isFinite(Number(coveredFromSeq))
+    ? `v4log:${sid}#seq=${coveredFromSeq}-${Number.isFinite(Number(coveredToSeq)) ? coveredToSeq : coveredFromSeq}`
+    : `v4log:${sid}#seq=0`;
+  if (!Array.isArray(frameEntries) || frameEntries.length === 0) {
+    return { seq: null, ptr: fallbackPtr };
+  }
+  const needles = [
+    String(unit?.sourceRaw || unit?.raw || '').trim(),
+    String(unit?.sourceValue || unit?.value || '').trim(),
+    String(unit?.subject || '').trim(),
+  ].filter((n) => n.length >= 2);
+
+  for (const needle of needles) {
+    const lowNeedle = needle.toLowerCase();
+    for (let i = frameEntries.length - 1; i >= 0; i -= 1) {
+      const entry = frameEntries[i];
+      if (entry.seq !== null && entry.text.toLowerCase().includes(lowNeedle)) {
+        return { seq: entry.seq, ptr: `v4log:${sid}#seq=${entry.seq}` };
+      }
+    }
+  }
+  const firstWithSeq = frameEntries.find((e) => e.seq !== null);
+  if (firstWithSeq && frameEntries.length === 1) {
+    return { seq: firstWithSeq.seq, ptr: `v4log:${sid}#seq=${firstWithSeq.seq}` };
+  }
+  return { seq: null, ptr: fallbackPtr };
+}
+
+function sanitizeAnchorFactText(raw, maxChars = 150) {
+  const s = String(raw || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  return s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s;
+}
+
+function findContainingSentenceInEntries(needle, frameEntries, maxChars = 150) {
+  const lowNeedle = String(needle || '').trim().toLowerCase();
+  if (!lowNeedle || !Array.isArray(frameEntries)) return '';
+  for (let i = frameEntries.length - 1; i >= 0; i -= 1) {
+    const text = String(frameEntries[i]?.text || '');
+    if (!text.toLowerCase().includes(lowNeedle)) continue;
+    const parts = text.split(/(?<=[。！？；;!?\n])|\.(?=\s|$)/);
+    for (const p of parts) {
+      if (p.toLowerCase().includes(lowNeedle)) {
+        const clean = sanitizeAnchorFactText(p, maxChars);
+        if (clean) return clean;
+      }
+    }
+    return sanitizeAnchorFactText(text, maxChars);
+  }
+  return '';
+}
+
+/**
+ * Huanqi (换气) Compaction Fidelity & Density Gate (v4.3.2).
+ *
+ * Implements GPT-MAX's Multi-Hop Constant Lower Bound Theorem:
+ *   1. Measures retention I(original -> summary), criticalRetention, densityBefore/After/Gain,
+ *      missingCritical[], and conflicts[] on every compaction run.
+ *   2. When critical high-weight units (file paths, metrics, error codes, ports, explicit
+ *      decisions/negations) are dropped or flipped (!audit.pass), appends a compact structured
+ *      「关键信息守恒锚点（Conservation Anchors）」 block with primary source frame `seq` pointers,
+ *      then re-audits to verify restored retention.
+ *   3. Leaves already-faithful summaries untouched (zero unnecessary bloat).
+ */
+export function applyHuanqiCompactionFidelityGate({
+  originalText = '',
+  frames = null,
+  summaryText = '',
+  sessionId = 'unknown',
+  coveredFromSeq = null,
+  coveredToSeq = null,
+  opts = {},
+} = {}) {
+  const t0 = performance.now();
+  const enabled = isHuanqiFidelityGateEnabled(opts);
+  const rawSummary = String(summaryText || '');
+
+  if (!enabled) {
+    return {
+      enabled: false,
+      applied: false,
+      summaryText: rawSummary,
+      fidelity: {
+        enabled: false,
+        gateVersion: 'v4.3.2',
+        preRetention: null,
+        retention: null,
+        preCriticalRetention: null,
+        criticalRetention: null,
+        densityBefore: null,
+        densityAfter: null,
+        densityGain: null,
+        netEfficiency: null,
+        prePass: true,
+        pass: true,
+        restoredAnchors: 0,
+        restoredItems: [],
+        preConflictCount: 0,
+        conflictCount: 0,
+        preMissingCriticalCount: 0,
+        missingCriticalCount: 0,
+        reasons: [],
+        elapsedMs: Number((performance.now() - t0).toFixed(4)),
+      },
+    };
+  }
+
+  const frameEntries = Array.isArray(frames) ? extractCompactionSourceEntries(frames) : [];
+  const sourceText = String(originalText || '').trim() || frameEntries.map((e) => e.text).join('\n');
+
+  if (!sourceText || !rawSummary.trim()) {
+    return {
+      enabled: true,
+      applied: false,
+      summaryText: rawSummary,
+      fidelity: {
+        enabled: true,
+        gateVersion: 'v4.3.2',
+        preRetention: 1,
+        retention: 1,
+        preCriticalRetention: 1,
+        criticalRetention: 1,
+        densityBefore: 0,
+        densityAfter: 0,
+        densityGain: 1,
+        netEfficiency: 1,
+        prePass: true,
+        pass: true,
+        restoredAnchors: 0,
+        restoredItems: [],
+        preConflictCount: 0,
+        conflictCount: 0,
+        preMissingCriticalCount: 0,
+        missingCriticalCount: 0,
+        reasons: [],
+        elapsedMs: Number((performance.now() - t0).toFixed(4)),
+      },
+    };
+  }
+
+  const auditOpts = {
+    ...(opts && typeof opts.fidelityAuditOpts === 'object' ? opts.fidelityAuditOpts : {}),
+    ...(Number.isFinite(Number(opts?.minRetention)) ? { minRetention: Number(opts.minRetention) } : {}),
+    ...(Number.isFinite(Number(opts?.minCriticalRetention)) ? { minCriticalRetention: Number(opts.minCriticalRetention) } : {}),
+    ...(Number.isFinite(Number(opts?.criticalWeightThreshold)) ? { criticalWeightThreshold: Number(opts.criticalWeightThreshold) } : {}),
+    requireCompression: opts?.requireCompression === true,
+    minDensityGain: Number.isFinite(Number(opts?.minDensityGain)) ? Number(opts.minDensityGain) : 0,
+    minNetEfficiency: Number.isFinite(Number(opts?.minNetEfficiency)) ? Number(opts.minNetEfficiency) : 0,
+  };
+
+  const preAudit = auditHuanqiCompression(sourceText, rawSummary, auditOpts);
+  const maxRestoreAnchors = Number.isFinite(Number(opts?.maxRestoreAnchors))
+    ? Math.max(1, Math.min(32, Math.floor(Number(opts.maxRestoreAnchors))))
+    : 16;
+
+  // Map unitId -> unit breakdown so negated critical atoms preserve their negation clause polarity
+  const breakdownById = new Map();
+  for (const bu of (preAudit.unitBreakdown || [])) {
+    if (bu && bu.unitId) breakdownById.set(bu.unitId, bu);
+  }
+  const faithfulFactForUnit = (u) => {
+    const bu = u?.unitId ? breakdownById.get(u.unitId) : null;
+    const baseRaw = sanitizeAnchorFactText(u?.sourceRaw || u?.raw || u?.value || '');
+    if (bu && bu.polarity === -1 && baseRaw) {
+      const fullNegClause = findContainingSentenceInEntries(baseRaw, frameEntries, 160);
+      if (fullNegClause) return fullNegClause;
+    }
+    return baseRaw;
+  };
+
+  // Collect dropped/partial high-weight units and flipped/contradicted facts
+  const candidatesToRestore = [];
+  const seenKeys = new Set();
+  const seenFacts = new Set();
+
+  if (!preAudit.pass) {
+    // 1. Highest priority: flipped / contradicted original facts
+    for (const c of (preAudit.conflicts || [])) {
+      const fact = faithfulFactForUnit(c);
+      if (!fact) continue;
+      const factLow = fact.toLowerCase();
+      const dedupKey = `conflict:${c.type || 'fact'}:${factLow}`;
+      if (seenKeys.has(dedupKey) || seenFacts.has(factLow)) continue;
+      seenKeys.add(dedupKey);
+      seenFacts.add(factLow);
+      const loc = locateSourcePointerForUnit(c, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
+      candidatesToRestore.push({
+        kind: 'conflict_restore',
+        type: c.type || 'fact',
+        status: c.status || 'contradicted',
+        weight: 10,
+        raw: fact,
+        seq: loc.seq,
+        ptr: loc.ptr,
+        reason: c.reason || 'summary_conflict_flip',
+      });
+    }
+
+    // 2. Dropped or degraded critical units (file paths, metrics, ports, error codes, rules, versions)
+    const criticalList = Array.isArray(preAudit.restoreRequired) && preAudit.restoreRequired.length > 0
+      ? preAudit.restoreRequired
+      : (preAudit.missingCritical || []);
+    const sortedCritical = criticalList.slice().sort((a, b) => (Number(b.weight) || 0) - (Number(a.weight) || 0));
+    for (const u of sortedCritical) {
+      const fact = faithfulFactForUnit(u);
+      if (!fact) continue;
+      const factLow = fact.toLowerCase();
+      const dedupKey = `unit:${u.type || 'fact'}:${String(u.value || fact).toLowerCase()}`;
+      if (seenKeys.has(dedupKey) || seenFacts.has(factLow)) continue;
+      seenKeys.add(dedupKey);
+      seenFacts.add(factLow);
+      const loc = locateSourcePointerForUnit(u, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
+      candidatesToRestore.push({
+        kind: 'critical_restore',
+        type: u.type || 'critical',
+        status: u.status || 'missing',
+        weight: Number(u.weight) || 2.0,
+        raw: fact,
+        seq: loc.seq,
+        ptr: loc.ptr,
+        reason: u.status === 'partial' ? 'partial_precision_loss' : 'missing_critical_unit',
+      });
+    }
+  }
+
+  const restoredItems = candidatesToRestore.slice(0, maxRestoreAnchors);
+  let finalSummaryText = rawSummary;
+  let finalAudit = preAudit;
+  let applied = false;
+
+  const appendAnchorLines = (baseText, items) => {
+    const anchorLines = items.map((item) => {
+      const tag = item.kind === 'conflict_restore' ? `conflict-restore/${item.type}` : item.type;
+      return `- ${item.raw} ; [${tag}] ${item.ptr}`;
+    });
+    if (baseText.includes(CONSERVATION_ANCHORS_HEADER)) {
+      return `${baseText.trimEnd()}\n${anchorLines.join('\n')}`;
+    }
+    return `${baseText.trimEnd()}\n\n${[CONSERVATION_ANCHORS_HEADER, ...anchorLines].join('\n')}`;
+  };
+
+  if (restoredItems.length > 0) {
+    finalSummaryText = appendAnchorLines(rawSummary, restoredItems);
+    finalAudit = auditHuanqiCompression(sourceText, finalSummaryText, auditOpts);
+    applied = true;
+  }
+
+  // Second pass: if all high-weight critical anchors were restored yet overall retention I(orig -> summary)
+  // still sits below minRetention, promote the highest-weight remaining missing units (e.g. kv_fact/proposition)
+  // within maxRestoreAnchors budget to satisfy the retention lower bound cleanly.
+  const effectiveMinRetention = Number.isFinite(Number(auditOpts.minRetention))
+    ? Number(auditOpts.minRetention)
+    : (finalAudit.thresholds?.minRetention ?? 0.75);
+  if (!finalAudit.pass && finalAudit.retention < effectiveMinRetention && restoredItems.length < maxRestoreAnchors) {
+    const remainingBudget = maxRestoreAnchors - restoredItems.length;
+    const secondaryMissing = (finalAudit.unitBreakdown || [])
+      .filter((u) => u && u.status === 'missing' && Number(u.weight) >= 1.0)
+      .sort((a, b) => (Number(b.weight) || 0) - (Number(a.weight) || 0));
+    const secondaryItems = [];
+    for (const u of secondaryMissing) {
+      if (secondaryItems.length >= remainingBudget) break;
+      const fact = sanitizeAnchorFactText(u.raw || u.value || '');
+      if (!fact) continue;
+      const dedupKey = `unit:${u.type || 'fact'}:${String(u.value || fact).toLowerCase()}`;
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+      const loc = locateSourcePointerForUnit(u, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
+      secondaryItems.push({
+        kind: 'retention_restore',
+        type: u.type || 'proposition',
+        status: 'missing',
+        weight: Number(u.weight) || 1.2,
+        raw: fact,
+        seq: loc.seq,
+        ptr: loc.ptr,
+        reason: 'retention_below_threshold',
+      });
+    }
+    if (secondaryItems.length > 0) {
+      restoredItems.push(...secondaryItems);
+      finalSummaryText = appendAnchorLines(finalSummaryText, secondaryItems);
+      finalAudit = auditHuanqiCompression(sourceText, finalSummaryText, auditOpts);
+      applied = true;
+    }
+  }
+
+  return {
+    enabled: true,
+    applied,
+    summaryText: finalSummaryText,
+    fidelity: {
+      enabled: true,
+      gateVersion: 'v4.3.2',
+      preRetention: preAudit.retention,
+      retention: finalAudit.retention,
+      preCriticalRetention: preAudit.criticalRetention,
+      criticalRetention: finalAudit.criticalRetention,
+      densityBefore: finalAudit.densityBefore,
+      densityAfter: finalAudit.densityAfter,
+      densityGain: finalAudit.densityGain,
+      netEfficiency: finalAudit.netEfficiency,
+      prePass: preAudit.pass,
+      pass: finalAudit.pass,
+      restoredAnchors: restoredItems.length,
+      restoredItems,
+      preConflictCount: preAudit.conflicts.length,
+      conflictCount: finalAudit.conflicts.length,
+      preMissingCriticalCount: preAudit.missingCritical.length,
+      missingCriticalCount: finalAudit.missingCritical.length,
+      reasons: finalAudit.reasons,
+      elapsedMs: Number((performance.now() - t0).toFixed(4)),
+    },
+  };
+}
 
 function planNativeCompaction({
   store,
@@ -1648,8 +2019,19 @@ function planNativeCompaction({
   };
 }
 
-function commitNativeCompaction(store, plan, { summaryText, timelineState, workingThreadState, now }) {
-  const summaryTokens = estimateTokens(summaryText);
+function commitNativeCompaction(store, plan, { summaryText, timelineState, workingThreadState, now, checkpointOpts = {} }) {
+  const gateOut = applyHuanqiCompactionFidelityGate({
+    frames: plan.toCompact,
+    summaryText,
+    sessionId: plan.sid,
+    coveredFromSeq: plan.coveredFromSeq,
+    coveredToSeq: plan.coveredToSeq,
+    opts: checkpointOpts,
+  });
+  const finalSummaryText = gateOut.summaryText;
+  const fidelity = gateOut.fidelity;
+
+  const summaryTokens = estimateTokens(finalSummaryText);
   const afterTokens = summaryTokens + plan.tailTokens;
   const savedTokens = Math.max(0, plan.beforeTokens - afterTokens);
   const ptr = `v4log:${plan.sid}#seq=${plan.coveredFromSeq}-${plan.coveredToSeq}`;
@@ -1664,6 +2046,16 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     degradeReason: timelineState?.modelFillMeta?.degradeReason || null,
     rejectedFields: Number(timelineState?.modelFillMeta?.rejectedFields) || 0,
     summaryTokens,
+    retention: fidelity.retention,
+    preRetention: fidelity.preRetention,
+    criticalRetention: fidelity.criticalRetention,
+    densityBefore: fidelity.densityBefore,
+    densityAfter: fidelity.densityAfter,
+    densityGain: fidelity.densityGain,
+    restoredAnchors: fidelity.restoredAnchors,
+    conflictCount: fidelity.conflictCount,
+    fidelityPass: fidelity.pass,
+    fidelity,
   };
 
   if (plan.dryRun) {
@@ -1685,8 +2077,9 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       ptr,
       timelineState,
       telemetry,
-      preview: summaryText.slice(0, 1600),
-      fullText: summaryText,
+      fidelity,
+      preview: finalSummaryText.slice(0, 1600),
+      fullText: finalSummaryText,
     };
   }
 
@@ -1705,6 +2098,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       toCompactTokens: plan.toCompactTokens,
       ptr,
       telemetry,
+      fidelity,
     };
   }
 
@@ -1713,7 +2107,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
   }
 
   const summaryFrame = store.append(plan.sid, SUMMARY_FRAME_TYPE, {
-    text: summaryText,
+    text: finalSummaryText,
     kind: 'native-checkpoint',
     format: CHECKPOINT_TIMELINE_FORMAT,
     reason: plan.reason,
@@ -1728,6 +2122,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     savedTokens,
     ptr,
     timelineState,
+    compactionFidelity: fidelity,
     createdAt: now.toISOString(),
   });
 
@@ -1746,7 +2141,8 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     savedTokens,
     ptr,
     telemetry,
-    text: `[换气检查点压缩] reason=${plan.reason} 压缩 ${plan.toCompact.length} 帧 (${ptr})，节省约 ${savedTokens} tokens，检查点 seq=${summaryFrame.seq}`,
+    compactionFidelity: fidelity,
+    text: `[换气检查点压缩] reason=${plan.reason} 压缩 ${plan.toCompact.length} 帧 (${ptr})，节省约 ${savedTokens} tokens，保真度=${fidelity.retention ?? 'off'}，守恒锚点=${fidelity.restoredAnchors}，检查点 seq=${summaryFrame.seq}`,
   });
 
   return {
@@ -1769,7 +2165,8 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     ptr,
     timelineState,
     telemetry,
-    preview: summaryText.slice(0, 1600),
+    fidelity,
+    preview: finalSummaryText.slice(0, 1600),
   };
 }
 
@@ -1823,6 +2220,7 @@ export function compactNativeSession({
     timelineState,
     workingThreadState: skeleton.workingThreadState,
     now,
+    checkpointOpts,
   });
 }
 
@@ -1891,6 +2289,7 @@ export async function compactNativeSessionAsync({
     timelineState,
     workingThreadState: skeleton.workingThreadState,
     now,
+    checkpointOpts,
   });
 }
 

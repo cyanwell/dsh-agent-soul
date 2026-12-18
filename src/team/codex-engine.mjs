@@ -47,6 +47,13 @@ const DEFAULT_NO_PROXY = '127.0.0.1,localhost,::1';
 const ALL_PROVIDERS = Object.freeze(['official', 'ssll', 'deepseek']);
 const ALL_ROUTE_MODES = Object.freeze(['smart', 'auto', 'official', 'ssll', 'deepseek']);
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TERMINAL_AGENT_STATUSES = Object.freeze(new Set(['done', 'error', 'aborted', 'stopped', 'failover', 'failed', 'cancelled']));
+
+function isAgentActive(agent) {
+  if (!agent) return false;
+  if (agent.status === 'running') return true;
+  return Boolean(agent.child && !TERMINAL_AGENT_STATUSES.has(String(agent.status || '').toLowerCase()));
+}
 
 const SSLL_PROVIDER_CONFIG = Object.freeze({
   name: 'ssll',
@@ -2005,6 +2012,52 @@ export class CodexEngine extends EventEmitter {
     return full.length > MAX_CLI_PROMPT_CHARS ? full.slice(0, MAX_CLI_PROMPT_CHARS) : full;
   }
 
+  /**
+   * 为新拉起的子代理分配唯一 ID：
+   * - 用户显式指定 id 且已有同 ID 处于活跃运行态（running）：严格抛出冲突错误；
+   * - 已有同 ID 已处于终态（done / error / aborted / stopped / failover 等），或来自 rolePreset 默认名（如 worker / coder）：
+   *   自动轮转分配短递增后缀（worker-2 / worker-3 ...），同时保留历史终态记录可查，避免二次启动/流水线撞名。
+   */
+  _allocateAgentId({ explicitId = '', presetBaseId = '', idPrefix = 'gpt' } = {}) {
+    const cleanExplicit = String(explicitId || '').trim();
+    if (cleanExplicit && !/^[A-Za-z0-9_-]{1,64}$/.test(cleanExplicit)) {
+      throw new Error(`非法子代理 ID（仅允许 1-64 位字母、数字、_ 或 -）: ${cleanExplicit.slice(0, 32)}`);
+    }
+    const baseId = cleanExplicit || String(presetBaseId || '').trim();
+    if (baseId) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(baseId)) {
+        throw new Error(`非法子代理 ID（仅允许 1-64 位字母、数字、_ 或 -）: ${baseId.slice(0, 32)}`);
+      }
+      if (!this.agents.has(baseId)) {
+        return baseId;
+      }
+      const existing = this.agents.get(baseId);
+      if (cleanExplicit && isAgentActive(existing)) {
+        throw new Error(`子代理 ID 已存在: ${baseId}`);
+      }
+      const makeSuffixed = (suffix) => {
+        const suffixStr = `-${suffix}`;
+        const maxBaseLen = Math.max(1, 64 - suffixStr.length);
+        return `${baseId.slice(0, maxBaseLen)}${suffixStr}`;
+      };
+      for (let seq = 2; seq <= 999; seq++) {
+        const cand = makeSuffixed(String(seq));
+        if (!this.agents.has(cand)) return cand;
+      }
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const cand = makeSuffixed(crypto.randomBytes(2).toString('hex'));
+        if (!this.agents.has(cand)) return cand;
+      }
+      return makeSuffixed(Date.now().toString(36).slice(-6));
+    }
+
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const randId = `${idPrefix}-${crypto.randomBytes(3).toString('hex')}`;
+      if (!this.agents.has(randId)) return randId;
+    }
+    return `${idPrefix}-${Date.now().toString(36).slice(-6)}`;
+  }
+
   spawnAgent(rawOptions = {}) {
     if (!this.isAvailable()) {
       throw new Error('Codex CLI 不可用：未在本机检测到 codex.exe / codex.cmd / @openai/codex');
@@ -2024,7 +2077,9 @@ export class CodexEngine extends EventEmitter {
     if (roleCfg && definedRaw.taskTier === 'auto' && roleCfg.taskTier && roleCfg.taskTier !== 'auto') {
       delete definedRaw.taskTier;
     }
-    const options = roleCfg ? { ...roleCfg, ...definedRaw } : definedRaw;
+    const roleCfgWithoutId = roleCfg ? { ...roleCfg } : null;
+    if (roleCfgWithoutId) delete roleCfgWithoutId.id;
+    const options = roleCfgWithoutId ? { ...roleCfgWithoutId, ...definedRaw } : definedRaw;
 
     const cwd = path.resolve(options.cwd || process.cwd());
     if (!fs.existsSync(cwd)) {
@@ -2050,14 +2105,9 @@ export class CodexEngine extends EventEmitter {
     const isDeepSeek = provider === 'deepseek';
 
     const idPrefix = isDeepSeek ? 'ds' : 'gpt';
-    const rawId = options.id != null ? String(options.id).trim() : '';
-    if (rawId && !/^[A-Za-z0-9_-]{1,64}$/.test(rawId)) {
-      throw new Error(`非法子代理 ID（仅允许 1-64 位字母、数字、_ 或 -）: ${rawId.slice(0, 32)}`);
-    }
-    const id = rawId || `${idPrefix}-${crypto.randomBytes(3).toString('hex')}`;
-    if (this.agents.has(id)) {
-      throw new Error(`子代理 ID 已存在: ${id}`);
-    }
+    const explicitId = definedRaw.id != null ? String(definedRaw.id).trim() : '';
+    const presetBaseId = roleCfg && roleCfg.id ? String(roleCfg.id).trim() : '';
+    const id = this._allocateAgentId({ explicitId, presetBaseId, idPrefix });
 
     const perm = resolvePermissionConfig(options, provider);
     const rawName =

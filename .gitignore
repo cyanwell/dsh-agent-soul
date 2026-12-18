@@ -72,7 +72,18 @@ config.json
 #                    需要时按门牌回取；整目录进仓库等于把证据库塞进源码库
 #
 # ★ 判据：**能不能重编/重跑出来**。能 → 不进仓库；不能（源码、脚本、文档、测试）→ 一定进。
-models/
+# ★ 2026-12-18：models/ 整体仍不收大体积二进制权重（bge-small-zh / .onnx / 私域模型），
+#   但放行 models/echo-qwen3-elastic/ 的公开版清单、分词器与文档（大 .onnx 托管在 GitHub Release）。
+#   必须用 models/* + 显式白名单，保证私域模型与 >100MB 权重零泄漏。
+models/*
+!models/echo-qwen3-elastic/
+models/echo-qwen3-elastic/*
+!models/echo-qwen3-elastic/elastic_manifest.json
+!models/echo-qwen3-elastic/README.md
+!models/echo-qwen3-elastic/SHA256SUMS.txt
+*.onnx
+*.onnx_data
+*.safetensors
 _selftest_logs/
 _forensics/
 

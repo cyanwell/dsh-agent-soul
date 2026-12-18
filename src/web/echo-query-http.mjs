@@ -66,7 +66,18 @@ import { readonlyEnabled } from '../security/write-manifest.mjs';
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SNIPPET_CHARS = 280;
 const ECHO_WORKER_TIMEOUT_MS = 8000;
-const ECHO_FTS_DEFAULT_TIMEOUT_MS = 2500;
+export const ECHO_FTS_DEFAULT_TIMEOUT_MS = 10_000;
+export const ECHO_FTS_MIN_TIMEOUT_MS = 50;
+export const ECHO_FTS_MAX_TIMEOUT_MS = 30_000;
+
+export function resolveFtsSearchTimeoutMs(url, deps) {
+  const baseTimeoutMs = clampInt(deps && deps.workerTimeoutMs, ECHO_FTS_DEFAULT_TIMEOUT_MS, 1, ECHO_FTS_MAX_TIMEOUT_MS);
+  const rawTimeoutParam = url && url.searchParams ? url.searchParams.get('timeoutMs') : null;
+  if (rawTimeoutParam !== null && String(rawTimeoutParam).trim() !== '') {
+    return clampInt(rawTimeoutParam, baseTimeoutMs, ECHO_FTS_MIN_TIMEOUT_MS, ECHO_FTS_MAX_TIMEOUT_MS);
+  }
+  return baseTimeoutMs;
+}
 const MAX_HYBRID_HTTP_WORKERS = 8;
 let activeHybridHttpWorkers = 0;
 
@@ -632,13 +643,17 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const since = String(url.searchParams.get('since') || '').trim() || undefined;
     const until = String(url.searchParams.get('until') || '').trim() || undefined;
 
-    // 统一走常驻 FTS Worker 池（queryFtsInWorker）：零冷启、2.5s 墙钟超时熔断、主线程 0ms 阻塞
+    // 统一走常驻 FTS Worker 池（queryFtsInWorker）：零冷启、默认 10s 墙钟超时熔断（支持 ?timeoutMs= 最大 30s）、主线程 0ms 阻塞
     const useWorker = !(deps && deps.metaStore && !deps.metaStore.closed)
       && metaDbPath
       && fs.existsSync(metaDbPath);
 
     if (useWorker) {
-      const wr = await queryFtsInWorker({
+      const effectiveTimeoutMs = resolveFtsSearchTimeoutMs(url, deps);
+      const runFtsWorker = (deps && typeof deps.queryFtsInWorker === 'function')
+        ? deps.queryFtsInWorker
+        : queryFtsInWorker;
+      const wr = await runFtsWorker({
         dbPath: metaDbPath,
         q,
         surface: surfaceLabel,
@@ -647,7 +662,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         echoSourceId: echoSourceId || null,
         since: since || null,
         until: until || null,
-        timeoutMs: clampInt(deps.workerTimeoutMs, ECHO_FTS_DEFAULT_TIMEOUT_MS, 1, ECHO_WORKER_TIMEOUT_MS),
+        timeoutMs: effectiveTimeoutMs,
       });
       if (wr && wr.ok) {
         const items = Array.isArray(wr.results) ? wr.results : (Array.isArray(wr.items) ? wr.items : []);
@@ -2093,13 +2108,14 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止下载安装向量底座模型' });
     if (!body) return true;
     const tier = String(body.tier || 'qwen3-0.6b').trim();
+    const subtier = body.subtier ? String(body.subtier).trim() : (body.elasticSubtier ? String(body.elasticSubtier).trim() : null);
     const useMirror = body.useMirror !== false;
     const force = body.force === true;
     try {
-      const out = resolveEmbedderManager().startInstall({ tier, useMirror, force });
+      const out = resolveEmbedderManager().startInstall({ tier, subtier, useMirror, force });
       sendJson(res, 200, Object.assign({}, out, { ms: Date.now() - t0 }));
     } catch (e) {
-      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      const statusCode = e && (e.code === 'UNKNOWN_EMBEDDER_TIER' || e.code === 'UNKNOWN_ELASTIC_SUBTIER') ? 400 : 500;
       sendJson(res, statusCode, { ok: false, code: (e && e.code) || 'EMBEDDER_INSTALL_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
     }
     return true;
@@ -2109,8 +2125,11 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止切换活跃向量底座' });
     if (!body) return true;
     const tier = String(body.tier || '').trim();
-    if (!tier) {
-      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 tier (bge-small-zh | qwen3-0.6b)', ms: Date.now() - t0 });
+    const elasticSubtier = body.elasticSubtier ? String(body.elasticSubtier).trim() : null;
+    const dimension = body.dimension !== undefined && body.dimension !== null ? Number(body.dimension) : null;
+    const configureOnly = body.configureOnly === true;
+    if (!tier && !elasticSubtier) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 tier (bge-small-zh | qwen3-0.6b | echo-qwen3-elastic)', ms: Date.now() - t0 });
       return true;
     }
     const startBuild = body.startBuild === true;
@@ -2118,7 +2137,20 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const newestFirst = body.newestFirst !== false;
     const opened = openReadonlyMeta(deps, metaDbPath);
     try {
-      const out = resolveEmbedderManager().activateTier({
+      const mgr = resolveEmbedderManager();
+      if (elasticSubtier || tier === 'echo-qwen3-elastic' || configureOnly) {
+        const sub = elasticSubtier || (tier && tier.startsWith('tier-') ? tier : 'tier-balanced-q4');
+        const out = mgr.configureElastic({
+          subtier: sub,
+          dimension,
+          activate: !configureOnly,
+          db: opened.store ? opened.store.db : null,
+          dbPath: metaDbPath,
+        });
+        sendJson(res, 200, Object.assign({}, out, { ms: Date.now() - t0 }));
+        return true;
+      }
+      const out = mgr.activateTier({
         tier,
         startBuild,
         db: opened.store ? opened.store.db : null,
@@ -2130,7 +2162,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
       return true;
     } catch (e) {
-      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      const statusCode = e && (e.code === 'UNKNOWN_EMBEDDER_TIER' || e.code === 'UNKNOWN_ELASTIC_SUBTIER' || e.code === 'INVALID_MATRYOSHKA_DIM') ? 400 : 500;
       sendJson(res, statusCode, { ok: false, code: (e && e.code) || 'EMBEDDER_ACTIVATE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
       return true;
     } finally {

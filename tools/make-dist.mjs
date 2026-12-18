@@ -38,7 +38,70 @@ import {
 import { signingConfig, signFiles, writeChecksums, createPosixZip, assertPosixZipEntries, findUserPathsInBinary } from './dist-sign.mjs';
 import { scanAndSanitizeText, loadLocalPrivacyRules } from '../.githooks/privacy-guard.mjs';
 
-export { shouldSkipModelAsset, writeTextOnlySharpStub, copyModelTreeFiltered };
+export { shouldSkipModelAsset, writeTextOnlySharpStub, copyModelTreeFiltered, pruneOldDistBuildStages };
+
+function dirSizeBytes(root) {
+  let total = 0;
+  const stack = [root];
+  while (stack.length) {
+    const cur = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      const full = path.join(cur, e.name);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) stack.push(full);
+        else total += st.size;
+      } catch {}
+    }
+  }
+  return total;
+}
+
+/**
+ * 打包成功后自动清理 dist/build 下旧版 AgentSoul-* staging 目录，默认只保留当前刚打出的版本。
+ * 安全护栏：仅匹配直接子目录 /^AgentSoul-.+$/，跳过符号链接，绝不触碰非 staging 目录或 dist 根安装包。
+ */
+function pruneOldDistBuildStages(buildDir, keepVersion, { keepCount = 1, dryRun = false } = {}) {
+  if (!buildDir || !fs.existsSync(buildDir)) return { removed: [], kept: [], freedBytes: 0 };
+  const keepName = 'AgentSoul-' + String(keepVersion || '').trim();
+  const candidates = [];
+  for (const e of fs.readdirSync(buildDir, { withFileTypes: true })) {
+    if (!/^AgentSoul-.+$/.test(e.name)) continue;
+    const full = path.join(buildDir, e.name);
+    let st;
+    try { st = fs.lstatSync(full); } catch { continue; }
+    if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    candidates.push({ name: e.name, full, mtimeMs: st.mtimeMs });
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const keepSet = new Set();
+  if (keepVersion) keepSet.add(keepName);
+  for (const c of candidates) {
+    if (keepSet.size >= Math.max(1, keepCount)) break;
+    keepSet.add(c.name);
+  }
+
+  const removed = [];
+  const kept = [];
+  let freedBytes = 0;
+  for (const c of candidates) {
+    if (keepSet.has(c.name)) {
+      kept.push(c.name);
+      continue;
+    }
+    const bytes = dirSizeBytes(c.full);
+    if (!dryRun) {
+      fs.rmSync(c.full, { recursive: true, force: true });
+    }
+    removed.push({ name: c.name, bytes });
+    freedBytes += bytes;
+  }
+  return { removed, kept, freedBytes };
+}
 
 function loadLocalProdRoot() {
   try {
@@ -595,6 +658,25 @@ if (process.argv.includes('--verify')) {
   log('');
   log('── 端到端验证 ──');
   execFileSync(process.execPath, [path.join(DEV, 'tools/verify-setup.mjs')], { stdio: 'inherit', cwd: DEV });
+}
+
+// ── ⑧ 打包后自动清理旧版 dist/build/AgentSoul-* staging（只保留当前刚打出的版本，防止重度迭代撑爆磁盘）──
+const keepOldStaging =
+  process.argv.includes('--keep-old-staging') || process.env.AGENT_SOUL_KEEP_OLD_STAGING === '1';
+if (!keepOldStaging) {
+  const buildDir = path.join(DEV, 'dist', 'build');
+  const pruned = pruneOldDistBuildStages(buildDir, VER, { keepCount: 1 });
+  if (pruned.removed.length > 0) {
+    log('');
+    log(
+      '── 自动清理旧 staging ── 已删除 '
+      + pruned.removed.length
+      + ' 个旧目录（释放 '
+      + (pruned.freedBytes / 1048576).toFixed(1)
+      + ' MB），保留：'
+      + pruned.kept.join(', '),
+    );
+  }
 }
 }
 

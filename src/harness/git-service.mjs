@@ -27,31 +27,53 @@ export class GitServiceError extends Error {
 
 let _cachedGitBin = null;
 
+export function resetGitBinCache() {
+  _cachedGitBin = null;
+}
+
 /**
- * 探测可用的 Git 可执行文件路径（兼容 Windows 用户态安装与 PATH，不硬编码个人绝对路径）。
+ * 探测可用的 Git 可执行文件路径（兼容 Windows 用户态安装、Scoop/Choco 与缺 PATH 环境，不硬编码个人绝对路径）。
  */
 export function resolveGitBin(overrideBin = null) {
   if (overrideBin && typeof overrideBin === 'string') return overrideBin;
   if (_cachedGitBin) return _cachedGitBin;
 
   const candidates = [];
-  if (process.env.GIT_BIN) candidates.push(process.env.GIT_BIN);
-  candidates.push('git');
+  const pushUnique = (p) => {
+    if (!p || typeof p !== 'string') return;
+    if (!candidates.includes(p)) candidates.push(p);
+  };
+
+  if (process.env.GIT_BIN) pushUnique(process.env.GIT_BIN);
+  pushUnique('git');
 
   if (process.platform === 'win32') {
-    if (process.env.ProgramFiles) {
-      candidates.push(path.join(process.env.ProgramFiles, 'Git', 'cmd', 'git.exe'));
-    }
-    if (process.env['ProgramFiles(x86)']) {
-      candidates.push(path.join(process.env['ProgramFiles(x86)'], 'Git', 'cmd', 'git.exe'));
+    const pfList = [
+      process.env.ProgramW6432,
+      process.env.ProgramFiles,
+      process.env['ProgramFiles(x86)'],
+      'C:\\Program Files',
+      'C:\\Program Files (x86)',
+    ];
+    for (const pf of pfList) {
+      if (!pf) continue;
+      pushUnique(path.join(pf, 'Git', 'cmd', 'git.exe'));
+      pushUnique(path.join(pf, 'Git', 'bin', 'git.exe'));
+      pushUnique(path.join(pf, 'Git', 'mingw64', 'bin', 'git.exe'));
     }
     if (process.env.LOCALAPPDATA) {
-      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'cmd', 'git.exe'));
+      pushUnique(path.join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'cmd', 'git.exe'));
+      pushUnique(path.join(process.env.LOCALAPPDATA, 'Programs', 'Git', 'bin', 'git.exe'));
+    }
+    if (process.env.ProgramData) {
+      pushUnique(path.join(process.env.ProgramData, 'chocolatey', 'bin', 'git.exe'));
     }
     try {
       const home = os.homedir();
       if (home) {
-        candidates.push(path.join(home, 'AppData', 'Local', 'Programs', 'Git', 'cmd', 'git.exe'));
+        pushUnique(path.join(home, 'AppData', 'Local', 'Programs', 'Git', 'cmd', 'git.exe'));
+        pushUnique(path.join(home, 'scoop', 'shims', 'git.exe'));
+        pushUnique(path.join(home, 'scoop', 'apps', 'git', 'current', 'cmd', 'git.exe'));
       }
     } catch {
       // ignore

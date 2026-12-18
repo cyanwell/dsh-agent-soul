@@ -20,7 +20,16 @@ import {
   EMBEDDER_PROFILES,
   EMBEDDER_TIER_IDS,
   DEFAULT_EMBEDDER_TIER,
+  ELASTIC_EMBEDDER_TIER_ID,
+  ELASTIC_MATRYOSHKA_DIMS,
+  ELASTIC_SUBTIER_IDS,
+  ELASTIC_SUBTIER_PROFILES,
   getEmbedderProfile,
+  getElasticSubtierProfile,
+  normalizeMatryoshkaDim,
+  readElasticManifest,
+  resolveElasticManifestPath,
+  resolveElasticOnnxFile,
   isEmbedderDirReady,
   resolveEmbedderModelDir,
   resolveEmbedderInstallDir,
@@ -32,8 +41,11 @@ import {
 import {
   DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES,
   atomicWriteJson,
+  buildWhitelistedGithubReleaseUrl,
   buildWhitelistedHfFileUrl,
   createManagedModelDownloader,
+  isAllowedModelUrl,
+  normalizeSha256Hex,
   sanitizeErrorMessage,
 } from '../db/model-downloader.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from '../db/vectors-store.mjs';
@@ -68,7 +80,69 @@ function tableExists(db, tableName) {
 // ── 硬件感知推荐（纯函数）────────────────────────────────────────────────────
 
 /**
+ * 硬件自适应 ECHO-Qwen3-Elastic 四档推荐（纯函数）：
+ *   - tier-flagship-fp16 : 28L · FP16 · 1024d (~1.2 GB)  — ≥ 8 GB 独显，或 ≥ 6 GB 独显且 ≥ 32 GB 内存
+ *   - tier-standard-int8 : 28L · INT8 · 1024d (~600 MB)  — ≥ 4 GB 独显 或 ≥ 16 GB 内存
+ *   - tier-balanced-q4   : 28L · Q4/INT8 · 512d (~330–600 MB) — 8–15 GB 内存 或 ≥ 2 GB 独显
+ *   - tier-mobile-lite   : 14L · INT8 · 256d (~310 MB)   — < 8 GB 内存或超轻薄低配核显设备
+ */
+export function recommendElasticEmbedderTier(hw) {
+  const h = hw && typeof hw === 'object' ? hw : {};
+  const cpuCores = Number.isFinite(Number(h.cpuCores)) ? Math.max(0, Math.floor(Number(h.cpuCores))) : 0;
+  const totalRamGb = Number.isFinite(Number(h.totalRamGb)) ? Math.max(0, Number(h.totalRamGb)) : 0;
+  const hasDiscreteGpu = Boolean(h.hasDiscreteGpu);
+  const gpuVramMb = Number.isFinite(Number(h.gpuVramMb)) ? Math.max(0, Math.round(Number(h.gpuVramMb))) : 0;
+  const gpuName = typeof h.gpuName === 'string' && h.gpuName.trim() ? h.gpuName.trim().slice(0, 96) : null;
+  const summary = h.summary || formatHardwareSummary({ cpuCores, totalRamGb, hasDiscreteGpu, gpuVramMb, gpuName });
+
+  let subtier = 'tier-mobile-lite';
+  let executionMode = 'cpu';
+  let reason = '';
+
+  if ((hasDiscreteGpu && gpuVramMb >= 8192) || (hasDiscreteGpu && gpuVramMb >= 6144 && totalRamGb >= 32)) {
+    subtier = 'tier-flagship-fp16';
+    executionMode = 'gpu-with-cpu-fallback';
+    const vramGb = Math.round((gpuVramMb / 1024) * 10) / 10;
+    const gpuLabel = gpuName ? `${gpuName}（约 ${vramGb} GB 显存）` : `约 ${vramGb} GB 独立显卡`;
+    reason = `检测到 ${gpuLabel}，推荐旗舰全精度档（28L · FP16 · 1024 维），充分发挥独显算力获取最高语义保真度。`;
+  } else if ((hasDiscreteGpu && gpuVramMb >= 4096) || totalRamGb >= 16) {
+    subtier = 'tier-standard-int8';
+    executionMode = hasDiscreteGpu && gpuVramMb >= 4096 ? 'gpu-with-cpu-fallback' : 'cpu';
+    reason = hasDiscreteGpu && gpuVramMb >= 4096
+      ? `检测到独立显卡（约 ${Math.round((gpuVramMb / 1024) * 10) / 10} GB 显存），推荐标准高精度档（28L · INT8 · 1024 维），兼顾高召回精度与流畅速度。`
+      : `检测到 ${totalRamGb} GB 大内存，推荐标准高精度档（28L · INT8 · 1024 维），完整 28 层语义精度零妥协。`;
+  } else if ((totalRamGb >= 8 && (cpuCores === 0 || cpuCores >= 4 || hasDiscreteGpu)) || (hasDiscreteGpu && gpuVramMb >= 2048)) {
+    subtier = 'tier-balanced-q4';
+    executionMode = hasDiscreteGpu && gpuVramMb >= 2048 ? 'gpu-with-cpu-fallback' : 'cpu';
+    reason = `检测到主流配置（${totalRamGb || '?'} GB 内存），推荐均衡主力档（28L · Q4/INT8 · 512 维），体积减半同时保留接近满维的检索精度。`;
+  } else {
+    subtier = 'tier-mobile-lite';
+    executionMode = 'cpu';
+    reason = `检测到轻薄低配设备（内存约 ${totalRamGb || '?'} GB），推荐轻快省电档（14L · INT8 · 256 维 · ~310 MB），极致省内存且响应迅速。`;
+  }
+
+  const profile = ELASTIC_SUBTIER_PROFILES[subtier];
+  return {
+    family: ELASTIC_EMBEDDER_TIER_ID,
+    subtier,
+    recommendedSubtier: subtier,
+    dimension: profile.dimension,
+    layers: profile.layers,
+    dtype: profile.dtype,
+    approxSizeMb: profile.approxSizeMb,
+    sizeHint: profile.sizeHint,
+    displayName: profile.displayName,
+    shortName: profile.shortName,
+    executionMode,
+    headline: `自适应推荐 · ECHO-Qwen3-Elastic (${profile.shortName})`,
+    reason,
+    summary,
+  };
+}
+
+/**
  * 4 GB+ 独显或 16 GB+ 内存推荐旗舰底座 'qwen3-0.6b'，其余推荐内置轻量底座 'bge-small-zh'。
+ * 同时附带四档自适应 elasticRecommendation 供新手向导与高级配置一键选用。
  */
 export function recommendEmbedderTier(hw) {
   const h = hw && typeof hw === 'object' ? hw : {};
@@ -78,6 +152,7 @@ export function recommendEmbedderTier(hw) {
   const gpuVramMb = Number.isFinite(Number(h.gpuVramMb)) ? Math.max(0, Math.round(Number(h.gpuVramMb))) : 0;
   const gpuName = typeof h.gpuName === 'string' && h.gpuName.trim() ? h.gpuName.trim().slice(0, 96) : null;
   const summary = h.summary || formatHardwareSummary({ cpuCores, totalRamGb, hasDiscreteGpu, gpuVramMb, gpuName });
+  const elasticRecommendation = recommendElasticEmbedderTier(h);
 
   if (hasDiscreteGpu && gpuVramMb >= 4096) {
     const vramGb = Math.round((gpuVramMb / 1024) * 10) / 10;
@@ -90,6 +165,7 @@ export function recommendEmbedderTier(hw) {
       headline: '推荐升级旗舰语义底座 · Qwen3-Embedding-0.6B (1024d · GPU 加速)',
       reason: `检测到本机配有 ${gpuLabel}，可流畅运行旗舰底座 Qwen3-Embedding-0.6B（INT8 · 1024 维 · 32K 上下文），旧 512d 向量完全保留可随时无损回退。`,
       summary,
+      elasticRecommendation,
     };
   }
 
@@ -102,6 +178,7 @@ export function recommendEmbedderTier(hw) {
       headline: '推荐升级旗舰语义底座 · Qwen3-Embedding-0.6B (1024d · 16GB+ 内存)',
       reason: `检测到本机拥有 ${totalRamGb} GB 内存，推荐按需安装旗舰语义底座 Qwen3-Embedding-0.6B（INT8 · 1024 维 · 32K 上下文），后台增量建窗期间自动保持 512d 零停机检索。`,
       summary,
+      elasticRecommendation,
     };
   }
 
@@ -113,6 +190,7 @@ export function recommendEmbedderTier(hw) {
     headline: '推荐保持出厂轻量底座 · BGE-small-zh (512d · 零额外下载)',
     reason: `本机未检测到 4 GB+ 独显且内存约 ${totalRamGb || '?'} GB（< 16 GB），保持出厂内置 BGE-small-zh（512 维 · 24 MB）最省内存、响应最快。`,
     summary,
+    elasticRecommendation,
   };
 }
 
@@ -124,30 +202,53 @@ export function embedderPreferencePath(dataDir) {
 
 export function readEmbedderPreference(dataDir) {
   if (!dataDir) {
-    return { activeTier: DEFAULT_EMBEDDER_TIER, updatedAt: null, exists: false };
+    return { activeTier: DEFAULT_EMBEDDER_TIER, elasticSubtier: null, dimension: null, updatedAt: null, exists: false };
   }
   const fp = embedderPreferencePath(dataDir);
   try {
     if (!fs.existsSync(fp)) {
-      return { activeTier: DEFAULT_EMBEDDER_TIER, updatedAt: null, exists: false };
+      return { activeTier: DEFAULT_EMBEDDER_TIER, elasticSubtier: null, dimension: null, updatedAt: null, exists: false };
     }
     const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
     const tier = raw && EMBEDDER_PROFILES[raw.activeTier] ? raw.activeTier : DEFAULT_EMBEDDER_TIER;
+    const elasticSubtier = raw && typeof raw.elasticSubtier === 'string' && ELASTIC_SUBTIER_PROFILES[raw.elasticSubtier]
+      ? raw.elasticSubtier
+      : null;
+    const dimension = raw && Number.isInteger(Number(raw.dimension)) && ELASTIC_MATRYOSHKA_DIMS.includes(Number(raw.dimension))
+      ? Number(raw.dimension)
+      : null;
     return {
       activeTier: tier,
+      elasticSubtier,
+      dimension,
       updatedAt: raw && typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
       exists: true,
     };
   } catch {
-    return { activeTier: DEFAULT_EMBEDDER_TIER, updatedAt: null, exists: false };
+    return { activeTier: DEFAULT_EMBEDDER_TIER, elasticSubtier: null, dimension: null, updatedAt: null, exists: false };
   }
 }
 
-export function writeEmbedderPreference(dataDir, activeTier) {
+export function writeEmbedderPreference(dataDir, activeTier, opts = {}) {
   const profile = getEmbedderProfile(activeTier);
+  const existing = readEmbedderPreference(dataDir);
   const fp = embedderPreferencePath(dataDir);
+  let elasticSubtier = existing.elasticSubtier || null;
+  let dimension = existing.dimension || null;
+  if (opts && opts.elasticSubtier !== undefined) {
+    elasticSubtier = opts.elasticSubtier ? getElasticSubtierProfile(opts.elasticSubtier).id : null;
+  } else if (ELASTIC_SUBTIER_PROFILES[activeTier]) {
+    elasticSubtier = activeTier;
+  }
+  if (opts && opts.dimension !== undefined && opts.dimension !== null) {
+    dimension = normalizeMatryoshkaDim(opts.dimension);
+  } else if (elasticSubtier && !dimension) {
+    dimension = ELASTIC_SUBTIER_PROFILES[elasticSubtier].dimension;
+  }
   const payload = {
     activeTier: profile.tier,
+    ...(elasticSubtier ? { elasticSubtier } : {}),
+    ...(dimension ? { dimension } : {}),
     updatedAt: new Date().toISOString(),
   };
   atomicWriteJson(fp, payload);
@@ -159,9 +260,135 @@ export function writeEmbedderPreference(dataDir, activeTier) {
 export function buildEmbedderFileUrl(tier, remotePath, { useMirror = true } = {}) {
   const profile = getEmbedderProfile(tier);
   if (profile.tier !== 'qwen3-0.6b') {
-    throw Object.assign(new Error(`档位 ${profile.tier} 已内置，无需在线下载`), { code: 'TIER_NOT_DOWNLOADABLE' });
+    throw Object.assign(new Error(`档位 ${profile.tier} 不可通过 HuggingFace 单档接口下载`), { code: 'TIER_NOT_DOWNLOADABLE' });
   }
   return buildWhitelistedHfFileUrl(profile.modelId, remotePath, { useMirror });
+}
+
+export function loadElasticReleaseManifest({ manifestPath = null, dataDir = null, modelsRoot = null, modelDir = null } = {}) {
+  const fp = manifestPath && String(manifestPath).trim()
+    ? path.resolve(String(manifestPath).trim())
+    : resolveElasticManifestPath({ dataDir, modelsRoot, modelDir });
+  if (!fp || !fs.existsSync(fp)) {
+    return { manifest: null, manifestPath: null };
+  }
+  const raw = JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\ufeff/, ''));
+  if (!raw || typeof raw !== 'object') {
+    throw Object.assign(new Error('elastic_manifest.json 格式无效'), { code: 'INVALID_ELASTIC_MANIFEST' });
+  }
+  return { manifest: raw, manifestPath: fp };
+}
+
+/**
+ * 解析并校验 ECHO-Qwen3-Elastic 指定子档位的受控 GitHub Release 下载计划：
+ *   - 读取 elastic_manifest.json（支持显式传入对象、路径或自动发现）
+ *   - 校验所有下载 URL 必须命中受控白名单（官方 GitHub Releases 或 HF 白名单）
+ *   - 校验所有文件相对路径无路径遍历，并校验已声明的 SHA-256 格式
+ *   - 返回目标安装目录 `<modelsRoot>/echo-qwen3-elastic/<subtier>/` 与受控文件列表
+ */
+export function resolveElasticDownloadPlan(
+  subtier = 'tier-standard-int8',
+  {
+    manifest = null,
+    manifestPath = null,
+    dataDir = null,
+    modelsRoot = null,
+    modelDir = null,
+    requireSha256 = false,
+  } = {},
+) {
+  const subProfile = getElasticSubtierProfile(subtier);
+  let mf = manifest;
+  let resolvedManifestPath = manifestPath ? path.resolve(String(manifestPath)) : null;
+  if (!mf) {
+    const loaded = loadElasticReleaseManifest({ manifestPath, dataDir, modelsRoot, modelDir });
+    mf = loaded.manifest;
+    resolvedManifestPath = loaded.manifestPath;
+  }
+  if (!mf || !mf.tiers || !mf.tiers[subProfile.id]) {
+    throw Object.assign(
+      new Error(`未在 elastic_manifest.json 中找到档位 ${subProfile.id} 的发布清单`),
+      { code: 'ELASTIC_MANIFEST_MISSING' },
+    );
+  }
+
+  const tierSpec = mf.tiers[subProfile.id];
+  const hosting = mf.hosting && typeof mf.hosting === 'object' ? mf.hosting : {};
+  const releaseRepo = hosting.repo || 'cyanwell/dsh-agent-soul';
+  const releaseTag = hosting.releaseTag || mf.modelRevision || 'echo-qwen3-elastic-v1';
+
+  const mergedByLocalPath = new Map();
+  const rawList = [
+    ...(Array.isArray(mf.sharedFiles) ? mf.sharedFiles : []),
+    ...(Array.isArray(tierSpec.files) ? tierSpec.files : []),
+  ];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const localPath = String(item.localPath || '').trim().replace(/^[/\\]+/, '');
+    if (!localPath || localPath.includes('..') || localPath.includes('\\') || path.isAbsolute(localPath)) {
+      throw Object.assign(new Error(`非法的弹性模型本地路径：${String(item.localPath || '')}`), { code: 'INVALID_PATH' });
+    }
+    let fileUrl = item.url ? String(item.url).trim() : '';
+    if (!fileUrl && item.assetName) {
+      fileUrl = buildWhitelistedGithubReleaseUrl(releaseTag, item.assetName, { repo: releaseRepo });
+    }
+    if (!isAllowedModelUrl(fileUrl)) {
+      throw Object.assign(
+        new Error(`弹性模型下载地址不在白名单内：${localPath}`),
+        { code: 'DISALLOWED_URL' },
+      );
+    }
+    const rawSha = item.expectedSha256 !== undefined ? item.expectedSha256 : item.sha256;
+    const expectedSha256 = normalizeSha256Hex(rawSha);
+    const required = item.required !== false;
+    if (requireSha256 && required && !expectedSha256) {
+      throw Object.assign(
+        new Error(`弹性模型文件缺少 SHA-256 校验值：${localPath}`),
+        { code: 'MISSING_SHA256' },
+      );
+    }
+    mergedByLocalPath.set(localPath, {
+      name: item.assetName || path.basename(localPath),
+      localPath,
+      remotePath: item.assetName || localPath,
+      url: fileUrl,
+      approxBytes: Number(item.approxBytes) || 0,
+      expectedSha256,
+      required,
+    });
+  }
+
+  const files = Array.from(mergedByLocalPath.values());
+  if (!files.length) {
+    throw Object.assign(
+      new Error(`elastic_manifest.json 中档位 ${subProfile.id} 未声明可下载文件`),
+      { code: 'ELASTIC_MANIFEST_EMPTY' },
+    );
+  }
+
+  const targetDir = resolveEmbedderInstallDir(ELASTIC_EMBEDDER_TIER_ID, {
+    dataDir,
+    modelsRoot,
+    subtier: subProfile.id,
+  });
+
+  return {
+    family: ELASTIC_EMBEDDER_TIER_ID,
+    subtier: subProfile.id,
+    modelId: mf.modelId || EMBEDDER_PROFILES[ELASTIC_EMBEDDER_TIER_ID].modelId,
+    modelRevision: mf.modelRevision || releaseTag,
+    releaseRepo,
+    releaseTag,
+    dimension: Number(tierSpec.dimension) || subProfile.dimension,
+    layers: Number(tierSpec.layers) || subProfile.layers,
+    dtype: tierSpec.dtype || subProfile.dtype,
+    onnxFile: tierSpec.onnxFile || subProfile.onnxCandidates[0],
+    approxSizeMb: Number(tierSpec.approxSizeMb) || subProfile.approxSizeMb,
+    fallbackTier: tierSpec.fallbackTier || null,
+    manifestPath: resolvedManifestPath,
+    targetDir,
+    files,
+  };
 }
 
 // ── 索引快速统计：每个 tier 的句窗向量数量与覆盖率（纯覆盖索引，绝不扫正文）──
@@ -450,22 +677,36 @@ export function createEchoEmbedderManager({
     return null;
   }
 
-  function inspectTier(tier) {
+  function inspectTier(tier, { subtier = null } = {}) {
     const profile = getEmbedderProfile(tier);
+    const effectiveSubtier = subtier || (ELASTIC_SUBTIER_PROFILES[tier] ? tier : null);
     const resolvedDir = resolveEmbedderModelDir(profile.tier, {
       dataDir: resolvedDataDir,
       modelsRoot: resolvedModelsRoot,
+      subtier: effectiveSubtier,
     });
-    const installed = Boolean(resolvedDir && isEmbedderDirReady(resolvedDir, profile.tier));
+    const installed = Boolean(resolvedDir && isEmbedderDirReady(resolvedDir, profile.tier, { subtier: effectiveSubtier }));
+    let manifest = null;
+    if (profile.tier === ELASTIC_EMBEDDER_TIER_ID) {
+      manifest = installed
+        ? readElasticManifest(resolvedDir)
+        : loadElasticReleaseManifest({ dataDir: resolvedDataDir, modelsRoot: resolvedModelsRoot }).manifest;
+    }
+    const onnxFile = installed && profile.tier === ELASTIC_EMBEDDER_TIER_ID
+      ? resolveElasticOnnxFile(resolvedDir, { subtier: effectiveSubtier, manifest })
+      : profile.onnxFile;
     return {
       tier: profile.tier,
+      ...(effectiveSubtier ? { subtier: effectiveSubtier } : {}),
       installed,
       bundled: Boolean(profile.bundled),
       modelDir: installed ? resolvedDir : null,
       installTargetDir: resolveEmbedderInstallDir(profile.tier, {
         dataDir: resolvedDataDir,
         modelsRoot: resolvedModelsRoot,
+        ...(effectiveSubtier ? { subtier: effectiveSubtier } : {}),
       }),
+      ...(profile.tier === ELASTIC_EMBEDDER_TIER_ID ? { manifest, onnxFile } : {}),
     };
   }
 
@@ -473,21 +714,44 @@ export function createEchoEmbedderManager({
     return readEmbedderPreference(resolvedDataDir).activeTier;
   }
 
+  function configureElastic({ subtier, dimension = null, activate = false, db = null, dbPath: overrideDbPath = null } = {}) {
+    const subProfile = getElasticSubtierProfile(subtier);
+    const resolvedDim = dimension !== null && dimension !== undefined
+      ? normalizeMatryoshkaDim(dimension, subProfile.dimension)
+      : subProfile.dimension;
+    const inst = inspectTier(ELASTIC_EMBEDDER_TIER_ID, { subtier: subProfile.id });
+    const nextActiveTier = activate && inst.installed ? ELASTIC_EMBEDDER_TIER_ID : getActiveTier();
+    const saved = writeEmbedderPreference(resolvedDataDir, nextActiveTier, {
+      elasticSubtier: subProfile.id,
+      dimension: resolvedDim,
+    });
+    return {
+      ok: true,
+      configured: true,
+      activeTier: saved.activeTier,
+      effectiveSearchTier: getEffectiveSearchTier(db, { dbPath: overrideDbPath }),
+      elasticSubtier: saved.elasticSubtier,
+      dimension: saved.dimension,
+      installed: inst.installed,
+      modelDir: inst.modelDir,
+    };
+  }
+
   /**
    * 决定当下检索实际生效的底座：
-   *   - 仅当 activeTier === 'qwen3-0.6b'、已安装、且 meta.sqlite/vectors.sqlite 存在该底座非空句窗向量时返回 'qwen3-0.6b'；
-   *   - 其余任意情况（未安装 / 1024d 向量尚未建出 / db 不可用）一律安全透明回落 'bge-small-zh'，零停机、零报错！
+   *   - 仅当 activeTier === 'qwen3-0.6b' 或 'echo-qwen3-elastic'、已安装、且 meta.sqlite/vectors.sqlite 存在该底座非空句窗向量时返回对应底座；
+   *   - 其余任意情况（未安装 / 向量尚未建出 / db 不可用）一律安全透明回落 'bge-small-zh'，零停机、零报错！
    */
   function getEffectiveSearchTier(dbOrStore = null, opts = {}) {
     const activeTier = getActiveTier();
-    if (activeTier !== 'qwen3-0.6b') return 'bge-small-zh';
-    const inst = inspectTier('qwen3-0.6b');
+    if (activeTier !== 'qwen3-0.6b' && activeTier !== ELASTIC_EMBEDDER_TIER_ID) return 'bge-small-zh';
+    const inst = inspectTier(activeTier);
     if (!inst.installed) return 'bge-small-zh';
 
     const directDb = unwrapDb(dbOrStore);
     if (directDb) {
       try {
-        return hasWindowVectorsForTier(directDb, 'qwen3-0.6b', opts) ? 'qwen3-0.6b' : 'bge-small-zh';
+        return hasWindowVectorsForTier(directDb, activeTier, opts) ? activeTier : 'bge-small-zh';
       } catch {
         return 'bge-small-zh';
       }
@@ -498,7 +762,7 @@ export function createEchoEmbedderManager({
     let st = null;
     try {
       st = openMetaStore({ path: p, mode: 'readonly' });
-      return hasWindowVectorsForTier(st.db, 'qwen3-0.6b', opts) ? 'qwen3-0.6b' : 'bge-small-zh';
+      return hasWindowVectorsForTier(st.db, activeTier, opts) ? activeTier : 'bge-small-zh';
     } catch {
       return 'bge-small-zh';
     } finally {
@@ -506,9 +770,18 @@ export function createEchoEmbedderManager({
     }
   }
 
-  function startInstall({ tier = 'qwen3-0.6b', useMirror = true, force = false } = {}) {
+  function startInstall({
+    tier = 'qwen3-0.6b',
+    subtier = null,
+    elasticSubtier = null,
+    useMirror = true,
+    force = false,
+    manifest = null,
+    manifestPath = null,
+    requireSha256 = false,
+  } = {}) {
     const profile = getEmbedderProfile(tier);
-    if (profile.tier !== 'qwen3-0.6b') {
+    if (profile.tier === 'bge-small-zh') {
       return {
         ok: true,
         alreadyInstalled: true,
@@ -522,6 +795,81 @@ export function createEchoEmbedderManager({
         ok: true,
         alreadyRunning: true,
         tier: downloader.getActiveTier(),
+        download: snapshotDownload(),
+      };
+    }
+
+    if (profile.tier === ELASTIC_EMBEDDER_TIER_ID) {
+      const pref = readEmbedderPreference(resolvedDataDir);
+      const rawSubtier = subtier
+        || elasticSubtier
+        || (ELASTIC_SUBTIER_PROFILES[tier] ? tier : null)
+        || pref.elasticSubtier
+        || 'tier-standard-int8';
+      const subProfile = getElasticSubtierProfile(rawSubtier);
+      const existing = inspectTier(ELASTIC_EMBEDDER_TIER_ID, { subtier: subProfile.id });
+      if (existing.installed && !force) {
+        downloader.markReady(subProfile.id);
+        return {
+          ok: true,
+          alreadyInstalled: true,
+          tier: ELASTIC_EMBEDDER_TIER_ID,
+          subtier: subProfile.id,
+          modelDir: existing.modelDir,
+          download: snapshotDownload(),
+        };
+      }
+
+      const plan = resolveElasticDownloadPlan(subProfile.id, {
+        manifest,
+        manifestPath,
+        dataDir: resolvedDataDir,
+        modelsRoot: resolvedModelsRoot,
+        requireSha256: Boolean(requireSha256),
+      });
+
+      downloader.startBatch({
+        tier: subProfile.id,
+        targetDir: plan.targetDir,
+        files: plan.files,
+        useMirror: false,
+        buildUrl: (f) => f.url,
+        buildManifest: (fileRecords) => {
+          const downloadedMeta = {};
+          for (const r of fileRecords) {
+            downloadedMeta[r.localPath] = {
+              bytes: r.bytes,
+              sha256: r.sha256,
+              verifiedSha256: Boolean(r.verifiedSha256),
+              url: r.url,
+            };
+          }
+          return {
+            tier: ELASTIC_EMBEDDER_TIER_ID,
+            subtier: subProfile.id,
+            modelId: plan.modelId,
+            modelRevision: plan.modelRevision,
+            releaseRepo: plan.releaseRepo,
+            releaseTag: plan.releaseTag,
+            layers: plan.layers,
+            dimension: plan.dimension,
+            dtype: plan.dtype,
+            onnxFile: plan.onnxFile,
+            installedAt: new Date().toISOString(),
+            files: downloadedMeta,
+          };
+        },
+        cancelMessage: '下载已取消',
+      });
+
+      return {
+        ok: true,
+        started: true,
+        tier: ELASTIC_EMBEDDER_TIER_ID,
+        subtier: subProfile.id,
+        targetDir: plan.targetDir,
+        releaseRepo: plan.releaseRepo,
+        releaseTag: plan.releaseTag,
         download: snapshotDownload(),
       };
     }
@@ -640,6 +988,8 @@ export function createEchoEmbedderManager({
     };
     if (targetTier === 'qwen3-0.6b' && inst.modelDir) {
       env.ECHO_QWEN3_MODEL_DIR = inst.modelDir;
+    } else if (targetTier === ELASTIC_EMBEDDER_TIER_ID && inst.modelDir) {
+      env.ECHO_QWEN3_ELASTIC_DIR = inst.modelDir;
     }
 
     let child;
@@ -829,6 +1179,31 @@ export function createEchoEmbedderManager({
       };
     });
 
+    const pref = readEmbedderPreference(resolvedDataDir);
+    const elasticRec = recommendation.elasticRecommendation || recommendElasticEmbedderTier(hardware);
+    const selectedElasticSubtier = pref.elasticSubtier || elasticRec.subtier;
+    const selectedElasticDim = pref.dimension || (ELASTIC_SUBTIER_PROFILES[selectedElasticSubtier] && ELASTIC_SUBTIER_PROFILES[selectedElasticSubtier].dimension) || elasticRec.dimension;
+    const elasticInst = inspectTier(ELASTIC_EMBEDDER_TIER_ID, { subtier: selectedElasticSubtier });
+    const elasticSubtiers = ELASTIC_SUBTIER_IDS.map((id) => {
+      const sp = ELASTIC_SUBTIER_PROFILES[id];
+      const subInst = inspectTier(ELASTIC_EMBEDDER_TIER_ID, { subtier: id });
+      return {
+        id: sp.id,
+        displayName: sp.displayName,
+        shortName: sp.shortName,
+        layers: sp.layers,
+        dtype: sp.dtype,
+        dimension: sp.dimension,
+        approxSizeMb: sp.approxSizeMb,
+        sizeHint: sp.sizeHint,
+        recommendedFor: sp.recommendedFor,
+        tagline: sp.tagline,
+        recommended: elasticRec.subtier === id,
+        selected: selectedElasticSubtier === id,
+        installed: subInst.installed,
+      };
+    });
+
     return {
       ok: true,
       activeTier,
@@ -837,6 +1212,22 @@ export function createEchoEmbedderManager({
       recommendation,
       hardware,
       tiers,
+      elastic: {
+        family: ELASTIC_EMBEDDER_TIER_ID,
+        displayName: EMBEDDER_PROFILES[ELASTIC_EMBEDDER_TIER_ID].displayName,
+        installed: elasticInst.installed,
+        active: activeTier === ELASTIC_EMBEDDER_TIER_ID,
+        selectedSubtier: selectedElasticSubtier,
+        selectedDimension: selectedElasticDim,
+        recommendedSubtier: elasticRec.subtier,
+        recommendedDimension: elasticRec.dimension,
+        recommendation: elasticRec,
+        modelDir: elasticInst.modelDir,
+        installTargetDir: elasticInst.installTargetDir,
+        manifest: elasticInst.manifest || null,
+        supportedDims: [...ELASTIC_MATRYOSHKA_DIMS],
+        subtiers: elasticSubtiers,
+      },
       download: snapshotDownload(),
       buildJob: snapshotBuildJob(),
     };
@@ -861,6 +1252,7 @@ export function createEchoEmbedderManager({
     cancelDownload,
     waitForActiveDownload: () => downloader.waitForActive(),
     activateTier,
+    configureElastic,
     startWindowBuild,
     getDownloadProgress: snapshotDownload,
     getBuildJob: snapshotBuildJob,
@@ -882,10 +1274,13 @@ export function getDefaultEmbedderManager(dataDir, opts = {}) {
 
 export default {
   recommendEmbedderTier,
+  recommendElasticEmbedderTier,
   embedderPreferencePath,
   readEmbedderPreference,
   writeEmbedderPreference,
   buildEmbedderFileUrl,
+  loadElasticReleaseManifest,
+  resolveElasticDownloadPlan,
   hasWindowVectorsForTier,
   collectTierWindowStats,
   createEchoEmbedderManager,

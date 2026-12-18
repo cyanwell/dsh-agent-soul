@@ -366,24 +366,73 @@ pub fn resolve_code_dir(app_root: &Path) -> PathBuf {
     app_root.to_path_buf()
 }
 
-/// 探测 `data/token.txt`（支持 AGENT_SOUL_DATA、应用根 data/token.txt、工作目录 data/token.txt）。
+/// 从 `config.local.json` / `config.json` 中提取自定义 `dataDir`（按 `root` 解析相对路径）。
+fn read_configured_data_dir(root: &Path) -> Option<PathBuf> {
+    for fname in ["config.local.json", "config.json"] {
+        let fp = root.join(fname);
+        let Ok(raw) = fs::read_to_string(&fp) else {
+            continue;
+        };
+        let cleaned = raw.trim_start_matches('\u{feff}');
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) else {
+            continue;
+        };
+        if let Some(dir_str) = val
+            .get("dataDir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = PathBuf::from(dir_str);
+            return Some(if p.is_absolute() { p } else { root.join(p) });
+        }
+    }
+    None
+}
+
+/// 探测 `data/token.txt`（支持 AGENT_SOUL_DATA、config.json 自定义 dataDir、应用根 data/token.txt、工作目录 data/token.txt 及 LOCALAPPDATA 兜底）。
 pub fn discover_token(app_root: Option<&Path>) -> Option<String> {
     let mut paths = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
     if let Ok(data_dir) = env::var("AGENT_SOUL_DATA") {
         let d = data_dir.trim();
         if !d.is_empty() {
-            paths.push(PathBuf::from(d).join("token.txt"));
+            push_unique(PathBuf::from(d).join("token.txt"));
         }
     }
     if let Some(root) = app_root {
-        paths.push(root.join("data").join("token.txt"));
+        if let Some(cfg_data) = read_configured_data_dir(root) {
+            push_unique(cfg_data.join("token.txt"));
+        }
+        push_unique(root.join("data").join("token.txt"));
         let code_dir = resolve_code_dir(root);
         if code_dir != root {
-            paths.push(code_dir.join("data").join("token.txt"));
+            if let Some(cfg_data) = read_configured_data_dir(&code_dir) {
+                push_unique(cfg_data.join("token.txt"));
+            }
+            push_unique(code_dir.join("data").join("token.txt"));
         }
     }
     if let Ok(cwd) = env::current_dir() {
-        paths.push(cwd.join("data").join("token.txt"));
+        if let Some(cfg_data) = read_configured_data_dir(&cwd) {
+            push_unique(cfg_data.join("token.txt"));
+        }
+        push_unique(cwd.join("data").join("token.txt"));
+    }
+    if let Ok(local_app) = env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            push_unique(
+                PathBuf::from(trimmed)
+                    .join("AgentSoul")
+                    .join("data")
+                    .join("token.txt"),
+            );
+        }
     }
 
     for p in paths {

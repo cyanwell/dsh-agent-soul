@@ -762,6 +762,7 @@
             </div>
           </div>
         </div>
+        <div id="dualUpdateSettingsMount" style="margin-top:12px"></div>
       </section>
 
       <!-- 3c. Wave 6.5：编码与自动化审查控制面 -->
@@ -2230,7 +2231,19 @@ mountWave65SettingsPanels();
 mountWave7HostPanels();
 mountWave10Live2dPetPanel();
 </script>
+<script src="/public/update-center.js" defer></script>
 <script src="/notify-client.js" defer></script>
 <script type="module" src="/notify-settings.js"></script>
+<script>
+window.addEventListener('DOMContentLoaded', () => {
+  if (window.AgentSoulUpdateCenter) {
+    const mount = document.getElementById('dualUpdateSettingsMount');
+    if (mount) {
+      window.AgentSoulUpdateCenter.mountSettingsSection(mount);
+    }
+    window.AgentSoulUpdateCenter.initAutoCheck(2500);
+  }
+});
+</script>
 </body>
 </html>

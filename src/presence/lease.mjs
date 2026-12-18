@@ -82,7 +82,7 @@ function withFileLock(lockPath, fn) {
       fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, 'utf8');
       break;
     } catch (e) {
-      if (e && e.code === 'EEXIST') {
+      if (e && (e.code === 'EEXIST' || e.code === 'EPERM' || e.code === 'EBUSY')) {
         try {
           const st = fs.statSync(lockPath);
           if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
@@ -90,7 +90,7 @@ function withFileLock(lockPath, fn) {
             continue;
           }
         } catch { /* ignore race */ }
-        busySleepMs(5 + (i % 10));
+        busySleepMs(2 + (i % 5));
         continue;
       }
       throw e;
@@ -264,13 +264,25 @@ export function createChannelLeaseManager({
   const useDisk = Boolean(persist && dataDir);
   let memChannels = new Map();
   let memStoreVersion = 0;
+  let memDiskStamp = '';
+
+  const readFileStamp = (fp) => {
+    try {
+      const st = fs.statSync(fp);
+      return `${st.size}:${Math.floor(st.mtimeMs)}`;
+    } catch {
+      return '';
+    }
+  };
 
   // 启动仅尝试只读加载（不写盘）；如坏文件则后续写操作直接 fail-closed
   if (useDisk) {
-    const loaded = parseLeaseStoreFile(leasesFilePathOf(dataDir), defaultTtlMs, maxTtlMs);
+    const fp = leasesFilePathOf(dataDir);
+    const loaded = parseLeaseStoreFile(fp, defaultTtlMs, maxTtlMs);
     if (loaded.ok) {
       memChannels = loaded.channels;
       memStoreVersion = loaded.storeVersion;
+      memDiskStamp = loaded.exists ? readFileStamp(fp) : '';
     }
   }
 
@@ -357,13 +369,15 @@ export function createChannelLeaseManager({
           serialized.channels[cid] = rec;
         }
         try {
-          atomicWriteJson(fp, serialized, { mode: PRIVATE_FILE_MODE });
+          // 租约心跳属于高频易失状态，保留原子 .tmp+rename 写防撕裂，跳过每次同步 fsync 避免堵死主线程
+          atomicWriteJson(fp, serialized, { mode: PRIVATE_FILE_MODE, durable: false });
         } catch {
           return { ok: false, statusCode: 503, code: 'LEASE_PERSIST_FAILED', error: '通道租约落盘失败，已拒绝本次状态提交' };
         }
         // 仅在持久化成功后提交内存态
         memChannels = workMap;
         memStoreVersion = nextVersion;
+        memDiskStamp = readFileStamp(fp);
         return txRes.result;
       });
     } catch {
@@ -748,6 +762,44 @@ export function createChannelLeaseManager({
     return { ok: true, channels: disk.channels };
   }
 
+  /**
+   * 零写盘快速验租（供高频 outbox/dispatch 热路径使用）：
+   * - 不加文件锁、不做磁盘写；按文件 stamp 校验跨进程一致性，坏账本仍严格 fail-closed 返回 503；
+   * - 返回 needsRenew 提示调用方仅在距过期不足 TTL 的 50% 时才顺带续期写盘。
+   */
+  function verifyActiveLease({
+    channelId,
+    runtime,
+    instanceId,
+    leaseEpoch,
+    leaseHandle,
+    leaseToken,
+  } = {}) {
+    const v = validateRuntimeAndChannel(channelId, runtime, instanceId);
+    if (!v.ok) return v;
+    const snap = readSnapshotReadonly();
+    if (!snap.ok) {
+      return { ok: false, statusCode: 503, code: snap.code || 'LEASE_STORE_CORRUPT', error: snap.error || '通道租约账本损坏' };
+    }
+    const nowMs = now();
+    const rec = snap.channels.get(v.channelId);
+    if (!rec) {
+      return { ok: false, statusCode: 404, code: 'CHANNEL_LEASE_NOT_FOUND', error: '通道无租约记录' };
+    }
+    const check = verifyHolder(rec, { runtime: v.runtime, instanceId: v.instanceId, leaseEpoch, leaseHandle, leaseToken }, nowMs);
+    if (!check.ok) return check;
+    const ttl = rec.ttlMs || defaultTtlMs;
+    const remainingMs = rec.expiresAtMs != null ? Math.max(0, rec.expiresAtMs - nowMs) : 0;
+    return {
+      ok: true,
+      statusCode: 200,
+      leaseEpoch: rec.leaseEpoch,
+      remainingMs,
+      needsRenew: remainingMs < Math.floor(ttl * 0.5),
+      lease: toPublicLeaseView(rec, nowMs),
+    };
+  }
+
   function getLease(channelId) {
     const snap = readSnapshotReadonly();
     if (!snap.ok) return null;
@@ -778,6 +830,7 @@ export function createChannelLeaseManager({
     acquire,
     renew,
     release,
+    verifyActiveLease,
     recordEventCursor,
     expireStaleLeases,
     getLease,

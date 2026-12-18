@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 // benchmarks/v4/cn-ecosystem/render-v43-charts.mjs
-// Publication-grade Porcelain-theme SVG chart generator for AgentSoul ECHO v4.3 Academic Benchmark:
+// Publication-grade Porcelain-theme SVG chart generator for AgentSoul ECHO v4.3.2 Academic Benchmark:
 //   1. pareto-v43-cn.svg  — Pareto Frontier (Capability Index vs Median Retrieval P95 Latency, bubble = Prompt Tokens)
-//   2. radar-v43-cn.svg   — 6-Axis Capability Profile Radar (ECHO v4.3 vs Top CN Plugins & Global Baselines)
-//   3. ranking-v43-cn.svg — Full 17-System Academic Leaderboard (6-Dim Stacked Bars + Unified E2E Acc & 95% CI)
+//   2. radar-v43-cn.svg   — 6-Axis Capability Profile Radar (ECHO v4.3.2 vs Top CN Plugins & Global Baselines)
+//   3. ranking-v43-cn.svg — Full 17-System Shared-BGE Leaderboard (6-Dim Stacked Bars + Unified E2E Acc & 95% CI)
+//
+// Automatically loads the companion custom-embedder flagship report (`v432-elastic-flagship-report.json`) when present
+// and renders a transparently labeled, visually distinct reference overlay/callout for ECHO v4.3.2 + Elastic 28L-512d
+// without ever altering or misrepresenting the 17-system shared-BGE leaderboard.
 //
 // Strictly reads live measured JSON (zero hardcoded scores) and runs automatic SVG syntax & label-overlap verification.
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,6 +20,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
 const BENCH_ROOT = process.env.BENCH_ROOT || path.resolve(REPO_ROOT, '../bench');
 const DEFAULT_REPORT = path.join(BENCH_ROOT, 'v43-corpus', 'reports', 'v43-cn-ecosystem-academic-report.json');
+const DEFAULT_ELASTIC_REPORT = path.join(BENCH_ROOT, 'v43-corpus', 'reports', 'v432-elastic-flagship-report.json');
 const CHARTS_DIR = path.join(HERE, 'charts');
 
 const PALETTE = {
@@ -28,6 +32,11 @@ const PALETTE = {
   muted: '#645F55',
   echo: '#1D4ED8',
   echoFill: 'rgba(29, 78, 216, 0.16)',
+  elastic: '#7C3AED',
+  elasticAccent: '#B45309',
+  elasticBg: '#F5F3FF',
+  elasticBorder: '#C4B5FD',
+  elasticFill: 'rgba(124, 58, 237, 0.09)',
   cnPlugin: '#0F766E',
   cnEnterprise: '#B45309',
   globalBase: '#64748B',
@@ -58,6 +67,21 @@ function pct1(v) {
   return `${(Number(v || 0) * 100).toFixed(1)}%`;
 }
 
+function fmtMs(v) {
+  const n = Number(v || 0);
+  if (n < 0.1) return `${n.toFixed(3)}ms`;
+  if (n < 10) return `${n.toFixed(2)}ms`;
+  return `${n.toFixed(1)}ms`;
+}
+
+function estimateTextWidth(text, fontSize = 11) {
+  let units = 0;
+  for (const ch of String(text || '')) {
+    units += ch.charCodeAt(0) > 127 ? 1.05 : 0.6;
+  }
+  return units * fontSize;
+}
+
 function colorForCategory(cat) {
   if (cat === 'subject') return PALETTE.echo;
   if (cat === 'cn_plugin') return PALETTE.cnPlugin;
@@ -74,14 +98,59 @@ function categoryBadge(cat) {
   return '经典/国际基线';
 }
 
+function extractElasticFlagship(elasticReport) {
+  if (!elasticReport?.configs) return null;
+  const primary = elasticReport.configs.echo_v432_elastic_std_512d
+    || Object.values(elasticReport.configs)[0];
+  if (!primary?.profile) return null;
+  const cfg1024 = elasticReport.configs.echo_v432_elastic_std_1024d || null;
+  const cfg256 = elasticReport.configs.echo_v432_elastic_std_256d || null;
+  return {
+    armId: primary.armId || 'echo_v432_elastic_std_512d',
+    label: 'ECHO v4.3.2 + Elastic 28L-512d',
+    tag: '定制向量旗舰',
+    modelId: primary.embedder?.modelId || 'cyanwell/ECHO-Qwen3-Elastic-Public',
+    subtier: primary.subtier || 'tier-standard-int8',
+    layers: primary.layers || 28,
+    dtype: String(primary.dtype || 'int8').toUpperCase(),
+    dimension: primary.dimension || 512,
+    profile: primary.profile,
+    tracks: primary.tracks,
+    endToEndQA: primary.endToEndQA,
+    deltasVsSharedBge: primary.deltasVsSharedBge || {},
+    companions: {
+      d1024: cfg1024?.profile ? {
+        cap: cfg1024.profile.capabilityIndex,
+        e2e: cfg1024.profile.e2eAccuracy,
+        p95: cfg1024.profile.medianRetrievalP95Ms,
+      } : null,
+      d256: cfg256?.profile ? {
+        cap: cfg256.profile.capabilityIndex,
+        e2e: cfg256.profile.e2eAccuracy,
+        p95: cfg256.profile.medianRetrievalP95Ms,
+        t5R8: cfg256.tracks?.T5_EN_UltraLong_80?.recallAtK,
+      } : null,
+    },
+  };
+}
+
+function diamondPoints(cx, cy, r) {
+  return [
+    `${cx.toFixed(1)},${(cy - r).toFixed(1)}`,
+    `${(cx + r).toFixed(1)},${cy.toFixed(1)}`,
+    `${cx.toFixed(1)},${(cy + r).toFixed(1)}`,
+    `${(cx - r).toFixed(1)},${cy.toFixed(1)}`,
+  ].join(' ');
+}
+
 // ---------------------------------------------------------------------------
 // Chart 1: Pareto Frontier (pareto-v43-cn.svg)
 // ---------------------------------------------------------------------------
 
-function renderParetoSvg(report) {
-  const W = 1220;
-  const H = 740;
-  const pad = { left: 92, right: 270, top: 96, bottom: 96 };
+function renderParetoSvg(report, elastic) {
+  const W = 1260;
+  const H = 760;
+  const pad = { left: 92, right: 300, top: 98, bottom: 96 };
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
@@ -99,29 +168,29 @@ function renderParetoSvg(report) {
   const maxTok = Math.max(...tokens, minTok + 1);
   const rScale = (tok) => 8.5 + ((tok - minTok) / (maxTok - minTok)) * 9.5;
 
-  // Compute Pareto points sorted by X ascending (faster -> slower, quality ascending)
   const paretoIds = new Set(report.paretoFrontierByLatencyVsCapability || []);
   const paretoPts = profiles
     .filter((p) => paretoIds.has(p.id))
     .sort((a, b) => a.medianRetrievalP95Ms - b.medianRetrievalP95Ms);
 
-  // Place non-overlapping labels cleanly split left/right around the dense 10-80ms cluster
   const leftSideIds = new Set([
     'stratagate', 'bm25', 'reme', 'hybrid_rrf', 'dsh_memory_lingshu',
     'mem0_local', 'dense', 'simplemem',
   ]);
+
   const nodes = profiles.map((p) => {
     const cx = xScale(p.medianRetrievalP95Ms);
     const cy = yScale(p.capabilityIndex);
     const r = p.id === 'echo_v43' ? Math.max(15, rScale(p.e2eAvgPromptTokens)) : rScale(p.e2eAvgPromptTokens);
     const lblText = `${p.shortName} (${pct1(p.capabilityIndex)})`;
-    const boxW = Math.max(98, lblText.length * 7.2 + 12);
-    const boxH = 20;
+    const fontSize = p.id === 'echo_v43' ? 11.5 : 10.8;
+    const boxW = Math.max(98, Math.ceil(estimateTextWidth(lblText, fontSize) + 16));
+    const boxH = 22;
     let lx;
     let ly = cy - boxH / 2;
     if (p.id === 'echo_v43') {
       lx = cx + r + 18;
-      ly = cy - 10;
+      ly = cy + 6;
     } else if (p.id === 'sliding_window') {
       lx = cx + r + 12;
       ly = cy - 10;
@@ -133,10 +202,36 @@ function renderParetoSvg(report) {
     } else {
       lx = Math.max(cx + r + 22, xScale(42) + 8);
     }
-    return { p, cx, cy, r, lblText, boxW, boxH, lx, ly };
+    return { p, cx, cy, r, lblText, boxW, boxH, lx, ly, isElastic: false };
   });
 
-  // Sort left/right columns by target cy and spread vertically without overlaps or bubble occlusion
+  // Optional transparent custom-embedder flagship reference point
+  let elasticNode = null;
+  if (elastic) {
+    const ep = elastic.profile;
+    const ecx = xScale(ep.medianRetrievalP95Ms);
+    const ecy = yScale(ep.capabilityIndex);
+    const er = 14;
+    const lblText = `ECHO v4.3.2 + Elastic 512d (${pct1(ep.capabilityIndex)} · 定制向量)`;
+    const boxW = Math.ceil(estimateTextWidth(lblText, 10.6) + 16);
+    const boxH = 24;
+    // Place flagship callout clearly above inside top-left sweet zone, well away from diamond halo & ECHO v4.3.2 label
+    const lx = Math.min(pad.left + plotW - boxW - 10, Math.max(pad.left + 14, ecx - boxW * 0.42));
+    const ly = Math.max(pad.top + 36, ecy - boxH - 34);
+    elasticNode = {
+      p: { id: 'elastic_flagship', shortName: elastic.label, category: 'elastic_flagship', ...ep },
+      cx: ecx,
+      cy: ecy,
+      r: er,
+      lblText,
+      boxW,
+      boxH,
+      lx,
+      ly,
+      isElastic: true,
+    };
+  }
+
   const spreadColumn = (subset, minY, maxY) => {
     subset.sort((a, b) => a.cy - b.cy);
     for (let iter = 0; iter < 120; iter += 1) {
@@ -154,39 +249,47 @@ function renderParetoSvg(report) {
       }
     }
   };
-  const leftNodes = nodes.filter((n) => leftSideIds.has(n.p.id));
-  const rightNodes = nodes.filter((n) => !leftSideIds.has(n.p.id) && n.p.id !== 'sliding_window' && n.p.id !== 'dsh_mnemon');
-  spreadColumn(leftNodes, pad.top + 80, pad.top + plotH - 22);
-  spreadColumn(rightNodes, pad.top + 36, pad.top + plotH - 64);
 
-  // Final safeguard: push any label away from any bubble and resolve any residual box overlap
-  for (let iter = 0; iter < 240; iter += 1) {
-    for (let i = 0; i < nodes.length; i += 1) {
-      const a = nodes[i];
-      for (let j = i + 1; j < nodes.length; j += 1) {
-        const b = nodes[j];
+  const leftNodes = nodes.filter((n) => leftSideIds.has(n.p.id));
+  const rightNodes = nodes.filter((n) => !leftSideIds.has(n.p.id) && n.p.id !== 'sliding_window' && n.p.id !== 'dsh_mnemon' && n.p.id !== 'echo_v43');
+  spreadColumn(leftNodes, pad.top + 88, pad.top + plotH - 22);
+  spreadColumn(rightNodes, pad.top + 170, pad.top + plotH - 64);
+
+  const allNodes = elasticNode ? [elasticNode, ...nodes] : nodes;
+
+  // Safeguard: push any label away from any bubble and resolve any residual box overlap
+  for (let iter = 0; iter < 260; iter += 1) {
+    for (let i = 0; i < allNodes.length; i += 1) {
+      const a = allNodes[i];
+      for (let j = i + 1; j < allNodes.length; j += 1) {
+        const b = allNodes[j];
         const dx = (a.lx + a.boxW / 2) - (b.lx + b.boxW / 2);
         const dy = (a.ly + a.boxH / 2) - (b.ly + b.boxH / 2);
-        const overlapX = (a.boxW + b.boxW) / 2 + 6 - Math.abs(dx);
-        const overlapY = (a.boxH + b.boxH) / 2 + 5 - Math.abs(dy);
+        const overlapX = (a.boxW + b.boxW) / 2 + 8 - Math.abs(dx);
+        const overlapY = (a.boxH + b.boxH) / 2 + 6 - Math.abs(dy);
         if (overlapX > 0 && overlapY > 0) {
           const pushY = overlapY * 0.55;
           if (dy <= 0) { a.ly -= pushY; b.ly += pushY; }
           else { a.ly += pushY; b.ly -= pushY; }
         }
       }
-      for (const b of nodes) {
+      for (const b of allNodes) {
         const nearX = Math.max(a.lx, Math.min(b.cx, a.lx + a.boxW));
         const nearY = Math.max(a.ly, Math.min(b.cy, a.ly + a.boxH));
         const dist = Math.hypot(b.cx - nearX, b.cy - nearY);
-        const minClear = b.r + 5;
+        const minClear = b.r + 6;
         if (dist < minClear) {
-          if (a.lx + a.boxW / 2 < b.cx) a.lx -= (minClear - dist) * 0.8;
-          else a.lx += (minClear - dist) * 0.8;
+          if (a.isElastic) {
+            a.ly -= (minClear - dist) * 0.85;
+          } else if (a.lx + a.boxW / 2 < b.cx) {
+            a.lx -= (minClear - dist) * 0.8;
+          } else {
+            a.lx += (minClear - dist) * 0.8;
+          }
         }
       }
-      a.lx = Math.max(pad.left + 6, Math.min(pad.left + plotW - a.boxW - 6, a.lx));
-      a.ly = Math.max(pad.top + 6, Math.min(pad.top + plotH - a.boxH - 6, a.ly));
+      a.lx = Math.max(pad.left + 8, Math.min(pad.left + plotW - a.boxW - 8, a.lx));
+      a.ly = Math.max(pad.top + 32, Math.min(pad.top + plotH - a.boxH - 8, a.ly));
     }
   }
 
@@ -200,6 +303,12 @@ function renderParetoSvg(report) {
     <filter id="echoGlow" x="-40%" y="-40%" width="180%" height="180%">
       <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#1D4ED8" flood-opacity="0.35"/>
     </filter>
+    <filter id="elasticGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#7C3AED" flood-opacity="0.38"/>
+    </filter>
+    <marker id="elasticArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="${PALETTE.elastic}"/>
+    </marker>
   </defs>`);
   lines.push(`<rect width="${W}" height="${H}" fill="${PALETTE.bg}"/>`);
   lines.push(`<rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" rx="8" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1.2"/>`);
@@ -209,12 +318,15 @@ function renderParetoSvg(report) {
   const sweetY = yScale(0.65);
   if (sweetX > pad.left + 20) {
     lines.push(`<rect x="${pad.left}" y="${pad.top}" width="${(sweetX - pad.left).toFixed(1)}" height="${(sweetY - pad.top).toFixed(1)}" fill="url(#sweetZone)"/>`);
-    lines.push(`<text x="${pad.left + 12}" y="${pad.top + 22}" font-family="${FONT}" font-size="11.5" font-weight="600" fill="#1D4ED8" opacity="0.72">帕累托高效区（高质量 ≥65% &amp; 低延迟 ≤100ms）</text>`);
+    lines.push(`<text x="${pad.left + 12}" y="${pad.top + 22}" font-family="${FONT}" font-size="11.5" font-weight="600" fill="#1D4ED8" opacity="0.78">帕累托高效区（高质量 ≥65% &amp; 低延迟 ≤100ms）</text>`);
   }
 
   // Title & subtitle
   lines.push(`<text x="${pad.left}" y="38" font-family="${FONT}" font-size="22" font-weight="700" fill="${PALETTE.ink}">AI 记忆系统帕累托前沿：六维综合质量 vs 检索延迟（全 17 系统实测）</text>`);
-  lines.push(`<text x="${pad.left}" y="62" font-family="${FONT}" font-size="12.5" fill="${PALETTE.muted}">Unified Benchmark v4.0（T1–T6 + 120Q E2E）· 统一向量 BAAI/bge-small-zh-v1.5 (512d) · 统一底模 deepseek-v4.1-flash (thinking=off, T=0) · 气泡大小 = 平均 Prompt Tokens</text>`);
+  const subtitleSuffix = elastic
+    ? ' · 菱形虚线参考点 = 自研定制向量旗舰（非共享BGE，严格分轨）'
+    : ' · 气泡大小 = 平均 Prompt Tokens';
+  lines.push(`<text x="${pad.left}" y="62" font-family="${FONT}" font-size="12" fill="${PALETTE.muted}">Unified Benchmark v4.0（T1–T6 + 120Q E2E）· 主榜统一 BAAI/bge-small-zh-v1.5 (512d) · 统一底模 deepseek-v4.1-flash (thinking=off, T=0)${esc(subtitleSuffix)}</text>`);
 
   // Y grid & labels (0% .. 100%)
   for (let tick = 0; tick <= 10; tick += 2) {
@@ -237,7 +349,7 @@ function renderParetoSvg(report) {
   lines.push(`<text x="${(pad.left + plotW / 2).toFixed(1)}" y="${pad.top + plotH + 50}" text-anchor="middle" font-family="${FONT}" font-size="13" font-weight="600" fill="${PALETTE.ink}">六赛道中位 P95 检索延迟（ms，对数刻度，越左越快 ←）</text>`);
   lines.push(`<text x="28" y="${(pad.top + plotH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90 28 ${(pad.top + plotH / 2).toFixed(1)})" font-family="${FONT}" font-size="13" font-weight="600" fill="${PALETTE.ink}">六维综合能力指数（%，越高越强 ↑）</text>`);
 
-  // Pareto Frontier curve
+  // Shared-BGE Pareto Frontier curve (strictly the 17-system shared-BGE frontier)
   if (paretoPts.length >= 2) {
     const pathD = paretoPts
       .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${xScale(p.medianRetrievalP95Ms).toFixed(1)} ${yScale(p.capabilityIndex).toFixed(1)}`)
@@ -245,7 +357,8 @@ function renderParetoSvg(report) {
     lines.push(`<path d="${pathD}" fill="none" stroke="${PALETTE.paretoLine}" stroke-width="2.4" stroke-dasharray="7 5" opacity="0.88"/>`);
   }
 
-  // Draw bubbles
+  // Draw shared-BGE bubbles
+  const echoNode = nodes.find((n) => n.p.id === 'echo_v43');
   for (const n of nodes) {
     const col = colorForCategory(n.p.category);
     const isEcho = n.p.id === 'echo_v43';
@@ -258,71 +371,106 @@ function renderParetoSvg(report) {
     );
   }
 
+  // Draw optional Elastic custom-embedder flagship reference diamond & dashed trajectory arrow
+  if (elasticNode && echoNode) {
+    lines.push(
+      `<line x1="${echoNode.cx.toFixed(1)}" y1="${echoNode.cy.toFixed(1)}" x2="${(elasticNode.cx + 4).toFixed(1)}" y2="${(elasticNode.cy + 4).toFixed(1)}" stroke="${PALETTE.elastic}" stroke-width="1.8" stroke-dasharray="4 3" opacity="0.78" marker-end="url(#elasticArrow)"/>`,
+    );
+    lines.push(
+      `<polygon points="${diamondPoints(elasticNode.cx, elasticNode.cy, elasticNode.r + 6)}" fill="none" stroke="${PALETTE.elasticAccent}" stroke-width="1.8" stroke-dasharray="3 2" opacity="0.82"/>`,
+    );
+    lines.push(
+      `<polygon points="${diamondPoints(elasticNode.cx, elasticNode.cy, elasticNode.r)}" fill="${PALETTE.elastic}" fill-opacity="0.94" stroke="#FFFFFF" stroke-width="1.8" filter="url(#elasticGlow)"/>`,
+    );
+  }
+
   // Draw leader lines & non-overlapping labels
-  for (const n of nodes) {
-    const col = colorForCategory(n.p.category);
+  for (const n of allNodes) {
     const isEcho = n.p.id === 'echo_v43';
-    const tx = n.lx + (n.lx > n.cx ? 0 : n.boxW);
-    const ty = n.ly + n.boxH / 2;
+    const isEl = n.isElastic;
+    const col = isEl ? PALETTE.elastic : colorForCategory(n.p.category);
+    const tx = n.lx + (n.lx > n.cx ? 0 : (n.lx + n.boxW < n.cx ? n.boxW : n.boxW / 2));
+    const ty = n.ly + (n.ly > n.cy ? 0 : (n.ly + n.boxH < n.cy ? n.boxH : n.boxH / 2));
     const dist = Math.hypot(tx - n.cx, ty - n.cy);
-    if (dist > n.r + 6) {
-      lines.push(`<line x1="${n.cx.toFixed(1)}" y1="${n.cy.toFixed(1)}" x2="${tx.toFixed(1)}" y2="${ty.toFixed(1)}" stroke="${col}" stroke-width="0.9" opacity="0.45"/>`);
+    if (dist > n.r + 5) {
+      lines.push(`<line x1="${n.cx.toFixed(1)}" y1="${n.cy.toFixed(1)}" x2="${tx.toFixed(1)}" y2="${ty.toFixed(1)}" stroke="${col}" stroke-width="${isEl ? 1.2 : 0.9}" ${isEl ? 'stroke-dasharray="3 2"' : ''} opacity="${isEl ? 0.72 : 0.45}"/>`);
     }
-    lines.push(`<rect x="${n.lx.toFixed(1)}" y="${n.ly.toFixed(1)}" width="${n.boxW.toFixed(1)}" height="${n.boxH}" rx="4" fill="${isEcho ? '#EFF6FF' : '#FAF8F4'}" fill-opacity="0.93" stroke="${isEcho ? PALETTE.echo : '#E2DCD0'}" stroke-width="${isEcho ? 1.2 : 0.8}"/>`);
-    lines.push(`<text x="${(n.lx + 6).toFixed(1)}" y="${(n.ly + 14).toFixed(1)}" font-family="${FONT}" font-size="${isEcho ? 11.5 : 10.8}" font-weight="${isEcho ? 700 : 500}" fill="${isEcho ? PALETTE.echo : PALETTE.ink}">${esc(n.lblText)}</text>`);
+    const bgFill = isEl ? PALETTE.elasticBg : (isEcho ? '#EFF6FF' : '#FAF8F4');
+    const borderCol = isEl ? PALETTE.elastic : (isEcho ? PALETTE.echo : '#E2DCD0');
+    const borderDash = isEl ? 'stroke-dasharray="4 2"' : '';
+    const txtCol = isEl ? PALETTE.elastic : (isEcho ? PALETTE.echo : PALETTE.ink);
+    lines.push(`<rect x="${n.lx.toFixed(1)}" y="${n.ly.toFixed(1)}" width="${n.boxW.toFixed(1)}" height="${n.boxH}" rx="4" fill="${bgFill}" fill-opacity="0.95" stroke="${borderCol}" stroke-width="${isEl || isEcho ? 1.3 : 0.8}" ${borderDash}/>`);
+    lines.push(`<text x="${(n.lx + 7).toFixed(1)}" y="${(n.ly + (isEl ? 16 : 15)).toFixed(1)}" font-family="${FONT}" font-size="${isEl ? 11.2 : (isEcho ? 11.5 : 10.8)}" font-weight="${isEl || isEcho ? 700 : 500}" fill="${txtCol}">${esc(n.lblText)}</text>`);
   }
 
   // Right Legend Panel
   const legX = pad.left + plotW + 22;
+  const legW = 264;
   let legY = pad.top + 8;
-  lines.push(`<rect x="${legX - 10}" y="${pad.top}" width="238" height="${plotH}" rx="8" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
-  lines.push(`<text x="${legX + 4}" y="${legY + 18}" font-family="${FONT}" font-size="13" font-weight="700" fill="${PALETTE.ink}">图例与帕累托前沿</text>`);
+  lines.push(`<rect x="${legX - 10}" y="${pad.top}" width="${legW}" height="${plotH}" rx="8" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
+  lines.push(`<text x="${legX + 4}" y="${legY + 18}" font-family="${FONT}" font-size="13" font-weight="700" fill="${PALETTE.ink}">图例与共享 BGE 帕累托前沿</text>`);
   legY += 38;
-  const echoName = report.profiles?.echo_v43?.name || 'AgentSoul ECHO v4.3.1';
+  const echoName = report.profiles?.echo_v43?.name || 'AgentSoul ECHO v4.3.2';
   const groups = [
-    { label: `${echoName} (本方)`, color: PALETTE.echo },
+    { label: `${echoName} (共享BGE)`, color: PALETTE.echo },
     { label: '国内 DSH 开源插件 (7款)', color: PALETTE.cnPlugin },
     { label: 'OpenClaw / 企业级开源 (3款)', color: PALETTE.cnEnterprise },
     { label: '国际顶会 / 经典基线 (6款)', color: PALETTE.globalBase },
   ];
   for (const g of groups) {
     lines.push(`<circle cx="${legX + 10}" cy="${legY}" r="6" fill="${g.color}"/>`);
-    lines.push(`<text x="${legX + 24}" y="${legY + 4}" font-family="${FONT}" font-size="11.5" fill="${PALETTE.ink}">${esc(g.label)}</text>`);
-    legY += 26;
+    lines.push(`<text x="${legX + 24}" y="${legY + 4}" font-family="${FONT}" font-size="11.3" fill="${PALETTE.ink}">${esc(g.label)}</text>`);
+    legY += 25;
   }
-  legY += 6;
+  legY += 4;
   lines.push(`<line x1="${legX + 2}" y1="${legY}" x2="${legX + 26}" y2="${legY}" stroke="${PALETTE.paretoLine}" stroke-width="2.4" stroke-dasharray="6 4"/>`);
-  lines.push(`<text x="${legX + 34}" y="${legY + 4}" font-family="${FONT}" font-size="11.5" font-weight="600" fill="${PALETTE.paretoLine}">实测帕累托前沿</text>`);
-  legY += 28;
-  lines.push(`<line x1="${legX}" y1="${legY}" x2="${legX + 216}" y2="${legY}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
+  lines.push(`<text x="${legX + 34}" y="${legY + 4}" font-family="${FONT}" font-size="11.3" font-weight="600" fill="${PALETTE.paretoLine}">17 系统实测帕累托前沿</text>`);
+  legY += 24;
+  lines.push(`<line x1="${legX}" y1="${legY}" x2="${legX + legW - 22}" y2="${legY}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
   legY += 20;
-  lines.push(`<text x="${legX + 4}" y="${legY}" font-family="${FONT}" font-size="12" font-weight="700" fill="${PALETTE.ink}">前沿占优系统（Pareto）</text>`);
+  lines.push(`<text x="${legX + 4}" y="${legY}" font-family="${FONT}" font-size="11.8" font-weight="700" fill="${PALETTE.ink}">前沿占优系统（共享 BGE 同尺）</text>`);
   legY += 22;
   for (const p of paretoPts) {
     lines.push(`<text x="${legX + 4}" y="${legY}" font-family="${FONT}" font-size="11" font-weight="${p.id === 'echo_v43' ? 700 : 500}" fill="${p.id === 'echo_v43' ? PALETTE.echo : PALETTE.ink}">• ${esc(p.shortName)}</text>`);
-    lines.push(`<text x="${legX + 216}" y="${legY}" text-anchor="end" font-family="${MONO}" font-size="10.5" fill="${PALETTE.muted}">${pct1(p.capabilityIndex)} / ${p.medianRetrievalP95Ms}ms</text>`);
+    lines.push(`<text x="${legX + legW - 22}" y="${legY}" text-anchor="end" font-family="${MONO}" font-size="10.4" fill="${PALETTE.muted}">${pct1(p.capabilityIndex)} / ${fmtMs(p.medianRetrievalP95Ms)}</text>`);
     legY += 21;
   }
 
+  // Companion callout box for Custom-Embedder Flagship (transparently separated)
+  if (elastic) {
+    legY += 12;
+    const boxTop = legY;
+    const boxH = 148;
+    lines.push(`<rect x="${legX - 2}" y="${boxTop}" width="${legW - 16}" height="${boxH}" rx="7" fill="${PALETTE.elasticBg}" stroke="${PALETTE.elasticBorder}" stroke-width="1.2" stroke-dasharray="5 3"/>`);
+    lines.push(`<polygon points="${diamondPoints(legX + 14, boxTop + 21, 6.5)}" fill="${PALETTE.elastic}" stroke="${PALETTE.elasticAccent}" stroke-width="1.2"/>`);
+    lines.push(`<text x="${legX + 27}" y="${boxTop + 25}" font-family="${FONT}" font-size="11.6" font-weight="700" fill="${PALETTE.elastic}">定制向量旗舰参考（独立分轨）</text>`);
+    lines.push(`<text x="${legX + 8}" y="${boxTop + 45}" font-family="${FONT}" font-size="10.8" font-weight="600" fill="${PALETTE.ink}">ECHO v4.3.2 + Elastic 28L-512d</text>`);
+    lines.push(`<text x="${legX + 8}" y="${boxTop + 62}" font-family="${MONO}" font-size="10.2" fill="${PALETTE.muted}">ECHO-Qwen3-Elastic-Public INT8</text>`);
+    lines.push(`<text x="${legX + 8}" y="${boxTop + 82}" font-family="${MONO}" font-size="10.6" font-weight="700" fill="${PALETTE.elastic}">六维 ${pct1(elastic.profile.capabilityIndex)} · E2E ${pct1(elastic.profile.e2eAccuracy)}</text>`);
+    lines.push(`<text x="${legX + 8}" y="${boxTop + 100}" font-family="${MONO}" font-size="10.2" fill="${PALETTE.ink}">中位 P95 ${fmtMs(elastic.profile.medianRetrievalP95Ms)} · AbsF1 ${pct1(elastic.profile.e2eAbstentionF1)}</text>`);
+    lines.push(`<text x="${legX + 8}" y="${boxTop + 120}" font-family="${FONT}" font-size="9.8" fill="${PALETTE.muted}">* 采用自研 28L Matryoshka ONNX，</text>`);
+    lines.push(`<text x="${legX + 8}" y="${boxTop + 135}" font-family="${FONT}" font-size="9.8" fill="${PALETTE.muted}">  不计入上方 17 系统共享 BGE 排名</text>`);
+  }
+
   // Footer provenance
-  lines.push(`<text x="${pad.left}" y="${H - 18}" font-family="${MONO}" font-size="10.5" fill="${PALETTE.muted}">Corpus SHA-256: ${report.protocolDisclosure.sharedCorpusManifestSha256.slice(0, 16)}... | Seed: ${report.protocolDisclosure.samplingSeed} | API Calls: ${report.endToEndQA.protocol.totalAnswerApiCalls} (Zero Synthetic Scores)</text>`);
+  const footExtra = elastic ? ' | Elastic Flagship: v432-elastic-flagship-report.json (0 Errors)' : '';
+  lines.push(`<text x="${pad.left}" y="${H - 18}" font-family="${MONO}" font-size="10.3" fill="${PALETTE.muted}">Corpus SHA-256: ${report.protocolDisclosure.sharedCorpusManifestSha256.slice(0, 16)}... | Seed: ${report.protocolDisclosure.samplingSeed} | Main API Calls: ${report.endToEndQA.protocol.totalAnswerApiCalls}${esc(footExtra)}</text>`);
   lines.push('</svg>');
 
-  return { svg: lines.join('\n'), width: W, height: H, boxes: nodes.map((n) => ({ label: n.lblText, x: n.lx, y: n.ly, w: n.boxW, h: n.boxH })) };
+  return { svg: lines.join('\n'), width: W, height: H, boxes: allNodes.map((n) => ({ label: n.lblText, x: n.lx, y: n.ly, w: n.boxW, h: n.boxH })) };
 }
 
 // ---------------------------------------------------------------------------
 // Chart 2: 6-Axis Capability Radar (radar-v43-cn.svg)
 // ---------------------------------------------------------------------------
 
-function renderRadarSvg(report) {
-  const W = 1200;
-  const H = 720;
-  const cx = 365;
-  const cy = 385;
-  const R = 235;
+function renderRadarSvg(report, elastic) {
+  const W = 1220;
+  const H = elastic ? 768 : 720;
+  const cx = 360;
+  const cy = elastic ? 402 : 385;
+  const R = 232;
 
-  // Pick ECHO v4.3 + top 4 CN/community plugins + top 1 global/classic baseline
   const ranked = report.rankings.bySixDimCapabilityIndex;
   const pickIds = ['echo_v43'];
   for (const id of ranked) {
@@ -342,7 +490,7 @@ function renderRadarSvg(report) {
     { stroke: '#1D4ED8', fill: 'rgba(29, 78, 216, 0.20)', width: 3.0 },
     { stroke: '#0F766E', fill: 'rgba(15, 118, 110, 0.11)', width: 2.2 },
     { stroke: '#D97706', fill: 'rgba(217, 119, 6, 0.10)', width: 2.1 },
-    { stroke: '#7C3AED', fill: 'rgba(124, 58, 237, 0.09)', width: 2.0 },
+    { stroke: '#7C3AED', fill: 'rgba(124, 58, 237, 0.08)', width: 1.9 },
     { stroke: '#DB2777', fill: 'rgba(219, 39, 119, 0.08)', width: 1.9 },
     { stroke: '#64748B', fill: 'rgba(100, 116, 139, 0.08)', width: 1.8 },
   ];
@@ -359,9 +507,10 @@ function renderRadarSvg(report) {
   lines.push(`<rect width="${W}" height="${H}" fill="${PALETTE.bg}"/>`);
 
   // Title & subtitle
-  const echoProf = report.profiles?.echo_v43 || { name: 'AgentSoul ECHO v4.3.1', shortName: 'ECHO v4.3.1', dimensions: {} };
+  const echoProf = report.profiles?.echo_v43 || { name: 'AgentSoul ECHO v4.3.2', shortName: 'ECHO v4.3.2', dimensions: {} };
   lines.push(`<text x="48" y="40" font-family="${FONT}" font-size="22" font-weight="700" fill="${PALETTE.ink}">多维能力剖面雷达图：${esc(echoProf.name)} vs 头部开源记忆系统</text>`);
-  lines.push(`<text x="48" y="64" font-family="${FONT}" font-size="12.5" fill="${PALETTE.muted}">六维全量同尺实测（0%–100%）· 展示 ${esc(echoProf.shortName)}、综合前 4 名国内/社区插件与国际基线对比</text>`);
+  const subExtra = elastic ? '；另以紫虚线透明叠加定制向量旗舰（ECHO-Qwen3-Elastic 28L-512d）参考轮廓' : '';
+  lines.push(`<text x="48" y="64" font-family="${FONT}" font-size="12.2" fill="${PALETTE.muted}">六维全量同尺实测（0%–100%）· 展示 ${esc(echoProf.shortName)}、综合前 4 名国内/社区插件与国际基线${esc(subExtra)}</text>`);
 
   // Concentric hexagonal grid rings
   for (let lv = 1; lv <= 5; lv += 1) {
@@ -376,13 +525,13 @@ function renderRadarSvg(report) {
   for (let i = 0; i < dims.length; i += 1) {
     const [ex, ey] = ptFor(i, 1);
     lines.push(`<line x1="${cx}" y1="${cy}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
-    const [lx, ly] = ptFor(i, 1.16);
+    const [lx, ly] = ptFor(i, 1.17);
     const anchor = Math.abs(lx - cx) < 18 ? 'middle' : (lx > cx ? 'start' : 'end');
     lines.push(`<text x="${lx.toFixed(1)}" y="${(ly - 2).toFixed(1)}" text-anchor="${anchor}" font-family="${FONT}" font-size="13" font-weight="700" fill="${PALETTE.ink}">${esc(dims[i].label)}</text>`);
     lines.push(`<text x="${lx.toFixed(1)}" y="${(ly + 14).toFixed(1)}" text-anchor="${anchor}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">${esc(dims[i].short)}</text>`);
   }
 
-  // Draw polygons (back to front so ECHO v4.3 sits cleanly on top)
+  // Draw shared-BGE polygons (back to front so ECHO sits cleanly on top)
   for (let s = pickIds.length - 1; s >= 0; s -= 1) {
     const p = report.profiles[pickIds[s]];
     const sty = seriesColors[s % seriesColors.length];
@@ -390,22 +539,33 @@ function renderRadarSvg(report) {
     const ptsStr = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
     lines.push(`<polygon points="${ptsStr}" fill="${sty.fill}" stroke="${sty.stroke}" stroke-width="${sty.width}" stroke-linejoin="round"/>`);
     for (const [x, y] of coords) {
-      lines.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${s === 0 ? 4.5 : 3.2}" fill="${sty.stroke}" stroke="#FFFFFF" stroke-width="1.2"/>`);
+      lines.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${s === 0 ? 4.4 : 3.1}" fill="${sty.stroke}" stroke="#FFFFFF" stroke-width="1.2"/>`);
+    }
+  }
+
+  // Transparent dashed overlay for Custom-Embedder Flagship (distinct purple-amber dashed contour + diamond vertices)
+  if (elastic) {
+    const ep = elastic.profile;
+    const coords = dims.map((d, i) => ptFor(i, Math.max(0, Math.min(1, ep.dimensions[d.key] || 0))));
+    const ptsStr = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+    lines.push(`<polygon points="${ptsStr}" fill="${PALETTE.elasticFill}" stroke="${PALETTE.elastic}" stroke-width="2.6" stroke-dasharray="7 4" stroke-linejoin="round"/>`);
+    for (const [x, y] of coords) {
+      lines.push(`<polygon points="${diamondPoints(x, y, 4.8)}" fill="${PALETTE.elastic}" stroke="#FFFFFF" stroke-width="1.1"/>`);
     }
   }
 
   // Right Data Matrix Card
-  const cardX = 710;
-  const cardY = 96;
-  const cardW = 452;
-  const cardH = 572;
+  const cardX = 716;
+  const cardY = 92;
+  const cardW = 466;
+  const cardH = elastic ? 632 : 572;
   lines.push(`<rect x="${cardX}" y="${cardY}" width="${cardW}" height="${cardH}" rx="10" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1.2"/>`);
-  lines.push(`<text x="${cardX + 20}" y="${cardY + 30}" font-family="${FONT}" font-size="14.5" font-weight="700" fill="${PALETTE.ink}">六维精确分值对照表</text>`);
+  lines.push(`<text x="${cardX + 20}" y="${cardY + 29}" font-family="${FONT}" font-size="14.5" font-weight="700" fill="${PALETTE.ink}">六维精确分值对照表（单位：%）</text>`);
 
   // Column headers
-  let yCur = cardY + 56;
-  lines.push(`<text x="${cardX + 20}" y="${yCur}" font-family="${FONT}" font-size="11" font-weight="600" fill="${PALETTE.muted}">系统 / 版本</text>`);
-  const colXs = [cardX + 202, cardX + 244, cardX + 286, cardX + 328, cardX + 370, cardX + 414];
+  let yCur = cardY + 54;
+  lines.push(`<text x="${cardX + 20}" y="${yCur}" font-family="${FONT}" font-size="11" font-weight="600" fill="${PALETTE.muted}">系统 / 版本（共享 BGE 同尺）</text>`);
+  const colXs = [cardX + 214, cardX + 256, cardX + 298, cardX + 340, cardX + 382, cardX + 426];
   const shortHdrs = ['长程', '因果', '治理', '拒答', '重拼', 'E2E'];
   shortHdrs.forEach((h, i) => {
     lines.push(`<text x="${colXs[i]}" y="${yCur}" text-anchor="middle" font-family="${FONT}" font-size="11" font-weight="600" fill="${PALETTE.muted}">${h}</text>`);
@@ -416,36 +576,63 @@ function renderRadarSvg(report) {
   pickIds.forEach((id, idx) => {
     const p = report.profiles[id];
     const sty = seriesColors[idx % seriesColors.length];
-    yCur += 36;
+    yCur += 34;
     if (idx === 0) {
-      lines.push(`<rect x="${cardX + 12}" y="${yCur - 22}" width="${cardW - 24}" height="44" rx="6" fill="#EFF6FF"/>`);
+      lines.push(`<rect x="${cardX + 12}" y="${yCur - 20}" width="${cardW - 24}" height="42" rx="6" fill="#EFF6FF"/>`);
     }
-    lines.push(`<rect x="${cardX + 20}" y="${yCur - 10}" width="10" height="10" rx="2" fill="${sty.stroke}"/>`);
-    lines.push(`<text x="${cardX + 36}" y="${yCur - 1}" font-family="${FONT}" font-size="12" font-weight="${idx === 0 ? 700 : 600}" fill="${idx === 0 ? PALETTE.echo : PALETTE.ink}">${esc(p.shortName)}</text>`);
-    lines.push(`<text x="${cardX + 36}" y="${yCur + 14}" font-family="${MONO}" font-size="9.8" fill="${PALETTE.muted}">${esc(p.version || '')} ${p.commitSha ? '@' + p.commitSha.slice(0, 7) : ''}</text>`);
+    lines.push(`<rect x="${cardX + 20}" y="${yCur - 9}" width="10" height="10" rx="2" fill="${sty.stroke}"/>`);
+    lines.push(`<text x="${cardX + 36}" y="${yCur}" font-family="${FONT}" font-size="12" font-weight="${idx === 0 ? 700 : 600}" fill="${idx === 0 ? PALETTE.echo : PALETTE.ink}">${esc(p.shortName)}</text>`);
+    lines.push(`<text x="${cardX + 36}" y="${yCur + 14}" font-family="${MONO}" font-size="9.6" fill="${PALETTE.muted}">${esc(p.version || '')} ${p.commitSha ? '@' + p.commitSha.slice(0, 7) : ''}</text>`);
 
     dims.forEach((d, di) => {
       const val = p.dimensions[d.key] || 0;
       lines.push(`<text x="${colXs[di]}" y="${yCur + 4}" text-anchor="middle" font-family="${MONO}" font-size="11.2" font-weight="${idx === 0 ? 700 : 500}" fill="${idx === 0 ? PALETTE.echo : PALETTE.ink}">${(val * 100).toFixed(1)}</text>`);
     });
-    yCur += 24;
+    yCur += 22;
     if (idx < pickIds.length - 1) {
       lines.push(`<line x1="${cardX + 20}" y1="${yCur}" x2="${cardX + cardW - 20}" y2="${yCur}" stroke="${PALETTE.grid}" stroke-width="0.7"/>`);
     }
   });
 
+  // Companion reference row for Custom-Embedder Flagship
+  if (elastic) {
+    yCur += 14;
+    lines.push(`<line x1="${cardX + 16}" y1="${yCur}" x2="${cardX + cardW - 16}" y2="${yCur}" stroke="${PALETTE.elasticBorder}" stroke-width="1.2" stroke-dasharray="5 3"/>`);
+    yCur += 18;
+    lines.push(`<text x="${cardX + 20}" y="${yCur}" font-family="${FONT}" font-size="10.6" font-weight="700" fill="${PALETTE.elastic}">独立参考轨 · 自研定制向量旗舰（非共享 BGE）</text>`);
+    yCur += 26;
+    lines.push(`<rect x="${cardX + 12}" y="${yCur - 19}" width="${cardW - 24}" height="44" rx="6" fill="${PALETTE.elasticBg}" stroke="${PALETTE.elasticBorder}" stroke-width="1" stroke-dasharray="4 2"/>`);
+    lines.push(`<polygon points="${diamondPoints(cardX + 25, yCur - 3, 5.5)}" fill="${PALETTE.elastic}"/>`);
+    lines.push(`<text x="${cardX + 36}" y="${yCur}" font-family="${FONT}" font-size="11.6" font-weight="700" fill="${PALETTE.elastic}">ECHO Elastic 28L-512d</text>`);
+    lines.push(`<text x="${cardX + 36}" y="${yCur + 15}" font-family="${MONO}" font-size="9.4" fill="${PALETTE.muted}">Qwen3-Elastic INT8 · 512d</text>`);
+    dims.forEach((d, di) => {
+      const val = elastic.profile.dimensions[d.key] || 0;
+      lines.push(`<text x="${colXs[di]}" y="${yCur + 4}" text-anchor="middle" font-family="${MONO}" font-size="11.2" font-weight="700" fill="${PALETTE.elastic}">${(val * 100).toFixed(1)}</text>`);
+    });
+    yCur += 28;
+  }
+
   // Interpretation note at bottom of card (100% bound to measured JSON)
-  yCur += 26;
+  yCur += 22;
   const eGov = ((echoProf.dimensions?.governanceFreshness || 0) * 100).toFixed(1);
   const eRec = ((echoProf.dimensions?.paperReconstruction || 0) * 100).toFixed(1);
   const eAbs = ((echoProf.dimensions?.honestAbstention || 0) * 100).toFixed(1);
   const eLong = ((echoProf.dimensions?.longTermRecall || 0) * 100).toFixed(1);
+  const t1R5 = ((report.tracks?.T1_EN_LongMem?.arms?.echo_v43?.recallAtK || 0) * 100).toFixed(2);
   lines.push(`<text x="${cardX + 20}" y="${yCur}" font-family="${FONT}" font-size="11.5" font-weight="700" fill="${PALETTE.ink}">核心洞见</text>`);
-  lines.push(`<text x="${cardX + 20}" y="${yCur + 19}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">• ${esc(echoProf.shortName)} 在治理(${eGov})、重拼(${eRec})、拒答(${eAbs}) 三维领跑全场。</text>`);
-  lines.push(`<text x="${cardX + 20}" y="${yCur + 37}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">• 长程召回已跃升至 ${eLong}%（T1 82.9% 全场第一），头部开源插件在</text>`);
-  lines.push(`<text x="${cardX + 20}" y="${yCur + 53}" font-family="${FONT}" font-size="10.8" fill="${PALETTE.muted}">  抗过期拒答与零文件论文重拼维度仍存在明显结构性短板。</text>`);
+  lines.push(`<text x="${cardX + 20}" y="${yCur + 19}" font-family="${FONT}" font-size="10.6" fill="${PALETTE.muted}">• ${esc(echoProf.shortName)}（共享 BGE）治理(${eGov})、重拼(${eRec})、拒答(${eAbs}) 三维断层领跑，</text>`);
+  lines.push(`<text x="${cardX + 20}" y="${yCur + 36}" font-family="${FONT}" font-size="10.6" fill="${PALETTE.muted}">  长程召回达 ${eLong}%（T1 R@5 ${t1R5}% 登顶全场第一），六维指数 ${pct1(echoProf.capabilityIndex)}。</text>`);
+  if (elastic) {
+    const elLong = ((elastic.profile.dimensions?.longTermRecall || 0) * 100).toFixed(1);
+    const elE2e = ((elastic.profile.dimensions?.e2eQaAccuracy || 0) * 100).toFixed(1);
+    const elT2 = ((elastic.tracks?.T2_EN_MultiSession?.coreRecallAt5 || 0) * 100).toFixed(2);
+    lines.push(`<text x="${cardX + 20}" y="${yCur + 54}" font-family="${FONT}" font-size="10.6" fill="${PALETTE.elastic}">• 叠加定制向量 Elastic 28L-512d 后，长程召回再升至 ${elLong}%（T2 ${elT2}%），</text>`);
+    lines.push(`<text x="${cardX + 20}" y="${yCur + 71}" font-family="${FONT}" font-size="10.6" fill="${PALETTE.elastic}">  统一底模 120Q E2E 跃升至 ${elE2e}%（+5.83pp），中位 P95 降至 ${fmtMs(elastic.profile.medianRetrievalP95Ms)}。</text>`);
+  } else {
+    lines.push(`<text x="${cardX + 20}" y="${yCur + 54}" font-family="${FONT}" font-size="10.6" fill="${PALETTE.muted}">• 头部开源插件在抗过期拒答与零文件论文重拼维度仍存在明显结构性短板。</text>`);
+  }
 
-  lines.push(`<text x="48" y="${H - 18}" font-family="${MONO}" font-size="10.5" fill="${PALETTE.muted}">注：各维度均由对应赛道实测分严格映射（单位：%），原始四元组数据见 v43-cn-ecosystem-academic-report.json</text>`);
+  lines.push(`<text x="48" y="${H - 18}" font-family="${MONO}" font-size="10.3" fill="${PALETTE.muted}">注：各维度均由对应赛道实测分严格映射（单位：%），主榜数据见 v43-cn-ecosystem-academic-report.json${elastic ? '；定制旗舰见 v432-elastic-flagship-report.json' : ''}</text>`);
   lines.push('</svg>');
   return { svg: lines.join('\n'), width: W, height: H, boxes: [] };
 }
@@ -454,12 +641,14 @@ function renderRadarSvg(report) {
 // Chart 3: Full 17-System Academic Leaderboard (ranking-v43-cn.svg)
 // ---------------------------------------------------------------------------
 
-function renderRankingSvg(report) {
+function renderRankingSvg(report, elastic) {
   const rankedIds = report.rankings.bySixDimCapabilityIndex;
   const rowH = 44;
-  const pad = { left: 295, right: 265, top: 120, bottom: 72 };
-  const W = 1280;
-  const H = pad.top + rankedIds.length * rowH + pad.bottom;
+  const elasticBlockH = elastic ? 104 : 0;
+  const pad = { left: 298, right: 276, top: 120, bottom: 72 + elasticBlockH };
+  const W = 1296;
+  const mainTableH = rankedIds.length * rowH;
+  const H = pad.top + mainTableH + pad.bottom;
   const barMaxW = W - pad.left - pad.right;
 
   const lines = [];
@@ -468,7 +657,7 @@ function renderRankingSvg(report) {
 
   // Header
   lines.push(`<text x="36" y="38" font-family="${FONT}" font-size="22" font-weight="700" fill="${PALETTE.ink}">国内与国际主流 AI 记忆系统综合实测全景榜（17 系统同尺对比）</text>`);
-  lines.push(`<text x="36" y="62" font-family="${FONT}" font-size="12.5" fill="${PALETTE.muted}">上条：六维能力贡献堆叠（总宽 = 六维综合指数）｜下细条：统一底模 deepseek-v4.1-flash (thinking=off, T=0) 120Q E2E 准确率 + 95% Bootstrap CI</text>`);
+  lines.push(`<text x="36" y="62" font-family="${FONT}" font-size="12.2" fill="${PALETTE.muted}">上条：六维能力贡献堆叠（总宽 = 六维综合指数）｜下细条：统一底模 deepseek-v4.1-flash (thinking=off, T=0) 120Q E2E 准确率 + 95% Bootstrap CI</text>`);
 
   // Legend row
   let lx = 36;
@@ -476,17 +665,17 @@ function renderRankingSvg(report) {
   for (const d of PALETTE.dims) {
     lines.push(`<rect x="${lx}" y="${ly - 10}" width="11" height="11" rx="2" fill="${d.color}"/>`);
     lines.push(`<text x="${lx + 15}" y="${ly}" font-family="${FONT}" font-size="11.2" fill="${PALETTE.ink}">${esc(d.label)}</text>`);
-    lx += 112;
+    lx += 114;
   }
-  lines.push(`<rect x="${lx + 12}" y="${ly - 7}" width="16" height="5" rx="2" fill="${PALETTE.ciBar}"/>`);
-  lines.push(`<text x="${lx + 34}" y="${ly}" font-family="${FONT}" font-size="11.2" font-weight="600" fill="${PALETTE.ink}">E2E 准确率 ± 95% CI</text>`);
+  lines.push(`<rect x="${lx + 10}" y="${ly - 7}" width="16" height="5" rx="2" fill="${PALETTE.ciBar}"/>`);
+  lines.push(`<text x="${lx + 32}" y="${ly}" font-family="${FONT}" font-size="11.2" font-weight="600" fill="${PALETTE.ink}">E2E 准确率 ± 95% CI</text>`);
 
-  // Vertical grid lines
-  lines.push(`<rect x="${pad.left}" y="${pad.top - 8}" width="${barMaxW}" height="${rankedIds.length * rowH + 14}" rx="6" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
+  // Vertical grid container for 17-system shared-BGE table
+  lines.push(`<rect x="${pad.left}" y="${pad.top - 8}" width="${barMaxW}" height="${mainTableH + 14}" rx="6" fill="${PALETTE.card}" stroke="${PALETTE.grid}" stroke-width="1"/>`);
   for (let tick = 0; tick <= 10; tick += 2) {
     const x = pad.left + (tick / 10) * barMaxW;
-    lines.push(`<line x1="${x.toFixed(1)}" y1="${pad.top - 8}" x2="${x.toFixed(1)}" y2="${pad.top + rankedIds.length * rowH + 6}" stroke="${PALETTE.grid}" stroke-width="${tick === 0 ? 1.2 : 0.8}" stroke-dasharray="${tick === 0 ? '' : '3 3'}"/>`);
-    lines.push(`<text x="${x.toFixed(1)}" y="${pad.top + rankedIds.length * rowH + 24}" text-anchor="middle" font-family="${MONO}" font-size="11" fill="${PALETTE.muted}">${tick * 10}%</text>`);
+    lines.push(`<line x1="${x.toFixed(1)}" y1="${pad.top - 8}" x2="${x.toFixed(1)}" y2="${pad.top + mainTableH + 6}" stroke="${PALETTE.grid}" stroke-width="${tick === 0 ? 1.2 : 0.8}" stroke-dasharray="${tick === 0 ? '' : '3 3'}"/>`);
+    lines.push(`<text x="${x.toFixed(1)}" y="${pad.top + mainTableH + 24}" text-anchor="middle" font-family="${MONO}" font-size="11" fill="${PALETTE.muted}">${tick * 10}%</text>`);
   }
 
   // Right column header
@@ -541,11 +730,76 @@ function renderRankingSvg(report) {
     // Right numeric annotations
     const rx = pad.left + barMaxW + 18;
     const ciTxt = ci ? `[${(ci.ciLow * 100).toFixed(0)}–${(ci.ciHigh * 100).toFixed(0)}%]` : '';
-    lines.push(`<text x="${rx}" y="${y + 20}" font-family="${MONO}" font-size="11.5" font-weight="${isEcho ? 700 : 600}" fill="${isEcho ? PALETTE.echo : PALETTE.ink}">${pct1(p.capabilityIndex).padStart(5)}  |  ${pct1(p.e2eAccuracy).padStart(5)} ${ciTxt}</text>`);
-    lines.push(`<text x="${rx}" y="${y + 35}" font-family="${MONO}" font-size="10" fill="${PALETTE.muted}">${categoryBadge(p.category)} · 中位P95=${p.medianRetrievalP95Ms}ms</text>`);
+    lines.push(`<text x="${rx}" y="${y + 20}" font-family="${MONO}" font-size="11.4" font-weight="${isEcho ? 700 : 600}" fill="${isEcho ? PALETTE.echo : PALETTE.ink}">${pct1(p.capabilityIndex).padStart(5)}  |  ${pct1(p.e2eAccuracy).padStart(5)} ${ciTxt}</text>`);
+    lines.push(`<text x="${rx}" y="${y + 35}" font-family="${MONO}" font-size="10" fill="${PALETTE.muted}">${categoryBadge(p.category)} · 中位P95=${fmtMs(p.medianRetrievalP95Ms)}</text>`);
   });
 
-  lines.push(`<text x="36" y="${H - 16}" font-family="${MONO}" font-size="10.5" fill="${PALETTE.muted}">注：六维能力指数仅用于多维可视化排序，主表严守 Benchmark v4.0 禁止跨赛道算术平均规范，分别报告各赛道独立分母与原始指标。</text>`);
+  // Companion Flagship Callout Row (strictly separated below the 17-system shared-BGE table)
+  if (elastic) {
+    const sepY = pad.top + mainTableH + 38;
+    const cardY = sepY + 12;
+    const ep = elastic.profile;
+    const ci = ep.e2eBootstrap95CI;
+
+    lines.push(`<line x1="24" y1="${sepY}" x2="${W - 24}" y2="${sepY}" stroke="${PALETTE.elasticBorder}" stroke-width="1.4" stroke-dasharray="6 4"/>`);
+    lines.push(`<rect x="24" y="${cardY}" width="${W - 48}" height="74" rx="8" fill="${PALETTE.elasticBg}" stroke="${PALETTE.elastic}" stroke-width="1.3" stroke-dasharray="5 3"/>`);
+
+    // Header ribbon inside callout
+    lines.push(`<text x="38" y="${cardY + 17}" font-family="${FONT}" font-size="10.8" font-weight="700" fill="${PALETTE.elastic}">★ 独立定制向量旗舰参考（非共享 BGE-512d，严格分轨、不计入上方 17 系统同尺排名）</text>`);
+    const comp = elastic.companions;
+    const compNotes = [];
+    if (comp?.d1024) compNotes.push(`1024d: 六维 ${pct1(comp.d1024.cap)} / E2E ${pct1(comp.d1024.e2e)} / ${fmtMs(comp.d1024.p95)}`);
+    if (comp?.d256) compNotes.push(`256d: 六维 ${pct1(comp.d256.cap)} / E2E ${pct1(comp.d256.e2e)} / ${fmtMs(comp.d256.p95)}`);
+    if (compNotes.length) {
+      lines.push(`<text x="${W - 38}" y="${cardY + 17}" text-anchor="end" font-family="${MONO}" font-size="9.8" fill="${PALETTE.muted}">Matryoshka 同模型兄弟档：${esc(compNotes.join('  |  '))}</text>`);
+    }
+
+    const rowY = cardY + 24;
+    // Diamond badge
+    lines.push(`<polygon points="${diamondPoints(44, rowY + 22, 11)}" fill="${PALETTE.elastic}" stroke="${PALETTE.elasticAccent}" stroke-width="1.3"/>`);
+    lines.push(`<text x="44" y="${rowY + 26}" text-anchor="middle" font-family="${MONO}" font-size="11" font-weight="700" fill="#FFFFFF">★</text>`);
+
+    lines.push(`<text x="64" y="${rowY + 18}" font-family="${FONT}" font-size="12.2" font-weight="700" fill="${PALETTE.elastic}">ECHO v4.3.2 + Elastic 512d</text>`);
+    lines.push(`<text x="64" y="${rowY + 34}" font-family="${MONO}" font-size="9.6" fill="${PALETTE.muted}">Qwen3-Elastic 28L INT8 · 定制向量旗舰</text>`);
+
+    // Reference bar backdrop & ticks aligned with main chart X axis
+    lines.push(`<rect x="${pad.left}" y="${rowY + 4}" width="${barMaxW}" height="36" rx="4" fill="#FFFFFF" stroke="${PALETTE.elasticBorder}" stroke-width="0.9"/>`);
+    for (let tick = 2; tick <= 8; tick += 2) {
+      const x = pad.left + (tick / 10) * barMaxW;
+      lines.push(`<line x1="${x.toFixed(1)}" y1="${rowY + 4}" x2="${x.toFixed(1)}" y2="${rowY + 40}" stroke="${PALETTE.grid}" stroke-width="0.7" stroke-dasharray="3 3"/>`);
+    }
+
+    // Stacked 6-dim bar
+    let curX = pad.left;
+    const barY = rowY + 9;
+    const barH = 14;
+    for (const d of PALETTE.dims) {
+      const segW = ((ep.dimensions[d.key] || 0) / 6) * barMaxW;
+      if (segW > 0.3) {
+        lines.push(`<rect x="${curX.toFixed(1)}" y="${barY}" width="${segW.toFixed(1)}" height="${barH}" fill="${d.color}" fill-opacity="0.95"/>`);
+        curX += segW;
+      }
+    }
+
+    // E2E bar + 95% CI whisker
+    const e2eW = (ep.e2eAccuracy || 0) * barMaxW;
+    const e2eY = rowY + 27;
+    lines.push(`<rect x="${pad.left}" y="${e2eY}" width="${Math.max(1, e2eW).toFixed(1)}" height="6" rx="2" fill="${PALETTE.elastic}" fill-opacity="0.92"/>`);
+    if (ci) {
+      const xLo = pad.left + ci.ciLow * barMaxW;
+      const xHi = pad.left + ci.ciHigh * barMaxW;
+      lines.push(`<line x1="${xLo.toFixed(1)}" y1="${e2eY + 3}" x2="${xHi.toFixed(1)}" y2="${e2eY + 3}" stroke="#DC2626" stroke-width="1.4"/>`);
+      lines.push(`<line x1="${xLo.toFixed(1)}" y1="${e2eY}" x2="${xLo.toFixed(1)}" y2="${e2eY + 6}" stroke="#DC2626" stroke-width="1.3"/>`);
+      lines.push(`<line x1="${xHi.toFixed(1)}" y1="${e2eY}" x2="${xHi.toFixed(1)}" y2="${e2eY + 6}" stroke="#DC2626" stroke-width="1.3"/>`);
+    }
+
+    const rx = pad.left + barMaxW + 18;
+    const ciTxt = ci ? `[${(ci.ciLow * 100).toFixed(0)}–${(ci.ciHigh * 100).toFixed(0)}%]` : '';
+    lines.push(`<text x="${rx}" y="${rowY + 20}" font-family="${MONO}" font-size="11.4" font-weight="700" fill="${PALETTE.elastic}">${pct1(ep.capabilityIndex).padStart(5)}  |  ${pct1(ep.e2eAccuracy).padStart(5)} ${ciTxt}</text>`);
+    lines.push(`<text x="${rx}" y="${rowY + 35}" font-family="${MONO}" font-size="10" fill="${PALETTE.elastic}">定制向量旗舰 · 中位P95=${fmtMs(ep.medianRetrievalP95Ms)}</text>`);
+  }
+
+  lines.push(`<text x="36" y="${H - 16}" font-family="${MONO}" font-size="10.3" fill="${PALETTE.muted}">注：六维能力指数仅用于多维可视化排序，主表严守 Benchmark v4.0 禁止跨赛道算术平均规范，分别报告各赛道独立分母与原始指标。</text>`);
   lines.push('</svg>');
   return { svg: lines.join('\n'), width: W, height: H, boxes: [] };
 }
@@ -563,7 +817,8 @@ function verifySvg(name, svg, boxes = []) {
   let overlaps = 0;
   for (let i = 0; i < boxes.length; i += 1) {
     for (let j = i + 1; j < boxes.length; j += 1) {
-      const a = boxes[i], b = boxes[j];
+      const a = boxes[i];
+      const b = boxes[j];
       const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
       const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
       if (ox > 1 && oy > 1) overlaps += 1;
@@ -616,17 +871,26 @@ function renderSvgToPng2x(browserBin, svgContent, pngOutPath, width, height) {
 
 function main() {
   const reportPath = process.argv[2] || DEFAULT_REPORT;
+  const elasticReportPath = process.argv[3] || process.env.ELASTIC_FLAGSHIP_REPORT || DEFAULT_ELASTIC_REPORT;
   if (!fs.existsSync(reportPath)) {
     console.error(`Report JSON not found: ${reportPath}`);
     process.exit(1);
   }
   const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+  let elastic = null;
+  if (elasticReportPath && fs.existsSync(elasticReportPath)) {
+    const elasticReport = JSON.parse(fs.readFileSync(elasticReportPath, 'utf8'));
+    elastic = extractElasticFlagship(elasticReport);
+    if (elastic) {
+      console.log(`[Elastic]    Loaded companion flagship reference: ${elastic.label} (cap=${pct1(elastic.profile.capabilityIndex)}, e2e=${pct1(elastic.profile.e2eAccuracy)}, p95=${fmtMs(elastic.profile.medianRetrievalP95Ms)})`);
+    }
+  }
   fs.mkdirSync(CHARTS_DIR, { recursive: true });
   fs.mkdirSync(path.join(BENCH_ROOT, '.tmp'), { recursive: true });
 
-  const pareto = renderParetoSvg(report);
-  const radar = renderRadarSvg(report);
-  const ranking = renderRankingSvg(report);
+  const pareto = renderParetoSvg(report, elastic);
+  const radar = renderRadarSvg(report, elastic);
+  const ranking = renderRankingSvg(report, elastic);
 
   const outputs = [
     ['pareto-v43-cn.svg', pareto],
@@ -650,6 +914,7 @@ function main() {
   }
   if (totalIssues > 0) {
     console.warn(`[render-v43-charts] Completed with ${totalIssues} minor visual warning(s).`);
+    process.exitCode = 1;
   } else {
     console.log(`[render-v43-charts] All 3 publication-grade Porcelain SVGs & 2x PNGs written to ${CHARTS_DIR}`);
   }

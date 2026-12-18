@@ -13,6 +13,7 @@ import { TOOLS, callTool } from '../adapters/mcp-tools.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection } from '../security/write-manifest.mjs';
 import { resolveBuiltinToolDigest } from '../tools/digest-protocol.mjs';
 import { registerPtcTools } from './ptc-tool.mjs';
+import { registerHeavyDevTools, HEAVY_DEV_TOOL_NAMES } from './heavy-dev-tools.mjs';
 
 export const HARNESS_ORCHESTRATION_TOOL_NAMES = Object.freeze([
   'harness_spawn_subtask',
@@ -46,6 +47,7 @@ function makeReadonlyBlocked(toolName, why) {
 export function registerSoulToolsBridge(toolRegistry, {
   pluginHost = null,
   harnessRuntime = null,
+  workspace = null,
   readonly = null,
   log = () => {},
 } = {}) {
@@ -411,10 +413,27 @@ export function registerSoulToolsBridge(toolRegistry, {
     for (const s of ptcReg.skipped) skipped.push(s);
   }
 
+  // ── 5. 注册重型开发工程工具（harness_run_test_gate / harness_git_checkpoint / harness_core_readiness） ──
+  const heavyDevReg = registerHeavyDevTools(toolRegistry, {
+    workspace,
+    harnessRuntime,
+    pluginHost,
+    readonly: isReadonly,
+    log: logger,
+  });
+  if (heavyDevReg && typeof heavyDevReg.dispose === 'function') {
+    staticUnregisters.push(() => heavyDevReg.dispose());
+  }
+  const registeredHeavyDevTools = Array.isArray(heavyDevReg?.registered) ? heavyDevReg.registered : [];
+  if (Array.isArray(heavyDevReg?.skipped)) {
+    for (const s of heavyDevReg.skipped) skipped.push(s);
+  }
+
   logger(
     '已桥接 ' + registeredSoulTools.length + ' 个灵魂 MCP 工具'
     + (registeredHarnessTools.length ? (' + ' + registeredHarnessTools.length + ' 个多会话编排工具') : '')
     + (registeredPtcTools.length ? (' + ' + registeredPtcTools.length + ' 个按需 PTC 工具') : '')
+    + (registeredHeavyDevTools.length ? (' + ' + registeredHeavyDevTools.length + ' 个重型开发工程工具') : '')
     + (initialPluginSync.total ? (' + ' + initialPluginSync.total + ' 个动态插件 MCP 工具') : '')
     + (skipped.length ? ('（跳过已存在 ' + skipped.length + ' 个）') : '')
   );
@@ -443,6 +462,7 @@ export function registerSoulToolsBridge(toolRegistry, {
     registeredSoulTools,
     registeredHarnessTools,
     registeredPtcTools,
+    registeredHeavyDevTools,
     skipped,
     syncPluginTools,
     dispose,
@@ -452,4 +472,5 @@ export function registerSoulToolsBridge(toolRegistry, {
 export default {
   registerSoulToolsBridge,
   HARNESS_ORCHESTRATION_TOOL_NAMES,
+  HEAVY_DEV_TOOL_NAMES,
 };

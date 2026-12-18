@@ -1101,6 +1101,47 @@
         </div>
       </div>
 
+      <!-- 核心：硬件自适应 · ECHO-Qwen3-Elastic 语义向量配置（4 档自动推荐 + Matryoshka 维度一键确认） -->
+      <div class="rerank-panel" id="elasticEmbedderPanel" style="margin-top:14px">
+        <div class="sec-subhead" style="margin-bottom:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>自适应语义向量 · ECHO-Qwen3-Elastic</strong>
+            <span class="as-pill ok" id="elasticStatePill">正在匹配本机硬件…</span>
+          </div>
+          <button type="button" class="as-btn as-btn-ghost" id="btnRefreshElastic" style="padding:4px 10px;font-size:12px">重新检测</button>
+        </div>
+
+        <div class="rerank-hw-bar">
+          <div style="min-width:0;flex:1">
+            <div class="rerank-hw-summary" id="elasticHwSummary">已根据 CPU / 内存 / 独立显卡自动挑选最稳妥的弹性向量档位</div>
+            <div class="rerank-hw-reason" id="elasticHwReason">支持 128d–1024d Matryoshka 弹性维度且与内置 BGE-small-zh (512d) 双库隔离共存，随时无损切换。</div>
+          </div>
+          <span class="as-pill ok" id="elasticRecBadge" style="display:none">为你推荐</span>
+        </div>
+
+        <div class="rerank-tier-grid" id="elasticTierGrid" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
+          <div class="as-skeleton" style="height:106px;border-radius:13px"></div>
+          <div class="as-skeleton" style="height:106px;border-radius:13px"></div>
+          <div class="as-skeleton" style="height:106px;border-radius:13px"></div>
+          <div class="as-skeleton" style="height:106px;border-radius:13px"></div>
+        </div>
+
+        <div class="rerank-action-row" style="margin-top:8px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap" id="elasticDimGroup">
+            <span style="font-size:12px;color:var(--text-secondary)">输出维度：</span>
+            <button type="button" class="as-btn as-btn-ghost" data-elastic-dim="1024" style="padding:3px 9px;font-size:12px">1024d</button>
+            <button type="button" class="as-btn as-btn-ghost" data-elastic-dim="512" style="padding:3px 9px;font-size:12px">512d</button>
+            <button type="button" class="as-btn as-btn-ghost" data-elastic-dim="256" style="padding:3px 9px;font-size:12px">256d</button>
+            <button type="button" class="as-btn as-btn-ghost" data-elastic-dim="128" style="padding:3px 9px;font-size:12px">128d</button>
+          </div>
+          <button type="button" class="as-btn as-btn-primary" id="btnConfirmElastic">一键确认自适应向量配置</button>
+        </div>
+
+        <div id="elasticHintLine" style="font-size:12px;color:var(--text-muted);line-height:1.55">
+          确认后会自动写入本机向量偏好，不影响向导完成；旧版 512d 向量完全保留。
+        </div>
+      </div>
+
       <div class="wiz-foot">
         <button type="button" class="as-btn as-btn-ghost" id="btnPrev3">← 上一步</button>
         <div class="wiz-foot-group">
@@ -1321,6 +1362,16 @@ const QUICK_PROVIDERS = [
     keyless: true,
   },
   {
+    id: 'qengine-zhixin',
+    name: '本地免 Key · QEngine 智芯',
+    badge: '本机推理引擎',
+    desc: '直连本机 QEngine 智芯 (127.0.0.1:8000)',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    defaultModel: 'qengine-zhixin',
+    keyless: true,
+  },
+  {
     id: 'custom',
     name: '自定义中转站',
     badge: '任意兼容 API',
@@ -1342,7 +1393,7 @@ const QUICK_PROVIDERS = [
   },
 ];
 
-const LOCAL_IDS = new Set(['ollama', 'lmstudio', 'vllm']);
+const LOCAL_IDS = new Set(['ollama', 'qengine-zhixin', 'lmstudio', 'vllm']);
 
 const S = {
   step: 1,
@@ -1362,10 +1413,59 @@ const S = {
   rerankerStatus: null,
   selectedRerankerTier: null,
   rerankerPollTimer: null,
+  embedderStatus: null,
+  selectedElasticSubtier: 'tier-balanced-q4',
+  selectedElasticDim: 512,
+  elasticConfirmed: false,
   notifyEnabled: true,
   autonomyEnabled: false,
   aurabotStatus: null,
 };
+
+function humanizeOnboardingError(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return '操作未完成，请核对填写内容后重试。';
+  const lower = txt.toLowerCase();
+  if (
+    lower.includes('x-soul-token')
+    || lower.includes('token.txt')
+    || lower.includes('missing-or-bad-token')
+    || txt.includes('页面会内联注入')
+    || txt.includes('宿主鉴权')
+    || lower.includes('auth_required')
+  ) {
+    return '正在自动同步本机安全凭证，请稍等 1 秒后再试（若仍提示请刷新当前页）。';
+  }
+  if (
+    lower.includes('invalid_api_key')
+    || lower.includes('incorrect api key')
+    || lower.includes('authentication_error')
+    || lower.includes('401')
+    || lower.includes('403')
+  ) {
+    return 'API Key 无效、已过期或权限不足，请核对密钥是否复制完整且账户余额充足。';
+  }
+  if (lower.includes('402') || lower.includes('insufficient_quota') || lower.includes('balance')) {
+    return '账户余额不足或额度已用完，请前往模型平台充值后再测。';
+  }
+  if (lower.includes('404') || lower.includes('not found')) {
+    return '接口地址路径不匹配，请确认 Base URL 是否完整（通常以 /v1 结尾）以及协议是否选对。';
+  }
+  if (lower.includes('429') || lower.includes('rate limit')) {
+    return '请求触发限流，请稍等几秒后重试。';
+  }
+  if (
+    lower.includes('econnrefused')
+    || lower.includes('enotfound')
+    || lower.includes('fetch failed')
+    || lower.includes('timeout')
+    || txt.includes('超时')
+    || txt.includes('连接')
+  ) {
+    return '无法连接到该接口地址，请检查网络、代理设置，或确认本地服务（如 Ollama / QEngine 智芯）已启动。';
+  }
+  return txt;
+}
 
 function sanitizeDpapiSlot(pid) {
   const s = String(pid || 'custom').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -1393,6 +1493,7 @@ function goStep(n) {
   if (S.step === 3 && prev !== 3) {
     refreshIndexStatus();
     refreshRerankerStatus();
+    refreshEmbedderStatus();
   }
   if (S.step === 5) {
     renderSummaryChecklist();
@@ -1542,6 +1643,13 @@ async function probeModels() {
     $('fBaseUrl').focus();
     return;
   }
+  const rawRef = $('fApiKeyRef') ? $('fApiKeyRef').value.trim() : '';
+  if (S.llmMode !== 'local' && !apiKey && !rawRef && !S.llmHasExistingKey) {
+    box.className = 'probe-result bad';
+    box.textContent = '请先粘贴 API Key，或选择上方「本地免 Key · Ollama / QEngine 智芯」免密钥使用。';
+    $('fApiKey').focus();
+    return;
+  }
 
   btn.disabled = true;
   btn.textContent = '正在探测并拉取模型…';
@@ -1557,11 +1665,10 @@ async function probeModels() {
     }, { timeoutMs: 16000 });
 
     if (!r || r.ok === false) {
-      const msg = (r && r.error) || '连通检测失败';
-      const hint = (r && r.hint) ? `（${r.hint}）` : '';
+      const friendly = humanizeOnboardingError((r && (r.hint || r.error)) || '连通检测失败');
       box.className = 'probe-result bad';
-      box.textContent = `✗ ${msg}${hint}`;
-      toast('连通测试未通过：' + msg, 'bad');
+      box.textContent = `✗ ${friendly}`;
+      toast('连通测试未通过：' + friendly, 'bad');
       return;
     }
 
@@ -1627,7 +1734,7 @@ async function saveLlmConfig({ silentIfEmpty = false } = {}) {
       },
     });
     if (!r || r.ok === false) {
-      const detail = (r && (r.hint || r.error)) || '保存本地模型配置失败';
+      const detail = humanizeOnboardingError((r && (r.hint || r.error)) || '保存本地模型配置失败');
       errEl.textContent = '保存失败：' + detail;
       errEl.style.display = 'block';
       return false;
@@ -1676,10 +1783,11 @@ async function saveLlmConfig({ silentIfEmpty = false } = {}) {
     return true;
   }
 
-  // 若 DPAPI 环境暂不可用，清晰展示错误而不静默丢弃
-  const errMsg = (r && Array.isArray(r.errors) && r.errors.length)
+  // 若 DPAPI 环境暂不可用，清晰展示人话诊断而不暴露底层鉴权黑话
+  const rawErrMsg = (r && Array.isArray(r.errors) && r.errors.length)
     ? r.errors.map((x) => `${x.field}: ${x.message}`).join('；')
     : ((r && (r.note || r.hint || r.error)) || '保存模型配置失败');
+  const errMsg = humanizeOnboardingError(rawErrMsg);
   errEl.textContent = '模型保存未通过：' + errMsg;
   errEl.style.display = 'block';
   toast('模型保存失败：' + errMsg, 'bad');
@@ -2083,7 +2191,7 @@ async function installSelectedReranker() {
   try {
     const r = await apiPost('/api/echo/reranker/install', { tier, useMirror }, { timeoutMs: 12000 });
     if (!r || r.ok === false) {
-      toast((r && r.error) || '无法启动模型下载', 'bad');
+      toast(humanizeOnboardingError((r && (r.hint || r.error)) || '无法启动模型下载'), 'bad');
       await refreshRerankerStatus({ silent: true });
       return;
     }
@@ -2091,8 +2199,116 @@ async function installSelectedReranker() {
     await refreshRerankerStatus({ silent: true });
     startRerankerPolling();
   } catch (e) {
-    toast('启动精排模型下载失败：' + e.message, 'bad');
+    toast('启动精排模型下载失败：' + humanizeOnboardingError(e.message), 'bad');
     await refreshRerankerStatus({ silent: true });
+  }
+}
+
+/* ── Step 3b · 硬件自适应 ECHO-Qwen3-Elastic 语义向量配置 ── */
+const FALLBACK_ELASTIC_SUBTIERS = [
+  { id: 'tier-mobile-lite', displayName: '轻快省电档', shortName: '14L · INT8 · 256d', dimension: 256, sizeHint: '~310 MB', recommendedFor: '轻薄本 / < 8 GB 内存', tagline: '极速省电低内存' },
+  { id: 'tier-balanced-q4', displayName: '均衡主力档', shortName: '28L · Q4/INT8 · 512d', dimension: 512, sizeHint: '~330–600 MB', recommendedFor: '8–15 GB 主流笔记本', tagline: '体积与精度兼得' },
+  { id: 'tier-standard-int8', displayName: '标准高精度', shortName: '28L · INT8 · 1024d', dimension: 1024, sizeHint: '~600 MB', recommendedFor: '16 GB+ 内存 / 4–7 GB 独显', tagline: '满血 28L + 1024 维' },
+  { id: 'tier-flagship-fp16', displayName: '旗舰全精度', shortName: '28L · FP16 · 1024d', dimension: 1024, sizeHint: '~1.2 GB', recommendedFor: '≥ 8 GB 独显工作站', tagline: 'GPU 全精度最高保真' },
+];
+
+function renderElasticEmbedderCard() {
+  const el = S.embedderStatus && S.embedderStatus.elastic;
+  const subtiers = (el && Array.isArray(el.subtiers) && el.subtiers.length) ? el.subtiers : FALLBACK_ELASTIC_SUBTIERS;
+  const recSub = (el && el.recommendedSubtier) || 'tier-balanced-q4';
+  if (!S.selectedElasticSubtier) S.selectedElasticSubtier = (el && el.selectedSubtier) || recSub;
+  if (!S.selectedElasticDim) S.selectedElasticDim = (el && el.selectedDimension) || 512;
+
+  const pill = $('elasticStatePill');
+  const hwSum = $('elasticHwSummary');
+  const hwReason = $('elasticHwReason');
+  const recBadge = $('elasticRecBadge');
+  const grid = $('elasticTierGrid');
+  const confirmBtn = $('btnConfirmElastic');
+
+  if (el && el.recommendation) {
+    hwSum.textContent = el.recommendation.headline || '已按本机硬件自动匹配最优弹性向量档位';
+    hwReason.textContent = el.recommendation.reason || '支持 Matryoshka 维度截断与旧向量库物理隔离共存。';
+    recBadge.style.display = 'inline-flex';
+    recBadge.textContent = '为你推荐 · ' + recSub;
+  }
+  pill.className = 'as-pill ' + (S.elasticConfirmed ? 'ok' : 'info');
+  pill.textContent = S.elasticConfirmed
+    ? `已确认 · ${S.selectedElasticSubtier} (${S.selectedElasticDim}d)`
+    : (el && el.installed ? '本地模型已就绪' : '按硬件自动推荐');
+
+  grid.innerHTML = subtiers.map((t) => {
+    const isSel = S.selectedElasticSubtier === t.id;
+    const isRec = t.id === recSub || t.recommended;
+    return `
+      <button type="button" class="rerank-tier-card${isSel ? ' selected' : ''}${isRec ? ' recommended' : ''}" data-elastic-subtier="${escapeHtml(t.id)}" data-elastic-default-dim="${t.dimension}">
+        <div class="rerank-tier-head">
+          <strong style="font-size:13px">${escapeHtml(t.displayName)}</strong>
+          ${isRec ? '<span class="as-pill ok" style="font-size:10.5px">推荐</span>' : ''}
+        </div>
+        <div class="rerank-tier-meta">${escapeHtml(t.shortName)} · ${escapeHtml(t.sizeHint || '')}</div>
+        <div class="rerank-tier-desc">${escapeHtml(t.tagline || t.recommendedFor || '')}</div>
+      </button>
+    `;
+  }).join('');
+
+  grid.querySelectorAll('[data-elastic-subtier]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      S.selectedElasticSubtier = btn.dataset.elasticSubtier;
+      S.selectedElasticDim = Number(btn.dataset.elasticDefaultDim) || 512;
+      S.elasticConfirmed = false;
+      renderElasticEmbedderCard();
+    });
+  });
+
+  document.querySelectorAll('#elasticDimGroup [data-elastic-dim]').forEach((btn) => {
+    const dim = Number(btn.dataset.elasticDim);
+    const active = dim === S.selectedElasticDim;
+    btn.className = 'as-btn ' + (active ? 'as-btn-primary' : 'as-btn-ghost');
+  });
+
+  if (confirmBtn) {
+    confirmBtn.textContent = S.elasticConfirmed ? '✓ 自适应向量配置已确认' : '一键确认自适应向量配置';
+  }
+}
+
+async function refreshEmbedderStatus({ forceRefresh = false } = {}) {
+  const q = forceRefresh ? '?refreshHardware=1' : '';
+  const r = await apiGet('/api/echo/embedder/status' + q, { timeoutMs: 8000 }).catch(() => null);
+  if (r && r.ok) {
+    S.embedderStatus = r;
+    if (r.elastic) {
+      S.selectedElasticSubtier = r.elastic.selectedSubtier || r.elastic.recommendedSubtier || 'tier-balanced-q4';
+      S.selectedElasticDim = r.elastic.selectedDimension || r.elastic.recommendedDimension || 512;
+    }
+  }
+  renderElasticEmbedderCard();
+  return r;
+}
+
+async function confirmElasticEmbedder() {
+  const btn = $('btnConfirmElastic');
+  btn.disabled = true;
+  btn.textContent = '正在保存向量配置…';
+  try {
+    const r = await apiPost('/api/echo/embedder/activate', {
+      tier: 'echo-qwen3-elastic',
+      elasticSubtier: S.selectedElasticSubtier,
+      dimension: S.selectedElasticDim,
+      configureOnly: false,
+    }, { timeoutMs: 10000 });
+    if (!r || r.ok === false) {
+      toast(humanizeOnboardingError((r && (r.hint || r.error)) || '保存向量配置失败'), 'bad');
+      return;
+    }
+    S.elasticConfirmed = true;
+    toast(`已确认自适应向量配置：${S.selectedElasticSubtier} (${S.selectedElasticDim}d)`, 'ok');
+    renderElasticEmbedderCard();
+  } catch (e) {
+    toast('保存向量配置失败：' + humanizeOnboardingError(e.message), 'bad');
+  } finally {
+    btn.disabled = false;
+    renderElasticEmbedderCard();
   }
 }
 
@@ -2337,6 +2553,15 @@ $('btnRefreshReranker').addEventListener('click', () => refreshRerankerStatus({ 
 $('btnInstallReranker').addEventListener('click', installSelectedReranker);
 $('btnCancelReranker').addEventListener('click', cancelRerankerDownload);
 $('btnUninstallReranker').addEventListener('click', uninstallSelectedReranker);
+if ($('btnRefreshElastic')) $('btnRefreshElastic').addEventListener('click', () => refreshEmbedderStatus({ forceRefresh: true }));
+if ($('btnConfirmElastic')) $('btnConfirmElastic').addEventListener('click', confirmElasticEmbedder);
+document.querySelectorAll('#elasticDimGroup [data-elastic-dim]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    S.selectedElasticDim = Number(btn.dataset.elasticDim) || 512;
+    S.elasticConfirmed = false;
+    renderElasticEmbedderCard();
+  });
+});
 $('btnPrev3').addEventListener('click', () => goStep(2));
 $('btnSkipIndex').addEventListener('click', async () => {
   await saveStep3Sources();

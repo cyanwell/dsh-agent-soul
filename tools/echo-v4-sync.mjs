@@ -42,16 +42,23 @@ function sha256File(file) {
 }
 
 function parseArgs(argv) {
-  const out = { db: null, sessionsRoot: null, prefix: 'agy-', json: false, sourcePath: null };
+  const out = { db: null, sessionsRoot: null, prefix: 'agy-', json: false, sourcePath: null, fullRebuild: false };
   for (let i = 0; i < argv.length; i++) {
     const a = String(argv[i]);
     if (a === '--db' && argv[i + 1]) out.db = String(argv[++i]);
     else if (a === '--sessions-root' && argv[i + 1]) out.sessionsRoot = String(argv[++i]);
     else if (a === '--prefix' && argv[i + 1]) out.prefix = String(argv[++i]);
     else if (a === '--source-path' && argv[i + 1]) out.sourcePath = String(argv[++i]);
+    else if (a === '--full-rebuild') out.fullRebuild = true;
     else if (a === '--json') out.json = true;
   }
   return out;
+}
+
+function isAppendMismatchError(err) {
+  const code = String((err && err.code) || '').trim().toUpperCase();
+  if (code === 'APPEND_COUNT_MISMATCH' || code === 'APPEND_GAP') return true;
+  return /APPEND_COUNT_MISMATCH|APPEND_GAP/i.test(String((err && err.message) || ''));
 }
 
 export function listV4SessionFiles(sessionsRoot, prefix = 'agy-') {
@@ -263,7 +270,8 @@ export function runV4EchoSync(options) {
   }
 
   const prior = peekPriorTail(dbPath, sourcePathPosix);
-  const cmp = compareToPrior(prior, files);
+  const fullRebuild = Boolean(o.fullRebuild);
+  const cmp = fullRebuild ? { unchanged: false, reason: 'full-rebuild-requested' } : compareToPrior(prior, files);
   if (cmp.unchanged) {
     return {
       ok: true, code: 'UNCHANGED', wrote: false, generation: prior.generation,
@@ -274,11 +282,27 @@ export function runV4EchoSync(options) {
   }
 
   const prevFiles = (prior.exists && prior.files) || {};
+  // ★ v4.3.2 自愈前置检测：如果上游删除了历史会话，纯 --append 会导致库内行数与磁盘声明漂移
+  //   （并在本轮或下一轮触发 APPEND_COUNT_MISMATCH）。检测到已索引会话被删除时自动对该单源执行干净全量重导。
+  //   注意：不以单文件字节数变小触发（离线瘦身折叠会减小 frames.jsonl 字节但保持 1:1 seq 不变，必须维持 UNCHANGED）。
+  if (prior.exists && !fullRebuild && !o._recoveryRetry) {
+    const currentPosixSet = new Set(files.map((f) => toPosix(f.file)));
+    const deletedPrevFiles = Object.keys(prevFiles).filter((k) => !currentPosixSet.has(toPosix(k)));
+    if (deletedPrevFiles.length > 0) {
+      return runV4EchoSync(Object.assign({}, o, {
+        fullRebuild: true,
+        _recoveryRetry: true,
+        _recoveryReason: 'SESSION_DELETED',
+      }));
+    }
+  }
+
+  const useAppend = prior.exists && !fullRebuild;
   const nextTailFiles = {};
   const deltaWords = [];
   const deltaSummaries = [];
   const seenCmpIds = new Set();
-  if (prior.exists && prior.echoSourceId && fs.existsSync(dbPath)) {
+  if (useAppend && prior.echoSourceId && fs.existsSync(dbPath)) {
     let roDb;
     try {
       roDb = openDatabase(dbPath, { readOnly: true });
@@ -303,17 +327,19 @@ export function runV4EchoSync(options) {
   let skippedUnchanged = 0;
   let changedFiles = 0;
 
-  for (const k of Object.keys(prevFiles)) {
-    prevTotalWords += Number(prevFiles[k].words || 0);
-    prevTotalSummaries += Number(prevFiles[k].summaries || 0);
-    prevTotalSrcSeqs += Number(prevFiles[k].srcSeqs || 0);
+  if (useAppend) {
+    for (const k of Object.keys(prevFiles)) {
+      prevTotalWords += Number(prevFiles[k].words || 0);
+      prevTotalSummaries += Number(prevFiles[k].summaries || 0);
+      prevTotalSrcSeqs += Number(prevFiles[k].srcSeqs || 0);
+    }
   }
 
   for (const f of files) {
     const posixFile = toPosix(f.file);
     const st = fs.statSync(f.file);
     const key = st.mtimeMs + ':' + st.size;
-    const prev = prevFiles[posixFile];
+    const prev = useAppend ? prevFiles[posixFile] : null;
     if (prev && prev.key === key) {
       nextTailFiles[posixFile] = prev;
       if (Number(prev.lastSeq) > globalMaxSeq) globalMaxSeq = Number(prev.lastSeq);
@@ -349,7 +375,16 @@ export function runV4EchoSync(options) {
     if (parsed.maxSeq > globalMaxSeq) globalMaxSeq = parsed.maxSeq;
   }
 
-  if ((!deltaWords.length && !deltaSummaries.length) || (!prior.exists && !deltaWords.length)) {
+  if ((!deltaWords.length && !deltaSummaries.length) || (!useAppend && !deltaWords.length)) {
+    if (fullRebuild && !deltaWords.length) {
+      return {
+        ok: false, code: 'ZERO_ROWS', wrote: false, generation: prior.exists ? prior.generation : null,
+        sourcePath: sourcePathPosix, namespace: 'v4log',
+        message: 'no indexable words found during full rebuild',
+        recoveryAttempted: Boolean(o._recoveryRetry),
+        ms: Date.now() - startedAt,
+      };
+    }
     return {
       ok: true, code: 'UNCHANGED', wrote: false, generation: prior.exists ? prior.generation : null,
       sourcePath: sourcePathPosix, namespace: 'v4log',
@@ -359,6 +394,7 @@ export function runV4EchoSync(options) {
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-v4-sync-'));
+  let appendMismatchErr = null;
   try {
     const wordsPath = path.join(tmpDir, 'words.jsonl');
     const summariesPath = path.join(tmpDir, 'summaries.jsonl');
@@ -373,9 +409,9 @@ export function runV4EchoSync(options) {
     fs.writeFileSync(summariesPath, summariesLinesText || '\n', 'utf8');
     fs.writeFileSync(deltaSummariesPath, summariesLinesText, 'utf8');
 
-    const totalWords = (prior.exists ? prevTotalWords : 0) + deltaWords.length;
-    const totalSummaries = (prior.exists ? prevTotalSummaries : 0) + deltaSummaries.length;
-    const totalSrcSeqs = (prior.exists ? prevTotalSrcSeqs : 0) + deltaSrcSeqs;
+    const totalWords = (useAppend ? prevTotalWords : 0) + deltaWords.length;
+    const totalSummaries = (useAppend ? prevTotalSummaries : 0) + deltaSummaries.length;
+    const totalSrcSeqs = (useAppend ? prevTotalSrcSeqs : 0) + deltaSrcSeqs;
     const nextGeneration = prior.exists ? prior.generation + 1 : 1;
     const wordsSha = sha256File(wordsPath);
     const wordsBytes = fs.statSync(wordsPath).size;
@@ -412,7 +448,7 @@ export function runV4EchoSync(options) {
         summaries: totalSummaries,
         srcSeqs: totalSrcSeqs,
         excludedReasoning: 0,
-        ...(prior.exists ? { newWords: deltaWords.length, newSummaries: deltaSummaries.length } : {}),
+        ...(useAppend ? { newWords: deltaWords.length, newSummaries: deltaSummaries.length } : {}),
       },
     };
 
@@ -426,37 +462,60 @@ export function runV4EchoSync(options) {
       '--db', dbPath,
       '--json',
     ];
-    if (prior.exists) {
+    if (useAppend) {
       importArgs.push('--append', '--delta-words', deltaWordsPath, '--delta-summaries', deltaSummariesPath);
     }
 
-    const receipt = runImport(importArgs);
-    return {
-      ok: true,
-      code: receipt.code || 'IMPORTED',
-      wrote: receipt.wrote !== false,
-      generation: receipt.generation,
-      sourcePath: sourcePathPosix,
-      namespace: 'v4log',
-      echoSourceId: receipt.source?.echoSourceId || null,
-      counts: {
-        words: totalWords,
-        newWords: deltaWords.length,
-        summaries: totalSummaries,
-        newSummaries: deltaSummaries.length,
-        srcSeqs: totalSrcSeqs,
-      },
-      tail: {
-        skippedUnchanged,
-        appended: changedFiles,
-        words: deltaWords.length,
-        summaries: deltaSummaries.length,
-      },
-      ms: Date.now() - startedAt,
-    };
+    let receipt;
+    try {
+      receipt = runImport(importArgs);
+    } catch (err) {
+      if (useAppend && isAppendMismatchError(err) && !o._recoveryRetry) {
+        appendMismatchErr = err;
+      } else {
+        throw err;
+      }
+    }
+
+    if (!appendMismatchErr) {
+      return {
+        ok: true,
+        code: receipt.code || 'IMPORTED',
+        wrote: receipt.wrote !== false,
+        mode: o._recoveryRetry ? 'full-recovery' : (useAppend ? 'append' : 'full'),
+        recovered: Boolean(o._recoveryRetry),
+        recoveryReason: o._recoveryReason || null,
+        generation: receipt.generation,
+        sourcePath: sourcePathPosix,
+        namespace: 'v4log',
+        echoSourceId: receipt.source?.echoSourceId || null,
+        counts: {
+          words: totalWords,
+          newWords: deltaWords.length,
+          summaries: totalSummaries,
+          newSummaries: deltaSummaries.length,
+          srcSeqs: totalSrcSeqs,
+        },
+        tail: {
+          skippedUnchanged,
+          appended: changedFiles,
+          words: deltaWords.length,
+          summaries: deltaSummaries.length,
+        },
+        ms: Date.now() - startedAt,
+      };
+    }
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
+
+  // ★ 兜底自愈：针对历史旧版本已产生库内/游标偏差触发 APPEND_COUNT_MISMATCH 的情况，
+  //   安全降级为该单源一次干净全量重导（_recoveryRetry 防止任何无限递归）。
+  return runV4EchoSync(Object.assign({}, o, {
+    fullRebuild: true,
+    _recoveryRetry: true,
+    _recoveryReason: (appendMismatchErr && appendMismatchErr.code) || 'APPEND_COUNT_MISMATCH',
+  }));
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));

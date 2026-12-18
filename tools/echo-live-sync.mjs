@@ -362,7 +362,25 @@ export function runLiveSync(options) {
     if (useAppend) {
       importArgs.push('--append', '--delta-words', built.deltaWordsPath, '--delta-summaries', built.deltaSummariesPath);
     }
-    const receipt = runImport(importArgs);
+    let receipt;
+    try {
+      receipt = runImport(importArgs);
+    } catch (importErr) {
+      const errCode = String((importErr && importErr.code) || '').trim().toUpperCase();
+      const isAppendMismatch = errCode === 'APPEND_COUNT_MISMATCH'
+        || errCode === 'APPEND_GAP'
+        || /APPEND_COUNT_MISMATCH|APPEND_GAP/i.test(String((importErr && importErr.message) || ''));
+      if (useAppend && isAppendMismatch && !o._recoveryRetry) {
+        if (manifestInfo.tempRoot) { try { fs.rmSync(manifestInfo.tempRoot, { recursive: true, force: true }); } catch {} }
+        try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
+        return runLiveSync(Object.assign({}, o, {
+          fullRebuild: true,
+          _recoveryRetry: true,
+          _recoveryReason: errCode || 'APPEND_COUNT_MISMATCH',
+        }));
+      }
+      throw importErr;
+    }
     marks.importMs = Date.now() - tImport;
     marks.totalMs = Date.now() - startedAt;
 
@@ -382,7 +400,9 @@ export function runLiveSync(options) {
       sourcePath: built.manifest.sourcePath,
       namespace,
       counts: receipt.counts,
-      mode: useAppend ? 'append' : 'full',
+      mode: o._recoveryRetry ? 'full-recovery' : (useAppend ? 'append' : 'full'),
+      recovered: Boolean(o._recoveryRetry),
+      recoveryReason: o._recoveryReason || null,
       delta: built.delta,
       tail: built.tail,
       manifest: { rows: manifestInfo.rows, bytes: manifestInfo.bytes, sha256: manifestInfo.sha256 },

@@ -116,6 +116,9 @@ import { safeErrorText } from '../llm/client.mjs';
 import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
 import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.mjs';
 import { createUpdateChecker } from './update-checker.mjs';
+import { createUpdateRouter } from '../update/dual-channel-updater.mjs';
+import { createCompanionRouter } from '../companion/index.mjs';
+import { handleHarnessApi } from '../harness/http.mjs';
 import { openDatabase, openExternalReadonly } from '../db/engine.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { createEventLoopGuard } from '../util/event-loop-guard.mjs';
@@ -1415,7 +1418,7 @@ export function resolveRustAurabotProxyTimeoutMs(routePath) {
   return 8000;
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null, mobileChat = null, getMobileChat = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, dualUpdateRouter: dualUpdateRouterIn = null, companionRouter: companionRouterIn = null, codingController = null, devAccountService = null, devAccountSecretStore: devAccountSecretStoreIn = null, devAccountEmailActivator = null, ghProbeDeps = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null, mobileChat = null, getMobileChat = null }) {
   const healthToolsSnapshot = [...(tools?.tools?.keys?.() || [])];
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({
@@ -2082,16 +2085,16 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
 //
 //   ★ 判据：**注入不是某个页面的特权，是所有 HTML 出口的共同义务。**
 //     写成每一处各贴一遍，就一定会漏 —— 而漏掉的那处不会报错，只会静默地不带 token。
-const PAGE_INJECT = (() => {
+const buildPageInject = () => {
   const ver = HEALTH_APP_VERSION || '';
   return '<script>window.__SOUL_TOKEN=' + JSON.stringify(auth.token)
     + ';window.__SOUL_VERSION=' + JSON.stringify(ver) + ';</script>';
-})();
+};
 
 // P0-06 / P1 #3：严禁向任何非回环 LAN 页面响应注入 window.__SOUL_TOKEN，与插件页面分支共享同一回环硬门禁
 const injectPageForReq = (html, reqObj) => {
   if (!reqObj || !isLoopbackReq(reqObj)) return html;
-  return injectPage(html, PAGE_INJECT);
+  return injectPage(html, buildPageInject());
 };
 
 // Wave 8 / Wave 10：严格请求头鉴权器，彻底拒绝 URL query ?token= 传递凭据
@@ -2118,6 +2121,32 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
     return injectPageForReq(html, ctx.req);
   });
 }
+
+  // —— v4.3.2 Wave 11：Companion 独立隔离路由器（companion.sqlite 与 meta.sqlite 完全分库）——
+  const companionDbPath = config && config.dataDir
+    ? path.join(config.dataDir, 'companion.sqlite')
+    : null;
+  const ownedCompanionRouter = !companionRouterIn ? createCompanionRouter({
+    dbPath: companionDbPath,
+    getConfig: () => config,
+    authenticateRequest(reqObj) {
+      if (!isLoopbackReq(reqObj)) return null;
+      if (!isHeaderAuthorized(reqObj)) return null;
+      const rawUser = reqObj?.headers?.['x-companion-user'] || reqObj?.headers?.['x-soul-user'];
+      const uid = String(Array.isArray(rawUser) ? rawUser[0] : (rawUser || '')).trim();
+      if (!uid) return null;
+      return { userId: uid, verified: true };
+    },
+  }) : null;
+  const companionRouter = companionRouterIn || ownedCompanionRouter;
+
+  // —— v4.3.2 Wave 11：双轨更新检测与偏好持久化路由器 (/api/update/prefs, /api/update/check, /api/update/dismiss) ——
+  const dualUpdateRouter = dualUpdateRouterIn || createUpdateRouter({
+    dataDir: (config && config.dataDir) || undefined,
+    isLoopbackReq,
+    checkAuth: (reqObj, urlObj) => auth.ok(reqObj, urlObj),
+    currentVersion: HEALTH_APP_VERSION || undefined,
+  });
 
 
   const server = http.createServer(async (req, res) => {
@@ -2728,6 +2757,18 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         }, buf, isHead);
       }
 
+      if (isGetOrHead && p === '/public/update-center.js') {
+        const f = path.join(HERE, 'public', 'update-center.js');
+        const buf = await readStaticFileCached(f);
+        if (!buf) return json(res, 404, { error: '静态文件缺失：src/web/public/update-center.js' });
+        return sendBody(res, 200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+        }, buf, isHead);
+      }
+
       if (isGetOrHead && p.startsWith('/shared/') && /\.(css|js)$/i.test(p) && p.indexOf('..') < 0) {
         const rel = p.slice('/shared/'.length);
         const f = path.join(HERE, 'shared', rel);
@@ -3096,6 +3137,22 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         }
       }
 
+      // —— v4.3.2 Wave 11：Companion 独立隔离路由 (/api/companion/*) ——
+      if (companionRouter && companionRouter.isCompanionRoute(p) && await companionRouter.handle(req, res, url)) {
+        return;
+      }
+
+      // —— v4.3.2 Wave 11：双轨更新检测与偏好 (/api/update/prefs, /api/update/check, /api/update/dismiss) ——
+      // 当未显式注入旧版 mock updateChecker 时，/api/update/{prefs,check,dismiss} 统一由双轨更新器接管；
+      // 保留既有 /api/update/download-status、/api/update/download、/api/update/apply 100% 完好。
+      if (
+        dualUpdateRouter
+        && (p !== '/api/update/check' || Boolean(dualUpdateRouterIn) || !updateCheckerIn)
+        && await dualUpdateRouter(req, res, url)
+      ) {
+        return;
+      }
+
       // —— v2.5：无痛版本更新检测 / 下载 / 状态 / 应用 (/api/update/*) ——
       if (p === '/api/update/check' && isGetOrHead) {
         const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
@@ -3237,6 +3294,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
         return res.end(req.method === 'HEAD' ? undefined : body);
+      }
+
+      // —— v4.3.2 Wave 11：Harness 重启就绪度、排空控制与工作区巡检 (/api/harness/{readiness,drain,workspace}) ——
+      if (p === '/api/harness/readiness' || p === '/api/harness/drain' || p === '/api/harness/workspace') {
+        if (await handleHarnessApi(req, res, p, { harnessRuntime, pluginHost, workspace: codingRepoRoot, auth })) return;
       }
 
       // —— v2.0.0：内置 Harness 六槽位/前缀缓存遥测与会话模型/思考强度 (/api/harness/engine & /api/harness/model) ——
@@ -6003,6 +6065,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     if (ownedLive2dPetController) { try { ownedLive2dPetController.dispose(); } catch {} }
     if (ownedCodingCtrl && typeof ownedCodingCtrl.close === 'function') {
       try { ownedCodingCtrl.close(); } catch {}
+    }
+    if (ownedCompanionRouter && typeof ownedCompanionRouter.close === 'function') {
+      try { ownedCompanionRouter.close(); } catch {}
     }
   };
   server.on('close', cleanupOwnedResources);

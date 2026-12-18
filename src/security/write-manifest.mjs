@@ -497,6 +497,21 @@ export const HTTP_WRITE_ROUTES = {
   // ★ v4.2.8-preview.2：原生专家团队 Soul 本体唤起与双引擎联合作战写面
   'POST /api/team/soul/spawn': '在原生专家团队群聊中一键唤起 AgentSoul 本体会话分身',
   'POST /api/team/dual-spawn': '双引擎并发拉起 CLI 侧与 Soul 本体侧两批专家进入联合作战群',
+  // ★ v4.3.2 Wave 11：双轨更新偏好/忽略、开发者账号注册登录与插件工坊、Harness 排空、Companion 独立隔离写面
+  'POST /api/update/prefs': '原子持久化双轨更新渠道与预览版更新开关偏好至 <dataDir>/update-prefs.json',
+  'POST /api/update/dismiss': '记录或清除已忽略的更新提醒版本号至 <dataDir>/update-prefs.json',
+  'POST /api/dev-account/apply': '向 agentsoul.ink 提交开发者注册申请',
+  'POST /api/dev-account/login': '登录已审批开发者账号并自动解锁本机开发者模式',
+  'POST /api/dev-account/workshop/install': '从插件工坊校验 SHA-256 并安全安装已审核插件',
+  'POST /api/dev-account/workshop/submit': '从开发者工作台一键投稿插件至插件工坊审批队列',
+  'POST /api/harness/drain': '通知原生 Harness 运行态进入或取消重启前安全排空状态',
+  'POST /api/companion/scene': '在独立隔离 companion.sqlite 中初始化/推进/同步 Companion 场景状态机',
+  'POST /api/companion/scene/stop': '在独立隔离 companion.sqlite 中立即中止当前 Companion 场景',
+  'POST /api/companion/scene/resume': '在独立隔离 companion.sqlite 中受控恢复已停止的 Companion 场景',
+  'POST /api/companion/preferences': '在独立隔离 companion.sqlite 中写入或重试删除作用域偏好',
+  'PUT /api/companion/preferences': '在独立隔离 companion.sqlite 中更新作用域偏好',
+  'DELETE /api/companion/preferences': '在独立隔离 companion.sqlite 中删除作用域偏好',
+  'POST /api/companion/assemble': '按严格作用域组装 Companion Prompt（仅受控访问 companion.sqlite）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -574,6 +589,12 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     why: '取消置顶指定会话 FocusState 项并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
   },
   // ★ v4.0 Wave 6.5：Coding 控制面带路径参数写面（Worktrees & Engineering Runs）
+  {
+    method: 'POST',
+    route: 'POST /api/coding/worktrees/:id/hunks/:hunkId/revert',
+    pattern: /^\/api\/coding\/worktrees\/[^/]+\/hunks\/[^/]+\/revert$/,
+    why: '撤销指定 Worktree 中的单个选定 hunk 变更',
+  },
   {
     method: 'POST',
     route: 'POST /api/coding/worktrees/:id/cleanup',
@@ -776,6 +797,7 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/coding/review/runs',
   '/api/coding/git/status',
   '/api/coding/worktrees',
+  '/api/coding/worktrees/:id/hunks',
   '/api/coding/runs',
   '/api/dev-account/status',
   '/api/dev-account/me',
@@ -817,6 +839,15 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v4.2.1：换气检查点时间旅行列表与结构化 Diff 只读视图（0 写盘）
   '/api/sessions/:id/checkpoints',
   '/api/sessions/:id/checkpoints/diff',
+  // ★ v4.3.2 Wave 11：双轨更新偏好、插件工坊目录、Harness 就绪度/工作区巡检与 Companion 只读视图（0 写盘）
+  '/api/update/prefs',
+  '/api/dev-account/workshop/plugins',
+  '/api/harness/readiness',
+  '/api/harness/workspace',
+  '/api/companion/presets',
+  '/api/companion/selfs',
+  '/api/companion/scene',
+  '/api/companion/preferences',
 ];
 
 /**

@@ -520,7 +520,17 @@ export function createSoulNativeAdapter({ harnessRuntime = null, store = null, l
       try {
         const sid = String(spec.sessionId || ('soul-swarm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6))).trim();
         if (typeof store.create === 'function') {
-          try { store.create(sid, { title: spec.title || sid }); } catch {}
+          const cwd = spec.cwd ? String(spec.cwd) : null;
+          const preset = spec.preset ? String(spec.preset) : null;
+          // SessionStore.create(cwd, preset, opts) —— 会话 ID 必须通过 opts.id 传入，
+          // 否则 sid 会被误当成 cwd 而随机生成新 ID，导致后续 runTurn(sid) 报「会话不存在」。
+          store.create(cwd, preset, { id: sid, title: spec.title || sid, source: 'swarm' });
+        }
+        if (typeof store.load === 'function') {
+          const created = store.load(sid);
+          if (!created) {
+            return { ok: false, code: 'SESSION_CREATE_FAILED', message: '原生会话创建后校验失败: ' + sid };
+          }
         }
         const llmCall = {};
         if (spec.provider) llmCall.provider = String(spec.provider);

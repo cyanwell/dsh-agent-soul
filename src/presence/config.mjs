@@ -141,7 +141,17 @@ function ensurePrivateDir(dirPath) {
   } catch { /* Windows ACL 场景下静默容忍 POSIX chmod */ }
 }
 
-export function atomicWriteFile(filePath, content, { mode = PRIVATE_FILE_MODE } = {}) {
+const WINDOWS_TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function shortSleepSync(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    const ia = new Int32Array(sab);
+    Atomics.wait(ia, 0, 0, ms);
+  } catch { /* ignore */ }
+}
+
+export function atomicWriteFile(filePath, content, { mode = PRIVATE_FILE_MODE, durable = true, renameRetries = 4 } = {}) {
   const dir = path.dirname(filePath);
   ensurePrivateDir(dir);
   const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
@@ -150,9 +160,11 @@ export function atomicWriteFile(filePath, content, { mode = PRIVATE_FILE_MODE } 
   try {
     fd = fs.openSync(tmp, 'w', mode);
     fs.writeFileSync(fd, buf);
-    try {
-      fs.fsyncSync(fd);
-    } catch { /* ignore on virtual/in-memory filesystems without fsync */ }
+    if (durable !== false) {
+      try {
+        fs.fsyncSync(fd);
+      } catch { /* ignore on virtual/in-memory filesystems without fsync */ }
+    }
   } catch (err) {
     if (fd !== null) {
       try { fs.closeSync(fd); } catch {}
@@ -168,16 +180,31 @@ export function atomicWriteFile(filePath, content, { mode = PRIVATE_FILE_MODE } 
   try {
     fs.chmodSync(tmp, mode);
   } catch { /* ignore on platforms without POSIX mode bits */ }
-  try {
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
+  const maxAttempts = Math.max(1, Math.min(8, Math.floor(Number(renameRetries) || 1)));
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const code = String((err && err.code) || '').toUpperCase();
+      if (attempt + 1 < maxAttempts && WINDOWS_TRANSIENT_FS_CODES.has(code)) {
+        shortSleepSync(4 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  if (lastErr) {
     try { fs.unlinkSync(tmp); } catch {}
-    throw err;
+    throw lastErr;
   }
 }
 
-export function atomicWriteJson(filePath, data, { mode = PRIVATE_FILE_MODE } = {}) {
-  atomicWriteFile(filePath, JSON.stringify(data, null, 2) + '\n', { mode });
+export function atomicWriteJson(filePath, data, { mode = PRIVATE_FILE_MODE, durable = true } = {}) {
+  atomicWriteFile(filePath, JSON.stringify(data, null, 2) + '\n', { mode, durable });
 }
 
 export function presenceDirOf(dataDir) {

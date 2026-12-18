@@ -715,7 +715,7 @@ test('[F-12 & F-13] compactRatio/ratio 与 budgetTokens 透传生效，且多会
 });
 
 // ── [F-14] coder-tools 5 个原生编码工具优先读取 ctx.workspace ──
-test('[F-14] coder-tools 5 个工具优先使用 ctx.workspace，切换工作区不越界不串目录', () => {
+test('[F-14] coder-tools 5 个工具优先使用 ctx.workspace，切换工作区不越界不串目录', async () => {
   const wsA = makeTmpDir('as-wsA-');
   const wsB = makeTmpDir('as-wsB-');
   fs.writeFileSync(path.join(wsA, 'hello.txt'), 'FROM_WORKSPACE_A\nline2\n', 'utf8');
@@ -734,26 +734,26 @@ test('[F-14] coder-tools 5 个工具优先使用 ctx.workspace，切换工作区
     const ctxB = { workspace: wsB };
 
     // 1. read_file_range
-    const rdB = registered.get('read_file_range').handler({ path: 'hello.txt' }, ctxB);
+    const rdB = await registered.get('read_file_range').handler({ path: 'hello.txt' }, ctxB);
     assert.ok(rdB.content.includes('FROM_WORKSPACE_B'));
-    const rdA = registered.get('read_file_range').handler({ path: 'hello.txt' });
+    const rdA = await registered.get('read_file_range').handler({ path: 'hello.txt' });
     assert.ok(rdA.content.includes('FROM_WORKSPACE_A'));
 
     // 2. grep_files
-    const grB = registered.get('grep_files').handler({ pattern: 'ONLY_IN_B' }, ctxB);
+    const grB = await registered.get('grep_files').handler({ pattern: 'ONLY_IN_B' }, ctxB);
     assert.equal(grB.totalMatches, 1);
     assert.equal(grB.matches[0].file, 'only-b.mjs');
 
     // 3. glob_files
-    const glB = registered.get('glob_files').handler({ pattern: '*.mjs' }, ctxB);
+    const glB = await registered.get('glob_files').handler({ pattern: '*.mjs' }, ctxB);
     assert.deepEqual(glB.files, ['only-b.mjs']);
 
     // 4. workspace_status
-    const stB = registered.get('workspace_status').handler({}, ctxB);
+    const stB = await registered.get('workspace_status').handler({}, ctxB);
     assert.ok(stB.tree.includes('only-b.mjs'));
 
     // 5. patch_file 修改 wsB，不影响 wsA
-    const ptB = registered.get('patch_file').handler({ path: 'hello.txt', target: 'FROM_WORKSPACE_B', replacement: 'PATCHED_IN_B' }, ctxB);
+    const ptB = await registered.get('patch_file').handler({ path: 'hello.txt', target: 'FROM_WORKSPACE_B', replacement: 'PATCHED_IN_B' }, ctxB);
     assert.equal(ptB.ok, true);
     assert.ok(fs.readFileSync(path.join(wsB, 'hello.txt'), 'utf8').includes('PATCHED_IN_B'));
     assert.ok(fs.readFileSync(path.join(wsA, 'hello.txt'), 'utf8').includes('FROM_WORKSPACE_A'));

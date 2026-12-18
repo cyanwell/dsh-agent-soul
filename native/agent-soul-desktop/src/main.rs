@@ -37,6 +37,7 @@ mod ui_kit;
 mod ui_motion;
 mod ui_recovery;
 mod update_ui;
+mod updater_ui;
 mod wallpaper;
 mod workspace;
 // Powertools 设计稿融合：Onyx Token + 嵌入遥测 + 仪表盘浮窗
@@ -93,7 +94,7 @@ use panels::{
     EchoSubTab, PanelsState, TeamRoomId, VitalSubTab,
 };
 use settings_panel::{
-    render_settings_panel_with_theme_center, render_setup_wizard_overlay, SettingsPanelState,
+    render_settings_panel_with_addons, render_setup_wizard_overlay, SettingsPanelState,
     SettingsSubTab,
 };
 use setup_wizard::{
@@ -117,6 +118,9 @@ use theme::{
     DesktopShellMode, FontLoadReport, ThemeId, ThemeOverrides,
 };
 use theme_center::{ThemeCenterAction, ThemeCenterAssets, ThemeCenterState, ThemeCenterTab};
+use updater_ui::{
+    render_dual_channel_update_popup, DualChannelUpdaterAction, DualChannelUpdaterState,
+};
 use ui_assets::P3rWallpaperCatalog;
 use ui_kit::{
     action_pill_button, layer_dock_pill, measure_action_pill_width, measure_nav_pill_in_tray_width,
@@ -1278,6 +1282,9 @@ struct AgentSoulApp {
 
     // v2.5 无痛检测更新状态（启动仅提醒一次 + 底栏胶囊 + 双模式应用）
     update_ui: UpdateUiState,
+    // v4.3.2 Wave 11 双轨更新检测状态（稳定版/预览版偏好 + 非侵入式通知浮卡）
+    dual_updater: DualChannelUpdaterState,
+    dual_updater_boot_triggered: bool,
 
     // v2.6.0 GitHub 反馈提 Issue / P3R 高清壁纸目录 / WorkerW 壁纸挂载 / P3R 斜切转场 / 情绪流光轮询 / 双端主题热同步
     github_feedback: GithubFeedbackState,
@@ -1780,6 +1787,8 @@ impl AgentSoulApp {
             initial_avatar_synced: false,
             avatar_custom_active: false,
             update_ui: UpdateUiState::new(skipped_update_version),
+            dual_updater: DualChannelUpdaterState::default(),
+            dual_updater_boot_triggered: false,
             live2d_state,
             live2d_bank,
             soulrig,
@@ -4415,6 +4424,10 @@ impl AgentSoulApp {
                 self.api
                     .echo_embedder_install("qwen3-0.6b".to_string(), use_mirror);
             }
+            SetupWizardAction::ConfigureElasticEmbedder { subtier, dimension } => {
+                self.api
+                    .echo_embedder_configure_elastic(subtier, dimension);
+            }
             SetupWizardAction::ToggleAutonomy(enabled) => {
                 self.api
                     .save_config(serde_json::json!({ "autonomy.enabled": enabled }));
@@ -5536,6 +5549,36 @@ impl AgentSoulApp {
         }
     }
 
+    /// 消费 `updater_ui`（v4.3.2 双轨更新检测中心）产出的全部副作用动作。
+    fn apply_dual_updater_actions(&mut self, actions: Vec<DualChannelUpdaterAction>) {
+        for act in actions {
+            match act {
+                DualChannelUpdaterAction::LoadPrefs => {
+                    self.api.fetch_dual_update_prefs();
+                }
+                DualChannelUpdaterAction::SavePrefs(prefs) => {
+                    self.dual_updater.saving_prefs = true;
+                    self.api.save_dual_update_prefs(prefs);
+                }
+                DualChannelUpdaterAction::CheckNow { force } => {
+                    self.dual_updater.checking = true;
+                    self.api.check_dual_channel_update(force);
+                }
+                DualChannelUpdaterAction::DismissVersion(ver) => {
+                    self.api.dismiss_dual_update_version(ver);
+                }
+                DualChannelUpdaterAction::OpenReleaseUrl(url) => {
+                    if let Err(e) = open_external_url_in_browser(&url) {
+                        self.show_toast(format!("打开发布页失败: {e}"), false);
+                    }
+                }
+                DualChannelUpdaterAction::Toast { text, ok } => {
+                    self.show_toast(text, ok);
+                }
+            }
+        }
+    }
+
     /// 点右上角 `X` 时弹出的主题自适应关闭确认框：接入统一 `ModalPop` + 渐进景深暗幕。
     fn show_close_prompt(&mut self, ctx: &egui::Context) {
         let pop_t = ui_motion::animate_bool(
@@ -5950,7 +5993,15 @@ impl AgentSoulApp {
                             self.panels.search_busy || self.panels.echo_v3.loading,
                         );
                         self.online = self.recovery.is_online();
+                        if healthy && self.cfg.token.is_none() {
+                            if let Some(tok) = self.api.refresh_token() {
+                                self.cfg.token = Some(tok);
+                            }
+                        }
                         if let HealthTransition::BecameOnline { cold_start } = transition {
+                            if let Some(tok) = self.api.refresh_token() {
+                                self.cfg.token = Some(tok);
+                            }
                             self.refresh_active_page(true);
                             self.api.fetch_live2d_config();
                             self.api.fetch_themes();
@@ -7568,6 +7619,39 @@ impl AgentSoulApp {
                     let acts = self.update_ui.on_apply_result(res);
                     self.apply_update_ui_actions(ctx, acts);
                 }
+                ApiExtEvent::DualUpdatePrefsLoaded(res) => {
+                    self.dual_updater.on_prefs_loaded(res);
+                }
+                ApiExtEvent::DualUpdatePrefsSaved(res) => {
+                    let err_opt = res.as_ref().err().cloned();
+                    self.dual_updater.on_prefs_loaded(res);
+                    if let Some(err) = err_opt {
+                        self.show_toast(format!("保存更新偏好失败：{err}"), false);
+                    }
+                }
+                ApiExtEvent::DualUpdateChecked { force, result } => {
+                    let acts = self.dual_updater.on_check_result(force, result);
+                    if !acts.is_empty() {
+                        self.apply_dual_updater_actions(acts);
+                    }
+                }
+                ApiExtEvent::DualUpdateDismissed(res) => match res {
+                    Ok(ver) => {
+                        let cleared = ver.is_none();
+                        self.dual_updater.on_dismiss_completed(ver);
+                        self.show_toast(
+                            if cleared {
+                                "已恢复更新版本提醒".to_string()
+                            } else {
+                                "已忽略该版本的更新提醒".to_string()
+                            },
+                            true,
+                        );
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("更新忽略状态失败：{err}"), false);
+                    }
+                },
                 ApiExtEvent::GithubStatus(res) => {
                     self.github_feedback.busy = false;
                     match res {
@@ -13225,6 +13309,15 @@ impl eframe::App for AgentSoulApp {
             self.apply_update_ui_actions(ctx, upd_tick_actions);
         }
 
+        // v4.3.2 Wave 11 双轨更新检测：Core 首次健康在线时自动拉取偏好并静默检测一次
+        if self.online && !self.dual_updater_boot_triggered {
+            self.dual_updater_boot_triggered = true;
+            self.apply_dual_updater_actions(vec![
+                DualChannelUpdaterAction::LoadPrefs,
+                DualChannelUpdaterAction::CheckNow { force: false },
+            ]);
+        }
+
         let motion_mode = theme::active_motion_mode();
         if main_sleeping {
             // 主窗口隐藏到托盘或最小化时进入真正零能耗休眠：
@@ -13698,6 +13791,7 @@ impl eframe::App for AgentSoulApp {
 
         let mut pending_stage_deck_action: Option<StageDeckAction> = None;
         let mut pending_theme_center_action: Option<ThemeCenterAction> = None;
+        let mut pending_dual_updater_actions: Vec<DualChannelUpdaterAction> = Vec::new();
         let mut pending_always_on_action: Option<AlwaysOnIntentAction> = None;
         let mut pending_exit_lite_mode = false;
         let mut tide_entry_open: Option<tide_r2::EntryDestination> = None;
@@ -15068,7 +15162,7 @@ impl eframe::App for AgentSoulApp {
                             self.api.fetch_theme_store(false);
                         }
                         self.theme_center.low_power_lite_mode = self.low_power_lite_mode;
-                        pending_theme_center_action = render_settings_panel_with_theme_center(
+                        let (tc_act, du_acts) = render_settings_panel_with_addons(
                             ui,
                             &self.api,
                             &mut self.settings,
@@ -15081,8 +15175,11 @@ impl eframe::App for AgentSoulApp {
                                 p3r_catalog: Some(&self.p3r_wallpapers),
                                 tide_r2_assets: &mut self.tide_r2.assets,
                             }),
+                            Some(&mut self.dual_updater),
                             self.elapsed,
                         );
+                        pending_theme_center_action = tc_act;
+                        pending_dual_updater_actions.extend(du_acts);
                     }
                 }
             });
@@ -15230,6 +15327,9 @@ impl eframe::App for AgentSoulApp {
         // 每帧消费原生主题中心产出的实时试穿 / 持久化保存 / Esc 还原 / 前往灵境舞台动作
         if pending_exit_lite_mode {
             self.set_low_power_lite_mode(ctx, false, true);
+        }
+        if !pending_dual_updater_actions.is_empty() {
+            self.apply_dual_updater_actions(pending_dual_updater_actions);
         }
         if let Some(tc_action) = pending_theme_center_action {
             self.handle_theme_center_action(ctx, tc_action);
@@ -15530,6 +15630,11 @@ impl eframe::App for AgentSoulApp {
             let upd_acts = render_update_modal(ctx, &mut self.update_ui, self.elapsed);
             if !upd_acts.is_empty() {
                 self.apply_update_ui_actions(ctx, upd_acts);
+            }
+            let dual_acts =
+                render_dual_channel_update_popup(ctx, &mut self.dual_updater, self.elapsed);
+            if !dual_acts.is_empty() {
+                self.apply_dual_updater_actions(dual_acts);
             }
         }
 
@@ -17681,7 +17786,11 @@ fn main() {
         }
     };
 
-    let api = match ApiHub::new(cfg.base_url.clone(), cfg.token.clone()) {
+    let api = match ApiHub::new_with_app_root(
+        cfg.base_url.clone(),
+        cfg.token.clone(),
+        cfg.app_root.clone(),
+    ) {
         Ok(a) => a,
         Err(e) => {
             #[cfg(windows)]

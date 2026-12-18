@@ -206,22 +206,100 @@ const ECHO_INDEX_SOURCES_SQL = [
   'FROM echo_index_sources s ORDER BY s.source_path, s.source_version',
 ].join(' ');
 
-export function echoIndexInfo(db, options) {
-  const withDeclarations = !!(options && options.withDeclarations === true);
-  // SAVEPOINT 在自动提交与已有事务里都能用（可以嵌套），所以库里正跑着导入也安全。
-  db.exec('SAVEPOINT echo_index_info_read');
-  let base;
-  const bag = {};
+// ── 轻量对齐校验与连接级缓存（v4.3.2 性能修复）─────────────────────────────
+// ★ 背景：生产 10 万+ 词 / 5 GB 单来源库上，`echo_words_fts GROUP BY echo_source_id`
+//   会对 FTS5 虚表的 UNINDEXED 列做整表正文扫（实测 ~1,414ms/次），而 `echo_words`
+//   走主键索引仅 ~11ms、`echo_words_fts_docsize` 仅 ~2ms。
+// ★ 两层安全加速（deep !== true 且 !withDeclarations 时启用；analyzeEchoIntegrity 始终走 deep:true）：
+//   1. WeakMap<db, { stamp, info }> 连接级热缓存：
+//      stamp 绑定 PRAGMA data_version（跨连接写入）+ total_changes()（同连接写入）+
+//      echo_index_sources 聚合（行数/最大代次/声明总计）+ _docsize 总行数。
+//      只要连接快照与库状态未变，热查询 < 1ms 命中，且严格遵守事务快照隔离。
+//   2. 非 deep 首次/失效扫描（轻量 _docsize 核对）：
+//      先查索引覆盖的 echo_words / echo_summaries / echo_summary_src_seqs（~10ms）与
+//      echo_words_fts_docsize / echo_summaries_fts_docsize 总行数（~2ms）。
+//      仅当 _docsize 总数严格等于合法来源总行数（无缺行、无孤儿计数偏移）且所有来源声明计数自洽时，
+//      免去全表扫 FTS5 虚表；一旦出现任何总数差异（含 C1 缺行、C6 孤儿 FTS、C12 摘要缺行），
+//      立刻回退到精确 GROUP BY 逐源核查，绝不误报、绝不静默放行。
+const _echoIndexInfoCache = new WeakMap();
+const _echoIndexInfoMetrics = {
+  calls: 0,
+  cacheHits: 0,
+  fastPathHits: 0,
+  exactScans: 0,
+};
+
+export function getEchoIndexInfoMetrics() {
+  return Object.assign({}, _echoIndexInfoMetrics);
+}
+
+export function resetEchoIndexInfoMetrics() {
+  _echoIndexInfoMetrics.calls = 0;
+  _echoIndexInfoMetrics.cacheHits = 0;
+  _echoIndexInfoMetrics.fastPathHits = 0;
+  _echoIndexInfoMetrics.exactScans = 0;
+}
+
+export function clearEchoIndexInfoCache(db) {
+  if (db && typeof db === 'object') _echoIndexInfoCache.delete(db);
+}
+
+function cloneEchoIndexInfo(info) {
+  return {
+    sources: info.sources.map(function (s) { return Object.assign({}, s); }),
+    words: info.words,
+    summaries: info.summaries,
+    aligned: info.aligned,
+  };
+}
+
+function readFtsDocsizeCount(db, shadowTable) {
   try {
-    base = db.prepare(ECHO_INDEX_SOURCES_SQL).all();
-    for (const key of Object.keys(ECHO_COUNT_SQL)) {
-      const m = new Map();
-      for (const r of db.prepare(ECHO_COUNT_SQL[key]).all()) m.set(r.sid, Number(r.n));
-      bag[key] = m;
-    }
-  } finally {
-    db.exec('RELEASE echo_index_info_read');
+    const row = db.prepare('SELECT COUNT(*) AS n FROM ' + shadowTable).get();
+    return row && row.n !== undefined ? Number(row.n) : null;
+  } catch (_) {
+    return null;
   }
+}
+
+function readEchoAlignmentStamp(db) {
+  try {
+    const dvRow = db.prepare('PRAGMA data_version').get();
+    const dv = dvRow ? Number(dvRow.data_version ?? Object.values(dvRow)[0] ?? 0) : 0;
+    const tcRow = db.prepare('SELECT total_changes() AS n').get();
+    const tc = tcRow ? Number(tcRow.n) : 0;
+    const srcAgg = db.prepare(
+      'SELECT COUNT(*) AS cnt, COALESCE(MAX(generation), 0) AS max_gen, ' +
+      'COALESCE(SUM(words_count), 0) AS sw, COALESCE(SUM(summaries_count), 0) AS ss, ' +
+      'COALESCE(SUM(src_seq_count), 0) AS sq, ' +
+      'COALESCE(GROUP_CONCAT(source_sha256, \',\'), \'\') AS shas ' +
+      'FROM (SELECT echo_source_id, generation, words_count, summaries_count, src_seq_count, source_sha256 ' +
+      'FROM echo_index_sources ORDER BY echo_source_id)'
+    ).get();
+    const dw = readFtsDocsizeCount(db, 'echo_words_fts_docsize');
+    const ds = readFtsDocsizeCount(db, 'echo_summaries_fts_docsize');
+    if (dw === null || ds === null) return null;
+    const stamp = [
+      dv, tc,
+      Number(srcAgg.cnt), Number(srcAgg.max_gen),
+      Number(srcAgg.sw), Number(srcAgg.ss), Number(srcAgg.sq),
+      dw, ds,
+      String(srcAgg.shas || ''),
+    ].join('|');
+    return { stamp, docsizeWords: dw, docsizeSummaries: ds };
+  } catch (_) {
+    return null;
+  }
+}
+
+const ECHO_FAST_NON_FTS_SQL = Object.freeze({
+  words: ECHO_COUNT_SQL.words,
+  summaries: ECHO_COUNT_SQL.summaries,
+  declaredSeqRows: ECHO_COUNT_SQL.declaredSeqRows,
+  seqRows: ECHO_COUNT_SQL.seqRows,
+});
+
+function buildInfoFromBags(base, bag, withDeclarations) {
   const sources = base.map(function (r) {
     const at = (key) => bag[key].get(r.sid) || 0;
     return echoSourceInfoFromRow({
@@ -239,6 +317,90 @@ export function echoIndexInfo(db, options) {
     summaries: sources.reduce(function (a, x) { return a + x.summaries; }, 0),
     aligned: sources.every(function (x) { return x.aligned; }),
   };
+}
+
+export function echoIndexInfo(db, options) {
+  const withDeclarations = !!(options && options.withDeclarations === true);
+  const deep = !!(options && options.deep === true) || withDeclarations;
+  _echoIndexInfoMetrics.calls += 1;
+
+  // SAVEPOINT 在自动提交与已有事务里都能用（可以嵌套），所以库里正跑着导入也安全。
+  db.exec('SAVEPOINT echo_index_info_read');
+  let base;
+  const bag = {};
+  let fastStamp = null;
+  let usedFastPath = false;
+  try {
+    if (!deep) {
+      fastStamp = readEchoAlignmentStamp(db);
+      if (fastStamp) {
+        const cached = _echoIndexInfoCache.get(db);
+        if (cached && cached.stamp === fastStamp.stamp) {
+          _echoIndexInfoMetrics.cacheHits += 1;
+          return cloneEchoIndexInfo(cached.info);
+        }
+      }
+    }
+
+    base = db.prepare(ECHO_INDEX_SOURCES_SQL).all();
+
+    if (!deep && fastStamp) {
+      for (const key of Object.keys(ECHO_FAST_NON_FTS_SQL)) {
+        const m = new Map();
+        for (const r of db.prepare(ECHO_FAST_NON_FTS_SQL[key]).all()) m.set(r.sid, Number(r.n));
+        bag[key] = m;
+      }
+      let sumWords = 0;
+      let sumSummaries = 0;
+      let allDeclaredMatch = true;
+      for (const r of base) {
+        const w = bag.words.get(r.sid) || 0;
+        const s = bag.summaries.get(r.sid) || 0;
+        const dSeq = bag.declaredSeqRows.get(r.sid) || 0;
+        const aSeq = bag.seqRows.get(r.sid) || 0;
+        sumWords += w;
+        sumSummaries += s;
+        if (
+          w !== Number(r.declared_words)
+          || s !== Number(r.declared_summaries)
+          || dSeq !== Number(r.declared_src_seqs)
+          || dSeq !== aSeq
+        ) {
+          allDeclaredMatch = false;
+        }
+      }
+      // 仅当 _docsize 总数与合法来源总行数完全一致（无缺行且无孤儿计数偏移）且所有声明一致时走快路径；
+      // 任何数量偏差（缺行、孤儿 FTS、声明漂移）立刻回退到精确 GROUP BY，给出逐源准确读数。
+      if (allDeclaredMatch && fastStamp.docsizeWords === sumWords && fastStamp.docsizeSummaries === sumSummaries) {
+        bag.wordsFts = bag.words;
+        bag.summariesFts = bag.summaries;
+        usedFastPath = true;
+      } else {
+        for (const ftsKey of ['wordsFts', 'summariesFts']) {
+          const m = new Map();
+          for (const r of db.prepare(ECHO_COUNT_SQL[ftsKey]).all()) m.set(r.sid, Number(r.n));
+          bag[ftsKey] = m;
+        }
+      }
+    } else {
+      for (const key of Object.keys(ECHO_COUNT_SQL)) {
+        const m = new Map();
+        for (const r of db.prepare(ECHO_COUNT_SQL[key]).all()) m.set(r.sid, Number(r.n));
+        bag[key] = m;
+      }
+    }
+  } finally {
+    db.exec('RELEASE echo_index_info_read');
+  }
+
+  if (usedFastPath) _echoIndexInfoMetrics.fastPathHits += 1;
+  else _echoIndexInfoMetrics.exactScans += 1;
+
+  const info = buildInfoFromBags(base, bag, withDeclarations);
+  if (!deep && fastStamp) {
+    _echoIndexInfoCache.set(db, { stamp: fastStamp.stamp, info: cloneEchoIndexInfo(info) });
+  }
+  return info;
 }
 
 // ── 单来源读数（给「一次只导入一条、只需要自己那一条」的调用方）───────────────
@@ -325,7 +487,8 @@ export function analyzeEchoIntegrity(db) {
   }
 
   // 声明值只在本函数里用来拼 problems；对外回的 index 由 echoIndexWithoutDeclarations() 还原。
-  const enriched = echoIndexInfo(db, { withDeclarations: true });
+  // 诊断面始终走 deep:true 精确全量 GROUP BY 审计。
+  const enriched = echoIndexInfo(db, { withDeclarations: true, deep: true });
   const index = echoIndexWithoutDeclarations(enriched);
   const problems = [];
 

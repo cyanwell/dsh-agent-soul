@@ -15,11 +15,107 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PRIVATE_FILE_MODE,
   atomicWriteJson,
   presenceDirOf,
 } from './config.mjs';
+
+export const MAX_OUTBOUND_IMAGE_BASE64_BYTES = 4 * 1024 * 1024;
+
+function resolveLocalImageFilePath(rawFile) {
+  const s = String(rawFile || '').trim();
+  if (!s) return '';
+  if (/^(?:base64:\/\/|data:|https?:\/\/)/i.test(s)) return '';
+  if (/^file:\/\//i.test(s)) {
+    try {
+      return fileURLToPath(s);
+    } catch {
+      return s.replace(/^file:\/\/\/?/i, '');
+    }
+  }
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/')) return s;
+  return '';
+}
+
+/**
+ * 将 OneBot 消息段中的本机图片路径（file:// 或绝对路径）安全编码为 base64:// 并施加体积护栏：
+ * - 若图片体积超过 maxBytes（默认 4MB），优先调用可选 compressImage 回调压小；
+ * - 仍超限时返回明确错误 IMAGE_PAYLOAD_TOO_LARGE（绝不静默丢弃图片）；
+ * - 纯文本 / http(s) / 已有 base64:// 段原样透传。
+ */
+export async function prepareOutboundImageSegments(segments, {
+  maxBytes = MAX_OUTBOUND_IMAGE_BASE64_BYTES,
+  compressImage = null,
+} = {}) {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return { ok: true, convertedCount: 0, segments: [] };
+  }
+  const limit = Math.max(1024, Number(maxBytes) || MAX_OUTBOUND_IMAGE_BASE64_BYTES);
+  const out = [];
+  let convertedCount = 0;
+
+  for (const seg of segments) {
+    if (!seg || typeof seg !== 'object' || seg.type !== 'image' || !seg.data || typeof seg.data !== 'object') {
+      out.push(seg);
+      continue;
+    }
+    const localPath = resolveLocalImageFilePath(seg.data.file);
+    if (!localPath) {
+      out.push(seg);
+      continue;
+    }
+    let st;
+    try {
+      st = fs.lstatSync(localPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return { ok: false, code: 'IMAGE_FILE_INVALID', error: '本地图片不是有效普通文件', convertedCount };
+      }
+    } catch {
+      return { ok: false, code: 'IMAGE_FILE_MISSING', error: '本地图片文件不存在或不可读', convertedCount };
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(localPath);
+    } catch {
+      return { ok: false, code: 'IMAGE_READ_FAILED', error: '读取本地图片字节失败', convertedCount };
+    }
+    if (buf.length === 0) {
+      return { ok: false, code: 'IMAGE_FILE_EMPTY', error: '本地图片文件为空', convertedCount };
+    }
+    if (buf.length > limit) {
+      if (typeof compressImage === 'function') {
+        try {
+          const compressed = await compressImage(buf, { maxBytes: limit, filePath: localPath });
+          if (Buffer.isBuffer(compressed) && compressed.length > 0) {
+            buf = compressed;
+          }
+        } catch {
+          return { ok: false, code: 'IMAGE_COMPRESS_FAILED', error: '图片超限且压缩失败', convertedCount };
+        }
+      }
+      if (buf.length > limit) {
+        return {
+          ok: false,
+          code: 'IMAGE_PAYLOAD_TOO_LARGE',
+          error: `图片体积 (${buf.length}B) 超过 base64 安全上限 (${limit}B)`,
+          convertedCount,
+        };
+      }
+    }
+    convertedCount += 1;
+    out.push({
+      ...seg,
+      data: {
+        ...seg.data,
+        file: `base64://${buf.toString('base64')}`,
+      },
+    });
+  }
+
+  return { ok: true, convertedCount, segments: out };
+}
 
 export const RECOMMENDED_HOSTS = Object.freeze(['codex', 'antigravity', 'native']);
 const HOST_SET = new Set(RECOMMENDED_HOSTS);
@@ -141,6 +237,7 @@ export function createPresenceCoordinationBridge({
   cognitive = null,
   now = () => Date.now(),
   persist = true,
+  imageDelivery = null,
 } = {}) {
   const useDisk = Boolean(persist && dataDir);
   const budgetBuckets = new Map(); // `${channelId}:${targetId}` -> number[] (emit timestamps)
@@ -175,7 +272,7 @@ export function createPresenceCoordinationBridge({
       outboxRecords: outboxRecords.slice(-MAX_OUTBOX_HISTORY),
       consumedApprovalIds: Array.from(consumedApprovalIds).slice(-500),
       unconfirmedByKey: Object.fromEntries(unconfirmedByKey.entries()),
-    }, { mode: PRIVATE_FILE_MODE });
+    }, { mode: PRIVATE_FILE_MODE, durable: false });
   }
 
   function persistBudgetState() {
@@ -754,6 +851,53 @@ export function createPresenceCoordinationBridge({
     }
     persistBridgeState();
 
+    const applyGatewayResult = (res) => {
+      const r = res && typeof res === 'object' ? res : {};
+      const reportedState = String(r.state || r.deliveryState || r.status || '').trim().toLowerCase();
+
+      if (r.unconfirmed === true || r.uncertain === true || reportedState === 'unconfirmed' || reportedState === 'uncertain') {
+        record.state = 'unconfirmed';
+        record.delivered = false;
+        record.needsReconcile = true;
+        record.errorCode = 'OUTBOX_DELIVERY_UNCONFIRMED';
+        unconfirmedByKey.set(effectiveIdemKey, record.recordId);
+      } else if (r.queued === true || reportedState === 'queued' || reportedState === 'pending') {
+        record.state = 'queued';
+        record.delivered = false;
+        record.needsReconcile = false;
+      } else if (r.ok === true) {
+        // P1-12：严禁凭模糊 ok:true 谎报 sent；必须存在明确送达回执证据
+        const hasExplicitReceipt = (
+          (r.messageId != null && String(r.messageId).trim() !== '')
+          || (r.externalMessageId != null && String(r.externalMessageId).trim() !== '')
+          || (r.confirmed === true && reportedState === 'sent')
+          || (cleanKind === 'onebot_action' && r.retcode === 0 && r.data !== undefined)
+          || (r.retcode === 0 && r.poked != null)
+        );
+        if (hasExplicitReceipt) {
+          record.state = 'sent';
+          record.delivered = true;
+          record.needsReconcile = false;
+          record.errorCode = null;
+          record.externalMessageId = r.messageId != null
+            ? String(r.messageId)
+            : (r.externalMessageId != null ? String(r.externalMessageId) : `ack_${commandId}`);
+        } else {
+          // 缺少明确送达证据，诚实保留为 unconfirmed 等待核对
+          record.state = 'unconfirmed';
+          record.delivered = false;
+          record.needsReconcile = true;
+          record.errorCode = 'OUTBOX_RECEIPT_AMBIGUOUS';
+          unconfirmedByKey.set(effectiveIdemKey, record.recordId);
+        }
+      } else {
+        record.state = 'failed';
+        record.delivered = false;
+        record.needsReconcile = false;
+        record.errorCode = sanitizeCodeTag(r.code, 'OUTBOX_GATEWAY_REJECTED');
+      }
+    };
+
     try {
       let res;
       if (cleanKind === 'onebot_action') {
@@ -786,48 +930,30 @@ export function createPresenceCoordinationBridge({
         });
       }
 
-      const r = res && typeof res === 'object' ? res : {};
-      const reportedState = String(r.state || r.deliveryState || r.status || '').trim().toLowerCase();
+      applyGatewayResult(res);
 
-      if (r.unconfirmed === true || r.uncertain === true || reportedState === 'unconfirmed' || reportedState === 'uncertain') {
-        record.state = 'unconfirmed';
-        record.delivered = false;
-        record.needsReconcile = true;
-        record.errorCode = 'OUTBOX_DELIVERY_UNCONFIRMED';
-        unconfirmedByKey.set(effectiveIdemKey, record.recordId);
-      } else if (r.queued === true || reportedState === 'queued' || reportedState === 'pending') {
-        record.state = 'queued';
-        record.delivered = false;
-        record.needsReconcile = false;
-      } else if (r.ok === true) {
-        // P1-12：严禁凭模糊 ok:true 谎报 sent；必须存在明确送达回执证据
-        const hasExplicitReceipt = (
-          (r.messageId != null && String(r.messageId).trim() !== '')
-          || (r.externalMessageId != null && String(r.externalMessageId).trim() !== '')
-          || (r.confirmed === true && reportedState === 'sent')
-          || (cleanKind === 'onebot_action' && r.retcode === 0 && r.data !== undefined)
-          || (r.retcode === 0 && r.poked != null)
-        );
-        if (hasExplicitReceipt) {
-          record.state = 'sent';
-          record.delivered = true;
-          record.needsReconcile = false;
-          record.externalMessageId = r.messageId != null
-            ? String(r.messageId)
-            : (r.externalMessageId != null ? String(r.externalMessageId) : `ack_${commandId}`);
-        } else {
-          // 缺少明确送达证据，诚实保留为 unconfirmed 等待核对
-          record.state = 'unconfirmed';
-          record.delivered = false;
-          record.needsReconcile = true;
-          record.errorCode = 'OUTBOX_RECEIPT_AMBIGUOUS';
-          unconfirmedByKey.set(effectiveIdemKey, record.recordId);
+      // 本机路径发图明确被网关拒绝（failed 且非 unconfirmed 墓碑）时，自动执行 1 次受控 base64://（含 4MB 体积护栏）回退重投
+      const hasLocalImageSegment = cleanKind === 'message'
+        && Array.isArray(normalizedSegments)
+        && normalizedSegments.some((s) => s && s.type === 'image' && s.data && resolveLocalImageFilePath(s.data.file));
+      if (record.state === 'failed' && hasLocalImageSegment && typeof gateway.send === 'function') {
+        const prepared = await prepareOutboundImageSegments(normalizedSegments, {
+          maxBytes: imageDelivery?.maxBytes ?? MAX_OUTBOUND_IMAGE_BASE64_BYTES,
+          compressImage: imageDelivery?.compressImage ?? null,
+        });
+        if (!prepared.ok) {
+          record.errorCode = sanitizeCodeTag(prepared.code, 'IMAGE_BASE64_FALLBACK_FAILED');
+        } else if (prepared.convertedCount > 0) {
+          const retryRes = await gateway.send(normalizedChatId, prepared.segments, {
+            idempotencyKey: `${effectiveIdemKey}:b64`,
+            correlation,
+            timeoutMs,
+          });
+          applyGatewayResult(retryRes);
+          if (record.state === 'sent' || record.state === 'queued') {
+            record.deliveryFallback = 'base64';
+          }
         }
-      } else {
-        record.state = 'failed';
-        record.delivered = false;
-        record.needsReconcile = false;
-        record.errorCode = sanitizeCodeTag(r.code, 'OUTBOX_GATEWAY_REJECTED');
       }
     } catch (e) {
       const code = String((e && e.code) || '').toUpperCase();

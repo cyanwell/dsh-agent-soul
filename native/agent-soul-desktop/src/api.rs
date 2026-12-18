@@ -52,9 +52,10 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -641,6 +642,14 @@ pub enum ApiExtEvent {
     UpdateDownloadStarted(Result<UpdateDownloadStatus, String>),
     UpdateDownloadStatus(Result<UpdateDownloadStatus, String>),
     UpdateApplied(Result<UpdateApplyResponse, String>),
+    // ── 12b. v4.3.2 Wave 11 双轨更新检测与偏好 (/api/update/prefs, /api/update/check, /api/update/dismiss) ──
+    DualUpdatePrefsLoaded(Result<crate::updater_ui::DualChannelUpdatePrefs, String>),
+    DualUpdatePrefsSaved(Result<crate::updater_ui::DualChannelUpdatePrefs, String>),
+    DualUpdateChecked {
+        force: bool,
+        result: Result<crate::updater_ui::DualChannelUpdateCheck, String>,
+    },
+    DualUpdateDismissed(Result<Option<String>, String>),
 
     // ── 13. v2.5 Wave 5 AuraBot Rust 原生控制面 (/api/aurabot/rust/*) ──
     AurabotRustStatus(Result<Value, String>),
@@ -799,10 +808,55 @@ pub fn merge_github_feedback_extras(payload: &mut Value, extras: GithubFeedbackR
 #[allow(dead_code)]
 pub type ApiClient = ApiHub;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ApiClientConfig {
     pub base_url: String,
-    pub token: Option<String>,
+    pub token: RwLock<Option<String>>,
+    pub app_root: Option<PathBuf>,
+}
+
+impl ApiClientConfig {
+    pub fn new(base_url: String, token: Option<String>, app_root: Option<PathBuf>) -> Self {
+        let cleaned = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        Self {
+            base_url,
+            token: RwLock::new(cleaned),
+            app_root,
+        }
+    }
+
+    pub fn current_token(&self) -> Option<String> {
+        self.token
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_token(&self, token: Option<String>) {
+        let cleaned = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Ok(mut guard) = self.token.write() {
+            *guard = cleaned;
+        }
+    }
+
+    /// 重新从磁盘探测 `<dataDir>/token.txt`（解决全新安装时先建 ApiHub 再拉起 Core 导致的空 token，以及 Core 重启/轮换 token 后的 401）。
+    pub fn refresh_token_from_disk(&self) -> Option<String> {
+        let discovered = crate::config::discover_token(self.app_root.as_deref());
+        if let Some(ref tok) = discovered {
+            self.set_token(Some(tok.clone()));
+            return Some(tok.clone());
+        }
+        self.current_token()
+    }
+
+    /// 发请求前确保已持有 token：若内存尚为空（常见于首启 Core 刚落盘 `token.txt`），立即热加载一次。
+    pub fn ensure_token(&self) -> Option<String> {
+        if let Some(tok) = self.current_token() {
+            return Some(tok);
+        }
+        self.refresh_token_from_disk()
+    }
 }
 
 #[derive(Default)]
@@ -903,6 +957,14 @@ pub struct ApiHub {
 
 impl ApiHub {
     pub fn new(base_url: String, token: Option<String>) -> Result<Self, String> {
+        Self::new_with_app_root(base_url, token, None)
+    }
+
+    pub fn new_with_app_root(
+        base_url: String,
+        token: Option<String>,
+        app_root: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let safe_url = validate_target_url(&base_url)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -915,10 +977,7 @@ impl ApiHub {
         let repaint_ctx = Arc::new(ApiRepaintSignal::default());
         let hub = Self {
             rt,
-            cfg: Arc::new(ApiClientConfig {
-                base_url: safe_url,
-                token,
-            }),
+            cfg: Arc::new(ApiClientConfig::new(safe_url, token, app_root)),
             tx: RepaintSender::new(tx, Arc::clone(&repaint_ctx)),
             rx,
             tx_ext,
@@ -927,6 +986,16 @@ impl ApiHub {
         };
         hub.start_background_state_pollers();
         Ok(hub)
+    }
+
+    /// 主动从磁盘重新探测最新 `token.txt` 并热同步到 `ApiHub`。
+    pub fn refresh_token(&self) -> Option<String> {
+        self.cfg.refresh_token_from_disk()
+    }
+
+    #[allow(dead_code)]
+    pub fn current_token(&self) -> Option<String> {
+        self.cfg.current_token()
     }
 
     /// 开发者生态请求统一通过 Core loopback，并由现有 HTTP 层注入 X-Soul-Token。
@@ -6011,6 +6080,161 @@ impl ApiHub {
         });
     }
 
+    // ── 12b. v4.3.2 Wave 11 双轨更新检测中心 (/api/update/prefs, /api/update/check, /api/update/dismiss) ──
+
+    /// 拉取持久化双轨更新偏好（`GET /api/update/prefs`）。
+    pub fn fetch_dual_update_prefs(&self) {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PrefsEnvelope {
+            #[serde(default)]
+            ok: bool,
+            #[serde(default)]
+            prefs: Option<crate::updater_ui::DualChannelUpdatePrefs>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<PrefsEnvelope>(
+                &cfg,
+                Method::GET,
+                "/api/update/prefs",
+                None,
+                Duration::from_secs(8),
+            )
+            .await
+            .and_then(|env| {
+                if env.ok {
+                    Ok(env.prefs.unwrap_or_default())
+                } else {
+                    Err(env
+                        .error
+                        .unwrap_or_else(|| "读取更新偏好失败".to_string()))
+                }
+            });
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DualUpdatePrefsLoaded(res));
+        });
+    }
+
+    /// 原子保存双轨更新偏好（`POST /api/update/prefs`）。
+    pub fn save_dual_update_prefs(&self, prefs: crate::updater_ui::DualChannelUpdatePrefs) {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PrefsEnvelope {
+            #[serde(default)]
+            ok: bool,
+            #[serde(default)]
+            prefs: Option<crate::updater_ui::DualChannelUpdatePrefs>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "channel": prefs.channel,
+                "enablePreviewUpdates": prefs.enable_preview_updates,
+                "autoCheckOnStartup": prefs.auto_check_on_startup,
+                "dismissedVersion": prefs.dismissed_version,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<PrefsEnvelope>(
+                &cfg,
+                Method::POST,
+                "/api/update/prefs",
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await
+            .and_then(|env| {
+                if env.ok {
+                    Ok(env.prefs.unwrap_or_default())
+                } else {
+                    Err(env
+                        .error
+                        .unwrap_or_else(|| "保存更新偏好失败".to_string()))
+                }
+            });
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DualUpdatePrefsSaved(res));
+        });
+    }
+
+    /// 调用双轨更新检测（`GET /api/update/check?force=0|1`）。
+    pub fn check_dual_channel_update(&self, force: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = if force {
+            "/api/update/check?force=1"
+        } else {
+            "/api/update/check?force=0"
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<crate::updater_ui::DualChannelUpdateCheck>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::DualUpdateChecked { force, result: res },
+            );
+        });
+    }
+
+    /// 忽略指定更新版本或恢复提醒（`POST /api/update/dismiss`）。
+    pub fn dismiss_dual_update_version(&self, version: Option<String>) {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DismissEnvelope {
+            #[serde(default)]
+            ok: bool,
+            #[serde(default)]
+            dismissed_version: Option<String>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let payload = match version {
+                Some(v) => json!({ "version": v }),
+                None => json!({ "clear": true, "version": Value::Null }),
+            };
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<DismissEnvelope>(
+                &cfg,
+                Method::POST,
+                "/api/update/dismiss",
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await
+            .and_then(|env| {
+                if env.ok {
+                    Ok(env.dismissed_version)
+                } else {
+                    Err(env
+                        .error
+                        .unwrap_or_else(|| "更新版本忽略状态失败".to_string()))
+                }
+            });
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DualUpdateDismissed(res));
+        });
+    }
+
     // ── 13. v2.5 提案 C：上下文肺活量与一键优雅换气 (/api/context/*) ──
 
     /// 拉取当前会话的上下文肺活量与三档水位（`GET /api/context/vitals?session=<id>`）。
@@ -6500,6 +6724,35 @@ impl ApiHub {
             )
             .await;
             let _ = tx.send(ApiEvent::EchoEmbedderActivate { tier, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 配置硬件自适应 ECHO-Qwen3-Elastic 向量档位与 Matryoshka 维度（`POST /api/echo/embedder/activate`）。
+    pub fn echo_embedder_configure_elastic(&self, subtier: String, dimension: u32) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "tier": "echo-qwen3-elastic",
+                "elasticSubtier": subtier,
+                "dimension": dimension,
+                "configureOnly": false,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoEmbedderActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/embedder/activate",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderActivate {
+                tier: format!("echo-qwen3-elastic:{subtier}({dimension}d)"),
+                result: res,
+            });
             notify_repaint(&repaint);
         });
     }
@@ -7726,45 +7979,51 @@ async fn run_turn_sse_stream(
     }
     let payload = serde_json::to_vec(&Value::Object(payload_obj)).unwrap_or_default();
 
-    let connect_fut = async {
-        let stream = TcpStream::connect(&connect_addr)
-            .await
-            .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| format!("SSE HTTP 握手失败: {e}"))?;
+    let open_sse = |token_opt: Option<String>| {
+        let connect_addr = connect_addr.clone();
+        let host_header = host_header.clone();
+        let payload = payload.clone();
+        async move {
+            let stream = TcpStream::connect(&connect_addr)
+                .await
+                .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|e| format!("SSE HTTP 握手失败: {e}"))?;
 
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
 
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri("/api/turn")
-            .header("Host", host_header)
-            .header("Accept", "text/event-stream")
-            .header("Cache-Control", "no-cache")
-            .header("Content-Type", "application/json; charset=utf-8")
-            .header("Connection", "close");
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/api/turn")
+                .header("Host", host_header)
+                .header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache")
+                .header("Content-Type", "application/json; charset=utf-8")
+                .header("Connection", "close");
 
-        if let Some(tok) = &cfg.token {
-            if !tok.is_empty() {
-                builder = builder.header("X-Soul-Token", tok.as_str());
+            if let Some(tok) = &token_opt {
+                if !tok.is_empty() {
+                    builder = builder.header("X-Soul-Token", tok.as_str());
+                }
             }
+
+            let req = builder
+                .body(Full::new(Bytes::from(payload)))
+                .map_err(|e| format!("构造 /api/turn 请求失败: {e}"))?;
+
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| format!("发送 /api/turn 请求失败: {e}"))
         }
-
-        let req = builder
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| format!("构造 /api/turn 请求失败: {e}"))?;
-
-        sender
-            .send_request(req)
-            .await
-            .map_err(|e| format!("发送 /api/turn 请求失败: {e}"))
     };
 
-    let resp = match tokio::time::timeout(Duration::from_secs(20), connect_fut).await {
+    let first_tok = cfg.ensure_token();
+    let mut resp = match tokio::time::timeout(Duration::from_secs(20), open_sse(first_tok.clone())).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             emit_fail(e);
@@ -7775,6 +8034,23 @@ async fn run_turn_sse_stream(
             return;
         }
     };
+
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        let refreshed_tok = cfg.refresh_token_from_disk();
+        if refreshed_tok.is_some() && refreshed_tok != first_tok {
+            match tokio::time::timeout(Duration::from_secs(20), open_sse(refreshed_tok)).await {
+                Ok(Ok(r)) => resp = r,
+                Ok(Err(e)) => {
+                    emit_fail(e);
+                    return;
+                }
+                Err(_) => {
+                    emit_fail("连接 /api/turn 响应头超时 (20s)".to_string());
+                    return;
+                }
+            }
+        }
+    }
 
     let status = resp.status();
     if !status.is_success() {
@@ -8017,25 +8293,16 @@ async fn dial_loopback_http1(
     Ok(sender)
 }
 
-/// 纯本机 HTTP/1.1 Keep-Alive 请求执行器（TCP_NODELAY + 回环连接复用 + 断连自动重试 1 次，零 OpenSSL 依赖）。
-pub async fn http_request(
-    cfg: &ApiClientConfig,
-    method: Method,
-    path_and_query: &str,
-    body: Option<Vec<u8>>,
+async fn http_request_once(
+    connect_addr: String,
+    host_header: String,
+    method_ref: Method,
+    uri_str: String,
+    payload_bytes: Bytes,
+    token_opt: Option<String>,
     timeout: Duration,
 ) -> Result<(StatusCode, Vec<u8>), String> {
-    let safe_base = validate_target_url(&cfg.base_url)?;
-    let parsed = Url::parse(&safe_base).map_err(|e| format!("基础地址非法: {e}"))?;
-    let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port_or_known_default().unwrap_or(7310);
-    let connect_addr = format!("{host}:{port}");
-    let host_header = format!("{host}:{port}");
-    let payload_bytes = Bytes::from(body.unwrap_or_default());
-    let token_opt = cfg.token.clone();
-    let method_ref = method.clone();
-    let uri_str = path_and_query.to_string();
-
+    let path_for_err = uri_str.clone();
     let fut = async move {
         let connect_timeout = timeout.min(Duration::from_millis(2500));
         let build_req = || -> Result<Request<Full<Bytes>>, String> {
@@ -8120,7 +8387,60 @@ pub async fn http_request(
 
     tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| format!("请求超时 ({}ms): {path_and_query}", timeout.as_millis()))?
+        .map_err(|_| format!("请求超时 ({}ms): {path_for_err}", timeout.as_millis()))?
+}
+
+/// 纯本机 HTTP/1.1 Keep-Alive 请求执行器（TCP_NODELAY + 回环连接复用 + 断连/401 自动热刷新 token 重试 1 次，零 OpenSSL 依赖）。
+pub async fn http_request(
+    cfg: &ApiClientConfig,
+    method: Method,
+    path_and_query: &str,
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<(StatusCode, Vec<u8>), String> {
+    let safe_base = validate_target_url(&cfg.base_url)?;
+    let parsed = Url::parse(&safe_base).map_err(|e| format!("基础地址非法: {e}"))?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port_or_known_default().unwrap_or(7310);
+    let connect_addr = format!("{host}:{port}");
+    let host_header = format!("{host}:{port}");
+    let payload_bytes = Bytes::from(body.unwrap_or_default());
+    // 只读 GET/HEAD 优先遵循当前内存令牌（未配令牌时不盲发宿主机磁盘令牌；若目标接口返回 401，下方自愈重试再从磁盘热加载）；
+    // 写方法（POST/PUT/DELETE 等）首包即热加载磁盘令牌以消除首启无谓 401。
+    let first_token = if method == Method::GET || method == Method::HEAD {
+        cfg.current_token()
+    } else {
+        cfg.ensure_token()
+    };
+
+    let (status, resp_body) = http_request_once(
+        connect_addr.clone(),
+        host_header.clone(),
+        method.clone(),
+        path_and_query.to_string(),
+        payload_bytes.clone(),
+        first_token.clone(),
+        timeout,
+    )
+    .await?;
+
+    if status == StatusCode::UNAUTHORIZED {
+        let refreshed = cfg.refresh_token_from_disk();
+        if refreshed.is_some() && refreshed != first_token {
+            return http_request_once(
+                connect_addr,
+                host_header,
+                method,
+                path_and_query.to_string(),
+                payload_bytes,
+                refreshed,
+                timeout,
+            )
+            .await;
+        }
+    }
+
+    Ok((status, resp_body))
 }
 
 #[cfg(test)]

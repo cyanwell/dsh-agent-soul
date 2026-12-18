@@ -17,6 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { summarizeEditDeltaArg } from '../tools/digest-protocol.mjs';
+import { readGitOverviewSync, detectProjectProfile } from './heavy-dev-tools.mjs';
 
 export const DEFAULT_SKIP_DIRS = new Set([
   '.git',
@@ -683,34 +684,9 @@ async function tryGrepWithRg({
   });
 }
 
-/** 只读探测 Git 状态（零子进程，直接解析 .git/HEAD） */
+/** 只读探测 Git 状态（优先真实 git.exe 含 Windows 兜底寻址，支持子目录向上找 git root / 脏文件数 / 最近提交；失败平滑降级为静态 .git/HEAD 解析） */
 function readGitOverview(wsAbs) {
-  const dotGit = path.join(wsAbs, '.git');
-  let st;
-  try { st = fs.statSync(dotGit); } catch { return { isGitRepo: false, branch: null, head: null }; }
-
-  let gitDir = dotGit;
-  if (st.isFile()) {
-    try {
-      const txt = fs.readFileSync(dotGit, 'utf8').trim();
-      const m = /^gitdir:\s*(.+)$/i.exec(txt);
-      if (m && m[1]) gitDir = path.resolve(wsAbs, m[1].trim());
-    } catch {
-      return { isGitRepo: true, branch: null, head: null };
-    }
-  }
-
-  try {
-    const headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-    if (headRaw.startsWith('ref:')) {
-      const ref = headRaw.slice(4).trim();
-      const branch = ref.replace(/^refs\/heads\//, '');
-      return { isGitRepo: true, branch, head: ref };
-    }
-    return { isGitRepo: true, branch: null, head: headRaw.slice(0, 12) };
-  } catch {
-    return { isGitRepo: true, branch: null, head: null };
-  }
+  return readGitOverviewSync(wsAbs, { recentLimit: 5 });
 }
 
 /**
@@ -1218,10 +1194,18 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         .map(([ext, count]) => ({ ext, count }));
 
       const git = readGitOverview(rootAbs);
+      const project = detectProjectProfile(rootAbs);
       return {
         ok: true,
         dir: toRel(rootAbs),
+        workspacePath: rootAbs,
         git,
+        project,
+        heavyDevReady: {
+          hasGitBaseline: Boolean(git.isGitRepo),
+          hasTestGate: Boolean(project.recommendedTestPreset || project.testScripts.length > 0),
+          canCheckpoint: Boolean(git.isGitRepo && git.source === 'git-cli'),
+        },
         stats: {
           totalFiles,
           totalDirs,

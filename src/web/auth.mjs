@@ -22,18 +22,51 @@ import crypto from 'node:crypto';
 export function createAuth({ dataDir, log = () => {} } = {}) {
   const file = path.join(dataDir || '.', 'token.txt');
   let token = '';
-  try { token = String(fs.readFileSync(file, 'utf8') || '').trim(); } catch { token = ''; }
-  if (!token || token.length < 24) {
+  let lastMtimeMs = 0;
+
+  function readDiskToken() {
+    try {
+      const st = fs.statSync(file);
+      const raw = String(fs.readFileSync(file, 'utf8') || '').replace(/^\ufeff/, '').trim();
+      if (raw && raw.length >= 24) {
+        return { value: raw, mtimeMs: st.mtimeMs || 0 };
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  const initial = readDiskToken();
+  if (initial) {
+    token = initial.value;
+    lastMtimeMs = initial.mtimeMs;
+    log('鉴权 token 已加载（' + file + '）');
+  } else {
     token = crypto.randomBytes(24).toString('base64url');
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, token, { mode: 0o600 });
+      try { lastMtimeMs = fs.statSync(file).mtimeMs || 0; } catch { lastMtimeMs = 0; }
       log('鉴权 token 已生成（' + file + '，24 字节）');
     } catch (e) {
       log('鉴权 token 落盘失败：' + String((e && e.message) || e) + ' —— 本次运行用内存里的那份');
     }
-  } else {
-    log('鉴权 token 已加载（' + file + '）');
+  }
+
+  /** 若磁盘上的 token.txt 发生轮换/重建，热同步最新 token（避免多实例/重启后失步）。 */
+  function reload() {
+    try {
+      const st = fs.statSync(file);
+      const mtime = st.mtimeMs || 0;
+      if (mtime && mtime === lastMtimeMs && token) return token;
+      const disk = readDiskToken();
+      if (disk && disk.value !== token) {
+        token = disk.value;
+        lastMtimeMs = disk.mtimeMs;
+      } else if (disk) {
+        lastMtimeMs = disk.mtimeMs;
+      }
+    } catch { /* 磁盘暂不可读时保留内存 token */ }
+    return token;
   }
 
   /** 从请求里取 token：头优先，其次 query。 */
@@ -52,9 +85,20 @@ export function createAuth({ dataDir, log = () => {} } = {}) {
     try { return crypto.timingSafeEqual(x, y); } catch { return false; }
   }
 
-  function ok(req, url) { return eq(presented(req, url), token); }
+  function ok(req, url) {
+    const p = presented(req, url);
+    if (!p) return false;
+    reload();
+    return eq(p, token);
+  }
 
-  return { token, file, ok, presented };
+  return {
+    get token() { return reload(); },
+    file,
+    ok,
+    presented,
+    reload,
+  };
 }
 
 /** 需要 token 的路径（前缀匹配）。 */

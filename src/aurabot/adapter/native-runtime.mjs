@@ -1128,12 +1128,106 @@ export function sanitizePersistedTurnImages(images) {
   return out;
 }
 
-function normalizeTurnUsage(raw) {
-  const u = (raw && typeof raw === 'object') ? raw : {};
-  const promptTokens = Number(u.promptTokens ?? u.inputTokens ?? u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
-  const completionTokens = Number(u.completionTokens ?? u.outputTokens ?? u.completion_tokens ?? u.output_tokens ?? 0) || 0;
-  const totalTokens = Number(u.totalTokens ?? u.total_tokens ?? (promptTokens + completionTokens)) || (promptTokens + completionTokens);
-  return { promptTokens, completionTokens, totalTokens };
+export const AURABOT_TURN_DEFAULTS = Object.freeze({
+  groupContextMaxTokens: 42000,
+  privateContextMaxTokens: 56000,
+  compactWatermarkRatio: 0.72,
+  groupKeepTailFrames: 14,
+  privateKeepTailFrames: 18,
+  turnBudgetMs: 150000,
+  postDrawTailBudgetMs: 28000,
+  drawTimeoutCapMs: 115000,
+  postDrawFallbackReply: '画好啦，发你看看~',
+});
+
+const SAFE_ASCII_BASENAME_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+// 按 chatKey 隔离的串行槽：不同群/私聊完全并发，同会话绝不并发踩踏帧序列
+const chatTurnChains = new Map();
+const chatTurnStats = {
+  activeChats: 0,
+  totalTurns: 0,
+  postDrawFastFinishes: 0,
+  budgetAborts: 0,
+};
+
+export function getAurabotTurnRuntimeStats() {
+  return {
+    ...chatTurnStats,
+    queuedChats: chatTurnChains.size,
+  };
+}
+
+function enqueueChatTurn(chatKey, taskFn) {
+  const key = String(chatKey || 'default').trim() || 'default';
+  const prev = chatTurnChains.get(key) || Promise.resolve();
+  let releaseDone;
+  const current = prev.catch(() => {}).then(async () => {
+    chatTurnStats.activeChats += 1;
+    chatTurnStats.totalTurns += 1;
+    try {
+      return await taskFn();
+    } finally {
+      chatTurnStats.activeChats = Math.max(0, chatTurnStats.activeChats - 1);
+      if (releaseDone) releaseDone();
+    }
+  });
+  const tail = new Promise((resolve) => { releaseDone = resolve; });
+  chatTurnChains.set(key, tail);
+  tail.finally(() => {
+    if (chatTurnChains.get(key) === tail) {
+      chatTurnChains.delete(key);
+    }
+  });
+  return current;
+}
+
+function normalizeTurnUsage(raw, accumulated = null) {
+  const primary = (raw && typeof raw === 'object') ? raw : null;
+  const fallback = (accumulated && typeof accumulated === 'object') ? accumulated : null;
+  const pick = (u) => {
+    if (!u) return { promptTokens: 0, completionTokens: 0, cachedTokens: 0, hasCached: false, totalTokens: 0 };
+    const promptTokens = Number(u.promptTokens ?? u.inputTokens ?? u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
+    const completionTokens = Number(u.completionTokens ?? u.outputTokens ?? u.completion_tokens ?? u.output_tokens ?? 0) || 0;
+    const rawCached = u.cachedTokens ?? u.cacheReadTokens ?? u.cached_tokens ?? u.cache_read_tokens;
+    const cachedTokens = Number(rawCached ?? 0) || 0;
+    const hasCached = rawCached !== undefined && rawCached !== null && cachedTokens > 0;
+    const totalTokens = Number(u.totalTokens ?? u.total_tokens ?? (promptTokens + completionTokens)) || (promptTokens + completionTokens);
+    return { promptTokens, completionTokens, cachedTokens, hasCached, totalTokens };
+  };
+  const p = pick(primary);
+  const f = pick(fallback);
+  const chosen = (p.promptTokens > 0 || p.completionTokens > 0 || p.totalTokens > 0) ? p : f;
+  const out = {
+    promptTokens: chosen.promptTokens,
+    completionTokens: chosen.completionTokens,
+    totalTokens: chosen.totalTokens,
+  };
+  if (chosen.hasCached) {
+    out.cachedTokens = chosen.cachedTokens;
+  }
+  return out;
+}
+
+function resolveSafeDeliveredImagePath(savedPath, copiedPath) {
+  const src = String(savedPath || '').trim();
+  const copy = String(copiedPath || '').trim();
+  if (src) {
+    const base = path.basename(src);
+    if (SAFE_ASCII_BASENAME_RE.test(base)) {
+      try {
+        const st = fs.statSync(src);
+        if (st.isFile() && st.size > 0) return src;
+      } catch { /* fall through to safe copy */ }
+    }
+  }
+  if (copy) {
+    try {
+      const st = fs.statSync(copy);
+      if (st.isFile() && st.size > 0) return copy;
+    } catch { /* fall through */ }
+  }
+  return src || copy;
 }
 
 const VISION_REJECT_RE = /image_url|does not support image|multimodal|vision.*not supported/i;
@@ -1258,10 +1352,52 @@ export async function executeInternalAurabotTurn(payload = {}, {
   config = null,
   kernel = null,
   drawImage = null,
+  signal = null,
+  turnBudgetMs = null,
+  postDrawTailBudgetMs = null,
+  log = () => {},
+} = {}) {
+  const body = (payload && typeof payload === 'object') ? payload : {};
+  const earlyChatKey = String(body.chatKey || (body.isGroup ? `group:${body.groupId || 'unknown'}` : `private:${body.userId || 'unknown'}`)).trim();
+  return enqueueChatTurn(earlyChatKey, () => executeInternalAurabotTurnCore(body, {
+    llm,
+    loop,
+    store,
+    tools,
+    config,
+    kernel,
+    drawImage,
+    signal,
+    turnBudgetMs,
+    postDrawTailBudgetMs,
+    log,
+  }));
+}
+
+async function executeInternalAurabotTurnCore(body = {}, {
+  llm = null,
+  loop = null,
+  store = null,
+  tools = null,
+  config = null,
+  kernel = null,
+  drawImage = null,
+  signal = null,
+  turnBudgetMs = null,
+  postDrawTailBudgetMs = null,
   log = () => {},
 } = {}) {
   const t0 = Date.now();
-  const body = (payload && typeof payload === 'object') ? payload : {};
+  const effectiveTurnBudgetMs = Math.max(
+    1500,
+    Number(turnBudgetMs ?? body.turnBudgetMs ?? config?.aurabot?.turnBudgetMs ?? AURABOT_TURN_DEFAULTS.turnBudgetMs) || AURABOT_TURN_DEFAULTS.turnBudgetMs,
+  );
+  const effectivePostDrawTailMs = Math.max(
+    500,
+    Number(postDrawTailBudgetMs ?? body.postDrawTailBudgetMs ?? config?.aurabot?.postDrawTailBudgetMs ?? AURABOT_TURN_DEFAULTS.postDrawTailBudgetMs) || AURABOT_TURN_DEFAULTS.postDrawTailBudgetMs,
+  );
+  const remainingBudgetMs = () => Math.max(0, effectiveTurnBudgetMs - (Date.now() - t0));
+
   const userMessage = String(body.userMessage ?? '').trim();
   const systemPrompt = String(body.systemPrompt ?? '').trim();
   const dynamicContext = String(body.dynamicContext ?? '').trim();
@@ -1320,6 +1456,57 @@ export async function executeInternalAurabotTurn(payload = {}, {
     ? `[${senderLabel}] ${userMessage}`
     : userMessage;
 
+  // 回合级总预算与生图后收尾看门狗控制器（绝不让慢回合拖穿 Rust 180s 硬超时而丢图）
+  const turnAbortController = new AbortController();
+  let abortCause = '';
+  const triggerTurnAbort = (cause) => {
+    if (!abortCause) abortCause = String(cause || 'aborted');
+    if (!turnAbortController.signal.aborted) {
+      try { turnAbortController.abort(abortCause); } catch {}
+    }
+  };
+  let externalAbortCleanup = null;
+  if (signal && typeof signal.addEventListener === 'function') {
+    if (signal.aborted) {
+      triggerTurnAbort('external_abort');
+    } else {
+      const onExtAbort = () => triggerTurnAbort('external_abort');
+      signal.addEventListener('abort', onExtAbort, { once: true });
+      externalAbortCleanup = () => {
+        try { signal.removeEventListener('abort', onExtAbort); } catch {}
+      };
+    }
+  }
+  const turnBudgetTimer = setTimeout(() => {
+    chatTurnStats.budgetAborts += 1;
+    triggerTurnAbort('turn_budget_exceeded');
+  }, effectiveTurnBudgetMs);
+
+  let postDrawTimer = null;
+  const armPostDrawDeadline = () => {
+    if (postDrawTimer) clearTimeout(postDrawTimer);
+    const tailWindow = Math.min(effectivePostDrawTailMs, Math.max(400, remainingBudgetMs() - 400));
+    postDrawTimer = setTimeout(() => {
+      if (generatedImages.length > 0) {
+        chatTurnStats.postDrawFastFinishes += 1;
+        log(`[aurabot-internal-turn] [warn] 生图已完成但收尾文案超过 ${tailWindow}ms，触发快速收尾保障发图 (${chatKey})`);
+        triggerTurnAbort('post_draw_deadline');
+      }
+    }, tailWindow);
+  };
+
+  const cleanupTimers = () => {
+    clearTimeout(turnBudgetTimer);
+    if (postDrawTimer) {
+      clearTimeout(postDrawTimer);
+      postDrawTimer = null;
+    }
+    if (externalAbortCleanup) {
+      externalAbortCleanup();
+      externalAbortCleanup = null;
+    }
+  };
+
   // 若本回合开启了生图且 Rust Kernel 或注入的生图回调就绪，向社交安全工具视图挂载受控 qq_draw_image
   const generatedImages = [];
   const MAX_DRAWS_PER_TURN = 2;
@@ -1328,7 +1515,11 @@ export async function executeInternalAurabotTurn(payload = {}, {
     ? drawImage
     : (kernel && typeof kernel.aurabotDraw === 'function' && (typeof kernel.isReady !== 'function' || kernel.isReady())
         ? async (drawReq) => {
-            const resp = await kernel.aurabotDraw(drawReq, 130000);
+            const drawTimeoutMs = Math.min(
+              AURABOT_TURN_DEFAULTS.drawTimeoutCapMs,
+              Math.max(15000, remainingBudgetMs() - 15000),
+            );
+            const resp = await kernel.aurabotDraw(drawReq, drawTimeoutMs);
             if (!resp || !resp.ok || !resp.body || !resp.body.ok) {
               const errMsg = (resp && resp.body && resp.body.error) || (resp && resp.error) || '生图服务返回失败';
               return { ok: false, error: formatSafeLlmError(errMsg, 200) };
@@ -1470,8 +1661,11 @@ export async function executeInternalAurabotTurn(payload = {}, {
           const sourceExt = path.extname(savedPath).toLowerCase();
           const ext = ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(sourceExt) ? sourceExt : '.img';
           const fileName = `painting-${randomUUID()}${ext}`;
-          fs.copyFileSync(savedPath, path.join(paintingsDir, fileName));
-          if (!generatedImages.includes(savedPath)) generatedImages.push(savedPath);
+          const copiedPath = path.join(paintingsDir, fileName);
+          fs.copyFileSync(savedPath, copiedPath);
+          const deliveredPath = resolveSafeDeliveredImagePath(savedPath, copiedPath);
+          if (deliveredPath && !generatedImages.includes(deliveredPath)) generatedImages.push(deliveredPath);
+          armPostDrawDeadline();
           const receipt = recordPaintingReceipt(paintingsDir, {
             fileName,
             mode: res.mode || (useSelfRef || turnRefTokens.length > 0 ? 'img2img' : 'txt2img'),
@@ -1570,8 +1764,42 @@ export async function executeInternalAurabotTurn(payload = {}, {
   });
 
   let visionRejectedByUpstream = false;
+  const accumulatedUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+  };
+  let lastPartialText = '';
 
-  // 1) 优先走单回合有界 AgentLoop（带 SocialToolGuard + ECHO 只读召回工具）
+  const contextMaxTokens = Math.max(
+    8000,
+    Number(
+      body.contextMaxTokens
+      ?? config?.aurabot?.contextMaxTokens
+      ?? (isGroupTurn ? AURABOT_TURN_DEFAULTS.groupContextMaxTokens : AURABOT_TURN_DEFAULTS.privateContextMaxTokens),
+    ) || (isGroupTurn ? AURABOT_TURN_DEFAULTS.groupContextMaxTokens : AURABOT_TURN_DEFAULTS.privateContextMaxTokens),
+  );
+  const compactWatermarkRatio = Math.min(
+    0.9,
+    Math.max(0.4, Number(body.compactWatermarkRatio ?? config?.aurabot?.compactWatermarkRatio ?? AURABOT_TURN_DEFAULTS.compactWatermarkRatio) || AURABOT_TURN_DEFAULTS.compactWatermarkRatio),
+  );
+  const keepTailFrames = isGroupTurn
+    ? AURABOT_TURN_DEFAULTS.groupKeepTailFrames
+    : AURABOT_TURN_DEFAULTS.privateKeepTailFrames;
+
+  const buildTurnSuccessWithImages = (replyText, usageObj, extra = {}) => ({
+    ok: true,
+    reply: String(replyText || '').trim() || AURABOT_TURN_DEFAULTS.postDrawFallbackReply,
+    generatedImages: generatedImages.slice(),
+    model: resolveModelName(),
+    usage: normalizeTurnUsage(usageObj, accumulatedUsage),
+    ms: Date.now() - t0,
+    ...extra,
+  });
+
+  try {
+  // 1) 优先走单回合有界 AgentLoop（带 SocialToolGuard + ECHO 只读召回工具 + 社交上下文预算与自动换气压缩）
   const canUseLoop = Boolean(
     loop
     && typeof loop.turn === 'function'
@@ -1589,6 +1817,9 @@ export async function executeInternalAurabotTurn(payload = {}, {
         const cwd = (config && config.workspace) || process.cwd();
         store.create(cwd, 'aurabot-social', { id: sid });
       }
+      const existingDialogFrames = Array.isArray(loaded && loaded.frames)
+        ? loaded.frames.filter((f) => f && f.type !== FRAME.SESSION).length
+        : 0;
       const persistedImages = sanitizePersistedTurnImages(effectiveImages);
       store.append(sid, FRAME.USER, {
         text: formattedUserText || '[图片]',
@@ -1602,13 +1833,23 @@ export async function executeInternalAurabotTurn(payload = {}, {
         },
       });
 
-      const historySummary = history.length
-        ? '【最近对话历史】\n' + history.slice(-16).map((h) => {
-            if (!h || typeof h !== 'object') return '';
-            const role = h.role === 'assistant' ? '助手' : (h.role === 'system' ? '系统' : '用户');
-            const content = typeof h.content === 'string' ? h.content.trim() : '';
-            return content ? `${role}: ${content}` : '';
-          }).filter(Boolean).join('\n')
+      // 当本地 SessionStore 已有连续对话帧时，不再全量重复把 16 条 history 塞进动态包尾，防止双倍历史膨胀拖慢推理
+      const recentStoredTexts = new Set(
+        Array.isArray(loaded && loaded.frames)
+          ? loaded.frames.slice(-12).map((f) => String((f && f.text) || '').trim()).filter(Boolean)
+          : [],
+      );
+      const historyWindow = existingDialogFrames >= 6 ? history.slice(-6) : history.slice(-16);
+      const filteredHistoryLines = historyWindow.map((h) => {
+        if (!h || typeof h !== 'object') return '';
+        const role = h.role === 'assistant' ? '助手' : (h.role === 'system' ? '系统' : '用户');
+        const content = typeof h.content === 'string' ? h.content.trim() : '';
+        if (!content) return '';
+        if (existingDialogFrames >= 6 && recentStoredTexts.has(content)) return '';
+        return `${role}: ${content}`;
+      }).filter(Boolean);
+      const historySummary = filteredHistoryLines.length
+        ? '【最近对话历史】\n' + filteredHistoryLines.join('\n')
         : '';
 
       const runtimeTailParts = [];
@@ -1620,11 +1861,33 @@ export async function executeInternalAurabotTurn(payload = {}, {
       if (historySummary) runtimeTailParts.push(historySummary);
       const baseRuntimeContext = runtimeTailParts.join('\n\n');
 
+      const onTurnEvent = (ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.kind === 'context_compacted') {
+          log(`[aurabot-internal-turn] 会话 ${sid} 触发自动换气压缩（${ev.reason || 'watermark'}），节省约 ${ev.savedTokens || 0} tokens`);
+        }
+        if (ev.kind === 'text' && typeof ev.text === 'string' && ev.text.trim()) {
+          lastPartialText = ev.text.trim();
+        }
+        const u = ev.usage && typeof ev.usage === 'object' ? ev.usage : null;
+        if (u) {
+          const pTok = Number(u.inputTokens ?? u.promptTokens ?? u.prompt_tokens ?? 0) || 0;
+          const cTok = Number(u.outputTokens ?? u.completionTokens ?? u.completion_tokens ?? 0) || 0;
+          const rTok = Number(u.cacheReadTokens ?? u.cachedTokens ?? u.cache_read_tokens ?? 0) || 0;
+          if (pTok > 0 || cTok > 0) {
+            accumulatedUsage.promptTokens += pTok;
+            accumulatedUsage.completionTokens += cTok;
+            accumulatedUsage.cachedTokens += rTok;
+            accumulatedUsage.totalTokens += (Number(u.totalTokens ?? u.total_tokens) || (pTok + cTok));
+          }
+        }
+      };
+
       const invokeLoopTurn = (imgs, extraNotice = '', stripImages = false) => {
         const rtText = extraNotice
           ? (baseRuntimeContext ? `${baseRuntimeContext}\n\n${extraNotice}` : extraNotice)
           : baseRuntimeContext;
-        return withRequestContext({ source: 'chat' }, () => loop.turn(sid, null, {
+        return withRequestContext({ source: 'chat' }, () => loop.turn(sid, onTurnEvent, {
           tools: socialTools,
           channel: 'qq',
           sourceChannel: 'qq',
@@ -1632,12 +1895,16 @@ export async function executeInternalAurabotTurn(payload = {}, {
           identityDomain: turnIdentityDomain,
           isExternal: true,
           maxSteps: 6,
+          maxTokens: contextMaxTokens,
+          compactWatermarkRatio,
+          keepTailFrames,
           systemContext: systemPrompt ? () => systemPrompt : undefined,
           runtimeContext: rtText ? () => rtText : undefined,
           latestImages: imgs,
           ...(stripImages ? { stripImages: true } : {}),
           llmCall: Object.keys(callOpts).length ? callOpts : undefined,
           autoCompact: true,
+          signal: turnAbortController.signal,
         }));
       };
 
@@ -1658,20 +1925,41 @@ export async function executeInternalAurabotTurn(payload = {}, {
         }
       }
 
-      const reply = String((res && res.text) || '').trim();
+      const reply = String((res && res.text) || lastPartialText || '').trim();
       if ((reply || generatedImages.length > 0) && !(res && res.error) && !(res && res.aborted)) {
         return {
           ok: true,
-          reply,
+          reply: reply || (generatedImages.length > 0 ? AURABOT_TURN_DEFAULTS.postDrawFallbackReply : ''),
           ...(generatedImages.length > 0 ? { generatedImages } : {}),
           model: resolveModelName(),
-          usage: normalizeTurnUsage(res && res.usage),
+          usage: normalizeTurnUsage(res && res.usage, accumulatedUsage),
           ms: Date.now() - t0,
         };
       }
+      // 生图已落盘但后续收尾步骤被预算看门狗中止或报错：立即带图返回，绝不静默丢图
+      if (generatedImages.length > 0) {
+        return buildTurnSuccessWithImages(reply, res && res.usage, {
+          postDrawFastFinish: abortCause === 'post_draw_deadline' || Boolean(res && res.aborted),
+          degradedAfterDraw: Boolean(res && res.error),
+        });
+      }
     } catch (e) {
       log('[aurabot-internal-turn] AgentLoop 回合异常，降级直调 Core LlmClient：' + String((e && e.message) || e).slice(0, 180));
+      if (generatedImages.length > 0 && (abortCause === 'post_draw_deadline' || abortCause === 'turn_budget_exceeded' || remainingBudgetMs() < 10000)) {
+        return buildTurnSuccessWithImages(lastPartialText, null, {
+          postDrawFastFinish: abortCause === 'post_draw_deadline',
+          degradedAfterDraw: true,
+        });
+      }
     }
+  }
+
+  // 若已生成图片但时间预算耗尽或直调不可用，直接交图不吞图
+  if (generatedImages.length > 0 && (typeof effectiveLlm.chat !== 'function' || turnAbortController.signal.aborted || remainingBudgetMs() < 8000)) {
+    return buildTurnSuccessWithImages(lastPartialText, null, {
+      postDrawFastFinish: abortCause === 'post_draw_deadline',
+      degradedAfterDraw: true,
+    });
   }
 
   // 2) 优雅降级：直接调用 Core LlmClient.chat(systemPrompt + history + userMessage)
@@ -1749,17 +2037,24 @@ export async function executeInternalAurabotTurn(payload = {}, {
     const reply = String((directRes && directRes.text) || '').trim();
     return {
       ok: true,
-      reply,
+      reply: reply || (generatedImages.length > 0 ? AURABOT_TURN_DEFAULTS.postDrawFallbackReply : ''),
+      ...(generatedImages.length > 0 ? { generatedImages } : {}),
       model: resolveModelName(),
-      usage: normalizeTurnUsage(directRes && directRes.usage),
+      usage: normalizeTurnUsage(directRes && directRes.usage, accumulatedUsage),
       ms: Date.now() - t0,
     };
   } catch (e) {
+    if (generatedImages.length > 0) {
+      return buildTurnSuccessWithImages(lastPartialText, null, { degradedAfterDraw: true });
+    }
     return {
       ok: false,
       httpStatus: 502,
       error: formatSafeLlmError(String((e && e.message) || e), 240),
       ms: Date.now() - t0,
     };
+  }
+  } finally {
+    cleanupTimers();
   }
 }

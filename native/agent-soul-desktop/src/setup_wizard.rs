@@ -116,6 +116,12 @@ pub(crate) const SETUP_WIZARD_UI_LABELS: &[&str] = &[
     "一键下载 Qwen3-0.6B (~596 MB)",
     "旗舰底座已安装就绪",
     "不影响当前向导完成，安装后可在 ECHO 神经观测台随时热切换与增量建窗。",
+    "自适应语义向量 · ECHO-Qwen3-Elastic",
+    "已按本机硬件自动匹配最优档位",
+    "一键确认自适应向量配置",
+    "向量配置已确认生效",
+    "输出维度 (Matryoshka)",
+    "本地免 Key QEngine 智芯",
 ];
 
 /// 5 步向导步骤枚举。
@@ -219,7 +225,7 @@ pub struct WizardProviderPreset {
     pub hint: &'static str,
 }
 
-pub const WIZARD_PROVIDER_PRESETS: [WizardProviderPreset; 6] = [
+pub const WIZARD_PROVIDER_PRESETS: [WizardProviderPreset; 7] = [
     WizardProviderPreset {
         id: "deepseek",
         label: "DeepSeek 官方",
@@ -264,6 +270,15 @@ pub const WIZARD_PROVIDER_PRESETS: [WizardProviderPreset; 6] = [
         default_model: "qwen2.5:7b",
         keyless: true,
         hint: "纯本机离线运行，完全无需 API Key；请先确保本机 Ollama 已启动。",
+    },
+    WizardProviderPreset {
+        id: "qengine-zhixin",
+        label: "本地免 Key QEngine 智芯",
+        protocol: "openai",
+        base_url: "http://127.0.0.1:8000/v1",
+        default_model: "qengine-zhixin",
+        keyless: true,
+        hint: "直连本机 QEngine 智芯本地推理引擎，零密钥纯本地运行。",
     },
     WizardProviderPreset {
         id: "custom",
@@ -344,6 +359,8 @@ pub enum SetupWizardAction {
     UninstallReranker { tier: String },
     /// 第 3 步一键按需下载高配旗舰向量底座 (`POST /api/echo/embedder/install`, tier = `qwen3-0.6b`)。
     InstallFlagshipEmbedder { use_mirror: bool },
+    /// 第 3 步一键确认硬件自适应 ECHO-Qwen3-Elastic 向量档位与 Matryoshka 维度 (`POST /api/echo/embedder/activate`)。
+    ConfigureElasticEmbedder { subtier: String, dimension: u32 },
     /// 第 4 步切换自主思考开关并热保存配置。
     ToggleAutonomy(bool),
     /// 第 4 步一键直达 AuraBot 4 步 QQ 向导。
@@ -454,6 +471,57 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
+/// 将底层鉴权/网络/上游模型报错翻译为普通用户一眼看懂的人话诊断（绝不暴露 X-Soul-Token / token.txt 等开发者黑话）。
+pub fn humanize_onboarding_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "操作未完成，请检查填写内容后重试。".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("x-soul-token")
+        || lower.contains("token.txt")
+        || lower.contains("missing-or-bad-token")
+        || trimmed.contains("页面会内联注入")
+        || trimmed.contains("宿主鉴权")
+        || lower.contains("auth_required")
+    {
+        return "正在自动同步本机安全凭证，请稍等 1 秒后再点一次保存即可。".to_string();
+    }
+    if lower.contains("invalid_api_key")
+        || lower.contains("incorrect api key")
+        || lower.contains("authentication_error")
+        || lower.contains("invalid x-api-key")
+        || lower.contains("http 401")
+        || lower.contains("status 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+    {
+        return "API Key 无效、已过期或权限不足，请核对密钥是否复制完整且账户余额充足。".to_string();
+    }
+    if lower.contains("402") || lower.contains("insufficient_quota") || lower.contains("balance") {
+        return "账户余额不足或额度已用完，请前往对应模型平台充值后再测。".to_string();
+    }
+    if lower.contains("404") || lower.contains("not found") {
+        return "接口地址路径不匹配，请确认 Base URL 是否完整（通常以 /v1 结尾）以及协议是否选对。".to_string();
+    }
+    if lower.contains("429") || lower.contains("rate limit") {
+        return "请求触发限流，请稍等几秒后重试。".to_string();
+    }
+    if lower.contains("econnrefused")
+        || lower.contains("connection refused")
+        || lower.contains("os error 10061")
+        || lower.contains("enotfound")
+        || lower.contains("dns")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || trimmed.contains("超时")
+        || trimmed.contains("连接")
+    {
+        return "无法连接到该接口地址，请检查网络、代理设置，或确认本地服务（如 Ollama / QEngine 智芯）已启动。".to_string();
+    }
+    trimmed.to_string()
+}
+
 /// 校验探测到的模型 ID 合法性（防止异常空串或过长垃圾串）。
 fn is_clean_probed_model_id(raw: &str) -> bool {
     let s = raw.trim();
@@ -513,12 +581,15 @@ pub struct SetupWizardState {
     pub last_reranker_poll: Instant,
     pub reranker_prev_dl_state: String,
 
-    // 步骤 3：高配可选旗舰向量底座推荐与按需下载状态 (Qwen3-Embedding-0.6B 1024d)
+    // 步骤 3：高配可选旗舰向量底座推荐与按需下载状态 (Qwen3-Embedding-0.6B 1024d) + 硬件自适应 ECHO-Qwen3-Elastic
     pub embedder_status: Option<EchoEmbedderStatusResponse>,
     pub embedder_action_busy: bool,
     pub embedder_notice: Option<(String, bool)>,
     pub last_embedder_poll: Instant,
     pub embedder_prev_dl_state: String,
+    pub elastic_selected_subtier: String,
+    pub elastic_selected_dim: u32,
+    pub elastic_confirmed: bool,
 
     // 步骤 4：常用能力
     pub autonomy_enabled: bool,
@@ -575,6 +646,9 @@ impl SetupWizardState {
             embedder_notice: None,
             last_embedder_poll: Instant::now() - Duration::from_secs(10),
             embedder_prev_dl_state: "idle".to_string(),
+            elastic_selected_subtier: "tier-balanced-q4".to_string(),
+            elastic_selected_dim: 512,
+            elastic_confirmed: false,
             autonomy_enabled: false,
             notify_sound_hint:
                 "桌面端已内置轻柔提示音与任务完成语音播报，随时可在「设置」中微调或静音。"
@@ -794,15 +868,16 @@ impl SetupWizardState {
                         {
                             st.download = Some(dl.clone());
                         }
-                        let msg = r
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "无法启动精排模型下载".to_string());
+                        let msg = humanize_onboarding_error(
+                            r.error
+                                .as_deref()
+                                .unwrap_or("无法启动精排模型下载"),
+                        );
                         self.reranker_notice = Some((msg.clone(), false));
                         Some((msg, false))
                     }
                     Err(err) => {
-                        let msg = format!("启动精排模型下载失败: {err}");
+                        let msg = humanize_onboarding_error(&err);
                         self.reranker_notice = Some((msg.clone(), false));
                         Some((msg, false))
                     }
@@ -913,11 +988,48 @@ impl SetupWizardState {
                     if next_dl == "downloading" {
                         self.last_embedder_poll = Instant::now();
                     }
+                    if let Some(el) = st.elastic.as_ref() {
+                        if !el.selected_subtier.trim().is_empty() {
+                            self.elastic_selected_subtier = el.selected_subtier.clone();
+                        } else if !el.recommended_subtier.trim().is_empty() {
+                            self.elastic_selected_subtier = el.recommended_subtier.clone();
+                        }
+                        if el.selected_dimension > 0 {
+                            self.elastic_selected_dim = el.selected_dimension;
+                        } else if el.recommended_dimension > 0 {
+                            self.elastic_selected_dim = el.recommended_dimension;
+                        }
+                    }
                     self.embedder_status = Some(st.clone());
                     toast
                 }
                 Err(_) => None,
             },
+            ApiEvent::EchoEmbedderActivate { tier, result } => {
+                self.embedder_action_busy = false;
+                match result {
+                    Ok(r) if r.ok => {
+                        self.elastic_confirmed = true;
+                        let msg = format!("向量模型配置已确认并生效（{tier}）");
+                        self.embedder_notice = Some((msg.clone(), true));
+                        Some((msg, true))
+                    }
+                    Ok(r) => {
+                        let msg = humanize_onboarding_error(
+                            r.error
+                                .as_deref()
+                                .unwrap_or("保存向量模型配置未成功，请重试"),
+                        );
+                        self.embedder_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                    Err(err) => {
+                        let msg = humanize_onboarding_error(&err);
+                        self.embedder_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                }
+            }
             ApiEvent::EchoEmbedderInstall {
                 tier,
                 use_mirror,
@@ -943,15 +1055,16 @@ impl SetupWizardState {
                         Some((msg, true))
                     }
                     Ok(r) => {
-                        let msg = r
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "启动旗舰向量底座下载失败".to_string());
+                        let msg = humanize_onboarding_error(
+                            r.error
+                                .as_deref()
+                                .unwrap_or("启动旗舰向量底座下载失败"),
+                        );
                         self.embedder_notice = Some((msg.clone(), false));
                         Some((msg, false))
                     }
                     Err(err) => {
-                        let msg = format!("启动旗舰向量底座下载失败: {err}");
+                        let msg = humanize_onboarding_error(&err);
                         self.embedder_notice = Some((msg.clone(), false));
                         Some((msg, false))
                     }
@@ -1075,12 +1188,12 @@ impl SetupWizardState {
                                     "未能连上目标模型端点，请检查 API Key、接口地址或网络代理。",
                                 );
                             self.probe_ok = Some(false);
-                            self.probe_message = Some(err_txt.to_string());
+                            self.probe_message = Some(humanize_onboarding_error(err_txt));
                         }
                     }
                     Err(err) => {
                         self.probe_ok = Some(false);
-                        self.probe_message = Some(format!("测试连通失败: {err}"));
+                        self.probe_message = Some(humanize_onboarding_error(&err));
                     }
                 }
             }
@@ -1093,18 +1206,18 @@ impl SetupWizardState {
                         self.banner_notice = Some(("配置已保存并热生效。".to_string(), true));
                     }
                     Ok(save) => {
-                        let msg = save
+                        let raw_msg = save
                             .errors
                             .first()
                             .map(|e| e.message.as_str())
                             .filter(|s| !s.trim().is_empty())
                             .or(save.note.as_deref())
                             .or(save.restart_note.as_deref())
-                            .unwrap_or("保存配置未成功");
-                        self.banner_notice = Some((msg.to_string(), false));
+                            .unwrap_or("保存配置未成功，请核对填写内容后重试。");
+                        self.banner_notice = Some((humanize_onboarding_error(raw_msg), false));
                     }
                     Err(err) => {
-                        self.banner_notice = Some((format!("保存配置失败: {err}"), false));
+                        self.banner_notice = Some((humanize_onboarding_error(&err), false));
                     }
                 }
             }
@@ -1994,6 +2107,12 @@ fn render_step_model(
                     state.probe_ok = Some(false);
                     state.probe_message =
                         Some("请先填写接口地址 (Base URL) 再测试连通。".to_string());
+                } else if !state.keyless && api_key.is_empty() && !state.has_saved_key {
+                    state.probe_ok = Some(false);
+                    state.probe_message = Some(
+                        "请先粘贴 API Key，或选择上方「本地免 Key Ollama / QEngine 智芯」免密钥使用。"
+                            .to_string(),
+                    );
                 } else {
                     state.probe_busy = true;
                     state.probe_ok = None;
@@ -2313,10 +2432,149 @@ fn render_step_hosts_index(
         act = Some(rerank_act);
     }
 
-    // 区块 D（高配设备按需提示）：可选 1024d Qwen3-Embedding-0.6B 旗舰向量底座（不阻塞向导完成）
+    // 区块 D：硬件自适应向量模型配置 · ECHO-Qwen3-Elastic (Matryoshka 128d-1024d)
+    if let Some(elastic_act) =
+        render_adaptive_elastic_embedder_card(ui, tp, state, content_w, elapsed)
+    {
+        act = Some(elastic_act);
+    }
+
+    // 区块 E（高配设备按需提示）：可选 1024d Qwen3-Embedding-0.6B 旗舰向量底座（不阻塞向导完成）
     if let Some(emb_act) = render_flagship_embedder_hint_card(ui, tp, state, content_w, elapsed) {
         act = Some(emb_act);
     }
+
+    act
+}
+
+/// 第 3 步区块 D：硬件自适应向量模型配置（ECHO-Qwen3-Elastic 4 档 + Matryoshka 维度一键确认）。
+fn render_adaptive_elastic_embedder_card(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    content_w: f32,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let mut act = None;
+    let card_inner_w = (content_w - 32.0).max(240.0);
+    let elastic_opt = state
+        .embedder_status
+        .as_ref()
+        .filter(|s| s.ok)
+        .and_then(|s| s.elastic.clone());
+
+    let default_tiers: Vec<(&str, &str, &str, u32, &str)> = vec![
+        ("tier-mobile-lite", "轻快省电档", "14L · INT8 · 256d", 256, "~310 MB"),
+        ("tier-balanced-q4", "均衡主力档", "28L · Q4/INT8 · 512d", 512, "~330-600 MB"),
+        ("tier-standard-int8", "标准高精度", "28L · INT8 · 1024d", 1024, "~600 MB"),
+        ("tier-flagship-fp16", "旗舰全精度", "28L · FP16 · 1024d", 1024, "~1.2 GB"),
+    ];
+    let rec_subtier = elastic_opt
+        .as_ref()
+        .map(|e| e.recommended_subtier.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tier-balanced-q4");
+    let rec_reason = elastic_opt
+        .as_ref()
+        .and_then(|e| e.recommendation.as_ref())
+        .map(|r| r.reason.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("已按本机 CPU / 内存 / 显存自动挑好最稳妥的向量档位，点一下即可确认生效，不影响旧向量库。");
+
+    ui.add_space(10.0);
+    block_card(ui, tp, Some(tp.accent_primary), |ui| {
+        ui.set_min_width(card_inner_w);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(bold_text(
+                "自适应语义向量 · ECHO-Qwen3-Elastic",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            semantic_badge(ui, tp, "已按本机硬件自动匹配最优档位", tp.semantic_ok);
+            if state.elastic_confirmed {
+                semantic_badge(ui, tp, "向量配置已确认生效", tp.semantic_info);
+            }
+        });
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new(rec_reason)
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (id, title, spec, def_dim, size_txt) in &default_tiers {
+                let is_sel = state.elastic_selected_subtier == *id;
+                let is_rec = rec_subtier == *id;
+                let label = if is_rec {
+                    format!("{title} ({spec} · {size_txt} · 推荐)")
+                } else {
+                    format!("{title} ({spec} · {size_txt})")
+                };
+                if interactive_chip(
+                    ui,
+                    tp,
+                    &label,
+                    is_sel,
+                    if is_rec { tp.semantic_ok } else { tp.accent_primary },
+                )
+                .clicked()
+                {
+                    state.elastic_selected_subtier = (*id).to_string();
+                    state.elastic_selected_dim = *def_dim;
+                    state.elastic_confirmed = false;
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.label(bold_text(
+                "输出维度 (Matryoshka)",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
+            for dim in [1024_u32, 512, 256, 128] {
+                let is_sel = state.elastic_selected_dim == dim;
+                if interactive_chip(ui, tp, &format!("{dim}d"), is_sel, tp.accent_secondary)
+                    .clicked()
+                {
+                    state.elastic_selected_dim = dim;
+                    state.elastic_confirmed = false;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let btn_text = if state.embedder_action_busy {
+                    "正在保存向量配置..."
+                } else if state.elastic_confirmed {
+                    "向量配置已确认生效"
+                } else {
+                    "一键确认自适应向量配置"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Check),
+                    btn_text,
+                    tp.accent_primary,
+                    !state.elastic_confirmed,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.embedder_action_busy
+                {
+                    state.embedder_action_busy = true;
+                    act = Some(SetupWizardAction::ConfigureElasticEmbedder {
+                        subtier: state.elastic_selected_subtier.clone(),
+                        dimension: state.elastic_selected_dim,
+                    });
+                }
+            });
+        });
+    });
 
     act
 }
@@ -4067,5 +4325,31 @@ mod tests {
             assert!(!out.shapes.is_empty());
         }
         set_active_theme(ThemeId::AbyssalBiolume);
+    }
+
+    #[test]
+    fn setup_wizard_humanizes_auth_and_connectivity_errors_without_jargon() {
+        let auth1 = humanize_onboarding_error(
+            "页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里",
+        );
+        assert!(!auth1.contains("X-Soul-Token"));
+        assert!(!auth1.contains("token.txt"));
+        assert!(auth1.contains("安全凭证"));
+
+        let auth2 = humanize_onboarding_error(
+            "该接口需要宿主鉴权 token（请通过 X-Soul-Token 或 Authorization: Bearer 提供）",
+        );
+        assert!(!auth2.contains("X-Soul-Token"));
+        assert!(auth2.contains("安全凭证"));
+
+        let bad_key = humanize_onboarding_error("HTTP 401 Unauthorized: invalid_api_key");
+        assert!(bad_key.contains("API Key"));
+
+        let conn_err = humanize_onboarding_error("tcp connect failed: ECONNREFUSED 127.0.0.1:11434");
+        assert!(conn_err.contains("无法连接"));
+
+        assert!(WIZARD_PROVIDER_PRESETS
+            .iter()
+            .any(|p| p.id == "qengine-zhixin" && p.keyless));
     }
 }

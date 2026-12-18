@@ -34,6 +34,7 @@ export const SUBMISSION_STATUSES = Object.freeze([
   'uploading',
   'received',
   'scanning',
+  'pending_admin_review',
   'pr_opened',
   'merged',
   'closed',
@@ -497,6 +498,42 @@ export function verifyManifest(manifest, source) {
 }
 
 /**
+ * Build a website `/api/plugins/submit` Workshop payload from a preflighted package manifest.
+ */
+export function buildWorkshopSubmissionPayload(manifest, extra = {}) {
+  if (!manifest || typeof manifest !== 'object') {
+    throw new Error('manifest is required to build a Workshop submission payload');
+  }
+  const pluginId = String(extra.pluginId || manifest.project || '').trim();
+  const version = String(extra.version || '1.0.0').trim();
+  const category = String(extra.category || 'tools').trim().toLowerCase();
+  const repositoryUrl = String(extra.repositoryUrl || extra.repoUrl || '').trim();
+  const downloadUrl = String(extra.downloadUrl || repositoryUrl).trim();
+  const manifestUrl = String(extra.manifestUrl || '').trim();
+  const description = String(
+    extra.description || extra.summary || manifest.declaration?.statement || manifest.title || '',
+  ).trim();
+  const installCommand = String(extra.installCommand || `agentsoul plugin install ${pluginId}`).trim();
+  const permissions = String(extra.permissions || '').trim();
+  const sha256 = String(extra.sha256 || manifest.bundleSha256 || '').trim().toLowerCase();
+
+  return {
+    pluginId,
+    name: String(extra.name || manifest.title || pluginId).trim(),
+    version,
+    category,
+    repositoryUrl,
+    downloadUrl,
+    ...(manifestUrl ? { manifestUrl } : {}),
+    description,
+    installCommand,
+    permissions,
+    sha256,
+    manifest,
+  };
+}
+
+/**
  * PackagePublisher: preflight, manifest generation, idempotent submission, and status tracking.
  */
 export class PackagePublisher {
@@ -778,6 +815,122 @@ export class PackagePublisher {
         idempotentReplay: false,
         conflict: false,
         error: err?.message || 'publish transport failed',
+        submission: record,
+        manifest,
+      };
+    }
+  }
+
+  /**
+   * Direct Workshop publisher:
+   *   mandatory local privacy preflight -> manifest -> POST /api/plugins/submit -> Admin Console review queue
+   */
+  async publishToWorkshop(input = {}, options = {}) {
+    const built = await this.buildPackage({ ...input, kind: input.kind || 'plugin' }, options);
+    if (!built.ok) {
+      return {
+        ok: false,
+        status: 'rejected_scan',
+        preflightPassed: false,
+        blockers: built.blockers,
+        manifest: null,
+      };
+    }
+
+    const { manifest } = built;
+    const workshopPayload = buildWorkshopSubmissionPayload(manifest, {
+      pluginId: input.pluginId || manifest.project,
+      name: input.name || manifest.title,
+      version: input.version || '1.0.0',
+      category: input.category || 'tools',
+      repositoryUrl: input.repositoryUrl || input.repoUrl,
+      downloadUrl: input.downloadUrl,
+      manifestUrl: input.manifestUrl,
+      description: input.description || input.summary || manifest.declaration?.statement,
+      installCommand: input.installCommand,
+      permissions: input.permissions,
+      sha256: input.sha256 || manifest.bundleSha256,
+    });
+
+    const submissionId = `sub_${crypto.randomUUID().slice(0, 12)}`;
+    const nowIso = new Date().toISOString();
+    const record = {
+      submissionId,
+      idempotencyKey: manifest.idempotencyKey,
+      kind: 'plugin',
+      project: manifest.project,
+      title: manifest.title,
+      status: 'uploading',
+      preflightPassed: true,
+      blockers: [],
+      manifest,
+      remoteSubmissionId: null,
+      emailNotifyStatus: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      history: [{ status: 'preflight_passed', at: nowIso, note: 'local privacy & manifest preflight passed' }],
+    };
+    this._submissionsById.set(submissionId, record);
+
+    try {
+      let resData;
+      if (typeof options.submitWorkshopPlugin === 'function') {
+        const out = await options.submitWorkshopPlugin(workshopPayload);
+        if (!out || out.ok === false) {
+          throw new Error(out?.error || 'workshop submission rejected');
+        }
+        resData = out;
+      } else {
+        const accessToken = String(options.accessToken || '').trim();
+        if (!accessToken) {
+          throw new Error('developer accessToken is required to publish to Workshop');
+        }
+        const cloudBaseUrl = String(options.cloudBaseUrl || 'https://agentsoul.ink').replace(/\/+$/, '');
+        const doFetch = typeof options.fetchImpl === 'function' ? options.fetchImpl : globalThis.fetch;
+        if (typeof doFetch !== 'function') {
+          throw new Error('fetch implementation is unavailable');
+        }
+        const resp = await doFetch(`${cloudBaseUrl}/api/plugins/submit`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            Accept: 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify(workshopPayload),
+        });
+        let parsed = {};
+        try { parsed = await resp.json(); } catch {}
+        if (!resp.ok || !parsed.ok) {
+          throw new Error(parsed.error || `HTTP ${resp.status}`);
+        }
+        resData = parsed;
+      }
+
+      record.remoteSubmissionId = resData.id || null;
+      record.emailNotifyStatus = resData.emailNotifyStatus || 'queued_no_provider';
+      this.updateSubmissionStatus(submissionId, 'pending_admin_review', {
+        note: 'submitted to Workshop Admin Console approval queue',
+      });
+
+      return {
+        ok: true,
+        status: 'pending_admin_review',
+        remoteSubmissionId: record.remoteSubmissionId,
+        pluginId: resData.pluginId || workshopPayload.pluginId,
+        emailNotifyStatus: record.emailNotifyStatus,
+        sha256: workshopPayload.sha256,
+        submission: record,
+        manifest,
+      };
+    } catch (err) {
+      this.updateSubmissionStatus(submissionId, 'failed', {
+        reason: err?.message || 'workshop submit failed',
+      });
+      return {
+        ok: false,
+        status: 'failed',
+        error: err?.message || 'workshop submit failed',
         submission: record,
         manifest,
       };

@@ -2785,14 +2785,43 @@ pub fn render_settings_panel_with_theme_center(
     theme_assets: Option<crate::theme_center::ThemeCenterAssets<'_>>,
     elapsed: f32,
 ) -> Option<crate::theme_center::ThemeCenterAction> {
+    render_settings_panel_with_addons(
+        ui,
+        api,
+        state,
+        harnesses,
+        theme_center,
+        theme_assets,
+        None,
+        elapsed,
+    )
+    .0
+}
+
+/// 渲染原生设置面板，并同时接管主题中心与双轨更新检测设置区块的动作输出。
+#[allow(clippy::too_many_arguments)]
+pub fn render_settings_panel_with_addons(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    harnesses: Option<&HarnessesResponse>,
+    theme_center: &mut crate::theme_center::ThemeCenterState,
+    theme_assets: Option<crate::theme_center::ThemeCenterAssets<'_>>,
+    mut dual_updater: Option<&mut crate::updater_ui::DualChannelUpdaterState>,
+    elapsed: f32,
+) -> (
+    Option<crate::theme_center::ThemeCenterAction>,
+    Vec<crate::updater_ui::DualChannelUpdaterAction>,
+) {
     state.ensure_loaded(api);
     state.flush_pending_requests(api);
     let mut theme_center_action = None;
+    let mut dual_updater_actions = Vec::new();
     // A headless frame has no drawable viewport. Render a small safe label instead
     // of asking multi-column form controls to divide a zero-width region.
     if ui.available_width() <= 1.0 {
         ui.label(bold_text("系统设置", 15.5, active_palette().text_primary));
-        return None;
+        return (None, dual_updater_actions);
     }
 
     let total_w = ui.available_width();
@@ -2817,19 +2846,21 @@ pub fn render_settings_panel_with_theme_center(
                         .id_salt("settings_content_scroll")
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
-                            let page_action = render_settings_content(
+                            let (page_action, upd_actions) = render_settings_content(
                                 ui,
                                 api,
                                 state,
                                 harnesses,
                                 theme_center,
                                 theme_assets,
+                                dual_updater.as_deref_mut(),
                                 elapsed,
                                 false,
                             );
                             if page_action.is_some() {
                                 theme_center_action = page_action;
                             }
+                            dual_updater_actions.extend(upd_actions);
                         });
                 },
             );
@@ -2839,19 +2870,21 @@ pub fn render_settings_panel_with_theme_center(
             .id_salt("settings_panel_main_scroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                let page_action = render_settings_content(
+                let (page_action, upd_actions) = render_settings_content(
                     ui,
                     api,
                     state,
                     harnesses,
                     theme_center,
                     theme_assets,
+                    dual_updater.as_deref_mut(),
                     elapsed,
                     !in_tide_arc,
                 );
                 if page_action.is_some() {
                     theme_center_action = page_action;
                 }
+                dual_updater_actions.extend(upd_actions);
             });
     }
 
@@ -2865,7 +2898,7 @@ pub fn render_settings_panel_with_theme_center(
     if state.sync_modal_open {
         render_sync_models_modal(ui.ctx(), api, state, elapsed);
     }
-    theme_center_action
+    (theme_center_action, dual_updater_actions)
 }
 
 fn select_settings_subtab(api: &ApiHub, state: &mut SettingsPanelState, tab: SettingsSubTab) {
@@ -2993,9 +3026,13 @@ fn render_settings_content(
     harnesses: Option<&HarnessesResponse>,
     theme_center: &mut crate::theme_center::ThemeCenterState,
     theme_assets: Option<crate::theme_center::ThemeCenterAssets<'_>>,
+    dual_updater: Option<&mut crate::updater_ui::DualChannelUpdaterState>,
     elapsed: f32,
     show_tabs: bool,
-) -> Option<crate::theme_center::ThemeCenterAction> {
+) -> (
+    Option<crate::theme_center::ThemeCenterAction>,
+    Vec<crate::updater_ui::DualChannelUpdaterAction>,
+) {
     // 宽屏左栏已展示完整目录：ThemeCenter 自带单行 40px 合并顶条，避免宽屏叠加双层 40px 死条；
     // 其余子页在窄屏下展示紧凑横排页签条，宽屏直接以页面正文起手。
     if show_tabs {
@@ -3008,8 +3045,17 @@ fn render_settings_content(
         }
     }
     let mut action = None;
+    let mut dual_updater_actions = Vec::new();
     match state.sub_tab {
-        SettingsSubTab::ModelAndCore => render_model_core_tab(ui, api, state, elapsed),
+        SettingsSubTab::ModelAndCore => {
+            render_model_core_tab(ui, api, state, elapsed);
+            if let Some(du) = dual_updater {
+                ui.add_space(12.0);
+                dual_updater_actions.extend(crate::updater_ui::render_update_settings_section(
+                    ui, du, elapsed,
+                ));
+            }
+        }
         SettingsSubTab::ThemeCenter => {
             action =
                 crate::theme_center::render_theme_center(ui, theme_center, theme_assets, elapsed)
@@ -3043,7 +3089,7 @@ fn render_settings_content(
         }
     }
     ui.add_space(18.0);
-    action
+    (action, dual_updater_actions)
 }
 
 fn themed_modal_frame() -> Frame {

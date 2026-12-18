@@ -46,6 +46,8 @@ export const SOCIAL_READONLY_DENY = Object.freeze([
   'harness_spawn_subtask',
   'harness_steer',
   'harness_abort',
+  'harness_run_test_gate',
+  'harness_git_checkpoint',
   'soul_ptc_exec',
   'soul_ptc_catalog',
   'soul_ledger_append',

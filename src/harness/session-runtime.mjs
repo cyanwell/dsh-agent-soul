@@ -61,7 +61,118 @@ import {
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
+const MAX_TURN_SUMMARY_CHARS = 800;
+const MAX_TURN_SUMMARIES = 12;
 const MAX_SUBTASKS_RETAINED = 200;
+
+function trimBoundedText(text, maxChars) {
+  const s = String(text == null ? '' : text).trim();
+  if (!s) return '';
+  if (s.length <= maxChars) return s;
+  return s.slice(0, Math.max(1, maxChars - 1)) + '…';
+}
+
+function readAssistantTextsFromStore(store, sessionId, minSeq = 0) {
+  if (!store || !sessionId) return [];
+  let frames = [];
+  try {
+    if (typeof store.tailFrames === 'function') {
+      const tailed = store.tailFrames(sessionId, 200);
+      if (tailed && Array.isArray(tailed.frames) && !tailed.truncated) {
+        frames = tailed.frames;
+      } else if (typeof store.load === 'function') {
+        const loaded = store.load(sessionId);
+        frames = Array.isArray(loaded && loaded.frames) ? loaded.frames : [];
+      } else if (tailed && Array.isArray(tailed.frames)) {
+        frames = tailed.frames;
+      }
+    } else if (typeof store.load === 'function') {
+      const loaded = store.load(sessionId);
+      frames = Array.isArray(loaded && loaded.frames) ? loaded.frames : [];
+    }
+  } catch {
+    return [];
+  }
+
+  const out = [];
+  for (const f of frames) {
+    if (!f || f.type !== FRAME.ASSISTANT) continue;
+    if (Number.isFinite(minSeq) && minSeq > 0 && Number.isFinite(f.seq) && f.seq <= minSeq) continue;
+    const txt = String(f.text ?? f.payload?.text ?? '').trim();
+    if (!txt) continue;
+    out.push(txt);
+  }
+  return out;
+}
+
+/**
+ * 汇总子任务运行期间所有轮次的 assistant 关键答复，确保中途 harness_steer 后
+ * 不会丢弃原始任务答案，仅保留末轮 steer 回执。
+ */
+function collectSubtaskTurnSummaries({ store, sessionId, minSeq = 0, finalText = '', eventTexts = [], turnRes = null }) {
+  const rawList = [];
+  const fromStore = readAssistantTextsFromStore(store, sessionId, minSeq);
+  if (fromStore.length > 0) {
+    rawList.push(...fromStore);
+  } else {
+    if (Array.isArray(turnRes?.turnOutputs)) {
+      for (const item of turnRes.turnOutputs) {
+        const t = String(item || '').trim();
+        if (t) rawList.push(t);
+      }
+    }
+    if (Array.isArray(eventTexts) && eventTexts.length > 0) {
+      for (const item of eventTexts) {
+        const t = String(item || '').trim();
+        if (t) rawList.push(t);
+      }
+    }
+  }
+
+  const finalClean = String(finalText || '').trim();
+  if (finalClean && (rawList.length === 0 || rawList[rawList.length - 1] !== finalClean)) {
+    rawList.push(finalClean);
+  }
+
+  // 去重相邻重复项
+  const deduped = [];
+  for (const item of rawList) {
+    if (!item) continue;
+    if (deduped.length > 0 && deduped[deduped.length - 1] === item) continue;
+    deduped.push(item);
+  }
+
+  // 限制最多保留 MAX_TURN_SUMMARIES 条，始终保留首条（原始任务答案）与最近若干条
+  let kept = deduped;
+  if (deduped.length > MAX_TURN_SUMMARIES) {
+    kept = [deduped[0], ...deduped.slice(-(MAX_TURN_SUMMARIES - 1))];
+  }
+  return kept.map((t) => trimBoundedText(t, MAX_TURN_SUMMARY_CHARS));
+}
+
+function composeSubtaskSummary(turnSummaries, maxChars = MAX_SUMMARY_CHARS) {
+  if (!Array.isArray(turnSummaries) || turnSummaries.length === 0) return '';
+  if (turnSummaries.length === 1) {
+    return trimBoundedText(turnSummaries[0], maxChars);
+  }
+
+  const labeled = turnSummaries.map((txt, idx) => `[轮次 ${idx + 1}] ${txt}`);
+  const full = labeled.join('\n\n');
+  if (full.length <= maxChars) return full;
+
+  // 超出总预算时：优先完整保留首轮（原任务答复）与末轮（最新 steer 结论），各给接近一半的预算
+  const firstRaw = turnSummaries[0];
+  const lastRaw = turnSummaries[turnSummaries.length - 1];
+  const middleCount = turnSummaries.length - 2;
+  const middleNote = middleCount > 0 ? `\n\n…（已省略中间 ${middleCount} 轮输出）…\n\n` : '\n\n';
+  const headPrefix = '[轮次 1] ';
+  const tailPrefix = `[轮次 ${turnSummaries.length}] `;
+  const avail = Math.max(40, maxChars - headPrefix.length - tailPrefix.length - middleNote.length);
+  const firstBudget = Math.floor(avail * 0.55);
+  const lastBudget = Math.max(20, avail - firstBudget);
+  const composed = `${headPrefix}${trimBoundedText(firstRaw, firstBudget)}${middleNote}${tailPrefix}${trimBoundedText(lastRaw, lastBudget)}`;
+  return composed.length <= maxChars ? composed : trimBoundedText(composed, maxChars);
+}
 const MAX_SESSION_TELEMETRY = 256;
 const MAX_SESSION_PERMISSION_GRANTS = 256;
 const MAX_PENDING_STEER_SESSIONS = 256;
@@ -728,6 +839,20 @@ export function createHarnessRuntime({
     };
   }
 
+  const startedAtMs = Date.now();
+  let draining = false;
+  let drainReason = null;
+  let drainStartedAt = null;
+  const drainWaiters = new Set();
+
+  function notifyDrainWaitersIfIdle() {
+    if (activeTurns.size > 0 || drainWaiters.size === 0) return;
+    for (const resolve of [...drainWaiters]) {
+      drainWaiters.delete(resolve);
+      try { resolve(); } catch {}
+    }
+  }
+
   const stats = {
     totalTurns: 0,
     completedTurns: 0,
@@ -938,6 +1063,15 @@ export function createHarnessRuntime({
     if (!sid) throw new Error('runTurn 需要非空 sessionId');
     if (!loop || typeof loop.turn !== 'function') {
       throw new Error('HarnessRuntime 未绑定有效的 loop 实例');
+    }
+    if (draining && opts?.allowDuringDrain !== true) {
+      return {
+        ok: false,
+        draining: true,
+        code: 'RUNTIME_DRAINING',
+        sessionId: sid,
+        error: '核心正在安全排空准备重启，暂不接收新回合（' + (drainReason || 'core_restart_drain') + '）',
+      };
     }
     if (activeTurns.has(sid)) {
       return {
@@ -1514,6 +1648,7 @@ export function createHarnessRuntime({
       }
       if (activeTurns.get(sid) === turnState) {
         activeTurns.delete(sid);
+        notifyDrainWaitersIfIdle();
       }
       if (disposeRequested && activeTurns.size === 0 && ownedRunStore && runStore) {
         try { runStore.close(); } catch { /* ignore shutdown close errors */ }
@@ -1587,6 +1722,8 @@ export function createHarnessRuntime({
       finishedAt: rec.finishedAt,
       durationMs: rec.status === 'running' ? (Date.now() - rec.startedAtMs) : rec.durationMs,
       steps: rec.steps,
+      steerCount: Number(rec.steerCount) || 0,
+      turnSummaries: Array.isArray(rec.turnSummaries) ? rec.turnSummaries.slice() : [],
       summary: rec.summary,
       error: rec.error,
       abortReason: rec.abortReason,
@@ -1686,13 +1823,14 @@ export function createHarnessRuntime({
     const briefText = String(brief || '').trim();
     const promptText = (briefText ? '【背景 / 约束】\n' + briefText + '\n\n【子任务】\n' : '') + taskText;
 
-    safeAppendFrame(store, childSid, FRAME.EVENT, {
+    const spawnFrame = safeAppendFrame(store, childSid, FRAME.EVENT, {
       kind: 'subtask-spawn',
       subtaskId,
       parentSessionId: parentSid,
       depth,
       at: nowIso,
     });
+    const spawnMinSeq = spawnFrame && Number.isFinite(spawnFrame.seq) ? spawnFrame.seq : 0;
     safeAppendFrame(store, childSid, FRAME.USER, { text: promptText });
 
     const rec = {
@@ -1711,9 +1849,24 @@ export function createHarnessRuntime({
       finishedAtMs: null,
       durationMs: null,
       steps: 0,
+      steerCount: 0,
+      turnSummaries: [],
       summary: null,
       error: null,
       abortReason: null,
+    };
+
+    const capturedEventTexts = [];
+    const wrappedSubtaskOnEvent = (ev) => {
+      if (ev && typeof ev === 'object') {
+        const k = String(ev.kind || ev.type || '');
+        if ((k === 'assistant' || k === 'turn_output' || k === 'step_output' || k === 'step_text') && typeof ev.text === 'string' && ev.text.trim()) {
+          capturedEventTexts.push(ev.text.trim());
+        }
+      }
+      if (typeof onEvent === 'function') {
+        try { onEvent(ev); } catch {}
+      }
     };
 
     subtasks.set(subtaskId, rec);
@@ -1725,7 +1878,7 @@ export function createHarnessRuntime({
     const execPromise = runTurn(childSid, null, {
       parentSessionId: parentSid,
       subtaskId,
-      onEvent,
+      onEvent: wrappedSubtaskOnEvent,
       timeoutMs,
       ...(maxSteps !== undefined ? { maxSteps } : {}),
       systemContext,
@@ -1746,19 +1899,33 @@ export function createHarnessRuntime({
       rec.finishedAt = new Date(endMs).toISOString();
       rec.durationMs = endMs - rec.startedAtMs;
       rec.steps = Number(turnRes && turnRes.steps) || 0;
+      rec.steerCount = Array.isArray(turnRes && turnRes.appliedSteers) ? turnRes.appliedSteers.length : 0;
+
+      const collectedTurns = collectSubtaskTurnSummaries({
+        store,
+        sessionId: childSid,
+        minSeq: spawnMinSeq,
+        finalText: turnRes && turnRes.text ? String(turnRes.text) : '',
+        eventTexts: capturedEventTexts,
+        turnRes,
+      });
+      rec.turnSummaries = collectedTurns;
 
       if (turnRes && turnRes.aborted) {
         rec.status = 'aborted';
         rec.abortReason = turnRes.reason || 'aborted';
+        if (collectedTurns.length > 0) {
+          rec.summary = composeSubtaskSummary(collectedTurns, MAX_SUMMARY_CHARS);
+        }
       } else if (turnRes && turnRes.ok) {
         rec.status = 'done';
-        const txt = String(turnRes.text || '');
-        rec.summary = txt.length > MAX_SUMMARY_CHARS
-          ? txt.slice(0, MAX_SUMMARY_CHARS) + '…'
-          : txt;
+        rec.summary = composeSubtaskSummary(collectedTurns, MAX_SUMMARY_CHARS);
       } else {
         rec.status = 'failed';
         rec.error = String((turnRes && turnRes.error) || '子任务执行失败').slice(0, 300);
+        if (collectedTurns.length > 0) {
+          rec.summary = composeSubtaskSummary(collectedTurns, MAX_SUMMARY_CHARS);
+        }
       }
 
       safeAppendFrame(store, parentSid, FRAME.EVENT, {
@@ -2120,6 +2287,111 @@ export function createHarnessRuntime({
     };
   }
 
+  function getDrainReadiness() {
+    const now = Date.now();
+    const runningTurns = [...activeTurns.values()].map((t) => ({
+      sessionId: t.sessionId,
+      turnId: t.turnId,
+      subtaskId: t.subtaskId,
+      elapsedMs: now - t.startedAt,
+      step: t.step,
+      maxSteps: t.maxSteps,
+    }));
+    let runningSubtasksCount = 0;
+    for (const r of subtasks.values()) {
+      if (r.status === 'running') runningSubtasksCount++;
+    }
+    const ready = runningTurns.length === 0 && runningSubtasksCount === 0;
+    return {
+      ok: true,
+      ready,
+      draining,
+      drainReason,
+      drainStartedAt,
+      uptimeMs: now - startedAtMs,
+      activeTurnsCount: runningTurns.length,
+      activeTurns: runningTurns,
+      runningSubtasksCount,
+      pendingSteerSessionsCount: pendingSteers.size,
+      recommendation: ready
+        ? '当前无活跃回合与运行中子任务，可安全执行核心重启或热更。'
+        : `当前仍有 ${runningTurns.length} 个活跃回合 / ${runningSubtasksCount} 个运行中子任务，请先执行排空（drainForRestart）再重启。`,
+    };
+  }
+
+  async function drainForRestart({
+    timeoutMs = 15000,
+    abortAfterTimeout = false,
+    reason = 'core_restart_drain',
+  } = {}) {
+    const started = Date.now();
+    const capMs = Number.isFinite(Number(timeoutMs)) ? Math.max(0, Math.min(Number(timeoutMs), 300000)) : 15000;
+    draining = true;
+    drainReason = String(reason || 'core_restart_drain');
+    drainStartedAt = new Date(started).toISOString();
+
+    if (activeTurns.size > 0 && capMs > 0) {
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          drainWaiters.delete(done);
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, capMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        drainWaiters.add(done);
+        if (activeTurns.size === 0) done();
+      });
+    }
+
+    let abortedCount = 0;
+    if (activeTurns.size > 0 && abortAfterTimeout === true) {
+      const ids = [...activeTurns.keys()];
+      for (const sid of ids) {
+        const res = abort(sid, drainReason, { cascade: true });
+        if (res && res.aborted) abortedCount++;
+      }
+      if (activeTurns.size > 0) {
+        await new Promise((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            drainWaiters.delete(done);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(done, Math.min(500, Math.max(50, capMs)));
+          if (typeof timer.unref === 'function') timer.unref();
+          drainWaiters.add(done);
+          if (activeTurns.size === 0) done();
+        });
+      }
+    }
+
+    const readiness = getDrainReadiness();
+    return {
+      ok: readiness.ready,
+      drained: readiness.ready,
+      timedOut: !readiness.ready,
+      abortedCount,
+      waitedMs: Date.now() - started,
+      remainingTurns: readiness.activeTurns,
+      readiness,
+    };
+  }
+
+  function cancelDrain() {
+    const wasDraining = draining;
+    draining = false;
+    drainReason = null;
+    drainStartedAt = null;
+    return { ok: true, wasDraining, draining: false };
+  }
+
   function dispose(reason = 'runtime_shutdown') {
     disposeRequested = true;
     const ids = [...activeTurns.keys()];
@@ -2211,6 +2483,9 @@ export function createHarnessRuntime({
       },
     }),
     view,
+    getDrainReadiness,
+    drainForRestart,
+    cancelDrain,
     dispose,
   };
 }

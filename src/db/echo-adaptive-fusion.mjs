@@ -235,3 +235,148 @@ export function scoreDualFieldBm25f(query, docs, opts = {}) {
     return { doc, index, score: Number.isFinite(score) ? score : 0, exactScore, stemScore, matchedExact, matchedStem };
   }).sort((a, bScore) => bScore.score - a.score || a.index - bScore.index);
 }
+
+export const DEFAULT_DIRECTED_INHERITANCE_FUSION_OPTS = Object.freeze({
+  minCoverage: 0.25,
+  coverageWeight: 0.22,
+  rescueMinCoverage: 0.50,
+  longDocRescueMinCoverage: 0.72,
+  rescueMinGain: 0.22,
+  rescueAlpha: 0.65,
+  maxRelativeLift: 0.55,
+  maxAdditiveFactor: 0.72,
+  maxRescueAnchorRatio: 1.45,
+  longDocThresholdChars: 1200,
+  minLongDocWindowConcentration: 0.60,
+  contradictionPenalty: 0.35,
+  evolutionBonus: 0.12,
+});
+
+function readDirectedConflictVector(coverageResult) {
+  const rawC = coverageResult?.C && typeof coverageResult.C === 'object' ? coverageResult.C : {};
+  const contradicted = clamp(finite(rawC.contradicted, 0));
+  const corrected = clamp(finite(rawC.corrected, 0));
+  const superseded = clamp(finite(rawC.superseded, 0));
+  const total = clamp(finite(rawC.total, contradicted + corrected + superseded));
+  return { contradicted, corrected, superseded, total };
+}
+
+/**
+ * Compute bounded directed query-coverage lift and three-state conflict/supersession
+ * modulation for shortlisted hybrid candidates.
+ *
+ * Mathematical guarantees:
+ *   - Zero coverage (I(Q -> D) == 0) NEVER receives positive lift (preserves CRAG abstention).
+ *   - Stale / superseded / pairwise-superseded candidates NEVER receive positive lift
+ *     (preserves temporal & governance supersession).
+ *   - Exact-symbol queries with zero symbol hit NEVER jump over symbol-bearing hits.
+ *   - Additive rescue is multiplicatively gated by baseScore (bounded relative to
+ *     Math.min(anchorScore, baseScore * maxRescueAnchorRatio)) and requires tight
+ *     local window concentration on long passages so scattered hits cannot hijack Top-K.
+ *   - Contradictions (C_con) are penalized independently of missing mass; explicit
+ *     correction/supersession chains (C_cor, C_sup) are preserved as directional evolution
+ *     evidence instead of being erased as missing.
+ */
+export function computeDirectedInheritanceLift(coverageResult, opts = {}) {
+  const cfg = { ...DEFAULT_DIRECTED_INHERITANCE_FUSION_OPTS, ...(opts || {}) };
+  const baseScore = Math.max(0, finite(opts.baseScore, 0));
+  const rawAnchorScore = Math.max(baseScore, finite(opts.anchorScore, baseScore));
+  const maxAnchorRatio = Math.max(1, finite(cfg.maxRescueAnchorRatio, 1.45));
+  const effectiveAnchorScore = baseScore > 0
+    ? Math.min(rawAnchorScore, baseScore * maxAnchorRatio)
+    : 0;
+  const coverage = clamp(finite(coverageResult?.coverage, 0));
+  const asymmetry = finite(coverageResult?.asymmetry, 0);
+  const asymmetryRescueGain = clamp(finite(coverageResult?.asymmetryRescueGain, 0));
+  const conflictRate = clamp(finite(coverageResult?.conflictRate, 0));
+  const C = readDirectedConflictVector(coverageResult);
+  const hasPureContradiction = Boolean(coverageResult?.hasPureContradiction || C.contradicted > 0);
+  const hasSupersessionOrCorrection = Boolean(
+    coverageResult?.hasSupersessionOrCorrection || C.corrected > 0 || C.superseded > 0,
+  );
+
+  let state = 'missing';
+  if (hasPureContradiction) state = 'contradicted';
+  else if (C.superseded > 0) state = 'superseded';
+  else if (C.corrected > 0) state = 'corrected';
+  else if (coverage >= 0.92) state = 'supported';
+  else if (coverage > 0) state = 'partial';
+
+  const blockedBySuperseded = opts.superseded === true
+    || opts.isStale === true
+    || opts.temporalSuperseded === true
+    || finite(opts.stalePenalty, 0) > 0
+    || String(opts.status || '').trim().toLowerCase() === 'superseded'
+    || opts.pairwiseSuperseded === true;
+  const blockedByExactSymbol = opts.hasExactSymbols === true
+    && finite(opts.exactSymbolCoverage, 0) <= 0
+    && opts.promotedFromSupersede !== true;
+  const blockedByGeneric = opts.onlyGenericHits === true && coverage < 0.75;
+
+  const candidateCharLength = Math.max(0, finite(opts.candidateCharLength, 0));
+  const hasWindowConcentration = opts.windowConcentration !== undefined && opts.windowConcentration !== null && Number.isFinite(Number(opts.windowConcentration));
+  const windowConcentration = hasWindowConcentration ? clamp(Number(opts.windowConcentration), 0, 1) : 1.0;
+  const isLongDocument = opts.isLongDocument === true || candidateCharLength > finite(cfg.longDocThresholdChars, 1200);
+  const passesConcentrationGate = !isLongDocument || windowConcentration >= finite(cfg.minLongDocWindowConcentration, 0.60);
+  const effectiveRescueMinCoverage = isLongDocument
+    ? Math.max(cfg.rescueMinCoverage, finite(cfg.longDocRescueMinCoverage, 0.72))
+    : cfg.rescueMinCoverage;
+
+  let relativeLift = 0;
+  let additiveRescue = 0;
+  let conflictMultiplier = 1.0;
+  let evolutionAware = false;
+
+  if (!blockedBySuperseded && !blockedByExactSymbol && !blockedByGeneric && coverage >= cfg.minCoverage && !hasPureContradiction) {
+    const concentrationScale = isLongDocument ? (0.35 + 0.65 * windowConcentration) : 1.0;
+    relativeLift = Math.min(cfg.maxRelativeLift, cfg.coverageWeight * coverage * concentrationScale);
+    if (
+      passesConcentrationGate
+      && coverage >= effectiveRescueMinCoverage
+      && asymmetryRescueGain >= cfg.rescueMinGain
+      && effectiveAnchorScore > 0
+    ) {
+      const rescueFactor = Math.min(
+        cfg.maxAdditiveFactor,
+        cfg.rescueAlpha * coverage * asymmetryRescueGain * (isLongDocument ? windowConcentration : 1.0),
+      );
+      additiveRescue = effectiveAnchorScore * rescueFactor;
+    }
+  }
+
+  if (hasPureContradiction) {
+    const contraWeight = C.contradicted > 0 ? C.contradicted : conflictRate;
+    conflictMultiplier = clamp(1 - cfg.contradictionPenalty * contraWeight, 0.5, 1);
+  } else if (hasSupersessionOrCorrection && !blockedBySuperseded) {
+    evolutionAware = true;
+    const temporalBias = String(opts.temporalBias || 'none');
+    if ((temporalBias === 'latest' || temporalBias === 'transition') && !blockedByExactSymbol) {
+      const evoMass = Math.min(1, C.corrected + C.superseded || conflictRate);
+      relativeLift = Math.min(cfg.maxRelativeLift, relativeLift + cfg.evolutionBonus * evoMass);
+    }
+  }
+
+  const relativeMultiplier = (1 + relativeLift) * conflictMultiplier;
+  const rawAdjusted = baseScore * relativeMultiplier + additiveRescue;
+  const adjustedScore = Number.isFinite(rawAdjusted) ? Math.max(0, rawAdjusted) : baseScore;
+  const delta = adjustedScore - baseScore;
+
+  return {
+    applied: Math.abs(delta) > 1e-12 || hasPureContradiction || evolutionAware,
+    coverage,
+    asymmetry: Number.isFinite(asymmetry) ? asymmetry : 0,
+    asymmetryRescueGain,
+    conflictRate,
+    C,
+    state,
+    relativeMultiplier,
+    conflictMultiplier,
+    additiveRescue,
+    adjustedScore,
+    delta,
+    rescued: additiveRescue > 0,
+    evolutionAware,
+    blockedByStale: blockedBySuperseded,
+    windowConcentration,
+  };
+}

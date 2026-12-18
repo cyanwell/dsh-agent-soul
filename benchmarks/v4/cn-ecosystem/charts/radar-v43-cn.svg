@@ -1,150 +1,170 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720">
-<rect width="1200" height="720" fill="#FAF8F4"/>
-<text x="48" y="40" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="22" font-weight="700" fill="#1C1B18">多维能力剖面雷达图：AgentSoul ECHO v4.3.1 vs 头部开源记忆系统</text>
-<text x="48" y="64" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12.5" fill="#645F55">六维全量同尺实测（0%–100%）· 展示 ECHO v4.3.1、综合前 4 名国内/社区插件与国际基线对比</text>
-<polygon points="365.0,338.0 405.7,361.5 405.7,408.5 365.0,432.0 324.3,408.5 324.3,361.5" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
-<text x="371.0" y="342.0" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">20%</text>
-<polygon points="365.0,291.0 446.4,338.0 446.4,432.0 365.0,479.0 283.6,432.0 283.6,338.0" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
-<text x="371.0" y="295.0" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">40%</text>
-<polygon points="365.0,244.0 487.1,314.5 487.1,455.5 365.0,526.0 242.9,455.5 242.9,314.5" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
-<text x="371.0" y="248.0" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">60%</text>
-<polygon points="365.0,197.0 527.8,291.0 527.8,479.0 365.0,573.0 202.2,479.0 202.2,291.0" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
-<text x="371.0" y="201.0" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">80%</text>
-<polygon points="365.0,150.0 568.5,267.5 568.5,502.5 365.0,620.0 161.5,502.5 161.5,267.5" fill="#FFFFFF" stroke="#E6E0D4" stroke-width="1.4" stroke-dasharray=""/>
-<text x="371.0" y="154.0" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">100%</text>
-<line x1="365" y1="385" x2="365.0" y2="150.0" stroke="#E6E0D4" stroke-width="1"/>
-<text x="365.0" y="110.4" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">长程跨会话召回</text>
-<text x="365.0" y="126.4" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">长程召回(T1/T2/T5)</text>
-<line x1="365" y1="385" x2="568.5" y2="267.5" stroke="#E6E0D4" stroke-width="1"/>
-<text x="601.1" y="246.7" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">中文因果状态链</text>
-<text x="601.1" y="262.7" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">中文因果链(T3)</text>
-<line x1="365" y1="385" x2="568.5" y2="502.5" stroke="#E6E0D4" stroke-width="1"/>
-<text x="601.1" y="519.3" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">治理与抗过期</text>
-<text x="601.1" y="535.3" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">本地治理(T4)</text>
-<line x1="365" y1="385" x2="365.0" y2="620.0" stroke="#E6E0D4" stroke-width="1"/>
-<text x="365.0" y="655.6" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">诚实拒答能力</text>
-<text x="365.0" y="671.6" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">诚实拒答(T4+E2E)</text>
-<line x1="365" y1="385" x2="161.5" y2="502.5" stroke="#E6E0D4" stroke-width="1"/>
-<text x="128.9" y="519.3" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">论文零读重拼</text>
-<text x="128.9" y="535.3" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">论文重拼(T6)</text>
-<line x1="365" y1="385" x2="161.5" y2="267.5" stroke="#E6E0D4" stroke-width="1"/>
-<text x="128.9" y="246.7" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">统一底模E2E</text>
-<text x="128.9" y="262.7" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">E2E问答(120Q)</text>
-<polygon points="365.0,283.4 397.3,366.4 457.2,438.2 365.0,434.8 323.4,409.0 275.1,333.1" fill="rgba(100, 116, 139, 0.08)" stroke="#64748B" stroke-width="1.8" stroke-linejoin="round"/>
-<circle cx="365.0" cy="283.4" r="3.2" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="397.3" cy="366.4" r="3.2" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="457.2" cy="438.2" r="3.2" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="365.0" cy="434.8" r="3.2" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="323.4" cy="409.0" r="3.2" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="275.1" cy="333.1" r="3.2" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
-<polygon points="365.0,228.4 418.8,353.9 468.9,445.0 365.0,447.7 289.9,428.4 244.6,315.5" fill="rgba(219, 39, 119, 0.08)" stroke="#DB2777" stroke-width="1.9" stroke-linejoin="round"/>
-<circle cx="365.0" cy="228.4" r="3.2" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="418.8" cy="353.9" r="3.2" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="468.9" cy="445.0" r="3.2" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="365.0" cy="447.7" r="3.2" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="289.9" cy="428.4" r="3.2" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="244.6" cy="315.5" r="3.2" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
-<polygon points="365.0,228.9 420.8,352.8 507.0,467.0 365.0,445.3 293.8,426.1 251.4,319.4" fill="rgba(124, 58, 237, 0.09)" stroke="#7C3AED" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="365.0" cy="228.9" r="3.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="420.8" cy="352.8" r="3.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="507.0" cy="467.0" r="3.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="365.0" cy="445.3" r="3.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="293.8" cy="426.1" r="3.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="251.4" cy="319.4" r="3.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
-<polygon points="365.0,219.8 425.7,350.0 493.3,459.0 365.0,445.3 281.7,433.1 253.1,320.4" fill="rgba(217, 119, 6, 0.10)" stroke="#D97706" stroke-width="2.1" stroke-linejoin="round"/>
-<circle cx="365.0" cy="219.8" r="3.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="425.7" cy="350.0" r="3.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="493.3" cy="459.0" r="3.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="365.0" cy="445.3" r="3.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="281.7" cy="433.1" r="3.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="253.1" cy="320.4" r="3.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
-<polygon points="365.0,219.3 419.8,353.4 492.2,458.4 365.0,447.7 282.3,432.8 248.0,317.4" fill="rgba(15, 118, 110, 0.11)" stroke="#0F766E" stroke-width="2.2" stroke-linejoin="round"/>
-<circle cx="365.0" cy="219.3" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="419.8" cy="353.4" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="492.2" cy="458.4" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="365.0" cy="447.7" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="282.3" cy="432.8" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="248.0" cy="317.4" r="3.2" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
-<polygon points="365.0,237.9 423.7,351.1 563.2,499.4 365.0,560.5 176.6,493.7 248.0,317.4" fill="rgba(29, 78, 216, 0.20)" stroke="#1D4ED8" stroke-width="3" stroke-linejoin="round"/>
-<circle cx="365.0" cy="237.9" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="423.7" cy="351.1" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="563.2" cy="499.4" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="365.0" cy="560.5" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="176.6" cy="493.7" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<circle cx="248.0" cy="317.4" r="4.5" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
-<rect x="710" y="96" width="452" height="572" rx="10" fill="#FFFFFF" stroke="#E6E0D4" stroke-width="1.2"/>
-<text x="730" y="126" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="14.5" font-weight="700" fill="#1C1B18">六维精确分值对照表</text>
-<text x="730" y="152" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">系统 / 版本</text>
-<text x="912" y="152" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">长程</text>
-<text x="954" y="152" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">因果</text>
-<text x="996" y="152" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">治理</text>
-<text x="1038" y="152" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">拒答</text>
-<text x="1080" y="152" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">重拼</text>
-<text x="1124" y="152" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">E2E</text>
-<line x1="726" y1="164" x2="1146" y2="164" stroke="#E6E0D4" stroke-width="1"/>
-<rect x="722" y="178" width="428" height="44" rx="6" fill="#EFF6FF"/>
-<rect x="730" y="190" width="10" height="10" rx="2" fill="#1D4ED8"/>
-<text x="746" y="199" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="700" fill="#1D4ED8">ECHO v4.3.1</text>
-<text x="746" y="214" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">4.3.1 @1947776</text>
-<text x="912" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">62.6</text>
-<text x="954" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">28.8</text>
-<text x="996" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">97.4</text>
-<text x="1038" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">74.7</text>
-<text x="1080" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">92.5</text>
-<text x="1124" y="204" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">57.5</text>
-<line x1="730" y1="224" x2="1142" y2="224" stroke="#E6E0D4" stroke-width="0.7"/>
-<rect x="730" y="250" width="10" height="10" rx="2" fill="#0F766E"/>
-<text x="746" y="259" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">Meow Memory</text>
-<text x="746" y="274" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">0.35.0 @fafc025</text>
-<text x="912" y="264" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">70.5</text>
-<text x="954" y="264" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.9</text>
-<text x="996" y="264" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">62.5</text>
-<text x="1038" y="264" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.7</text>
-<text x="1080" y="264" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">40.6</text>
-<text x="1124" y="264" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">57.5</text>
-<line x1="730" y1="284" x2="1142" y2="284" stroke="#E6E0D4" stroke-width="0.7"/>
-<rect x="730" y="310" width="10" height="10" rx="2" fill="#D97706"/>
-<text x="746" y="319" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">StrataGate</text>
-<text x="746" y="334" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">0.4.19 @a1699dc</text>
-<text x="912" y="324" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">70.3</text>
-<text x="954" y="324" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">29.8</text>
-<text x="996" y="324" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">63.0</text>
-<text x="1038" y="324" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">25.6</text>
-<text x="1080" y="324" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">40.9</text>
-<text x="1124" y="324" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">55.0</text>
-<line x1="730" y1="344" x2="1142" y2="344" stroke="#E6E0D4" stroke-width="0.7"/>
-<rect x="730" y="370" width="10" height="10" rx="2" fill="#7C3AED"/>
-<text x="746" y="379" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">记忆核心</text>
-<text x="746" y="394" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">0.61.25 @744ca79</text>
-<text x="912" y="384" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">66.4</text>
-<text x="954" y="384" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">27.4</text>
-<text x="996" y="384" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">69.8</text>
-<text x="1038" y="384" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">25.6</text>
-<text x="1080" y="384" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">35.0</text>
-<text x="1124" y="384" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">55.8</text>
-<line x1="730" y1="404" x2="1142" y2="404" stroke="#E6E0D4" stroke-width="0.7"/>
-<rect x="730" y="430" width="10" height="10" rx="2" fill="#DB2777"/>
-<text x="746" y="439" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">memsearch</text>
-<text x="746" y="454" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">0.4.30 @e40301d</text>
-<text x="912" y="444" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">66.6</text>
-<text x="954" y="444" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.4</text>
-<text x="996" y="444" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">51.0</text>
-<text x="1038" y="444" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.7</text>
-<text x="1080" y="444" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">36.9</text>
-<text x="1124" y="444" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">59.2</text>
-<line x1="730" y1="464" x2="1142" y2="464" stroke="#E6E0D4" stroke-width="0.7"/>
-<rect x="730" y="490" width="10" height="10" rx="2" fill="#64748B"/>
-<text x="746" y="499" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">Mem0 Local</text>
-<text x="746" y="514" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.8" fill="#645F55">2.2.1 </text>
-<text x="912" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">43.2</text>
-<text x="954" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">15.9</text>
-<text x="996" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">45.3</text>
-<text x="1038" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">21.2</text>
-<text x="1080" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">20.4</text>
-<text x="1124" y="504" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">44.2</text>
-<text x="730" y="550" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" font-weight="700" fill="#1C1B18">核心洞见</text>
-<text x="730" y="569" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">• ECHO v4.3.1 在治理(97.4)、重拼(92.5)、拒答(74.7) 三维领跑全场。</text>
-<text x="730" y="587" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">• 长程召回已跃升至 62.6%（T1 82.9% 全场第一），头部开源插件在</text>
-<text x="730" y="603" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">  抗过期拒答与零文件论文重拼维度仍存在明显结构性短板。</text>
-<text x="48" y="702" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">注：各维度均由对应赛道实测分严格映射（单位：%），原始四元组数据见 v43-cn-ecosystem-academic-report.json</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 768" width="1220" height="768">
+<rect width="1220" height="768" fill="#FAF8F4"/>
+<text x="48" y="40" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="22" font-weight="700" fill="#1C1B18">多维能力剖面雷达图：AgentSoul ECHO v4.3.2 vs 头部开源记忆系统</text>
+<text x="48" y="64" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12.2" fill="#645F55">六维全量同尺实测（0%–100%）· 展示 ECHO v4.3.2、综合前 4 名国内/社区插件与国际基线；另以紫虚线透明叠加定制向量旗舰（ECHO-Qwen3-Elastic 28L-512d）参考轮廓</text>
+<polygon points="360.0,355.6 400.2,378.8 400.2,425.2 360.0,448.4 319.8,425.2 319.8,378.8" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
+<text x="366.0" y="359.6" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">20%</text>
+<polygon points="360.0,309.2 440.4,355.6 440.4,448.4 360.0,494.8 279.6,448.4 279.6,355.6" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
+<text x="366.0" y="313.2" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">40%</text>
+<polygon points="360.0,262.8 480.6,332.4 480.6,471.6 360.0,541.2 239.4,471.6 239.4,332.4" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
+<text x="366.0" y="266.8" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">60%</text>
+<polygon points="360.0,216.4 520.7,309.2 520.7,494.8 360.0,587.6 199.3,494.8 199.3,309.2" fill="none" stroke="#E6E0D4" stroke-width="0.9" stroke-dasharray="3 3"/>
+<text x="366.0" y="220.4" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">80%</text>
+<polygon points="360.0,170.0 560.9,286.0 560.9,518.0 360.0,634.0 159.1,518.0 159.1,286.0" fill="#FFFFFF" stroke="#E6E0D4" stroke-width="1.4" stroke-dasharray=""/>
+<text x="366.0" y="174.0" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.5" fill="#645F55">100%</text>
+<line x1="360" y1="402" x2="360.0" y2="170.0" stroke="#E6E0D4" stroke-width="1"/>
+<text x="360.0" y="128.6" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">长程跨会话召回</text>
+<text x="360.0" y="144.6" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">长程召回(T1/T2/T5)</text>
+<line x1="360" y1="402" x2="560.9" y2="286.0" stroke="#E6E0D4" stroke-width="1"/>
+<text x="595.1" y="264.3" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">中文因果状态链</text>
+<text x="595.1" y="280.3" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">中文因果链(T3)</text>
+<line x1="360" y1="402" x2="560.9" y2="518.0" stroke="#E6E0D4" stroke-width="1"/>
+<text x="595.1" y="535.7" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">治理与抗过期</text>
+<text x="595.1" y="551.7" text-anchor="start" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">本地治理(T4)</text>
+<line x1="360" y1="402" x2="360.0" y2="634.0" stroke="#E6E0D4" stroke-width="1"/>
+<text x="360.0" y="671.4" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">诚实拒答能力</text>
+<text x="360.0" y="687.4" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">诚实拒答(T4+E2E)</text>
+<line x1="360" y1="402" x2="159.1" y2="518.0" stroke="#E6E0D4" stroke-width="1"/>
+<text x="124.9" y="535.7" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">论文零读重拼</text>
+<text x="124.9" y="551.7" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">论文重拼(T6)</text>
+<line x1="360" y1="402" x2="159.1" y2="286.0" stroke="#E6E0D4" stroke-width="1"/>
+<text x="124.9" y="264.3" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="13" font-weight="700" fill="#1C1B18">统一底模E2E</text>
+<text x="124.9" y="280.3" text-anchor="end" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.8" fill="#645F55">E2E问答(120Q)</text>
+<polygon points="360.0,301.7 391.9,383.6 451.0,454.6 360.0,451.2 318.9,425.7 271.3,350.8" fill="rgba(100, 116, 139, 0.08)" stroke="#64748B" stroke-width="1.8" stroke-linejoin="round"/>
+<circle cx="360.0" cy="301.7" r="3.1" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="391.9" cy="383.6" r="3.1" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="451.0" cy="454.6" r="3.1" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="360.0" cy="451.2" r="3.1" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="318.9" cy="425.7" r="3.1" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="271.3" cy="350.8" r="3.1" fill="#64748B" stroke="#FFFFFF" stroke-width="1.2"/>
+<polygon points="360.0,247.4 413.1,371.3 462.5,461.2 360.0,463.9 285.8,444.8 241.1,333.4" fill="rgba(219, 39, 119, 0.08)" stroke="#DB2777" stroke-width="1.9" stroke-linejoin="round"/>
+<circle cx="360.0" cy="247.4" r="3.1" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="413.1" cy="371.3" r="3.1" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="462.5" cy="461.2" r="3.1" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="360.0" cy="463.9" r="3.1" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="285.8" cy="444.8" r="3.1" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="241.1" cy="333.4" r="3.1" fill="#DB2777" stroke="#FFFFFF" stroke-width="1.2"/>
+<polygon points="360.0,247.9 415.1,370.2 500.2,483.0 360.0,461.5 289.7,442.6 247.8,337.2" fill="rgba(124, 58, 237, 0.08)" stroke="#7C3AED" stroke-width="1.9" stroke-linejoin="round"/>
+<circle cx="360.0" cy="247.9" r="3.1" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="415.1" cy="370.2" r="3.1" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="500.2" cy="483.0" r="3.1" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="360.0" cy="461.5" r="3.1" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="289.7" cy="442.6" r="3.1" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="247.8" cy="337.2" r="3.1" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.2"/>
+<polygon points="360.0,239.0 419.9,367.4 486.6,475.1 360.0,461.5 277.8,449.5 249.5,338.2" fill="rgba(217, 119, 6, 0.10)" stroke="#D97706" stroke-width="2.1" stroke-linejoin="round"/>
+<circle cx="360.0" cy="239.0" r="3.1" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="419.9" cy="367.4" r="3.1" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="486.6" cy="475.1" r="3.1" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="360.0" cy="461.5" r="3.1" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="277.8" cy="449.5" r="3.1" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="249.5" cy="338.2" r="3.1" fill="#D97706" stroke="#FFFFFF" stroke-width="1.2"/>
+<polygon points="360.0,238.4 414.1,370.8 485.6,474.5 360.0,463.9 278.3,449.2 244.5,335.3" fill="rgba(15, 118, 110, 0.11)" stroke="#0F766E" stroke-width="2.2" stroke-linejoin="round"/>
+<circle cx="360.0" cy="238.4" r="3.1" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="414.1" cy="370.8" r="3.1" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="485.6" cy="474.5" r="3.1" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="360.0" cy="463.9" r="3.1" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="278.3" cy="449.2" r="3.1" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="244.5" cy="335.3" r="3.1" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2"/>
+<polygon points="360.0,249.0 418.0,368.5 555.7,515.0 360.0,571.8 174.1,509.4 244.5,335.3" fill="rgba(29, 78, 216, 0.20)" stroke="#1D4ED8" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="360.0" cy="249.0" r="4.4" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="418.0" cy="368.5" r="4.4" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="555.7" cy="515.0" r="4.4" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="360.0" cy="571.8" r="4.4" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="174.1" cy="509.4" r="4.4" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<circle cx="244.5" cy="335.3" r="4.4" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="1.2"/>
+<polygon points="360.0,227.3 418.0,368.5 555.7,515.0 360.0,568.9 175.9,508.3 232.8,328.5" fill="rgba(124, 58, 237, 0.09)" stroke="#7C3AED" stroke-width="2.6" stroke-dasharray="7 4" stroke-linejoin="round"/>
+<polygon points="360.0,222.5 364.8,227.3 360.0,232.1 355.2,227.3" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.1"/>
+<polygon points="418.0,363.7 422.8,368.5 418.0,373.3 413.2,368.5" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.1"/>
+<polygon points="555.7,510.2 560.5,515.0 555.7,519.8 550.9,515.0" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.1"/>
+<polygon points="360.0,564.1 364.8,568.9 360.0,573.7 355.2,568.9" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.1"/>
+<polygon points="175.9,503.5 180.7,508.3 175.9,513.1 171.1,508.3" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.1"/>
+<polygon points="232.8,323.7 237.6,328.5 232.8,333.3 228.0,328.5" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.1"/>
+<rect x="716" y="92" width="466" height="632" rx="10" fill="#FFFFFF" stroke="#E6E0D4" stroke-width="1.2"/>
+<text x="736" y="121" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="14.5" font-weight="700" fill="#1C1B18">六维精确分值对照表（单位：%）</text>
+<text x="736" y="146" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">系统 / 版本（共享 BGE 同尺）</text>
+<text x="930" y="146" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">长程</text>
+<text x="972" y="146" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">因果</text>
+<text x="1014" y="146" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">治理</text>
+<text x="1056" y="146" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">拒答</text>
+<text x="1098" y="146" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">重拼</text>
+<text x="1142" y="146" text-anchor="middle" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11" font-weight="600" fill="#645F55">E2E</text>
+<line x1="732" y1="158" x2="1166" y2="158" stroke="#E6E0D4" stroke-width="1"/>
+<rect x="728" y="172" width="442" height="42" rx="6" fill="#EFF6FF"/>
+<rect x="736" y="183" width="10" height="10" rx="2" fill="#1D4ED8"/>
+<text x="752" y="192" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="700" fill="#1D4ED8">ECHO v4.3.2</text>
+<text x="752" y="206" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.6" fill="#645F55">4.3.2 @1947776</text>
+<text x="930" y="196" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">65.9</text>
+<text x="972" y="196" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">28.8</text>
+<text x="1014" y="196" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">97.4</text>
+<text x="1056" y="196" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">73.2</text>
+<text x="1098" y="196" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">92.5</text>
+<text x="1142" y="196" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#1D4ED8">57.5</text>
+<line x1="736" y1="214" x2="1162" y2="214" stroke="#E6E0D4" stroke-width="0.7"/>
+<rect x="736" y="239" width="10" height="10" rx="2" fill="#0F766E"/>
+<text x="752" y="248" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">Meow Memory</text>
+<text x="752" y="262" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.6" fill="#645F55">0.35.0 @fafc025</text>
+<text x="930" y="252" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">70.5</text>
+<text x="972" y="252" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.9</text>
+<text x="1014" y="252" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">62.5</text>
+<text x="1056" y="252" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.7</text>
+<text x="1098" y="252" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">40.6</text>
+<text x="1142" y="252" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">57.5</text>
+<line x1="736" y1="270" x2="1162" y2="270" stroke="#E6E0D4" stroke-width="0.7"/>
+<rect x="736" y="295" width="10" height="10" rx="2" fill="#D97706"/>
+<text x="752" y="304" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">StrataGate</text>
+<text x="752" y="318" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.6" fill="#645F55">0.4.19 @a1699dc</text>
+<text x="930" y="308" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">70.3</text>
+<text x="972" y="308" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">29.8</text>
+<text x="1014" y="308" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">63.0</text>
+<text x="1056" y="308" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">25.6</text>
+<text x="1098" y="308" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">40.9</text>
+<text x="1142" y="308" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">55.0</text>
+<line x1="736" y1="326" x2="1162" y2="326" stroke="#E6E0D4" stroke-width="0.7"/>
+<rect x="736" y="351" width="10" height="10" rx="2" fill="#7C3AED"/>
+<text x="752" y="360" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">记忆核心</text>
+<text x="752" y="374" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.6" fill="#645F55">0.61.25 @744ca79</text>
+<text x="930" y="364" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">66.4</text>
+<text x="972" y="364" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">27.4</text>
+<text x="1014" y="364" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">69.8</text>
+<text x="1056" y="364" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">25.6</text>
+<text x="1098" y="364" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">35.0</text>
+<text x="1142" y="364" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">55.8</text>
+<line x1="736" y1="382" x2="1162" y2="382" stroke="#E6E0D4" stroke-width="0.7"/>
+<rect x="736" y="407" width="10" height="10" rx="2" fill="#DB2777"/>
+<text x="752" y="416" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">memsearch</text>
+<text x="752" y="430" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.6" fill="#645F55">0.4.30 @e40301d</text>
+<text x="930" y="420" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">66.6</text>
+<text x="972" y="420" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.4</text>
+<text x="1014" y="420" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">51.0</text>
+<text x="1056" y="420" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">26.7</text>
+<text x="1098" y="420" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">36.9</text>
+<text x="1142" y="420" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">59.2</text>
+<line x1="736" y1="438" x2="1162" y2="438" stroke="#E6E0D4" stroke-width="0.7"/>
+<rect x="736" y="463" width="10" height="10" rx="2" fill="#64748B"/>
+<text x="752" y="472" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="12" font-weight="600" fill="#1C1B18">Mem0 Local</text>
+<text x="752" y="486" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.6" fill="#645F55">2.2.1 </text>
+<text x="930" y="476" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">43.2</text>
+<text x="972" y="476" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">15.9</text>
+<text x="1014" y="476" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">45.3</text>
+<text x="1056" y="476" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">21.2</text>
+<text x="1098" y="476" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">20.4</text>
+<text x="1142" y="476" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="500" fill="#1C1B18">44.2</text>
+<line x1="732" y1="508" x2="1166" y2="508" stroke="#C4B5FD" stroke-width="1.2" stroke-dasharray="5 3"/>
+<text x="736" y="526" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.6" font-weight="700" fill="#7C3AED">独立参考轨 · 自研定制向量旗舰（非共享 BGE）</text>
+<rect x="728" y="533" width="442" height="44" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1" stroke-dasharray="4 2"/>
+<polygon points="741.0,543.5 746.5,549.0 741.0,554.5 735.5,549.0" fill="#7C3AED"/>
+<text x="752" y="552" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.6" font-weight="700" fill="#7C3AED">ECHO Elastic 28L-512d</text>
+<text x="752" y="567" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="9.4" fill="#645F55">Qwen3-Elastic INT8 · 512d</text>
+<text x="930" y="556" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#7C3AED">75.3</text>
+<text x="972" y="556" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#7C3AED">28.8</text>
+<text x="1014" y="556" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#7C3AED">97.4</text>
+<text x="1056" y="556" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#7C3AED">71.9</text>
+<text x="1098" y="556" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#7C3AED">91.6</text>
+<text x="1142" y="556" text-anchor="middle" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="11.2" font-weight="700" fill="#7C3AED">63.3</text>
+<text x="736" y="602" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="11.5" font-weight="700" fill="#1C1B18">核心洞见</text>
+<text x="736" y="621" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.6" fill="#645F55">• ECHO v4.3.2（共享 BGE）治理(97.4)、重拼(92.5)、拒答(73.2) 三维断层领跑，</text>
+<text x="736" y="638" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.6" fill="#645F55">  长程召回达 65.9%（T1 R@5 85.38% 登顶全场第一），六维指数 69.2%。</text>
+<text x="736" y="656" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.6" fill="#7C3AED">• 叠加定制向量 Elastic 28L-512d 后，长程召回再升至 75.3%（T2 73.68%），</text>
+<text x="736" y="673" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC','Inter','Segoe UI',sans-serif" font-size="10.6" fill="#7C3AED">  统一底模 120Q E2E 跃升至 63.3%（+5.83pp），中位 P95 降至 43.6ms。</text>
+<text x="48" y="750" font-family="'JetBrains Mono','Cascadia Code','Consolas',monospace" font-size="10.3" fill="#645F55">注：各维度均由对应赛道实测分严格映射（单位：%），主榜数据见 v43-cn-ecosystem-academic-report.json；定制旗舰见 v432-elastic-flagship-report.json</text>
 </svg>

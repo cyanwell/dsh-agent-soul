@@ -233,6 +233,15 @@ export function shouldSkipModelAsset(relPath, isDirectory = false) {
   const norm = toPosix(relPath).replace(/^\/+/, '');
   if (!norm) return false;
 
+  // 0. ECHO-Qwen3-Elastic 按需下载的本地档位权重缓存目录与大权重文件不打入安装包
+  //    （仅保留顶层公开清单 elastic_manifest.json / config / tokenizer / README）
+  if (
+    /^echo-qwen3-elastic\/tier-[^/]+(?:\/|$)/i.test(norm)
+    || (!isDirectory && /^echo-qwen3-elastic\//i.test(norm) && (/\.(?:onnx|onnx_data|safetensors)$/i.test(norm) || /(?:^|\/)\.embedder-fingerprint-cache\.json$/i.test(norm)))
+  ) {
+    return true;
+  }
+
   const nmMarker = 'node_modules/';
   const nmIdx = norm.indexOf(nmMarker);
   if (nmIdx < 0) return false;

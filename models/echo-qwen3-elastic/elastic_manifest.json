@@ -1,0 +1,141 @@
+{
+  "schemaVersion": 2,
+  "family": "echo-qwen3-elastic",
+  "modelId": "cyanwell/ECHO-Qwen3-Elastic-Public",
+  "modelRevision": "echo-qwen3-elastic-v1",
+  "hosting": {
+    "provider": "github-releases",
+    "repo": "cyanwell/dsh-agent-soul",
+    "releaseTag": "echo-qwen3-elastic-v1",
+    "baseDownloadUrl": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1"
+  },
+  "pooling": "last_token",
+  "matryoshka": true,
+  "supportedDims": [1024, 512, 256, 128],
+  "defaultSubtier": "tier-standard-int8",
+  "defaultDim": 512,
+  "queryPrefix": "Instruct: Given a query, retrieve relevant passages\nQuery: ",
+  "documentPrefix": "",
+  "sharedFiles": [
+    {
+      "localPath": "tokenizer.json",
+      "assetName": "echo-qwen3-elastic-tokenizer.json",
+      "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-tokenizer.json",
+      "approxBytes": 11423966,
+      "sha256": "d64aeef96961b86f38a6b6044489fcfaad27796eda19d4ae9491294615a33bf0",
+      "required": true
+    },
+    {
+      "localPath": "tokenizer_config.json",
+      "assetName": "echo-qwen3-elastic-tokenizer_config.json",
+      "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-tokenizer_config.json",
+      "approxBytes": 882,
+      "sha256": "617ef43fbd0dd46ef831424a5b5efd06b6716818fdfbbb47a67490e0d8980a91",
+      "required": false
+    }
+  ],
+  "tiers": {
+    "tier-mobile-lite": {
+      "layers": 14,
+      "dtype": "int8",
+      "dimension": 256,
+      "onnxFile": "onnx/model_int8.onnx",
+      "approxSizeMb": 829,
+      "files": [
+        {
+          "localPath": "config.json",
+          "assetName": "echo-qwen3-elastic-14l-config.json",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-14l-config.json",
+          "approxBytes": 1464,
+          "sha256": "5df6a095a68c3889c6c48f80930b48fa41180316eba35cb9b3fc26963d2e72bd",
+          "required": true
+        },
+        {
+          "localPath": "onnx/model_int8.onnx",
+          "assetName": "echo-qwen3-elastic-14l-int8.onnx",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-14l-int8.onnx",
+          "approxBytes": 869739274,
+          "sha256": "99e385f73157d9d0403092a88499fd443e947cc9f21ec49d479974c2888c0e86",
+          "required": true
+        }
+      ]
+    },
+    "tier-balanced-q4": {
+      "layers": 28,
+      "dtype": "int8",
+      "dimension": 512,
+      "onnxFile": "onnx/model_int8.onnx",
+      "fallbackTier": "tier-standard-int8",
+      "approxSizeMb": 1067,
+      "notes": "Uses the 28L INT8 ONNX checkpoint with 512d Matryoshka L2 truncation (verified sweet spot: 71.41% 6-dim, 63.33% 120Q E2E, 43.6ms P95).",
+      "files": [
+        {
+          "localPath": "config.json",
+          "assetName": "echo-qwen3-elastic-28l-config.json",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-28l-config.json",
+          "approxBytes": 1772,
+          "sha256": "3690342309e11309e244c6ff15918a5f43de3a855e7c70f562c9d9afc6ce92c6",
+          "required": true
+        },
+        {
+          "localPath": "onnx/model_int8.onnx",
+          "assetName": "echo-qwen3-elastic-28l-int8.onnx",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-28l-int8.onnx",
+          "approxBytes": 1118365538,
+          "sha256": "baa32f4d7d4f5cab5eb9975e87c9074c01c8f892b13c3bfe89b40a187eed67c0",
+          "required": true
+        }
+      ]
+    },
+    "tier-standard-int8": {
+      "layers": 28,
+      "dtype": "int8",
+      "dimension": 1024,
+      "onnxFile": "onnx/model_int8.onnx",
+      "approxSizeMb": 1067,
+      "files": [
+        {
+          "localPath": "config.json",
+          "assetName": "echo-qwen3-elastic-28l-config.json",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-28l-config.json",
+          "approxBytes": 1772,
+          "sha256": "3690342309e11309e244c6ff15918a5f43de3a855e7c70f562c9d9afc6ce92c6",
+          "required": true
+        },
+        {
+          "localPath": "onnx/model_int8.onnx",
+          "assetName": "echo-qwen3-elastic-28l-int8.onnx",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-28l-int8.onnx",
+          "approxBytes": 1118365538,
+          "sha256": "baa32f4d7d4f5cab5eb9975e87c9074c01c8f892b13c3bfe89b40a187eed67c0",
+          "required": true
+        }
+      ]
+    },
+    "tier-flagship-fp16": {
+      "layers": 28,
+      "dtype": "fp16",
+      "dimension": 1024,
+      "onnxFile": "onnx/model_fp16.onnx",
+      "approxSizeMb": 1138,
+      "files": [
+        {
+          "localPath": "config.json",
+          "assetName": "echo-qwen3-elastic-28l-config.json",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-28l-config.json",
+          "approxBytes": 1772,
+          "sha256": "3690342309e11309e244c6ff15918a5f43de3a855e7c70f562c9d9afc6ce92c6",
+          "required": true
+        },
+        {
+          "localPath": "onnx/model_fp16.onnx",
+          "assetName": "echo-qwen3-elastic-28l-fp16.onnx",
+          "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/echo-qwen3-elastic-v1/echo-qwen3-elastic-28l-fp16.onnx",
+          "approxBytes": 1192944154,
+          "sha256": "55b36ec57b65b3c52dd6d6300718b1bbc6206a9bc8b098f4566d4ef6d264d738",
+          "required": true
+        }
+      ]
+    }
+  }
+}

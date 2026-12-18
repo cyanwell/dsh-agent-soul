@@ -12285,6 +12285,82 @@ pub struct EchoEmbedderBuildJob {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderElasticSubtierView {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub short_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub layers: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dtype: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dimension: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub approx_size_mb: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub size_hint: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recommended_for: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tagline: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recommended: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub selected: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub installed: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderElasticRecommendationView {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub subtier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dimension: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub headline: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub reason: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderElasticView {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub family: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub installed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub selected_subtier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub selected_dimension: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recommended_subtier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recommended_dimension: u32,
+    #[serde(default)]
+    pub recommendation: Option<EchoEmbedderElasticRecommendationView>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub supported_dims: Vec<u32>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub subtiers: Vec<EchoEmbedderElasticSubtierView>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EchoEmbedderStatusResponse {
     #[serde(default, deserialize_with = "de_null_default")]
     pub ok: bool,
@@ -12298,6 +12374,8 @@ pub struct EchoEmbedderStatusResponse {
     pub hardware: Option<EchoEmbedderHardwareView>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub tiers: Vec<EchoEmbedderTierView>,
+    #[serde(default)]
+    pub elastic: Option<EchoEmbedderElasticView>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub download: EchoEmbedderDownloadState,
     #[serde(default, deserialize_with = "de_null_default")]

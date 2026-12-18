@@ -2,9 +2,11 @@
  * AgentSoul · 受控模型白名单流式下载公共引擎（Reranker & Embedder 共用唯一真相源）
  *
  * 铁律：
- *   1. 仅允许 https://hf-mirror.com 与 https://huggingface.co 入口，302 仅允许受控 HF/mirror LFS 域；
- *   2. 严防路径遍历、单文件超上限、空文件与敏感路径泄漏；
- *   3. 统一单飞防重 + AbortController 取消 + 超时控制 + `.tmp -> rename` 原子落盘。
+ *   1. 仅允许 https://hf-mirror.com、https://huggingface.co 与官方 GitHub Release 资产入口
+ *      （https://github.com/cyanwell/dsh-agent-soul/releases/download/...），
+ *      302 仅允许受控 HF/mirror LFS 域与 GitHub 官方 Release CDN 域（objects.githubusercontent.com / release-assets.githubusercontent.com）；
+ *   2. 严防路径遍历、单文件超上限、空文件、凭据头外泄、内网 SSRF 与敏感路径泄漏；
+ *   3. 统一单飞防重 + AbortController 取消 + 超时控制 + 可选 SHA-256 强制校验 + `.tmp -> rename` 原子落盘。
  */
 
 import fs from 'node:fs';
@@ -20,6 +22,23 @@ export const ALLOWED_MODEL_HOSTS = Object.freeze([
 
 const ALLOWED_MODEL_HOST_SET = new Set(ALLOWED_MODEL_HOSTS);
 
+// 官方 GitHub Release 资产白名单：仅限本项目官方仓库的 /releases/download/<tag>/<asset>
+export const ALLOWED_GITHUB_RELEASE_REPOS = Object.freeze([
+  'cyanwell/dsh-agent-soul',
+]);
+
+const ALLOWED_GITHUB_RELEASE_REPO_SET = new Set(
+  ALLOWED_GITHUB_RELEASE_REPOS.map((r) => r.toLowerCase()),
+);
+
+// GitHub Releases 下载大资产（最大 2 GB）时会 302 到官方对象存储 CDN，仅允许精确白名单主机
+export const ALLOWED_GITHUB_REDIRECT_HOSTS = Object.freeze([
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+const ALLOWED_GITHUB_REDIRECT_HOST_SET = new Set(ALLOWED_GITHUB_REDIRECT_HOSTS);
+
 // HuggingFace / hf-mirror 下载大模型权重时会 302 到其受控 LFS/CDN 节点，仅允许 https 且匹配受控后缀
 export const ALLOWED_REDIRECT_HOST_SUFFIXES = Object.freeze([
   '.hf.co',
@@ -27,7 +46,7 @@ export const ALLOWED_REDIRECT_HOST_SUFFIXES = Object.freeze([
   '.hf-mirror.com',
 ]);
 
-export const DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES = 1536 * 1024 * 1024; // 1.5 GB 硬顶防磁盘撑爆
+export const DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES = 2048 * 1024 * 1024; // 2 GB 硬顶（覆盖 GitHub Releases 单资产上限并防磁盘撑爆）
 export const DEFAULT_MAX_REDIRECTS = 5;
 
 export function sanitizeErrorMessage(err) {
@@ -45,7 +64,12 @@ export function isWithinDir(baseDir, targetPath) {
 export function isPrivateOrLocalHost(hostname) {
   const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!h) return true;
-  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (h === 'localhost' || h === '::1' || h === '::' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^::ffff:/i.test(h)) {
+    const mapped = h.slice(7);
+    if (isPrivateOrLocalHost(mapped)) return true;
+  }
+  if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(h) || /^fe[89ab][0-9a-f]:/i.test(h)) return true;
   if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
   const m172 = /^172\.(\d+)\./.exec(h);
   if (m172) {
@@ -56,7 +80,51 @@ export function isPrivateOrLocalHost(hostname) {
 }
 
 /**
- * 严格白名单校验：入口模型下载 URL 仅允许 https://hf-mirror.com/... 或 https://huggingface.co/...
+ * 严格校验官方 GitHub Release 资产下载 URL：
+ * 仅允许 https://github.com/<allowed-owner>/<allowed-repo>/releases/download/<tag>/<asset>
+ * 拦截任意第三方仓库、非 releases/download 路径、明文 http、非 443 端口、内嵌凭据和路径穿越。
+ */
+export function isAllowedGithubReleaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  let u;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:') return false;
+  if (u.username || u.password) return false;
+  if (u.port && u.port !== '443') return false;
+  const host = u.hostname.toLowerCase();
+  if (host !== 'github.com' || isPrivateOrLocalHost(host)) return false;
+
+  const rawPath = u.pathname;
+  if (rawPath.includes('\\') || rawPath.includes('..') || /%2e%2e|%2f|%5c/i.test(rawPath)) {
+    return false;
+  }
+  const m = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/releases\/download\/([^/]+)\/([^/]+)$/.exec(rawPath);
+  if (!m) return false;
+  const repoKey = `${m[1]}/${m[2]}`.toLowerCase();
+  if (!ALLOWED_GITHUB_RELEASE_REPO_SET.has(repoKey)) return false;
+  let decodedTag;
+  let decodedAsset;
+  try {
+    decodedTag = decodeURIComponent(m[3]);
+    decodedAsset = decodeURIComponent(m[4]);
+  } catch {
+    return false;
+  }
+  if (!decodedTag || !decodedAsset) return false;
+  if (decodedTag === '.' || decodedTag === '..' || decodedTag.includes('/') || decodedTag.includes('\\')) return false;
+  if (decodedAsset === '.' || decodedAsset === '..' || decodedAsset.includes('/') || decodedAsset.includes('\\')) return false;
+  return true;
+}
+
+/**
+ * 严格白名单校验：入口模型下载 URL 仅允许
+ *   - https://hf-mirror.com/...
+ *   - https://huggingface.co/...
+ *   - https://github.com/cyanwell/dsh-agent-soul/releases/download/<tag>/<asset>
  */
 export function isAllowedModelUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
@@ -71,11 +139,12 @@ export function isAllowedModelUrl(rawUrl) {
   if (u.port && u.port !== '443') return false;
   const host = u.hostname.toLowerCase();
   if (isPrivateOrLocalHost(host)) return false;
-  return ALLOWED_MODEL_HOST_SET.has(host);
+  if (ALLOWED_MODEL_HOST_SET.has(host)) return true;
+  return isAllowedGithubReleaseUrl(rawUrl);
 }
 
 /**
- * 重定向目标校验：仅允许 https、无凭据、非内网，且域名为主白名单或受控 HF/mirror LFS 域。
+ * 重定向目标校验：仅允许 https、无凭据、非内网，且域名为主白名单、受控 HF/mirror LFS 域或 GitHub 官方 Release CDN 域。
  */
 export function isAllowedRedirectUrl(rawUrl) {
   if (isAllowedModelUrl(rawUrl)) return true;
@@ -91,7 +160,37 @@ export function isAllowedRedirectUrl(rawUrl) {
   if (u.port && u.port !== '443') return false;
   const host = u.hostname.toLowerCase();
   if (isPrivateOrLocalHost(host)) return false;
+  if (ALLOWED_GITHUB_REDIRECT_HOST_SET.has(host)) return true;
   return ALLOWED_REDIRECT_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx) && host.length > sfx.length);
+}
+
+export function buildWhitelistedGithubReleaseUrl(tag, assetName, { repo = ALLOWED_GITHUB_RELEASE_REPOS[0] } = {}) {
+  const cleanRepo = String(repo || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!ALLOWED_GITHUB_RELEASE_REPO_SET.has(cleanRepo.toLowerCase())) {
+    throw Object.assign(new Error(`非法的 GitHub Release 仓库标识：${cleanRepo}`), { code: 'DISALLOWED_URL' });
+  }
+  const cleanTag = String(tag || '').trim();
+  const cleanAsset = String(assetName || '').trim();
+  if (!cleanTag || cleanTag.includes('/') || cleanTag.includes('\\') || cleanTag.includes('..')) {
+    throw Object.assign(new Error(`非法的 Release Tag：${cleanTag}`), { code: 'INVALID_PATH' });
+  }
+  if (!cleanAsset || cleanAsset.includes('/') || cleanAsset.includes('\\') || cleanAsset.includes('..')) {
+    throw Object.assign(new Error(`非法的 Release 资产文件名：${cleanAsset}`), { code: 'INVALID_PATH' });
+  }
+  const url = `https://github.com/${cleanRepo}/releases/download/${encodeURIComponent(cleanTag)}/${encodeURIComponent(cleanAsset)}`;
+  if (!isAllowedGithubReleaseUrl(url)) {
+    throw Object.assign(new Error('GitHub Release 下载 URL 未通过白名单校验'), { code: 'DISALLOWED_URL' });
+  }
+  return url;
+}
+
+export function normalizeSha256Hex(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const s = String(raw).trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(s)) {
+    throw Object.assign(new Error(`非法的 SHA-256 摘要格式：${s.slice(0, 32)}`), { code: 'INVALID_SHA256' });
+  }
+  return s;
 }
 
 export function buildWhitelistedHfFileUrl(repoId, remotePath, { useMirror = true } = {}) {
@@ -147,7 +246,7 @@ export async function fetchWithAllowedRedirects(
   } = {},
 ) {
   if (!isAllowedModelUrl(initialUrl)) {
-    const err = new Error('模型下载源不在白名单内（仅允许 https://hf-mirror.com 与 https://huggingface.co）');
+    const err = new Error('模型下载源不在白名单内（仅允许 https://hf-mirror.com、https://huggingface.co 与官方 GitHub Releases）');
     err.code = 'DISALLOWED_URL';
     throw err;
   }
@@ -200,9 +299,11 @@ export async function downloadFileAtomic(
     maxSingleFileBytes = DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES,
     maxRedirects = DEFAULT_MAX_REDIRECTS,
     userAgent = 'AgentSoul-Model-Downloader/3.2.0',
+    expectedSha256 = null,
     onChunkBytes = null,
   } = {},
 ) {
+  const normalizedExpectedSha256 = normalizeSha256Hex(expectedSha256);
   fs.mkdirSync(path.dirname(destFile), { recursive: true });
   const tmpFile = `${destFile}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   const { response } = await fetchWithAllowedRedirects(url, { fetchFn, signal, maxRedirects, userAgent });
@@ -318,8 +419,19 @@ export async function downloadFileAtomic(
       throw err;
     }
 
+    const actualSha256 = hasher.digest('hex');
+    if (normalizedExpectedSha256 && actualSha256 !== normalizedExpectedSha256) {
+      const err = new Error(
+        `模型文件 SHA-256 校验不匹配（expected=${normalizedExpectedSha256.slice(0, 12)}..., actual=${actualSha256.slice(0, 12)}...）`,
+      );
+      err.code = 'SHA256_MISMATCH';
+      err.expectedSha256 = normalizedExpectedSha256;
+      err.actualSha256 = actualSha256;
+      throw err;
+    }
+
     fs.renameSync(tmpFile, destFile);
-    return { bytes: written, sha256: hasher.digest('hex') };
+    return { bytes: written, sha256: actualSha256, verifiedSha256: Boolean(normalizedExpectedSha256) };
   } catch (err) {
     try { outStream.destroy(); } catch {}
     try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
@@ -446,7 +558,7 @@ export function createManagedModelDownloader({
           }
           const relName = f.localPath || f.name;
           progress.currentFile = relName;
-          const fileUrl = buildUrl(f);
+          const fileUrl = typeof buildUrl === 'function' ? buildUrl(f) : f.url;
           const destFile = path.join(targetDir, relName);
           if (!isWithinDir(targetDir, destFile)) {
             throw Object.assign(new Error('目标文件路径越界'), { code: 'PATH_TRAVERSAL' });
@@ -460,6 +572,7 @@ export function createManagedModelDownloader({
               maxSingleFileBytes,
               maxRedirects,
               userAgent,
+              expectedSha256: f.expectedSha256 || f.sha256 || null,
               onChunkBytes: (deltaBytes, fileContentLength) => {
                 progress.bytesDownloaded += deltaBytes;
                 if (!reportedLengthForFile) {
@@ -482,9 +595,11 @@ export function createManagedModelDownloader({
             fileRecords.push({
               name: f.name || relName,
               localPath: relName,
-              remotePath: f.remotePath,
+              remotePath: f.remotePath || null,
+              url: fileUrl,
               bytes: res.bytes,
               sha256: res.sha256,
+              verifiedSha256: Boolean(res.verifiedSha256),
             });
             progress.filesCompleted = i + 1;
             if (!reportedLengthForFile) exactBytesSum += res.bytes;

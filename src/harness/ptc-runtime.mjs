@@ -90,6 +90,7 @@ export const PTC_WRITE_TOOLS = Object.freeze(new Set([
   'harness_spawn_subtask',
   'harness_steer',
   'harness_abort',
+  'harness_run_test_gate',
   'soul_ledger_append',
   'soul_compact',
   'soul_cleanup',
@@ -126,6 +127,10 @@ export function isWriteToolCall(name, args) {
   const n = String(name || '').trim();
   if (!n) return false;
   if (isLedgerWriteCall(n, args)) return true;
+  if (n === 'harness_git_checkpoint') {
+    const act = String((args && typeof args === 'object' ? args.action : '') || 'status').trim().toLowerCase();
+    return act === 'create' || act === 'restore';
+  }
   if (PTC_WRITE_TOOLS.has(n)) return true;
   if (/^(write_|patch_|edit_|delete_|remove_|create_|mutate_|update_|set_|run_shell|exec_)/i.test(n)) {
     return true;

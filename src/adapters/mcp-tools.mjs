@@ -872,8 +872,8 @@ async function runEchoTool(name, args) {
       const ftsLimit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10;
       const rawTimeout = Number(args.timeoutMs);
       const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
-        ? Math.max(50, Math.min(10000, Math.trunc(rawTimeout)))
-        : 2500;
+        ? Math.max(50, Math.min(30000, Math.trunc(rawTimeout)))
+        : 10000;
       const wRes = await queryFtsInWorker({
         dbPath,
         query: String(args.query == null ? '' : args.query),
@@ -902,7 +902,7 @@ async function runEchoTool(name, args) {
       const results = Array.isArray(wRes.results) ? wRes.results : (Array.isArray(wRes.items) ? wRes.items : []);
       let note;
       if (timedOut) {
-        note = '查询超出时间预算（Worker 已在后台安全截断，未阻塞主线程）：当前结果不完整，建议加 echoSourceId / since / until 缩小范围或调大 timeoutMs（上限 10000ms）。';
+        note = '查询超出时间预算（Worker 已在后台安全截断，未阻塞主线程）：当前结果不完整，建议加 echoSourceId / since / until 缩小范围或调大 timeoutMs（上限 30000ms）。';
       } else if (fallback && fallback.used) {
         note = '严格 AND 未命中，已自动触发软 OR 降级召回（按命中词数与相关度排序）；详见 fallback 元信息。';
       } else if (wRes.exhausted) {
@@ -1206,7 +1206,7 @@ export const TOOLS = [
         echoSourceId: { type: 'string', description: '只搜这一个 ECHO 来源（id 见 soul_echo_stats）' },
         includeNonDialogue: { type: 'boolean', description: '可选：true 时包括 injection / other 词行；默认仅搜 dialogue 词行。摘要面不受此开关影响。' },
         excludeSuperseded: { type: 'boolean', description: '仅 mode=hybrid：true 时彻底隐藏已被废止的旧《墨》；默认 false（保留标注 superseded/supersededBy 但大幅降权下沉）。' },
-        timeoutMs: { type: 'integer', description: '仅 mode=fts：Worker 墙钟超时毫秒数（默认 2500，上限 10000）。' },
+        timeoutMs: { type: 'integer', description: '仅 mode=fts：Worker 墙钟超时毫秒数（默认 10000，上限 30000）。' },
         relationalMode: { type: 'string', enum: ['off', 'shadow', 'on'], description: '仅 mode=hybrid：ECHO v4.3 自驱动关系重排灰度模式（默认 off）。' },
       },
       required: ['query'],

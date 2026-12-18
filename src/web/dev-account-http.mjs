@@ -55,9 +55,12 @@ export const DEV_ACCOUNT_READ_ROUTES = Object.freeze([
   '/api/dev-account/status',
   '/api/dev-account/me',
   '/api/dev-account/submissions',
+  '/api/dev-account/workshop/plugins',
 ]);
 
 export const DEV_ACCOUNT_WRITE_ROUTES = Object.freeze({
+  'POST /api/dev-account/apply': '向 agentsoul.ink 提交开发者注册申请',
+  'POST /api/dev-account/login': '登录已审批开发者账号并自动解锁本机开发者模式',
   'POST /api/dev-account/device/start': '发起 RFC 8628 设备码授权流程',
   'POST /api/dev-account/device/poll': '轮询设备码授权状态并原子换取会话',
   'POST /api/dev-account/device/cancel': '取消当前设备码授权流程',
@@ -67,11 +70,15 @@ export const DEV_ACCOUNT_WRITE_ROUTES = Object.freeze({
   'POST /api/dev-account/developer-mode': '切换本机开发者模式状态',
   'POST /api/dev-account/submissions/preflight': '执行本地隐私预检并生成规范化 Manifest',
   'POST /api/dev-account/submissions': '通过 agentsoul.ink 代理提交产物并创建审核 PR',
+  'POST /api/dev-account/workshop/install': '从插件工坊校验 SHA-256 并安全安装已审核插件',
+  'POST /api/dev-account/workshop/submit': '从开发者工作台一键投稿插件至插件工坊审批队列',
 });
 
 const DEV_ACCOUNT_PATH_SET = new Set([
   '/api/dev-account/status',
   '/api/dev-account/me',
+  '/api/dev-account/apply',
+  '/api/dev-account/login',
   '/api/dev-account/device/start',
   '/api/dev-account/device/poll',
   '/api/dev-account/device/cancel',
@@ -81,6 +88,9 @@ const DEV_ACCOUNT_PATH_SET = new Set([
   '/api/dev-account/highest-debug-mode',
   '/api/dev-account/submissions/preflight',
   '/api/dev-account/submissions',
+  '/api/dev-account/workshop/plugins',
+  '/api/dev-account/workshop/install',
+  '/api/dev-account/workshop/submit',
 ]);
 
 export function isDevAccountPath(pathname) {
@@ -256,7 +266,95 @@ function normalizeRelativeFilePath(rawPath) {
   return { ok: true, path: clean.join('/') };
 }
 
-function buildDefaultCloudClient({ cloudBaseUrl, fetchImpl }) {
+function isPrivateOrLoopbackIPv4(a, b) {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isBlockedArtifactHost(rawHostname) {
+  const host = String(rawHostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const parts = ipv4Match.slice(1).map((x) => Number(x));
+    if (parts.some((n) => n < 0 || n > 255)) return true;
+    return isPrivateOrLoopbackIPv4(parts[0], parts[1]);
+  }
+  if (host.includes(':')) {
+    if (
+      host === '::1'
+      || host === '::'
+      || host === '0:0:0:0:0:0:0:1'
+      || host === '0:0:0:0:0:0:0:0'
+      || /^fe[89ab][0-9a-f]:/i.test(host)
+      || /^f[cd][0-9a-f]{2}:/i.test(host)
+    ) {
+      return true;
+    }
+    // IPv4-mapped IPv6: ::ffff:127.0.0.1 或 WHATWG URL 规范化后的 ::ffff:7f00:1
+    const mappedDec = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host);
+    if (mappedDec) {
+      return isPrivateOrLoopbackIPv4(Number(mappedDec[1]), Number(mappedDec[2]));
+    }
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const a = (hi >> 8) & 0xff;
+      const b = hi & 0xff;
+      return isPrivateOrLoopbackIPv4(a, b);
+    }
+  }
+  return false;
+}
+
+export function validateArtifactDownloadUrl(rawUrl, { allowInsecureTestUrls = false } = {}) {
+  const s = String(rawUrl || '').trim();
+  if (!s) {
+    return { ok: false, status: 400, code: 'INVALID_DOWNLOAD_URL', error: '插件下载地址不能为空' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return { ok: false, status: 400, code: 'INVALID_DOWNLOAD_URL', error: '插件下载地址格式无效' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, status: 400, code: 'UNSAFE_DOWNLOAD_URL', error: '插件下载地址禁止内嵌认证凭据' };
+  }
+  if (allowInsecureTestUrls) {
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { ok: false, status: 400, code: 'UNSAFE_DOWNLOAD_URL', error: `不支持的下载协议: ${parsed.protocol}` };
+    }
+    return { ok: true, url: parsed.toString() };
+  }
+  if (parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      status: 400,
+      code: 'UNSAFE_DOWNLOAD_URL',
+      error: `插件产物下载强制要求 https:// 协议，已拒绝: ${parsed.protocol}`,
+    };
+  }
+  if (isBlockedArtifactHost(parsed.hostname)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'UNSAFE_DOWNLOAD_URL',
+      error: `禁止向本机回环或内网地址下载插件产物: ${parsed.hostname}`,
+    };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function buildDefaultCloudClient({ cloudBaseUrl, fetchImpl, allowInsecureTestUrls = false, maxArtifactBytes = MAX_SUBMISSION_PACKAGE_BYTES }) {
   const base = String(cloudBaseUrl || DEFAULT_CLOUD_BASE_URL).replace(/\/+$/, '');
   const doFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
 
@@ -298,6 +396,15 @@ function buildDefaultCloudClient({ cloudBaseUrl, fetchImpl }) {
   }
 
   return {
+    async applyDeveloper(payload = {}) {
+      const target = payload.password ? '/api/dev/register' : '/api/dev/apply';
+      return requestJson('POST', target, { body: payload });
+    },
+    async loginWithPassword({ identity, email, githubHandle, password }) {
+      return requestJson('POST', '/api/dev/login', {
+        body: { identity: identity || email || githubHandle || '', password },
+      });
+    },
     async startEmailActivation({ email, endpointPath = '/api/dev/apply' } = {}) {
       const targetPath = String(endpointPath || '/api/dev/apply').startsWith('/')
         ? String(endpointPath || '/api/dev/apply')
@@ -307,22 +414,161 @@ function buildDefaultCloudClient({ cloudBaseUrl, fetchImpl }) {
       });
     },
     async startDeviceAuth({ client = 'webui' } = {}) {
-      return requestJson('POST', '/api/auth/device/start', { body: { client } });
+      const res = await requestJson('POST', '/api/auth/device/start', { body: { client } });
+      if (res.status === 404) {
+        return requestJson('POST', '/api/dev/device-code', { body: { action: 'start', client } });
+      }
+      return res;
     },
     async pollDeviceAuth({ deviceCode }) {
-      return requestJson('POST', '/api/auth/device/poll', { body: { device_code: deviceCode } });
+      const res = await requestJson('POST', '/api/auth/device/poll', { body: { device_code: deviceCode } });
+      if (res.status === 404) {
+        return requestJson('POST', '/api/dev/device-code', { body: { action: 'poll', device_code: deviceCode } });
+      }
+      return res;
     },
     async refreshSession({ refreshToken }) {
       return requestJson('POST', '/api/auth/refresh', { body: { refresh_token: refreshToken } });
     },
     async logout({ refreshToken, accessToken }) {
-      return requestJson('POST', '/api/auth/logout', {
+      const res = await requestJson('POST', '/api/dev/logout', {
         body: refreshToken ? { refresh_token: refreshToken } : {},
         accessToken,
       });
+      if (res.status === 404) {
+        return requestJson('POST', '/api/auth/logout', {
+          body: refreshToken ? { refresh_token: refreshToken } : {},
+          accessToken,
+        });
+      }
+      return res;
     },
     async getMe({ accessToken }) {
       return requestJson('GET', '/api/dev/me', { accessToken });
+    },
+    async listWorkshopPlugins({ q = '', category = '', verified = '' } = {}) {
+      const params = new URLSearchParams();
+      if (q) params.set('q', String(q));
+      if (category) params.set('category', String(category));
+      if (verified) params.set('verified', String(verified));
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      const res = await requestJson('GET', `/api/plugins${qs}`);
+      if (res.status === 404) {
+        return requestJson('GET', `/api/plugins/catalog${qs}`);
+      }
+      return res;
+    },
+    async submitWorkshopPlugin({ accessToken, payload }) {
+      return requestJson('POST', '/api/plugins/submit', { accessToken, body: payload });
+    },
+    async downloadPluginArtifact({ downloadUrl, maxBytes = maxArtifactBytes } = {}) {
+      const urlCheck = validateArtifactDownloadUrl(downloadUrl, { allowInsecureTestUrls });
+      if (!urlCheck.ok) {
+        return { ok: false, status: urlCheck.status, code: urlCheck.code, error: urlCheck.error, buffer: null };
+      }
+      if (typeof doFetch !== 'function') {
+        const err = new Error('当前运行环境未提供 fetch 实现');
+        err.code = 'OFFLINE';
+        throw err;
+      }
+      const byteCap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+        ? Math.floor(Number(maxBytes))
+        : MAX_SUBMISSION_PACKAGE_BYTES;
+
+      // 严禁向外部下载源附带 X-Soul-Token 或云端 Bearer Authorization；且手动校验每跳重定向目标防 SSRF
+      let currentUrl = urlCheck.url;
+      let res = null;
+      for (let hops = 0; hops < 4; hops++) {
+        res = await doFetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          headers: { 'User-Agent': 'AgentSoul-Core-Workshop/4.3' },
+        });
+        if (res.url) {
+          const finalUrlCheck = validateArtifactDownloadUrl(res.url, { allowInsecureTestUrls });
+          if (!finalUrlCheck.ok) {
+            if (res.body && typeof res.body.cancel === 'function') await res.body.cancel().catch(() => {});
+            return { ok: false, status: finalUrlCheck.status, code: finalUrlCheck.code, error: finalUrlCheck.error, buffer: null };
+          }
+        }
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
+          if (!loc) break;
+          let nextUrl;
+          try {
+            nextUrl = new URL(loc, currentUrl).toString();
+          } catch {
+            return { ok: false, status: 400, code: 'INVALID_DOWNLOAD_URL', error: '插件下载重定向目标无效', buffer: null };
+          }
+          const nextCheck = validateArtifactDownloadUrl(nextUrl, { allowInsecureTestUrls });
+          if (!nextCheck.ok) {
+            return { ok: false, status: nextCheck.status, code: nextCheck.code, error: nextCheck.error, buffer: null };
+          }
+          currentUrl = nextCheck.url;
+          continue;
+        }
+        break;
+      }
+      if (!res || !res.ok) return { ok: false, status: res ? res.status : 502, buffer: null };
+
+      const clHeader = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-length') : null;
+      if (clHeader !== null && clHeader !== undefined && String(clHeader).trim() !== '') {
+        const declared = Number(clHeader);
+        if (Number.isFinite(declared) && declared > byteCap) {
+          if (res.body && typeof res.body.cancel === 'function') await res.body.cancel().catch(() => {});
+          return {
+            ok: false,
+            status: 413,
+            code: 'ARTIFACT_TOO_LARGE',
+            error: `插件产物超出最大体积限制（${declared} > ${byteCap} 字节）`,
+            buffer: null,
+          };
+        }
+      }
+
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            const chunk = Buffer.isBuffer(value)
+              ? value
+              : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            totalBytes += chunk.length;
+            if (totalBytes > byteCap) {
+              await reader.cancel().catch(() => {});
+              return {
+                ok: false,
+                status: 413,
+                code: 'ARTIFACT_TOO_LARGE',
+                error: `插件产物下载流超出最大体积限制（> ${byteCap} 字节）`,
+                buffer: null,
+              };
+            }
+            chunks.push(chunk);
+          }
+        } finally {
+          try { reader.releaseLock(); } catch {}
+        }
+        return { ok: true, status: res.status, buffer: Buffer.concat(chunks, totalBytes) };
+      }
+
+      const ab = await res.arrayBuffer();
+      const buf = Buffer.from(ab);
+      if (buf.length > byteCap) {
+        return {
+          ok: false,
+          status: 413,
+          code: 'ARTIFACT_TOO_LARGE',
+          error: `插件产物超出最大体积限制（${buf.length} > ${byteCap} 字节）`,
+          buffer: null,
+        };
+      }
+      return { ok: true, status: res.status, buffer: buf };
     },
     async createSubmission({ accessToken, payload, idempotencyKey }) {
       return requestJson('POST', '/api/dev/submissions', {
@@ -365,7 +611,12 @@ export function createDevAccountService(opts = {}) {
   const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now();
   const secretStore = opts.secretStore || createMemorySecretStore();
   const cloudBaseUrl = String(opts.cloudBaseUrl || DEFAULT_CLOUD_BASE_URL).replace(/\/+$/, '');
-  const cloud = opts.cloudClient || buildDefaultCloudClient({ cloudBaseUrl, fetchImpl: opts.fetchImpl });
+  const cloud = opts.cloudClient || buildDefaultCloudClient({
+    cloudBaseUrl,
+    fetchImpl: opts.fetchImpl,
+    allowInsecureTestUrls: opts.allowInsecureTestUrls === true,
+    maxArtifactBytes: opts.maxArtifactBytes || MAX_SUBMISSION_PACKAGE_BYTES,
+  });
   const localPrivacyRules = opts.localPrivacyRules || loadLocalPrivacyRules();
 
   let developerModeEnabled = Boolean(opts.initialDeveloperMode);
@@ -800,6 +1051,11 @@ export function createDevAccountService(opts = {}) {
       user,
     });
 
+    const isApprovedDeveloper = Boolean(user && user.canSubmit);
+    if (isApprovedDeveloper) {
+      developerModeEnabled = true;
+    }
+
     clearActiveFlow(DEVICE_FLOW_STATES.AUTHORIZED);
     lastErrorCode = null;
     lastErrorMessage = null;
@@ -812,7 +1068,364 @@ export function createDevAccountService(opts = {}) {
       developerModeEnabled,
       highestDebugEnabled,
       debugPermission: SUBMITTABLE_ROLES.has(String(user?.role || '').toLowerCase()),
+      developerCapabilities: buildDeveloperCapabilities(user, developerModeEnabled),
     };
+  }
+
+  function buildDeveloperCapabilities(user, devMode) {
+    const approved = Boolean(user && user.canSubmit && devMode);
+    return {
+      developerMode: Boolean(devMode),
+      ghCliPreflight: approved,
+      fullDebugEndpoints: approved,
+      devFeedSync: approved,
+      workshopPublish: approved,
+    };
+  }
+
+  async function applyForDeveloper(body = {}) {
+    const email = String(body.email || body.contactEmail || '').trim().toLowerCase();
+    const githubHandle = String(body.githubHandle || body.githubId || body.github_id || '').trim().replace(/^@+/, '');
+    const displayName = String(body.displayName || body.nickname || githubHandle).trim().slice(0, 64);
+    const bio = String(body.bio || '').trim().slice(0, 400);
+    const intendedContributions = String(body.intendedContributions || body.direction || body.directions || '').trim().slice(0, 500);
+    const areas = Array.isArray(body.areas) ? body.areas : [];
+    const password = typeof body.password === 'string' && body.password ? body.password : undefined;
+
+    if (!email || !githubHandle || intendedContributions.length < 2) {
+      return { ok: false, status: 400, code: 'INVALID_APPLICATION', error: '请填写有效的邮箱、GitHub 用户名和贡献说明' };
+    }
+    if (typeof cloud.applyDeveloper !== 'function') {
+      return { ok: false, status: 503, code: 'CLOUD_APPLY_UNAVAILABLE', error: '云端申请接口未配置' };
+    }
+    try {
+      const res = await cloud.applyDeveloper({
+        email,
+        githubHandle,
+        displayName,
+        bio,
+        intendedContributions,
+        areas,
+        ...(password ? { password } : {}),
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status || 400,
+          code: String((res.data && res.data.error) || 'APPLY_FAILED'),
+          error: String((res.data && (res.data.message || res.data.error)) || '开发者申请提交失败'),
+        };
+      }
+      return {
+        ok: true,
+        id: res.data?.id || null,
+        status: res.data?.status || 'pending',
+        emailNotifyStatus: res.data?.emailNotifyStatus || 'queued_no_provider',
+        message: res.data?.message || '申请已提交，等待管理员审批',
+      };
+    } catch (err) {
+      return { ok: false, status: 503, code: 'OFFLINE', error: `无法连接官网提交申请：${String(err?.message || err)}` };
+    }
+  }
+
+  async function loginWithCredentials(body = {}) {
+    const identity = String(body.identity || body.email || body.githubHandle || body.githubId || '').trim();
+    const password = String(body.password || '');
+    if (!identity || !password) {
+      return { ok: false, status: 400, code: 'INVALID_CREDENTIALS', error: '请输入开发者邮箱/GitHub 用户名和密码' };
+    }
+    if (typeof cloud.loginWithPassword !== 'function') {
+      return { ok: false, status: 503, code: 'CLOUD_LOGIN_UNAVAILABLE', error: '云端登录接口未配置' };
+    }
+    let res;
+    try {
+      res = await cloud.loginWithPassword({ identity, password });
+    } catch (err) {
+      return { ok: false, status: 503, code: 'OFFLINE', error: `无法连接开发者登录服务：${String(err?.message || err)}` };
+    }
+    const payload = res.data || {};
+    const accessToken = String(payload.accessToken || payload.access_token || payload.sessionToken || '').trim();
+    if (!res.ok || !accessToken) {
+      return {
+        ok: false,
+        status: res.status || 401,
+        code: String(payload.code || payload.error || 'LOGIN_FAILED'),
+        error: String(payload.message || payload.error || '账号或密码无效，或申请尚未通过管理员审批'),
+      };
+    }
+
+    let user = payload.user ? sanitizeUserView(payload.user) : null;
+    if (!user && typeof cloud.getMe === 'function') {
+      try {
+        const meRes = await cloud.getMe({ accessToken });
+        if (meRes.ok && meRes.data) user = sanitizeUserView(meRes.data.user || meRes.data);
+      } catch {}
+    }
+
+    if (user && (user.status === 'suspended' || user.status === 'revoked' || user.status === 'disabled')) {
+      await clearSessionRecord();
+      flowState = DEVICE_FLOW_STATES.REVOKED;
+      return { ok: false, status: 403, code: 'ACCOUNT_REVOKED', error: '开发者账号处于停用或吊销状态' };
+    }
+
+    const now = nowFn();
+    const expiresInSec = Math.max(60, Number(payload.expiresIn || payload.expires_in) || 604800);
+    await writeSessionRecord({
+      accessToken,
+      refreshToken: payload.refreshToken || payload.refresh_token || null,
+      expiresAt: now + expiresInSec * 1000,
+      authorizedAt: now,
+      user,
+    });
+
+    const isApprovedDeveloper = Boolean(user && user.canSubmit);
+    if (isApprovedDeveloper) {
+      developerModeEnabled = true;
+    }
+    clearActiveFlow(DEVICE_FLOW_STATES.AUTHORIZED);
+    lastErrorCode = null;
+    lastErrorMessage = null;
+
+    return {
+      ok: true,
+      authenticated: true,
+      state: DEVICE_FLOW_STATES.AUTHORIZED,
+      user,
+      developerModeEnabled,
+      highestDebugEnabled,
+      debugPermission: isApprovedDeveloper,
+      developerCapabilities: buildDeveloperCapabilities(user, developerModeEnabled),
+    };
+  }
+
+  async function listWorkshopPlugins(queryParams = {}) {
+    if (typeof cloud.listWorkshopPlugins !== 'function') {
+      return { ok: false, status: 503, code: 'WORKSHOP_UNAVAILABLE', error: '插件工坊客户端未配置' };
+    }
+    try {
+      const res = await cloud.listWorkshopPlugins(queryParams);
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status || 502,
+          code: 'WORKSHOP_LIST_FAILED',
+          error: String((res.data && res.data.error) || '拉取插件工坊目录失败'),
+        };
+      }
+      const list = Array.isArray(res.data?.plugins)
+        ? res.data.plugins
+        : (Array.isArray(res.data?.catalog) ? res.data.catalog : []);
+      return {
+        ok: true,
+        count: list.length,
+        source: res.data?.source || 'cloud',
+        plugins: list,
+      };
+    } catch (err) {
+      return { ok: false, status: 503, code: 'OFFLINE', error: `无法连接插件工坊：${String(err?.message || err)}` };
+    }
+  }
+
+  async function installWorkshopPlugin(body = {}) {
+    const pluginId = String(body.pluginId || body.id || '').trim();
+    if (!pluginId) {
+      return { ok: false, status: 400, code: 'MISSING_PLUGIN_ID', error: '缺少 pluginId' };
+    }
+    if (body.confirm !== true && body.confirmation !== true) {
+      return { ok: false, status: 400, code: 'CONFIRMATION_REQUIRED', error: '安装社区插件需显式确认 confirm=true' };
+    }
+
+    const catalogRes = await listWorkshopPlugins({ q: pluginId });
+    if (!catalogRes.ok) return catalogRes;
+    const entry = (catalogRes.plugins || []).find(
+      (p) => String(p.pluginId || p.id || '').toLowerCase() === pluginId.toLowerCase(),
+    );
+    if (!entry) {
+      return { ok: false, status: 404, code: 'PLUGIN_NOT_FOUND', error: `插件工坊中未找到 ${pluginId}` };
+    }
+    const expectedSha = String(entry.sha256 || '').trim().toLowerCase();
+    if (!entry.installable || !/^[a-f0-9]{64}$/.test(expectedSha)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PLUGIN_NOT_VERIFIED',
+        error: '该插件尚未通过管理员审核或缺少有效的 64 位 SHA-256 校验值，已拒绝安装',
+      };
+    }
+    if (body.expectedSha256 && String(body.expectedSha256).trim().toLowerCase() !== expectedSha) {
+      return {
+        ok: false,
+        status: 422,
+        code: 'SHA256_MISMATCH',
+        error: '指定的 expectedSha256 与插件工坊审核记录不一致，已阻断安装',
+      };
+    }
+
+    let artifactBuffer = null;
+    const maxArtifactBytes = Number.isFinite(Number(opts.maxArtifactBytes)) && Number(opts.maxArtifactBytes) > 0
+      ? Math.floor(Number(opts.maxArtifactBytes))
+      : MAX_SUBMISSION_PACKAGE_BYTES;
+    if (body.artifactContent !== undefined && body.artifactContent !== null) {
+      artifactBuffer = Buffer.isBuffer(body.artifactContent)
+        ? body.artifactContent
+        : Buffer.from(String(body.artifactContent), 'utf8');
+      if (artifactBuffer.length > maxArtifactBytes) {
+        return {
+          ok: false,
+          status: 413,
+          code: 'ARTIFACT_TOO_LARGE',
+          error: `插件产物超出最大体积限制（${artifactBuffer.length} > ${maxArtifactBytes} 字节）`,
+        };
+      }
+    } else if (entry.downloadUrl && typeof cloud.downloadPluginArtifact === 'function') {
+      try {
+        const dl = await cloud.downloadPluginArtifact({ downloadUrl: entry.downloadUrl, maxBytes: maxArtifactBytes });
+        if (!dl.ok || !dl.buffer) {
+          if (dl.code === 'ARTIFACT_TOO_LARGE') {
+            return {
+              ok: false,
+              status: 413,
+              code: 'ARTIFACT_TOO_LARGE',
+              error: dl.error || '插件产物超出最大体积限制',
+            };
+          }
+          if (dl.code === 'UNSAFE_DOWNLOAD_URL' || dl.code === 'INVALID_DOWNLOAD_URL') {
+            return {
+              ok: false,
+              status: dl.status || 400,
+              code: dl.code,
+              error: dl.error || '插件下载地址不合法或不安全',
+            };
+          }
+          return { ok: false, status: 502, code: 'PLUGIN_DOWNLOAD_FAILED', error: `下载插件产物失败（HTTP ${dl.status}）` };
+        }
+        artifactBuffer = dl.buffer;
+      } catch (err) {
+        return { ok: false, status: 503, code: 'OFFLINE', error: `下载插件产物中断：${String(err?.message || err)}` };
+      }
+    }
+
+    if (!artifactBuffer) {
+      return { ok: false, status: 422, code: 'ARTIFACT_UNAVAILABLE', error: '未能获取可验证的插件产物内容' };
+    }
+
+    const actualSha = sha256Hex(artifactBuffer);
+    if (actualSha !== expectedSha) {
+      return {
+        ok: false,
+        status: 422,
+        code: 'SHA256_MISMATCH',
+        expectedSha256: expectedSha,
+        actualSha256: actualSha,
+        error: '插件产物 SHA-256 校验不匹配，疑似被篡改，已阻断安装',
+      };
+    }
+
+    let installReceipt = { installed: true, mode: 'verified-dry-run' };
+    if (typeof opts.installPlugin === 'function') {
+      installReceipt = await opts.installPlugin({
+        plugin: entry,
+        sha256: actualSha,
+        artifactBuffer,
+      });
+    }
+
+    return {
+      ok: true,
+      installed: true,
+      pluginId: entry.pluginId || entry.id,
+      version: entry.version,
+      sha256Verified: true,
+      sha256: actualSha,
+      receipt: installReceipt,
+    };
+  }
+
+  async function submitWorkshopPlugin(body = {}) {
+    if (flowState === DEVICE_FLOW_STATES.REVOKED) {
+      return { ok: false, status: 403, code: 'ACCOUNT_REVOKED', error: '账号已被吊销，禁止投稿插件工坊' };
+    }
+    const ensured = await ensureFreshAccessToken();
+    if (!ensured.ok) {
+      return { ok: false, status: ensured.status, code: ensured.code, error: ensured.error };
+    }
+    const user = sanitizeUserView(ensured.session.user);
+    if (!user || !user.canSubmit) {
+      return { ok: false, status: 403, code: 'DEVELOPER_ROLE_REQUIRED', error: '仅已审批开发者可向插件工坊投稿' };
+    }
+    if (typeof cloud.submitWorkshopPlugin !== 'function') {
+      return { ok: false, status: 503, code: 'WORKSHOP_SUBMIT_UNAVAILABLE', error: '插件工坊投稿接口未配置' };
+    }
+
+    let computedSha = String(body.sha256 || '').trim().toLowerCase();
+    let manifestObj = isPlainObject(body.manifest) ? body.manifest : null;
+
+    if (Array.isArray(body.files) && body.files.length > 0) {
+      const pf = preflightSubmission({
+        kind: 'plugin',
+        project: String(body.pluginId || body.project || body.name || 'plugin').replace(/[^A-Za-z0-9._-]/g, '-'),
+        title: String(body.name || 'Plugin Submission'),
+        declaration: {
+          originality: 'original',
+          license: String(body.license || 'MIT'),
+          description: String(body.description || body.summary || ''),
+        },
+        files: body.files,
+      });
+      if (!pf.ok) return pf;
+      if (!pf.clean) {
+        return {
+          ok: false,
+          status: 422,
+          code: 'PRIVACY_SCAN_BLOCKED',
+          findings: pf.findings,
+          error: '本地隐私/密钥预检未通过，已阻断插件工坊投稿',
+        };
+      }
+      if (!computedSha) computedSha = pf.manifest.packageSha256;
+      if (!manifestObj) manifestObj = pf.manifest;
+    }
+
+    const payload = {
+      pluginId: body.pluginId || body.id,
+      name: body.name,
+      version: body.version || '1.0.0',
+      category: body.category || 'tools',
+      repositoryUrl: body.repositoryUrl || body.repoUrl,
+      downloadUrl: body.downloadUrl || body.repositoryUrl || body.repoUrl,
+      manifestUrl: body.manifestUrl || '',
+      manifest: manifestObj,
+      description: body.description || body.summary || '',
+      installCommand: body.installCommand || '',
+      permissions: body.permissions || '',
+      sha256: computedSha,
+    };
+
+    try {
+      const res = await cloud.submitWorkshopPlugin({
+        accessToken: ensured.session.accessToken,
+        payload,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status || 400,
+          code: String((res.data && res.data.error) || 'WORKSHOP_SUBMIT_FAILED'),
+          error: String((res.data && (res.data.message || res.data.error)) || '插件工坊投稿失败'),
+        };
+      }
+      return {
+        ok: true,
+        id: res.data?.id || null,
+        pluginId: res.data?.pluginId || payload.pluginId || null,
+        status: res.data?.status || 'submitted',
+        emailNotifyStatus: res.data?.emailNotifyStatus || 'queued_no_provider',
+        sha256: computedSha,
+        message: res.data?.message || '已提交至插件工坊管理员审核队列',
+      };
+    } catch (err) {
+      return { ok: false, status: 503, code: 'OFFLINE', error: `无法连接插件工坊提交：${String(err?.message || err)}` };
+    }
   }
 
   function cancelDeviceFlow() {
@@ -835,6 +1448,7 @@ export function createDevAccountService(opts = {}) {
       developerModeEnabled,
       highestDebugEnabled,
       debugPermission: hasSession && SUBMITTABLE_ROLES.has(String(session.user?.role || '').toLowerCase()),
+      developerCapabilities: buildDeveloperCapabilities(hasSession ? sanitizeUserView(session.user) : null, developerModeEnabled),
       secretStoreBackend: secretStore.backend || 'injected-vault',
       cloudBaseUrl,
       user: hasSession ? sanitizeUserView(session.user) : null,
@@ -961,6 +1575,7 @@ export function createDevAccountService(opts = {}) {
     }
     await clearSessionRecord();
     clearActiveFlow(DEVICE_FLOW_STATES.IDLE);
+    developerModeEnabled = false;
     highestDebugEnabled = false;
     preflightCache.clear();
     lastErrorCode = null;
@@ -968,6 +1583,7 @@ export function createDevAccountService(opts = {}) {
     return {
       ok: true,
       authenticated: false,
+      developerModeEnabled: false,
       state: DEVICE_FLOW_STATES.IDLE,
     };
   }
@@ -1488,6 +2104,8 @@ export function createDevAccountService(opts = {}) {
   return {
     getStatus,
     getMe,
+    applyForDeveloper,
+    loginWithCredentials,
     postHubMessage,
     startDeviceFlow,
     pollDeviceFlow,
@@ -1499,6 +2117,9 @@ export function createDevAccountService(opts = {}) {
     preflightSubmission,
     submitArtifact,
     listSubmissions,
+    listWorkshopPlugins,
+    installWorkshopPlugin,
+    submitWorkshopPlugin,
   };
 }
 
@@ -1513,6 +2134,7 @@ function resolveService(deps) {
       cloudBaseUrl: deps && deps.cloudBaseUrl,
       fetchImpl: deps && deps.fetchImpl,
       startEmailActivation: deps && deps.startEmailActivation,
+      installPlugin: deps && deps.installPlugin,
       nowFn: deps && deps.nowFn,
     });
   }
@@ -1577,6 +2199,45 @@ export async function handleDevAccountApi(req, res, urlOrPathname, deps = {}) {
       if (!isRead) { sendJson(res, 405, { ok: false, error: '仅支持 GET' }); return true; }
       const out = await svc.getMe();
       sendJson(res, out.ok ? 200 : (out.status || 401), out, isHead);
+      return true;
+    }
+
+    if (pathname === '/api/dev-account/apply') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
+      const out = await svc.applyForDeveloper(body);
+      sendJson(res, out.ok ? 201 : (out.status || 400), out);
+      return true;
+    }
+
+    if (pathname === '/api/dev-account/login') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
+      const out = await svc.loginWithCredentials(body);
+      sendJson(res, out.ok ? 200 : (out.status || 401), out);
+      return true;
+    }
+
+    if (pathname === '/api/dev-account/workshop/plugins') {
+      if (!isRead) { sendJson(res, 405, { ok: false, error: '仅支持 GET' }); return true; }
+      const out = await svc.listWorkshopPlugins({
+        q: url.searchParams.get('q') || '',
+        category: url.searchParams.get('category') || '',
+        verified: url.searchParams.get('verified') || '',
+      });
+      sendJson(res, out.ok ? 200 : (out.status || 502), out, isHead);
+      return true;
+    }
+
+    if (pathname === '/api/dev-account/workshop/install') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
+      const out = await svc.installWorkshopPlugin(body);
+      sendJson(res, out.ok ? 200 : (out.status || 400), out);
+      return true;
+    }
+
+    if (pathname === '/api/dev-account/workshop/submit') {
+      if (method !== 'POST') { sendJson(res, 405, { ok: false, error: '仅支持 POST' }); return true; }
+      const out = await svc.submitWorkshopPlugin(body);
+      sendJson(res, out.ok ? 201 : (out.status || 400), out);
       return true;
     }
 

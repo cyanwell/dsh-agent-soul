@@ -24,6 +24,7 @@
 
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { isValidSessionId } from '../memory/huanqi/focus-state.mjs';
+import { inspectWorkspace, checkCoreRestartReadiness } from './heavy-dev-tools.mjs';
 
 const MAX_BODY_BYTES = 1 * 1024 * 1024;
 
@@ -110,7 +111,7 @@ function ownerContextFromBody(body) {
   };
 }
 
-export async function handleHarnessApi(req, res, pathname, { harnessRuntime = null, mcpHub = null, computerUse = null, cuaApprovalQueue = null, auth = null } = {}) {
+export async function handleHarnessApi(req, res, pathname, { harnessRuntime = null, mcpHub = null, pluginHost = null, workspace = null, computerUse = null, cuaApprovalQueue = null, auth = null } = {}) {
   const p = String(pathname || '');
   if (!isHarnessPath(p)) return false;
 
@@ -219,6 +220,66 @@ export async function handleHarnessApi(req, res, pathname, { harnessRuntime = nu
       const limit = Number(requestUrl.searchParams.get('limit') || 500);
       const traces = harnessRuntime?.getPromptTrace?.(sessionId, { limit, after: requestUrl.searchParams.get('after') });
       sendJson(res, traces ? 200 : 503, traces ? { ok: true, sessionId, traces } : { ok: false, code: 'TRACE_UNAVAILABLE' }, method === 'HEAD'); return true;
+    }
+
+    if (p === '/api/harness/readiness') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: '只支持 GET' });
+        return true;
+      }
+      const cwdParam = String(requestUrl.searchParams.get('cwd') || '').trim();
+      const targetWs = cwdParam || workspace || null;
+      const report = checkCoreRestartReadiness({
+        harnessRuntime,
+        pluginHost,
+        workspace: targetWs,
+      });
+      sendJson(res, 200, report);
+      return true;
+    }
+
+    if (p === '/api/harness/drain') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '只支持 POST' });
+        return true;
+      }
+      if (!isLoopbackRequest(req)) {
+        sendJson(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: '核心排空控制仅限本机回环访问' });
+        return true;
+      }
+      if (readonlyEnabled()) {
+        sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式禁止执行核心排空操作' });
+        return true;
+      }
+      if (!harnessRuntime || typeof harnessRuntime.drainForRestart !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载排空协调器' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const act = String(body.action || 'drain').trim().toLowerCase();
+      if (act === 'cancel') {
+        sendJson(res, 200, harnessRuntime.cancelDrain());
+        return true;
+      }
+      const r = await harnessRuntime.drainForRestart({
+        timeoutMs: body.timeoutMs,
+        abortAfterTimeout: body.abortAfterTimeout === true,
+        reason: body.reason || 'api-drain',
+      });
+      sendJson(res, r.ok ? 200 : 409, r);
+      return true;
+    }
+
+    if (p === '/api/harness/workspace') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: '只支持 GET' });
+        return true;
+      }
+      const cwdParam = String(requestUrl.searchParams.get('cwd') || '').trim();
+      const targetWs = cwdParam || workspace || process.cwd();
+      const info = inspectWorkspace(targetWs);
+      sendJson(res, info.ok ? 200 : 400, info);
+      return true;
     }
 
     if (p === '/api/harness/status' || p === '/api/harness') {

@@ -1200,13 +1200,33 @@ export async function handlePresenceApi(
         });
         return true;
       }
-      const leaseCheck = leaseManager.renew({
-        channelId,
-        runtime,
-        instanceId,
-        leaseEpoch,
-        leaseHandle,
-      });
+      const leaseCheck = typeof leaseManager.verifyActiveLease === 'function'
+        ? (() => {
+            const fast = leaseManager.verifyActiveLease({
+              channelId,
+              runtime,
+              instanceId,
+              leaseEpoch,
+              leaseHandle,
+            });
+            if (fast.ok && fast.needsRenew && typeof leaseManager.renew === 'function') {
+              return leaseManager.renew({
+                channelId,
+                runtime,
+                instanceId,
+                leaseEpoch,
+                leaseHandle,
+              });
+            }
+            return fast;
+          })()
+        : leaseManager.renew({
+            channelId,
+            runtime,
+            instanceId,
+            leaseEpoch,
+            leaseHandle,
+          });
       if (!leaseCheck.ok) {
         auditReject(leaseCheck.code || 'CHANNEL_LEASE_CONFLICT', leaseCheck.statusCode || 409, {
           expectedEpoch: leaseCheck.expectedEpoch,

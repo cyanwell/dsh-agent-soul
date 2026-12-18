@@ -10,8 +10,9 @@ import { resolveTernaryKernelEndpoint } from './echo-ternary-client.mjs';
 
 const ECHO_BUSY_TIMEOUT_MS = 20;
 const HYBRID_DEADLINE_MS = 15_000;
-const FTS_DEFAULT_TIMEOUT_MS = 2500;
-const FTS_BUDGET_HEADROOM_MS = 300;
+export const FTS_DEFAULT_TIMEOUT_MS = 10_000;
+export const FTS_MAX_TIMEOUT_MS = 30_000;
+const FTS_BUDGET_HEADROOM_MS = 500;
 const MAX_FTS_CONCURRENCY = 4;
 const DEFAULT_SNIPPET_CHARS = 280;
 let hybridWorker;
@@ -613,7 +614,7 @@ function buildFtsTimeoutResult(displayQuery, surface, ms) {
 /**
  * Independent FTS-only Worker slot (never loads vectors or isotropy frames).
  * Calls `searchEcho()` directly inside the worker and hard-terminates the worker
- * if wall-clock `timeoutMs` (default 2500ms) is exceeded, then respawns a clean slot.
+ * if wall-clock `timeoutMs` (default 10000ms, max 30000ms) is exceeded, then respawns a clean slot.
  */
 export function queryFtsInWorker(opts = {}) {
   const t0 = Date.now();
@@ -652,11 +653,12 @@ export function queryFtsInWorker(opts = {}) {
   }
 
   const timeoutMs = Number.isFinite(Number(o.timeoutMs)) && Number(o.timeoutMs) > 0
-    ? Math.trunc(Number(o.timeoutMs))
+    ? Math.max(1, Math.min(FTS_MAX_TIMEOUT_MS, Math.trunc(Number(o.timeoutMs))))
     : FTS_DEFAULT_TIMEOUT_MS;
+  const headroomMs = Math.min(FTS_BUDGET_HEADROOM_MS, Math.floor(timeoutMs * 0.15));
   const budgetMs = Number.isFinite(Number(o.budgetMs)) && Number(o.budgetMs) >= 0
     ? Math.trunc(Number(o.budgetMs))
-    : Math.max(50, timeoutMs - FTS_BUDGET_HEADROOM_MS);
+    : Math.max(50, timeoutMs - headroomMs);
 
   return new Promise((resolve) => {
     let slot;
@@ -910,7 +912,7 @@ function serveFtsQueries() {
         sources = null,
         since = null,
         until = null,
-        budgetMs = 2200,
+        budgetMs = FTS_DEFAULT_TIMEOUT_MS - FTS_BUDGET_HEADROOM_MS,
         enableSoftOrFallback,
         includeCold,
         forceCold,

@@ -1923,3 +1923,170 @@ export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
   }
   return true;
 }
+
+/**
+ * OneBot / SnowLuma WebSocket 断连重连退避与僵尸连接心跳看门狗：
+ * - 指数退避（含可控抖动）防断网雪崩，稳定连接满 healthyResetMs 后自动归零退避；
+ * - 心跳活动超时（zombieTimeoutMs）主动识别半开僵尸 socket，触发强制回收与重连。
+ */
+export function createWsReconnectWatchdog({
+  baseDelayMs = 1000,
+  maxDelayMs = 30000,
+  factor = 2,
+  jitterRatio = 0.2,
+  heartbeatIntervalMs = 15000,
+  zombieTimeoutMs = 45000,
+  healthyResetMs = 20000,
+  now = () => Date.now(),
+  random = () => Math.random(),
+  onReconnect = null,
+  onPing = null,
+  onZombieDetected = null,
+  scheduleTimeout = (fn, ms) => setTimeout(fn, ms),
+  clearScheduledTimeout = (t) => clearTimeout(t),
+  scheduleInterval = (fn, ms) => setInterval(fn, ms),
+  clearScheduledInterval = (t) => clearInterval(t),
+} = {}) {
+  const safeBase = Math.max(50, Number(baseDelayMs) || 1000);
+  const safeMax = Math.max(safeBase, Number(maxDelayMs) || 30000);
+  const safeFactor = Math.max(1.1, Number(factor) || 2);
+  const safeJitter = Math.max(0, Math.min(0.5, Number(jitterRatio) || 0));
+  const safeZombieMs = Math.max(1000, Number(zombieTimeoutMs) || 45000);
+  const safeHeartbeatMs = Math.max(200, Number(heartbeatIntervalMs) || 15000);
+  const safeHealthyResetMs = Math.max(1000, Number(healthyResetMs) || 20000);
+
+  let state = 'idle'; // idle | connected | reconnecting | stopped
+  let attempt = 0;
+  let connectedAtMs = null;
+  let lastActivityAtMs = null;
+  let lastDisconnectReason = '';
+  let zombieDetections = 0;
+  let reconnectTriggers = 0;
+  let reconnectTimer = null;
+  let heartbeatTimer = null;
+
+  function clearReconnectTimer() {
+    if (reconnectTimer != null) {
+      try { clearScheduledTimeout(reconnectTimer); } catch {}
+      reconnectTimer = null;
+    }
+  }
+
+  function clearHeartbeatTimer() {
+    if (heartbeatTimer != null) {
+      try { clearScheduledInterval(heartbeatTimer); } catch {}
+      heartbeatTimer = null;
+    }
+  }
+
+  function computeNextDelayMs(nextAttempt) {
+    const raw = Math.min(safeMax, Math.round(safeBase * Math.pow(safeFactor, Math.max(0, nextAttempt - 1))));
+    if (safeJitter <= 0) return raw;
+    const delta = Math.round(raw * safeJitter * (2 * Math.max(0, Math.min(1, Number(random()) || 0)) - 1));
+    return Math.max(50, Math.min(safeMax, raw + delta));
+  }
+
+  function scheduleReconnect(reason = 'disconnected') {
+    if (state === 'stopped') return null;
+    clearReconnectTimer();
+    state = 'reconnecting';
+    lastDisconnectReason = String(reason || 'disconnected');
+    attempt += 1;
+    const delayMs = computeNextDelayMs(attempt);
+    reconnectTimer = scheduleTimeout(() => {
+      reconnectTimer = null;
+      if (state === 'stopped') return;
+      reconnectTriggers += 1;
+      if (typeof onReconnect === 'function') {
+        try { onReconnect({ attempt, delayMs, reason: lastDisconnectReason }); } catch {}
+      }
+    }, delayMs);
+    if (reconnectTimer && typeof reconnectTimer.unref === 'function') reconnectTimer.unref();
+    return { attempt, delayMs };
+  }
+
+  function markConnected() {
+    if (state === 'stopped') return;
+    clearReconnectTimer();
+    const ts = now();
+    state = 'connected';
+    connectedAtMs = ts;
+    lastActivityAtMs = ts;
+    ensureHeartbeatTimer();
+  }
+
+  function markActivity() {
+    if (state === 'stopped') return;
+    const ts = now();
+    lastActivityAtMs = ts;
+    if (state === 'connected' && connectedAtMs != null && (ts - connectedAtMs) >= safeHealthyResetMs) {
+      attempt = 0;
+    }
+  }
+
+  function markDisconnected(reason = 'socket_closed') {
+    if (state === 'stopped') return null;
+    const ts = now();
+    if (connectedAtMs != null && (ts - connectedAtMs) >= safeHealthyResetMs) {
+      attempt = 0;
+    }
+    connectedAtMs = null;
+    clearHeartbeatTimer();
+    return scheduleReconnect(reason);
+  }
+
+  function tick() {
+    if (state !== 'connected') return { ok: true, state, zombie: false };
+    const ts = now();
+    if (connectedAtMs != null && (ts - connectedAtMs) >= safeHealthyResetMs) {
+      attempt = 0;
+    }
+    const idleMs = lastActivityAtMs != null ? Math.max(0, ts - lastActivityAtMs) : 0;
+    if (idleMs >= safeZombieMs) {
+      zombieDetections += 1;
+      if (typeof onZombieDetected === 'function') {
+        try { onZombieDetected({ idleMs, zombieDetections }); } catch {}
+      }
+      const scheduled = markDisconnected('zombie_heartbeat_timeout');
+      return { ok: false, state, zombie: true, idleMs, scheduled };
+    }
+    if (typeof onPing === 'function') {
+      try { onPing({ idleMs }); } catch {}
+    }
+    return { ok: true, state, zombie: false, idleMs };
+  }
+
+  function ensureHeartbeatTimer() {
+    if (heartbeatTimer != null || state === 'stopped') return;
+    heartbeatTimer = scheduleInterval(() => { tick(); }, safeHeartbeatMs);
+    if (heartbeatTimer && typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+  }
+
+  function stop() {
+    state = 'stopped';
+    clearReconnectTimer();
+    clearHeartbeatTimer();
+  }
+
+  function getState() {
+    return {
+      state,
+      attempt,
+      connectedAtMs,
+      lastActivityAtMs,
+      lastDisconnectReason,
+      zombieDetections,
+      reconnectTriggers,
+    };
+  }
+
+  return {
+    markConnected,
+    markActivity,
+    markDisconnected,
+    tick,
+    stop,
+    getState,
+    computeNextDelayMs,
+  };
+}

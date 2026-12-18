@@ -616,17 +616,19 @@ export function searchEchoSurface(db, surface, terms, options) {
   const limit = clampLimit(o.limit);
   const norm = normalizeEchoTerms(terms);
   const filters = parseFilters(o);
-  const index = assertEchoAligned(db);
+  const alignedRaw = o._alignedIndex || assertEchoAligned(db);
   const snapshotId = o.snapshotId || 'echo-query:' + Date.now().toString(36);
-  const sources = sourceIndex(db, snapshotId);
+  const sources = o._sourceIndex || sourceIndex(db, snapshotId);
   const authorities = o.authorities || selectedAuthorities(db, filters.sources, snapshotId, sources);
-  // 保留旧 index 字段，同时把同一 committed 快照的代次与状态补到旧来源条目。
-  index.sources = index.sources.map((item) => {
-    const source = sources.get(item.echoSourceId);
-    return Object.assign({}, item, {
-      generation: source ? source.generation : undefined,
-      state: source ? source.state : undefined,
-    });
+  // 保留旧 index 字段，同时把同一 committed 快照的代次与状态补到旧来源条目（浅克隆避免污染共享预检对象）。
+  const index = Object.assign({}, alignedRaw, {
+    sources: (alignedRaw.sources || []).map((item) => {
+      const source = sources.get(item.echoSourceId);
+      return Object.assign({}, item, {
+        generation: source ? source.generation : undefined,
+        state: source ? source.state : undefined,
+      });
+    }),
   });
   const plans = planTerms(norm);
   const needles = plans.plans.map(function (p) { return p.needle; });
@@ -756,7 +758,6 @@ export function searchEcho(db, options) {
   const budgetMs = Number.isFinite(Number(o.budgetMs)) && Number(o.budgetMs) > 0
     ? Math.trunc(Number(o.budgetMs))
     : 0;
-  const _deadlineAt = budgetMs > 0 ? Date.now() + budgetMs : 0;
   const opts = {
     limit: o.limit,
     sources: o.sources,
@@ -769,17 +770,29 @@ export function searchEcho(db, options) {
     viewer: o.viewer,
     recordAudienceResolver: o.recordAudienceResolver,
     budgetMs,
-    _deadlineAt,
     enableSoftOrFallback: o.enableSoftOrFallback,
   };
   if (surface === 'both') {
+    // 参数校验前置：保持与单面路径一致的 INVALID_INPUT 语义（例如空 sources 数组）。
+    normalizeEchoTerms(rawTerms);
+    const parsedFilters = parseFilters(opts);
     const snapshotId = 'echo-both:' + Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
     db.exec('SAVEPOINT echo_search_both');
     try {
+      // ★ v4.3.2 性能修复：both 路径只做一次对齐预检并复用 index / sources / authorities 到双面，
+      //   且在对齐预检完成后才开始计算 FTS 扫描预算 deadline，防止预检耗时挤占实际检索预算。
+      const alignedIndex = assertEchoAligned(db);
       const sources = sourceIndex(db, snapshotId);
-      const authorities = selectedAuthorities(db, opts.sources || null, snapshotId, sources);
+      const authorities = selectedAuthorities(db, parsedFilters.sources, snapshotId, sources);
       const generations = Array.from(new Set(authorities.map((a) => a.generation)));
-      const faceOpts = Object.assign({}, opts, { snapshotId, authorities });
+      const _deadlineAt = budgetMs > 0 ? Date.now() + budgetMs : 0;
+      const faceOpts = Object.assign({}, opts, {
+        snapshotId,
+        authorities,
+        _alignedIndex: alignedIndex,
+        _sourceIndex: sources,
+        _deadlineAt,
+      });
       const words = searchEchoSurface(db, 'words', rawTerms, faceOpts);
       const summaries = searchEchoSurface(db, 'summaries', rawTerms, faceOpts);
       const timedOut = Boolean(words.timedOut || summaries.timedOut);
