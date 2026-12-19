@@ -2708,6 +2708,7 @@ export class AgentLoop {
           store: this.store,
           sessionId,
           frames: recentForFocus,
+          turnId: currentTurnId,
           threadState: threadSidecar,
           turnSteps,
           ledgerService: ledgerSvc,
@@ -2726,6 +2727,11 @@ export class AgentLoop {
         }
         stepFocusRender = renderFocusState(currentFocusState, {
           forRuntimeTail: true,
+          scopeIds: {
+            turn: currentTurnId,
+            task: activeRunId,
+            project: turnOpts?.runContext?.workspaceId || turnOpts?.workspaceId || effectiveWorkspace,
+          },
           latestUserText: latestUserForFocus,
           hasPriorHistory: userTurnCount > 1 || hasCheckpointFrame,
         });
