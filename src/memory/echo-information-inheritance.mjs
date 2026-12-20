@@ -2615,8 +2615,8 @@ function evaluateCompressionResult(result, options) {
  * Topic coverage stays available for candidate ordering. A structural gap
  * limits automatic delivery. No gap is NOT proof; existing checks still apply.
  */
-export function compileAnswerInheritance(question, {enabled=true}={}) {
-  const demand=enabled?compileDemand(question):null;
+export function compileAnswerInheritance(question, {enabled=true,project=true}={}) {
+  const demand=enabled?compileDemand(question,{project}):null;
   return {
     constrained:!!demand,
     inspect(visible, original=visible) {

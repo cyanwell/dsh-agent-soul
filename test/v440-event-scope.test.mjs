@@ -43,6 +43,13 @@ try{
  const later='AuroraStageGallery 海湾舞台艺术展览馆何时关闭？';
  const wrong='AuroraStageGallery 海湾舞台艺术展览馆何时成立？';
  addSource('gallery',[['curator',body],...fill(20)]);
+ const background='Beacon Harbor welcomes visitors. '+
+   'A black lighthouse overlooks quiet waters. Boats leave each morning and spend hours near the reef. '+
+   'Sailors can stop at a small cafe. Tides are especially strong between April and June. '+
+   'The old breakwater shelters wildlife. ';
+ const second='The enamel team designed the mural for Beacon Harbor.';
+ assert(background.length>220);
+ addSource('pier',[['mural',background+second]]);
  const start=(opts={})=>{
   const tracker=createEchoGraphHmmTracker(opts);
   const d=createHmmActiveDispatcher({tracker,nowFn:()=>now});
@@ -79,6 +86,14 @@ try{
    assert.equal(manual.items[0].ptr,decision.items[0].ptr);
    assert.equal(manual.items[0].echoSourceId,decision.items[0].echoSourceId);
    assert.match(manual.items[0].snippet,/2016/);
+   const ask='Which team designed the mural for Beacon Harbor?';
+   const requested=await read(ask,{echoSourceId:'pier',forceDeep:true});
+   const projected=await read(ask,{echoSourceId:'pier'});
+   assert.equal(projected.items[0]?.ptr,requested.items[0]?.ptr);
+   assert.equal(projected.items[0]?.score,requested.items[0]?.score);
+   assert.equal(projected.deliveryReview?.reasons?.projection,1,JSON.stringify([projected.verdict,projected.deliveryReview]));
+   assert(projected.items[0].hintOnly&&!projected.items[0].snippet);
+   assert.match(requested.items[0].snippet,/Beacon Harbor/);
    const correct=await read(later);
    assert.match(correct.items[0].snippet,/2016/);
  }finally{arc.dispose();}

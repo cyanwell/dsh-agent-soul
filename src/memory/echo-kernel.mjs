@@ -432,6 +432,8 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     const it = topItems[i];
     const flags = [];
     if (it.pagedInFromCold) flags.push('冷库回页');
+    if (it.answerCaution === 'polarity') flags.push('待核实 · 可能是反例，不能据此肯定前提');
+    if (it.answerCaution === 'proposed' || it.answerCaution === 'modality') flags.push('待核实 · 计划或条件不能证明已发生');
     if (it.superseded) flags.push('已废止旧结论');
     if (it.bridgedVia && it.bridgedVia.length) flags.push('2-hop:' + it.bridgedVia[0]);
     if (it.fitnessTier === FITNESS_TIERS.L0) flags.push('L0金牌');
@@ -1974,6 +1976,7 @@ export function createEchoMemoryKernel(options = {}) {
           repaired:Math.max(reviewed.report.repaired,deliveryReview?.repaired||0),
           held:Math.max(reviewed.report.held,deliveryReview?.held||0),
           reasons:{...deliveryReview?.reasons,...reviewed.report.reasons},
+          advisories:{...deliveryReview?.advisories,...reviewed.report.advisories},
           conflict:reviewed.report.conflict||Boolean(deliveryReview?.conflict)};
         const requested = compileDeliveryRequirement(q);
         if (requested) {

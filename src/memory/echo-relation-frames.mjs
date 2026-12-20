@@ -45,7 +45,7 @@ function English(row,entry,question) {
   const m=entry.pattern.exec(row);
   if(!m)return null;
   const left=row.slice(0,m.index).trim(),right=row.slice(m.index+m[0].length).trim();
-  if(!question&&(!right||!left||!words(left).some(t=>!ignore.test(t))))return null;
+  if(!question&&(!right||!left||/[,;:()]/u.test(left)||!words(left).some(t=>!ignore.test(t))))return null;
   if(question&&!m[1]&&/(?:ed|ought|uilt)$/u.test(m[0])&&/\b(?:was|were|is|are|been)\b/iu.test(left)&&
     !/[\p{L}\d]/u.test(right))return [right,left];
   if(!m[1]&&/(?:ed|ought|uilt)$/u.test(m[0])&&/\b(?:been|being|is|are|was|were|be)\s*(?:also|first|later|then)?$/iu.test(left))return null;
@@ -72,6 +72,7 @@ export function relationQuestion(raw,isChinese) {
     if(side<0||anchor.length<2||/谁|什么|哪|被|曾经|目前|所|如何/u.test(anchor))return null;
     return {zh:true,relation:frame.relation,side:1-side,anchor};
   }
+  if(/\bhow (?:many|long|much|often)\b/iu.test(raw))return null;
   const names=anchors(raw);
   if(!names.length)return null;
   for(const entry of lexicon){
@@ -97,7 +98,11 @@ export function reversedRelation(frame,source){
       sides=edge.sides.map(x=>x===frame.anchor);
     }else{
       const args=English(row.toLowerCase(),frame.entry,false);
-      if(!args)continue;
+      if(!args){
+        // Elliptical second comparisons may invert the roles again.
+        if(frame.comparable && /\b(?:higher|lower|longer|shorter|larger|smaller|less|more|bigger|taller|younger|older|fewer|faster|slower)\b/iu.test(row))return false;
+        continue;
+      }
       sides=args.map(x=>has(x,frame.anchor));
     }
     if(sides[frame.side])return false;

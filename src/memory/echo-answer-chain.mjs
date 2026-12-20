@@ -37,7 +37,7 @@ export function compileLocalQuestion(query, {verifyPremise=true}={}) {
   }
   const storage=text.match(/\bwhere (?:did|does|has) ([A-Z][a-z'-]{1,28}) (?:put|place|store|keep|leave|hide|buy|park)\b/i);
   if(storage) {role='owner';subject=id(storage[1]);}
-  const compiled=compileAnswerInheritance(text,{enabled:verifyPremise});
+  const compiled=compileAnswerInheritance(text,{enabled:verifyPremise,project:!role});
   const demand=compiled.constrained ? compiled : null;
   if(!role && !slot&&!demand)return null;
   return {text,slot,role,demand,object,subject,phase:names[0],historical:historical.test(text),keys:words(text).slice(0,32)};
@@ -82,15 +82,20 @@ function bind(q,piece) {
   return null;
 }
 
-export function inspectExcerpt(q,source,limit,{allowRepair=true,repairTyped=process.env.AGENT_SOUL_EXCERPT_REPAIR==='experimental'}={}) {
+export function inspectExcerpt(q,source,limit,{allowRepair=true,rendered,repairTyped=process.env.AGENT_SOUL_EXCERPT_REPAIR==='experimental'}={}) {
   if(typeof q==='string') q=compileLocalQuestion(q);
-  const original=compact(source).slice(0,limit);
+  const original=compact(rendered??source).slice(0,limit);
   if(!q) return {state:'ordinary',excerpt:original};
   const missing=(reason,state='missing')=>({state,reason,excerpt:''});
   const satisfies=s=>!q.slot||q.role||!missingDeliveryEvidence(q.slot,s,{sourceLength:source?.length??0});
   const base=String(source??'').slice(0,16384);
   if(q.demand && base.length===String(source??'').length){
     const check=q.demand.inspect(original,base);
+    // A correction, denial or hypothetical can be the useful reply to a
+    // mistaken premise. Keep it as attributed counterevidence on requested
+    // recall. It may not become a fact by itself in an active graph push.
+    if(!q.role&&['polarity','proposed','modality'].includes(check.reason))
+      return {state:'advisory',reason:check.reason,excerpt:original};
     if(check.deliveryCeiling===0)return missing(check.reason);
   }
   // Generic type-only relocation trades off negative-case specificity.
@@ -120,7 +125,7 @@ export function inspectExcerpt(q,source,limit,{allowRepair=true,repairTyped=proc
 
 export function reviewDelivery(query,items,{limit=220,lookup,allowRepair=true,repairTyped,verifyPremise=true}={}) {
   const q=compileLocalQuestion(query,{verifyPremise});
-  const report={role:q?.role??q?.slot?.kind??(q?.demand?'premise':null),checked:0,repaired:0,held:0,conflict:false,reasons:{}};
+  const report={role:q?.role??q?.slot?.kind??(q?.demand?'premise':null),checked:0,repaired:0,held:0,conflict:false,reasons:{},advisories:{}};
   if(!q || q.slot?.kind==='open'&&!q.role&&!q.demand) return {items,report};
   const results=items.map(it=>{
     if(it.hintOnly)return {it};
@@ -131,13 +136,18 @@ export function reviewDelivery(query,items,{limit=220,lookup,allowRepair=true,re
       ?(upstream.text || upstream.hitWindowText || it.text || it.snippet)
       :(it.pagedInFromCold ? it.snippet||it.text : it.text||it.snippet);
     report.checked++;
-    const result=inspectExcerpt(q,body,limit,{allowRepair:allowRepair&&!it.pagedInFromCold,repairTyped});
+    const result=inspectExcerpt(q,body,limit,{allowRepair:allowRepair&&!it.pagedInFromCold,repairTyped,
+      rendered:it.snippet||it.text||body});
     return {it,result};
   });
   const values=new Set(results.map(x=>x.result?.binding).filter(Boolean));
   report.conflict=Boolean(q.role&&(values.size>1 || results.some(x=>x.result?.state==='conflict')));
   const reviewed=results.map(({it,result})=>{
     if(!result || result.state==='ordinary')return it;
+    if(result.state==='advisory'){
+      report.advisories[result.reason]=(report.advisories[result.reason]||0)+1;
+      return {...it,answerCaution:result.reason,verificationHint:labels[result.reason]};
+    }
     if(report.conflict || result.state!=='supported'){
       report.held++;
       const code=report.conflict?'conflict':result.reason??'unresolved';
@@ -169,6 +179,7 @@ export function resolveReplyBundle(approval,lists,{budget=660}={}) {
 }
 
 const labels=Object.freeze({
+  projection:'摘录之外才出现关键关系，当前片段缺少连接依据',
   'exact-label':'名称与原文不一致',identifier:'标识尚未对齐',attribute:'所问属性没有原文依据',
   obligation:'原文仅表示可选，不能据此推断强制要求',
   proposed:'条件或意向不足以说明事情已经发生',

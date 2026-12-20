@@ -1,6 +1,7 @@
 // Directional obligation checks for *automatic delivery*. No scores or
 // corpus statistics enter this module. Unknown language, paraphrase and
 // optional modifiers leave existing retrieval policy in charge.
+import { projectionRequest, projectionGap } from './echo-excerpt-projection.mjs';
 import { relationQuestion, reversedRelation } from './echo-relation-frames.mjs';
 import { contrastPairs, contraryPair, timeFrame, displacedTime } from './echo-lexical-roles.mjs';
 
@@ -124,13 +125,14 @@ const negativeAdjective=s=>s.match(/\bnon[- ]([a-z]{2,})(?:[- ]([a-z]{2,}))?/iu)
 // The finite relation alphabet is shared by search and active retrieval.
 // Non-answer requests (verification, quoting, aggregate calculation) may
 // require contrary evidence. Do not use this extraction gate for those.
-export function compileDemand(question) {
-  const raw=compact(question).slice(0,1536);
+export function compileDemand(question,{project=true}={}) {
+  // Remove a quotation around the *question*, not a title inside it.
+  const raw=compact(question).slice(0,1536).replace(/^[“"「](.*\?)["”」]$/u,'$1');
   if(!raw || !wh.test(raw) || inspectOnly.test(raw) || notAnAssertion.test(raw))return null;
   const chinese=/\p{Script=Han}/u.test(raw);
   if(!chinese && !/^(?:(?:in|at|for|to|by|under|during|on|of|from|after|before|over|through|with)\s+)?(?:what|which|how|who|whose|whom|where|when|why)\b/i.test(raw) &&
     !raw.endsWith('?'))return null;
-  const q=fold(raw);
+  const q=fold(raw), projection=project?projectionRequest(raw):null;
   if(/^(?:do|does|did|is|are|was|were|should|can|could|has|have|had)\b/iu.test(q))return null;
   const quoted=spans(raw), names=namesIn(raw), bindings=chinese?[]:labelBindings(raw);
   const literalName=raw.match(/(?:\b([\p{Lu}][\p{L}'-]+)['’]s\s+(?:given|first|middle|family|last|sur) ?name\b|([\p{Lu}][\p{L}'-]+)的(?:姓氏|名字|全名)|\b(?:given|first|middle|family|last|sur) ?name of ([\p{Lu}][\p{L}-]+))/u);
@@ -152,9 +154,9 @@ export function compileDemand(question) {
   const negativeAction=/(?:\b(?:fail(?:ed|s)?|failure|refus(?:e|ed)|reject(?:ed)?)\b|未能|未成功|失败|拒绝)/iu.test(q);
   const earlier=/\bbefore\b|之前|以前/iu.test(q);
   const edges=orderEdges(q), patient=passiveSubject(q), relation=neg?null:relationQuestion(raw,chinese);
-  if(!(/\bthe (?:only|sole)\b/u.test(q)||neg||bindings.length||temporal||contrasts.length||obligation||counts.length||predicate||relation||ratios.length||window||names.length||units.length||edges.length||patient||universalDemand||quoted.length||ids.length||literalName||timeEvents.length||nums.length||ordinalYears.length||
+  if(!(projection||/\bthe (?:only|sole)\b/u.test(q)||neg||bindings.length||temporal||contrasts.length||obligation||counts.length||predicate||relation||ratios.length||window||names.length||units.length||edges.length||patient||universalDemand||quoted.length||ids.length||literalName||timeEvents.length||nums.length||ordinalYears.length||
     opposition.some(Boolean)||negativePrefix||scale||latest||negativeAction||earlier))return null;
-  return {chinese,q,quoted,names,bindings,ids,neg,window,ratios,predicate,relation,signVerb:neg?signScope(q):null,opposition,contrasts,temporal,units,counts,obligation,nums,ordinalYears,timeEvents,universalDemand,earlier,latest,edges,patient,
+  return {chinese,q,projection,quoted,names,bindings,ids,neg,window,ratios,predicate,relation,signVerb:neg?signScope(q):null,opposition,contrasts,temporal,units,counts,obligation,nums,ordinalYears,timeEvents,universalDemand,earlier,latest,edges,patient,
     negativeAction,negativePrefix,scale,person:literalName?.[1]??literalName?.[2]??literalName?.[3]};
 }
 
@@ -502,7 +504,8 @@ export function demandGap(d,visible,source=visible) {
     for(const t of d.quoted){
       if(!t.includes(' ')||containsTitle(all,t))continue;
       const parts=meaningful(t);
-      if(spans(raw).length||parts.length>1&&parts.every(w=>terms.has(w))&&!acronym(raw).includes(initials(t)))return 'exact-label';
+      const competing=spans(raw).length&&!/\p{Script=Han}/u.test(t);
+      if(competing||parts.length>1&&parts.every(w=>terms.has(w))&&!acronym(raw).includes(initials(t)))return 'exact-label';
     }
   }
   for(const key of d.ids){
@@ -513,6 +516,7 @@ export function demandGap(d,visible,source=visible) {
   }
   if(d.person && raw.includes(d.person)&&!hasNameEvidence(raw,d.person))return 'attribute';
   if(reversedRelation(d.relation,raw)||(d.edges.length&&swapped(d.edges,s))||reversedAgent(d.patient,v))return 'relation';
+  const lost=projectionGap(d.projection,compact(visible),raw);if(lost)return lost;
   if(missingObligation(d,s))return 'obligation';
   if(onlyProposed(d,s))return 'proposed';
   const sign=oppositeMissing(d,visible,raw);if(sign)return sign;
