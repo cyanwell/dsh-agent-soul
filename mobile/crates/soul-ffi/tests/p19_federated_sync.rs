@@ -58,7 +58,7 @@ fn desktop_federated(
                 if c.json()["delivery"] == "automatic" {
                     return json_reply(200, json!({"ok":true,"items":[
                         {"ptr":"墨:88","snippet":"","hintOnly":true},
-                        {"ptr":"墨:89","snippet":"本次可见正文","score":0.93}
+                        {"ptr":"墨:89","snippet":"本次可见正文","score":0.93,"answerCaution":"event"}
                     ]}));
                 }
                 json_reply(
@@ -229,6 +229,8 @@ fn ffi19_qr_parse_federated_recall_pointer_open_and_auto_push() {
     )).expect("automatic delivery");
     assert_eq!(automatic.items.len(),1);
     assert_eq!(automatic.items[0].ptr,"墨:89");
+    assert!(automatic.items[0].needs_review);
+    assert_eq!(automatic.items[0].snippet,"本次可见正文");
     assert_eq!(rec.items[0].origin, "pc");
     assert_eq!(engine.status().ledger_rows, ledger_before, "联邦召回只读引用，绝不写入手机本地账本");
 
@@ -430,6 +432,7 @@ fn p022_ephemeral_remote_snippets_never_persisted_and_p120_p121_calibration() {
                 vec![FederatedHit {
                     ptr: "墨:512".into(),
                     snippet: REMOTE_SECRET_SNIPPET.into(),
+                    needs_review: false,
                     score: 0.0164, // 刻意放低量纲 score，验证 effective_score 优先取 normalized_score
                     raw_score: Some(0.0164),
                     normalized_score: Some(0.88),

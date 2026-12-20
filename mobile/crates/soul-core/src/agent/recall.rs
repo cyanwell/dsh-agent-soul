@@ -46,6 +46,7 @@ impl Default for RemoteRecallConfig {
 pub struct FederatedHit {
     pub ptr: String,
     pub snippet: String,
+    pub needs_review: bool,
     /// 统一校准后的相关度分数（`[0, 1]`，与本地 2-gram 评分同量纲）。
     pub score: f64,
     /// PC 端原始检索分（如 RRF ~0.016），供审计与调试保留。
@@ -130,6 +131,8 @@ pub struct RecallPick {
     pub t: Option<String>,
     /// 话题连续驻留了几轮。
     pub dwell: u32,
+    /// A clue remains available even if its relation to the question is uncertain.
+    pub needs_review: bool,
 }
 
 impl RecallPick {
@@ -168,9 +171,10 @@ impl RecallPick {
         }
         meta.push('）');
         let meta = cap_chars(&meta, 120);
-        let fixed = [HEADER, meta.as_str(), FOOTER, "片段："].iter().map(|s| s.chars().count()).sum::<usize>() + 3;
+        let header = if self.needs_review { "===== 主动想起 · 证据待核实 =====" } else { HEADER };
+        let fixed = [header, meta.as_str(), FOOTER, "片段："].iter().map(|s| s.chars().count()).sum::<usize>() + 3;
         let room = BLOCK_MAX_CHARS.saturating_sub(fixed).min(SNIPPET_MAX_CHARS);
-        let text = format!("{HEADER}\n{meta}\n片段：{}\n{FOOTER}", cap_chars(&self.snippet, room));
+        let text = format!("{header}\n{meta}\n片段：{}\n{FOOTER}", cap_chars(&self.snippet, room));
         cap_chars(&text, BLOCK_MAX_CHARS)
     }
 }
@@ -307,7 +311,7 @@ impl Recaller {
         let pick = self.pick(cfg, sid, turn, dwell, &hits, exclude_from_seq, &terms)?;
         let origin = origin_of(env, &pick.ptr);
         let session_title = pick.session_id.as_deref().and_then(|s| session_title(env, s));
-        Some(RecallPick { origin, session_title, ..pick })
+        Some(RecallPick { origin, session_title, needs_review: !offline_direction(user_text, &pick.snippet), ..pick })
     }
 
     /// 一个用户回合的第 1 步调一次（v4.3 联邦增强版）：
@@ -440,6 +444,7 @@ impl Recaller {
                 Some(RecallPick {
                     ptr: h.ptr,
                     snippet: snippet(&h.text, &terms, SNIPPET_MAX_CHARS),
+                    needs_review: !offline_direction(user_text, &h.text),
                     score: h.score,
                     surface: Surface::of_source(&h.source).unwrap_or(Surface::Sessions),
                     origin,
@@ -460,6 +465,7 @@ impl Recaller {
                 Some(RecallPick {
                     ptr: r.ptr.clone(),
                     snippet: cap_chars(&r.snippet, SNIPPET_MAX_CHARS),
+                    needs_review: r.needs_review || !offline_direction(user_text, &r.snippet),
                     score: r.effective_score(),
                     surface,
                     origin: Some(if r.origin.is_empty() { "pc".into() } else { r.origin }),
@@ -502,6 +508,7 @@ impl Recaller {
         Some(RecallPick {
             ptr: h.ptr.clone(),
             snippet: snippet(&h.text, terms, SNIPPET_MAX_CHARS),
+            needs_review: false,
             score: h.score,
             surface: Surface::of_source(&h.source).unwrap_or(Surface::Sessions),
             origin: None,
@@ -513,8 +520,8 @@ impl Recaller {
     }
 }
 
-// The phone also works without a paired server. Only veto an explicit
-// alternative on this small set of ordered pairs. Manual search stays raw.
+// Offline diagnostics change the header only. They cannot erase an excerpt,
+// affect cooldown, or shorten the original body to make the flag fit.
 fn offline_direction(question: &str, body: &str) -> bool {
     use std::sync::LazyLock;
     static DATE: LazyLock<regex::Regex> = LazyLock::new(||
@@ -555,7 +562,7 @@ fn offline_direction(question: &str, body: &str) -> bool {
 // excerpts, not filters on manual search, and never confer an authorization.
 fn focus_typed_evidence(question: &str, body: &mut String) -> bool {
     use std::sync::LazyLock;
-    if !offline_direction(question, body) {return false;}
+
     static MONEY: LazyLock<regex::Regex> = LazyLock::new(||
         regex::Regex::new(r"(?:[￥¥$]\s*[0-9]+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?\s*(?:元|块钱|美元|人民币|USD|yuan|dollars?))").unwrap());
     static GIVE: LazyLock<regex::Regex> = LazyLock::new(||
@@ -614,7 +621,9 @@ mod pulse_44_tests {
             ("When was the studio founded?","It opened in 2012.","It closed in 2012."),
         ] {
             let mut text = wrong.to_owned();
-            assert!(!focus_typed_evidence(q,&mut text),"{q}");
+            assert!(!offline_direction(q,&text),"{q}");
+            assert!(focus_typed_evidence(q,&mut text));
+            assert!(offline_direction(q,ok));
             assert_eq!(text,wrong);
             assert!(focus_typed_evidence(q,&mut ok.to_owned()));
         }
@@ -674,6 +683,7 @@ mod tests {
         let pick = RecallPick {
             ptr: "墨:12".into(),
             snippet: "长".repeat(500),
+            needs_review: false,
             score: 0.875,
             surface: Surface::Ledger,
             origin: Some("来自 书房电脑".into()),
@@ -683,6 +693,11 @@ mod tests {
             dwell: 2,
         };
         let t = pick.tail_text();
+        let checked = RecallPick { needs_review:true, ..pick.clone() };
+        let flagged = checked.tail_text();
+        assert!(flagged.contains("证据待核实"));
+        assert!(flagged.matches('长').count() >= t.matches('长').count());
+        assert_eq!(checked.note().snippet, pick.note().snippet);
         assert!(t.chars().count() <= BLOCK_MAX_CHARS, "{}", t.chars().count());
         assert!(t.starts_with(HEADER) && t.contains("不一定相关") && t.contains("门牌：墨:12（账本，2026-12-01，相关度 0.88，来自 书房电脑）"), "{t}");
         assert!(t.ends_with(FOOTER), "片段截短，结尾的提示保留：{t}");

@@ -175,6 +175,11 @@ fun RecallCard(
         val snippet = recallSnippet(r.snippet)
         if (snippet.isNotEmpty()) {
             Text(snippet, style = Soul.type.caption.copy(color = p.textPrimary), modifier = Modifier.testTag("recall_card_snippet"))
+            Text(
+                "分值只表示话题相关度。点开原文，核对人物、时间和条件。",
+                style = Soul.type.micro.copy(color = p.textSecondary),
+                modifier = Modifier.testTag("recall_card_evidence_note"),
+            )
         }
     }
 }

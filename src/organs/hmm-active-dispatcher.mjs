@@ -75,6 +75,7 @@ function buildCompactMcpDelta(action, activeChain, stageVersion) {
       crossPlatform: Boolean(activeChain.crossPlatform),
       weight: Math.round((Number(activeChain.loadedWeight || 0)) * 10000) / 10000,
       viaEdges,
+      ...(activeChain.answerCaution ? {needsVerification:true} : {}),
       snippet: activeChain.snippet ? String(activeChain.snippet).slice(0, HMM_DELTA_CHARS) : null,
     },
   };
@@ -222,6 +223,7 @@ export function renderActiveChainBlock(activeChain, viewer = undefined) {
   const block = [
     `===== ECHO 动态推理链（${activeChain.chainId || 'chain'} · 阶段 v${activeChain.stageVersion || 1}） =====`,
     `主证据门牌：${activeChain.primaryPtr || activeChain.primaryNodeId}（装载权重 ${Number(activeChain.loadedWeight || 0).toFixed(2)}，累计 ${activeChain.turnsAccumulated || 1} 轮抬升）`,
+    activeChain.answerCaution ? '待核实：此处只有话题线索，尚不能据此确认问题中的关系。' : '',
     snippetText ? `关联原文摘要：${snippetText}` : '',
     '可追溯推理链：\n' + traceLines,
     '历史摘录只作线索。权重表示话题热度。引用前核实人物、时间和原文，证据不足时请按门牌调用 soul_echo_open。',

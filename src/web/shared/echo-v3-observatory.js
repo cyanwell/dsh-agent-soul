@@ -36,7 +36,8 @@ function verdictLabel(d) {
   if (d.timedOut || d.stage==='DEGRADED') return '检索未完成';
   if (d.abstained || d.verdict==='abstain') return '证据不足，暂不推送';
   if (d.verdict==='ambiguous') return '只给线索，等你核实';
-  if (d.verdict==='high') return '找到可用证据';
+  if (d.verdict==='high'&&Array.isArray(d.results)&&d.results.some(it=>it.answerCaution)) return '已找到原文，部分关系待核实';
+  if (d.verdict==='high') return '已找到相关原文';
   return '尚无判断';
 }
 
@@ -46,8 +47,9 @@ export function renderRecallReceipt(d, esc) {
   const partial=d.timedOut || d.stage==='DEGRADED';
   const items=Array.isArray(d.results) ? d.results : [];
   const offerText=d.verdict==='high' && !d.abstained && !partial;
+  const flagged=offerText?items.filter(it=>it.answerCaution&&!it.hintOnly).length:0;
   const number=v=>Number.isFinite(Number(v)) && v!=null ? Number(v) : '—';
-  const note = partial ? '可以缩小检索范围后重试。' :
+  const note = partial ? '可以缩小检索范围后重试。' : flagged ? `${flagged} 条线索待核实。分值反映话题相关度。` :
     (d.abstainReason || d.crag?.verificationHint || (d.verdict==='ambiguous'?'请打开来源核实。':'请以原文为准。'));
   const vectorNote = vector?.degraded && vector.role!=='off'
     ? ({vector_space_mismatch:'模型与索引的编码方式不一致。',dimension_mismatch:'模型与索引的维度不同。',
@@ -55,7 +57,7 @@ export function renderRecallReceipt(d, esc) {
         || '语义检索未完成，已保留其他来源。'
     : ROUTE_COPY[vector?.routingReason] || (d.stage==='L0'?'本次只查精确规则。':'服务没有返回分流说明。');
   const lane=(label,head,desc)=>`<div><span class="ion-lane-name">${esc(label)}</span><b>${esc(head)}</b><p>${esc(desc)}</p></div>`;
-  return `<div class="ion-receipt-title" data-tone="${offerText?'ok':'warn'}">
+  return `<div class="ion-receipt-title" data-tone="${offerText&&!flagged?'ok':'warn'}">
     <strong>${esc(verdictLabel(d))}</strong><small>${esc(d.stage || '—')}　·　${number(d.ms)} ms</small>
   </div>
   <div class="ion-receipt-grid">
@@ -72,8 +74,9 @@ export function renderRecallReceipt(d, esc) {
     const when=stamp ? '记录于 '+(body ? stamp.toLocaleString('zh-CN',{hour12:false}) : stamp.toLocaleDateString('zh-CN')) : '';
     const context=[src && ('来源 '+src),when,it.superseded?'已被更新':null].filter(Boolean).join('　·　');
     return `<details class="ion-evidence-item" ${ix===0?'open':''}>
-      <summary>第 ${ix+1} 条　<code>${esc(ptr)}</code></summary>
+      <summary>第 ${ix+1} 条　<code>${esc(ptr)}</code>${body&&it.answerCaution?'　<span class="ion-evidence-check">待核实</span>':''}</summary>
       ${context?'<p class="ion-src">'+esc(context)+'</p>':''}
+      ${body&&it.answerCaution?'<p class="ion-evidence-reason">'+esc(it.verificationHint||'请在原文中核对关系。')+'</p>':''}
       <p>${esc(body || '仅显示门牌。可到原文中核实人物、时间和条件。')}</p>
       ${/^(?:log:|v4log:|idx:)/.test(ptr)?'<button type="button" class="ion-source" data-open-evidence="'+ix+'">核对原文 ↗</button>':''}
     </details>`;

@@ -2615,7 +2615,9 @@ function evaluateCompressionResult(result, options) {
  * Topic coverage stays available for candidate ordering. A structural gap
  * limits automatic delivery. No gap is NOT proof; existing checks still apply.
  */
-export function compileAnswerInheritance(question, {enabled=true,project=true}={}) {
+export function compileAnswerInheritance(question, {
+  enabled=true, project=true, guard=process.env.AGENT_SOUL_ANSWER_GUARD,
+}={}) {
   const demand=enabled?compileDemand(question,{project}):null;
   return {
     constrained:!!demand,
@@ -2623,9 +2625,11 @@ export function compileAnswerInheritance(question, {enabled=true,project=true}={
       const reason=demandGap(demand,visible,original);
       // The trust ceiling is about direct answer authority, not physical
       // delivery. A qualified counterexample can be useful to its reader.
-      const advisory=['polarity','modality','proposed','projection'].includes(reason);
+      // Natural language can omit a premise, paraphrase it or correct it.
+      // A diagnostic is not an authorization to discard its source.
+      const veto=guard==='experimental'&&reason&&!['polarity','modality','proposed','projection'].includes(reason);
       return {state:reason?'reopen':'defer',reason,deliveryCeiling:reason?0:1,
-        action:advisory?'qualify':reason?'withhold':'defer'};
+        action:veto?'withhold':reason?'qualify':'defer'};
     },
   };
 }

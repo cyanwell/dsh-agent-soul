@@ -20,7 +20,7 @@ const compact = t=>String(t??'').replace(/\s+/gu,' ').trim();
 const id = t=>String(t??'').normalize('NFKC').toLowerCase();
 const words = t=>id(t).match(/[\p{Script=Han}]{2,}|[\p{L}\d_-]{3,}/gu)??[];
 
-export function compileLocalQuestion(query, {verifyPremise=true}={}) {
+export function compileLocalQuestion(query, {verifyPremise=true,answerGuard}={}) {
   const text=String(query||'').normalize('NFKC').trim().slice(0,1536);
   if(!text||/原话|原文|verbatim|exact wording/iu.test(text))return null;
   const slot=compileDeliveryRequirement(text);
@@ -37,7 +37,9 @@ export function compileLocalQuestion(query, {verifyPremise=true}={}) {
   }
   const storage=text.match(/\bwhere (?:did|does|has) ([A-Z][a-z'-]{1,28}) (?:put|place|store|keep|leave|hide|buy|park)\b/i);
   if(storage) {role='owner';subject=id(storage[1]);}
-  const compiled=compileAnswerInheritance(text,{enabled:verifyPremise,project:!role});
+  // Structured stage and handoff questions already have a role binder.
+  // An inferred premise must never take precedence over that binding.
+  const compiled=compileAnswerInheritance(text,{enabled:verifyPremise&&!role,guard:answerGuard});
   const demand=compiled.constrained ? compiled : null;
   if(!role && !slot&&!demand)return null;
   return {text,slot,role,demand,object,subject,phase:names[0],historical:historical.test(text),keys:words(text).slice(0,32)};
@@ -123,8 +125,8 @@ export function inspectExcerpt(q,source,limit,{allowRepair=true,rendered,repairT
     repaired:!original.includes(chosen.piece)};
 }
 
-export function reviewDelivery(query,items,{limit=220,lookup,allowRepair=true,repairTyped,verifyPremise=true}={}) {
-  const q=compileLocalQuestion(query,{verifyPremise});
+export function reviewDelivery(query,items,{limit=220,lookup,allowRepair=true,repairTyped,verifyPremise=true,answerGuard}={}) {
+  const q=compileLocalQuestion(query,{verifyPremise,answerGuard});
   const report={role:q?.role??q?.slot?.kind??(q?.demand?'premise':null),checked:0,repaired:0,held:0,conflict:false,reasons:{},advisories:{}};
   if(!q || q.slot?.kind==='open'&&!q.role&&!q.demand) return {items,report};
   const results=items.map(it=>{
@@ -180,7 +182,7 @@ export function resolveReplyBundle(approval,lists,{budget=660}={}) {
 
 const labels=Object.freeze({
   projection:'原文后段有更多相关线索，当前片段与它的关系仍需核实',
-  'exact-label':'名称与原文不一致',identifier:'标识尚未对齐',attribute:'所问属性没有原文依据',
+  'exact-label':'名称可能由不同原文拼接',identifier:'标识尚未对齐',attribute:'暂未找到所问属性的依据',
   obligation:'原文仅表示可选，不能据此推断强制要求',
   proposed:'条件或意向不足以说明事情已经发生',
   modality:'摘录是计划，实际发生时间尚待核实',polarity:'肯定与否定未对齐',exclusion:'排除条件未对齐',quantifier:'原文不足以支持整个范围',
@@ -191,6 +193,9 @@ const labels=Object.freeze({
   'phase-price':'缺少同一阶段的价格',giver:'缺少交付方向',recipient:'缺少接收方依据',
   owner:'没有相符的归属',relation:'关系的两端或方向不一致',
 });
+export function describeAnswerCaution(code) {
+  return Object.hasOwn(labels,code)?labels[code]:'需要补充证据';
+}
 export function explainDeliveryGap(report){
   const code=Object.keys(report?.reasons??{}).find(k=>Object.hasOwn(labels,k));
   return code?labels[code]+'。已保留原件入口，请核对上下文。':null;

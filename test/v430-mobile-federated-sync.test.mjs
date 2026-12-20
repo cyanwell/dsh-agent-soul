@@ -87,9 +87,11 @@ describe('v4.3 移动端联邦记忆、门牌只读回取与配对 QR 协议', (
       const held=await lookup('成立',true);
       const direct=await lookup('关闭',true);
       assert.match(manual.items[0].snippet,/2016/);
-      assert.equal(held.items[0].snippet,'');
-      assert.equal(held.items[0].hintOnly,true);
-      assert.equal(held.deliveryReview.held,1);
+      assert.equal(held.items[0].snippet,manual.items[0].snippet);
+      assert.equal(held.items[0].answerCaution,'event');
+      assert.equal(manual.items[0].answerCaution,undefined);
+      assert.equal(held.deliveryReview.held,0);
+      assert.equal(held.deliveryReview.advisories.event,1);
       assert.equal(held.items[0].ptr,manual.items[0].ptr);
       assert.equal(held.items[0].score,manual.items[0].score);
       assert.match(direct.items[0].snippet,/2016/);

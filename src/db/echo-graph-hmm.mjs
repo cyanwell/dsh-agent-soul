@@ -890,6 +890,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       crossSession,
       crossPlatform,
       viaEdges,
+      ...(cand.answerCaution ? {answerCaution:cand.answerCaution} : {}),
       snippet: cand.verifiedExcerpt || snippetsMap.get(cand.key) || null,
       reasoningTrace,
       pushedAt: new Date(tsNow).toISOString(),
@@ -1687,6 +1688,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
         if(check.state==='supported'){
           c.verifiedExcerpt=check.excerpt;
           if(check.binding)bindings.add(check.binding);
+        }else if(check.state==='advisory'){
+          c.answerCaution=check.reason;
         }else if(check.state!=='ordinary'){
           c.missingAnswerKind=check.reason;
           if(check.state==='conflict')unresolved=true;
@@ -1719,6 +1722,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       totalScore: c.totalScore,
       ...(c.directedSupport != null ? {directedSupport:c.directedSupport, directedContradiction:c.directedContradiction} : {}),
       ...(c.missingAnswerKind ? {missingAnswerKind:c.missingAnswerKind} : {}),
+      ...(c.answerCaution ? {answerCaution:c.answerCaution} : {}),
       turnsAccumulated: c.turnsAccumulated,
       cooledDown: c.cooledDown,
     }));
@@ -1774,6 +1778,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         ignoredStreak: session.ignoreStreaks.get(cand.key) || 0,
         adoptedCount: 0,
         snippet: p.snippet,
+        ...(p.answerCaution ? {answerCaution:p.answerCaution} : {}),
         reasoningTrace: p.reasoningTrace,
         sourceTerms: sourceTermsList,
         deliveredCount: prevDeliveredCount + 1,
@@ -1915,20 +1920,23 @@ export function createEchoGraphHmmTracker(opts = {}) {
       // A stable pointer can carry several phases. A new excerpt verified
       // elsewhere on the page does not validate the previously resident one.
       if (resident?.verifiedExcerpt && active.snippet !== resident.verifiedExcerpt) revoked = true;
+      // A cached excerpt cannot silently inherit a new qualification. Retire
+      // the former interpretation without invalidating the indexed original.
+      const qualifyAgain=Boolean(resident?.answerCaution && resident.answerCaution!==active.answerCaution);
       if (String(active.primaryNodeId).startsWith('w:')) {
         const row = readWordAuditRow(active.primarySid,active.primaryNodeId);
         revoked ||= !row || (row.content_class && row.content_class!=='dialogue')
           || isDirtyNoiseText(row.text_head,active.primarySeq,'word');
       }
-      if (revoked) {
+      if (revoked || qualifyAgain) {
         unloadedChain = {
           chainId:active.chainId, stageVersion:active.stageVersion, primaryPtr:active.primaryPtr,
           primaryNodeId:active.primaryNodeId, turnsHeld:active.turnsHeld, unloadedAtTurn:turn,
-          unloadedAt:new Date(tsNow).toISOString(), reason:'evidence-revoked',
+          unloadedAt:new Date(tsNow).toISOString(), reason:revoked?'evidence-revoked':'evidence-qualification',
         };
         session.lastUnloadedChain=unloadedChain;
         session.activeChain=null;
-        session.weights.delete(key);
+        if(revoked)session.weights.delete(key);
       }
     }
 

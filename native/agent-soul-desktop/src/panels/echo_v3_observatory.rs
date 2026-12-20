@@ -397,11 +397,14 @@ pub fn render_echo_v3_observatory_subtab(
                     let confirmed=!partial && verdict=="high" && res.get("abstained").and_then(Value::as_bool)!=Some(true);
                     let role=read("/channels/vector/role").or_else(||read("/trace/vectorRole"));
                     let degraded=res.pointer("/channels/vector/degraded").and_then(Value::as_bool)==Some(true);
-                    let summary=if partial { "检索未完成" } else if confirmed { "找到可用证据" }
+                    let flagged = confirmed && res.get("results").and_then(Value::as_array)
+                        .is_some_and(|rows| rows.iter().any(|row| row.get("answerCaution").and_then(Value::as_str).is_some()));
+                    let summary=if partial { "检索未完成" } else if flagged { "已找到原文，部分关系待核实" }
+                        else if confirmed { "已找到相关原文" }
                         else if verdict=="ambiguous" { "待核实，仅显示门牌" } else { "证据不足，暂不推送" };
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui|{
-                        render_chip_badge(ui,summary,if confirmed {tp.semantic_ok} else {tp.semantic_warn});
+                        render_chip_badge(ui,summary,if confirmed && !flagged {tp.semantic_ok} else {tp.semantic_warn});
                         render_chip_badge(ui,stage,tp.accent_secondary);
                         render_chip_badge(ui,route_label(role,degraded),tp.accent_primary);
                         if let Some(ms)=res.get("ms").and_then(Value::as_f64) {
@@ -441,6 +444,12 @@ pub fn render_echo_v3_observatory_subtab(
                                         ui.label(RichText::new(label).size(type_scale::MICRO).color(tp.text_secondary));
                                     }
                                     if body {
+                                        if item.get("answerCaution").and_then(Value::as_str).is_some() {
+                                            let note = item.get("verificationHint").and_then(Value::as_str)
+                                                .unwrap_or("请在原文中核对关系");
+                                            ui.label(RichText::new(format!("待核实  ·  {note}"))
+                                                .size(type_scale::CAPTION).color(tp.semantic_warn));
+                                        }
                                         ui.label(RichText::new(snip.chars().take(260).collect::<String>())
                                             .size(type_scale::CAPTION).color(tp.text_primary));
                                     }

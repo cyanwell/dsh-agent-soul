@@ -11,7 +11,11 @@ import {pathToFileURL} from 'node:url';
 // Reconstruct the preregistered scope without altering the original audit.
 const [file,planfile,checkout,target]=process.argv.slice(2);
 const root=resolve(checkout), sha=x=>createHash('sha256').update(x).digest('hex');
-const plan=JSON.parse(readFileSync(planfile,'utf8')),raw=readFileSync(file);
+const frozen=JSON.parse(readFileSync(planfile,'utf8')),raw=readFileSync(file);
+// Also accept the original --freeze manifest. The original paired scorer
+// stays unchanged. Re-run both checkouts with this same supplemental auditor.
+const plan=frozen.policy&&frozen.ids?{seed:frozen.policy.seed,dataset:frozen.policy.fingerprint,
+  manifest:sha(JSON.stringify(frozen.ids)),rows:frozen.ids}:frozen;
 if(plan.dataset!==sha(raw)||plan.manifest!==sha(JSON.stringify(plan.rows)))throw Error('invalid input or split');
 const byId=new Map();
 const wanted=new Set(plan.rows.map(r=>r.id));
@@ -80,12 +84,16 @@ try {
     const reply=await loop.turn(sid,()=>{},{maxSteps:1});
     if(reply?.error||tail==null)throw Error('missing request '+r.id);
     const bodies=hit.items.filter(i=>!i.hintOnly && receipt?.deliveredEvidence.some(x=>x.ptr===i.ptr&&x.sourceId===r.source));
-    const lines=tail.split('\n').filter(line=>bodies.some(b=>line.includes(b.ptr)&&line.includes(': ')))
-      .map(line=>normal(line.slice(line.indexOf(': ')+2)));
+    const delivered=tail.split('\n').filter(line=>bodies.some(b=>line.includes(b.ptr)&&line.includes(': ')))
+      .map(line=>line.slice(line.indexOf(': ')+2));
+    const lines=delivered.map(normal);
     if(lines.length!==bodies.length)throw Error('receipt mismatch '+r.id);
     const exposure=lines.join(' ');
     const correct=!r.missing && r.answers.some(ans=>normal(ans)&&exposure.includes(normal(ans)));
     result.push({id:r.id,cluster:r.cluster,source:r.source,missing:r.missing,received:lines.length>0,route:hit.deliveryReview?.reasons||{},ptrs:hit.items.map(x=>[x.echoSourceId,x.ptr,x.score]),
+      deliveredDigest:sha(JSON.stringify(delivered)),
+      advisories:bodies.map(it=>it.answerCaution).filter(Boolean),
+      flagged:tail.includes('待核实 · '),
       hint:!lines.length&&hit.items.length>0,correct,verdict:hit.verdict,bodyChars:exposure.length,ms:+ms.toFixed(2)});
     if(result.length%50===0) console.log('audited',result.length);
   }

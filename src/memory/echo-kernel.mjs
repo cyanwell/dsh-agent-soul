@@ -8,7 +8,7 @@
 //   5. 统一 echo_trace 实时遥测环形缓冲，供桌面端与 Web 端「ECHO 神经观测台」毫秒级可视化。
 
 import fs from 'node:fs';
-import { reviewDelivery, explainDeliveryGap } from './echo-answer-chain.mjs';
+import { reviewDelivery, explainDeliveryGap, describeAnswerCaution } from './echo-answer-chain.mjs';
 import { createPulseReview } from './echo-pulse-review.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
 import { proofKey } from './echo-proof.mjs';
@@ -432,9 +432,7 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     const it = topItems[i];
     const flags = [];
     if (it.pagedInFromCold) flags.push('冷库回页');
-    if (it.answerCaution === 'projection') flags.push('待核实 · 后文有补充线索，请按门牌核对关系');
-    if (it.answerCaution === 'polarity') flags.push('待核实 · 可能是反例，不能据此肯定前提');
-    if (it.answerCaution === 'proposed' || it.answerCaution === 'modality') flags.push('待核实 · 计划或条件不能证明已发生');
+    if (it.answerCaution) flags.push('待核实 · '+describeAnswerCaution(it.answerCaution));
     if (it.superseded) flags.push('已废止旧结论');
     if (it.bridgedVia && it.bridgedVia.length) flags.push('2-hop:' + it.bridgedVia[0]);
     if (it.fitnessTier === FITNESS_TIERS.L0) flags.push('L0金牌');
@@ -2086,7 +2084,7 @@ export function createEchoMemoryKernel(options = {}) {
           counters.blindspotHits += 1;
           blindspotAdvisory = blindspotCheck.advisory;
         }
-      } else if (verdict === 'high' && filtered.length > 0 && !filtered[0].hintOnly && resolvedConfidence >= 0.55) {
+      } else if (verdict === 'high' && filtered.length > 0 && !filtered[0].hintOnly && !filtered[0].answerCaution && resolvedConfidence >= 0.55) {
         blindspotStore.markResolvedByRecall({
           query: q,
           topPtr: filtered[0]?.ptr || filtered[0]?.key || null,

@@ -39,7 +39,11 @@ test('preserve exact source pairs, candidate order and scores even when an autom
   const items=[{ptr:'log:share#seq=1',sourceId:'left',score:.99,snippet:'The studio was closed in 2008.'},
                {ptr:'log:share#seq=1',sourceId:'right',score:.4,snippet:'The studio started in 2007.'}];
   const input=structuredClone(items);
-  const r=reviewDelivery('When was the studio founded?',items);
+  const retained=reviewDelivery('When was the studio founded?',items);
+  assert.equal(retained.items[0].answerCaution,'event');
+  assert.equal(retained.items[0].snippet,input[0].snippet);
+  assert.equal(retained.report.held,0);
+  const r=reviewDelivery('When was the studio founded?',items,{answerGuard:'experimental'});
   assert.deepEqual(items,input);
   assert.equal(r.items[0].hintOnly,true);
   assert.equal(r.items[0].snippet,undefined);
@@ -62,7 +66,7 @@ test('inquiry about contrary statements, bare dates and quoted sources remain in
     ['Which doors do not open?','All doors except the east one open.'],
     ['Which release was considered a failure?','The trial failed.'],
   ])assert.equal(compileAnswerInheritance(q).inspect(text).state,'defer',q);
-  assert.equal(inspectExcerpt('When was this bridge built?','The bridge was destroyed in 2015.',220).state,'missing');
+  assert.equal(inspectExcerpt('When was this bridge built?','The bridge was destroyed in 2015.',220).state,'advisory');
 });
 
 test('measurements are exact rational values in a dimension, not stray numerals',()=>{

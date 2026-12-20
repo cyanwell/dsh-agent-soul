@@ -13,7 +13,7 @@ const {createEchoGraphHmmTracker}=await lib('db/echo-graph-hmm.mjs');
 const {ensureGraphSchema}=await lib('db/echo-graph.mjs');
 const {createHmmActiveDispatcher}=await lib('organs/hmm-active-dispatcher.mjs');
 const {createReflexArcEngine}=await lib('db/echo-reflex.mjs');
-test('automatic reflex and graph routes hold an incompatible event without destroying a manual source',async t=>{
+test('automatic reflex and graph routes mark a changed event without destroying a manual source',async t=>{
 const dir=mkdtempSync(join(tmpdir(),'ion-delivery-'));
 const meta=openMetaStore({path:join(dir,'meta.sqlite'),mode:'readwrite'});
 const graph=openMetaStore({path:join(dir,'echo-graph.db'),mode:'readwrite'});
@@ -70,7 +70,7 @@ try{
  assert(d.getLoadedChainBlock('A')?.includes('2016'));
  const held=await turn('A',wrong);
  assert.equal(held.pushed?.session,undefined);
- assert.equal(held.topCandidates.find(c=>c.session==='curator')?.missingAnswerKind,'event');
+ assert.equal(held.topCandidates.find(c=>c.session==='curator')?.answerCaution,'event');
  assert(!d.getLoadedChainBlock('A'));
  assert(!d.consumePendingMcpDelta('A'));
  const arc=createReflexArcEngine({db});
@@ -78,14 +78,20 @@ try{
    const read=(q,opts={})=>arc.reflexL1(q,{limit:3,enableVector:false,evidenceRoute:'lexical',
      echoSourceId:'gallery',preferMetaOnly:true,ftsCandidateLimit:30,budgetMs:8000,...opts});
    const decision=await read(wrong);
-   assert.equal(decision.deliveryReview?.reasons.event,1,JSON.stringify(decision.items));
-   assert.equal(decision.items[0].hintOnly,true);
-   assert(!decision.items[0].snippet);
-   assert.match(decision.verificationHint,/事件/);
+   assert.equal(decision.deliveryReview?.advisories.event,1,JSON.stringify(decision.items));
+   assert.equal(decision.items[0].answerCaution,'event');
+   assert.match(decision.items[0].verificationHint,/事件/);
    const manual=await read(wrong,{forceDeep:true});
    assert.equal(manual.items[0].ptr,decision.items[0].ptr);
    assert.equal(manual.items[0].echoSourceId,decision.items[0].echoSourceId);
    assert.match(manual.items[0].snippet,/2016/);
+   assert.equal(manual.items[0].snippet,decision.items[0].snippet);
+   assert.equal(manual.items[0].score,decision.items[0].score);
+   assert.equal(manual.items[0].answerCaution,undefined);
+   const cold=await turn('B',wrong);
+   assert.equal(cold.topCandidates.find(c=>c.session==='curator')?.answerCaution,'event');
+   assert.match(d.getLoadedChainBlock('B'),/待核实/);
+   assert.match(d.getLoadedChainBlock('B'),/2016/);
    const ask='Which team designed the mural for Beacon Harbor?';
    const requested=await read(ask,{echoSourceId:'pier',forceDeep:true});
    const projected=await read(ask,{echoSourceId:'pier'});

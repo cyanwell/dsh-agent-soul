@@ -156,6 +156,7 @@ pub trait DesktopLink: Send + Sync {
 /// 电脑端 `/api/memory/recall` 返回的单条只读记忆命中。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteRecallItem {
+    pub needs_review: bool,
     pub ptr: String,
     pub snippet: String,
     /// 统一校准后的相关度分数（`[0, 1]`）。
@@ -490,7 +491,8 @@ async fn recall_request(
                             .unwrap_or_default();
                         let t = it.get("t").and_then(Value::as_str).map(str::to_string);
                         let attributed_to = it.get("attributedTo").and_then(Value::as_str).unwrap_or("pc").to_string();
-                        Some(RemoteRecallItem { ptr, snippet, score, raw_score, normalized_score, source, channels, t, attributed_to })
+                        let needs_review = it.get("answerCaution").and_then(Value::as_str).is_some_and(|s|!s.is_empty());
+                        Some(RemoteRecallItem { ptr, snippet, needs_review, score, raw_score, normalized_score, source, channels, t, attributed_to })
                     })
                     .collect::<Vec<_>>()
             })

@@ -366,6 +366,7 @@ impl RemoteRecallProvider for LinkRemoteRecallProvider {
                         .items
                         .into_iter()
                         .map(|it| FederatedHit {
+                            needs_review: it.needs_review,
                             ptr: it.ptr,
                             snippet: it.snippet,
                             score: it.normalized_score.unwrap_or(it.score),
