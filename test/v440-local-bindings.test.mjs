@@ -100,3 +100,143 @@ test('ability and obligation cannot be silently exchanged',()=>paired([
   ['Which staff must sign the form?', 'Employees may arrive early. All are required to sign the form.'],
   ['Which groups should we compare?', 'Blue should be compared to green.'],
 ]));
+
+test('opposition needs the same local neighbor; word senses are not transitive',()=>paired([
+  ['Which shop holds a temporary license?', 'Café 5 holds a temporary license.', 'Café 5 holds a permanent license.'],
+  ['Which line allows voluntary participation?', 'Line B allows voluntary participation.', 'Line A requires involuntary participation.'],
+  ['Which box uses a dry filter?', 'The box uses a dry filter and a wet sponge.', 'This box uses a wet filter.'],
+  ['Where is the dry filter?', 'The box is wet. Check the filter.'],
+  ['Which shop holds a temporary license?', 'The license is pending. A permanent employee will call.'],
+  ['Which gallery was built earlier than the hall?', 'The hall was built later than Gallery One.'],
+]));
+
+test('lack of a literal negative does not refute an implicit negative response',()=>paired([
+  ['Which routes did not run?', 'The tram stayed in the depot.'],
+  ['Who did not participate?', 'The third member stayed home.'],
+  ['Who failed to complete the form?', 'Mira left the last page blank.'],
+  ['Who was not admitted?', 'The guard turned Lou away.'],
+  ['What year did the plan fail?', 'The plan fell apart in 1997.'],
+  ['When did the shop refuse to open?', 'The shutters stayed down all summer.'],
+  ['哪种设备不能随身携带？','大件音响必须托运。'],
+  ['哪位选手没有参加？','小李当时正在休假。'],
+  ['哪条路线没有运行？','东线当日因雪封路。'],
+  ['What did not need approval?', 'Applications are exempt from review.'],
+  ['Which teams did not receive medals?', 'Team C received certificates alone.'],
+  ['What could not be copied?', 'The archive was locked.'],
+  ['What work was never published?', 'The manuscript remained in the family archive.'],
+]));
+
+test('an event in an unrelated sentence cannot invalidate an otherwise possible date',()=>paired([
+ ['When was Harbor Hospital closed?', 'Its last patient left in 2018. The city published a report afterwards.', 'Harbor Hospital was founded by a local group in 2018.'],
+ ['When was the bridge demolished?', 'The bridge was destroyed in 2018.'],
+ ['When was the station purchased?', 'The station was bought in 2001.'],
+ ['When did the station close?', 'The station welcomed commuters until 2011.'],
+ ['When was the vessel constructed?', 'The vessel was built in 1907.'],
+ ['When was the gallery opened?', 'The gallery welcomed its first visitors in 2011. The curator was born in 1955.'],
+ ['What year was the system approved?', 'The committee was elected in 2006. Final consent dates to 2010.']
+]));
+
+test('event time is not inherited from a proposal, a different predicate or a neighboring milestone',()=>paired([
+  ['When was the dock constructed?', 'The dock was built by the city in 2010.', 'The dock was proposed by the city in 2010.'],
+  ['When did the gallery open?', 'The gallery opened in a converted home in 2015.', 'The gallery was closed for renovations in 2015.'],
+  ['When was the contract signed?', 'The contract was signed in 2010.', 'The contract had to be signed before construction could start in 2010.'],
+  ['When did the studio publish its annual report?', 'The studio released its annual report in 2011.', 'The studio proposed publishing its annual report in 2011.'],
+  ['When did the club close?', 'The club closed permanently in 2016.', 'The club was founded by the director in 2016.'],
+  ['When did the dancers arrive?', 'The dancers arrived at the venue in 2022.', 'The dancers were expected to arrive in 2022.'],
+  ['Which work was finished before the 17th century?', 'The work dates to the 16th century.', 'The work dates to the 17th century.'],
+  ['When did the museum open?', 'The museum first welcomed visitors in 2002.'],
+  ['When did the museum open?', 'The museum has been welcoming visitors since 2002.'],
+  ['When was the library founded?', 'Many branches closed in 1988. Its origins go back to 1812.'],
+  ['When was the school founded?', 'Its founding coincided with the 2010 festival.'],
+  ['When was the project scheduled to start?', 'The project was expected to start in 2012.'],
+  ['When did the park open?', 'The park would open an annex in 2014. The park opened in 2010.'],
+  ['When was construction originally scheduled?', 'It was originally set to start in 2008.'],
+  ['剧场最初预计什么时候开业？','原定于2001年开业。'],
+  ['剧场什么时候开业？','剧场在2002年开业。','剧场在2002年计划开业。'],
+]));
+
+test('binding two known labels to the wrong noun cannot make a new entity or permission',()=>paired([
+  ['Who authorized Lena’s permit?', 'Jo authorized Lena’s permit.', 'Lena arrived. Jo authorized Robin’s permit.'],
+  ['Which school issued a permit to Ella?', 'Ella received a permit from North School.', 'Ella issued a permit to North School.'],
+  ['What caused Night Fog?', 'Night Fog was caused by a cold front.', 'Night Fog caused a cold front.'],
+  ['What resulted from Blue Smoke?', 'Blue Smoke led to red skies.', 'Blue Smoke resulted from red skies.'],
+  ['Which part belongs to the first edition?', 'The first edition includes B.', 'The second edition includes B.'],
+  ['What was the third trial called?', 'The 3rd trial was named Jet.', 'The 4th trial was named Jet.'],
+  ['Which team finished before the first trial?', 'The club finished before trial 1.'],
+  ['Which route is the only one open?', 'Only the west lane is open.', 'The west lane is one of several open lanes.'],
+  ['Who received the “red stamp”?', 'Sam received the “red stamp”.', 'Sam received the “blue stamp”. Ina received a red ticket.'],
+  ['Who approved Sam’s proposal?', 'Sam called. His proposal was approved by Jo.'],
+  ['Who helped West Shore?', 'West Shore helped the band. The band helped West Shore.'],
+  ['What caused Night Fog?', 'A cold front led to Night Fog.'],
+  ['Where is the second edition of the book?', 'Second edition, shelf three.'],
+]));
+
+test('possibility and a decision are different propositions even with identical participants',()=>paired([
+  ['Who approved the new route?', 'The board approved the new route.', 'The board would approve the new route if costs fell.'],
+  ['Which tickets did the gallery issue?', 'The gallery issued day tickets.', 'The gallery was planning to issue day tickets.'],
+  ['Who signed the document?', 'Lena signed the document.', 'Lena had to sign the document before release.'],
+  ['Which form was accepted?', 'Form A was accepted.', 'Form A could be accepted if countersigned.'],
+  ['Who was elected?', 'The board considered Lee. Jo was elected.', 'Jo might be elected.'],
+  ['谁签署了新协议？','委员会签署了新协议。','委员会拟于下周签署新协议。'],
+  ['谁批准了调整？','主任批准了调整。','调整须由主任批准。'],
+  ['谁会批准调整？','调整须由主任批准。'],
+  ['Who approved the new route?', 'The board would approve it if costs fell. The board approved the new route in June.'],
+  ['Who could approve the new route?', 'The board would approve it if costs fell.'],
+  ['Who signed the document?', 'Lena signed it before the contract could expire.'],
+  ['Who might be elected?', 'Jo might be elected.'],
+  ['What was expected to happen?', 'The tides were expected to rise.'],
+]));
+
+test('semantic modifiers stay attached to their own heads and comparisons can invert roles',()=>paired([
+  ['Which port handles more cargo than South Bay?', 'South Bay handles less cargo than Delta.', 'Delta handles less cargo than South Bay.'],
+  ['Which city opened fewer schools than River City?', 'River City opened more schools than Elm.', 'River City opened fewer schools than Elm.'],
+  ['What did North River College publish?', 'North River College published a journal.', 'North River Library published a journal. West Bay College published a catalog.'],
+  ['Who designed Green Harbor Gallery?', 'Green Harbor Gallery was created by Sana.', 'Sana created Green Harbor Museum and Blue Harbor Gallery.'],
+  ['Which building hosts the Bay View Orchestra?', 'The Bay View Philharmonic Orchestra is in Sunset Hall.'],
+  ['Who manages Blue Lake?', 'Blue Lake (BL) is managed by Jo.'],
+  ['What does “river glass” mean?', 'River glass was the studio name for green glass.'],
+  ['What is the first name of Durand?', 'It was Camille Durand who started it.', 'Durand started it.'],
+  ['Which stops did every rider visit?', 'Every rider visited South Park.', 'Not every rider visited South Park.'],
+  ['Who was the only member?', 'Dana was the only member.', 'Dana was one of many members.']
+]));
+
+test('a literal compound and two unrelated occurrences are different evidence',()=>paired([
+  ['Who described “crystal paper”?', 'Jo described crystal paper.', 'Jo described a crystal lens. A paper label was added.'],
+  ['What is “new frame rate”?', 'New frame-rate is a rendering option.', 'The new display rate changes with each frame.'],
+  ['Who created “Harbor Light”?', 'Harbor Light was created by Lin.', 'The light changed in the harbor.'],
+  ['Where is “Silver Pond”?', 'The nearby lake is called Silver Pond.'],
+  ['What did the caption say about “North Gallery”?', 'The gallery in the north wing was called North Gallery.'],
+  ['What does “USB” mean?', 'Universal Serial Bus.'],
+]));
+test('causal operator and alleged action must belong to the queried event',()=>paired([
+  ['When was the license granted?', 'The license was granted in April 2003.', 'Approval of the license was requested in 2003.'],
+  ['When did the committee approve the new site?', 'They accepted the new site in July 2015.', 'In 2015 the proposal was awaiting approval by the committee.'],
+  ['When was the stadium built?', 'The stadium was built in 2009.', 'Plans for the construction of the stadium were announced in 2009.'],
+  ['When did the studio close?', 'The studio closed in 2018.', 'The studio considered closing in 2018.'],
+  ['When did the board approve the plan?', 'Approval was requested in 2010. The board approved the plan in 2011.'],
+  ['When did they request approval?', 'The board requested approval in 2015.'],
+  ['When was the project proposed?', 'The specification was proposed in 2018.'],
+]));
+test('generative invariants over alternative names, dates and orientations',()=>{
+  let checked=0;
+  for(const a of ['Aster Group','Gale Services','Marble Mill','Mint PLC','Pepper Hill']){
+    for(const b of ['Indigo Works','Sky Bay','Orange Hall','Seaside','Arrow Park']){
+      for(const year of [1878,1944,2001,2027]){
+        for(const [active,passive] of [['acquired','acquired'],['bought','bought'],['hired','hired'],['replaced','replaced']]){
+          const q='Who '+active+' '+a+'?';
+          const rule=compileAnswerInheritance(q);
+          for(const [line,state] of [
+            [b+' '+active+' '+a+' in '+year+'.','defer'],
+            [a+' was '+passive+' by '+b+' in '+year+'.','defer'],
+            [a+' '+active+' '+b+' in '+year+'.','reopen'],
+            [b+' was '+passive+' by '+a+' in '+year+'.','reopen'],
+          ]){
+            assert.equal(rule.inspect(line).state,state,q+' '+line);
+            checked++;
+          }
+        }
+      }
+    }
+  }
+  assert.equal(checked,1600);
+});

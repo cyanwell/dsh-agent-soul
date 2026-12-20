@@ -10,11 +10,14 @@ const lexicon=[
   ['successor','succeed(?:s|ed)?|follow(?:s|ed)?|replace(?:s|d)?|preceded by','succeeded by|followed by|replaced by|preced(?:e|es|ed)'],
   ['contain','contain(?:s|ed)?|include(?:s|d)?|encompass(?:es|ed)?','(?:a |an )?(?:member|part|portion|component|subset|subdivision) of|belongs? to|included in|contained in'],
   ['inside','located (?:in|within)|situated (?:in|within)|lies? (?:in|within)|is (?:in|within)|are (?:in|within)','is home to'],
+  ['cause','caused?|causes|leads? to|led to|results? in|resulted in|triggers?|triggered','caused by|results? from|resulted from|triggered by|due to'],
+  ['help','helps?|helped|assisted|assists','helped by|assisted by'],
+  ['transfer','(?:issued|sent|gave|delivered|donated|granted) [^,.!?;:]+? to','(?:received|obtained|accepted) [^,.!?;:]+? from'],
   ['size','(?:larger|bigger) than','smaller than'],
   ['height','(?:taller|higher) than','(?:shorter|lower) than'],
   ['distance','(?:farther|further|longer) than','(?:nearer|closer|shorter) than'],
   ['age','older than','younger than'],
-  ['count','(?:greater|more) than','(?:less|fewer) than'],
+  ['count','(?:greater|more)(?: [a-z-]+){0,3} than','(?:less|fewer)(?: [a-z-]+){0,3} than'],
   ['speed','faster than','slower than'],
 ].map(([relation,direct,inverse])=>({relation,
   pattern:new RegExp('\\b(?:('+inverse+')|('+direct+'))\\b','iu'),
@@ -50,9 +53,9 @@ function English(row,entry,question) {
   return m[1]?[right,left]:[left,right];
 }
 function chinese(row) {
-  const passive=/^([^。！？?，,]{1,36}?)被([^。！？?，,]{1,36}?)(收购|聘用|管理|创建|替代)(?:了)?$/u.exec(row);
+  const passive=/^([^。！？?，,]{1,36}?)被([^。！？?，,]{1,36}?)(收购|聘用|管理|创建|替代|引起|导致|帮助)(?:了)?$/u.exec(row);
   if(passive)return {relation:passive[3],sides:[passive[2],passive[1]]};
-  const m=/^([^。！？?，,]{1,36}?)(属于|包含|收购|聘用|管理|创建|替代)(?:了)?([^。！？?，,]{1,36})$/u.exec(row);
+  const m=/^([^。！？?，,]{1,36}?)(属于|包含|收购|聘用|管理|创建|替代|引起|导致|帮助)(?:了)?([^。！？?，,]{1,36})$/u.exec(row);
   if(!m)return null;
   if(m[2]==='属于')return {relation:'包含',sides:[m[3],m[1]]};
   return {relation:m[2],sides:[m[1],m[3]]};
