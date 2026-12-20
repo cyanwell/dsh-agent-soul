@@ -3194,18 +3194,26 @@ async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
     cfg_probe.snowluma.webui_port = free_port;
 
     let mgr = SnowLumaManager::new();
-    let t0 = Instant::now();
-    // 仅当 PATH 中有 node 时执行子进程非阻塞返回验证
-    if std::process::Command::new("node")
+    // Measure service startup separately from locating and launching the
+    // test dependency. Missing Node must fail on CI, not silently skip.
+    let discovery = Instant::now();
+    let node_ready = std::process::Command::new("node")
         .arg("-v")
         .output()
-        .is_ok()
-    {
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    let discovery_elapsed = discovery.elapsed();
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(node_ready, "Node.js is required to exercise cold startup");
+    }
+    if node_ready {
+        let t0 = Instant::now();
         let start_res = mgr
             .start_snowluma(&cfg_probe)
             .await
             .expect("start_snowluma");
         let elapsed = t0.elapsed();
+        let stop_res = mgr.stop_snowluma();
         assert!(start_res.ok);
         assert!(start_res.started);
         assert!(!start_res.ready);
@@ -3213,9 +3221,8 @@ async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
         assert!(start_res.pid.is_some());
         assert!(
             elapsed < Duration::from_secs(6),
-            "start_snowluma 必须在几秒内快速返回防 502，实际耗时: {elapsed:?}"
+            "start_snowluma took {elapsed:?}, expected <6s (separate Node check: {discovery_elapsed:?})"
         );
-        let stop_res = mgr.stop_snowluma();
         assert!(stop_res.ok);
         assert_eq!(stop_res.stopped_pid, start_res.pid);
     }
