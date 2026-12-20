@@ -1,5 +1,5 @@
-// Reproduce a frozen delivery audit using the SQuAD 2.0 training partition. Requires
-// JSON (CC BY-SA 4.0, https://rajpurkar.github.io/SQuAD-explorer/).
+// Reproduce a frozen delivery audit using the SQuAD 2.0 training partition
+// or the CMRC 2018 dev JSON (CC BY-SA 4.0). Only SQuAD has negative cases.
 // No dataset text is bundled or emitted. A supplied paragraph is the scope;
 // this is NOT a chat score, an answer F1 or a measurement of human utility.
 import {createHash} from 'node:crypto';
@@ -16,7 +16,7 @@ if(plan.dataset!==sha(raw)||plan.manifest!==sha(JSON.stringify(plan.rows)))throw
 const byId=new Map();
 const wanted=new Set(plan.rows.map(r=>r.id));
 for(const a of JSON.parse(raw).data) for(const p of a.paragraphs)for(const q of p.qas) if(wanted.has(q.id)){
-  byId.set(q.id,{question:q.question,text:p.context,answers:q.answers.map(x=>x.text),source:'article-'+sha(p.context).slice(0,18),missing:q.is_impossible,cluster:sha(a.title).slice(0,16)});
+  byId.set(q.id,{question:q.question,text:p.context,answers:q.answers.map(x=>x.text),source:'article-'+sha(p.context).slice(0,18),missing:q.is_impossible??(q.answers.length===0),cluster:sha(a.title).slice(0,16)});
 }
 const rows=plan.rows.map(r=>{
  const pick=byId.get(r.id);
@@ -85,7 +85,7 @@ try {
     if(lines.length!==bodies.length)throw Error('receipt mismatch '+r.id);
     const exposure=lines.join(' ');
     const correct=!r.missing && r.answers.some(ans=>normal(ans)&&exposure.includes(normal(ans)));
-    result.push({id:r.id,cluster:r.cluster,source:r.source,missing:r.missing,received:lines.length>0,route:hit.deliveryReview?.reasons||{},ptrs:hit.items.map(x=>[x.echoSourceId,x.ptr]),
+    result.push({id:r.id,cluster:r.cluster,source:r.source,missing:r.missing,received:lines.length>0,route:hit.deliveryReview?.reasons||{},ptrs:hit.items.map(x=>[x.echoSourceId,x.ptr,x.score]),
       hint:!lines.length&&hit.items.length>0,correct,verdict:hit.verdict,bodyChars:exposure.length,ms:+ms.toFixed(2)});
     if(result.length%50===0) console.log('audited',result.length);
   }
