@@ -516,13 +516,18 @@ export function demandGap(d,visible,source=visible) {
   }
   if(d.person && raw.includes(d.person)&&!hasNameEvidence(raw,d.person))return 'attribute';
   if(reversedRelation(d.relation,raw)||(d.edges.length&&swapped(d.edges,s))||reversedAgent(d.patient,v))return 'relation';
-  const lost=projectionGap(d.projection,compact(visible),raw);if(lost)return lost;
   if(missingObligation(d,s))return 'obligation';
-  if(onlyProposed(d,s))return 'proposed';
-  const sign=oppositeMissing(d,visible,raw);if(sign)return sign;
-  if(contraryPair(d.contrasts,v,s))return 'opposite';
+  const sign=oppositeMissing(d,visible,raw);
+  if(sign && sign!=='polarity')return sign;
   const number=numberSupport(d,s);if(number)return number;
-  return eventGap(d,s,v);
+  if(!sign&&contraryPair(d.contrasts,v,s))return 'opposite';
+  const event=eventGap(d,s,v);
+  if(event&&event!=='modality')return event;
+  // A possible correction or a lost lexical link is useful for inspection.
+  // These flags must not displace an explicit role, value or time conflict.
+  if(sign||event)return sign||event;
+  if(onlyProposed(d,s))return 'proposed';
+  return projectionGap(d.projection,compact(visible),raw);
 }
 
 // A date must attach to a predicate in its own clause. Nouns such as

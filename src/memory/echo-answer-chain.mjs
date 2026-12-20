@@ -94,7 +94,7 @@ export function inspectExcerpt(q,source,limit,{allowRepair=true,rendered,repairT
     // A correction, denial or hypothetical can be the useful reply to a
     // mistaken premise. Keep it as attributed counterevidence on requested
     // recall. It may not become a fact by itself in an active graph push.
-    if(!q.role&&['polarity','proposed','modality'].includes(check.reason))
+    if(!q.role&&check.action==='qualify')
       return {state:'advisory',reason:check.reason,excerpt:original};
     if(check.deliveryCeiling===0)return missing(check.reason);
   }
@@ -179,7 +179,7 @@ export function resolveReplyBundle(approval,lists,{budget=660}={}) {
 }
 
 const labels=Object.freeze({
-  projection:'摘录之外才出现关键关系，当前片段缺少连接依据',
+  projection:'原文后段有更多相关线索，当前片段与它的关系仍需核实',
   'exact-label':'名称与原文不一致',identifier:'标识尚未对齐',attribute:'所问属性没有原文依据',
   obligation:'原文仅表示可选，不能据此推断强制要求',
   proposed:'条件或意向不足以说明事情已经发生',

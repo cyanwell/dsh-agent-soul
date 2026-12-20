@@ -2621,7 +2621,11 @@ export function compileAnswerInheritance(question, {enabled=true,project=true}={
     constrained:!!demand,
     inspect(visible, original=visible) {
       const reason=demandGap(demand,visible,original);
-      return {state:reason?'reopen':'defer',reason,deliveryCeiling:reason?0:1};
+      // The trust ceiling is about direct answer authority, not physical
+      // delivery. A qualified counterexample can be useful to its reader.
+      const advisory=['polarity','modality','proposed','projection'].includes(reason);
+      return {state:reason?'reopen':'defer',reason,deliveryCeiling:reason?0:1,
+        action:advisory?'qualify':reason?'withhold':'defer'};
     },
   };
 }

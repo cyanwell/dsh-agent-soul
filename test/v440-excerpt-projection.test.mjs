@@ -20,9 +20,11 @@ test('a projected topic cannot inherit the rest of a sentence by proximity alone
     assert.equal(inspectExcerpt(q,full,v.length).reason,'projection',q);
     const signal=reviewDelivery(q,[{ptr:'p',sourceId:'s',snippet:v}],{limit:v.length,
       lookup:()=>({ptr:'p',sourceId:'s',text:full})});
-    assert.equal(signal.items[0].hintOnly,true);
+    assert.equal(signal.items[0].answerCaution,'projection');
+    assert.equal(signal.items[0].snippet,v);
     assert.equal(signal.items[0].ptr,'p');
-    assert.equal(signal.report.reasons.projection,1);
+    assert.equal(signal.report.held,0);
+    assert.equal(signal.report.advisories.projection,1);
   }
 });
 

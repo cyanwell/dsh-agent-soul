@@ -432,6 +432,7 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     const it = topItems[i];
     const flags = [];
     if (it.pagedInFromCold) flags.push('冷库回页');
+    if (it.answerCaution === 'projection') flags.push('待核实 · 后文有补充线索，请按门牌核对关系');
     if (it.answerCaution === 'polarity') flags.push('待核实 · 可能是反例，不能据此肯定前提');
     if (it.answerCaution === 'proposed' || it.answerCaution === 'modality') flags.push('待核实 · 计划或条件不能证明已发生');
     if (it.superseded) flags.push('已废止旧结论');

@@ -91,8 +91,9 @@ try{
    const projected=await read(ask,{echoSourceId:'pier'});
    assert.equal(projected.items[0]?.ptr,requested.items[0]?.ptr);
    assert.equal(projected.items[0]?.score,requested.items[0]?.score);
-   assert.equal(projected.deliveryReview?.reasons?.projection,1,JSON.stringify([projected.verdict,projected.deliveryReview]));
-   assert(projected.items[0].hintOnly&&!projected.items[0].snippet);
+   assert.equal(projected.deliveryReview?.advisories?.projection,1,JSON.stringify([projected.verdict,projected.deliveryReview]));
+   assert.equal(projected.items[0].answerCaution,'projection');
+   assert.equal(projected.items[0].snippet,requested.items[0].snippet);
    assert.match(requested.items[0].snippet,/Beacon Harbor/);
    const correct=await read(later);
    assert.match(correct.items[0].snippet,/2016/);
