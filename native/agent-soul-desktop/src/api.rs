@@ -358,6 +358,7 @@ pub enum ApiEvent {
     },
     EchoV3ObservatorySnapshot(Result<serde_json::Value, String>),
     EchoV3Recall(Result<serde_json::Value, String>),
+    PulseReview(Result<serde_json::Value, String>),
     EchoV3Action(Result<serde_json::Value, String>),
     EchoV31Overview(Result<EchoV31OverviewResponse, String>),
     EchoV31HygieneScan(Result<EchoV31HygieneScanResponse, String>),
@@ -6469,6 +6470,21 @@ impl ApiHub {
                 (Err(e), _, _, _) => Err(e),
             };
             let _ = tx.send(ApiEvent::EchoV3ObservatorySnapshot(bundle));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn pulse_review(&self, command: Option<Value>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let method = if command.is_some() { Method::POST } else { Method::GET };
+            let body = command.map(|v| v.to_string().into_bytes());
+            let event = request_json_lenient::<Value>(
+                &cfg, method, "/api/echo/pulse-review", body, Duration::from_secs(7),
+            ).await;
+            let _ = tx.send(ApiEvent::PulseReview(event));
             notify_repaint(&repaint);
         });
     }

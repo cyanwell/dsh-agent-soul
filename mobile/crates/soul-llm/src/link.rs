@@ -131,6 +131,9 @@ pub struct LinkHealth {
 
 /// 传输层接口：界面和 FFI 只认它，以后加远程通道不用改上层。
 pub trait DesktopLink: Send + Sync {
+    fn pulse_review<'a>(&'a self, _token: &'a str, _command: Option<Value>, _cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>> {
+        Box::pin(async { Err(invalid("PULSE_UNAVAILABLE", "link", "当前连接没有约定复核接口")) })
+    }
     fn pair<'a>(&'a self, code: &'a str, label: &'a str, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Paired, LinkError>>;
     fn health<'a>(&'a self, token: Option<&'a str>, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<LinkHealth, LinkError>>;
     fn recent<'a>(
@@ -295,6 +298,14 @@ impl HttpsLink {
 }
 
 impl DesktopLink for HttpsLink {
+    fn pulse_review<'a>(&'a self, token: &'a str, command: Option<Value>, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>> {
+        Box::pin(async move {
+            let method = if command.is_some() { Method::POST } else { Method::GET };
+            let (value, _) = self.call(method, "/api/memory/pulse", Some(token), command, cancel).await?;
+            Ok(value)
+        })
+    }
+
     fn pair<'a>(&'a self, code: &'a str, label: &'a str, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Paired, LinkError>> {
         Box::pin(async move {
             let code = check_pair_code(code)?;
@@ -721,6 +732,14 @@ fn percent_decode(s: &str) -> String {
 }
 
 impl DesktopLink for LanLink {
+    fn pulse_review<'a>(&'a self, token: &'a str, command: Option<Value>, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>> {
+        Box::pin(async move {
+            let method = if command.is_some() { Method::POST } else { Method::GET };
+            let (value, _) = self.call(method, "/api/memory/pulse", Some(token), command, cancel).await?;
+            Ok(value)
+        })
+    }
+
     fn pair<'a>(&'a self, code: &'a str, label: &'a str, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Paired, LinkError>> {
         Box::pin(async move {
             let code = check_pair_code(code)?;

@@ -63,6 +63,7 @@ import {
   settleTurnBudgetGeneration,
 } from '../vctx/budget-arbiter.mjs';
 import { createHuanqiAuditor } from '../memory/echo-information-inheritance.mjs';
+import { originSeqs, prepareOriginLedger, verifyOrigins } from '../memory/huanqi/origin-ledger.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -1317,6 +1318,7 @@ function readActiveFramesPaged(store, sessionId) {
   let skippedBeforeCheckpoint = 0;
   const coveredToSeq = checkpoint ? Number(checkpoint.coveredToSeq) : NaN;
   const boundary = checkpoint ? (Number.isFinite(coveredToSeq) ? coveredToSeq : Number(checkpoint.seq)) : -Infinity;
+  const referenced = originSeqs(checkpoint);
   scan((frame) => {
     if (!frame || frame.type === FRAME.SESSION) return;
     if (frame.type === SUMMARY_FRAME_TYPE) {
@@ -1326,7 +1328,7 @@ function readActiveFramesPaged(store, sessionId) {
     }
     if (!DIALOG_FRAME_TYPES.has(frame.type)) return;
     if (checkpoint && frame.seq === checkpoint.seq) { selected.push(frame); return; }
-    if (Number.isFinite(Number(frame.seq)) && Number(frame.seq) > boundary) selected.push(frame);
+    if (Number.isFinite(Number(frame.seq)) && (Number(frame.seq) > boundary || referenced.has(frame.seq))) selected.push(frame);
     else if (checkpoint) skippedBeforeCheckpoint += 1;
   });
   return { frames: selected, skippedBeforeCheckpoint };
@@ -1684,7 +1686,17 @@ export function applyHuanqiCompactionFidelityGate({
     };
   }
 
-  const frameEntries = Array.isArray(frames) ? extractCompactionSourceEntries(frames) : [];
+  const sourceEntries = Array.isArray(frames) ? extractCompactionSourceEntries(frames) : [];
+  const original = prepareOriginLedger({
+    frames:frames || [], available:opts.originFrames ?? frames ?? [], entries:sourceEntries,
+    sid:sessionId,clean:stripRuntimeInjectForFidelity,permit:opts.canReadOrigin,
+  });
+  if (!original.ok) return {
+    enabled:true,applied:false,summaryText:'',
+    fidelity:{enabled:true,pass:false,prePass:false,gateVersion:'4.4',restoredAnchors:0,
+      restoredItems:[],reasons:[original.reason],elapsedMs:performance.now()-t0},
+  };
+  const frameEntries = original.entries;
   const sourceText = String(originalText || '').trim() || frameEntries.map((e) => e.text).join('\n');
 
   if (!sourceText) {
@@ -1896,13 +1908,26 @@ export function applyHuanqiCompactionFidelityGate({
   if (!rawSummary.trim()) {
     finalAudit = { ...finalAudit, pass: false, reasons: ['empty_summary', ...finalAudit.reasons] };
   }
+  // Repair explicit user constraints even if the average passed.
+  for (const row of original.obligations) {
+    if (finalSummaryText.replace(/\s+/g,' ').includes(row.raw)) continue;
+    if (restoredItems.length>=maxRestoreAnchors) break;
+    const restored={...row,kind:'source_condition',type:'condition',ptr:`v4log:${sessionId}#seq=${row.seq}`};
+    restoredItems.push(restored);
+    finalSummaryText=appendAnchorLines(finalSummaryText,[restored]);
+    applied=true;
+  }
+  if (rawSummary.trim() && restoredItems.some(row=>row.kind==='source_condition')) finalAudit=audit(finalSummaryText);
+  const reverseFailure = original.check(finalSummaryText);
+  if (reverseFailure) finalAudit = {...finalAudit,pass:false,reasons:[...finalAudit.reasons,reverseFailure]};
   return {
     enabled: true,
     applied,
     summaryText: finalSummaryText,
     fidelity: {
       enabled: true,
-      gateVersion: 'v4.3.3',
+      gateVersion: 'v4.4.0',
+      ...(original.origins ? {origins:original.origins} : {}),
       preRetention: preAudit.retention,
       retention: finalAudit.retention,
       preCriticalRetention: preAudit.criticalRetention,
@@ -2080,7 +2105,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
     sessionId: plan.sid,
     coveredFromSeq: plan.coveredFromSeq,
     coveredToSeq: plan.coveredToSeq,
-    opts: checkpointOpts,
+    opts: {...checkpointOpts, originFrames:plan.rawFrames, canReadOrigin:store.canReadOrigin?.bind(store) ?? checkpointOpts.canReadOrigin},
   });
   const finalSummaryText = gateOut.summaryText;
   const fidelity = gateOut.fidelity;
@@ -4263,6 +4288,12 @@ export function prepareHarnessContext({
     }
     if (!raw.length && store && typeof store.recent === 'function') raw = store.recent(sid, fetchLimit);
     const win = selectActiveWindowFrames(raw);
+    // A checkpoint whose original is gone must not reconstruct it on a read.
+    if (win.checkpoint?.compactionFidelity?.origins &&
+        !verifyOrigins(win.checkpoint.compactionFidelity.origins, raw, sid, stripRuntimeInjectForFidelity, store.canReadOrigin?.bind(store)).ok) {
+      win.frames=win.frames.filter(f=>f!==win.checkpoint);
+      win.checkpoint=null;
+    }
     if (paged) win.skippedBeforeCheckpoint = paged.skippedBeforeCheckpoint;
     const projected = effectiveCacheMode === 'sliding-fold'
       ? foldOldToolResultFrames(win.frames, {

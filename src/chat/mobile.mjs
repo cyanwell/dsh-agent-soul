@@ -35,6 +35,7 @@
 //   没搬的那些会回 410（不是 404）—— 「刻意关掉」和「没这个路由」必须能分开。
 
 import http from 'node:http';
+import { pulseReply } from '../memory/echo-pulse-review.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -533,6 +534,7 @@ const ROUTES = Object.freeze([
   'GET /', 'POST /api/pair', 'GET /api/recent', 'POST /api/send', 'GET /api/status',
   'GET /api/memory/status', 'GET /api/memory/export', 'POST /api/memory/import',
   'POST /api/memory/recall', 'GET /api/pointer/open',
+  'GET /api/memory/pulse', 'POST /api/memory/pulse',
   'WS ' + ACP_WS_PATH,
 ]);
 
@@ -864,6 +866,20 @@ export function createMobileServer({
       }
 
       // —— v4.3 联邦只读记忆召回（以 PC 端为主库，只读、零写盘、2500ms 硬超时保护、出站隐私脱敏）——
+      if(p==='/api/memory/pulse'){
+        if(!['GET','POST'].includes(req.method))return json(res,405,{ok:false,error:'METHOD_NOT_ALLOWED'});
+        if(crossOrigin(req))return json(res,403,{ok:false,error:'CROSS_ORIGIN'});
+        if(!authed || !device?.id)return pairingRequired(res);
+        let command=null;
+        if(req.method==='POST'){
+          const body=await readJsonBody(req,64*1024);
+          if(body.error||!body.value)return json(res,400,{ok:false,error:'INVALID_REQUEST'});
+          command=body.value;
+        }
+        res.setHeader('Cache-Control','no-store');
+        const reply=pulseReply(loop?.__echoKernel?.pulseReview,command,{mobile:true,device:'mobile:'+device.id});
+        return json(res,reply.status,reply.body);
+      }
       if (p === '/api/memory/recall' && req.method === 'POST') {
         if (crossOrigin(req)) {
           return json(res, 403, {

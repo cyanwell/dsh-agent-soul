@@ -42,6 +42,13 @@ fn desktop_federated(
             }
             ("GET", "/api/status") => json_reply(200, json!({"ok": true, "service": "agent-soul mobile chat", "auth": {"mode": "pairing", "paired": authed}})),
             _ if !authed => json_reply(401, json!({"ok": false, "error": "PAIRING_REQUIRED"})),
+            ("GET", "/api/memory/pulse") => json_reply(200, json!({"ok":true, "schema":"echo-pulse/4.4","items":[{"id":"demo","shared":true,"rev":1}]})),
+            ("POST", "/api/memory/pulse") => {
+                let request=c.json();
+                assert_eq!(request["action"],"done");
+                assert_eq!(request["rev"],1);
+                json_reply(200,json!({"ok":true,"schema":"echo-pulse/4.4","items":[{"id":"demo","rev":2,"state":"done","shared":true}]}))
+            }
             ("POST", "/api/memory/recall") => {
                 if slow_recall.load(Ordering::SeqCst) {
                     // 故意延迟超过 1500ms，验证手机端严格短超时优雅降级不阻塞
@@ -199,6 +206,11 @@ fn ffi19_qr_parse_federated_recall_pointer_open_and_auto_push() {
 
     // 4. 在线联邦召回：命中 PC 主库，打上 origin="pc"，且绝不把电脑记忆写进手机账本
     let ledger_before = engine.status().ledger_rows;
+    let read=rt.block_on(engine.pulse_review(None)).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&read).unwrap()["items"][0]["rev"],1);
+    let done=json!({"action":"done","id":"demo","op":"test-01","rev":1});
+    let saved=rt.block_on(engine.pulse_review(Some(done.to_string()))).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["items"][0]["state"],"done");
     let rec = rt.block_on(engine.remote_echo_recall("星云联邦".into(), 6)).unwrap();
     assert!(rec.online);
     assert_eq!(rec.authority, "pc");

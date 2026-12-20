@@ -1,5 +1,7 @@
 # AgentSoul
 
+**开发分支 v4.4.0-dev.1**　[开发与验收方案](docs/v4/echo-4.4-plan.md) · [ECHO 与换气技术论文](docs/v4/echo-huanqi-4.4.md) · [开发版说明](docs/releases/release-notes-4.4.0-dev.1.md)。开发版本尚未发布。以下下载链接指向已发布的稳定版。
+
 **v4.3.3 · 让 AI 记得下一步**　[下载 Windows 与 Android](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.3.3) · [体验 ION 月蝶星潮](https://agentsoul.ink/) · [查看 ECHO 检索对照与限制](https://github.com/cyanwell/dsh-agent-soul/blob/v4.3.3/docs/echo-4.3.3-evidence-audit.md) · [本版验收与 4.3.4 计划](https://github.com/cyanwell/dsh-agent-soul/blob/v4.3.3/docs/releases/4.3.3-acceptance.md)
 
 在“记忆 → 记忆观测台”输入问题，可以查看系统用了哪些线索、是否使用向量，再打开对应原文。遇到只写了开场时间、却询问散场时间的问题，相关通知会保留为待核实线索。

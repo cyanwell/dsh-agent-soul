@@ -91,6 +91,8 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/hmm/state',
   '/api/echo/hmm/candidates',
   '/api/echo/kernel/status',
+  '/api/echo/pulse-review',
+  '/api/echo/cold-review',
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
@@ -105,6 +107,7 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
 ]);
 
 export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
+  'POST /api/echo/pulse-review': '图脉冲约定复核与用户确认',
   'POST /api/echo/graph/enrich': '增量构建 echo-graph.db 三类跨平台拓扑桥边（mo_anchor / semantic_bridge / co_entity）',
   'POST /api/echo/hmm/observe': '向会话级 HMM 图脉冲推进一轮观测（返回 Top-1 主动推送与推理链）',
   'POST /api/echo/hmm/ack': '确认采纳推送记忆，记入 echo-graph.db gn.calls + 1',
@@ -608,6 +611,15 @@ function readWordNeighbors(metaDb, echoSourceId, namespace, session, seq, radius
   } catch {
     return { before: [], after: [] };
   }
+}
+
+import { pulseReply } from '../memory/echo-pulse-review.mjs';
+import { reviewColdOrigins } from '../memory/echo-cold-review.mjs';
+
+function readColdSnapshot(store,options){
+  store.db.exec('BEGIN');
+  try {return reviewColdOrigins(store,options);}
+  finally {store.db.exec('ROLLBACK');}
 }
 
 export async function handleEchoQueryHttp(req, res, deps = {}) {
@@ -1637,6 +1649,38 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   // ── 12. ECHO v3.0 统一神经记忆总线与 Darwin-ECHO 观测/控制路由 ─────────────
+  if(p==='/api/echo/cold-review'){
+    if(!isGetOrHead)return rejectMethod(res,'GET');
+    if(!checkAuth(req,res,url,deps))return true;
+    res.setHeader?.('Cache-Control','no-store');
+    const opened=openReadonlyMeta(deps,metaDbPath);
+    if(!opened.store){sendJson(res,503,{ok:false,code:opened.code,error:opened.error},isHead);return true;}
+    try {
+      const options=Object.fromEntries(url.searchParams);
+      const value=opened.store.db.isTransaction
+        ? reviewColdOrigins(opened.store,options)
+        : readColdSnapshot(opened.store,options);
+      sendJson(res,200,value,isHead);
+    }catch(e){
+      sendJson(res,400,{ok:false,code:e.code||'COLD_UNAVAILABLE',error:String(e.code||'').startsWith('COLD_')?e.message:'会话来源不可用，请重新核对原件'},isHead);
+    }finally{if(opened.owned)opened.store.close();}
+    return true;
+  }
+  if (p === '/api/echo/pulse-review') {
+    let command=null;
+    if(isGetOrHead) {
+      if(!checkAuth(req,res,url,deps))return true;
+    } else {
+      command=await guardPost(req,res,url,deps,{method,echoKernel,requireKernel:true,readonlyMsg:'当前是只读模式'});
+      if(!command)return true;
+    }
+    const reply=pulseReply(echoKernel?.pulseReview,command);
+    if(isReadonlyMode(deps))reply.body.readOnly=true;
+    res.setHeader?.('Cache-Control','no-store');
+    sendJson(res,reply.status,reply.body,isHead);
+    return true;
+  }
+
   if (p === '/api/echo/kernel/status') {
     if (!isGetOrHead) return rejectMethod(res, 'GET');
     if (!echoKernel) {

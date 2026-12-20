@@ -105,6 +105,7 @@ export const OPTIONAL_V22_ASSET_FILES = Object.freeze([
  * 使用者要自己跑的命令行工具（文档 / howToFix / 迁移说明点名的）。
  */
 export const USER_CLI_TOOLS = Object.freeze([
+  'echo-review-replay.mjs',
   'db-sync.mjs',
   'soul-sync.mjs',
   'echo-index-import.mjs',

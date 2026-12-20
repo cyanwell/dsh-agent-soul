@@ -8,6 +8,10 @@
 //   5. 统一 echo_trace 实时遥测环形缓冲，供桌面端与 Web 端「ECHO 神经观测台」毫秒级可视化。
 
 import fs from 'node:fs';
+import { reviewDelivery } from './echo-answer-chain.mjs';
+import { createPulseReview } from './echo-pulse-review.mjs';
+import { createTurnRecheck } from './echo-recheck.mjs';
+import { proofKey } from './echo-proof.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { openMetaStore } from '../db/index.mjs';
@@ -431,6 +435,8 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     if (it.superseded) flags.push('已废止旧结论');
     if (it.bridgedVia && it.bridgedVia.length) flags.push('2-hop:' + it.bridgedVia[0]);
     if (it.fitnessTier === FITNESS_TIERS.L0) flags.push('L0金牌');
+    const originId=it.echoSourceId||it.sourceId;
+    if(opts.allowRecheck&&originId&&/^[a-z0-9_.:-]{1,128}$/i.test(originId)&&!it.hintOnly)flags.push('来源 '+originId);
     const tag = flags.length ? ` [${flags.join(' · ')}]` : '';
     const hint = it.hintOnly || (verdict === 'ambiguous' && stage !== 'L0');
     if (hint) {
@@ -450,6 +456,9 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     });
   }
 
+  if (opts.allowRecheck && recallResult.traceId && opts.evidenceOut?.some(x=>x.sourceId)) {
+    lines.push('若所引角色、版本或摘录有疑问，可使用 soul_echo_pulse 的 recheck 核对一次原件。traceId='+recallResult.traceId);
+  }
   if (Array.isArray(recallResult.supersededWarnings) && recallResult.supersededWarnings.length > 0) {
     lines.push('  ⚠ 废止告警：' + recallResult.supersededWarnings.slice(0, 2).join('；'));
   }
@@ -468,6 +477,7 @@ export function createEchoMemoryKernel(options = {}) {
   const isReadonly = options.readonly === true || readonlyEnabled();
   const effectiveReadonly = () => isReadonly || readonlyEnabled();
   const dataDir = isReadonly ? null : (options.dataDir || null);
+  const pulseReview = createPulseReview({dataDir:options.dataDir || null,readonly:effectiveReadonly});
   const config = options.config || {};
   const metaPathResolver = typeof options.resolveMetaPath === 'function'
     ? options.resolveMetaPath
@@ -765,7 +775,8 @@ export function createEchoMemoryKernel(options = {}) {
   // 4. 实时可观测统计与追踪缓冲
   const recentTraces = [];
   const outcomeDiagnostics = [];
-  const pendingTraces = new Map(); // traceId -> { traceId, sessionId, query, items, at }
+  const pendingTraces = new Map();
+  const turnRecheck = createTurnRecheck(pendingTraces);
   const counters = {
     totalRecalls: 0,
     l0ShortCircuits: 0,
@@ -1950,10 +1961,18 @@ export function createEchoMemoryKernel(options = {}) {
       let verdict = (rechecked ? crag.verdict : res?.verdict ?? crag?.verdict)
         ?? (filtered.length > 0 ? 'high' : 'abstain');
       const abstained = Boolean(res?.abstained || verdict === 'abstain' || filtered.length === 0);
+      let deliveryReview=res?.deliveryReview || res?.l1?.deliveryReview || null;
       // Check each automatic excerpt, not just the highest-scoring record.
       // A value beyond the rendered text is not evidence the model will see.
       if (verdict === 'high' && !resolvedStage.startsWith('L0')
           && res?.cragContext?.evidenceRoute !== 'hybrid') {
+        const sources=new Map((res?.cragEvidence??[]).map(it=>[it.key,it]));
+        const reviewed=reviewDelivery(q,filtered,{limit:REFLEX_EXCERPT_CHARS,lookup:it=>sources.get(it.key)});
+        filtered.splice(0,filtered.length,...reviewed.items);
+        deliveryReview={...reviewed.report,
+          repaired:Math.max(reviewed.report.repaired,deliveryReview?.repaired||0),
+          held:Math.max(reviewed.report.held,deliveryReview?.held||0),
+          conflict:reviewed.report.conflict||Boolean(deliveryReview?.conflict)};
         const requested = compileDeliveryRequirement(q);
         if (requested) {
           for (const item of filtered) {
@@ -2104,6 +2123,7 @@ export function createEchoMemoryKernel(options = {}) {
         routeReason: resolvedChannels?.vector?.routingReason ?? null,
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
+        deliveryReview,
         l0Bypassed: Boolean(res?.l0Bypassed),
         l0BoostApplied: Boolean(res?.l0BoostApplied),
         rerankerApplied: Boolean(resolvedReranker?.applied || res?.trace?.reranked),
@@ -2132,12 +2152,15 @@ export function createEchoMemoryKernel(options = {}) {
       };
       recordTrace(trace);
 
+      // Empty and abstained requests are opportunities too. Keep the local
+      // trace (no evidence credited) rather than selecting only successful hits.
       if (!abstained && filtered.length > 0) {
         pendingTraces.set(traceId, {
           traceId,
           sessionId: String(sessionId),
           query: q,
           items: filtered,
+          conflict: Boolean(deliveryReview?.conflict),
           at: Date.now(),
         });
         if (pendingTraces.size > MAX_PENDING_TRACES) {
@@ -2296,7 +2319,9 @@ export function createEchoMemoryKernel(options = {}) {
         else if (explicitIgnored && explicitIgnored.has(memId)) cited = false;
         else cited = isMemoryCitedInReply(item, replyText, replyTokens, queryText);
 
-        observations.push({ id: memId, source: cited ? 'cited' : 'ignored' });
+        const disputed=pending.heldKey===proofKey(item);
+        observations.push({ id: memId, source: disputed ? 'rechecked' : cited ? 'cited' : 'ignored' });
+        if (disputed) continue;
         if (cited) counters.citationsRecorded += 1;
         else counters.ignoresRecorded += 1;
         if (diagnostic) continue;
@@ -2340,6 +2365,9 @@ export function createEchoMemoryKernel(options = {}) {
     else runBatchUpdate();
 
     if (shifts.length > 0) refreshFitnessIndexes();
+    const settledTrace=recentTraces.find(t=>t.traceId===pending.traceId);
+    if(settledTrace)settledTrace.delivery={observed:observations.length,rechecked:!!pending.reviewed,
+      notDelivered:Math.max(0,pending.items.length-observations.length)};
     outcomeDiagnostics.push({ traceId: pending.traceId, at: Date.now(), observations });
     if (outcomeDiagnostics.length > 256) outcomeDiagnostics.shift();
 
@@ -2788,6 +2816,7 @@ export function createEchoMemoryKernel(options = {}) {
   }
 
   function close() {
+    pulseReview.close();
     clearModelIdleTimer();
     stopWeeklyScheduler();
     for (const { engine } of reflexEngines.values()) {
@@ -3213,6 +3242,8 @@ export function createEchoMemoryKernel(options = {}) {
     getFitnessSnapshot,
     getDarwinSnapshot,
     getObservabilitySnapshot,
+    pulseReview,
+    turnRecheck,
     getRecentTraces,
     getV31Overview,
     getGeneVault: () => geneVault,

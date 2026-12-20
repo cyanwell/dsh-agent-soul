@@ -1,0 +1,177 @@
+{
+  "version": "echo-opportunities/1",
+  "preparation": [
+    {
+      "event": "opportunity-01",
+      "revision": 1,
+      "group": "batch-1",
+      "coverage": "verified",
+      "completeWindow": true,
+      "independent": true,
+      "derivedFromPush": false,
+      "scale": 8,
+      "overhead": 1,
+      "needs": [
+        "entry",
+        "status"
+      ],
+      "prepared": [
+        "list",
+        "approval"
+      ],
+      "units": [
+        {
+          "id": "original",
+          "root": "list",
+          "cost": 3,
+          "covers": [
+            "entry"
+          ],
+          "available": true
+        },
+        {
+          "id": "decision",
+          "root": "approval",
+          "cost": 1,
+          "covers": [
+            "status"
+          ],
+          "available": true
+        },
+        {
+          "id": "joint",
+          "cost": 7,
+          "covers": [
+            "entry",
+            "status"
+          ],
+          "available": true
+        }
+      ],
+      "need": 1,
+      "baseline": 0.2,
+      "forecast": 0.8,
+      "closed": true,
+      "worlds": [
+        {
+          "observation": "live",
+          "answer": "A"
+        },
+        {
+          "observation": "live",
+          "answer": "B"
+        },
+        {
+          "observation": "inactive",
+          "answer": "none"
+        },
+        {
+          "observation": "inactive",
+          "answer": "none"
+        }
+      ]
+    },
+    {
+      "event": "opportunity-02",
+      "revision": 1,
+      "group": "batch-2",
+      "coverage": "unknown",
+      "completeWindow": false,
+      "independent": true,
+      "scale": 8
+    },
+    {
+      "event": "induced-03",
+      "revision": 1,
+      "group": "batch-1",
+      "coverage": "unknown",
+      "derivedFromPush": true,
+      "need": 1,
+      "baseline": 0.2,
+      "forecast": 0.8,
+      "completeWindow": true
+    }
+  ],
+  "assignments": [
+    {
+      "key": "op-0",
+      "group": "run-0",
+      "revision": 1,
+      "eligible": true,
+      "action": "base",
+      "observed": true,
+      "utility": 0.4,
+      "success": false,
+      "preassigned": true,
+      "comparable": true,
+      "plan": "fabricated",
+      "probabilities": {
+        "base": 0.25,
+        "internal": 0.25,
+        "generic": 0.25,
+        "specific": 0.25
+      }
+    },
+    {
+      "key": "op-1",
+      "group": "run-1",
+      "revision": 1,
+      "eligible": true,
+      "action": "internal",
+      "observed": true,
+      "utility": 0.5,
+      "success": false,
+      "preassigned": true,
+      "comparable": true,
+      "plan": "fabricated",
+      "probabilities": {
+        "base": 0.25,
+        "internal": 0.25,
+        "generic": 0.25,
+        "specific": 0.25
+      }
+    },
+    {
+      "key": "op-2",
+      "group": "run-2",
+      "revision": 1,
+      "eligible": true,
+      "action": "generic",
+      "observed": true,
+      "utility": 0.6,
+      "success": true,
+      "preassigned": true,
+      "comparable": true,
+      "plan": "fabricated",
+      "probabilities": {
+        "base": 0.25,
+        "internal": 0.25,
+        "generic": 0.25,
+        "specific": 0.25
+      }
+    },
+    {
+      "key": "op-3",
+      "group": "run-3",
+      "revision": 1,
+      "eligible": true,
+      "action": "specific",
+      "observed": true,
+      "utility": 0.8,
+      "success": true,
+      "preassigned": true,
+      "comparable": true,
+      "plan": "fabricated",
+      "probabilities": {
+        "base": 0.25,
+        "internal": 0.25,
+        "generic": 0.25,
+        "specific": 0.25
+      }
+    }
+  ],
+  "hypotheticalRates": {
+    "internal": 0.25,
+    "specific": 0.6
+  }
+}

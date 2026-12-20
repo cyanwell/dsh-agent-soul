@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
+<link rel="stylesheet" href="/shared/pulse-review.css">
 <style>
   /* ── 1. 顶部沉浸式统一记忆搜索舞台（月曜星夜 × 墨曜玻璃） ──────────────── */
   .echo-hero {
@@ -1550,7 +1551,7 @@
       <div>
         <h1>
           <span>ECHO 记忆中枢</span>
-          <span class="as-pill info" style="font-size:11px;font-family:var(--font-mono)">ECHO　/　4.3.3</span>
+          <span class="as-pill info" style="font-size:11px;font-family:var(--font-mono)">ECHO　/　4.4</span>
         </h1>
         <div class="echo-hero-sub">
           查原话、追溯更正，或到「记忆观测台」看看本轮对话为什么想起了它。
@@ -1611,8 +1612,9 @@
       </button>
       <button class="as-tab" data-tab="hmm" type="button" aria-selected="false">
         <span class="as-dot info" id="hmmTabDot"></span>
-        <span>HMM 图脉冲 · Top-1 推送</span>
+        <span>图脉冲</span>
       </button>
+      <button class="as-tab" data-tab="review" type="button" aria-selected="false">约定复核</button>
       <button class="as-tab" data-tab="sync" type="button" aria-selected="false">索引与自动同步</button>
       <button class="as-tab" data-tab="doctor" type="button" aria-selected="false">15 项 ECHO 体检</button>
       <button class="as-tab" data-tab="observatory" type="button" aria-selected="false">记忆观测台</button>
@@ -1823,6 +1825,62 @@
   </section>
 
   <!-- Tab 3: HMM 图脉冲 · Top-1 主动推送 -->
+  <section class="tab-panel" id="panel-review">
+    <fieldset data-pulse="controls">
+      <header class="pr-banner">
+        <div class="pr-title">
+          <div class="pr-overline">ECHO &nbsp; / &nbsp; 4.4 &nbsp; · &nbsp; GRAPH PULSE</div>
+          <h2>约定复核</h2>
+          <p>把原来的要求和这次草稿放在一起核对。已处理的事不再催促。</p>
+        </div>
+        <dl class="pr-metrics">
+          <div><dt>待处理</dt><dd data-pulse="n-open">—</dd></div>
+          <div><dt>未复核</dt><dd data-pulse="n-unseen">—</dd></div>
+          <div><dt>已完成</dt><dd data-pulse="n-done">—</dd></div>
+        </dl>
+      </header>
+      <div class="pr-actions pr-row">
+        <div class="pr-row">
+          <button type="button" class="pr-button primary" data-pulse="new">＋ 登记约定</button>
+          <button type="button" class="pr-button" data-pulse="rotate" title="轮流复核最多八项低热约定，不会发出通知">复核低热项</button>
+          <button type="button" class="pr-button" data-pulse="refresh">刷新</button>
+        </div>
+        <div class="pr-row">
+          <p role="status" aria-live="polite" data-pulse="status">正在读取…</p>
+          <button type="button" class="pr-button" data-pulse="retry" hidden>重试原操作</button>
+        </div>
+      </div>
+      <section class="pr-form" data-pulse="cold" hidden aria-label="旧约定候选"></section>
+      <form class="pr-form" data-pulse="editor" hidden>
+        <h3 data-pulse="form-title">登记约定</h3>
+        <div class="pr-grid">
+          <label>主题<input required maxlength="64" class="as-input" name="scope" placeholder="例如 发布校对"></label>
+          <label>原有约定<input required maxlength="160" class="as-input" name="title" placeholder="例如 核对发布资料"></label>
+        </div>
+        <label>核对项<input required maxlength="380" class="as-input" name="checks" placeholder="用逗号隔开，例如 版本号，测试范围，原文链接"></label>
+        <label>关联会话 ID（可选）<input maxlength="128" class="as-input" name="sessionId" placeholder="只在此会话提及主题时，为助手预备线索"></label>
+        <label class="pr-row pr-field"><input type="checkbox" name="shared">共享给已配对设备，允许对端更新处理状态</label>
+        <div class="pr-row"><button class="pr-button primary">保存约定</button><button class="pr-button" type="button" data-pulse="cancel">取消</button></div>
+      </form>
+      <form class="pr-form" data-pulse="review" hidden>
+        <h3 data-pulse="inspect-title">核对草稿</h3>
+        <p data-pulse="terms"></p>
+        <label>当前草稿<textarea rows="5" class="as-input" required data-pulse="body" maxlength="16384" placeholder="发送到当前核心比对，不在复核记录中保存正文"></textarea></label>
+        <label class="pr-row pr-field"><input type="checkbox" data-pulse="complete">这是完整草稿</label>
+        <div class="pr-row"><button class="pr-button primary">按原约定检查</button><button type="button" class="pr-button" data-pulse="close">收起并清空</button></div>
+        <div data-pulse="result" role="status"></div>
+      </form>
+      <div class="pr-row pr-filter" role="group" aria-label="筛选约定状态">
+        <button type="button" class="pr-button" data-state="open">待处理</button>
+        <button type="button" class="pr-button" data-state="later">已延后</button>
+        <button type="button" class="pr-button" data-state="done">已完成</button>
+        <button type="button" class="pr-button" data-state="stopped">已停止</button>
+        <button type="button" class="pr-button" data-state="all">全部</button>
+      </div>
+      <div class="pr-list" data-pulse="list"></div>
+    </fieldset>
+  </section>
+
   <section class="tab-panel" id="panel-hmm">
     <!-- 顶部交互式实机演练台 -->
     <div class="hmm-console">
@@ -2056,6 +2114,7 @@
 <script type="module">
 import { initShell, toast } from '/shared/shell.js';
 import { mountEchoV3Observatory } from '/shared/echo-v3-observatory.js';
+import { mountPulse } from '/shared/pulse-review.js';
 import {
   apiGet,
   apiPost,
@@ -2203,12 +2262,15 @@ const S = {
   },
 };
 
-const TABS = new Set(['search', 'starmap', 'ledger', 'hmm', 'sync', 'doctor', 'observatory', 'diary']);
+let pulseReviewController;
+const TABS = new Set(['search', 'starmap', 'ledger', 'hmm', 'review', 'sync', 'doctor', 'observatory', 'diary']);
 let v3ObservatoryCtrl = null;
 
 function switchTab(t, pushHash = true) {
   const target = TABS.has(t) ? t : 'search';
   S.tab = target;
+  document.body.classList.toggle('echo-review-open',target==='review');
+  if(target!=='review')pulseReviewController?.closeCold();
   document.querySelectorAll('#echoTabs .as-tab').forEach((b) => {
     const act = b.dataset.tab === target;
     b.classList.toggle('active', act);
@@ -2227,6 +2289,10 @@ function switchTab(t, pushHash = true) {
   if (target === 'sync') loadSyncTab();
   if (target === 'ledger') loadLedgerTab();
   if (target === 'hmm') loadHmmState();
+  if (target === 'review') {
+    pulseReviewController ??= mountPulse($('panel-review'),{apiGet,apiPost});
+    pulseReviewController.refresh();
+  }
   if (target === 'observatory') {
     const mountEl = $('v3ObservatoryMount');
     if (mountEl) {
@@ -2706,6 +2772,18 @@ async function openEvidenceDrawer(hit) {
             '<div class="ev-frame-body">' + escapeHtml(String(w.text || '')) + '</div>' +
           '</div>' +
           after.map((a) => renderContextNeighbor(a, '下文相邻句')).join('');
+        if(eo.source?.echoSourceId && w.session && /^(?:v4log|log):/.test(eo.ptr)){
+          const anchor={sourceId:eo.source.echoSourceId,ptr:eo.ptr};
+          const inspect=document.createElement('button');
+          inspect.type='button';
+          inspect.className='as-btn as-btn-ghost as-btn-sm';
+          inspect.textContent='复核这段会话里的旧约定';
+          inspect.onclick=()=>{
+            closeEvidenceDrawer();switchTab('review');
+            pulseReviewController.browse(anchor);
+          };
+          $('evBody').prepend(inspect);
+        }
         bindEvJumpButtons(eo.source?.echoSourceId || echoSourceId);
         return;
       }

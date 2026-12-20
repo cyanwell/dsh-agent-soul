@@ -437,6 +437,8 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/embedder/activate': '原子写入 <dataDir>/echo-embedder.json 切换活跃向量底座（并可选启动后台句窗构建）',
   'POST /api/echo/embedder/build-windows': '在后台非阻塞启动指定向量底座的句窗向量增量构建任务（绝不覆盖旧模型向量）',
   // ★ v3.2.0：补全全部 ECHO v3 神经总线 / Darwin 进化 / ONNX Reranker 写面路由（100% 对齐 echo-query-http & reranker-http）
+  'POST /api/memory/pulse': '配对端更新已共享的图脉冲约定与复核状态',
+  'POST /api/echo/pulse-review': '图脉冲约定复核与用户确认',
   'POST /api/echo/kernel/recall': '交互式触发 ECHO v3 神经反射弧透视召回（L0/L1/L2，非只读态同步更新轨迹与盲区地图）',
   'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant) 并落盘 echo-fitness.json',
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化并按双闸门落盘 echo-genome.json',
@@ -776,7 +778,7 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/embedder/status',
   // ★ v3.2.0：补全全部 ECHO v3 混合检索 / 神经总线 / Darwin / ONNX Reranker 只读视图（100% 对齐 echo-query-http & reranker-http）
   '/api/echo/hybrid-search',
-  '/api/echo/kernel/status',
+  '/api/echo/kernel/status', '/api/echo/pulse-review', '/api/memory/pulse', '/api/echo/cold-review',
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',

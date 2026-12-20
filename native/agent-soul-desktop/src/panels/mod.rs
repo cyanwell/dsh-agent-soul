@@ -4,6 +4,7 @@ mod committee_panel;
 mod dejavu_panel;
 mod echo_doctor_panel;
 mod echo_hmm_panel;
+mod pulse_review;
 mod echo_panel;
 mod echo_v3_observatory;
 mod federation_panel;
@@ -340,7 +341,7 @@ impl EchoSubTab {
             Self::Search => "真 ECHO 检索",
             Self::StarMap => "3D 记忆星图",
             Self::Ledger => "《墨》主动记忆",
-            Self::Hmm => "HMM 推理窗口",
+            Self::Hmm => "图脉冲",
             Self::IndexSync => "索引与同步",
             Self::Doctor => "15项体检与哨兵",
             Self::Observatory => "记忆观测台",
@@ -1582,6 +1583,7 @@ pub struct PanelsState {
     // ── ECHO / 3D 记忆星图 / 《墨》 / HMM / 索引 / 体检 / 日记 7 子页状态 ──
     pub echo_sub_tab: EchoSubTab,
     pub echo_v3: EchoV3ObservatoryState,
+    pub pulse_review: pulse_review::PulseReview,
 
     // 子页 1：4 路检索引擎 + 一手原文抽屉
     pub search_query: String,
@@ -1845,6 +1847,7 @@ impl Default for PanelsState {
         Self {
             echo_sub_tab: EchoSubTab::Search,
             echo_v3: EchoV3ObservatoryState::default(),
+            pulse_review: pulse_review::PulseReview::default(),
 
             search_query: String::new(),
             search_mode: SearchMode::EchoFts,

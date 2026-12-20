@@ -15,8 +15,8 @@ android {
         applicationId = "dev.agentsoul.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 433
-        versionName = "4.3.3"
+        versionCode = 440
+        versionName = "4.4.0-dev.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -26,7 +26,13 @@ android {
         buildConfig = true
     }
 
+    // Opt in only for development installs beside the signed application.
+    val pulseLab = providers.gradleProperty("pulseLab").isPresent
+    if (pulseLab) sourceSets.getByName("debug").res.srcDir("src/pulseLab/res")
     buildTypes {
+        debug {
+            if (pulseLab) applicationIdSuffix = ".dev44"
+        }
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

@@ -1435,15 +1435,18 @@ export const TOOLS = [
     description: 'ECHO 图记忆 HMM 会话级临时权重与 Top-1 专注主动推送。'
       + 'action=state 查看当前会话活跃链网与回收统计（只读）；'
       + 'action=observe 喂入当前轮对话文本，按 HMM 话题连贯度抬升相关链网临时权重，突破阈值时仅推送 1 条最强相关记忆及完整可追溯推理链，换话题时自动衰减回收（零写盘）；'
+      + 'action=recheck 凭当前 traceId、sessionId、ptr、sid 和 issue 一次复核原文，不能更新长期权重。'
       + 'action=ack 返回采纳诊断，不写入图库或会话权重；'
       + 'action=reset 立即回收指定会话临时权重。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['state', 'observe', 'ack', 'reset'], description: '动作（默认 state）' },
+        action: { type: 'string', enum: ['state', 'observe', 'ack', 'recheck', 'reset'], description: '动作（默认 state）' },
         sessionId: { type: 'string', description: '会话标识（observe/ack/reset 必填）' },
         text: { type: 'string', description: 'action=observe 时的本轮话题/对话文本' },
-        ptr: { type: 'string', description: 'action=ack 时采纳的记忆门牌' },
+        ptr: { type: 'string', description: '采纳或复核的原文门牌' },
+        traceId: { type: 'string', description: '本次反射弧送达记录' },
+        issue: { type: 'string', enum: ['role','version','status','excerpt','relevance','conflict'], description: '存疑字段，不指定预期答案' },
         nodeId: { type: 'string', description: 'action=ack 时的图节点 ID（可选）' },
         sid: { type: 'string', description: 'action=ack 时的 ECHO 源 ID（可选）' },
       },
@@ -2044,6 +2047,13 @@ async function callToolCore(name, args, ctx = {}) {
       globalThis.__echoHmmTracker = tracker;
     }
     const sid = String(a.sessionId || (ctx && ctx.sessionId) || '').trim();
+    if (action === 'recheck') {
+      const turn=globalThis.__echoKernel?.turnRecheck;
+      if (!turn || !sid || (ctx?.sessionId && ctx.sessionId!==sid))
+        return JSON.stringify({ok:false,code:'NOT_PRESENTED',verdict:'unknown'});
+      return JSON.stringify(await turn.recheck({sessionId:sid,traceId:a.traceId,ptr:a.ptr,sourceId:a.sid,issue:a.issue},
+        async (ptr,echoSourceId)=>JSON.parse(await runEchoTool('soul_echo_open',{ptr,echoSourceId}))));
+    }
     if (action === 'state') {
       if (sid) return JSON.stringify({ ok: true, state: tracker.getSessionState(sid) }, null, 2);
       return JSON.stringify({ ok: true, sessions: tracker.listSessions() }, null, 2);
@@ -2088,7 +2098,7 @@ async function callToolCore(name, args, ctx = {}) {
         try { if (graphDb) graphDb.close(); } catch {}
       }
     }
-    return JSON.stringify({ ok: false, code: 'INVALID_ACTION', message: 'soul_echo_pulse 仅支持 state / observe / ack / reset' }, null, 2);
+    return JSON.stringify({ ok: false, code: 'INVALID_ACTION', message: 'soul_echo_pulse 仅支持 state / observe / ack / recheck / reset' }, null, 2);
   }
   if (!readonlyEnabled() && typeof name === 'string') {
     const pHost = globalThis.__pluginHost;

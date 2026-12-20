@@ -33,6 +33,7 @@ class UiMockDesktop(
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int = server.localPort
     val address: String get() = "127.0.0.1:$port"
+    @Volatile private var pulseDone = false
 
     /** 假凭证：带 FAKE / test 字样。 */
     val token = "FAKE-test-device-token-0123456789"
@@ -418,6 +419,15 @@ class UiMockDesktop(
                         memCalls.add("${r.method} ${r.path}")
                         val (code, body) = when {
                             !authed(r) -> 401 to unpaired
+                            r.path == "/api/memory/pulse" -> {
+                                if (r.method == "POST" && JSONObject(String(r.raw, Charsets.UTF_8)).optString("action")=="done") pulseDone=true
+                                val row=JSONObject().put("shared",true).put("id","fixture-pulse")
+                                    .put("rev",if(pulseDone) 2 else 1).put("scope","海岸音乐节")
+                                    .put("state",if(pulseDone) "done" else "open")
+                                    .put("checks",JSONArray(listOf("开演时间","地址","雨天方案")))
+                                    .put("title","校对音乐节信息")
+                                200 to JSONObject().put("ok",true).put("schema","echo-pulse/4.4").put("items",JSONArray().put(row))
+                            }
                             r.method == "GET" && r.path == "/api/memory/status" -> memStatus(r.query["instance"])
                             r.method == "GET" && r.path == "/api/memory/export" -> memExport(r.query)
                             r.method == "POST" && r.path == "/api/memory/import" -> memImport(r.raw)

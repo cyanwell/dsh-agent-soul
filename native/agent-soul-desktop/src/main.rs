@@ -6376,6 +6376,9 @@ impl AgentSoulApp {
                         }
                     }
                 }
+                ApiEvent::PulseReview(res) => {
+                    self.panels.pulse_review.receive(res);
+                }
                 ApiEvent::EchoV3Recall(res) => {
                     self.panels.echo_v3.recall_busy = false;
                     self.panels.echo_v3.recall_result = None;
@@ -17465,13 +17468,16 @@ impl AgentSoulApp {
             if target_tab == WorkspaceTab::Echo && target_theme == ThemeId::IonTide {
                 self.memory_view_tab = MemoryViewTab::Echo;
                 self.tide_memory_hub_overview = false;
-                self.panels.echo_sub_tab = EchoSubTab::Observatory;
-                if let Ok(query) = std::env::var("AGENT_SOUL_VERIFY_ECHO_QUERY") {
-                    if !query.trim().is_empty() {
-                        self.panels.echo_v3.recall_query = query.clone();
-                        self.panels.echo_v3.recall_busy = true;
-                        self.api
-                            .run_echo_v3_recall(query, "auto".into(), "adaptive".into());
+                let review = std::env::var_os("AGENT_SOUL_VERIFY_PULSE_REVIEW").is_some();
+                self.panels.echo_sub_tab = if review { EchoSubTab::Hmm } else { EchoSubTab::Observatory };
+                if !review {
+                    if let Ok(query) = std::env::var("AGENT_SOUL_VERIFY_ECHO_QUERY") {
+                        if !query.trim().is_empty() {
+                            self.panels.echo_v3.recall_query = query.clone();
+                            self.panels.echo_v3.recall_busy = true;
+                            self.api
+                                .run_echo_v3_recall(query, "auto".into(), "adaptive".into());
+                        }
                     }
                 }
             }

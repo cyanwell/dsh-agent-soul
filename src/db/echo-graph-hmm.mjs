@@ -31,6 +31,7 @@ import {
 import { extractStrongEntities } from './echo-graph-builder.mjs';
 import { parsePtr } from './ptr.mjs';
 import { speakerEvidence, conflictingSpeaker } from '../memory/echo-speaker-evidence.mjs';
+import { compileLocalQuestion, inspectExcerpt } from '../memory/echo-answer-chain.mjs';
 import { compileSelectors, checkSelectors, compileEvidenceQuery, assessEvidence, directionalAdjustment, evidenceRoute, compileDeliveryRequirement, missingDeliveryEvidence, LONG_EVIDENCE_CHARS, HMM_DELTA_CHARS, HMM_BLOCK_CHARS } from '../memory/echo-evidence-policy.mjs';
 import { isInjectedText } from './echo-injection-guard.mjs';
 import { TOOL_REF_RE, loadBatchTemplateSignatures, isBatchTemplateItem } from './echo-tool-compact.mjs';
@@ -889,7 +890,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       crossSession,
       crossPlatform,
       viaEdges,
-      snippet: snippetsMap.get(cand.key) || null,
+      snippet: cand.verifiedExcerpt || snippetsMap.get(cand.key) || null,
       reasoningTrace,
       pushedAt: new Date(tsNow).toISOString(),
       turn,
@@ -1668,6 +1669,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
       const fragments = fetchSnippetsForNodes(metaDb, head, Math.min(1200, Math.max(cfg.snippetMaxChars, fragmentChars)));
       const selectors=compileSelectors(text);
       const speakers = speakerEvidence(text,head.map(c=>fragments.get(c.key)));
+      const localQuestion=compileLocalQuestion(text);
+      const bindings=new Set();
+      let unresolved=false;
       for (const [index,c] of head.entries()) {
         const fragment = fragments.get(c.key);
         if (!fragment || isRuntimeInjectionText(fragment) || isInjectedText(fragment)) continue;
@@ -1678,7 +1682,16 @@ export function createEchoGraphHmmTracker(opts = {}) {
         c.directedSupport = round6(e.support);
         // Both the short MCP delta and the larger host block must carry
         // the supporting value. Hidden text cannot authorize a delivery.
-        const visible = fragment.slice(0, Math.min(cfg.snippetMaxChars,HMM_DELTA_CHARS,HMM_BLOCK_CHARS));
+        const limit=Math.min(cfg.snippetMaxChars,HMM_DELTA_CHARS,HMM_BLOCK_CHARS);
+        const check=inspectExcerpt(localQuestion,fragment,limit);
+        if(check.state==='supported'){
+          c.verifiedExcerpt=check.excerpt;
+          if(check.binding)bindings.add(check.binding);
+        }else if(check.state!=='ordinary'){
+          c.missingAnswerKind=check.reason;
+          if(check.state==='conflict')unresolved=true;
+        }
+        const visible = c.verifiedExcerpt || fragment.slice(0,limit);
         if (missingDeliveryEvidence(answerSlot, visible, {sourceLength:fragment.length})) {
           c.missingAnswerKind = answerSlot.kind;
         }
@@ -1686,6 +1699,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           || conflictingSpeaker([speakers[index]]) || Boolean(checkSelectors(selectors,{text:fragment,ptr:c.ptr})?.conflict);
         c.totalScore = round6(c.totalScore * multiplier);
       }
+      if(unresolved || bindings.size>1) for(const c of head)c.directedContradiction=true;
       head.sort((a,b)=>b.totalScore-a.totalScore||b.effectiveWeight-a.effectiveWeight
         || b.turnsAccumulated-a.turnsAccumulated || a.key.localeCompare(b.key));
       ranked.splice(0, head.length, ...head);
@@ -1898,6 +1912,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
       // Do not recycle a previous answer if the requested value changed,
       // including resident sources outside the current verification window.
       if (answerSlot && resident?.directedSupport == null) revoked = true;
+      // A stable pointer can carry several phases. A new excerpt verified
+      // elsewhere on the page does not validate the previously resident one.
+      if (resident?.verifiedExcerpt && active.snippet !== resident.verifiedExcerpt) revoked = true;
       if (String(active.primaryNodeId).startsWith('w:')) {
         const row = readWordAuditRow(active.primarySid,active.primaryNodeId);
         revoked ||= !row || (row.content_class && row.content_class!=='dialogue')

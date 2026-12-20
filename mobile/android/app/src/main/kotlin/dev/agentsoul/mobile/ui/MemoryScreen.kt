@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import dev.agentsoul.mobile.ui.components.Toasts
 import dev.agentsoul.mobile.ui.echo.EchoSearchPanel
+import dev.agentsoul.mobile.ui.echo.PulsePanel
 import dev.agentsoul.mobile.ui.theme.Soul
 
 /**
@@ -67,12 +68,21 @@ fun MemoryScreen(ledgerName: String, onOpenSession: ((sessionId: String, seq: UL
                 unselectedContentColor = p.textSecondary,
                 modifier = Modifier.testTag("tab_echo"),
             )
+            Tab(
+                selected = tab == 4,
+                onClick = { tab = 4 },
+                text = { Text("复核", maxLines = 1) },
+                selectedContentColor = p.accentPrimary,
+                unselectedContentColor = p.textSecondary,
+                modifier = Modifier.testTag("tab_pulse_review"),
+            )
         }
         Box(Modifier.weight(1f)) {
             when (tab) {
                 0 -> LedgerScreen()
                 1 -> DoctorScreen()
                 2 -> VitalsScreen()
+                4 -> PulsePanel()
                 else -> EchoSearchPanel(
                     ledgerName = ledgerName,
                     onOpenSession = onOpenSession,

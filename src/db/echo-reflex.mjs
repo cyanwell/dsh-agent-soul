@@ -20,6 +20,7 @@ import {
   CRAG_STATES,
 } from './echo-hybrid-search.mjs';
 import { compileDeliveryRequirement, missingDeliveryEvidence, REFLEX_EXCERPT_CHARS } from '../memory/echo-evidence-policy.mjs';
+import { reviewDelivery } from '../memory/echo-answer-chain.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { createMemoryFitnessStore, FITNESS_TIERS } from './echo-fitness.mjs';
 import { makePtr } from './ptr.mjs';
@@ -1300,7 +1301,12 @@ export function createReflexArcEngine(options = {}) {
     // A high primary fact does not authorize unrelated secondary facts.
     const slot = crag.verdict !== 'high' || hybrid.cragContext?.evidenceRoute === 'hybrid'
       ? null : compileDeliveryRequirement(rawQuery);
-    const supported = slot ? sliced.map(item => {
+    const review=crag.verdict==='high' && hybrid.cragContext?.evidenceRoute!=='hybrid'
+      ? reviewDelivery(rawQuery,sliced,{limit:REFLEX_EXCERPT_CHARS,lookup:item=>evidence.get(item.key)})
+      : {items:sliced};
+    if (review.report) diagnostics.deliveryReview=review.report;
+    const supported = slot ? review.items.map(item => {
+      if (item.hintOnly) return item;
       const source = evidence.get(item.key) ?? item;
       const body = item.snippet || item.text || '';
       const visible = String(body).replace(/\s+/g,' ').slice(0,REFLEX_EXCERPT_CHARS);
@@ -1308,8 +1314,8 @@ export function createReflexArcEngine(options = {}) {
         dispersed:hybrid.cragContext?.dispersedEvidence,
         sourceLength:Math.max(body.length,source.text?.length ?? 0,source.hitWindowText?.length ?? 0),
       }) ? buildPointerHintItem(item,'当前摘录只有线索，请核对原文。') : item;
-    }) : sliced;
-    if (slot && supported.length && supported.every(item=>item.hintOnly)) {
+    }) : review.items;
+    if ((slot || review.report?.role) && supported.length && supported.every(item=>item.hintOnly)) {
       crag = {...crag,verdict:'ambiguous',decision:'ambiguous',cragState:CRAG_STATES.NEEDS_VERIFICATION,
         confidence:Math.min(.49,Number(crag.confidence ?? .49) || 0),needsVerification:true,
         verificationHint:'仅有相关线索，请打开原文核实。'};

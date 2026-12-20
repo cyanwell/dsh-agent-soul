@@ -296,13 +296,14 @@ impl Recaller {
         let terms = ngram::tokenize(user_text);
         let (turn, dwell) = self.advance(cfg, sid, &terms)?;
         let opts = SearchOpts { mode: SearchMode::Any, surfaces: SURFACES, fresh: !env.whole_read_only, limit: SEARCH_LIMIT, ..Default::default() };
-        let hits = match ngram::search_opts(&env.paths, user_text, &opts) {
+        let mut hits = match ngram::search_opts(&env.paths, user_text, &opts) {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!("主动想起检索失败（不影响回合）：{e}");
                 return None;
             }
         };
+        hits.retain_mut(|h| focus_typed_evidence(user_text, &mut h.text));
         let pick = self.pick(cfg, sid, turn, dwell, &hits, exclude_from_seq, &terms)?;
         let origin = origin_of(env, &pick.ptr);
         let session_title = pick.session_id.as_deref().and_then(|s| session_title(env, s));
@@ -331,7 +332,7 @@ impl Recaller {
         let total_budget = Duration::from_millis(cfg.remote.timeout_ms.clamp(200, 1500));
         let deadline = Instant::now() + total_budget;
 
-        let local_hits = match ngram::search_opts(&env.paths, user_text, &opts) {
+        let mut local_hits = match ngram::search_opts(&env.paths, user_text, &opts) {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!("主动想起检索失败（不影响回合）：{e}");
@@ -340,6 +341,7 @@ impl Recaller {
         };
 
         // 若本地已有合格候选，检查剩余预算并严格在剩余截止时间内等待远端（不阻塞本轮）
+        local_hits.retain_mut(|h| focus_typed_evidence(user_text, &mut h.text));
         let has_local_qualified = {
             let states = self.states();
             let st = states.get(sid);
@@ -402,26 +404,31 @@ impl Recaller {
         for h in local_hits {
             merged.push(Candidate::Local(h));
         }
-        for r in remote_hits {
-            if !r.ptr.is_empty() && !r.snippet.is_empty() {
+        for mut r in remote_hits {
+            if !r.ptr.is_empty() && !r.snippet.is_empty() && focus_typed_evidence(user_text, &mut r.snippet) {
                 merged.push(Candidate::Remote(r));
             }
         }
         merged.sort_by(|a, b| b.score().total_cmp(&a.score()));
         let mut seen = HashSet::new();
-        merged.retain(|c| seen.insert(c.ptr().to_string()));
+        // A phone pointer cannot retire a same-named pointer on the paired PC.
+        merged.retain(|c| seen.insert((matches!(c, Candidate::Remote(_)), c.ptr().to_string())));
 
         let chosen = {
             let mut states = self.states();
             let st = states.entry(sid.to_string()).or_default();
             let idx = merged.iter().position(|c| match c {
                 Candidate::Local(h) => !is_recent_here(&h.ptr, sid, exclude_from_seq) && !st.pushed.contains_key(&h.ptr),
-                Candidate::Remote(r) => !st.pushed.contains_key(&r.ptr),
+                Candidate::Remote(r) => !st.pushed.contains_key(&format!("pc:{}", r.ptr)),
             })?;
             if merged[idx].score() < cfg.min_score {
                 return None;
             }
-            st.pushed.insert(merged[idx].ptr().to_string(), turn);
+            let key = match &merged[idx] {
+                Candidate::Local(h) => h.ptr.clone(),
+                Candidate::Remote(r) => format!("pc:{}", r.ptr),
+            };
+            st.pushed.insert(key, turn);
             merged.swap_remove(idx)
         };
 
@@ -503,6 +510,75 @@ impl Recaller {
             t: local_time(h.t),
             dwell,
         })
+    }
+}
+
+// Narrow deterministic checks also run offline. These are vetoes on automatic
+// excerpts, not filters on manual search, and never confer an authorization.
+fn focus_typed_evidence(question: &str, body: &mut String) -> bool {
+    use std::sync::LazyLock;
+    static MONEY: LazyLock<regex::Regex> = LazyLock::new(||
+        regex::Regex::new(r"(?:[￥¥$]\s*[0-9]+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?\s*(?:元|块钱|美元|人民币|USD|yuan|dollars?))").unwrap());
+    static GIVE: LazyLock<regex::Regex> = LazyLock::new(||
+        regex::Regex::new(r"(?:由|^|[，,\s])([\p{L}·]{1,24})(?:把|将)([^。！？?，,\n]{1,40}?)(?:递交给|交给|递给|转交给|发给)([\p{L}·]{1,24})").unwrap());
+    if question.contains('谁') && ["递出","交给","接收者","递给","转交给","发给"].iter().any(|w|question.contains(w)) {
+        if ["作废","撤销","撤回","取消","不再适用"].iter().any(|w|body.contains(w)){return false;}
+        let mut found=None;
+        for line in body.split_inclusive(['。','！','?','？','\n','；']) {
+            if line.contains(['?','？']) || ["是否","能否","也许","不是","禁止","不要","未确认","安排是待定","没有"].iter().any(|k|line.contains(k)) { continue; }
+            let Some(row)=GIVE.captures(line.trim()) else {continue;};
+            if !question.contains(&row[2]) || line.chars().count()>SNIPPET_MAX_CHARS {continue;}
+            if found.is_some_and(|v|v!=line.trim()){return false;}
+            found=Some(line.trim());
+        }
+        let Some(line)=found else {return false;};
+        *body=line.to_owned();
+        return true;
+    }
+    let stages = ["试点", "中期", "后期", "首月", "次月"];
+    let Some(stage) = stages.iter().find(|s| question.contains(**s)) else { return true };
+    if !["多少", "几元", "月价", "价格", "收费"].iter().any(|s| question.contains(s)) {
+        return true;
+    }
+    if ["撤销", "已撤回", "失效", "取消", "作废"].iter().any(|s| body.contains(s)) {
+        return false;
+    }
+    let mut choice = None;
+    for clause in body.split_inclusive(['。','？','?','！','\n','；',';']) {
+        if clause.contains(['？','?']) { continue; }
+        for raw in clause.split(['，',',','、']) {
+            let piece = raw.trim();
+            if !piece.contains(*stage) || piece.chars().count()>SNIPPET_MAX_CHARS ||
+               ["也许","假设","待定","可能","尚未","并非","不是","未定","未经确认","非正式","还未","已改","不收","已停用","不再"].iter().any(|s| piece.contains(s)) ||
+               MONEY.find_iter(piece).count() != 1 ||
+               stages.iter().any(|s| s != stage && piece.contains(s)) {
+                continue;
+            }
+            if choice.is_some_and(|old| old != piece) { return false; }
+            choice = Some(piece);
+        }
+    }
+    let Some(chosen) = choice else { return false; };
+    *body = chosen.to_owned();
+    true
+}
+
+#[cfg(test)]
+mod pulse_44_tests {
+    use super::*;
+    #[test]
+    fn bind_phase_before_clipping() {
+        let q = "试点月价多少？";
+        let mut body = "中期15元，试点10元，后期19.9元".to_string();
+        assert!(focus_typed_evidence(q, &mut body));
+        assert_eq!(body,"试点10元");
+        let mut transfer = "是否由乙把收据交给甲？由甲把收据交给乙。".to_string();
+        assert!(focus_typed_evidence("收据由谁递出？",&mut transfer));
+        assert_eq!(transfer,"由甲把收据交给乙。");
+        assert!(!focus_typed_evidence("材料交给谁？",&mut transfer));
+        for other in ["中期15元", "试点10元？", "试点价格10元。试点价格15元。", "试点10元，已取消", "试点不是10元。", "试点原价10元改成15元。"] {
+            assert!(!focus_typed_evidence(q,&mut other.to_owned()));
+        }
     }
 }
 

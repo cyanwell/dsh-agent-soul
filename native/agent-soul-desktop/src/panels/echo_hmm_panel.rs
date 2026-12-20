@@ -25,6 +25,9 @@ pub(super) fn render_echo_hmm_subtab(
 ) {
     let tp = active_palette();
     state.sync_hmm_windows();
+    if super::pulse_review::render(ui, api, &mut state.pulse_review) {
+        return;
+    }
 
     // 首次进入 HMM 子页按需懒加载候选《墨》审核队列
     if !state.hmm_candidates_loaded && !state.hmm_candidates_busy {

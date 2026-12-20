@@ -816,6 +816,40 @@ impl SoulEngine {
         r
     }
 
+    /// Paired shared review. The app never receives credentials or local-only board entries.
+    pub async fn pulse_review(&self, command: Option<String>) -> Result<String, SoulError> {
+        self.inner.alive()?;
+        let f = load(&self.inner);
+        if f.needs_repair || federated_endpoints_from(&f, self.inner.config.debug_tools).is_empty() {
+            return Err(SoulError::Gate { code: "LINK_UNPAIRED".into(), detail: "请先配对电脑".into() });
+        }
+        let link = transport(&self.inner, &f)?;
+        let tok = token(&self.inner)?;
+        let payload = match command {
+            Some(raw) => {
+                if raw.len() > 65536 {
+                    return Err(SoulError::invalid("PULSE_SIZE", "command", "复核内容过长"));
+                }
+                let v: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|_| SoulError::invalid("PULSE_FORMAT", "command", "无法解析复核请求"))?;
+                if !v.is_object() {
+                    return Err(SoulError::invalid("PULSE_FORMAT", "command", "无效的复核请求"));
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        self.inner.run_cancellable(move |cancel| async move {
+            let value = tokio::time::timeout(std::time::Duration::from_secs(6), link.pulse_review(&tok, payload, &cancel))
+                .await.map_err(|_| SoulError::Gate { code:"PULSE_TIMEOUT".into(), detail:"电脑复核超时，请刷新状态".into() })?
+                .map_err(map_err)?;
+            if value["schema"] != "echo-pulse/4.4" || !value["items"].is_array() {
+                return Err(SoulError::Gate { code:"PULSE_VERSION".into(), detail:"需要电脑端 4.4 或更高版本".into() });
+            }
+            Ok(value.to_string())
+        }).await
+    }
+
     /// FFI 19：联网联邦召回电脑主库记忆（`POST /api/memory/recall`，1500ms 硬超时，局域网优先→隧道回退）。
     /// 未配对或离线不抛错，优雅返回 `online = false, authority = "offline", items = []`，保证离线 100% 独立。
     pub async fn remote_echo_recall(&self, query: String, limit: u32) -> Result<FederatedRecallResult, SoulError> {
