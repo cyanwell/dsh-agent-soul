@@ -33,6 +33,16 @@ node benchmarks/v4/echo-44-compare.mjs ../baseline.json ../experimental.json
 
 样本签名 `90f0dd55a5f912cacbdf01ecb9d1dba13da10c27340fe3efdc26ac248d704eab`。以文章为单位，对可答和缺答分别重采样。固定源、限额和单段任务，禁止把选择后的重跑称为另一次盲测。问题答案片段只用于事后判分。请求接收器不生成回答。时间结果受机器负载、缓存和预热影响，不能由这组数据宣称整机加速。
 
+### 受控中文反例
+
+```powershell
+node benchmarks/v4/echo-44-cases.mjs ../baseline-433 ../cases-433.json
+node benchmarks/v4/echo-44-cases.mjs . ../cases-44.json
+node --test benchmarks/v4/echo-44-recheck.test.mjs
+```
+
+构造 12 项对照，覆盖同段多价、阶段错绑、否定、猜测、互相冲突、谁交给谁、撤回及签到和开场的区别。只核验首次请求是否按各例标准保留或停止正文。4.3.3 为 6/12，4.4 开发版为 11/12。两者都没有首次自动送出收据方向的原句。单独的工具回合用例在独立测试记录上让本地接收器按门牌调用一次复核，确认能取得交接原句、被质疑的旧片段不会继续注入。用例验证复核能力，不预测真实模型是否会选择调用。构造例不作为泛化指标。
+
 ## 3　桌面和手机
 
 桌面版使用 `native/agent-soul-desktop/Cargo.toml` 的编译版本。构建 Rust 客户端后，连接同版本的本地核心。在记忆面板的图脉冲里复核，Web 路径为 `/echo#review`。Android 从 `mobile` 构建双 ABI Rust 库并生成同次绑定，随后在 `mobile/android` 构建独立测试应用。
