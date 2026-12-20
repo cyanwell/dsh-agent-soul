@@ -405,6 +405,31 @@ pub async fn remote_memory_recall_until(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Option<RemoteRecallResponse> {
+    recall_request(base_url, token, query, limit, deadline, cancel, false).await
+}
+
+/// Only the automatic context path opts into directional checks. Manual
+/// search must retain the original candidate and its inspection pointer.
+pub async fn automatic_memory_recall_until(
+    base_url: &str,
+    token: &str,
+    query: &str,
+    limit: u32,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Option<RemoteRecallResponse> {
+    recall_request(base_url, token, query, limit, deadline, cancel, true).await
+}
+
+async fn recall_request(
+    base_url: &str,
+    token: &str,
+    query: &str,
+    limit: u32,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    automatic: bool,
+) -> Option<RemoteRecallResponse> {
     let q = query.trim();
     if q.is_empty() || token.trim().is_empty() || base_url.trim().is_empty() {
         return None;
@@ -421,13 +446,16 @@ pub async fn remote_memory_recall_until(
     };
     let http = Http::new(tls, Resolver::system(), timeouts);
     let url = format!("{}/api/memory/recall", base_url.trim_end_matches('/'));
-    let payload = serde_json::to_vec(&json!({
+    let mut body = json!({
         "query": q,
         "limit": limit.clamp(1, 20),
         "mode": "hybrid",
         "includeNonDialogue": false,
-    }))
-    .ok()?;
+    });
+    if automatic {
+        body["delivery"] = json!("automatic");
+    }
+    let payload = serde_json::to_vec(&body).ok()?;
     let headers = federated_headers(token, true).ok()?;
     let child_cancel = cancel.child_token();
     let fut = async {

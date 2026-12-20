@@ -15,7 +15,7 @@ use soul_core::agent::{FederatedHit, RemoteRecallProvider};
 use soul_core::paths::Paths;
 use soul_llm::link::{
     DesktopLink, FEDERATED_RECALL_TIMEOUT, HttpsLink, LanLink, LinkError, check_pair_code, normalize_federated_base_url, parse_lan_address,
-    remote_memory_recall_until, remote_pointer_open,
+    automatic_memory_recall_until, remote_memory_recall_until, remote_pointer_open,
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -361,7 +361,7 @@ impl RemoteRecallProvider for LinkRemoteRecallProvider {
                 if Instant::now() >= deadline {
                     break;
                 }
-                if let Some(resp) = remote_memory_recall_until(&base, &tok, &query, limit.clamp(1, 20) as u32, deadline, cancel).await {
+                if let Some(resp) = automatic_memory_recall_until(&base, &tok, &query, limit.clamp(1, 20) as u32, deadline, cancel).await {
                     return resp
                         .items
                         .into_iter()

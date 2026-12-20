@@ -55,6 +55,12 @@ fn desktop_federated(
                     std::thread::sleep(Duration::from_millis(2100));
                 }
                 let q = c.json()["query"].as_str().unwrap_or("").to_string();
+                if c.json()["delivery"] == "automatic" {
+                    return json_reply(200, json!({"ok":true,"items":[
+                        {"ptr":"墨:88","snippet":"","hintOnly":true},
+                        {"ptr":"墨:89","snippet":"本次可见正文","score":0.93}
+                    ]}));
+                }
                 json_reply(
                     200,
                     json!({
@@ -216,6 +222,13 @@ fn ffi19_qr_parse_federated_recall_pointer_open_and_auto_push() {
     assert_eq!(rec.authority, "pc");
     assert_eq!(rec.items.len(), 1);
     assert_eq!(rec.items[0].ptr, "墨:88");
+    let automatic = rt.block_on(soul_llm::link::automatic_memory_recall_until(
+        &format!("http://{addr}"), TOKEN, "星云联邦", 6,
+        std::time::Instant::now()+Duration::from_millis(1500),
+        &tokio_util::sync::CancellationToken::new()
+    )).expect("automatic delivery");
+    assert_eq!(automatic.items.len(),1);
+    assert_eq!(automatic.items[0].ptr,"墨:89");
     assert_eq!(rec.items[0].origin, "pc");
     assert_eq!(engine.status().ledger_rows, ledger_before, "联邦召回只读引用，绝不写入手机本地账本");
 

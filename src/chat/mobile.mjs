@@ -36,6 +36,7 @@
 
 import http from 'node:http';
 import { pulseReply } from '../memory/echo-pulse-review.mjs';
+import { reviewDelivery } from '../memory/echo-answer-chain.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -929,12 +930,19 @@ export function createMobileServer({
                 attributedTo: 'pc',
               };
             });
+          // Do not change manual mobile search, even for older clients.
+          // Candidates retain identity, order and score. An empty body is
+          // already ignored by the phone's automatic prompt assembler.
+          const automatic=v.delivery==='automatic';
+          const checked=automatic?reviewDelivery(query,items,{limit:200}):null;
+          const results=checked?checked.items.map(it=>it.hintOnly?{...it,snippet:''}:it):items;
           return json(res, 200, sanitizeOutboundValue({
             ok: true,
             authority: 'pc',
             mode: out.mode || mode,
             crag: out.crag || null,
-            items,
+            ...(checked?{deliveryReview:checked.report}:{}),
+            items:results,
             ms: Date.now() - t0,
           }, { extraDirs: extraRedactDirs }));
         } catch (e) {

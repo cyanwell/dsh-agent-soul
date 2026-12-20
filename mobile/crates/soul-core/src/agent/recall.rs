@@ -513,10 +513,49 @@ impl Recaller {
     }
 }
 
+// The phone also works without a paired server. Only veto an explicit
+// alternative on this small set of ordered pairs. Manual search stays raw.
+fn offline_direction(question: &str, body: &str) -> bool {
+    use std::sync::LazyLock;
+    static DATE: LazyLock<regex::Regex> = LazyLock::new(||
+        regex::Regex::new(r"[0-9]{3,4}|[0-9]+[年月日号点]|[0-9]{1,2}:[0-9]{2}").unwrap());
+    let q = question.to_lowercase();
+    let any = |text: &str, group: &[&str]| group.iter().any(|word| text.contains(word));
+    if !any(&q,&["何时","哪","什么时候","谁","几月","几点","when ","which ","what year ","who "])
+        || any(&q,&["原话","原文","是否","当时","没有","之前","之后","比较","为什么","未能","不再","核实",
+                     "verify ","quote ","compare ","before ","after ","not ","never ","both "]) {
+        return true;
+    }
+    let normalized = body.chars().take(SNIPPET_MAX_CHARS + 1).collect::<String>().to_lowercase();
+    if normalized.chars().count()>SNIPPET_MAX_CHARS ||
+       any(&normalized,&["未定","不确定","不知道","并非","尚未","没有","原计划","取消","unknown","not ","never "]) {
+        return true;
+    }
+    let conflict = |a: &[&str], b: &[&str]| {
+        let (qa,qb) = (any(&q,a),any(&q,b));
+        let (xa,xb) = (any(&normalized,a),any(&normalized,b));
+        qa != qb && xa != xb && qa == xb
+    };
+    if conflict(&["东侧","东门","东岸"],&["西侧","西门","西岸"]) ||
+       conflict(&["北侧","北门","北岸"],&["南侧","南门","南岸"]) {
+        return false;
+    }
+    if any(&q,&["何时","哪年","哪一年","哪天","什么时候","几月","几点","when ","what year "]) && DATE.is_match(&normalized) {
+        if conflict(&["成立","开业","创立","创办","设立","启用","创建","开通","opened","open?","founded","established"],
+                    &["关闭","终止","停业","撤销","解散","闭幕","停用","closed","close?","dissolved"]) ||
+           conflict(&["出生","诞生","born"],&["去世","逝世","离世","死亡","died","die?"]) ||
+           conflict(&["出发","离开","启程","departed","depart?"],&["到达","抵达","到站","arrived","arrive?"]) {
+            return false;
+        }
+    }
+    true
+}
+
 // Narrow deterministic checks also run offline. These are vetoes on automatic
 // excerpts, not filters on manual search, and never confer an authorization.
 fn focus_typed_evidence(question: &str, body: &mut String) -> bool {
     use std::sync::LazyLock;
+    if !offline_direction(question, body) {return false;}
     static MONEY: LazyLock<regex::Regex> = LazyLock::new(||
         regex::Regex::new(r"(?:[￥¥$]\s*[0-9]+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?\s*(?:元|块钱|美元|人民币|USD|yuan|dollars?))").unwrap());
     static GIVE: LazyLock<regex::Regex> = LazyLock::new(||
@@ -566,6 +605,23 @@ fn focus_typed_evidence(question: &str, body: &mut String) -> bool {
 #[cfg(test)]
 mod pulse_44_tests {
     use super::*;
+    #[test]
+    fn directional_alternatives_do_not_change_manual_lookup() {
+        for (q, ok, wrong) in [
+            ("海湾文化馆何时创办？","文化馆于2001年成立。","文化馆于2001年关闭。"),
+            ("列车几点到达？","列车于15:31到站。","列车于15:31出发。"),
+            ("哪组在东门集合？","甲组在东门集合。","乙组在西门集合。"),
+            ("When was the studio founded?","It opened in 2012.","It closed in 2012."),
+        ] {
+            let mut text = wrong.to_owned();
+            assert!(!focus_typed_evidence(q,&mut text),"{q}");
+            assert_eq!(text,wrong);
+            assert!(focus_typed_evidence(q,&mut ok.to_owned()));
+        }
+        assert!(offline_direction("文化馆何时开业？","2012年开业，2019年关闭。"));
+        assert!(offline_direction("核实原文，文化馆何时开业？","2019年关闭。"));
+        assert!(offline_direction("When was it opened?","Unknown. It was closed in 2004."));
+    }
     #[test]
     fn bind_phase_before_clipping() {
         let q = "试点月价多少？";

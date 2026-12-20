@@ -59,6 +59,46 @@ function httpReq({ port, method = 'GET', path: reqPath = '/', headers = {}, body
 }
 
 describe('v4.3 移动端联邦记忆、门牌只读回取与配对 QR 协议', () => {
+  it('4.4 paired automatic delivery keeps the pointer without changing a manual search',async()=>{
+    const dataDir=makeTmpDir('echo-440-paired-');
+    const store=new SessionStore(dataDir);
+    const pairing=createChatPairing({dataDir});
+    const {code}=pairing.newCode();
+    const {token}=pairing.redeem(code,'Fixture phone');
+    const config={dataDir,chat:{host:'127.0.0.1',port:0,auth:'pairing'}};
+    const dbPath=path.join(dataDir,'meta.sqlite');
+    const db=openMetaStore({path:dbPath,mode:'readwrite'});db.close();
+    const ledgerService=createLedgerService({dbPath});
+    const fact='AuroraStageGallery 海湾舞台艺术展览馆于2016年正式关闭。';
+    await ledgerService.append({type:'fact',text:fact,sessionId:SYSTEM_SEED_SESSION_ID});
+    const server=createMobileServer({store,loop:null,config,pairing,ledgerService});
+    try{
+      await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+      async function lookup(event,automatic=false){
+        const res=await httpReq({port:server.address().port,method:'POST',path:'/api/memory/recall',
+          headers:{'X-Chat-Token':token},
+          body:{query:'AuroraStageGallery 海湾舞台艺术展览馆何时'+event+'？',limit:4,mode:'hybrid',
+            ...(automatic?{delivery:'automatic'}:{})}});
+        assert.equal(res.status,200);
+        assert(res.json?.items?.length);
+        return res.json;
+      }
+      const manual=await lookup('成立');
+      const held=await lookup('成立',true);
+      const direct=await lookup('关闭',true);
+      assert.match(manual.items[0].snippet,/2016/);
+      assert.equal(held.items[0].snippet,'');
+      assert.equal(held.items[0].hintOnly,true);
+      assert.equal(held.deliveryReview.held,1);
+      assert.equal(held.items[0].ptr,manual.items[0].ptr);
+      assert.equal(held.items[0].score,manual.items[0].score);
+      assert.match(direct.items[0].snippet,/2016/);
+      assert.match((await lookup('成立')).items[0].snippet,/2016/);
+    } finally {
+      server.acpWsServer?.dispose();server.close();store.closeAll();ledgerService.close?.();cleanupDir(dataDir);
+    }
+  });
+
   it('1. POST /api/memory/recall：鉴权（X-Chat-Token / Bearer）、CSRF 拦截、混合检索、脱敏与只读放行', async () => {
     const dir = makeTmpDir('soul-v430-recall-');
     let server;
