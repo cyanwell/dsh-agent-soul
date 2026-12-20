@@ -69,10 +69,11 @@ async function batchNodeSyntaxCheck(files){if(!files.length)return new Map();con
 async function mapPool(items,concurrency,worker){const out=new Array(items.length);let cursor=0;async function next(){while(true){const idx=cursor++;if(idx>=items.length)return;out[idx]=await worker(items[idx],idx)}}await Promise.all(Array.from({length:Math.min(concurrency,items.length)},()=>next()));return out}
 
 const cwd=process.cwd();
-const report12=path.join(cwd,'_forensics/ECHO-愿景审计-12-full-core-closure-20261119.md');
-const report15=path.join(cwd,'_forensics/ECHO-愿景审计-15-closure-count-reconciliation-20261119.md');
-const report16=path.join(cwd,'_forensics/ECHO-愿景审计-16-closure-diff-classification-20261119.md');
-const result={schema:'echo-closure-reconcile-v3',status:'BLOCKED',runtimeStartupAuthorized:false,node:{version:process.version,execPath:process.execPath},sets:{importClosure:{roots:[],status:'unavailable',files:[],observedCount:null,unresolved:[],ignoredComments:[]},cloneInput:{basisReport:'ECHO-12 historical allowlist',observedCount:null,files:[],coversCurrentClosure:null,missingFromAllowlist:[],extraVsCurrentClosure:[]}},copy:{copied:0,missing:0,hashMismatches:0,reparseFailures:0,containmentFailures:0,errors:[]},imports:{relativeInternal:0,relativeExternal:0,nonliteral:0,nodeBuiltin:0,thirdParty:0,ignoredComment:0,occurrences:[]},dependencies:{},priorReports:{},temp:{root:null,clone:null,manifest:null,cloneRemoved:false,currentClone:null,currentCloneRemoved:false,completionReceipt:null},currentClosureCopy:{status:'not-run',supportFiles:['package.json','src/aurabot/package.json'],files:[],observedCount:0,copied:0,missing:0,hashMismatches:0,reparseFailures:0,containmentFailures:0,errors:[],entries:[],startupAuthorized:false,nonLiteralImportsReviewed:false,aurabotDynamicLoadAuthorized:false,removed:false},notes:[]};
+const historical=process.argv.includes('--historical');
+const report12=path.join(process.env.ECHO_FORENSICS_ROOT || path.join(cwd,'_forensics'),'ECHO-愿景审计-12-full-core-closure-20261119.md');
+const report15=path.join(process.env.ECHO_FORENSICS_ROOT || path.join(cwd,'_forensics'),'ECHO-愿景审计-15-closure-count-reconciliation-20261119.md');
+const report16=path.join(process.env.ECHO_FORENSICS_ROOT || path.join(cwd,'_forensics'),'ECHO-愿景审计-16-closure-diff-classification-20261119.md');
+const result={schema:'echo-closure-reconcile-v3',status:'BLOCKED',runtimeStartupAuthorized:false,node:{version:process.version,execPath:process.execPath},sets:{importClosure:{roots:[],status:'unavailable',files:[],observedCount:null,unresolved:[],ignoredComments:[]},cloneInput:{basisReport:'ECHO-12 historical allowlist',observedCount:null,files:[],coversCurrentClosure:null,missingFromAllowlist:[],extraVsCurrentClosure:[]}},copy:{copied:0,missing:0,hashMismatches:0,reparseFailures:0,containmentFailures:0,errors:[]},imports:{relativeInternal:0,relativeExternal:0,nonliteral:0,nodeBuiltin:0,thirdParty:0,ignoredComment:0,occurrences:[]},dependencies:{},priorReports:{},temp:{root:null,clone:null,manifest:null,cloneRemoved:false,currentClone:null,currentCloneRemoved:false,completionReceipt:null},currentClosureCopy:{status:'not-run',supportFiles:['package.json'],files:[],observedCount:0,copied:0,missing:0,hashMismatches:0,reparseFailures:0,containmentFailures:0,errors:[],entries:[],startupAuthorized:false,nonLiteralImportsReviewed:false,aurabotDynamicLoadAuthorized:false,removed:false},notes:[]};
 let tempRoot=null,cloneRoot=null,currentCloneRoot=null,realCwd=null;
 const builtinSet=new Set(builtinModules.flatMap(x=>[x,x.replace(/^node:/,''),'node:'+x.replace(/^node:/,'')]));
 const inside=(a,b)=>b===a||b.startsWith(a+path.sep);
@@ -90,7 +91,11 @@ try{
   const realTmp=await fs.realpath(os.tmpdir());if(process.version!=='v22.22.2')throw Error('expected Node v22.22.2, got '+process.version);
   tempRoot=await fs.mkdtemp(path.join(realTmp,'echo-closure-reconcile-'));cloneRoot=path.join(tempRoot,'historical-allowlist-clone');currentCloneRoot=path.join(tempRoot,'current-literal-closure-clone');await fs.mkdir(cloneRoot);await fs.mkdir(currentCloneRoot);result.temp.root=tempRoot;result.temp.clone=cloneRoot;result.temp.currentClone=currentCloneRoot;
   realCwd=await fs.realpath(cwd);
-  const [allowText,report15Text,report16Text]=await Promise.all([fs.readFile(report12,'utf8'),fs.readFile(report15,'utf8'),fs.readFile(report16,'utf8')]);result.priorReports={report12Sha256:crypto.createHash('sha256').update(allowText).digest('hex'),report15Sha256:crypto.createHash('sha256').update(report15Text).digest('hex'),report16Sha256:crypto.createHash('sha256').update(report16Text).digest('hex'),report15Mentions132:report15Text.includes('132'),report16Mentions162:report16Text.includes('162')};const cloneFiles=parseAllowlist(allowText).map(x=>x.replaceAll('\\','/')).sort();result.sets.cloneInput.files=cloneFiles;
+  const cloneFiles=historical ? await (async()=> {
+  const [allowText,report15Text,report16Text]=await Promise.all([fs.readFile(report12,'utf8'),fs.readFile(report15,'utf8'),fs.readFile(report16,'utf8')]);result.priorReports={report12Sha256:crypto.createHash('sha256').update(allowText).digest('hex'),report15Sha256:crypto.createHash('sha256').update(report15Text).digest('hex'),report16Sha256:crypto.createHash('sha256').update(report16Text).digest('hex'),report15Mentions132:report15Text.includes('132'),report16Mentions162:report16Text.includes('162')};return parseAllowlist(allowText).map(x=>x.replaceAll('\\','/')).sort();
+  })() : JSON.parse(await fs.readFile(path.join(cwd,'tools/fixtures/echo-core-v4-files.json'),'utf8')).files;
+  result.sets.cloneInput.basisReport=historical?'ECHO-12 historical allowlist':'AgentSoul v4 static inventory';
+  result.sets.cloneInput.files=cloneFiles;
   result.sets.cloneInput.observedCount=cloneFiles.length;
   const roots=['src/index.mjs','src/core-entry.mjs','src/sync/core.mjs','tools/soul-sync.mjs'];result.sets.importClosure.roots=[...roots];
   // Rebuild independently against source tree before making the TEMP clone.
@@ -101,7 +106,7 @@ try{
   result.imports={relativeInternal:0,relativeExternal:0,nonliteral:0,nodeBuiltin:0,thirdParty:0,ignoredComment:0,occurrences:[]};
   await inventory();
   const closureSet=new Set(closure.files);
-  const currentFiles=[...new Set([...closure.files,'package.json','src/aurabot/package.json'])].sort();
+  const currentFiles=[...new Set([...closure.files,...result.currentClosureCopy.supportFiles])].sort();
   result.currentClosureCopy.files=currentFiles;result.currentClosureCopy.observedCount=currentFiles.length;result.currentClosureCopy.status='copying';
   // Run historical allowlist copy and current literal-closure copy concurrently into disjoint TEMP roots,
   // then execute a single V8 syntax-check pass over all copied JS/MJS/CJS files.
@@ -127,9 +132,12 @@ try{
   if(!result.currentClosureCopy.removed)throw Object.assign(Error('current closure TEMP clone was not removed'),{code:'TEMP_CLEANUP'});
   const historicalCopyOk=cloneFiles.length===result.sets.cloneInput.observedCount&&result.copy.copied===cloneFiles.length&&result.copy.missing===0&&result.copy.hashMismatches===0&&result.copy.reparseFailures===0&&result.copy.containmentFailures===0&&result.copy.errors.length===0;
   const currentCopyOk=result.currentClosureCopy.status==='COPY-ONLY'&&result.currentClosureCopy.copied===result.currentClosureCopy.observedCount&&result.currentClosureCopy.missing===0&&result.currentClosureCopy.hashMismatches===0&&result.currentClosureCopy.reparseFailures===0&&result.currentClosureCopy.containmentFailures===0&&result.currentClosureCopy.errors.length===0&&result.currentClosureCopy.removed===true;
-  result.status=historicalCopyOk&&currentCopyOk?'COPY-ONLY':'BLOCKED';
+  const exactInventory = result.sets.importClosure.status==='available'
+    && JSON.stringify(cloneFiles.slice().sort())===JSON.stringify(currentFiles);
+  if (!historical && !exactInventory) result.notes.push('Review the static import inventory against current sources.');
+  result.status=historicalCopyOk&&currentCopyOk&&(historical||exactInventory)?'COPY-ONLY':'BLOCKED';
   result.runtimeStartupAuthorized=false;
-  if(historicalCopyOk&&currentCopyOk)result.notes.push('Historical allowlist copy and complete literal-closure TEMP copy verified only; no runtime startup authorization.');
+  if(historicalCopyOk&&currentCopyOk)result.notes.push('Inventory copy and complete literal-closure TEMP copy verified only; no runtime startup authorization.');
 }catch(e){result.copy.errors.push({message:e.message,code:e.code||null});result.status='BLOCKED';for(const dir of [cloneRoot,currentCloneRoot])if(dir){try{await fs.rm(dir,{recursive:true,force:true})}catch(cleanError){result.copy.errors.push({path:'TEMP clone cleanup after error',message:cleanError.message});result.status='BLOCKED'}}}finally{
   if(tempRoot){for(const [dir,key] of [[cloneRoot,'cloneRemoved'],[currentCloneRoot,'currentCloneRemoved']])if(dir){try{await fs.rm(dir,{recursive:true,force:true});result.temp[key]=!await fs.stat(dir).then(()=>true,()=>false)}catch(e){result.copy.errors.push({path:'TEMP clone cleanup '+key,message:e.message});result.temp[key]=false;result.status='BLOCKED'}}result.temp.manifest=path.join(tempRoot,'echo-closure-evidence-manifest.json');result.temp.completionReceipt=path.join(tempRoot,'echo-closure-completion.json');try{await fs.writeFile(result.temp.manifest,JSON.stringify(result,null,2)+'\n',{flag:'wx'});const completion={schema:'echo-closure-completion-v1',status:result.status,runtimeStartupAuthorized:false,currentClosureCopy:result.currentClosureCopy,temp:{cloneRemoved:result.temp.cloneRemoved,currentCloneRemoved:result.temp.currentCloneRemoved},manifestSha256:(await hash(result.temp.manifest)).sha256};await fs.writeFile(result.temp.completionReceipt,JSON.stringify(completion,null,2)+'\n',{flag:'wx'})}catch(e){result.copy.errors.push({path:'TEMP evidence finalization',message:e.message});result.status='BLOCKED'}}
 }

@@ -124,6 +124,7 @@ export const ALLOWED_SCENE_SLOTS = Object.freeze(new Set([
 export const ALLOWED_SCENE_FITS = Object.freeze(new Set(['contain', 'cover', 'safe-cover']));
 
 export const BUILTIN_FLAGSHIP_IDS = Object.freeze(new Set([
+  'agentsoul-ion',
   'abyssal-biolume',
   'gemini-starcat',
   'spatial-astral-study',

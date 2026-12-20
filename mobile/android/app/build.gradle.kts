@@ -15,8 +15,8 @@ android {
         applicationId = "dev.agentsoul.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 432
-        versionName = "4.3.2"
+        versionCode = 433
+        versionName = "4.3.3"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

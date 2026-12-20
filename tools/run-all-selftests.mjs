@@ -4,8 +4,8 @@
 // ★ 十个套件一批、每套独立进程、stdio 直连文件、单条超时强杀、每完成一条就 flush summary.json。
 //   这些设计都是被同一个问题逼出来的：**一个卡死的套件会拖垮整个循环**。
 //   2026-11-18 之前用「前台串行跑」的方式，两次撞上 worker-exit，40–80 号套件全丢，
-//   而 exit code 又不可信（PowerShell 会把 node 的 ExperimentalWarning 判成 NativeCommandError）。
-//   所以现在：① 不信 exit code，只认断言文本（判红请看 rescan-selftests.mjs）；
+//   Node 子进程直接返回的退出码和经 Shell 重定向后的警告应分开处理。
+//   所以现在：① 同时核对退出状态与断言文本，单项失败传到总进程；
 //             ② 每个套件独立进程，卡死就 taskkill 自己，不影响别人。
 //
 // 用法：
@@ -68,7 +68,10 @@ function scanTail(logPath) {
   const failLines = [];
   const errLines = [];
   for (const l of lines) {
-    if (RX_FAIL.test(l)) failLines.push(l.trim().slice(0, 220));
+    // Positive assertions often quote an expected error message.
+    if (/^\s*(?:✓|✔|\+ |\[PASS\]|PASS\b)/.test(l)) continue;
+    if (/^\s*(?:结果[：:]\s*)?PASS\s+\d+\s*\/\s*FAIL\s+0\s*$/i.test(l)) continue;
+    if (RX_FAIL.test(l) || /^\s*(?:x |失败 [1-9])/.test(l)) failLines.push(l.trim().slice(0, 220));
     else if (RX_ERR.test(l)) errLines.push(l.trim().slice(0, 220));
   }
   return {
@@ -84,8 +87,8 @@ const ISOLATED = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsoul-selftest-'));
 const childEnv = {
   ...process.env,
   NODE_NO_WARNINGS: '1',
-  AURABOT_DATA_DIR: process.env.AURABOT_DATA_DIR || path.join(ISOLATED, 'aurabot-data'),
-  AURABOT_WORKSPACE: process.env.AURABOT_WORKSPACE || path.join(ISOLATED, 'aurabot-workspace'),
+  AURABOT_DATA_DIR: path.join(ISOLATED, 'aurabot-data'),
+  AURABOT_WORKSPACE: path.join(ISOLATED, 'aurabot-workspace'),
 };
 
 function runOne(name) {
@@ -113,7 +116,7 @@ function runOne(name) {
       let verdict = 'ok';
       if (killed) verdict = 'timeout';
       else if (scan.failLines.length > 0) verdict = 'suspicious';
-      else if (code === null || (code !== 0 && /Uncaught|UnhandledPromiseRejection/.test(scan.tail.join('\n')))) verdict = 'crashed';
+      else if (code !== 0) verdict = 'crashed';
       resolve({ name, exitCode: code, durationMs, verdict, logPath, ...scan });
     });
     child.on('error', (e) => {
@@ -138,5 +141,6 @@ function runOne(name) {
   current = null;
   flush();
   try { fs.rmSync(ISOLATED, { recursive: true, force: true }); } catch (e) { console.log('[cleanup] 没删掉 ' + ISOLATED + '：' + ((e && e.message) || e)); }
+  if (!results.length || results.some(r=>r.verdict !== 'ok' || r.exitCode !== 0)) process.exitCode=1;
   console.log('[all finished] ok=' + results.filter((r) => r.verdict === 'ok').length + ' suspicious=' + results.filter((r) => r.verdict === 'suspicious').length);
 })();

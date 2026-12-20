@@ -24,6 +24,7 @@ import {
   collectTierWindowStats,
 } from '../src/memory/echo-embedder-manager.mjs';
 import { openMetaStore } from '../src/db/index.mjs';
+import { classifyEchoWordContent } from '../src/db/echo-content-class.mjs';
 import { registerEchoVectorModel } from '../src/db/echo-vectors.mjs';
 import { putWindowVectors, windowsOf } from '../src/db/echo-windows.mjs';
 import {
@@ -97,7 +98,7 @@ function seedEchoDb(dbPath, words) {
     'v311-test',
   );
   const ins = db.prepare(
-    'INSERT INTO echo_words (echo_source_id,word_ord,src_line,t,session,ws,seq,turn,log,role,kind,len,truncated,text,content_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO echo_words (echo_source_id,word_ord,src_line,t,session,ws,seq,turn,log,role,kind,len,truncated,text,content_hash,content_class) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   );
   for (let i = 0; i < words.length; i += 1) {
     const w = words[i];
@@ -117,6 +118,7 @@ function seedEchoDb(dbPath, words) {
       0,
       w.text,
       sha256(w.text),
+      classifyEchoWordContent({ text: w.text, role: w.role || 'user' }),
     );
   }
   return { store, db, srcId };

@@ -30,6 +30,8 @@ import {
 } from './echo-graph.mjs';
 import { extractStrongEntities } from './echo-graph-builder.mjs';
 import { parsePtr } from './ptr.mjs';
+import { speakerEvidence, conflictingSpeaker } from '../memory/echo-speaker-evidence.mjs';
+import { compileSelectors, checkSelectors, compileEvidenceQuery, assessEvidence, directionalAdjustment, evidenceRoute, compileDeliveryRequirement, missingDeliveryEvidence, LONG_EVIDENCE_CHARS, HMM_DELTA_CHARS, HMM_BLOCK_CHARS } from '../memory/echo-evidence-policy.mjs';
 import { isInjectedText } from './echo-injection-guard.mjs';
 import { TOOL_REF_RE, loadBatchTemplateSignatures, isBatchTemplateItem } from './echo-tool-compact.mjs';
 
@@ -153,19 +155,23 @@ function normalizeSessionIdForCompare(sid) {
   return String(sid == null ? '' : sid).trim().replace(/^(?:agy-|session-)/i, '').toLowerCase();
 }
 
-function getMetaCorpusStats(metaDb, nowMs) {
+function getMetaCorpusStats(metaDb, nowMs, source = '') {
   if (!metaDb || typeof metaDb.prepare !== 'function') {
     return { totalWordCount: 0, hasContentClass: false, hasLen: false };
   }
-  const cached = corpusStatsCache.get(metaDb);
-  if (cached && (nowMs - cached.at) < CORPUS_STATS_TTL_MS) {
+  let scopes = corpusStatsCache.get(metaDb);
+  if (!scopes) corpusStatsCache.set(metaDb, scopes = new Map());
+  const cached = scopes.get(source);
+  if (cached && nowMs >= cached.at && (nowMs - cached.at) < CORPUS_STATS_TTL_MS) {
     return cached;
   }
   let totalWordCount = 0;
   let hasContentClass = false;
   let hasLen = false;
   try {
-    const row = metaDb.prepare('SELECT COUNT(*) AS n FROM echo_words').get();
+    const row = source
+      ? metaDb.prepare('SELECT COUNT(*) AS n FROM echo_words WHERE echo_source_id = ?').get(source)
+      : metaDb.prepare('SELECT COUNT(*) AS n FROM echo_words').get();
     totalWordCount = Number(row && row.n) || 0;
   } catch {}
   try {
@@ -174,16 +180,18 @@ function getMetaCorpusStats(metaDb, nowMs) {
     hasLen = cols.has('len');
   } catch {}
   const stats = { totalWordCount, hasContentClass, hasLen, at: nowMs };
-  corpusStatsCache.set(metaDb, stats);
+  if (!scopes.has(source) && scopes.size >= 32) scopes.delete(scopes.keys().next().value);
+  scopes.set(source, stats);
   return stats;
 }
 
-function queryTermDfEstimate(metaDb, term, dfCap) {
+function queryTermDfEstimate(metaDb, term, dfCap, source) {
   const expr = '"' + String(term).replace(/"/g, '""') + '"';
   try {
     const row = metaDb.prepare(
-      'SELECT COUNT(*) AS df FROM (SELECT 1 FROM echo_words_fts WHERE echo_words_fts MATCH ? LIMIT ?)'
-    ).get(expr, dfCap);
+      'SELECT COUNT(*) AS df FROM (SELECT 1 FROM echo_words_fts WHERE echo_words_fts MATCH ?' +
+      (source ? ' AND echo_source_id = ?' : '') + ' LIMIT ?)'
+    ).get(...(source ? [expr, source, dfCap] : [expr, dfCap]));
     return Number(row && row.df) || 0;
   } catch {
     return 0;
@@ -386,8 +394,9 @@ function queryTermSeeds(metaDb, term, limit, echoSourceId, opts = {}) {
       'SELECT f.rowid AS rid, f.echo_source_id AS sid, f.word_ord AS word_ord,' +
       ' f.session AS session, f.seq AS seq, bm25(echo_words_fts) AS bm25' +
       ' FROM echo_words_fts f WHERE echo_words_fts MATCH ?' +
-      ' ORDER BY bm25(echo_words_fts) LIMIT ?'
-    ).all(expr, fetchLimit);
+      (echoSourceId ? ' AND f.echo_source_id = ?' : '') +
+      ' ORDER BY bm25(echo_words_fts), f.rowid LIMIT ?'
+    ).all(...(echoSourceId ? [expr, echoSourceId, fetchLimit] : [expr, fetchLimit]));
   } catch (e) {
     if (/no such column/i.test(String((e && e.message) || e))) {
       try {
@@ -403,9 +412,8 @@ function queryTermSeeds(metaDb, term, limit, echoSourceId, opts = {}) {
     return [];
   }
 
-  if (echoSourceId) {
-    ftsRows = ftsRows.filter((r) => String(r.sid) === echoSourceId);
-  }
+  // Apply source restrictions before truncating the ranked list; otherwise
+  // globally frequent matches can crowd out the only answer in this source.
   if (ftsRows.length === 0) return [];
 
   // 批量按 (echo_source_id, word_ord) 主键回表点查（O(K) 微秒级）
@@ -451,8 +459,6 @@ function queryTermSeeds(metaDb, term, limit, echoSourceId, opts = {}) {
         text_head: detail.text_head || '',
         word_t: detail.t || '',
       });
-    } else {
-      filtered.push(r);
     }
     if (filtered.length >= limit) break;
   }
@@ -673,6 +679,8 @@ export function buildReasoningTrace(session, targetKey, snippetsMap, maxEntries 
     if (!act || !Array.isArray(act.traces)) return;
 
     for (const tr of act.traces) {
+      // An archived predecessor can still be reachable through a shared edge.
+      if (tr.turn < (session.topicStartedTurn ?? 0)) continue;
       const sig = [tr.turn, act.sid, tr.nodeId, tr.kind, tr.fromSid || '', tr.fromNodeId || '', tr.viaEdge || ''].join('|');
       if (!stepDedup.has(sig)) {
         stepDedup.add(sig);
@@ -758,6 +766,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       workspace: null,
       turn: 0,
       topicEpoch: 1,
+      topicStartedTurn: 1,
       topicShifts: 0,
       totalPushes: 0,
       totalAcks: 0,
@@ -875,6 +884,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       damping: cand.damping,
       baseScore: cand.baseScore,
       totalScore: cand.totalScore,
+      ...(cand.directedSupport != null ? {directedSupport:cand.directedSupport} : {}),
       turnsAccumulated: cand.turnsAccumulated,
       crossSession,
       crossPlatform,
@@ -885,6 +895,21 @@ export function createEchoGraphHmmTracker(opts = {}) {
       turn,
       acknowledged: false,
     };
+  }
+
+  // A graph edge can outlive the decision it referenced. Check current
+  // authority using the indexed ledger key, including on a held turn.
+  function isCurrentLedgerNode(db, nodeId) {
+    if (!nodeId || !String(nodeId).startsWith('mo:')) return true;
+    const id = Number(String(nodeId).slice(3));
+    if (!db || !Number.isSafeInteger(id) || id <= 0) return false;
+    try {
+      return !!db.prepare('SELECT 1 FROM mo_ledger WHERE row_id = ? AND NOT EXISTS (' +
+        'SELECT 1 FROM mo_ledger_supersede WHERE old_mo_id = ?)').get(id, id);
+    } catch (error) {
+      if (!/no such table: (?:main\.)?mo_ledger_supersede/i.test(String(error?.message))) return false;
+      try { return !!db.prepare('SELECT 1 FROM mo_ledger WHERE row_id = ?').get(id); } catch { return false; }
+    }
   }
 
   function observeTurn({
@@ -901,7 +926,20 @@ export function createEchoGraphHmmTracker(opts = {}) {
   } = {}) {
     const t0 = Date.now();
     const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-    const session = touchSession(sessionId, tsNow);
+    const id = String(sessionId ?? '').trim() || 'default';
+    const source = String(echoSourceId ?? '').trim();
+    const prior = sessions.get(id);
+    // A heartbeat or delivery receipt must not keep yesterday's topic alive.
+    // Use the observation clock (optionally supplied by a replay), not wall time.
+    const resetReason = prior && prior.lastObservationMs != null && (
+      (cfg.idleTtlMs > 0 && tsNow - prior.lastObservationMs >= cfg.idleTtlMs) ? 'idle' :
+      (prior.sourceScope !== source) ? 'source-changed' :
+      !isCurrentLedgerNode(metaDb, prior.activeChain?.primaryNodeId) ? 'evidence-revoked' : null
+    );
+    if (resetReason) sessions.delete(id);
+    const session = touchSession(id, tsNow);
+    session.lastObservationMs = tsNow;
+    session.sourceScope = source;
     if (host) session.host = String(host).trim();
     if (workspace) session.workspace = String(workspace).trim();
     session.turn += 1;
@@ -913,7 +951,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     const edgeWeight = (edge) => legacyFitness ? clampEdgeWeight(edge.weight) : 1;
     const edgeOrder = legacyFitness ? 'weight DESC, src, dst, kind' : 'src, dst, kind';
     const graphHealth = graphDb ? inspectGraphHealth(graphDb) : { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
-    const corpusStats = hasMeta ? getMetaCorpusStats(metaDb, tsNow) : { totalWordCount: 0, hasContentClass: false, hasLen: false };
+    const corpusStats = hasMeta ? getMetaCorpusStats(metaDb, tsNow, source) : { totalWordCount: 0, hasContentClass: false, hasLen: false };
     const totalWordCount = corpusStats.totalWordCount;
     const isLargeCorpus = totalWordCount >= LARGE_CORPUS_THRESHOLD;
     const curSessionNorm = normalizeSessionIdForCompare(session.sessionId);
@@ -939,6 +977,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         activeNodeCount: session.weights.size,
         graphReady: graphHealth.ready,
         ...(hasMeta ? {} : { degraded: 'meta-unavailable' }),
+        ...(resetReason ? { resetReason } : {}),
         skippedReason: isInjectionInput ? 'runtime-injection' : 'short-or-greeting',
         windowState: session.windowState,
         chainAction: keepAction,
@@ -977,7 +1016,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       for (const term of queryTerms) {
         let idfWeight = 1.0;
         if (isLargeCorpus) {
-          const df = queryTermDfEstimate(metaDb, term, dfCap);
+          const df = queryTermDfEstimate(metaDb, term, dfCap, source);
           if (df > MAX_DF_ABS || (totalWordCount > 0 && (df / totalWordCount) > MAX_DF_RATIO)) {
             continue;
           }
@@ -985,7 +1024,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         }
         termIdfMap.set(term, idfWeight);
 
-        const rows = queryTermSeeds(metaDb, term, cfg.seedLimitPerTerm, echoSourceId ? String(echoSourceId) : null, seedQueryOpts);
+        const rows = queryTermSeeds(metaDb, term, cfg.seedLimitPerTerm, source, seedQueryOpts);
         for (const r of rows) {
           if (r.sid === undefined || r.sid === null || r.word_ord === undefined || r.word_ord === null) continue;
           const rowSession = String(r.session || '');
@@ -1136,6 +1175,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           const target = decodeEdgeTarget(sid, e.dst);
           if (!target.nodeId) continue;
           const dstSid = target.sid;
+          if (source && dstSid !== source && dstSid !== MO_GRAPH_SID) continue;
           const dst = target.nodeId;
           if (dstSid === sid && dst === src) continue;
 
@@ -1213,6 +1253,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
             const target = decodeEdgeTarget(frontierSid, e.dst);
             if (!target.nodeId) continue;
             const dstSid = target.sid;
+            if (source && dstSid !== source && dstSid !== MO_GRAPH_SID) continue;
             const dst = target.nodeId;
             const dstKey = nodeKeyOf(dstSid, dst);
             if (dstKey === parentStep.toKey || dstKey === parentStep.fromKey) continue;
@@ -1274,6 +1315,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     if (topicShifted) {
       session.topicShifts += 1;
       session.topicEpoch += 1;
+      session.topicStartedTurn = turn;
       session.topicBag.clear();
       session.topicStrongEntities.clear();
       if (session.activeChain) {
@@ -1441,8 +1483,18 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return act;
     };
 
-    const recordMatchedTerms = (act, termList) => {
-      if (!act || !Array.isArray(termList)) return;
+    // Dormant mass is useful to the inspector, but 1.5 * .35 = .525
+    // already exceeds dwell's .50. On the first admitted seed or edge
+    // in a new epoch, cold-start the evidence, keeping cooldown and damping.
+    // A rejected edge must not revive a node or consume this transition.
+    const acceptEvidence = (act, termList) => {
+      if (act.shiftedOut) {
+        act.ephemeralWeight = 0;
+        act.turnsAccumulated = 0;
+        act.traces = [];
+        act.shiftedOut = false;
+      }
+      if (!Array.isArray(termList)) return;
       for (const t of termList) {
         if (!t) continue;
         act.matchedTerms.add(t);
@@ -1459,7 +1511,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     for (const hit of seedHits.values()) {
       const act = ensureNodeActivation(hit.sid, hit.nodeId, hit);
       const matchedTerms = Array.from(hit.terms);
-      recordMatchedTerms(act, matchedTerms);
+      acceptEvidence(act, matchedTerms);
       const hasStrongResonance = matchedTerms.length >= 2
         && matchedTerms.some((t) => turnStrongEntityTokenSet.has(String(t).toLowerCase()));
       const turnCap = hasStrongResonance ? cfg.fastTrackMaxTurnDelta : cfg.maxTurnDelta;
@@ -1470,7 +1522,6 @@ export function createEchoGraphHmmTracker(opts = {}) {
       const delta = Math.min(turnCap, rawDelta);
       act.ephemeralWeight = round6(Math.min(cfg.maxWeight, act.ephemeralWeight + delta));
       turnDeltaByKey.set(act.key, (turnDeltaByKey.get(act.key) || 0) + delta);
-      act.shiftedOut = false;
       if (!activatedThisTurn.has(act.key)) {
         act.turnsAccumulated += 1;
         act.lastActivatedTurn = turn;
@@ -1531,7 +1582,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           budgetLeft -= applied;
           addedTotal += applied;
           acceptedEdges += 1;
-          recordMatchedTerms(act, st.terms);
+          acceptEvidence(act, st.terms);
 
           const fromAct = session.weights.get(st.fromKey) || session.traceArchive.get(st.fromKey);
           const fromMeta = nodeMeta.get(st.fromKey);
@@ -1571,7 +1622,6 @@ export function createEchoGraphHmmTracker(opts = {}) {
         if (addedTotal > 0) {
           act.ephemeralWeight = round6(Math.min(cfg.maxWeight, act.ephemeralWeight + addedTotal));
           turnDeltaByKey.set(toKey, usedSoFar + addedTotal);
-          act.shiftedOut = false;
           if (!activatedThisTurn.has(act.key)) {
             act.turnsAccumulated += 1;
             act.lastActivatedTurn = turn;
@@ -1605,6 +1655,42 @@ export function createEchoGraphHmmTracker(opts = {}) {
         return a.nodeId.localeCompare(b.nodeId);
       });
 
+    // Integrate I(query -> evidence) into the graph decoder, not its
+    // persistent weights. History, cooldowns and stage thresholds stay intact.
+    // Projection is bounded and read-only. An explicit contradiction cannot
+    // self-promote as a direct fact by accumulating visits.
+    const routed = evidenceRoute(opts);
+    const answerSlot = routed === 'hybrid' ? null : compileDeliveryRequirement(text);
+    if (hasMeta && ranked.length && routed !== 'hybrid') {
+      const q = compileEvidenceQuery(text, {}, opts);
+      const head = ranked.slice(0, Math.min(12, Math.max(6, cfg.topCandidatesLimit)));
+      const fragmentChars = answerSlot?.kind === 'open' ? LONG_EVIDENCE_CHARS : 480;
+      const fragments = fetchSnippetsForNodes(metaDb, head, Math.min(1200, Math.max(cfg.snippetMaxChars, fragmentChars)));
+      const selectors=compileSelectors(text);
+      const speakers = speakerEvidence(text,head.map(c=>fragments.get(c.key)));
+      for (const [index,c] of head.entries()) {
+        const fragment = fragments.get(c.key);
+        if (!fragment || isRuntimeInjectionText(fragment) || isInjectedText(fragment)) continue;
+        const e = assessEvidence(q, fragment);
+        const multiplier = e.typed > 0 && !q.historical
+          ? directionalAdjustment(e)
+          : 1 + e.support * 0.20;
+        c.directedSupport = round6(e.support);
+        // Both the short MCP delta and the larger host block must carry
+        // the supporting value. Hidden text cannot authorize a delivery.
+        const visible = fragment.slice(0, Math.min(cfg.snippetMaxChars,HMM_DELTA_CHARS,HMM_BLOCK_CHARS));
+        if (missingDeliveryEvidence(answerSlot, visible, {sourceLength:fragment.length})) {
+          c.missingAnswerKind = answerSlot.kind;
+        }
+        c.directedContradiction = (!q.historical && e.contradiction && e.correction === 0)
+          || conflictingSpeaker([speakers[index]]) || Boolean(checkSelectors(selectors,{text:fragment,ptr:c.ptr})?.conflict);
+        c.totalScore = round6(c.totalScore * multiplier);
+      }
+      head.sort((a,b)=>b.totalScore-a.totalScore||b.effectiveWeight-a.effectiveWeight
+        || b.turnsAccumulated-a.turnsAccumulated || a.key.localeCompare(b.key));
+      ranked.splice(0, head.length, ...head);
+    }
+
     const topCandidates = ranked.slice(0, cfg.topCandidatesLimit).map((c) => ({
       nodeId: c.nodeId,
       sid: c.sid,
@@ -1617,6 +1703,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
       damping: c.damping,
       baseScore: c.baseScore,
       totalScore: c.totalScore,
+      ...(c.directedSupport != null ? {directedSupport:c.directedSupport, directedContradiction:c.directedContradiction} : {}),
+      ...(c.missingAnswerKind ? {missingAnswerKind:c.missingAnswerKind} : {}),
       turnsAccumulated: c.turnsAccumulated,
       cooledDown: c.cooledDown,
     }));
@@ -1722,7 +1810,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
     };
 
     const verifyPushCandidate = (cand) => {
-      if (!cand) return false;
+      if (!cand || cand.directedContradiction || cand.missingAnswerKind || !isCurrentLedgerNode(metaDb, cand.nodeId)) return false;
+      // A weak unverified tail cannot bypass the bounded evidence checks.
+      if (hasMeta && routed !== 'hybrid' && cand.directedSupport == null) return false;
       // ② 排除当前会话自身
       if (curSessionNorm && cand.session && normalizeSessionIdForCompare(cand.session) === curSessionNorm) {
         return false;
@@ -1733,7 +1823,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
       // 净度守卫（无论大小库一律拦截非 dialogue、注入块、[TOOL_REF 与批量模板）
       if (hasMeta && cand.kind === 'word' && String(cand.nodeId || '').startsWith('w:')) {
         const auditRow = readWordAuditRow(cand.sid, cand.nodeId);
-        if (auditRow) {
+        if (!auditRow) return false;
+        {
           if (corpusStats.hasContentClass && auditRow.content_class && auditRow.content_class !== 'dialogue') {
             return false;
           }
@@ -1797,6 +1888,33 @@ export function createEchoGraphHmmTracker(opts = {}) {
     //   轨 A (dwell):      effectiveWeight >= pushThreshold (0.50) && turnsAccumulated >= minTurnsForPush (2)
     //   轨 B (fast-track): (effectiveWeight >= fastTrackThreshold (0.44) && matchedTerms.size >= 2 && matchedStrongEntities.size >= 1)
     //                      || (kind === 'mo' && effectiveWeight >= 0.38)
+    // A new explicit contradiction, a deleted primary word or a new
+    // content class retires a resident slot before a milestone can reuse it.
+    if (session.activeChain && hasMeta) {
+      const active = session.activeChain;
+      const key = nodeKeyOf(active.primarySid, active.primaryNodeId);
+      const resident = ranked.find(c=>c.key===key);
+      let revoked = Boolean(resident?.directedContradiction || resident?.missingAnswerKind);
+      // Do not recycle a previous answer if the requested value changed,
+      // including resident sources outside the current verification window.
+      if (answerSlot && resident?.directedSupport == null) revoked = true;
+      if (String(active.primaryNodeId).startsWith('w:')) {
+        const row = readWordAuditRow(active.primarySid,active.primaryNodeId);
+        revoked ||= !row || (row.content_class && row.content_class!=='dialogue')
+          || isDirtyNoiseText(row.text_head,active.primarySeq,'word');
+      }
+      if (revoked) {
+        unloadedChain = {
+          chainId:active.chainId, stageVersion:active.stageVersion, primaryPtr:active.primaryPtr,
+          primaryNodeId:active.primaryNodeId, turnsHeld:active.turnsHeld, unloadedAtTurn:turn,
+          unloadedAt:new Date(tsNow).toISOString(), reason:'evidence-revoked',
+        };
+        session.lastUnloadedChain=unloadedChain;
+        session.activeChain=null;
+        session.weights.delete(key);
+      }
+    }
+
     const evaluateTriggerTrack = (cand) => {
       if (!cand || cand.cooledDown) return null;
       const act = session.weights.get(cand.key);
@@ -1858,7 +1976,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       let altBest = null;
       let altBestTrack = null;
       for (const c of ranked) {
-        if (c.ptr === curChain.primaryPtr) continue;
+        if (c.key === curKey) continue;
         const track = evaluateTriggerTrack(c);
         if (!track) continue;
         if (!verifyPushCandidate(c)) continue;
@@ -1874,7 +1992,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           updateTarget = altBest;
           updateTrack = altBestTrack || 'dwell';
           updateReason = 'explicit-milestone-promoted';
-        } else if (curCand) {
+        } else if (curCand && verifyPushCandidate(curCand)) {
           updateTarget = curCand;
           updateReason = 'explicit-milestone';
         } else {
@@ -1921,6 +2039,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       terms,
       topicEpoch: session.topicEpoch,
       topicShifted,
+      ...(resetReason ? { resetReason } : {}),
       topicSimilarity: round4(simInfo.similarity),
       subgraphOverlap: round4(subgraphOverlap),
       reclaimedCount,

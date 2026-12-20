@@ -333,7 +333,9 @@ function helperReceipt(raw, surface, namespaceById) {
 
 async function mcpCall(mcp, name, args) {
   try {
-    const text = await mcp.callTool(name, args, {});
+    // Compare the same strict intersection on all three surfaces. The
+    // separately-tested soft-OR path intentionally admits partial matches.
+    const text = await mcp.callTool(name, name==='soul_echo_search' ? {...args, enableSoftOrFallback:false} : args, {});
     return { ok: true, json: JSON.parse(text) };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };

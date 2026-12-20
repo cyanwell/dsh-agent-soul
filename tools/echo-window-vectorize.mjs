@@ -127,8 +127,9 @@ const maxWords = Number(getArg('--max-words', 0)) || 0;
 const incremental = args.includes('--incremental');
 const newestFirst = args.includes('--newest-first');
 const tier = String(getArg('--tier', process.env.ECHO_EMBED_TIER || 'bge-small-zh')).trim() || 'bge-small-zh';
-if (tier !== 'bge-small-zh' && tier !== 'qwen3-0.6b') {
-  console.error('REFUSE: unsupported --tier=' + tier + ' (expected bge-small-zh | qwen3-0.6b)');
+const elastic = tier === 'echo-qwen3-elastic';
+if (tier !== 'bge-small-zh' && tier !== 'qwen3-0.6b' && !elastic) {
+  console.error('REFUSE: unsupported --tier=' + tier + ' (expected bge-small-zh | qwen3-0.6b | echo-qwen3-elastic)');
   process.exit(3);
 }
 const doClear = !args.includes('--no-clear') && !incremental && !newestFirst && !backfillGaps;
@@ -143,7 +144,13 @@ const resume = args.includes('--resume') || incremental || backfillGaps;
 // realtime stage silently failed. echo-embed already solved exactly this (three
 // candidates + expected error text); reuse it rather than re-deriving the path.
 const explicitModelDir = getArg('--model-dir', null);
-const modelDir = tier === 'qwen3-0.6b'
+const encoderOptions = {
+  tier, modelDir:explicitModelDir, dataDir:process.env.AGENT_SOUL_DATA || null,
+  modelsRoot:process.env.ECHO_MODELS_ROOT || null,
+  ...(elastic ? {subtier:getArg('--subtier', null),dimension:getArg('--dimension', null)} : {}),
+};
+const elasticSpec = elastic ? echoEmbedMod.resolveQwenEncoder(encoderOptions) : null;
+const modelDir = elastic ? elasticSpec.resolvedDir : tier === 'qwen3-0.6b'
   ? (explicitModelDir || (typeof resolveEmbedderModelDir === 'function'
       ? resolveEmbedderModelDir('qwen3-0.6b', {
           dataDir: process.env.AGENT_SOUL_DATA || null,
@@ -156,7 +163,7 @@ if (!modelDir || !fs.existsSync(modelDir)) {
   process.exit(2);
 }
 const profile = EMBEDDER_PROFILES && EMBEDDER_PROFILES[tier] ? EMBEDDER_PROFILES[tier] : null;
-const onnxRel = profile ? profile.onnxFile : (tier === 'qwen3-0.6b' ? 'onnx/model_int8.onnx' : 'onnx/model_quantized.onnx');
+const onnxRel = elastic ? elasticSpec.resolvedOnnxRel : profile ? profile.onnxFile : (tier === 'qwen3-0.6b' ? 'onnx/model_int8.onnx' : 'onnx/model_quantized.onnx');
 // 2026-11-27 perf: the fingerprint hashes a 24 MB ONNX file on every call.
 // The realtime loop runs every 120s, so it re-hashed the same bytes 720 times
 // a day for a value that only changes when the model files change.
@@ -183,35 +190,44 @@ function resolveTransformersVersion(candidateDirs) {
   return 'runtime-unknown';
 }
 const transformersVersion = resolveTransformersVersion([modelDir, DEFAULT_MODEL_DIR]);
-const fpCacheFile = path.join(modelDir, tier === 'bge-small-zh' ? '.window-fingerprint-cache.json' : ('.window-fingerprint-cache.' + tier + '.json'));
-const fpInputs = [onnxRel, 'tokenizer.json', 'config.json'].map((rel) => {
-  const st = fs.statSync(path.join(modelDir, rel));
-  return rel + ':' + st.size + ':' + st.mtimeMs;
-}).join('|');
 let fp = null;
-try {
-  const cached = JSON.parse(fs.readFileSync(fpCacheFile, 'utf8'));
-  if (cached && cached.inputs === fpInputs && cached.fp && cached.transformersVersion === transformersVersion && (!cached.tier || cached.tier === tier)) {
-    fp = cached.fp;
-    console.log('fingerprint: cache hit (skipped model rehash) tier=' + tier + ' tf=' + transformersVersion);
-  }
-} catch { /* no cache yet or unreadable: fall through and compute */ }
-if (!fp) {
-  const fpArgs = {
-    tier,
-    modelDir,
-    modelBytes: fs.readFileSync(path.join(modelDir, onnxRel)),
-    tokenizerBytes: fs.readFileSync(path.join(modelDir, 'tokenizer.json')),
-    configBytes: fs.readFileSync(path.join(modelDir, 'config.json')),
-    transformersVersion,
-  };
-  fp = (tier === 'qwen3-0.6b' && typeof buildEmbedderFingerprint === 'function')
-    ? buildEmbedderFingerprint(fpArgs)
-    : buildModelFingerprint(fpArgs);
+if (elasticSpec) {
+  fp = echoEmbedMod.loadOrComputeEmbedderFingerprint({
+    tier, modelDir, transformersVersion, onnxFile: onnxRel,
+    dimension: elasticSpec.dimExpected, dtype: elasticSpec.resolvedDtype,
+    modelId: elasticSpec.resolvedModelId, queryPrefix: elasticSpec.resolvedQueryPrefix,
+    elasticSubtier: elasticSpec.elasticSubtier,
+  });
+} else {
+  const fpCacheFile = path.join(modelDir, tier === 'bge-small-zh' ? '.window-fingerprint-cache.json' : ('.window-fingerprint-cache.' + tier + '.json'));
+  const fpInputs = [onnxRel, 'tokenizer.json', 'config.json'].map((rel) => {
+    const st = fs.statSync(path.join(modelDir, rel));
+    return rel + ':' + st.size + ':' + st.mtimeMs;
+  }).join('|');
   try {
-    fs.writeFileSync(fpCacheFile, JSON.stringify({ tier, inputs: fpInputs, transformersVersion, fp }), 'utf8');
-    console.log('fingerprint: computed and cached tier=' + tier + ' tf=' + transformersVersion);
-  } catch { /* cache is an optimisation, never a requirement */ }
+    const cached = JSON.parse(fs.readFileSync(fpCacheFile, 'utf8'));
+    if (cached && cached.inputs === fpInputs && cached.fp && cached.transformersVersion === transformersVersion && (!cached.tier || cached.tier === tier)) {
+      fp = cached.fp;
+      console.log('fingerprint: cache hit (skipped model rehash) tier=' + tier + ' tf=' + transformersVersion);
+    }
+  } catch { /* no cache yet or unreadable: fall through and compute */ }
+  if (!fp) {
+    const fpArgs = {
+      tier,
+      modelDir,
+      modelBytes: fs.readFileSync(path.join(modelDir, onnxRel)),
+      tokenizerBytes: fs.readFileSync(path.join(modelDir, 'tokenizer.json')),
+      configBytes: fs.readFileSync(path.join(modelDir, 'config.json')),
+      transformersVersion,
+    };
+    fp = (tier === 'qwen3-0.6b' && typeof buildEmbedderFingerprint === 'function')
+      ? buildEmbedderFingerprint(fpArgs)
+      : buildModelFingerprint(fpArgs);
+    try {
+      fs.writeFileSync(fpCacheFile, JSON.stringify({ tier, inputs: fpInputs, transformersVersion, fp }), 'utf8');
+      console.log('fingerprint: computed and cached tier=' + tier + ' tf=' + transformersVersion);
+    } catch { /* cache is an optimisation, never a requirement */ }
+  }
 }
 const spec = {
   modelId: fp.modelId, revision: fp.modelRevision, modelSha256: fp.modelSha256,
@@ -293,9 +309,9 @@ const vecCache = dedup ? new Map() : null;
 let emb = null;
 const ensureEmbedder = async () => {
   if (!emb) {
-    emb = (tier === 'qwen3-0.6b' && typeof createEchoEmbedder === 'function')
-      ? await createEchoEmbedder({ tier: 'qwen3-0.6b', modelDir, expectedModelFingerprint: fp })
-      : await createBgeEmbedder({ expectedModelFingerprint: fp });
+    emb = (tier !== 'bge-small-zh' && typeof createEchoEmbedder === 'function')
+      ? await createEchoEmbedder({ ...encoderOptions, modelDir: elastic ? explicitModelDir : modelDir, expectedModelFingerprint:fp })
+      : await createBgeEmbedder({ modelDir, expectedModelFingerprint:fp });
     console.log('device=' + emb.device());
   }
   return emb;

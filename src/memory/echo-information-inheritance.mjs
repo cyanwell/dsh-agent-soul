@@ -50,6 +50,9 @@ export const DEFAULT_UNIT_WEIGHTS = Object.freeze({
   file_path: 2.6,
   negation_rule: 2.5,
   port_binding: 2.5,
+  clock_binding: 2.5,
+  preference: 2.4,
+  permission: 2.5,
   identity_name: 2.5,
   boolean_state: 2.4,
   metric: 2.4,
@@ -149,6 +152,44 @@ const UNIX_PATH_RE = /(?:^|[\s(`"'【（:,=])((?:\.{0,2}\/)?(?:[A-Za-z0-9._-]+\/
 const BARE_FILE_RE = /\b([A-Za-z0-9._-]+\.(?:mjs|cjs|js|ts|tsx|jsx|json|sqlite|sql|md|rs|py|toml|yaml|yml|html|css|sh|ps1|txt|csv|xml|env|cfg|ini|log))\b/gi;
 
 const VERSION_RE = /\b(v\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9._-]+)?)\b/gi;
+const CLOCK_EVENT_ROLES = new Map([
+  ['开场', 'start'], ['开始', 'start'], ['开演', 'start'], ['开幕', 'start'], ['starts', 'start'],
+  ['入场', 'admission'], ['签到', 'checkin'], ['报到', 'checkin'], ['登记入场', 'checkin'],
+  ['散场', 'end'], ['结束', 'end'], ['ends', 'end'], ['截止', 'deadline'],
+  ['出发', 'departure'], ['发车', 'departure'], ['到达', 'arrival'], ['集合', 'meet'],
+  ['started','start'], ['begin','start'], ['begins','start'], ['began','start'],
+  ['ended','end'], ['finish','end'], ['finishes','end'], ['finished','end'],
+  ['depart','departure'], ['departs','departure'], ['departed','departure'],
+  ['arrive','arrival'], ['arrives','arrival'], ['arrived','arrival'], ['checkedin','checkin'],
+]);
+const EVENT_LABEL = String.raw`(?:登记入场|开场|开始|开演|开幕|入场|签到|报到|散场|结束|截止|出发|发车|到达|集合|\b(?:check(?:ed)?[ -]?in|start(?:s|ed)?|begins?|began|end(?:s|ed)?|finish(?:es|ed)?|deadline|depart(?:ure|s|ed)?|arriv(?:al|e|es|ed)|admission|meet)\b)`;
+const EVENT_CLOCK = String.raw`(?<![\d:：])(?:[01]?\d|2[0-3])[:：][0-5]\d(?![\d:：])`;
+
+// Shared event vocabulary for timestamp inheritance and answer-type checks.
+export function clockEventRoles(text) {
+  const events = new RegExp(EVENT_LABEL, 'giu');
+  const roles = new Set();
+  for (const [label] of String(text || '').matchAll(events)) {
+    const key = label.toLowerCase().replace(/[ -]/g, '');
+    roles.add(CLOCK_EVENT_ROLES.get(key) || key);
+  }
+  return [...roles];
+}
+
+const CLOCK_EVENT_RE = new RegExp(
+  '(' + EVENT_LABEL + ')\\s*(?:时间|时刻)?\\s*(?:在|为|于|是|改为|改到|定在|at|[:：=])?\\s*(' + EVENT_CLOCK + ')' +
+  '|(' + EVENT_CLOCK + ')\\s*(?:准时|正式|进行)?\\s*(' + EVENT_LABEL + ')', 'gi',
+);
+
+export function boundClockRoles(text) {
+  const bound = new Set();
+  for (const hit of String(text || '').matchAll(new RegExp(CLOCK_EVENT_RE.source, 'giu'))) {
+    const key = (hit[1] || hit[4]).toLowerCase().replace(/[ -]/g, '');
+    bound.add(CLOCK_EVENT_ROLES.get(key) || key);
+  }
+  return [...bound];
+}
+
 const DATE_ISO_RE = /\b(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?\b/g;
 const DATE_ZH_RE = /(\d{4})年(\d{1,2})月(?:(\d{1,2})日?)?/g;
 
@@ -160,8 +201,8 @@ const NAME_TRANSITION_ZH_RE = /(?:原名|原来叫|之前叫|不再叫|叫我|�
 const NAME_BIND_EN_RE = /\b(?:call\s+me|my\s+name\s+is|named|renamed\s+to|called|alias\s+(?:is|=|:))\s+([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,24})\b/gi;
 const NAME_BIND_ZH_RE = /(?:叫我|名字(?:是|为|叫)|改名为|更名为|改叫|称呼为)\s*([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,16})/gi;
 
-const METRIC_RE = /\b([A-Za-z][A-Za-z0-9_.-]{1,28})\s*(<=|>=|==|=|:|<|>|is|was)\s*(-?\d+(?:\.\d+)?)\s*(%|ms|s|sec|min|h|hr|kb|mb|gb|tb|tokens?|tok|px|hz|khz|mhz|ghz|k|m)?\b/gi;
-const METRIC_ZH_RE = /([\u4e00-\u9fffA-Za-z][A-Za-z0-9_\u4e00-\u9fff-]{1,16})\s*(?:为|是|=|:|<=|>=|<|>|达|达到|小于|大于|不超过|至少|约)?\s*(-?\d+(?:\.\d+)?)\s*(%|ms|毫秒|秒|s|分钟|小时|KB|MB|GB|TB|tokens?|条|个|次|轮|帧|元)/gi;
+const METRIC_RE = /\b([A-Za-z][A-Za-z0-9_.-]{1,28})\s*(<=|>=|==|=|:|<|>|is|was)\s*(-?\d+(?:\.\d+)?)(?:\s*(%|ms|sec|s|min|hr|h|kb|mb|gb|tb|tokens?|tok|px|hz|khz|mhz|ghz|k|m))?(?![A-Za-z0-9_])/gi;
+const METRIC_ZH_RE = /([\u4e00-\u9fffA-Za-z][A-Za-z0-9_\u4e00-\u9fff-]{1,16})\s*(?:为|是|=|:|<=|>=|<|>|达|达到|小于|大于|不超过|至少|约)?\s*(-?\d+(?:\.\d+)?)\s*(%|ms|毫秒|秒|s|分钟|小时|KB|MB|GB|TB|tokens?|条|个|次|轮|帧|元)(?![A-Za-z0-9_])/gi;
 
 const CODE_ID_RE = /\b(?:[A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]+)+|[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|0x[0-9a-fA-F]{2,})\b/g;
 const PTR_RE = /\b(?:v4log|log|idx|mem|墨):[^\s,，。；;!?！？()（）[\]]+/g;
@@ -347,7 +388,7 @@ function normalizeSubject(raw) {
   return cleaned;
 }
 
-function extractContentTerms(text) {
+export function extractContentTerms(text) {
   const s = String(text || '');
   const terms = [];
   const seen = new Set();
@@ -474,6 +515,13 @@ function detectPolarity(clause) {
     return -1;
   }
   return 1;
+}
+
+function literalPolarity(clause, index, length) {
+  // A numeric assignment does not inherit negation from a later independent
+  // predicate. Keep local prohibitions directly attached to the assignment.
+  const before = clause.slice(Math.max(0, index - 48), index).split(/[,，;；\n]/u).pop();
+  return detectPolarity(before + clause.slice(index, index + length));
 }
 
 function normalizeUnitWeight(type, customWeights, equalWeights) {
@@ -642,7 +690,12 @@ export function extractInformationUnits(input, opts = {}) {
 
   clauses.forEach((clause, clauseIndex) => {
     const transitionKind = detectTransitionKind(clause);
-    const clausePolarity = detectPolarity(clause);
+    // A machine receipt carries an explicit truth value and an operation.
+    // Two different tools can both fail for different reasons. A generic
+    // "digest" label must not tie their outcomes to the same subject.
+    const outcome = /(?:^|[|:：]\s*)\s*(ok|success|passed|ready)\s*=\s*(false|true)\b/iu.exec(clause);
+    const operation = outcome && /\btool\s+["']([a-z][a-z0-9_.:-]{0,80})["']/iu.exec(clause);
+    const clausePolarity = outcome ? (outcome[2].toLowerCase()==='false' ? -1 : 1) : detectPolarity(clause);
     const coveredSpans = [];
     let structuredCount = 0;
 
@@ -850,6 +903,8 @@ export function extractInformationUnits(input, opts = {}) {
     while ((m = UNIX_PATH_RE.exec(clause))) {
       const candidate = m[1];
       if (/^\d{4}\/\d{1,2}/.test(candidate)) continue; // skip dates like 2026/12/18
+      // Transfer sizes and line ranges in a tool receipt are not file names.
+      if (/^(?:\d+(?:[kmg]i?)?b\/\d+l|l\d+(?:-\d+)?\/\d+|\d+\/\d+)$/i.test(candidate)) continue;
       const norm = normalizePath(candidate);
       seenBasenames.add(pathBasename(norm));
       addUnit({
@@ -948,6 +1003,23 @@ export function extractInformationUnits(input, opts = {}) {
       markCovered(m[0]);
     }
 
+    // A time belongs to an event. A reminder at 09:10 is not a meeting at
+    // 09:10. Require a nearby label so log timestamps, ports and ratios do
+    // not silently become scheduled events. Keep ordinary proposition units.
+    if (/[0-9][:：][0-9]/.test(clause)) {
+      CLOCK_EVENT_RE.lastIndex = 0;
+      for (const hit of clause.matchAll(CLOCK_EVENT_RE)) {
+        const role = (hit[1] || hit[4]).toLowerCase().replace(/[ -]/g, '');
+        const clock = (hit[2] || hit[3]).replace('：', ':').padStart(5, '0');
+        const subject = CLOCK_EVENT_ROLES.get(role) || role;
+        addUnit({
+          key: 'clock_binding:' + subject + ':' + clock, type: 'clock_binding',
+          subject, predicate: 'at', value: clock, raw: hit[0].trim(),
+          polarity: detectPolarity(hit[0]), transitionKind, clauseIndex,
+        });
+      }
+    }
+
     // ── 5. Numeric Metrics / Thresholds ──────────────────────────────────────
     METRIC_RE.lastIndex = 0;
     while ((m = METRIC_RE.exec(clause))) {
@@ -963,7 +1035,7 @@ export function extractInformationUnits(input, opts = {}) {
         subject: metricKey,
         predicate: op === 'is' || op === 'was' || op === ':' || op === '=' ? 'metric' : op,
         value: valStr,
-        polarity: clausePolarity,
+        polarity: literalPolarity(clause, m.index, m[0].length),
         raw: m[0].trim(),
         transitionKind,
         clauseIndex,
@@ -975,6 +1047,9 @@ export function extractInformationUnits(input, opts = {}) {
     while ((m = METRIC_ZH_RE.exec(clause))) {
       const metricKey = normalizeSubject(m[1]);
       if (!metricKey || metricKey === '端口' || metricKey === 'port' || ZH_STOP_WORDS.has(metricKey)) continue;
+      // An ordinal such as 第 8 轮 is sequence context, not a threshold.
+      // Leave it in the proposition instead of contradicting 第 7 轮.
+      if (/第$/.test(m[1]) && /^(?:轮|条|个|次|帧)$/.test(m[3])) continue;
       const valStr = `${m[2]}${(m[3] || '').toLowerCase()}`;
       addUnit({
         key: `metric:${metricKey}:${valStr}`,
@@ -982,13 +1057,26 @@ export function extractInformationUnits(input, opts = {}) {
         subject: metricKey,
         predicate: 'metric',
         value: valStr,
-        polarity: clausePolarity,
+        polarity: literalPolarity(clause, m.index, m[0].length),
         raw: m[0].trim(),
         transitionKind,
         clauseIndex,
       });
       structuredCount++;
       markCovered(m[0]);
+    }
+
+    // Keep the object attached to the predicate. "不喜欢香菜" and "喜欢香菜"
+    // share a topic, but do not support each other. Do not conflate people.
+    for (const part of clause.split(/[,，、]/u)) {
+      const claim = part.trim().match(/^(?:(我|本人|用户|他|她|我们|管理员|访客)\s*)?(?:现在|目前|已经|明确|默认)?(不再喜欢|不喜欢|喜欢|偏爱|讨厌|严禁|不允许|禁止|允许)\s*([^?？,，。;；]{1,56})$/u);
+      if (!claim || /(?:吗|么|是否|能否|为什么|如何|哪些|还是|或者)/.test(claim[3])) continue;
+      const type = /喜欢|偏爱|讨厌/.test(claim[2]) ? 'preference' : 'permission';
+      const subject = (claim[1] || '') + '/' + claim[3].toLowerCase().replace(/\s+/g, ' ').replace(/[了的]$/, '');
+      const polarity = /^(?:不|讨厌|严禁|禁止)/.test(claim[2]) ? -1 : 1;
+      addUnit({ key: type + ':' + subject + ':' + polarity, type, subject,
+        predicate:type, value:String(polarity), polarity, raw:claim[0], transitionKind, clauseIndex });
+      structuredCount++;
     }
 
     // ── 6. Boolean / Feature / Deprecation State ─────────────────────────────
@@ -1004,15 +1092,27 @@ export function extractInformationUnits(input, opts = {}) {
       if (st) stateMatches.push({ ...st, index: m.index, rawMatch: m[0] });
     }
     stateMatches.sort((a, b) => a.index - b.index);
+    // "forbid enabling X" is not an evolution from forbidden to enabled.
+    // A modal controls its adjacent action; independent clauses stay separate.
+    for (let i=stateMatches.length-1;i>0;i--) {
+      const modal=stateMatches[i-1], action=stateMatches[i];
+      if ((modal.state==='forbidden'||modal.state==='allowed') &&
+          (action.state==='enabled'||action.state==='disabled'||action.state===modal.state) &&
+          /^(?:\s|自动|默认|重新|直接|立即|再次|主动|随意|擅自|automatically|directly)*$/iu.test(
+            clause.slice(modal.index+modal.rawMatch.length,action.index))) stateMatches.splice(i,1);
+    }
 
     if (stateMatches.length > 0) {
       // Check if clause expresses transition between two opposite states (e.g. "changed from enabled to disabled")
       const firstSt = stateMatches[0];
       const lastSt = stateMatches[stateMatches.length - 1];
-      const isStateTransition = stateMatches.length >= 2 && (firstSt.state !== lastSt.state || firstSt.polarity !== lastSt.polarity);
+      const isStateTransition = stateMatches.length >= 2 && (firstSt.state !== lastSt.state || firstSt.polarity !== lastSt.polarity)
+        && (Boolean(transitionKind) || /(?:→|->|\bto\b|改为|转为|变为|随后|换成)/i.test(clause));
       const primarySt = isStateTransition ? lastSt : firstSt;
       const fromSt = isStateTransition ? firstSt : null;
-      const subj = inferSubjectBefore(clause, firstSt.index, '');
+      const subj = outcome && /^(?:true|false)$/i.test(firstSt.rawMatch)
+        ? ((operation ? operation[1].toLowerCase()+'.' : '') + outcome[1].toLowerCase())
+        : inferSubjectBefore(clause, firstSt.index, '');
 
       // Avoid spurious "on" preposition matches unless clearly a boolean state (e.g. "cache: on" / "telemetry is on")
       const isAmbiguousOn = primarySt.raw === 'on' && !/(?:is|was|=|:|set\s+to|switched|turned)\s+on\b/i.test(clause);
@@ -1279,7 +1379,11 @@ function evaluateUnitAgainstTarget(unitA, targetIdx, options) {
   // 1. Exact key hit — check polarity & whether target actually marks this value as historical `fromValue`
   const exact = targetIdx.byKey.get(unitA.key);
   if (exact) {
-    if (exact.polarity === unitA.polarity) {
+    // Negation of an action does not negate a literal identifier in a
+    // neutral search. Checkpoint comparisons remain polarity-sensitive.
+    const neutralIdentity = options.neutralQueryPropositions === true &&
+      (unitA.type === 'file_path' || unitA.type === 'identifier' || unitA.type === 'version');
+    if (exact.polarity === unitA.polarity || neutralIdentity) {
       return {
         status: UNIT_STATUS.SUPPORTED,
         support: 1.0,
@@ -1511,6 +1615,16 @@ function evaluateUnitAgainstTarget(unitA, targetIdx, options) {
     return { status: UNIT_STATUS.MISSING, support: 0.0, matchedUnitId: null, conflict: null };
   }
 
+  if (unitA.type === 'clock_binding' || unitA.type === 'preference' || unitA.type === 'permission') {
+    const other = targetIdx.byTypeSubject.get(unitA.type + '\u0000' + unitA.subject)?.[0];
+    if (!other) return { status: UNIT_STATUS.MISSING, support: 0, matchedUnitId: null, conflict: null };
+    const status = classifyConflictStatus(other, targetIdx.clauses);
+    return { status, support: 0, matchedUnitId: other.id, conflict: {
+      type: unitA.type, unitId: unitA.id, subject: unitA.subject, status,
+      sourceValue: unitA.value, targetValue: other.value, sourceRaw: unitA.raw,
+      targetRaw: other.raw, reason: unitA.type === 'clock_binding' ? 'clock_role_mismatch' : 'predicate_polarity_flip',
+    } };
+  }
   if (unitA.type === 'metric' || unitA.type === 'kv_fact') {
     const candidates = sameTypeUnits.filter((c) => subjectsCompatible(unitA.subject, c.subject));
     for (const cand of candidates) {
@@ -1806,23 +1920,17 @@ function evaluateOneWay(extractedA, extractedB, options) {
   };
 }
 
-function computeSymmetricCosineBaseline(extractedA, extractedB) {
-  const keysA = new Set(extractedA.units.map((unit) => unit.key));
-  const keysB = new Set(extractedB.units.map((unit) => unit.key));
-  if (keysA.size === 0 || keysB.size === 0) return 0;
+// Use the same unique key intersection for both symmetric diagnostics.
+function symmetricBaselines(extractedA, extractedB) {
+  const keysA = new Set(extractedA.units.map(unit => unit.key));
+  const keysB = new Set(extractedB.units.map(unit => unit.key));
   let intersection = 0;
   for (const key of keysA) if (keysB.has(key)) intersection += 1;
-  return round6(intersection / Math.sqrt(keysA.size * keysB.size));
-}
-
-function computeSymmetricJaccardBaseline(extractedA, extractedB) {
-  const keysA = new Set(extractedA.units.map((unit) => unit.key));
-  const keysB = new Set(extractedB.units.map((unit) => unit.key));
-  if (keysA.size === 0 && keysB.size === 0) return 1;
-  if (keysA.size === 0 || keysB.size === 0) return 0;
-  let intersection = 0;
-  for (const key of keysA) if (keysB.has(key)) intersection += 1;
-  return round6(intersection / (keysA.size + keysB.size - intersection));
+  const union = keysA.size + keysB.size - intersection;
+  return {
+    symmetricCosine: intersection ? round6(intersection / Math.sqrt(keysA.size * keysB.size)) : 0,
+    symmetricJaccard: union ? round6(intersection / union) : 1,
+  };
 }
 
 function summarizeConflictMeasure(unitBreakdown, totalWeight) {
@@ -1868,7 +1976,10 @@ export function computeInformationDensity(input, opts = {}) {
  */
 export function computeDirectedInheritance(sourceA, targetB, opts = {}) {
   const options = { ...DEFAULT_OPTIONS, ...opts };
-  const extractedA = extractInformationUnits(sourceA, options);
+  return scorePreparedInheritance(extractInformationUnits(sourceA, options), targetB, options);
+}
+
+function scorePreparedInheritance(extractedA, targetB, options) {
   const extractedB = extractInformationUnits(targetB, options);
 
   const forward = evaluateOneWay(extractedA, extractedB, options);
@@ -1882,8 +1993,7 @@ export function computeDirectedInheritance(sourceA, targetB, opts = {}) {
     ? round6(Math.min(1_000_000_000, densityB / densityA))
     : 0;
   const asymmetry = round6(forward.inheritance - reverse.inheritance);
-  const symmetricCosine = computeSymmetricCosineBaseline(extractedA, extractedB);
-  const symmetricJaccard = computeSymmetricJaccardBaseline(extractedA, extractedB);
+  const {symmetricCosine, symmetricJaccard} = symmetricBaselines(extractedA, extractedB);
   const conflictMeasure = summarizeConflictMeasure(forward.unitBreakdown, extractedA.totalWeight);
 
   return {
@@ -1920,8 +2030,18 @@ export function computeDirectedInheritance(sourceA, targetB, opts = {}) {
  */
 export function scoreQueryCoverage(query, candidateText, opts = {}) {
   const options = { ...DEFAULT_OPTIONS, ...opts };
-  const result = computeDirectedInheritance(query, candidateText, options);
+  return coverageFromInheritance(computeDirectedInheritance(query, candidateText, options), options);
+}
 
+// Query normalization, including deduplication, happens once per shortlist.
+// The closure never retains target documents or crosses viewer boundaries.
+export function compileQueryCoverage(query, opts = {}) {
+  const options = { ...DEFAULT_OPTIONS, ...opts };
+  const source = extractInformationUnits(query, options);
+  return target => coverageFromInheritance(scorePreparedInheritance(source, target, options), options);
+}
+
+function coverageFromInheritance(result, options) {
   const hasSupersessionOrCorrection = result.conflicts.some(
     (c) => c.status === UNIT_STATUS.SUPERSEDED || c.status === UNIT_STATUS.CORRECTED,
   );
@@ -2370,7 +2490,28 @@ export function deduplicateContextByInheritance(passages, opts = {}) {
  * lost critical units, and hallucinated flips/contradictions.
  */
 export function auditHuanqiCompression(originalText, summaryText, opts = {}) {
+  return createHuanqiAuditor(originalText, opts)(summaryText);
+}
+
+/** A repair runs several times against the same immutable source. Compile
+ * its information units once, preserving their original clauses, then evaluate
+ * only A -> summary. The compression gate never consumes the reverse score. */
+export function createHuanqiAuditor(originalText, opts = {}) {
   const options = { ...DEFAULT_OPTIONS, ...opts };
+  const source = extractInformationUnits(originalText, options);
+  return (summaryText) => {
+    const target = extractInformationUnits(summaryText, options);
+    const forward = evaluateOneWay(source, target, options);
+    return evaluateCompressionResult({
+      ...forward,
+      C: summarizeConflictMeasure(forward.unitBreakdown, source.totalWeight),
+      densityA: source.density, densityB: target.density,
+      tokensA: source.estimatedTokens, tokensB: target.estimatedTokens,
+    }, options);
+  };
+}
+
+function evaluateCompressionResult(result, options) {
   const criticalWeightThreshold = boundedOption(options, 'criticalWeightThreshold', DEFAULT_OPTIONS.criticalWeightThreshold, 0, MAX_UNIT_WEIGHT);
   const minRetention = boundedOption(options, 'minRetention', DEFAULT_OPTIONS.minRetention);
   const minCriticalRetention = boundedOption(options, 'minCriticalRetention', DEFAULT_OPTIONS.minCriticalRetention);
@@ -2378,7 +2519,6 @@ export function auditHuanqiCompression(originalText, summaryText, opts = {}) {
   const minNetEfficiency = boundedOption(options, 'minNetEfficiency', DEFAULT_OPTIONS.minNetEfficiency, 0, 1_000_000_000);
   const maxConflictsValue = safeNumber(options.maxConflicts);
   const maxConflicts = maxConflictsValue !== null ? Math.max(0, Math.floor(maxConflictsValue)) : DEFAULT_OPTIONS.maxConflicts;
-  const result = computeDirectedInheritance(originalText, summaryText, options);
 
   const criticalUnits = result.unitBreakdown.filter((u) => u.weight >= criticalWeightThreshold);
   const criticalTotalW = criticalUnits.reduce((acc, u) => acc + u.weight, 0);

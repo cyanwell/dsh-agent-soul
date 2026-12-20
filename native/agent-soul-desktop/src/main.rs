@@ -15,6 +15,7 @@ mod frame_scheduler;
 mod galaxy;
 mod github_feedback_ui;
 mod hardware_profile;
+mod ion;
 mod lifecycle;
 mod liquid_glass;
 mod live2d;
@@ -759,7 +760,7 @@ fn theme_icon_for(theme: ThemeId) -> IconKind {
     match theme {
         ThemeId::AbyssalBiolume => IconKind::Whale,
         ThemeId::ObsidianPrism => IconKind::Layers,
-        ThemeId::SpatialAstralStudy => IconKind::MoonGlass,
+        ThemeId::SpatialAstralStudy | ThemeId::IonTide => IconKind::MoonGlass,
         ThemeId::NeoCeladonEditorial => IconKind::CeladonLeaf,
         ThemeId::SunlitConservatory => IconKind::VitalPulse,
         ThemeId::AstrolabeLattice => IconKind::Galaxy,
@@ -950,7 +951,7 @@ impl HeroStageMorphState {
     }
 
     /// 按 `workspace/mod.rs` 同源宽度规则确定性预测 Chat 右翼 SoulRig 矩形；
-    /// 若右翼关闭 / Zen / 不在 SoulRig Tab / 窗口宽度 < 1160px 返回 `None`（走优雅侧翼退隐）。
+    /// 关闭、Zen 或窄屏切回会话栏时返回 None，避免将人物移到隐藏面板。
     pub(crate) fn predict_chat_wing_rect(
         panel_full_rect: Rect,
         chat: &ChatPanelState,
@@ -963,30 +964,10 @@ impl HeroStageMorphState {
             return None;
         }
         let inner = panel_full_rect.shrink(12.0);
-        let total_w = inner.width();
-        if total_w < 1160.0 {
+        let (_, wing_w) = chat.panel_targets(inner.width(), 8.);
+        if wing_w <= 0. {
             return None;
         }
-        let left_target = if !chat.left_rail_open || total_w < 780.0 {
-            0.0
-        } else if total_w < 1260.0 {
-            chat.left_rail_width.clamp(196.0, 224.0)
-        } else {
-            chat.left_rail_width.clamp(206.0, 320.0)
-        };
-        let splitter_w = 8.0_f32;
-        let max_for_center = (total_w - left_target - 520.0 - splitter_w * 2.0).max(0.0);
-        if max_for_center < 300.0 {
-            return None;
-        }
-        let wing_w = if total_w < 1520.0 {
-            let max_r = max_for_center.min((total_w * 0.34).clamp(360.0, 460.0));
-            let min_r = 320.0_f32.min(max_r);
-            chat.inspector.width.clamp(min_r, max_r)
-        } else {
-            let max_r = max_for_center.min((total_w * 0.42).clamp(380.0, 620.0));
-            chat.inspector.width.clamp(360.0_f32.min(max_r), max_r)
-        };
         let tab_bar_h = 36.0_f32;
         Some(Rect::from_min_max(
             pos2(inner.right() - wing_w, inner.top() + tab_bar_h),
@@ -1982,7 +1963,7 @@ impl AgentSoulApp {
             let target_theme = self
                 .low_power_prefs
                 .restore_theme
-                .unwrap_or(ThemeId::AbyssalBiolume);
+                .unwrap_or(ThemeId::default());
             let restored_ov = restore_overrides.unwrap_or_else(|| {
                 let mut legacy_ov = active_theme_overrides();
                 legacy_ov.motion_mode = self
@@ -5043,11 +5024,8 @@ impl AgentSoulApp {
         self.memory_view_tab = MemoryViewTab::Echo;
         self.tide_memory_hub_overview = false;
         self.panels.echo_sub_tab = EchoSubTab::Search;
-        self.panels.open_busy = true;
-        self.panels.open_ptr = Some(trimmed.clone());
-        self.panels.open_error = None;
         self.switch_to_tab(WorkspaceTab::Echo);
-        self.api.open_echo_ptr(trimmed);
+        self.panels.open_echo_evidence(&self.api, trimmed, None);
     }
 
     fn show_toast(&mut self, text: impl Into<String>, ok: bool) {
@@ -6098,7 +6076,14 @@ impl AgentSoulApp {
                         }
                     }
                 }
-                ApiEvent::EchoOpen { ptr, result } => {
+                ApiEvent::EchoOpen {
+                    ptr,
+                    source_id,
+                    result,
+                } => {
+                    if !self.panels.accepts_echo_reply(&ptr, source_id.as_deref()) {
+                        continue;
+                    }
                     self.panels.open_busy = false;
                     self.panels.open_ptr = Some(ptr);
                     match result {
@@ -6393,6 +6378,7 @@ impl AgentSoulApp {
                 }
                 ApiEvent::EchoV3Recall(res) => {
                     self.panels.echo_v3.recall_busy = false;
+                    self.panels.echo_v3.recall_result = None;
                     match res {
                         Ok(v) => {
                             self.panels.echo_v3.recall_result = Some(v);
@@ -8205,8 +8191,10 @@ impl AgentSoulApp {
         // HORIZON 双视界严禁贴旧照片底图（必须无缝衔接径向渐变主画布）
         let top_overrides = active_theme_overrides();
         let top_bg_opacity = top_overrides.backdrop_opacity.clamp(0.0, 1.0);
+        let is_ion = cur_theme == ThemeId::IonTide;
         let (astral_bg_src, top_p3r_visual) = if is_astral_island
             && !is_horizon
+            && !is_ion
             && top_overrides.backdrop_mode == BackdropMode::Image
             && top_bg_opacity > 0.01
         {
@@ -8564,7 +8552,7 @@ impl AgentSoulApp {
                                             FontId::monospace(11.0),
                                             tp.text_primary,
                                         );
-                                        let cw = (16.0 + c_galley.size().x + 8.0).ceil();
+                                        let cw = island_core_width(ui,cur_theme,nav_compact,c_galley.size().x);
                                         let (cr, cresp) =
                                             ui.allocate_exact_size(vec2(cw, 24.0), Sense::click());
                                         if cresp.hovered() {
@@ -8576,7 +8564,7 @@ impl AgentSoulApp {
                                             );
                                         }
                                         let dc = pos2(cr.left() + 8.0, cr.center().y);
-                                        let pulse = 0.5 + 0.5 * (self.elapsed * 2.8).sin();
+                                        let pulse = if is_ion {0.32} else {0.5 + 0.5 * (self.elapsed * 2.8).sin()};
                                         paint_radial_glow(
                                             ui.painter(),
                                             dc,
@@ -8633,8 +8621,17 @@ impl AgentSoulApp {
                                 radius: (island_rect.height() * 0.5).clamp(14.0, 18.0),
                             };
                             island_style.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
-                            island_style.refraction_strength = tp.glass_refraction.min(0.06);
-                            island_style.shadow_blur = 14.0;
+                            if is_ion {
+                                island_style = island_style.with_outer_l1_glass(&tp);
+                            } else {
+                                island_style.refraction_strength = tp.glass_refraction.min(0.06);
+                            }
+                            island_style.shadow_blur = if is_ion { 6.0 } else { 14.0 };
+                            if is_ion {
+                                island_style.border_color = palette::with_alpha(tp.accent_secondary, 75);
+                                island_style.border_color_alt = palette::with_alpha(tp.accent_primary, 87);
+                                island_style.noise_amount = 0.002;
+                            }
                             if is_horizon || is_p3r {
                                 island_style.border_width = 0.0;
                             }
@@ -8645,16 +8642,18 @@ impl AgentSoulApp {
                                 &island_style,
                             );
                             // HORIZON 无框光刃灵动岛：胶囊底部绘制冰电青 / 角色主色微光刃高光线
-                            let blade_motion = theme::active_motion_mode();
-                            liquid_glass::paint_horizon_island_lightblade(
-                                ui.painter(),
-                                island_rect,
-                                tp.accent_primary,
-                                tp.accent_secondary,
-                                if is_p3r { Some(tp.decor_seal) } else { None },
-                                self.elapsed,
-                                blade_motion,
-                            );
+                            if !is_ion {
+                                let blade_motion = theme::active_motion_mode();
+                                liquid_glass::paint_horizon_island_lightblade(
+                                    ui.painter(),
+                                    island_rect,
+                                    tp.accent_primary,
+                                    tp.accent_secondary,
+                                    if is_p3r { Some(tp.decor_seal) } else { None },
+                                    self.elapsed,
+                                    blade_motion,
+                                );
+                            }
 
                             if let Some(target) = active_tab_rect {
                                 let nav_x = self.spring_pool.animate(
@@ -9994,7 +9993,7 @@ impl AgentSoulApp {
         };
 
         egui::TopBottomPanel::bottom("bottom_status")
-            .exact_height(26.0)
+            .exact_height(if crate::ion::active(&tp) { 31.0 } else { 26.0 })
             .frame(
                 Frame::NONE
                     .fill(bottom_fill)
@@ -12535,7 +12534,7 @@ impl AgentSoulApp {
                             modal_style.border_color = tp.accent_primary;
                             modal_style = modal_style.with_dual_rail(tp.seal_red, 0.85);
                         }
-                        ThemeId::SpatialAstralStudy => {
+                        ThemeId::SpatialAstralStudy | ThemeId::IonTide => {
                             modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.42);
                         }
                         ThemeId::AbyssalBiolume => {
@@ -13396,7 +13395,7 @@ impl eframe::App for AgentSoulApp {
         let voice_playing = self.soulrig.is_voice_playing();
         let chat_rig_visible = !self.low_power_lite_mode
             && self.tab == WorkspaceTab::Chat
-            && self.chat.inspector.open
+            && self.chat.inspector_is_visible()
             && self.chat.inspector.active_tab == workspace::right_inspector::InspectorTab::SoulRig
             && (self.soulrig.is_render_active() || self.stage_ctrl.active_actor().is_some());
         let avatar_or_stage_active = !self.low_power_lite_mode
@@ -13958,6 +13957,19 @@ impl eframe::App for AgentSoulApp {
                                 .map(|h| (h.id(), h.size()))
                         });
                     (src, p3r_vis)
+                } else if cur_theme == ThemeId::IonTide {
+                    // Never draw the cover portrait on a surface that already
+                    // owns an actor, including the temporary camera transition.
+                    let actor_visible = self.tab==WorkspaceTab::Stage || self.companion_mode
+                        || self.hero_morph.active || self.floating_companion_open
+                        || (self.tab==WorkspaceTab::Chat && self.chat.inspector_is_visible()
+                            && self.chat.inspector.active_tab==workspace::right_inspector::InspectorTab::SoulRig);
+                    let src=if actor_visible {
+                        self.live2d_bank.ion_scenery(ctx,true).map(|h|(h.id(),h.size()))
+                    } else {
+                        self.v22_tex_cache.load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
+                    };
+                    (src,None)
                 } else if cur_theme == ThemeId::EndfieldIndustrial {
                     // 第 13 旗舰主题优先走终末纪元 · P3R 专属壁纸（assets/v22/endfield-p3r.jpg -> wallpapers/p3r-4k/style2/endfield_p3r.jpg），
                     // 避免被 live2d_bank 通用 nebula_bg 抢先拦截；缺失时优雅回退程序化工业坐标网底板，零 panic
@@ -13986,10 +13998,13 @@ impl eframe::App for AgentSoulApp {
                     && self.theme_xfade.from_theme != cur_theme
                 {
                     let pt = self.theme_xfade.from_theme;
-                    self.live2d_bank
-                        .backdrop_for_theme(pt)
-                        .map(|h| (h.id(), h.size()))
-                        .or_else(|| self.v22_tex_cache.load_theme_backdrop(ctx, &self.v22_assets, pt))
+                    if pt == ThemeId::IonTide {
+                        self.live2d_bank.ion_scenery(ctx,true).map(|h|(h.id(),h.size()))
+                    } else {
+                        self.live2d_bank.backdrop_for_theme(pt)
+                            .map(|h| (h.id(), h.size()))
+                            .or_else(|| self.v22_tex_cache.load_theme_backdrop(ctx, &self.v22_assets, pt))
+                    }
                 } else {
                     None
                 };
@@ -14004,15 +14019,22 @@ impl eframe::App for AgentSoulApp {
                         && self.stage_sub_tab == StageSubTab::Live2D));
                 let bg_opacity = overrides.effective_backdrop_opacity(is_reading_surface);
                 let use_bg_image = overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
-                let effective_bg_src = if use_bg_image { theme_bg_src } else { None };
+                // Only the right-hand live stage owns the moonlit photograph.
+                // Quiet reflected light keeps the conversation and its orbit legible.
+                let ion_reading = cur_theme == ThemeId::IonTide && self.tab == WorkspaceTab::Chat
+                    && self.chat.inspector_is_visible()
+                    && self.chat.inspector.active_tab == workspace::right_inspector::InspectorTab::SoulRig
+                    && !self.chat.zen_mode && !wallpaper_zen && !self.hero_morph.active;
+                let effective_bg_src = if use_bg_image && !ion_reading { theme_bg_src } else { None };
 
                 // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（低功耗模式物理跳过；240ms 换肤过渡期防抖不重算，收敛帧刷新一次）
-                if !self.low_power_lite_mode && tp.glass_refraction > 0.02 && !self.theme_xfade.active {
+                if !self.low_power_lite_mode && tp.glass_refraction > 0.02
+                    && overrides.glass_blur_px != Some(0) && !self.theme_xfade.active {
                     let veil = palette::with_alpha(tp.bg_void, if tp.is_light { 44 } else { 56 });
                     let blur_radius = overrides
                         .glass_blur_px
                         .map(|px| (px as f32 / 14.0).clamp(0.35, 2.6))
-                        .unwrap_or(1.4);
+                        .unwrap_or(if tp.id==ThemeId::IonTide {1.65} else {1.4});
                     soul_gfx::ensure_l1_stage_backdrop_blur(
                         ui.painter(),
                         screen_rect,
@@ -14129,11 +14151,11 @@ impl eframe::App for AgentSoulApp {
                                         );
                                     }
                                 } else {
-                                    let uv = ui_assets::compute_backdrop_cover_uv(
-                                        screen_rect,
-                                        bg_sz,
-                                        false,
-                                    );
+                                    let uv = if cur_theme==ThemeId::IonTide {
+                                        ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.72, 0.03)
+                                    } else {
+                                        ui_assets::compute_backdrop_cover_uv(screen_rect, bg_sz, false)
+                                    };
                                     wp_painter.image(bg_id, screen_rect, uv, Color32::WHITE);
                                 }
                             } else {
@@ -14263,6 +14285,7 @@ impl eframe::App for AgentSoulApp {
                                 );
                             }
                             ThemeId::SpatialAstralStudy
+                            | ThemeId::IonTide
                             | ThemeId::AbyssalBiolume
                             | ThemeId::AstrolabeLattice
                             | ThemeId::GoldenDuskStudy
@@ -14335,11 +14358,11 @@ impl eframe::App for AgentSoulApp {
                                             );
                                         }
                                     } else {
-                                        let uv = ui_assets::compute_backdrop_cover_uv(
-                                            screen_rect,
-                                            bg_sz,
-                                            false,
-                                        );
+                                        let uv = if cur_theme==ThemeId::IonTide {
+                                            ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.72, 0.03)
+                                        } else {
+                                            ui_assets::compute_backdrop_cover_uv(screen_rect, bg_sz, false)
+                                        };
                                         let img_a = (255.0 * bg_opacity * xfade_t)
                                             .round()
                                             .clamp(0.0, 255.0)
@@ -14354,6 +14377,7 @@ impl eframe::App for AgentSoulApp {
                                 }
                                 let base_veil = match cur_theme {
                                     ThemeId::SpatialAstralStudy => 128.0_f32,
+                                    ThemeId::IonTide => if ion_reading { 24.0_f32 } else if is_reading_surface { 56.0_f32 } else { 93.0_f32 },
                                     ThemeId::GeminiStarcat => 126.0_f32,
                                     ThemeId::GoldenDuskStudy => 136.0_f32,
                                     ThemeId::AbyssalBiolume => 142.0_f32,
@@ -14385,12 +14409,17 @@ impl eframe::App for AgentSoulApp {
                                     CornerRadius::ZERO,
                                     palette::with_alpha(tp.bg_void, veil_alpha),
                                 );
-                                bg_painter.image(
-                                    micro_tex_id,
-                                    panel_full_rect,
-                                    tile_uv,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 5),
-                                );
+                                if ion_reading && use_bg_image {
+                                    crate::ion::tide_light(&bg_painter, panel_full_rect, &tp, bg_opacity * xfade_t);
+                                }
+                                if cur_theme != ThemeId::IonTide {
+                                    bg_painter.image(
+                                        micro_tex_id,
+                                        panel_full_rect,
+                                        tile_uv,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 5),
+                                    );
+                                }
                             }
                             ThemeId::ObsidianPrism => {
                                 // 01 玄曜：全面跟随 tp.surface_0（兼容 5 轴 palette_theme_id 混搭）+ 低透 2K 底图 + 45° 战术暗纹
@@ -14834,7 +14863,7 @@ impl eframe::App for AgentSoulApp {
                     WorkspaceTab::Chat => {
                         // 懒加载优化：仅当非低功耗模式且右翼 SoulRig 舞台实际可见时才按需解码活体与背景纹理
                         let need_chat_stage = !self.low_power_lite_mode
-                            && self.chat.inspector.open
+                            && self.chat.inspector_is_visible()
                             && self.chat.inspector.active_tab
                                 == workspace::right_inspector::InspectorTab::SoulRig;
                         if need_chat_stage {
@@ -15278,7 +15307,7 @@ impl eframe::App for AgentSoulApp {
                         self.tide_r2.set_view(tide_r2::TideR2View::Workspace);
                     }
                     tide_r2::ArcChromeAction::ToggleSessionHistory => {
-                        self.chat.left_rail_open = !self.chat.left_rail_open;
+                        self.chat.toggle_left_rail();
                     }
                     tide_r2::ArcChromeAction::OpenCommandPalette => {
                         self.open_lingxi_launcher();
@@ -15454,6 +15483,13 @@ impl eframe::App for AgentSoulApp {
                         self.settings.preselect_provider_by_id(&pid, &self.api);
                     }
                 }
+                WorkspaceCrossNav::OpenEchoObservatory => {
+                    self.memory_view_tab = MemoryViewTab::Echo;
+                    self.tide_memory_hub_overview = false;
+                    self.panels.echo_sub_tab = EchoSubTab::Observatory;
+                    self.switch_to_tab(WorkspaceTab::Echo);
+                }
+                WorkspaceCrossNav::OpenKernelDiagnostics => self.open_kernel_diagnostics(),
                 WorkspaceCrossNav::OpenTeamDualSpawn => {
                     self.team_view_tab = TeamViewTab::Unified;
                     self.panels.codex_deck.open_dual_spawn_workshop(None);
@@ -15485,6 +15521,11 @@ impl eframe::App for AgentSoulApp {
                         StageDeckTabTarget::Team => WorkspaceTab::Team,
                         StageDeckTabTarget::Echo => WorkspaceTab::Echo,
                     };
+                    if target == StageDeckTabTarget::Echo && active_theme() == ThemeId::IonTide {
+                        self.memory_view_tab = MemoryViewTab::Echo;
+                        self.tide_memory_hub_overview = false;
+                        self.panels.echo_sub_tab = EchoSubTab::Observatory;
+                    }
                     self.switch_to_tab(dst);
                 }
                 StageDeckAction::TriggerVoiceTest => {
@@ -16500,6 +16541,22 @@ fn measure_astral_micro_icon_btn_width(ui: &Ui, label: &str) -> f32 {
     (8.0 + 13.0 + 5.0 + galley.size().x + 9.0).ceil()
 }
 
+// Reserve enough space to keep navigation targets still between latency polls.
+fn island_core_width(ui: &Ui, theme: ThemeId, compact: bool, actual: f32) -> f32 {
+    let width = if theme == ThemeId::IonTide {
+        let sample = if compact { "8888ms" } else { "88888 · 8888MS" };
+        actual.max(
+            ui.painter()
+                .layout_no_wrap(sample.into(), FontId::monospace(11.), Color32::WHITE)
+                .size()
+                .x,
+        )
+    } else {
+        actual
+    };
+    (24. + width).ceil()
+}
+
 /// 实测灵动岛顶栏三区真实宽度 `(left_w=0, island_center_w, right_w)`。
 #[allow(clippy::too_many_arguments)]
 fn measure_astral_topbar_zones(
@@ -16570,7 +16627,7 @@ fn measure_astral_topbar_zones(
     let core_g =
         ui.painter()
             .layout_no_wrap(labels.core_text, FontId::monospace(11.0), Color32::WHITE);
-    inner_w += (16.0 + core_g.size().x + 8.0).ceil();
+    inner_w += island_core_width(ui, cur_theme, nav_compact, core_g.size().x);
     item_count += 1;
 
     let center_w = (pad_x * 2.0 + inner_w + gap * item_count.saturating_sub(1) as f32 + 4.0).ceil();
@@ -17212,6 +17269,31 @@ impl AgentSoulApp {
 
         const SHOTS: &[(&str, WorkspaceTab, ThemeId, bool)] = &[
             (
+                "ion-onboarding.png",
+                WorkspaceTab::Chat,
+                ThemeId::IonTide,
+                false,
+            ),
+            ("ion-chat.png", WorkspaceTab::Chat, ThemeId::IonTide, false),
+            (
+                "ion-stage.png",
+                WorkspaceTab::Stage,
+                ThemeId::IonTide,
+                false,
+            ),
+            (
+                "ion-memory.png",
+                WorkspaceTab::Echo,
+                ThemeId::IonTide,
+                false,
+            ),
+            (
+                "ion-themes.png",
+                WorkspaceTab::Settings,
+                ThemeId::IonTide,
+                false,
+            ),
+            (
                 "00_chat_01_obsidian.png",
                 WorkspaceTab::Chat,
                 ThemeId::ObsidianPrism,
@@ -17309,6 +17391,11 @@ impl AgentSoulApp {
             ),
         ];
 
+        let shots = if std::env::var_os("AGENT_SOUL_VERIFY_ION_ONLY").is_some() {
+            &SHOTS[..5]
+        } else {
+            SHOTS
+        };
         let state_id = Id::new("as_v24_auto_visual_verify_step");
         let (mut idx, mut wait_frames, mut requested): (usize, u32, bool) =
             ctx.data(|d| d.get_temp(state_id)).unwrap_or((0, 0, false));
@@ -17324,7 +17411,7 @@ impl AgentSoulApp {
         });
 
         if let Some(img) = captured_img {
-            if let Some((fname, _, _, _)) = SHOTS.get(idx) {
+            if let Some((fname, _, _, _)) = shots.get(idx) {
                 let _ = std::fs::create_dir_all(out_dir);
                 let w = img.width() as u32;
                 let h = img.height() as u32;
@@ -17342,7 +17429,7 @@ impl AgentSoulApp {
             requested = false;
         }
 
-        let Some(&(_, target_tab, target_theme, open_kernel_modal)) = SHOTS.get(idx) else {
+        let Some(&(filename, target_tab, target_theme, open_kernel_modal)) = shots.get(idx) else {
             self.allow_close = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -17350,6 +17437,12 @@ impl AgentSoulApp {
 
         if wait_frames == 0 {
             self.settings.wizard_open = false;
+            self.setup_wizard_auto_prompted = true;
+            self.setup_wizard.open = false;
+            if filename == "ion-onboarding.png" {
+                self.setup_wizard
+                    .open_at(SetupWizardStep::Theme, target_theme);
+            }
             self.palette_state.open = false;
             self.focused_dim = None;
             self.kernel_diag_open = false;
@@ -17363,7 +17456,24 @@ impl AgentSoulApp {
             self.hero_morph.active = false;
             self.live2d_state.hero_morph_overlay_active = false;
             if target_tab == WorkspaceTab::Settings {
-                self.settings.sub_tab = SettingsSubTab::ModelAndCore;
+                self.settings.sub_tab = if target_theme == ThemeId::IonTide {
+                    SettingsSubTab::ThemeCenter
+                } else {
+                    SettingsSubTab::ModelAndCore
+                };
+            }
+            if target_tab == WorkspaceTab::Echo && target_theme == ThemeId::IonTide {
+                self.memory_view_tab = MemoryViewTab::Echo;
+                self.tide_memory_hub_overview = false;
+                self.panels.echo_sub_tab = EchoSubTab::Observatory;
+                if let Ok(query) = std::env::var("AGENT_SOUL_VERIFY_ECHO_QUERY") {
+                    if !query.trim().is_empty() {
+                        self.panels.echo_v3.recall_query = query.clone();
+                        self.panels.echo_v3.recall_busy = true;
+                        self.api
+                            .run_echo_v3_recall(query, "auto".into(), "adaptive".into());
+                    }
+                }
             }
         }
         // 对于 L2 双光轨内核诊断弹窗抓屏：先让底图舞台稳渲 4 帧，第 5 帧再 bump L2 epoch 弹出弹窗，确保景深快照清晰真实
@@ -17372,8 +17482,17 @@ impl AgentSoulApp {
         }
 
         wait_frames += 1;
-        let ready_frames = if open_kernel_modal { 14 } else { 14 };
-        if wait_frames >= ready_frames && !requested {
+        let ready_frames = if target_theme == ThemeId::IonTide {
+            90
+        } else {
+            14
+        };
+        let mut ready = wait_frames >= ready_frames;
+        if target_tab == WorkspaceTab::Echo && self.panels.echo_v3.recall_busy && wait_frames < 600
+        {
+            ready = false;
+        }
+        if ready && !requested {
             requested = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -17811,6 +17930,8 @@ fn main() {
         CoreLifecycle::offline("已禁用自动拉起 (--no-autostart)")
     };
 
+    let inspecting =
+        std::env::var("AGENT_SOUL_VERIFY_SCREENSHOTS_DIR").is_ok_and(|s| !s.trim().is_empty());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("AgentSoul v{APP_VERSION}"))
         .with_inner_size(Vec2::new(1360.0, 860.0))
@@ -17818,6 +17939,22 @@ fn main() {
         .with_resizable(true)
         .with_decorations(false)
         .with_transparent(false);
+    if inspecting {
+        viewport = viewport
+            .with_active(false)
+            .with_taskbar(false)
+            .with_position(egui::pos2(-4096., 0.));
+        if let Some((w, h)) = std::env::var("AGENT_SOUL_VERIFY_SIZE")
+            .ok()
+            .and_then(|size| {
+                let (a, b) = size.split_once('x')?;
+                Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+            })
+        {
+            viewport = viewport
+                .with_inner_size(vec2(w.clamp(960, 2560) as f32, h.clamp(620, 1440) as f32));
+        }
+    }
     if let Some(icon) = load_runtime_app_icon(cfg.app_root.as_deref()) {
         viewport = viewport.with_icon(icon);
     }
@@ -17830,8 +17967,8 @@ fn main() {
         ..Default::default()
     };
 
-    let hotkey_service = GlobalHotkeyService::start(cfg.self_check);
-    let tray_icon = SystemTrayIcon::start(cfg.self_check);
+    let hotkey_service = GlobalHotkeyService::start(cfg.self_check || inspecting);
+    let tray_icon = SystemTrayIcon::start(cfg.self_check || inspecting);
     let restart_after_exit = Arc::new(AtomicBool::new(false));
     let relaunch_cfg = cfg.clone();
 
@@ -19022,9 +19159,10 @@ mod topbar_layout_tests {
         let ctx = egui::Context::default();
         let _ = install_cjk_fonts(&ctx);
 
-        let widths = [1024.0_f32, 1280.0_f32, 1366.0_f32, 1920.0_f32];
+        let widths = [960.0_f32, 1024.0_f32, 1280.0_f32, 1366.0_f32, 1920.0_f32];
         let scales = [1.0_f32, 1.25_f32];
         let themes = [
+            ThemeId::IonTide,
             ThemeId::GeminiStarcat,
             ThemeId::P3rReload,
             ThemeId::HorizonPorcelain,

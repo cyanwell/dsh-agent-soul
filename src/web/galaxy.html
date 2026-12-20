@@ -49,6 +49,13 @@
       transform: scale(1);
     }
 
+    [data-theme="agentsoul-ion"] #stage-root.mode-live2d::before {
+      opacity: min(1,calc(var(--bg-art-stage-opacity,0.28) * 3.45));
+      background-position: 61% 45%;
+    }
+    [data-theme="agentsoul-ion"] #stage-root.mode-live2d #galaxy-canvas { opacity: .13; }
+    [data-theme="agentsoul-ion"] #stage-root.mode-live2d .stage-depth-veil { opacity: .24; }
+
     [data-color-scheme="light"] #stage-root,
     [data-theme="paper"] #stage-root,
     [data-theme="light"] #stage-root {

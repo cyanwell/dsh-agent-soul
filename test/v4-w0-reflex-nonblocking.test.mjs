@@ -199,13 +199,19 @@ test('完整 recall 自动选择分库模型时遇锁降级，解锁后加载 10
     assert.equal(selectTier.mock.callCount(), 0, '锁冲突不会进入自动模型探测或误触发模型回落');
     assert.deepEqual(modelLoads, []);
 
-    const restored = await kernel.recall({ query });
+    const clear = await kernel.recall({query});
+    assert.equal(clear.abstained,false);
+    assert.equal(clear.channels.vector.role,'off');
+    assert.deepEqual(modelLoads,[],'a complete typed match must not cold-load an ONNX model');
+    // This test exercises the vector DB. Explicitly request the full vector path
+    // since exact identifiers can now be satisfied by FTS alone.
+    const restored = await kernel.recall({ query, evidenceRoute:'hybrid' });
     assert.equal(restored.abstained, false);
     assert.deepEqual(restored.results.map((item) => item.ptr), ['log:wave-fixture#seq=1']);
     assert.equal(restored.channels.vector.dimension, 1024);
     assert.equal(restored.channels.vector.modelKey, modelKey);
     assert.ok(restored.channels.vector.count > 0);
-    assert.equal(selectTier.mock.callCount(), 1);
+    assert.equal(selectTier.mock.callCount(), 2);
     assert.deepEqual(modelLoads, [tier]);
     t.diagnostic('解锁后自动选择 Qwen3 1024 维分库模型，向量命中且门牌恢复');
   } finally {

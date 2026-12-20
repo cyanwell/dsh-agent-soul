@@ -86,6 +86,9 @@ import dev.agentsoul.mobile.engine.TurnUiState
 import dev.agentsoul.mobile.ui.components.Dot
 import dev.agentsoul.mobile.ui.components.SemanticBadge
 import dev.agentsoul.mobile.ui.components.SoulChip
+import dev.agentsoul.mobile.ui.components.ionPanel
+import dev.agentsoul.mobile.ui.theme.SoulThemeId
+import androidx.compose.ui.focus.onFocusChanged
 import dev.agentsoul.mobile.ui.components.SoulIcons
 import dev.agentsoul.mobile.ui.components.leftBar
 import dev.agentsoul.mobile.ui.theme.Soul
@@ -833,15 +836,23 @@ private fun Composer(
 ) {
     val p = Soul.palette
     val shape = p.blockShape(15f)
-    val pulse by motionPulse(2.4f)
-    val ring = if (running) p.accentPrimary.copy(alpha = 0.55f + 0.45f * pulse) else p.hairline
+    val ion = p.id == SoulThemeId.IonTide
+    var editFocus by remember { mutableStateOf(false) }
+    val ring = if (running && !ion) {
+        val pulse by motionPulse(2.4f)
+        p.accentPrimary.copy(alpha = 0.55f + 0.45f * pulse)
+    } else p.hairline
     Column(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 8.dp)
-            .clip(shape)
-            .background(p.bgGlassStrong)
-            .border(if (running) 1.2.dp else p.borderWidth.dp, ring, shape)
+            .then(
+                if (ion) Modifier.ionPanel(
+                    if (running) p.accentWarm else p.accentPrimary,
+                    RoundedCornerShape(23.dp), focused = running || editFocus,
+                ) else Modifier.clip(shape).background(p.bgGlassStrong)
+                    .border(if (running) 1.2.dp else p.borderWidth.dp, ring, shape)
+            )
             .padding(horizontal = 6.dp, vertical = 4.dp),
     ) {
         if (images.isNotEmpty()) {
@@ -856,7 +867,7 @@ private fun Composer(
         TextField(
             value = input,
             onValueChange = onInput,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("chat_input"),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).onFocusChanged { editFocus = it.hasFocus }.testTag("chat_input"),
             placeholder = { Text(if (running) "插话纠偏……" else "说点什么", style = Soul.type.body.copy(color = p.textMuted)) },
             textStyle = Soul.type.body,
             maxLines = 8,

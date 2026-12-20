@@ -511,7 +511,7 @@ test('6. echo-reflex 2.5s 硬超时保护、stageTimings 与 echo-kernel 后台�
     const t0 = performance.now();
     const l1Res = await engine.reflexL1('普通慢查询测试', {
       budgetMs: 90,
-      vectorSearchFn: slowVectorSearchFn,
+      evidenceRoute:'hybrid',vectorSearchFn: slowVectorSearchFn,
       embedderResolveMs: 3.5,
       disableTernary: true,
     });
@@ -535,7 +535,7 @@ test('6. echo-reflex 2.5s 硬超时保护、stageTimings 与 echo-kernel 后台�
     const t1 = performance.now();
     const evokeRes = await engine.evokeMemory('请检查 REFLEX_GUARD_KEY 红线要求', {
       budgetMs: 90,
-      vectorSearchFn: slowVectorSearchFn,
+      evidenceRoute:'hybrid',vectorSearchFn: slowVectorSearchFn,
       disableTernary: true,
     });
     const evokeElapsed = performance.now() - t1;
@@ -581,7 +581,7 @@ test('6. echo-reflex 2.5s 硬超时保护、stageTimings 与 echo-kernel 后台�
     assert.ok(warmCallMs < 50, `warmupEmbedder 必须非阻塞立即返回，实测 ${warmCallMs.toFixed(1)}ms`);
 
     // 预热尚未完成时，首轮 recall 带短 L1 budgetMs=100 不得被 300ms 模型加载冻住
-    const rFirst = await kernel.recall({ query: 'REFLEX_GUARD_KEY', budgetMs: 100 });
+    const rFirst = await kernel.recall({ query:'REFLEX_GUARD_KEY', evidenceRoute:'hybrid', budgetMs: 100 });
     assert.equal(rFirst.ok, true);
     assert.equal(typeof rFirst.stageTimings.embedderResolveMs, 'number');
     assert.equal(typeof rFirst.stageTimings.totalMs, 'number');
@@ -593,7 +593,7 @@ test('6. echo-reflex 2.5s 硬超时保护、stageTimings 与 echo-kernel 后台�
     assert.equal(warmAgain.alreadyWarm, true);
     assert.equal(loadCount, 1);
 
-    const rSecond = await kernel.recall({ query: 'REFLEX_GUARD_KEY', budgetMs: 2500 });
+    const rSecond = await kernel.recall({ query:'REFLEX_GUARD_KEY', evidenceRoute:'hybrid', budgetMs: 2500 });
     assert.equal(rSecond.ok, true);
     assert.equal(rSecond.embedderDeferredToBackground, false);
     assert.ok(rSecond.stageTimings.embedderResolveMs < 50);

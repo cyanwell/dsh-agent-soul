@@ -66,11 +66,12 @@ function suppressionReason(frame, historicalQuery) {
 }
 
 function similarity(left, right) {
-  const a = new Set(left.features.map((feature) => feature.key));
-  const b = new Set(right.features.map((feature) => feature.key));
+  const a = left.featureKeys;
+  const b = right.featureKeys;
   if (a.size === 0 || b.size === 0) return 0;
   let shared = 0;
-  for (const key of a) if (b.has(key)) shared += 1;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const key of small) if (large.has(key)) shared += 1;
   return shared / (a.size + b.size - shared);
 }
 
@@ -80,18 +81,18 @@ function heapBetter(left, right) {
   return left.index < right.index;
 }
 
-function heapPush(heap, value) {
+function heapPush(heap, value, better = heapBetter) {
   heap.push(value);
   let index = heap.length - 1;
   while (index > 0) {
     const parent = Math.floor((index - 1) / 2);
-    if (!heapBetter(heap[index], heap[parent])) break;
+    if (!better(heap[index], heap[parent])) break;
     [heap[index], heap[parent]] = [heap[parent], heap[index]];
     index = parent;
   }
 }
 
-function heapPop(heap) {
+function heapPop(heap, better = heapBetter) {
   if (heap.length === 0) return undefined;
   const first = heap[0];
   const last = heap.pop();
@@ -102,8 +103,8 @@ function heapPop(heap) {
       const left = index * 2 + 1;
       const right = left + 1;
       let best = index;
-      if (left < heap.length && heapBetter(heap[left], heap[best])) best = left;
-      if (right < heap.length && heapBetter(heap[right], heap[best])) best = right;
+      if (left < heap.length && better(heap[left], heap[best])) best = left;
+      if (right < heap.length && better(heap[right], heap[best])) best = right;
       if (best === index) break;
       [heap[index], heap[best]] = [heap[best], heap[index]];
       index = best;
@@ -155,7 +156,7 @@ function featureWeightsFor(items) {
   return weights;
 }
 
-function marginalValue(item, selected, coverage, weights, conflicts, lambdas) {
+function marginalValue(item, selected, coverage, weights, conflicts, lambdas, cache = null, limit = selected.length) {
   let informationGain = 0;
   for (const feature of item.features) {
     const current = coverage.get(feature.key) || 0;
@@ -164,12 +165,16 @@ function marginalValue(item, selected, coverage, weights, conflicts, lambdas) {
   }
   informationGain += weights.get(`\u0001private:${item.id}:${item.index}`) || 0;
 
-  let redundancy = 0;
-  let pairConflict = 0;
-  for (const previous of selected) {
+  // The greedy selection grows by appending. Sum only pairs added since the
+  // last heap evaluation. The final log-order pass uses its own fresh prefix.
+  let redundancy = cache?.redundancy ?? 0;
+  let pairConflict = cache?.pairConflict ?? 0;
+  for (let i = cache?.seen ?? 0; i < limit; i += 1) {
+    const previous = selected[i];
     redundancy += similarity(item, previous);
-    pairConflict += conflicts.get(pairKey(item.id, previous.id)) || 0;
+    if (conflicts.size) pairConflict += conflicts.get(pairKey(item.id, previous.id)) || 0;
   }
+  if (cache) Object.assign(cache, { redundancy, pairConflict, seen: limit });
   const prefixPenalty = lambdas.cache * item.churnCost;
   const temporalPenalty = lambdas.temporal * (item.temporalPenalty + pairConflict);
   const redundancyPenalty = lambdas.redundancy * redundancy;
@@ -190,7 +195,7 @@ function summarizeSelection(items, selected, options, conflicts, weights) {
   let temporalPenalty = 0;
   for (let index = 0; index < selected.length; index += 1) {
     const item = selected[index];
-    const marginal = marginalValue(item, selected.slice(0, index), coverage, weights, conflicts, options);
+    const marginal = marginalValue(item, selected, coverage, weights, conflicts, options, null, index);
     informationGain += marginal.informationGain;
     redundancyPenalty += marginal.redundancyPenalty;
     prefixPenalty += marginal.prefixPenalty;
@@ -234,7 +239,7 @@ export function packJointContext(frames, budget, options = {}) {
   const selected = [];
   const coverage = new Map();
   const queue = [];
-  const marginalFor = (item) => marginalValue(item, selected, coverage, featureWeights, conflicts, lambdas);
+  const marginalFor = (item) => marginalValue(item, selected, coverage, featureWeights, conflicts, lambdas, item.pairs ??= {});
   for (const item of accepted) {
     const marginal = marginalFor(item).value;
     heapPush(queue, { item, index: item.index, id: item.id, bound: marginal / item.cost, evaluatedAt: 0 });
@@ -291,7 +296,7 @@ export function packJointContext(frames, budget, options = {}) {
     prefixBytes: prefix,
     contextBytes,
     lazyGreedy: true,
-    complexity: 'O(N log N) expected priority work, O(N^2 + Nf + m) worst case',
+    complexity: 'O(N^2 (log N + f) + m) worst case for N frames, f maximal features, m conflicts',
   };
 }
 
@@ -336,27 +341,67 @@ function suppliedDigest(frame) {
   return String(value).replace(/^sha256:/i, '').toLowerCase();
 }
 
-function conditionalInformation(frame, remaining, protectedFrames) {
-  const given = frame.conditionalMutualInformation ?? frame.conditionalInfoGain;
-  if (given !== undefined) return nonNegative(given, 'conditionalMutualInformation', 0);
-  const allOthers = [...remaining, ...protectedFrames].filter((item) => item !== frame);
-  const otherCoverage = new Map();
-  for (const other of allOthers) {
-    for (const feature of readFeatures(other)) {
-      otherCoverage.set(feature.key, Math.min(1, (otherCoverage.get(feature.key) || 0) + feature.amount));
+// Keep support by object identity. The original selector excluded *all* other
+// appearances of the same JS object, but only one occurrence is folded at a time.
+function foldSupport(rows) {
+  const features = new Map();
+  const ids = new Map();
+  const copies = new Map();
+  for (const row of rows) {
+    const { frame } = row;
+    const id = frameId(frame, -1);
+    ids.set(id, (ids.get(id) || 0) + 1);
+    copies.set(frame, (copies.get(frame) || 0) + 1);
+    row.features = readFeatures(frame);
+    for (const f of row.features) {
+      let group = features.get(f.key);
+      if (!group) features.set(f.key, group = { count: 0, fractional: false, entries: [] });
+      f.group = group;
+      if (f.amount <= 0) continue;
+      group.count += 1;
+      if (f.amount < 1) group.fractional = true;
+      group.entries.push({ row, amount: f.amount });
     }
   }
-  let information = 0;
-  for (const feature of readFeatures(frame)) {
-    const current = otherCoverage.get(feature.key) || 0;
-    const next = Math.min(1, current + feature.amount);
-    information += feature.weight * (next - current);
-  }
-  const privateInformation = nonNegative(frame.privateValue ?? frame.informationGain ?? frame.infoGain, 'privateValue', 0);
-  if (privateInformation > 0 && !allOthers.some((other) => frameId(other, -1) === frameId(frame, -2))) {
-    information += privateInformation;
-  }
-  return information;
+  return {
+    remove(row) {
+      const id = frameId(row.frame, -1);
+      ids.set(id, ids.get(id) - 1);
+      copies.set(row.frame, copies.get(row.frame) - 1);
+      for (const f of row.features) if (f.amount > 0) f.group.count -= 1;
+    },
+    score(row) {
+      if (row.explicit !== undefined) return row.explicit;
+      const own = copies.get(row.frame);
+      let info = 0;
+      for (const f of row.features) {
+        if (f.amount === 0) continue;
+        if (!f.group.fractional) {
+          if (f.group.count === own) info += f.weight;
+          continue;
+        }
+        // Match the old IEEE-754 accumulation order, even on nearly tied
+        // densities. A rounded total minus the candidate is not equivalent.
+        let covered = 0;
+        for (const entry of f.group.entries) {
+          if (!entry.row.removed && entry.row.frame !== row.frame) {
+            covered = Math.min(1, covered + entry.amount);
+            if (covered === 1) break;
+          }
+        }
+        info += f.weight * (Math.min(1, covered + f.amount) - covered);
+      }
+      if (ids.get(frameId(row.frame, -2)) === own) info += row.privateValue;
+      return info;
+    },
+  };
+}
+
+function lessLoss(a, b) {
+  if (a.density !== b.density) return a.density < b.density;
+  if (a.cmi !== b.cmi) return a.cmi < b.cmi;
+  if (a.sortKey !== b.sortKey) return a.sortKey < b.sortKey;
+  return a.index < b.index;
 }
 
 function framePointer(frame) {
@@ -392,67 +437,98 @@ export function selectFramesToFoldToVctx(frames, budget, { preservePrefixCount =
   if (!Number.isSafeInteger(defaultPointerCost) || defaultPointerCost < 0) {
     throw new RangeError('pointerTokenCost must be a non-negative integer');
   }
-  const costs = frames.map(readCost);
   const prefix = frames.slice(0, preservePrefixCount);
-  const remaining = frames.slice(preservePrefixCount);
-  const folded = [];
-  let currentTokens = costs.reduce((sum, value) => sum + value, 0);
+  const rows = frames.map((frame, index) => ({ frame, index, cost: readCost(frame) }));
+  const tail = rows.slice(preservePrefixCount);
+  const foldedFrames = [];
+  let currentTokens = rows.reduce((sum, row) => sum + row.cost, 0);
   let blocked = [];
 
-  while (currentTokens > tokenBudget) {
-    const available = remaining.filter((frame) => frame.foldable !== false && frame.locked !== true
-      && frame.activeTool !== true && frame.unsettledDecision !== true && frame.highSurprise !== true
-      && framePointer(frame) !== undefined && framePointer(frame) !== null && originalBytes(frame) !== null);
-    if (available.length === 0) {
-      blocked = remaining.filter((frame) => !folded.some((entry) => entry.frame === frame))
-        .map((frame) => ({ id: frameId(frame, -1), reason: framePointer(frame) == null ? 'missing_pointer' : 'not_foldable' }));
-      break;
-    }
-
-    const selected = available.map((frame) => {
-      const frameCost = readCost(frame);
+  if (currentTokens > tokenBudget) {
+    const candidates = [];
+    let nonSaving = false;
+    let needsSupport = false;
+    for (const row of tail) {
+      const { frame, cost } = row;
+      if (frame.foldable === false || frame.locked === true || frame.activeTool === true
+        || frame.unsettledDecision === true || frame.highSurprise === true || framePointer(frame) == null) continue;
+      const bytes = originalBytes(frame);
+      if (bytes == null) continue;
       const replacementCost = Number(frame.pointerTokenCost ?? defaultPointerCost);
       if (!Number.isSafeInteger(replacementCost) || replacementCost < 0) {
         throw new RangeError('frame pointerTokenCost must be a non-negative integer');
       }
-      const saving = frameCost - replacementCost;
-      const cmi = conditionalInformation(frame, remaining, prefix);
-      const density = saving > 0 ? cmi / saving : Infinity;
-      const bytes = originalBytes(frame);
+      const given = frame.conditionalMutualInformation ?? frame.conditionalInfoGain;
+      if (given !== undefined) row.explicit = nonNegative(given, 'conditionalMutualInformation', 0);
+      else {
+        needsSupport = true;
+        row.privateValue = nonNegative(frame.privateValue ?? frame.informationGain ?? frame.infoGain, 'privateValue', 0);
+      }
+      // Check *all* eligible sources once, even if the pointer saves no tokens.
       const sha256 = digestHex(bytes);
       const expected = suppliedDigest(frame);
-      if (expected !== null && expected !== sha256) {
-        throw new Error(`original content digest mismatch for ${frameId(frame, -1)}`);
-      }
-      return { frame, frameCost, replacementCost, saving, cmi, density, bytes, sha256 };
-    }).filter((entry) => entry.saving > 0)
-      .sort((a, b) => a.density - b.density || a.cmi - b.cmi
-        || (String(framePointer(a.frame)) < String(framePointer(b.frame)) ? -1
-          : (String(framePointer(a.frame)) > String(framePointer(b.frame)) ? 1 : 0)));
-
-    if (selected.length === 0) {
-      blocked = remaining.filter((frame) => !folded.some((entry) => entry.frame === frame))
-        .map((frame) => ({ id: frameId(frame, -1), reason: 'pointer_does_not_reduce_budget' }));
-      break;
+      if (expected !== null && expected !== sha256) throw new Error(`original content digest mismatch for ${frameId(frame, -1)}`);
+      if (cost <= replacementCost) { nonSaving = true; continue; }
+      Object.assign(row, { replacementCost, saving: cost - replacementCost, sha256,
+        byteLength: bytes.length, sortKey: String(framePointer(frame)) });
+      candidates.push(row);
     }
-    const choice = selected[0];
-    const descriptor = {
-      id: frameId(choice.frame, -1),
-      pointer: framePointer(choice.frame),
-      sha256: choice.sha256,
-      byteLength: choice.bytes.length,
-      tokenCost: choice.replacementCost,
-      originalTokenCost: choice.frameCost,
-      conditionalMutualInformation: choice.cmi,
-    };
-    folded.push({ ...choice, descriptor });
-    remaining.splice(remaining.indexOf(choice.frame), 1);
-    currentTokens -= choice.saving;
-  }
 
-  const foldedFrames = folded.map((entry) => entry.descriptor);
+    const support = needsSupport ? foldSupport([...tail, ...rows.slice(0, preservePrefixCount)]) : null;
+    const heap = [];
+    const fractional = [];
+    function price(row) {
+      row.cmi = row.explicit ?? support.score(row);
+      row.density = row.cmi / row.saving;
+    }
+    for (const row of candidates) {
+      if (row.explicit === undefined && row.features.some(f => f.group.fractional)) fractional.push(row);
+      else {
+        price(row);
+        heapPush(heap, row, lessLoss);
+      }
+    }
+    while (currentTokens > tokenBudget) {
+      // For saturated features, deleting evidence can only increase the loss
+      // of deleting the next frame. A stale heap entry is a lower bound.
+      let choice;
+      while (heap.length) {
+        const head = heap[0];
+        const previous = head.cmi;
+        price(head);
+        if (head.cmi === previous) { choice = head; break; }
+        heapPop(heap, lessLoss);
+        heapPush(heap, head, lessLoss);
+      }
+      for (const row of fractional) {
+        if (row.removed) continue;
+        price(row);
+        if (!choice || lessLoss(row, choice)) choice = row;
+      }
+      if (!choice) {
+        blocked = tail.filter(row => !row.removed).map(({frame}) => ({
+          id: frameId(frame, -1),
+          reason: nonSaving ? 'pointer_does_not_reduce_budget' : framePointer(frame) == null ? 'missing_pointer' : 'not_foldable',
+        }));
+        break;
+      }
+      if (choice === heap[0]) heapPop(heap, lessLoss);
+      foldedFrames.push({
+        id: frameId(choice.frame, -1),
+        pointer: framePointer(choice.frame),
+        sha256: choice.sha256,
+        byteLength: choice.byteLength,
+        tokenCost: choice.replacementCost,
+        originalTokenCost: choice.cost,
+        conditionalMutualInformation: choice.cmi,
+      });
+      choice.removed = true;
+      support?.remove(choice);
+      currentTokens -= choice.saving;
+    }
+  }
   return {
-    keptFrames: [...prefix, ...remaining],
+    keptFrames: rows.filter(row => !row.removed).map(row => row.frame),
     foldedFrames,
     foldedPointers: foldedFrames.map((entry) => entry.pointer),
     preservedPrefix: prefix,

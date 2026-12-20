@@ -246,6 +246,37 @@ private val QUICK_STARTS = listOf(
 @Composable
 fun EmptyHero(themeName: String, ready: Boolean, onQuick: (String) -> Unit) {
     val p = Soul.palette
+    if (p.id == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 17.dp, vertical = 18.dp).testTag("empty_hero"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text(themeName, style = Soul.type.caption.copy(color = p.accentPrimary))
+                    Text("想从哪里接着聊？", style = Soul.type.hero)
+                }
+                dev.agentsoul.mobile.ui.theme.IonOrbit(Modifier.width(106.dp).height(78.dp))
+            }
+            Text(if (ready) "点一张卡片发出提问，也可以在下方输入。" else "先到「设置 → 模型与供应商」把模型配好。", style = Soul.type.caption)
+            QUICK_STARTS.forEachIndexed { i, (title, sub, prompt) ->
+                val accent = when (i) { 0 -> p.accentPrimary; 1 -> p.accentWarm; else -> p.accentSecondary }
+                SoulCard(
+                    Modifier.fillMaxWidth().testTag("quick_start_$i"), accentBar = accent, padding = 14.dp,
+                    onClick = if (ready) { { onQuick(prompt) } } else null,
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(title, style = Soul.type.subtitle)
+                            Text(sub, style = Soul.type.caption)
+                        }
+                        if (ready) Text("↗", style = Soul.type.subtitle.copy(color = accent))
+                    }
+                }
+            }
+        }
+        return
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 28.dp).testTag("empty_hero"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SemanticBadge(themeName, p.accentPrimary)
         Text("随时展开一段深度对话", style = Soul.type.hero)

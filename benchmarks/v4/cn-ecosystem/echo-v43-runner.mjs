@@ -25,6 +25,7 @@ import {
 } from '../../../src/db/echo-hybrid-search.mjs';
 import { EXTENDED_EN_STOP_WORDS, scoreDualFieldBm25f } from '../../../src/db/echo-adaptive-fusion.mjs';
 import { extractTemporalQuerySpec, filterByOrdinalVisibility } from '../../../src/db/echo-temporal.mjs';
+import { compileEvidenceQuery, planVectorUse } from '../../../src/memory/echo-evidence-policy.mjs';
 import { sha256Text, mulberry32 } from '../v4-utils.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -66,7 +67,12 @@ export async function runEchoV43GenericTrack({
   scopeMode = 'global_corpus',
   defaultTopK = 6,
   bgeHub,
+  evidenceRoute = 'adaptive',
+  replayLegacyThresholds = false,
+  scoreEngine = null,
 }) {
+  const fuse = scoreEngine?.fuseHybridCandidates ?? fuseHybridCandidates;
+  const gate = scoreEngine?.evaluateCragGate ?? evaluateCragGate;
   fs.mkdirSync(WORK_TMP_ROOT, { recursive: true });
   const runDir = path.join(WORK_TMP_ROOT, `echo-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
   fs.mkdirSync(runDir, { recursive: true });
@@ -187,12 +193,13 @@ export async function runEchoV43GenericTrack({
             const text = r.text || ctx.textByPtr.get(ptr) || '';
             return { key: ptr, ptr, seq: Number(r.seq), text, bm25: Number(r.score), overlap: evaluateTextOverlap(text, intent) };
           });
-        } catch { /* ignore FTS syntax edge */ }
+        } catch (error) { throw new Error('FTS failed for ' + q.id, {cause:error}); }
       }
 
       // Channel 2: Scope-exact BGE-512d Dense Vector Search (zero post-filter truncation!)
+      const plan = planVectorUse(compileEvidenceQuery(q.query, intent, {evidenceRoute}), ftsItems);
       let vectorItems = [];
-      if (q.vector) {
+      if (plan.role !== 'off' && q.vector) {
         const qVec = Float32Array.from(q.vector);
         const vRes = searchEchoSourceVectors(ctx.db, qVec, {
           modelKey: ctx.regModel.modelKey,
@@ -222,7 +229,8 @@ export async function runEchoV43GenericTrack({
 
       // Production Intent-Aware RRF Fusion (fuseHybridCandidates)
       const weights = INTENT_WEIGHTS[intent?.intent] || INTENT_WEIGHTS.balanced;
-      const fused = fuseHybridCandidates({
+      const fused = fuse({
+        evidencePlan: plan,
         ftsItems,
         vectorItems,
         intent,
@@ -238,19 +246,24 @@ export async function runEchoV43GenericTrack({
 
       // Production CRAG gate evaluation
       let cragAbstained = false;
+      let verdict='abstain';
       try {
-        const crag = evaluateCragGate({
+        const crag = gate({
+          evidenceRoute,
           query: q.query,
           intent,
           candidates: items,
           channels: { ftsCount: ftsItems.length, vectorCount: vectorItems.length },
         });
+        verdict=crag?.verdict || 'abstain';
         if (crag?.verdict === 'abstain' || crag?.abstained === true) {
           cragAbstained = true;
         }
-      } catch {}
+      } catch (error) {
+        throw new Error('CRAG failed for ' + q.id, {cause:error});
+      }
 
-      if (cragAbstained && (ftsItems.length >= 2 || topVecScore >= 0.42)) {
+      if (replayLegacyThresholds && cragAbstained && (ftsItems.length >= 2 || topVecScore >= 0.42)) {
         cragAbstained = false;
       }
       if (!cragAbstained && items.length === 0) {
@@ -264,7 +277,8 @@ export async function runEchoV43GenericTrack({
           const ptr = it.ptr || it.key;
           const origId = ctx.ptrToDocId.get(ptr);
           if (!origId) continue;
-          try { ctx.store.echoOpen(ptr, { echoSourceId: SRC_ID }); } catch {}
+          const source = ctx.store.echoOpen(ptr, { echoSourceId: SRC_ID });
+          if (!source || source.ok === false) throw new Error('Missing evidence for ' + q.id);
           hits.push({
             id: origId,
             score: Number(Number(it.finalScore ?? it.rrfScore ?? it.score ?? 0).toFixed(6)),
@@ -274,6 +288,11 @@ export async function runEchoV43GenericTrack({
 
       results.push({
         queryId: q.id,
+        verdict,
+        vectorRole: plan.role,
+        vectorUsed: Boolean(plan.role !== 'off' && q.vector),
+        reason: plan.reason,
+        poolIds: [...new Set([...ftsItems,...vectorItems].map(item=>ctx.ptrToDocId.get(item.ptr)).filter(Boolean))],
         abstained: cragAbstained || hits.length === 0,
         hits,
         latencyMs: round3(performance.now() - qt0),
@@ -283,6 +302,8 @@ export async function runEchoV43GenericTrack({
     return {
       elapsedMs: round3(performance.now() - t0),
       indexMs,
+      evidenceRoute,
+      gatePolicy: replayLegacyThresholds ? 'archive-4.3.2' : 'strict',
       scopeMode,
       results,
     };

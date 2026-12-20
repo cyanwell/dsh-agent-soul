@@ -71,7 +71,6 @@ pub enum ComposerAction {
 #[derive(Debug, Default, Clone)]
 pub struct ComposerUiState {
     pub mentions: Vec<MentionChip>,
-    pub queued_messages: Vec<String>,
     pub drag_hover_active: bool,
     pub vision_gate_warning: Option<String>,
     pub ime_composing: bool,
@@ -143,6 +142,7 @@ pub fn render_composer(
     input_text: &mut String,
     pending_images: &[PendingImage],
     composer_state: &mut ComposerUiState,
+    queued: &[super::DeferredTurn],
     streaming: bool,
     steer_busy: bool,
     abort_busy: bool,
@@ -220,17 +220,14 @@ pub fn render_composer(
     }
 
     // 1. 排队等待消息队列预览条
-    if !composer_state.queued_messages.is_empty() {
+    if !queued.is_empty() {
         let q_slot = ui.painter().add(Shape::Noop);
         let q_inner = Frame::NONE
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(bold_text(
-                        format!(
-                            "待发送队列 ({} 条 · 本轮结束后自动发送)",
-                            composer_state.queued_messages.len()
-                        ),
+                        format!("待发送队列 ({} 条 · 本轮结束后自动发送)", queued.len()),
                         type_scale::MICRO,
                         tp.accent_highlight,
                     ));
@@ -244,10 +241,19 @@ pub fn render_composer(
                 });
                 ui.add_space(3.0);
                 let mut remove_idx = None;
-                for (qi, qm) in composer_state.queued_messages.iter().enumerate() {
+                for (qi, qm) in queued.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(mono_meta(
-                            format!("{}. {}", qi + 1, qm.chars().take(54).collect::<String>()),
+                            format!(
+                                "{}. {}{}",
+                                qi + 1,
+                                qm.text.chars().take(54).collect::<String>(),
+                                if qm.images.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {} 张图", qm.images.len())
+                                }
+                            ),
                             type_scale::MICRO,
                             tp.text_secondary,
                         ));
@@ -727,7 +733,11 @@ pub fn render_composer(
                         let hint = if streaming {
                             "回合生成中：Enter 排队等待发送，或点击「立即插话」实时纠偏..."
                         } else {
-                            "输入消息 (Enter 发送 · Shift+Enter 换行 · 输入 / 调命令 · @ 提上下文 · 支持拖拽图片/文件)..."
+                            if cur_theme == ThemeId::IonTide {
+                                "说点什么…   @ 引用上下文    / 查看命令"
+                            } else {
+                                "输入消息 (Enter 发送 · Shift+Enter 换行 · 输入 / 调命令 · @ 提上下文 · 支持拖拽图片/文件)..."
+                            }
                         };
                         ui.add_sized(
                             vec2(ui.available_width().max(180.0), target_h - 4.0),
@@ -860,7 +870,7 @@ pub fn render_composer(
                         {
                             let body = composer_state.compose_with_mentions(input_text);
                             input_text.clear();
-                            if !body.is_empty() {
+                            if !body.is_empty() || !pending_images.is_empty() {
                                 actions.push(ComposerAction::QueueMessage(body));
                             }
                         }
@@ -893,9 +903,7 @@ pub fn render_composer(
                     if has_payload {
                         input_text.clear();
                         if streaming {
-                            if !composed.is_empty() {
-                                actions.push(ComposerAction::QueueMessage(composed));
-                            }
+                            actions.push(ComposerAction::QueueMessage(composed));
                         } else {
                             actions.push(ComposerAction::SendNow(composed));
                         }
@@ -923,6 +931,21 @@ pub fn render_composer(
         composer_state.drag_hover_active || streaming,
         ui.ctx().input(|i| i.pointer.hover_pos()),
     );
+    if crate::ion::active(&tp) {
+        let focus = crate::ui_motion::animate_bool(
+            ui.ctx(),
+            te_id.with("ion_focus"),
+            composer_focused || streaming,
+            0.18,
+        );
+        comp_st.shape = ClipShape::RoundedRect { radius: 20. };
+        comp_st.border_color = palette::with_alpha(tp.accent_secondary, (85. + 90. * focus) as u8);
+        comp_st.border_color_alt =
+            palette::with_alpha(tp.accent_primary, (102. + 106. * focus) as u8);
+        comp_st.dual_rail_glow = 0.12 * focus;
+        comp_st.shimmer_strength = 0.23 + 0.38 * focus;
+        comp_st.fill_bottom = palette::with_alpha(tp.bg_input, 236);
+    }
     if composer_state.drag_hover_active {
         comp_st.border_width = 1.6;
         comp_st.border_color = tp.accent_highlight;
@@ -1216,6 +1239,17 @@ fn render_themed_cta_button(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        if crate::ion::active(tp) && enabled && role == ControlRole::PrimaryCta {
+            let t = crate::ui_motion::animate_bool(
+                ui.ctx(),
+                resp.id.with("ion_cta"),
+                resp.hovered(),
+                0.12,
+            );
+            let fg = crate::ion::key(p, rect, accent, t, resp.is_pointer_button_down_on());
+            p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+            return resp;
+        }
         let is_solid_hero = enabled
             && role == ControlRole::PrimaryCta
             && matches!(

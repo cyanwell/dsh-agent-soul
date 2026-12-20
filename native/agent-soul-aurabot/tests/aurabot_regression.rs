@@ -451,7 +451,15 @@ fn test_3_social_preset_echo_readonly_track_false_and_rules() {
     let rules = render_rules_text(RulesKind::Social, &cfg, &HashSet::new(), &[]);
     assert!(rules.contains("qq_draw_image"));
     assert!(rules.contains("群友让你画有冷却期"));
-    assert!(rules.contains("先用 ECHO 记忆工具确认你自己的外貌特征"));
+    assert!(cfg.image_gen.img2img);
+    assert!(rules.contains("use_self_ref: true"));
+    assert!(rules.contains("turn_ref_indices"));
+    let mut text_only = cfg.clone();
+    text_only.image_gen.img2img = false;
+    let no_ref = render_rules_text(RulesKind::Social, &text_only, &HashSet::new(), &[]);
+    assert!(no_ref.contains("先用 ECHO 记忆工具确认你自己的外貌特征"));
+    assert!(!no_ref.contains("use_self_ref"));
+    assert!(no_ref.contains("soul_echo_graph"));
     assert!(rules.contains("soul_echo_graph"));
     assert!(rules.contains("没有任何电脑操作能力"));
 }
@@ -1340,8 +1348,10 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         }
     };
 
-    let expected_cfg_path = config_path.display().to_string();
-    let expected_data_dir = dir.display().to_string();
+    // The public endpoint only returns logical paths. Stages 1 and 2
+    // still read the real temporary files and reconstruct the state.
+    let expected_cfg_path = String::from("aurabot/config.json");
+    let expected_data_dir = String::from("aurabot");
 
     // 阶段 1：首次运行，通过 4 个写接口落盘
     {
@@ -1380,6 +1390,8 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
         .await;
         assert_eq!(st1, StatusCode::OK);
         assert_eq!(v1.get("savedToDisk").and_then(Value::as_bool), Some(true));
+        assert!(config_path.is_file());
+        assert!(!v1.to_string().contains(dir.file_name().unwrap().to_str().unwrap()));
         assert_eq!(
             v1.get("configPath").and_then(Value::as_str),
             Some(expected_cfg_path.as_str())

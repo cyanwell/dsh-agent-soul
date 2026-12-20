@@ -434,7 +434,9 @@ test('3. 意图分类 + 精确符号召回 + 否定词识别 + 无向量优雅�
       assert.ok(resExact.results[0].exactSymbolsMatched.includes('ECHO_VECTOR_STALE'));
 
       // 3b. 否定/约束查询：含「禁止/严禁/不要」的证据应排在纯描述句前
-      const resNeg = await echoHybridSearch(fx.store.db, '禁止修改 mo_ledger 不要写 jsonl 账本');
+      // The compatibility route requests a missing provider. The new route
+      // can skip it altogether when a typed textual match already suffices.
+      const resNeg = await echoHybridSearch(fx.store.db, '禁止修改 mo_ledger 不要写 jsonl 账本', {evidenceRoute:'hybrid'});
       assert.equal(resNeg.ok, true);
       assert.equal(resNeg.intent.hasNegation, true);
       assert.equal(resNeg.verdict, 'high');

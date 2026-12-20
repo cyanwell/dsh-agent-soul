@@ -130,7 +130,6 @@ pub struct LeftRailUiState {
     pub temp_expanded: bool,
     pub show_search_bar: bool,
     pub show_sort_bar: bool,
-    pub pending_assign_ws: Option<(String, HashSet<String>)>,
     pub draft_workspace_choice: Option<Option<String>>,
     pub pending_draft_ws: Option<Option<String>>,
     pub ws_pick_rx: Option<Arc<Mutex<mpsc::Receiver<Option<String>>>>>,
@@ -466,21 +465,7 @@ pub fn render_left_rail(
             }
         }
     }
-    if let Some((workspace_id, previous_ids)) = rail_state.pending_assign_ws.clone() {
-        let mut assigned = false;
-        for session in sessions {
-            if !previous_ids.contains(&session.id) {
-                rail_state
-                    .session_workspace
-                    .insert(session.id.clone(), workspace_id.clone());
-                assigned = true;
-            }
-        }
-        if assigned {
-            rail_state.pending_assign_ws = None;
-            rail_state.save_workspaces();
-        }
-    }
+    // Bind workspace choices to the returned session id in SessionCreated only.
 
     // 1. 顶部新建会话 CTA + 归档切换 + 刷新
     ui.horizontal(|ui| {
@@ -491,7 +476,9 @@ pub fn render_left_rail(
             "+ 新会话"
         };
         let new_font = FontId::new(type_scale::CAPTION, crate::theme::font_family_bold());
-        let new_fg = if cur_theme == ThemeId::ObsidianPrism || is_editorial {
+        let new_fg = if crate::ion::active(&tp) && !create_busy {
+            crate::theme::contrast_on(tp.accent_primary)
+        } else if cur_theme == ThemeId::ObsidianPrism || is_editorial {
             tp.accent_primary
         } else {
             tp.text_primary
@@ -505,6 +492,21 @@ pub fn render_left_rail(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if ui.is_rect_visible(btn_rect) {
+            if crate::ion::active(&tp) && !create_busy {
+                let t = crate::ui_motion::animate_bool(
+                    ui.ctx(),
+                    btn_resp.id.with("ion_new"),
+                    btn_resp.hovered(),
+                    0.14,
+                );
+                crate::ion::key(
+                    ui.painter(),
+                    btn_rect,
+                    tp.accent_primary,
+                    t,
+                    btn_resp.is_pointer_button_down_on(),
+                );
+            } else {
             paint_themed_control_surface(
                 ui.painter(),
                 btn_rect,
@@ -515,6 +517,7 @@ pub fn render_left_rail(
                 btn_resp.hovered(),
                 None,
             );
+            }
             let tpos = pos2(
                 btn_rect.center().x - galley.size().x * 0.5,
                 btn_rect.center().y - galley.size().y * 0.5 - 0.5,
@@ -565,11 +568,14 @@ pub fn render_left_rail(
 
     // 2. 工作区控制条，搜索与排序按需展开
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("工作区")
-                .size(type_scale::CAPTION)
-                .color(tp.text_muted),
-        );
+        let small = crate::ion::active(&tp) && ui.available_width() < 214.0;
+        if !small || ui.available_width() >= 180.0 {
+            ui.label(
+                RichText::new("工作区")
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_muted),
+            );
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if action_pill_button(ui, None, "添加", tp.accent_primary, false, elapsed)
@@ -594,7 +600,7 @@ pub fn render_left_rail(
             if action_pill_button(
                 ui,
                 Some(IconKind::SearchEcho),
-                "搜索",
+                if small { "" } else { "搜索" },
                 tp.text_secondary,
                 rail_state.show_search_bar,
                 elapsed,

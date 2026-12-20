@@ -117,6 +117,7 @@ pub struct SdfSurfaceStyle {
     pub specular_rim: Color32,
     pub accent_color: Color32,
     pub shimmer_strength: f32,
+    pub ion_frost: f32,
     pub mouse_pos: Option<Pos2>,
     pub refraction_strength: f32,
     pub blur_layer: BlurSourceLayer,
@@ -297,6 +298,43 @@ impl SdfSurfaceStyle {
                     refraction_strength = 0.0;
                 }
                 noise_amount = tp.noise_amount.max(0.024);
+            }
+            SurfaceStyleOverride::LiquidGlass
+                if tp.id == crate::theme::ThemeId::IonTide && explicit_surface.is_none() =>
+            {
+                // Translucent shell, inked reading surface, narrow highlights.
+                // Extra blur is sampled from the existing cached backdrop only
+                // for large panes. Nested controls never allocate a blur pass.
+                let r = radius_override.unwrap_or(tp.card_radius).max(0.0);
+                shape = ClipShape::RoundedRect { radius: r };
+                fa = if tp.is_light {
+                    raw_a.max(235)
+                } else {
+                    raw_a.max(196)
+                };
+                let tint = if tp.is_light {
+                    tp.specular_rim
+                } else {
+                    tp.accent_secondary
+                };
+                fill_top =
+                    palette::mix_color(raw_fill, tint, if top_shimmer { 0.07 } else { 0.038 }, fa);
+                fill_bottom = palette::mix_color(raw_fill, tp.bg_void, 0.40, fa.saturating_add(15));
+                border_width = if near_mouse { 1.0 } else { 0.86 };
+                border_color =
+                    palette::with_alpha(tp.accent_secondary, if near_mouse { 75 } else { 44 });
+                border_color_alt =
+                    palette::with_alpha(tp.specular_rim, if near_mouse { 114 } else { 79 });
+                dual_rail_glow = if near_mouse { 0.07 } else { 0.0 };
+                double_border_inset = 0.0;
+                double_border_color = Color32::TRANSPARENT;
+                shadow_color = palette::with_alpha(tp.bg_void, if tp.is_light { 22 } else { 105 });
+                shadow_blur = if r >= 12.0 { 22.0 } else { 5.0 };
+                shadow_offset = vec2(0., if r >= 12.0 { 6. } else { 2. });
+                shimmer_strength = if top_shimmer { 0.50 } else { 0.22 };
+                blur_layer = BlurSourceLayer::None;
+                refraction_strength = 0.0;
+                noise_amount = tp.noise_amount;
             }
             SurfaceStyleOverride::LiquidGlass => {
                 shape = ClipShape::RoundedRect {
@@ -623,6 +661,7 @@ impl SdfSurfaceStyle {
             specular_rim: tp.specular_rim,
             accent_color: accent_col,
             shimmer_strength,
+            ion_frost: 0.0,
             mouse_pos,
             refraction_strength,
             blur_layer,
@@ -637,7 +676,20 @@ impl SdfSurfaceStyle {
     #[allow(dead_code)]
     #[inline]
     pub fn with_outer_l1_glass(mut self, tp: &ThemePalette) -> Self {
-        let clamped = tp.glass_refraction.clamp(0.0, 0.06);
+        let mut clamped = tp.glass_refraction.clamp(0.0, 0.06);
+        if tp.id == crate::theme::ThemeId::IonTide {
+            let ov = crate::theme::active_theme_overrides();
+            let amount = ov
+                .glass_blur_px
+                .map(|px| px.min(48) as f32 / 48.)
+                .unwrap_or(clamped / 0.06);
+            if crate::theme::is_low_power_lite_mode() || amount <= 0.02 {
+                clamped = 0.0;
+            } else if ov.surface_style.is_none() {
+                self.ion_frost = amount;
+                clamped = 0.025 + 0.029 * amount;
+            }
+        }
         self.refraction_strength = clamped;
         self.blur_layer = if clamped > 0.02 {
             BlurSourceLayer::L1StageBackdrop
@@ -834,7 +886,6 @@ pub fn build_sdf_surface_shapes(rect: Rect, style: &SdfSurfaceStyle) -> Vec<Shap
                             eng,
                             &info,
                             inner_rect,
-                            pad_pt,
                             &style_copy,
                             SdfSurfacePassMode::AllInOne,
                             false,
@@ -871,7 +922,6 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     eng: &SoulGfxGlEngine,
     info: &PaintCallbackInfo,
     inner_rect: Rect,
-    pad_pt: f32,
     style: &SdfSurfaceStyle,
     pass_mode: SdfSurfacePassMode,
     stencil_discard: bool,
@@ -908,8 +958,6 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     }
 
     let ppp = info.pixels_per_point.max(0.5);
-    let outer_w_px = (inner_rect.width() + pad_pt * 2.0) * ppp;
-    let outer_h_px = (inner_rect.height() + pad_pt * 2.0) * ppp;
     let inner_w_px = inner_rect.width() * ppp;
     let inner_h_px = inner_rect.height() * ppp;
 
@@ -949,8 +997,11 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
     let u = &eng.programs.sdf_u;
     gl.use_program(Some(eng.programs.sdf_prog));
 
-    if let Some(loc) = &u.outer_size {
-        gl.uniform_2_f32(Some(loc), outer_w_px, outer_h_px);
+    if let Some(loc) = &u.surface_center {
+        // Keep egui's untranslated extent for the SDF. viewport_in_pixels()
+        // is clipped to the framebuffer and is only valid for rasterization.
+        let center = info.viewport.center();
+        gl.uniform_2_f32(Some(loc), center.x * ppp, center.y * ppp);
     }
     if let Some(loc) = &u.inner_size {
         gl.uniform_2_f32(Some(loc), inner_w_px, inner_h_px);
@@ -1070,6 +1121,9 @@ pub(crate) unsafe fn emit_gl_sdf_draw(
         };
         gl.uniform_1_f32(Some(loc), p);
     }
+    if let Some(loc) = &u.ion_frost {
+        gl.uniform_1_f32(Some(loc), style.ion_frost.clamp(0.0, 1.0));
+    }
     if let Some(loc) = &u.refract_gain {
         gl.uniform_1_f32(Some(loc), style.refraction_strength);
     }
@@ -1148,6 +1202,13 @@ mod tests {
                 "inner card surface must default to 0.0 refraction for {:?}",
                 theme
             );
+            if theme == ThemeId::IonTide {
+                assert_eq!(style.ion_frost, 0.0);
+                let shell = style.with_outer_l1_glass(&tp);
+                assert_eq!(shell.blur_layer, BlurSourceLayer::L1StageBackdrop);
+                assert!((0.0..=0.06).contains(&shell.refraction_strength));
+                assert!(shell.ion_frost > 0.);
+            }
             let min_a = if tp.is_light { 228 } else { 196 };
             assert!(
                 style.fill_top.a() >= min_a,

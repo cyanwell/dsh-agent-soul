@@ -1274,6 +1274,6 @@ test('19. R4 P1-13 & P1-18 & P1-22：取消嵌入省略字体、角色/许可编
 
   // P1-18: Store builtin preview uses enter_preview_key with ThemeKey::Builtin(tid)
   const tcRs = fs.readFileSync(THEME_CENTER_RS_PATH, 'utf8');
-  assert.match(tcRs, /state\.enter_preview_key\(preview_key,\s*preview_theme,\s*preview_ov\.clone\(\)\)/);
-  assert.match(tcRs, /\(ThemeKey::Builtin\(tid\),\s*tid,\s*state\.draft_overrides\.clone\(\)\)/);
+  assert.match(tcRs, /state\.enter_preview_key\(preview_key\.clone\(\),\s*preview_theme,\s*preview_ov\.clone\(\)\)/);
+  assert.match(tcRs, /\(\s*ThemeKey::Builtin\(tid\),\s*tid,\s*state\.draft_overrides\.clone\(\),\s*None,\s*\)/);
 });

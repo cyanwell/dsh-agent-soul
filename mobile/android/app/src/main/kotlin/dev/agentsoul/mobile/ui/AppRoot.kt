@@ -5,7 +5,20 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.NavigationBarDefaults
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.unit.LayoutDirection
+import dev.agentsoul.mobile.ui.components.ionPanel
+import dev.agentsoul.mobile.ui.theme.soulSpec
+import dev.agentsoul.mobile.ui.theme.SoulSpring
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -143,6 +156,69 @@ private val TABS = listOf(
     Tab(Routes.SETTINGS, "设置", SoulIcons.Settings, "tab_settings"),
 )
 
+/** The light follows the selected page. With reduced motion it snaps
+ * directly into place. The five standard Material touch targets stay fixed. */
+@Composable
+internal fun SoulNavigation(route: String?, unread: Int, onOpen: (String) -> Unit) {
+    val p = Soul.palette
+    val ion = p.id == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide
+    val insets = NavigationBarDefaults.windowInsets
+    val shell = if (ion) {
+        val tab = TABS.indexOfFirst { it.route == route }.coerceAtLeast(0).toFloat()
+        val moving = Soul.motion == dev.agentsoul.mobile.ui.theme.MotionMode.Full
+        val pointer = animateFloatAsState(
+            targetValue = tab, animationSpec = soulSpec(SoulSpring.SnappyTab), label = "ion_tab",
+        )
+        Modifier.windowInsetsPadding(insets)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .ionPanel(p.accentSecondary, RoundedCornerShape(27.dp))
+            .drawBehind {
+                val slot = size.width / TABS.size
+                val item = if (moving) pointer.value else tab
+                val distance = slot * (.5f + item)
+                val x = if (layoutDirection == LayoutDirection.Ltr) distance else size.width - distance
+                val anchor = Offset(x, 0f)
+                drawCircle(
+                    Brush.radialGradient(listOf(p.accentPrimary.copy(alpha = .14f), Color.Transparent), anchor, slot),
+                    radius = slot, center = anchor,
+                )
+                val dx = Offset(slot * .18f, 0f)
+                drawLine(p.accentPrimary, anchor - dx, anchor + dx, 4.dp.toPx(), StrokeCap.Round)
+            }
+    } else Modifier
+    NavigationBar(
+        modifier = shell,
+        windowInsets = if (ion) WindowInsets(0, 0, 0, 0) else insets,
+        containerColor = if (ion) Color.Transparent else p.surface1,
+        tonalElevation = 0.dp,
+    ) {
+        TABS.forEach { t ->
+            NavigationBarItem(
+                selected = route == t.route || (route == null && t.route == Routes.CHAT),
+                onClick = { onOpen(t.route) },
+                icon = {
+                    if (t.route == Routes.EVENTS && unread > 0) {
+                        BadgedBox(badge = { Badge(modifier = Modifier.testTag("events_unread")) { Text(if (unread > 99) "99+" else "$unread") } }) {
+                            Icon(t.icon, contentDescription = null)
+                        }
+                    } else {
+                        Icon(t.icon, contentDescription = null)
+                    }
+                },
+                label = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = p.accentPrimary,
+                    selectedTextColor = p.accentPrimary,
+                    indicatorColor = if (ion) p.accentPrimary.copy(alpha = .16f) else p.surface3,
+                    unselectedIconColor = p.textMuted,
+                    unselectedTextColor = p.textMuted,
+                ),
+                modifier = Modifier.testTag(t.tag),
+            )
+        }
+    }
+}
+
 private val SUB_TITLES = mapOf(
     Routes.PROVIDERS to "模型与供应商",
     Routes.APPEARANCE to "外观",
@@ -172,9 +248,15 @@ fun AppRoot(vm: RootVm = viewModel()) {
     Box(Modifier.fillMaxSize()) {
         // 主题背景图垫在最底下；各页面背景透明（电脑端 BackdropMode::Image）
         // 阅读场景自动降暗（2.6 reading_dim_backdrop）：电脑端除灵境、设置外都算阅读页（main.rs:8184-8188 @5dad624）
-        var readingSurface by remember { mutableStateOf(false) }
+        var route by remember { mutableStateOf<String?>(null) }
+        val readingSurface = isReadingRoute(route)
+        // The interactive actor already occupies the foreground on the stage.
+        val companion by dev.agentsoul.mobile.ui.stage.StagePrefs.get(ctx).state.collectAsStateWithLifecycle()
+        val hasIonActor = (route == Routes.STAGE ||
+            ((route == Routes.CHAT || route == null) && companion.companionInChat)) &&
+            appearance.themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.IonTide
         dev.agentsoul.mobile.ui.theme.ThemeBackdrop(
-            enabled = appearance.backdrop,
+            enabled = appearance.backdrop && !hasIonActor,
             imageAlpha = dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdropAlpha(appearance, readingSurface),
         )
         Column(Modifier.fillMaxSize()) {
@@ -183,7 +265,7 @@ fun AppRoot(vm: RootVm = viewModel()) {
                 when (onboarded) {
                     null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     false -> OnboardingScreen(onDone = { vm.refresh() })
-                    true -> MainScaffold(vm, onReadingSurface = { readingSurface = it })
+                    true -> MainScaffold(vm, onRouteChanged = { route = it })
                 }
             }
         }
@@ -193,14 +275,14 @@ fun AppRoot(vm: RootVm = viewModel()) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
+private fun MainScaffold(vm: RootVm, onRouteChanged: (String?) -> Unit = {}) {
     val nav = rememberNavController()
     val unread by vm.unread.collectAsStateWithLifecycle()
     val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
     val isTop = TABS.any { it.route == route } || route == null
-    LaunchedEffect(route) { onReadingSurface(isReadingRoute(route)) }
+    LaunchedEffect(route) { onRouteChanged(route) }
     // 远程灵魂（§1.18）：对话页按「本机 / 远程」分流。remoteMode 在 prefs 构造时同步读出，冷启动第一帧就是对的
     val ctx = LocalContext.current
     val remote = remember(ctx) { RemoteSoulStore.get(ctx) }
@@ -237,38 +319,12 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
         },
         bottomBar = {
             if (isTop) {
-                val p = Soul.palette
-                NavigationBar(containerColor = p.surface1) {
-                    TABS.forEach { t ->
-                        NavigationBarItem(
-                            selected = route == t.route || (route == null && t.route == Routes.CHAT),
-                            onClick = {
-                                vm.refresh()
-                                nav.navigate(t.route) {
-                                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            icon = {
-                                if (t.route == Routes.EVENTS && unread > 0) {
-                                    BadgedBox(badge = { Badge(modifier = Modifier.testTag("events_unread")) { Text(if (unread > 99) "99+" else "$unread") } }) {
-                                        Icon(t.icon, contentDescription = null)
-                                    }
-                                } else {
-                                    Icon(t.icon, contentDescription = null)
-                                }
-                            },
-                            label = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = p.accentPrimary,
-                                selectedTextColor = p.accentPrimary,
-                                indicatorColor = p.surface3,
-                                unselectedIconColor = p.textMuted,
-                                unselectedTextColor = p.textMuted,
-                            ),
-                            modifier = Modifier.testTag(t.tag),
-                        )
+                SoulNavigation(route, unread) { destination ->
+                    vm.refresh()
+                    nav.navigate(destination) {
+                        popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
                     }
                 }
             }

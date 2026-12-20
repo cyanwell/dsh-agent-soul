@@ -243,6 +243,7 @@ export function initShell({
         <span class="as-dot warn"></span><span id="as-chip-q-text">0 待答</span>
       </a>
       <button type="button" id="as-theater-btn" class="as-chip" title="对称悬空液璃剧场：居中平衡（max 1120px）↔ 铺满全宽" aria-label="切换剧场宽度">
+        <svg class="theater-icon" aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M2 4v12M18 4v12M5 10h10M8 7l-3 3 3 3m4-6 3 3-3 3"/></svg>
         <span id="as-theater-pill-label" class="as-chip-label-hide-sm">铺满全宽</span>
       </button>
       <button type="button" id="as-theme-btn" class="as-chip as-theme-pill${active === 'themes' ? ' info' : ''}" title="20 主题快切与主题中心" aria-label="主题快切" aria-haspopup="dialog" aria-expanded="false">
@@ -263,6 +264,21 @@ export function initShell({
   `;
 
   document.body.insertBefore(topbar, document.body.firstChild);
+  // Keep the selected destination in view without scrolling the document.
+  const nav = topbar.querySelector('.as-nav');
+  const activeLink = nav?.querySelector('[aria-current="page"]');
+  if (activeLink) {
+    const reveal = () => {
+      if (!nav.isConnected || nav.scrollWidth <= nav.clientWidth) return;
+      const view = nav.getBoundingClientRect();
+      const link = activeLink.getBoundingClientRect();
+      if (link.left < view.left || link.right > view.right) {
+        nav.scrollLeft += link.left - view.left + (link.width - view.width) / 2;
+      }
+    };
+    requestAnimationFrame(reveal);
+    document.fonts?.ready.then(reveal);
+  }
 
   // ── 0. 全站对称悬空液璃剧场（「居中平衡 ↔ 铺满全宽」持久化开关） ──────────
   const THEATER_STORAGE_KEY = 'agentsoul.theaterMode';

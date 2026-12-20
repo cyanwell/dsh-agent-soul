@@ -1,9 +1,13 @@
 # AgentSoul
 
+**v4.3.3 · 让 AI 记得下一步**　[下载 Windows 与 Android](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.3.3) · [体验 ION 月蝶星潮](https://agentsoul.ink/) · [查看 ECHO 检索对照与限制](https://github.com/cyanwell/dsh-agent-soul/blob/v4.3.3/docs/echo-4.3.3-evidence-audit.md) · [本版验收与 4.3.4 计划](https://github.com/cyanwell/dsh-agent-soul/blob/v4.3.3/docs/releases/4.3.3-acceptance.md)
+
+在“记忆 → 记忆观测台”输入问题，可以查看系统用了哪些线索、是否使用向量，再打开对应原文。遇到只写了开场时间、却询问散场时间的问题，相关通知会保留为待核实线索。
+
 从单一宿主解耦出来的**独立灵魂层运行时**——把会话原文、分层记忆检索（ECHO）、只追加账本（《墨》）、Cache-Aware 换气虚拟内存、人格层与多端活体形象收归独立软件管理，通过标准 MCP 与轻量桥接协议服务任意 AI Harness。
 
 - **后端零第三方 npm 依赖**：纯 Node.js（`>= 22.23.4` / `24.x` 内置 `node:sqlite` FTS5）+ 纯 Rust 原生微内核 / GPU 桌面端 / 2D 骨骼引擎与 Android 核心。
-- **原文永久留存 + 门牌可回溯**：会话原文以裸 JSONL 持久化，全部检索与换页结果携带精确门牌（`log:` / `v4log:` / `corpus:` / `mo:`），拒绝无出处幻觉。
+- **原文永久留存 + 门牌可回溯**：会话原文以裸 JSONL 持久化，全部检索与换页结果携带精确门牌（`log:` / `v4log:` / `corpus:` / `mo:`），方便回读原文。对于证据不全的开放式问题，仍需自行核实。
 - **推荐形态（Attached）**：搭配外部 AI Harness（Antigravity / Claude Code / Codex / OpenCode / DeepSeek Harness / ZCode）作为常驻记忆与灵魂底座，也支持独立运行内置 Harness 对话。
 
 | 分支 | 定位 | 状态 |

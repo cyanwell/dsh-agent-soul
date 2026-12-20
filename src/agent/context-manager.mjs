@@ -62,7 +62,7 @@ import {
   createTurnBudgetGeneration,
   settleTurnBudgetGeneration,
 } from '../vctx/budget-arbiter.mjs';
-import { auditHuanqiCompression } from '../memory/echo-information-inheritance.mjs';
+import { createHuanqiAuditor } from '../memory/echo-information-inheritance.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -1502,6 +1502,7 @@ function findSafeCutIndex(activeFrames, targetCut, minTail) {
 export const DEFAULT_MIN_COMPACT_TOKENS = 2000;
 export const DEFAULT_MIN_SAVED_TOKENS = 1000;
 export const CONSERVATION_ANCHORS_HEADER = '【关键信息守恒锚点（Conservation Anchors）】';
+const MAX_CONSERVATION_ROWS = 96;
 
 /**
  * 解析 Huanqi 压缩保真度与密度门控开关（v4.3.2 默认 true；
@@ -1533,7 +1534,17 @@ function extractCompactionSourceEntries(frames) {
   for (const f of list) {
     if (!f || typeof f !== 'object') continue;
     if (f.type === FRAME.SESSION) continue;
-    if (f.type === SUMMARY_FRAME_TYPE) continue;
+    if (f.type === SUMMARY_FRAME_TYPE) {
+      // A second checkpoint must carry the exact evidence repaired into the
+      // first. Reuse its original seq without indexing the generated wrapper.
+      if (f.compactionFidelity?.pass === true && Array.isArray(f.compactionFidelity.restoredItems)) {
+        for (const anchor of f.compactionFidelity.restoredItems.slice(0, MAX_CONSERVATION_ROWS)) {
+          const text = stripRuntimeInjectForFidelity(anchor?.raw);
+          if (text) entries.push({ text, type: 'conserved', seq: Number.isSafeInteger(anchor.seq) ? anchor.seq : null });
+        }
+      }
+      continue;
+    }
     if (f.kind === 'dejavu-continuity') continue;
     if (f.type === FRAME.EVENT && (f.eventType === 'checkpoint_control' || f.eventType === 'checkpoint_rewind')) continue;
     let raw = '';
@@ -1573,8 +1584,17 @@ function locateSourcePointerForUnit(unit, frameEntries, sessionId, coveredFromSe
     const lowNeedle = needle.toLowerCase();
     for (let i = frameEntries.length - 1; i >= 0; i -= 1) {
       const entry = frameEntries[i];
-      if (entry.seq !== null && entry.text.toLowerCase().includes(lowNeedle)) {
-        return { seq: entry.seq, ptr: `v4log:${sid}#seq=${entry.seq}` };
+      if (entry.seq == null) continue;
+      const haystack=entry.text.toLowerCase();
+      let at=haystack.indexOf(lowNeedle);
+      while(at!==-1) {
+        const before=haystack[at-1] || '', after=haystack[at+lowNeedle.length] || '';
+        const identifier=/[a-z0-9_\/\\-]/i;
+        if (!(identifier.test(lowNeedle[0])&&identifier.test(before))
+          && !(identifier.test(lowNeedle.at(-1))&&identifier.test(after))) {
+          return {seq:entry.seq,ptr:`v4log:${sid}#seq=${entry.seq}`};
+        }
+        at=haystack.indexOf(lowNeedle,at+lowNeedle.length);
       }
     }
   }
@@ -1641,7 +1661,7 @@ export function applyHuanqiCompactionFidelityGate({
       summaryText: rawSummary,
       fidelity: {
         enabled: false,
-        gateVersion: 'v4.3.2',
+        gateVersion: 'v4.3.3',
         preRetention: null,
         retention: null,
         preCriticalRetention: null,
@@ -1667,14 +1687,14 @@ export function applyHuanqiCompactionFidelityGate({
   const frameEntries = Array.isArray(frames) ? extractCompactionSourceEntries(frames) : [];
   const sourceText = String(originalText || '').trim() || frameEntries.map((e) => e.text).join('\n');
 
-  if (!sourceText || !rawSummary.trim()) {
+  if (!sourceText) {
     return {
       enabled: true,
       applied: false,
       summaryText: rawSummary,
       fidelity: {
         enabled: true,
-        gateVersion: 'v4.3.2',
+        gateVersion: 'v4.3.3',
         preRetention: 1,
         retention: 1,
         preCriticalRetention: 1,
@@ -1707,10 +1727,15 @@ export function applyHuanqiCompactionFidelityGate({
     minNetEfficiency: Number.isFinite(Number(opts?.minNetEfficiency)) ? Number(opts.minNetEfficiency) : 0,
   };
 
-  const preAudit = auditHuanqiCompression(sourceText, rawSummary, auditOpts);
+  const audit = createHuanqiAuditor(sourceText, auditOpts);
+  const preAudit = audit(rawSummary);
+  // Grow the anchor budget with the audited input. The compact display
+  // keeps the complete doorplate on each row; a collection of many
+  // receipts should not be held to the same cap as a short personal note.
+  const sourceTokens = Math.max(1,estimateTokens(sourceText));
   const maxRestoreAnchors = Number.isFinite(Number(opts?.maxRestoreAnchors))
-    ? Math.max(1, Math.min(32, Math.floor(Number(opts.maxRestoreAnchors))))
-    : 16;
+    ? Math.max(1, Math.min(MAX_CONSERVATION_ROWS, Math.floor(Number(opts.maxRestoreAnchors))))
+    : Math.min(MAX_CONSERVATION_ROWS,Math.max(16,Math.ceil(sourceTokens/22)));
 
   // Map unitId -> unit breakdown so negated critical atoms preserve their negation clause polarity
   const breakdownById = new Map();
@@ -1764,7 +1789,7 @@ export function applyHuanqiCompactionFidelityGate({
       const fact = faithfulFactForUnit(u);
       if (!fact) continue;
       const factLow = fact.toLowerCase();
-      const dedupKey = `unit:${u.type || 'fact'}:${String(u.value || fact).toLowerCase()}`;
+      const dedupKey = u.key || JSON.stringify([u.type, u.subject, u.value ?? fact, u.polarity]);
       if (seenKeys.has(dedupKey) || seenFacts.has(factLow)) continue;
       seenKeys.add(dedupKey);
       seenFacts.add(factLow);
@@ -1782,7 +1807,29 @@ export function applyHuanqiCompactionFidelityGate({
     }
   }
 
-  const restoredItems = candidatesToRestore.slice(0, maxRestoreAnchors);
+  // Share one source pointer across adjacent scalar facts from the SAME
+  // frame. Keep different frames and different unit types separate.
+  // The auditor re-extracts each unit from the final compact representation.
+  const grouped = [];
+  const bundles = new Map();
+  const packableTypes = new Set(['identifier','metric','file_path','version','error_code']);
+  for (const item of candidatesToRestore) {
+    const canGroup = item.seq!=null && packableTypes.has(item.type)
+      && (item.kind==='critical_restore' || item.type==='metric')
+      && !/[;；\n]/.test(item.raw);
+    const key = canGroup ? item.ptr + '\0' + item.type : null;
+    const bundle = key ? bundles.get(key) : null;
+    if (bundle && bundle.unitCount < 6 && bundle.raw.length + item.raw.length + 3 <= 150) {
+      bundle.raw += ' ; ' + item.raw;
+      bundle.unitCount++;
+      if (item.kind === 'conflict_restore') bundle.kind='conflict_restore';
+    } else {
+      const next = { ...item, unitCount: 1 };
+      grouped.push(next);
+      if (key) bundles.set(key, next);
+    }
+  }
+  const restoredItems = grouped.slice(0, maxRestoreAnchors);
   let finalSummaryText = rawSummary;
   let finalAudit = preAudit;
   let applied = false;
@@ -1800,7 +1847,7 @@ export function applyHuanqiCompactionFidelityGate({
 
   if (restoredItems.length > 0) {
     finalSummaryText = appendAnchorLines(rawSummary, restoredItems);
-    finalAudit = auditHuanqiCompression(sourceText, finalSummaryText, auditOpts);
+    finalAudit = audit(finalSummaryText);
     applied = true;
   }
 
@@ -1813,21 +1860,22 @@ export function applyHuanqiCompactionFidelityGate({
   if (!finalAudit.pass && finalAudit.retention < effectiveMinRetention && restoredItems.length < maxRestoreAnchors) {
     const remainingBudget = maxRestoreAnchors - restoredItems.length;
     const secondaryMissing = (finalAudit.unitBreakdown || [])
-      .filter((u) => u && u.status === 'missing' && Number(u.weight) >= 1.0)
-      .sort((a, b) => (Number(b.weight) || 0) - (Number(a.weight) || 0));
+      .filter((u) => u && (u.status === 'missing' || u.status === 'partial') && Number(u.weight) >= 1.0)
+      .sort((a, b) => b.weight * (1 - b.support) - a.weight * (1 - a.support));
     const secondaryItems = [];
     for (const u of secondaryMissing) {
       if (secondaryItems.length >= remainingBudget) break;
-      const fact = sanitizeAnchorFactText(u.raw || u.value || '');
+      const fact = faithfulFactForUnit(u);
       if (!fact) continue;
-      const dedupKey = `unit:${u.type || 'fact'}:${String(u.value || fact).toLowerCase()}`;
-      if (seenKeys.has(dedupKey)) continue;
+      const dedupKey = u.key || JSON.stringify([u.type, u.subject, u.value ?? fact, u.polarity]);
+      if (seenKeys.has(dedupKey) || seenFacts.has(fact.toLowerCase())) continue;
       seenKeys.add(dedupKey);
+      seenFacts.add(fact.toLowerCase());
       const loc = locateSourcePointerForUnit(u, frameEntries, sessionId, coveredFromSeq, coveredToSeq);
       secondaryItems.push({
         kind: 'retention_restore',
         type: u.type || 'proposition',
-        status: 'missing',
+        status: u.status,
         weight: Number(u.weight) || 1.2,
         raw: fact,
         seq: loc.seq,
@@ -1838,18 +1886,23 @@ export function applyHuanqiCompactionFidelityGate({
     if (secondaryItems.length > 0) {
       restoredItems.push(...secondaryItems);
       finalSummaryText = appendAnchorLines(finalSummaryText, secondaryItems);
-      finalAudit = auditHuanqiCompression(sourceText, finalSummaryText, auditOpts);
+      finalAudit = audit(finalSummaryText);
       applied = true;
     }
   }
 
+  // Never approve an empty proposed summary solely because the repair pass
+  // could reconstruct a subset of the anchors. Preserve the original window.
+  if (!rawSummary.trim()) {
+    finalAudit = { ...finalAudit, pass: false, reasons: ['empty_summary', ...finalAudit.reasons] };
+  }
   return {
     enabled: true,
     applied,
     summaryText: finalSummaryText,
     fidelity: {
       enabled: true,
-      gateVersion: 'v4.3.2',
+      gateVersion: 'v4.3.3',
       preRetention: preAudit.retention,
       retention: finalAudit.retention,
       preCriticalRetention: preAudit.criticalRetention,
@@ -1860,6 +1913,7 @@ export function applyHuanqiCompactionFidelityGate({
       netEfficiency: finalAudit.netEfficiency,
       prePass: preAudit.pass,
       pass: finalAudit.pass,
+      restoreBudget:maxRestoreAnchors,
       restoredAnchors: restoredItems.length,
       restoredItems,
       preConflictCount: preAudit.conflicts.length,
@@ -2066,6 +2120,7 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       sessionId: plan.sid,
       reason: plan.reason,
       format: CHECKPOINT_TIMELINE_FORMAT,
+      wouldCommit: !fidelity.enabled || fidelity.pass,
       wouldCompactFrames: plan.toCompact.length,
       keptTailFrames: plan.tailKept.length,
       coveredFromSeq: plan.coveredFromSeq,
@@ -2080,6 +2135,18 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       fidelity,
       preview: finalSummaryText.slice(0, 1600),
       fullText: finalSummaryText,
+    };
+  }
+
+  // Force controls the size threshold, never the truth of a checkpoint. No
+  // sidecar, summary, event or cold-page transition may precede this decision.
+  if (fidelity.enabled && !fidelity.pass) {
+    return {
+      ok: true, compacted: false, dryRun: false,
+      sessionId: plan.sid, reason: plan.reason, skippedReason: 'fidelity-blocked',
+      format: CHECKPOINT_TIMELINE_FORMAT, beforeTokens: plan.beforeTokens,
+      afterTokens: plan.beforeTokens, savedTokens: 0, toCompactTokens: plan.toCompactTokens,
+      proposedAfterTokens: afterTokens, ptr, telemetry, fidelity,
     };
   }
 

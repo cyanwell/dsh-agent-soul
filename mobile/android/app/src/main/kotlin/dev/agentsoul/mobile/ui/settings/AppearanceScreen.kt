@@ -3,6 +3,7 @@ package dev.agentsoul.mobile.ui.settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +38,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agentsoul.mobile.ui.components.CardTitle
@@ -45,6 +48,8 @@ import dev.agentsoul.mobile.ui.components.SoulCard
 import dev.agentsoul.mobile.ui.components.SoulChip
 import dev.agentsoul.mobile.ui.theme.FONT_SCALE_MAX
 import dev.agentsoul.mobile.ui.theme.FONT_SCALE_MIN
+import dev.agentsoul.mobile.ui.theme.IonSignature
+import dev.agentsoul.mobile.ui.theme.ThemeBackdrop
 import dev.agentsoul.mobile.ui.theme.MotionMode
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.SoulPalette
@@ -57,7 +62,7 @@ import dev.agentsoul.mobile.ui.theme.cardShape
 import kotlin.math.roundToInt
 
 /**
- * 「外观」：主题、动效、字号（电脑端主题中心 theme_center.rs 的「8 套主题 + 动效节奏 + 字号缩放」三项）。
+ * 「外观」：主题、动效、字号（电脑端主题中心 theme_center.rs 的「主题 + 动效节奏 + 字号缩放」三项）。
  * 点主题卡先预览（整页换成那套色），点「应用」才保存；不应用就离开等于没改（电脑端 Preview / Apply / 回退）。
  * 动效和字号改了立即生效并保存。
  */
@@ -85,21 +90,41 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(SoulSpacing.pageMargin).testTag("appearance_page"),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("外观", style = Soul.type.title)
+                Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+                    Text("外观", style = Soul.type.title, modifier = Modifier.weight(1f))
+                    if (previewTheme == SoulThemeId.IonTide) IonSignature(Modifier.width(106.dp).height(34.dp))
+                }
                 Text("当前：${SoulPalettes.of(applied).id.displayName} · 字号 ${(prefs.fontScale * 100).roundToInt()}% · ${motion.label}", style = Soul.type.caption)
 
                 SoulCard {
+                    val all = remember { SoulPalettes.all.sortedBy { if (it.id == SoulThemeId.DEFAULT) 0 else 1 } }
                     CardTitle("主题") {
                         if (dirty) SemanticBadge("预览中", Soul.palette.warn)
+                        else Text("左右滑动 · ${all.size} 款", style = Soul.type.caption)
+                    }
+                    if (prefs.backdrop) {
+                        Box(Modifier.fillMaxWidth().height(170.dp).clip(Soul.palette.cardShape()).testTag("appearance_live_preview")) {
+                            ThemeBackdrop(enabled = true, preview = true)
+                            Text(previewTheme.displayName, style = Soul.type.body, color = Soul.palette.textPrimary,
+                                modifier = Modifier.align(Alignment.BottomStart).padding(12.dp))
+                        }
                     }
                     FollowSystemRow(selected = previewSlug == FOLLOW, systemTheme = ThemePrefs.effectiveTheme(prefs.copy(themeId = null), systemDark)) { previewSlug = FOLLOW }
-                    val all = SoulPalettes.all
-                    all.chunked(2).forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            row.forEach { p ->
-                                ThemeTile(p, selected = previewSlug == p.id.slug, applied = prefs.themeId == p.id, modifier = Modifier.weight(1f)) { previewSlug = p.id.slug }
-                            }
-                            if (row.size == 1) Box(Modifier.weight(1f))
+                    // Keep the live preview, selection and apply controls in
+                    // one viewport. Compose all tiles so accessibility traversal
+                    // and direct navigation to an off-screen theme still work.
+                    val strip = rememberScrollState()
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(strip).testTag("appearance_strip"),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        all.forEach { p ->
+                            ThemeTile(
+                                p,
+                                selected = previewSlug == p.id.slug,
+                                applied = prefs.themeId == p.id,
+                                modifier = Modifier.width(142.dp),
+                            ) { previewSlug = p.id.slug }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -109,8 +134,8 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                                 dev.agentsoul.mobile.ui.components.Toasts.show("已应用「" + (target?.displayName ?: "跟随系统明暗") + "」")
                             },
                             enabled = dirty,
-                            modifier = Modifier.testTag("appearance_apply"),
-                        ) { Text("应用") }
+                            modifier = Modifier.weight(1f).testTag("appearance_apply"),
+                        ) { Text(if (dirty) "应用主题" else "已应用") }
                         OutlinedButton(onClick = { previewSlug = prefs.themeId?.slug ?: FOLLOW }, enabled = dirty) { Text("还原") }
                     }
                 }
@@ -119,7 +144,7 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                     CardTitle("主题背景图") {
                         androidx.compose.material3.Switch(checked = prefs.backdrop, onCheckedChange = { store.setBackdrop(it) }, modifier = Modifier.testTag("appearance_backdrop"))
                     }
-                    Text("每套主题一张背景图（和电脑端同一组），上面盖一层渐深的遮罩保证字看得清。关掉就是纯色底。", style = Soul.type.caption)
+                    Text("页面使用主题壁纸，灵境为人物单独铺景。关闭后，阅读页改用纯色背景。", style = Soul.type.caption)
                     // 2.6：阅读场景自动降暗（电脑端 theme_center.rs:2926-2960 @5dad624 的开关 1）
                     androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("阅读场景自动降暗背景", style = Soul.type.body, modifier = Modifier.weight(1f))
@@ -131,7 +156,7 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                             modifier = Modifier.testTag("appearance_reading_dim"),
                         )
                     }
-                    Text("对话、记忆、事件页把背景图压到 20% 以下，看字不累；灵境和设置保持全画幅。", style = Soul.type.caption)
+                    Text("对话、记忆和事件页的壁纸亮度降到 20% 以内，减少阅读干扰。", style = Soul.type.caption)
                 }
 
                 SoulCard {
@@ -188,14 +213,16 @@ private fun FollowSystemRow(selected: Boolean, systemTheme: SoulThemeId, onClick
 private fun ThemeTile(p: SoulPalette, selected: Boolean, applied: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val shape = p.cardShape()
     val ring = if (selected) Soul.palette.accentPrimary else Soul.palette.hairline
+    val chosen = selected
     Column(
         modifier
+            .semantics { this.selected = chosen }
             .clip(shape)
             .background(p.surface1, shape)
             .border(if (selected) 2.dp else 1.dp, ring, shape)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(10.dp)
-            .testTag("appearance_theme_${p.id.slug}"),
+            .testTag("appearance_theme_${p.id.slug}")
+            .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -208,7 +235,6 @@ private fun ThemeTile(p: SoulPalette, selected: Boolean, applied: Boolean, modif
                 Box(Modifier.size(16.dp).clip(p.cardShape()).background(c))
             }
         }
-        Box(Modifier.fillMaxWidth().height(3.dp).background(p.hairline))
         Text(if (p.isLight) "浅色" else "深色", style = Soul.type.micro.copy(color = p.textMuted))
     }
 }

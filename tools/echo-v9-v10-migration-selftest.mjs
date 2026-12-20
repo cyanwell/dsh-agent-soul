@@ -118,6 +118,12 @@ function buildV9EraCodeCopy() {
     fs.copyFileSync(src, dst);
     copied.push({ name, src, dst });
   }
+  for (const name of ['src/native/kernel-client.mjs','src/security/audience-policy.mjs','src/security/write-manifest.mjs','src/util/redact-home.mjs','src/vctx/corpus-ptr.mjs']) {
+    const src=path.join(REPO,name),dst=path.join(dir,name);
+    fs.mkdirSync(path.dirname(dst),{recursive:true});
+    fs.copyFileSync(src,dst);
+    copied.push({name,src,dst});
+  }
   const importerCopy = path.join(dir, 'tools', 'echo-index-import.mjs');
   const importerOriginal = fs.readFileSync(IMPORTER, 'utf8');
   const modernInsert = 'content_hash, content_class)';
@@ -126,7 +132,7 @@ function buildV9EraCodeCopy() {
   if (hasModernInsert) {
     expectedImporter = expectedImporter.replace(modernInsert, 'content_hash)')
       .replace('VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-      .replace("import { classifyEchoWordContent } from '../src/db/echo-content-class.mjs';\n", '')
+      .replace(/^import \{ classifyEchoWordContent \} from '\.\.\/src\/db\/echo-content-class\.mjs';\r?\n/m, '')
       .replace(/, classifyEchoWordContent\(\{ text: w\.text, role: w\.role, truncated: w\.truncated \}\)\);/, ');');
   }
   fs.writeFileSync(importerCopy, expectedImporter);

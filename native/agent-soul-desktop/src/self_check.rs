@@ -355,6 +355,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let v_porcelain = build_visuals_for(ThemeId::HorizonPorcelain);
     let v_void = build_visuals_for(ThemeId::HorizonVoid);
     let v_endfield = build_visuals_for(ThemeId::EndfieldIndustrial);
+    let v_ion = build_visuals_for(ThemeId::IonTide);
     let wcag_res = verify_all_themes_wcag_compliance();
     let celadon_contrast = v_celadon
         .override_text_color
@@ -373,6 +374,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && check_visuals_dark_luma(&v_p3r)
         && check_visuals_dark_luma(&v_void)
         && check_visuals_dark_luma(&v_endfield)
+        && check_visuals_dark_luma(&v_ion)
         && check_visuals_light_contrast(&v_celadon)
         && check_visuals_light_contrast(&v_sunlit)
         && check_visuals_light_contrast(&v_porcelain)
@@ -386,7 +388,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ok: theme_ok,
         detail: match wcag_res {
             Ok(()) => format!(
-                "11 flagship themes verified (default AbyssalBiolume + NeoCeladonEditorial {celadon_contrast:.1}:1 + P3R/Horizon), WCAG 2.1 gate PASS"
+                "14 flagship themes verified (default ION Moonlit Tide + NeoCeladonEditorial {celadon_contrast:.1}:1 + P3R/Horizon), WCAG 2.1 gate PASS"
             ),
             Err(errs) => format!("WCAG 2.1 violations: {}", errs.join("; ")),
         },
@@ -791,8 +793,11 @@ mod tests {
     fn test_04_theme_palette_exact_match() {
         let v = build_dark_visuals();
         assert!(v.dark_mode);
-        assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x04, 0x0D, 0x16));
-        assert_eq!(v.window_fill, egui::Color32::from_rgb(0x08, 0x17, 0x26));
+        assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x04, 0x0D, 0x22));
+        assert_eq!(v.window_fill, egui::Color32::from_rgb(0x0A, 0x1C, 0x36));
+        let whale = build_visuals_for(ThemeId::AbyssalBiolume);
+        assert_eq!(whale.panel_fill, egui::Color32::from_rgb(0x04, 0x0D, 0x16));
+        assert_eq!(whale.window_fill, egui::Color32::from_rgb(0x08, 0x17, 0x26));
         let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
         assert_eq!(
             v_astral.panel_fill,
@@ -2206,7 +2211,7 @@ mod tests {
 
         // 行为校验 4: 版本号与 Cargo.toml 同步及悬浮桌宠 144Hz / 静止零定时帧门禁
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "4.3.2");
+        assert_eq!(APP_VERSION, "4.3.3");
         assert_eq!(
             crate::compute_floating_repaint_interval_us(
                 false, false, false, false, false, 0.0, false, false

@@ -255,6 +255,55 @@ fn build_themed_control_surface_shapes(
     let is_nav = matches!(role, ControlRole::NavItem | ControlRole::SubtleTab);
     let is_cta = matches!(role, ControlRole::PrimaryCta | ControlRole::DangerCta);
 
+    if crate::ion::active(tp) {
+        if !active && !hovered && is_nav {
+            return shapes;
+        }
+        let rounded = CornerRadius::same((rect.height() * 0.46).min(16.).round() as u8);
+        let alpha = if active {
+            230
+        } else if hovered {
+            205
+        } else {
+            143
+        };
+        let tint = if active {
+            0.19
+        } else if hovered {
+            0.115
+        } else {
+            0.036
+        };
+        let base = palette::mix_color(tp.bg_elevated, cta_col, tint, alpha);
+        shapes.push(Shape::rect_filled(rect, rounded, base));
+        let ink = if active || hovered {
+            cta_col
+        } else {
+            tp.specular_rim
+        };
+        let a = if active {
+            116
+        } else if hovered {
+            82
+        } else {
+            42
+        };
+        if !is_nav {
+            shapes.push(Shape::rect_stroke(
+                rect,
+                rounded,
+                Stroke::new(0.85_f32, palette::with_alpha(ink, a)),
+                StrokeKind::Inside,
+            ));
+        }
+        if is_nav && active {
+            let size = vec2((rect.width() * 0.32).clamp(12., 34.), 2.);
+            let b = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 1.5), size);
+            shapes.push(Shape::rect_filled(b, CornerRadius::same(2), cta_col));
+        }
+        return shapes;
+    }
+
     // ── A. 导航 / 子页签统一 HORIZON 光学语言：无框轻底雾 + 底部 2px 内嵌光刃 + 柔和外溢光晕（ST-LG-3 / LG-002） ──
     if is_nav {
         if !active && !hovered {
@@ -729,6 +778,11 @@ pub fn block_card(
         true,
         hover_pos,
     );
+    if crate::ion::active(tp) {
+        style.left_bar_color = Color32::TRANSPARENT;
+        style.left_bar_width = 0.;
+        style.shape = soul_gfx::ClipShape::RoundedRect { radius: 18. };
+    }
     let mut reticle_expand = 0.0_f32;
     if eff_surface == crate::theme::SurfaceStyleOverride::TacticalHud
         && !crate::theme::is_low_power_lite_mode()
@@ -801,6 +855,7 @@ pub fn block_card(
         && rect.width() >= 180.0
         && rect.height() >= 46.0
         && active_ov.surface_style.is_none()
+        && tp.id != ThemeId::IonTide
         && (tp.use_chamfer || !matches!(tp.id, ThemeId::P3rReload | ThemeId::ObsidianPrism))
     {
         soul_gfx::stage_widgets::paint_card_theme_ornament(ui.painter(), rect, tp, elapsed);
@@ -976,7 +1031,7 @@ pub fn blueprint_kpi_strip(
             pos2(cell.left() + 12.0, cell.top() + 16.0),
             Align2::LEFT_CENTER,
             format!("{:02}  {label}", idx + 1),
-            FontId::monospace(10.5),
+            FontId::monospace(11.0),
             tokens.steel_decor,
         );
         p.text(
@@ -991,7 +1046,7 @@ pub fn blueprint_kpi_strip(
                 pos2(cell.left() + 12.0, cell.bottom() - 11.0),
                 Align2::LEFT_CENTER,
                 *sub,
-                FontId::proportional(10.5),
+                FontId::proportional(11.0),
                 tokens.ink_secondary,
             );
         }
@@ -3000,7 +3055,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::ObsidianPrism => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255)
         }
-        ThemeId::SpatialAstralStudy => palette::mix_color(tp.accent_primary, accent, 0.45, 255),
+        ThemeId::SpatialAstralStudy | ThemeId::IonTide => {
+            palette::mix_color(tp.accent_primary, accent, 0.45, 255)
+        }
         ThemeId::NeoCeladonEditorial => {
             palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.40, 255)
         }
@@ -3049,7 +3106,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::ObsidianPrism => {
             palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.42, 255)
         }
-        ThemeId::SpatialAstralStudy => palette::mix_color(accent, tp.accent_secondary, 0.45, 255),
+        ThemeId::SpatialAstralStudy | ThemeId::IonTide => {
+            palette::mix_color(accent, tp.accent_secondary, 0.45, 255)
+        }
         ThemeId::NeoCeladonEditorial => {
             palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.45, 255)
         }
@@ -3098,7 +3157,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::ObsidianPrism => {
             palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.25, 255)
         }
-        ThemeId::SpatialAstralStudy => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
+        ThemeId::SpatialAstralStudy | ThemeId::IonTide => {
+            palette::mix_color(tp.accent_primary, accent, 0.35, 255)
+        }
         ThemeId::NeoCeladonEditorial => {
             palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255)
         }
@@ -3145,7 +3206,9 @@ pub fn paint_ambient_panel_backdrop(painter: &Painter, rect: Rect, accent: Color
         ThemeId::ObsidianPrism => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255)
         }
-        ThemeId::SpatialAstralStudy => palette::mix_color(tp.semantic_info, accent, 0.30, 255),
+        ThemeId::SpatialAstralStudy | ThemeId::IonTide => {
+            palette::mix_color(tp.semantic_info, accent, 0.30, 255)
+        }
         ThemeId::NeoCeladonEditorial => {
             palette::mix_color(tp.accent_primary, tp.accent_warm, 0.18, 255)
         }
@@ -4040,6 +4103,25 @@ pub fn action_pill_button_enabled(
                         fg,
                     );
                 }
+            }
+            return response;
+        }
+        if crate::ion::active(&tp) && primary && enabled {
+            let fg = crate::ion::key(p, rect, accent, hov, response.is_pointer_button_down_on());
+            let mut x = rect.left() + pad_x;
+            if let Some(kind) = icon {
+                paint_icon(
+                    p,
+                    pos2(x + icon_sz * 0.5, rect.center().y),
+                    icon_sz,
+                    kind,
+                    fg,
+                    elapsed,
+                );
+                x += icon_sz + gap;
+            }
+            if !label.is_empty() {
+                p.galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, fg);
             }
             return response;
         }
@@ -5562,5 +5644,187 @@ mod tests {
         }
         crate::theme::set_active_desktop_shell_mode(prev_shell);
         set_active_theme(prev_theme);
+    }
+}
+
+/// Foreground companions already provide a live figure. Their background
+/// uses a small gradient mesh, a lunar halo and a still reflection instead
+/// of scaling the illustrated portrait underneath the actor.
+pub fn paint_ion_sky(painter: &Painter, rect: Rect, wide: bool) {
+    if rect.width() < 12. || rect.height() < 12. {
+        return;
+    }
+    let p = active_palette();
+    let w = rect.width();
+    let h = rect.height();
+    let center = pos2(
+        rect.left() + w * if wide { 0.715 } else { 0.53 },
+        rect.top() + h * if wide { 0.34 } else { 0.44 },
+    );
+    let unit = w.min(h);
+    let mut sky = Mesh::default();
+    for (t, ink) in [
+        (0.0, p.bg_void),
+        (
+            0.30,
+            palette::mix_color(p.surface_0, p.accent_secondary, 0.065, 255),
+        ),
+        (
+            0.62,
+            palette::mix_color(p.surface_0, p.accent_secondary, 0.20, 255),
+        ),
+        (
+            0.63,
+            palette::mix_color(p.surface_0, p.accent_primary, 0.13, 255),
+        ),
+        (0.64, p.surface_1),
+        (0.86, p.surface_0),
+        (1.0, p.bg_void),
+    ] {
+        let y = rect.top() + t * h;
+        let n = sky.vertices.len() as u32;
+        sky.colored_vertex(pos2(rect.left(), y), ink);
+        sky.colored_vertex(pos2(rect.right(), y), ink);
+        if n >= 2 {
+            sky.add_triangle(n - 2, n - 1, n);
+            sky.add_triangle(n - 1, n + 1, n);
+        }
+    }
+    let painter = painter.with_clip_rect(rect);
+    painter.add(Shape::mesh(sky));
+    let halo = unit * if wide { 0.47 } else { 0.72 };
+    let mut glow = Mesh::default();
+    glow.colored_vertex(center, palette::with_alpha(p.accent_secondary, 88));
+    for i in 0..=64u32 {
+        let a = TAU * (i as f32 / 64.);
+        glow.colored_vertex(center + vec2(a.cos(), a.sin()) * halo, Color32::TRANSPARENT);
+        if i > 0 {
+            glow.add_triangle(0, i, i + 1);
+        }
+    }
+    painter.add(Shape::mesh(glow));
+    // Stable star positions: no random flicker, resampling or background timer.
+    let count = if wide { 148 } else { 56 };
+    for i in 0..count {
+        let x = ((i * 67 + i * i * 57 + 19) % 991) as f32 / 991.;
+        let y = ((i * 89 + i * i * 23 + 71) % 881) as f32 / 881.;
+        let point = pos2(rect.left() + w * x, rect.top() + h * y * 0.607);
+        let a = if i % 9 == 0 { 156 } else { 72 };
+        let ink = if i % 7 == 0 {
+            p.accent_warm
+        } else {
+            p.accent_highlight
+        };
+        painter.circle_filled(
+            point,
+            if i % 9 == 0 { 1.25 } else { 0.7 },
+            palette::with_alpha(ink, a),
+        );
+    }
+    for (radius, alpha) in [(0.68, 60), (0.72, 28)] {
+        painter.circle_stroke(
+            center,
+            halo * radius,
+            Stroke::new(0.85_f32, palette::with_alpha(p.accent_highlight, alpha)),
+        );
+    }
+    let shine = rect.left() + w * if wide { 0.515 } else { 0.20 };
+    for i in 1..54 {
+        let t = i as f32 / 54.;
+        let y = rect.top() + (0.64 + 0.35 * t * t) * h;
+        let x = shine + (i as f32 * 7.27).sin() * unit * (0.02 + t * 0.18);
+        let len = unit * (0.016 + 0.049 * (i as f32 * 1.71).sin().abs());
+        let ink = if i % 3 == 0 {
+            p.accent_primary
+        } else {
+            p.accent_secondary
+        };
+        painter.line_segment(
+            [pos2(x - len, y), pos2(x + len, y)],
+            Stroke::new(0.9_f32, palette::with_alpha(ink, (88.0 * (1. - t)) as u8)),
+        );
+    }
+}
+
+/// ION, D4 F4 A4 C5 E5 D5. The interval and the pitch of each note are
+/// shared with mobile. No idle timer after the end of the phrase.
+const ION_BEATS: [f32; 6] = [0., 0.75, 1.5, 2., 3.25, 4.];
+const ION_SEMITONES: [f32; 6] = [0., 3., 7., 10., 14., 12.];
+const ION_PHRASE_MS: f32 = 1880.0;
+
+fn ion_attack(elapsed_ms: f32, i: usize, mode: MotionMode) -> f32 {
+    if mode != MotionMode::Full {
+        return 1.0;
+    }
+    ((elapsed_ms - ION_BEATS[i] * (60000.0 / 144.0)) / 210.0).clamp(0.0, 1.0)
+}
+
+pub fn paint_ion_signature(ui: &Ui, rect: Rect, salt: &'static str) {
+    if rect.width() < 54. || rect.height() < 14. || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let mode = active_motion_mode();
+    let t = if mode == MotionMode::Full {
+        let id = ui.make_persistent_id(salt);
+        let now = ui.input(|i| i.time);
+        let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with::<f64>(id, || now));
+        let delta_ms = ((now - start).max(0.0) * 1000.0) as f32;
+        if delta_ms < ION_PHRASE_MS {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        delta_ms
+    } else {
+        ION_PHRASE_MS
+    };
+    let tp = active_palette();
+    let painter = ui.painter().with_clip_rect(rect);
+    let rail = rect.shrink(5.0);
+    let mut previous = None;
+    for i in 0..6 {
+        let p = pos2(
+            rail.left() + rail.width() * ION_BEATS[i] / 4.0,
+            rail.bottom() - rail.height() * ION_SEMITONES[i] / 14.0,
+        );
+        let phase = ion_attack(t, i, mode);
+        let ripple = 4.0 * phase * (1.0 - phase);
+        let ink = if i == 5 {
+            tp.accent_warm
+        } else {
+            tp.accent_primary
+        };
+        if let Some(a) = previous {
+            painter.line_segment(
+                [a, p],
+                Stroke::new(
+                    1.1_f32,
+                    palette::with_alpha(ink, (44.0 + 118.0 * phase) as u8),
+                ),
+            );
+        }
+        if ripple > 0.0 {
+            painter.circle_filled(p, 5.0, palette::with_alpha(ink, (80.0 * ripple) as u8));
+        }
+        painter.circle_filled(
+            p,
+            1.3 + phase,
+            palette::with_alpha(ink, (85.0 + 170.0 * phase) as u8),
+        );
+        previous = Some(p);
+    }
+}
+
+#[cfg(test)]
+mod ion_phrase_tests {
+    use super::*;
+    #[test]
+    fn ion_stops_after_one_phrase_and_skips_motion_when_requested() {
+        for i in 0..6 {
+            let t = ION_BEATS[i] * 60000.0 / 144.0;
+            assert!(ion_attack(t - 1., i, MotionMode::Full) < 0.001);
+            assert_eq!(ion_attack(ION_PHRASE_MS, i, MotionMode::Full), 1.);
+            assert_eq!(ion_attack(0., i, MotionMode::Reduced), 1.);
+            assert_eq!(ion_attack(0., i, MotionMode::Off), 1.);
+        }
     }
 }

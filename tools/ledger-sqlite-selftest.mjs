@@ -147,7 +147,9 @@ try {
   }
   // 触发器：构建审计挂在 echo_source_builds（2 条），idx: 保留命名空间挂在 frame_index（2 条）。
   const allTriggers = store.db.prepare("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger' ORDER BY name").all();
-  assert.equal(allTriggers.length, 21);
+  assert.equal(allTriggers.length, 23);
+  assert.deepEqual(allTriggers.filter(t=>t.tbl_name==='mo_ledger_supersede').map(t=>t.name),
+    ['mo_ledger_supersede_no_delete','mo_ledger_supersede_no_update']);
   const buildTriggers = allTriggers.filter((t) => t.tbl_name === 'echo_source_builds');
   assert.deepEqual(buildTriggers.map((t) => t.name), ['echo_source_builds_no_delete', 'echo_source_builds_no_update']);
   for (const t of buildTriggers) assert.match(t.sql, /ECHO_BUILD_APPEND_ONLY/);
@@ -364,7 +366,7 @@ try {
   console.log('PASS lead handover: successor session writes lead, previous lead loses promise right, missing ref/generation refused, rejected write leaves no row');
   console.log('PASS v5 -> v9 upgrade; applied v1-v5 checksums unchanged, v1-v8 digests stable; reopen at schema 9');
   console.log('PASS v8 trigger surface: 8 mo_ledger triggers (old five + 3 import guards), no MO_LEAD_AUTH_REQUIRED SQL');
-  console.log('PASS v9 surface: 5 echo tables + 2 fts5 virtual tables + 6 named indexes; 21 triggers (builds 2, frame_index 4 incl. idx: guards)');
+  console.log('PASS v9 surface: 5 echo tables + 2 fts5 virtual tables + 6 named indexes; 23 triggers (including 2 append-only supersession guards, builds 2, frame_index 4 incl. idx: guards)');
   console.log('PASS promise gate: only ordinary inserts, only import_batch_id IS NULL leads, full actor_session UUID');
   console.log('PASS missing/invalid trusted identity refused on all 7 non-lead types; 6 append; promise -> MO_NO_LEAD');
   console.log('PASS lead handover gate: current live lead may write, a stranger is refused with LEDGER_LEAD_AUTH_REQUIRED; caller-provided import_batch_id refused');

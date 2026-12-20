@@ -91,7 +91,7 @@ test('P1-1 向量分库在入口探测后被锁住时完整召回弃权，普通
   });
   const warnings = t.mock.method(console, 'warn', () => {});
   try {
-    const locked = await kernel.recall({ query });
+    const locked = await kernel.recall({query,evidenceRoute:'hybrid'});
     assert.equal(embeddings, 1, '入口探测已成功，锁在嵌入之后才出现');
     assert.equal(splitStore.db.isTransaction, true);
     assert.equal(locked.abstainReason, 'ECHO_QUERY_BUSY');
@@ -99,7 +99,7 @@ test('P1-1 向量分库在入口探测后被锁住时完整召回弃权，普通
     assert.equal(warnings.mock.calls.filter(({ arguments: args }) => String(args[0]).includes('ECHO_QUERY_BUSY')).length, 1);
     splitStore.db.exec('ROLLBACK');
     mode = 'model_error';
-    const fallback = await kernel.recall({ query });
+    const fallback = await kernel.recall({query,evidenceRoute:'hybrid'});
     assert.equal(fallback.abstainReason, null);
     assert.ok(fallback.results.length > 0);
     assert.equal(fallback.channels.vector.reason, 'FIXTURE_MODEL_UNAVAILABLE');
@@ -143,7 +143,7 @@ test('P1-4 取消无确认时退役旧线程，健康的同线程请求仍能完
   const startedA = Promise.withResolvers();
   const startedB = Promise.withResolvers();
   const abort = new AbortController();
-  const shared = { offload: true, modelKey, echoSourceId: sourceId, preferMetaOnly: true, disableTernary: true };
+  const shared = { evidenceRoute:'hybrid', offload: true, modelKey, echoSourceId: sourceId, preferMetaOnly: true, disableTernary: true };
   const sent = [];
   const post = Worker.prototype.postMessage;
   t.mock.method(Worker.prototype, 'postMessage', function (msg, ...args) {
@@ -255,7 +255,7 @@ test('P1-5 工作线程复用未变版本，原位 BLOB 改写和跨连接删除
   });
   try {
     const best = async () => {
-      const r = await kernel.recall({ query });
+      const r = await kernel.recall({query,evidenceRoute:'hybrid'});
       assert.equal(r.abstainReason, null);
       return r.results.filter((entry) => entry.vectorScore > 0.99).map((entry) => entry.ptr);
     };

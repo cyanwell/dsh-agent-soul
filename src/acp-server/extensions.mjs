@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { tryParseLogRange } from '../db/ptr.mjs';
 import { FRAME, extractText } from '../session/frame.mjs';
 import { openMetaStore } from '../db/index.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
@@ -744,8 +745,9 @@ export function createExtensionsHandler({
       : 1;
 
     // 严格白名单与命名空间分离：仅允许 log: / v4log: / idx: / 墨:
-    const isV4Log = /^v4log:([A-Za-z0-9_.-]+)#seq=(\d+)(?:-(\d+))?$/.test(ptr);
-    const isLegacyLog = /^log:([A-Za-z0-9_.-]+)#seq=(\d+)(?:-(\d+))?$/.test(ptr);
+    const logAddress = tryParseLogRange(ptr);
+    const isV4Log = logAddress?.namespace==='v4log';
+    const isLegacyLog = logAddress?.namespace==='log';
     const isIdx = /^idx:[A-Za-z0-9_.:-]+$/.test(ptr);
     const isLedger = /^墨:([1-9]\d{0,11})$/.test(ptr);
     if (!isV4Log && !isLegacyLog && !isIdx && !isLedger) {
@@ -899,6 +901,7 @@ export function createExtensionsHandler({
       throw makeRpcFailure(RPC_ERR.INVALID_PARAMS, 'ptr 必须是非空字符串', 'INVALID_PARAMS');
     }
     const ptr = rawParams.ptr.trim();
+    const logAddress = tryParseLogRange(ptr);
     let context = 1;
     if (rawParams.context !== undefined && rawParams.context !== null) {
       if (!Number.isInteger(rawParams.context) || rawParams.context < 0 || rawParams.context > 20) {
@@ -908,8 +911,7 @@ export function createExtensionsHandler({
     }
 
     // 1a) 历史 ECHO 会话门牌：log:<sid>#seq=<n>（严格留在 log: 命名空间，绝不混退到 v4log:/SessionStore）
-    const mLegacyLog = /^log:([A-Za-z0-9_.-]+)#seq=(\d+)(?:-(\d+))?$/.exec(ptr);
-    if (mLegacyLog) {
+    if (logAddress?.namespace==='log') {
       const meta = openReadonlyMeta();
       if (!meta) {
         throw makeRpcFailure(RPC_ERR.NOT_FOUND, `未找到门牌 ${ptr}`, 'NOT_FOUND');
@@ -945,7 +947,7 @@ export function createExtensionsHandler({
             focus: false,
           });
         }
-        return { kind: 'session', source: String(opened.word.session || mLegacyLog[1]), segments, truncated: false };
+        return { kind: 'session', source: String(opened.word.session || logAddress.sessionId), segments, truncated: false };
       } catch (e) {
         if (e && e.rpcCode) throw e;
         const code = e && e.code;
@@ -960,11 +962,8 @@ export function createExtensionsHandler({
     }
 
     // 1b) v4 会话门牌：v4log:<sid>#seq=<n>（含范围 a-b）
-    const mSession = /^v4log:([A-Za-z0-9_.-]+)#seq=(\d+)(?:-(\d+))?$/.exec(ptr);
-    if (mSession) {
-      const sid = mSession[1];
-      const seqStart = Number(mSession[2]);
-      const seqEnd = mSession[3] ? Number(mSession[3]) : seqStart;
+    if (logAddress?.namespace==='v4log') {
+      const {sessionId:sid,seq:seqStart,seqEnd}=logAddress;
       const loaded = store && typeof store.load === 'function' ? store.load(sid) : null;
       if (!loaded || !Array.isArray(loaded.frames)) {
         throw makeRpcFailure(RPC_ERR.NOT_FOUND, `未找到会话 ${sid}`, 'NOT_FOUND');

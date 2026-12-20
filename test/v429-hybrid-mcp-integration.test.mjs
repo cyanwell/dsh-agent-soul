@@ -701,3 +701,51 @@ test('7. echoHybridSearch per-source 512d fallback rescues dsh without breaking 
     assert.equal(mcpHybrid.relationalRerank.mode, 'shadow');
   });
 });
+
+test('4.3.3 same dimension cannot authorize another prefix, pooling method or encoder, including worker fallbacks', async t=>{
+  const fx = createEchoFixture('echo-space-same-shape-');
+  t.after(()=>{fx.store.close();fs.rmSync(fx.dir,{recursive:true,force:true});});
+  const db=fx.store.db;
+  const fingerprints = [BGE_FP, {...BGE_FP, queryPrefix:'Retrieve: '}, {...BGE_FP,pooling:'cls'}];
+  const keys=[];
+  for (const [i,fp] of fingerprints.entries()) {
+    const sid='island-'+i;
+    const text='北方灯塔的海浪声记录来自第'+i+'次夜间观察。';
+    const {hashes}=seedEchoSource(db,{echoSourceId:sid,namespace:'v4log',words:[{wordOrd:0,seq:10+i,text,contentClass:'dialogue'}]});
+    const m=registerEchoVectorModel(db,windowSpecFromFp(fp),{preferMetaOnly:true});
+    keys.push(m.modelKey);
+    putWindowVectors(db,sid,m.modelKey,512,[{wordOrd:0,windowOrd:0,charStart:0,charEnd:text.length,text,
+      sourceContentHash:hashes.get(0),vector:makeUnitVec(512,[i+1])}],{preferMetaOnly:true});
+  }
+  const query='北方灯塔 海浪声';
+  const settings={disableTernary:true,preferMetaOnly:true,evidenceRoute:'hybrid'};
+  const calls=[];
+  const encoder=i=>({dimension:512, fingerprint:fingerprints[i],embedQueries:async()=>{
+    calls.push(i);return [{vector:makeUnitVec(512,[i+1])}];
+  }});
+  const anonymous=await echoHybridSearch(db,query,{...settings,queryVector:makeUnitVec(512,[1])});
+  assert.equal(anonymous.channels.vector.reason,'vector_space_mismatch');
+  assert.ok(anonymous.channels.fts.count>=1);
+  for (const offload of [false,true]) {
+    const opts={...settings,offload,embedder:encoder(0)};
+    calls.length=0;
+    const direct=await echoHybridSearch(db,query,opts);
+    assert.deepEqual(direct.channels.vector.coveredSources,['island-0']);
+    assert.deepEqual(calls,[0]);
+    const badKey=await echoHybridSearch(db,query,{...opts,modelKey:keys[1]});
+    assert.equal(badKey.channels.vector.reason,'vector_space_mismatch');
+    assert.deepEqual(calls,[0]);
+    const badProvider=await echoHybridSearch(db,query,{...opts,resolveEmbedderForModel:()=>encoder(0)});
+    assert.deepEqual(badProvider.channels.vector.coveredSources,['island-0']);
+    assert.deepEqual(calls,[0,0]);
+    calls.length=0;
+    const good=await echoHybridSearch(db,query,{...opts,
+      fallbackEmbedders:new Map([[512,encoder(0)],[keys[1],encoder(1)],[keys[2],encoder(2)]])});
+    assert.deepEqual(good.channels.vector.coveredSources.sort(),['island-0','island-1','island-2']);
+    assert.deepEqual(calls.sort(),[0,1,2]);
+    assert.equal(good.channels.vector.role,'proposal');
+    assert.equal(good.channels.vector.spaceCount,3);
+    assert.equal(good.results.some(x=>x.channels?.includes('vector')),false);
+    if(offload)assert.equal(good.stageTimings.workerFallback,false);
+  }
+});

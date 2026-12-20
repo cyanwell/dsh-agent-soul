@@ -1,0 +1,284 @@
+{
+  "schema": "agentsoul.theme/v1.1",
+  "id": "agentsoul-ion",
+  "codeNum": "17",
+  "name": "ION · 月蝶星潮",
+  "shortLabel": "星潮",
+  "subtitle": "深蓝礼裙上，六颗星随 ION 回响。",
+  "description": "月光下的深蓝海面，柔和的玻璃卡片，冰青与长春花蓝相间的六音星轨。灵境单独绘制互动人物，阅读时降低背景亮度。",
+  "author": "AgentSoul",
+  "version": "1.1.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "ion-star-tide"
+  ],
+  "tags": [
+    "dark",
+    "ion",
+    "echo",
+    "whale",
+    "orbital",
+    "glass"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#040D22",
+      "canvas": "#040D22",
+      "card": "#0A1C36",
+      "elevated": "#102949",
+      "input": "#06152D",
+      "code": "#06132A",
+      "glass": "rgba(10, 28, 54, 0.88)",
+      "glassStrong": "rgba(16, 41, 73, 0.95)"
+    },
+    "text": {
+      "primary": "#EFF8FF",
+      "secondary": "#B5CCE5",
+      "muted": "#8FAFCC",
+      "code": "#DCF6FF"
+    },
+    "accent": {
+      "primary": "#55F4F1",
+      "secondary": "#8FAEFF",
+      "highlight": "#ADFFFC",
+      "warm": "#FFCC80",
+      "gradient": "linear-gradient(112deg, #55F4F1 0%, #82D9FF 52%, #8FAEFF 100%)",
+      "glow": "rgba(85, 244, 241, 0.20)"
+    },
+    "semantic": {
+      "ok": "#66E6BB",
+      "warn": "#FFCC80",
+      "err": "#FF95A1",
+      "info": "#8FAEFF"
+    },
+    "border": {
+      "subtle": "#294766",
+      "default": "#385D7C",
+      "glow": "#55C9D6",
+      "specular": "#B3F5FF"
+    },
+    "decor": {
+      "seal": "#FFCC80",
+      "bookmarkPrimary": "#55F4F1",
+      "bookmarkSecondary": "#8FAEFF",
+      "doubleRim": null,
+      "auroraSweep": null
+    },
+    "controls": {
+      "buttonPrimary": {
+        "foreground": "#040D22",
+        "background": "#55F4F1",
+        "border": "#55F4F1",
+        "hoverBackground": "#9CFFFD",
+        "pressedBackground": "#3CCBD3",
+        "disabledForeground": "#8FAFCC",
+        "disabledBackground": "#112641"
+      },
+      "buttonSecondary": {
+        "foreground": "#EFF8FF",
+        "background": "#102949",
+        "border": "#648DB1",
+        "hoverBackground": "#173859",
+        "pressedBackground": "#0A1C36",
+        "disabledForeground": "#8FAFCC",
+        "disabledBackground": "#112641"
+      },
+      "buttonDanger": {
+        "foreground": "#040D22",
+        "background": "#FF95A1",
+        "border": "#FF95A1",
+        "hoverBackground": "#FFC4CB",
+        "pressedBackground": "#EF798D",
+        "disabledForeground": "#8FAFCC",
+        "disabledBackground": "#112641"
+      },
+      "input": {
+        "foreground": "#EFF8FF",
+        "background": "#06152D",
+        "border": "#648DB1",
+        "placeholder": "#8FAFCC",
+        "hoverBackground": "#0B213C",
+        "pressedBackground": "#091D37",
+        "disabledForeground": "#8FAFCC",
+        "disabledBackground": "#112641"
+      },
+      "dropdown": {
+        "foreground": "#EFF8FF",
+        "background": "#0A1C36",
+        "border": "#648DB1",
+        "placeholder": "#8FAFCC",
+        "hoverBackground": "#102949",
+        "pressedBackground": "#06152D",
+        "disabledForeground": "#8FAFCC",
+        "disabledBackground": "#112641"
+      },
+      "dropdownSelected": {
+        "foreground": "#55F4F1",
+        "background": "#123553",
+        "border": "#55F4F1",
+        "hoverBackground": "#184264",
+        "pressedBackground": "#102949",
+        "disabledForeground": "#8FAFCC",
+        "disabledBackground": "#112641"
+      },
+      "focusRing": "#55F4F1"
+    }
+  },
+  "surface": {
+    "style": "liquid-glass",
+    "radiusPx": 18,
+    "glassBlurPx": 22,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.006,
+    "floatingIsland": true
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "ion-tide.jpg",
+    "fallbackAsset": null,
+    "opacity": 0.44,
+    "scrim": "linear-gradient(103deg, rgba(4, 13, 34, 0.90) 0%, rgba(4, 13, 34, 0.67) 42%, rgba(4, 13, 34, 0.30) 74%, rgba(4, 13, 34, 0.52) 100%)",
+    "ambient": "radial-gradient(circle at 72% 38%, rgba(85, 244, 241, 0.13), transparent 36%), radial-gradient(circle at 12% 92%, rgba(143, 174, 255, 0.09), transparent 42%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": "ion-tide.jpg",
+  "typography": {
+    "displayFont": "Microsoft YaHei UI, PingFang SC, sans-serif",
+    "bodyFont": "Microsoft YaHei UI, PingFang SC, sans-serif",
+    "monoFont": "Cascadia Mono, Consolas, monospace",
+    "scale": 1
+  },
+  "iconOverrides": {
+    "BrandOrb": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8\"/><path d=\"M5 12 C-4 20 8 18 15 14 C23 10 25 4 18 7\"/><circle cx=\"12\" cy=\"12\" r=\"2.2\" fill=\"#55F4F1\" stroke=\"none\"/><circle cx=\"18\" cy=\"6.8\" r=\"1.9\" fill=\"#FFCC80\" stroke=\"none\"/></svg>",
+    "Whale": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 13 C4 7 11 8 14 12 C17 16 20 13 20 9 M2 13 C3 21 16 23 20 12 L20 9 C18 9 16 7 16 5 C18 5 19 6 20 8 C20 6 21 5 23 5 C23 7 22 9 20 9\"/><circle cx=\"6\" cy=\"13\" r=\"1.15\" fill=\"#55F4F1\" stroke=\"none\"/><path d=\"M7 5 H11 M9 3 V7\" stroke=\"#FFCC80\"/></svg>",
+    "SearchEcho": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"10\" cy=\"10\" r=\"7.5\"/><circle cx=\"10\" cy=\"10\" r=\"4\"/><circle cx=\"10\" cy=\"10\" r=\"1.2\" fill=\"#55F4F1\" stroke=\"none\"/><path d=\"M15.5 15.5 L21.5 21.5\"/></svg>",
+    "VoiceWave": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 10 V14\"/><path d=\"M6.6 7 V17\"/><path d=\"M10.2 3 V21\" stroke=\"#55F4F1\"/><path d=\"M13.8 6 V18\"/><path d=\"M17.4 5 V19\"/><path d=\"M21 9 V15\"/></svg>",
+    "VitalPulse": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 13 H6 L9 5 L13 19 L16 10 L18 13 H22\"/><circle cx=\"19\" cy=\"5\" r=\"1.7\" fill=\"#FFCC80\" stroke=\"none\"/></svg>",
+    "Galaxy": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 12 C6 4 20 3 20 13 C20 19 13 23 6 20 M18 12 C18 20 4 21 4 11 C4 5 11 1 18 4\"/><circle cx=\"12\" cy=\"12\" r=\"2.2\" fill=\"#55F4F1\" stroke=\"none\"/></svg>",
+    "InkLedger": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 3 H16 L20 7 V21 H5 Z M8 3 V21 M11 11 H17 M11 15 H15\"/><circle cx=\"14\" cy=\"7\" r=\"1.2\" fill=\"#FFCC80\" stroke=\"none\"/></svg>",
+    "Sparkles": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10 4 Q11 12 18 13 Q11 14 10 22 Q9 14 2 13 Q9 12 10 4 Z\"/><path d=\"M17 5 H21 M19 3 V7\" stroke=\"#FFCC80\"/></svg>"
+  },
+  "sceneSlots": {
+    "home": {
+      "asset": "ion-tide.jpg",
+      "fit": "safe-cover",
+      "focalPoint": {
+        "x": 0.66,
+        "y": 0.43
+      },
+      "anchor": {
+        "x": 0.68,
+        "y": 0.42
+      },
+      "protectedRegion": {
+        "x": 0.42,
+        "y": 0.02,
+        "width": 0.51,
+        "height": 0.79
+      },
+      "fill": {
+        "mode": "solid",
+        "color": "#040D22"
+      },
+      "opacity": 0.74,
+      "layer": "background",
+      "decorative": true,
+      "alt": "蓝发主角立于夜海前，冰蓝长发侧别着月蝶发饰，蓝蝶停在她的指尖上方。深蓝礼裙缀有银鲸胸针和六颗星。"
+    },
+    "themePreview": {
+      "asset": "ion-tide.jpg",
+      "fit": "safe-cover",
+      "focalPoint": {
+        "x": 0.66,
+        "y": 0.43
+      },
+      "anchor": {
+        "x": 0.68,
+        "y": 0.42
+      },
+      "protectedRegion": {
+        "x": 0.42,
+        "y": 0.02,
+        "width": 0.51,
+        "height": 0.79
+      },
+      "fill": {
+        "mode": "solid",
+        "color": "#040D22"
+      },
+      "opacity": 1,
+      "layer": "background",
+      "decorative": true,
+      "alt": "蓝发主角立于夜海前，冰蓝长发侧别着月蝶发饰，蓝蝶停在她的指尖上方。深蓝礼裙缀有银鲸胸针和六颗星。"
+    },
+    "zen": {
+      "asset": "ion-tide.jpg",
+      "fit": "safe-cover",
+      "focalPoint": {
+        "x": 0.66,
+        "y": 0.43
+      },
+      "anchor": {
+        "x": 0.68,
+        "y": 0.42
+      },
+      "protectedRegion": {
+        "x": 0.42,
+        "y": 0.02,
+        "width": 0.51,
+        "height": 0.79
+      },
+      "fill": {
+        "mode": "solid",
+        "color": "#040D22"
+      },
+      "opacity": 0.32,
+      "layer": "background",
+      "decorative": true,
+      "alt": "蓝发主角立于夜海前，冰蓝长发侧别着月蝶发饰，蓝蝶停在她的指尖上方。深蓝礼裙缀有银鲸胸针和六颗星。"
+    },
+    "avatarBackdrop": {
+      "asset": "stage-sea-wide.webp",
+      "fit": "safe-cover",
+      "focalPoint": {
+        "x": 0.5,
+        "y": 0.36
+      },
+      "anchor": {
+        "x": 0.5,
+        "y": 0.36
+      },
+      "protectedRegion": {
+        "x": 0.42,
+        "y": 0.1,
+        "width": 0.16,
+        "height": 0.23
+      },
+      "fill": {
+        "mode": "solid",
+        "color": "#040D22"
+      },
+      "opacity": 0.96,
+      "layer": "background",
+      "decorative": true,
+      "alt": "夜空的细月与蓝色星轨倒映在海面上。"
+    }
+  },
+  "createdAt": "2026-12-20T01:24:16.055Z"
+}

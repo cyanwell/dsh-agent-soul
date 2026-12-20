@@ -579,6 +579,10 @@ pub fn paint_surface_style_craft_overlay_with_expand(
                 );
             }
         }
+        SurfaceStyleOverride::LiquidGlass if tp.id == crate::theme::ThemeId::IonTide => {
+            // The ION optical edge already lives in the SDF fill; leave the
+            // corner free for disclosure buttons, metadata and text.
+        }
         SurfaceStyleOverride::LiquidGlass => {
             // 顶棱液态镜面折射高光焦散带 + 右上角 1px 镜面微弧
             paint_horizon_mini_singularity_ornament(&clipped, rect, tp, elapsed);

@@ -1,7 +1,8 @@
 //! AgentSoulNative v2.6「十二曜旗舰」设计系统单一真相源 (Design Token SSOT)、5 轴主题定制底座与三阶排印骨相。
 //!
-//! 十二曜旗舰皮肤矩阵（默认开源主题为 `AbyssalBiolume` 深海鲸歌 · 开源大肥鱼）：
-//! - `04` `AbyssalBiolume`（深海鲸歌 · 生物荧光，**默认 `#[default]`**）：海渊深蓝阶梯 + 荧光青/电光蓝 + 鎏金贝壳；
+//! 旗舰皮肤矩阵。默认主题为 `IonTide`，旧版主题编号与偏好均保留。
+//! - `17` `IonTide`（ION · 月蝶星潮）深海、冰青、星金与月蝶礼裙。
+//! - `04` `AbyssalBiolume`（深海鲸歌 · 生物荧光）：海渊深蓝阶梯 + 荧光青/电光蓝 + 鎏金贝壳；
 //! - `01` `ObsidianPrism`（玄曜棱镜 · 终末仪轨）：零偏色碳黑 + 翡翠棱镜青 + 45° 非对称精密斜切角；
 //! - `02` `SpatialAstralStudy`（星穹液璃书房）：星夜深空阶梯 + 冰蝶蓝/星纱紫 + 20px 液态折射玻璃与居中悬浮灵动岛；
 //! - `03` `NeoCeladonEditorial`（天青宋韵宣纸，白昼）：暖宣纸 + 0.5px 乌丝栏细墨线 + 松烟墨 + 汝窑青瓷 + 朱砂篆印；
@@ -165,11 +166,10 @@ pub enum StageWidgetStyle {
     EndfieldTelemetry,
 }
 
-/// AgentSoulNative 八曜旗舰主题枚举（默认 `AbyssalBiolume` 开源大肥鱼，100% 向后兼容旧版 JSON 配置名）。
+/// AgentSoulNative 旗舰主题枚举（新安装默认使用 ION · 月蝶星潮，100% 向后兼容旧版 JSON 配置名）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ThemeId {
-    /// 04 · 深海鲸歌 · 生物荧光（全网开源默认旗舰 · 大肥鱼主场）
-    #[default]
+    /// 04 · 深海鲸歌 · 生物荧光（开源大肥鱼主场）
     #[serde(
         rename = "abyssal-biolume",
         alias = "abyssal_biolume",
@@ -299,6 +299,11 @@ pub enum ThemeId {
         alias = "arknights-endfield"
     )]
     EndfieldIndustrial,
+
+    /// 17 · 月蝶星潮礼裙，沿用原始六音标识。
+    #[serde(rename = "agentsoul-ion", alias = "ion-star-tide", alias = "IonTide")]
+    #[default]
+    IonTide,
 }
 
 /// 统一单一真相源 `ThemePalette`：涵盖 5 级表面阶梯、深浅自适应 WCAG 语义色、`decor_*` 非文本装饰色与 `soul-gfx` SDF 材质特征。
@@ -395,7 +400,7 @@ pub struct ThemeSpec {
     pub palette: ThemePalette,
 }
 
-static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ThemeId::IonTide.slot_index() as u8);
 
 /// Orthogonal desktop shell selection. Theme palettes and artwork remain owned by `ThemeId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -445,7 +450,7 @@ impl ThemeId {
     #[allow(non_upper_case_globals, dead_code)]
     pub const CeladonLight: Self = Self::NeoCeladonEditorial;
 
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 14;
 
     pub const ALL: [ThemeId; Self::COUNT] = [
         ThemeId::AbyssalBiolume,
@@ -461,10 +466,11 @@ impl ThemeId {
         ThemeId::HorizonVoid,
         ThemeId::TideLetterR2,
         ThemeId::EndfieldIndustrial,
+        ThemeId::IonTide,
     ];
 
     #[inline]
-    pub fn slot_index(self) -> usize {
+    pub const fn slot_index(self) -> usize {
         match self {
             ThemeId::AbyssalBiolume => 0,
             ThemeId::ObsidianPrism => 1,
@@ -479,6 +485,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => 10,
             ThemeId::TideLetterR2 => 11,
             ThemeId::EndfieldIndustrial => 12,
+            ThemeId::IonTide => 13,
         }
     }
 
@@ -498,7 +505,8 @@ impl ThemeId {
             10 => ThemeId::HorizonVoid,
             11 => ThemeId::TideLetterR2,
             12 => ThemeId::EndfieldIndustrial,
-            _ => ThemeId::AbyssalBiolume,
+            13 => ThemeId::IonTide,
+            _ => ThemeId::default(),
         }
     }
 
@@ -518,6 +526,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => "14",
             ThemeId::TideLetterR2 => "15",
             ThemeId::EndfieldIndustrial => "16",
+            ThemeId::IonTide => "17",
         }
     }
 
@@ -547,13 +556,27 @@ impl ThemeId {
             ThemeId::HorizonVoid => "horizon-void",
             ThemeId::TideLetterR2 => "tide-letter-r2",
             ThemeId::EndfieldIndustrial => "endfield-industrial",
+            ThemeId::IonTide => "agentsoul-ion",
         }
     }
 
-    /// 100% 向后兼容字符串解析（覆盖全部 v2.0..v2.6 新旧配置名与中文别名，未知值回退开源默认 `AbyssalBiolume`）。
+    /// 100% 向后兼容字符串解析（覆盖全部 v2.0..v2.6 新旧配置名与中文别名，未知值回退产品默认 `IonTide`）。
     pub fn from_str_id(raw: &str) -> Self {
         let s = raw.trim().to_ascii_lowercase();
-        if s.contains("endfield")
+        if matches!(
+            s.as_str(),
+            "agentsoul-ion"
+                | "ion-star-tide"
+                | "iontide"
+                | "ion"
+                | "星潮"
+                | "月蝶星潮"
+                | "17"
+                | "17 星潮"
+                | "ion · 月蝶星潮"
+        ) {
+            ThemeId::IonTide
+        } else if s.contains("endfield")
             || s.contains("终末纪元")
             || s.contains("终末地")
             || s == "16"
@@ -658,7 +681,7 @@ impl ThemeId {
         {
             ThemeId::AbyssalBiolume
         } else {
-            ThemeId::AbyssalBiolume
+            ThemeId::default()
         }
     }
 
@@ -677,6 +700,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => "事件视界 · Horizon Void",
             ThemeId::TideLetterR2 => "潮汐来信 · Tide R2",
             ThemeId::EndfieldIndustrial => "终末纪元 · Endfield",
+            ThemeId::IonTide => "ION · 月蝶星潮",
         }
     }
 
@@ -695,6 +719,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => "事件视界",
             ThemeId::TideLetterR2 => "潮汐来信",
             ThemeId::EndfieldIndustrial => "16 终末",
+            ThemeId::IonTide => "17 星潮",
         }
     }
 
@@ -713,6 +738,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => "深空黑洞引力视界 · 极光星环青紫 · 液态折射与内棱镜高光",
             ThemeId::TideLetterR2 => "海岸邮局 · 克莱因蓝与信纸纸面",
             ThemeId::EndfieldIndustrial => "深钛炭黑基底 · 安全明黄协议标尺 · 非对称切角战术美学",
+            ThemeId::IonTide => "星潮 · 月蝶礼裙 · 冰青回声 · 六音星轨",
         }
     }
 
@@ -731,6 +757,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => "echo_constellation",
             ThemeId::TideLetterR2 => "coastal_postmark",
             ThemeId::EndfieldIndustrial => "kinetic_monolith",
+            ThemeId::IonTide => "echo_constellation",
         }
     }
 
@@ -749,6 +776,7 @@ impl ThemeId {
                 StageWidgetStyle::HorizonEventHorizon
             }
             ThemeId::EndfieldIndustrial => StageWidgetStyle::EndfieldTelemetry,
+            ThemeId::IonTide => StageWidgetStyle::SpatialAstralHalo,
         }
     }
 
@@ -765,6 +793,7 @@ impl ThemeId {
             | ThemeId::HorizonPorcelain
             | ThemeId::HorizonVoid
             | ThemeId::TideLetterR2
+            | ThemeId::IonTide
             | ThemeId::EndfieldIndustrial => "yanqing-obsidian",
         }
     }
@@ -785,6 +814,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => "themes/horizon-void/backdrop-2k.webp",
             ThemeId::TideLetterR2 => "",
             ThemeId::EndfieldIndustrial => "themes/endfield-industrial/backdrop-2k.webp",
+            ThemeId::IonTide => "themes/agentsoul-ion/backdrop-2k.webp",
         }
     }
 
@@ -804,6 +834,7 @@ impl ThemeId {
             ThemeId::HorizonVoid => "themes/horizon-void/stage-mascot.png",
             ThemeId::TideLetterR2 => "",
             ThemeId::EndfieldIndustrial => "themes/endfield-industrial/stage-mascot.png",
+            ThemeId::IonTide => "themes/agentsoul-ion/stage-mascot.webp",
         }
     }
 
@@ -843,6 +874,7 @@ impl ThemeId {
                 "bg-astral-study-v22.webp",
                 "bg-astral-study-v22.png",
             ],
+            ThemeId::IonTide => &["themes/agentsoul-ion/backdrop-2k.webp"],
             ThemeId::EndfieldIndustrial => &[
                 "endfield-p3r.jpg",
                 "endfield-p3r.webp",
@@ -858,7 +890,7 @@ impl ThemeId {
         match self {
             ThemeId::AbyssalBiolume | ThemeId::P3rReload => "bg-whale-abyss.jpg",
             ThemeId::GeminiStarcat | ThemeId::HorizonVoid => "bg-nebula-ink.jpg",
-            ThemeId::TideLetterR2 | ThemeId::EndfieldIndustrial => "",
+            ThemeId::TideLetterR2 | ThemeId::EndfieldIndustrial | ThemeId::IonTide => "",
             ThemeId::ObsidianPrism
             | ThemeId::SpatialAstralStudy
             | ThemeId::NeoCeladonEditorial
@@ -890,7 +922,59 @@ impl ThemeId {
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            // ── 04 · 深海鲸歌 · 生物荧光（开源默认 `#[default]` · 大肥鱼主场） ──
+            ThemeId::IonTide => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0x04, 0x0D, 0x22),
+                surface_1: Color32::from_rgb(0x0A, 0x1C, 0x36),
+                surface_2: Color32::from_rgb(0x0C, 0x20, 0x3A),
+                surface_3: Color32::from_rgb(0x0E, 0x24, 0x41),
+                surface_4: Color32::from_rgb(0x10, 0x29, 0x49),
+                bg_void: Color32::from_rgb(0x04, 0x0D, 0x22),
+                bg_deep: Color32::from_rgb(0x04, 0x0D, 0x22),
+                bg_card: Color32::from_rgb(0x0A, 0x1C, 0x36),
+                bg_elevated: Color32::from_rgb(0x10, 0x29, 0x49),
+                bg_input: Color32::from_rgb(0x06, 0x15, 0x2D),
+                bg_chrome: Color32::from_rgba_unmultiplied(4, 13, 34, 225),
+                bg_glass: Color32::from_rgba_unmultiplied(10, 28, 54, 183),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(15, 35, 65, 217),
+                bg_tray: Color32::from_rgba_unmultiplied(4, 13, 34, 232),
+                hairline: Color32::from_rgb(0x38, 0x5D, 0x7C),
+                specular_rim: Color32::from_rgb(0xB3, 0xF5, 0xFF),
+                border_glass: Color32::from_rgb(0x38, 0x5D, 0x7C),
+                border_glow: Color32::from_rgba_unmultiplied(85, 201, 214, 185),
+                accent_primary: Color32::from_rgb(0x55, 0xF4, 0xF1),
+                accent_secondary: Color32::from_rgb(0x8F, 0xAE, 0xFF),
+                accent_highlight: Color32::from_rgb(0xAD, 0xFF, 0xFC),
+                accent_warm: Color32::from_rgb(0xFF, 0xCC, 0x80),
+                semantic_ok: Color32::from_rgb(0x66, 0xE6, 0xBB),
+                semantic_warn: Color32::from_rgb(0xFF, 0xCC, 0x80),
+                semantic_err: Color32::from_rgb(0xFF, 0x95, 0xA1),
+                semantic_info: Color32::from_rgb(0x8F, 0xAE, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(85, 244, 241, 38),
+                seal_red: Color32::from_rgb(0xFF, 0x95, 0xA1),
+                decor_seal: Color32::from_rgb(0xFF, 0xCC, 0x80),
+                decor_bookmark_primary: Color32::from_rgb(0x55, 0xF4, 0xF1),
+                decor_bookmark_secondary: Color32::from_rgb(0x8F, 0xAE, 0xFF),
+                decor_double_rim: Color32::from_rgba_unmultiplied(0, 0, 0, 0),
+                code_bg: Color32::from_rgb(0x06, 0x13, 0x2A),
+                code_text: Color32::from_rgb(0xDC, 0xF6, 0xFF),
+                text_primary: Color32::from_rgb(0xEF, 0xF8, 0xFF),
+                text_secondary: Color32::from_rgb(0xB5, 0xCC, 0xE5),
+                text_muted: Color32::from_rgb(0x8F, 0xAF, 0xCC),
+                is_light: false,
+                use_chamfer: false,
+                chamfer_px: 0.0,
+                chamfer_corners: [0.0; 4],
+                card_radius: 19.0,
+                border_width: 0.85,
+                double_border_inset: 0.0,
+                glass_refraction: 0.052,
+                noise_amount: 0.006,
+                floating_island_chrome: true,
+                ambient_mult: [0.9, 0.97, 1.08],
+                ambient_screen: [0.02, 0.07, 0.14],
+            },
+            // ── 04 · 深海鲸歌 · 生物荧光（大肥鱼主场） ──
             // 海渊深蓝阶梯 #040D16 -> #081726 -> #0E2238 + 荧光青 #2CE6D8 / 电光蓝 #54ACFF + 鎏金贝壳 #EBC278
             ThemeId::AbyssalBiolume => ThemePalette {
                 id: self,
@@ -2806,9 +2890,10 @@ pub fn effective_surface_style(
     }
     match tp.id {
         ThemeId::ObsidianPrism | ThemeId::P3rReload => SurfaceStyleOverride::Chamfer,
-        ThemeId::SpatialAstralStudy
-        | ThemeId::HorizonPorcelain
-        | ThemeId::HorizonVoid => SurfaceStyleOverride::LiquidGlass,
+        ThemeId::IonTide => SurfaceStyleOverride::LiquidGlass,
+        ThemeId::SpatialAstralStudy | ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            SurfaceStyleOverride::LiquidGlass
+        }
         ThemeId::NeoCeladonEditorial | ThemeId::TideLetterR2 => SurfaceStyleOverride::Paper,
         ThemeId::SunlitConservatory => SurfaceStyleOverride::Bookmark,
         ThemeId::AstrolabeLattice | ThemeId::GeminiStarcat => SurfaceStyleOverride::DoubleRim,
@@ -3350,7 +3435,7 @@ pub struct FontLoadReport {
     pub serif_font_name: Option<String>,
 }
 
-/// 构建默认开源夜间旗舰（`AbyssalBiolume`）`egui::Visuals`。
+/// 构建默认产品夜间旗舰（ION · 月蝶星潮）`egui::Visuals`。
 pub fn build_dark_visuals() -> Visuals {
     build_visuals_for(ThemeId::default())
 }
@@ -3645,6 +3730,13 @@ pub fn apply_theme_with_overrides(ctx: &egui::Context, theme: ThemeId, overrides
     set_active_theme_overrides(clean.clone());
     let tp = effective_palette_for(theme, &clean);
     let scale = clean.font_scale.clamp(0.85, 1.35);
+    // A late Windows appearance event may otherwise replace the widget
+    // colors after the app palette has already been applied.
+    ctx.set_theme(if tp.is_light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
     ctx.set_style(build_style_for_palette_and_scale(tp, scale));
 }
 
@@ -3675,6 +3767,11 @@ pub fn apply_resolved_runtime_theme(
             set_active_theme_overrides(clean.clone());
             let tp = effective_palette_for_runtime_theme(resolved, &clean);
             set_custom_theme_runtime(Some(slug.clone()), Some(tp));
+            ctx.set_theme(if tp.is_light {
+                egui::Theme::Light
+            } else {
+                egui::Theme::Dark
+            });
             ctx.set_style(build_style_for_palette_and_scale(tp, eff_scale));
         }
     }
@@ -4118,13 +4215,20 @@ mod tests {
     }
 
     #[test]
-    fn default_theme_is_open_source_abyssal_biolume() {
-        assert_eq!(ThemeId::default(), ThemeId::AbyssalBiolume);
-        assert_eq!(ThemeId::COUNT, 13);
-        assert_eq!(ThemeId::ALL.len(), 13);
+    fn default_theme_is_ion_tide() {
+        assert_eq!(ThemeId::default(), ThemeId::IonTide);
+        assert_eq!(ThemeId::default().as_str(), "agentsoul-ion");
+        assert_eq!(ThemeId::from_slot_index(8), ThemeId::P3rReload);
+        for (i, id) in ThemeId::ALL.into_iter().enumerate() {
+            assert_eq!(id.slot_index(), i);
+            assert_eq!(ThemeId::from_slot_index(i as u8), id);
+            assert_eq!(ThemeId::from_str_id(id.as_str()), id);
+        }
+        assert_eq!(ThemeId::COUNT, 14);
+        assert_eq!(ThemeId::ALL.len(), 14);
         assert_eq!(
             ThemeId::from_str_id("unknown-random-theme"),
-            ThemeId::AbyssalBiolume
+            ThemeId::IonTide
         );
     }
 
@@ -4488,7 +4592,7 @@ mod tests {
     #[test]
     fn p3r_all_nine_cast_palettes_pass_wcag_and_auto_switch_light_dark() {
         assert_eq!(P3R_CAST_THEMES.len(), 9);
-        assert_eq!(ThemeId::COUNT, 13);
+        assert_eq!(ThemeId::COUNT, 14);
 
         let mut violations = Vec::new();
         for spec in &P3R_CAST_THEMES {
@@ -4695,7 +4799,7 @@ mod tests {
         );
 
         // 全 13 套主题 WCAG 对比度门禁 100% 通过
-        verify_all_themes_wcag_compliance().expect("all 13 themes must pass WCAG gate");
+        verify_all_themes_wcag_compliance().expect("all themes must pass WCAG gate");
 
         // 默认表面工艺映射为 TacticalHud
         assert_eq!(

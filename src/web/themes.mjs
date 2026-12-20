@@ -74,7 +74,7 @@ export {
 };
 export const MAX_COMMUNITY_PR_BYTES = 2 * 1024 * 1024;
 const PRIVACY_PATH_RE = /(?:[A-Za-z]:\\Users\\[^\\/\s]+|\/Users\/[^/\s]+|\/home\/[^/\s]+)/i;
-export const DEFAULT_THEME_ID = 'abyssal-biolume';
+export const DEFAULT_THEME_ID = 'agentsoul-ion';
 
 export const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const FILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
@@ -133,6 +133,7 @@ export function normalizeMotionMode(raw) {
 const ALLOWED_STAGE_MODES = new Set(['live2d', 'galaxy']);
 
 const BUILTIN_SORT_ORDER = [
+  DEFAULT_THEME_ID,
   'abyssal-biolume',
   'gemini-starcat',
   'spatial-astral-study',

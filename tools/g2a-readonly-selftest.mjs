@@ -353,7 +353,7 @@ await (async function main() {
 
   // ── ⑦ /mcp：清单对齐 + 读可用 + 写逐类拒 ──
   const gmi = await req('GET', '/mcp');
-  const { MCP_TOOL_NAMES, classifyMcpCall } = await import(pathToFileURL(path.join(ROOT, 'src', 'security', 'write-manifest.mjs')).href);
+  const { CORE_MCP_TOOL_NAMES: MCP_TOOL_NAMES, classifyMcpCall } = await import(pathToFileURL(path.join(ROOT, 'src', 'security', 'write-manifest.mjs')).href);
   const tl = await req('POST', '/mcp', { jsonrpc: '2.0', id: ++rpcId, method: 'tools/list' });
   const names = ((tl.json && tl.json.result && tl.json.result.tools) || []).map((t) => t.name).sort();
   check('G0', 'GET /mcp 自报 readonly=true', gmi.status === 200 && gmi.json && gmi.json.readonly === true, gmi.json);

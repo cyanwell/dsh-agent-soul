@@ -1242,6 +1242,10 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
     ? String(runtimeMeta.assetDigest || runtimeMeta.digest || '').trim()
     : '';
   const assetUrl = resolveThemeAssetUrl(theme, cacheBustTag);
+  const stageFile = rawTheme?.sceneSlots?.avatarBackdrop?.asset;
+  const stageAsset = theme.id && typeof stageFile==='string' && /^[a-zA-Z0-9_-]+\.(?:webp|png|jpg|jpeg)$/i.test(stageFile)
+    ? resolveThemeAssetUrl({id:theme.id,backdrop:{image:stageFile,mode:'image'}},cacheBustTag)
+    : '';
   const isNegativeSpacePortrait = isNegativeSpacePortraitBackdrop(theme, assetUrl, ov);
   const negativeSpaceFill = isNegativeSpacePortrait
     ? (resolveP3rNegativeSpaceColor(theme, assetUrl, ov) || voidColor)
@@ -1415,7 +1419,7 @@ export function compileThemeCss(rawTheme, rawOverrides = {}, runtimeMeta = {}) {
     `--theme-noise-opacity: ${noiseOpacity};`,
 
     `--bg-art-global: ${cssUrlValue(assetUrl)};`,
-    `--bg-art-stage: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg'))};`,
+    `--bg-art-stage: ${cssUrlValue(isArtlessBackdrop ? '' : (stageAsset || assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg'))};`,
     `--bg-art-nebula: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || '/assets/bg-nebula-ink.jpg'))};`,
     `--bg-art-fill: ${negativeSpaceFill};`,
     `--bg-art-size: ${bgArtSize};`,

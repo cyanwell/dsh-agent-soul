@@ -130,6 +130,7 @@ function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k 
   const byQid = new Map(armResult.results.map((r) => [r.queryId, r]));
   const lats = [];
   let posTotal = 0, posRecallSum = 0, posHitAny = 0, posMrrSum = 0;
+  let missingReferenceCount = 0;
   let absTotal = 0, absTp = 0, absFp = 0, totalTokens = 0;
   const perQHitBinary = [];
 
@@ -148,11 +149,13 @@ function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k 
       if (abstained) absFp += 1;
       const goldSet = goldSetFn(q);
       const hitIds = hits.map((h) => h.id);
-      const matched = hitIds.filter((id) => goldSet.has(id));
-      const rec = goldSet.size > 0 ? Math.min(1, matched.length / goldSet.size) : (hitIds.length > 0 ? 1 : 0);
+      const matched = new Set(hitIds.filter((id) => goldSet.has(id)));
+      if (goldSet.size===0) missingReferenceCount++;
+      // Conservative fixed denominator. Report the labeled subset separately.
+      const rec = goldSet.size > 0 ? matched.size / goldSet.size : 0;
       posRecallSum += rec;
-      if (matched.length > 0) posHitAny += 1;
-      perQHitBinary.push(matched.length > 0 ? 1 : 0);
+      if (matched.size > 0) posHitAny += 1;
+      perQHitBinary.push(matched.size > 0 ? 1 : 0);
       const firstIdx = hitIds.findIndex((id) => goldSet.has(id));
       if (firstIdx >= 0) posMrrSum += 1 / (firstIdx + 1);
     }
@@ -160,6 +163,8 @@ function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k 
   return {
     denominator: questions.length,
     positiveCount: posTotal,
+    missingReferenceCount,
+    labeledRecallAtK: posTotal>missingReferenceCount ? round4(posRecallSum/(posTotal-missingReferenceCount)) : null,
     abstentionCount: absTotal,
     recallAtK: round4(posRecallSum / Math.max(1, posTotal)),
     hitAnyAtK: round4(posHitAny / Math.max(1, posTotal)),

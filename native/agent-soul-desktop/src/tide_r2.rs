@@ -2366,7 +2366,7 @@ pub fn render_arc_workspace_chrome(
                                 pos2(item_rect.left() + 50.0 + shift_x, item_rect.center().y + 9.0),
                                 Align2::LEFT_CENTER,
                                 en_label,
-                                FontId::monospace(10.0),
+                                FontId::monospace(11.0),
                                 if is_active {
                                     tokens.accent
                                 } else {
@@ -2554,7 +2554,7 @@ pub fn render_arc_sidebar(
         pos2(header_rect.left() + 18.0, header_rect.top() + 22.0),
         Align2::LEFT_CENTER,
         eyebrow,
-        FontId::monospace(10.5),
+        FontId::monospace(11.0),
         tokens.accent,
     );
     p.text(
@@ -3179,7 +3179,7 @@ pub fn render_arc_echo_topology(
             pos2(tag_rect.left() + 8.0, tag_rect.center().y),
             Align2::LEFT_CENTER,
             *subtitle,
-            FontId::monospace(9.5),
+            FontId::monospace(11.0),
             if is_selected {
                 tokens.on_accent
             } else {
@@ -3422,8 +3422,12 @@ pub fn render_character_archive(
                             pos2(tag_rect.left() + 8.0, tag_rect.center().y),
                             Align2::LEFT_CENTER,
                             *tag,
-                            FontId::monospace(9.5),
-                            if is_selected { tokens.on_accent } else { tokens.badge_dark_fg },
+                            FontId::monospace(11.0),
+                            if is_selected {
+                                tokens.on_accent
+                            } else {
+                                tokens.badge_dark_fg
+                            },
                         );
 
                         // Left hexagonal ring badge
@@ -3496,7 +3500,7 @@ pub fn render_character_archive(
                     sui.add_space(4.0);
                     sui.label(
                         egui::RichText::new("TIDE ARC  ·  CHARACTER DOSSIER")
-                            .font(FontId::monospace(10.5))
+                            .font(FontId::monospace(11.0))
                             .color(tokens.steel_decor),
                     );
                 });
@@ -3716,7 +3720,7 @@ pub fn render_chat_welcome_letter_deck(
         pos2(right_rect.left() + 14.0, deck_top),
         Align2::LEFT_CENTER,
         "AGENT SOUL   /   OUTGOING",
-        FontId::monospace(10.5),
+        FontId::monospace(11.0),
         tokens.accent,
     );
     p.text(
@@ -3813,7 +3817,7 @@ pub fn render_chat_welcome_letter_deck(
             pos2(strip_rect.left() + 56.0, strip_rect.center().y + 11.0),
             Align2::LEFT_CENTER,
             item.code,
-            FontId::monospace(10.0),
+            FontId::monospace(11.0),
             tokens.ink_secondary,
         );
         // Right arrow `→`
@@ -4147,7 +4151,7 @@ pub fn render_federation_hub_starmap(
         pos2(hub_rect.center().x, hub_rect.bottom() - 12.0),
         Align2::CENTER_CENTER,
         "SOUL HUB",
-        FontId::monospace(10.0),
+        FontId::monospace(11.0),
         tokens.accent,
     );
 
@@ -4183,7 +4187,7 @@ pub fn render_ui_preset_showcase_cards(
     let gap = 12.0;
     let total_w = ui.available_width().max(420.0);
     let card_w = ((total_w - gap * (count.saturating_sub(1) as f32)) / count as f32).max(130.0);
-    let card_h = 148.0;
+    let card_h = if card_w < 322.0 { 171.0 } else { 148.0 };
     let mut chosen = None;
 
     ui.horizontal(|ui| {
@@ -4368,9 +4372,17 @@ pub fn render_ui_preset_showcase_cards(
             p.text(
                 pos2(rect.left() + 12.0, ty),
                 Align2::LEFT_CENTER,
-                format!("{}  /  {}", card.code, card.en_label),
-                FontId::monospace(10.0),
-                if card.active { tokens.accent } else { tokens.steel_decor },
+                if card.active && card_w < 218.0 {
+                    card.code.to_owned()
+                } else {
+                    format!("{}  /  {}", card.code, card.en_label)
+                },
+                FontId::monospace(11.0),
+                if card.active {
+                    tokens.accent
+                } else {
+                    tokens.steel_decor
+                },
             );
             p.text(
                 pos2(rect.left() + 12.0, ty + 20.0),
@@ -4379,11 +4391,15 @@ pub fn render_ui_preset_showcase_cards(
                 FontId::new(15.0, bold_family_for(ui.ctx())),
                 tokens.ink_primary,
             );
-            p.text(
-                pos2(rect.left() + 12.0, ty + 39.0),
-                Align2::LEFT_CENTER,
-                card.subtitle,
+            let sub = p.layout(
+                card.subtitle.to_owned(),
                 FontId::proportional(11.5),
+                tokens.ink_secondary,
+                (card_w - 24.0).max(1.0),
+            );
+            p.with_clip_rect(rect.shrink(7.0)).galley(
+                pos2(rect.left() + 12.0, ty + 33.0),
+                sub,
                 tokens.ink_secondary,
             );
 
@@ -4406,7 +4422,7 @@ pub fn render_ui_preset_showcase_cards(
                     tag.center(),
                     Align2::CENTER_CENTER,
                     "当前启用",
-                    FontId::proportional(9.5),
+                    FontId::proportional(11.0),
                     tokens.on_accent,
                 );
             }

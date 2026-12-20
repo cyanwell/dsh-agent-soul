@@ -8,6 +8,7 @@
 //   4. CRAG 三态自纠偏门控（high / ambiguous / abstain）：宁缺毋滥，终结 Top-K 强推噪音；
 //   5. 预留可选 rerankerFn(query, candidates) 插件槽，供 P1 ONNX Cross-Encoder 精排无缝直插。
 
+import { embeddingIdentity, matchesRegisteredSpace, getFallbackProvider } from './echo-vector-space.mjs';
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
 import {
@@ -17,16 +18,19 @@ import {
   normalizeEnglishStemLite,
   scoreMonotonicBm25Coord,
   scoreDualFieldBm25f,
+  compileSingleDocumentBm25f,
   computeDirectedInheritanceLift,
 } from './echo-adaptive-fusion.mjs';
 import {
   extractInformationUnits,
   computeDirectedInheritance,
-  scoreQueryCoverage,
+  compileQueryCoverage,
   deduplicateContextByInheritance,
   computeInformationDensity,
   estimateTokensLite,
 } from '../memory/echo-information-inheritance.mjs';
+import { speakerEvidence, conflictingSpeaker } from '../memory/echo-speaker-evidence.mjs';
+import { compileSelectors, checkSelectors, compileEvidenceQuery, planVectorUse, assessEvidence, directionalAdjustment, evidenceRoute, answerRequirement } from '../memory/echo-evidence-policy.mjs';
 import * as echoTemporal from './echo-temporal.mjs';
 const { extractTemporalQuerySpec, filterByOrdinalVisibility, computeBitemporalBoost, computeBitemporalConflictProvenance } = echoTemporal;
 const resolveBitemporalOptional = typeof echoTemporal.resolveBitemporal === 'function'
@@ -291,11 +295,16 @@ function unwrapDb(dbOrStore) {
   throw new TypeError('expected SQLite database handle or MetaStore instance');
 }
 
+// Cache only the compiled statement, never table membership or viewer data.
+const schemaStatements = new WeakMap();
 function tableExists(db, tableName, propagateLock = false) {
   try {
-    const row = db
-      .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?")
-      .get(tableName);
+    let stmt = schemaStatements.get(db);
+    if (!stmt) {
+      stmt = db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?");
+      if (typeof db.location === 'function') schemaStatements.set(db, stmt);
+    }
+    const row = stmt.get(tableName);
     return Boolean(row && row.name === tableName);
   } catch (err) {
     if (propagateLock && isEchoReadLocked(err)) throw err;
@@ -677,12 +686,17 @@ function splitIdentifierStems(sym) {
 /**
  * 评估单条文本与查询的精确符号覆盖率、词面覆盖率、去泛词加权覆盖率及否定词对齐情况。
  */
+// Bound the temporary index to a single search and its already filtered text.
+const overlapState = new WeakMap();
 export function evaluateTextOverlap(text, intent = null, units = null) {
   const raw = String(text || '');
   const low = raw.toLowerCase();
   intent = intent || classifyQueryIntent('');
   units = units || extractQueryUnits(intent.query || '', intent);
-  const dualField = scoreDualFieldBm25f(intent.query || '', [raw])[0] || null;
+  const state = overlapState.get(units);
+  const hit = state?.memo.get(raw);
+  if (hit) return hit;
+  const dualScore = state ? state.score(raw) : (scoreDualFieldBm25f(intent.query || '', [raw])[0]?.score ?? 0);
   const asciiTokenSet = new Set(low.match(/[a-z]+/g) || []);
   const asciiStemSet = new Set(Array.from(asciiTokenSet, normalizeEnglishStemLite));
 
@@ -802,7 +816,7 @@ export function evaluateTextOverlap(text, intent = null, units = null) {
     }
   }
 
-  return {
+  const result = {
     exactSymbolCoverage,
     matchedSymbols,
     weakSymbolCoverage,
@@ -811,10 +825,12 @@ export function evaluateTextOverlap(text, intent = null, units = null) {
     weightedLexicalCoverage,
     exactAsciiMatched,
     stemAsciiMatched,
-    dualFieldBm25fScore: dualField?.score ?? 0,
+    dualFieldBm25fScore: dualScore,
     onlyGenericHits,
     negationMatched,
   };
+  if (state && state.memo.size < 256 && raw.length <= 8192) state.memo.set(raw, result);
+  return result;
 }
 
 function normalizeWeightsForChannels(baseWeights, activeFlags) {
@@ -913,6 +929,31 @@ function checkNegativeConditionForCandidate(ptr, moId, rawText, query, condition
 }
 
 // ── 路 1：FTS5 词面检索（words + summaries）──────────────────────────────────
+// Scope before the FTS cut. A popular term from another source must not take
+// all candidate slots before a requested source or date range is applied.
+function scopedFtsRows(db, words, expr, limit, opts) {
+  const base = words ? 'echo_words' : 'echo_summaries';
+  const fts = base + '_fts';
+  const where = [fts + ' MATCH ?'];
+  const params = [expr];
+  if (opts.echoSourceId) { where.push('f.echo_source_id = ?'); params.push(opts.echoSourceId); }
+  if (opts.since) { where.push('julianday(d.t) >= julianday(?)'); params.push(opts.since); }
+  if (opts.until) { where.push('julianday(d.t) <= julianday(?)'); params.push(opts.until); }
+  const join = opts.since || opts.until ? ' JOIN ' + base + ' d ON d.rowid = f.rowid' : '';
+  return db.prepare('SELECT f.rowid AS rid, bm25(' + fts + ') AS bm25_score FROM ' + fts + ' f'
+    + join + ' WHERE ' + where.join(' AND ') + ' ORDER BY bm25_score, f.rowid LIMIT ?')
+    .all(...params, limit);
+}
+
+function withinRetrievalScope(item, opts) {
+  if (item.surface === 'l0' && item.kind === 'reflex_rule' && !item.echoSourceId) return true;
+  if (opts.echoSourceId && item.kind !== 'mo_ledger' && String(item.echoSourceId) !== String(opts.echoSourceId)) return false;
+  if (!opts.since && !opts.until) return true;
+  const timestamp = Date.parse(item.t);
+  return Number.isFinite(timestamp) && (!opts.since || timestamp >= Date.parse(opts.since))
+    && (!opts.until || timestamp <= Date.parse(opts.until));
+}
+
 function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx) {
   const status = { available: false, degraded: false, count: 0, reason: null };
   if (!tableExists(db, 'echo_words') || !tableExists(db, 'echo_words_fts')) {
@@ -944,9 +985,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
   try {
     let ftsRows = [];
     try {
-      ftsRows = db.prepare(
-        'SELECT f.rowid AS rid, bm25(echo_words_fts) AS bm25_score FROM echo_words_fts f WHERE echo_words_fts MATCH ? ORDER BY bm25_score, f.rowid LIMIT ?',
-      ).all(expr, ftsFetchCap);
+      ftsRows = scopedFtsRows(db, true, expr, ftsFetchCap, opts);
     } catch {
       ftsRows = [];
     }
@@ -1028,9 +1067,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
   if (tableExists(db, 'echo_summaries') && tableExists(db, 'echo_summaries_fts')) {
     try {
       const sumCap = Math.min(30, candCap);
-      const sumFts = db.prepare(
-        'SELECT f.rowid AS rid, bm25(echo_summaries_fts) AS bm25_score FROM echo_summaries_fts f WHERE echo_summaries_fts MATCH ? ORDER BY bm25_score, f.rowid LIMIT ?',
-      ).all(expr, sumCap);
+      const sumFts = scopedFtsRows(db, false, expr, sumCap, opts);
       if (sumFts.length > 0) {
         const rids = sumFts.map((r) => Number(r.rid));
         const bm25ByRid = new Map(sumFts.map((r) => [Number(r.rid), Number(r.bm25_score)]));
@@ -1116,9 +1153,10 @@ function listWindowModelRows(targetDb) {
   if (!targetDb || !tableExists(targetDb, 'echo_vector_models', true)) return [];
   try {
     return targetDb
-      .prepare("SELECT model_key, model_id, dimension, created_at FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
+      .prepare("SELECT * FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
       .all()
       .map((r) => ({
+        space: embeddingIdentity(r),
         modelKey: String(r.model_key || ''),
         modelId: String(r.model_id || ''),
         dimension: Number(r.dimension) || 0,
@@ -1196,6 +1234,8 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
     probeDbs.push(metaDb);
 
     const { wantDimension, wantModelId } = extractEmbedderHints(opts, qVecOverride);
+    const provider = opts.queryVectorFingerprint || opts.embedder;
+    let modelMismatch = false;
 
     const hasFallbackProvider = Boolean(
       (opts && typeof opts.resolveEmbedderForModel === 'function')
@@ -1216,8 +1256,8 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
           if (excludeModelKey && m.modelKey === excludeModelKey) continue;
           const mDim = Number(m.dimension) || 0;
           const sameDim = Boolean(primaryDim && primaryDim > 0 && mDim === primaryDim);
-          // 严格维度门禁：跨维模型仅在调用方显式提供了 fallback embedder 解析辅助时才纳入规划
-          if (!sameDim && !hasFallbackProvider) continue;
+          // A second key may use different weights even at identical dimensions.
+          if (!hasFallbackProvider) continue;
           let rowCount = 0;
           for (const pdb of probeDbs) {
             rowCount = Math.max(rowCount, countWindowVectorsForModel(pdb, [sid], m.modelKey));
@@ -1238,6 +1278,8 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
               dimension: mDim || null,
               rowCount,
               sameDim,
+              space: m.space,
+              allowDimensionLookup: allWindowModels.filter(x=>x.dimension===mDim).length===1,
               createdAt: m.createdAt || '',
             };
           }
@@ -1284,6 +1326,19 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
       }
     }
 
+    if (candidateModels.length) {
+      candidateModels = candidateModels.filter(m =>
+        (!wantModelId || m.modelId===wantModelId) && matchesRegisteredSpace(provider,m.space));
+      // Callers with just a vector or dimension cannot disambiguate two
+      // different spaces. Require a key or a more specific fingerprint.
+      if (!explicitModelKey && candidateModels.length>1) {
+        const visible = candidateModels.filter(m=>probeDbs.some(pdb=>
+          probeWindowVectorPresence(pdb,candidateSourceIds,m.modelKey).size>0));
+        if (new Set(visible.map(m=>JSON.stringify(m.space))).size>1) candidateModels=[];
+        else if (visible.length) candidateModels=visible;
+      }
+      modelMismatch = candidateModels.length===0;
+    }
     if (candidateModels.length === 0) {
       // 仅当未显式指定 modelKey 且调用方显式提供了跨维 fallback embedder 时，尝试为源规划安全跨维回落
       const fallbackPlans = (!explicitModelKey && hasFallbackProvider)
@@ -1294,6 +1349,7 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
         modelId: null,
         dimension: null,
         dimensionMismatch: filteredByDimension,
+        modelMismatch,
         activeSources: [],
         skippedEmptySources: candidateSourceIds.slice(),
         fallbackPlans,
@@ -1364,6 +1420,7 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
       : [];
     return {
       modelKey: chosenModel.modelKey,
+      space: chosenModel.space,
       modelId: chosenModel.modelId || null,
       dimension: chosenModel.dimension || null,
       activeSources,
@@ -1394,27 +1451,6 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
   const projectedRefsBySource = new Map();
   let relationalContext = null;
 
-  const lookupFallbackEntry = (fbMap, modelMeta) => {
-    if (!fbMap) return null;
-    const keys = [
-      modelMeta.dimension,
-      modelMeta.dimension != null ? String(modelMeta.dimension) : null,
-      modelMeta.modelKey,
-      modelMeta.modelId,
-    ].filter((k) => k !== null && k !== undefined && k !== '');
-    if (fbMap instanceof Map) {
-      for (const k of keys) {
-        if (fbMap.has(k)) return fbMap.get(k);
-      }
-      return null;
-    }
-    if (typeof fbMap === 'object') {
-      for (const k of keys) {
-        if (Object.prototype.hasOwnProperty.call(fbMap, k) && fbMap[k]) return fbMap[k];
-      }
-    }
-    return null;
-  };
 
   try {
     if (typeof opts.vectorSearchFn === 'function') {
@@ -1475,7 +1511,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         const hasFallbackPlans = Array.isArray(plan.fallbackPlans) && plan.fallbackPlans.length > 0;
         if (!plan.modelKey && !hasFallbackPlans) {
           status.degraded = true;
-          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : 'window_model_not_found';
+          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : plan.modelMismatch ? 'vector_space_mismatch' : 'window_model_not_found';
           return { items: [], status };
         }
         if (plan.activeSources.length === 0 && !hasFallbackPlans) {
@@ -1488,10 +1524,12 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       }
 
       if (!qVec && opts.embedder && typeof opts.embedder.embedQueries === 'function') {
-        const needPrimaryEmbed = !plan || plan.activeSources.length > 0
-          || (Array.isArray(plan.fallbackPlans) && plan.fallbackPlans.some((fp) => fp.sameDim));
+        const needPrimaryEmbed = !plan || plan.activeSources.length > 0;
         if (needPrimaryEmbed) {
-          const embedded = await awaitEchoAbortable(opts.embedder.embedQueries([query]), opts.signal);
+          const request = opts.embedder.deferred
+            ? opts.embedder.embedQueries([query],plan?.space)
+            : opts.embedder.embedQueries([query]);
+          const embedded = await awaitEchoAbortable(request, opts.signal);
           opts.signal?.throwIfAborted();
           opts.checkCancelled?.();
           qVec = embedded && embedded[0] ? embedded[0].vector : null;
@@ -1503,7 +1541,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         const hasFallbackPlans = Array.isArray(plan.fallbackPlans) && plan.fallbackPlans.length > 0;
         if (!plan.modelKey && !hasFallbackPlans) {
           status.degraded = true;
-          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : 'window_model_not_found';
+          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : plan.modelMismatch ? 'vector_space_mismatch' : 'window_model_not_found';
           return { items: [], status };
         }
         if (plan.activeSources.length === 0 && !hasFallbackPlans) {
@@ -1576,26 +1614,20 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         }
       }
 
-      // Per-Source 窗口模型安全回落：按维度分组编码 1 次 query，绝不跨维强查
+      // Encode once per registered model key. No shared query buffer across model keys.
       const fallbackPlans = Array.isArray(plan.fallbackPlans) ? plan.fallbackPlans : [];
       if (fallbackPlans.length > 0) {
-        const vecByDim = new Map();
-        if (qVec && Number.isFinite(Number(qVec.length)) && qVec.length > 0) {
-          vecByDim.set(qVec.length, qVec);
-        }
-
         const resolveFallbackQueryVec = async (fp) => {
           const targetDim = Number(fp.dimension) || 0;
-          if (targetDim > 0 && vecByDim.has(targetDim)) {
-            return vecByDim.get(targetDim);
-          }
           const modelMeta = {
             modelKey: fp.modelKey,
             modelId: fp.modelId || null,
             dimension: targetDim || null,
             echoSourceId: fp.echoSourceId,
+            space: fp.space,
+            allowDimensionLookup: fp.allowDimensionLookup,
           };
-          let provider = lookupFallbackEntry(opts.fallbackEmbedders, modelMeta);
+          let provider = getFallbackProvider(opts.fallbackEmbedders, modelMeta);
           if (!provider && typeof opts.resolveEmbedderForModel === 'function') {
             try {
               provider = await awaitEchoAbortable(opts.resolveEmbedderForModel(modelMeta), opts.signal);
@@ -1606,7 +1638,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
               provider = null;
             }
           }
-          if (!provider) return null;
+          if (!provider || !matchesRegisteredSpace(provider.embedder || provider, fp.space)) return null;
 
           let vec = null;
           if (Array.isArray(provider) || ArrayBuffer.isView(provider)) {
@@ -1629,23 +1661,18 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
           if (!vec || (targetDim > 0 && vec.length !== targetDim)) {
             return null;
           }
-          if (targetDim > 0) vecByDim.set(targetDim, vec);
           return vec;
         };
 
-        // 按维度分组，保证跨维回落每个目标维度最多编码 1 次 query
-        const plansByDim = new Map();
+        const plansByModel = new Map();
         for (const fp of fallbackPlans) {
-          const dKey = Number(fp.dimension) || 0;
-          if (!plansByDim.has(dKey)) plansByDim.set(dKey, []);
-          plansByDim.get(dKey).push(fp);
+          if (!plansByModel.has(fp.modelKey)) plansByModel.set(fp.modelKey, []);
+          plansByModel.get(fp.modelKey).push(fp);
         }
-
-        for (const [, group] of plansByDim) {
+        for (const group of plansByModel.values()) {
           const sample = group[0];
           const fbVec = await resolveFallbackQueryVec(sample);
           if (!fbVec) continue;
-          const isSameDimAsPrimary = Boolean(qVec && fbVec.length === qVec.length);
           for (const fp of group) {
             opts.checkCancelled?.();
             opts.signal?.throwIfAborted();
@@ -1657,7 +1684,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
                 echoSourceId: srcId,
                 limit: vecFetchLimit,
                 includeNonDialogue,
-                isotropyFrame: isSameDimAsPrimary ? opts.isotropyFrame : undefined,
+                isotropyFrame: undefined,
                 useIsotropy: opts.useIsotropy,
                 vectorDb: opts.vectorDb || null,
                 preferMetaOnly: opts.preferMetaOnly === true,
@@ -1673,16 +1700,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
                 dimension: fp.dimension || fbVec.length,
                 fallbackFromModelKey: modelKey || null,
               });
-              // 仅在同维（或尚无主 qVec）时复用 _projectedRef，避免跨维向量混算点积
-              if (res && res._projectedRef && (!qVec || fbVec.length === qVec.length)) {
-                if (!qVec) qVec = fbVec;
-                projectedRefsBySource.set(srcId, res._projectedRef);
-                if (!primaryActiveFrame && res._projectedRef.activeFrame) {
-                  primaryActiveFrame = res._projectedRef.activeFrame;
-                }
-              } else if (!qVec) {
-                qVec = fbVec;
-              }
+              // Do not share projections or centering across distinct encoders.
               const rows = Array.isArray(res && res.results) ? res.results : [];
               for (const hit of rows) {
                 mergedHits.push({
@@ -1724,14 +1742,34 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         status.fallbackSources = fallbackSources;
       }
 
-      mergedHits.sort((a, b) => {
+      const bySimilarity = (a, b) => {
         const sa = Number(a.score !== undefined ? a.score : a.similarity) || 0;
         const sb = Number(b.score !== undefined ? b.score : b.similarity) || 0;
         if (sb !== sa) return sb - sa;
         return String(a.ptr || '').localeCompare(String(b.ptr || ''));
-      });
-
-      rawHits = mergedHits.slice(0, vecFetchLimit);
+      };
+      if (!fallbackSources.length) {
+        rawHits = mergedHits.sort(bySimilarity).slice(0, vecFetchLimit);
+      } else {
+        // Cosine magnitudes are not comparable across embedding spaces.
+        // Interleave local ranks, then require independent text support.
+        const spaces = new Map();
+        const keyOf = new Map(fallbackSources.map(f=>[f.echoSourceId,f.modelKey]));
+        for (const hit of mergedHits) {
+          const key = keyOf.get(hit.echoSourceId) || modelKey;
+          if (!spaces.has(key)) spaces.set(key,[]);
+          spaces.get(key).push(hit);
+        }
+        for (const list of spaces.values()) list.sort(bySimilarity);
+        status.spaceCount = spaces.size;
+        rawHits = [];
+        for (let i=0; rawHits.length < Math.min(vecFetchLimit, mergedHits.length); i++) {
+          for (const list of spaces.values()) {
+            if (list[i]) rawHits.push(list[i]);
+            if (rawHits.length === vecFetchLimit) break;
+          }
+        }
+      }
       resolvedSourceId = coveredSources[0];
       status.available = true;
       status.coveredSources = coveredSources;
@@ -1740,7 +1778,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         ? {
           qVec,
           modelKey,
-          coveredSources: coveredSources.filter((sid) => !fallbackSources.some((f) => f.echoSourceId === sid && f.dimension !== (plan.dimension || qVec.length))),
+          coveredSources: coveredSources.filter((sid) => !fallbackSources.some((f) => f.echoSourceId === sid)),
           dimension: plan.dimension || qVec.length,
         }
         : null;
@@ -3585,9 +3623,7 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
   const seenKeys = new Set();
 
   try {
-    const ftsRows = db.prepare(
-      'SELECT f.rowid AS rid, bm25(echo_words_fts) AS bm25_score FROM echo_words_fts f WHERE echo_words_fts MATCH ? ORDER BY bm25_score, f.rowid LIMIT 24',
-    ).all(expr);
+    const ftsRows = scopedFtsRows(db, true, expr, 24, opts);
     if (ftsRows.length > 0) {
       const rids = ftsRows.map((r) => Number(r.rid));
       const audCols = optionalAudienceCols(db, 'echo_words', 'w');
@@ -3702,8 +3738,21 @@ export function fuseHybridCandidates({
   directedInheritanceTopN = DEFAULT_DIRECTED_INHERITANCE_TOP_N,
   directedInheritanceOpts = null,
   directedInheritanceSummaryOut = null,
+  evidencePlan = null,
 }) {
-  const baseWeights = weights || intent?.weights || INTENT_WEIGHTS[intent?.intent] || INTENT_WEIGHTS.balanced;
+  // In proposal mode geometry can open a door to a missing document but
+  // cannot vote for its truth, supply a margin or count twice as a channel.
+  const proposals = evidencePlan?.role === 'proposal' ? vectorItems : [];
+  if (evidencePlan?.role === 'off' || evidencePlan?.role === 'proposal') {
+    vectorItems = [];
+    hopfieldItems = [];
+  }
+  let baseWeights = weights || intent?.weights || INTENT_WEIGHTS[intent?.intent] || INTENT_WEIGHTS.balanced;
+  if (evidencePlan?.role === 'proposal' || evidencePlan?.role === 'off') {
+    baseWeights = normalizeWeightsForChannels(baseWeights, {
+      fts: ftsItems.length > 0, ledger: ledgerItems.length > 0, vector: false,
+    });
+  }
   const channelLists = { fts: ftsItems, vector: vectorItems, ledger: ledgerItems, bridge: bridgeItems, hopfield: hopfieldItems };
   const channelScores = {
     fts: ftsItems.map((item, index) => Number.isFinite(Number(item?.channelScore))
@@ -3835,6 +3884,23 @@ export function fuseHybridCandidates({
   activeLists.ledger.forEach((item, idx) => touch(item, 'ledger', idx + 1));
   activeLists.bridge.forEach((item, idx) => touch(item, 'bridge', idx + 1));
   activeLists.hopfield.forEach((item, idx) => touch(item, 'hopfield', idx + 1));
+  for (const proposal of proposals) {
+    if (!proposal?.key) continue;
+    if (map.has(proposal.key)) {
+      if (proposal.fallbackFromModelKey !== undefined) {
+        map.get(proposal.key).fallbackFromModelKey = proposal.fallbackFromModelKey;
+      }
+      continue;
+    }
+    const text = proposal.text || proposal.hitWindowText || proposal.snippet || '';
+    if (!text.trim()) continue;
+    const overlap = proposal.overlap || evaluateTextOverlap(text, intent, extractQueryUnits(query, intent));
+    map.set(proposal.key, {
+      ...proposal, overlap, semanticProposal: true, channels: [],
+      ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
+      vectorScore: null, rawScore: null, geometry: null, zScore: null, hopfieldScore: null,
+    });
+  }
 
   // 预计算候选时间范围（供 temporalBias === 'latest' 时对对话原文施加相对时效偏置）
   let minTs = Infinity;
@@ -3871,7 +3937,7 @@ export function fuseHybridCandidates({
       && (weightedLex >= 0.05 || lexCov >= 0.06),
     );
 
-    let rrf = 0;
+    let rrf = entry.semanticProposal ? Math.max(symCov, weightedLex) / (k + 1) : 0;
     if (entry.ranks.fts !== null) {
       // 相关性调制 RRF：压制纯靠 FTS OR 宽召回擦边进来的极低词面重叠噪声（硬核 2-hop 闭合保留原 FTS 权重）
       const ftsMod = (symCov > 0 || weightedLex >= 0.22 || isHardQuotedTwoHop)
@@ -4084,6 +4150,7 @@ export function fuseHybridCandidates({
   if (directedEnabled && fused.length > 0 && String(query || '').trim()) {
     const dirRes = applyDirectedInheritanceShortlistRerank(fused, query, intent, {
       topN: directedInheritanceTopN,
+      evidencePlan,
       supersededMap,
       ...(directedInheritanceOpts && typeof directedInheritanceOpts === 'object' ? directedInheritanceOpts : {}),
     });
@@ -4413,6 +4480,12 @@ export function applyDirectedInheritanceShortlistRerank(candidates, query, inten
     ? intent.negationTerms.filter((t) => String(t || '').trim().toLowerCase() !== 'without')
     : [];
   const neutralQueryPropositions = strongNegationTerms.length === 0;
+  const selectors = opts.evidencePlan && opts.evidencePlan.route !== 'hybrid' ? compileSelectors(query) : [];
+  const actors = opts.evidencePlan && opts.evidencePlan.route !== 'hybrid'
+    ? speakerEvidence(query, head) : [];
+  const scoreCoverage = compileQueryCoverage(extractedQ, {
+    skipReverse: true, maxTextChars: 12_000, neutralQueryPropositions,
+  });
   const pairwiseSupersededSet = detectShortlistPairwiseSuperseded(head, temporalBias);
   summary.pairwiseSupersededCount = pairwiseSupersededSet.size;
 
@@ -4449,11 +4522,7 @@ export function applyDirectedInheritanceShortlistRerank(candidates, query, inten
         hasPureContradiction: false,
       };
     } else {
-      covRes = scoreQueryCoverage(extractedQ, focused.text, {
-        skipReverse: true,
-        maxTextChars: 12_000,
-        neutralQueryPropositions,
-      });
+      covRes = scoreCoverage(focused.text);
       if (focused.focused && focused.fullLengthScale > 1) {
         const scaledSymCos = Number((covRes.symmetricCosine / Math.sqrt(focused.fullLengthScale)).toFixed(6));
         const rescueGain = Number(Math.max(0, covRes.coverage - scaledSymCos).toFixed(6));
@@ -4503,11 +4572,34 @@ export function applyDirectedInheritanceShortlistRerank(candidates, query, inten
     if (lift.evolutionAware) summary.evolutionTaggedCount += 1;
     if (lift.applied) anyChanged = true;
 
-    const nextScore = Number(lift.adjustedScore.toFixed(6));
+    const constraint = opts.evidencePlan?.constrained && !opts.evidencePlan.historical
+      ? assessEvidence({units:extractedQ}, focused.text, covRes) : null;
+    let adjustment = constraint && !item.promotedFromSupersede
+      ? directionalAdjustment(constraint) : 1;
+    const selector=checkSelectors(selectors,item);
+    if (selector?.conflict && !item.promotedFromSupersede) adjustment *= .4;
+    const speaker = actors[idx];
+    if (speaker && !item.promotedFromSupersede) {
+      // A speaker label may occur in every chunk of a dialogue. Do not
+      // promote an unrelated chunk merely because that participant talked.
+      if (speaker.self) adjustment *= 1 + .10 * speaker.direct;
+    }
+    if (item.superseded || item.isStale || item.temporalSuperseded || item.stalePenalty > 0
+      || pairwiseSupersededSet.has(idx) || !covRes.coverage || (hasExactSymbols && !item.overlap?.exactSymbolCoverage)) {
+      adjustment = Math.min(adjustment,1);
+    }
+    if (adjustment !== 1) anyChanged = true;
+    const nextScore = Number((lift.adjustedScore * adjustment).toFixed(6));
     const nextItem = {
       ...item,
-      evidenceScore: item.evidenceScore ?? baseScore,
+      preInheritanceScore: baseScore,
+      // The temporal, graph and relational deltas are rank-only. Directed
+      // query coverage is computed on the unmodified document evidence.
+      evidenceScore: nextScore,
       score: nextScore,
+      ...(speaker ? {speakerSupport:speaker} : {}),
+      ...(selector ? {selectorSupport:selector} : {}),
+      ...(constraint ? { directedTypedSupport: constraint.support, directedContradiction: constraint.contradiction } : {}),
       directedCoverage: Number(lift.coverage.toFixed(6)),
       directedAsymmetry: Number(lift.asymmetry.toFixed(6)),
       directedRescueGain: Number(lift.asymmetryRescueGain.toFixed(6)),
@@ -5136,6 +5228,7 @@ export function evaluateCragGate({
   intent = classifyQueryIntent(query),
   candidates = [],
   channels = {},
+  evidenceRoute: policy = 'hybrid',
   geometry: geometryFallback,
   rerankerApplied = false,
   thresholds = {},
@@ -5363,6 +5456,7 @@ export function evaluateCragGate({
   const domainTerms = extractQueryDomainTerms(query, intent);
   let top3DomainBestCov = 1;
   let top3DomainMinMissing = 0;
+  let inheritedDomainMatches = 0;
   if (domainTerms.length >= 2) {
     top3DomainBestCov = 0;
     top3DomainMinMissing = domainTerms.length;
@@ -5372,6 +5466,18 @@ export function evaluateCragGate({
       let matched = 0;
       for (const dt of domainTerms) {
         if (matchesDomainTerm(dt, low)) matched += 1;
+      }
+      // A live, verified replacement may have dropped the subject in prose.
+      // The old subject is only a locator. A value, negation or identifier
+      // from the predecessor must never pass the evidence gate by inheritance.
+      if (policy !== 'hybrid' && cand.kind === 'mo_ledger' && cand.authority === 'ledger_active'
+          && !cand.superseded && cand.promotedFromSupersede && cand.promotedFromText
+          && !intent.hasNegation && intent.temporalBias !== 'past' && matched > 0) {
+        const before = String(cand.promotedFromText).toLowerCase();
+        const locators = domainTerms.filter(dt => dt.kind === 'zh_domain' || dt.kind === 'en_domain');
+        const extra = locators.filter(dt => !matchesDomainTerm(dt, low) && matchesDomainTerm(dt, before));
+        inheritedDomainMatches = Math.max(inheritedDomainMatches, extra.length);
+        matched += extra.length;
       }
       const cov = matched / domainTerms.length;
       const missing = domainTerms.length - matched;
@@ -5388,6 +5494,7 @@ export function evaluateCragGate({
     onlyGenericHits,
     exactSymbolCoverage: Number(exactSymbolCoverage.toFixed(4)),
     domainTermCount: domainTerms.length,
+    inheritedDomainMatches,
     top3DomainCoverage: Number(top3DomainBestCov.toFixed(4)),
     top3DomainMissing: top3DomainMinMissing,
     vectorCosine: vectorCosine !== null ? Number(vectorCosine.toFixed(4)) : null,
@@ -5427,6 +5534,36 @@ export function evaluateCragGate({
   locks.geometryZLock = soft && !strongSymbol && (locks.topZScore ?? -Infinity) < th.abstainZMin
     && (onlyGenericHits || weightedLexicalCoverage < th.minLexicalForKeep)
     && !(rerankProb >= th.highRerankMin);
+  const strongest=effectiveCandidates.slice(0,5);
+  const conflictSelectors = policy!=='hybrid' && !top1PromotedLedger && !top1BridgeHit
+    && strongest.some(c=>c.selectorSupport?.conflict>0)
+    && !strongest.some(c=>c.selectorSupport?.matched>0 && !c.selectorSupport.conflict);
+  if (conflictSelectors && top1.selectorSupport?.conflict>0) {
+    return finalizeCragResult({
+      verdict:'abstain',confidence:Math.min(.24,confidence),abstained:true,
+      abstainReason:'候选只提到了不同的版本、序号或带单位的数值',
+      needsVerification:false,verificationHint:null,signals:{...signals,selectorMismatch:true},locks,
+    },CRAG_STATES.ABSTAIN_NO_EVIDENCE,[]);
+  }
+  if (policy !== 'hybrid' && !top1PromotedLedger && !top1BridgeHit
+      && top1.speakerSupport && !effectiveCandidates.slice(0,3).some(c=>c.authority==='ledger_active')
+      && conflictingSpeaker(effectiveCandidates.slice(0,5).map(c=>c.speakerSupport))) {
+    return finalizeCragResult({
+      verdict: 'abstain', confidence: Math.min(.24, confidence), abstained: true,
+      abstainReason: '对话主题相符，但相关陈述属于另一位说话人',
+      needsVerification: false, verificationHint: null, signals: {...signals, speakerMismatch:true}, locks,
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
+  }
+  if (policy !== 'hybrid' && domainTerms.length === 0 && !intent.hasExactSymbols
+      && !top1BridgeHit && !top1PromotedLedger && !intent.hasTemporal
+      && weightedLexicalCoverage < th.genericSingleChannelMinWeightedLex
+      && !(verifiedRerank && rerankProb >= th.highRerankMin)) {
+    return finalizeCragResult({
+      verdict: 'abstain', confidence: Math.min(.24, confidence), abstained: true,
+      abstainReason: '没有可定位的主题词，原文也未充分支持问题',
+      needsVerification: false, verificationHint: null, signals, locks,
+    }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
+  }
   if (locks.oovLock) {
     return finalizeCragResult({
       verdict: 'abstain',
@@ -5540,6 +5677,18 @@ export function evaluateCragGate({
     }, CRAG_STATES.ABSTAIN_NO_EVIDENCE, []);
   }
 
+  if (policy!=='hybrid' && !top1PromotedLedger && !top1BridgeHit) {
+    const speakers=strongest.map(c=>c.speakerSupport).filter(Boolean);
+    const direct=Math.max(0,...speakers.map(s=>s.direct));
+    const rival=Math.max(0,...speakers.map(s=>s.competing));
+    if (conflictSelectors || top1.selectorSupport?.conflict || (rival>=.4 && rival>direct)) {
+      return finalizeCragResult({
+        verdict:'ambiguous',confidence:Math.min(.49,confidence),abstained:false,abstainReason:null,
+        needsVerification:true,verificationHint:rival>direct?'需核实是哪位说话人的陈述':'需核实原文中的版本、序号或数量',
+        signals:{...signals,needsAttributionCheck:true},locks,
+      },CRAG_STATES.NEEDS_VERIFICATION,[]);
+    }
+  }
   // 2. 判定 high（高置信直出 -> ANSWER）
   const strongExactHit = intent.hasExactSymbols && exactSymbolCoverage >= 0.5 && lexicalCoverage >= 0.35;
   const strongMultiChannel = multiChannelHits >= 2 && (lexicalCoverage >= 0.45
@@ -5550,6 +5699,18 @@ export function evaluateCragGate({
 
   const confidenceHigh = confidence >= th.highConfidence && (!soft || weightedLexicalCoverage >= th.minLexicalForKeep);
   if (!top1Superseded && (strongExactHit || strongMultiChannel || strongSingleChannel || confidenceHigh)) {
+    // A missing witness can downgrade a result but a match never promotes it.
+    // A semantic neighbour, a repeated question or the wrong event clock
+    // cannot become an assertion just by receiving several high scores.
+    const required = policy === 'hybrid' ? null : answerRequirement(query, top1);
+    if (required?.state === 'missing') {
+      return finalizeCragResult({
+        verdict:'ambiguous', confidence:Math.min(.49,confidence), abstained:false,
+        abstainReason:null, needsVerification:true,
+        verificationHint:'找到了相关主题，尚未核实问题所要求的具体值。请打开原文。',
+        signals:{...signals,missingAnswerKind:required.kind}, locks,
+      }, CRAG_STATES.NEEDS_VERIFICATION, []);
+    }
     return finalizeCragResult({
       verdict: 'high',
       confidence,
@@ -6528,6 +6689,7 @@ async function searchHybridOnConnection(db, q, options) {
     }
   }
   const units = extractQueryUnits(q, intent);
+  overlapState.set(units, {score:compileSingleDocumentBm25f(q), memo:new Map()});
 
   // 1b. ECHO v3.1 卫生治理上下文 + 条件级负路由上下文
   const hygieneCtx = {
@@ -6551,17 +6713,30 @@ async function searchHybridOnConnection(db, q, options) {
 
   // 2. 三路独立召回 + 独立第 5 路 Hopfield 灰度扩展 + Layer 0 工具强符号回溯 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
   const ftsRes = searchFtsChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
-  const vecRes = await searchVectorChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
+  const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx);
+  const mode = isDirectedInheritanceEnabled(opts) ? evidenceRoute(opts) : 'hybrid';
+  const evidencePlan = mode === 'hybrid'
+    ? {route:mode, role:opts.enableVector === false ? 'off' : 'hybrid', reason:'compatibility'}
+    : planVectorUse(compileEvidenceQuery(q, intent, opts), ftsRes.items, ledgerRes.items, opts);
+  const vectorOpts = evidencePlan.role === 'off' ? {...opts, enableVector:false} : opts;
+  const vecRes = await searchVectorChannel(db, q, intent, units, vectorOpts, viewerCtx, hygieneCtx);
   opts.checkCancelled?.();
   opts.signal?.throwIfAborted();
-  const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx);
-  const hopfieldRes = await searchHopfieldTwoHopChannel(db, q, intent, units, vecRes, ftsRes, ledgerRes, opts, viewerCtx, hygieneCtx);
+  vecRes.items = vecRes.items.filter(item => withinRetrievalScope(item, opts));
+  vecRes.status.count = vecRes.items.length;
+  if (vecRes.status.spaceCount > 1) {
+    evidencePlan.role = 'proposal';
+    evidencePlan.reason = 'multiple-vector-spaces';
+  }
+  const geometricVote = evidencePlan.role === 'hybrid';
+  const hopOpts = geometricVote ? opts : {...opts,enableHopfield:false};
+  const hopfieldRes = await searchHopfieldTwoHopChannel(db, q, intent, units, vecRes, ftsRes, ledgerRes, hopOpts, viewerCtx, hygieneCtx);
   opts.checkCancelled?.();
   opts.signal?.throwIfAborted();
 
   // Layer 0 强符号兜底回溯：当查询含强符号且对话主召回稀缺时，从 tool_symbol_index 回溯同会话后 12 帧对话
   let toolSymbolFollowups = 0;
-  if (intent.hasExactSymbols && (ftsRes.items.length + vecRes.items.length) < 2) {
+  if (intent.hasExactSymbols && (ftsRes.items.length + (geometricVote ? vecRes.items.length : 0)) < 2) {
     const followups = lookupToolSymbolFollowupDialogue(db, intent.strongSymbols || intent.exactSymbols, {
       echoSourceId: opts.echoSourceId || null,
       windowFrames: 12,
@@ -6633,7 +6808,7 @@ async function searchHybridOnConnection(db, q, options) {
     ledgerRes.status.count = ledgerRes.items.length;
   }
 
-  const seedForBridge = [...ftsRes.items.slice(0, 4), ...vecRes.items.slice(0, 2)];
+  const seedForBridge = [...ftsRes.items.slice(0, 4), ...(geometricVote ? vecRes.items.slice(0, 2) : [])];
   const bridgeRes = searchBridgeTwoHopChannel(db, q, intent, units, seedForBridge, opts, viewerCtx, hygieneCtx);
   if (temporalSpec.ordinalAnchor) {
     bridgeRes.items = filterByOrdinalVisibility(bridgeRes.items, temporalSpec, {
@@ -6644,7 +6819,7 @@ async function searchHybridOnConnection(db, q, options) {
 
   const activeFlags = {
     fts: ftsRes.status.available,
-    vector: vecRes.status.available,
+    vector: vecRes.status.available && evidencePlan.role === 'hybrid',
     ledger: ledgerRes.status.available,
   };
   const effectiveWeights = normalizeWeightsForChannels(intent.weights, activeFlags);
@@ -6689,6 +6864,7 @@ async function searchHybridOnConnection(db, q, options) {
     directedInheritanceTopN: opts.directedInheritanceTopN,
     directedInheritanceOpts: opts.directedInheritanceOpts || null,
     directedInheritanceSummaryOut: directedInheritanceSummary,
+    evidencePlan,
   });
 
   const priors = !nonOwner && Array.isArray(opts.l0Hits) ? opts.l0Hits : [];
@@ -6705,7 +6881,7 @@ async function searchHybridOnConnection(db, q, options) {
   let fusedCandidates = rawFusedCandidates.filter((item) => {
     const ptr = item.ptr || item.key || '';
     const moId = item.kind === 'mo_ledger' ? item.rowId : null;
-    return !checkNegativeConditionForCandidate(ptr, moId, String(item.text || item.snippet || ''), q, conditionCtx);
+    return withinRetrievalScope(item, opts) && !checkNegativeConditionForCandidate(ptr, moId, String(item.text || item.snippet || ''), q, conditionCtx);
   });
 
   // 3c. 可选轻派生线索层（默认关闭；仅作门牌路由提示，必须按门牌回源 ECHO 原文，绝不替代原文交付）
@@ -6725,6 +6901,7 @@ async function searchHybridOnConnection(db, q, options) {
     const clueBaseScore = maxFusedScore > 0 ? Number((maxFusedScore * 0.85).toFixed(6)) : Number((1 / (effRrfK + 1)).toFixed(6));
     let injectedNewOriginals = 0;
     for (const orig of clueRes.items) {
+      if (!withinRetrievalScope(orig, opts)) continue;
       const normP = normalizeAnchorPtr(orig.ptr) || orig.ptr;
       if (existingByPtr.has(normP)) {
         const cur = existingByPtr.get(normP);
@@ -6834,7 +7011,7 @@ async function searchHybridOnConnection(db, q, options) {
   //   Graph scores or signed reordering MUST NEVER unlock OOV hard-lock or flip CRAG verdict/confidence/abstained!
   const channels = {
     fts: ftsRes.status,
-    vector: vecRes.status,
+    vector: { ...vecRes.status, role: evidencePlan.role, routingReason: evidencePlan.reason },
     ledger: ledgerRes.status,
     bridge: bridgeRes.status,
     hopfield: hopfieldRes.status,
@@ -6850,6 +7027,8 @@ async function searchHybridOnConnection(db, q, options) {
     ...(Number.isFinite(Number(genome.cragMinLexical)) ? { minLexicalForKeep: Number(genome.cragMinLexical) } : {}),
   } : null;
   const cragContext = {
+    evidenceRoute: mode,
+    dispersedEvidence: evidencePlan.reason === 'long-context-ambiguity',
     thresholds: { ...genomeCrag, ...opts.cragThresholds },
     k: effRrfK,
     ...(opts.unresolvedConflicts ? { unresolvedConflicts: opts.unresolvedConflicts } : {}),
@@ -7057,7 +7236,7 @@ async function searchHybridOnConnection(db, q, options) {
   }
 
   // 5b-residual: ECHO v4.3 Orthogonal Residual Second-Hop Retrieval (默认关闭，显式或联动开启)
-  const residualSecondHopEnabled = isResidualSecondHopEnabled(opts, intent, q);
+  const residualSecondHopEnabled = geometricVote && isResidualSecondHopEnabled(opts, intent, q);
   let residualHopDiagnostics = null;
   let residualScoreByKey = new Map();
   let residualEntityClosureByPair = new Map();
@@ -7148,8 +7327,8 @@ async function searchHybridOnConnection(db, q, options) {
     const relTopN = Math.min(48, rankedCandidates.length);
     let relHead = rankedCandidates.slice(0, relTopN);
     const relTail = rankedCandidates.slice(relTopN);
-    const relCtx = vecRes.relationalContext || null;
-    const relQueryVec = relCtx?.qVec || opts.queryVector || null;
+    const relCtx = geometricVote ? vecRes.relationalContext : null;
+    const relQueryVec = geometricVote ? (relCtx?.qVec || opts.queryVector || null) : null;
     const relQueryDim = relQueryVec && Number.isFinite(Number(relQueryVec.length)) ? Number(relQueryVec.length) : 0;
     const projRefs = relCtx?.projectedRefsBySource || null;
     const rawActiveFrame = opts.isotropyFrame || relCtx?.activeFrame || null;
@@ -7188,7 +7367,7 @@ async function searchHybridOnConnection(db, q, options) {
         if (headPtrIndex.has(ptr)) return headPtrIndex.get(ptr);
         if (expandedHead.length >= maxSubgraphNodes) return undefined;
         const orig = resolveOriginalByPtrOnDb(db, ptr, { echoSourceId: be.echoSourceId || opts.echoSourceId || null });
-        if (!orig) return undefined;
+        if (!orig || !withinRetrievalScope(orig, opts)) return undefined;
         if (opts.bitemporalCut && typeof echoTemporal.visibleAt === 'function' && !echoTemporal.visibleAt(orig, opts.bitemporalCut)) {
           return undefined;
         }
@@ -7669,6 +7848,10 @@ async function searchHybridOnConnection(db, q, options) {
     lexicalCoverage: item.overlap ? Number(item.overlap.lexicalCoverage.toFixed(4)) : 0,
     weightedLexicalCoverage: item.overlap ? Number((item.overlap.weightedLexicalCoverage ?? item.overlap.lexicalCoverage ?? 0).toFixed(4)) : 0,
     onlyGenericHits: Boolean(item.overlap && item.overlap.onlyGenericHits),
+    ...(item.semanticProposal ? { semanticProposal:true } : {}),
+    ...(item.speakerSupport ? {speakerSupport:item.speakerSupport} : {}),
+    ...(item.selectorSupport ? {selectorSupport:item.selectorSupport} : {}),
+    ...(item.directedTypedSupport !== undefined ? { directedTypedSupport:item.directedTypedSupport, directedContradiction:item.directedContradiction } : {}),
     ...(item.directedCoverage !== undefined ? { directedCoverage: item.directedCoverage } : {}),
     ...(item.directedAsymmetry !== undefined ? { directedAsymmetry: item.directedAsymmetry } : {}),
     ...(item.directedRescueGain !== undefined ? { directedRescueGain: item.directedRescueGain } : {}),
@@ -7732,6 +7915,7 @@ async function searchHybridOnConnection(db, q, options) {
     reranker: rerankOut.meta,
     signedRerank: signedRerankSummary,
     directedInheritance: directedInheritanceSummary,
+    evidencePlan,
     ...(evidencePack ? { evidencePack } : {}),
     ...(effectiveRelationalMode !== 'off' || opts.includeRelationalDiagnostics === true ? { relationalRerank: relationalRerankSummary } : {}),
     ...(residualHopDiagnostics ? { residualHopDiagnostics } : {}),

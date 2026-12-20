@@ -65,16 +65,14 @@ async function main() {
   assert.ok(coreSource.includes('config.workspace !== home'), 'managed workspace must equal isolated home');
   assert.ok(coreSource.includes('config.dataDir !== process.env.AGENT_SOUL_DATA'), 'managed dataDir must equal preflight data path');
   const aurabotMountSource = fs.readFileSync(fileURLToPath(new URL('../src/aurabot/adapter/mount.mjs', import.meta.url)), 'utf8');
-  const managedAurabotSkip = coreSource.indexOf('managed TEMP: optional Aurabot host skipped');
   const storeAt = coreSource.indexOf('const store = new SessionStore(config.dataDir);');
-  const mountCallAt = coreSource.indexOf('await mountAurabot({');
-  const hostImportAt = aurabotMountSource.indexOf("() => import('../src/host.js')");
-  const hostApplyAt = aurabotMountSource.indexOf('await mod.apply(ab.ctx, applyOptions);');
+  const mountCallAt = coreSource.indexOf('const aurabotCoordinator = createRustAurabotCoordinator({');
   const listenerAt = coreSource.indexOf('server.listen(config.port, config.host');
-  assert.ok(storeAt > 0 && managedAurabotSkip > storeAt && listenerAt > managedAurabotSkip, 'managed TEMP starts the real Core while skipping optional Aurabot host');
-  assert.ok(mountCallAt > managedAurabotSkip && listenerAt > mountCallAt, 'production Aurabot mount remains wired after the managed-only branch');
-  assert.ok(hostImportAt > 0 && hostApplyAt > hostImportAt, 'mountAurabot wires importAurabotHostBeforeEvaluation -> ../src/host.js -> mod.apply');
-  assert.ok(coreSource.includes('if (managedPreflight) {') && coreSource.includes('optional Aurabot host skipped'), 'managed behavior is explicit; no environment presence marker bypass');
+  assert.ok(storeAt>0 && mountCallAt>storeAt && listenerAt>mountCallAt, 'core wires the Rust coordinator before listen');
+  assert.ok(coreSource.slice(mountCallAt,listenerAt).includes('managedPreflight,'), 'managed state reaches coordinator');
+  assert.match(coreSource,/binPath: \(managedPreflight \|\| [^\n]+\) \? null : undefined/);
+  assert.ok(aurabotMountSource.includes("if (managedPreflight) return formatAurabotStatus({ state: 'managed', mode: 'rust' })"));
+  assert.ok(!coreSource.includes("await mountAurabot({"),'legacy JS host is not started');
 
   assert.match(coreSource, /config\.__managedTemp\s*\?\s*config\.statusDir/, 'managed blocked-receipt writes go only to clone statusDir');
   assert.ok(configSource.includes('cfg.statusDir=cfg.statusDir?resolveManagedConfigPath(cfg.statusDir'), 'managed status directory is constrained to clone home');

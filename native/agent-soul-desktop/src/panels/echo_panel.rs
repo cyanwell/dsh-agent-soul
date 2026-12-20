@@ -486,6 +486,7 @@ fn render_echo_search_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
         || state.open_ptr.is_some();
 
     let mut ptr_to_open: Option<String> = None;
+    let mut open_source: Option<Option<String>> = None;
     let mut close_open_drawer = false;
 
     if has_open_drawer {
@@ -497,7 +498,7 @@ fn render_echo_search_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 vec2(left_w, ui.available_height()),
                 Layout::top_down(Align::LEFT),
                 |ui| {
-                    render_search_results_list(ui, state, elapsed, &mut ptr_to_open);
+                    render_search_results_list(ui, state, elapsed, &mut ptr_to_open, &mut open_source);
                 },
             );
             ui.add_space(12.0);
@@ -516,20 +517,19 @@ fn render_echo_search_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
             );
         });
     } else {
-        render_search_results_list(ui, state, elapsed, &mut ptr_to_open);
+        render_search_results_list(ui, state, elapsed, &mut ptr_to_open, &mut open_source);
     }
 
     if close_open_drawer {
         state.open_ptr = None;
+        state.open_source_id=None;
         state.open_result = None;
         state.open_error = None;
         state.open_busy = false;
     }
     if let Some(ptr) = ptr_to_open {
-        state.open_busy = true;
-        state.open_ptr = Some(ptr.clone());
-        state.open_error = None;
-        api.open_echo_ptr(ptr);
+        let source=open_source.unwrap_or_else(||state.open_source_id.clone());
+        state.open_echo_evidence(api,ptr,source);
     }
 }
 
@@ -549,6 +549,11 @@ fn render_echo_search_meta_badges(ui: &mut Ui, state: &PanelsState) {
                 }
                 if let Some(cm) = state.search_client_ms {
                     render_chip_badge(ui, &format!("端到端 {cm}ms"), tp.accent_primary);
+                }
+                if res.timed_out || res.timeout==Some(true) {
+                    render_chip_badge(ui,"超时 · 部分结果",tp.semantic_warn);
+                } else if res.match_count_complete==Some(false) {
+                    render_chip_badge(ui,"还有结果未核实",tp.semantic_warn);
                 }
                 if res.worker_offloaded == Some(true) {
                     render_chip_badge(
@@ -626,6 +631,7 @@ fn render_search_results_list(
     state: &mut PanelsState,
     elapsed: f32,
     ptr_to_open: &mut Option<String>,
+    open_source:&mut Option<Option<String>>,
 ) {
     let tp = active_palette();
     ScrollArea::vertical()
@@ -667,7 +673,12 @@ fn render_search_results_list(
                         render_empty_glass_notice(
                             ui,
                             IconKind::SearchEcho,
-                            "未检索到匹配的 ECHO 词句或摘要，可尝试换词或切换「ECHO 图记忆联想」。",
+                            if res.timed_out || res.timeout==Some(true) {
+                                "本次检索超时。请缩小范围后重试。"
+                            } else {
+                                res.crag.as_ref().and_then(|c|c.abstain_reason.as_deref())
+                                    .unwrap_or("没有找到匹配的原文。可以换一个关键词或切到图记忆联想。")
+                            },
                             tp.accent_secondary,
                             elapsed,
                         );
@@ -684,9 +695,18 @@ fn render_search_results_list(
                         };
                         themed_glass_card(ui, Some(crag_accent), |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                render_chip_badge(ui, &format!("CRAG {verdict}"), crag_accent);
+                                render_chip_badge(ui, match verdict {
+                                    "high"=>"找到可用证据",
+                                    "ambiguous"=>"只给线索，待核实",
+                                    _=>"证据不足",
+                                }, crag_accent);
                                 if let Some(confidence) = crag.confidence {
-                                    render_chip_badge(ui, &format!("置信度 {:.0}%", confidence * 100.0), tp.accent_secondary);
+                                    render_chip_badge(ui, &format!("证据评分 {confidence:.2}"), tp.accent_secondary);
+                                }
+                                if let Some(plan)=&res.evidence_plan {
+                                    let role=plan.get("role").and_then(serde_json::Value::as_str);
+                                    let degraded=res.channels.as_ref().and_then(|c|c.pointer("/vector/degraded")).and_then(serde_json::Value::as_bool)==Some(true);
+                                    render_chip_badge(ui,super::echo_v3_observatory::route_label(role,degraded),tp.accent_primary);
                                 }
                                 if let Some(reason) = crag.abstain_reason.as_deref() {
                                     ui.label(RichText::new(reason).size(crate::theme::scaled_px(crate::theme::type_scale::CAPTION)).color(tp.text_secondary));
@@ -703,7 +723,7 @@ fn render_search_results_list(
                             tp.accent_secondary
                         };
                         let is_opened = state.open_ptr.as_deref().is_some()
-                            && state.open_ptr.as_deref() == item.ptr.as_deref();
+                            && state.open_ptr.as_deref() == item.ptr.as_deref() && state.open_source_id==item.echo_source_id;
                         let bar_col = if is_opened {
                             crate::theme::active_palette().semantic_ok
                         } else {
@@ -741,6 +761,7 @@ fn render_search_results_list(
                                         .clicked()
                                         {
                                             *ptr_to_open = Some(ptr.to_string());
+                                            *open_source = Some(item.echo_source_id.clone());
                                         }
                                     }
                                     if let Some(score) = item.score {
@@ -913,7 +934,7 @@ fn render_search_results_list(
                     let q = res.query.as_deref().unwrap_or(state.search_query.trim());
                     for (idx, item) in res.results.iter().enumerate() {
                         let is_opened = state.open_ptr.as_deref().is_some()
-                            && state.open_ptr.as_deref() == item.ptr.as_deref();
+                            && state.open_ptr.as_deref() == item.ptr.as_deref() && state.open_source_id==item.echo_source_id;
                         let bar_col = if is_opened {
                             crate::theme::active_palette().semantic_ok
                         } else if item.ephemeral_weight.is_some_and(|w| w > 0.0) {
@@ -956,6 +977,7 @@ fn render_search_results_list(
                                         .clicked()
                                         {
                                             *ptr_to_open = Some(ptr.to_string());
+                                            *open_source = Some(item.echo_source_id.clone());
                                         }
                                     }
                                     if let Some(score) = item.score {
@@ -1060,6 +1082,7 @@ fn render_search_results_list(
                                             .clicked()
                                             {
                                                 *ptr_to_open = Some(ptr.to_string());
+                                                *open_source = Some(None);
                                             }
                                         }
                                     });
@@ -2789,15 +2812,18 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
     }
     if close_open_drawer {
         state.open_ptr = None;
+        state.open_source_id=None;
         state.open_result = None;
         state.open_error = None;
         state.open_busy = false;
     }
     if let Some(ptr) = ptr_to_open {
-        state.open_busy = true;
-        state.open_ptr = Some(ptr.clone());
-        state.open_error = None;
-        api.open_echo_ptr(ptr);
+        let source=state.graph_topology.as_ref().and_then(|topo|topo.nodes.iter().find(|node|
+            node.ptr==ptr && Some(&node.id)==state.star_map.selected_node_id.as_ref()))
+            .and_then(|node|node.sid.clone()).or_else(|| {
+                if state.star_map.selected_node_id.is_none() { state.open_source_id.clone() } else {None}
+            });
+        state.open_echo_evidence(api,ptr,source);
     }
     if let Some(q) = jump_search_query {
         state.search_query = q.clone();

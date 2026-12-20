@@ -221,7 +221,7 @@ export function readElasticManifest(dir) {
   return null;
 }
 
-export function resolveElasticManifestPath({ dataDir = null, modelsRoot = null, modelDir = null } = {}) {
+export function resolveElasticManifestPath({ dataDir = null, modelsRoot = null, modelDir = null, releaseOnly = false } = {}) {
   const candidates = [];
   const push = (p) => {
     if (!p || typeof p !== 'string' || !p.trim()) return;
@@ -232,12 +232,14 @@ export function resolveElasticManifestPath({ dataDir = null, modelsRoot = null, 
     push(path.join(String(modelDir), 'elastic_manifest.json'));
     push(path.join(path.dirname(path.resolve(String(modelDir))), 'elastic_manifest.json'));
   }
-  if (process.env.ECHO_QWEN3_ELASTIC_DIR) {
+  // The download catalogue and the model selected for local inference are
+  // distinct contracts. A locally trained model need not list public assets.
+  if (modelsRoot) push(path.join(String(modelsRoot), 'echo-qwen3-elastic', 'elastic_manifest.json'));
+  if (!releaseOnly && process.env.ECHO_QWEN3_ELASTIC_DIR) {
     push(path.join(process.env.ECHO_QWEN3_ELASTIC_DIR, 'elastic_manifest.json'));
     push(path.join(path.dirname(path.resolve(process.env.ECHO_QWEN3_ELASTIC_DIR)), 'elastic_manifest.json'));
   }
-  if (modelsRoot) push(path.join(String(modelsRoot), 'echo-qwen3-elastic', 'elastic_manifest.json'));
-  push(path.join(path.dirname(DEFAULT_MODEL_DIR), 'echo-qwen3-elastic', 'elastic_manifest.json'));
+  if (!releaseOnly) push(path.join(path.dirname(DEFAULT_MODEL_DIR), 'echo-qwen3-elastic', 'elastic_manifest.json'));
   push(path.resolve(HERE, '..', 'models', 'echo-qwen3-elastic', 'elastic_manifest.json'));
   push(path.resolve(HERE, '..', '..', 'models', 'echo-qwen3-elastic', 'elastic_manifest.json'));
   push(path.resolve(HERE, '..', '..', '..', 'models', 'echo-qwen3-elastic', 'elastic_manifest.json'));
@@ -459,8 +461,10 @@ export function resolveEmbedderModelDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir 
   if (profile.tier === ELASTIC_EMBEDDER_TIER_ID) {
     const effectiveSubtier = subtier || (ELASTIC_SUBTIER_PROFILES[tier] ? tier : null);
     push(modelDir);
-    push(process.env.ECHO_QWEN3_ELASTIC_DIR);
+    // A just-installed public tier must win over an unrelated process default.
+    // A caller explicitly supplying modelDir still selects its local model.
     if (modelsRoot) push(path.join(String(modelsRoot), profile.dirName));
+    push(process.env.ECHO_QWEN3_ELASTIC_DIR);
     push(path.join(path.dirname(DEFAULT_MODEL_DIR), profile.dirName));
     push(path.resolve(HERE, '..', 'models', profile.dirName));
     push(path.resolve(HERE, '..', '..', 'models', profile.dirName));
@@ -836,7 +840,10 @@ export function loadOrComputeEmbedderFingerprint({
   const resolvedDtype = dtype || profile.dtype;
 
   const canCache = useCache && !readModelFile;
-  const cacheKey = `${profile.tier}|${elasticSubtier || ''}|${resolvedOnnxRel}|${resolvedDim}|${resolvedDtype}`;
+  const cacheKey = JSON.stringify([profile.tier, elasticSubtier, resolvedOnnxRel, resolvedDim,
+    resolvedDtype, modelId ?? profile.modelId, modelRevision ?? profile.modelRevision,
+    queryPrefix ?? profile.queryPrefix, profile.documentPrefix, profile.pooling, profile.normalized,
+    profile.maxInputChars, profile.truncation]);
   const cacheFile = path.join(absDir, '.embedder-fingerprint-cache.json');
   let fpInputs = null;
   if (canCache) {
@@ -879,58 +886,10 @@ export function loadOrComputeEmbedderFingerprint({
   return fp;
 }
 
-/**
- * 统一多底座本地 Embedding 工厂：
- *   - tier = 'bge-small-zh'：委托现有 BGE-small-zh (512d) 实现，100% 兼容；
- *   - tier = 'qwen3-0.6b'：复用 bge-small-zh 下的 @huggingface/transformers，零重复装 node_modules，
- *     以 INT8 + last_token pooling + L2 normalize 输出 1024 维向量，Windows DirectML GPU 优先自动回落 CPU。
- */
-export async function createEchoEmbedder(options = {}) {
-  const profile = getEmbedderProfile(options.tier || DEFAULT_EMBEDDER_TIER);
-  const runtimePlatform = String(options.platform || process.platform);
-  const runtimeArch = String(options.arch || process.arch);
-
-  if (profile.tier === 'bge-small-zh') {
-    const resolvedDir = path.resolve(
-      options.modelDir || resolveEmbedderModelDir('bge-small-zh', { dataDir: options.dataDir, modelsRoot: options.modelsRoot }) || DEFAULT_MODEL_DIR,
-    );
-    let expectedFp = options.expectedModelFingerprint || null;
-    if (!expectedFp) {
-      const fileReader = options.readModelFile || ((p) => fs.readFileSync(p));
-      const rt = await resolveTransformersRuntime({
-        runtimeModelDir: options.runtimeModelDir || resolvedDir,
-        modelDir: resolvedDir,
-        transformersEntry: options.transformersEntry,
-        transformersVersion: options.transformersVersion,
-        pipelineFactory: options.pipelineFactory,
-        fileReader,
-      });
-      expectedFp = loadOrComputeEmbedderFingerprint({
-        tier: 'bge-small-zh',
-        modelDir: resolvedDir,
-        transformersVersion: rt.transformersVersion,
-        readModelFile: options.readModelFile || null,
-        useCache: options.useFingerprintCache !== false,
-      });
-    }
-    const bge = await createBgeEmbedder({
-      ...options,
-      modelDir: resolvedDir,
-      expectedModelFingerprint: expectedFp,
-    });
-    const modelSpec = buildVectorSpecFromFingerprint(bge.fingerprint);
-    return Object.freeze({
-      tier: 'bge-small-zh',
-      dimension: profile.dimension,
-      fingerprint: bge.fingerprint,
-      modelSpec,
-      device: bge.device,
-      embedQueries: bge.embedQueries,
-      embedDocuments: bge.embedDocuments,
-    });
-  }
-
-  // qwen3-0.6b & echo-qwen3-elastic (last_token + 可选 Matryoshka 1024/512/256/128 截断与 L2 重归一化)
+// The indexer and reader must resolve the same variant before either one
+// opens an ONNX session. A no-op incremental build needs only its fingerprint.
+export function resolveQwenEncoder(options = {}) {
+  const profile = getEmbedderProfile(options.tier || 'qwen3-0.6b');
   const isElastic = profile.tier === ELASTIC_EMBEDDER_TIER_ID;
   const requestedRawTier = String(options.tier || DEFAULT_EMBEDDER_TIER).trim();
   const explicitSubtier = options.elasticSubtier || options.subtier || (ELASTIC_SUBTIER_PROFILES[requestedRawTier] ? requestedRawTier : null);
@@ -985,6 +944,62 @@ export async function createEchoEmbedder(options = {}) {
   const resolvedDtype = (manifestTier && manifestTier.dtype) || (subProfile && subProfile.dtype) || profile.dtype;
   const resolvedModelId = (manifest && manifest.modelId) || profile.modelId;
   const resolvedQueryPrefix = (manifest && typeof manifest.queryPrefix === 'string') ? manifest.queryPrefix : profile.queryPrefix;
+  return { isElastic, resolvedDir, elasticSubtier, dimExpected, resolvedOnnxRel, resolvedDtype, resolvedModelId, resolvedQueryPrefix };
+}
+
+/**
+ * 统一多底座本地 Embedding 工厂：
+ *   - tier = 'bge-small-zh'：委托现有 BGE-small-zh (512d) 实现，100% 兼容；
+ *   - tier = 'qwen3-0.6b'：复用 bge-small-zh 下的 @huggingface/transformers，零重复装 node_modules，
+ *     以 INT8 + last_token pooling + L2 normalize 输出 1024 维向量，Windows DirectML GPU 优先自动回落 CPU。
+ */
+export async function createEchoEmbedder(options = {}) {
+  const profile = getEmbedderProfile(options.tier || DEFAULT_EMBEDDER_TIER);
+  const runtimePlatform = String(options.platform || process.platform);
+  const runtimeArch = String(options.arch || process.arch);
+
+  if (profile.tier === 'bge-small-zh') {
+    const resolvedDir = path.resolve(
+      options.modelDir || resolveEmbedderModelDir('bge-small-zh', { dataDir: options.dataDir, modelsRoot: options.modelsRoot }) || DEFAULT_MODEL_DIR,
+    );
+    let expectedFp = options.expectedModelFingerprint || null;
+    if (!expectedFp) {
+      const fileReader = options.readModelFile || ((p) => fs.readFileSync(p));
+      const rt = await resolveTransformersRuntime({
+        runtimeModelDir: options.runtimeModelDir || resolvedDir,
+        modelDir: resolvedDir,
+        transformersEntry: options.transformersEntry,
+        transformersVersion: options.transformersVersion,
+        pipelineFactory: options.pipelineFactory,
+        fileReader,
+      });
+      expectedFp = loadOrComputeEmbedderFingerprint({
+        tier: 'bge-small-zh',
+        modelDir: resolvedDir,
+        transformersVersion: rt.transformersVersion,
+        readModelFile: options.readModelFile || null,
+        useCache: options.useFingerprintCache !== false,
+      });
+    }
+    const bge = await createBgeEmbedder({
+      ...options,
+      modelDir: resolvedDir,
+      expectedModelFingerprint: expectedFp,
+    });
+    const modelSpec = buildVectorSpecFromFingerprint(bge.fingerprint);
+    return Object.freeze({
+      tier: 'bge-small-zh',
+      dimension: profile.dimension,
+      fingerprint: bge.fingerprint,
+      modelSpec,
+      device: bge.device,
+      embedQueries: bge.embedQueries,
+      embedDocuments: bge.embedDocuments,
+    });
+  }
+
+  // qwen3-0.6b & echo-qwen3-elastic (last_token + 可选 Matryoshka 1024/512/256/128 截断与 L2 重归一化)
+  const { isElastic, resolvedDir, elasticSubtier, dimExpected, resolvedOnnxRel, resolvedDtype, resolvedModelId, resolvedQueryPrefix } = resolveQwenEncoder(options);
 
   const fileReader = options.readModelFile || ((p) => fs.readFileSync(p));
   const runtimeDir = path.resolve(options.runtimeModelDir || DEFAULT_MODEL_DIR);

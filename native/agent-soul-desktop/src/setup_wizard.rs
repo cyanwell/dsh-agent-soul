@@ -1,7 +1,7 @@
 //! AgentSoul Rust 原生桌面端本体「5 步丝滑新手引导向导」(`setup_wizard.rs`)。
 //!
 //! 面向零基础小白的 5 步卡片式居中浮层向导：
-//! 1. 选一套顺眼的主题（4 套旗舰精选主题卡片，点击立刻实时换肤预览）
+//! 1. 选一套顺眼的主题（6 套旗舰精选主题卡片，点击立刻实时换肤预览）
 //! 2. 接通你的 AI 大模型（主流供应商预填 + 隐藏 Key 输入 + 保存并一键探测可用模型快速点选）
 //! 3. 扫描本机 AI 宿主 & 一键建立 ECHO 记忆索引（彻底闭环 ①b 建索引，实时展示进度与已入库会话）
 //! 4. 常用能力速配 & AuraBot 4 步 QQ 机器人向导一键直达
@@ -49,7 +49,7 @@ pub(crate) const SETUP_WIZARD_UI_LABELS: &[&str] = &[
     "下一步",
     "完成引导",
     "挑一套你看着最顺眼的界面风格",
-    "点一下卡片就会立刻实时换肤，后面随时都能在「主题中心」自由切换 11 套主题。",
+    "点选卡片即可预览。之后随时可以在「主题中心」更换壁纸与配色。",
     "当前使用",
     "点击预览",
     "接通你的 AI 大模型",
@@ -177,7 +177,7 @@ impl SetupWizardStep {
     }
 }
 
-/// 第 1 步精选的 4 套旗舰主题元数据。
+/// 第 1 步精选的 6 套旗舰主题元数据。
 #[derive(Debug, Clone, Copy)]
 pub struct FeaturedThemeCard {
     pub id: ThemeId,
@@ -186,11 +186,23 @@ pub struct FeaturedThemeCard {
     pub desc: &'static str,
 }
 
-pub const FEATURED_THEMES: [FeaturedThemeCard; 4] = [
+pub const FEATURED_THEMES: [FeaturedThemeCard; 6] = [
+    FeaturedThemeCard {
+        id: ThemeId::IonTide,
+        title: "ION · 月蝶星潮",
+        badge: "默认主题",
+        desc: "夜海上的月蝶、冰青色的焦点与六音星轨。",
+    },
+    FeaturedThemeCard {
+        id: ThemeId::TideLetterR2,
+        title: "潮汐来信",
+        badge: "海岸邮局",
+        desc: "克莱因蓝与信纸纹理。适合慢读长信和整理笔记。",
+    },
     FeaturedThemeCard {
         id: ThemeId::AbyssalBiolume,
         title: "深海鲸歌",
-        badge: "默认推荐 · 暗色",
+        badge: "荧光青 · 暗色",
         desc: "深海蓝阶梯配生物荧光青与暖金点缀，长时间使用柔和护眼。",
     },
     FeaturedThemeCard {
@@ -1663,7 +1675,7 @@ fn render_step_progress_bar(
     });
 }
 
-/// 步骤 1：4 套精选主题卡片，点一下立刻实时换肤预览。
+/// 步骤 1：6 套精选主题卡片，点一下立刻实时换肤预览。
 fn render_step_theme(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -1679,7 +1691,7 @@ fn render_step_theme(
     ));
     ui.add_space(4.0);
     ui.label(
-        RichText::new("点一下卡片就会立刻实时换肤，后面随时都能在「主题中心」自由切换 11 套主题。")
+        RichText::new("点选卡片即可预览。之后随时可以在「主题中心」更换壁纸与配色。")
             .size(scaled_px(type_scale::CAPTION))
             .color(tp.text_secondary),
     );
@@ -1766,7 +1778,7 @@ fn render_step_theme(
     let mut render_card = |ui: &mut Ui, card: FeaturedThemeCard| {
         let card_pal = card.id.palette();
         let selected = state.selected_theme == card.id;
-        let card_h = 118.0;
+        let card_h = 118.0_f32.max(96.0 + scaled_px(type_scale::CAPTION) * 2.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3990,6 +4002,8 @@ mod tests {
                 "新手向导静态文案含易乱码符号: {label}"
             );
         }
+        assert_eq!(FEATURED_THEMES[0].id, ThemeId::IonTide);
+        assert_eq!(FEATURED_THEMES[0].id, ThemeId::default());
         for card in FEATURED_THEMES {
             assert!(check_text_no_tofu_symbols(card.title));
             assert!(check_text_no_tofu_symbols(card.badge));

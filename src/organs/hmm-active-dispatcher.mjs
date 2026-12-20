@@ -10,6 +10,7 @@
 
 import { normalizeHostId } from '../federation/session-router.mjs';
 import { SYSTEM_SEED_SESSION_ID } from './ledger-service.mjs';
+import { HMM_BLOCK_CHARS, HMM_DELTA_CHARS } from '../memory/echo-evidence-policy.mjs';
 import {
   allowed,
   isPrivilegedViewer,
@@ -74,7 +75,7 @@ function buildCompactMcpDelta(action, activeChain, stageVersion) {
       crossPlatform: Boolean(activeChain.crossPlatform),
       weight: Math.round((Number(activeChain.loadedWeight || 0)) * 10000) / 10000,
       viaEdges,
-      snippet: activeChain.snippet ? String(activeChain.snippet).slice(0, 180) : null,
+      snippet: activeChain.snippet ? String(activeChain.snippet).slice(0, HMM_DELTA_CHARS) : null,
     },
   };
 }
@@ -215,7 +216,7 @@ export function renderActiveChainBlock(activeChain, viewer = undefined) {
       )).join('\n')
     : '  (直达种子高权激活)';
 
-  const rawSnippet = activeChain.snippet ? String(activeChain.snippet).slice(0, 280) : '';
+  const rawSnippet = activeChain.snippet ? String(activeChain.snippet).slice(0, HMM_BLOCK_CHARS) : '';
   const snippetText = nonOwner && rawSnippet ? redactForViewer(rawSnippet, viewer) : rawSnippet;
 
   const block = [
@@ -223,7 +224,7 @@ export function renderActiveChainBlock(activeChain, viewer = undefined) {
     `主证据门牌：${activeChain.primaryPtr || activeChain.primaryNodeId}（装载权重 ${Number(activeChain.loadedWeight || 0).toFixed(2)}，累计 ${activeChain.turnsAccumulated || 1} 轮抬升）`,
     snippetText ? `关联原文摘要：${snippetText}` : '',
     '可追溯推理链：\n' + traceLines,
-    '（提示：当前话题维持期间该链条静默驻留不重复刷屏；出现阶段性进展时动态替换，切话题自动卸载；如需原文请按门牌调用 soul_echo_open。）',
+    '历史摘录只作线索。权重表示话题热度。引用前核实人物、时间和原文，证据不足时请按门牌调用 soul_echo_open。',
   ].filter(Boolean).join('\n');
 
   return nonOwner ? redactForViewer(block, viewer) : block;
@@ -267,6 +268,35 @@ export function createHmmActiveDispatcher({
   /** @type {Map<string, object>} candidateId -> MoCandidate（仅内存待审队列，经人工确认才写 SQLite） */
   const candidates = new Map();
   let candidateSeq = 0;
+
+  function clearLoadedEvidence(win) {
+    win.loadedChainBlock = '';
+    win.loadedChainSig = null;
+    win.loadedChainPolicy = null;
+    win.lastDeliveredSig = null;
+    win.lastDeliveredAtMs = null;
+    win.pendingMcpDelta = null;
+    win.pendingMcpPolicy = null;
+    win.lastConsumedMcpSig = null;
+    win.lastChainAction = 'unloaded';
+  }
+
+  // A rendered string must never outlive its tracker session or a replaced
+  // stage. Delivery history and pending human approvals are independent.
+  function currentWindow(sid) {
+    const win = windows.get(sid);
+    if (!win || !win.loadedChainSig) return win;
+    const ttl = tracker.config?.idleTtlMs;
+    if (ttl > 0 && win.wallObservedMs != null && nowMs() - win.wallObservedMs >= ttl) {
+      clearLoadedEvidence(win);
+      if (typeof tracker.resetSession === 'function') tracker.resetSession(sid);
+    } else if (typeof tracker.getActiveChain === 'function') {
+      const active = tracker.getActiveChain(sid);
+      const sig = active && `${active.chainId}:v${active.stageVersion}:${active.primaryPtr}`;
+      if (sig !== win.loadedChainSig) clearLoadedEvidence(win);
+    }
+    return win;
+  }
 
   function ensureWindow(sessionId, meta = {}, ts = nowMs()) {
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
@@ -508,6 +538,10 @@ export function createHmmActiveDispatcher({
       }
     }
 
+    if (pulse.resetReason || (pulse.turn === 1 && win.loadedChainSig) || !pulse.activeChain) {
+      clearLoadedEvidence(win);
+    }
+    win.wallObservedMs = nowMs();
     win.lastChainAction = pulse.chainAction;
 
     // 同步维护 Native / 通用稳定推理链文本槽位 + 无打扰 MCP 增量回执槽位
@@ -541,13 +575,7 @@ export function createHmmActiveDispatcher({
       win.pendingMcpDelta = null;
       win.pendingMcpPolicy = null;
     } else if (pulse.chainAction === 'unloaded') {
-      win.loadedChainBlock = '';
-      win.loadedChainSig = null;
-      win.loadedChainPolicy = null;
-      win.lastDeliveredSig = null;
-      win.pendingMcpDelta = null;
-      win.pendingMcpPolicy = null;
-      win.lastConsumedMcpSig = null;
+      clearLoadedEvidence(win);
     } else {
       win.pendingMcpDelta = null;
       win.pendingMcpPolicy = null;
@@ -1109,7 +1137,7 @@ export function createHmmActiveDispatcher({
       ? sessionIdOrOpts.viewer
       : undefined;
     const sid = String(rawSid == null ? '' : rawSid).trim() || 'default';
-    const win = windows.get(sid) || null;
+    const win = currentWindow(sid) || null;
     const trackerState = typeof tracker.getSessionState === 'function' ? tracker.getSessionState(sid) : null;
     const effectiveState = (win && win.lastChainAction === 'isolated')
       ? 'isolated'
@@ -1167,7 +1195,7 @@ export function createHmmActiveDispatcher({
    */
   function getLoadedChainBlock(sessionId, viewer = undefined) {
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
-    const win = windows.get(sid);
+    const win = currentWindow(sid);
     const effectiveViewer = viewer !== undefined ? viewer : (win && win.viewerEnforced ? win.viewer : undefined);
     if (win) {
       if (!win.loadedChainBlock) return '';
@@ -1182,10 +1210,18 @@ export function createHmmActiveDispatcher({
     return active ? renderActiveChainBlock(active, effectiveViewer) : '';
   }
 
+  function getLoadedChainEvidence(sessionId, viewer = undefined) {
+    const text = getLoadedChainBlock(sessionId, viewer);
+    if (!text) return null;
+    const active = tracker.getActiveChain?.(sessionId);
+    return { text, ptr: active?.primaryPtr || null, sourceId:active?.primarySid || null,
+      stageVersion:active?.stageVersion || null };
+  }
+
   function getWindowState(sessionId, ts = nowMs()) {
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
+    const win = currentWindow(sid) || null;
     const base = tracker.getSessionState(sid, ts);
-    const win = windows.get(sid) || null;
     const history = (win && win.deliveryHistory.length)
       ? win.deliveryHistory.slice(-maxHistory)
       : (Array.isArray(base.deliveryHistory) ? base.deliveryHistory : []);
@@ -1278,6 +1314,7 @@ export function createHmmActiveDispatcher({
     touchHostSession,
     syncFromControlHub,
     getLoadedChainBlock,
+    getLoadedChainEvidence,
     getWindowState,
     listWindows,
     resetWindow,

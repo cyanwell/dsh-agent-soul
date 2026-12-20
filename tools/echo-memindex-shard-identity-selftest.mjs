@@ -20,7 +20,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import {
+import { pathToFileURL } from 'node:url';
+const {
   computeShardPlan,
   shardBaseFor,
   shardOwnedBy,
@@ -28,7 +29,9 @@ import {
   adoptLegacyShard,
   decideFileReuse,
   writeShardPair,
-} from "../../memory/hub/memindex.mjs";
+}=await import(process.env.ECHO_MEMINDEX_SUBJECT
+  ? pathToFileURL(process.env.ECHO_MEMINDEX_SUBJECT).href
+  : new URL('../../memory/hub/memindex.mjs',import.meta.url).href);
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "echo-memindex-shard-identity-"));
 let n = 0;

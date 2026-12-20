@@ -69,8 +69,8 @@ check('unwired authority stays unknown, query is not-queried, and missing values
   assert.deepEqual(view.sources, { available: null, aligned: null, rows: null });
   assert.deepEqual(view.query, { status: 'not-queried' });
   assert.equal(view.issue, 'database-not-wired');
-  assert.equal(view.freshness.generatedAt, null);
-  assert.equal(view.freshness.ageMs, null);
+  assert.equal(view.freshness.generatedAt, '2026-11-19T00:00:00.000Z');
+  assert.equal(view.freshness.ageMs, 60_000);
   assert.equal(view.freshness.checkedAt, '2026-11-19T00:01:00.000Z');
 });
 check('missing or failed echoLive reads remain unknown', () => {

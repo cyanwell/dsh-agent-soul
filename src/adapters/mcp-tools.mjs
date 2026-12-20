@@ -14,6 +14,7 @@ import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool } from '../federation/mcp-tools.mjs';
 import { createBgeEmbedder, createEchoEmbedder, resolveEmbedderModelDir, isEmbedderDirReady } from '../../tools/echo-embed.mjs';
+import { embeddingIdentity, matchesRegisteredSpace, tierForWindowModel } from '../db/echo-vector-space.mjs';
 import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { openDatabase } from '../db/engine.mjs';
@@ -325,31 +326,24 @@ function echoEmbedderForTier(tier, cfg) {
   if (_mcpDeps && typeof _mcpDeps.embedderForTier === 'function') {
     return Promise.resolve(_mcpDeps.embedderForTier(t, cfg));
   }
-  if (t !== 'qwen3-0.6b') {
+  if (t !== 'qwen3-0.6b' && t !== 'echo-qwen3-elastic') {
     const modelDir = (cfg && cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
     return echoEmbedderFor(modelDir);
   }
   const dataDir = cfg && cfg.dataDir ? cfg.dataDir : null;
   const modelsRoot = (cfg && cfg.memory && cfg.memory.modelsRoot) || null;
-  const resolvedDir = resolveEmbedderModelDir('qwen3-0.6b', { dataDir, modelsRoot });
-  const key = 'tier:qwen3-0.6b:' + String(resolvedDir || 'auto');
+  const spec=resolveMcpEmbedderManager(cfg)?.getSearchOptions?.(t) || {};
+  const resolvedDir = resolveEmbedderModelDir(t, { dataDir, modelsRoot, ...spec });
+  const key = JSON.stringify([t, resolvedDir || 'auto', spec.subtier, spec.dimension]);
   let promise = echoEmbedderPromises.get(key);
   if (!promise) {
-    promise = createEchoEmbedder({ tier: 'qwen3-0.6b', modelDir: resolvedDir || undefined, dataDir, modelsRoot });
+    promise = createEchoEmbedder({ tier:t, modelDir: resolvedDir || undefined, dataDir, modelsRoot, ...spec });
     echoEmbedderPromises.set(key, promise);
     promise.catch(() => { if (echoEmbedderPromises.get(key) === promise) echoEmbedderPromises.delete(key); });
   }
   return promise;
 }
 
-function tierForWindowModel(modelMeta) {
-  if (!modelMeta || typeof modelMeta !== 'object') return null;
-  const modelId = String(modelMeta.modelId || modelMeta.model_id || '').toLowerCase();
-  const dim = Number(modelMeta.dimension || 0);
-  if (modelId.includes('qwen3') || dim === 1024) return 'qwen3-0.6b';
-  if (modelId.includes('bge-small-zh') || dim === 512) return 'bge-small-zh';
-  return null;
-}
 
 function hasAnyWindowModelInDb(metaDb) {
   const check = (targetDb) => {
@@ -400,12 +394,13 @@ function findBestWindowModelForSource(metaDb, echoSourceId, opts = {}) {
         const hasM = pdb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='echo_vector_models'").get();
         if (!hasM) continue;
         const rows = pdb
-          .prepare("SELECT model_key, model_id, dimension, created_at FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
+          .prepare("SELECT * FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
           .all();
         for (const r of rows) {
           const mk = String(r.model_key || '');
           if (!mk || mk === excludeModelKey || modelsByKey.has(mk)) continue;
           modelsByKey.set(mk, {
+            space:embeddingIdentity(r),
             modelKey: mk,
             modelId: String(r.model_id || ''),
             dimension: Number(r.dimension) || 0,
@@ -457,7 +452,7 @@ async function resolveInstalledEmbedderForModel(modelMeta, cfg) {
       const emb = typeof custom.embedQueries === 'function' ? custom : custom.embedder;
       if (!emb || typeof emb.embedQueries !== 'function') return null;
       const embDim = Number(emb.dimension || emb.fingerprint?.dimension || emb.modelSpec?.dimension || 0);
-      if (wantDim > 0 && embDim > 0 && embDim !== wantDim) return null;
+      if ((wantDim>0 && embDim>0 && embDim!==wantDim) || !matchesRegisteredSpace(emb,modelMeta.space)) return null;
       return { embedder: emb, tier: custom.tier || guessedTier || 'custom' };
     } catch {
       return null;
@@ -470,7 +465,7 @@ async function resolveInstalledEmbedderForModel(modelMeta, cfg) {
       const emb = await _mcpDeps.embedderForTier(guessedTier, cfg);
       if (!emb || typeof emb.embedQueries !== 'function') return null;
       const embDim = Number(emb.dimension || emb.fingerprint?.dimension || emb.modelSpec?.dimension || 0);
-      if (wantDim > 0 && embDim > 0 && embDim !== wantDim) return null;
+      if ((wantDim>0 && embDim>0 && embDim!==wantDim) || !matchesRegisteredSpace(emb,modelMeta.space)) return null;
       return { embedder: emb, tier: guessedTier };
     } catch {
       return null;
@@ -487,7 +482,7 @@ async function resolveInstalledEmbedderForModel(modelMeta, cfg) {
     const emb = await echoEmbedderForTier(guessedTier, cfg);
     if (!emb || typeof emb.embedQueries !== 'function') return null;
     const embDim = Number(emb.dimension || emb.fingerprint?.dimension || emb.modelSpec?.dimension || 0);
-    if (wantDim > 0 && embDim > 0 && embDim !== wantDim) return null;
+    if ((wantDim>0 && embDim>0 && embDim!==wantDim) || !matchesRegisteredSpace(emb,modelMeta.space)) return null;
     return { embedder: emb, tier: guessedTier };
   } catch {
     return null;
@@ -611,7 +606,7 @@ async function runEchoTool(name, args) {
             let fbEmbedder = null;
             let fbTier = tierForWindowModel(bestWinModel) || 'bge-small-zh';
             const embDim = embedder ? Number(embedder.dimension || embedder.fingerprint?.dimension || 0) : 0;
-            if (embedder && typeof embedder.embedQueries === 'function' && bestWinModel.dimension > 0 && embDim === bestWinModel.dimension) {
+            if (embedder && typeof embedder.embedQueries === 'function' && bestWinModel.dimension > 0 && embDim === bestWinModel.dimension && matchesRegisteredSpace(embedder,bestWinModel.space)) {
               fbEmbedder = embedder;
             } else {
               const resolved = await resolveInstalledEmbedderForModel(bestWinModel, cfg);
@@ -828,7 +823,9 @@ async function runEchoTool(name, args) {
         const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10;
         let embedder = null;
         let hasWinModels = false;
-        if (args.enableVector !== false) {
+        const evidenceRoute = String(args.evidenceRoute || process.env.AGENT_SOUL_ECHO_ROUTE || 'adaptive').trim().toLowerCase();
+        const useVectors=args.enableVector !== false && evidenceRoute !== 'lexical';
+        if (useVectors) {
           hasWinModels = hasAnyWindowModelInDb(st.db);
           if (hasWinModels) {
             try {
@@ -846,10 +843,12 @@ async function runEchoTool(name, args) {
           echoSourceId: args.echoSourceId,
           includeNonDialogue: args.includeNonDialogue === true,
           excludeSuperseded: args.excludeSuperseded === true,
-          enableVector: args.enableVector !== false,
+          enableVector: useVectors,
+          evidenceRoute,
+          ...(!useVectors ? {preferMetaOnly:true} : {}),
           relationalMode: args.relationalMode,
           embedder,
-          ...(args.enableVector !== false && hasWinModels
+          ...(useVectors && hasWinModels
             ? {
               resolveEmbedderForModel: async (modelMeta) => {
                 const resolved = await resolveInstalledEmbedderForModel(modelMeta, cfg);
@@ -879,6 +878,7 @@ async function runEchoTool(name, args) {
         query: String(args.query == null ? '' : args.query),
         surface: args.surface,
         limit: ftsLimit,
+        enableSoftOrFallback: args.enableSoftOrFallback !== false,
         since: args.since,
         until: args.until,
         echoSourceId: args.echoSourceId,
@@ -925,6 +925,8 @@ async function runEchoTool(name, args) {
         matchCountComplete,
         fallback,
         counts: wRes.counts,
+        perSurface: wRes.perSurface,
+        filters: wRes.filters,
         ms: wRes.ms,
         results,
         note,
@@ -1207,6 +1209,9 @@ export const TOOLS = [
         includeNonDialogue: { type: 'boolean', description: '可选：true 时包括 injection / other 词行；默认仅搜 dialogue 词行。摘要面不受此开关影响。' },
         excludeSuperseded: { type: 'boolean', description: '仅 mode=hybrid：true 时彻底隐藏已被废止的旧《墨》；默认 false（保留标注 superseded/supersededBy 但大幅降权下沉）。' },
         timeoutMs: { type: 'integer', description: '仅 mode=fts：Worker 墙钟超时毫秒数（默认 10000，上限 30000）。' },
+        enableSoftOrFallback: { type:'boolean', description:'仅 mode=fts。严格查询没有全部词命中时可扩大到部分匹配，传 false 保留精确交集。' },
+        enableVector: { type:'boolean', description:'仅 mode=hybrid。传 false 跳过向量底座和句窗查询。' },
+        evidenceRoute: { type:'string',enum:['adaptive','proposal','lexical','hybrid'],description:'仅 mode=hybrid。adaptive 按原文证据分流，proposal 仅用语义找候选，lexical 禁用向量，hybrid 允许语义参与排序。' },
         relationalMode: { type: 'string', enum: ['off', 'shadow', 'on'], description: '仅 mode=hybrid：ECHO v4.3 自驱动关系重排灰度模式（默认 off）。' },
       },
       required: ['query'],

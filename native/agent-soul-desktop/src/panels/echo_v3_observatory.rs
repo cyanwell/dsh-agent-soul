@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// 供零豆腐块自检审计的 ECHO v3.1 观测台固定中文标签（严禁任何易乱码 Emoji/箭头符号）。
 #[allow(dead_code)]
 pub const ECHO_V31_UI_LABELS: &[&str] = &[
-    "ECHO v3.1 神经观测台 · 反射弧 / 适应度 / 脏库治理与元认知",
+    "ECHO   /   记忆观测台",
     "ECHO v3.1 脏库可逆自净",
     "原话永不删除，隔离随时可逆",
     "扫描脏库",
@@ -69,6 +69,7 @@ pub struct EchoV3ObservatoryState {
     pub last_error: Option<String>,
     pub recall_query: String,
     pub recall_stage: String,
+    pub recall_route: String,
     pub recall_busy: bool,
     pub recall_result: Option<Value>,
     pub action_busy: bool,
@@ -108,6 +109,7 @@ impl Default for EchoV3ObservatoryState {
             last_error: None,
             recall_query: String::new(),
             recall_stage: "auto".to_string(),
+            recall_route: "adaptive".to_string(),
             recall_busy: false,
             recall_result: None,
             action_busy: false,
@@ -173,6 +175,16 @@ fn format_embedder_bytes(bytes: u64) -> String {
     }
 }
 
+pub(super) fn route_label(role: Option<&str>, degraded: bool) -> &'static str {
+    match role {
+        Some("off") => "跳过向量",
+        Some(_) if degraded => "语义检索不可用",
+        Some("proposal") => "语义只补充候选",
+        Some("hybrid") => "语义参与排序",
+        _ => "未报告向量用途",
+    }
+}
+
 pub fn render_echo_v3_observatory_subtab(
     ui: &mut Ui,
     api: &ApiHub,
@@ -202,12 +214,12 @@ pub fn render_echo_v3_observatory_subtab(
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("ECHO v3.1 神经观测台 · 反射弧 / 适应度 / 脏库治理与元认知")
+                            RichText::new("ECHO   /   记忆观测台")
                                 .font(FontId::new(15.5, crate::theme::font_family_bold()))
                                 .color(tp.text_primary),
                         );
                         ui.label(
-                            RichText::new("全忆永不删（Lossless Total Recall）· 自然选择与可逆隔离只裁决主动唤起权，原话永久可按门牌回溯")
+                            RichText::new("查看本次启动以来的记忆活动，核对每条线索的来源。")
                                 .size(type_scale::CAPTION)
                                 .color(tp.text_secondary),
                         );
@@ -284,130 +296,163 @@ pub fn render_echo_v3_observatory_subtab(
             let l2_pool_cnt = fit_counts.and_then(|f| f.get("l2Dormant")).and_then(Value::as_u64).unwrap_or(0);
             let abs_pct = if total_cnt > 0 { (abstain_cnt * 100) / total_cnt } else { 0 };
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if counters.is_some() {
                 let kpis = [
-                    ("L0 脊髓短路", format!("{l0_cnt}"), "<5ms 确定性直达", tp.semantic_ok),
-                    ("L1 直觉召回", format!("{l1_cnt}"), "四路 RRF + CRAG", tp.accent_primary),
-                    ("L2 海马深潜", format!("{l2_cnt}"), "按需 ONNX 精排", tp.accent_secondary),
-                    ("CRAG 降噪弃权", format!("{abstain_cnt} ({abs_pct}%)"), "宁缺毋滥闭嘴", tp.semantic_warn),
-                    ("换气去重 / 回页", format!("{dedup_cnt} / {cold_in_cnt}"), "双向虚拟内存契约", tp.semantic_info),
-                    ("金牌 / 休眠池", format!("{l0_pool_cnt} / {l2_pool_cnt}"), "微观自然选择", tp.accent_highlight),
+                    ("L0 规则直达", format!("{l0_cnt}"), "无需深入搜索", tp.semantic_ok),
+                    ("L1 快速检索", format!("{l1_cnt}"), "按主题找线索", tp.accent_primary),
+                    ("L2 深入检索", format!("{l2_cnt}"), "按需 ONNX 精排", tp.accent_secondary),
+                    ("暂不推送", format!("{abstain_cnt} ({abs_pct}%)"), "证据不足", tp.semantic_warn),
+                    ("换气", format!("{dedup_cnt} / {cold_in_cnt}"), "去重与回页申请", tp.semantic_info),
+                    ("置顶 / 休眠", format!("{l0_pool_cnt} / {l2_pool_cnt}"), "主动推送状态", tp.accent_highlight),
                 ];
-                for (title, val, sub, col) in kpis {
-                    Frame::NONE
-                        .fill(palette::with_alpha(tp.surface_2, 215))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 95)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 9))
-                        .show(ui, |ui| {
-                            ui.set_min_width(142.0);
-                            ui.label(RichText::new(title).size(type_scale::MICRO).color(tp.text_muted));
-                            ui.label(
-                                RichText::new(val)
-                                    .font(FontId::new(17.0, crate::theme::font_family_bold()))
-                                    .color(col),
-                            );
-                            ui.label(RichText::new(sub).size(type_scale::MICRO).color(tp.text_secondary));
-                        });
-                }
-            });
-
-            ui.add_space(10.0);
-
-            // ── 2. 交互式 L0/L1/L2 反射弧透视测试 ─────────────────────────────
-            themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
-                render_section_title(ui, IconKind::SearchEcho, "L0 / L1 / L2 三级神经反射弧透视查询", tp.accent_secondary, elapsed);
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.echo_v3.recall_query)
-                            .desired_width(340.0)
-                            .hint_text("输入问题测试反射弧分流与 CRAG（例：ECONNREFUSED 3002 / budgetRatio）…"),
-                    );
-                    for (code, label) in [("auto", "自动 L0/L1"), ("L0", "仅 L0"), ("L2", "L2 深潜")] {
-                        let active = state.echo_v3.recall_stage == code;
-                        if ui.selectable_label(active, RichText::new(label).size(type_scale::CAPTION)).clicked() {
-                            state.echo_v3.recall_stage = code.to_string();
+                let available=ui.available_width();
+                let count=if available >= 996.0 {6} else if available>=500.0 {3} else {2};
+                for row in kpis.chunks(count) {
+                    ui.columns(count, |cols| {
+                        for (col,(title,val,sub,ink)) in cols.iter_mut().zip(row.iter()) {
+                            Frame::NONE.fill(palette::with_alpha(tp.surface_2,222))
+                                .stroke(Stroke::new(1.0_f32,palette::with_alpha(*ink,82)))
+                                .corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(10,8))
+                                .show(col,|ui|{
+                                    ui.set_min_width(ui.available_width().max(0.));
+                                    ui.label(RichText::new(*title).size(type_scale::CAPTION).color(tp.text_secondary));
+                                    ui.label(RichText::new(val.as_str()).font(FontId::new(17.0,crate::theme::font_family_bold())).color(*ink));
+                                    ui.label(RichText::new(*sub).size(type_scale::MICRO).color(tp.text_secondary));
+                                });
                         }
-                    }
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (action_pill_button(
-                        ui,
-                        Some(IconKind::SearchEcho),
-                        if state.echo_v3.recall_busy { "透视中..." } else { "透视测试" },
-                        tp.accent_secondary,
-                        true,
-                        elapsed,
-                    )
-                    .clicked()
-                        || enter)
-                        && !state.echo_v3.recall_busy
-                        && !state.echo_v3.recall_query.trim().is_empty()
-                    {
-                        state.echo_v3.recall_busy = true;
-                        api.run_echo_v3_recall(
-                            state.echo_v3.recall_query.trim().to_string(),
-                            state.echo_v3.recall_stage.clone(),
-                        );
-                    }
-                });
-
-                if let Some(res) = &state.echo_v3.recall_result {
-                    ui.add_space(8.0);
-                    let stage = res.get("stage").and_then(Value::as_str).unwrap_or("-");
-                    let verdict = res.get("verdict").and_then(Value::as_str).unwrap_or("-");
-                    let conf = res.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
-                    let ms = res.get("ms").and_then(Value::as_u64).unwrap_or(0);
-                    ui.horizontal_wrapped(|ui| {
-                        render_chip_badge(ui, &format!("阶段 {stage}"), tp.accent_primary);
-                        let vc = match verdict {
-                            "high" => tp.semantic_ok,
-                            "ambiguous" => tp.semantic_warn,
-                            _ => tp.text_muted,
-                        };
-                        render_chip_badge(ui, &format!("CRAG {verdict} ({conf:.2})"), vc);
-                        render_chip_badge(ui, &format!("耗时 {ms}ms"), tp.semantic_info);
                     });
+                    ui.add_space(8.0);
+                }
+            } else {
+                ui.label(RichText::new("暂未收到 Core 的统计数据").size(type_scale::CAPTION).color(tp.text_secondary));
+            }
+            ui.add_space(4.0);
 
-                    if let Some(items) = res.get("results").and_then(Value::as_array) {
-                        if items.is_empty() {
-                            let reason = res
-                                .get("abstainReason")
-                                .and_then(Value::as_str)
-                                .unwrap_or("CRAG 判定证据不足，已静默弃权（0 噪音）");
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(reason).size(type_scale::CAPTION).color(tp.text_muted));
-                        } else {
-                            for (idx, it) in items.iter().take(4).enumerate() {
-                                let ptr = it.get("ptr").and_then(Value::as_str).unwrap_or("-");
-                                let sc = it.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                                let snip = it.get("snippet").and_then(Value::as_str).unwrap_or("");
-                                ui.add_space(4.0);
-                                Frame::NONE
-                                    .fill(palette::with_alpha(tp.surface_1, 210))
-                                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.text_muted, 65)))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(10, 7))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("#{}  {}  ·  score {:.4}", idx + 1, ptr, sc))
-                                                .size(type_scale::MICRO)
-                                                .color(tp.accent_secondary),
-                                        );
-                                        ui.label(
-                                            RichText::new(snip.chars().take(180).collect::<String>())
-                                                .size(type_scale::CAPTION)
-                                                .color(tp.text_primary),
-                                        );
-                                    });
+            // One shot only. Changing the query or policy must invalidate the old receipt.
+            let mut open_request:Option<(String,Option<String>)>=None;
+            themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
+                render_section_title(ui, IconKind::SearchEcho, "它为什么想起这件事？", tp.accent_secondary, elapsed);
+                ui.add_space(6.0);
+                let busy=state.echo_v3.recall_busy;
+                ui.add_enabled_ui(!busy, |ui| {
+                    let mut run=false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing=vec2(8.0,6.0);
+                        let query_width=(ui.available_width()-132.0).clamp(144.0,540.0);
+                        let resp=ui.add(egui::TextEdit::singleline(&mut state.echo_v3.recall_query)
+                            .desired_width(query_width)
+                            .hint_text("上次说的放映会，几点签到？"));
+                        if resp.changed(){state.echo_v3.recall_result=None;}
+                        run=resp.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter));
+                        run |= action_pill_button(ui, Some(IconKind::SearchEcho),
+                            if busy {"检索中..."} else {"试一次"},tp.accent_primary,true,elapsed).clicked();
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(RichText::new("检索范围").size(type_scale::CAPTION).color(tp.text_secondary));
+                        for (code,label) in [("auto","自动选择"),("L0","只查规则"),("L2","深入检索")] {
+                            let active=state.echo_v3.recall_stage==code;
+                            if ui.selectable_label(active,label).clicked() && !active {
+                                state.echo_v3.recall_stage=code.to_owned();
+                                state.echo_v3.recall_result=None;
                             }
                         }
+                    });
+                    let rules_only=state.echo_v3.recall_stage=="L0";
+                    if !rules_only {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("向量的作用").size(type_scale::CAPTION).color(tp.text_secondary));
+                            for (code,label) in [("adaptive","按证据决定"),("proposal","只补充候选"),("lexical","不用向量"),("hybrid","参与排序")] {
+                                let active=state.echo_v3.recall_route==code;
+                                if ui.selectable_label(active,label).clicked() && !active {
+                                    state.echo_v3.recall_route=code.to_owned();
+                                    state.echo_v3.recall_result=None;
+                                }
+                            }
+                        });
+                    }
+                    let hint=match (rules_only,state.echo_v3.recall_route.as_str()) {
+                        (true,_) => "只检查已知的精确规则。",
+                        (_,"proposal") => "让语义检索补充可能遗漏的片段，按原文证据排序。",
+                        (_,"lexical") => "不查向量。适合核对文件名、版本号和端口。",
+                        (_,"hybrid") => "按关键词、向量和账本联合排序，便于对照。",
+                        _ if state.echo_v3.recall_stage=="L2" => "深入检索允许语义参与排序。",
+                        _ => "原文信息充分时跳过向量查询，模糊表达可以借助语义匹配。",
+                    };
+                    ui.label(RichText::new(hint).size(type_scale::CAPTION).color(tp.text_secondary));
+                    if run && !busy && !state.echo_v3.recall_query.trim().is_empty() {
+                        state.echo_v3.recall_busy=true;
+                        state.echo_v3.recall_result=None;
+                        state.echo_v3.last_error=None;
+                        api.run_echo_v3_recall(state.echo_v3.recall_query.trim().to_string(),
+                            state.echo_v3.recall_stage.clone(), if rules_only {"lexical".into()} else {state.echo_v3.recall_route.clone()});
+                    }
+                });
+                if let Some(res)=&state.echo_v3.recall_result {
+                    let read=|key:&str| res.pointer(key).and_then(Value::as_str);
+                    let stage=read("/stage").unwrap_or("—");
+                    let verdict=read("/verdict").unwrap_or("—");
+                    let partial=res.get("timedOut").and_then(Value::as_bool)==Some(true)
+                        || stage=="DEGRADED" || res.get("ok").and_then(Value::as_bool)==Some(false);
+                    let confirmed=!partial && verdict=="high" && res.get("abstained").and_then(Value::as_bool)!=Some(true);
+                    let role=read("/channels/vector/role").or_else(||read("/trace/vectorRole"));
+                    let degraded=res.pointer("/channels/vector/degraded").and_then(Value::as_bool)==Some(true);
+                    let summary=if partial { "检索未完成" } else if confirmed { "找到可用证据" }
+                        else if verdict=="ambiguous" { "待核实，仅显示门牌" } else { "证据不足，暂不推送" };
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui|{
+                        render_chip_badge(ui,summary,if confirmed {tp.semantic_ok} else {tp.semantic_warn});
+                        render_chip_badge(ui,stage,tp.accent_secondary);
+                        render_chip_badge(ui,route_label(role,degraded),tp.accent_primary);
+                        if let Some(ms)=res.get("ms").and_then(Value::as_f64) {
+                            render_chip_badge(ui,&format!("{ms:.0} ms"),tp.text_secondary);
+                        }
+                    });
+                    if let Some(reason)=read("/error").or_else(||read("/abstainReason")).or_else(||read("/crag/verificationHint")){
+                        ui.label(RichText::new(reason).size(type_scale::CAPTION).color(tp.text_secondary));
+                    }
+                    if let Some(items)=res.get("results").and_then(Value::as_array) {
+                        for (i,item) in items.iter().take(5).enumerate() {
+                            let ptr=item.get("ptr").and_then(Value::as_str).unwrap_or("");
+                            let sid=item.get("echoSourceId").or_else(||item.get("sourceId")).and_then(Value::as_str);
+                            let snip=item.get("snippet").or_else(||item.get("text")).and_then(Value::as_str).unwrap_or("");
+                            let body=confirmed && !snip.is_empty() && item.get("hintOnly").and_then(Value::as_bool)!=Some(true);
+                            ui.add_space(6.0);
+                            Frame::NONE.fill(palette::with_alpha(tp.surface_1,216))
+                                .stroke(Stroke::new(1.0_f32,palette::with_alpha(tp.accent_primary,52)))
+                                .corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12,9))
+                                .show(ui, |ui| {
+                                    ui.set_min_width((ui.available_width()-4.).max(0.));
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.label(RichText::new(format!("{:02}   {ptr}",i+1)).size(type_scale::CAPTION).color(tp.accent_primary));
+                                        if (ptr.starts_with("v4log:") || ptr.starts_with("log:") || ptr.starts_with("idx:"))
+                                            && micro_pill_button(ui,"核对原文",tp.accent_secondary,false).clicked() {
+                                            open_request=Some((ptr.to_owned(),sid.map(str::to_owned)));
+                                        }
+                                    });
+                                    if let Some(sid)=sid {
+                                        let recorded = item.get("t").and_then(Value::as_str).unwrap_or("");
+                                        // A record timestamp is not an answer to a time question.
+                                        let label = if body && !recorded.is_empty() {
+                                            format!("来源 {sid}   ·   记录于 {recorded}")
+                                        } else {
+                                            format!("来源 {sid}")
+                                        };
+                                        ui.label(RichText::new(label).size(type_scale::MICRO).color(tp.text_secondary));
+                                    }
+                                    if body {
+                                        ui.label(RichText::new(snip.chars().take(260).collect::<String>())
+                                            .size(type_scale::CAPTION).color(tp.text_primary));
+                                    }
+                                });
+                        }
                     }
                 }
             });
-
+            if let Some((ptr,sid))=open_request {
+                state.echo_sub_tab=super::EchoSubTab::Search;
+                state.open_echo_evidence(api,ptr,sid);
+            }
             ui.add_space(10.0);
 
             // ── 3. 微观适应度生态位双栏（L0 金牌池 | L2 休眠池） ──────────────
@@ -427,7 +472,7 @@ pub fn render_echo_v3_observatory_subtab(
                     render_section_title(ui, IconKind::Sparkles, &format!("L0 金牌记忆池 ({})", l0_items.len()), tp.semantic_ok, elapsed);
                     ui.add_space(6.0);
                     if l0_items.is_empty() {
-                        ui.label(RichText::new("暂无晋升的 L0 金牌记忆（随对话采纳自动晋升）").size(type_scale::CAPTION).color(tp.text_muted));
+                        ui.label(RichText::new("暂无置顶规则。查看原文不会更改推送级别。").size(type_scale::CAPTION).color(tp.text_muted));
                     } else {
                         for it in l0_items.iter().take(8) {
                             let id = it.get("id").and_then(Value::as_str).unwrap_or("-").to_string();
@@ -440,7 +485,7 @@ pub fn render_echo_v3_observatory_subtab(
                                         && !state.echo_v3.action_busy
                                     {
                                         state.echo_v3.action_busy = true;
-                                        api.echo_v3_fitness_action(id.clone(), "dormant".to_string());
+                                        api.confirm_echo_v3_fitness_action(id.clone(), "dormant".to_string());
                                     }
                                 });
                             });
@@ -465,7 +510,7 @@ pub fn render_echo_v3_observatory_subtab(
                                         && !state.echo_v3.action_busy
                                     {
                                         state.echo_v3.action_busy = true;
-                                        api.echo_v3_fitness_action(id.clone(), "wake".to_string());
+                                        api.confirm_echo_v3_fitness_action(id.clone(), "wake".to_string());
                                     }
                                 });
                             });

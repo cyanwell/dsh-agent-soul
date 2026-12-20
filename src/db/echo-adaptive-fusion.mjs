@@ -236,6 +236,55 @@ export function scoreDualFieldBm25f(query, docs, opts = {}) {
   }).sort((a, bScore) => bScore.score - a.score || a.index - bScore.index);
 }
 
+/**
+ * Compile one query for many independent, one-document BM25F comparisons.
+ * Both field lengths equal their means, so the normalizer is k1. All matching
+ * terms have the same df=1. Keep the batch function's two IDF groups and
+ * summation order (including surface/stem case differences).
+ */
+export function compileSingleDocumentBm25f(query) {
+  const terms = new Map();
+  const stemSet = new Set();
+  for (const raw of tokenizeField(query)) {
+    const key = raw.toLowerCase();
+    if (EXTENDED_EN_STOP_WORDS.has(key)) continue;
+    let item = terms.get(key);
+    if (!item) {
+      item = { key, stem: normalizeEnglishStemLite(raw).toLowerCase(), qtf: 0 };
+      terms.set(key, item);
+      stemSet.add(item.stem);
+    }
+    item.qtf += 1;
+  }
+  if (!terms.size) return () => 0;
+  if (terms.size > 256) return doc => scoreDualFieldBm25f(query, [doc])[0].score;
+  const sorted = [...terms.values()].sort((a,b) => a.key.localeCompare(b.key));
+  for (const t of sorted) t.scale = 1 + Math.log1p(t.qtf - 1);
+  const idf = Math.log1p(0.5 / 1.5);
+  const contribution = tf => idf * (tf * (1.2 + 1)) / (tf + 1.2);
+  return doc => {
+    const exact = new Map();
+    const stems = new Map();
+    for (const raw of tokenizeField(doc)) {
+      const key = raw.toLowerCase();
+      if (terms.has(key)) exact.set(key, (exact.get(key) || 0) + 1);
+      const stem = normalizeEnglishStemLite(raw).toLowerCase();
+      if (stemSet.has(stem)) stems.set(stem, (stems.get(stem) || 0) + 1);
+    }
+    if (!exact.size && !stems.size) return 0;
+    let surface = 0, stemmed = 0;
+    for (let group=0; group<=1; group++) {
+      for (const t of sorted) {
+        const a = exact.get(t.key), b = stems.get(t.stem);
+        if ((a && b ? 1 : 0) !== group) continue;
+        if (a) surface += t.scale * contribution(a);
+        if (b) stemmed += t.scale * contribution(b);
+      }
+    }
+    return surface + 0.4 * stemmed;
+  };
+}
+
 export const DEFAULT_DIRECTED_INHERITANCE_FUSION_OPTS = Object.freeze({
   minCoverage: 0.25,
   coverageWeight: 0.22,

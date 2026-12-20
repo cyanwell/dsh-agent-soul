@@ -25,6 +25,7 @@ import path from 'node:path';
 import { openMetaStore } from '../db/index.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { parseV4LogFallbackPtr, resolveV4LogFallback } from '../db/echo.mjs';
+import { ECHO_ROUTES } from '../memory/echo-evidence-policy.mjs';
 import { queryFtsInWorker } from '../db/echo-query-worker.mjs';
 import {
   allowed,
@@ -424,22 +425,24 @@ async function resolveHybridLocalEmbedder(db, echoKernel, deps, metaDbPath) {
     const mgr = resolveEmbedderManagerHelper(deps, echoKernel, metaDbPath);
     if (!mgr || typeof mgr.getEffectiveSearchTier !== 'function') return null;
     const effectiveTier = mgr.getEffectiveSearchTier(db);
-    const hasVecs = effectiveTier === 'qwen3-0.6b'
+    const spec=mgr.getSearchOptions?.(effectiveTier) || {};
+    const hasVecs = effectiveTier === 'qwen3-0.6b' || effectiveTier === 'echo-qwen3-elastic'
       ? true
-      : hasWindowVectorsForTier(db, effectiveTier);
+      : hasWindowVectorsForTier(db, effectiveTier, spec);
     if (!hasVecs) return null;
-    const inst = typeof mgr.inspectTier === 'function' ? mgr.inspectTier(effectiveTier) : null;
+    const inst = typeof mgr.inspectTier === 'function' ? mgr.inspectTier(effectiveTier,spec) : null;
     if (inst && !inst.installed && !(deps && typeof deps.embedderFactory === 'function')) return null;
 
     if (deps && typeof deps.embedderFactory === 'function') {
-      const created = await deps.embedderFactory(effectiveTier, { dataDir: mgr.dataDir, modelsRoot: mgr.modelsRoot });
+      const created = await deps.embedderFactory(effectiveTier, { dataDir: mgr.dataDir, modelsRoot: mgr.modelsRoot, ...spec });
       return isValidEmbedder(created) ? created : null;
     }
-    const cacheKey = `${effectiveTier}|${mgr.dataDir || ''}|${mgr.modelsRoot || ''}`;
+    const cacheKey = JSON.stringify([effectiveTier,mgr.dataDir,mgr.modelsRoot,spec.subtier,spec.dimension]);
     let promise = _httpEmbedderPromiseByKey.get(cacheKey);
     if (!promise) {
       promise = Promise.resolve().then(() => createEchoEmbedder({
         tier: effectiveTier,
+        ...spec,
         dataDir: mgr.dataDir,
         modelsRoot: mgr.modelsRoot,
       }));
@@ -664,9 +667,19 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         until: until || null,
         timeoutMs: effectiveTimeoutMs,
       });
+      const items = Array.isArray(wr?.results) ? wr.results : (Array.isArray(wr?.items) ? wr.items : []);
+      const timedOut = Boolean(wr?.timedOut || wr?.timeout);
+      if (timedOut && items.length === 0) {
+        sendJson(res, 503, {
+          ok: false, engine:'echo-fts', workerOffloaded:true, degraded:true,
+          code:'ECHO_SEARCH_TIMEOUT', timeout:true, timedOut:true, exhausted:false,
+          matchCountComplete:false, results:[], ms:Date.now()-t0,
+          counts:{total:0,words:0,summaries:0,candidates:Number(wr?.candidateCount)||0,scanned:Number(wr?.scanned)||0},
+          error:'检索超时，未能确认是否存在匹配项。请缩小检索范围或稍后再试。',
+        }, isHead);
+        return true;
+      }
       if (wr && wr.ok) {
-        const items = Array.isArray(wr.results) ? wr.results : (Array.isArray(wr.items) ? wr.items : []);
-        const timedOut = Boolean(wr.timedOut);
         sendJson(res, 200, {
           ok: true,
           engine: 'echo-fts',
@@ -686,6 +699,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
             complete: !timedOut,
           },
           aligned: Boolean(wr.aligned),
+          perSurface:wr.perSurface,
+          filters:wr.filters,
           counts: wr.counts || {
             total: items.length,
             words: 0,
@@ -864,7 +879,12 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const excludeSuperseded = parseBoolParam(url.searchParams.get('excludeSuperseded'));
     const queryContext = String(url.searchParams.get('context') || '').trim() || undefined;
     const rawEnableVec = url.searchParams.get('enableVector');
-    const enableVector = rawEnableVec === null ? true : !['0', 'false', 'no', 'off'].includes(String(rawEnableVec).trim().toLowerCase());
+    const evidenceRoute=String(url.searchParams.get('evidenceRoute') || process.env.AGENT_SOUL_ECHO_ROUTE || 'adaptive').trim().toLowerCase();
+    if (!ECHO_ROUTES.includes(evidenceRoute)) {
+      sendJson(res,400,{ok:false,code:'INVALID_INPUT',error:'不支持的证据检索方式'},isHead);
+      return true;
+    }
+    const enableVector = evidenceRoute!=='lexical' && (rawEnableVec === null || !['0','false','no','off'].includes(String(rawEnableVec).trim().toLowerCase()));
 
     const opened = openReadonlyMeta(deps, metaDbPath);
     if (!opened.store) {
@@ -918,7 +938,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         includeQuarantined,
         excludeSuperseded,
         context: queryContext,
-        enableVector,
+        enableVector, evidenceRoute,
+        ...(!enableVector ? {preferMetaOnly:true} : {}),
         vectorSearchFn,
         embedder: resolvedEmbedder || undefined,
         rerankerFn: deps && typeof deps.rerankerFn === 'function' ? deps.rerankerFn : undefined,
@@ -1647,8 +1668,14 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     if (!body) return true;
     const q = String(body.query || '').trim();
     if (!q) { sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少 query' }); return true; }
+    if (body.evidenceRoute != null && !ECHO_ROUTES.includes(body.evidenceRoute)) {
+      sendJson(res,400,{ok:false,code:'INVALID_INPUT',error:'不支持的证据检索方式'});
+      return true;
+    }
     const out = await echoKernel.recall({
       sessionId: String(body.sessionId || 'inspector'),
+      evidenceRoute:body.evidenceRoute ?? undefined,
+      ...(body.evidenceRoute==='lexical' ? {enableVector:false} : {}),
       query: q,
       stage: String(body.stage || 'auto'),
       limit: clampInt(body.limit, 6, 1, 30),

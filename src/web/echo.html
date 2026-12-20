@@ -1449,6 +1449,97 @@
     font-weight: 600;
   }
   .v4-obs-mono { font-family: var(--font-mono); }
+.ion-observation {
+  --ice:var(--ion-ice); --lilac:var(--ion-iris); --warm:var(--ion-sand); --quiet:var(--ion-muted);
+  color:var(--ion-text); background:
+    radial-gradient(ellipse 48% 90% at 92% 12%, var(--ion-halo), transparent),
+    radial-gradient(ellipse 55% 120% at 3% 115%, var(--ion-lagoon), transparent),
+    linear-gradient(126deg,var(--ion-void) 10%,var(--ion-canvas) 85%);
+  padding:clamp(16px,2.5vw,30px); border-radius:22px; overflow:hidden; color-scheme:dark;
+  border:1px solid var(--ion-hairline); box-shadow:0 8px 30px var(--ion-shadow);
+}
+.ion-observe-head,.ion-obs-totals,.ion-receipt-title,.ion-hit-head {
+  display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;
+}
+.ion-observe-head {position:relative}
+.ion-observation h2 {
+  margin:7px 0; font-size:clamp(22px,2.1vw,32px); line-height:1.35;
+  font-weight:650; color:var(--ion-text); letter-spacing:.018em;
+}
+.ion-observation p{color:var(--quiet);font-size:13px;line-height:1.65;margin:0}
+.ion-observation .ion-eyebrow{color:var(--ice);font:600 11px/1.55 var(--font-mono,monospace);letter-spacing:.08em}
+.ion-constellation{color:var(--ion-ice);flex:none;position:absolute;right:1%;top:12%;pointer-events:none}
+.ion-recall-form {display:grid;grid-template-columns:minmax(160px,1fr) 138px 156px 117px;gap:12px;align-items:end;margin:24px 0 10px}
+.ion-recall-form label {display:grid;gap:7px;min-width:0;color:var(--ion-secondary);font-size:12px;font-weight:600}
+.ion-recall-form :is(input,select,button){
+  box-sizing:border-box; min-width:0;width:100%;height:44px;border-radius:11px;
+  border:1px solid var(--ion-control-border); background:var(--ion-input);color:var(--ion-text); padding:0 12px;
+  font-weight:500;line-height:1.5;font-size:14px;font-family:inherit;
+  transition:border-color .18s,background .18s,transform .18s;
+}
+.ion-recall-form select option {color:var(--ion-text);background:var(--ion-menu)}
+.ion-recall-form input::placeholder{color:var(--ion-placeholder)}
+.ion-recall-form button {
+  cursor:pointer;background:var(--ice);color:var(--ion-void);font-weight:740;border-color:transparent;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+}
+.ion-recall-form button span{font-size:21px;font-weight:400}
+.ion-recall-form button:not(:disabled):hover{background:var(--ion-focus);transform:translateY(-1px)}
+.ion-recall-form :disabled{cursor:default;opacity:.7}
+.ion-recall-form :focus-visible,.ion-observation summary:focus-visible{outline:2px solid var(--warm);outline-offset:3px}
+.ion-observation #ionRouteHint{font-size:12px}
+#v3RecallOut:empty{display:none}
+#v3RecallOut:not(:empty){padding-top:16px;margin-top:16px;border-top:1px solid var(--ion-hairline);overflow-wrap:anywhere}
+.ion-receipt-title strong{font-size:19px;color:var(--ice)}
+.ion-receipt-title[data-tone="warn"] strong{color:var(--warm)}
+.ion-receipt-title small{font-size:12px;color:var(--quiet);font-variant-numeric:tabular-nums}
+.ion-receipt-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:15px 0}
+.ion-receipt-grid>div{position:relative;padding:12px 14px;border:1px solid var(--ion-hairline);background:var(--ion-glass);border-radius:14px}
+.ion-receipt-grid .ion-lane-name{color:var(--lilac);font-size:12px}
+.ion-receipt-grid b{display:block;color:var(--ion-text);font-size:15px;line-height:1.4;margin:4px 0}
+.ion-receipt-grid p{font-size:12px}
+.ion-evidence-item{border:1px solid var(--ion-hairline);background:var(--ion-glass);border-radius:12px;padding:12px 14px;margin-top:8px}
+.ion-evidence-item summary{cursor:pointer;line-height:1.55;font-size:13px;color:var(--ion-text)}
+.ion-evidence-item summary code{font-family:var(--font-mono,monospace);font-size:12px;color:var(--ice);background:none;overflow-wrap:anywhere}
+.ion-evidence-item p{margin:10px 0 0;color:var(--ion-secondary)}
+.ion-evidence-item .ion-src{color:var(--quiet);font-size:12px}
+.ion-obs-totals{padding:8px 2px 0}
+.ion-obs-totals strong{margin-right:8px;font-size:15px}
+.ion-obs-figures{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(155px,100%),1fr));gap:10px}
+#v3ObservatoryMount{min-width:0;container-type:inline-size;overflow-wrap:anywhere}
+#v3ObservatoryMount .as-card{min-width:0}
+#v3ObservatoryMount :is(input,textarea,select){max-width:100%}
+@container (max-width:790px){
+  .ion-constellation {display:none}
+  .ion-recall-form{grid-template-columns:1fr 1fr 118px}
+  .ion-recall-form label:first-child{grid-column:1/-1}
+}
+@container (max-width:560px){
+  .ion-recall-form{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .ion-recall-form button{grid-column:1/-1}
+  .ion-recall-form :is(input,select){font-size:13px;padding:0 6px}
+  .ion-receipt-grid{grid-template-columns:1fr}
+  .ion-observation .ion-eyebrow{font-size:11px}
+}
+@container (max-width:340px){
+  .ion-recall-form{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes ionEnter {from{opacity:.15;transform:translateY(6px)}to{opacity:1;transform:none}}
+  @keyframes ionTrace {from{stroke-dashoffset:240}to{stroke-dashoffset:0}}
+  .ion-observation .ion-constellation path:nth-child(2){stroke-dasharray:240;animation:ionTrace .85s cubic-bezier(.22,.6,.2,1) both}
+  .ion-receipt-grid>div{animation:ionEnter .26s ease-out both}
+  .ion-receipt-grid>div:nth-child(2){animation-delay:.065s}
+  .ion-receipt-grid>div:nth-child(3){animation-delay:.13s}
+}
+@media (prefers-reduced-motion:reduce) {
+ .ion-observation *, .hit-card, .echo-hero *, .as-tab, .tab-panel {animation:none!important;transition:none!important;transform:none!important}
+}
+
+.ion-source{background:transparent;color:var(--ice);border:1px solid var(--ion-accent-border);border-radius:9px;cursor:pointer;padding:7px 10px;margin-top:10px;font:inherit;font-size:12px}
+.ion-source:hover,.ion-source:focus-visible{background:var(--ion-hover);outline:1px solid var(--ice)}
+.ion-route{color:var(--text-secondary);font:500 12px/1.5 var(--font-mono,monospace);overflow-wrap:anywhere;white-space:normal}
+
 </style>
 </head>
 <body>
@@ -1459,10 +1550,10 @@
       <div>
         <h1>
           <span>ECHO 记忆中枢</span>
-          <span class="as-pill info" style="font-size:11px;font-family:var(--font-mono)">4-ENGINE · SQLITE · HMM</span>
+          <span class="as-pill info" style="font-size:11px;font-family:var(--font-mono)">ECHO　/　4.3.3</span>
         </h1>
         <div class="echo-hero-sub">
-          真 ECHO 词/摘要/图联想检索 · 《墨》SQLite 主动记忆账本与双向溯源 · HMM 会话脉冲 Top-1 主动推送 · 同步体检 · 一手日记
+          查原话、追溯更正，或到「记忆观测台」看看本轮对话为什么想起了它。
         </div>
       </div>
       <div class="scope-switch" role="tablist" aria-label="检索引擎切换">
@@ -1524,7 +1615,7 @@
       </button>
       <button class="as-tab" data-tab="sync" type="button" aria-selected="false">索引与自动同步</button>
       <button class="as-tab" data-tab="doctor" type="button" aria-selected="false">15 项 ECHO 体检</button>
-      <button class="as-tab" data-tab="observatory" type="button" aria-selected="false">🧬 神经观测台 v3.1</button>
+      <button class="as-tab" data-tab="observatory" type="button" aria-selected="false">记忆观测台</button>
       <button class="as-tab" data-tab="diary" type="button" aria-selected="false">日记档案</button>
     </div>
     <div class="echo-sub-links" aria-label="记忆主域关联页面">
@@ -1909,7 +2000,8 @@
 
   <!-- Tab 8: ECHO v3.0 神经观测台（反射弧 / 适应度 / Darwin 进化实验室） + v4.0 只读观测 -->
   <section class="tab-panel" id="panel-observatory">
-    <details class="as-card v4-obs-card" id="echoV4Observatory" open>
+    <div id="v3ObservatoryMount" style="padding:4px 0"></div>
+    <details class="as-card v4-obs-card" id="echoV4Observatory">
       <summary class="v4-obs-summary">
         <div>
           <div class="v4-obs-title">
@@ -1936,7 +2028,6 @@
         </div>
       </div>
     </details>
-    <div id="v3ObservatoryMount" style="padding:4px 0"></div>
   </section>
 </div>
 
@@ -2140,7 +2231,7 @@ function switchTab(t, pushHash = true) {
     const mountEl = $('v3ObservatoryMount');
     if (mountEl) {
       if (!v3ObservatoryCtrl) {
-        v3ObservatoryCtrl = mountEchoV3Observatory(mountEl, { apiGet, apiPost, toast, escapeHtml });
+        v3ObservatoryCtrl = mountEchoV3Observatory(mountEl, { apiGet, apiPost, toast, escapeHtml, openEvidence: openEvidenceDrawer });
       } else {
         v3ObservatoryCtrl.refresh();
       }
@@ -2166,7 +2257,10 @@ function updateScopeUi() {
 /* ═══════════════════════════════════════════════════════════════════════════
    1. 4 路真实检索引擎（echo-fts / echo-graph / frames / sessions）
    ═══════════════════════════════════════════════════════════════════════════ */
+let searchEpoch=0;
 async function runSearch() {
+  const epoch=++searchEpoch;
+  const startScope=S.scope;
   const q = $('echoSearchInput').value.trim();
   if (!q) {
     toast('请先输入检索关键词', 'warn');
@@ -2193,6 +2287,7 @@ async function runSearch() {
     }
 
     const raw = await apiGet(url, { timeoutMs: 14000 }).catch((e) => ({ ok: false, error: e.message }));
+    if (epoch!==searchEpoch || startScope!==S.scope) return;
     const r = unwrapPayload(raw);
 
     if (S.scope === 'echo-fts') renderEchoFtsResults(q, r);
@@ -2200,6 +2295,7 @@ async function runSearch() {
     else if (S.scope === 'frames') renderFramesResults(q, r);
     else renderSessionsResults(q, r);
   } catch (e) {
+    if (epoch!==searchEpoch || startScope!==S.scope) return;
     S.hits = [];
     $('badgeSearchCount').textContent = '0';
     $('searchStatus').textContent = '检索失败：' + e.message;
@@ -2213,7 +2309,7 @@ function bindResultPtrButtons() {
   $('searchResults').querySelectorAll('button[data-hit-open]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const hit = S.hits[Number(btn.dataset.hitOpen)];
-      if (hit) openEvidenceDrawer(hit);
+      if (hit) openEvidenceDrawer({...hit, localFrames:['sessions','frames'].includes(S.scope)});
     });
   });
 }
@@ -2259,15 +2355,23 @@ function renderEchoFtsResults(q, r) {
   S.hits = list;
   $('badgeSearchCount').textContent = String(list.length);
   const c = r.counts || {};
-  const took = r.ms != null ? r.ms + 'ms' : '';
-  $('searchStatus').textContent =
-    'ECHO 真索引命中 ' + list.length + ' 条（词句 ' + formatNum(c.words || 0) + ' · 摘要 ' + formatNum(c.summaries || 0) +
-    (c.candidates != null ? ' · 候选 ' + formatNum(c.candidates) : '') + '）';
+  const took = Number.isFinite(Number(r.ms)) ? Number(r.ms)+' ms' : '';
+  const partial = r.timedOut || r.matchCountComplete===false || !r.exhausted;
+  const terms = r.fallback?.used ? '部分词匹配' : '原文检索';
+  const countLabel=(key,label) => r.perSurface?.[key]?.skipped ||
+    (S.surface && ['words','summaries'].includes(S.surface) && S.surface!==key)
+      ? label+'未查' : label+' '+formatNum(c[key] ?? r.perSurface?.[key]?.hits ?? 0);
+  $('searchStatus').textContent = terms+' · 返回 '+list.length+' 条（'+countLabel('words','词句')+' · '+countLabel('summaries','摘要')+'）'
+    + (r.timedOut?' · 已超时，只显示已找到的结果':partial?' · 还有结果未核实':'');
   $('searchStatsBadge').innerHTML =
-    '<span class="as-pill ' + (r.aligned === false ? 'warn' : 'ok') + '">' +
-      'echo-fts' + (took ? ' · ' + took : '') + (r.aligned === true ? ' · FTS 对齐' : r.aligned === false ? ' · 未对齐' : '') +
+    '<span class="as-pill ' + (partial || r.aligned===false ? 'warn' : 'ok') + '">' +
+      (r.timedOut ? '超时' : partial ? '部分结果' : '检索完成') + (took?' · '+took:'')+
     '</span>';
 
+  if (partial && !list.length) {
+    $('searchResults').innerHTML = '<div class="as-card"><div class="as-empty">还没查完。请缩短关键词或缩小范围后重试。</div></div>';
+    return;
+  }
   if (!list.length) {
     $('searchResults').innerHTML =
       '<div class="as-card"><div class="as-empty">真 ECHO 词/摘要索引未命中「' + escapeHtml(q) + '」。可尝试切换至「ECHO 图记忆联想」或更换更短的词根。</div></div>';
@@ -2277,20 +2381,17 @@ function renderEchoFtsResults(q, r) {
   $('searchResults').innerHTML = list.map((h, idx) => {
     const ptr = String(h.ptr || ('hit#' + (idx + 1)));
     const isSummary = h.surface === 'summaries' || ptr.startsWith('idx:');
-    const rel = Number.isFinite(Number(h.score))
-      ? Math.max(12, Math.min(100, Math.round(Number(h.score) * 100)))
-      : Math.max(25, 98 - idx * 3);
     const when = fmtDateTime(h.t);
     return '<article class="hit-card">' +
       '<div class="hit-top">' +
-        '<button type="button" class="ptr-chip" data-hit-open="' + idx + '" title="点击打开真 ECHO 原文并记入采纳 (ack=1)">' +
+        '<button type="button" class="ptr-chip" data-hit-open="' + idx + '" title="只读查看原文与相邻记录">' +
           '<span>🔗 ' + escapeHtml(ptr.length > 52 ? ptr.slice(0, 52) + '…' : ptr) + '</span>' +
         '</button>' +
         '<span class="as-pill ' + (isSummary ? 'violet' : 'info') + '">' + (isSummary ? '摘要 summary' : '词句 word') + '</span>' +
         (h.role ? '<span class="as-pill">' + escapeHtml(h.role) + '</span>' : '') +
         (h.echoSourceId ? '<span class="as-pill" style="font-family:var(--font-mono)">' + escapeHtml(h.echoSourceId) + '</span>' : '') +
         (when !== '—' ? '<span style="font-size:11px;color:var(--text-muted)">' + escapeHtml(when) + '</span>' : '') +
-        '<div class="rel-wrap"><span>相关 ' + rel + '%</span><span class="rel-bar"><i style="width:' + rel + '%"></i></span></div>' +
+        '<div class="rel-wrap"><span>第 ' + (idx + 1) + ' 条</span></div>' +
       '</div>' +
       '<div class="hit-body">' + highlightQuery(h.snippet || '', q) + '</div>' +
       '<div class="hit-meta-foot">' +
@@ -2345,7 +2446,7 @@ function renderEchoGraphResults(q, r) {
 
     return '<article class="hit-card">' +
       '<div class="hit-top">' +
-        '<button type="button" class="ptr-chip" data-hit-open="' + idx + '" title="点击查看一手原文并触发采纳记分 (gn.calls + 1)">' +
+        '<button type="button" class="ptr-chip" data-hit-open="' + idx + '" title="只读查看一手原文">' +
           '<span>🔗 ' + escapeHtml(ptr.length > 50 ? ptr.slice(0, 50) + '…' : ptr) + '</span>' +
         '</button>' +
         (isSeed
@@ -2492,7 +2593,7 @@ function renderSessionsResults(q, r) {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   2. 真原文门牌抽屉（优先 GET /api/echo/open?ptr=...&ack=1，优雅回退本地帧）
+   2. 真原文门牌抽屉（优先 GET /api/echo/open?ptr=...，优雅回退本地帧）
    ═══════════════════════════════════════════════════════════════════════════ */
 function openDrawerShell(title, ptr, ackHtml = '') {
   S.currentPtr = ptr || '';
@@ -2508,7 +2609,9 @@ function openDrawerShell(title, ptr, ackHtml = '') {
   $('evDrawer').setAttribute('aria-hidden', 'false');
 }
 
+let drawerEpoch=0;
 function closeEvidenceDrawer() {
+  drawerEpoch++;
   $('evMask').classList.remove('open');
   $('evDrawer').classList.remove('open');
   $('evDrawer').setAttribute('aria-hidden', 'true');
@@ -2541,30 +2644,32 @@ function renderContextNeighbor(item, label) {
   '</div>';
 }
 
-function bindEvJumpButtons() {
+function bindEvJumpButtons(echoSourceId='') {
   $('evBody').querySelectorAll('button[data-ev-jump]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextPtr = btn.dataset.evJump;
-      if (nextPtr) openEvidenceDrawer({ ptr: nextPtr });
+      if (nextPtr) openEvidenceDrawer({ptr:nextPtr,echoSourceId});
     });
   });
 }
 
 async function openEvidenceDrawer(hit) {
+  const version = ++drawerEpoch;
   const parsed = parseSessionFromPtr(hit.ptr);
   const sid = String(hit.sessionId || hit.session || parsed.sid || '');
   const seq = hit.seq != null ? Number(hit.seq) : parsed.seq;
   const ptr = String(hit.ptr || (sid ? ('log:' + sid + (seq != null ? '#seq=' + seq : '')) : '未知门牌'));
-  const echoSourceId = hit.echoSourceId || hit.sid || '';
+  const echoSourceId = hit.echoSourceId || hit.sourceId || hit.sid || '';
 
   openDrawerShell('只读原文证据回取', ptr, '<span class="as-pill info">正在回取…</span>');
   $('evBody').innerHTML = '<div class="as-empty">正在优先从真 ECHO 索引回取一手原文与上下相邻句…</div>';
 
-  // 1) 优先调用真 ECHO 原文回取接口（仅用户点开才带 ack=1 触发采纳记分）
-  if (ptr && ptr !== '未知门牌' && /^(?:log:|v4log:|idx:)/.test(ptr)) {
-    const qUrl = '/api/echo/open?ptr=' + encodeURIComponent(ptr) + '&context=3&ack=1' +
+  // 1) 优先调用真 ECHO 原文回取接口（打开原文只读，不隐式计分）
+  if (!hit.localFrames && ptr && ptr !== '未知门牌' && /^(?:log:|v4log:|idx:)/.test(ptr)) {
+    const qUrl = '/api/echo/open?ptr=' + encodeURIComponent(ptr) + '&context=3' +
       (echoSourceId ? ('&echoSourceId=' + encodeURIComponent(echoSourceId)) : '');
     const raw = await apiGet(qUrl, { timeoutMs: 8000 }).catch(() => null);
+    if (version !== drawerEpoch) return;
     const eo = unwrapPayload(raw);
 
     if (eo && eo.ok === true) {
@@ -2601,7 +2706,7 @@ async function openEvidenceDrawer(hit) {
             '<div class="ev-frame-body">' + escapeHtml(String(w.text || '')) + '</div>' +
           '</div>' +
           after.map((a) => renderContextNeighbor(a, '下文相邻句')).join('');
-        bindEvJumpButtons();
+        bindEvJumpButtons(eo.source?.echoSourceId || echoSourceId);
         return;
       }
 
@@ -2636,6 +2741,11 @@ async function openEvidenceDrawer(hit) {
       '</div>'
     : '';
 
+  if (!hit.localFrames && (echoSourceId || /^(?:log:|idx:)/.test(ptr))) {
+    $('evAckBadge').textContent='原文待核实';
+    $('evBody').innerHTML = snippetBlock + '<div class="as-empty">没有找到这个来源的原文。请核对门牌和来源。</div>';
+    return;
+  }
   if (!sid) {
     $('evBody').innerHTML = snippetBlock +
       '<div class="as-empty" style="font-size:12px">未在 ECHO 索引中找到该门牌原文，且缺少本地会话 ID；以上为只读命中摘要。</div>';
@@ -2644,10 +2754,12 @@ async function openEvidenceDrawer(hit) {
 
   try {
     let data = await apiGet('/api/session/' + encodeURIComponent(sid) + '/frames?tail=200').catch(() => null);
+    if (version !== drawerEpoch) return;
     let frames = (data && Array.isArray(data.frames)) ? data.frames : [];
     let matchIdx = seq != null ? frames.findIndex((f) => Number(f.seq) === seq) : -1;
     if (matchIdx < 0 && seq != null) {
       const full = await apiGet('/api/session/' + encodeURIComponent(sid) + '/frames').catch(() => null);
+    if (version !== drawerEpoch) return;
       if (full && Array.isArray(full.frames)) {
         frames = full.frames;
         matchIdx = frames.findIndex((f) => Number(f.seq) === seq);
@@ -2692,10 +2804,12 @@ async function openEvidenceDrawer(hit) {
 
 /* 墨 ⇄ ECHO 双向溯源抽屉（GET /api/ledger/trace/:rowId） */
 async function openLedgerTraceDrawer(rowId, fallbackRef = '') {
+  const version=++drawerEpoch;
   openDrawerShell('《墨》⇄ ECHO 双向原文溯源', fallbackRef || ('墨:' + rowId), '<span class="as-pill info">正在溯源…</span>');
   $('evBody').innerHTML = '<div class="as-empty">正在沿门牌追溯《墨》条目 #' + escapeHtml(rowId) + ' 所依据的一手原文…</div>';
 
   const raw = await apiGet('/api/ledger/trace/' + encodeURIComponent(rowId), { timeoutMs: 9000 }).catch((e) => ({ ok: false, error: e.message }));
+  if (version!==drawerEpoch) return;
   const tr = unwrapPayload(raw);
 
   if (!tr || tr.ok === false) {
@@ -4090,13 +4204,15 @@ async function runHmmReset() {
 }
 
 async function runHmmAck(pushItem, btnEl) {
-  if (!pushItem) return;
+  if (!pushItem || btnEl?.disabled) return;
+  if (!window.confirm('确认这条主动推送对你有帮助，并记录一次采纳吗？')) return;
   if (btnEl) {
     btnEl.disabled = true;
     btnEl.textContent = '记入采纳中…';
   }
   try {
     const raw = await apiPost('/api/echo/hmm/ack', {
+      verifiedHumanAction:true,
       sessionId: S.hmm.sessionId,
       ptr: pushItem.ptr,
       nodeId: pushItem.nodeId,

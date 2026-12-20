@@ -116,17 +116,25 @@ export async function activate(ctx) {
   ctx.registerService('dejavu', { engine, worker, continuity, dbPath, metaPath });
   ctx.registerService('dejavuContinuity', continuity);
 
-  let engineWarmed = Boolean(
-    (sharedDejaVu && sharedDejaVu.engine && (typeof engine.status !== 'function' || engine.status()?.ready !== false))
-    || (typeof engine.status === 'function' && engine.status()?.ready === true)
-  );
+  // Do not initialize an ONNX model for an empty card library. The model
+  // process can also expire while idle, so a previous success is not a lease.
+  let warmed = Boolean(sharedDejaVu?.engine);
   let warmInFlight = null;
+  let retryAfter = 0;
+  let disposed = false;
+  const ready = () => typeof engine.status === 'function' ? engine.status()?.ready === true : warmed;
   const triggerWarmAsync = () => {
-    if (engineWarmed || warmInFlight || typeof engine.warm !== 'function') return;
+    if (disposed || warmInFlight || Date.now() < retryAfter || ready() || typeof engine.warm !== 'function') return;
     warmInFlight = Promise.resolve()
-      .then(() => engine.warm())
-      .then(() => { engineWarmed = true; })
-      .catch((e) => log('[dejavu] 预热跳过（向量模型不可用或延迟加载）：' + String(e?.message || e).slice(0, 120), 'warn'))
+      .then(() => engine.warm({ ifUseful: true }))
+      .then(result => {
+        warmed = !result?.skipped;
+        if (!warmed) retryAfter = Date.now() + 5000;
+      })
+      .catch(e => {
+        retryAfter = Date.now() + 30000;
+        log('[dejavu] 本地向量模型暂不可用，稍后重试：' + String(e?.message || e).slice(0,120),'warn');
+      })
       .finally(() => { warmInFlight = null; });
   };
 
@@ -140,8 +148,7 @@ export async function activate(ctx) {
         const text = String(latestUserText || '').trim();
         if (!text) return null;
         // 未预热完成时直接安全返回（异步触发后台预热），避免冷加载 ONNX 拖垮首轮对话
-        const readyNow = engineWarmed || (typeof engine.status === 'function' && engine.status()?.ready === true);
-        if (!readyNow) {
+        if (!ready()) {
           if (!isReadonly) triggerWarmAsync();
           return null;
         }
@@ -285,7 +292,9 @@ export async function activate(ctx) {
   }
 
   ctx.onDispose(() => {
+    disposed = true;
     worker.stop();
+    if (!sharedDejaVu?.engine) engine.close?.();
     log('[dejavu] 已释放后台工人与定时器');
   });
 

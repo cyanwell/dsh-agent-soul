@@ -3,8 +3,8 @@
 //   1. 零丢配置全链路：POST /api/config 切 provider 不串染、setup.mjs 保护已有 apiKeyRef 与老用户识别、
 //      update-checker.mjs 安装根上退与便携更新脚本备份/校验/零覆盖、Setup.cs 保留路径与预备份守门
 //   2. Core ESM 静态导入闭环：验证 src/core-entry.mjs 递归静态导入全部落在 PAYLOAD_TREES 内且零 .githooks/ 依赖
-//   3. 全部 20 套主题与 Horizon Web 引擎无古风/星云图：horizon-void / horizon-porcelain 纯深空/瓷白极简玻璃，
-//      9 位 P3R AI 娘主题 backdrop.webp 与 active 切换、主题商店本地降级全量 20 套
+//   3. 全部 21 套主题与 Horizon Web 引擎无古风/星云图：horizon-void / horizon-porcelain 纯深空/瓷白极简玻璃，
+//      9 位 P3R AI 娘主题 backdrop.webp 与 active 切换、主题商店本地降级全量 21 套
 //   4. always-on-intent 缺 Rust always-on-engine.exe 时无缝降级至 js_fallback，status & emotion 稳定 200 JSON
 
 import test from 'node:test';
@@ -218,9 +218,9 @@ test('Packaging Safety: src/core-entry.mjs recursive relative imports stay insid
   assert.deepEqual(violations, [], `ESM closure violations:\n${violations.join('\n')}`);
 });
 
-// ── 4. 全部 20 套主题 & Horizon Web 端无古风/星云底图校验 ──────────────────
+// ── 4. 全部 21 套主题 & Horizon Web 端无古风/星云底图校验 ──────────────────
 
-test('Themes 20-Pack: Horizon Void & Horizon Porcelain compile as artless minimal glass (zero nebula wallpaper)', () => {
+test('Themes 21-Pack: Horizon Void & Horizon Porcelain compile as artless minimal glass (zero nebula wallpaper)', () => {
   for (const id of ['horizon-void', 'horizon-porcelain']) {
     const raw = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'themes', id, 'manifest.json'), 'utf8'));
     const norm = normalizeTheme(raw);
@@ -243,7 +243,8 @@ test('Themes 20-Pack: Horizon Void & Horizon Porcelain compile as artless minima
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'as-zcl-t20-'));
   try {
     const listing = listThemes({ dataDir: tmpData });
-    assert.equal(listing.themes.length, 20);
+    assert.equal(listing.themes.length, 21);
+    assert.equal(listing.state.activeThemeId, 'agentsoul-ion');
     const p3rChars = listing.themes.filter((t) => t.id.startsWith('p3r-') && t.id !== 'p3r-reload');
     assert.equal(p3rChars.length, 9);
     for (const t of p3rChars) {
@@ -258,7 +259,7 @@ test('Themes 20-Pack: Horizon Void & Horizon Porcelain compile as artless minima
   }
 });
 
-test('Theme Store: local-fallback exposes all 20 themes including 9 P3R AI character packs', async () => {
+test('Theme Store: local-fallback exposes all 21 themes including 9 P3R AI character packs', async () => {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'as-zcl-store20-'));
   try {
     const req = { method: 'GET', url: '/api/themes/store', headers: {}, socket: { remoteAddress: '127.0.0.1' } };
@@ -273,8 +274,9 @@ test('Theme Store: local-fallback exposes all 20 themes including 9 P3R AI chara
     const body = res.json();
     assert.equal(body.ok, true);
     assert.equal(body.source, 'local-fallback');
-    assert.equal(body.count, 20);
-    assert.equal(body.themes.length, 20);
+    assert.equal(body.count, 21);
+    assert.equal(body.themes.length, 21);
+    assert.ok(body.themes.some(t => t.id === 'agentsoul-ion'));
     for (const pid of ['p3r-gemini', 'p3r-deepseek', 'p3r-gpt', 'p3r-claude', 'p3r-kimi', 'p3r-qwen', 'p3r-minimax', 'p3r-grok', 'p3r-glm']) {
       assert.ok(body.themes.some((t) => t.id === pid), `theme store missing ${pid}`);
     }

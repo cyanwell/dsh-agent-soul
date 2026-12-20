@@ -166,7 +166,7 @@ const itemOf = (layer, label) => (layer.items || []).find((x) => String(x.label)
   write(path.join(stDir, 'lead-waker-台账.json'), { version: 1, updatedAt: '2026-11-10T00:00:00.000Z', events });
   const L = readEventsLayer({ config: { dataDir, soul: { root: path.join(TMP, 'soul') } }, opts: { core: core(), statusDir: stDir } });
   ok(L.data.ok && L.data.total === 8, 'G1 总数按全文件扫描（8 条，含重复）', L.data.total);
-  ok(L.data.counts.act === 1, 'G2 要你执行 = 1', L.data.counts);
+  ok(L.data.counts.act === 3, 'G2 一条已唤醒和两条待处理均可见，未知状态不进入待办', L.data.counts);
   ok(L.data.counts.done === 1, 'G3 已执行（decision=resume）= 1', L.data.counts);
   // ★ 4 条而不是 3：k6 在数组里出现两次（重复 key）。**行计数按数组数**，
   //   只有「未处理」那个合计数按 key 去重 —— 两个数回答两个问题，别互相冒充。

@@ -1940,6 +1940,13 @@ fn phrase_items_use_iso_times_null_last_used_and_kernel_url() {
 
 #[test]
 fn config_key_source_is_read_only_and_voices_error_is_kept() {
+    let blank = NotifyConfig::default();
+    assert_eq!(blank.tts.api.key_source, "none");
+    assert_eq!(blank.tts.breezeblue.key_source, "none");
+    let legacy = NotifyConfig::from_value(&json!({
+        "tts": { "api":{"hasKey":true}, "breezeblue":{"hasKey":true} }
+    }));
+    assert!(legacy.tts.api.key_source.is_empty() && legacy.tts.breezeblue.key_source.is_empty());
     let cfg = NotifyConfig::from_value(
         &json!({ "tts": { "api": { "hasKey": true, "keySource": "ENV" } } }),
     );
@@ -3337,7 +3344,8 @@ fn real_kernel_fixtures_parse() {
     assert!(NotifyConfig::looks_like_config(&v));
     let cfg = NotifyConfig::from_value(&v);
     let mut want = NotifyConfig::default();
-    want.tts.api.key_source = "none".into();
+    assert_eq!(cfg.tts.api.key_source, "none");
+    assert_eq!(cfg.tts.breezeblue.key_source, "none");
     // 新旧内核都要过：新增字段给没给由内核决定，数值都应是约定默认值
     want.kernel_fields = cfg.kernel_fields;
     assert_eq!(cfg, want, "真内核的默认配置应与约定默认值一致");

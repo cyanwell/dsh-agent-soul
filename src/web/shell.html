@@ -1300,9 +1300,193 @@
     #paneLeft.open { transform: translateX(0); }
     .mobile-sess-toggle { display: inline-flex; }
   }
+
+  /* ION keeps the hero inside the empty transcript. Nothing is drawn over
+     an existing message, and opening a conversation removes the whole cover. */
+  .ion-intro,.history-close,.history-shade { display:none; }
+  html[data-theme="agentsoul-ion"] .chat-start {
+    background:none;box-shadow:none;border:none;padding:0;text-align:left;
+    display:block;width:min(100%,820px);margin:auto;flex:none;
+  }
+  html[data-theme="agentsoul-ion"] .chat-start .start-plain { display:none; }
+  html[data-theme="agentsoul-ion"] .ion-intro { display:block;width:100%;min-width:0;container-type:inline-size; }
+  .ion-lead {
+    position:relative;isolation:isolate;overflow:hidden;
+    padding:clamp(24px,5.6cqi,52px);min-height:clamp(235px,43cqi,360px);
+    color:var(--text-primary);border-radius:var(--radius-lg);
+    border:1px solid color-mix(in srgb,var(--ion-iris) 32%,transparent);
+    background:var(--bg-void);display:flex;flex-direction:column;justify-content:center;
+  }
+  .ion-lead::before {
+    content:"";position:absolute;inset:0;z-index:-1;
+    background-image:linear-gradient(95deg, var(--bg-void) 2%,color-mix(in srgb,var(--bg-void) 76%,transparent) 30%,transparent 66%),
+      linear-gradient(0deg,color-mix(in srgb,var(--bg-void) 70%,transparent),transparent 36%),
+      var(--bg-art-global,none);
+    background-position:center,center,68% 20%;background-size:cover;
+    background-repeat:no-repeat;
+  }
+  .ion-signal {display:flex;align-items:center;gap:14px;font-size:12px;letter-spacing:.17em;color:var(--ion-ice);font-weight:650;}
+  .ion-signal circle:last-child {fill:var(--accent-gold,var(--status-warn));}
+  .ion-lead h1 {font-size:clamp(34px,6.6cqi,54px);line-height:1.15;letter-spacing:-.035em;color:var(--text-primary);font-weight:760;margin:16px 0;}
+  .ion-lead p {max-width:51%;font-size:clamp(13px,2cqi,16px);margin:0;line-height:1.6;color:var(--text-secondary);}
+  .ion-quick {display:grid;gap:14px;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:14px;}
+  .ion-quick > :is(a,button) {
+    --tint:var(--ion-ice);text-decoration:none;color:var(--text-primary);text-align:left;
+    display:flex;flex-direction:column;align-items:flex-start;gap:14px;font-family:inherit;
+    cursor:pointer;position:relative;padding:18px;min-width:0;border-radius:var(--radius-md);
+    background:linear-gradient(138deg,color-mix(in srgb,var(--tint) 9%, var(--bg-elevated)), var(--bg-void));
+    border:1px solid color-mix(in srgb,var(--tint) 24%, transparent);
+    box-shadow:var(--ion-shine,none);
+  }
+  .ion-quick > :nth-child(2) {--tint:var(--accent-ice,var(--ion-iris));}
+  .ion-quick > :last-child {--tint:var(--accent-gold,var(--status-warn));}
+  .ion-quick > *::after { content:"↗";font:18px/1 var(--font-sans,sans-serif);position:absolute;right:15px;top:17px;color:var(--tint); }
+  .ion-quick :is(b,small) {display:block;line-height:1.5;}
+  .ion-quick b {font-size:15px;font-weight:680;}
+  .ion-quick small {margin-top:3px;color:var(--text-secondary);font-size:13px;}
+  .ion-quick svg {flex:none;width:26px;height:26px;color:var(--tint);stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none;}
+  .ion-quick > :is(a,button):is(:hover,:focus-visible) { border-color:var(--tint);color:var(--text-primary); }
+  html[data-theme="agentsoul-ion"] .chat-pane {background:linear-gradient(158deg,color-mix(in srgb,var(--bg-elevated) 86%,transparent),color-mix(in srgb,var(--bg-void) 93%,transparent));}
+  html[data-theme="agentsoul-ion"] .chat-pane .as-card {backdrop-filter:none;-webkit-backdrop-filter:none;}
+  html[data-theme="agentsoul-ion"] :is(.stage-bar,.composer) {background:color-mix(in srgb,var(--bg-elevated) 40%,transparent);}
+  html[data-theme="agentsoul-ion"] #inp:focus {box-shadow:0 0 0 2px var(--ion-ice);outline:none;}
+  @container (max-width:556px) {
+    .ion-quick {grid-template-columns:1fr;gap:8px;margin-top:10px;}
+    .ion-quick > :is(a,button) {flex-direction:row;align-items:center;gap:12px;padding:11px 14px;}
+    .ion-quick > *::after {top:calc(50% - 9px);}
+    .ion-signal {gap:9px;font-size:11px;}
+    .ion-signal svg {width:58px;}
+    .ion-lead {padding:17px; min-height:210px;}
+    .ion-lead h1 {font-size:32px;margin:10px 0;}
+    .ion-lead p {font-size:12px;}
+    .ion-lead::before {background-position:center,center,64% 20%;}
+  }
+  @container (max-width:380px) {
+    .ion-signal svg {display:none;}
+    .ion-lead {padding:15px;}
+    .ion-lead p {max-width:56%;}
+    .ion-lead h1 {font-size:29px;}
+  }
+  @container (max-width:456px) {
+    .ion-quick {grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;}
+    .ion-quick > :is(a,button) {
+      flex-direction:column;align-items:flex-start;justify-content:center;
+      gap:7px;min-height:77px;padding:10px 8px;
+    }
+    .ion-quick svg {width:22px;height:22px;}
+    .ion-quick b {font-size:13px;white-space:nowrap;}
+    .ion-quick small {position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);}
+    .ion-quick > *::after {top:10px;right:9px;font-size:15px;}
+  }
+  @container (max-width:340px) {
+    .ion-lead {min-height:174px;padding:13px 12px;}
+    .ion-lead h1 {margin:8px 0;font-size:27px;}
+    .ion-lead p {max-width:58%;line-height:1.45;}
+    .ion-lead::before {background-position:center,center,61% 15%;}
+    .ion-quick > :is(a,button){min-height:70px;gap:6px;}
+  }
+  @keyframes ion-chat-note {from{transform:scale(.72);opacity:.22} 52%{transform:scale(1.6)} to{transform:none;opacity:1}}
+  @media(prefers-reduced-motion:no-preference) {
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-signal circle {
+      animation:ion-chat-note .23s ease-out backwards;transform-origin:center;transform-box:fill-box;
+    }
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-signal circle:nth-child(2){animation-delay:.3125s;}
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-signal circle:nth-child(3){animation-delay:.625s;}
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-signal circle:nth-child(4){animation-delay:.833s;}
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-signal circle:nth-child(5){animation-delay:1.354s;}
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-signal circle:nth-child(6){animation-delay:1.667s;}
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-quick > * { transition:transform .17s var(--ion-ease,ease-out), border-color .12s ease; }
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-quick > :hover {transform:translateY(-2px);}
+    :root:not([data-motion="off"],[data-motion="reduced"]) .ion-quick > :active {transform:translateY(0);}
+  }
+
+  /* Pane entry animations formerly kept a transform after finish. This
+     placed a closed mobile drawer on top of the chat. */
+  @media (max-width:820px) {
+    .chat-root {height:calc(100dvh - var(--topbar-h,48px));}
+    #paneLeft {animation:none;visibility:hidden;pointer-events:none;z-index:65;}
+    #paneLeft.open {visibility:visible;pointer-events:auto;}
+    #paneLeft .pane-head {gap:6px;padding-inline:10px;}
+    .history-close {display:inline-flex;min-width:30px;min-height:32px;padding:0 6px;align-items:center;justify-content:center;}
+    .history-shade:not([hidden]) {display:block;position:fixed;inset:var(--topbar-h,48px) 0 0;z-index:64;background:color-mix(in srgb,var(--bg-void) 67%,transparent);}
+    .composer {padding:9px 10px; max-height:50dvh; overflow-y:auto;}
+    .msgs-view {padding:12px;}
+    #composerState {display:none;}
+    .composer-left {row-gap:4px;}
+    .stage-bar {padding:9px 11px;flex-wrap:wrap;gap:8px;}
+    .stage-info {min-width:min(130px, 70%);}
+    .stage-actions {max-width:100%;min-width:0;gap:6px;}
+    .lung-head {flex-wrap:wrap;}
+    .lung-strip {gap:6px;padding:7px 8px;}
+  }
+  @media (max-width:575px) {
+    .stage-actions {width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;}
+    .stage-actions .preset-select {min-width:0;max-width:100%;width:100%;padding-inline:6px;}
+    .stage-actions .as-btn {font-size:12px;padding-inline:9px;}
+    #paneMain .composer-row {gap:6px;}
+    .composer-row :is(#btnSend,#btnAbort) {min-width:56px!important;padding:7px 9px;}
+    #btnPickImg {min-width:40px;padding:6px;}
+    .composer .step-cap-group {max-width:100%;}
+    #composerHint {overflow-wrap:anywhere;}
+    #composerHint a {text-decoration:underline;}
+    #inp {font-size:16px;}
+    .lung-strip {position:relative;}
+    .lung-main {min-width:0;}
+    .lung-head {gap:5px;}
+    .lung-title {min-height:31px;display:flex;flex-wrap:wrap;padding-right:98px;gap:5px;flex-basis:100%;}
+    .lung-nums {flex-wrap:wrap;gap:4px 9px;}
+    .lung-nums>* {white-space:nowrap;}
+    .lung-lv-badge {white-space:nowrap;}
+    #btnHuanqi {position:absolute;top:6px;right:7px;font-size:11.5px;padding-inline:8px;min-height:30px;}
+  }
+  @media(max-width:380px){
+    .stage-actions {grid-template-columns:minmax(0,1fr) auto;}
+    .stage-actions > * {text-align:center;justify-content:center;}
+    .stage-actions .preset-select {max-width:none;}
+    .msgs-view {padding:9px;}
+    .lung-title {gap:4px;}
+    .lung-caption-extra {display:none;}
+  }
+  @media (prefers-reduced-motion:reduce) {
+    .chat-pane {animation:none;}
+    #paneLeft {transition:none;}
+  }
 </style>
 </head>
 <body>
+<template id="ionChatStarter">
+  <div class="as-empty chat-start">
+    <span class="start-plain"></span>
+    <section class="ion-intro" aria-label="开始对话">
+      <div class="ion-lead">
+        <div class="ion-signal">
+          <svg viewBox="0 0 102 28" width="94" height="27" fill="none" aria-hidden="true">
+            <path d="M4 24 21.6 19.7 39.2 14 51 9.7 80.4 4 98 6.86" stroke="currentColor" stroke-width="1.1"/>
+            <g fill="currentColor"><circle cx="4" cy="24" r="2.4"/><circle cx="21.6" cy="19.7" r="2.4"/><circle cx="39.2" cy="14" r="2.4"/><circle cx="51" cy="9.7" r="2.4"/><circle cx="80.4" cy="4" r="2.4"/><circle cx="98" cy="6.86" r="2.4"/></g>
+          </svg>
+          <span>ION &nbsp; / &nbsp; 月蝶星潮</span>
+        </div>
+        <h1>想从哪里<br>接着聊？</h1>
+        <p>开启一段新对话，或从一条记忆出发。</p>
+      </div>
+      <div class="ion-quick">
+        <a href="/echo#observatory">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6M7 10a3 3 0 0 1 3-3"/></svg>
+          <span><b>找回记忆</b><small>核对原话和来源</small></span>
+        </a>
+        <a href="/lumen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l2-6 4 12 2-8 2 2h5"/></svg>
+          <span><b>检查状态</b><small>查看连接与用量</small></span>
+        </a>
+        <button type="button" data-ion-action="plan">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5 5 14l-1 5 5-1 9-9 1.5-1.5a2.83 2.83 0 0 0-4-4L14 5m0 0 4 4M13 19h7"/></svg>
+          <span><b>今日待办</b><small>填入可编辑的问题</small></span>
+        </button>
+      </div>
+    </section>
+  </div>
+</template>
+<div id="historyShade" class="history-shade" aria-hidden="true" hidden></div>
 <div class="chat-root">
   <!-- 左栏：原生会话 + 外部平台折叠抽屉 + Rust 全文搜索 -->
   <aside class="chat-pane" id="paneLeft">
@@ -1311,6 +1495,7 @@
       <span class="pane-count" id="sessCount">0</span>
       <button class="as-btn as-btn-ghost" id="btnArchivedMode" type="button" style="padding:4px 8px;font-size:11.5px" title="切换查看已归档会话">归档</button>
       <button class="as-btn as-btn-primary" id="btnNew" type="button" style="padding:5px 10px;font-size:12px">+ 新会话</button>
+      <button class="as-btn as-btn-ghost history-close" id="btnCloseHistory" type="button" aria-label="收起会话栏">×</button>
     </div>
     <div class="search-wrap">
       <div class="search-row">
@@ -1333,7 +1518,7 @@
   <!-- 中栏：流光对话主舞台 -->
   <main class="chat-pane" id="paneMain">
     <div class="stage-bar">
-      <button class="as-btn as-btn-ghost mobile-sess-toggle" id="btnToggleLeft" type="button">会话</button>
+      <button class="as-btn as-btn-ghost mobile-sess-toggle" id="btnToggleLeft" type="button" aria-controls="paneLeft" aria-expanded="false">会话</button>
       <div class="stage-info">
         <div class="stage-title" id="stageTitle">准备就绪</div>
         <div class="stage-meta" id="stageMeta">
@@ -1368,7 +1553,7 @@
             <div class="lung-head">
               <span class="lung-title">
                 <span class="lung-dot" id="lungDot"></span>
-                <span>肺活量 · 上下文水位</span>
+                <span><span class="lung-caption-extra">肺活量 · </span>上下文水位</span>
                 <span class="lung-lv-badge" id="lungLevelBadge">充裕 OK</span>
                 <span class="lung-vm-pill" id="lungCacheShield" style="display:none" title="Prompt KV Cache 前缀命中护盾">⚡ Cache —</span>
                 <span class="lung-vm-pill ptr-saved" id="lungPtrSaved" style="display:none" title="换气 v3 步级/回合无损指针遮蔽已节省上下文">🔖 省 0 tok</span>
@@ -1530,6 +1715,9 @@ function loadSavedMaxSteps() {
 
 const S = {
   sid: null,
+  viewEpoch: 0,
+  turnSid: null,
+  creating: false,
   health: null,
   allSessions: [],
   archivedSessions: [],
@@ -1857,7 +2045,16 @@ function setRunningUi(running) {
   S.busy = running;
   const sendBtn = $('btnSend');
   const abortBtn = $('btnAbort');
-  const inp = $('inp');
+  if (running && S.turnSid && S.turnSid !== S.sid) {
+    sendBtn.disabled = false;
+    sendBtn.textContent = '回到任务';
+    sendBtn.classList.remove('as-btn-steer');
+    sendBtn.title = '另一段对话正在运行，返回后可以插话或停止。';
+    abortBtn.style.display = 'none';
+    setInputPrompt(false);
+    $('composerState').textContent = '另一段对话正在运行';
+    return;
+  }
   if (running) {
     sendBtn.disabled = false;
     sendBtn.textContent = '⚡ 插话';
@@ -1865,7 +2062,7 @@ function setRunningUi(running) {
     sendBtn.title = '向运行中回合实时注入纠偏指令（Steer），下一步生效';
     abortBtn.style.display = '';
     abortBtn.disabled = false;
-    inp.placeholder = '运行中可随时插话纠偏…（Enter 实时注入 Steer，下一步生效）';
+    setInputPrompt(true);
     $('composerState').textContent = 'SSE 流式接收中…';
   } else {
     sendBtn.disabled = false;
@@ -1874,7 +2071,7 @@ function setRunningUi(running) {
     sendBtn.title = '发送消息';
     abortBtn.style.display = 'none';
     abortBtn.disabled = false;
-    inp.placeholder = '输入消息…（Enter 发送，Shift+Enter 换行）';
+    setInputPrompt(false);
     $('composerState').textContent = 'SSE /api/turn · 实时流式';
     updateStepPill(0, S.maxSteps, false);
   }
@@ -2118,7 +2315,11 @@ async function deleteSessionItem(sid) {
   try {
     const r = await apiDelete('/api/sessions/' + encodeURIComponent(sid));
     if (!r || r.ok === false) throw new Error((r && r.error) || '删除失败');
+    chatDrafts.delete(sid);
     if (S.sid === sid) {
+      S.viewEpoch++;
+      swapDraft(null,false);
+      chatDrafts.delete(sid);
       S.sid = null;
       $('stageTitle').textContent = '准备就绪';
       $('stageSid').textContent = '尚未选择会话';
@@ -2140,7 +2341,7 @@ function renderSessionRowHtml(s, { showSourceTag = false, archived = false } = {
     '</div>';
   }
   const active = sid === S.sid ? ' active' : '';
-  const isRunning = S.busy && sid === S.sid;
+  const isRunning = S.busy && sid === S.turnSid;
   const dotCls = isRunning ? 'running' : (s.pinned ? 'pinned' : (active ? 'active' : ''));
   const label = sessionLabel(s);
   const relTime = fmtRelativeTime(s.updatedAt || s.mtime || s.createdAt);
@@ -2180,7 +2381,7 @@ function bindSidebarEvents(box) {
     node.addEventListener('click', (ev) => {
       if (ev.target && ev.target.closest('.sess-op-btn')) return;
       openSession(node.dataset.sid);
-      $('paneLeft').classList.remove('open');
+      setHistory(false);
     });
     node.addEventListener('dblclick', (ev) => {
       if (S.showArchived) return;
@@ -2297,7 +2498,7 @@ function renderSidebar() {
         const sid = hit.sessionId || hit.session;
         if (sid) {
           openSession(sid);
-          $('paneLeft').classList.remove('open');
+          setHistory(false);
         }
       });
     });
@@ -2911,9 +3112,43 @@ function appendContinueCard(ev) {
   return appendNoticeCard(msg, '', btn);
 }
 
-async function openSession(id) {
+// Drafts live only in this tab. A late file read or model response must not
+// append text or attachments to whichever session happens to be visible.
+const chatDrafts = new Map();
+function swapDraft(next, takeFirst) {
+  if (next === S.sid || (!S.sid && takeFirst)) return;
+  const input = $('inp');
+  if (input.value || pendingImages.length) {
+    chatDrafts.set(S.sid, {text:input.value, images:pendingImages});
+  } else {
+    chatDrafts.delete(S.sid);
+  }
+  const draft = chatDrafts.get(next);
+  chatDrafts.delete(next);
+  input.value = draft?.text || '';
+  pendingImages = draft?.images || [];
+  renderImgBar();
+  growInput();
+}
+function putBackDraft(owner, text) {
+  if (!text) return;
+  if (S.sid === owner) {
+    const input=$('inp');
+    input.value = input.value ? text + '\n' + input.value : text;
+    growInput();
+  } else {
+    const draft=chatDrafts.get(owner) || {text:'', images:[]};
+    draft.text=draft.text ? text+'\n'+draft.text : text;
+    chatDrafts.set(owner,draft);
+  }
+}
+
+async function openSession(id, takeFirst=false) {
   if (!id) return;
+  const epoch = ++S.viewEpoch;
+  swapDraft(id,takeFirst);
   S.sid = id;
+  if (S.busy) setRunningUi(true);
   S.stickToBottom = true;
   S.contextVitals = null;
   S.traces = [];
@@ -2931,6 +3166,7 @@ async function openSession(id) {
 
   try {
     const j = await apiGet('/api/session/' + encodeURIComponent(id) + '/frames?tail=200');
+    if (S.viewEpoch !== epoch || S.sid !== id) return;
     if (j && j.header && j.header.title && !isPlaceholderSessTitle(j.header.title, id)) {
       applyLocalSessionTitle(id, j.header.title, { autoTitled: j.header.autoTitled });
     }
@@ -2940,7 +3176,7 @@ async function openSession(id) {
       escapeHtml(eng) + ' · ' + frames.length + ' 帧</span>';
     $('msgsView').innerHTML = '';
     if (!frames.length) {
-      $('msgsView').innerHTML = '<div class="as-empty">这个会话还没有消息，发送第一句话开始。</div>';
+      showConversationStart('这个会话还没有消息，发送第一句话开始。');
       scheduleContextVitals(150);
       return;
     }
@@ -2980,24 +3216,40 @@ async function openSession(id) {
       }
     }
     renderTraces();
-    scrollMsgsBottom(true, false);
+    if (!$('msgsView').childElementCount) {
+      showConversationStart('这个会话还没有消息，发送第一句话开始。');
+    } else {
+      scrollMsgsBottom(true, false);
+    }
     scheduleContextVitals(180);
   } catch (e) {
+    if (S.viewEpoch !== epoch || S.sid !== id) return;
     $('msgsView').innerHTML = '<div class="as-empty">读取会话帧失败：' + escapeHtml(e.message) + '</div>';
   }
 }
 
 async function createNewSession() {
+  if (S.creating) return null;
+  const epoch = S.viewEpoch;
+  S.creating = true;
+  $('btnNew').disabled = true;
   try {
     const j = await apiPost('/api/sessions', {});
     if (j && j.session && j.session.id) {
       await loadSessions();
-      await openSession(j.session.id);
+      if (epoch !== S.viewEpoch) return null;
+      await openSession(j.session.id, true);
+      if (S.sid !== j.session.id) return null;
+      setHistory(false,false);
+      $('inp').focus();
       toast('已创建新会话', 'ok');
       return j.session.id;
     }
   } catch (e) {
     toast('新建会话失败：' + e.message, 'bad');
+  } finally {
+    S.creating = false;
+    $('btnNew').disabled = false;
   }
   return null;
 }
@@ -3005,26 +3257,29 @@ async function createNewSession() {
 /* ── SSE /api/turn 流式发送 + 插话纠偏 Steer + 一键续跑 ── */
 async function sendSteer(text) {
   const content = String(text || '').trim();
-  if (!content || !S.sid) return;
+  if (!content || !S.sid || S.sid !== S.turnSid) return;
+  const owner = S.turnSid;
   $('inp').value = '';
   growInput();
   try {
-    const r = await apiPost('/api/harness/steer', { sessionId: S.sid, text: content });
+    const r = await apiPost('/api/harness/steer', { sessionId: owner, text: content });
     if (!r || r.ok === false) throw new Error((r && r.error) || '纠偏注入失败');
+    if (owner !== S.sid) return;
     appendNoticeCard('⚡ 已发送实时纠偏（Steer，下一步生效）：' + content, 'steer');
     pushTrace('tool', 'steer', content);
     toast('纠偏指令已注入，将在下一步生效', 'ok');
   } catch (e) {
+    putBackDraft(owner,content);
     toast('插话纠偏失败：' + ((e && e.message) || e), 'bad');
   }
 }
 
 async function stopActiveTurn() {
-  if (!S.busy) return;
+  if (!S.busy || S.sid !== S.turnSid) return;
   $('btnAbort').disabled = true;
   $('composerState').textContent = '正在优雅停止当前回合…';
   if (S.sid) {
-    apiPost('/api/harness/abort', { sessionId: S.sid, reason: 'user_clicked_stop' }).catch(() => null);
+    apiPost('/api/harness/abort', { sessionId: S.turnSid, reason: 'user_clicked_stop' }).catch(() => null);
   }
   if (S.stopFallbackTimer) clearTimeout(S.stopFallbackTimer);
   S.stopFallbackTimer = setTimeout(() => {
@@ -3035,7 +3290,7 @@ async function stopActiveTurn() {
 async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps = null } = {}) {
   if (S.busy) return;
   const cleanText = String(text || '').trim();
-  const sendingImages = pendingImages.slice();
+  const sendingImages = continueTurn ? [] : pendingImages.slice();
   if (!continueTurn && !cleanText && !sendingImages.length) return;
 
   if (!S.sid) {
@@ -3047,6 +3302,10 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
     ? Number(overrideMaxSteps)
     : S.maxSteps;
 
+  const owner = S.sid;
+  const epoch = S.viewEpoch;
+  S.turnSid = owner;
+  const foreground = () => S.sid === owner && S.viewEpoch === epoch;
   setRunningUi(true);
   updateStepPill(1, effectiveMaxSteps, false);
   updateDejavuPill(0);
@@ -3072,7 +3331,7 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
 
   try {
     const payload = {
-      sessionId: S.sid,
+      sessionId: owner,
       maxSteps: effectiveMaxSteps,
       ...(cleanText ? { text: cleanText } : {}),
       ...(sendingImages.length ? { images: sendingImages.map(({ mimeType, data }) => ({ mediaType: mimeType, mimeType, data })) } : {}),
@@ -3091,8 +3350,13 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
     }
     requestAccepted = true;
     if (sendingImages.length) {
-      pendingImages = [];
-      renderImgBar();
+      if (S.sid === owner) {
+        pendingImages = pendingImages.filter(image => !sendingImages.includes(image));
+        renderImgBar();
+      } else {
+        const draft = chatDrafts.get(owner);
+        if (draft) draft.images = draft.images.filter(image => !sendingImages.includes(image));
+      }
     }
     if (!resp.body || typeof resp.body.getReader !== 'function') {
       throw new Error('响应流不可读');
@@ -3112,8 +3376,9 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
         for (const l of lines) {
           let o;
           try { o = JSON.parse(l.slice(6)); } catch { continue; }
+          if (!foreground() && o.kind !== 'session_title') continue;
           if (o.kind === 'session_title' && o.title) {
-            applyLocalSessionTitle(o.sessionId || S.sid, o.title, { autoTitled: o.autoTitled !== false });
+            applyLocalSessionTitle(o.sessionId || owner, o.title, { autoTitled: o.autoTitled !== false });
           } else if (o.kind === 'step') {
             updateStepPill(o.step, o.maxSteps, false);
           } else if (o.kind === 'step_warning') {
@@ -3186,24 +3451,21 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
         }
       }
     }
-    ai.finish(abortedByServer ? '⏹ 回合已按指令优雅停止。' : '');
+    if (foreground()) ai.finish(abortedByServer ? '⏹ 回合已按指令优雅停止。' : '');
     if (abortedByServer) toast('回合已优雅停止', 'warn');
   } catch (e) {
     if (e && e.name === 'AbortError') {
-      ai.finish('⏹ 已中断本次流式接收（后端已落盘帧将在刷新后同步）。');
+      if (foreground()) ai.finish('⏹ 已中断本次流式接收（后端已落盘帧将在刷新后同步）。');
       toast('已停止当前回合', 'warn');
     } else {
       if (!requestAccepted) {
         if (userMsgRow && userMsgRow.parentNode) userMsgRow.remove();
         if (ai && ai.row && ai.row.parentNode) ai.row.remove();
-        if (cleanText && $('inp') && !$('inp').value.trim()) {
-          $('inp').value = cleanText;
-          growInput();
-        }
-      } else {
+        putBackDraft(owner, cleanText);
+      } else if (foreground()) {
         ai.finish();
       }
-      appendErrMsg((e && e.message) || String(e));
+      if (foreground()) appendErrMsg((e && e.message) || String(e));
       toast('发送失败：' + ((e && e.message) || e), 'bad');
     }
   } finally {
@@ -3212,7 +3474,9 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
       S.stopFallbackTimer = null;
     }
     S.abortCtrl = null;
+    S.turnSid = null;
     setRunningUi(false);
+    if (S.sid === owner && !foreground()) void openSession(owner);
     loadSessions();
     loadVitals();
     scheduleContextVitals(220);
@@ -3220,11 +3484,26 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
 }
 
 async function sendMessage() {
+  if (S.creating) return;
+  if (S.busy && S.turnSid && S.turnSid !== S.sid) {
+    await openSession(S.turnSid);
+    return;
+  }
   const text = $('inp').value.trim();
   if (!text && !pendingImages.length) return;
   if (S.busy) {
     await sendSteer(text);
     return;
+  }
+  if (!S.sid) {
+    const photos = pendingImages.slice();
+    const created = await createNewSession();
+    if (!created || S.sid !== created) return;
+    if (text !== $('inp').value.trim() || photos.length !== pendingImages.length ||
+        photos.some((item, i) => pendingImages[i] !== item)) {
+      toast('草稿有修改，请确认后再发送。','info');
+      return;
+    }
   }
   $('inp').value = '';
   growInput();
@@ -3416,7 +3695,54 @@ renderStepCapSelection();
 $('btnNew').addEventListener('click', createNewSession);
 $('btnHuanqi').addEventListener('click', triggerHuanqiCompact);
 $('btnPrompt').addEventListener('click', showPromptPreview);
-$('btnToggleLeft').addEventListener('click', () => $('paneLeft').classList.toggle('open'));
+function showConversationStart(label) {
+  const view = $('msgsView');
+  const start = $('ionChatStarter').content.cloneNode(true);
+  start.querySelector('.start-plain').textContent = label;
+  view.replaceChildren(start);
+  view.scrollTop = 0;
+}
+if ($('msgsView').querySelector('.as-empty')) {
+  showConversationStart('在下方输入消息开始新对话，或从左侧打开历史会话。');
+}
+$('msgsView').addEventListener('click', event => {
+  if (!event.target.closest('[data-ion-action="plan"]')) return;
+  const input = $('inp');
+  if (input.value.trim()) {
+    toast('已保留正在编辑的消息。', 'info');
+  } else {
+    input.value = '帮我整理今天的待办，标明哪些已经完成，建议下一步先做什么。';
+    growInput();
+  }
+  input.focus();
+});
+const compactHistory = window.matchMedia('(max-width:820px)');
+const setInputPrompt = running => {
+  $('inp').placeholder = compactHistory.matches
+    ? (running ? '插话纠偏…' : '输入消息…')
+    : (running ? '运行中可随时插话纠偏…（Enter 实时注入 Steer，下一步生效）' : '输入消息…（Enter 发送，Shift+Enter 换行）');
+};
+function setHistory(open, focus = true) {
+  const drawer = $('paneLeft');
+  const compact = compactHistory.matches;
+  const visible = compact && open;
+  setInputPrompt(Boolean(S.busy));
+  drawer.classList.toggle('open', visible);
+  drawer.inert = compact && !visible;
+  $('btnToggleLeft').setAttribute('aria-expanded', String(visible));
+  $('historyShade').hidden = !visible;
+  $('paneMain').inert = visible;
+  if (focus && compact) (visible ? $('btnCloseHistory') : $('btnToggleLeft')).focus({preventScroll:true});
+}
+compactHistory.addEventListener('change', () => setHistory(false,false));
+$('btnToggleLeft').addEventListener('click', () => setHistory(!$('paneLeft').classList.contains('open')));
+$('btnCloseHistory').addEventListener('click', () => setHistory(false));
+$('historyShade').addEventListener('click', () => setHistory(false));
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && $('paneLeft').classList.contains('open') &&
+      !$('modalBackdrop').classList.contains('open')) setHistory(false);
+});
+setHistory(false,false);
 
 $('btnModalClose').addEventListener('click', () => $('modalBackdrop').classList.remove('open'));
 $('modalBackdrop').addEventListener('click', (e) => {
@@ -3526,7 +3852,7 @@ async function loadSessionPreset(sid) {
   try {
     const q = sid ? ('?sessionId=' + encodeURIComponent(sid)) : '';
     const j = await apiGet('/api/harness/session/preset' + q);
-    if (j && (j.ok !== false)) applySessionPresetUi(j);
+    if ((S.sid || '') === (sid || '') && j && (j.ok !== false)) applySessionPresetUi(j);
   } catch {}
 }
 
@@ -3536,7 +3862,9 @@ async function updateSessionPreset(patch) {
     return;
   }
   try {
-    const r = await apiPost('/api/harness/session/preset', Object.assign({ sessionId: S.sid }, patch));
+    const owner=S.sid;
+    const r = await apiPost('/api/harness/session/preset', Object.assign({ sessionId: owner }, patch));
+    if (S.sid !== owner) return;
     if (r && r.ok !== false) {
       applySessionPresetUi(r);
       const name = (r.preset && r.preset.name) || r.presetId || '预设';
@@ -3577,7 +3905,7 @@ async function boot() {
   } catch {}
   await Promise.all([loadHealth(), loadSessions(), loadVitals(), loadQuestions(), loadHarnessPresets()]);
   const nativeFirst = S.allSessions.find((x) => isNativeSession(x)) || S.allSessions[0];
-  if (nativeFirst && !S.sid) openSession(nativeFirst.id);
+  if (nativeFirst && !S.sid && !S.creating && !$('inp').value && !pendingImages.length) openSession(nativeFirst.id);
   else {
     scheduleContextVitals(120);
     loadSessionPreset(S.sid || '');
@@ -3659,6 +3987,7 @@ async function fileKey(file) {
 }
 
 async function addImageFiles(files) {
+  const owner=S.sid;
   const list = Array.from(files || []).filter(Boolean);
   if (!list.length) return;
   const seen = new Set(pendingImages.map((image) => image.key));
@@ -3698,6 +4027,10 @@ async function addImageFiles(files) {
         reader.onerror = () => reject(reader.error || new Error('read failed'));
         reader.readAsDataURL(file);
       });
+      if (owner !== S.sid) {
+        toast('已切换会话，未附上刚才选择的图片。','info');
+        return;
+      }
       pendingImages.push({ key, name: file.name, mediaType: mime, mimeType: mime, size: Number(file.size) || 0, data });
       totalBytes += Number(file.size) || 0;
       seen.add(key);

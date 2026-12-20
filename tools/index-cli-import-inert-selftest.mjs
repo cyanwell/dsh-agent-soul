@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const shimPath = fileURLToPath(new URL('../src/index.mjs', import.meta.url))
-const shimSource = readFileSync(shimPath, 'utf8')
+const shimSource = readFileSync(shimPath, 'utf8').replace(/\r\n/g, '\n')
 const node = process.execPath
 
 assert.match(shimSource, /^import path from 'node:path';\nimport \{ fileURLToPath \} from 'node:url';\nimport \{ checkDirectMainPreflight \} from '\.\/util\/direct-main-preflight\.mjs';/m, 'only inert path/url and preflight helpers are statically imported')

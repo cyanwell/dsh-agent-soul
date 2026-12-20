@@ -126,6 +126,22 @@ pub enum EchoSurface {
     Summaries,
 }
 
+fn echo_open_path(ptr:&str,source_id:Option<&str>)->String {
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    params.append_pair("ptr",ptr).append_pair("context","3");
+    if let Some(sid)=source_id.filter(|v|!v.is_empty()){
+        params.append_pair("echoSourceId",sid);
+    }
+    format!("/api/echo/open?{}",params.finish())
+}
+
+fn echo_search_path(surface:EchoSurface)->&'static str {
+    match surface {
+        EchoSurface::Both => "/api/echo/hybrid-search",
+        EchoSurface::Words | EchoSurface::Summaries => "/api/echo/search",
+    }
+}
+
 impl EchoSurface {
     pub const ALL: [Self; 3] = [Self::Both, Self::Words, Self::Summaries];
 
@@ -280,6 +296,7 @@ pub enum ApiEvent {
     },
     EchoOpen {
         ptr: String,
+        source_id: Option<String>,
         result: Result<EchoOpenResponse, String>,
     },
     LedgerStats(Result<LedgerStatsResponse, String>),
@@ -1288,7 +1305,9 @@ impl ApiHub {
                 .append_pair("surface", surface.as_param())
                 .append_pair("limit", &limit.clamp(1, 50).to_string())
                 .finish();
-            let ep = format!("/api/echo/hybrid-search?{encoded}");
+            // Hybrid retrieval includes the ledger. An explicit surface is
+            // a strict request for words or summaries on the FTS endpoint.
+            let ep = format!("{}?{encoded}",echo_search_path(surface));
             let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(10))
                 .await
             {
@@ -1360,15 +1379,11 @@ impl ApiHub {
         });
     }
 
-    pub fn open_echo_ptr(&self, ptr: String) {
+    pub fn open_echo_ptr(&self, ptr: String, source_id:Option<String>) {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let encoded = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("ptr", &ptr)
-                .append_pair("context", "3")
-                .finish();
-            let ep = format!("/api/echo/open?{encoded}");
+            let ep = echo_open_path(&ptr, source_id.as_deref());
             let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(6)).await
             {
                 Ok((status, body)) => match serde_json::from_slice::<EchoOpenResponse>(&body) {
@@ -1389,7 +1404,7 @@ impl ApiHub {
                 },
                 Err(e) => Err(e),
             };
-            let _ = tx.send(ApiEvent::EchoOpen { ptr, result: res });
+            let _ = tx.send(ApiEvent::EchoOpen { ptr, source_id, result: res });
         });
     }
 
@@ -1616,7 +1631,7 @@ impl ApiHub {
         });
     }
 
-    pub fn ack_hmm(
+    pub fn ack_hmm_from_user_click(
         &self,
         session_id: String,
         ptr: Option<String>,
@@ -1628,6 +1643,7 @@ impl ApiHub {
         self.rt.spawn(async move {
             let mut body_obj = serde_json::Map::new();
             body_obj.insert("sessionId".into(), json!(session_id));
+            body_obj.insert("verifiedHumanAction".into(), json!(true));
             if let Some(p) = ptr.filter(|s| !s.trim().is_empty()) {
                 body_obj.insert("ptr".into(), json!(p));
             }
@@ -6457,7 +6473,7 @@ impl ApiHub {
         });
     }
 
-    pub fn run_echo_v3_recall(&self, query: String, stage: String) {
+    pub fn run_echo_v3_recall(&self, query: String, stage: String, evidence_route:String) {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -6465,6 +6481,7 @@ impl ApiHub {
             let body = serde_json::to_vec(&json!({
                 "query": query,
                 "stage": stage,
+                "evidenceRoute": evidence_route,
                 "limit": 5,
             }))
             .unwrap_or_else(|_| b"{}".to_vec());
@@ -6473,7 +6490,7 @@ impl ApiHub {
                 Method::POST,
                 "/api/echo/kernel/recall",
                 Some(body),
-                Duration::from_secs(10),
+                Duration::from_secs(if stage=="L2" {60} else {16}),
             )
             .await;
             let _ = tx.send(ApiEvent::EchoV3Recall(res));
@@ -6481,12 +6498,12 @@ impl ApiHub {
         });
     }
 
-    pub fn echo_v3_fitness_action(&self, id: String, action: String) {
+    pub fn confirm_echo_v3_fitness_action(&self, id: String, action: String) {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({ "id": id, "action": action }))
+            let body = serde_json::to_vec(&json!({ "id": id, "action": action,"verifiedHumanAction":true }))
                 .unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<serde_json::Value>(
                 &cfg,
@@ -9591,5 +9608,38 @@ mod v160_api_tests {
         }
 
         server_handle.join().unwrap();
+    }
+}
+#[cfg(test)]
+mod ion_wire_tests {
+    use super::{echo_open_path,echo_search_path,EchoSurface};
+    use crate::models::EchoSearchResponse;
+    use serde_json::json;
+
+    #[test]
+    fn search_routes_and_source_qualified_pointers() {
+        assert_eq!(echo_search_path(EchoSurface::Both),"/api/echo/hybrid-search");
+        for surface in [EchoSurface::Words,EchoSurface::Summaries] {
+            assert_eq!(echo_search_path(surface),"/api/echo/search");
+        }
+        let path=echo_open_path("v4log:screening#seq=1",Some("events & trips"));
+        let parsed=url::Url::parse(&format!("http://localhost{path}")).unwrap();
+        let params:std::collections::HashMap<_,_>=parsed.query_pairs().into_owned().collect();
+        assert_eq!(params["echoSourceId"],"events & trips");
+        assert_eq!(params["ptr"],"v4log:screening#seq=1");
+        assert!(!params.contains_key("ack"));
+    }
+
+    #[test]
+    fn current_core_object_locks_and_numeric_supersession_are_supported(){
+        // Extract of an offline Core HTTP response from synthetic screening notes.
+        let mut payload = json!({ "ok": true, "engine": "echo-hybrid-p0", "query": "蓝湾放映会", "verdict": "high", "crag": { "verdict": "high", "abstained": false, "locks": { "oovLock": false, "geometryZLock": false, "rerankLock": false, "topZScore": null, "geometryMode": "raw" }, "confidence": 1 }, "evidencePlan": { "route": "adaptive", "role": "proposal", "reason": "lexical-topic-located", "constrained": false, "historical": false }, "counts": { "returned": 1, "fused": 1, "fts": 1, "vector": 0, "ledger": 0, "hopfield": 0, "suppressed": 0 }, "ms": 911, "results": [ { "ptr": "v4log:screening#seq=1", "echoSourceId": "notes", "score": 0.030655, "kind": "echo_word", "channels": [ "fts" ], "directedCoverage": 1, "snippet": "蓝湾放映会的场地已改为海岸邮局。签到 19:20，开场 19:30。", "supersededBy": null, "signedDelta": null } ] });
+        let parsed:EchoSearchResponse=serde_json::from_value(payload.clone()).unwrap();
+        assert!(parsed.ok);
+        assert!(parsed.crag.unwrap().locks.is_object());
+        assert_eq!(parsed.results[0].echo_source_id.as_deref(),Some("notes"));
+        payload["results"][0]["supersededBy"]=json!(42);
+        let migrated:EchoSearchResponse=serde_json::from_value(payload).unwrap();
+        assert_eq!(migrated.results[0].superseded_by.as_deref(),Some("42"));
     }
 }

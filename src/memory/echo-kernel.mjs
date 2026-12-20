@@ -17,7 +17,7 @@ import { resolveVectorsDbForMetaDb } from '../db/vectors-store.mjs';
 import { awaitEchoAbortable, buildEchoL0InWorker, emptyEchoRecall, isEchoReadLocked, withShortEchoReadTimeout } from '../db/echo-query-worker.mjs';
 import {
   echoHybridSearch,
-  evaluateCragGate,
+  evaluateCragGate, CRAG_STATES,
   setDefaultEchoGenome,
   getDefaultEchoGenome,
 } from '../db/echo-hybrid-search.mjs';
@@ -70,7 +70,9 @@ import {
   getDefaultEmbedderManager,
   hasWindowVectorsForTier,
 } from './echo-embedder-manager.mjs';
-import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
+import { createEchoEmbedder, getEmbedderProfile } from '../../tools/echo-embed.mjs';
+import { compileEvidenceQuery, compileDeliveryRequirement, missingDeliveryEvidence, focusedVectorBudget, REFLEX_EXCERPT_CHARS } from './echo-evidence-policy.mjs';
+import { matchesRegisteredSpace } from '../db/echo-vector-space.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { estimateTokens } from '../agent/context-budget.mjs';
 import {
@@ -222,9 +224,28 @@ function exactPtrKey(ptr) {
  * 严禁用于冷回页绑定匹配或授权校验！
  */
 function activeAvoidancePtrKey(ptr) {
+  // Active aliases affect resident payloads only.
   const s = exactPtrKey(ptr);
   if (!s) return '';
   return s.replace(/^(?:v4log|log):/i, 'log:');
+}
+
+function evidenceIdentity(item) {
+  return JSON.stringify([String(item?.echoSourceId || item?.sourceId || ''), exactPtrKey(item?.ptr || item?.key)]);
+}
+
+function mentionsPointer(text, ptr) {
+  if (!ptr) return false;
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(ptr, from);
+    if (at < 0) return false;
+    const next = text[at + ptr.length] || '';
+    const prev = text[at - 1] || '';
+    if (!/[\w:.-]/u.test(prev) && !/[\w:#-]/u.test(next)
+      && !text.startsWith('..',at+ptr.length)) return true;
+    from = at + ptr.length;
+  }
 }
 
 function canonicalPtrKey(ptr) {
@@ -322,7 +343,7 @@ export function isMemoryCitedInReply(item, replyText, replyTokens = null, queryT
   if (!reply || !item) return false;
   const replyLow = reply.toLowerCase();
   const ptr = normalizePtr(item.ptr);
-  if (ptr && reply.includes(ptr)) return true;
+  if (mentionsPointer(reply, ptr)) return true;
 
   const qRaw = String(queryText || '');
   const qLow = qRaw.toLowerCase();
@@ -394,14 +415,13 @@ export function formatReflexTailSection(recallResult, opts = {}) {
   const stage = recallResult.stage || 'L1';
   const verdict = recallResult.verdict || 'high';
   const topItems = eligibleResults.slice(0, verdict === 'ambiguous' ? 2 : 3);
-
   const lines = [];
   if (stage === 'L0') {
     lines.push(`[ECHO L0 脊髓反射 · ${recallResult.ms}ms] 以下高确定性约束/记忆已自动短路唤起：`);
   } else if (verdict === 'ambiguous') {
     lines.push(`[ECHO ${stage} 弱相关门牌线索 · ${recallResult.ms}ms] 仅附门牌不灌正文，如需核实请调用 soul_echo_open：`);
   } else {
-    lines.push(`[ECHO ${stage} 神经召回 · ${recallResult.ms}ms · conf=${Number(recallResult.confidence || 0).toFixed(2)}]`);
+    lines.push(`[ECHO ${stage} 神经召回 · ${recallResult.ms}ms · conf=${Number(recallResult.confidence || 0).toFixed(2)}] 历史片段只作线索。分数表示检索匹配度。引用前核对人物、时间和原文，缺证时说明未知。`);
   }
 
   for (let i = 0; i < topItems.length; i += 1) {
@@ -412,13 +432,22 @@ export function formatReflexTailSection(recallResult, opts = {}) {
     if (it.bridgedVia && it.bridgedVia.length) flags.push('2-hop:' + it.bridgedVia[0]);
     if (it.fitnessTier === FITNESS_TIERS.L0) flags.push('L0金牌');
     const tag = flags.length ? ` [${flags.join(' · ')}]` : '';
-    if (verdict === 'ambiguous' && stage !== 'L0') {
-      lines.push(`  ${i + 1}. 门牌 ${it.ptr || it.key}${tag}（score=${Number(it.score || 0).toFixed(4)}）`);
+    const hint = it.hintOnly || (verdict === 'ambiguous' && stage !== 'L0');
+    if (hint) {
+      const sid = it.echoSourceId || it.sourceId || '';
+      const source = /^[a-z0-9_.:-]{1,128}$/i.test(sid) ? ' 来源 ' + sid : '';
+      lines.push(`  ${i + 1}. 门牌 ${it.ptr || it.key}${source}${tag}（score=${Number(it.score || 0).toFixed(4)}）`);
     } else {
       const cleanedSnip = stripPromptWrappers(it.snippet || it.text || '');
-      const snip = String(cleanedSnip || it.snippet || it.text || '').replace(/\s+/g, ' ').slice(0, 220);
+      const snip = String(cleanedSnip || it.snippet || it.text || '').replace(/\s+/g, ' ').slice(0, REFLEX_EXCERPT_CHARS);
       lines.push(`  ${i + 1}. ${it.ptr || it.key}${tag}: ${snip}`);
     }
+    if (Array.isArray(opts?.evidenceOut)) opts.evidenceOut.push({
+      ptr: exactPtrKey(it.ptr || it.key),
+      sourceId: it.echoSourceId || it.sourceId || null,
+      body: !hint && Boolean(String(it.snippet || it.text || '').trim()),
+      rendered: lines.at(-1).trim(),
+    });
   }
 
   if (Array.isArray(recallResult.supersededWarnings) && recallResult.supersededWarnings.length > 0) {
@@ -470,7 +499,7 @@ export function createEchoMemoryKernel(options = {}) {
     || (dataDir ? getDefaultEmbedderManager(dataDir, { modelsRoot, resolveDbPath: metaPathResolver }) : null);
   const embedderFactory = typeof options.embedderFactory === 'function'
     ? options.embedderFactory
-    : (tier) => createEchoEmbedder({ tier, dataDir, modelsRoot });
+    : (tier,spec = {}) => createEchoEmbedder({ tier, dataDir, modelsRoot, ...spec });
   const cachedEmbedderByTier = new Map();
   let lastHygieneScan = null;
   let recentNegativeConditionExcluded = 0;
@@ -1110,23 +1139,29 @@ export function createEchoMemoryKernel(options = {}) {
     }
   }
 
+  function encoderSelection(tier, hasVecs) {
+    const spec=embedderManager?.getSearchOptions?.(tier) || {};
+    const cacheKey=JSON.stringify([tier,spec.subtier||null,spec.dimension||null]);
+    return {tier,hasVecs,spec,cacheKey};
+  }
+
   function selectEmbedderTier(db, vectorDb) {
     if (!embedderManager) return { tier: null, hasVecs: false };
     const tier = embedderManager.getEffectiveSearchTier(db, { vectorDb });
-    return { tier, hasVecs: tier === 'qwen3-0.6b' || hasWindowVectorsForTier(db, 'bge-small-zh', { vectorDb }) };
+    return encoderSelection(tier,tier==='qwen3-0.6b' || tier==='echo-qwen3-elastic' || hasWindowVectorsForTier(db,'bge-small-zh',{vectorDb}));
   }
 
   async function resolveActiveEmbedder(db, explicitEmbedder, vectorDb = null, selection = null) {
     if (explicitEmbedder) return { embedder: explicitEmbedder, tier: explicitEmbedder.tier || null };
     if (!embedderManager) return { embedder: null, tier: null };
     try {
-      const { tier: effectiveTier, hasVecs } = selection ?? selectEmbedderTier(db, vectorDb);
+      const { tier: effectiveTier, hasVecs, spec, cacheKey } = selection ?? selectEmbedderTier(db, vectorDb);
       if (!hasVecs) return { embedder: null, tier: effectiveTier };
-      let entry = cachedEmbedderByTier.get(effectiveTier);
+      let entry = cachedEmbedderByTier.get(cacheKey);
       if (!entry) {
         const created = { promise: null, instance: null, lastUsedAt: Date.now(), evicted: false };
-        created.promise = Promise.resolve().then(() => embedderFactory(effectiveTier)).then((inst) => {
-          if (created.evicted || cachedEmbedderByTier.get(effectiveTier) !== created) {
+        created.promise = Promise.resolve().then(() => embedderFactory(effectiveTier,spec)).then((inst) => {
+          if (created.evicted || cachedEmbedderByTier.get(cacheKey) !== created) {
             disposeModelSafely(inst);
             return inst;
           }
@@ -1135,10 +1170,10 @@ export function createEchoMemoryKernel(options = {}) {
           scheduleModelIdleSweep();
           return inst;
         });
-        cachedEmbedderByTier.set(effectiveTier, created);
+        cachedEmbedderByTier.set(cacheKey, created);
         created.promise.catch(() => {
-          if (cachedEmbedderByTier.get(effectiveTier) === created) {
-            cachedEmbedderByTier.delete(effectiveTier);
+          if (cachedEmbedderByTier.get(cacheKey) === created) {
+            cachedEmbedderByTier.delete(cacheKey);
           }
         });
         entry = created;
@@ -1147,7 +1182,7 @@ export function createEchoMemoryKernel(options = {}) {
         scheduleModelIdleSweep();
       }
       const loaded = await entry.promise;
-      if (cachedEmbedderByTier.get(effectiveTier) === entry) {
+      if (cachedEmbedderByTier.get(cacheKey) === entry) {
         entry.lastUsedAt = Date.now();
         scheduleModelIdleSweep();
       }
@@ -1170,7 +1205,7 @@ export function createEchoMemoryKernel(options = {}) {
     }
     let selection = null;
     if (tier) {
-      selection = { tier: String(tier), hasVecs: true };
+      selection = encoderSelection(String(tier), true);
     } else if (db) {
       try { selection = selectEmbedderTier(db, vectorDb ?? db); } catch { selection = null; }
     } else {
@@ -1199,7 +1234,7 @@ export function createEchoMemoryKernel(options = {}) {
     if (!selection || !selection.tier || !selection.hasVecs) {
       return { started: false, alreadyWarm: false, tier: selection?.tier ?? null, reason: 'no_vectors_for_tier', promise: Promise.resolve(null) };
     }
-    const existing = cachedEmbedderByTier.get(selection.tier);
+    const existing = cachedEmbedderByTier.get(selection.cacheKey);
     if (existing && existing.instance) {
       existing.lastUsedAt = Date.now();
       scheduleModelIdleSweep();
@@ -1433,6 +1468,8 @@ export function createEchoMemoryKernel(options = {}) {
     query = '',
     stage = 'auto',
     mode,
+    evidenceRoute = options.evidenceRoute ?? options.config?.memory?.evidenceRoute ?? process.env.AGENT_SOUL_ECHO_ROUTE,
+    enableVector = options.enableVector !== false,
     l0Mode = options.l0Mode,
     l0BypassThreshold = options.l0BypassThreshold,
     useIsotropy = options.useIsotropy,
@@ -1545,6 +1582,8 @@ export function createEchoMemoryKernel(options = {}) {
       ok: true, traceId, stage: 'DEGRADED', verdict: 'abstain', abstained: true,
       abstainReason: reason, confidence: 0, results: [], supersededWarnings: [], ms: Date.now() - t0,
     });
+    const allowVector = enableVector !== false && String(evidenceRoute||'').trim().toLowerCase() !== 'lexical'
+      && (forceDeep || (stage !== 'L0' && mode !== REFLEX_MODES.REFLEX_ONLY));
     const execRecall = async (db, engine, selectedVectorDb, selection) => {
       const effectiveMode = forceDeep || stage === 'L2' || mode === REFLEX_MODES.DEEP
         ? REFLEX_MODES.DEEP
@@ -1565,40 +1604,64 @@ export function createEchoMemoryKernel(options = {}) {
       const embedStartMs = performance.now();
       let resolvedEmbedder = null;
       let embedderDeferredToBackground = false;
-      if (!reflexOnly) {
+      let delayedResolveMs = 0;
+      if (!reflexOnly && allowVector) {
         if (embedder) {
           resolvedEmbedder = embedder;
         } else if (isDeep) {
           const out = await awaitEchoAbortable(resolveActiveEmbedder(db, null, selectedVectorDb, selection), signal);
           resolvedEmbedder = out?.embedder || null;
         } else {
-          const cachedWarm = selection?.tier ? cachedEmbedderByTier.get(selection.tier) : null;
+          const cachedWarm = selection?.tier ? cachedEmbedderByTier.get(selection.cacheKey) : null;
           if (cachedWarm && cachedWarm.instance) {
             cachedWarm.lastUsedAt = Date.now();
             scheduleModelIdleSweep();
             resolvedEmbedder = cachedWarm.instance;
           } else if (selection?.hasVecs) {
-            const elapsedBeforeEmbed = Date.now() - t0;
-            const embedWaitCapMs = Math.max(50, Math.min(effectiveL1BudgetMs - elapsedBeforeEmbed - 50, Math.floor(effectiveL1BudgetMs * 0.6)));
-            const loadPromise = resolveActiveEmbedder(db, null, selectedVectorDb, selection);
-            loadPromise.catch(() => {});
-            let embedTimer = null;
-            const waitOutcome = await awaitEchoAbortable(Promise.race([
-              loadPromise.then((out) => ({ ready: true, embedder: out?.embedder || null })),
-              new Promise((resolve) => {
-                embedTimer = setTimeout(() => resolve({ ready: false, embedder: null }), embedWaitCapMs);
-              }),
-            ]), signal).finally(() => {
-              if (embedTimer) clearTimeout(embedTimer);
-            });
-            resolvedEmbedder = waitOutcome?.embedder || null;
-            embedderDeferredToBackground = !waitOutcome?.ready;
+            const loadWithinBudget = async () => {
+              const elapsed = Date.now()-t0;
+              const available = Math.min(effectiveL1BudgetMs-elapsed-50, Math.floor(effectiveL1BudgetMs*.60));
+              if (available<=0) {
+                embedderDeferredToBackground=Boolean(cachedWarm?.promise && !cachedWarm.instance);
+                return null;
+              }
+              const promise = resolveActiveEmbedder(db,null,selectedVectorDb,selection);
+              let timer;
+              const outcome = await awaitEchoAbortable(Promise.race([
+                promise.then(out=>({ready:true,embedder:out?.embedder})),
+                new Promise(resolve=>{timer=setTimeout(()=>resolve({ready:false}),available);}),
+              ]),signal).finally(()=>clearTimeout(timer));
+              embedderDeferredToBackground = !outcome?.ready;
+              return outcome?.embedder || null;
+            };
+            const canDelay = !embedder && (!evidenceRoute || evidenceRoute==='adaptive')
+              && ['qwen3-0.6b','bge-small-zh'].includes(selection.tier)
+              && (focusedVectorBudget() || compileEvidenceQuery(q).constrained);
+            if (canDelay) {
+              // The worker requests embeddings only after the scoped FTS pass
+              // and L0 rule checks. The host then verifies the actual weights
+              // against the exact registered model selected by that worker.
+              const profile=getEmbedderProfile(selection.tier);
+              resolvedEmbedder = {
+                dimension:profile.dimension, modelId:profile.modelId, deferred:true,
+                async embedQueries(texts,space) {
+                  const start=performance.now();
+                  const provider=await loadWithinBudget();
+                  delayedResolveMs += performance.now()-start;
+                  if (!provider || !space || !matchesRegisteredSpace(provider,space)) return [];
+                  return provider.embedQueries(texts);
+                },
+              };
+            } else {
+              resolvedEmbedder=await loadWithinBudget();
+            }
           }
         }
       }
       const embedderResolveMs = Number(Math.max(0, performance.now() - embedStartMs).toFixed(3));
       signal?.throwIfAborted();
       const vectorOptions = {
+        evidenceRoute, enableVector: allowVector, forceDeep: isDeep,
         useIsotropy,
         isotropyFrame: pinnedIsotropyFrame || isotropyFrame,
         recallSnapshot: recallSnapshotMeta,
@@ -1713,7 +1776,8 @@ export function createEchoMemoryKernel(options = {}) {
           deduped += 1;
           continue;
         }
-        if (exactP && seenDeliveredPtr.has(exactP)) {
+        const identity = evidenceIdentity(item);
+        if (exactP && seenDeliveredPtr.has(identity)) {
           dupInTurn += 1;
           continue;
         }
@@ -1807,7 +1871,7 @@ export function createEchoMemoryKernel(options = {}) {
           }
         }
 
-        if (exactP) seenDeliveredPtr.add(exactP);
+        if (exactP) seenDeliveredPtr.add(identity);
         const tokenReservation = Math.max(1, estimateTokens(rawBody || String(item.ptr || '')));
         if (pagedInFromCold && verifiedBinding) {
           coldIns += 1;
@@ -1851,8 +1915,6 @@ export function createEchoMemoryKernel(options = {}) {
 
       counters.dedupedByActivePtrs += deduped;
       counters.selfEchoFiltered += selfEchoDropped;
-      counters.coldPageIns += coldIns;
-      counters.stagedColdPageIns += stagedPageIns.length;
       counters.duplicateInjectionCount += dupInTurn;
       thrashState.duplicateInjectionCount += dupInTurn;
 
@@ -1884,10 +1946,67 @@ export function createEchoMemoryKernel(options = {}) {
           }
         }
       }
-      const rechecked = crag !== res?.crag;
-      const verdict = (rechecked ? crag.verdict : res?.verdict ?? crag?.verdict)
+      let rechecked = crag !== res?.crag;
+      let verdict = (rechecked ? crag.verdict : res?.verdict ?? crag?.verdict)
         ?? (filtered.length > 0 ? 'high' : 'abstain');
       const abstained = Boolean(res?.abstained || verdict === 'abstain' || filtered.length === 0);
+      // Check each automatic excerpt, not just the highest-scoring record.
+      // A value beyond the rendered text is not evidence the model will see.
+      if (verdict === 'high' && !resolvedStage.startsWith('L0')
+          && res?.cragContext?.evidenceRoute !== 'hybrid') {
+        const requested = compileDeliveryRequirement(q);
+        if (requested) {
+          for (const item of filtered) {
+            if (item.hintOnly) continue;
+            const body = item.snippet || item.text || '';
+            const excerpt = String(stripPromptWrappers(body) || body).replace(/\s+/g,' ').slice(0,REFLEX_EXCERPT_CHARS);
+            if (!missingDeliveryEvidence(requested,excerpt,{
+              sourceLength:Math.max(body.length, item.text?.length ?? 0, item.hitWindowText?.length ?? 0),
+              dispersed:res?.cragContext?.dispersedEvidence,
+            })) continue;
+            item.hintOnly = true;
+            item.verificationHint = requested.kind === 'open'
+              ? '当前摘录对问题的覆盖不足，请核对原文。' : '当前摘录没有所问的具体值，请核对原文。';
+            if (!resolvedStage.startsWith('L2')) {
+              delete item.text;
+              delete item.snippet;
+              delete item.hitWindowText;
+            }
+          }
+        }
+      }
+      if (!abstained && verdict === 'high' && filtered.every(item => item.hintOnly)) {
+        // A strong full record can still become a weak *excerpt*. Report
+        // that distinction to clients and never clear a blind spot for it.
+        verdict = 'ambiguous';
+        rechecked = true;
+        crag = {
+          ...crag, verdict, decision:verdict, cragState:CRAG_STATES.NEEDS_VERIFICATION,
+          confidence:Math.min(.49, Number(crag?.confidence ?? .49) || 0),
+          needsVerification:true, abstained:false, abstainReason:null,
+          verificationHint:'当前只有相关线索，需打开原文核实。',
+        };
+      }
+      // Staging precedes the final CRAG decision. An ambiguous result can
+      // expose a pointer, never a cold payload via the independent budget path.
+      if (stagedPageIns.length && (abstained || verdict === 'ambiguous' || filtered.some(c=>c.hintOnly))) {
+        const held = new Set(filtered.filter(c=>abstained || verdict === 'ambiguous' || c.hintOnly).map(evidenceIdentity));
+        for (let i=stagedPageIns.length-1; i>=0; i--) {
+          const page=stagedPageIns[i];
+          if (!abstained && verdict !== 'ambiguous' && !held.has(evidenceIdentity(page))) continue;
+          rejectedColdPageIns.push({ptr:page.ptr,sourceId:page.sourceId,code:'EVIDENCE_NOT_CONFIRMED',reason:'missing_body_authority'});
+          stagedPageIns.splice(i,1);
+        }
+        for (const item of filtered) if (held.has(evidenceIdentity(item)) && item.pagedInFromCold) {
+          item.pagedInFromCold=false;
+          item.stagedColdPageIn=false;
+          item.hintOnly=true;
+          delete item.text; delete item.snippet; delete item.hitWindowText;
+        }
+        coldIns = stagedPageIns.length;
+      }
+      counters.coldPageIns += coldIns;
+      counters.stagedColdPageIns += stagedPageIns.length;
       if (abstained) counters.cragAbstain += 1;
       else if (verdict === 'ambiguous') counters.cragAmbiguous += 1;
       else counters.cragHigh += 1;
@@ -1942,7 +2061,7 @@ export function createEchoMemoryKernel(options = {}) {
           counters.blindspotHits += 1;
           blindspotAdvisory = blindspotCheck.advisory;
         }
-      } else if (filtered.length > 0 && resolvedConfidence >= 0.55) {
+      } else if (verdict === 'high' && filtered.length > 0 && !filtered[0].hintOnly && resolvedConfidence >= 0.55) {
         blindspotStore.markResolvedByRecall({
           query: q,
           topPtr: filtered[0]?.ptr || filtered[0]?.key || null,
@@ -1954,7 +2073,7 @@ export function createEchoMemoryKernel(options = {}) {
       const rawStageTimings = res?.stageTimings || res?.trace?.stageTimings || null;
       const timedOut = Boolean(res?.timedOut || rawStageTimings?.timedOut || resolvedAbstainReason === 'ECHO_L1_TIMEOUT');
       const stageTimings = {
-        embedderResolveMs: rawStageTimings?.embedderResolveMs ?? embedderResolveMs,
+        embedderResolveMs: Number(((rawStageTimings?.embedderResolveMs ?? embedderResolveMs)+delayedResolveMs).toFixed(3)),
         ftsMs: rawStageTimings?.ftsMs ?? 0,
         vectorMs: rawStageTimings?.vectorMs ?? 0,
         ledgerMs: rawStageTimings?.ledgerMs ?? 0,
@@ -1981,6 +2100,8 @@ export function createEchoMemoryKernel(options = {}) {
         stageTimings,
         blindspotTopic: blindspotCheck && blindspotCheck.hitBlindspot ? blindspotCheck.topic : null,
         returnedCount: abstained ? 0 : filtered.length,
+        vectorRole: resolvedChannels?.vector?.role ?? null,
+        routeReason: resolvedChannels?.vector?.routingReason ?? null,
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
         l0Bypassed: Boolean(res?.l0Bypassed),
@@ -2072,8 +2193,9 @@ export function createEchoMemoryKernel(options = {}) {
         : (embedder || embedderManager)
           ? (borrowedReader = borrowRecallReader(dbPath)).db
           : (ownedDb = openRecallReader(dbPath));
-      let selectedVectorDb = vectorDb?.db ?? vectorDb;
+      let selectedVectorDb = allowVector ? vectorDb?.db ?? vectorDb : null;
       const selection = withRecallReadSnapshot(db, () => {
+        if (!allowVector) return {tier:null,hasVecs:false};
         if (!selectedVectorDb) {
           const splitPath = resolveVectorsDbForMetaDb(db);
           if (splitPath) {
@@ -2132,13 +2254,15 @@ export function createEchoMemoryKernel(options = {}) {
     replyText = '',
     usedIds = null,
     ignoredIds = null,
+    deliveredIds = null,
+    deliveredEvidence = null,
     diagnosticOnly = true,
     verifiedHumanAction = false,
   } = {}) {
     const diagnostic = diagnosticOnly !== false || verifiedHumanAction !== true || effectiveReadonly();
     let pending = traceId ? pendingTraces.get(traceId) : null;
-    if (!pending && sessionId) {
-      // 取该会话最近一条未结算 trace
+    if (!traceId && sessionId) {
+      // Fall back only when the caller did not supply an explicit trace.
       for (const [k, v] of pendingTraces.entries()) {
         if (v.sessionId === String(sessionId)) pending = v;
       }
@@ -2146,6 +2270,11 @@ export function createEchoMemoryKernel(options = {}) {
     if (!pending) {
       return { ok: true, observed: false, diagnosticOnly: diagnostic, reason: 'no_pending_trace' };
     }
+    if (sessionId != null && String(sessionId) !== pending.sessionId) {
+      return { ok: true, observed: false, diagnosticOnly: diagnostic, reason: 'trace_session_mismatch' };
+    }
+    const deliveredKeys = Array.isArray(deliveredEvidence) ? new Set(deliveredEvidence.map(evidenceIdentity)) : null;
+    const delivered = Array.isArray(deliveredIds) ? new Set(deliveredIds.map(exactPtrKey).filter(Boolean)) : null;
     pendingTraces.delete(pending.traceId);
     counters.outcomesObserved += 1;
 
@@ -2159,7 +2288,8 @@ export function createEchoMemoryKernel(options = {}) {
     const runBatchUpdate = () => {
       for (const item of pending.items) {
         const memId = String(item.ptr || item.key || '');
-        if (!memId) continue;
+        if (!memId || (deliveredKeys ? !deliveredKeys.has(evidenceIdentity(item)) :
+          delivered && !delivered.has(exactPtrKey(memId)))) continue;
 
         let cited = false;
         if (explicitUsed) cited = explicitUsed.has(memId);
@@ -2217,7 +2347,8 @@ export function createEchoMemoryKernel(options = {}) {
       ok: true,
       observed: true,
       traceId: pending.traceId,
-      itemCount: pending.items.length,
+      itemCount: observations.length,
+      notDeliveredCount: pending.items.length - observations.length,
       diagnosticOnly: diagnostic,
       observations: observations.map((entry) => ({ ...entry })),
       shifts,

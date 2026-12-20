@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/mo-ledger-import-selftest.mjs —— 当前 schema v14 导入器自检（TEMP DB ONLY）
+// tools/mo-ledger-import-selftest.mjs —— 当前 schema v15 导入器自检（TEMP DB ONLY）
 // ============================================================================
 // 这个自检只证明一件事：**导入器会不会在错的时候停下来，在对的时候一字不改地导进去**，
 // 以及 v8 引入导入溯源之后那两条边界是不是真的成立：
@@ -14,9 +14,9 @@
 //     · 目标 = os.tmpdir() 下每个用例新建的 meta.sqlite（不碰 data/、不碰 00-记忆库/）。
 //   ★ 生产路径**只作为字符串传进去**，用来证明护栏真的会拒 —— 从不打开、从不写入。
 //
-// ★ 完整库走真实 schema v14 迁移（v8 导入溯源、v9 ECHO 派生索引、v10 长文本向量、
+// ★ 完整库走真实 schema v15 迁移（v8 导入溯源、v9 ECHO 派生索引、v10 长文本向量、
 //   v11 构建审计迁移、v12 句子窗口向量、v13 原话内容分类、v14 句子窗口变更状态），
-//   v7 用例显式验证真实 v8-v14 前向迁移；
+//   v7 用例显式验证真实 v8-v15 前向迁移；
 //   不再套用测试夹具 SQL：
 //   夹具能复制的只是结构，复制不了「迁移本身是对的这一件事」。
 // ★ 每个失败用例都断言**目标库 ledger/batch 计数没变**，且**源文件哈希前后一致**。
@@ -61,7 +61,7 @@ function t(name, cond, detail) {
 const shaOf = (p) => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 
 // version 参数只用来造「不够新」的库（证明导入器会拒，而不是偷偷迁移）。
-// 完整 v14 空库模板只真实 migrate 一次，后续独立用例复制该只读模板，避免重复跑 24 次全量 FTS5/trigger 建表。
+// 完整 v15 空库模板只真实 migrate 一次，后续独立用例复制该只读模板，避免重复跑 24 次全量 FTS5/trigger 建表。
 let templateLatestDb = null;
 function makeDb(name, version) {
   const target = version === undefined ? SCHEMA_VERSION : version;
@@ -333,7 +333,7 @@ async function main() {
       const r = await runCli(['--source', src, '--sha256', shaOf(src), '--db', db]);
       const after = inspect(db);
       t('[schema] v8 库 → exit 4 / SCHEMA_DELTA_REQUIRED', r.status === 4 && r.receipt && r.receipt.code === 'SCHEMA_DELTA_REQUIRED', r.receipt && r.receipt.code);
-      t('[schema] 回执写明「库在 v8、代码要 v14」',
+      t('[schema] 回执写明「库在 v8、代码要 v15」',
         !!(r.receipt && r.receipt.detail && r.receipt.detail.schema
           && r.receipt.detail.schema.version === 8 && r.receipt.detail.schema.code === SCHEMA_VERSION),
         r.receipt && JSON.stringify(r.receipt.detail && r.receipt.detail.schema));
@@ -538,7 +538,7 @@ async function main() {
         rawMismatch.length === 0 && srcLines.length === 9, 'mismatch=' + rawMismatch.length + ' · srcLines=' + srcLines.length);
       t('[happy] 空行没有入库（只计数）', after.rows.length === 7 && srcLines[1] === '' && srcLines[5] === '   ', JSON.stringify([srcLines[1], srcLines[5]]));
       // 起点就是当前 schema；完整迁移史逐条不变，证明导入器没有迁移或改写 checksum。
-      t('[happy] 导入器没迁移、没改版本（库本来就是 v14）',
+      t('[happy] 导入器没迁移、没改版本（库本来就是 v15）',
         after.schemaVersion === SCHEMA_VERSION
         && before.schemaVersion === SCHEMA_VERSION
         && before.migrations.length === SCHEMA_VERSION
@@ -589,7 +589,7 @@ async function main() {
       t('[atomic] 账本 0 行、批次 0 行（批次凭据也回滚了）', after.ledger === pristine.ledger && after.batches === 0, 'ledger=' + after.ledger + ' batches=' + after.batches);
     },
 
-    // ── J. v7 → v14：保留 v7 起点与 v1–v7 历史，覆盖 v8-v14 实际迁移 ──
+    // ── J. v7 → v15：保留 v7 起点与 v1–v7 历史，覆盖 v8-v15 实际迁移 ──
     async (t) => {
       const db = makeDb('migrate-v7-v14', 7);
       const digestsV1to7 = MIGRATIONS.slice(0, 7).map(migrationDigest);
@@ -610,13 +610,13 @@ async function main() {
       let applied = null;
       try {
         applied = up.migrate().applied.map((m) => m.version);
-        t('[migrate] v7 起点逐项应用 v8-v14（v1-v7 不重跑）', JSON.stringify(applied) === '[8,9,10,11,12,13,14]', JSON.stringify(applied));
-        t('[migrate] 迁移后 ready 且为 v14', up.state.ready === true && up.state.current === 14, 'current=' + up.state.current);
-        const expectedV8to14 = MIGRATIONS.slice(7).map(migrationDigest);
-        const checksumsV8to14 = up.db.prepare('SELECT checksum FROM schema_migrations WHERE version >= 8 ORDER BY version').all();
-        t('[migrate] v8-v14 逐版本 checksum 对应当前迁移 SQL',
-          checksumsV8to14.length === 7 && checksumsV8to14.every((row, i) => row.checksum === expectedV8to14[i]),
-          checksumsV8to14.map((row, i) => (i + 8) + ':' + String(row.checksum).slice(0, 8)).join(' '));
+        t('[migrate] v7 起点逐项应用 v8-v15（v1-v7 不重跑）', JSON.stringify(applied) === '[8,9,10,11,12,13,14,15]', JSON.stringify(applied));
+        t('[migrate] 迁移后 ready 且为 v15', up.state.ready === true && up.state.current === 15, 'current=' + up.state.current);
+        const expectedV8to15 = MIGRATIONS.slice(7).map(migrationDigest);
+        const checksumsV8to15 = up.db.prepare('SELECT checksum FROM schema_migrations WHERE version >= 8 ORDER BY version').all();
+        t('[migrate] v8-v15 逐版本 checksum 对应当前迁移 SQL',
+          checksumsV8to15.length === 8 && checksumsV8to15.every((row, i) => row.checksum === expectedV8to15[i]),
+          checksumsV8to15.map((row, i) => (i + 8) + ':' + String(row.checksum).slice(0, 8)).join(' '));
         const hasTable = (name) => !!up.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
         const hasIndex = (name) => !!up.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name);
         t('[migrate] v9 派生索引表/FTS 与 v10 长文本向量结构存在',
@@ -689,7 +689,7 @@ try { await main(); } catch (err) { thrown = err; }
 if (thrown) t('自检本身没抛异常', false, thrown && thrown.stack ? thrown.stack.split('\n').slice(0, 5).join(' | ') : String(thrown));
 
 console.log('');
-console.log('=== 墨 JSONL 导入器自检 v14（临时目录：' + ROOT + '）===');
+console.log('=== 墨 JSONL 导入器自检 v15（临时目录：' + ROOT + '）===');
 console.log('');
 console.log(ok.join('\n'));
 if (bad.length) { console.log(''); console.log(bad.join('\n')); }

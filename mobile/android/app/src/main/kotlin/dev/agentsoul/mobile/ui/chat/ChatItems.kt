@@ -64,6 +64,8 @@ import dev.agentsoul.mobile.ui.theme.MotionChannel
 import dev.agentsoul.mobile.ui.components.leftBar
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.SoulPalette
+import dev.agentsoul.mobile.ui.components.ionPanel
+import dev.agentsoul.mobile.ui.theme.SoulThemeId
 import dev.agentsoul.mobile.ui.theme.SoulSpring
 import dev.agentsoul.mobile.ui.theme.blockShape
 import dev.agentsoul.mobile.ui.theme.mix
@@ -256,8 +258,12 @@ fun UserBubble(text: String, steer: Boolean, time: String?, onQuote: ((String) -
         Column(
             Modifier
                 .widthIn(max = maxW)
-                .clip(p.blockShape(13f))
-                .background(mix(p.surface2, accent, if (p.isEditorial) 0.14f else 0.12f))
+                .then(
+                    if (p.id == SoulThemeId.IonTide) Modifier.ionPanel(
+                        accent, RoundedCornerShape(19.dp, 19.dp, 6.dp, 19.dp), emphasis = .10f,
+                    ) else Modifier.clip(p.blockShape(13f))
+                        .background(mix(p.surface2, accent, if (p.isEditorial) 0.14f else 0.12f))
+                )
                 .combinedClickable(onClick = {}, onLongClick = { menu = true })
                 .padding(horizontal = 13.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -358,8 +364,12 @@ fun AssistantBlock(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
-                .clip(p.blockShape(13f))
-                .background(mix(p.surface1, role, if (streaming) 0.06f else 0.025f))
+                .then(
+                    if (p.id == SoulThemeId.IonTide) Modifier.ionPanel(
+                        role, RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp), focused = streaming,
+                    ) else Modifier.clip(p.blockShape(13f))
+                        .background(mix(p.surface1, role, if (streaming) 0.06f else 0.025f))
+                )
                 .combinedClickable(enabled = !streaming, onClick = {}, onLongClick = { menu = true })
                 .padding(horizontal = 15.dp, vertical = 11.dp)
                 .testTag(if (streaming) "assistant_streaming" else "assistant_msg"),

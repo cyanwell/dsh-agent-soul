@@ -883,8 +883,12 @@ pub struct EchoSearchItem {
     pub suppressed_by: Option<Value>,
     #[serde(default)]
     pub superseded: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub directed_coverage: Option<f64>,
+    #[serde(default)]
+    pub semantic_proposal: bool,
 }
 
 impl EchoSearchItem {
@@ -1098,6 +1102,14 @@ pub struct EchoSearchResponse {
     pub crag: Option<EchoCragVerdict>,
     #[serde(default)]
     pub hint: Option<String>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub match_count_complete: Option<bool>,
+    #[serde(default)]
+    pub evidence_plan: Option<Value>,
+    #[serde(default)]
+    pub channels: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1112,7 +1124,7 @@ pub struct EchoCragVerdict {
     #[serde(default)]
     pub abstain_reason: Option<String>,
     #[serde(default)]
-    pub locks: Vec<Value>,
+    pub locks: Value,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

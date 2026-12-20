@@ -343,7 +343,7 @@ impl EchoSubTab {
             Self::Hmm => "HMM 推理窗口",
             Self::IndexSync => "索引与同步",
             Self::Doctor => "15项体检与哨兵",
-            Self::Observatory => "神经观测台 v3.1",
+            Self::Observatory => "记忆观测台",
             Self::Diary => "日记档案",
         }
     }
@@ -1598,6 +1598,7 @@ pub struct PanelsState {
     pub search_error: Option<String>,
     pub open_busy: bool,
     pub open_ptr: Option<String>,
+    pub open_source_id: Option<String>,
     pub open_result: Option<EchoOpenResponse>,
     pub open_error: Option<String>,
 
@@ -1859,6 +1860,7 @@ impl Default for PanelsState {
             search_error: None,
             open_busy: false,
             open_ptr: None,
+            open_source_id: None,
             open_result: None,
             open_error: None,
 
@@ -2084,6 +2086,18 @@ impl Default for PanelsState {
 }
 
 impl PanelsState {
+    pub fn open_echo_evidence(&mut self, api:&crate::api::ApiHub, ptr:String, source_id:Option<String>) {
+        let source_id=source_id.filter(|s| !s.trim().is_empty());
+        self.open_busy=true;
+        self.open_ptr=Some(ptr.clone());
+        self.open_source_id=source_id.clone();
+        self.open_result=None;
+        self.open_error=None;
+        api.open_echo_ptr(ptr,source_id);
+    }
+    pub fn accepts_echo_reply(&self,ptr:&str,source_id:Option<&str>)->bool{
+        self.open_busy && self.open_ptr.as_deref()==Some(ptr) && self.open_source_id.as_deref()==source_id
+    }
     /// 供主窗口「绕边情绪流光边框」直接读取当前主动意图主导情绪标签。
     #[allow(dead_code)]
     pub fn current_mood_label(&self) -> &str {

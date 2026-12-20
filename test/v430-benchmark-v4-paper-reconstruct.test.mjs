@@ -285,8 +285,15 @@ test('parsePythonLiteral safely parses BEAM-style Python dicts and scanPrivacyLe
   assert.equal(scanPrivacyLeaks('logical ref: local://hive-memory-bench/chain/keys/keys.json').length, 0);
 });
 
-test('validate-v4-corpus verifies frozen 3,000-question corpus and rejects SHA-256 tampering', () => {
+test('a missing manifest cannot pass corpus validation', () => {
+  const res = validateV4Corpus({ corpusRoot: path.join(import.meta.dirname, 'fixtures', 'no-such-corpus') });
+  assert.equal(res.ok,false);
+  assert.match(res.errors[0], /^Missing manifest:/);
+});
+
+test('validate-v4-corpus verifies frozen 3,000-question corpus and rejects SHA-256 tampering', t => {
   const manifestPath = path.join(DEFAULT_CORPUS_ROOT, 'manifest.v4.json');
+  if (process.env.AGENT_SOUL_PUBLIC_CHECKOUT === '1' && !fs.existsSync(manifestPath)) return t.skip('The frozen 3,000-question corpus is external to the public checkout');
   assert.ok(fs.existsSync(manifestPath), `Compiled frozen corpus must exist at ${manifestPath}`);
 
   const res = validateV4Corpus({ corpusRoot: DEFAULT_CORPUS_ROOT });

@@ -3,7 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { builtinModules } from 'node:module';
-const cwd=process.cwd(), reportPath=path.resolve(cwd,'_forensics/ECHO-愿景审计-12-full-core-closure-20261119.md');
+const historical=process.argv.includes('--historical');
+const cwd=process.cwd(), reportPath=path.resolve(process.env.ECHO_FORENSICS_ROOT || path.join(cwd,'_forensics'),'ECHO-愿景审计-12-full-core-closure-20261119.md');
 const result={status:'BLOCKED',minExpectedFiles:132,expectedFiles:0,parsedFiles:0,copied:0,missing:0,hashMismatches:0,imports:{nodeBuiltins:0,thirdParty:0,relativeInternal:0,relativeExternal:0,nonliteral:0},dependencyInventory:{},errors:[]};
 let tempRoot,appRoot,cloneRemoved=false;
 const builtins=new Set(builtinModules.flatMap(x=>[x,x.startsWith('node:')?x.slice(5):'node:'+x]));
@@ -16,7 +17,8 @@ try{
   // First filesystem action is required to resolve the OS temp directory.
   const realTmp=await fs.realpath(os.tmpdir());
   tempRoot=await fs.mkdtemp(path.join(realTmp,'echo-closure-copy-preflight-'));appRoot=path.join(tempRoot,'app');await fs.mkdir(appRoot);
-  const report=await fs.readFile(reportPath,'utf8'), files=parse(report);result.parsedFiles=files.length;result.expectedFiles=files.length;for(const rel of ['package.json','package-lock.json','npm-shrinkwrap.json','pnpm-lock.yaml','yarn.lock','src/aurabot/package.json','node_modules','src/aurabot/node_modules']){try{const s=await fs.lstat(path.join(cwd,rel));result.dependencyInventory[rel]={present:true,type:s.isDirectory()?'directory':s.isFile()?'file':'other',bytes:s.isFile()?s.size:null}}catch(e){if(e.code==='ENOENT')result.dependencyInventory[rel]={present:false};else throw e}}if(files.length<132)throw Error('allowlist expanded to '+files.length+' (< 132)');
+  const files=historical?parse(await fs.readFile(reportPath,'utf8')):JSON.parse(await fs.readFile(path.join(cwd,'tools/fixtures/echo-core-v4-files.json'),'utf8')).files;
+if (!historical && (!files.includes('src/core-entry.mjs') || !files.includes('src/aurabot/adapter/mount.mjs') || files.length!==new Set(files).size)) throw Error('invalid static inventory');result.parsedFiles=files.length;result.expectedFiles=files.length;for(const rel of ['package.json','package-lock.json','npm-shrinkwrap.json','pnpm-lock.yaml','yarn.lock','src/aurabot/package.json','node_modules','src/aurabot/node_modules']){try{const s=await fs.lstat(path.join(cwd,rel));result.dependencyInventory[rel]={present:true,type:s.isDirectory()?'directory':s.isFile()?'file':'other',bytes:s.isFile()?s.size:null}}catch(e){if(e.code==='ENOENT')result.dependencyInventory[rel]={present:false};else throw e}}if(files.length<132)throw Error('allowlist expanded to '+files.length+' (< 132)');
   const realSource=await fs.realpath(cwd);
   for(const rel of files){const src=path.resolve(cwd,rel),dst=path.resolve(appRoot,rel);try{if(!inside(realSource,src)||!inside(appRoot,dst))throw Error('containment failure');const st=await fs.lstat(src);if(st.isSymbolicLink()||!st.isFile())throw Error('source reparse/non-file rejected');if(!inside(realSource,await fs.realpath(src)))throw Error('canonical source escape');try{const d=await fs.lstat(dst);if(d.isSymbolicLink()||!d.isFile())throw Error('unsafe target');throw Error('target exists')}catch(e){if(e.code!=='ENOENT')throw e}await fs.mkdir(path.dirname(dst),{recursive:true});await fs.copyFile(src,dst,fs.constants.COPYFILE_EXCL);const d=await fs.lstat(dst);if(d.isSymbolicLink()||!d.isFile())throw Error('copied target unsafe');const [a,b]=await Promise.all([hash(src),hash(dst)]);if(a.sha256!==b.sha256||a.bytes!==b.bytes)result.hashMismatches++;else result.copied++}catch(e){if(e.code==='ENOENT')result.missing++;result.errors.push(rel+': '+e.message)}}
   const cloneReal=await fs.realpath(appRoot);if(!inside(await fs.realpath(tempRoot),cloneReal))throw Error('clone canonical containment failed');

@@ -281,6 +281,11 @@ export const MCP_WRITE_MANIFEST = {
 };
 
 export const MCP_TOOL_NAMES = Object.keys(MCP_WRITE_MANIFEST);
+// These are exposed only by the optional AuraBot coordinator. The global
+// write policy still governs every name, including an unmounted adapter.
+export const OPTIONAL_AURABOT_TOOL_NAMES = Object.freeze(['aurabot_status','aurabot_qq_send','aurabot_call']);
+export const CORE_MCP_TOOL_NAMES = Object.freeze(MCP_TOOL_NAMES.filter(name => !OPTIONAL_AURABOT_TOOL_NAMES.includes(name)));
+
 
 /** 工具这次调用用的是哪个 action。没给就用工具自己的默认（必须与 callTool 同字面）。 */
 export function mcpAction(tool, args) {

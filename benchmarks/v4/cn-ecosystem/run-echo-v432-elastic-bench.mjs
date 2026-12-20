@@ -239,8 +239,8 @@ export async function createElasticSubtierBaseCache({
     throw new Error(`Pooling mismatch! expected="last_token", actual=${JSON.stringify(embedder.fingerprint.pooling)}`);
   }
 
-  const sha12 = String(embedder.fingerprint.modelSha256 || 'unknown').slice(0, 12);
-  const diskCachePath = cacheDir ? path.join(cacheDir, `elastic-${subtier}-${sha12}-1024d-cache.jsonl`) : null;
+  const spaceKey = crypto.createHash('sha256').update(JSON.stringify(embedder.fingerprint)).digest('hex');
+  const diskCachePath = cacheDir ? path.join(cacheDir, `elastic-${subtier}-${spaceKey}-1024d-cache.jsonl`) : null;
   const docCache1024 = new Map();
   const queryCache1024 = new Map();
 
@@ -405,10 +405,11 @@ export async function createElasticSubtierBaseCache({
   };
 }
 
-function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k }) {
+export function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k }) {
   const byQid = new Map(armResult.results.map((r) => [r.queryId, r]));
   const lats = [];
-  let posTotal = 0; let posRecallSum = 0; let posHitAny = 0; let posMrrSum = 0;
+  let posTotal = 0, posRecallSum = 0, posHitAny = 0, posMrrSum = 0;
+  let missingReferenceCount = 0;
   let absTotal = 0; let absTp = 0; let absFp = 0; let totalTokens = 0;
   const perQHitBinary = [];
 
@@ -427,11 +428,13 @@ function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k 
       if (abstained) absFp += 1;
       const goldSet = goldSetFn(q);
       const hitIds = hits.map((h) => h.id);
-      const matched = hitIds.filter((id) => goldSet.has(id));
-      const rec = goldSet.size > 0 ? Math.min(1, matched.length / goldSet.size) : (hitIds.length > 0 ? 1 : 0);
+      const matched = new Set(hitIds.filter((id) => goldSet.has(id)));
+      if (goldSet.size===0) missingReferenceCount++;
+      // Conservative fixed denominator. Report the labeled subset separately.
+      const rec = goldSet.size > 0 ? matched.size / goldSet.size : 0;
       posRecallSum += rec;
-      if (matched.length > 0) posHitAny += 1;
-      perQHitBinary.push(matched.length > 0 ? 1 : 0);
+      if (matched.size > 0) posHitAny += 1;
+      perQHitBinary.push(matched.size > 0 ? 1 : 0);
       const firstIdx = hitIds.findIndex((id) => goldSet.has(id));
       if (firstIdx >= 0) posMrrSum += 1 / (firstIdx + 1);
     }
@@ -439,6 +442,8 @@ function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k 
   return {
     denominator: questions.length,
     positiveCount: posTotal,
+    missingReferenceCount,
+    labeledRecallAtK: posTotal>missingReferenceCount ? round4(posRecallSum/(posTotal-missingReferenceCount)) : null,
     abstentionCount: absTotal,
     recallAtK: round4(posRecallSum / Math.max(1, posTotal)),
     hitAnyAtK: round4(posHitAny / Math.max(1, posTotal)),
@@ -455,7 +460,15 @@ function gradeStd(questions, armResult, docTextMap, { goldSetFn, isAbstainFn, k 
   };
 }
 
-function buildTrackDatasets(corpusRoot) {
+export function buildTrackDatasets(corpusRoot, {holdout = false, holdoutSeed = 20261220} = {}) {
+  // Hold out unseen questions (not unseen conversations). Never pass labels
+  // or gold IDs to a ranker. Fix the split before scoring any new routes.
+  const remaining = (pool, original) => {
+    const seen = new Set(original.map(q=>String(q.id)));
+    const normalize = s=>String(s).normalize('NFKC').toLowerCase().replace(/[\p{P}\s]+/gu, '');
+    const texts = new Set(original.map(q=>normalize(q.question)));
+    return pool.filter(q=>!seen.has(String(q.id)) && !texts.has(normalize(q.question)));
+  };
   const tracksDir = path.join(corpusRoot, 'tracks');
 
   // T1
@@ -463,7 +476,11 @@ function buildTrackDatasets(corpusRoot) {
   const rawLme = JSON.parse(fs.readFileSync(path.join(corpusRoot, 'raw', 'longmemeval_s_cleaned.json'), 'utf8'));
   const t1Pos = stratifiedSample(t1All.filter((q) => !q.isUnanswerable), (q) => q.category, 40, { seed: EVAL_SEED, mode: 'proportional' });
   const t1Abs = deterministicShuffle(t1All.filter((q) => q.isUnanswerable), EVAL_SEED + 11).slice(0, 8);
-  const t1Questions = [...t1Pos, ...t1Abs];
+  const t1Pool = remaining(t1All, [...t1Pos, ...t1Abs]);
+  const t1Questions = holdout ? [
+    ...stratifiedSample(t1Pool.filter(q=>!q.isUnanswerable), q=>q.category, 40, {seed:holdoutSeed,mode:'proportional'}),
+    ...deterministicShuffle(t1Pool.filter(q=>q.isUnanswerable),holdoutSeed+11).slice(0,8),
+  ] : [...t1Pos,...t1Abs];
   const t1RawDocs = []; const t1DocTextMap = new Map(); const t1GoldMap = new Map();
   for (const q of t1Questions) {
     const rawItem = rawLme[q.rawIndex];
@@ -485,8 +502,13 @@ function buildTrackDatasets(corpusRoot) {
   // T2
   const t2All = readJsonl(path.join(tracksDir, 't2_en_multisession.jsonl'));
   const rawLocomo = JSON.parse(fs.readFileSync(path.join(corpusRoot, 'raw', 'locomo10.json'), 'utf8'));
-  const t2Core = stratifiedSample(t2All.filter((q) => q.split === 'core'), (q) => q.category, 120, { seed: EVAL_SEED, mode: 'proportional' });
-  const t2Cat5 = deterministicShuffle(t2All.filter((q) => q.split === 'cat5_adversarial' || q.categoryCode === 5 || q.shouldAbstain), EVAL_SEED + 22).slice(0, 40);
+  let t2Core = stratifiedSample(t2All.filter((q) => q.split === 'core'), (q) => q.category, 120, { seed: EVAL_SEED, mode: 'proportional' });
+  let t2Cat5 = deterministicShuffle(t2All.filter((q) => q.split === 'cat5_adversarial' || q.categoryCode === 5 || q.shouldAbstain), EVAL_SEED + 22).slice(0, 40);
+  if (holdout) {
+    const fresh=remaining(t2All,[...t2Core,...t2Cat5]);
+    t2Core=stratifiedSample(fresh.filter(q=>q.split==='core'),q=>q.category,120,{seed:holdoutSeed+1,mode:'proportional'});
+    t2Cat5=deterministicShuffle(fresh.filter(q=>q.split==='cat5_adversarial' || q.categoryCode===5 || q.shouldAbstain),holdoutSeed+22).slice(0,40);
+  }
   const t2Questions = [...t2Core, ...t2Cat5];
   const t2RawDocs = []; const t2DocTextMap = new Map(); const diaIdToDocId = new Map();
   for (let cIdx = 0; cIdx < rawLocomo.length; cIdx += 1) {
@@ -587,6 +609,7 @@ function buildTrackDatasets(corpusRoot) {
   const docsByConv = new Map();
   for (const d of t5RawDocs) { if (!docsByConv.has(d.scope)) docsByConv.set(d.scope, []); docsByConv.get(d.scope).push(d); }
   const t5GoldMap = new Map();
+  const t5WeakLabels = new Set();
   for (const q of t5Questions) {
     const gSet = new Set();
     const cid = String(q.conversationId);
@@ -597,6 +620,7 @@ function buildTrackDatasets(corpusRoot) {
       }
     }
     if (gSet.size === 0 && !q.isUnanswerable) {
+      t5WeakLabels.add(q.id);
       const convDocs = docsByConv.get(`beam-${cid}`) || [];
       const ansTerms = String(q.answer || '').toLowerCase().match(/[a-z0-9][a-z0-9._-]{2,}/g) || [];
       const uniqTerms = Array.from(new Set(ansTerms.filter((t) => !['the', 'and', 'for', 'with', 'that', 'this', 'from', 'based', 'provided', 'chat'].includes(t))));
@@ -629,7 +653,7 @@ function buildTrackDatasets(corpusRoot) {
     t2: { core: t2Core, cat5: t2Cat5, questions: t2Questions, rawDocs: t2RawDocs, docTextMap: t2DocTextMap, goldMap: t2GoldMap },
     t3: { questions: t3Questions, rawDocs: t3RawDocs, commitById: t3CommitById },
     t4: { fixture: frozenT4Fixture, docTextMap: t4DocTextMap },
-    t5: { questions: t5Questions, rawDocs: t5RawDocs, docTextMap: t5DocTextMap, goldMap: t5GoldMap },
+    t5: { questions: t5Questions, rawDocs: t5RawDocs, docTextMap: t5DocTextMap, goldMap: t5GoldMap, weakLabels: t5WeakLabels },
     t6: { questions: t6Questions, opaqueDocsRaw: t6OpaqueDocsRaw, opaqueTextByPtr: t6OpaqueTextByPtr, structuralIndex: t6StructuralIndex, q54Strings: t6Q54Strings },
   };
 }

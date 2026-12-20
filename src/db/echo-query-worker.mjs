@@ -2,6 +2,7 @@
 // 避免在十余 GB 生产 meta.sqlite 上，每次 /api/echo/search 都在 Node 主线程触发
 // echo_words_fts 全表 GROUP BY 扫描（耗时 14–107 秒），彻底消除主线程冻结。
 
+import { embeddingIdentity, matchesRegisteredSpace, getFallbackProvider } from './echo-vector-space.mjs';
 import { isMainThread, parentPort, SHARE_ENV, Worker, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { statSync } from 'node:fs';
@@ -198,27 +199,6 @@ function readWindowObserver(db, dbPath) {
   }
 }
 
-function lookupFallbackEmbedderEntry(fbMap, modelMeta) {
-  if (!fbMap || !modelMeta) return null;
-  const keys = [
-    modelMeta.dimension,
-    modelMeta.dimension != null ? String(modelMeta.dimension) : null,
-    modelMeta.modelKey,
-    modelMeta.modelId,
-  ].filter((k) => k !== null && k !== undefined && k !== '');
-  if (fbMap instanceof Map) {
-    for (const k of keys) {
-      if (fbMap.has(k)) return fbMap.get(k);
-    }
-    return null;
-  }
-  if (typeof fbMap === 'object') {
-    for (const k of keys) {
-      if (Object.prototype.hasOwnProperty.call(fbMap, k) && fbMap[k]) return fbMap[k];
-    }
-  }
-  return null;
-}
 
 /** Dispatch file-backed hybrid retrieval while keeping model callbacks with their owners. */
 export function queryHybridInWorker(db, query, options, defaultGenome) {
@@ -254,11 +234,11 @@ export function queryHybridInWorker(db, query, options, defaultGenome) {
   const hasFallbackEmbedder = typeof resolveEmbedderForModel === 'function' || hasFallbackMap;
   if (hasFallbackEmbedder) {
     callbacks.embedFallback = async (modelMeta, texts) => {
-      let provider = lookupFallbackEmbedderEntry(fallbackEmbedders, modelMeta);
+      let provider = getFallbackProvider(fallbackEmbedders, modelMeta);
       if (!provider && typeof resolveEmbedderForModel === 'function') {
         provider = await resolveEmbedderForModel(modelMeta);
       }
-      if (!provider) return [];
+      if (!provider || !matchesRegisteredSpace(provider.embedder || provider, modelMeta.space)) return [];
       if (Array.isArray(provider) || ArrayBuffer.isView(provider)) {
         return [{ vector: provider }];
       }
@@ -288,6 +268,8 @@ export function queryHybridInWorker(db, query, options, defaultGenome) {
     genome: rest.genome ?? defaultGenome,
     ternaryEndpoint: resolveTernaryKernelEndpoint(rest.ternaryEndpoint || rest.kernelEndpoint || null),
     ...(callbacks.embed ? { embedder: {
+      fingerprint: embeddingIdentity(embedder),
+      deferred: embedder.deferred === true,
       dimension: embedder.dimension || embedder.fingerprint?.dimension || embedder.modelSpec?.dimension,
       modelId: embedder.fingerprint?.modelId || embedder.modelSpec?.modelId || embedder.modelId,
     } } : {}),
@@ -987,6 +969,11 @@ function serveFtsQueries() {
       const timedOut = Boolean(res.timedOut);
       const matchCountComplete = Boolean(res.matchCountComplete);
       const primaryFace = wordsFace || summariesFace || {};
+      const receipt = (face,n) => ({
+        skipped: !face, hits:n,
+        exhausted: !face || (!face.timedOut && Boolean(face.exhausted)),
+        scanned:Number(face?.scanned || 0),
+      });
 
       parentPort.postMessage({
         id,
@@ -999,6 +986,8 @@ function serveFtsQueries() {
         timedOut,
         matchCountComplete,
         aligned: true,
+        perSurface:{words:receipt(wordsFace,wordItems.length), summaries:receipt(summariesFace,summaryItems.length)},
+        filters:{limitPerSurface:limit, since:since||null, until:until||null, timeComparedAs:'julianday-instant'},
         fallback: res.fallback || {
           used: false,
           from: 'strict_and',

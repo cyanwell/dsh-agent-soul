@@ -146,7 +146,7 @@ impl Live2DAction {
 
     pub fn speech_for_theme(self, theme: ThemeId) -> &'static str {
         match theme {
-            ThemeId::SpatialAstralStudy => self.default_speech(),
+            ThemeId::SpatialAstralStudy | ThemeId::IonTide => self.default_speech(),
             ThemeId::GeminiStarcat => match self {
                 Self::Idle => "午夜星穹已连线，异色双星轨静候你的指令。",
                 Self::Happy => "星辉在耳畔闪烁——今天也要一起愉快前行！",
@@ -881,6 +881,7 @@ impl Live2DState {
                     });
                 }
                 let whisper = match theme {
+                    ThemeId::IonTide => "月蝶星潮已点亮。咱们接着上次的进度吧。",
                     ThemeId::SpatialAstralStudy => "星穹液璃已点亮——月夜书房与灵动岛已就绪。",
                     ThemeId::ObsidianPrism => "玄曜棱镜已校准——翡翠核芯与棱镜仪轨展开。",
                     ThemeId::NeoCeladonEditorial => "天青宋韵已铺展——宣纸乌丝栏伴你静心创作。",
@@ -2000,6 +2001,7 @@ pub struct Live2DTextureBank {
     textures: HashMap<&'static str, TextureHandle>,
     theme_loaded: [bool; ThemeId::COUNT],
     theme_backdrops: [Option<TextureHandle>; ThemeId::COUNT],
+    ion_scenery_cache: [std::sync::OnceLock<Option<TextureHandle>>; 2],
     theme_textures: [HashMap<&'static str, TextureHandle>; ThemeId::COUNT],
 }
 
@@ -2016,6 +2018,7 @@ impl Live2DTextureBank {
             textures: HashMap::new(),
             theme_loaded: [false; ThemeId::COUNT],
             theme_backdrops: std::array::from_fn(|_| None),
+            ion_scenery_cache: std::array::from_fn(|_| std::sync::OnceLock::new()),
             theme_textures: std::array::from_fn(|_| HashMap::new()),
         }
     }
@@ -2068,9 +2071,11 @@ impl Live2DTextureBank {
         self.theme_loaded[idx] = true;
         let assets = discover_theme_assets(self.app_root.as_deref(), theme);
         let tag = theme.as_str();
-        if let Some(bg_path) = &assets.backdrop {
-            self.theme_backdrops[idx] =
-                load_texture_from_file(ctx, &format!("bg_theme_{tag}"), bg_path, 2048);
+        if theme != ThemeId::IonTide {
+            if let Some(bg_path) = &assets.backdrop {
+                self.theme_backdrops[idx] =
+                    load_texture_from_file(ctx, &format!("bg_theme_{tag}"), bg_path, 2048);
+            }
         }
         for (slot, path) in &assets.poses {
             if let Some(tex) =
@@ -2101,6 +2106,9 @@ impl Live2DTextureBank {
         self.loaded = false;
         self.nebula_bg = None;
         self.workshop_bg = None;
+        for slot in &mut self.ion_scenery_cache {
+            slot.take();
+        }
         self.textures.clear();
         for idx in 0..ThemeId::COUNT {
             self.theme_loaded[idx] = false;
@@ -2111,6 +2119,11 @@ impl Live2DTextureBank {
 
     /// 切换主题时释放除 `keep` 之外其余主题已缓存的 2K 背景与立绘纹理，防止来回试穿/切换导致显存单调增长。
     pub fn release_inactive_theme_textures(&mut self, keep: ThemeId) {
+        if keep != ThemeId::IonTide {
+            for slot in &mut self.ion_scenery_cache {
+                slot.take();
+            }
+        }
         let keep_idx = theme_slot(keep);
         for idx in 0..ThemeId::COUNT {
             if idx != keep_idx {
@@ -2124,7 +2137,12 @@ impl Live2DTextureBank {
     /// 当前仍驻留在 GPU 纹理槽中的 `TextureHandle` 总数（用于低功耗模式显存释放回归单测）。
     #[cfg(test)]
     pub fn cached_texture_count(&self) -> usize {
-        let mut count = self.textures.len();
+        let mut count = self.textures.len()
+            + self
+                .ion_scenery_cache
+                .iter()
+                .filter(|s| s.get().is_some_and(Option::is_some))
+                .count();
         if self.nebula_bg.is_some() {
             count += 1;
         }
@@ -2143,6 +2161,36 @@ impl Live2DTextureBank {
     #[allow(dead_code)]
     pub fn active_theme(&self) -> ThemeId {
         self.active_theme
+    }
+
+    /// The editor wallpaper contains a portrait. The stage and companion
+    /// surfaces can only select an empty sky and sea from this separate cache.
+    pub fn ion_scenery(&self, ctx: &egui::Context, wide: bool) -> Option<&TextureHandle> {
+        if crate::theme::is_low_power_lite_mode() {
+            return None;
+        }
+        let slot = if wide { 0 } else { 1 };
+        self.ion_scenery_cache[slot]
+            .get_or_init(|| {
+                let source: &[u8] = if wide {
+                    include_bytes!("../assets/v22/themes/agentsoul-ion/stage-sea-wide.webp")
+                } else {
+                    include_bytes!("../assets/v22/themes/agentsoul-ion/stage-sea-portrait.webp")
+                };
+                let rgba = image::load_from_memory(source).ok()?.into_rgba8();
+                let dims = [rgba.width() as usize, rgba.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw());
+                Some(ctx.load_texture(
+                    if wide {
+                        "ion_stage_ocean_wide"
+                    } else {
+                        "ion_stage_ocean_tall"
+                    },
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ))
+            })
+            .as_ref()
     }
 
     /// 返回指定主题的专属舞台背景纹理（未就绪时优雅回退通用星云底图）。
@@ -2543,6 +2591,19 @@ pub fn render_live2d_stage_v24(
                 let veil = with_alpha(tp.bg_void, if tp.is_light { 14 } else { 18 });
                 painter.rect_filled(rect, CornerRadius::ZERO, veil);
             }
+        } else if cur_theme == ThemeId::IonTide {
+            let wide = rect.aspect_ratio() >= 1.15;
+            if let Some(sea) = bank.ion_scenery(ui.ctx(), wide) {
+                let uv = cover_uv(rect, sea.size_vec2());
+                painter.image(
+                    sea.id(),
+                    rect,
+                    uv,
+                    Color32::from_white_alpha((255. * theme_ease).round() as u8),
+                );
+            } else {
+                crate::ui_kit::paint_ion_sky(&painter, rect, wide);
+            }
         } else if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
             let uv = cover_uv(rect, bg.size_vec2());
             let cur_bg_a = (theme_ease * 248.0).round() as u8;
@@ -2900,6 +2961,7 @@ pub fn render_live2d_stage_v24(
             mk_stroke(1.4, aura),
         );
         let fallback_title = match cur_theme {
+            ThemeId::IonTide => "AgentSoul 灵境 · 月蝶星潮",
             ThemeId::SpatialAstralStudy => {
                 "AgentSoul 灵境 · 墨曜蝶影\n（未发现本地立绘 PNG，已启用矢量守护形态）"
             }
@@ -5979,6 +6041,11 @@ fn render_golden_stage_left_deck(
             }
         }
 
+        ThemeId::IonTide => {
+            let bounds = Rect::from_min_size(pos2(deck_left, top_y + 10.), vec2(deck_w, deck_h));
+            return crate::ion::stage_deck(ui, painter, bounds, tp, telem);
+        }
+
         // ── 11 · Gemini 星语猫娘 / 12-14 社区旗舰主题：签名态势脉冲卡 + 记忆日志卡 ──
         ThemeId::GeminiStarcat
         | ThemeId::P3rReload
@@ -6017,7 +6084,11 @@ fn render_golden_stage_left_deck(
             painter.text(
                 star_r.left_top() + vec2(18.0, 14.0),
                 Align2::LEFT_TOP,
-                "STARCAT CONSTELLATION // 双星轨脉冲",
+                if theme == ThemeId::GeminiStarcat {
+                    "STARCAT CONSTELLATION // 双星轨脉冲"
+                } else {
+                    theme.display_name()
+                },
                 FontId::monospace(11.0),
                 tp.accent_primary,
             );
@@ -6034,7 +6105,11 @@ fn render_golden_stage_left_deck(
             painter.text(
                 star_r.left_bottom() + vec2(18.0, -14.0),
                 Align2::LEFT_BOTTOM,
-                "异色瞳星辉金×蔷薇粉 · 点击开启内核诊断",
+                if theme == ThemeId::GeminiStarcat {
+                    "异色瞳星辉金×蔷薇粉 · 点击开启内核诊断"
+                } else {
+                    "点击开启内核诊断"
+                },
                 FontId::proportional(11.0),
                 tp.text_muted,
             );
@@ -6063,7 +6138,7 @@ fn render_golden_stage_left_deck(
             painter.text(
                 log_r.left_top() + vec2(18.0, 14.0),
                 Align2::LEFT_TOP,
-                format!("STARLIGHT LOG · {} ENTRIES", telem.memory_entries),
+                format!("ECHO   /   记忆记录  ·  {}", telem.memory_entries),
                 FontId::monospace(11.0),
                 tp.accent_secondary,
             );
@@ -6077,7 +6152,7 @@ fn render_golden_stage_left_deck(
             painter.text(
                 log_r.left_bottom() + vec2(18.0, -12.0),
                 Align2::LEFT_BOTTOM,
-                format!("活跃会话 {} · 点击翻阅星语记忆", telem.session_count),
+                format!("活跃会话 {} · 打开记忆中枢", telem.session_count),
                 FontId::proportional(11.0),
                 tp.text_muted,
             );
@@ -6576,6 +6651,7 @@ fn draw_stage_status_card(
     painter.circle_filled(dot_c, 3.0, aura);
 
     let world_tag = match state.active_theme {
+        ThemeId::IonTide => "月蝶星潮",
         ThemeId::SpatialAstralStudy => "墨曜蝶影",
         ThemeId::AbyssalBiolume => "深海鲸歌",
         ThemeId::ObsidianPrism => "玄曜棱镜",
@@ -6765,8 +6841,12 @@ fn render_proactive_cue_bubble(
         rect.top() + 148.0,
         (rect.bottom() - 154.0).max(rect.top() + 148.0),
     );
-    let bubble_r =
-        Rect::from_center_size(pos2(target_x, base_y + float_y), vec2(bubble_w, bubble_h));
+    let bubble_center = if tp.id == ThemeId::IonTide {
+        ion_caption_row(rect, draw_rect.center().x, (min_cx, max_cx), true)
+    } else {
+        pos2(target_x, base_y + float_y)
+    };
+    let bubble_r = Rect::from_center_size(bubble_center, vec2(bubble_w, bubble_h));
 
     let resp = ui.interact(
         bubble_r,
@@ -6897,6 +6977,18 @@ fn render_proactive_cue_bubble(
     false
 }
 
+/// Reserve two subtitle rows near the hem. Neither the face nor the
+/// lower-left action dock is an appropriate anchor for a reading surface.
+fn ion_caption_row(stage: Rect, anchor_x: f32, center_limits: (f32, f32), cue: bool) -> Pos2 {
+    let y = if cue {
+        stage.bottom() - 162.
+    } else {
+        stage.bottom() - 92.
+    };
+    let x = anchor_x.clamp(center_limits.0, center_limits.1.max(center_limits.0));
+    pos2(x, y.max(stage.top() + stage.height() * 0.52))
+}
+
 fn draw_speech_bubble(
     painter: &Painter,
     rect: Rect,
@@ -6939,7 +7031,12 @@ fn draw_speech_bubble(
     let target_x = (draw_rect.right() - 10.0).clamp(min_cx, max_cx);
     let lift_y = (1.0 - enter) * 9.0;
     let target_y = (draw_rect.top() + 56.0).max(rect.top() + 86.0) + lift_y;
-    let bubble_rect = Rect::from_center_size(pos2(target_x, target_y), vec2(bubble_w, 42.0));
+    let bubble_center = if tp.id == ThemeId::IonTide {
+        ion_caption_row(rect, draw_rect.center().x, (min_cx, max_cx), false)
+    } else {
+        pos2(target_x, target_y)
+    };
+    let bubble_rect = Rect::from_center_size(bubble_center, vec2(bubble_w, 42.0));
 
     let bg_a = ((tp.bg_glass_strong.a() as f32) * vis)
         .round()
@@ -6966,6 +7063,12 @@ fn draw_speech_bubble(
         style.border_color,
         ((style.border_color.a() as f32) * vis) as u8,
     );
+    if tp.id == ThemeId::IonTide {
+        style.fill_top = with_alpha(style.fill_top, bg_a);
+        style.fill_bottom = with_alpha(style.fill_bottom, bg_a);
+        style.border_color_alt = with_alpha(tp.specular_rim, (72.0 * vis) as u8);
+        style.shimmer_strength *= vis;
+    }
     crate::soul_gfx::paint_sdf_surface(painter, bubble_rect, &style);
 
     painter.text(
@@ -8738,6 +8841,7 @@ fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f3
             | ThemeId::HorizonPorcelain
             | ThemeId::HorizonVoid
             | ThemeId::TideLetterR2
+            | ThemeId::IonTide
             | ThemeId::EndfieldIndustrial => {
                 let tp = theme.palette();
                 match i % 4 {
@@ -9833,6 +9937,22 @@ mod tests {
             }
         }
         set_active_theme(ThemeId::AstralLiquidGlass);
+    }
+
+    #[test]
+    fn ion_caption_rows_do_not_cover_face_or_dock() {
+        for (width, height) in [(960., 493.), (1360., 773.), (1840., 984.)] {
+            let r = Rect::from_min_size(pos2(10., 50.), vec2(width, height));
+            for shift in [0., 344.] {
+                let limits = (r.left() + 170., r.right() - 170. - shift);
+                let cue = ion_caption_row(r, r.center().x + 180., limits, true);
+                let caption = ion_caption_row(r, r.center().x + 180., limits, false);
+                assert!(cue.y - 34. > r.top() + height * 0.45);
+                assert!(cue.y + 34. < caption.y - 21.);
+                assert!(caption.y + 21. < r.bottom() - 58.);
+                assert!(caption.x + 138. <= r.right() - shift);
+            }
+        }
     }
 
     #[test]

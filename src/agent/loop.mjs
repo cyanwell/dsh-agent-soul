@@ -79,6 +79,7 @@ import {
 import {
   CCP_VERSION,
   buildCcpTailSections,
+  reconcileHandoff,
   buildCcpReport,
 } from '../memory/huanqi/context-compiler.mjs';
 import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
@@ -983,8 +984,10 @@ export class AgentLoop {
     try {
       const disp = this.__hmmDispatcher;
       if (disp && typeof disp.getLoadedChainBlock === 'function') {
-        const chainBlock = String(disp.getLoadedChainBlock(sessionId) || '').trim();
-        if (chainBlock) tailSections.push({ id: 'hmm-chain', text: chainBlock });
+        const slot = typeof disp.getLoadedChainEvidence === 'function' ? disp.getLoadedChainEvidence(sessionId) : null;
+        const chainBlock = String(slot?.text ?? disp.getLoadedChainBlock(sessionId) ?? '').trim();
+        if (chainBlock) tailSections.push({ id: 'hmm-chain', text: chainBlock,
+          ...(slot?.ptr ? {ptr:slot.ptr, sourceId:slot.sourceId} : {}) });
       }
     } catch { /* ignore */ }
     try {
@@ -1910,6 +1913,15 @@ export class AgentLoop {
     let cachedCanonicalSpecs = [];
     // ★ v3.0 / v3.1 / v4.3 ECHO 统一神经记忆总线 + 单一代际预算账户整轮冻结态（Step 1 创建唯一代际并贯通至最终发送前一次性提交）
     let frozenEchoKernelSection = null;
+    const turnPresentedEvidence = [];
+    const turnDeliveredIds = new Set();
+    const turnDeliveredEvidence = new Map();
+    const noteDelivery = (entry) => {
+      const pair = {ptr:entry.ptr,sourceId:entry.echoSourceId || entry.sourceId || null};
+      turnDeliveredEvidence.set(JSON.stringify(pair),pair);
+      turnDeliveredIds.add(entry.ptr);
+    };
+    let turnRejectedPages = [];
     let turnEchoTraceId = null;
     let turnEchoTrace = null;
     let turnBudgetSnapshot = null;
@@ -2493,7 +2505,10 @@ export class AgentLoop {
                 });
               }
               // P0-05: 冷回页只走 stagedPageIns 统一预算结算通道，绝不通过固定 frozenEchoKernelSection 重复注入！
-              const sec = formatReflexTailSection(kRes, { excludeStagedColdPageIns: true });
+              turnRejectedPages = Array.isArray(kRes.rejectedColdPageIns) ? kRes.rejectedColdPageIns : [];
+              const sec = formatReflexTailSection(kRes, {
+                excludeStagedColdPageIns: true, evidenceOut: turnPresentedEvidence,
+              });
               if (sec) frozenEchoKernelSection = sec;
             }
           }
@@ -2740,7 +2755,8 @@ export class AgentLoop {
       const stepTailSections = buildCcpTailSections({
         focusSection: focusTailSection,
         memorySections: [
-          ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+          ...reconcileHandoff(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : [],
+            turnPresentedEvidence, turnStagedPageIns, turnRejectedPages),
           frozenEchoKernelSection,
           ...frozenPluginTailSections,
           runtimeCtxSection,
@@ -3079,39 +3095,43 @@ export class AgentLoop {
         return finishAborted('before-llm');
       }
 
-      // ★ P0-05：最终发送前校验单一代际预算结算结果；仅当结算 ok === true 时一次性提交工作集 activePtrs！
-      if (!turnPageInsCommitted && turnBudgetSnapshot && prepared?.budgetSettlement) {
-        const finalSettle = prepared.budgetSettlement;
-        if (finalSettle.ok === true) {
-          let commitRes = null;
-          if (this.__echoKernel && typeof this.__echoKernel.commitPageIns === 'function') {
-            commitRes = this.__echoKernel.commitPageIns({
+      // Validate the settlement before sending. Commit page residency only
+      // after the accepted attempt, including the rebuilt overflow retry.
+      const settleDeliveredPages = () => {
+        if (!turnPageInsCommitted && turnBudgetSnapshot && prepared?.budgetSettlement) {
+          const finalSettle = prepared.budgetSettlement;
+          if (finalSettle.ok === true) {
+            let commitRes = null;
+            if (this.__echoKernel && typeof this.__echoKernel.commitPageIns === 'function') {
+              commitRes = this.__echoKernel.commitPageIns({
+                sessionId,
+                generationId: turnBudgetSnapshot.generationId,
+                settlement: finalSettle,
+                workingSetRegistry: this.__pagedOutRegistry,
+                acceptedEchoItems: turnEchoAcceptedCount,
+              });
+            } else if (this.__pagedOutRegistry && typeof this.__pagedOutRegistry.commitActivePtrs === 'function') {
+              commitRes = this.__pagedOutRegistry.commitActivePtrs(sessionId, finalSettle, {
+                generationId: turnBudgetSnapshot.generationId,
+                acceptedEchoItems: turnEchoAcceptedCount,
+              });
+            }
+            if (commitRes && commitRes.committed === true) {
+              turnPageInsCommitted = true;
+            }
+          } else if (this.__echoKernel && typeof this.__echoKernel.commitPageIns === 'function') {
+            // 结算不可行（INFEASIBLE_HARD_BUDGET）：只记录撤销，绝不污染工作集热页
+            this.__echoKernel.commitPageIns({
               sessionId,
               generationId: turnBudgetSnapshot.generationId,
               settlement: finalSettle,
               workingSetRegistry: this.__pagedOutRegistry,
               acceptedEchoItems: turnEchoAcceptedCount,
             });
-          } else if (this.__pagedOutRegistry && typeof this.__pagedOutRegistry.commitActivePtrs === 'function') {
-            commitRes = this.__pagedOutRegistry.commitActivePtrs(sessionId, finalSettle, {
-              generationId: turnBudgetSnapshot.generationId,
-              acceptedEchoItems: turnEchoAcceptedCount,
-            });
           }
-          if (commitRes && commitRes.committed === true) {
-            turnPageInsCommitted = true;
-          }
-        } else if (this.__echoKernel && typeof this.__echoKernel.commitPageIns === 'function') {
-          // 结算不可行（INFEASIBLE_HARD_BUDGET）：只记录撤销，绝不污染工作集热页
-          this.__echoKernel.commitPageIns({
-            sessionId,
-            generationId: turnBudgetSnapshot.generationId,
-            settlement: finalSettle,
-            workingSetRegistry: this.__pagedOutRegistry,
-            acceptedEchoItems: turnEchoAcceptedCount,
-          });
         }
-      }
+      };
+      if (prepared?.budgetSettlement?.ok === false) settleDeliveredPages();
 
       lastLlmStartAt = Date.now();
       emitFocus({
@@ -3145,6 +3165,23 @@ export class AgentLoop {
             }
           }
         }, reqTail);
+        if (prepared?.budgetSettlement?.ok === true) {
+          try { settleDeliveredPages(); } catch {
+            emit({kind:'echo_pagein_not_committed',sessionId,step:steps});
+          }
+        }
+        // Account for exposure only after a successful provider call. Search
+        // hits outside the final prompt are neither citations nor rejections.
+        if (reqTail?.sections?.some(s => s.id === 'echo-reflex-kernel')) {
+          for (const item of turnPresentedEvidence) {
+            if (item.ptr && item.body && item.rendered && reqTail.text.includes(item.rendered)) noteDelivery(item);
+          }
+        }
+        if (prepared?.budgetSettlement?.ok && turnPageInsCommitted) {
+          for (const page of prepared.budgetSettlement.committedPageIns || []) {
+            if (page?.ptr && reqTail?.text?.includes('[COLD_PAGE_IN '+page.ptr+'] ')) noteDelivery(page);
+          }
+        }
         if (guard) {
           const vf = guard.final();
           if (vf && vf.shouldBreak) throw new HuanqiBreak(vf);
@@ -3941,11 +3978,13 @@ export class AgentLoop {
       }
 
       // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
-      // ★ v3.0：把本回合最终回复喂回 ECHO 神经总线，驱动微观适应度真实闭环（采纳晋升 L0 / 无视沉降 L2_dormant）
+      // Only exposed evidence enters the diagnostic receipt. Ranking changes require human approval.
       if (turnEchoTraceId && this.__echoKernel && typeof this.__echoKernel.observeOutcome === 'function') {
         try {
           const outcome = this.__echoKernel.observeOutcome({
             traceId: turnEchoTraceId,
+            deliveredIds: Array.from(turnDeliveredIds),
+            deliveredEvidence: Array.from(turnDeliveredEvidence.values()),
             sessionId,
             replyText: lastText || '',
           });

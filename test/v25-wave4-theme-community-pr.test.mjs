@@ -37,12 +37,13 @@ function startThemeServer(dataDir) {
   });
 }
 
-test('Wave4: top-level themes/ loads all 20 themes (8 official + 12 community incl. 9 P3R characters) and registry.json is valid', async () => {
+test('Wave4: top-level themes/ loads all 21 themes (9 official + 12 community incl. 9 P3R characters) and registry.json is valid', async () => {
   const regPath = path.join(REPO_ROOT, 'themes', 'registry.json');
   assert.ok(fs.existsSync(regPath), 'themes/registry.json should exist');
   const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-  assert.equal(reg.count, 20);
-  assert.equal(reg.themes.filter((t) => t.official).length, 8);
+  assert.equal(reg.count, 21);
+  assert.equal(reg.themes.filter((t) => t.official).length, 9);
+  assert.equal(reg.themes.find((t) => t.id === "agentsoul-ion").official, true);
   assert.equal(reg.themes.filter((t) => !t.official).length, 12);
   assert.equal(reg.maxGitThemeBytes, 2 * 1024 * 1024);
   for (const t of reg.themes) {
@@ -54,7 +55,8 @@ test('Wave4: top-level themes/ loads all 20 themes (8 official + 12 community in
   const { srv, base } = await startThemeServer(tmp);
   try {
     const listing = listThemes({ dataDir: tmp });
-    assert.equal(listing.themes.length, 20);
+    assert.equal(listing.themes.length, 21);
+    assert.equal(listing.state.activeThemeId, "agentsoul-ion");
     assert.ok(listing.themes.some((t) => t.id === 'abyssal-biolume'));
     assert.ok(listing.themes.some((t) => t.id === 'gemini-starcat'));
     assert.ok(listing.themes.some((t) => t.id === 'p3r-reload'));

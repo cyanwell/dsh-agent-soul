@@ -18,7 +18,7 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openExternalReadonly } from '../db/engine.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { normId } from '../organs/ledger.mjs';
@@ -144,7 +144,7 @@ function readEchoAuthorityQuickStats(config, opts = {}) {
   }
   let db = null;
   try {
-    db = new DatabaseSync(key, { readOnly: true });
+    db = openExternalReadonly(key);
     const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'echo_index_sources'").get();
     if (!tbl) {
       const noTbl = { ok: false, reason: 'no-table', dbPath: key };
@@ -193,7 +193,7 @@ function readEchoGraphQuickStats(config, opts = {}) {
   }
   let db = null;
   try {
-    db = new DatabaseSync(key, { readOnly: true });
+    db = openExternalReadonly(key);
     const tables = new Set(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gn', 'ge')").all().map((r) => String(r.name))
     );

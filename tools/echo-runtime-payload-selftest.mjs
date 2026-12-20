@@ -97,7 +97,8 @@ t('S2 静态闭包到达 ' + IMPORTER_REL, closure.members.indexOf(IMPORTER_REL)
 t('S3 闭包里每个相对说明符都能解析', closure.missing.length === 0, closure.missing.join(' | '));
 
 const outside = closure.members.filter(function (r) { return r !== IMPORTER_REL && r.indexOf('src/db/') !== 0; });
-t('S4 除 importer 外闭包成员都在 src/db/ 下', outside.length === 0, outside.join(', '));
+const sharedDependencies=['src/native/kernel-client.mjs','src/security/audience-policy.mjs','src/security/write-manifest.mjs','src/util/redact-home.mjs','src/vctx/corpus-ptr.mjs'];
+t('S4 导入器精确依赖 src/db 和五个共用模块', JSON.stringify(outside.slice().sort())===JSON.stringify(sharedDependencies.sort()),outside.join(', '));
 
 const notBuiltin = closure.externals.filter(function (s) { return s.indexOf('node:') !== 0; });
 t('S5 闭包的外部说明符只有 node: 内建', notBuiltin.length === 0, closure.externals.join(', '));

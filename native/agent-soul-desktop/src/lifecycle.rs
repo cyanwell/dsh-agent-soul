@@ -424,7 +424,7 @@ pub fn resolve_desktop_prefs_dir(app_root: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("data"))
 }
 
-/// 读取用户持久化主题偏好（`desktop-prefs.json`），文件不存在或解析失败优雅回退开源默认主题 `AbyssalBiolume`，绝不 panic。
+/// 读取用户持久化主题偏好（`desktop-prefs.json`），文件不存在或解析失败优雅回退产品默认主题 `IonTide`，绝不 panic。
 pub fn load_desktop_theme_pref(data_dir: &Path) -> ThemeId {
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -2575,8 +2575,9 @@ mod tests {
             std::env::temp_dir().join(format!("as-desktop-pref-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 1. 缺失文件优雅回退开源默认主题 AbyssalBiolume
-        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::AbyssalBiolume);
+        // 1. 缺失文件优雅回退产品默认主题 IonTide
+        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::IonTide);
+        assert_eq!(load_desktop_theme_key_pref(&tmp_dir).as_str(), "agentsoul-ion");
 
         // 2. 保存全部 8 主题并逐一读回验证
         for theme in ThemeId::ALL {

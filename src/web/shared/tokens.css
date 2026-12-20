@@ -297,3 +297,27 @@
   --as-scrim-mid: linear-gradient(180deg, rgba(243, 239, 230, 0.78), rgba(250, 247, 240, 0.96));
   --as-scrim-dense: linear-gradient(180deg, rgba(243, 239, 230, 0.88), rgba(250, 247, 240, 0.99));
 }
+
+/* ION evidence panel uses its own dark color scheme in light and dark shells. */
+:root {
+  --ion-ice: #8ff5ec;
+  --ion-iris: #c3c5ff;
+  --ion-sand: #ffe1a1;
+  --ion-muted: #bed1e7;
+  --ion-text: #f2fbff;
+  --ion-halo: #38358499;
+  --ion-lagoon: #0d677950;
+  --ion-void: #0a162c;
+  --ion-canvas: #11244a;
+  --ion-hairline: #779ed23b;
+  --ion-shadow: #0c224317;
+  --ion-secondary: #d7e8fc;
+  --ion-control-border: #94add75c;
+  --ion-input: #0a162cb8;
+  --ion-menu: #142447;
+  --ion-placeholder: #9fb6d6;
+  --ion-focus: #b2fff7;
+  --ion-glass: #07132c7a;
+  --ion-accent-border: #81ebe778;
+  --ion-hover: #82f4ef24;
+}

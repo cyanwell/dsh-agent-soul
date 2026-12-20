@@ -55,10 +55,14 @@ import dev.agentsoul.mobile.ui.components.SoulChip
 import dev.agentsoul.mobile.ui.components.SoulIcons
 import dev.agentsoul.mobile.ui.describe
 import dev.agentsoul.mobile.ui.theme.Soul
+import dev.agentsoul.mobile.ui.theme.IonSignature
+import dev.agentsoul.mobile.ui.theme.SoulThemeId
 import dev.agentsoul.mobile.ui.theme.SoulSpacing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -158,10 +162,13 @@ data class EchoSearchUi(
     val running: Boolean = false,
     val request: EchoRequest? = null,
     val result: EchoResult? = null,
-    /** 联邦融合后的最终命中列表（已按 scope 过滤、按 ptr 去重、按分值降序）。 */
+    /** 联邦融合后的最终命中列表（已按检索范围过滤，分别去重并按来源排名交替显示）。 */
     val hits: List<UnifiedEchoHit> = emptyList(),
     /** 电脑主库是否在线参与了本次召回。 */
     val pcOnline: Boolean = false,
+    val localFailed: Boolean = false,
+    val moreLocal: Boolean = false,
+    val pcLimitReached: Boolean = false,
     /** 电脑主库侧的状态提示（如离线/超时降级说明）。 */
     val pcNote: String? = null,
     /** 界面自己量的耗时：从发出请求到拿到结果，毫秒。 */
@@ -179,7 +186,7 @@ private fun searchFailure(e: Throwable): String = when (e) {
 
 private fun EchoRequest.toQuery(): EchoQuery = EchoQuery(
     query = text,
-    surfaces = form.surfaces.sortedBy { it.ordinal },
+    surfaces = if (sessionId != null) listOf(EchoSurface.SESSIONS) else form.surfaces.sortedBy { it.ordinal },
     sessionId = sessionId,
     mode = form.mode,
     since = form.range.days?.let(::sinceDaysAgo),
@@ -204,6 +211,7 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
     val ui: StateFlow<EchoSearchUi> = _ui.asStateFlow()
 
     private var job: Job? = null
+    private val sequence = java.util.concurrent.atomic.AtomicLong()
 
     init {
         // 引擎重开（换了数据根）：旧结果的门牌可能已经不在了，按原条件重查一遍
@@ -238,39 +246,48 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
     }
 
     private fun launchSearch(req: EchoRequest) {
+        val epoch = sequence.incrementAndGet()
         job?.cancel()
-        _ui.update { it.copy(running = true, request = req, failure = null) }
+        if (req.form.onlySession && req.sessionId.isNullOrBlank()) {
+            _ui.value = EchoSearchUi(failure = "这段会话已关闭。请重新选择会话。")
+            return
+        }
+        _ui.value = EchoSearchUi(running = true, request = req)
         job = viewModelScope.launch(Dispatchers.IO) {
             val next = try {
                 val engine = holder.engine()
                 val started = SystemClock.elapsedRealtime()
-                val wantLocal = req.form.scope == EchoScope.ALL || req.form.scope == EchoScope.LOCAL
-                val wantPc = (req.form.scope == EchoScope.ALL || req.form.scope == EchoScope.PC) && req.sessionId == null
-                val (localRes, pcRes) = coroutineScope {
-                    val localDef = if (wantLocal) async { engine.echoSearch(req.toQuery()) } else null
-                    val pcDef = if (wantPc) async { runCatching { engine.remoteEchoRecall(req.text, req.limit.coerceAtMost(20u)) }.getOrNull() } else null
+                val wantLocal = req.form.scope != EchoScope.PC
+                val wantPc = req.form.scope != EchoScope.LOCAL && req.sessionId == null
+                val plan = req.toQuery()
+                val (local, remote) = coroutineScope {
+                    val localDef = if (wantLocal) async { runCatching { engine.echoSearch(plan) } } else null
+                    val pcDef = if (wantPc) async {
+                        runCatching { engine.remoteEchoRecall(req.text, req.limit.coerceAtMost(20u)) }
+                    } else null
                     localDef?.await() to pcDef?.await()
                 }
+                currentCoroutineContext().ensureActive()
+                val localRes = local?.getOrNull()
+                val pcRes = remote?.getOrNull()
+                val pcReady = pcRes?.online == true && pcRes.mode != "timeout"
+                if (wantLocal && localRes == null && !pcReady) throw local?.exceptionOrNull()
+                    ?: IllegalStateException("本机索引暂不可用")
+                val since = echoFilterInstant(plan.since)
                 val localHits = localRes?.hits.orEmpty().map { it.toUnified() }
-                val pcHits = pcRes?.items.orEmpty()
-                    .map { it.toUnified() }
-                    .filter { req.form.surfaces.isEmpty() || it.surface in req.form.surfaces }
-                val merged = when (req.form.scope) {
-                    EchoScope.LOCAL -> localHits
-                    EchoScope.PC -> pcHits
-                    EchoScope.ALL -> {
-                        val seen = HashSet<String>()
-                        (pcHits + localHits)
-                            .sortedByDescending { it.score }
-                            .filter { seen.add("${it.isRemote}|${it.ptr}") }
-                    }
-                }
+                val pcHits = if (!pcReady) emptyList() else pcRes?.items.orEmpty()
+                    .map { it.toUnified() }.filter { desktopEvidenceInRange(it, req.form, since) }
+                val merged = mergeEvidence(localHits, pcHits, req.limit)
                 EchoSearchUi(
                     request = req,
-                    result = localRes ?: EchoResult(hits = emptyList(), indexedUnits = 0uL, indexUpdatedAt = null),
+                    result = localRes,
                     hits = merged,
-                    pcOnline = pcRes?.online == true,
-                    pcNote = if (wantPc && pcRes?.online != true) (pcRes?.note ?: "电脑当前离线，已仅展示手机本地记忆") else null,
+                    pcOnline = pcReady,
+                    pcNote = pcStatusNote(req.form.scope, pcRes?.online == true, pcRes?.mode, pcRes?.note),
+                    localFailed = wantLocal && localRes == null,
+                    pcLimitReached = pcReady && pcRes?.items.orEmpty().size >= 20,
+                    moreLocal = localHits.size.toUInt() >= req.limit ||
+                        (merged.size < localHits.size + pcHits.size && merged.size.toUInt() == req.limit),
                     elapsedMs = SystemClock.elapsedRealtime() - started,
                 )
             } catch (e: CancellationException) {
@@ -278,8 +295,9 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
             } catch (e: Exception) {
                 EchoSearchUi(request = req, failure = searchFailure(e))
             }
-            // 只认最新发出的那一次：旧请求晚回来不盖掉新的
-            _ui.update { cur -> if (cur.request == req) next else cur }
+            // Equal requests can overlap. Cancelled coroutines must not win a retry.
+            currentCoroutineContext().ensureActive()
+            _ui.update { cur -> if (sequence.get() == epoch && cur.running) next else cur }
         }
     }
 }
@@ -351,7 +369,7 @@ fun EchoSearchPanel(
                         SoulChip(
                             sc.label,
                             selected = form.scope == sc,
-                            onClick = { change { it.copy(scope = sc) } },
+                            onClick = { change { it.selectScope(sc) } },
                             modifier = Modifier.testTag("echo_scope_${sc.name.lowercase()}"),
                         )
                     }
@@ -367,7 +385,9 @@ fun EchoSearchPanel(
                         enabled = !onlySession,
                         modifier = Modifier.testTag("echo_surface_all"),
                     )
-                    listOf(EchoSurface.SESSIONS, EchoSurface.LEDGER, EchoSurface.DOCS).forEach { s ->
+                    val available = if (form.scope == EchoScope.PC) listOf(EchoSurface.SESSIONS, EchoSurface.LEDGER)
+                        else listOf(EchoSurface.SESSIONS, EchoSurface.LEDGER, EchoSurface.DOCS)
+                    available.forEach { s ->
                         SoulChip(
                             surfaceLabel(s),
                             selected = s in form.surfaces,
@@ -375,7 +395,7 @@ fun EchoSearchPanel(
                                 change { f ->
                                     val now = if (s in f.surfaces) f.surfaces - s else f.surfaces + s
                                     // 三个都选上等于全部
-                                    f.copy(surfaces = if (now.size == 3) emptySet() else now)
+                                    f.copy(surfaces = if (now.size == available.size) emptySet() else now)
                                 }
                             },
                             enabled = !onlySession,
@@ -387,28 +407,34 @@ fun EchoSearchPanel(
                     SoulChip(
                         "只查当前会话" + (currentSessionTitle?.let { "：$it" } ?: ""),
                         selected = form.onlySession,
-                        onClick = { change { it.copy(onlySession = !it.onlySession) } },
+                        onClick = { change { it.selectSession() } },
                         modifier = Modifier.testTag("echo_only_session"),
                     )
                     if (onlySession) Text("只查当前会话时，「查哪里」不起作用。", style = Soul.type.micro)
                 }
 
-                Text("怎么算命中", style = Soul.type.caption)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
-                    SoulChip(
-                        "全部词都命中",
-                        selected = form.mode == SearchMode.ALL,
-                        onClick = { change { it.copy(mode = SearchMode.ALL) } },
-                        modifier = Modifier.testTag("echo_mode_all"),
-                    )
-                    SoulChip(
-                        "部分命中也算",
-                        selected = form.mode == SearchMode.ANY,
-                        onClick = { change { it.copy(mode = SearchMode.ANY) } },
-                        modifier = Modifier.testTag("echo_mode_any"),
-                    )
-                }
+                if (form.scope != EchoScope.PC) {
+                    Text("本机怎样算命中", style = Soul.type.caption)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
+                        SoulChip(
+                            "全部词都命中",
+                            selected = form.mode == SearchMode.ALL,
+                            onClick = { change { it.copy(mode = SearchMode.ALL) } },
+                            modifier = Modifier.testTag("echo_mode_all"),
+                        )
+                        SoulChip(
+                            "部分命中也算",
+                            selected = form.mode == SearchMode.ANY,
+                            onClick = { change { it.copy(mode = SearchMode.ANY) } },
+                            modifier = Modifier.testTag("echo_mode_any"),
+                        )
+                    }
 
+                }
+                if (form.scope != EchoScope.LOCAL) Text(
+                    "电脑主库按 ECHO 证据检索，最多返回前 20 条会话或账本记录。时间和来源筛选应用于返回结果。",
+                    style = Soul.type.micro,
+                )
                 Text("时间", style = Soul.type.caption)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
                     EchoRange.entries.forEach { r ->
@@ -437,7 +463,7 @@ fun EchoSearchPanel(
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                     Text("正在查「${req?.text.orEmpty()}」…", style = Soul.type.caption)
                 }
-                ui.result != null -> StatsLine(ui)
+                ui.request != null -> StatsLine(ui)
                 else -> SoulCard(Modifier.fillMaxWidth().testTag("echo_intro"), accentBar = p.accentSecondary) {
                     Text("输入几个关键词，查会话原文、账本和书房。点结果能看门牌指的原文和前后文。", style = Soul.type.body)
                     Text("「全部词都命中」只要每个词都出现的；「部分命中也算」会把沾边的也找出来，结果更多但更杂。", style = Soul.type.caption)
@@ -447,9 +473,13 @@ fun EchoSearchPanel(
 
         // 空结果：给几条能直接点的建议
         val result = ui.result
-        if (result != null && req != null && hits.isEmpty() && !ui.running && ui.failure == null) {
+        if (req != null && req.form.scope == EchoScope.PC && !ui.pcOnline && !ui.running && ui.failure == null) {
+            item(key = "retry_pc") {
+                OutlinedButton(onClick = { vm.retry() }, modifier = Modifier.fillMaxWidth().testTag("echo_retry_pc")) { Text("重试电脑主库") }
+            }
+        } else if ((result != null || ui.pcOnline) && req != null && hits.isEmpty() && !ui.running && ui.failure == null) {
             item(key = "empty") {
-                EmptyCard(req, result.indexedUnits, onRelax = change)
+                EmptyCard(req, result?.indexedUnits, onRelax = change)
             }
         }
 
@@ -461,10 +491,10 @@ fun EchoSearchPanel(
             })
         }
 
-        if (req != null && hits.isNotEmpty() && hits.size.toUInt() >= req.limit && req.limit < MAX_LIMIT && !ui.running) {
+        if (req != null && ui.moreLocal && req.limit < MAX_LIMIT && !ui.running) {
             item(key = "more") {
                 OutlinedButton(onClick = { vm.more() }, modifier = Modifier.fillMaxWidth().testTag("echo_more")) {
-                    Text("只取了前 ${req.limit} 条 · 多取一些（最多 $MAX_LIMIT 条）")
+                    Text("查看更多本机记录（总计最多 $MAX_LIMIT 条）")
                 }
             }
         }
@@ -487,37 +517,46 @@ fun EchoSearchPanel(
     }
 }
 
-/** 命中数、耗时、索引规模与联邦状态。 */
+/** Local and desktop indexes have separate retrieval and coverage semantics. */
 @Composable
-private fun StatsLine(ui: EchoSearchUi) {
-    val r = ui.result ?: return
-    val req = ui.request
-    val n = ui.hits.size
+internal fun StatsLine(ui: EchoSearchUi) {
+    val req = ui.request ?: return
+    val r = ui.result
     val pcCount = ui.hits.count { it.isRemote }
-    val capped = req != null && n.toUInt() >= req.limit
-    val index = if (r.indexedUnits == 0uL) {
-        "本机索引为空"
-    } else {
-        "本机索引 ${String.format(Locale.ROOT, "%,d", r.indexedUnits.toLong())} 条" +
-            (echoTime(r.indexUpdatedAt)?.let { "（更新于 $it）" } ?: "")
+    val localCount = ui.hits.size - pcCount
+    val p = Soul.palette
+    val failed = ui.localFailed || ui.pcNote != null
+    SoulCard(Modifier.fillMaxWidth().testTag("echo_stats"), accentBar = if (failed) p.warn else p.accentPrimary) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+            Text("检索结果", style = Soul.type.body.copy(fontWeight = FontWeight.Medium), modifier = Modifier.weight(1f))
+            if (p.id == SoulThemeId.IonTide) IonSignature(Modifier.size(72.dp, 24.dp))
+            ui.elapsedMs?.let { Text("$it ms", style = Soul.type.caption) }
+        }
+        if (r != null) {
+            val index = if (r.indexedUnits == 0uL) "索引暂未收录内容" else
+                "索引 " + String.format(Locale.ROOT, "%,d", r.indexedUnits.toLong()) + " 条"
+            Text("本机  $localCount 条  ·  " + index +
+                (echoTime(r.indexUpdatedAt)?.let { "  ·  $it" } ?: ""), style = Soul.type.caption)
+        }
+        if (ui.localFailed) Text("本机检索未完成，仅列出电脑主库结果。", color = p.warn, style = Soul.type.caption)
+        if (ui.pcOnline) {
+            val limit = if (ui.pcLimitReached) "  ·  已到电脑返回上限" else ""
+            Text("电脑主库  $pcCount 条$limit", style = Soul.type.caption)
+            if (r != null && pcCount > 0 && localCount > 0) {
+                Text("两端各自排序，交替显示。点开结果可核对来源。", style = Soul.type.micro)
+            }
+        }
+        ui.pcNote?.let { Text(it, color = p.warn, style = Soul.type.caption) }
+        if (req.form.scope == EchoScope.PC && !ui.pcOnline) {
+            Text("检查电脑和手机的配对或网络连接。", style = Soul.type.caption)
+        }
     }
-    val pcTag = when {
-        ui.pcOnline -> " · 电脑主库在线（命中 $pcCount 条）"
-        ui.pcNote != null -> " · ${ui.pcNote}"
-        else -> ""
-    }
-    Text(
-        "命中 $n 条" + (if (capped) "（只取了前 ${req.limit} 条）" else "") +
-            (ui.elapsedMs?.let { " · 用时 $it 毫秒" } ?: "") + " · " + index + pcTag,
-        style = Soul.type.caption,
-        modifier = Modifier.testTag("echo_stats"),
-    )
 }
 
 /** 空结果：说清楚可能的原因，给能直接点的放宽办法。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EmptyCard(req: EchoRequest, indexedUnits: ULong, onRelax: ((EchoForm) -> EchoForm) -> Unit) {
+private fun EmptyCard(req: EchoRequest, indexedUnits: ULong?, onRelax: ((EchoForm) -> EchoForm) -> Unit) {
     val p = Soul.palette
     SoulCard(Modifier.fillMaxWidth().testTag("echo_empty"), accentBar = p.textMuted) {
         CardTitle("没找到「${req.text}」")
@@ -526,7 +565,7 @@ private fun EmptyCard(req: EchoRequest, indexedUnits: ULong, onRelax: ((EchoForm
             Text("索引里还没有内容：刚装好或刚还原时，要等引擎把会话和账本收进索引。最新的几句对话不进索引也能查到。", style = Soul.type.caption)
         }
         // 「全部词都命中」时，中文按两字一组算词，一句话里只要有一组没出现就查不到
-        val canAny = req.form.mode == SearchMode.ALL && req.text.count { !it.isWhitespace() } > 2
+        val canAny = req.form.scope != EchoScope.PC && req.form.mode == SearchMode.ALL && req.text.count { !it.isWhitespace() } > 2
         val buttons = canAny || req.form.range != EchoRange.ANY || req.form.surfaces.isNotEmpty() || req.sessionId != null
         if (buttons) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
@@ -537,7 +576,7 @@ private fun EmptyCard(req: EchoRequest, indexedUnits: ULong, onRelax: ((EchoForm
                     OutlinedButton(onClick = { onRelax { it.copy(range = EchoRange.ANY) } }, modifier = Modifier.testTag("echo_widen_range")) { Text("不限时间") }
                 }
                 if (req.form.surfaces.isNotEmpty()) {
-                    OutlinedButton(onClick = { onRelax { it.copy(surfaces = emptySet()) } }, modifier = Modifier.testTag("echo_all_surfaces")) { Text("三个面都查") }
+                    OutlinedButton(onClick = { onRelax { it.copy(surfaces = emptySet()) } }, modifier = Modifier.testTag("echo_all_surfaces")) { Text("查看全部来源") }
                 }
                 if (req.sessionId != null) {
                     OutlinedButton(onClick = { onRelax { it.copy(onlySession = false) } }, modifier = Modifier.testTag("echo_all_sessions")) { Text("查全部会话") }
@@ -557,7 +596,7 @@ private fun hitTitle(h: UnifiedEchoHit, ledgerName: String): String = when (h.su
 /** 一条命中：面、标题、分值；第几帧、类型、时间；片段（关键词高亮）；归档、来源（含电脑主库徽章）。点开看原文。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HitCard(i: Int, h: UnifiedEchoHit, query: String, ledgerName: String, onOpen: () -> Unit) {
+internal fun HitCard(i: Int, h: UnifiedEchoHit, query: String, ledgerName: String, onOpen: () -> Unit) {
     val p = Soul.palette
     val color = if (h.isRemote) p.accentWarm else surfaceColor(h.surface)
     SoulCard(
@@ -577,13 +616,13 @@ private fun HitCard(i: Int, h: UnifiedEchoHit, query: String, ledgerName: String
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text("分值 " + String.format(Locale.ROOT, "%.2f", h.score), style = Soul.type.micro)
+            Text("第 ${i + 1} 条", style = Soul.type.micro)
         }
         val meta = listOfNotNull(
             h.seq?.takeIf { h.surface == EchoSurface.SESSIONS }?.let { "第 $it 帧" },
             h.kind.takeIf { it.isNotBlank() && h.surface != EchoSurface.DOCS }?.let { echoKindLabel(h.surface, it) },
             if (h.isRemote && h.channels.isNotEmpty()) h.channels.joinToString("+") else null,
-            echoTime(h.t),
+            echoTime(h.t)?.let { "记录于 $it" },
         )
         if (meta.isNotEmpty()) Text(meta.joinToString(" · "), style = Soul.type.micro)
         Text(

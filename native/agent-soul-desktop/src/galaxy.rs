@@ -69,7 +69,7 @@ impl GalaxyDimension {
 
     pub fn themed_color(self, theme: ThemeId) -> Color32 {
         match theme {
-            ThemeId::SpatialAstralStudy => self.base_color(),
+            ThemeId::SpatialAstralStudy | ThemeId::IonTide => self.base_color(),
             ThemeId::AbyssalBiolume => match self {
                 Self::Echo => Color32::from_rgb(0x4A, 0xD2, 0xF8),
                 Self::Vital => Color32::from_rgb(0x5A, 0xA8, 0xFF),

@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { createLocalInference } from './embedding-process.mjs';
 import { openSqlite } from './db.mjs';
 import {
   VEC_DIM,
@@ -397,8 +397,12 @@ export function createDejaVuEngine(options = {}) {
     cfg.extraNonHumanPrefixes = options.extraNonHumanPrefixes;
   }
 
-  let pipePromise = null;
-  let pipeDevice = customEmbedder ? 'custom' : 'unloaded';
+  const inference = customEmbedder ? null : createLocalInference({
+    modelDir,
+    // A lightweight CPU session by default. Preserve explicit device selection.
+    device: process.env.ECHO_EMBED_DEVICE || 'cpu',
+  });
+  const deviceName = () => customEmbedder ? 'custom' : (inference.backend() || 'unloaded');
   let cardsCache = []; // [{ ...card, vec: Float32Array }]
   let lastDbStamp = '';
   let totalQueries = 0;
@@ -421,52 +425,19 @@ export function createDejaVuEngine(options = {}) {
     }
   }
 
-  async function ensurePipe() {
-    if (customEmbedder) return null;
-    if (pipePromise) return pipePromise;
-    pipePromise = (async () => {
-      if (!modelDir || !fs.existsSync(modelDir)) {
-        throw new Error('local BGE model directory not found: ' + (modelDir || '(empty)'));
-      }
-      const require = createRequire(path.join(modelDir, 'package.json'));
-      const { pipeline, env } = require('@huggingface/transformers');
-      env.allowRemoteModels = false;
-      env.allowLocalModels = true;
-      env.localModelPath = modelDir;
-      env.useBrowserCache = false;
-      const wantDevice = process.env.ECHO_EMBED_DEVICE || 'dml';
-      if (wantDevice !== 'cpu') {
-        try {
-          const p = await pipeline('feature-extraction', modelDir, { dtype: 'q8', device: wantDevice });
-          pipeDevice = wantDevice;
-          return p;
-        } catch (err) {
-          pipeDevice = 'cpu(fallback:' + String(err?.message || err).slice(0, 60) + ')';
-        }
-      } else {
-        pipeDevice = 'cpu';
-      }
-      return pipeline('feature-extraction', modelDir, { dtype: 'q8', device: 'cpu' });
-    })().catch((err) => {
-      pipePromise = null;
-      throw err;
-    });
-    return pipePromise;
-  }
-
   async function embedCls(texts, isQuery = false) {
     if (!Array.isArray(texts) || texts.length === 0) return [];
     if (customEmbedder) {
       return await customEmbedder(texts, Boolean(isQuery));
     }
-    const pipe = await ensurePipe();
+    if (!modelDir || !fs.existsSync(modelDir)) throw new Error('Local BGE model directory not found');
     const prefix = isQuery ? QUERY_PREFIX : '';
     const out = [];
     for (let i = 0; i < texts.length; i += 32) {
       const slice = texts.slice(i, i + 32).map((t) => (prefix + String(t || '')).slice(0, cfg.maxInputChars));
-      const res = await pipe(slice, { pooling: 'cls', normalize: true });
+      const values = await inference.embed(slice);
       for (let j = 0; j < slice.length; j++) {
-        out.push(Float32Array.from(res.data.slice(j * VEC_DIM, (j + 1) * VEC_DIM)));
+        out.push(values.slice(j * VEC_DIM, (j + 1) * VEC_DIM));
       }
     }
     return out;
@@ -510,13 +481,16 @@ export function createDejaVuEngine(options = {}) {
     }
   }
 
-  async function warm() {
+  async function warm({ ifUseful = false } = {}) {
     const t0 = Date.now();
-    const r = reload(true);
+    const r = reload(!ifUseful);
+    if (ifUseful && r.loaded === 0) {
+      return { ok: true, skipped: 'no-active-cards', loaded: 0, device: deviceName(), ms: Date.now() - t0 };
+    }
     await embedCls(['预热测试句'], true);
     const ms = Date.now() - t0;
-    log(`[dejavu] 就绪：${r.loaded} 张活跃认识卡 · 设备 ${pipeDevice} · 预热 ${ms}ms`);
-    return { ok: true, loaded: r.loaded, device: pipeDevice, ms };
+    log(`[dejavu] 就绪：${r.loaded} 张活跃认识卡 · 设备 ${deviceName()} · 预热 ${ms}ms`);
+    return { ok: true, loaded: r.loaded, device: deviceName(), ms };
   }
 
   async function recall({ text, sessionId = '', dryRun = false, skipCooldown = false } = {}) {
@@ -660,8 +634,8 @@ export function createDejaVuEngine(options = {}) {
 
   function status() {
     return {
-      ready: Boolean(pipePromise || customEmbedder),
-      device: pipeDevice,
+      ready: Boolean(customEmbedder || inference?.backend()),
+      device: deviceName(),
       dbPath,
       activeCardsLoaded: cardsCache.length,
       stats: { totalQueries, totalHits, totalFiltered, totalCooled, lastMs },
@@ -676,5 +650,13 @@ export function createDejaVuEngine(options = {}) {
     };
   }
 
-  return { warm, reload, embedCls, recall, topCardsFor, status, cfg };
+  function close() {
+    inference?.close();
+    cardsCache = [];
+    lastDbStamp = '';
+    turnCache.clear();
+    sessionShown.clear();
+  }
+
+  return { warm, reload, embedCls, recall, topCardsFor, status, close, cfg };
 }

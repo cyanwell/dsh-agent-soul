@@ -8,6 +8,78 @@
 //   5. ECHO v3.1 脏库治理与元认知（历史脏库三分类可逆自净 / 条件级负路由 notApplicableWhen / 元认知盲区地图 self_check）；
 //   6. 向量底座升级（512d bge-small-zh / 1024d Qwen3-Embedding-0.6B 双 model_key 零覆盖共存与零停机热过渡）。
 
+const ROLE_COPY = {
+  off: '跳过向量',
+  proposal: '只补充候选',
+  hybrid: '参与排序',
+};
+const ROUTE_COPY = {
+  'explicit-no-vector':'本次只查原文和规则。',
+  'typed-evidence-complete':'原文已支持关键条件。',
+  'incomplete-typed-evidence':'关键条件还要核对原文。',
+  'named-subject-located':'已经找到指定的人名或名称。',
+  'named-subject-budget':'原文已定位名称，按节算设置跳过语义候选。',
+  'lexical-topic-located':'关键词已能定位主题。',
+  'candidate-only':'语义只帮忙找线索。',
+  'multiple-vector-spaces':'不同模型分别检索，回到原文核对。',
+  'historical-or-explicit-deep':'本次查询涉及历史或深入检索。',
+  'long-context-ambiguity':'多段长文本谈到相近主题。',
+  'compatibility':'混合模式允许语义参与排序。',
+  'fuzzy-recall':'关键词较少，尝试语义匹配。',
+};
+function routeLabel(vector) {
+  if (!vector || !vector.role) return '未使用向量';
+  if (vector.degraded && vector.role!=='off') return '语义检索不可用';
+  return ROLE_COPY[vector.role] || '未报告用途';
+}
+function verdictLabel(d) {
+  if (d.timedOut || d.stage==='DEGRADED') return '检索未完成';
+  if (d.abstained || d.verdict==='abstain') return '证据不足，暂不推送';
+  if (d.verdict==='ambiguous') return '只给线索，等你核实';
+  if (d.verdict==='high') return '找到可用证据';
+  return '尚无判断';
+}
+
+export function renderRecallReceipt(d, esc) {
+  const ch=d.channels || {};
+  const vector=ch.vector;
+  const partial=d.timedOut || d.stage==='DEGRADED';
+  const items=Array.isArray(d.results) ? d.results : [];
+  const offerText=d.verdict==='high' && !d.abstained && !partial;
+  const number=v=>Number.isFinite(Number(v)) && v!=null ? Number(v) : '—';
+  const note = partial ? '可以缩小检索范围后重试。' :
+    (d.abstainReason || d.crag?.verificationHint || (d.verdict==='ambiguous'?'请打开来源核实。':'请以原文为准。'));
+  const vectorNote = vector?.degraded && vector.role!=='off'
+    ? ({vector_space_mismatch:'模型与索引的编码方式不一致。',dimension_mismatch:'模型与索引的维度不同。',
+      no_vector_provider:'没有就绪的语义模型。',window_model_not_found:'没有匹配的句窗索引。'})[vector.reason]
+        || '语义检索未完成，已保留其他来源。'
+    : ROUTE_COPY[vector?.routingReason] || (d.stage==='L0'?'本次只查精确规则。':'服务没有返回分流说明。');
+  const lane=(label,head,desc)=>`<div><span class="ion-lane-name">${esc(label)}</span><b>${esc(head)}</b><p>${esc(desc)}</p></div>`;
+  return `<div class="ion-receipt-title" data-tone="${offerText?'ok':'warn'}">
+    <strong>${esc(verdictLabel(d))}</strong><small>${esc(d.stage || '—')}　·　${number(d.ms)} ms</small>
+  </div>
+  <div class="ion-receipt-grid">
+    ${lane('01　查原文',ch.fts?'原文 '+number(ch.fts.count)+' · 账本 '+number(ch.ledger?.count):'精确规则与账本',
+      ch.fts?'各路可能命中同一条记录。':(d.stage==='L0'?'未进入深层检索。':'没有分路统计。'))}
+    ${lane('02　查语义',routeLabel(vector),vectorNote)}
+    ${lane('03　核对证据',partial?'等待重试':('返回 '+items.length+' 条'),note)}
+  </div>
+  ${items.map((it,ix)=>{
+    const ptr=it.ptr||it.key||'未提供门牌';
+    const src=it.echoSourceId||it.sourceId;
+    const body=offerText&&!it.hintOnly ? String(it.snippet||it.text||'').slice(0,320) : '';
+    const stamp=it.t && Number.isFinite(Date.parse(it.t)) ? new Date(it.t) : null;
+    const when=stamp ? '记录于 '+(body ? stamp.toLocaleString('zh-CN',{hour12:false}) : stamp.toLocaleDateString('zh-CN')) : '';
+    const context=[src && ('来源 '+src),when,it.superseded?'已被更新':null].filter(Boolean).join('　·　');
+    return `<details class="ion-evidence-item" ${ix===0?'open':''}>
+      <summary>第 ${ix+1} 条　<code>${esc(ptr)}</code></summary>
+      ${context?'<p class="ion-src">'+esc(context)+'</p>':''}
+      <p>${esc(body || '仅显示门牌。可到原文中核实人物、时间和条件。')}</p>
+      ${/^(?:log:|v4log:|idx:)/.test(ptr)?'<button type="button" class="ion-source" data-open-evidence="'+ix+'">核对原文 ↗</button>':''}
+    </details>`;
+  }).join('')}`;
+}
+
 export function mountEchoV3Observatory(rootEl, deps = {}) {
   if (!rootEl) return { refresh: async () => {} };
   const { apiGet, apiPost, toast, escapeHtml } = deps;
@@ -41,46 +113,67 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     rootEl.dataset.v3Mounted = '1';
     rootEl.innerHTML = `
       <div class="v3-obs-grid" style="display:flex;flex-direction:column;gap:14px">
-        <div class="as-card" style="padding:14px 16px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px">
+        <section class="ion-observation" aria-labelledby="ionObsName">
+          <header class="ion-observe-head">
+            <div>
+              <div class="ion-eyebrow">ECHO　 /　 04.03.03　 ·　 MEMORY</div>
+              <h2 id="ionObsName">它为什么想起这件事？</h2>
+              <p>输入一个问题，看看 ECHO 找到了哪些原文，哪些线索还需要核实。</p>
+            </div>
+            <svg class="ion-constellation" width="214" height="82" viewBox="0 0 214 82" fill="none" aria-hidden="true" focusable="false">
+              <path d="M0 60 C65 12 105 91 212 16 M0 71 C72 16 136 88 211 4" stroke="currentColor" opacity=".27"/>
+              <path d="M9 53 L54 39 L87 56 L114 25 L155 31 L200 11" stroke="currentColor"/>
+              <g fill="currentColor"><circle cx="9" cy="53" r="3"/><circle cx="54" cy="39" r="3"/><circle cx="87" cy="56" r="2.5"/><circle cx="114" cy="25" r="3"/><circle cx="155" cy="31" r="2"/><circle cx="200" cy="11" r="3"/></g>
+              <circle cx="114" cy="25" r="9" stroke="currentColor" opacity=".6"/>
+              <path d="m114 14 2 9 9 2-9 2-2 9-2-9-9-2 9-2z" fill="var(--ion-sand)"/>
+            </svg>
+          </header>
+          <form class="ion-recall-form" id="ionRecallForm" role="search" aria-label="记忆检索试算">
+            <label>本次问题
+              <input id="v3RecallInput" type="search" autocomplete="off" required maxlength="4000"
+                placeholder="上次说的放映会，几点签到？" />
+            </label>
+            <label>检索范围
+              <select id="v3RecallStage">
+                <option value="auto">自动选择</option>
+                <option value="L0">只查规则</option>
+                <option value="L2">深入检索</option>
+              </select>
+            </label>
+            <label>向量的作用
+              <select id="ionRecallMode" aria-describedby="ionRouteHint">
+                <option value="adaptive">按证据决定</option>
+                <option value="proposal">只补充候选</option>
+                <option value="lexical">不用向量</option>
+                <option value="hybrid">参与排序</option>
+              </select>
+            </label>
+            <button id="v3RecallRunBtn" type="submit">试一次 <span aria-hidden="true">↗</span></button>
+          </form>
+          <p id="ionRouteHint">原文够明确时，跳过向量查询。模糊问法可以借助语义相似度。</p>
+          <div id="v3RecallOut" role="status" aria-live="polite" aria-atomic="false"></div>
+        </section>
+        <header class="ion-obs-totals">
           <div>
-            <div style="font-size:15px;font-weight:700;color:var(--text-primary)">ECHO v3.1 神经观测台 · 反射弧 / 适应度 / 脏库治理与元认知</div>
-            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">全忆永不删（Lossless Total Recall）· 自然选择与可逆隔离只裁决主动唤起权，原话永久可按门牌回溯</div>
+            <strong>本次启动以来</strong>
+            <span id="v3ObsBadge" class="as-badge">ECHO</span>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <span id="v3ObsBadge" class="as-badge" style="font-size:11px">echo/3.1</span>
-            <button id="v3ObsRefreshBtn" class="as-btn as-btn-ghost as-btn-sm" type="button">刷新观测态</button>
-          </div>
-        </div>
-
-        <div id="v3ObsKpiRow" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px"></div>
-
-        <!-- 1. 交互式反射弧透视台 -->
-        <div class="as-card" style="padding:14px 16px">
-          <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:8px">L0 / L1 / L2 三级神经反射弧透视查询</div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <input id="v3RecallInput" class="as-input" type="text" placeholder="输入问题测试反射弧分流与 CRAG 门控（例：ECONNREFUSED 3002 / budgetRatio）…" style="flex:1;min-width:220px;font-size:12px" />
-            <select id="v3RecallStage" class="as-input" style="width:130px;font-size:12px">
-              <option value="auto">自动 (L0→L1)</option>
-              <option value="L0">仅 L0 脊髓</option>
-              <option value="L2">L2 深潜+精排</option>
-            </select>
-            <button id="v3RecallRunBtn" class="as-btn as-btn-primary as-btn-sm" type="button">透视测试</button>
-          </div>
-          <div id="v3RecallOut" style="margin-top:10px;font-size:12px;color:var(--text-secondary)">点击「透视测试」实时观察反射层级、毫秒耗时、四路 RRF 命中与 CRAG 裁决。</div>
-        </div>
+          <button id="v3ObsRefreshBtn" class="as-btn as-btn-ghost as-btn-sm" type="button">刷新统计</button>
+        </header>
+        <div id="v3ObsKpiRow" class="ion-obs-figures"></div>
 
         <!-- 2. 微观适应度生态位双栏 -->
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px">
           <div class="as-card" style="padding:14px 16px">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-              <strong style="font-size:13px;color:var(--text-primary)">L0 金牌记忆池（毫秒短路直达）</strong>
+              <strong style="font-size:13px;color:var(--text-primary)">L0 置顶规则</strong>
               <span id="v3L0Count" style="font-size:11px;color:var(--text-muted)">0 条</span>
             </div>
             <div id="v3L0List" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto;font-size:12px"></div>
           </div>
           <div class="as-card" style="padding:14px 16px">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-              <strong style="font-size:13px;color:var(--text-primary)">L2 休眠降噪池（原话永不删，一键唤醒）</strong>
+              <strong style="font-size:13px;color:var(--text-primary)">L2 休眠记录</strong>
               <span id="v3L2Count" style="font-size:11px;color:var(--text-muted)">0 条</span>
             </div>
             <div id="v3L2List" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto;font-size:12px"></div>
@@ -137,7 +230,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           </div>
 
           <!-- 4.2 条件级负路由卡 & 4.3 元认知盲区地图卡 -->
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px">
             <!-- 条件级负路由 -->
             <div style="padding:12px 14px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated);display:flex;flex-direction:column;gap:10px">
               <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px">
@@ -190,7 +283,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           <div id="v31EmbNotice" style="display:none;padding:8px 10px;border-radius:8px;border:1px solid var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn);font-size:12px"></div>
           <div id="v31EmbHwMeta" style="font-size:11px;color:var(--text-muted)">正在检测本机向量底座与硬件推荐…</div>
 
-          <div id="v31EmbTiersGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px"></div>
+          <div id="v31EmbTiersGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:10px"></div>
 
           <div id="v31EmbDownloadBox" style="display:none;padding:10px 12px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated)"></div>
           <div id="v31EmbBuildBox" style="display:none;padding:10px 12px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated)"></div>
@@ -206,7 +299,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
 
         <!-- 5. 最近反射弧遥测流 -->
         <div class="as-card" style="padding:14px 16px">
-          <strong style="font-size:13px;color:var(--text-primary);display:block;margin-bottom:8px">最近反射弧决策流（echo_trace）</strong>
+          <strong style="font-size:13px;color:var(--text-primary);display:block;margin-bottom:8px">最近的检索记录</strong>
           <div id="v3TraceList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;font-size:12px"></div>
         </div>
       </div>
@@ -214,39 +307,54 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
 
     rootEl.querySelector('#v3ObsRefreshBtn').addEventListener('click', () => refresh());
 
-    rootEl.querySelector('#v3RecallRunBtn').addEventListener('click', async () => {
-      const q = rootEl.querySelector('#v3RecallInput').value.trim();
-      const stage = rootEl.querySelector('#v3RecallStage').value;
-      const outEl = rootEl.querySelector('#v3RecallOut');
-      if (!q) { notify('请输入测试问题', 'warn'); return; }
-      outEl.textContent = '正在执行神经反射透视…';
-      const r = await apiPost('/api/echo/kernel/recall', { query: q, stage, limit: 5 });
-      const d = (r && r.data) || r || {};
-      if (!d.ok) {
-        outEl.innerHTML = `<span style="color:var(--status-bad)">透视失败：${esc(d.error || '未知错误')}</span>`;
-        return;
+    const input=rootEl.querySelector('#v3RecallInput');
+    const mode=rootEl.querySelector('#ionRecallMode');
+    const stageChoice=rootEl.querySelector('#v3RecallStage');
+    const outEl=rootEl.querySelector('#v3RecallOut');
+    const run=rootEl.querySelector('#v3RecallRunBtn');
+    const explain=()=>{
+      mode.disabled=stageChoice.value==='L0';
+      rootEl.querySelector('#ionRouteHint').textContent=mode.disabled
+        ? '仅匹配已知规则，不查询向量。'
+        : (mode.value==='adaptive' && stageChoice.value==='L2' ? '深入检索允许语义参与排序。' : ({
+          adaptive:'原文够明确时，跳过向量查询。模糊问法可以借助语义相似度。',
+          proposal:'用向量补充可能遗漏的片段，按原文证据排序。',
+          lexical:'本次不查向量。适合核对文件名、版本号和端口。',
+          hybrid:'用关键词、向量和账本联合排序，适合做对照。',
+        })[mode.value]);
+    };
+    for (const el of [stageChoice,mode]) el.addEventListener('change',()=>{explain();outEl.replaceChildren();});
+    input.addEventListener('input',()=>outEl.replaceChildren());
+    rootEl.querySelector('#ionRecallForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const q = input.value.trim();
+      if (run.disabled) return;
+      if (!q) { notify('请输入测试问题', 'warn'); input.focus(); return; }
+      const stage=stageChoice.value;
+      const evidenceRoute=mode.disabled?'lexical':mode.value;
+      outEl.textContent='正在查询本机记忆…';
+      outEl.setAttribute('aria-busy','true');
+      for (const el of [run,stageChoice,mode]) el.disabled=true;
+      input.readOnly=true;
+      try {
+        const r=await apiPost('/api/echo/kernel/recall',{query:q,stage,limit:5,evidenceRoute},{timeoutMs:stage==='L2'?60000:16000});
+        const d=r?.data||r||{};
+        if (!d.ok) throw new Error(d.error || d.why || d.code || '检索服务未就绪');
+        outEl.innerHTML=renderRecallReceipt(d,esc);
+        for(const button of outEl.querySelectorAll('[data-open-evidence]')){
+          if (typeof deps.openEvidence!=='function') { button.remove();continue; }
+          const item=d.results[Number(button.dataset.openEvidence)];
+          button.addEventListener('click',()=>deps.openEvidence(item));
+        }
+        refresh();
+      } catch (e) {
+        outEl.textContent='未完成检索。'+String(e.message||e).slice(0,240);
+      } finally {
+        for (const el of [run,stageChoice,mode]) el.disabled=false;
+        input.readOnly=false;
+        explain();
+        outEl.removeAttribute('aria-busy');
       }
-      const ch = d.channels || {};
-      const itemsHtml = (d.results || []).length
-        ? d.results.map((it, idx) => `
-            <div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--bg-input);margin-top:6px">
-              <div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--text-muted)">
-                <span>#${idx + 1} · <code>${esc(it.ptr || it.key)}</code> · ${esc((it.channels || []).join('+'))}${it.bridgedVia && it.bridgedVia.length ? ' · 2-hop:' + esc(it.bridgedVia[0]) : ''}</span>
-                <span>score ${Number(it.score || 0).toFixed(4)}</span>
-              </div>
-              <div style="margin-top:4px;color:var(--text-primary);line-height:1.45">${esc(String(it.snippet || it.text || '').slice(0, 220))}</div>
-            </div>`).join('')
-        : `<div style="margin-top:6px;color:var(--text-muted)">CRAG 判定弃权静默（0 噪音）：${esc(d.abstainReason || '无足够证据')}</div>`;
-      outEl.innerHTML = `
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px">
-          <span class="as-badge">阶段 ${esc(d.stage)}</span>
-          <span class="as-badge">CRAG ${esc(d.verdict)} (conf=${Number(d.confidence || 0).toFixed(2)})</span>
-          <span class="as-badge">耗时 ${Number(d.ms || 0)} ms</span>
-          <span style="color:var(--text-muted)">FTS:${ch.fts?.count || 0} · Vec:${ch.vector?.count || 0} · 墨:${ch.ledger?.count || 0} · 2-Hop:${ch.bridge?.count || 0}</span>
-        </div>
-        ${itemsHtml}
-      `;
-      refresh();
     });
 
     rootEl.querySelector('#v3DarwinWeeklyChk').addEventListener('change', async (e) => {
@@ -265,7 +373,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
         const r = await apiPost('/api/echo/darwin/evolve', { generations: 6, withLlmJudge: false });
         const d = (r && r.data) || r || {};
         if (d.ok) {
-          notify(d.promoted ? `进化晋级成功！Objective Δ=+${Number(d.objectiveDelta || 0).toFixed(2)}` : '本轮未发现显著更优基因，保持现役冠军', 'ok');
+          notify(d.promoted ? '已切换到通过审核的参数' : d.qualifiesForPromotion ? '候选评测通过，等待签认。当前参数保持不变。' : '离线评测完成，当前参数保持不变。','ok');
           refresh();
         } else {
           notify(d.error || '进化失败', 'error');
@@ -277,6 +385,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     });
 
     rootEl.querySelector('#v3DarwinRollback').addEventListener('click', async () => {
+      if (!window.confirm('要将检索参数回滚到上一个可用版本吗？')) return;
       const r = await apiPost('/api/echo/darwin/rollback', {});
       const d = (r && r.data) || r || {};
       if (d.ok) { notify('已原子回滚至上一代基因组', 'ok'); refresh(); }
@@ -394,7 +503,9 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
   }
 
   async function doFitnessAction(id, action) {
-    const r = await apiPost('/api/echo/kernel/fitness/action', { id, action });
+    const verb=action==='dormant'?'暂停主动推送':'恢复主动推送';
+    if (!window.confirm('确认'+verb+'这条记录？\n'+id)) return;
+    const r = await apiPost('/api/echo/kernel/fitness/action', { id, action, verifiedHumanAction:true });
     const d = (r && r.data) || r || {};
     if (d.ok) { notify(`已执行 ${action}: ${id}`, 'ok'); refresh(); }
     else notify(d.error || '操作失败', 'error');
@@ -419,12 +530,12 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     const total = Number(c.totalRecalls) || 0;
     const absRate = total > 0 ? Math.round(((c.cragAbstain || 0) / total) * 100) : 0;
     const cards = [
-      ['L0 脊髓短路', c.l0ShortCircuits || 0, '<5ms 确定性直达'],
-      ['L1 直觉召回', c.l1Recalls || 0, '四路 RRF + CRAG'],
-      ['L2 海马深潜', c.l2DeepRecalls || 0, '含按需 ONNX 精排'],
-      ['CRAG 降噪弃权', `${c.cragAbstain || 0} (${absRate}%)`, '宁缺毋滥闭嘴'],
-      ['换气去重 / 回页', `${c.dedupedByActivePtrs || 0} / ${c.coldPageIns || 0}`, '双向虚拟内存契约'],
-      ['金牌 / 休眠生态位', `${f.l0Reflex || 0} / ${f.l2Dormant || 0}`, '微观自然选择'],
+      ['L0 规则直达', c.l0ShortCircuits || 0, '无需深入搜索'],
+      ['L1 快速检索', c.l1Recalls || 0, '按原文和主题找线索'],
+      ['L2 深入检索', c.l2DeepRecalls || 0, '可按需精排'],
+      ['未推送', `${c.cragAbstain || 0} (${absRate}%)`, '没有足够的证据'],
+      ['去重 / 申请回页', `${c.dedupedByActivePtrs || 0} / ${c.coldPageIns || 0}`, '去除重复，按需读回'],
+      ['置顶 / 休眠', `${f.l0Reflex || 0} / ${f.l2Dormant || 0}`, '记忆的主动推送状态'],
     ];
     rootEl.querySelector('#v3ObsKpiRow').innerHTML = cards.map(([title, val, sub]) => `
       <div class="as-card" style="padding:10px 12px">
@@ -450,7 +561,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       noticeEl.style.display = 'none';
       const ver = v31.version || 'echo/3.1';
       badgeEl.textContent = ver;
-      if (obsBadgeEl) obsBadgeEl.textContent = ver;
+      if (obsBadgeEl) obsBadgeEl.textContent = 'ECHO';
     }
 
     const hy = (v31 && v31.hygiene) || {};
@@ -775,7 +886,9 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     scheduleEmbedderPoll(emb);
   }
 
+  let refreshEpoch=0;
   async function refresh() {
+    const epoch=++refreshEpoch;
     const [stRes, trRes, fitRes, darRes, v31Res, embRes] = await Promise.all([
       apiGet('/api/echo/kernel/status'),
       apiGet('/api/echo/kernel/traces?limit=20'),
@@ -783,7 +896,8 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       apiGet('/api/echo/darwin/status'),
       apiGet('/api/echo/v31/overview').catch((e) => ({ ok: false, error: String(e && e.message || e) })),
       apiGet('/api/echo/embedder/status').catch((e) => ({ ok: false, error: String(e && e.message || e) })),
-    ]);
+    ].map(p=>Promise.resolve(p).catch(e=>({ok:false,error:e?.message || '暂无数据'}))));
+    if (epoch!==refreshEpoch) return;
     const st = (stRes && stRes.data) || stRes || {};
     const tr = (trRes && trRes.data) || trRes || {};
     const fit = (fitRes && fitRes.data) || fitRes || {};
@@ -791,7 +905,9 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     const v31 = (v31Res && v31Res.data) || v31Res || { ok: false };
     const emb = (embRes && embRes.data) || embRes || { ok: false };
 
-    renderKpis(st);
+    if (st.ok===false || !st.counters) {
+      rootEl.querySelector('#v3ObsKpiRow').textContent='统计暂不可用，稍后可刷新。';
+    } else renderKpis(st);
     renderV31(v31);
     renderEmbedder(emb);
 
@@ -810,7 +926,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
             </div>
             <button class="as-btn as-btn-ghost as-btn-sm v3-act-btn" data-id="${esc(x.id)}" data-act="dormant" type="button">休眠</button>
           </div>`).join('')
-      : '<div style="color:var(--text-muted);padding:10px 0">暂无晋升的 L0 金牌记忆（随对话采纳自动晋升）</div>';
+      : '<div style="color:var(--text-muted);padding:10px 0">暂无置顶规则。查看原文不会更改推送级别。</div>';
 
     const l2El = rootEl.querySelector('#v3L2List');
     l2El.innerHTML = l2List.length
@@ -836,15 +952,16 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           <div style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-subtle);font-size:11px">
             Gen #${esc(h.generation)} · Score <strong>${Number(h.objectiveFitness || h.score || 0).toFixed(2)}</strong>
           </div>`).join('')}</div>`
-      : '<div>尚未运行本机离线竞争进化，当前使用 v3.0 均衡冠军基因。点击「离线 6 代进化」可对着 80 题 Golden Benchmark 实时寻优（零联网零费用）。</div>';
+      : '<div>本机尚无历史评测。可用 80 道固定回归题比较候选参数，通过签认后才会更换现用参数。</div>';
 
     const traces = Array.isArray(tr.traces) ? tr.traces : [];
-    rootEl.querySelector('#v3TraceList').innerHTML = traces.length
+    rootEl.querySelector('#v3TraceList').innerHTML = tr.ok===false ? '检索记录暂不可用' : traces.length
       ? traces.map((t) => `
           <div style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-subtle);display:flex;justify-content:space-between;gap:10px;align-items:center">
             <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
               <span class="as-badge" style="font-size:11px;margin-right:6px">${esc(t.stage)}</span>
-              <span class="as-badge" style="font-size:11px;margin-right:6px">${esc(t.verdict)}</span>
+              <span class="as-badge" style="font-size:11px;margin-right:6px">${esc(verdictLabel(t))}</span>
+              <span class="ion-route">${esc(ROLE_COPY[t.vectorRole] || '—')}　</span>
               <span style="color:var(--text-primary)">${esc(t.queryPreview)}</span>
             </div>
             <span style="flex:none;font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">${Number(t.ms || 0)}ms · 命中 ${t.returnedCount || 0}</span>

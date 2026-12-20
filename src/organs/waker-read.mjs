@@ -76,6 +76,9 @@ export function readWakerLedger(opts) {
     bump(out.stages, rawStage);
     if (!STAGES.includes(rawStage)) out.unknownStage++;
     const n = normalizeRecord(r);
+    // Keep unknown stages visible as unknown on the read side. The writer's
+    // default 'pending' would turn a malformed record into a new action.
+    if (!STAGES.includes(rawStage)) n.stage=rawStage;
     bump(out.decisions, n.decision || '(未判)');
     bump(out.charters, n.charter);
     events.push(n);

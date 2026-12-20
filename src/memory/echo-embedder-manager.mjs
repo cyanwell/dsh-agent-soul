@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { tierForWindowModel } from '../db/echo-vector-space.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   EMBEDDER_PROFILES,
@@ -268,7 +269,7 @@ export function buildEmbedderFileUrl(tier, remotePath, { useMirror = true } = {}
 export function loadElasticReleaseManifest({ manifestPath = null, dataDir = null, modelsRoot = null, modelDir = null } = {}) {
   const fp = manifestPath && String(manifestPath).trim()
     ? path.resolve(String(manifestPath).trim())
-    : resolveElasticManifestPath({ dataDir, modelsRoot, modelDir });
+    : resolveElasticManifestPath({ dataDir, modelsRoot, modelDir, releaseOnly: true });
   if (!fp || !fs.existsSync(fp)) {
     return { manifest: null, manifestPath: null };
   }
@@ -393,19 +394,13 @@ export function resolveElasticDownloadPlan(
 
 // ── 索引快速统计：每个 tier 的句窗向量数量与覆盖率（纯覆盖索引，绝不扫正文）──
 
-function classifyModelRowToTier(row) {
-  if (!row) return null;
-  const modelId = String(row.model_id || '').toLowerCase();
-  const dim = Number(row.dimension || 0);
-  if (modelId.includes('qwen3') || dim === 1024) return 'qwen3-0.6b';
-  if (modelId.includes('bge-small-zh') || dim === 512) return 'bge-small-zh';
-  return null;
-}
+const WINDOW_TIERS = Object.freeze([...EMBEDDER_TIER_IDS, ELASTIC_EMBEDDER_TIER_ID]);
 
 function collectWindowStatsFromSingleDb(targetDb, committedSourceIds) {
   const perTier = {
     'bge-small-zh': { windowCount: 0, coveredWords: 0, modelKeys: [] },
     'qwen3-0.6b': { windowCount: 0, coveredWords: 0, modelKeys: [] },
+    [ELASTIC_EMBEDDER_TIER_ID]: { windowCount: 0, coveredWords: 0, modelKeys: [] },
   };
   if (!targetDb || !tableExists(targetDb, 'echo_vector_models') || !tableExists(targetDb, 'echo_word_windows')) {
     return perTier;
@@ -429,7 +424,7 @@ function collectWindowStatsFromSingleDb(targetDb, committedSourceIds) {
     : null;
 
   for (const m of models) {
-    const tier = classifyModelRowToTier(m);
+    const tier = tierForWindowModel(m);
     if (!tier || !perTier[tier]) continue;
     const mk = String(m.model_key || '');
     if (!mk) continue;
@@ -461,7 +456,7 @@ function collectWindowStatsFromSingleDb(targetDb, committedSourceIds) {
 /**
  * 极速只读查询某 tier 在 meta.sqlite / vectors.sqlite 中是否已有非空句窗向量（O(log N) 点查）。
  */
-export function hasWindowVectorsForTier(dbOrStore, tier, { vectorDb = null } = {}) {
+export function hasWindowVectorsForTier(dbOrStore, tier, { vectorDb = null, dimension=null, subtier=null } = {}) {
   const metaDb = unwrapDb(dbOrStore);
   if (!metaDb && !vectorDb) return false;
   const profile = getEmbedderProfile(tier);
@@ -501,9 +496,11 @@ export function hasWindowVectorsForTier(dbOrStore, tier, { vectorDb = null } = {
       try {
         models = pdb
           .prepare(
-            "SELECT model_key FROM echo_vector_models WHERE dimension = ? AND preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC",
+            "SELECT model_key, model_id, model_revision, dimension FROM echo_vector_models WHERE dimension = ? AND preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC",
           )
-          .all(profile.dimension);
+          .all(profile.tier===ELASTIC_EMBEDDER_TIER_ID ? (dimension || profile.dimension) : profile.dimension)
+          .filter(m=>tierForWindowModel(m)===profile.tier && (profile.tier!==ELASTIC_EMBEDDER_TIER_ID || !subtier
+            || String(m.model_revision||'').endsWith(':'+subtier)));
       } catch {
         continue;
       }
@@ -538,6 +535,7 @@ export function collectTierWindowStats(dbOrStore, { vectorDb = null } = {}) {
     tiers: {
       'bge-small-zh': { windowCount: 0, coveredWords: 0, coveragePct: 0 },
       'qwen3-0.6b': { windowCount: 0, coveredWords: 0, coveragePct: 0 },
+      [ELASTIC_EMBEDDER_TIER_ID]: { windowCount: 0, coveredWords: 0, coveragePct: 0 },
     },
   };
   if (!metaDb && !vectorDb) return empty;
@@ -575,10 +573,11 @@ export function collectTierWindowStats(dbOrStore, { vectorDb = null } = {}) {
     const best = {
       'bge-small-zh': { windowCount: 0, coveredWords: 0 },
       'qwen3-0.6b': { windowCount: 0, coveredWords: 0 },
+      [ELASTIC_EMBEDDER_TIER_ID]: { windowCount: 0, coveredWords: 0 },
     };
     for (const pdb of probeDbs) {
       const part = collectWindowStatsFromSingleDb(pdb, committedSourceIds);
-      for (const tier of EMBEDDER_TIER_IDS) {
+      for (const tier of WINDOW_TIERS) {
         if (part[tier].windowCount > best[tier].windowCount) {
           best[tier].windowCount = part[tier].windowCount;
           best[tier].coveredWords = part[tier].coveredWords;
@@ -587,7 +586,7 @@ export function collectTierWindowStats(dbOrStore, { vectorDb = null } = {}) {
     }
 
     const tiers = {};
-    for (const tier of EMBEDDER_TIER_IDS) {
+    for (const tier of WINDOW_TIERS) {
       const wc = best[tier].windowCount;
       const cw = best[tier].coveredWords;
       let pct = 0;
@@ -710,6 +709,14 @@ export function createEchoEmbedderManager({
     };
   }
 
+  function getSearchOptions(tier) {
+    if (tier !== ELASTIC_EMBEDDER_TIER_ID && !ELASTIC_SUBTIER_PROFILES[tier]) return {};
+    const pref = readEmbedderPreference(resolvedDataDir);
+    const subtier = ELASTIC_SUBTIER_PROFILES[tier] ? tier : pref.elasticSubtier;
+    const dimension = pref.dimension || ELASTIC_SUBTIER_PROFILES[subtier]?.dimension || null;
+    return {...(subtier ? {subtier} : {}), ...(dimension ? {dimension} : {})};
+  }
+
   function getActiveTier() {
     return readEmbedderPreference(resolvedDataDir).activeTier;
   }
@@ -745,13 +752,14 @@ export function createEchoEmbedderManager({
   function getEffectiveSearchTier(dbOrStore = null, opts = {}) {
     const activeTier = getActiveTier();
     if (activeTier !== 'qwen3-0.6b' && activeTier !== ELASTIC_EMBEDDER_TIER_ID) return 'bge-small-zh';
-    const inst = inspectTier(activeTier);
+    const spec = getSearchOptions(activeTier);
+    const inst = inspectTier(activeTier,spec);
     if (!inst.installed) return 'bge-small-zh';
 
     const directDb = unwrapDb(dbOrStore);
     if (directDb) {
       try {
-        return hasWindowVectorsForTier(directDb, activeTier, opts) ? activeTier : 'bge-small-zh';
+        return hasWindowVectorsForTier(directDb, activeTier, {...opts,...spec}) ? activeTier : 'bge-small-zh';
       } catch {
         return 'bge-small-zh';
       }
@@ -762,7 +770,7 @@ export function createEchoEmbedderManager({
     let st = null;
     try {
       st = openMetaStore({ path: p, mode: 'readonly' });
-      return hasWindowVectorsForTier(st.db, activeTier, opts) ? activeTier : 'bge-small-zh';
+      return hasWindowVectorsForTier(st.db, activeTier, {...opts,...spec}) ? activeTier : 'bge-small-zh';
     } catch {
       return 'bge-small-zh';
     } finally {
@@ -935,7 +943,8 @@ export function createEchoEmbedderManager({
     newestFirst = true,
   } = {}) {
     const targetTier = getEmbedderProfile(tier || getActiveTier()).tier;
-    const inst = inspectTier(targetTier);
+    const spec = getSearchOptions(tier || targetTier);
+    const inst = inspectTier(targetTier, spec);
     if (!inst.installed) {
       return {
         ok: false,
@@ -976,6 +985,9 @@ export function createEchoEmbedderManager({
       '--incremental',
       '--tier=' + targetTier,
     ];
+    if (spec.subtier) cliArgs.push('--subtier='+spec.subtier);
+    if (spec.dimension) cliArgs.push('--dimension='+spec.dimension);
+    if (inst.modelDir) cliArgs.push('--model-dir='+inst.modelDir);
     if (newestFirst !== false) cliArgs.push('--newest-first');
     const cleanMaxWords = Number.isFinite(Number(maxWords)) && Number(maxWords) > 0 ? Math.floor(Number(maxWords)) : 0;
     if (cleanMaxWords > 0) cliArgs.push('--max-words', String(cleanMaxWords));
@@ -1095,7 +1107,8 @@ export function createEchoEmbedderManager({
     newestFirst = true,
   } = {}) {
     const profile = getEmbedderProfile(tier);
-    const inst = inspectTier(profile.tier);
+    const spec = getSearchOptions(tier);
+    const inst = inspectTier(profile.tier,spec);
     if (!inst.installed) {
       return {
         ok: false,
@@ -1107,7 +1120,7 @@ export function createEchoEmbedderManager({
       };
     }
 
-    writeEmbedderPreference(resolvedDataDir, profile.tier);
+    writeEmbedderPreference(resolvedDataDir, profile.tier, {...(spec.subtier ? {elasticSubtier:spec.subtier} : {}),dimension:spec.dimension});
 
     let buildStarted = false;
     let buildResult = null;
@@ -1219,6 +1232,8 @@ export function createEchoEmbedderManager({
         active: activeTier === ELASTIC_EMBEDDER_TIER_ID,
         selectedSubtier: selectedElasticSubtier,
         selectedDimension: selectedElasticDim,
+        windowCount: stats?.tiers?.[ELASTIC_EMBEDDER_TIER_ID]?.windowCount ?? 0,
+        coveragePct: stats?.tiers?.[ELASTIC_EMBEDDER_TIER_ID]?.coveragePct ?? 0,
         recommendedSubtier: elasticRec.subtier,
         recommendedDimension: elasticRec.dimension,
         recommendation: elasticRec,
@@ -1245,6 +1260,7 @@ export function createEchoEmbedderManager({
     dataDir: resolvedDataDir,
     modelsRoot: resolvedModelsRoot,
     getActiveTier,
+    getSearchOptions,
     getEffectiveSearchTier,
     inspectTier,
     getStatus,

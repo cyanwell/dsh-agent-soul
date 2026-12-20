@@ -254,9 +254,10 @@ pub fn render_right_inspector(
             | ThemeId::GoldenDuskStudy
             | ThemeId::GeminiStarcat
             | ThemeId::HorizonVoid => palette::with_alpha(tp.bg_chrome, 120),
-            ThemeId::ObsidianPrism | ThemeId::P3rReload | ThemeId::EndfieldIndustrial => {
-                palette::with_alpha(tp.surface_0, 215)
-            }
+            ThemeId::ObsidianPrism
+            | ThemeId::P3rReload
+            | ThemeId::EndfieldIndustrial
+            | ThemeId::IonTide => palette::with_alpha(tp.surface_0, 215),
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory
             | ThemeId::HorizonPorcelain
@@ -266,12 +267,20 @@ pub fn render_right_inspector(
         Color32::TRANSPARENT
     };
 
+    let ion = crate::ion::active(&tp);
     Frame::NONE
-        .fill(tab_bar_bg)
+        .fill(if ion { tp.bg_glass_strong } else { tab_bar_bg })
+        .corner_radius(CornerRadius::same(if ion { 15 } else { 0 }))
+        .stroke(if ion {
+            Stroke::new(0.8_f32, palette::with_alpha(tp.specular_rim, 48))
+        } else {
+            Stroke::NONE
+        })
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                let dense = ion && ui.available_width() < 353.;
                 for tab in InspectorTab::ALL {
                     let active = inspector.active_tab == tab;
                     let mut lbl = tab.label_zh().to_string();
@@ -289,7 +298,10 @@ pub fn render_right_inspector(
                             lbl = format!("{}({cnt})", tab.label_zh());
                         }
                     }
-                    let tab_accent = tab.accent();
+                    if dense {
+                        lbl = tab.label_zh().into();
+                    }
+                    let tab_accent = if ion { tp.accent_primary } else { tab.accent() };
                     let font = if active {
                         FontId::new(type_scale::MICRO + 1.0, crate::theme::font_family_bold())
                     } else {
@@ -305,7 +317,11 @@ pub fn render_right_inspector(
                         tp.text_muted
                     };
                     let galley = ui.painter().layout_no_wrap(lbl, font, text_col);
-                    let w = (galley.size().x + 14.0).max(40.0).ceil();
+                    let w = if dense {
+                        (galley.size().x + 8.0).max(33.0).ceil()
+                    } else {
+                        (galley.size().x + 14.0).max(40.0).ceil()
+                    };
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -392,7 +408,9 @@ pub fn render_right_inspector(
         });
 
     let sep_y = ui.cursor().top();
-    if is_editorial {
+    if ion {
+        ui.add_space(1.5);
+    } else if is_editorial {
         ui.painter().line_segment(
             [
                 pos2(ui.max_rect().left(), sep_y),
@@ -1293,7 +1311,31 @@ fn render_soulrig_wide_stage_tab(
     }
 
     // 1. 铺设当前主题 2K 实景背景（横向偏右焦点 focus_x = 0.72 裁切 + 极轻边缘暗角保护）
-    if let Some(bg_tex) = comp.live2d_bank.backdrop_for_theme(cur_theme) {
+    if cur_theme == ThemeId::IonTide {
+        if let Some(sea) = comp.live2d_bank.ion_scenery(ui.ctx(), false) {
+            let uv = compute_cover_uv(stage_rect, sea.size(), 0.36, 0.40);
+            if crate::ion::active(&tp) {
+                paint_rounded_image(
+                    &stage_painter,
+                    stage_rect,
+                    sea.id(),
+                    uv,
+                    19.,
+                    Color32::WHITE,
+                );
+                stage_painter.rect_stroke(
+                    stage_rect,
+                    CornerRadius::same(19),
+                    Stroke::new(0.82_f32, palette::with_alpha(tp.specular_rim, 61)),
+                    StrokeKind::Inside,
+                );
+            } else {
+                stage_painter.image(sea.id(), stage_rect, uv, Color32::WHITE);
+            }
+        } else {
+            crate::ui_kit::paint_ion_sky(&stage_painter, stage_rect, false);
+        }
+    } else if let Some(bg_tex) = comp.live2d_bank.backdrop_for_theme(cur_theme) {
         let uv = compute_cover_uv(stage_rect, bg_tex.size(), 0.72, 0.45);
         let bg_tint = if tp.is_light {
             Color32::from_rgba_unmultiplied(255, 255, 255, 245)

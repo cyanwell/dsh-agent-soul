@@ -4,7 +4,7 @@
 //   所以下面一半的断言是「值必须来自哪里」，而不只是「值不是 undefined」。
 //
 // ★ 用法：
-//     node tools/yantai-selftest.mjs                # 跑全部（含最后一节：真实数据）
+//     node tools/yantai-selftest.mjs                # 用临时会话和账本跑全部，--live 使用个人数据
 //     node tools/yantai-selftest.mjs --serve 7611   # 起一个只服务砚台的最小服务（截图 / 手看）
 //   为什么要 --serve：真实路由在 src/web/server.mjs，由 Lead 统一接；本自检不碰那个文件，
 //   所以自己起一个只服务两条路由的 http（页面 + /api/yantai）。
@@ -26,7 +26,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP = path.resolve(ROOT || path.join(HERE, '..'));
-const TMP = path.join(APP, 'data', '.yantai-selftest');
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'yantai-selftest-'));
 
 let pass = 0, fail = 0;
 const t = (n, c, e) => {
@@ -68,8 +68,7 @@ const fakePersona = (text, used, budget) => ({
   render: () => ({ text, used, budget, dropped: [] }),
 });
 
-fs.rmSync(TMP, { recursive: true, force: true });
-fs.mkdirSync(TMP, { recursive: true });
+// Per-process fixture, safe for concurrent tests.
 
 // ★ 先把「这次跑的是哪种模式」摆在最前面 —— 免得把性能观测读成性能达标。
 console.log('\n性能门禁：' + perfModeText);
@@ -249,10 +248,15 @@ console.log('\n⑦ 页面 —— 那句话必须在屏幕上，不在注释里')
 }
 
 // ═══════════════════════════════════════════════════════════
-console.log('\n⑧ 真实数据 —— 用真的 config / 真的会话目录 / 真的《墨》');
+console.log('\n⑧ 实际文件读取。默认使用独立会话和账本样本，--live 可切到本机资料');
 let real = null;
 {
-  const config = loadConfig();
+  const live=process.argv.includes('--live');
+  const config = live ? loadConfig() : {dataDir:path.join(TMP,'water'),soul:{root:TMP},persona:{files:[]},context:{windowTokens:32000,maxFrames:48}};
+  if (!live) {
+    const ledger = new LedgerBase(path.join(TMP,'02-墨.jsonl'));
+    for(let i=0;i<RECENT_LIMIT+1;i++) ledger.write({type:i===0?'shelved':'fact',text:'砚台测试记录 '+i,by:'abcd1234'});
+  }
   const store = new SessionStore(config.dataDir);
   const persona = new PersonaLayer({ budget: (config.persona && config.persona.budget) || 80000 });
   persona.load((config.persona && config.persona.files) || [], { root: APP });
@@ -263,6 +267,7 @@ let real = null;
   real = d;
 
   const sessions = store.list().length;
+  store.closeAll();
   t('会话目录里有东西', sessions > 0, sessions + ' 个会话');
   t('账本自动选中了书房里的《墨》', /02-墨\.jsonl$/.test(d.ledger.file) && d.ledger.exists === true, d.ledger.file);
   t('走的是自己构造的 LedgerBase（不是那个唤醒台账）', d.ledger.fromCtx === false);

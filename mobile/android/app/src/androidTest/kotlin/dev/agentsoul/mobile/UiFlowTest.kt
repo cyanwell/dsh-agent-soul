@@ -407,19 +407,24 @@ class UiFlowTest {
         assertTrue("key 只走请求头，不出现在任何请求正文里", llm.bodies.none { it.contains("fake-ui-key-EXAMPLE-0001") })
     }
 
-    /** 外观：主题卡先预览、点「应用」才保存；动效档选了立即保存；用完还原成「跟随系统」。 */
+    /** 外观：主题卡先预览、点「应用」才保存；动效档选了立即保存；用完还原原来的主题。 */
     @Test
     fun i_appearanceThemePreviewApplyAndMotion() {
         ensureOnboarded()
         val prefs = dev.agentsoul.mobile.ui.theme.ThemePrefs.get(app)
+        val previous = prefs.state.value.themeId
         try {
             rule.onNodeWithTag("tab_settings").performClick()
             waitTag("open_appearance")
             rule.onNodeWithTag("open_appearance").performScrollTo().performClick()
             waitTag("appearance_page")
+            rule.onNodeWithTag("appearance_strip").assertExists()
+            rule.onNodeWithTag("appearance_apply").assertIsNotEnabled()
+            rule.onNodeWithTag("appearance_theme_agentsoul-ion").performScrollTo().performClick()
+            assertTrue("选择 ION 只预览", prefs.state.value.themeId == previous)
             rule.onNodeWithTag("appearance_theme_gemini-starcat").performScrollTo().performClick()
             // 只是预览：还没保存
-            assertTrue("预览不应直接保存", prefs.state.value.themeId == null)
+            assertTrue("预览不应直接保存", prefs.state.value.themeId == previous)
             rule.onNodeWithTag("appearance_apply").performScrollTo().performClick()
             rule.waitUntil(5_000) { prefs.state.value.themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.Starcat }
             // 统一的短提示（Snackbar）
@@ -435,7 +440,7 @@ class UiFlowTest {
             // 设置首页的外观摘要条跟着变
             waitText("Gemini 星语猫娘")
         } finally {
-            prefs.setTheme(null)
+            prefs.setTheme(previous)
             prefs.setMotion(null)
             prefs.setFontScale(1f)
             prefs.setBackdrop(true)

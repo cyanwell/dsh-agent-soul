@@ -1,5 +1,21 @@
 package dev.agentsoul.mobile.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import dev.agentsoul.mobile.ui.theme.MotionChannel
+import dev.agentsoul.mobile.ui.theme.MotionMode
+import dev.agentsoul.mobile.ui.theme.SoulSpring
+import dev.agentsoul.mobile.ui.theme.SoulThemeId
+import dev.agentsoul.mobile.ui.theme.soulSpec
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,8 +57,63 @@ import dev.agentsoul.mobile.ui.theme.cardShape
 import dev.agentsoul.mobile.ui.theme.chipShape
 import dev.agentsoul.mobile.ui.theme.mix
 
+@Composable
+private fun Modifier.ionPress(action: () -> Unit, enabled: Boolean): Modifier {
+    val source = remember { MutableInteractionSource() }
+    val down by source.collectIsPressedAsState()
+    val moving = Soul.motion == MotionMode.Full
+    val amount = animateFloatAsState(
+        targetValue = if (down && moving) .982f else 1f,
+        animationSpec = soulSpec(SoulSpring.MicroHover),
+        label = "ion_surface_press",
+    )
+    return clickable(
+        interactionSource = source,
+        indication = androidx.compose.foundation.LocalIndication.current,
+        enabled = enabled,
+        role = Role.Button,
+        onClick = action,
+    ).graphicsLayer {
+        scaleX = amount.value
+        scaleY = amount.value
+    }
+}
+
+/** Message, input and navigation surfaces share one clear edge. Nothing
+ * below this modifier applies a blur to editable or selectable text. */
+@Composable
+fun Modifier.ionPanel(
+    accent: Color,
+    shape: androidx.compose.ui.graphics.Shape,
+    emphasis: Float = 0f,
+    focused: Boolean = false,
+): Modifier {
+    val p = Soul.palette
+    val strength = if (focused) .65f else .28f
+    val body = remember(p, accent, emphasis) {
+        Brush.linearGradient(listOf(
+            mix(p.surface2, accent, .06f + emphasis),
+            mix(p.bgGlassStrong, accent, .015f + emphasis*.55f),
+            mix(p.surface1, p.accentSecondary, .04f + emphasis*.4f),
+        ))
+    }
+    val rim = remember(p, accent, strength) {
+        Brush.linearGradient(listOf(
+            accent.copy(alpha = strength), p.accentSecondary.copy(alpha = .11f),
+            p.accentSecondary.copy(alpha = strength),
+        ))
+    }
+    return clip(shape).background(body).border(p.borderWidth.dp, rim, shape)
+}
+
 /** 玻璃卡的底色：bg_glass_strong 加竖向渐变（深色主题顶部略亮并混一点强调色），近似电脑端 soul_gfx/mod.rs:144-164。 */
 fun SoulPalette.glassBrush(accent: Color = accentPrimary): Brush {
+    if (id == SoulThemeId.IonTide) {
+        return Brush.linearGradient(
+            listOf(mix(bgGlassStrong, accent, .053f), bgGlassStrong,
+                mix(bgGlass, bgDeep, .54f).copy(alpha = .86f)),
+        )
+    }
     val top = if (isLight) bgGlassStrong else mix(mix(bgGlassStrong, Color.White, 0.025f), accent, 0.045f)
     val bottom = if (isLight) mix(bgGlassStrong, surface2, 0.35f) else mix(bgGlassStrong, Color.Black, 0.012f)
     return Brush.verticalGradient(listOf(top, bottom))
@@ -61,15 +132,30 @@ fun SoulCard(
 ) {
     val p = Soul.palette
     val shape = p.cardShape()
-    var m = modifier
-        .clip(shape)
-        .background(p.glassBrush(accentBar ?: p.accentPrimary), shape)
-        .border(p.borderWidth.dp, p.hairline, shape)
-    if (onClick != null) m = m.clickable(role = Role.Button, onClick = onClick)
+    val ion = p.id == SoulThemeId.IonTide
+    val ink = accentBar ?: p.accentPrimary
+    val brush = remember(p, ink) { p.glassBrush(ink) }
+    val edge = remember(p, ink) {
+        Brush.linearGradient(listOf(ink.copy(alpha = .38f), p.accentSecondary.copy(alpha = .11f),
+            p.accentSecondary.copy(alpha = .25f)))
+    }
+    // Keep a stable hit rectangle and never blur the children of a glass panel.
+    val key = if (onClick != null && ion) modifier.ionPress(onClick, true) else modifier
+    var m = key.clip(shape).background(brush, shape)
+    m = if (ion) m.border(p.borderWidth.dp, edge, shape) else m.border(p.borderWidth.dp, p.hairline, shape)
+    if (onClick != null && !ion) m = m.clickable(role = Role.Button, onClick = onClick)
+    if (ion && accentBar != null) {
+        m = m.drawBehind {
+            val width = 3.dp.toPx()
+            val middle = size.height * .5f
+            val d = minOf(12.dp.toPx(), size.height * .18f)
+            drawLine(accentBar, Offset(width, middle-d), Offset(width, middle+d), width, cap = StrokeCap.Round)
+        }
+    }
     // 左侧色条用 drawBehind 画，不用 height(IntrinsicSize.Min)：卡片里有 BoxWithConstraints / lazy 列表时
     // 求固有高度会直接崩（「Asking for intrinsic measurements of SubcomposeLayout layouts is not supported」）
     Column(
-        m.leftBar(accentBar).padding(start = if (accentBar != null) 3.dp else 0.dp).padding(padding),
+        (if (ion) m else m.leftBar(accentBar)).padding(start = if (accentBar != null) 3.dp else 0.dp).padding(padding),
         verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemY),
         content = content,
     )
@@ -115,19 +201,27 @@ fun SoulChip(
 ) {
     val p = Soul.palette
     val shape = p.chipShape()
-    val bg = if (selected) mix(p.surface2, accent, if (p.isLight) 0.14f else 0.2f) else p.surface2
+    val ion = p.id == SoulThemeId.IonTide
+    val target = if (selected) mix(p.surface2, accent, if (p.isLight) .14f else .2f) else p.surface2
+    val bg = if (ion) animateColorAsState(
+        targetValue = target, animationSpec = soulSpec(SoulSpring.SnappyTab,MotionChannel.OpacityOrColor),
+        label = "ion_selection",
+    ).value else target
+    val key = if (ion) modifier.ionPress(onClick,enabled) else modifier
+    val isChosen = selected
     val fg = when {
         !enabled -> p.textMuted
         selected -> if (p.isLight) p.textPrimary else accent
         else -> p.textSecondary
     }
     Box(
-        modifier
-            .heightIn(min = 36.dp)
+        key.semantics { this.selected = isChosen }
+            .heightIn(min = if (ion) 40.dp else 36.dp)
             .clip(shape)
             .background(bg, shape)
-            .border(if (selected) 1.dp else p.borderWidth.dp, if (selected) accent else p.hairline, shape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .border(if (selected) 1.dp else p.borderWidth.dp,
+                if (selected) accent else if (ion) p.accentSecondary.copy(alpha=.22f) else p.hairline, shape)
+            .then(if (ion) Modifier else Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick))
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {

@@ -60,7 +60,7 @@ async function main() {
   check('用户手动窗口覆盖优先级最高', wUser.contextWindowSource === 'user' && wUser.contextWindow === 32768);
 
   const b32 = computeEffectiveContextBudget({ contextWindow: 32768, maxOutputTokens: 4096 });
-  check('32K 小窗有效预算早于上游报错触发', b32.budgetTokens === Math.floor(32768 * 0.8) - 4096 - 4096, `budget=${b32.budgetTokens}`);
+  check('32K 小窗有效预算早于上游报错触发', b32.budgetTokens === Math.floor(32768 * 0.90) - 4096 - Math.floor(32768*0.05) && b32.budgetTokens+4096 < 32768, `budget=${b32.budgetTokens}`);
   check('OpenAI 超长 400 精准识别', isContextLengthOverflowError({ status: 400, message: 'context_length_exceeded' }, 'openai') === true);
   check('普通参数 400 绝不误判为超长', isContextLengthOverflowError({ status: 400, message: 'invalid_parameter' }, 'openai') === false);
 

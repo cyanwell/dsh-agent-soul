@@ -14,7 +14,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 11 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
+ * 所有主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
  * 再加上手机端映射给 Material3 的 on* 色必须够用。纯计算，不碰引擎。
  */
 @RunWith(AndroidJUnit4::class)
@@ -85,11 +85,14 @@ class UiThemeContrastTest {
     @Test
     fun motionAndThemeDefaults() {
         val none = AppearancePrefs()
-        // 没选过：动效跟随系统「移除动画」，主题跟随系统明暗
+        // 没选过时动效跟随系统「移除动画」，新安装显示 ION。
         assertEquals(MotionMode.Off, ThemePrefs.effectiveMotion(none, systemOff = true))
         assertEquals(MotionMode.Full, ThemePrefs.effectiveMotion(none, systemOff = false))
-        assertEquals(SoulThemeId.Abyssal, ThemePrefs.effectiveTheme(none, systemDark = true))
-        assertEquals(SoulThemeId.Celadon, ThemePrefs.effectiveTheme(none, systemDark = false))
+        assertEquals(SoulThemeId.IonTide, ThemePrefs.effectiveTheme(none, systemDark = true))
+        assertEquals(SoulThemeId.IonTide, ThemePrefs.effectiveTheme(none, systemDark = false))
+        val follow = none.copy(themeId = null)
+        assertEquals(SoulThemeId.Abyssal, ThemePrefs.effectiveTheme(follow, systemDark = true))
+        assertEquals(SoulThemeId.Celadon, ThemePrefs.effectiveTheme(follow, systemDark = false))
         // 用户明确选过的优先
         val chosen = AppearancePrefs(themeId = SoulThemeId.Starcat, motion = MotionMode.Reduced)
         assertEquals(MotionMode.Reduced, ThemePrefs.effectiveMotion(chosen, systemOff = true))

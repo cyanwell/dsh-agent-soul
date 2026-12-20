@@ -135,6 +135,20 @@ export function parsePtr(ptr) {
   return { raw: ptr, namespace: m[1], sessionId: m[2], seq };
 }
 
+/** Canonical log address with an optional inclusive sequence range. */
+export function tryParseLogRange(value) {
+  if (typeof value !== 'string' || !/^(?:v4log|log):[A-Za-z0-9_.-]+#seq=/.test(value)) return null;
+  const end = /-(\d{1,15})$/.exec(value);
+  try {
+    const first = parsePtr(end ? value.slice(0,end.index) : value);
+    if (!end) return { ...first, seqEnd:first.seq };
+    assertCanonicalSeqText(end[1], value);
+    const seqEnd=Number(end[1]);
+    if (seqEnd<first.seq || seqEnd>MAX_PTR_SEQ) return null;
+    return {...first,raw:value,seqEnd};
+  } catch {return null;}
+}
+
 export function isPtr(value) {
   if (typeof value !== 'string') return false;
   if (value.startsWith(`${CORPUS_NAMESPACE}:`)) return isCorpusPtr(value);

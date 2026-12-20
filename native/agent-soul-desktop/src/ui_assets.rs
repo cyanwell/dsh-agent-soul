@@ -1551,6 +1551,18 @@ impl TextureLruCache {
         if let Some(h) = self.inner.get(&key) {
             return Some((h.id(), h.size()));
         }
+        // The first frame of a clean offline installation cannot rely on
+        // a running Core, an extracted community theme or an existing user profile.
+        if theme == ThemeId::IonTide {
+            let source=include_bytes!("../assets/v22/themes/agentsoul-ion/backdrop-2k.webp");
+            let rgba=image::load_from_memory(source).ok()?.into_rgba8();
+            let dims=[rgba.width() as usize,rgba.height() as usize];
+            let color=ColorImage::from_rgba_unmultiplied(dims,rgba.as_raw());
+            let handle=ctx.load_texture(&key,color,TextureOptions::LINEAR);
+            let id=handle.id();
+            self.insert(key,handle);
+            return Some((id,dims));
+        }
         let path = locator.resolve_theme_backdrop(theme)?;
         self.load_or_get_file_with_size(ctx, &key, &path, TextureOptions::LINEAR)
     }
@@ -2416,6 +2428,7 @@ impl V22AssetLocator {
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy
             | ThemeId::GeminiStarcat
+            | ThemeId::IonTide
             | ThemeId::HorizonVoid => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
         };
         for name in candidates {
@@ -2462,6 +2475,7 @@ impl V22AssetLocator {
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy
             | ThemeId::GeminiStarcat
+            | ThemeId::IonTide
             | ThemeId::HorizonVoid => "astral-study",
             ThemeId::NeoCeladonEditorial
             | ThemeId::SunlitConservatory

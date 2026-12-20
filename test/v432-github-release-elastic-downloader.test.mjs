@@ -6,6 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_CORPUS_ROOT } from '../benchmarks/v4/v4-utils.mjs';
 
 import {
   ALLOWED_GITHUB_REDIRECT_HOSTS,
@@ -418,16 +419,25 @@ describe('v4.3.2 GitHub Release Elastic Downloader & Benchmark v4 Flagship Runne
     }
   });
 
-  it('passes run-echo-v432-elastic-bench.mjs --dry-check with exit 0 and verifies Matryoshka hub equivalence', async () => {
+  it('verifies the pinned corpus during the elastic dry check', t => {
+    const manifestPath = path.join(DEFAULT_CORPUS_ROOT, 'manifest.v4.json');
     const benchScript = path.join(REPO_ROOT, 'benchmarks', 'v4', 'cn-ecosystem', 'run-echo-v432-elastic-bench.mjs');
     const res = spawnSync(process.execPath, [benchScript, '--dry-check'], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
     });
+    if (process.env.AGENT_SOUL_PUBLIC_CHECKOUT === '1' && !fs.existsSync(manifestPath)) {
+      assert.equal(res.status,1);
+      assert.match(res.stderr,/Frozen benchmark manifest missing/);
+      return t.skip('The frozen 3,000-question corpus is external to the public checkout');
+    }
     assert.equal(res.status, 0, `dry-check failed:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
     assert.ok(res.stdout.includes(EXPECTED_MANIFEST_SHA256), 'dry-check must verify frozen manifestSha256');
     assert.ok(res.stdout.includes('"matryoshkaWiringVerified": true'), 'dry-check must verify Matryoshka wiring');
 
+  });
+
+  it('verifies Matryoshka hub equivalence independently of benchmark files', async () => {
     // Also verify createElasticSubtierBaseCache Matryoshka projections match independent createEchoEmbedder({ dim })
     const synthDir = path.join(modelsRoot, 'echo-qwen3-elastic', 'tier-standard-int8');
     fs.mkdirSync(path.join(synthDir, 'onnx'), { recursive: true });

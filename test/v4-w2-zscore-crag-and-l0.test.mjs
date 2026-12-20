@@ -63,7 +63,11 @@ test('boost_only admits better semantic evidence, preserves warnings and honors 
     calls++;
     return [{ wordOrd: 0, ptr: 'log:unit#seq=2', text: 'CachePivot 恢复快照步骤', score: 0.96 }];
   } };
-  const result = await engine.evokeMemory(query, options);
+  const deterministic = await engine.evokeMemory(query, options);
+  assert.equal(deterministic.levelUsed, 'L1');
+  assert.equal(deterministic.items[0].ptr, 'log:unit#seq=2');
+  assert.equal(calls, 0, 'Complete typed evidence can skip the vector search');
+  const result = await engine.evokeMemory(query, {...options,evidenceRoute:'hybrid'});
   assert.ok(result.l0Hits.some(h => h.score > 0.72));
   assert.equal(result.levelUsed, 'L1');
   assert.equal(result.trace.l0Bypassed, false);

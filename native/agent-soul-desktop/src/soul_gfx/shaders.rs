@@ -17,10 +17,9 @@ void main() {
 "#;
 
 pub const FRAG_SDF_SURFACE: &str = r#"#version 330 core
-in vec2 v_uv;
 out vec4 frag_color;
 
-uniform vec2 u_outer_size;
+uniform vec2 u_surface_center;
 uniform vec2 u_inner_size;
 uniform vec2 u_screen_px;
 uniform float u_ppp;
@@ -57,6 +56,7 @@ uniform float u_hud_grid_alpha;
 uniform float u_sweep_progress;
 
 uniform float u_refract_gain;
+uniform float u_ion_frost;
 uniform float u_has_blur_tex;
 uniform sampler2D u_blur_tex;
 
@@ -123,10 +123,9 @@ float hash12(vec2 p) {
 }
 
 void main() {
-    // 局部外扩像素坐标：左上 (0,0)，右下 u_outer_size
-    vec2 outer_px = vec2(v_uv.x * u_outer_size.x, (1.0 - v_uv.y) * u_outer_size.y);
-    vec2 center = u_outer_size * 0.5;
-    vec2 p = outer_px - center;
+    // A callback viewport may be clipped by any window edge. Local UVs
+    // would then compress the panel and shift its contents away from clicks.
+    vec2 p = vec2(gl_FragCoord.x, u_screen_px.y - gl_FragCoord.y) - u_surface_center;
     vec2 half_b = max(u_inner_size * 0.5, vec2(1.0));
     vec2 inner_px = p + half_b;
 
@@ -169,7 +168,17 @@ void main() {
             float blur_luma = dot(blur_rgb, vec3(0.2126, 0.7152, 0.0722));
             float sat_boost = (u_is_light > 0.5) ? 1.06 : 1.16;
             blur_rgb = clamp(mix(vec3(blur_luma), blur_rgb, sat_boost), 0.0, 1.0);
-            body_rgb = mix(body_rgb, blur_rgb, clamp(u_refract_gain, 0.0, 0.85));
+            float frost = u_refract_gain;
+            if (u_ion_frost > 0.001) {
+                // Bright highlights stay near the rim, away from reading text.
+                float edge = smoothstep(-26.0, -1.5, d);
+                float scatter = mix(0.14, 0.29, edge);
+                frost += u_ion_frost * scatter / (1.0 + 2.8 * blur_luma);
+                float facing = max(0.0, dot(edge_dir, vec2(-0.52,0.85)));
+                float rim = edge * edge * facing * (1.0-vy);
+                body_rgb += u_rim_col * rim * 0.047 * u_ion_frost;
+            }
+            body_rgb = mix(body_rgb, blur_rgb, clamp(frost, 0.0, 0.85));
         }
 
         // 3% 屏幕空间高频微颗粒噪声（消除渐变色带，赋予宣纸/磨砂玻璃光学质感）
@@ -646,7 +655,7 @@ void main() {
 "#;
 
 pub struct SdfUniforms {
-    pub outer_size: Option<glow::UniformLocation>,
+    pub surface_center: Option<glow::UniformLocation>,
     pub inner_size: Option<glow::UniformLocation>,
     pub screen_px: Option<glow::UniformLocation>,
     pub ppp: Option<glow::UniformLocation>,
@@ -679,6 +688,7 @@ pub struct SdfUniforms {
     pub hud_grid_alpha: Option<glow::UniformLocation>,
     pub sweep_progress: Option<glow::UniformLocation>,
     pub refract_gain: Option<glow::UniformLocation>,
+    pub ion_frost: Option<glow::UniformLocation>,
     pub has_blur_tex: Option<glow::UniformLocation>,
     pub blur_tex: Option<glow::UniformLocation>,
 }
@@ -773,7 +783,7 @@ impl SoulGfxPrograms {
         };
 
         let sdf_u = SdfUniforms {
-            outer_size: gl.get_uniform_location(sdf_prog, "u_outer_size"),
+            surface_center: gl.get_uniform_location(sdf_prog, "u_surface_center"),
             inner_size: gl.get_uniform_location(sdf_prog, "u_inner_size"),
             screen_px: gl.get_uniform_location(sdf_prog, "u_screen_px"),
             ppp: gl.get_uniform_location(sdf_prog, "u_ppp"),
@@ -806,6 +816,7 @@ impl SoulGfxPrograms {
             hud_grid_alpha: gl.get_uniform_location(sdf_prog, "u_hud_grid_alpha"),
             sweep_progress: gl.get_uniform_location(sdf_prog, "u_sweep_progress"),
             refract_gain: gl.get_uniform_location(sdf_prog, "u_refract_gain"),
+            ion_frost: gl.get_uniform_location(sdf_prog, "u_ion_frost"),
             has_blur_tex: gl.get_uniform_location(sdf_prog, "u_has_blur_tex"),
             blur_tex: gl.get_uniform_location(sdf_prog, "u_blur_tex"),
         };

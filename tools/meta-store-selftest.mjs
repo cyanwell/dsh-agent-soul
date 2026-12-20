@@ -835,11 +835,11 @@ test('T23 fresh v2 db and migrated v1 db behave identically', () => {
   const a = schemaOf(fresh);
   const b = schemaOf(migrated);
   assert(JSON.stringify(a.frameCols) === JSON.stringify(b.frameCols), 'same frame_index columns');
-  // T23 compares current v9 schemas; update this explicit count when adding triggers.
+  // T23 compares current v15 schemas; update this explicit count when adding triggers.
   // v7 replaces the v6 promise gate in place (DROP + CREATE) so it stays 12; v8 rebuilds
   // mo_ledger (5 ledger triggers recreated) and adds 2 batch + 3 import-row triggers = 17;
   // v9 adds 2 build append-only triggers + 2 frame_index idx: guards = 21.
-  assert(a.triggers.length === b.triggers.length && a.triggers.length === 21, 'same twenty-one v9 triggers, got ' + a.triggers.length);
+  assert(a.triggers.length === b.triggers.length && a.triggers.length === 23, 'same twenty-three v15 triggers, got ' + a.triggers.length);
   assert(JSON.stringify(a.triggers) === JSON.stringify(b.triggers), 'same trigger definitions');
   assert(JSON.stringify(a.indexes) === JSON.stringify(b.indexes), 'same indexes');
   assert(JSON.stringify(a.tables) === JSON.stringify(b.tables), 'same tables (incl. frame_fts + its shadow tables)');
@@ -2038,7 +2038,7 @@ test('T54 P1c/v5: artifacts + append-only artifact_events exist, v1–v4 digests
   // 触发器总数按当前 schema 显式写死：v7 是「替换」不是「追加」（12 条），
   // v8 重建 mo_ledger（5 条重放）+ 2 条批次 + 3 条导入行 = 17 条，
   // v9 再加 2 条构建审计 + 2 条 frame_index 的 idx: 护栏 = 21 条。
-  assert(triggers.length === 21, 'v9 trigger total is 21 (v1:4 + v2:1 + v5:2 + ledger:5 + v8 batch:2 + v8 import:3 + v9:4): ' + triggers.join(','));
+  assert(triggers.length === 23, 'v15 trigger total is 23 (v15:2 + v1:4 + v2:1 + v5:2 + ledger:5 + v8 batch:2 + v8 import:3 + v9:4): ' + triggers.join(','));
   ['mo_ledger_no_update', 'mo_ledger_no_delete', 'mo_ledger_lead_requires_ref', 'mo_ledger_lead_generation', 'mo_ledger_promise_gate'].forEach(function (t) {
     assert(triggers.indexOf(t) !== -1, 'v6/v7/v8 ledger trigger ' + t + ' (have ' + triggers.join(',') + ')');
   });

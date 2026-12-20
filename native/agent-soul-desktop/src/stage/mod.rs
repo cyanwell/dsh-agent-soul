@@ -51,8 +51,8 @@ pub use micro_motion::{
 };
 pub use soulrig_actor::SoulRigStageActor;
 
-/// 默认开源主题标识（`AbyssalBiolume` 深海鲸歌 · 开源大肥鱼）。
-pub const DEFAULT_OPEN_SOURCE_THEME_SLUG: &str = "abyssal-biolume";
+/// 默认产品主题标识（`IonTide` · 月蝶星潮）。
+pub const DEFAULT_OPEN_SOURCE_THEME_SLUG: &str = "agentsoul-ion";
 
 /// 舞台角色底部柔和羽化配置（归一化画布纵向坐标：`0.0` 顶部 -> `1.0` 底部）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -501,7 +501,7 @@ impl StageController {
         }
     }
 
-    /// 按皮肤主题标识（默认开源主题 `abyssal-biolume`）在候选根目录下自动探测并热加载最佳舞台角色：
+    /// 按皮肤主题标识（默认产品主题 `agentsoul-ion`）在候选根目录下自动探测并热加载最佳舞台角色：
     /// 优先级：`.microrig` > `.avloop` > `.soulrig` > `portraits/<theme>.png` 单图高定微动 > `stage-mascot.png` 通用立绘微动。
     pub fn load_for_theme_slug(
         &mut self,
@@ -918,10 +918,10 @@ mod tests {
     fn test_stage_controller_default_open_source_theme_and_frame_dedup() {
         let mut ctrl = StageController::new(false);
         assert_eq!(ctrl.active_theme_slug(), DEFAULT_OPEN_SOURCE_THEME_SLUG);
-        assert_eq!(DEFAULT_OPEN_SOURCE_THEME_SLUG, "abyssal-biolume");
+        assert_eq!(DEFAULT_OPEN_SOURCE_THEME_SLUG, "agentsoul-ion");
 
         let png = make_png_bytes(400, 600, [44, 210, 225, 255]);
-        ctrl.load_single_portrait_png("abyssal-biolume", &png)
+        ctrl.load_single_portrait_png(DEFAULT_OPEN_SOURCE_THEME_SLUG, &png)
             .expect("load portrait png");
         assert_eq!(ctrl.active_kind(), Some(ActorKind::SinglePortraitMicro));
 

@@ -239,8 +239,8 @@ const r1b = await s1.call('soul_index', { session: 'guard-case1', type: 'user', 
 const t1b = texts(r1b).join(' ');
 push('1d 写工具也被转发（本进程不落盘）', t1b.includes('FAKE-HUB'), t1b.slice(0, 70));
 push('1e 假主服务收到 2 条 tools/call', hub.calls.length === 2, hub.calls.map((c) => c.name).join(','));
-push('1f 假主服务没收到 initialize/tools/list（元信息本地答）',
-  hub.hits.every((x) => x.method === 'tools/call'), hub.hits.map((x) => x.method).join(','));
+push('1f 元信息协商只查询一次 tools/list，不转发 initialize',
+  hub.hits.map(x=>x.method).join(',')==='tools/list,tools/call,tools/call', hub.hits.map((x) => x.method).join(','));
 const d1Files = jsonlFiles(D1);
 push('1g 本进程没有创建任何 jsonl/json/cache 文件', d1Files.length === 0, d1Files.join(' | ') || '0 个');
 push('1h 连 sessions 目录都没建（没有 store 构造）', !fs.existsSync(path.join(D1, 'sessions')),

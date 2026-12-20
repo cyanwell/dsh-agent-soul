@@ -51,7 +51,7 @@ try {
   check('全部生产工具成功注册且通过 digest 强校验', reg.tools.size >= 60, `共 ${reg.tools.size} 个工具`);
   check('42+ 个灵魂 MCP 工具全部注册', bridge.registeredSoulTools.length >= 42, `${bridge.registeredSoulTools.length} 个`);
   check('4 个原生编排工具全部注册', bridge.registeredHarnessTools.length === 4, `${bridge.registeredHarnessTools.length}/4`);
-  check('tool_log_read 已注册且 foldPolicy=turn-end', reg.tools.get('tool_log_read')?.digest?.foldPolicy === 'turn-end');
+  check('tool_log_read 回读正文不可重复折叠', reg.tools.get('tool_log_read')?.digest?.foldPolicy === 'never');
   check('ask_user 声明 foldPolicy=never', reg.tools.get('ask_user')?.digest?.foldPolicy === 'never');
   check('job_start 声明 foldPolicy=lifecycle', reg.tools.get('job_start')?.digest?.foldPolicy === 'lifecycle');
   check('todo_write 声明 supersedeKey=todo', reg.tools.get('todo_write')?.digest?.supersedeKey === 'todo');
@@ -75,10 +75,12 @@ try {
   }
 
   console.log('\n③ 违规注册硬拦截与单调哨兵守卫');
+  reg.register({ name:'default_digest',handler:()=> 'x' });
+  check('省略 digest 时注册兼容的 auto 摘要契约',reg.tools.get('default_digest')?.digest?.kind==='auto');
   let rejectedMissing = false;
-  try { reg.register({ name: 'illegal_no_digest', handler: () => 'x' }); }
+  try { reg.register({ name:'illegal_digest',digest:{kind:'invalid-type',foldPolicy:'invalid'},handler: () => 'x' }); }
   catch (e) { rejectedMissing = e && e.code === TOOL_DIGEST_CONTRACT_ERROR; }
-  check('缺 digest 声明抛出 TOOL_DIGEST_CONTRACT_ERROR', rejectedMissing);
+  check('无效 digest 声明抛出 TOOL_DIGEST_CONTRACT_ERROR', rejectedMissing);
 
   const guardHit = await reg.execute('write_file', {
     path: 'a.txt',

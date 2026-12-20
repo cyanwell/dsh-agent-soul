@@ -332,9 +332,15 @@ test('Round 3 P1-4 L1 and L2 must recheck coverage after limit removes the only 
   for (const forceDeep of [false, true]) {
     const full = await kernel.recall({ query, forceDeep, limit: 2 });
     assert.equal(full.verdict, 'high');
-    assert.deepEqual(full.results.map(c => c.ptr), ['墨:1', 'log:audit#seq=1']);
+    // With directional coverage the complete document now wins. Check
+    // the unmodified one-item cut, then remove that evidence as a hot frame.
+    assert.deepEqual(full.results.map(c => c.ptr), ['log:audit#seq=1', '墨:1']);
     assert.equal(full.crag.signals.top3DomainCoverage, 1);
-    const cut = await kernel.recall({ query, forceDeep, limit: 1 });
+    const direct = await kernel.recall({ query, forceDeep, limit: 1 });
+    assert.equal(direct.results[0].ptr, 'log:audit#seq=1');
+    assert.equal(direct.crag.signals.top3DomainCoverage, 1);
+    const cut = await kernel.recall({ query, forceDeep, limit: 1, activePtrs:['log:audit#seq=1'] });
+    assert.equal(cut.dedupedByActivePtrs, 1);
     assert.equal(cut.stage, forceDeep ? 'L2' : 'L1');
     assert.equal(cut.crag.signals.top3DomainCoverage, 0.3333);
     assert.equal(cut.crag.locks.oovLock, true);

@@ -310,11 +310,10 @@ test('Python bridge runs bm25, dense, hybrid_rrf, mem0_local, and sliding_window
   assert.equal(run1.arms.sliding_window.results[0].hits[0].id, 'doc-beta');
 });
 
-test('End-to-end frozen corpus smoke run across T3, T4, T6 with deterministic shared embedder passes all invariants', async () => {
+test('End-to-end frozen corpus smoke run across T3, T4, T6 with deterministic shared embedder passes all invariants', async t => {
   const manifestPath = path.join(DEFAULT_CORPUS_ROOT, 'manifest.v4.json');
-  if (!fs.existsSync(manifestPath)) {
-    return; // Skip only if frozen corpus is not present on this host
-  }
+  if (process.env.AGENT_SOUL_PUBLIC_CHECKOUT === '1' && !fs.existsSync(manifestPath)) return t.skip('The frozen 3,000-question corpus is external to the public checkout');
+  assert.ok(fs.existsSync(manifestPath), 'Provision the frozen corpus before running integration checks');
 
   const report = await runV4CompetitorsBenchmark({
     corpusRoot: DEFAULT_CORPUS_ROOT,
@@ -359,7 +358,7 @@ test('End-to-end frozen corpus smoke run across T3, T4, T6 with deterministic sh
   const t4Echo = report.tracks.T4_Local_Governance_80.arms.echo_v43.metrics;
   const t4Bm25 = report.tracks.T4_Local_Governance_80.arms.bm25.metrics;
   assert.equal(t4Echo.abstentionRecall, 1, 'ECHO must retain 100% T4 abstention recall');
-  assert.equal(t4Echo.abstentionPrecision, 0.9412, 'ECHO must retain the frozen T4 abstention precision');
+  assert.equal(t4Echo.abstentionPrecision, 1, 'All 16 fixed no-answer examples must abstain without silencing answerable ones');
   assert.ok(t4Echo.StaleFactSuppressionRate > t4Bm25.StaleFactSuppressionRate, 'ECHO must outperform BM25 on StaleFactSuppressionRate');
   assert.ok(t4Echo.abstentionRecall > t4Bm25.abstentionRecall, 'ECHO must outperform BM25 on abstentionRecall');
   assert.ok(t4Echo.abstentionPrecision === null || t4Echo.abstentionPrecision > 0);

@@ -710,7 +710,9 @@ export function shouldTriggerEpochCompaction({
     return { allow: false, reason: 'history_too_small_avoid_zero_save' };
   }
 
-  const cooldownOk = stepsSinceLastCompact >= cfg.minStepCooldown
+  // A cooldown of N protects the next N steps. Material growth can still
+  // force an early pass, and a model switch is handled above.
+  const cooldownOk = stepsSinceLastCompact > cfg.minStepCooldown
     || historyGrowthSinceCompact >= cfg.minHistoryGrowthForEarlyCompact;
   if (!cooldownOk) {
     return { allow: false, reason: 'cooldown_protect_kv_cache' };

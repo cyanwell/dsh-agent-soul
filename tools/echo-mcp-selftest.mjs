@@ -160,7 +160,9 @@ async function main() {
       t('[A] ' + n + ' 带 action/by/sessionId 仍是 read', c2.write === false, JSON.stringify(c2));
     }
     const toolNames = sorted(mcp.TOOLS.map((x) => x.name));
-    const manNames = sorted(manifestMod.MCP_TOOL_NAMES);
+    const manNames = sorted(manifestMod.CORE_MCP_TOOL_NAMES);
+    t('[A] optional AuraBot tools stay covered when mounted',
+      same(sorted([...manNames,...manifestMod.OPTIONAL_AURABOT_TOOL_NAMES]),sorted(manifestMod.MCP_TOOL_NAMES)));
     t('[A] TOOLS ↔ manifest 逐名相同（' + toolNames.length + ' 个）', same(toolNames, manNames),
       toolNames.filter((n) => manNames.indexOf(n) === -1).concat(manNames.filter((n) => toolNames.indexOf(n) === -1)).join(','));
     const schema = (n) => (mcp.TOOLS.find((x) => x.name === n) || {}).inputSchema || {};

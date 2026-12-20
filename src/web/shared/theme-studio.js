@@ -85,6 +85,7 @@ export const COMMERCIAL_OPEN_LICENSES = Object.freeze(new Set([
 ]));
 
 const BUILTIN_PROTECTED_IDS = Object.freeze(new Set([
+  'agentsoul-ion',
   'abyssal-biolume',
   'obsidian-prism',
   'spatial-astral-study',

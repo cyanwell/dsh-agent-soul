@@ -34,7 +34,7 @@ try {
   fs.writeFileSync(path.join(root, 'core.lock'), JSON.stringify({ pid: 4202, startedAt: managed.startedAt }), { flag: 'w' });
   result = call({ url: '/api/manager-proof', method: 'GET', headers: { 'x-soul-token': 'test-token' } }); assert.equal(result.response.status, 409); assert.equal(result.response.body.code, 'manager-identity-unavailable'); passed++;
   const [serverText, coreText] = await Promise.all([readFile(new URL('../src/web/server.mjs', import.meta.url), 'utf8'), readFile(new URL('../src/core-entry.mjs', import.meta.url), 'utf8')]);
-  const authMatch = serverText.match(/if \(needsAuth\(p, req\.method(?:,\s*req)?\) && !auth\.ok\(req, url\)\)/);
+  const authMatch = serverText.match(/if \(\(needsAuth\(p, req\.method, req\) \|\| wave7WriteNeedsAuth\) && !auth\.ok\(req, url\)\)/);
   const authAt = authMatch ? authMatch.index : -1;
   const readonlyAt = serverText.indexOf('if (readonlyEnabled()) {', Math.max(0, authAt));
   const proofAt = serverText.indexOf("if (p === '/api/manager-proof' && managerProofHandler)", Math.max(0, readonlyAt));

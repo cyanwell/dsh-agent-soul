@@ -858,10 +858,7 @@ fn render_hmm_candidates_queue_card(
     }
     if let Some(ptr) = open_ptr_req {
         state.echo_sub_tab = EchoSubTab::Search;
-        state.open_busy = true;
-        state.open_ptr = Some(ptr.clone());
-        state.open_error = None;
-        api.open_echo_ptr(ptr);
+        state.open_echo_evidence(api,ptr,None);
     }
 }
 
@@ -1176,10 +1173,7 @@ fn render_hmm_session_windows_board(
     }
     if let Some(ptr) = open_ptr_req {
         state.echo_sub_tab = EchoSubTab::Search;
-        state.open_busy = true;
-        state.open_ptr = Some(ptr.clone());
-        state.open_error = None;
-        api.open_echo_ptr(ptr);
+        state.open_echo_evidence(api,ptr,None);
     }
 }
 
@@ -1266,7 +1260,7 @@ fn render_hmm_top1_push_card(
                     && !state.hmm_ack_busy
                 {
                     state.hmm_ack_busy = true;
-                    api.ack_hmm(
+                    api.ack_hmm_from_user_click(
                         state.hmm_session_id.clone(),
                         pushed.ptr.clone(),
                         Some(pushed.node_id.clone()),
@@ -1286,10 +1280,7 @@ fn render_hmm_top1_push_card(
                     .clicked()
                     {
                         state.echo_sub_tab = EchoSubTab::Search;
-                        state.open_busy = true;
-                        state.open_ptr = Some(ptr.to_string());
-                        state.open_error = None;
-                        api.open_echo_ptr(ptr.to_string());
+                        state.open_echo_evidence(api,ptr.to_string(),pushed.sid.clone());
                     }
                 }
             });

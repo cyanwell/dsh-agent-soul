@@ -1,7 +1,7 @@
 //! AgentSoulNative v2.6.0 旗舰四分页原生主题中心 (`theme_center.rs`)。
 //!
 //! 工业级旗舰原生 `egui` 主题工作台，顶部清晰 4 分页导航：
-//! 1. **旗舰十三曜 (`Flagship11`)**：展示全部 13 套原生旗舰主题（原有 12 套 + 终末纪元 Endfield）、
+//! 1. **旗舰十四曜 (`Flagship11`)**：展示全部 14 套原生旗舰主题（含 ION · 月蝶星潮）、
 //!    高定标本卡、P3R 18 张高清双画风壁纸速切黄金双栏舞台、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
 //! 2. **在线社区商店 (`OnlineStore`)**：对接 Core `GET /api/themes/store` 拉取 `v4main/themes/registry.json`，
 //!    支持拉取刷新、10 秒实时试穿（可 `Esc` 提前还原）、一键安装/卸载、按需下载 4K 扩展包（`externalAssetUrl`）及本地社区库管理；
@@ -42,20 +42,20 @@ use serde_json::Value;
 pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "原生主题中心",
     "整套界面壳模式",
-    "Tide Arc · 全十三曜通用",
+    "Tide Arc · 全十四曜通用",
     "沉浸航线壳 · Tide Arc",
     "经典工作台壳",
     "一键启用潮汐来信",
     "切回原界面",
-    "十三曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
-    "旗舰十三曜",
+    "十四曜旗舰画廊 · 在线社区商店 · 五维深度工坊 · 投稿 PR",
+    "旗舰十四曜",
     "在线社区商店",
     "五维深度工坊",
     "打包投稿与 PR",
-    "全部主题 (13)",
-    "深色静谧 (9)",
+    "全部主题 (14)",
+    "深色静谧 (10)",
     "浅色书房 (4)",
-    "角色与联动 (3)",
+    "角色与联动 (4)",
     "深色静谧",
     "浅色书房",
     "五维混搭微调",
@@ -91,7 +91,7 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "切换主题时自动联动舞台立绘",
     "搜索主题名 / 编号 / 标识 / 风格...",
     "清空",
-    "未匹配到符合条件的主题，可清空检索词查看全部十二曜旗舰。",
+    "未匹配到符合条件的主题，可清空检索词查看全部旗舰主题。",
     "磨砂玻璃",
     "液态折射",
     "宣纸乌丝",
@@ -169,7 +169,7 @@ impl ThemeCenterTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Flagship11 => "旗舰十三曜",
+            Self::Flagship11 => "旗舰十四曜",
             Self::OnlineStore => "在线社区商店",
             Self::FiveAxisWorkshop => "五维深度工坊",
             Self::PackageAndPr => "打包投稿与 PR",
@@ -179,7 +179,7 @@ impl ThemeCenterTab {
     #[allow(dead_code)]
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Flagship11 => "13 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
+            Self::Flagship11 => "14 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
             Self::OnlineStore => "v4main 商店清单 · 一键安装卸载 · 4K 扩展包",
             Self::FiveAxisWorkshop => "五维混搭 · 阅读降暗 · 流光边框 · 动态桌面",
             Self::PackageAndPr => "调色工坊 · .soultheme · .microrig · gh 一键提 PR",
@@ -212,10 +212,10 @@ impl ThemeFilterTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::All => "全部主题 (13)",
-            Self::Dark => "深色静谧 (9)",
+            Self::All => "全部主题 (14)",
+            Self::Dark => "深色静谧 (10)",
             Self::Light => "浅色书房 (4)",
-            Self::Character => "角色与联动 (3)",
+            Self::Character => "角色与联动 (4)",
         }
     }
 
@@ -226,7 +226,7 @@ impl ThemeFilterTab {
             Self::Light => theme.is_light(),
             Self::Character => matches!(
                 theme,
-                ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat | ThemeId::P3rReload
+                ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat | ThemeId::P3rReload | ThemeId::IonTide
             ),
         }
     }
@@ -1662,6 +1662,9 @@ fn parse_theme_id_strict(raw: &str) -> Result<ThemeId, String> {
     if s.is_empty() {
         return Err("theme 字段不能为空".to_string());
     }
+    if matches!(s.as_str(), "agentsoul-ion" | "ion-star-tide" | "iontide" | "ion" | "星潮" | "月蝶星潮" | "17" | "17 星潮" | "ion · 月蝶星潮") {
+        return Ok(ThemeId::IonTide);
+    }
     let known = [
         "abyssal",
         "biolume",
@@ -1808,6 +1811,7 @@ fn theme_icon(theme: ThemeId) -> IconKind {
         ThemeId::HorizonVoid => IconKind::Galaxy,
         ThemeId::TideLetterR2 => IconKind::SearchEcho,
         ThemeId::EndfieldIndustrial => IconKind::Layers,
+        ThemeId::IonTide => IconKind::MoonGlass,
     }
 }
 
@@ -2306,6 +2310,18 @@ pub fn render_theme_center(
                 render_p3r_gold_stage_section(ui, state, &tp, &mut assets, elapsed, &mut out);
                 ui.add_space(6.0);
             }
+            ui.horizontal_wrapped(|ui| {
+                if interactive_chip(ui, &tp, "恢复默认 · 月蝶星潮", false, tp.accent_primary)
+                    .on_hover_text("切回 ION，保留字号、阅读降暗、动效和布局偏好")
+                    .clicked()
+                {
+                    state.filter = ThemeFilterTab::All;
+                    state.search_query.clear();
+                    let (theme, overrides) = state.select_builtin_and_commit(ThemeId::default());
+                    out.action = Some(ThemeCenterAction::ApplyAndSave { theme, overrides });
+                }
+                ui.label(RichText::new("17  ION · 月蝶星潮").color(tp.text_secondary));
+            });
             render_filter_and_search_bar(ui, state, &tp, elapsed);
             ui.add_space(6.0);
 
@@ -2459,7 +2475,7 @@ fn render_top_four_tab_nav(
         .iter()
         .map(|tab| {
             let label = match tab {
-                ThemeCenterTab::Flagship11 => format!("{} (11)", tab.label_zh()),
+                ThemeCenterTab::Flagship11 => format!("{} ({})", tab.label_zh(), ThemeId::ALL.len()),
                 ThemeCenterTab::OnlineStore
                     if state.store_loaded && !state.store_themes.is_empty() =>
                 {
@@ -3751,7 +3767,7 @@ fn render_five_axis_workshop_tab(
     render_v26_exclusive_switches_card(ui, state, tp, eff_pal, elapsed, out);
     ui.add_space(12.0);
 
-    // 3. P3R 高清双画风黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十三曜」，绝不重复铺排）
+    // 3. P3R 高清双画风黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十四曜」，绝不重复铺排）
     let p3r_accent = ThemeId::P3rReload.palette().accent_primary;
     themed_sdf_section(ui, tp, p3r_accent, 13, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3773,7 +3789,7 @@ fn render_five_axis_workshop_tab(
             semantic_badge(ui, tp, "黄金双栏舞台 · 9 角色 x 双画风", p3r_accent);
             ui.label(
                 RichText::new(
-                    "已在「旗舰十三曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
+                    "已在「旗舰十四曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。",
                 )
                 .size(scaled_px(type_scale::MICRO))
                 .color(tp.text_secondary),
@@ -4662,12 +4678,14 @@ fn render_flagship_gallery_grid(
     elapsed: f32,
     out: &mut ThemeCenterOutput,
 ) {
-    let themes = state.filtered_themes();
+    let mut themes = state.filtered_themes();
+    // Presentation order only. Persisted slot indices stay stable.
+    themes.sort_by_key(|id| *id != ThemeId::default());
     if themes.is_empty() {
         themed_sdf_section(ui, tp, tp.semantic_warn, 18, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("未匹配到符合条件的主题，可清空检索词查看全部十二曜旗舰。")
+                    RichText::new("未匹配到符合条件的主题，可清空检索词查看全部旗舰主题。")
                         .size(type_scale::BODY)
                         .color(tp.text_secondary),
                 );
@@ -8400,9 +8418,9 @@ mod tests {
     fn theme_center_filter_search_and_json_roundtrip() {
         let mut st = ThemeCenterState::new(ThemeId::GeminiStarcat, ThemeOverrides::default());
 
-        assert_eq!(st.filtered_themes().len(), 13);
+        assert_eq!(st.filtered_themes(), ThemeId::ALL);
         st.filter = ThemeFilterTab::Dark;
-        assert_eq!(st.filtered_themes().len(), 9);
+        assert_eq!(st.filtered_themes().len(), 10);
         st.filter = ThemeFilterTab::Light;
         assert_eq!(st.filtered_themes().len(), 4);
         st.filter = ThemeFilterTab::Character;
@@ -8412,10 +8430,13 @@ mod tests {
                 ThemeId::AbyssalBiolume,
                 ThemeId::GeminiStarcat,
                 ThemeId::P3rReload,
+                ThemeId::IonTide,
             ]
         );
 
         st.filter = ThemeFilterTab::All;
+        st.search_query = "星潮 月蝶".to_string();
+        assert_eq!(st.filtered_themes(), vec![ThemeId::IonTide]);
         st.search_query = "starcat".to_string();
         assert_eq!(st.filtered_themes(), vec![ThemeId::GeminiStarcat]);
         st.search_query = "03".to_string();
@@ -8982,7 +9003,7 @@ mod tests {
 
         // 工坊表面风格列表包含战术终端
         assert!(WORKSHOP_SURFACE_STYLES.contains(&("tactical-hud", "战术终端")));
-        assert_eq!(ThemeCenterTab::Flagship11.label_zh(), "旗舰十三曜");
-        assert!(ThemeCenterTab::Flagship11.subtitle_zh().contains("13 套原生旗舰"));
+        assert_eq!(ThemeCenterTab::Flagship11.label_zh(), "旗舰十四曜");
+        assert!(ThemeCenterTab::Flagship11.subtitle_zh().contains("14 套原生旗舰"));
     }
 }

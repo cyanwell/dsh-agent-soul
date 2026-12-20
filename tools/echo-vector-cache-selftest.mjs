@@ -55,8 +55,8 @@ try {
   for (let i = 0; i < 6; i += 1) {
     const text = 'word-' + i + '-内容';
     // 列全按真实 schema 给（src_line / t 也是 NOT NULL；漏了就 constraint failed）
-    db.prepare('INSERT INTO echo_words (echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(SRC, i, i + 1, '2026-11-18T00:00:00Z', 'sess-a', 'w', 100 + i, 0, 'log', 'assistant', 'text', text.length, 0, text, sha(text));
+    db.prepare('INSERT INTO echo_words (echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash,content_class) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(SRC, i, i + 1, '2026-11-18T00:00:00Z', 'sess-a', 'w', 100 + i, 0, 'log', 'assistant', 'text', text.length, 0, text, sha(text), 'dialogue');
     words.push({ wordOrd: i, contentHash: sha(text) });
   }
 
@@ -204,8 +204,8 @@ try {
     assert.equal(v1.fromSnapshot, true, '先应命中快照');
     const fp1 = v1.wordFingerprint;
     const text = 'word-new-内容';
-    db.prepare('INSERT INTO echo_words (echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(SRC, 6, 7, '2026-11-18T00:00:00Z', 'sess-a', 'w', 999, 0, 'log', 'assistant', 'text', text.length, 0, text, sha(text));
+    db.prepare('INSERT INTO echo_words (echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash,content_class) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(SRC, 6, 7, '2026-11-18T00:00:00Z', 'sess-a', 'w', 999, 0, 'log', 'assistant', 'text', text.length, 0, text, sha(text), 'dialogue');
     clearVectorCacheAll();
     const v2 = loadWordMatrix(db, SRC, modelKey);
     assert.notEqual(v2.wordFingerprint, fp1, '词表指纹必须变了');

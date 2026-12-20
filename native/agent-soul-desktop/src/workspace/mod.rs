@@ -416,6 +416,13 @@ pub struct UserImage {
     pub size: [usize; 2],
 }
 
+/// A queued turn owns its attachments. A later draft cannot get attached
+/// just because it happens to be visible when streaming finishes.
+pub struct DeferredTurn {
+    pub text: String,
+    pub images: Vec<PendingImage>,
+}
+
 pub struct PendingImage {
     pub media_type: String,
     pub data: String,
@@ -1000,6 +1007,8 @@ pub enum WorkspaceCrossNav {
     OpenTabKey(String),
     OpenSettings(Option<String>, String),
     OpenTeamDualSpawn,
+    OpenEchoObservatory,
+    OpenKernelDiagnostics,
 }
 
 /// 原生流式对话 & Antigravity 级三栏超级工作台状态。
@@ -1043,6 +1052,8 @@ pub struct ChatPanelState {
     // 弹性三栏布局尺寸 & 弹簧收纳
     pub left_rail_open: bool,
     pub left_rail_width: f32,
+    compact_layout: bool,
+    compact_inspector: bool,
     pub zen_mode: bool,
     pub layout_springs: SpringPool,
 
@@ -1056,6 +1067,9 @@ pub struct ChatPanelState {
     // 输入坞与控制动作
     pub input_text: String,
     pub pending_first_message: Option<String>,
+    first_images: Vec<PendingImage>,
+    first_workspace: Option<Option<String>>,
+    turn_queues: HashMap<String, Vec<DeferredTurn>>,
     pub create_session_busy: bool,
     pub steer_busy: bool,
     pub abort_busy: bool,
@@ -1196,6 +1210,8 @@ impl Default for ChatPanelState {
             session_streams: HashMap::new(),
             left_rail_open: true,
             left_rail_width: 222.0,
+            compact_layout: false,
+            compact_inspector: false,
             zen_mode: false,
             layout_springs: SpringPool::new(),
             left_rail_ui: LeftRailUiState::default(),
@@ -1205,6 +1221,9 @@ impl Default for ChatPanelState {
             inspector: RightInspectorState::default(),
             input_text: String::new(),
             pending_first_message: None,
+            first_images: Vec::new(),
+            first_workspace: None,
+            turn_queues: HashMap::new(),
             create_session_busy: false,
             steer_busy: false,
             abort_busy: false,
@@ -1572,9 +1591,62 @@ impl ChatPanelState {
         self.pending_companion_toast.take()
     }
 
+    /// In a narrow window history and inspector share space. The user's
+    /// full-width arrangement is restored when the window grows again.
+    pub(crate) fn panel_targets(&self, total_w: f32, splitter_w: f32) -> (f32, f32) {
+        let compact_right = total_w < 1160. && self.compact_inspector && self.inspector.open;
+        let left_target =
+            if self.zen_mode || !self.left_rail_open || total_w < 780.0 || compact_right {
+                0.0
+            } else if total_w < 1260.0 {
+                self.left_rail_width.clamp(196.0, 224.0)
+            } else {
+                self.left_rail_width.clamp(206.0, 320.0)
+            };
+        let right_target =
+            if self.zen_mode || !self.inspector.open || (total_w < 1160.0 && !compact_right) {
+                0.0
+            } else {
+                let max_for_center = (total_w - left_target - 520.0 - splitter_w * 2.0).max(0.0);
+                if max_for_center < 300.0 {
+                    0.0
+                } else if total_w < 1520.0 {
+                    let max_r = max_for_center.min((total_w * 0.34).clamp(360.0, 460.0));
+                    let min_r = 320.0_f32.min(max_r);
+                    self.inspector.width.clamp(min_r, max_r)
+                } else {
+                    let max_r = max_for_center.min((total_w * 0.42).clamp(380.0, 620.0));
+                    self.inspector.width.clamp(360.0_f32.min(max_r), max_r)
+                }
+            };
+        (left_target, right_target)
+    }
+
+    pub(crate) fn inspector_is_visible(&self) -> bool {
+        !self.zen_mode && self.inspector.open && (!self.compact_layout || self.compact_inspector)
+    }
+
+    pub(crate) fn toggle_left_rail(&mut self) {
+        if self.compact_layout && self.compact_inspector {
+            self.compact_inspector = false;
+            self.companion_pip_expanded = false;
+            self.left_rail_open = true;
+        } else {
+            self.left_rail_open = !self.left_rail_open;
+        }
+    }
+
     pub fn toggle_inspector(&mut self) {
-        self.inspector.open = !self.inspector.open;
-        self.companion_pip_expanded = self.inspector.open;
+        if self.compact_layout {
+            self.compact_inspector = !self.inspector_is_visible();
+            if self.compact_inspector {
+                self.inspector.open = true;
+            }
+        } else {
+            self.inspector.open = !self.inspector.open;
+        }
+        self.companion_pip_expanded =
+            self.inspector_is_visible() && self.inspector.active_tab == InspectorTab::SoulRig;
     }
 
     pub fn toggle_zen_mode(&mut self) {
@@ -2129,6 +2201,7 @@ impl ChatPanelState {
                 Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                     self.sessions.retain(|s| s.id != *session_id);
                     self.session_streams.remove(session_id);
+                    self.turn_queues.remove(session_id);
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.selected_session_id = None;
                         self.selected_session_title = None;
@@ -2180,6 +2253,7 @@ impl ChatPanelState {
                     self.sessions.retain(|s| s.id != *session_id);
                     self.archived_sessions.retain(|s| s.id != *session_id);
                     self.session_streams.remove(session_id);
+                    self.turn_queues.remove(session_id);
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.selected_session_id = None;
                         self.selected_session_title = None;
@@ -2263,9 +2337,19 @@ impl ChatPanelState {
                 self.create_session_busy = false;
                 match res {
                     Ok(resp) => {
-                        if let Some(hdr) = &resp.session {
+                        if let Some(hdr) = resp.session.as_ref().filter(|h| {
+                            !h.id.trim().is_empty()
+                                && resp.ok != Some(false)
+                                && resp.error.as_deref().unwrap_or_default().is_empty()
+                        }) {
                             let sid = hdr.id.clone();
-                            if let Some(choice) = self.left_rail_ui.draft_workspace_choice.take() {
+                            let was_first = self.pending_first_message.is_some();
+                            let choice = if was_first {
+                                self.first_workspace.take()
+                            } else {
+                                self.left_rail_ui.draft_workspace_choice.take()
+                            };
+                            if let Some(choice) = choice {
                                 match choice {
                                     Some(workspace_id) => {
                                         self.left_rail_ui
@@ -2283,6 +2367,39 @@ impl ChatPanelState {
                                     }
                                 }
                                 self.left_rail_ui.save_workspaces();
+                            }
+                            if !self.sessions.iter().any(|s| s.id == sid) {
+                                self.sessions.insert(
+                                    0,
+                                    SessionMeta {
+                                        id: sid.clone(),
+                                        title: hdr
+                                            .title
+                                            .clone()
+                                            .or_else(|| Some("新对话".to_string())),
+                                        cwd: hdr.cwd.clone(),
+                                        persona: hdr.persona.clone(),
+                                        created_at: hdr.t.clone(),
+                                        mtime: None,
+                                        bytes: Some(0),
+                                        frames: Some(0),
+                                        source: Some("native".to_string()),
+                                        is_native: Some(true),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            if let Some(first) = self.pending_first_message.take() {
+                                let images = std::mem::take(&mut self.first_images);
+                                self.add_turn_to_queue(sid.clone(), first, images);
+                                if self.selected_session_id.as_ref().is_some_and(|s| s != &sid)
+                                    || self.viewing_archived_session.is_some()
+                                {
+                                    return Some((
+                                        "会话已创建，切回新会话后发送首条消息。".into(),
+                                        true,
+                                    ));
+                                }
                             }
                             self.save_current_to_stream_cache();
                             self.selected_session_id = Some(sid.clone());
@@ -2306,48 +2423,21 @@ impl ChatPanelState {
                             self.tool_group_ui.ptc_checkpoints_by_call.clear();
                             self.tool_group_ui.ptc_description_by_call.clear();
                             self.tool_group_ui.clear_active_ptc();
-                            if !self.sessions.iter().any(|s| s.id == sid) {
-                                self.sessions.insert(
-                                    0,
-                                    SessionMeta {
-                                        id: sid.clone(),
-                                        title: hdr
-                                            .title
-                                            .clone()
-                                            .or_else(|| Some("新对话".to_string())),
-                                        cwd: hdr.cwd.clone(),
-                                        persona: hdr.persona.clone(),
-                                        created_at: hdr.t.clone(),
-                                        mtime: None,
-                                        bytes: Some(0),
-                                        frames: Some(0),
-                                        source: Some("native".to_string()),
-                                        is_native: Some(true),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
                             return Some((
                                 format!("已创建新会话 {}", short_session_id(&sid)),
                                 true,
                             ));
                         }
-                        if let Some(err) = &resp.error {
-                            if let Some(unsent) = self.pending_first_message.take() {
-                                if self.input_text.is_empty() && !unsent.is_empty() {
-                                    self.input_text = unsent;
-                                }
-                            }
-                            return Some((format!("新建会话失败: {err}"), false));
-                        }
-                        Some(("新建会话完成".to_string(), true))
+                        self.restore_first_draft();
+                        let err = resp
+                            .error
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("缺少有效的会话标识");
+                        Some((format!("新建会话失败: {err}"), false))
                     }
                     Err(e) => {
-                        if let Some(unsent) = self.pending_first_message.take() {
-                            if self.input_text.is_empty() && !unsent.is_empty() {
-                                self.input_text = unsent;
-                            }
-                        }
+                        self.restore_first_draft();
                         Some((format!("新建会话失败: {e}"), false))
                     }
                 }
@@ -4175,6 +4265,7 @@ impl ChatPanelState {
             }
             "/rig" => {
                 self.inspector.open_soulrig();
+                self.compact_inspector = self.compact_layout;
             }
             "/clear" | "/new" => {
                 self.trigger_new_session(api);
@@ -4204,8 +4295,106 @@ impl ChatPanelState {
         }
     }
 
+    fn needs_workspace_choice(&self) -> bool {
+        if self.pending_first_message.is_some() {
+            return false;
+        }
+        self.viewing_archived_session.is_none()
+            && self.messages.is_empty()
+            && !self
+                .selected_session_id
+                .as_deref()
+                .map(|sid| self.left_rail_ui.session_has_workspace_choice(sid))
+                .unwrap_or(self.left_rail_ui.draft_workspace_choice.is_some())
+    }
+
+    fn restore_first_draft(&mut self) {
+        if let Some(text) = self.pending_first_message.take() {
+            if !self.input_text.is_empty() && !text.is_empty() {
+                self.input_text.insert(0, '\n');
+            }
+            self.input_text.insert_str(0, &text);
+            self.pending_images
+                .splice(0..0, std::mem::take(&mut self.first_images));
+            if self.left_rail_ui.draft_workspace_choice.is_none() {
+                self.left_rail_ui.draft_workspace_choice = self.first_workspace.take();
+            }
+        }
+    }
+
+    fn add_turn_to_queue(&mut self, sid: String, text: String, images: Vec<PendingImage>) {
+        self.turn_queues
+            .entry(sid)
+            .or_default()
+            .push(DeferredTurn { text, images });
+    }
+
+    fn take_turn_for_active_session(&mut self) -> Option<(String, DeferredTurn)> {
+        if self.streaming || self.viewing_archived_session.is_some() {
+            return None;
+        }
+        let sid = self.selected_session_id.as_ref()?;
+        let turns = self.turn_queues.get_mut(sid)?;
+        if turns.is_empty() {
+            return None;
+        }
+        let turn = turns.remove(0);
+        if turns.is_empty() {
+            self.turn_queues.remove(sid);
+        }
+        Some((sid.clone(), turn))
+    }
+
+    fn take_draft_images(&mut self) -> Vec<PendingImage> {
+        if matches!(self.preview_lightbox, Some(ImageLightbox::Pending(_))) {
+            self.preview_lightbox = None;
+        }
+        std::mem::take(&mut self.pending_images)
+    }
+
+    fn welcome_prompt(&mut self, api: &ApiHub, prompt: String) {
+        if self.pending_first_message.is_some() || !self.input_text.trim().is_empty() {
+            self.pending_companion_toast = Some(("已保留正在编辑的消息。".into(), false));
+        } else if self.needs_workspace_choice()
+            || !self.pending_images.is_empty()
+            || !self.composer_ui.mentions.is_empty()
+        {
+            self.input_text = prompt;
+            self.pending_companion_toast =
+                Some(("问题已填入，确认工作区和附件后发送。".into(), true));
+        } else {
+            self.send_user_message(api, prompt);
+        }
+    }
+
+    fn ion_start(&mut self, action: crate::ion::WelcomeAction) {
+        use crate::ion::WelcomeAction;
+        match action {
+            WelcomeAction::Recall => {
+                self.pending_cross_nav = Some(WorkspaceCrossNav::OpenEchoObservatory)
+            }
+            WelcomeAction::Diagnostics => {
+                self.pending_cross_nav = Some(WorkspaceCrossNav::OpenKernelDiagnostics)
+            }
+            WelcomeAction::Plan => {
+                if self.input_text.trim().is_empty() {
+                    self.input_text =
+                        "帮我整理今天的待办，标明哪些已经完成，建议下一步先做什么。".into();
+                    self.pending_companion_toast =
+                        Some(("问题已填入，可以修改后再发送。".into(), true));
+                } else {
+                    self.pending_companion_toast = Some(("已保留正在编辑的消息。".into(), false));
+                }
+            }
+        }
+    }
+
     fn send_user_message(&mut self, api: &ApiHub, text: String) {
-        if text.trim().is_empty() && self.pending_images.is_empty() {
+        self.submit_turn(api, text, false);
+    }
+
+    fn submit_turn(&mut self, api: &ApiHub, text: String, with_images: bool) {
+        if text.trim().is_empty() && (!with_images || self.pending_images.is_empty()) {
             return;
         }
         if self.viewing_archived_session.is_some() {
@@ -4216,8 +4405,27 @@ impl ChatPanelState {
             return;
         }
         if let Some(sid) = self.selected_session_id.clone() {
-            self.launch_user_turn(api, sid, text);
+            let images = if with_images {
+                self.take_draft_images()
+            } else {
+                Vec::new()
+            };
+            self.launch_user_turn(api, sid, text, images);
         } else {
+            if self.pending_first_message.is_some() {
+                if self.input_text.is_empty() {
+                    self.input_text = text;
+                }
+                self.pending_companion_toast =
+                    Some(("首条消息正在等待创建会话，已保留新草稿。".into(), false));
+                return;
+            }
+            self.first_workspace = self.left_rail_ui.draft_workspace_choice.take();
+            self.first_images = if with_images {
+                self.take_draft_images()
+            } else {
+                Vec::new()
+            };
             self.pending_first_message = Some(text);
             if !self.create_session_busy {
                 self.create_session_busy = true;
@@ -4226,13 +4434,15 @@ impl ChatPanelState {
         }
     }
 
-    fn launch_user_turn(&mut self, api: &ApiHub, sid: String, text: String) {
+    fn launch_user_turn(
+        &mut self,
+        api: &ApiHub,
+        sid: String,
+        text: String,
+        drained_pending: Vec<PendingImage>,
+    ) {
         self.step_limit_banner = None;
         self.viewing_archived_session = None;
-        let drained_pending = std::mem::take(&mut self.pending_images);
-        if matches!(self.preview_lightbox, Some(ImageLightbox::Pending(_))) {
-            self.preview_lightbox = None;
-        }
         let mut sent_images: Vec<UserImage> = Vec::with_capacity(drained_pending.len());
         let mut req_images: Vec<ImageView> = Vec::with_capacity(drained_pending.len());
         for p in drained_pending {
@@ -4393,19 +4603,9 @@ pub fn render_chat_panel_with_companion(
     state.drain_async_image_workers(ui.ctx());
     state.focus_capsule.tick(ui.ctx(), dt);
 
-    // 若之前自动创建了会话并挂起了首句，在非流式且会话 ID 已就绪时才取出发送
-    if !state.streaming {
-        if let Some(sid) = state.selected_session_id.clone() {
-            if let Some(first_msg) = state.pending_first_message.take() {
-                state.launch_user_turn(api, sid, first_msg);
-            } else if !state.composer_ui.queued_messages.is_empty()
-                && state.viewing_archived_session.is_none()
-            {
-                // 回合结束后自动将排队队列头条出队发送
-                let next_msg = state.composer_ui.queued_messages.remove(0);
-                state.launch_user_turn(api, sid, next_msg);
-            }
-        }
+    // Auto-send only a turn bound to this exact, active, writable session.
+    if let Some((sid, turn)) = state.take_turn_for_active_session() {
+        state.launch_user_turn(api, sid, turn.text, turn.images);
     }
 
     // 回合结束或切换模型后自动拉取最新 Harness 引擎遥测快照
@@ -4483,11 +4683,6 @@ pub fn render_chat_panel_with_companion(
         )
     };
 
-    // 同步伴随展开态标记（用于 main.rs 决定 60fps 重绘节拍）
-    state.companion_pip_expanded = !state.zen_mode
-        && state.inspector.open
-        && state.inspector.active_tab == InspectorTab::SoulRig;
-
     // 黄金三栏宽度弹簧计算（>= 1160px 即舒适呈现黄金三栏，默认 1360×860 开箱即见右翼 30% 活体陪伴舞台）
     let avail = ui.available_size();
     let total_w = avail.x.max(520.0);
@@ -4504,28 +4699,18 @@ pub fn render_chat_panel_with_companion(
     );
     let splitter_w = if is_structural { 5.0_f32 } else { 8.0_f32 };
 
-    let left_target = if state.zen_mode || !state.left_rail_open || total_w < 780.0 {
-        0.0
-    } else if total_w < 1260.0 {
-        state.left_rail_width.clamp(196.0, 224.0)
-    } else {
-        state.left_rail_width.clamp(206.0, 320.0)
-    };
-    let right_target = if state.zen_mode || !state.inspector.open || total_w < 1160.0 {
-        0.0
-    } else {
-        let max_for_center = (total_w - left_target - 520.0 - splitter_w * 2.0).max(0.0);
-        if max_for_center < 300.0 {
-            0.0
-        } else if total_w < 1520.0 {
-            let max_r = max_for_center.min((total_w * 0.34).clamp(360.0, 460.0));
-            let min_r = 320.0_f32.min(max_r);
-            state.inspector.width.clamp(min_r, max_r)
-        } else {
-            let max_r = max_for_center.min((total_w * 0.42).clamp(380.0, 620.0));
-            state.inspector.width.clamp(360.0_f32.min(max_r), max_r)
-        }
-    };
+    state.compact_layout = total_w < 1160.;
+    if !state.compact_layout || !state.inspector.open {
+        state.compact_inspector = false;
+    }
+    let (left_target, right_target) = state.panel_targets(total_w, splitter_w);
+    state.companion_pip_expanded =
+        right_target > 0. && state.inspector.active_tab == InspectorTab::SoulRig;
+    if state.compact_layout {
+        // Never animate both rails through the same space on small windows.
+        state.layout_springs.snap("ws_left_w", left_target);
+        state.layout_springs.snap("ws_right_w", right_target);
+    }
 
     let left_w = state.layout_springs.animate(
         "ws_left_w",
@@ -4630,7 +4815,11 @@ pub fn render_chat_panel_with_companion(
                         true,
                         mouse_pos,
                     );
-                    lst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    if crate::ion::active(&tp) {
+                        lst = lst.with_outer_l1_glass(&tp);
+                    } else {
+                        lst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    }
                     soul_gfx::paint_sdf_surface_into_slot(
                         ui.painter(),
                         left_slot,
@@ -4732,7 +4921,11 @@ pub fn render_chat_panel_with_companion(
                         true,
                         mouse_pos,
                     );
-                    cst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    if crate::ion::active(&tp) {
+                        cst = cst.with_outer_l1_glass(&tp);
+                    } else {
+                        cst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    }
                     soul_gfx::paint_sdf_surface_into_slot(
                         ui.painter(),
                         center_slot,
@@ -4871,7 +5064,11 @@ pub fn render_chat_panel_with_companion(
                             true,
                             mouse_pos,
                         );
-                        rst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                        if crate::ion::active(&tp) {
+                            rst = rst.with_outer_l1_glass(&tp);
+                        } else {
+                            rst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                        }
                         soul_gfx::paint_sdf_surface_into_slot(
                             ui.painter(),
                             right_slot,
@@ -5031,12 +5228,21 @@ fn render_center_column(
             bottom: 6,
         })
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            let scale = crate::theme::font_scale().max(1.0);
+            let controls = if state.zen_mode { 306. } else { 360. } * scale;
+            let stacked = ui.available_width()
+                < controls + (if state.streaming { 270. } else { 155. }) * scale;
+            let heading = |ui: &mut Ui, state: &mut ChatPanelState| {
+                if crate::ion::active(&tp) {
+                    ui.spacing_mut().item_spacing.x = 9.0;
+                }
                 if !state.zen_mode {
                     if interactive_chip(
                         ui,
                         &tp,
-                        if state.left_rail_open {
+                        if state.left_rail_open
+                            && !(state.compact_layout && state.compact_inspector)
+                        {
                             "收左栏"
                         } else {
                             "会话栏"
@@ -5046,7 +5252,7 @@ fn render_center_column(
                     )
                     .clicked()
                     {
-                        state.left_rail_open = !state.left_rail_open;
+                        state.toggle_left_rail();
                     }
                 }
 
@@ -5055,15 +5261,24 @@ fn render_center_column(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("新对话空间");
-                if is_editorial {
-                    ui.label(serif_heading(
-                        title,
-                        type_scale::TITLE - 1.0,
-                        tp.text_primary,
-                    ));
+                let text = if is_editorial {
+                    serif_heading(title, type_scale::TITLE - 1.0, tp.text_primary)
                 } else {
-                    ui.label(bold_text(title, type_scale::SUBTITLE, tp.text_primary));
-                }
+                    bold_text(title, type_scale::SUBTITLE, tp.text_primary)
+                };
+                let room = (ui.available_width()
+                    - if stacked { 0. } else { controls }
+                    - if state.streaming { 120. * scale } else { 0. }
+                    - 8.)
+                    .max(44.);
+                ui.allocate_ui_with_layout(
+                    vec2(room, 24.0 * scale),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(title);
+                    },
+                );
 
                 if state.streaming {
                     let st_lbl = if state.active_unlimited {
@@ -5075,113 +5290,120 @@ fn render_center_column(
                     };
                     semantic_badge(ui, &tp, &st_lbl, tp.semantic_ok);
                 }
+            };
+            let buttons = |ui: &mut Ui, state: &mut ChatPanelState| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if interactive_chip(
+                    ui,
+                    &tp,
+                    if state.inspector_is_visible() {
+                        "右翼:开"
+                    } else {
+                        "右翼:关"
+                    },
+                    state.inspector_is_visible(),
+                    tp.accent_secondary,
+                )
+                .on_hover_text("开关唯一右翼检查器 (Ctrl+\\)")
+                .clicked()
+                {
+                    state.toggle_inspector();
+                }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if interactive_chip(
-                        ui,
-                        &tp,
-                        if state.inspector.open {
-                            "右翼:开"
-                        } else {
-                            "右翼:关"
-                        },
-                        state.inspector.open,
-                        tp.accent_secondary,
-                    )
-                    .on_hover_text("开关唯一右翼检查器 (Ctrl+\\)")
-                    .clicked()
+                if interactive_chip(
+                    ui,
+                    &tp,
+                    if state.zen_mode { "退出 Zen" } else { "Zen" },
+                    state.zen_mode,
+                    tp.accent_highlight,
+                )
+                .on_hover_text("静谧模式：专注长文阅读与写作")
+                .clicked()
+                {
+                    state.toggle_zen_mode();
+                }
+
+                // v3.2.0 按需 PTC 开关徽章（只读预设下自动灰显禁用，切回可写预设即时可点）
+                let ptc_readonly = state.active_preset_readonly;
+                let ptc_on = state.active_ptc_enabled && !ptc_readonly;
+                let ptc_lbl = if ptc_readonly {
+                    "PTC: 只读禁用"
+                } else if ptc_on {
+                    "PTC: 开"
+                } else {
+                    "PTC: 关"
+                };
+                let ptc_col = if ptc_readonly {
+                    tp.text_muted
+                } else if ptc_on {
+                    tp.semantic_ok
+                } else {
+                    tp.text_secondary
+                };
+                let ptc_hint = if ptc_readonly {
+                    "当前只读安全预设已强制禁用 PTC 脚本执行；切回可写预设即可启用"
+                } else if ptc_on {
+                    "按需增强版 PTC 已开启（支持 soul_ptc_exec 实时检查点）；点击关闭"
+                } else {
+                    "按需增强版 PTC 当前关闭；点击开启"
+                };
+                ui.add_enabled_ui(!ptc_readonly && !state.preset_switching, |ui| {
+                    if interactive_chip(ui, &tp, ptc_lbl, ptc_on, ptc_col)
+                        .on_hover_text(ptc_hint)
+                        .on_disabled_hover_text(ptc_hint)
+                        .clicked()
                     {
-                        state.toggle_inspector();
-                    }
-
-                    if interactive_chip(
-                        ui,
-                        &tp,
-                        if state.zen_mode { "退出 Zen" } else { "Zen" },
-                        state.zen_mode,
-                        tp.accent_highlight,
-                    )
-                    .on_hover_text("静谧模式：专注长文阅读与写作")
-                    .clicked()
-                    {
-                        state.toggle_zen_mode();
-                    }
-
-                    // v3.2.0 按需 PTC 开关徽章（只读预设下自动灰显禁用，切回可写预设即时可点）
-                    let ptc_readonly = state.active_preset_readonly;
-                    let ptc_on = state.active_ptc_enabled && !ptc_readonly;
-                    let ptc_lbl = if ptc_readonly {
-                        "PTC: 只读禁用"
-                    } else if ptc_on {
-                        "PTC: 开"
-                    } else {
-                        "PTC: 关"
-                    };
-                    let ptc_col = if ptc_readonly {
-                        tp.text_muted
-                    } else if ptc_on {
-                        tp.semantic_ok
-                    } else {
-                        tp.text_secondary
-                    };
-                    let ptc_hint = if ptc_readonly {
-                        "当前只读安全预设已强制禁用 PTC 脚本执行；切回可写预设即可启用"
-                    } else if ptc_on {
-                        "按需增强版 PTC 已开启（支持 soul_ptc_exec 实时检查点）；点击关闭"
-                    } else {
-                        "按需增强版 PTC 当前关闭；点击开启"
-                    };
-                    ui.add_enabled_ui(!ptc_readonly && !state.preset_switching, |ui| {
-                        if interactive_chip(ui, &tp, ptc_lbl, ptc_on, ptc_col)
-                            .on_hover_text(ptc_hint)
-                            .on_disabled_hover_text(ptc_hint)
-                            .clicked()
-                        {
-                            state.commit_preset_change(api, None, Some(!ptc_on));
-                        }
-                    });
-
-                    // v3.2.0 Preset 一键切换胶囊（内置 5 套 + 自定义预设）
-                    let preset_lbl = format!("预设: {}", state.preset_short_label());
-                    let preset_col = if ptc_readonly {
-                        tp.semantic_warn
-                    } else {
-                        tp.accent_primary
-                    };
-                    if interactive_chip(
-                        ui,
-                        &tp,
-                        &preset_lbl,
-                        state.preset_picker_open || ptc_readonly,
-                        preset_col,
-                    )
-                    .on_hover_text("切换当前会话运行预设 (Preset) 与工具安全边界")
-                    .clicked()
-                    {
-                        state.preset_picker_open = !state.preset_picker_open;
-                        if state.preset_picker_open
-                            && !state.presets_loaded
-                            && !state.presets_loading
-                        {
-                            state.presets_loading = true;
-                            api.fetch_harness_presets();
-                        }
-                    }
-
-                    // v4.2.8 主对话一键切入「专家团队」双引擎协作群聊入口（Zen 极简模式下隐藏，保持画面纯粹）
-                    if !state.zen_mode {
-                        if interactive_chip(ui, &tp, "专家团队", false, tp.accent_secondary)
-                            .on_hover_text(
-                                "一键进入双引擎专家协作群聊室（同时拉起 Codex CLI + Soul 本体会话）",
-                            )
-                            .clicked()
-                        {
-                            state.pending_cross_nav = Some(WorkspaceCrossNav::OpenTeamDualSpawn);
-                        }
+                        state.commit_preset_change(api, None, Some(!ptc_on));
                     }
                 });
-            });
+
+                // v3.2.0 Preset 一键切换胶囊（内置 5 套 + 自定义预设）
+                let preset_lbl = format!("预设: {}", state.preset_short_label());
+                let preset_col = if ptc_readonly {
+                    tp.semantic_warn
+                } else {
+                    tp.accent_primary
+                };
+                if interactive_chip(
+                    ui,
+                    &tp,
+                    &preset_lbl,
+                    state.preset_picker_open || ptc_readonly,
+                    preset_col,
+                )
+                .on_hover_text("切换当前会话运行预设 (Preset) 与工具安全边界")
+                .clicked()
+                {
+                    state.preset_picker_open = !state.preset_picker_open;
+                    if state.preset_picker_open && !state.presets_loaded && !state.presets_loading {
+                        state.presets_loading = true;
+                        api.fetch_harness_presets();
+                    }
+                }
+
+                // v4.2.8 主对话一键切入「专家团队」双引擎协作群聊入口（Zen 极简模式下隐藏，保持画面纯粹）
+                if !state.zen_mode {
+                    if interactive_chip(ui, &tp, "专家团队", false, tp.accent_secondary)
+                        .on_hover_text(
+                            "一键进入双引擎专家协作群聊室（同时拉起 Codex CLI + Soul 本体会话）",
+                        )
+                        .clicked()
+                    {
+                        state.pending_cross_nav = Some(WorkspaceCrossNav::OpenTeamDualSpawn);
+                    }
+                }
+            };
+            if stacked {
+                ui.horizontal(|ui| heading(ui, state));
+                ui.horizontal_wrapped(|ui| buttons(ui, state));
+            } else {
+                ui.horizontal(|ui| {
+                    heading(ui, state);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        buttons(ui, state)
+                    });
+                });
+            }
         });
     let hrect = hdr_inner.response.rect;
     ui.painter().line_segment(
@@ -5299,10 +5521,14 @@ fn render_center_column(
     let mut flow_anchor_index = 0usize;
 
     let mut scroll_out = ScrollArea::vertical()
-        .id_salt("workspace_center_msg_scroll")
+        .id_salt(if state.messages.is_empty() {
+            "workspace_empty_welcome"
+        } else {
+            "workspace_center_msg_scroll"
+        })
         .max_height(scroll_h)
         .auto_shrink([false, false])
-        .stick_to_bottom(!state.user_scrolled_up)
+        .stick_to_bottom(!state.messages.is_empty() && !state.user_scrolled_up)
         .show_viewport(ui, |ui, viewport| {
             let scroll_content_y = ui.cursor().top();
             ui.set_width(center_w);
@@ -5356,7 +5582,9 @@ fn render_center_column(
                         flow_anchor_index = flow_layout.heights.find_index(message_offset);
 
                         if state.messages.is_empty() && !state.frames_loading {
-                            render_welcome_hero(ui, api, state, health, text_col_w, elapsed);
+                            render_welcome_hero(
+                                ui, api, state, health, text_col_w, scroll_h, elapsed,
+                            );
                         } else {
                             let mut open_img_req: Option<(u64, [usize; 2])> = None;
                             let mut quote_req: Option<String> = None;
@@ -5425,6 +5653,7 @@ fn render_center_column(
                                         gallery.iter().position(|g| g.id.contains(&hash_tag))
                                     {
                                         state.inspector.open_media_index(g_idx);
+                                        state.compact_inspector = state.compact_layout;
                                     } else {
                                         state.preview_lightbox =
                                             Some(ImageLightbox::Message { hash, size: sz });
@@ -5530,7 +5759,10 @@ fn render_center_column(
                             elapsed,
                         );
 
-                        if state.auto_scroll_bottom && !state.user_scrolled_up {
+                        if !state.messages.is_empty()
+                            && state.auto_scroll_bottom
+                            && !state.user_scrolled_up
+                        {
                             ui.scroll_to_cursor(Some(Align::BOTTOM));
                             state.auto_scroll_bottom = false;
                         }
@@ -5700,11 +5932,7 @@ fn render_center_column(
     let is_brand_new_session =
         state.viewing_archived_session.is_none() && state.messages.is_empty();
     let sid_for_workspace = state.selected_session_id.clone();
-    let workspace_choice_made = sid_for_workspace
-        .as_deref()
-        .map(|sid| state.left_rail_ui.session_has_workspace_choice(sid))
-        .unwrap_or(state.left_rail_ui.draft_workspace_choice.is_some());
-    let need_workspace_choice = is_brand_new_session && !workspace_choice_made;
+    let need_workspace_choice = state.needs_workspace_choice();
     let comp_resp = ui.horizontal(|ui| {
         ui.add_space(side_pad);
         ui.allocate_ui_with_layout(
@@ -5856,6 +6084,11 @@ fn render_center_column(
                     &mut state.input_text,
                     &state.pending_images,
                     &mut state.composer_ui,
+                    sid_for_workspace
+                        .as_ref()
+                        .and_then(|sid| state.turn_queues.get(sid))
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
                     state.streaming,
                     state.steer_busy,
                     state.abort_busy,
@@ -5892,23 +6125,20 @@ fn render_center_column(
                         false,
                     ));
                 } else {
-                    if state.selected_session_id.is_none() {
-                        if let Some(Some(workspace_id)) =
-                            state.left_rail_ui.draft_workspace_choice.clone()
-                        {
-                            let previous_ids =
-                                state.sessions.iter().map(|s| s.id.clone()).collect();
-                            state.left_rail_ui.pending_assign_ws =
-                                Some((workspace_id, previous_ids));
-                        }
-                    }
-                    state.send_user_message(api, msg);
+                    state.submit_turn(api, msg, true);
                 }
             }
             ComposerAction::QueueMessage(msg) => {
-                state.composer_ui.queued_messages.push(msg);
-                state.pending_companion_toast =
-                    Some(("已加入待发队列，当前回合结束后自动接续".to_string(), true));
+                if let Some(sid) = state.selected_session_id.clone() {
+                    let images = state.take_draft_images();
+                    state.add_turn_to_queue(sid, msg, images);
+                    state.pending_companion_toast =
+                        Some(("已在本会话排队，当前回合结束后接续。".into(), true));
+                } else {
+                    state.input_text = msg;
+                    state.pending_companion_toast =
+                        Some(("没有可排队的会话，已保留草稿。".into(), false));
+                }
             }
             ComposerAction::SteerNow(msg) => state.send_steer(api, msg),
             ComposerAction::AbortTurn => {
@@ -5947,6 +6177,7 @@ fn render_center_column(
             ComposerAction::OpenPendingImage(idx) => {
                 if !state.zen_mode {
                     state.inspector.open_media_index(idx);
+                    state.compact_inspector = state.compact_layout;
                 } else {
                     state.preview_lightbox = Some(ImageLightbox::Pending(idx));
                 }
@@ -5973,11 +6204,20 @@ fn render_center_column(
                 api.fetch_prompt_preview(state.selected_session_id.clone());
             }
             ComposerAction::RemoveQueued(idx) => {
-                if idx < state.composer_ui.queued_messages.len() {
-                    state.composer_ui.queued_messages.remove(idx);
+                if let Some(queue) = sid_for_workspace
+                    .as_ref()
+                    .and_then(|sid| state.turn_queues.get_mut(sid))
+                {
+                    if idx < queue.len() {
+                        queue.remove(idx);
+                    }
                 }
             }
-            ComposerAction::ClearQueue => state.composer_ui.queued_messages.clear(),
+            ComposerAction::ClearQueue => {
+                if let Some(sid) = sid_for_workspace.as_ref() {
+                    state.turn_queues.remove(sid);
+                }
+            }
             ComposerAction::DroppedImageBytes { media_type, bytes } => {
                 state.ingest_dropped_image(ui.ctx(), media_type, bytes);
             }
@@ -5997,6 +6237,7 @@ fn render_welcome_hero(
     state: &mut ChatPanelState,
     health: Option<&HealthResponse>,
     max_w: f32,
+    max_h: f32,
     elapsed: f32,
 ) {
     if active_desktop_shell_mode() == DesktopShellMode::TideArc {
@@ -6005,6 +6246,15 @@ fn render_welcome_hero(
     }
     let tp = active_palette();
     let cur_theme = active_theme();
+    if crate::ion::active(&tp) {
+        let sessions = health
+            .filter(|h| h.ok)
+            .map(|h| h.sessions.unwrap_or(0) as u64);
+        if let Some(request) = crate::ion::welcome(ui, max_w, max_h, sessions) {
+            state.ion_start(request);
+        }
+        return;
+    }
     let is_editorial = matches!(
         cur_theme,
         ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
@@ -6024,7 +6274,17 @@ fn render_welcome_hero(
             ui.set_max_width(hero_w);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if cur_theme == ThemeId::ObsidianPrism {
+                if cur_theme == ThemeId::IonTide {
+                    ui.label(mono_meta(
+                        "ION   /   AGENTSOUL",
+                        type_scale::MICRO + 0.5,
+                        tp.accent_primary,
+                    ));
+                    if ui.available_width() >= 132.0 {
+                        let (rail, _) = ui.allocate_exact_size(vec2(124., 28.), Sense::hover());
+                        crate::ui_kit::paint_ion_signature(ui, rail, "ion_welcome");
+                    }
+                } else if cur_theme == ThemeId::ObsidianPrism {
                     ui.label(mono_meta(
                         "AGENTSOUL // V4",
                         type_scale::MICRO + 0.5,
@@ -6071,7 +6331,11 @@ fn render_welcome_hero(
                 ));
             } else {
                 ui.label(bold_text(
-                    "随时展开一段深度对话",
+                    if cur_theme == ThemeId::IonTide {
+                        "想从哪里接着聊？"
+                    } else {
+                        "随时展开一段深度对话"
+                    },
                     type_scale::HERO + 1.0,
                     tp.text_primary,
                 ));
@@ -6082,7 +6346,7 @@ fn render_welcome_hero(
                     "Core 在线 · {} 活跃会话 · 按 Ctrl+K 随时唤起全局灵犀指令板",
                     h.sessions.unwrap_or(0)
                 ),
-                _ => "原生真 SSE 流式对话 · 99% 前缀缓存 · 按 Ctrl+K 唤起灵犀指令板".to_string(),
+                _ => "正在确认连接状态 · 按 Ctrl+K 打开指令板".to_string(),
             };
             ui.label(
                 RichText::new(sub)
@@ -6232,7 +6496,7 @@ fn render_welcome_hero(
     });
 
     if let Some(p) = quick_prompt {
-        state.send_user_message(api, p);
+        state.welcome_prompt(api, p);
     }
     let _ = elapsed;
 }
@@ -6302,7 +6566,7 @@ fn render_tide_arc_welcome_hero(
         Some(status) if status.ok => {
             format!("CORE ONLINE  ·  {} 活跃会话", status.sessions.unwrap_or(0))
         }
-        _ => "CORE READY  ·  原生流式对话已就绪".to_string(),
+        _ => "等待 Core 连接".to_string(),
     };
     let quick_prompts = [
         (
@@ -6644,6 +6908,14 @@ fn render_tide_arc_welcome_hero(
             elapsed,
         );
 
+        if theme == ThemeId::IonTide && banner_rect.width() > 390.0 {
+            let rail = Rect::from_min_size(
+                pos2(banner_rect.right() - 160., banner_rect.bottom() - 40.),
+                vec2(144., 32.),
+            );
+            crate::ui_kit::paint_ion_signature(ui, rail, "ion_wide_welcome");
+        }
+
         // 中间标题行：左侧「开始一段对话」，右侧眉标与 Core 状态
         let header_top = banner_rect.bottom() + gap_mid;
         let header_mid_y = header_top + header_h * 0.5;
@@ -6656,14 +6928,22 @@ fn render_tide_arc_welcome_hero(
         painter.text(
             pos2(bounds.left() + 4.0, header_mid_y),
             Align2::LEFT_CENTER,
-            "开始一段对话",
+            if theme == ThemeId::IonTide {
+                "想从哪里接着聊？"
+            } else {
+                "开始一段对话"
+            },
             FontId::new(heading_sz, heading_fam),
             tp.text_primary,
         );
         painter.text(
             pos2(bounds.right() - 4.0, header_mid_y - 8.0),
             Align2::RIGHT_CENTER,
-            "AGENT SOUL   /   OUTGOING",
+            if theme == ThemeId::IonTide {
+                "ION   /   AGENTSOUL"
+            } else {
+                "AGENT SOUL   /   OUTGOING"
+            },
             FontId::monospace(11.0),
             tp.accent_primary,
         );
@@ -6732,7 +7012,7 @@ fn render_tide_arc_welcome_hero(
                 badge_c,
                 Align2::CENTER_CENTER,
                 *number,
-                FontId::monospace(10.5),
+                FontId::monospace(11.0),
                 tp.accent_primary,
             );
             painter.text(
@@ -6767,7 +7047,7 @@ fn render_tide_arc_welcome_hero(
     }
 
     if let Some(prompt) = send_prompt {
-        state.send_user_message(api, prompt.to_string());
+        state.welcome_prompt(api, prompt.to_string());
     }
 }
 
@@ -8471,6 +8751,135 @@ mod context_vitals_sync_tests {
 }
 
 #[cfg(test)]
+mod ion_delivery_tests {
+    use super::*;
+    use crate::models::{SessionCreateResponse, SessionHeader};
+
+    fn pending_photo() -> PendingImage {
+        let context = egui::Context::default();
+        let thumb = context.load_texture(
+            "synthetic",
+            egui::ColorImage::new([1, 1], Color32::WHITE),
+            Default::default(),
+        );
+        PendingImage {
+            media_type: "image/png".into(),
+            data: "fixture".into(),
+            thumb,
+            raw_bytes_len: 7,
+            thumb_size: [1, 1],
+        }
+    }
+
+    #[test]
+    fn narrow_inspector_can_be_reached_without_losing_the_history_preference() {
+        let mut state = ChatPanelState::default();
+        state.inspector.open = true;
+        state.left_rail_open = true;
+        state.compact_layout = true;
+        let wide = state.panel_targets(1360., 8.);
+        assert!(wide.0 > 0. && wide.1 > 0.);
+        assert_eq!(state.panel_targets(930., 8.).1, 0.);
+        state.toggle_inspector();
+        let target = state.panel_targets(930., 8.);
+        assert_eq!(target.0, 0.);
+        assert!(target.1 >= 300. && 930. - target.1 - 8. >= 520.);
+        assert!(state.inspector_is_visible());
+        state.toggle_left_rail();
+        assert!(!state.inspector_is_visible());
+        assert!(state.panel_targets(930., 8.).0 >= 196.);
+        assert_eq!(wide, state.panel_targets(1360., 8.));
+    }
+
+    #[test]
+    fn queue_follows_session_and_keeps_original_attachments() {
+        let mut state = ChatPanelState::default();
+        state.selected_session_id = Some("other".into());
+        state.add_turn_to_queue("mine".into(), "one".into(), vec![pending_photo()]);
+        state.add_turn_to_queue("mine".into(), "two".into(), vec![]);
+        state.pending_images.push(pending_photo());
+        assert!(state.take_turn_for_active_session().is_none());
+        state.selected_session_id = Some("mine".into());
+        state.viewing_archived_session = Some(SessionMeta::default());
+        assert!(state.take_turn_for_active_session().is_none());
+        state.viewing_archived_session = None;
+        state.streaming = true;
+        assert!(state.take_turn_for_active_session().is_none());
+        state.streaming = false;
+        let (sid, t) = state.take_turn_for_active_session().unwrap();
+        assert_eq!(
+            (sid.as_str(), t.text.as_str(), t.images.len()),
+            ("mine", "one", 1)
+        );
+        let (_, t) = state.take_turn_for_active_session().unwrap();
+        assert_eq!((t.text.as_str(), t.images.len()), ("two", 0));
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(state.turn_queues.is_empty());
+    }
+
+    #[test]
+    fn first_message_waits_for_its_own_receipt_even_when_another_session_opens() {
+        let mut state = ChatPanelState::default();
+        state.pending_first_message = Some("first".into());
+        state.first_images = vec![pending_photo()];
+        state.selected_session_id = Some("existing".into());
+        assert!(state.take_turn_for_active_session().is_none());
+        let _ = state.apply_ext_event(&ApiExtEvent::SessionCreated(Ok(SessionCreateResponse {
+            ok: Some(true),
+            session: Some(SessionHeader {
+                id: "created".into(),
+                ..Default::default()
+            }),
+            error: None,
+        })));
+        assert_eq!(state.selected_session_id.as_deref(), Some("existing"));
+        assert!(state.take_turn_for_active_session().is_none());
+        assert!(state.sessions.iter().any(|s| s.id == "created"));
+        state.selected_session_id = Some("created".into());
+        let (sid, turn) = state.take_turn_for_active_session().unwrap();
+        assert_eq!(
+            (sid.as_str(), turn.text.as_str(), turn.images.len()),
+            ("created", "first", 1)
+        );
+    }
+
+    #[test]
+    fn failed_creation_and_welcome_actions_keep_drafts_local() {
+        use crate::ion::WelcomeAction;
+        let mut state = ChatPanelState::default();
+        state.pending_first_message = Some("old".into());
+        state.input_text = "new".into();
+        state.first_images = vec![pending_photo()];
+        state.first_workspace = Some(None);
+        let _ = state.apply_ext_event(&ApiExtEvent::SessionCreated(Ok(SessionCreateResponse {
+            ok: Some(false),
+            session: None,
+            error: None,
+        })));
+        assert_eq!(state.input_text, "old\nnew");
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(!state.needs_workspace_choice());
+        state.ion_start(WelcomeAction::Recall);
+        assert_eq!(
+            state.take_pending_cross_nav(),
+            Some(WorkspaceCrossNav::OpenEchoObservatory)
+        );
+        state.ion_start(WelcomeAction::Diagnostics);
+        assert_eq!(
+            state.take_pending_cross_nav(),
+            Some(WorkspaceCrossNav::OpenKernelDiagnostics)
+        );
+        state.ion_start(WelcomeAction::Plan);
+        assert_eq!(state.input_text, "old\nnew");
+        state.input_text.clear();
+        state.ion_start(WelcomeAction::Plan);
+        assert!(state.input_text.contains("待办"));
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(!state.streaming && state.turn_queues.is_empty() && !state.create_session_busy);
+    }
+}
+
+#[cfg(test)]
 mod tide_arc_welcome_click_tests {
     use super::{
         compute_tide_split_prompt_rects, compute_welcome_hero_target_height,
@@ -8548,6 +8957,7 @@ mod tide_arc_welcome_click_tests {
             assert!(rect.bottom() <= bounds.bottom());
             let mut state = ChatPanelState::default();
             state.create_session_busy = true;
+            state.left_rail_ui.draft_workspace_choice = Some(None);
             render_welcome(&ctx_tide, &api, &mut state, ThemeId::TideLetterR2);
             click_welcome_prompt(
                 &ctx_tide,
@@ -8580,6 +8990,7 @@ mod tide_arc_welcome_click_tests {
             assert!(rect.bottom() <= bounds.bottom());
             let mut state = ChatPanelState::default();
             state.create_session_busy = true;
+            state.left_rail_ui.draft_workspace_choice = Some(None);
             render_welcome(&ctx_wide, &api, &mut state, ThemeId::NeoCeladonEditorial);
             click_welcome_prompt(
                 &ctx_wide,

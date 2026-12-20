@@ -54,7 +54,8 @@ test('worker 超时取消嵌入后不得再向主线程请求精排', async (t) 
   });
   try {
     const pending = echoHybridSearch(meta.db, query, {
-      offload: true, echoSourceId: source, preferMetaOnly: true, disableTernary: true,
+      // Exercise the explicit embedding callback, independent of text-only routing.
+      evidenceRoute:'hybrid',offload: true, echoSourceId: source, preferMetaOnly: true, disableTernary: true,
       embedder: { embedQueries() { embedStarted.resolve(); return embedding.promise; } },
       forceRerank: true, rerankerFn: async (_q, candidates) => candidates.map(() => 1),
     });

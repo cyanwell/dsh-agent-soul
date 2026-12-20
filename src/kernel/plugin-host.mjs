@@ -1410,7 +1410,18 @@ export class PluginHost {
 
     try {
       fs.mkdirSync(cacheRoot, { recursive: true });
-      if (record.dirPath) {
+      // A bundled entry's sibling UI and docs are also runtime dependencies.
+      // Only copy a dedicated plugin root whose manifest owns this entry.
+      const dedicated = !record.dirPath && (() => {
+        try {
+          const mfPath = path.join(srcRootAbs, 'plugin.json');
+          if (!fs.lstatSync(mfPath).isFile()) return false;
+          const mf = JSON.parse(fs.readFileSync(mfPath, 'utf8').replace(/^\uFEFF/, ''));
+          return mf.id === record.id &&
+            path.resolve(srcRootAbs, mf.entry || mf.main || 'index.mjs') === path.resolve(absEntry);
+        } catch { return false; }
+      })();
+      if (record.dirPath || dedicated) {
         stageDirectoryTree(srcRootAbs, stageDir);
       } else {
         stageSingleEntryClosure(absEntry, srcRootAbs, stageDir);

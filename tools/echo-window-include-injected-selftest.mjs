@@ -41,9 +41,9 @@ function seed() {
   const db = store.db;
   db.prepare('INSERT INTO echo_index_sources (echo_source_id,source_path,source_version,namespace,generation,state,cursor_seq,cursor_json,words_count,summaries_count,src_seq_count,source_sha256,source_bytes,built_at,imported_at,importer) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(SRC, 'D:/synthetic/injected-mode', 'echo-index/1', 'log', 1, 'committed', 0, '{}', 2, 0, 2, sha('source'), 128, now, now, 'echo-window-include-injected-selftest');
-  const insert = db.prepare('INSERT INTO echo_words (echo_source_id,word_ord,src_line,t,session,ws,seq,turn,log,role,kind,len,truncated,text,content_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+  const insert = db.prepare('INSERT INTO echo_words (echo_source_id,word_ord,src_line,t,session,ws,seq,turn,log,role,kind,len,truncated,text,content_hash,content_class) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
   const words = ['human content stays searchable.', 'Current runtime context. injected block.'];
-  words.forEach((text, wordOrd) => insert.run(SRC, wordOrd, wordOrd + 1, now, 'session-a', 'w', wordOrd + 1, 0, 'log', 'assistant', 'text', text.length, 0, text, sha(text)));
+  words.forEach((text, wordOrd) => insert.run(SRC, wordOrd, wordOrd + 1, now, 'session-a', 'w', wordOrd + 1, 0, 'log', 'assistant', 'text', text.length, 0, text, sha(text), wordOrd === 0 ? 'dialogue' : 'injection'));
   store.close();
 }
 

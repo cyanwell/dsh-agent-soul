@@ -17,7 +17,9 @@ import {
   classifyQueryIntent,
   echoHybridSearch,
   evaluateCragGate,
+  CRAG_STATES,
 } from './echo-hybrid-search.mjs';
+import { compileDeliveryRequirement, missingDeliveryEvidence, REFLEX_EXCERPT_CHARS } from '../memory/echo-evidence-policy.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { createMemoryFitnessStore, FITNESS_TIERS } from './echo-fitness.mjs';
 import { makePtr } from './ptr.mjs';
@@ -378,6 +380,7 @@ export function hydrateFullTextsForL2(db, items) {
 function buildPointerHintItem(item, verificationHint) {
   return {
     key: item.key,
+    echoSourceId: item.echoSourceId ?? item.sourceId ?? null,
     ptr: item.ptr,
     kind: item.kind,
     surface: item.surface,
@@ -1294,6 +1297,25 @@ export function createReflexArcEngine(options = {}) {
         }
       : null);
 
+    // A high primary fact does not authorize unrelated secondary facts.
+    const slot = crag.verdict !== 'high' || hybrid.cragContext?.evidenceRoute === 'hybrid'
+      ? null : compileDeliveryRequirement(rawQuery);
+    const supported = slot ? sliced.map(item => {
+      const source = evidence.get(item.key) ?? item;
+      const body = item.snippet || item.text || '';
+      const visible = String(body).replace(/\s+/g,' ').slice(0,REFLEX_EXCERPT_CHARS);
+      return missingDeliveryEvidence(slot,visible,{
+        dispersed:hybrid.cragContext?.dispersedEvidence,
+        sourceLength:Math.max(body.length,source.text?.length ?? 0,source.hitWindowText?.length ?? 0),
+      }) ? buildPointerHintItem(item,'当前摘录只有线索，请核对原文。') : item;
+    }) : sliced;
+    if (slot && supported.length && supported.every(item=>item.hintOnly)) {
+      crag = {...crag,verdict:'ambiguous',decision:'ambiguous',cragState:CRAG_STATES.NEEDS_VERIFICATION,
+        confidence:Math.min(.49,Number(crag.confidence ?? .49) || 0),needsVerification:true,
+        verificationHint:'仅有相关线索，请打开原文核实。'};
+      diagnostics.crag = crag;
+    }
+
     if (crag.verdict === 'ambiguous') {
       // ambiguous：仅返回门牌线索，不直接塞正文噪音
       const hints = sliced.map((item) => buildPointerHintItem(item, crag.verificationHint));
@@ -1337,8 +1359,8 @@ export function createReflexArcEngine(options = {}) {
       abstainReason: null,
       timedOut: false,
       confidence: crag.confidence,
-      items: sliced,
-      hints: [],
+      items: supported,
+      hints: supported.filter(item => item.hintOnly),
       filteredDormantCount,
       supersededWarning,
       stageTimings,

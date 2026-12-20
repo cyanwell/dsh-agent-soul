@@ -9,6 +9,7 @@
 //   5. 真实 HTTP Server 端到端集成：needsAuth 鉴权（无 token 401）+ AGENT_SOUL_READONLY=1 只读阻断（403 SOUL_READONLY）
 
 import test from 'node:test';
+import {compileThemeCss,normalizeTheme} from '../src/web/shared/theme-engine.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -153,6 +154,7 @@ test('1. 首批 8 套官方主题 + 社区精选主题全部加载且 100% 通�
   try {
     const res = listThemes({ dataDir });
     assert.equal(res.ok, true);
+    assert.equal(DEFAULT_THEME_ID, "agentsoul-ion");
     assert.equal(res.state.activeThemeId, DEFAULT_THEME_ID);
     assert.ok(res.themes.length >= 11, `必须包含首批 8 套官方主题与 3 套社区精选主题，当前=${res.themes.length}`);
 
@@ -187,6 +189,18 @@ test('1. 首批 8 套官方主题 + 社区精选主题全部加载且 100% 通�
     }
 
     // 关键字段专项抽验
+    const ion = byId.get('agentsoul-ion');
+    assert.equal(ion.builtin, true);
+    assert.equal(ion.schema, 'agentsoul.theme/v1.1');
+    assert.equal(ion.wcag.pass, true);
+    assert.equal(ion.backdrop.image, 'ion-tide.jpg');
+    assert.equal(ion.sceneSlots.avatarBackdrop.asset,'stage-sea-wide.webp');
+    const css=compileThemeCss(normalizeTheme(ion)).cssText;
+    assert.match(css,/--bg-art-global: [^;]*ion-tide\.jpg/);
+    assert.match(css,/--bg-art-stage: [^;]*stage-sea-wide\.webp/);
+    assert.doesNotMatch(css,/--bg-art-stage: [^;]*ion-tide\.jpg/);
+    assert.equal(ion.tokens.accent.primary, '#55F4F1');
+    assert.equal(ion.tokens.accent.warm, '#FFCC80');
     const abyssal = byId.get('abyssal-biolume');
     assert.equal(abyssal.backdrop.fallbackAsset, '/assets/bg-whale-abyss.jpg');
     assert.equal(abyssal.companion.avatarId, 'default');
@@ -505,7 +519,7 @@ test('4. 导入/导出/删除/资产安全头与魔数校验全链路', async ()
     );
     assert.equal(rDelBuiltin.status, 403);
 
-    // 4i. DELETE 当前激活的用户主题成功，且 activeThemeId 自动回退默认 abyssal-biolume
+    // 4i. DELETE 当前激活的用户主题成功，且 activeThemeId 自动回退默认 ION
     const rDelUser = makeMockRes();
     await handleThemesApi(
       makeMockReq('DELETE', '/api/themes/midnight-orchid'),

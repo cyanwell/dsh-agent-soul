@@ -2123,7 +2123,8 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
 }
 
   // —— v4.3.2 Wave 11：Companion 独立隔离路由器（companion.sqlite 与 meta.sqlite 完全分库）——
-  const companionDbPath = config && config.dataDir
+  // Read-only instances use ephemeral companion state and do not create a side database.
+  const companionDbPath = !readonlyEnabled() && config && config.dataDir
     ? path.join(config.dataDir, 'companion.sqlite')
     : null;
   const ownedCompanionRouter = !companionRouterIn ? createCompanionRouter({
@@ -2169,15 +2170,8 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
       const p = fastPath;
       if (p === '/api/health') {
         const healthT0 = performance.now();
-        if (isHead) {
-          const hMs = Math.round((performance.now() - healthT0) * 100) / 100;
-          res.writeHead(200, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-            'X-Core-Health-Ms': String(hMs),
-          });
-          return res.end();
-        }
+        // A HEAD representation has the same headers as GET, without a body.
+        // Use the in-memory snapshot for both paths, including content length.
         const wantFresh = qIdxFast >= 0 && /(?:^|&)fresh=1(?:&|$)/.test(rawReqUrl.slice(qIdxFast + 1));
         const kStat = kernel && typeof kernel.status === 'function' ? kernel.status() : null;
         const fastSessions = (kStat && kStat.ready && Number.isFinite(kStat.sessions) && kStat.sessions > 0)
@@ -2192,7 +2186,7 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
             'Cache-Control': 'no-store',
             'X-Core-Health-Ms': String(hMs),
           });
-          return res.end(healthBodyCache.buf);
+          return res.end(isHead ? undefined : healthBodyCache.buf);
         }
         const subsys = sampleHealthSubsystems(wantFresh);
         const refDesc = describeApiKeyRef(config.llm.apiKeyRef);
@@ -2274,7 +2268,7 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
           'Cache-Control': 'no-store',
           'X-Core-Health-Ms': String(hMs),
         });
-        return res.end(healthBuf);
+        return res.end(isHead ? undefined : healthBuf);
       }
     }
 

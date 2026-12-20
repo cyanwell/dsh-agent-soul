@@ -387,6 +387,17 @@ button.as-chip {
   }
 }
 
+#as-theater-btn .theater-icon { display:none; }
+@media (max-width:960px) {
+  #as-theater-btn .theater-icon {display:block;flex:none;}
+  .as-topbar .as-nav {scroll-padding-inline:6px;}
+}
+@media (max-width:480px) {
+  /* A centered 1120px layout and full-width layout are identical here. */
+  #as-theater-btn {display:none;}
+  .as-topbar-right {gap:5px;}
+}
+
 /* ── 2. 墨曜玻璃卡片 (.as-card) + 鼠标跟踪星芒高光 ─────────────────────────── */
 .as-card {
   position: relative;
@@ -1558,4 +1569,77 @@ body:has(.tc-preview-dock.show) .as-toast-stack {
   filter: brightness(1.08);
   transform: translateY(-1px);
   color: #FFFFFF !important;
+}
+
+/* ION · 月蝶星潮. Decorate the shell once. Never blur text or a nested card. */
+:root[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] {
+  --ion-surface: color-mix(in srgb, var(--bg-canvas) 88%, transparent);
+  --ion-edge-light: color-mix(in srgb,var(--ion-ice) 23%, transparent);
+  --ion-edge-low: color-mix(in srgb,var(--ion-iris) 14%, transparent);
+  --ion-ink: var(--bg-void);
+  --ion-shine: inset 0 1px 0 var(--ion-edge-low), 0 12px 28px -16px var(--ion-shadow);
+  --ion-ease: cubic-bezier(.2,.75,.2,1);
+  --ion-filter: blur(min(var(--glass-blur-px),24px)) saturate(122%);
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :is(.as-card,.hit-card,.echo-hero,.ion-observation) {
+  background:
+    radial-gradient(110% 140% at 4% -12%,color-mix(in srgb,var(--ion-ice) 7%,transparent),transparent 56%),
+    linear-gradient(152deg,var(--ion-surface),color-mix(in srgb,var(--bg-elevated) 84%,transparent));
+  backdrop-filter: var(--ion-filter);
+  -webkit-backdrop-filter:var(--ion-filter);
+  border:1px solid var(--ion-edge-low);
+  border-top-color:var(--ion-edge-light);
+  border-radius: var(--radius-md);
+  box-shadow:var(--ion-shine);
+  clip-path:none;
+  transition:background-color 210ms var(--ion-ease),border-color 180ms var(--ion-ease),transform 210ms var(--ion-ease);
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] .as-card :is(.as-card,.as-tabs,.as-input,.as-btn,.as-pill) {
+  backdrop-filter:none; -webkit-backdrop-filter:none;
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :is(.as-nav,.as-tabs,.scope-switch) {
+  background: var(--ion-surface);
+  border-color:var(--ion-edge-low);
+  border-radius:28px;
+  box-shadow:inset 0 1px 0 var(--ion-edge-low);
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :is(.as-btn,.as-tab,.as-nav-item,.scope-btn,.as-pill,.as-chip,.surface-pill,.ptr-chip) {
+  clip-path:none;
+  border-radius:999px;
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :is(.as-tab,.as-nav-item,.scope-btn):is(.active,[aria-selected="true"]){
+  background:color-mix(in srgb,var(--ion-ice) 13%,var(--ion-surface));
+  color:var(--ion-ice);
+  border-color:var(--ion-edge-light);
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :is(.as-btn-primary,.as-btn-primary:hover:not(:disabled),#v3RecallRunBtn){
+  background:linear-gradient(116deg,var(--ion-ice),var(--ion-focus) 64%,var(--accent-violet));
+  font-weight:700;
+  color:var(--ion-ink);
+  border-radius:999px;
+  box-shadow:inset 0 1px 0 var(--ion-focus),0 8px 20px -12px var(--ion-ice);
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :is(input,textarea,select,.as-input) {
+  border-radius:13px; accent-color:var(--ion-ice);
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :focus-visible {
+  outline:2px solid var(--ion-sand); outline-offset:3px;
+}
+[data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] .ion-obs-figures .as-card {
+  min-height:88px; display:grid; align-content:center; row-gap:2px;
+}
+@media (prefers-reduced-motion:no-preference) {
+  @keyframes ion-settle {
+    from { opacity:0; transform: translateY(6px) }
+    to { opacity:1; transform: translateY(0) }
+  }
+  [data-theme="agentsoul-ion"][data-surface-style="liquid-glass"]:not([data-motion="off"],[data-motion="zen"],[data-motion="reduced"]) .tab-panel.active {
+    animation:ion-settle 240ms var(--ion-ease);
+  }
+  [data-theme="agentsoul-ion"][data-surface-style="liquid-glass"]:not([data-motion="off"],[data-motion="zen"],[data-motion="reduced"]) .as-btn:not(:disabled):active {transform:scale(.975)}
+}
+@media (prefers-reduced-transparency: reduce) {
+  [data-theme="agentsoul-ion"][data-surface-style="liquid-glass"] :is(.as-card,.echo-hero,.as-nav,.as-tabs,.ion-observation,.hit-card) {
+    background:var(--bg-canvas);backdrop-filter:none;-webkit-backdrop-filter:none;
+  }
 }

@@ -14,7 +14,13 @@ import { createSharedBenchEmbedder } from '../competitors/track-runners.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
 const BENCH_ROOT = process.env.BENCH_ROOT || path.resolve(REPO_ROOT, '../bench');
-const DISK_CACHE_PATH = path.join(BENCH_ROOT, '.tmp', 'bge512-vec-cache.jsonl');
+export function embeddingSpaceId(shared) {
+  // A dimension is not an identity. Do not reuse old unlabelled vector rows.
+  return crypto.createHash('sha256').update(JSON.stringify({
+    schema: 2, spec: shared.modelSpec, fingerprint: shared.rawEmbedder?.fingerprint ?? null,
+    synthetic: shared.meta.isSynthetic,
+  })).digest('hex');
+}
 
 function hashKey(prefix, text) {
   return crypto.createHash('sha1').update(`${prefix}\0${String(text ?? '')}`).digest('hex');
@@ -23,6 +29,8 @@ function hashKey(prefix, text) {
 export async function createSharedBgeHub({ mode = 'real' } = {}) {
   const shared = await createSharedBenchEmbedder({ mode });
   const dim = shared.meta.dimension;
+  const spaceId = embeddingSpaceId(shared);
+  const DISK_CACHE_PATH = path.join(BENCH_ROOT, '.tmp', 'bench-' + spaceId + '.jsonl');
   const docCache = new Map();
   const queryCache = new Map();
 
@@ -118,8 +126,6 @@ export async function createSharedBgeHub({ mode = 'real' } = {}) {
     }
     const k = hashKey('doc', s);
     if (docCache.has(k)) return docCache.get(k);
-    const qk = hashKey('q', s);
-    if (queryCache.has(qk)) return queryCache.get(qk);
     const [v] = await embedDocuments([s]);
     return v;
   }
@@ -141,13 +147,13 @@ export async function createSharedBgeHub({ mode = 'real' } = {}) {
         const rawInput = body.input;
         const inputs = Array.isArray(rawInput) ? rawInput.map((x) => String(x ?? '')) : [String(rawInput ?? '')];
         requestCount += inputs.length;
-        // Check queryCache first (zero-cost cache hit for queries), batch-embed any misses
+        // This documents endpoint must not consume a query-prefixed vector.
         const vecs = new Array(inputs.length);
         const missIdx = [];
         const missTxt = [];
         for (let i = 0; i < inputs.length; i += 1) {
           const s = inputs[i];
-          const hit = queryCache.get(hashKey('q', s)) || docCache.get(hashKey('doc', s));
+          const hit = docCache.get(hashKey('doc', s));
           if (hit) vecs[i] = hit;
           else { missIdx.push(i); missTxt.push(s); }
         }
@@ -181,6 +187,7 @@ export async function createSharedBgeHub({ mode = 'real' } = {}) {
 
   return {
     shared,
+    spaceId,
     meta: shared.meta,
     dim,
     baseUrl,

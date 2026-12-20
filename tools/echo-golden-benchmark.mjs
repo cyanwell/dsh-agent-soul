@@ -955,7 +955,7 @@ async function runReferenceHybridSearch(env, query, limit = 10) {
  * Adapter that uses real src/db/echo-hybrid-search.mjs when available,
  * falling back transparently to runReferenceHybridSearch if absent or incompatible.
  */
-async function createHybridExecutor() {
+async function createHybridExecutor(options = {}) {
   const probe = await detectRealHybridModule();
   if (probe.available && probe.module && probe.fnName) {
     const fn = probe.module[probe.fnName];
@@ -987,6 +987,7 @@ async function createHybridExecutor() {
         };
 
         const out = await fn(env.db, query, {
+          ...(options.evidenceRoute ? { evidenceRoute: options.evidenceRoute } : {}),
           limit,
           echoSourceId: BENCH_SOURCE_ID,
           preferMetaOnly: true,
@@ -1011,6 +1012,7 @@ async function createHybridExecutor() {
           abstained: Boolean(out?.abstained),
           abstainReason: out?.abstainReason || null,
           results: mapped.slice(0, limit),
+          evidencePlan: out?.evidencePlan || null,
         };
       },
     };
@@ -1042,7 +1044,7 @@ function round3(n) {
 
 export async function evaluateMode(env, fixture, mode, options = {}) {
   const topK = Math.max(10, Number(options.topK) || 10);
-  const hybridExec = mode === 'hybrid' ? await createHybridExecutor() : null;
+  const hybridExec = mode === 'hybrid' ? await createHybridExecutor(options) : null;
   const implementation = mode === 'legacy'
     ? 'legacy:pure-vector-baseline'
     : hybridExec.implementation;
@@ -1102,6 +1104,7 @@ export async function evaluateMode(env, fixture, mode, options = {}) {
       abstained: Boolean(res.abstained) || rankedIds.length === 0,
       abstainReason: res.abstainReason || null,
       topIds: rankedIds.slice(0, 5),
+      ...(res.evidencePlan ? {evidencePlan: res.evidencePlan} : {}),
       recallAt5,
       rrAt10,
       top1Hit,
@@ -1516,6 +1519,10 @@ export function parseCliArgs(argv) {
     else if (arg === '--top-k') opts.topK = Number(argv[++i]);
     else if (arg.startsWith('--embedder=')) opts.embedderMode = arg.slice('--embedder='.length);
     else if (arg.startsWith('--scale-curve=')) opts.scaleCurve = parseScales(arg.slice('--scale-curve='.length));
+    else if (arg.startsWith('--evidence-route=')) {
+      opts.evidenceRoute = arg.slice('--evidence-route='.length);
+      if (!['hybrid','lexical','proposal','adaptive'].includes(opts.evidenceRoute)) throw new Error('Unknown evidence route');
+    }
     else if (arg.startsWith('--models-root=')) opts.modelsRoot = arg.slice('--models-root='.length);
     else if (arg.startsWith('--embed-url=')) opts.embedUrl = arg.slice('--embed-url='.length);
     else if (arg.startsWith('--embed-model=')) opts.embedModel = arg.slice('--embed-model='.length);

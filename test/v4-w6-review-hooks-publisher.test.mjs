@@ -564,6 +564,7 @@ test('W6-G: deduplicates (repo, snapshotHash, trigger) in-flight & cooldown, sup
       }
       return engine.run({
         snapshot: { snapshotHash },
+        verifier: async (job) => ({ passed: job.snapshotHash === snapshotHash && job.role?.role === 'Verifier' }),
         reviewer: async () => ({ snapshotHash, complete: true, findings: [] }),
       });
     },
@@ -615,6 +616,7 @@ test('W6-G: pre_commit blocks immediately when receipt missing, queues backgroun
       runCount++;
       return engine.run({
         snapshot: { snapshotHash },
+        verifier: async (job) => ({ passed: job.snapshotHash === snapshotHash && job.role?.role === 'Verifier' }),
         reviewer: async () => ({ snapshotHash, complete: true, findings: [] }),
       });
     },

@@ -574,7 +574,7 @@ impl Default for NotifyConfig {
                     similarity_boost: 0.78,
                     clean_markdown: true,
                     has_key: false,
-                    key_source: String::new(),
+                    key_source: "none".into(),
                 },
                 api: NotifyTtsApi {
                     provider: "openai".to_string(),
@@ -583,7 +583,7 @@ impl Default for NotifyConfig {
                     voice: "alloy".to_string(),
                     format: "wav".to_string(),
                     has_key: false,
-                    key_source: String::new(),
+                    key_source: "none".into(),
                 },
             },
             cache: NotifyCacheConfig {
@@ -700,6 +700,8 @@ impl NotifyConfig {
                 }
                 if let Some(s) = json_str(bb, "keySource") {
                     c.tts.breezeblue.key_source = s.trim().to_ascii_lowercase();
+                } else if c.tts.breezeblue.has_key {
+                    c.tts.breezeblue.key_source.clear();
                 }
             }
             if let Some(a) = t.get("api").and_then(Value::as_object) {
@@ -727,6 +729,8 @@ impl NotifyConfig {
                 }
                 if let Some(s) = json_str(a, "keySource") {
                     c.tts.api.key_source = s.trim().to_ascii_lowercase();
+                } else if c.tts.api.has_key {
+                    c.tts.api.key_source.clear();
                 }
             }
         }

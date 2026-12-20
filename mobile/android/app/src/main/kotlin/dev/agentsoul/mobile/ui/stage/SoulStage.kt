@@ -471,6 +471,7 @@ fun stageAssetFor(themeId: String): String = stageAssetFor(StageTaps.themeOf(the
 
 /** 同上，按主题。 */
 fun stageAssetFor(theme: SoulThemeId): String = when (theme) {
+    SoulThemeId.IonTide -> ION_ASSET
     SoulThemeId.Starcat -> STARCAT_ASSET
     // P3R：电脑端找不到专属立绘，落到 Web 头像 avatars/deepseek-whale/base.png（ui_assets.rs:1316-1325，avatar_id 见 theme.rs:655）
     SoulThemeId.P3rReload -> P3R_ASSET
@@ -486,6 +487,7 @@ fun stageAvatarAssetFor(themeId: String): String = when (val t = StageTaps.theme
     else -> stageAssetFor(t)
 }
 
+private const val ION_ASSET = "stage/agentsoul-ion.webp"
 private const val ABYSSAL_ASSET = "stage/abyssal-biolume.png"
 private const val STARCAT_ASSET = "stage/gemini-starcat.png"
 private const val P3R_ASSET = "stage/p3r-deepseek-whale.png"
@@ -505,6 +507,8 @@ fun loadStageBitmap(context: Context, asset: String): Bitmap? = runCatching {
 private class CheekSpots(val lu: Float, val lv: Float, val ru: Float, val rv: Float, val radius: Float)
 
 private fun cheeksFor(asset: String): CheekSpots? = when (asset) {
+    // 941 × 1672 透明月蝶礼裙立绘，左颊和右颊处于不同高度。
+    ION_ASSET -> CheekSpots(0.451f, 0.113f, 0.522f, 0.101f, 0.018f)
     // 768×1024：左颊 (336, 171)、右颊 (389, 157)；头往右上歪，两颊不等高
     ABYSSAL_ASSET -> CheekSpots(0.437f, 0.167f, 0.507f, 0.153f, 0.020f)
     // 583×1280：左颊 (250, 212)、右颊 (325, 212)

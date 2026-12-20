@@ -1082,9 +1082,9 @@ test('6. P1-10/14/22: External asset allowlist & sizeBytes match, horizon-porcel
   }
 });
 
-test('7. All 20 registered themes pass 3-Redline community audit & CLI strict exit-code contract (P2-05)', () => {
+test('7. All 21 registered themes pass 3-Redline community audit & CLI strict exit-code contract (P2-05)', () => {
   const reg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'themes', 'registry.json'), 'utf8'));
-  assert.equal(reg.themes.length, 20);
+  assert.equal(reg.themes.length, 21);
 
   for (const item of reg.themes) {
     const mfPath = path.resolve(REPO_ROOT, item.path);
@@ -1100,7 +1100,7 @@ test('7. All 20 registered themes pass 3-Redline community audit & CLI strict ex
     assert.ok(report.metrics.wcag.minRatio >= 4.5);
   }
 
-  // CLI --profile community --all --json exits 0 with 20/20 pass
+  // CLI --profile community --all --json exits 0 with 21/21 pass
   const stdout = execFileSync(
     process.execPath,
     [path.join(REPO_ROOT, 'tools', 'audit-themes.mjs'), '--profile', 'community', '--all', '--json'],
@@ -1108,8 +1108,8 @@ test('7. All 20 registered themes pass 3-Redline community audit & CLI strict ex
   );
   const cliReport = JSON.parse(stdout);
   assert.equal(cliReport.ok, true);
-  assert.equal(cliReport.total, 20);
-  assert.equal(cliReport.passed, 20);
+  assert.equal(cliReport.total, 21);
+  assert.equal(cliReport.passed, 21);
   assert.equal(cliReport.failed, 0);
   assert.equal(cliReport.blockingIssuesCount, 0);
 
@@ -1508,7 +1508,7 @@ test('10. R2 P1-08/10/17 & P2-06: Export/Active/Snapshot audit gating, v1.1 stri
     const listed = listThemes({ dataDir });
     assert.equal(listed.snapshot.auditOk, false);
     assert.equal(listed.snapshot.auditFallbackFrom, 'cache-gate-demo');
-    assert.equal(listed.snapshot.activeThemeId, 'abyssal-biolume');
+    assert.equal(listed.snapshot.activeThemeId, 'agentsoul-ion');
 
     // P1-10: Store external-asset enforces strict v1.1 validation (requireSizeBytes & strictUrl) when target manifest is v1.1
     const v11ExtDir = path.join(dataDir, 'themes', 'v11-ext-strict');
@@ -1849,9 +1849,9 @@ test('13. R3 P1-08/10/11/15/16/17: Catalog authoritative snapshots, overrides-on
     fs.writeFileSync(diskPath, JSON.stringify(diskMf, null, 2), 'utf8');
 
     const afterCorrupt = listThemes({ dataDir });
-    assert.equal(afterCorrupt.state.activeThemeId, 'abyssal-biolume', 'state.activeThemeId must match fallback snapshot');
+    assert.equal(afterCorrupt.state.activeThemeId, 'agentsoul-ion', 'state.activeThemeId must match fallback snapshot');
     assert.equal(afterCorrupt.state.fallbackFrom, 'r3-corrupt-gate');
-    assert.equal(afterCorrupt.snapshot.activeThemeId, 'abyssal-biolume');
+    assert.equal(afterCorrupt.snapshot.activeThemeId, 'agentsoul-ion');
     const badCatalogEntry = afterCorrupt.themes.find((t) => t.id === 'r3-corrupt-gate');
     assert.equal(badCatalogEntry.auditOk, false);
     assert.equal(badCatalogEntry.snapshot, undefined, 'Failing custom theme must not expose consumable snapshot');

@@ -69,7 +69,8 @@ test('HuanQi compares ten tool-heavy turns, measures raw bytes and round-trips e
 
 test('Golden reports the full 1x/10x/30x curve, tags synthetic scores and compares the same embedder', async () => {
   const warnings = [];
-  const opts = parseCliArgs(['--embedder=synthetic', '--scale-curve=1,10,30']);
+  // This test compares the same embedding budget and measures every call.
+  const opts = parseCliArgs(['--embedder=synthetic', '--scale-curve=1,10,30', '--evidence-route=hybrid']);
   const embedder = createDeterministicEmbedder();
   const queryCalls = new Map();
   const embedQuery = embedder.embedQuery;

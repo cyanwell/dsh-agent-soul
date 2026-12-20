@@ -86,7 +86,8 @@ test('file backed ECHO routes select Worker retrieval and define bounded gracefu
   const source = fs.readFileSync(new URL('../src/web/echo-query-http.mjs', import.meta.url), 'utf8');
   const search = source.slice(source.indexOf("if (p === '/api/echo/search')"), source.indexOf('// ── 1b. GET /api/echo/hybrid-search'));
   const hybrid = source.slice(source.indexOf("if (p === '/api/echo/hybrid-search')"), source.indexOf("if (p === '/api/echo/graph')"));
-  assert.match(search, /runEchoSearchInWorker\(/);
+  assert.match(search, /queryFtsInWorker/);
+  assert.match(search, /await runFtsWorker\(/);
   assert.match(search, /workerOffloaded:\s*true/);
   assert.match(hybrid, /offload:\s*!\(deps/);
   assert.match(hybrid, /MAX_HYBRID_HTTP_WORKERS/);

@@ -1,23 +1,83 @@
-﻿name: CI
+name: CI
 on:
   push:
   pull_request:
+
+permissions:
+  contents: read
+
 jobs:
+  # Windows powershell.exe, the kernel executable and file attributes are
+  # exercised by the integration tests. Build the kernel from this checkout.
   node:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    env:
+      AGENT_SOUL_PUBLIC_CHECKOUT: "1"
+      TEST_GATE_TIMEOUT_MS: "210000"
+      PYTHONUTF8: "1"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the local integration kernel
+        run: |
+          cargo build --locked --release --manifest-path native/agent-soul-kernel/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item -LiteralPath native/agent-soul-kernel/target/release/agent-soul-kernel.exe -Destination bin/agent-soul-kernel.exe
+      - name: Provision the isolated Python comparison tools
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP bench
+          python -m venv $venv
+          $py = Join-Path $venv Scripts/python.exe
+          & $py -m pip install rank-bm25==0.2.2 numpy==2.5.5 qdrant-client==1.20.1 mem0ai==2.2.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "AGENT_SOUL_BENCH_PYTHON=$py" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - run: node tools/release/test-gate.mjs
       - run: node .githooks/privacy-guard.mjs --check-repo
       - run: node tools/audit-themes.mjs --profile community --all
       - run: node tools/echo-golden-benchmark.mjs --mode=compare --embedder=synthetic
+
   rust:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check and test the independent native manifests
+        run: |
+          foreach ($crate in @('agent-soul-aurabot','agent-soul-kernel','studio-rig','agent-soul-desktop')) {
+            $manifest = "native/$crate/Cargo.toml"
+            $locked = if ($crate -ne 'studio-rig') { @('--locked') } else { @() }
+            cargo check @locked --manifest-path $manifest
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo test @locked --manifest-path $manifest -- --test-threads=1
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+  portable:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --workspace --manifest-path native/Cargo.toml
-      - run: cargo test --workspace --manifest-path native/Cargo.toml
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test test/v433-*.test.mjs test/themes.test.mjs
+      - run: node tools/ui-design-gate.mjs
+      - run: node tools/audit-themes.mjs --profile community --all

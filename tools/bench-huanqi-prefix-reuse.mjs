@@ -8,7 +8,7 @@ import { FRAME } from '../src/session/frame.mjs';
 import { SessionStore } from '../src/session/store.mjs';
 import { ToolRegistry } from '../src/tools/registry.mjs';
 import {
-  createInMemoryToolLogStub, createToolLogClient, setActiveToolLogClient,
+  createInMemoryToolLogStub, setActiveToolLogClient,
 } from '../src/tools/digest-protocol.mjs';
 
 const TURNS = 10;
@@ -31,7 +31,28 @@ async function replay(mode) {
   const stub = createInMemoryToolLogStub();
   const put = stub.put.bind(stub);
   stub.put = (record) => put({ ...record, pinShardId: '202612p1', createdAt: '2026-12-12T00:00:00.000Z' });
-  const client = createToolLogClient({ getKernel: () => null, fallbackStub: stub });
+  // Exercise real persistence: the volatile fallback correctly refuses
+  // folding. A receipt is durable here only after a synced write and readback.
+  const records = new Map();
+  const client = {
+    durable: true,
+    async put(rec) {
+      const receipt = await stub.put(rec);
+      if (!receipt.ok) return receipt;
+      const stored = await stub.get({ptr: receipt.ptr});
+      assert.ok(stored.ok);
+      const file = path.join(dir, 'tool-' + records.size + '.json');
+      fs.writeFileSync(file, JSON.stringify(stored), {flag: 'wx', flush: true});
+      const read = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(read.record.rawOutput, rec.rawOutput);
+      records.set(receipt.ptr, file);
+      return {...receipt, durable: true};
+    },
+    async get({ptr}) {
+      const file = records.get(ptr);
+      return file ? JSON.parse(fs.readFileSync(file, 'utf8')) : {ok:false, code:'NOT_FOUND'};
+    },
+  };
   const previousClient = setActiveToolLogClient(client);
   try {
     const store = new SessionStore(dir);

@@ -113,7 +113,7 @@ const {
   QQ_READ_TOOLS, QQ_READ_TOOL_NAMES, createQqRuntime, setQqRuntime, qqRuntime,
 } = await import('../src/adapters/qq/tools.mjs');
 const { callTool, TOOLS } = await import('../src/adapters/mcp-tools.mjs');
-const { MCP_TOOL_NAMES, classifyMcpCall } = await import('../src/security/write-manifest.mjs');
+const { CORE_MCP_TOOL_NAMES: MCP_TOOL_NAMES, classifyMcpCall } = await import('../src/security/write-manifest.mjs');
 const { createQqClient, createQqConsoleClient } = await import('../src/adapters/qq/client.mjs');
 
 // 生产形状的装配：token 只经「变量名」读进客户端

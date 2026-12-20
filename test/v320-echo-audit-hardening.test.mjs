@@ -676,7 +676,9 @@ test('5. Step 2: buildDualSegmentPassage 210/350 双段拼接 + canFastTrackSkip
     });
     const r2 = await kernel2.recall({
       sessionId: 's-amb',
-      query: '氧化锆坯体预烧温度',
+      // Include a genuine information gap. A verbatim single-channel hit
+      // already scores 1.0 and should not be forced through the slow path.
+      query: '氧化锆坯体预烧温度和颜色变化',
       stage: 'auto',
     });
     assert.equal(r2.ok, true);

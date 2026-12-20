@@ -172,6 +172,18 @@ export function extractInjectedMemoriesAudit({
  *   → S2 CompiledMemory（HMM 活跃链 / ECHO 神经反射 / 整轮冻结插件段 / 问答 / 运行时上下文）
  *   → 瞬态尾注（_hmmChain 回执 / 换气提醒 / 插话纠偏）
  */
+export function reconcileHandoff(sections, presented = [], cold = [], denied = []) {
+  const pool = [...presented, ...cold, ...denied];
+  if (!pool.length) return sections;
+  return sections.filter(section => {
+    if (section?.id !== 'hmm-chain' || !section.ptr) return true;
+    // Do not alias log: and v4log:, pointer ranges, or different sources.
+    // A pending or refused cold page must never re-enter via the graph.
+    return !pool.some(entry => entry?.ptr === section.ptr &&
+      (!entry.sourceId || !section.sourceId || entry.sourceId === section.sourceId));
+  });
+}
+
 export function buildCcpTailSections({
   focusSection = null,
   memorySections = [],
