@@ -833,3 +833,86 @@ test('[F-17] parseImages 兼容 mediaType/mimeType，shell.html 完整修复历�
   assert.ok(html.includes('>图片</button>'), '选图按钮应为中文友好文案');
   assert.ok(!html.includes('>Images</button>'), '不应保留英文 Images 按钮');
 });
+
+test('[F-18] stable 轨支持 commit SHA 发布的正式版（不被旧 ASstable 屏蔽）且 startDownload 拒绝版本张冠李戴', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-updater-sha-'));
+  const setup433 = Buffer.from('fake-setup-4.3.3-binary');
+  const setup432 = Buffer.from('fake-setup-4.3.2-binary');
+  const sha433 = crypto.createHash('sha256').update(setup433).digest('hex');
+  const sha432 = crypto.createHash('sha256').update(setup432).digest('hex');
+
+  let mockSrv;
+  mockSrv = await startTempHttp((req, res) => {
+    if (req.url.startsWith('/releases')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([
+        {
+          tag_name: 'v4.3.3',
+          name: 'AgentSoul v4.3.3',
+          draft: false,
+          prerelease: false,
+          target_commitish: 'da6c6088864eb18b348365b51a7a776b79635852',
+          assets: [
+            { name: 'AgentSoul-Setup-4.3.3.exe', size: setup433.length, browser_download_url: `${mockSrv.baseUrl}/assets/setup433.exe` },
+            { name: 'SHA256SUMS.txt', size: 120, browser_download_url: `${mockSrv.baseUrl}/assets/sums433.txt` },
+          ],
+        },
+        {
+          tag_name: 'v4.3.2',
+          name: 'AgentSoul v4.3.2',
+          draft: false,
+          prerelease: false,
+          target_commitish: 'ASstable',
+          assets: [
+            { name: 'AgentSoul-Setup-4.3.2.exe', size: setup432.length, browser_download_url: `${mockSrv.baseUrl}/assets/setup432.exe` },
+            { name: 'SHA256SUMS.txt', size: 120, browser_download_url: `${mockSrv.baseUrl}/assets/sums432.txt` },
+          ],
+        },
+      ]));
+      return;
+    }
+    if (req.url === '/assets/setup433.exe') { res.writeHead(200); res.end(setup433); return; }
+    if (req.url === '/assets/sums433.txt') { res.writeHead(200); res.end(`${sha433} *AgentSoul-Setup-4.3.3.exe\n`); return; }
+    if (req.url === '/assets/setup432.exe') { res.writeHead(200); res.end(setup432); return; }
+    if (req.url === '/assets/sums432.txt') { res.writeHead(200); res.end(`${sha432} *AgentSoul-Setup-4.3.2.exe\n`); return; }
+    res.writeHead(404);
+    res.end();
+  });
+
+  t.after(async () => {
+    await closeHttpServer(mockSrv.server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const checker = createUpdateChecker({
+    dataDir: dir,
+    currentVersion: '4.3.2',
+    releaseUrl: `${mockSrv.baseUrl}/releases?per_page=100`,
+    allowLocalhostForTest: true,
+    updateChannel: 'stable',
+  });
+
+  // 1. commit SHA 发布的正式版 v4.3.3 必须胜过旧的 ASstable v4.3.2
+  const ck = await checker.checkUpdate({ force: true, updateChannel: 'stable' });
+  assert.equal(ck.ok, true);
+  assert.equal(ck.latestVersion, '4.3.3');
+  assert.equal(ck.setupAsset.name, 'AgentSoul-Setup-4.3.3.exe');
+
+  // 2. 请求不存在/不匹配的目标版本时必须返回 409 VERSION_MISMATCH，绝不张冠李戴
+  const mismatch = await checker.startDownload({ version: '4.3.9', assetKind: 'setup', updateChannel: 'stable' });
+  assert.equal(mismatch.httpStatus, 409);
+  assert.equal(mismatch.body.code, 'VERSION_MISMATCH');
+
+  // 3. 正常请求 4.3.3 应下载真正的 AgentSoul-Setup-4.3.3.exe
+  const dl = await checker.startDownload({ version: '4.3.3', assetKind: 'setup', updateChannel: 'stable' });
+  assert.equal(dl.httpStatus, 200);
+  let st = checker.getDownloadStatus();
+  for (let i = 0; i < 40 && (st.state === 'downloading' || st.state === 'verifying'); i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+    st = checker.getDownloadStatus();
+  }
+  assert.equal(st.state, 'ready');
+  assert.equal(st.version, '4.3.3');
+  assert.equal(st.assetName, 'AgentSoul-Setup-4.3.3.exe');
+  assert.equal(st.sha256Verified, true);
+});

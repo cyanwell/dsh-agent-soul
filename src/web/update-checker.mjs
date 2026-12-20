@@ -561,16 +561,26 @@ export function createUpdateChecker(opts = {}) {
     return release.prerelease === false || typeof release.prerelease !== 'boolean';
   }
 
+  function isCommitShaTarget(target) {
+    return /^[0-9a-f]{7,40}$/i.test(String(target || '').trim());
+  }
+
   function releaseMatchesChannel(release, channel, { strictTarget = true } = {}) {
     if (!release || release.draft === true) return false;
     const target = String(release.target_commitish || '').trim().toLowerCase();
     if (opts.allowLocalhostForTest && channel === 'stable'
       && typeof release.prerelease !== 'boolean' && !target) return true;
     if (channel === 'preview') {
-      return release.prerelease === true && target === 'v4main';
+      return release.prerelease === true && (target === 'v4main' || isCommitShaTarget(target));
     }
     if (!isStableFormalRelease(release)) return false;
-    if (strictTarget) return target === 'asstable' || (!target && release.prerelease === false);
+    // stable 轨正式版允许 target_commitish 为 ASstable、空字符串或 7~40 位 commit SHA（如 gh release create --target <sha>），
+    // 同时仍排除 target_commitish === 'v4main' 等显式开发分支，防止预览/开发分支误混入稳定轨。
+    if (strictTarget) {
+      return target === 'asstable'
+        || (!target && release.prerelease === false)
+        || (release.prerelease === false && isCommitShaTarget(target));
+    }
     return true;
   }
 
@@ -794,11 +804,12 @@ export function createUpdateChecker(opts = {}) {
 
     const channel = resolveChannel(updateChannel ?? channelAlias);
     downloadState.updateChannel = channel;
+    const requestedVersion = version ? stripVersionPrefix(version) : '';
     const cachedForChannel = checkCache.get(channel);
     let checkRes = cachedForChannel && cachedForChannel.releaseData
       ? { ...buildCheckResponse(cachedForChannel.releaseData, { fromCache: true, ok: true }), updateChannel: channel }
       : await checkUpdate({ force: false, updateChannel: channel });
-    if (version && checkRes.latestVersion && stripVersionPrefix(version) !== checkRes.latestVersion) {
+    if (requestedVersion && checkRes.latestVersion && requestedVersion !== checkRes.latestVersion) {
       checkRes = await checkUpdate({ force: true, updateChannel: channel });
     }
     if (!checkRes.ok && !checkRes.latestVersion) {
@@ -808,7 +819,21 @@ export function createUpdateChecker(opts = {}) {
       };
     }
 
-    const targetVersion = stripVersionPrefix(version || checkRes.latestVersion || '');
+    const resolvedVersion = stripVersionPrefix(checkRes.latestVersion || '');
+    if (requestedVersion && resolvedVersion && requestedVersion !== resolvedVersion) {
+      return {
+        httpStatus: 409,
+        body: {
+          ok: false,
+          code: 'VERSION_MISMATCH',
+          error: `请求下载 v${requestedVersion}，但当前通道解析到的发行版为 v${resolvedVersion}，已拦截防止张冠李戴重装旧版`,
+          requestedVersion,
+          resolvedVersion,
+        },
+      };
+    }
+
+    const targetVersion = stripVersionPrefix(requestedVersion || resolvedVersion || '');
     if (!isSafeVersionDirName(targetVersion)) {
       return { httpStatus: 400, body: { ok: false, error: '版本号非法，无法创建更新目录' } };
     }
@@ -818,6 +843,22 @@ export function createUpdateChecker(opts = {}) {
       : (kind === 'portable' ? checkRes.portableAsset : checkRes.recommendedAsset);
     if (!chosenAsset) {
       return { httpStatus: 404, body: { ok: false, error: `发行版中未找到匹配的安装包资产（assetKind=${kind}）` } };
+    }
+    // 硬校验资产文件名中的版本号与目标版本一致（防止把旧版安装包存进新版本目录）
+    const assetVerMatch = String(chosenAsset.name || '').match(
+      /AgentSoul-(?:Setup-|Mobile-)?v?(\d+\.\d+\.\d+(?:-(?:preview|pre|beta|alpha|rc)\.\d+)?)/i,
+    );
+    if (assetVerMatch && stripVersionPrefix(assetVerMatch[1]) !== targetVersion) {
+      return {
+        httpStatus: 409,
+        body: {
+          ok: false,
+          code: 'ASSET_VERSION_MISMATCH',
+          error: `安装包资产 ${chosenAsset.name} 与目标版本 v${targetVersion} 不一致，已拦截下载`,
+          targetVersion,
+          assetName: chosenAsset.name,
+        },
+      };
     }
     if (!checkRes.sha256Asset) {
       return { httpStatus: 422, body: { ok: false, error: '发行版缺少 SHA256SUMS.txt，拒绝未校验下载' } };
