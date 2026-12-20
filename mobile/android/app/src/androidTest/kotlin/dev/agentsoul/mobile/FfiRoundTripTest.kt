@@ -1,10 +1,13 @@
 package dev.agentsoul.mobile
 
 import android.os.Build
+import android.os.PowerManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.agentsoul.mobile.core.EngineConfig
 import dev.agentsoul.mobile.core.InternalException
+import dev.agentsoul.mobile.core.LinkKind
+import dev.agentsoul.mobile.core.LinkTarget
 import dev.agentsoul.mobile.core.SendPhase
 import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
@@ -19,7 +22,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.After
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -66,11 +71,42 @@ class FfiRoundTripTest {
     fun syncCallInfoAndInstallMarker() {
         assertTrue(engine.debugPing().startsWith("pong"))
         val info = engine.info()
-        assertEquals(18u, info.ffiApiVersion)
+        assertEquals(19u, info.ffiApiVersion)
         assertEquals("0.33.0", info.uniffiVersion)
         assertTrue(info.components.any { it.slot == "atomic-write" && it.implementation.endsWith("atomic_write") })
         assertTrue(info.components.any { it.slot == "tls" && it.implementation.endsWith("tls_selftest") })
         assertTrue("install.json 应已写入", File(root, "data/install.json").isFile)
+    }
+
+    /** On-device transport check using only a disposable, loopback lab host. */
+    @Test
+    fun pairedEvidenceKeepsManualOriginalAndSharedRevision() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(ctx.packageName == "dev.agentsoul.mobile.dev44" && args.containsKey("pulseLabPort"))
+        val port = requireNotNull(args.getString("pulseLabPort")).toInt()
+        val code = requireNotNull(args.getString("pulseLabCode"))
+        assertFalse(engine.linkStatus().paired)
+        try {
+            engine.linkPair(LinkTarget(kind = LinkKind.LAN, address = "127.0.0.1:$port"), code)
+            val initial = JSONObject(engine.pulseReview(null)).getJSONArray("items")
+            assertEquals(1, initial.length())
+            val task = initial.getJSONObject(0)
+            assertEquals("已配对发布核对", task.getString("title"))
+            val query = engine.remoteEchoRecall("AuroraStageGallery 海湾舞台艺术展览馆何时成立？", 4u)
+            assertTrue(query.online)
+            assertTrue(query.items.any { it.ptr.isNotBlank() && it.snippet.contains("2016年正式关闭") })
+            val update = JSONObject().put("action", "done").put("id", task.getString("id"))
+                .put("rev", task.getInt("rev")).put("op", java.util.UUID.randomUUID().toString()).toString()
+            engine.pulseReview(update)
+            engine.pulseReview(update)
+            val after = JSONObject(engine.pulseReview(null)).getJSONArray("items")
+            assertEquals(1, after.length())
+            assertEquals("done", after.getJSONObject(0).getString("state"))
+            assertEquals(task.getInt("rev") + 1, after.getJSONObject(0).getInt("rev"))
+        } finally {
+            engine.linkUnpair()
+        }
+        assertFalse(engine.linkStatus().paired)
     }
 
     @Test
@@ -81,18 +117,30 @@ class FfiRoundTripTest {
 
     @Test
     fun demoTurnStreamsInOrderAndFinishesExactlyOnce() = runBlocking {
-        val session = TurnSession()
-        val handle = engine.debugDemoTurn(session)
-        withTimeout(15_000) { session.ui.first { it.finished != null } }
-        delay(300)
-        val s = session.ui.value
-        assertEquals(TurnOutcome.COMPLETED, s.finished!!.outcome)
-        assertTrue(s.text, s.text.startsWith("你好，灵魂。") && s.text.endsWith("再归约进 Compose 的状态。"))
-        assertTrue("应分多批推送，实际 ${s.chunks}", s.chunks >= 2)
-        assertFalse("文本批次 seq 不连续", s.outOfOrder)
-        assertEquals("on_finished 之后不应再有回调", 0, s.callbacksAfterFinish)
-        assertTrue(handle.isFinished())
-        handle.close()
+        // This direct engine test has no TurnService to keep the CPU alive.
+        // Match the service's partial lock without lighting the display.
+        val cpu = requireNotNull(ctx.getSystemService(PowerManager::class.java))
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AgentSoul:ffi-test")
+        cpu.acquire(20_000L)
+        android.util.Log.i("AgentSoulLab", "Streaming check, CPU lease acquired")
+        try {
+            val session = TurnSession()
+            val handle = engine.debugDemoTurn(session)
+            android.util.Log.i("AgentSoulLab", "Local stream started")
+            withTimeout(15_000) { session.ui.first { it.finished != null } }
+            android.util.Log.i("AgentSoulLab", "Terminal callback delivered")
+            delay(300)
+            val s = session.ui.value
+            assertEquals(TurnOutcome.COMPLETED, s.finished!!.outcome)
+            assertTrue(s.text, s.text.startsWith("你好，灵魂。") && s.text.endsWith("再归约进 Compose 的状态。"))
+            assertTrue("应分多批推送，实际 ${s.chunks}", s.chunks >= 2)
+            assertFalse("文本批次 seq 不连续", s.outOfOrder)
+            assertEquals("on_finished 之后不应再有回调", 0, s.callbacksAfterFinish)
+            assertTrue(handle.isFinished())
+            handle.close()
+        } finally {
+            if (cpu.isHeld) cpu.release()
+        }
     }
 
     @Test
