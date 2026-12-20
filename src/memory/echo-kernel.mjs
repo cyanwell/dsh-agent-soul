@@ -8,7 +8,7 @@
 //   5. 统一 echo_trace 实时遥测环形缓冲，供桌面端与 Web 端「ECHO 神经观测台」毫秒级可视化。
 
 import fs from 'node:fs';
-import { reviewDelivery } from './echo-answer-chain.mjs';
+import { reviewDelivery, explainDeliveryGap } from './echo-answer-chain.mjs';
 import { createPulseReview } from './echo-pulse-review.mjs';
 import { createTurnRecheck } from './echo-recheck.mjs';
 import { proofKey } from './echo-proof.mjs';
@@ -1967,11 +1967,13 @@ export function createEchoMemoryKernel(options = {}) {
       if (verdict === 'high' && !resolvedStage.startsWith('L0')
           && res?.cragContext?.evidenceRoute !== 'hybrid') {
         const sources=new Map((res?.cragEvidence??[]).map(it=>[it.key,it]));
-        const reviewed=reviewDelivery(q,filtered,{limit:REFLEX_EXCERPT_CHARS,lookup:it=>sources.get(it.key)});
+        const reviewed=reviewDelivery(q,filtered,{limit:REFLEX_EXCERPT_CHARS,lookup:it=>sources.get(it.key),
+          verifyPremise:!isDeep&&!resolvedStage.startsWith('L2')});
         filtered.splice(0,filtered.length,...reviewed.items);
         deliveryReview={...reviewed.report,
           repaired:Math.max(reviewed.report.repaired,deliveryReview?.repaired||0),
           held:Math.max(reviewed.report.held,deliveryReview?.held||0),
+          reasons:{...deliveryReview?.reasons,...reviewed.report.reasons},
           conflict:reviewed.report.conflict||Boolean(deliveryReview?.conflict)};
         const requested = compileDeliveryRequirement(q);
         if (requested) {
@@ -2003,7 +2005,7 @@ export function createEchoMemoryKernel(options = {}) {
           ...crag, verdict, decision:verdict, cragState:CRAG_STATES.NEEDS_VERIFICATION,
           confidence:Math.min(.49, Number(crag?.confidence ?? .49) || 0),
           needsVerification:true, abstained:false, abstainReason:null,
-          verificationHint:'当前只有相关线索，需打开原文核实。',
+          verificationHint:explainDeliveryGap(deliveryReview)||'当前只有相关线索，需打开原文核实。',
         };
       }
       // Staging precedes the final CRAG decision. An ambiguous result can
@@ -2192,6 +2194,7 @@ export function createEchoMemoryKernel(options = {}) {
         thrashDiagnostics: turnThrashDiag,
         supersededWarnings,
         crag,
+        deliveryReview,
         supersededWarning: res?.supersededWarning ?? null,
         l0Hits: res?.l0Hits ?? [],
         l0Bypassed: trace.l0Bypassed,

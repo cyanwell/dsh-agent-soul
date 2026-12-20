@@ -30,6 +30,8 @@
 // Zero external dependencies. Deterministic. Fast (< 5ms per typical ECHO pair).
 // ============================================================================
 
+import { compileDemand, demandGap } from './echo-demand.mjs';
+
 export const UNIT_STATUS = Object.freeze({
   SUPPORTED: 'supported',
   PARTIAL: 'partial',
@@ -2607,4 +2609,25 @@ function evaluateCompressionResult(result, options) {
     counts: result.counts,
     unitBreakdown: result.unitBreakdown,
   };
+}
+
+/**
+ * Topic coverage stays available for candidate ordering. A structural gap
+ * limits automatic delivery. No gap is NOT proof; existing checks still apply.
+ */
+export function compileAnswerInheritance(question, {enabled=true}={}) {
+  const demand=enabled?compileDemand(question):null;
+  return {
+    constrained:!!demand,
+    inspect(visible, original=visible) {
+      const reason=demandGap(demand,visible,original);
+      return {state:reason?'reopen':'defer',reason,deliveryCeiling:reason?0:1};
+    },
+  };
+}
+
+export function evaluateAnswerInheritance(question, visible, original=visible) {
+  const raw=scoreQueryCoverage(question,visible);
+  const gate=compileAnswerInheritance(question).inspect(visible,original);
+  return {topic:raw,...gate,eligibleMass:gate.deliveryCeiling*raw.effectiveScore};
 }

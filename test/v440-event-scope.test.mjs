@@ -1,0 +1,88 @@
+// Synthetic local evidence only. No host connections, no messages or model accounts.
+import { mkdtempSync,rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join,dirname } from 'node:path';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+const root=dirname(dirname(fileURLToPath(import.meta.url)));
+const lib=(f)=>import(pathToFileURL(join(root,'src',f)));
+const {openMetaStore,buildSearchText}=await lib('db/index.mjs');
+const {createEchoGraphHmmTracker}=await lib('db/echo-graph-hmm.mjs');
+const {ensureGraphSchema}=await lib('db/echo-graph.mjs');
+const {createHmmActiveDispatcher}=await lib('organs/hmm-active-dispatcher.mjs');
+const {createReflexArcEngine}=await lib('db/echo-reflex.mjs');
+test('automatic reflex and graph routes hold an incompatible event without destroying a manual source',async t=>{
+const dir=mkdtempSync(join(tmpdir(),'ion-delivery-'));
+const meta=openMetaStore({path:join(dir,'meta.sqlite'),mode:'readwrite'});
+const graph=openMetaStore({path:join(dir,'echo-graph.db'),mode:'readwrite'});
+let now=Date.parse('2026-12-17T00:00:00Z');
+const time = new Date(now).toISOString();
+const hash=text=>createHash('sha256').update(text,'utf8').digest('hex');
+const sample=[];
+try{
+ meta.migrate();ensureGraphSchema(graph.db);
+ const db=meta.db;
+ const insertSource=db.prepare("INSERT INTO echo_index_sources (echo_source_id,source_path,source_version,namespace,generation,state,cursor_seq,cursor_json,words_count,summaries_count,src_seq_count,source_sha256,source_bytes,built_at,imported_at,importer) VALUES (?,?,?,?,1,'committed',?,'{}',?,0,0,?,4096,?,?,'synthetic')");
+ const add=db.prepare("INSERT INTO echo_words (echo_source_id,word_ord,src_line,t,session,ws,seq,turn,log,role,kind,len,truncated,text,content_hash,content_class) VALUES (?,?,?,?,?,'ws',?,1,'demo.jsonl','assistant','chat',?,0,?,?,?)");
+ const fts=db.prepare("INSERT INTO echo_words_fts(search_text,raw_text,echo_source_id,word_ord,session,seq) VALUES(?,?,?,?,?,?)");
+ const gn=graph.db.prepare("INSERT INTO gn (sid,node_id,kind,session,seq,t_ms,calls) VALUES(?,?,?,?,?,?,0)");
+ const registry={};
+ const addSource=(sid,rows)=>{
+  insertSource.run(sid,'/demo/'+sid,'echo-index/1','v4log',rows.length,rows.length,hash(sid),time,time);
+  rows.forEach(([sess,text,cls='dialogue'],i)=>{
+   add.run(sid,i,i+1,time,sess,1,text.length,text,hash(text+i),cls);
+   fts.run(buildSearchText(text).searchText,text,sid,i,sess,1);
+   gn.run(sid,'w:'+i,'word',sess,1,now);
+   registry[sess]=i;
+  });
+ };
+ const fill=n=>Array.from({length:n},(_,i)=>['wall'+i,'普通工作记录 '+i+' 号，梳理需求、配置文件、接口日志和操作说明。']);
+ const body='AuroraStageGallery 海湾舞台艺术展览馆于2016年正式关闭。';
+ const later='AuroraStageGallery 海湾舞台艺术展览馆何时关闭？';
+ const wrong='AuroraStageGallery 海湾舞台艺术展览馆何时成立？';
+ addSource('gallery',[['curator',body],...fill(20)]);
+ const start=(opts={})=>{
+  const tracker=createEchoGraphHmmTracker(opts);
+  const d=createHmmActiveDispatcher({tracker,nowFn:()=>now});
+  const turn=async(sid,text,params={})=>{
+   now+=2000;
+   const start=performance.now();
+   const res=await d.observeAndDeliver({sessionId:sid,text,metaDb:db,graphDb:graph.db,nowMs:now,...params});
+   sample.push(performance.now()-start);
+   return res;
+  };
+  return {turn,d,tracker};
+ };
+ const {turn,d,tracker}=start();
+
+ const shown=await turn('A',later);
+ assert.equal(shown.pushed?.session,'curator',JSON.stringify(shown.topCandidates?.[0]));
+ assert(d.consumePendingMcpDelta('A'));
+ assert(d.getLoadedChainBlock('A')?.includes('2016'));
+ const held=await turn('A',wrong);
+ assert.equal(held.pushed?.session,undefined);
+ assert.equal(held.topCandidates.find(c=>c.session==='curator')?.missingAnswerKind,'event');
+ assert(!d.getLoadedChainBlock('A'));
+ assert(!d.consumePendingMcpDelta('A'));
+ const arc=createReflexArcEngine({db});
+ try {
+   const read=(q,opts={})=>arc.reflexL1(q,{limit:3,enableVector:false,evidenceRoute:'lexical',
+     echoSourceId:'gallery',preferMetaOnly:true,ftsCandidateLimit:30,budgetMs:8000,...opts});
+   const decision=await read(wrong);
+   assert.equal(decision.deliveryReview?.reasons.event,1,JSON.stringify(decision.items));
+   assert.equal(decision.items[0].hintOnly,true);
+   assert(!decision.items[0].snippet);
+   assert.match(decision.verificationHint,/事件/);
+   const manual=await read(wrong,{forceDeep:true});
+   assert.equal(manual.items[0].ptr,decision.items[0].ptr);
+   assert.equal(manual.items[0].echoSourceId,decision.items[0].echoSourceId);
+   assert.match(manual.items[0].snippet,/2016/);
+   const correct=await read(later);
+   assert.match(correct.items[0].snippet,/2016/);
+ }finally{arc.dispose();}
+}finally{
+ meta.close();graph.close();
+ rmSync(dir,{recursive:true,force:true});
+}});
