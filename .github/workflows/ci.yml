@@ -34,6 +34,16 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force bin | Out-Null
           Copy-Item -LiteralPath native/agent-soul-kernel/target/release/agent-soul-kernel.exe -Destination bin/agent-soul-kernel.exe
+      - name: Use a canonical Windows temp directory for real workspace tests
+        run: |
+          # A short RUNNER~1 path and its resolved long path differ when
+          # compared byte-for-byte. Keep reparse and workspace checks intact.
+          $tmp = Join-Path $env:RUNNER_TEMP "agent-soul-fixtures"
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          $resolved = node -p "require('node:fs').realpathSync.native(process.argv[1])" $tmp
+          if ($LASTEXITCODE -or !$resolved) { throw "Cannot resolve fixture root" }
+          "TEMP=$resolved" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$resolved" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Provision the isolated Python comparison tools
         run: |
           $venv = Join-Path $env:RUNNER_TEMP bench

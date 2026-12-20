@@ -597,7 +597,7 @@ test('payment, password, registry, elevated, and unknown-elevation windows remai
   }
 });
 
-test('real Windows provider listWindows + end-to-end AgentLoop dryRun verification', { skip: process.platform !== 'win32' }, async () => {
+test('real Windows provider listWindows + end-to-end AgentLoop dryRun verification', { skip: process.platform !== 'win32' }, async (t) => {
   const realProvider = createWindowsUIAProvider();
   const windows = await realProvider.listWindows();
   assert.ok(Array.isArray(windows));
@@ -611,6 +611,14 @@ test('real Windows provider listWindows + end-to-end AgentLoop dryRun verificati
 
   const SENSITIVE_RE = /(?:payment|pay|wallet|bank|banking|credential|password|passkey|vault|keepass|1password|bitwarden|credentialui|consent\.exe|winlogon|logonui|regedit|registry|支付宝|微信支付|网银|银行|密码|凭据|注册表)/iu;
   const standardWindows = windows.filter((w) => w.elevation === 'standard');
+  // Service desktops can expose only elevated system windows. A failed
+  // elevation lookup for every window still fails; never target a privileged
+  // window as a substitute for the real user desktop fixture.
+  if (!standardWindows.length && windows.some(w => w.elevation === 'elevated') &&
+      process.env.AGENT_SOUL_PUBLIC_CHECKOUT === '1' && process.env.GITHUB_ACTIONS === 'true') {
+    t.skip('external desktop fixture unavailable: no standard-elevation window on this runner');
+    return;
+  }
   assert.ok(standardWindows.length > 0, 'real Windows desktop must report standard-elevation windows rather than all unknown');
 
   const safeStandard = standardWindows.find((w) => !SENSITIVE_RE.test(`${w.processName} ${w.title}`));

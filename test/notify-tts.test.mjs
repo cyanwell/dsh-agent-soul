@@ -245,12 +245,18 @@ test('本机合成（真跑 Windows SAPI）：异常输入 —— 只有标点�
   }
 });
 
-test('本机合成（真跑 Windows SAPI）：列出语音、合成一句带引号的中文', { skip: SKIP_SAPI ? '非 Windows 或设置了 AGENT_SOUL_TEST_NO_SAPI=1' : false }, async (t) => {
+test('本机合成（真跑 Windows SAPI）：列出语音、按已安装语言合成带引号的句子', { skip: SKIP_SAPI ? '非 Windows 或设置了 AGENT_SOUL_TEST_NO_SAPI=1' : false }, async (t) => {
   const tts = createLocalTts();
   const v = await tts.voices({ refresh: true });
   if (!v.available || !v.local.length) { t.skip('本机没有可用的 SAPI 语音：' + (v.error || '空列表')); return; }
   for (const x of v.local) { assert.equal(typeof x.name, 'string'); assert.equal(typeof x.culture, 'string'); }
-  const wav = await tts.synth({ text: '测试"引号" $(不执行)', voice: '', rate: 2 });
+  // English-only Windows images can synthesize an empty waveform for
+  // all-Chinese input. Use Chinese whenever the installed voices support it.
+  const zh = v.local.find(x => /^zh(?:-|$)/i.test(x.culture));
+  const voice = zh?.name || v.local.find(x => /^en(?:-|$)/i.test(x.culture))?.name || '';
+  const text = zh ? '测试"引号" $(不执行)' : 'Read "quoted text" $(literal) aloud.';
+  t.diagnostic(zh ? 'SAPI Chinese voice' : 'SAPI fallback language, no Chinese voice installed');
+  const wav = await tts.synth({ text, voice, rate: 2 });
   const info = parseWav(wav);
   assert.equal(info.format, 1);
   assert.equal(info.bitsPerSample, 16);
@@ -259,7 +265,8 @@ test('本机合成（真跑 Windows SAPI）：列出语音、合成一句带引�
   // 语音名里的引号 / 分号 / 反斜杠只是一个找不到的名字，不会被当成命令
   await assert.rejects(tts.synth({ text: 'x', voice: 'Huihui"; calc; "\\' }), /未安装匹配的语音|不能设置语音|本机语音合成失败/);
   // 并发：几句不同的话同时合成，各起各的进程，互不干扰
-  const many = await Promise.all(['一', '二', '三', '四'].map((t) => tts.synth({ text: '并发第' + t + '句' })));
+  const many = await Promise.all(['一', '二', '三', '四'].map((t,i) =>
+    tts.synth({ voice, text: zh ? '并发第' + t + '句' : 'Simultaneous speech sample ' + (i+1) })));
   for (const w of many) assert.ok(parseWav(w).durationMs > 100);
 });
 

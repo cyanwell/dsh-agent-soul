@@ -31,10 +31,10 @@ for (const file of files) {
  });
  const status=child.error?.code==='ETIMEDOUT'?'timeout':child.status===0?'pass':'fail';
  const output=[child.stdout,child.stderr,child.error?.message].filter(Boolean).join('\n');
- const skipped=output.split(/\r?\n/).filter(line=>/# SKIP/i.test(line) && /frozen.*corpus/i.test(line));
+ const skipped=output.split(/\r?\n/).filter(line=>/# SKIP/i.test(line) && /frozen.*corpus|external desktop fixture unavailable/i.test(line));
  results.push({file,status,category:limited[file]?'environment-limited':'core',reason:limited[file]||null,
    exitCode:child.status,externalSkips:skipped.length,output:output.slice(-5000)});
- if (skipped.length) console.error('[external corpus]',file,skipped.length,'cases not run');
+ if (skipped.length) console.error('[external fixtures]',file,skipped.length,'cases not run',skipped.map(line=>line.split(/# SKIP/i).at(-1).trim()));
 }
 const summary={schema:'agent-soul-test-gate/1',total:files.length,core:results.filter(x=>x.category==='core').length,environmentLimited:results.filter(x=>x.category==='environment-limited').length,passed:results.filter(x=>x.status==='pass').length,failed:results.filter(x=>x.status==='fail').length,timeouts:results.filter(x=>x.status==='timeout').length,results};
 console.log(JSON.stringify(summary));
