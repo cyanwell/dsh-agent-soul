@@ -170,6 +170,7 @@ export function resolveReplyBundle(approval,lists,{budget=660}={}) {
 
 const labels=Object.freeze({
   'exact-label':'名称与原文不一致',identifier:'标识尚未对齐',attribute:'所问属性没有原文依据',
+  obligation:'原文仅表示可选，不能据此推断强制要求',
   modality:'摘录是计划，实际发生时间尚待核实',polarity:'肯定与否定未对齐',exclusion:'排除条件未对齐',quantifier:'原文不足以支持整个范围',
   rank:'比较范围没有对齐',opposite:'方向或比较条件不符',scale:'数量级不一致',
   period:'时间范围不一致',fraction:'比例不一致','time-binding':'年份没有对齐',

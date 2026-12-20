@@ -1,6 +1,8 @@
 // Directional obligation checks for *automatic delivery*. No scores or
 // corpus statistics enter this module. Unknown language, paraphrase and
 // optional modifiers leave existing retrieval policy in charge.
+import { relationQuestion, reversedRelation } from './echo-relation-frames.mjs';
+
 const compact = x => String(x??'').slice(0,16384).normalize('NFKC')
   .replace(/[‘’]/gu,"'").replace(/[‐‑–—]/gu,'-').replace(/⁄/gu,'/').replace(/\s+/gu,' ').trim();
 const fold = s => compact(s).normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase();
@@ -10,15 +12,15 @@ const wh = /\b(?:who|what|which|whose|where|when|whom|why|how)\b|哪|何时|多�
 const inspectOnly = /(?:原文|原话|说过什么|提过什么|有没有|是否|是不是|对不对|证伪|求证|核实|反例|比较|对照|两者|分别|差多少|相隔|相差|演变|历次|不同版本|原先|曾经|\b(?:verbatim|quote the|compare|contrast|differences? between|verify|counterexamples?|before and after|earlier versions?|originally|how long between|how many (?:days|years|months|weeks) (?:apart|between))\b)/iu;
 const qualifies = /(?:未确定|尚未定|没有记录|还没有|已撤回|另行通知|已取消|不清楚|未公布|\b(?:unknown|undecided|unconfirmed|not (?:yet )?(?:recorded|decided|set|known)|tbd|cancelled|canceled)\b)/iu;
 const wantsTime = /^(?:(?:in|on|at|during|by)\s+)?(?:when|(?:what|which) (?:year|date|day|time|month|decade))\b|哪年|何时|什么时候|几月|几点|哪一?天|哪一?年|几号/iu;
-const dateLike = /(?:\b\d{3,4}(?:s|s')?\b|(?:[01]?\d|2[0-3])[:：][0-5]\d|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may(?=\s+(?:\d{1,4}\b|of\s+\d))|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\d+[年月日号点]|上周|上月|去年|今天|明天)/iu;
+const dateLike = /(?:\d+[年月日号点]|\b\d{3,4}(?:s|s')?\b|(?:[01]?\d|2[0-3])[:：][0-5]\d|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may(?=\s+(?:\d{1,4}\b|of\s+\d))|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|上周|上月|去年|今天|明天)/iu;
 
 // Each entry is a family of linguistic variants of an event, not a list of
 // entities. Dates are properties of events, never free-floating answers.
 const events = [
-  ['creation', /\b(?:establish\w*|found(?:s|ed|ing|ation)|creat\w+|incept\w*|form(?:ed|ation|ing)|set (?:it )?up|start\w*|beg[ai]n\w*|incorporat\w*|open(?:ed|ing|s)?|buil[td]\w*|construct\w*|launch\w*|inaugurat\w*|origina\w*|institut(?:e|ed|ing)|introduc\w+)\b|成立|创立|建立|创建|始建|组建|创办|开业|设立|开通|\b(?:kick(?:ed)? off|dates? back to|goes? back to|trace\w+ .{0,18} roots to|came into being|first appeared|was born)\b/iu],
+  ['creation', /\b(?:establish\w*|found(?:s|ed|ing|ation)|creat\w+|incept\w*|form(?:ed|ation|ing)|set (?:it )?up|start\w*|beg[ai]n\w*|incorporat\w*|open(?:ed|ing|s)?|buil[td]\w*|construct\w*|launch\w*|inaugurat\w*|origina\w*|institut(?:e|ed|ing)|introduc\w+)\b|成立|创立|建立|创建|始建|组建|创办|开业|设立|开通|建成|开放|启用|\b(?:kick(?:ed)? off|dates? back to|goes? back to|trace\w+ .{0,18} roots to|came into being|first appeared|was born)\b/iu],
   ['publication', /\b(?:publish\w*|iss(?:ue|ued|uing|uance)|releas\w*|announc\w*|launch\w*|writ(?:e|ten|ing|es)|wrote|print\w*|draft\w*|author(?:ed|ing)|compos\w+|sign(?:ed|ing)|adopt\w*|produc\w*|complet\w*)\b|发表|出版|印刷|起草|撰写|写成|签署|发布|公示|上线|推出|问世/iu],
-  ['agreement', /\b(?:approv\w*|authori[sz]\w*|ratif\w*|pass(?:ed|age|ing)|accept\w*|adopt\w*|enact\w*|permi(?:t|ssion)\w*|consent\w*|agre\w*|endorse\w*|voted? (?:for|to))\b|批准|同意|许可|授权|通过|签订|确认|表决/iu],
-  ['termination', /\b(?:clos(?:e|ed|ure|ing)|cancel\w*|revok\w*|withdraw\w*|withdrew|expir\w*|terminat\w*|ceas\w*|shut\s*down|dissol\w*|destroy\w*|end(?:ed|ing)?|abolish\w*)\b|撤销|撤回|取消|关闭|终止|到期|停用|停止|结束|截止|下架/iu],
+  ['agreement', /\b(?:approv\w*|authori[sz]\w*|ratif\w*|pass(?:ed|age|ing|es)?|accept\w*|adopt\w*|enact\w*|permi(?:t|ssion)\w*|consent\w*|agre\w*|endorse\w*|voted? (?:for|to))\b|批准|同意|许可|授权|通过|签订|确认|表决/iu],
+  ['termination', /\b(?:clos(?:e|ed|ure|ing)|cancel\w*|revok\w*|withdraw\w*|withdrew|expir\w*|terminat\w*|ceas\w*|shut\s*down|dissol\w*|destroy\w*|end(?:ed|ing)?|abolish\w*)\b|撤销|撤回|取消|关闭|终止|到期|停用|停止|结束|截止|下架|解散|废止/iu],
   ['birth', /\b(?:born|birth|gave birth|birthplace|birthday)\b|出生|诞生/iu],
   ['death', /\b(?:di(?:e|ed|es|ying)|death|deceased|died|killed|murder\w*|perish\w*|assassinat\w*|execut\w+|passed away|lost (?:his|her|their) life)\b|去世|逝世|死亡|离世|遇难|身故/iu],
   ['arrival', /\b(?:arriv\w*|reach\w*|land(?:ed|ing)|return\w*|came to|enter(?:ed|ing)|got to|settle\w*)\b|到达|抵达|到站|入场|登陆/iu],
@@ -131,24 +133,25 @@ export function compileDemand(question) {
   if(/^(?:do|does|did|is|are|was|were|should|can|could|has|have|had)\b/iu.test(q))return null;
   const quoted=spans(raw), names=namesIn(raw);
   const literalName=raw.match(/(?:\b([\p{Lu}][\p{L}'-]+)['’]s\s+(?:given|first|middle|family|last|sur) ?name\b|([\p{Lu}][\p{L}'-]+)的(?:姓氏|名字|全名))/u);
-  const neg=whNegative.test(q);
+  const neg=whNegative.test(q), predicate=predicateOfQuery(q,chinese);
   const universalDemand=universal.test(q)&&!/\b(?:list|name all|what are all|which of|all of the following)\b/iu.test(q);
   const date=wantsTime.test(q);
   const timeEvents=date?eventKeys(q):[];
   const opposition=pairs.map(pair=>distinctSide(pair,q));
   const exact=!fuzzyNumber.test(q)&&!/(?:\b(?:at least|between|before|after|within|more than|less than|earlier than|later than|versus|compared|during the last|from \d+ to)\b|至少|以内|超过|多于|少于|之前|之后|早于|晚于|对比|相差)/iu.test(q);
-  const units=exact?measured(q):[];
+  const units=exact?measured(q):[], counts=exact&&!adding.test(q)?cardinalities(q):[];
+  const obligation=!neg&&required.test(q)&&!choice.test(q);
   const nums=exact&&/[0-9]/u.test(q)?[...normalizedQuantities(q)].filter(x=>new RegExp('(?:^|[^a-z0-9])'+x.replace(/\./g,'\\.')+'(?![a-z0-9]|世纪)').test(normNumbers(q))):[];
-  const ordinalYears=centuries(q);
+  const ordinalYears=centuries(q), window=boundsOfQuestion(q), ratios=exact?shareRatios(q):[];
   const ids=unique(acronym(raw).filter(key=>!/^(?:I|A|AN|IT|OR|IF|AND|AM|PM|BC|AD|CE|BCE)$/u.test(key)));
   const latest=uniqueRank.exec(q)?.[1];
   const negativePrefix=negativeAdjective(q), scale=thousands.exec(q)?.[1];
   const negativeAction=/(?:\b(?:fail(?:ed|s)?|failure|refus(?:e|ed)|reject(?:ed)?)\b|未能|未成功|失败|拒绝)/iu.test(q);
   const earlier=/\bbefore\b|之前|以前/iu.test(q);
-  const edges=orderEdges(q), patient=passiveSubject(q);
-  if(!(neg||names.length||units.length||edges.length||patient||universalDemand||quoted.length||ids.length||literalName||timeEvents.length||nums.length||ordinalYears.length||
+  const edges=orderEdges(q), patient=passiveSubject(q), relation=neg?null:relationQuestion(raw,chinese);
+  if(!(neg||obligation||counts.length||predicate||relation||ratios.length||window||names.length||units.length||edges.length||patient||universalDemand||quoted.length||ids.length||literalName||timeEvents.length||nums.length||ordinalYears.length||
     opposition.some(Boolean)||negativePrefix||scale||latest||negativeAction||earlier))return null;
-  return {chinese,q,quoted,names,ids,neg,signVerb:neg?signScope(q):null,opposition,units,nums,ordinalYears,timeEvents,universalDemand,earlier,latest,edges,patient,
+  return {chinese,q,quoted,names,ids,neg,window,ratios,predicate,relation,signVerb:neg?signScope(q):null,opposition,units,counts,obligation,nums,ordinalYears,timeEvents,universalDemand,earlier,latest,edges,patient,
     negativeAction,negativePrefix,scale,person:literalName?.[1]??literalName?.[2]};
 }
 
@@ -174,6 +177,54 @@ function crossedName(names,raw) {
     if(other.some(p=>p.includes(left)&&p.includes(right)))return false;
     return other.some(p=>p[0]===left)&&other.some(p=>p.at(-1)===right);
   });
+}
+// A finite affirmative predicate in the question may be explicitly denied
+// in the source. Match the head, not a bag of negative words in the record.
+const zhActions=/同意|采纳|拒绝|通过|撤回|批准|签署|发布|出版|开通|启用|开放|关闭|支持|获批|缴纳|入选|到场|出席|参加|加入|签订|支付|购买|交付|完成|允许|延期|取消|提交|启程|出发|抵达|采用|建立|创办|创立|成立|开业|上市|承认|公开|接受/gu;
+function predicateOfQuery(q,chinese) {
+  if(whNegative.test(q)||possibleNegative.test(q)||/\b(?:if|why|suggest|say|claim|report that|according to|about|opinion|evidence|difference between)\b|解释|为何|为什么|如何|评价|提及|提到|对比|怎么|计划|声称/u.test(q))return null;
+  if(chinese) {
+    const verbs=unique(q.match(zhActions)??[]);
+    return verbs.length===1?verbs[0]:null;
+  }
+  const subject=q.match(/^(?:who|what)\s+(?:first |last |personally |eventually |finally )?([a-z]{3,}(?:ed|es))\b/u)?.[1];
+  const subjectAction=q.match(/^(?:what|which)\s+(?:[a-z'-]+\s+){1,3}?([a-z]{3,}ed)\b/u)?.[1];
+  const auxiliary=q.match(/\b(?:did|does|do|can|could|were|was|are|is|will|has|have|had)\b(.+)/u)?.[1];
+  if(subject)return subject;
+  if(!auxiliary)return subjectAction??null;
+  const bare=auxiliary.match(/^\s+(?:actually |officially |formally |first |last )?([a-z]{3,}(?:ed|en))\b/u)?.[1];
+  if(bare)return bare;
+  const predicate=auxiliary.match(/(?:^|\s)([a-z]{3,})(?:\s+(?:in|on|at|for|as|during|by|after|from|under|to)\b[^?]*)?\s*[?.!]?$/u)?.[1];
+  if(!predicate||stops.has(predicate)||/^(?:that|about|say|there|now|then|most|best|first|last|like|ago|long|called|known|name|case|time|number|years?)$/u.test(predicate))return null;
+  return predicate;
+}
+function conjugations(v){
+  const forms=new Set([v]);
+  if(v.endsWith('ied'))forms.add(v.slice(0,-3)+'y');
+  if(v.endsWith('ed')||v.endsWith('es')){forms.add(v.slice(0,-2));forms.add(v.slice(0,-1));}
+  if(v.endsWith('s'))forms.add(v.slice(0,-1));
+  if(v.endsWith('ing')){forms.add(v.slice(0,-3));forms.add(v.slice(0,-3)+'e');}
+  return forms;
+}
+function allMentionsDenied(d,s) {
+  if(!d.predicate)return false;
+  const chinese=d.chinese,verb=d.predicate;
+  if(!/n't\b|\b(?:not|never|no|cannot)\b|未|不|没/u.test(s))return false;
+  if(/(?:\b(?:not|never)\b|n't\b)[^.;!?]*\b(?:until|unless|but|only|just|merely)\b|并非没有|不是没|直到|才|并不只|不仅/u.test(s))return false;
+  const forms=chinese?null:conjugations(verb);
+  let negative=false;
+  for(const c of clauses(s)){
+    const matches=chinese?c.matchAll(zhActions):c.matchAll(/[a-z]{3,}/gu);
+    for(const m of matches) {
+      if(chinese?m[0]!==verb:![...conjugations(m[0])].some(x=>forms.has(x)))continue;
+      const before=c.slice(0,m.index);
+      if(chinese ?
+         /(?:未|没|没有|不|未能|未曾|未被|不再|不能|并未|从未|不会)(?:正式|直接|按期|及时|如期)?$/u.test(before):
+         /(?:\b(?:not|never|cannot)|n't|\bno [a-z]+)\s+(?:(?:been|be|ever|yet|actually|formally|officially|fully)\s+)*$/u.test(before))negative=true;
+      else return false;
+    }
+  }
+  return negative;
 }
 function signScope(q) {
   const verb=q.match(/\b(?:not|never|cannot|n't)\s+(?:(?:have|has|had|be|been|get|getting|usually|typically|always|ever|yet|actually)\s+)*([a-z]+)\b/iu)?.[1]
@@ -230,7 +281,7 @@ function hasTimeSupport(s,desired) {
 function oppositeMissing(d,visible,source) {
   const t=fold(visible), s=fold(source);
   if(d.negativePrefix && !negativeAdjective(s) && s.split(/[^a-z]+/u).includes(d.negativePrefix))return 'exclusion';
-  if(signMissing(d,s))return 'polarity';
+  if(signMissing(d,s)||allMentionsDenied(d,s))return 'polarity';
   if(d.universalDemand && restricted.test(t) && !universalCounter.test(s))return 'quantifier';
   if(d.latest && s.includes('one of the '+d.latest) && !s.replaceAll('one of the '+d.latest,'').includes('the '+d.latest))return 'rank';
   for(let i=0;i<d.opposition.length;i++){
@@ -238,7 +289,7 @@ function oppositeMissing(d,visible,source) {
     if(!side)continue;
     // An opposite must actually be asserted, in the same language. Explicit
     // comparisons can quote both sides. Preserve them for direct inspection.
-    if(i===4&&(!comparison.test(d.q)||/\bhow much (?:more|less|greater|higher|lower)\b|多(?:少|了).*比/iu.test(d.q)))continue;
+    if(i===4&&(d.relation?.comparable||!comparison.test(d.q)||/\bhow much (?:more|less|greater|higher|lower)\b|多(?:少|了).*比/iu.test(d.q)))continue;
     if(i===5&&!d.timeEvents.length)continue;
     if(distinctSide(pairs[i],s)!==-side||distinctSide(pairs[i],t)!==-side)continue;
     if(d.neg||denied.test(t)&&i!==6)continue;
@@ -247,16 +298,95 @@ function oppositeMissing(d,visible,source) {
   return null;
 }
 
+// Count labels bind a cardinal to a noun, not a number elsewhere in the
+// paragraph. Stay out of aggregation, ranges and changing totals.
+const adding=/\b(?:combined|added|additional|more|another|further|extra|new|in total|each|per|remaining|respectively|every|left|later|others?|then|altogether)\b|另有|原来|曾经|后来|新增|增加|减少|剩余|分别|之和|总计|合计|共计/iu;
+const zhDigits='一二三四五六七八九十';
+const cardinal=new RegExp('\\b(\\d{1,8}|'+[...spelled.keys()].join('|')+')\\s+([a-z]{3,}s)\\b','gu');
+function cardinalities(raw) {
+  const s=normNumbers(raw);
+  const result=[];
+  for(const m of s.matchAll(cardinal)){
+    if(m.index&&/[\d./-]$/u.test(s.slice(0,m.index)))continue;
+    if(/^(?:was|has|does|this|his|its|those|ones|thus|versus|times|as|plus|minus|less|across|series|various|previous|days|weeks|months|years|centuries|decades|hours|minutes|seconds)$/u.test(m[2]))continue;
+    if(unitMatchers.some(([, ,word])=>word.test(m[2])))continue;
+    result.push([m[2],spelled.get(m[1])??Number(m[1])]);
+  }
+  for(const m of s.matchAll(/(?<![\d.一二三四五六七八九十百千万])(\d{1,8}|[两一二三四五六七八九十])\s*([个位名辆台份张支只座套条艘本])([\p{Script=Han}]{2})/gu)){
+    if(/[的了和与及或]/u.test(m[3]))continue;
+    result.push([m[3],m[1]==='两'?2:Number(m[1])||zhDigits.indexOf(m[1])+1]);
+  }
+  return result;
+}
+const required=/\b(?:must|mandatory|obliged|compulsory|required|has to|have to|needs? to|necessary|obligatory)\b|必须|需要|必要|务必|强制|应当|不得不/iu;
+const choice=/\b(?:may (?:choose|opt) to|can (?:choose|opt) to|optional|voluntary|if (?:they|you|one|we) wish|at (?:their|your) discretion|not required|need not|do not have to)\b|自愿|可选|自行选择|非强制|不必|无需/iu;
+function missingObligation(d,s) {
+  if(!d.obligation||!choice.test(s))return false;
+  const asserted=s.replace(/\b(?:not required|do not have to)\b|非强制|不必|无需/gu,'');
+  if(required.test(asserted))return false;
+  const verb=d.q.match(/\b(?:must|have to|has to|required to|obliged to|need to)\s+([a-z]{3,})\b/u)?.[1] ??
+    d.q.match(/(?:必须|务必|应当|强制)([\p{Script=Han}]{2})/u)?.[1];
+  return !!verb&&!stops.has(verb)&&clauses(s).some(c=>choice.test(c)&&c.includes(verb));
+}
+
+// Closed year intervals make the direction of "before", "after", "in"
+// and "from ... to" explicit. Unresolvable boundaries stay unknown.
+function yearRanges(raw) {
+  const s=fold(raw);
+  const ranges=centuries(s).map(n=>[(n-1)*100+1,n*100]);
+  for(const m of s.matchAll(/(?<![\w.])(\d{3,4})(?:(s\b|年代)|\s*(?:-|to\b|through\b|至|到)\s*(\d{4}|\d{2}))?(?!\w|\.\d)/gu)){
+    const year=Number(m[1]);
+    const suffix=s.slice(m.index+m[0].length);
+    if(/^\s*(?:%|元|人|米|公斤|克|台|毫|秒|分钟|hours?|minutes?|kilometers?|meters?|kg|grams?|people|dollars?|km)(?![a-z])/iu.test(suffix))continue;
+    const end=m[3]?Number(m[3].length===2?m[1].slice(0,2)+m[3]:m[3]):(year+(m[2]?9:0));
+    if(end>=year)ranges.push([year,end]);
+  }
+  return ranges;
+}
+function boundsOfQuestion(q) {
+  if(!/\b(?:before|after|prior to|predat\w+|earlier than|later than|between|during|throughout)\b|之前|以前|之后|以后|早于|晚于|年代|\d{3}0s\b/iu.test(q))return null;
+  if(/\b(?:how long|how many years|since|until|not before|no later|no earlier)\b|多久|相距|自从/u.test(q))return null;
+  const span=yearRanges(q);
+  if(span.length===2&&/\bbetween\b/u.test(q)&&span[0][0]<=span[1][1])return [span[0][0],span[1][1]];
+  if(span.length!==1)return null;
+  const [a,b]=span[0];
+  if(/\b(?:before|prior to|predat\w+|earlier than)\b|之前|以前|早于/u.test(q))return [-Infinity,a];
+  if(/\b(?:after|later than)\b|之后|以后|晚于/u.test(q))return [b,Infinity];
+  return [a,b];
+}
+function shareRatios(s) {
+  const out=[];
+  for(const m of s.matchAll(/(?<![\d./])(\d{1,16}\/\d{1,16})(?![./]\d|\d)|(?<![\d.])(\d{1,16}(?:\.\d{1,16})?)\s*(?:%|per\s*cent\b)|百分之(\d{1,16}(?:\.\d{1,16})?)/giu)){
+    const r=rational(m[1]||m[2]||m[3]);
+    if(r)out.push(m[1]?r:[r[0],r[1]*100n]);
+  }
+  return out;
+}
 function numberSupport(d,s) {
+  if(d.window&&!/\b(?:earlier|later|then|before|after|since|prior|previously|formerly|between|until|sometime|about|circa|centuries|ago)\b|此前|之后|早于|近年|约|至今|以前|以后/u.test(s)){
+    const times=yearRanges(s);
+    if(times.length&&times.every(([a,b])=>a>d.window[1]||b<d.window[0]))return 'period';
+  }
+  if(d.ratios.length&&!fuzzyNumber.test(s)){
+    const observed=shareRatios(s);
+    if(observed.length&&d.ratios.some(w=>!observed.some(x=>equalValue(w,x))))return 'fraction';
+  }
   if(d.scale) {
     const x=thousands.exec(s);
     if(x&&x[1]!==d.scale&&!s.includes(d.scale))return 'scale';
   }
-  if(d.ordinalYears.length) {
+  if(!d.window&&d.ordinalYears.length) {
     const full=unique([...centuries(s),...Array.from(s.matchAll(/(?<![\d.])(\d{3,4})(?!\d|\.\d)/g),m=>Math.ceil(+m[1]/100))]);
     if(!d.earlier&&full.length && d.ordinalYears.every(c=>!full.includes(c)))return 'period';
     if(d.earlier&&full.length&&d.ordinalYears.length===1&&Math.min(...full)>=d.ordinalYears[0] &&
        /(?:from the|starting|began|since the|始于|起于)/iu.test(s)&&!/\bbefore\b|此前|之前/u.test(s))return 'period';
+  }
+  if(d.counts.length&&!fuzzyNumber.test(s)&&!adding.test(s)){
+    const values=cardinalities(s);
+    for(const [noun,n]of d.counts){
+      const attached=values.filter(([key])=>key===noun);
+      if(attached.length&&!attached.some(([,value])=>value===n))return 'amount-binding';
+    }
   }
   if(d.units.length&&!fuzzyNumber.test(s)){
     const observed=measured(s);
@@ -268,7 +398,9 @@ function numberSupport(d,s) {
   if(d.nums.length && !fuzzyNumber.test(s)) {
     const other=normalizedQuantities(s);
     for(const number of d.nums){
-      if(other.has(number)||d.units.some(item=>item.number===number))continue;
+      if(other.has(number)||d.counts.some(([,value])=>value===+number)||d.units.some(item=>item.number===number))continue;
+      if(d.ratios.length&&(number.includes('/')||/[%]|percent|百分之/u.test(d.q)))continue;
+      if(/^\d{4}$/.test(number)&&(d.window||yearRanges(s).some(([a,b])=>a<=+number&&b>=+number)))continue;
       if(number.includes('/')&&[...other].some(v=>equalValue(rational(number),rational(v))))continue;
       const n=Number(number);
       if(/^\d{4}$/.test(number)&&Array.from(s.matchAll(/\b(\d{4})\s*[-–]\s*(\d{2}|\d{4})\b/g))
@@ -304,30 +436,56 @@ export function demandGap(d,visible,source=visible) {
     if(alternative&&!initials(raw).includes(key))return 'identifier';
   }
   if(d.person && raw.includes(d.person)&&!hasNameEvidence(raw,d.person))return 'attribute';
-  if((d.edges.length&&swapped(d.edges,s))||reversedAgent(d.patient,v))return 'relation';
+  if(reversedRelation(d.relation,raw)||(d.edges.length&&swapped(d.edges,s))||reversedAgent(d.patient,v))return 'relation';
+  if(missingObligation(d,s))return 'obligation';
   const sign=oppositeMissing(d,visible,raw);if(sign)return sign;
   const number=numberSupport(d,s);if(number)return number;
-  if(d.timeEvents.length && dateLike.test(v)) {
-    if(foreignDate(d,v))return 'event-scope';
-    if(plannedEvent.test(s)&&!plannedEvent.test(d.q)&&!conditional.test(d.q)&&
-        !/\b(?:will|expected|scheduled|planned|proposed)\b|将于|将会|何时将/iu.test(d.q)) {
-      const dated=clauses(s).filter(c=>dateLike.test(c)&&hasTimeSupport(c,d.timeEvents));
-      if(dated.length&&dated.every(c=>plannedEvent.test(c)&&!/\b(?:but|finally|actually|ultimately)\b|实际|最终|最后|正式/iu.test(c)))return 'modality';
+  return eventGap(d,s,v);
+}
+
+// A date must attach to a predicate in its own clause. Nouns such as
+// “election”, “release”, “construction” and “birthplace” do not fill this
+// role on their own. An unparsed date is an open alternative.
+const datedAction=/\b(?:opened|established|formed|incorporated|launched|inaugurated|built|constructed|founded|began|started|created|published|issued|released|announced|signed|wrote|written|printed|completed|died|was born|were born|closed|ended|shut down|dissolved|destroyed|ceased|abolished|withdrew|departed|arrived|elected|appointed|crowned|purchased|bought|acquired|approved|ratified|adopted|authorized|enacted|granted)\b|成立|创立|建立|创建|始建|建成|创办|开业|开放|启用|开通|发布|发表|出版|批准|签署|抵达|到达|出发|启程|离开|出生|去世|当选|继位|结束|停止|终止|关闭|停用|解散|撤销|废止/giu;
+const timeHead=/\b(?:in|during|on|since|by|from|until|around|about|after|before|at)\s+(?:the\s+)?(?:(?:early|late|mid|first|last)\s*[- ]?)?$/iu;
+function dateBindsOther(row,desired) {
+  if(!dateLike.test(row)||hasTimeSupport(row,desired))return false;
+  if(desired.includes('agreement')&&nounOfAction.test(row)&&conditional.test(row)&&!actualAgreement.test(row))return true;
+  const actions=Array.from(row.matchAll(datedAction));
+  if(!actions.length||conditional.test(row))return false;
+  const dates=Array.from(row.matchAll(new RegExp(dateLike.source,'giu')));
+  return dates.length>0&&dates.every(m=>{
+    const front=row.slice(0,m.index);
+    const rear=row.slice(m.index+m[0].length);
+    // A direct date adjunct is a stronger binding than a nearby event.
+    const head=timeHead.exec(front);
+    if(head){
+      const p=front.slice(0,head.index).trimEnd();
+      const verb=actions.find(a=>p.endsWith(a[0]));
+      if(verb&&eventKeys(verb[0]).length)return true;
+      if(!p && /^\s*,?\s*(?:it|he|she|they|we|the\s+\w+)\s+(?:was |were )?/iu.test(rear) &&
+         actions.length===1&&eventKeys(actions[0][0]).length)return true;
     }
-    if(!hasTimeSupport(s,d.timeEvents)) {
-      // A stand-alone date can be an elliptical answer. A date attached to
-      // another event or a hypothetical condition is not sufficient.
-      const competing=eventKeys(s).length || conditional.test(s);
-      if(competing&&!/^(?:it was |on |in )?(?:\d{3,4}[年.]?|[a-z]+ \d{1,2},? \d{4})[.!。]?$/iu.test(s))return 'event';
+    if(/[\p{Script=Han}]/u.test(m[0])) {
+      const rest=rear.replace(/^(?:\d+[月日号时分])+/u,'').replace(/^(?:正式|开始|已经?|首次|最终|最后)/u,'');
+      return actions.some(a=>(rest.startsWith(a[0])||front.endsWith(a[0]+'于'))&&eventKeys(a[0]).length);
     }
-    if(eventKeys(v).length) {
-      // If the requested event is only elsewhere, an unrelated date in the
-      // visible excerpt cannot witness the time of that event.
-      const dated=clauses(v).filter(x=>dateLike.test(x));
-      if(dated.length && dated.every(x=>eventKeys(x).length&&!hasTimeSupport(x,d.timeEvents)))return 'event-scope';
-    }
+    return false;
+  });
+}
+function eventGap(d,s,v) {
+  if(!d.timeEvents.length||!dateLike.test(v))return null;
+  const dated=clauses(v).filter(x=>dateLike.test(x));
+  if(foreignDate(d,v))return 'event-scope';
+  if(plannedEvent.test(s)&&!plannedEvent.test(d.q)&&!conditional.test(d.q)&&
+      !/\b(?:will|expected|scheduled|planned|proposed)\b|将于|将会|何时将/iu.test(d.q)) {
+    const candidates=clauses(s).filter(c=>dateLike.test(c)&&hasTimeSupport(c,d.timeEvents));
+    if(candidates.length&&candidates.every(c=>plannedEvent.test(c)&&!/\b(?:but|finally|actually|ultimately)\b|实际|最终|最后|正式/iu.test(c)))return 'modality';
   }
-  return null;
+  if(!dated.length||!dated.every(x=>dateBindsOther(x,d.timeEvents)))return null;
+  if(hasTimeSupport(s,d.timeEvents))return 'event-scope';
+  const full=clauses(s).filter(x=>dateLike.test(x));
+  return full.length&&full.every(x=>dateBindsOther(x,d.timeEvents))?'event':null;
 }
 
 // A lexical bag loses the two ends of a directed relation. Test for a
