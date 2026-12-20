@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import { Worker } from 'node:worker_threads';
+import { disposeFtsWorkerPool } from '../src/db/echo-query-worker.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -109,19 +111,50 @@ test('timed out ECHO search stays on a Worker and leaves the HTTP loop responsiv
       res.end('ok');
       return true;
     }
-    return handleEchoQueryHttp(req, res, { metaDbPath: dbPath, workerTimeoutMs: 1 });
+    return handleEchoQueryHttp(req, res, { metaDbPath: dbPath, workerTimeoutMs: 1200 });
   });
   t.after(() => new Promise((resolve) => server.server.close(resolve)));
 
-  const pending = fetch(server.url + '/api/echo/search?q=worker%20test').then(async (res) => ({ status: res.status, body: await res.json() }));
+  t.after(() => disposeFtsWorkerPool());
+  const search = () => fetch(server.url + '/api/echo/search?q=worker%20test')
+    .then(async res => ({status:res.status,body:await res.json()}));
+  // A real empty search can beat a one-millisecond timer. Establish its
+  // normal result first. Then withhold only the second reply for this DB,
+  // leaving the actual worker, HTTP handler and deadline code untouched.
+  const empty = await search();
+  assert.equal(empty.status,200);
+  assert.equal(empty.body.workerOffloaded,true);
+  assert.deepEqual(empty.body.results,[]);
+  let announce;
+  const withheld = new Promise(resolve => { announce=resolve; });
+  const post = Worker.prototype.postMessage;
+  t.mock.method(Worker.prototype,'postMessage',function (request,...args) {
+    if (request?.dbPath===dbPath && request.id!=null) {
+      const emit=this.emit;
+      t.mock.method(this,'emit',function (name,reply,...rest) {
+        if (name==='message' && reply?.id===request.id && reply.ok) {
+          announce(true);
+          return true;
+        }
+        return emit.call(this,name,reply,...rest);
+      });
+    }
+    return post.call(this,request,...args);
+  });
+  let settled=false;
+  const pending = search().finally(()=>{settled=true;});
+  assert.equal(await Promise.race([withheld,pending.then(()=>false)]),true,'the worker produced a real reply');
   const probeStarted = performance.now();
   const probe = await fetch(server.url + '/probe');
   const probeElapsed = performance.now() - probeStarted;
   assert.equal(probe.status, 200);
   assert.ok(probeElapsed < 500, `independent HTTP request took ${probeElapsed} ms`);
 
+  assert.equal(settled,false,'the independent probe completed while the reply was still outstanding');
   const timedOut = await pending;
   assert.equal(timedOut.status, 503);
+  assert.equal(timedOut.body.code,'ECHO_SEARCH_TIMEOUT');
+  assert.equal(timedOut.body.matchCountComplete,false);
   assert.equal(timedOut.body.timeout, true);
   assert.equal(timedOut.body.workerOffloaded, true);
 });
