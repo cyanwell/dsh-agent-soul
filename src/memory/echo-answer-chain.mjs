@@ -182,6 +182,7 @@ export function resolveReplyBundle(approval,lists,{budget=660}={}) {
 
 const labels=Object.freeze({
   projection:'原文后段有更多相关线索，当前片段与它的关系仍需核实',
+  'unbound-value':'记录有新数值，但与所问关系尚未对齐',
   'exact-label':'名称可能由不同原文拼接',identifier:'标识尚未对齐',attribute:'暂未找到所问属性的依据',
   obligation:'原文仅表示可选，不能据此推断强制要求',
   proposed:'条件或意向不足以说明事情已经发生',

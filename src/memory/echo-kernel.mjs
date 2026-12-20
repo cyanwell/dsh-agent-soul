@@ -75,7 +75,7 @@ import {
   hasWindowVectorsForTier,
 } from './echo-embedder-manager.mjs';
 import { createEchoEmbedder, getEmbedderProfile } from '../../tools/echo-embed.mjs';
-import { compileEvidenceQuery, compileDeliveryRequirement, missingDeliveryEvidence, focusedVectorBudget, REFLEX_EXCERPT_CHARS } from './echo-evidence-policy.mjs';
+import { compileEvidenceQuery, compileAnswerRequirement, answerRequirement, compileDeliveryRequirement, missingDeliveryEvidence, focusedVectorBudget, REFLEX_EXCERPT_CHARS } from './echo-evidence-policy.mjs';
 import { matchesRegisteredSpace } from '../db/echo-vector-space.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { estimateTokens } from '../agent/context-budget.mjs';
@@ -267,10 +267,10 @@ function compactForOverlap(text) {
  *   1. 复用 echo-injection-guard.mjs 单一真相源拦截注入面与二手跨会话群聊转录（权威《墨》除外）；
  *   2. 属于普通对话日志且与本轮 query 正文高度重合（如刚贴入/刚复述的同一段话）。
  */
-export function isSelfEchoMemory(item, queryText) {
-  if (!item) return false;
+function repetitionKind(item, queryText) {
+  if (!item) return null;
   const raw = String(item.snippet || item.text || '').trim();
-  if (!raw) return false;
+  if (!raw) return null;
 
   const ptr = normalizePtr(item.ptr || item.key);
   const isLedger = /^(?:墨:|mo:|ledger:)/i.test(ptr) || item.source === 'ledger' || item.kind === 'mo_ledger';
@@ -278,30 +278,30 @@ export function isSelfEchoMemory(item, queryText) {
   // 即使在任何日志/摘要面，ECHO 注入块头也绝不喂回
   const cls = classifyEchoText(raw);
   if (cls.kind === 'injection' && (!isLedger || /\[ECHO\s+L[012]/.test(raw))) {
-    return true;
+    return 'protected';
   }
 
   // 权威《墨》规则与台账永不按字面复述或包装特征误杀
-  if (isLedger) return false;
+  if (isLedger) return null;
 
   // 二手跨会话群聊/私聊合帧转录不作为一手回声喂回
   if (cls.kind === 'secondhand_transcript') {
-    return true;
+    return 'protected';
   }
 
   const qNorm = compactForOverlap(stripPromptWrappers(queryText, { forQuery: true }));
   const sNorm = compactForOverlap(stripPromptWrappers(raw));
-  if (qNorm.length < 24 || sNorm.length < 18) return false;
+  if (qNorm.length < 24 || sNorm.length < 18) return null;
 
-  // 若摘录的连续核心段直接被当前 query 包含，或 query 绝大部分直接落在该日志条内
+  // Keep literal questions and pasted passages separate from mere overlap.
+  if (qNorm.length <= 240 && sNorm.includes(qNorm)) return 'protected';
   const probeLen = Math.min(32, sNorm.length);
-  if (probeLen >= 20 && qNorm.includes(sNorm.slice(0, probeLen))) return true;
-  if (qNorm.length <= 240 && sNorm.includes(qNorm)) return true;
+  if (probeLen >= 20 && qNorm.includes(sNorm.slice(0, probeLen)))return qNorm.includes(sNorm)?'protected':'overlap';
 
   // 4-gram Jaccard / containment 判定（专抓粘贴半段分析或刚复述文本）
   const qGrams = new Set();
   for (let i = 0; i <= qNorm.length - 4; i += 1) qGrams.add(qNorm.slice(i, i + 4));
-  if (qGrams.size < 8) return false;
+  if (qGrams.size < 8) return null;
   let hits = 0;
   const sGramsCount = Math.max(1, sNorm.length - 3);
   const sampleStep = sGramsCount > 120 ? Math.floor(sGramsCount / 120) : 1;
@@ -310,7 +310,53 @@ export function isSelfEchoMemory(item, queryText) {
     sampled += 1;
     if (qGrams.has(sNorm.slice(i, i + 4))) hits += 1;
   }
-  return sampled >= 8 && (hits / sampled) >= 0.6;
+  return sampled >= 8 && (hits / sampled) >= 0.6 ? 'overlap' : null;
+}
+
+export function isSelfEchoMemory(item, queryText) {
+  return Boolean(repetitionKind(item,queryText));
+}
+
+// Repetition of a long label is not repetition of the requested value.
+// Reconsider only an otherwise empty lexical-overlap result. This cannot
+// replace a survivor, revive a literal paste, or promote a pointer/cold page.
+const valueHole=/(?:哪一?年|哪一?天|什么时候|何时|几点(?:钟)?|几月|几号|多少(?:钱)?|多久|哪个端口|哪个版本|\b(?:(?:in |at )?(?:what|which) (?:year|time|date|port|version)|when)\s*(?:(?:was|were|is|are|did|does|do)\b)?)/iu;
+function typedResidual(item,q,sessionId){
+  const key=String(item.ptr||'');
+  if(!/^(?:v4log|log):.+#seq=\d+$/u.test(key)||!item.echoSourceId||!item.session
+    ||item.session===sessionId||item.hintOnly||item.superseded||item.pagedInFromCold)return null;
+  const text=String(item.snippet||item.text||'').trim().normalize('NFKC');
+  if(!text || text.length>REFLEX_EXCERPT_CHARS || /[?？\n]|(?:[。!；;]|\.(?=\s))\s*\S/u.test(text))return null;
+  const query=String(q).normalize('NFKC').trim();
+  if(!/[?？]$/u.test(query)||/[?？。\n；;]/u.test(query.slice(0,-1))||
+    /(?:原文|原话|核实|引用|回放|exact wording|quote|verbatim|verify)/iu.test(query))return null;
+  const request=compileAnswerRequirement(query);
+  if(!request||answerRequirement(request,text)?.state!=='witness')return null;
+  const hole=valueHole.exec(query);
+  if(!hole)return null;
+  const digits=/(?<!\d)\d+(?:[.:/-]\d+)*(?!\d)/gu;
+  const supplied=new Set(query.match(digits)??[]);
+  const fresh=new Set();
+  const masked=text.replace(digits,n=>{
+    if(supplied.has(n))return n;
+    fresh.add(n);
+    return '□';
+  });
+  if(masked===text||answerRequirement(request,masked)?.state!=='missing')return null;
+  // The new value is necessary. To admit the body, the fixed sides of the
+  // question must also occur on this same assertion in the same order.
+  const parts=[query.slice(0,hole.index),query.slice(hole.index+hole[0].length)]
+    .map(compactForOverlap).filter(Boolean);
+  let cursor=0;
+  const target=compactForOverlap(text);
+  const aligned=parts.length&&parts.every(part=>{
+    const start=target.indexOf(part,cursor);
+    if(start<0)return false;
+    cursor=start+part.length;
+    return true;
+  });
+  if(!aligned||fresh.size!==1||item.answerCaution||/(?:计划|拟于|预计|可能|没有|禁止|未能|从未|并非|不再|暂定|\b(?:not|maybe|might|proposed|scheduled|planned|would)\b)/iu.test(text))return {kind:'review'};
+  return {kind:'bound',value:[...fresh][0]};
 }
 
 const CITE_EN_STOP = new Set([
@@ -1781,7 +1827,11 @@ export function createEchoMemoryKernel(options = {}) {
       const filtered = [];
       const stagedPageIns = [];
       const rejectedColdPageIns = [];
-      for (const item of rawItems) {
+      const recoveredValues=new Set();
+      const repeats=rawItems.map(item=>repetitionKind(item,q));
+      const reconsider=repeats.every(Boolean)&&!res?.abstained&&res?.verdict==='high'
+        &&String(res?.levelUsed||res?.level||res?.stage||'').toUpperCase().startsWith('L1');
+      for (const [position,item] of rawItems.entries()) {
         const exactP = exactPtrKey(item.ptr);
         const avoidP = activeAvoidancePtrKey(item.ptr);
         if ((exactP && activeExactSet.has(exactP)) || (avoidP && activeAvoidSet.has(avoidP))) {
@@ -1793,9 +1843,16 @@ export function createEchoMemoryKernel(options = {}) {
           dupInTurn += 1;
           continue;
         }
-        if (isSelfEchoMemory(item, q)) {
-          selfEchoDropped += 1;
-          continue;
+        let residual=null;
+        if (repeats[position]) {
+          if(reconsider&&repeats[position]==='overlap'&&exactP&&
+             !bindingByExactPtr.has(exactP)&&!pagedOutExactSet.has(exactP)&&!bindingByCrossNsProbe.has(avoidP)){
+            residual=typedResidual(item,q,sessionId);
+          }
+          if(!residual){
+            selfEchoDropped += 1;
+            continue;
+          }
         }
 
         // P0-07: 以服务端原始绑定为唯一基准强制执行 verifyPtrEpochBinding() 校验
@@ -1907,8 +1964,10 @@ export function createEchoMemoryKernel(options = {}) {
           });
         }
         const fitEntry = recallFitness.get?.(item.ptr || item.key);
+        if(residual?.kind==='bound')recoveredValues.add(residual.value);
         filtered.push({
           ...item,
+          ...(residual?{typedResidual:residual.kind}:{}),
           pagedInFromCold,
           ...(pagedInFromCold && verifiedBinding ? {
             stagedColdPageIn: true,
@@ -1971,6 +2030,18 @@ export function createEchoMemoryKernel(options = {}) {
         const reviewed=reviewDelivery(q,filtered,{limit:REFLEX_EXCERPT_CHARS,lookup:it=>sources.get(it.key),
           verifyPremise:!isDeep&&!resolvedStage.startsWith('L2')});
         filtered.splice(0,filtered.length,...reviewed.items);
+        for (const item of filtered) {
+          if(!item.typedResidual||item.hintOnly)continue;
+          const conflict=recoveredValues.size>1;
+          if(item.typedResidual==='bound'&&!item.answerCaution&&!conflict)continue;
+          const reason=conflict?'conflict':'unbound-value';
+          reviewed.report.held++;
+          reviewed.report.reasons[reason]=(reviewed.report.reasons[reason]||0)+1;
+          if(conflict)reviewed.report.conflict=true;
+          item.hintOnly=true;
+          item.verificationHint='记录含有新的数值，但与所问关系尚未对齐。请回查原文。';
+          delete item.snippet;delete item.text;delete item.hitWindowText;
+        }
         deliveryReview={...reviewed.report,
           repaired:Math.max(reviewed.report.repaired,deliveryReview?.repaired||0),
           held:Math.max(reviewed.report.held,deliveryReview?.held||0),
@@ -2007,7 +2078,7 @@ export function createEchoMemoryKernel(options = {}) {
           ...crag, verdict, decision:verdict, cragState:CRAG_STATES.NEEDS_VERIFICATION,
           confidence:Math.min(.49, Number(crag?.confidence ?? .49) || 0),
           needsVerification:true, abstained:false, abstainReason:null,
-          verificationHint:explainDeliveryGap(deliveryReview)||'当前只有相关线索，需打开原文核实。',
+          verificationHint:explainDeliveryGap(deliveryReview)||(filtered.some(x=>x.typedResidual)?'记录有新数值，但与所问关系尚未对齐。请回查原文。':'当前只有相关线索，需打开原文核实。'),
         };
       }
       // Staging precedes the final CRAG decision. An ambiguous result can

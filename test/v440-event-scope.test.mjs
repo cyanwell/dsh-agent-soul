@@ -13,6 +13,7 @@ const {createEchoGraphHmmTracker}=await lib('db/echo-graph-hmm.mjs');
 const {ensureGraphSchema}=await lib('db/echo-graph.mjs');
 const {createHmmActiveDispatcher}=await lib('organs/hmm-active-dispatcher.mjs');
 const {createReflexArcEngine}=await lib('db/echo-reflex.mjs');
+const {createEchoMemoryKernel,formatReflexTailSection}=await lib('memory/echo-kernel.mjs');
 test('automatic reflex and graph routes mark a changed event without destroying a manual source',async t=>{
 const dir=mkdtempSync(join(tmpdir(),'ion-delivery-'));
 const meta=openMetaStore({path:join(dir,'meta.sqlite'),mode:'readwrite'});
@@ -104,6 +105,29 @@ try{
    const correct=await read(later);
    assert.match(correct.items[0].snippet,/2016/);
  }finally{arc.dispose();}
+ const kernel=createEchoMemoryKernel({db,dataDir:dir,enableVector:false,l1BudgetMs:6000});
+ try {
+   const query=(text,extra={})=>kernel.recall({query:text,sessionId:'event-fixture',stage:'auto',enableVector:false,evidenceRoute:'lexical',...extra});
+   const positive=await query(later);
+   assert.equal(positive.verdict,'high',positive.abstainReason);
+   assert.equal(positive.results[0].typedResidual,'bound');
+   assert.equal(positive.results[0].snippet,body);
+   const mismatch=await query(wrong);
+   assert.equal(mismatch.verdict,'ambiguous');
+   assert.equal(mismatch.results[0].ptr,positive.results[0].ptr);
+   assert.equal(mismatch.results[0].hintOnly,true);
+   assert.equal(mismatch.deliveryReview.reasons['unbound-value'],1);
+   const audit=[];
+   const section=formatReflexTailSection(mismatch,{evidenceOut:audit});
+   assert(!section.text.includes('2016'));
+   assert.equal(audit[0].body,false);
+   for(const guarded of [
+     await query(later,{activePtrs:[positive.results[0].ptr]}),
+     await query(later,{sessionId:'curator'}),
+     await query(body+' 请核对上面这段原话。'),
+     await query('AuroraStageGallery 海湾舞台艺术展览馆于2016年正式关闭吗？'),
+   ])assert(!guarded.results.some(x=>x.typedResidual==='bound'));
+ } finally {kernel.close();}
 }finally{
  meta.close();graph.close();
  rmSync(dir,{recursive:true,force:true});
