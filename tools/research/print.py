@@ -48,7 +48,7 @@ with sync_playwright() as runtime:
 
 with preview.open('rb') as stream:
     report = PdfReader(stream)
-    if len(report.pages) != 28:
+    if len(report.pages) != 32:
         raise ValueError(f'Unexpected page count: {len(report.pages)}')
     for page in report.pages:
         for ref in page.get('/Annots', []):

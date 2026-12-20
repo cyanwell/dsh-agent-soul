@@ -1,10 +1,10 @@
 # AgentSoul
 
-**开发分支 v4.4.0-dev.1**　[开发与验收方案](docs/v4/echo-4.4-plan.md) · [ECHO 与换气技术论文](docs/v4/echo-huanqi-4.4.md) · [开发版说明](docs/releases/release-notes-4.4.0-dev.1.md)。开发版本尚未发布。以下下载链接指向已发布的稳定版。
+**v4.4.0 候选 · 记得下一步，也能核对上一步**　[本版说明](docs/releases/release-notes-4.4.0.md) · [下载已发布的稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/latest) · [AgentSoul 官网](https://agentsoul.ink/)
 
-**v4.3.3 · 让 AI 记得下一步**　[下载 Windows 与 Android](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.3.3) · [体验 ION 月蝶星潮](https://agentsoul.ink/) · [查看 ECHO 检索对照与限制](https://github.com/cyanwell/dsh-agent-soul/blob/v4.3.3/docs/echo-4.3.3-evidence-audit.md) · [本版验收与 4.3.4 计划](https://github.com/cyanwell/dsh-agent-soul/blob/v4.3.3/docs/releases/4.3.3-acceptance.md)
+在「记忆 → 记忆观测台」输入问题，查看命中的原件和待核实的关系。例如，问开业年份时，关闭年份不能直接拿来作答。图脉冲可核对待办、草稿与反馈，换气后仍能沿来源查回受保护的原句。
 
-在“记忆 → 记忆观测台”输入问题，可以查看系统用了哪些线索、是否使用向量，再打开对应原文。遇到只写了开场时间、却询问散场时间的问题，相关通知会保留为待核实线索。
+[技术报告](docs/v4/echo-huanqi-4.4.md) · [77 道缺答题复盘](docs/v4/echo-44-review-77.md) · [送达审计与未达目标](docs/v4/echo-44-evidence-audit.md) · [开发与验收方案](docs/v4/echo-4.4-plan.md)
 
 从单一宿主解耦出来的**独立灵魂层运行时**——把会话原文、分层记忆检索（ECHO）、只追加账本（《墨》）、Cache-Aware 换气虚拟内存、人格层与多端活体形象收归独立软件管理，通过标准 MCP 与轻量桥接协议服务任意 AI Harness。
 

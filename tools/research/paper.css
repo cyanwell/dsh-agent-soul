@@ -167,3 +167,19 @@ figcaption b{color:var(--accent);padding-right:.5em;font-family:var(--mono)}
  .bibliography .ref{font-size:.92em}
  .bibliography li .ref:before{content:'['}.bibliography li .ref:after{content:']'}
 }
+
+.choose-frame{display:flex;gap:.45em;margin-bottom:.75em}
+.choose-frame button{padding:.52em 1em;border:1px solid var(--rule);border-radius:2em;background:transparent;color:var(--muted);font:inherit;font-size:.9em;cursor:pointer}
+.choose-frame button[aria-pressed=true]{color:var(--ink);border-color:var(--accent);background:var(--fill);font-weight:700}
+.choose-frame button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.sample-rows{display:grid;grid-template-columns:3.2em 1fr;gap:.4em .5em;align-items:baseline}
+.sample-rows span{font-size:.86em;color:var(--accent)}
+.sample-rows b{font-weight:650;color:var(--ink)}
+#link-result,.paper-only{padding-top:.68em;font-size:.92em;color:var(--muted)}
+.paper-only{display:none}
+@media print{
+ .choose-frame{display:none}
+ .paper-only{display:block}
+ .bibliography li{padding-top:.53em;padding-bottom:.53em}
+ .groups a{padding:4px 0}
+}

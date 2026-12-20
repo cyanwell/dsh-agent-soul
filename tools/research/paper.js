@@ -17,6 +17,16 @@
   }
   for(const e of document.querySelectorAll('.lab input'))e.oninput=update;
   update();
+  function bridge(which){
+    const linked=which==='linked';
+    $('linked').setAttribute('aria-pressed',String(linked));
+    $('separate').setAttribute('aria-pressed',String(!linked));
+    $('excerpt-text').textContent=linked?'林岚保管着画笔。':'画笔平放在桌上。';
+    $('link-result').textContent=linked
+      ?'两个句子都提到“林岚”，可以沿姓名回读。仅凭摘录仍不能断言由谁绘制。'
+      :'前段只写了画笔的位置，后文才给出作画者。保留原件入口，提示核对后文。';
+  }
+  for(const id of ['linked','separate'])$(id).addEventListener('click',()=>bridge(id));
   const nav=document.querySelector('aside');
   const pages=[...document.querySelectorAll('.chapter')];
   let last=-1;

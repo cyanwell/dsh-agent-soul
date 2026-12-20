@@ -1,5 +1,7 @@
 # 4.4 复算与构建说明
 
+后续版本的 77 题复盘、三组扩展验证、最后盲检与保真回放见[完整送达审计](echo-44-evidence-audit.md)。以下保留最初开发对照的复算方法。
+
 从干净检出开始。以下命令只使用分离的开发目录。论文、开发包与测试结果均不得直接替换正式更新清单。
 
 ## 1　确定性验证
@@ -68,4 +70,4 @@ node tools/research/render.cjs ../agentsoul-website
 python tools/research/print.py ../agentsoul-website
 ```
 
-打印程序需要 Python 的 Playwright、pypdf 和 Chromium。可用 `--browser` 指定本机 Edge 或 Chromium 路径。确认 28 页、公式与文献锚点、离线样式和 PDF 链接。官网的 `docs.html` 与 `index.html` 使用同一研究入口。回到官网目录运行 `node --test test/*.test.mjs`。正式版本和论文应按同一发布计划上线。
+打印程序需要 Python 的 Playwright、pypdf 和 Chromium。可用 `--browser` 指定本机 Edge 或 Chromium 路径。确认 32 页、公式与文献锚点、离线样式和 PDF 链接。官网的 `docs.html` 与 `index.html` 使用同一研究入口。回到官网目录运行 `node --test test/*.test.mjs`。正式版本和论文应按同一发布计划上线。

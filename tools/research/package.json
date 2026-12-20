@@ -1,7 +1,7 @@
 {
   "name":"agentsoul-research-print",
   "private":true,
-  "version":"4.4.0-dev.1",
+  "version":"4.4.0",
   "scripts":{"render":"node render.cjs"},
   "dependencies":{"katex":"0.16.22","markdown-it":"14.1.1"}
 }

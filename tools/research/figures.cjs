@@ -66,6 +66,20 @@ function chart(key){
  case 'audit':
    number=10;cap='相同段落与预算。通用补片增加了六次参考片段覆盖，同时增加七次无答案正文暴露。';
    body=bars([['可答 · 基线',31.43,'31.4%'],['可答 · 补片',35.71,'35.7%'],['缺答 · 基线',55,'55.0%','violet'],['缺答 · 补片',60,'60.0%','violet']]);break;
+ case 'binding':
+   number=11;cap='同样的两个名字和一个动词，反转边的两个端点就改变了答案资格。';
+   body=chain([['问题','谁收购海庭'],['原文甲','林舟 → 海庭'],['原文乙','海庭 → 林舟'],['判断','乙需核查方向']]);break;
+ case 'bridge':
+   number=12;cap='谁给画册绘制了插图？切换前段可见的句子。两种情况下，被截掉的后文相同。';
+   body='<div class="bridge-demo"><div class="choose-frame" role="group" aria-label="选择可见片段">'+
+     '<button type="button" aria-pressed="true" id="linked">有人名</button><button type="button" aria-pressed="false" id="separate">无人名</button></div>'+
+     '<div class="sample-rows"><span>摘录</span><b id="excerpt-text">林岚保管着画笔。</b>'+
+     '<span>后文</span><b>林岚给画册绘制了插图。</b></div>'+
+     '<div id="link-result" aria-live="polite">两个句子都提到“林岚”，可以沿姓名回读。仅凭摘录仍不能断言由谁绘制。</div>'+
+     '<div class="paper-only">若摘录是“画笔平放在桌上”，两个句子之间缺少独立联系。需打开原文核对。</div></div>';break;
+ case 'auditflags':
+   number=13;cap='保真回放的 77 次缺答正文。横条表示同一分母下的构成，待核实的片段仍计入送达。';
+   body=bars([['送达正文',100,'77'],['其中有提示',100*20/77,'20'],['其中无提示',100*57/77,'57','violet']]);break;
  default: throw Error('unknown chart '+key);
  }
  return '<figure data-chart="'+key+'">'+body+'<figcaption><b>图 '+String(number).padStart(2,'0')+'</b> '+cap+'</figcaption></figure>';
