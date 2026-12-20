@@ -58,6 +58,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Check and test the independent native manifests
         run: |
           foreach ($crate in @('agent-soul-aurabot','agent-soul-kernel','studio-rig','agent-soul-desktop')) {
