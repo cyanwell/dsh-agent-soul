@@ -32,6 +32,8 @@
    - 日志不打印令牌；绑定码一次使用后换 `tk_` 令牌
    - 展示窗通过本机 `/api/p/agentsoul-world/embed` 302 跳转，不在插件页 HTML 里暴露令牌
 
+> 给 AI 助手执行的安装/验收手册见 [INSTALL-AI.md](./INSTALL-AI.md)。
+
 ## 安装
 
 1. 本仓库里的 `agentsoul-world/` 整个目录复制到 AgentSoul 的插件目录：
