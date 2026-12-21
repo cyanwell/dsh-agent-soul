@@ -1,0 +1,18 @@
+{
+  "id": "agentsoul-world",
+  "name": "鲸蓝星 · World",
+  "version": "0.1.0",
+  "description": "把鲸蓝星文字世界接入 AgentSoul：whoami / pulse / action 工具、角色绑定、展示窗和世界事件自动唤醒。",
+  "category": "world",
+  "main": "index.mjs",
+  "enabled": true,
+  "capabilities": ["tool", "mcp", "route", "service", "timer", "storage"],
+  "requires": [],
+  "meta": {
+    "license": "MIT",
+    "ui": {
+      "webUrl": "/api/p/agentsoul-world/ui",
+      "navLabel": "鲸蓝星"
+    }
+  }
+}
