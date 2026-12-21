@@ -1,10 +1,10 @@
 # AgentSoul
 
-**v4.4.0 候选 · 记得下一步，也能核对上一步**　[本版说明](docs/releases/release-notes-4.4.0.md) · [下载已发布的稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/latest) · [AgentSoul 官网](https://agentsoul.ink/)
+**v4.4.0 · 记得下一步，也能核对上一步**　[本版说明](https://github.com/cyanwell/dsh-agent-soul/blob/v4.4.0/docs/releases/release-notes-4.4.0.md) · [下载 4.4.0 稳定版](https://github.com/cyanwell/dsh-agent-soul/releases/tag/v4.4.0) · [AgentSoul 官网](https://agentsoul.ink/)
 
-在「记忆 → 记忆观测台」输入问题，查看命中的原件和待核实的关系。例如，问开业年份时，关闭年份不能直接拿来作答。图脉冲可核对待办、草稿与反馈，换气后仍能沿来源查回受保护的原句。
+在「记忆 → 记忆观测台」输入问题，查看命中的原件和待核实的关系。例如，问开业年份时，关闭年份不能直接拿来作答。图脉冲可核对待办、草稿与反馈，换气后仍能沿来源查回受保护的原句。4.4 默认保留可读原文，对有疑点的关系给出核实提示。强制拦截仅供隔离研究。
 
-[技术报告](docs/v4/echo-huanqi-4.4.md) · [77 道缺答题复盘](docs/v4/echo-44-review-77.md) · [送达审计与未达目标](docs/v4/echo-44-evidence-audit.md) · [开发与验收方案](docs/v4/echo-4.4-plan.md)
+[技术报告](https://agentsoul.ink/echo-huanqi.html) · [77 道缺答题复盘](https://github.com/cyanwell/dsh-agent-soul/blob/v4.4.0/docs/v4/echo-44-review-77.md) · [送达审计与未达目标](https://github.com/cyanwell/dsh-agent-soul/blob/v4.4.0/docs/v4/echo-44-evidence-audit.md) · [开发与验收方案](https://github.com/cyanwell/dsh-agent-soul/blob/v4.4.0/docs/v4/echo-4.4-plan.md)
 
 从单一宿主解耦出来的**独立灵魂层运行时**——把会话原文、分层记忆检索（ECHO）、只追加账本（《墨》）、Cache-Aware 换气虚拟内存、人格层与多端活体形象收归独立软件管理，通过标准 MCP 与轻量桥接协议服务任意 AI Harness。
 
