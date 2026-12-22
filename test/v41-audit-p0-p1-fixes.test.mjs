@@ -916,3 +916,78 @@ test('[F-18] stable 轨支持 commit SHA 发布的正式版（不被旧 ASstable
   assert.equal(st.assetName, 'AgentSoul-Setup-4.3.3.exe');
   assert.equal(st.sha256Verified, true);
 });
+
+test('[F-19] startDownload 并发重入互斥锁：多次并发触发仅发起 1 次资产下载，downloadedBytes 绝不翻倍超 100%', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-updater-race-'));
+  const payload = Buffer.alloc(64 * 1024, 0x41);
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+  let assetFetchCount = 0;
+
+  let mockSrv;
+  mockSrv = await startTempHttp((req, res) => {
+    if (req.url.startsWith('/releases')) {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([{
+          tag_name: 'v4.4.0',
+          name: 'AgentSoul v4.4.0',
+          draft: false,
+          prerelease: false,
+          target_commitish: 'ASstable',
+          assets: [
+            { name: 'AgentSoul-Setup-4.4.0.exe', size: payload.length, browser_download_url: `${mockSrv.baseUrl}/assets/setup440.exe` },
+            { name: 'SHA256SUMS.txt', size: 120, browser_download_url: `${mockSrv.baseUrl}/assets/sums440.txt` },
+          ],
+        }]));
+      }, 40);
+      return;
+    }
+    if (req.url === '/assets/sums440.txt') {
+      res.writeHead(200);
+      res.end(`${sha} *AgentSoul-Setup-4.4.0.exe\n`);
+      return;
+    }
+    if (req.url === '/assets/setup440.exe') {
+      assetFetchCount += 1;
+      res.writeHead(200, { 'Content-Length': String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  t.after(async () => {
+    await closeHttpServer(mockSrv.server);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const checker = createUpdateChecker({
+    dataDir: dir,
+    currentVersion: '4.3.3',
+    releaseUrl: `${mockSrv.baseUrl}/releases?per_page=100`,
+    allowLocalhostForTest: true,
+    updateChannel: 'stable',
+  });
+
+  // 同时发起 3 次 startDownload（均在 checkUpdate 40ms 延迟期间重入）
+  const [r1, r2, r3] = await Promise.all([
+    checker.startDownload({ version: '4.4.0', assetKind: 'setup', updateChannel: 'stable' }),
+    checker.startDownload({ version: '4.4.0', assetKind: 'setup', updateChannel: 'stable' }),
+    checker.startDownload({ version: '4.4.0', assetKind: 'setup', updateChannel: 'stable' }),
+  ]);
+  assert.equal(r1.httpStatus, 200);
+  assert.equal(r2.httpStatus, 200);
+  assert.equal(r3.httpStatus, 200);
+
+  let st = checker.getDownloadStatus();
+  for (let i = 0; i < 60 && (st.state === 'downloading' || st.state === 'verifying' || st.state === 'idle'); i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+    st = checker.getDownloadStatus();
+  }
+  assert.equal(assetFetchCount, 1, '并发重入只允许发起 1 次真实资产下载');
+  assert.equal(st.state, 'ready');
+  assert.equal(st.downloadedBytes, payload.length, 'downloadedBytes 必须严格等于真实文件大小');
+  assert.equal(st.totalBytes, payload.length);
+  assert.equal(st.sha256Verified, true);
+});

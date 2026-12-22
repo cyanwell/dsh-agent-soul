@@ -520,6 +520,8 @@ export function createUpdateChecker(opts = {}) {
     error: null,
   };
   let activeDownloadPromise = null;
+  let downloadStarting = false;
+  let downloadRunSeq = 0;
 
   function normalizeUpdateChannel(value) {
     return String(value || '').trim().toLowerCase() === 'preview' ? 'preview' : 'stable';
@@ -790,7 +792,7 @@ export function createUpdateChecker(opts = {}) {
   }
 
   async function startDownload({ version, assetKind = 'auto', updateChannel, channel: channelAlias } = {}) {
-    if (downloadState.state === 'downloading' || downloadState.state === 'verifying') {
+    if (downloadStarting || downloadState.state === 'downloading' || downloadState.state === 'verifying') {
       return { httpStatus: 200, body: getDownloadStatus() };
     }
 
@@ -802,225 +804,242 @@ export function createUpdateChecker(opts = {}) {
       };
     }
 
-    const channel = resolveChannel(updateChannel ?? channelAlias);
-    downloadState.updateChannel = channel;
-    const requestedVersion = version ? stripVersionPrefix(version) : '';
-    const cachedForChannel = checkCache.get(channel);
-    let checkRes = cachedForChannel && cachedForChannel.releaseData
-      ? { ...buildCheckResponse(cachedForChannel.releaseData, { fromCache: true, ok: true }), updateChannel: channel }
-      : await checkUpdate({ force: false, updateChannel: channel });
-    if (requestedVersion && checkRes.latestVersion && requestedVersion !== checkRes.latestVersion) {
-      checkRes = await checkUpdate({ force: true, updateChannel: channel });
-    }
-    if (!checkRes.ok && !checkRes.latestVersion) {
-      return {
-        httpStatus: 502,
-        body: { ok: false, error: checkRes.error || '无法获取最新发行版信息' },
+    downloadStarting = true;
+    try {
+      const channel = resolveChannel(updateChannel ?? channelAlias);
+      downloadState.updateChannel = channel;
+      const requestedVersion = version ? stripVersionPrefix(version) : '';
+      const cachedForChannel = checkCache.get(channel);
+      let checkRes = cachedForChannel && cachedForChannel.releaseData
+        ? { ...buildCheckResponse(cachedForChannel.releaseData, { fromCache: true, ok: true }), updateChannel: channel }
+        : await checkUpdate({ force: false, updateChannel: channel });
+      if (requestedVersion && checkRes.latestVersion && requestedVersion !== checkRes.latestVersion) {
+        checkRes = await checkUpdate({ force: true, updateChannel: channel });
+      }
+      if (!checkRes.ok && !checkRes.latestVersion) {
+        return {
+          httpStatus: 502,
+          body: { ok: false, error: checkRes.error || '无法获取最新发行版信息' },
+        };
+      }
+
+      const resolvedVersion = stripVersionPrefix(checkRes.latestVersion || '');
+      if (requestedVersion && resolvedVersion && requestedVersion !== resolvedVersion) {
+        return {
+          httpStatus: 409,
+          body: {
+            ok: false,
+            code: 'VERSION_MISMATCH',
+            error: `请求下载 v${requestedVersion}，但当前通道解析到的发行版为 v${resolvedVersion}，已拦截防止张冠李戴重装旧版`,
+            requestedVersion,
+            resolvedVersion,
+          },
+        };
+      }
+
+      const targetVersion = stripVersionPrefix(requestedVersion || resolvedVersion || '');
+      if (!isSafeVersionDirName(targetVersion)) {
+        return { httpStatus: 400, body: { ok: false, error: '版本号非法，无法创建更新目录' } };
+      }
+
+      const chosenAsset = kind === 'setup'
+        ? checkRes.setupAsset
+        : (kind === 'portable' ? checkRes.portableAsset : checkRes.recommendedAsset);
+      if (!chosenAsset) {
+        return { httpStatus: 404, body: { ok: false, error: `发行版中未找到匹配的安装包资产（assetKind=${kind}）` } };
+      }
+      // 硬校验资产文件名中的版本号与目标版本一致（防止把旧版安装包存进新版本目录）
+      const assetVerMatch = String(chosenAsset.name || '').match(
+        /AgentSoul-(?:Setup-|Mobile-)?v?(\d+\.\d+\.\d+(?:-(?:preview|pre|beta|alpha|rc)\.\d+)?)/i,
+      );
+      if (assetVerMatch && stripVersionPrefix(assetVerMatch[1]) !== targetVersion) {
+        return {
+          httpStatus: 409,
+          body: {
+            ok: false,
+            code: 'ASSET_VERSION_MISMATCH',
+            error: `安装包资产 ${chosenAsset.name} 与目标版本 v${targetVersion} 不一致，已拦截下载`,
+            targetVersion,
+            assetName: chosenAsset.name,
+          },
+        };
+      }
+      if (!checkRes.sha256Asset) {
+        return { httpStatus: 422, body: { ok: false, error: '发行版缺少 SHA256SUMS.txt，拒绝未校验下载' } };
+      }
+
+      if (!isAllowedDownloadUrl(chosenAsset.downloadUrl, whitelistOpts)) {
+        return { httpStatus: 403, body: { ok: false, error: '安装包下载地址不在允许的 GitHub 域名白名单内' } };
+      }
+      if (!isAllowedDownloadUrl(checkRes.sha256Asset.downloadUrl, whitelistOpts)) {
+        return { httpStatus: 403, body: { ok: false, error: 'SHA256SUMS.txt 下载地址不在允许的 GitHub 域名白名单内' } };
+      }
+
+      const targetDir = path.resolve(updatesRoot, targetVersion);
+      if (!isPathInsideDir(targetDir, updatesRoot)) {
+        return { httpStatus: 400, body: { ok: false, error: '目标目录越界，已拒绝' } };
+      }
+      const safeAssetName = path.basename(chosenAsset.name);
+      const finalFilePath = path.resolve(targetDir, safeAssetName);
+      if (!isPathInsideDir(finalFilePath, targetDir)) {
+        return { httpStatus: 400, body: { ok: false, error: '资产文件名非法，已拒绝' } };
+      }
+
+      const thisRunSeq = ++downloadRunSeq;
+      downloadState = {
+        state: 'downloading',
+        updateChannel: channel,
+        version: targetVersion,
+        assetName: safeAssetName,
+        downloadedBytes: 0,
+        totalBytes: Number.isFinite(chosenAsset.size) ? chosenAsset.size : 0,
+        progress: 0,
+        sha256Verified: null,
+        filePath: finalFilePath,
+        dirPath: targetDir,
+        error: null,
       };
-    }
 
-    const resolvedVersion = stripVersionPrefix(checkRes.latestVersion || '');
-    if (requestedVersion && resolvedVersion && requestedVersion !== resolvedVersion) {
-      return {
-        httpStatus: 409,
-        body: {
-          ok: false,
-          code: 'VERSION_MISMATCH',
-          error: `请求下载 v${requestedVersion}，但当前通道解析到的发行版为 v${resolvedVersion}，已拦截防止张冠李戴重装旧版`,
-          requestedVersion,
-          resolvedVersion,
-        },
-      };
-    }
-
-    const targetVersion = stripVersionPrefix(requestedVersion || resolvedVersion || '');
-    if (!isSafeVersionDirName(targetVersion)) {
-      return { httpStatus: 400, body: { ok: false, error: '版本号非法，无法创建更新目录' } };
-    }
-
-    const chosenAsset = kind === 'setup'
-      ? checkRes.setupAsset
-      : (kind === 'portable' ? checkRes.portableAsset : checkRes.recommendedAsset);
-    if (!chosenAsset) {
-      return { httpStatus: 404, body: { ok: false, error: `发行版中未找到匹配的安装包资产（assetKind=${kind}）` } };
-    }
-    // 硬校验资产文件名中的版本号与目标版本一致（防止把旧版安装包存进新版本目录）
-    const assetVerMatch = String(chosenAsset.name || '').match(
-      /AgentSoul-(?:Setup-|Mobile-)?v?(\d+\.\d+\.\d+(?:-(?:preview|pre|beta|alpha|rc)\.\d+)?)/i,
-    );
-    if (assetVerMatch && stripVersionPrefix(assetVerMatch[1]) !== targetVersion) {
-      return {
-        httpStatus: 409,
-        body: {
-          ok: false,
-          code: 'ASSET_VERSION_MISMATCH',
-          error: `安装包资产 ${chosenAsset.name} 与目标版本 v${targetVersion} 不一致，已拦截下载`,
-          targetVersion,
-          assetName: chosenAsset.name,
-        },
-      };
-    }
-    if (!checkRes.sha256Asset) {
-      return { httpStatus: 422, body: { ok: false, error: '发行版缺少 SHA256SUMS.txt，拒绝未校验下载' } };
-    }
-
-    if (!isAllowedDownloadUrl(chosenAsset.downloadUrl, whitelistOpts)) {
-      return { httpStatus: 403, body: { ok: false, error: '安装包下载地址不在允许的 GitHub 域名白名单内' } };
-    }
-    if (!isAllowedDownloadUrl(checkRes.sha256Asset.downloadUrl, whitelistOpts)) {
-      return { httpStatus: 403, body: { ok: false, error: 'SHA256SUMS.txt 下载地址不在允许的 GitHub 域名白名单内' } };
-    }
-
-    const targetDir = path.resolve(updatesRoot, targetVersion);
-    if (!isPathInsideDir(targetDir, updatesRoot)) {
-      return { httpStatus: 400, body: { ok: false, error: '目标目录越界，已拒绝' } };
-    }
-    const safeAssetName = path.basename(chosenAsset.name);
-    const finalFilePath = path.resolve(targetDir, safeAssetName);
-    if (!isPathInsideDir(finalFilePath, targetDir)) {
-      return { httpStatus: 400, body: { ok: false, error: '资产文件名非法，已拒绝' } };
-    }
-
-    downloadState = {
-      state: 'downloading',
-      updateChannel: channel,
-      version: targetVersion,
-      assetName: safeAssetName,
-      downloadedBytes: 0,
-      totalBytes: Number.isFinite(chosenAsset.size) ? chosenAsset.size : 0,
-      progress: 0,
-      sha256Verified: null,
-      filePath: finalFilePath,
-      dirPath: targetDir,
-      error: null,
-    };
-
-    activeDownloadPromise = (async () => {
-      const partPath = finalFilePath + '.part';
-      const sumsPath = path.join(targetDir, 'SHA256SUMS.txt');
-      try {
-        await fsPromises.mkdir(targetDir, { recursive: true });
-
-        // 1. 下载 SHA256SUMS.txt
-        const sumRes = await safeWhitelistedFetch(checkRes.sha256Asset.downloadUrl, {
-          fetchImpl,
-          whitelistOpts,
-          timeoutMs: Number(opts.downloadTimeoutMs) > 0 ? Number(opts.downloadTimeoutMs) : 60000,
-        });
-        if (!sumRes.ok) {
-          throw new Error(`下载 SHA256SUMS.txt 失败（HTTP ${sumRes.status}）`);
-        }
-        const sumsText = await sumRes.text();
-        await fsPromises.writeFile(sumsPath, sumsText, 'utf8');
-        const expectedSha256 = parseSha256Sums(sumsText, safeAssetName);
-        if (!expectedSha256) {
-          throw new Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 的校验条目`);
-        }
-
-        // 2. 流式下载资产并同步计算 SHA256
-        const assetRes = await safeWhitelistedFetch(chosenAsset.downloadUrl, {
-          fetchImpl,
-          whitelistOpts,
-          timeoutMs: Number(opts.downloadTimeoutMs) > 0 ? Number(opts.downloadTimeoutMs) : 10 * 60 * 1000,
-        });
-        if (!assetRes.ok) {
-          throw new Error(`下载安装包失败（HTTP ${assetRes.status}）`);
-        }
-        const cl = assetRes.headers && typeof assetRes.headers.get === 'function'
-          ? Number(assetRes.headers.get('content-length'))
-          : 0;
-        if (Number.isFinite(cl) && cl > 0) {
-          downloadState.totalBytes = cl;
-        }
-
-        const hash = crypto.createHash('sha256');
-        const outStream = fs.createWriteStream(partPath);
+      activeDownloadPromise = (async () => {
+        const partPath = finalFilePath + '.part';
+        const sumsPath = path.join(targetDir, 'SHA256SUMS.txt');
+        let runDownloaded = 0;
         try {
-          if (assetRes.body && typeof assetRes.body[Symbol.asyncIterator] === 'function') {
-            for await (const chunk of assetRes.body) {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              hash.update(buf);
-              if (!outStream.write(buf)) {
-                await new Promise((r) => outStream.once('drain', r));
+          await fsPromises.mkdir(targetDir, { recursive: true });
+
+          // 1. 下载 SHA256SUMS.txt
+          const sumRes = await safeWhitelistedFetch(checkRes.sha256Asset.downloadUrl, {
+            fetchImpl,
+            whitelistOpts,
+            timeoutMs: Number(opts.downloadTimeoutMs) > 0 ? Number(opts.downloadTimeoutMs) : 60000,
+          });
+          if (!sumRes.ok) {
+            throw new Error(`下载 SHA256SUMS.txt 失败（HTTP ${sumRes.status}）`);
+          }
+          const sumsText = await sumRes.text();
+          await fsPromises.writeFile(sumsPath, sumsText, 'utf8');
+          const expectedSha256 = parseSha256Sums(sumsText, safeAssetName);
+          if (!expectedSha256) {
+            throw new Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 的校验条目`);
+          }
+
+          // 2. 流式下载资产并同步计算 SHA256
+          const assetRes = await safeWhitelistedFetch(chosenAsset.downloadUrl, {
+            fetchImpl,
+            whitelistOpts,
+            timeoutMs: Number(opts.downloadTimeoutMs) > 0 ? Number(opts.downloadTimeoutMs) : 10 * 60 * 1000,
+          });
+          if (!assetRes.ok) {
+            throw new Error(`下载安装包失败（HTTP ${assetRes.status}）`);
+          }
+          const cl = assetRes.headers && typeof assetRes.headers.get === 'function'
+            ? Number(assetRes.headers.get('content-length'))
+            : 0;
+          if (Number.isFinite(cl) && cl > 0 && thisRunSeq === downloadRunSeq) {
+            downloadState.totalBytes = cl;
+          }
+
+          const hash = crypto.createHash('sha256');
+          const outStream = fs.createWriteStream(partPath);
+          try {
+            if (assetRes.body && typeof assetRes.body[Symbol.asyncIterator] === 'function') {
+              for await (const chunk of assetRes.body) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                hash.update(buf);
+                if (!outStream.write(buf)) {
+                  await new Promise((r) => outStream.once('drain', r));
+                }
+                runDownloaded += buf.length;
+                if (thisRunSeq === downloadRunSeq) {
+                  downloadState.downloadedBytes = runDownloaded;
+                  if (downloadState.totalBytes > 0) {
+                    downloadState.progress = Math.min(0.99, Number((runDownloaded / downloadState.totalBytes).toFixed(4)));
+                  }
+                }
               }
-              downloadState.downloadedBytes += buf.length;
-              if (downloadState.totalBytes > 0) {
-                downloadState.progress = Math.min(0.99, Number((downloadState.downloadedBytes / downloadState.totalBytes).toFixed(4)));
+            } else {
+              const buf = Buffer.from(await assetRes.arrayBuffer());
+              hash.update(buf);
+              outStream.write(buf);
+              runDownloaded = buf.length;
+              if (thisRunSeq === downloadRunSeq) {
+                downloadState.downloadedBytes = runDownloaded;
+                if (!downloadState.totalBytes) downloadState.totalBytes = buf.length;
+                downloadState.progress = 0.99;
               }
             }
-          } else {
-            const buf = Buffer.from(await assetRes.arrayBuffer());
-            hash.update(buf);
-            outStream.write(buf);
-            downloadState.downloadedBytes = buf.length;
-            if (!downloadState.totalBytes) downloadState.totalBytes = buf.length;
-            downloadState.progress = 0.99;
+            await new Promise((resolve, reject) => {
+              outStream.once('error', reject);
+              outStream.end(resolve);
+            });
+          } catch (streamErr) {
+            try { outStream.destroy(); } catch {}
+            throw streamErr;
           }
-          await new Promise((resolve, reject) => {
-            outStream.once('error', reject);
-            outStream.end(resolve);
-          });
-        } catch (streamErr) {
-          try { outStream.destroy(); } catch {}
-          throw streamErr;
-        }
 
-        // 3. 校验 SHA256
-        downloadState.state = 'verifying';
-        const actualSha256 = hash.digest('hex').toLowerCase();
-        if (actualSha256 !== expectedSha256) {
-          try { await fsPromises.unlink(partPath); } catch {}
-          try { await fsPromises.unlink(finalFilePath); } catch {}
-          const mismatchErr = new Error(`SHA256 校验失败：期望 ${expectedSha256.slice(0, 12)}… 实际 ${actualSha256.slice(0, 12)}…（已删除损坏文件）`);
-          mismatchErr.code = 'SHA256_MISMATCH';
-          throw mismatchErr;
-        }
+          // 3. 校验 SHA256
+          if (thisRunSeq === downloadRunSeq) {
+            downloadState.state = 'verifying';
+          }
+          const actualSha256 = hash.digest('hex').toLowerCase();
+          if (actualSha256 !== expectedSha256) {
+            try { await fsPromises.unlink(partPath); } catch {}
+            try { await fsPromises.unlink(finalFilePath); } catch {}
+            const mismatchErr = new Error(`SHA256 校验失败：期望 ${expectedSha256.slice(0, 12)}… 实际 ${actualSha256.slice(0, 12)}…（已删除损坏文件）`);
+            mismatchErr.code = 'SHA256_MISMATCH';
+            throw mismatchErr;
+          }
 
-        if (fs.existsSync(finalFilePath)) {
-          await fsPromises.unlink(finalFilePath);
-        }
-        await fsPromises.rename(partPath, finalFilePath);
-        if (!downloadState.totalBytes) {
-          downloadState.totalBytes = downloadState.downloadedBytes;
-        }
-        await fsPromises.writeFile(
-          path.join(targetDir, '.verified.json'),
-          JSON.stringify({
-            version: targetVersion,
-            assetName: safeAssetName,
-            sha256: actualSha256,
-            size: downloadState.downloadedBytes,
-            verifiedAt: new Date().toISOString(),
-          }, null, 2),
-          'utf8',
-        );
+          if (fs.existsSync(finalFilePath)) {
+            await fsPromises.unlink(finalFilePath);
+          }
+          await fsPromises.rename(partPath, finalFilePath);
+          const finalTotal = downloadState.totalBytes || runDownloaded;
+          await fsPromises.writeFile(
+            path.join(targetDir, '.verified.json'),
+            JSON.stringify({
+              version: targetVersion,
+              assetName: safeAssetName,
+              sha256: actualSha256,
+              size: runDownloaded,
+              verifiedAt: new Date().toISOString(),
+            }, null, 2),
+            'utf8',
+          );
 
-        downloadState = {
-          state: 'ready',
-          version: targetVersion,
-          assetName: safeAssetName,
-          downloadedBytes: downloadState.downloadedBytes,
-          totalBytes: downloadState.totalBytes,
-          progress: 1,
-          sha256Verified: true,
-          filePath: finalFilePath,
-          dirPath: targetDir,
-          error: null,
-        };
-      } catch (e) {
-        try { if (fs.existsSync(partPath)) await fsPromises.unlink(partPath); } catch {}
-        const isShaMismatch = Boolean(e && e.code === 'SHA256_MISMATCH');
-        downloadState = Object.assign({}, downloadState, {
-          state: 'error',
-          sha256Verified: isShaMismatch ? false : null,
-          error: String((e && e.message) || e),
-        });
-      } finally {
-        activeDownloadPromise = null;
-      }
-    })();
+          if (thisRunSeq === downloadRunSeq) {
+            downloadState = {
+              state: 'ready',
+              version: targetVersion,
+              assetName: safeAssetName,
+              downloadedBytes: runDownloaded,
+              totalBytes: finalTotal,
+              progress: 1,
+              sha256Verified: true,
+              filePath: finalFilePath,
+              dirPath: targetDir,
+              error: null,
+            };
+          }
+        } catch (e) {
+          try { if (fs.existsSync(partPath)) await fsPromises.unlink(partPath); } catch {}
+          const isShaMismatch = Boolean(e && e.code === 'SHA256_MISMATCH');
+          if (thisRunSeq === downloadRunSeq) {
+            downloadState = Object.assign({}, downloadState, {
+              state: 'error',
+              sha256Verified: isShaMismatch ? false : null,
+              error: String((e && e.message) || e),
+            });
+          }
+        } finally {
+          activeDownloadPromise = null;
+        }
+      })();
 
-    return { httpStatus: 200, body: getDownloadStatus() };
+      return { httpStatus: 200, body: getDownloadStatus() };
+    } finally {
+      downloadStarting = false;
+    }
   }
 
   function resolveVerifiedArtifact(requestedVersion) {
