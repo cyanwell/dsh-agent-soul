@@ -139,6 +139,9 @@ pub struct LeftRailUiState {
     pub external_drawer_open: bool,
     /// 外部平台会话超过 10 条时是否展开全部（默认 false 折叠）。
     pub external_expanded: bool,
+    /// 聚光灯新手指引细粒度锚点（每帧由 render_left_rail 刷新）
+    pub last_new_session_rect: Option<Rect>,
+    pub last_workspace_toolbar_rect: Option<Rect>,
 }
 
 impl LeftRailUiState {
@@ -488,6 +491,7 @@ pub fn render_left_rail(
             .layout_no_wrap(new_lbl.to_string(), new_font, new_fg);
         let btn_w = (galley.size().x + 22.0).max(84.0).ceil();
         let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(btn_w, 28.0), Sense::click());
+    rail_state.last_new_session_rect = Some(btn_rect);
         if btn_resp.hovered() && !create_busy {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -552,7 +556,8 @@ pub fn render_left_rail(
             }
 
             let arch_lbl = if show_archived { "返回" } else { "归档" };
-            if interactive_chip(ui, &tp, arch_lbl, show_archived, tp.semantic_warn)
+            let arch_resp = interactive_chip(ui, &tp, arch_lbl, show_archived, tp.semantic_warn);
+            if arch_resp
                 .on_hover_text(if show_archived {
                     "返回原生对话列表"
                 } else {
@@ -567,7 +572,7 @@ pub fn render_left_rail(
     ui.add_space(6.0);
 
     // 2. 工作区控制条，搜索与排序按需展开
-    ui.horizontal(|ui| {
+    let ws_bar_resp = ui.horizontal(|ui| {
         let small = crate::ion::active(&tp) && ui.available_width() < 214.0;
         if !small || ui.available_width() >= 180.0 {
             ui.label(
@@ -612,6 +617,7 @@ pub fn render_left_rail(
             }
         });
     });
+    rail_state.last_workspace_toolbar_rect = Some(ws_bar_resp.response.rect);
     if rail_state.show_search_bar || !session_filter.is_empty() {
         let search_slot = ui.painter().add(Shape::Noop);
         let search_inner = Frame::NONE

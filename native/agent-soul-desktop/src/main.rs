@@ -27,6 +27,7 @@ mod self_check;
 mod settings_panel;
 mod setup_wizard;
 mod soul_gfx;
+mod spotlight_tour;
 mod soulrig_stage;
 mod stage;
 mod theme;
@@ -68,14 +69,15 @@ use lifecycle::{
     load_desktop_ui_preset_layout_pref,
     load_desktop_theme_key_pref, load_desktop_theme_overrides_in_dir, load_desktop_theme_pref,
     load_low_power_lite_prefs, load_setup_wizard_completed, load_skipped_update_version,
-    load_theater_centered_pref, load_tide_arc_restore_pref, load_workspace_layout_pref,
-    resolve_desktop_prefs_dir, save_close_window_behavior,
+    load_spotlight_tour_completed, load_theater_centered_pref, load_tide_arc_restore_pref,
+    load_workspace_layout_pref, resolve_desktop_prefs_dir, save_close_window_behavior,
     save_desktop_explicit_theme_overrides_in_dir, save_desktop_shell_mode_pref,
     save_desktop_ui_preset_pref, save_desktop_ui_preset_layout_pref,
     save_desktop_theme_key_pref, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
     save_core_theme_revision, save_pending_core_theme_intent,
     save_low_power_lite_prefs, save_setup_wizard_completed, save_skipped_update_version,
-    save_theater_centered_pref, save_tide_arc_restore_pref, save_workspace_layout_pref,
+    save_spotlight_tour_completed, save_theater_centered_pref, save_tide_arc_restore_pref,
+    save_workspace_layout_pref,
     spawn_relaunch_self, CloseWindowBehavior, CoreLifecycle, CoreOwnership, GlobalHotkeyService,
     LowPowerLitePrefs, PendingCoreThemeIntent, SingleInstanceGuard, SingleInstanceOutcome,
     SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
@@ -1258,6 +1260,7 @@ struct AgentSoulApp {
     setup_wizard_completed_pref: Option<bool>,
     latest_setup_status: Option<models::SetupStatusResponse>,
     setup_wizard: SetupWizardState,
+    spotlight_tour: spotlight_tour::SpotlightTourState,
     initial_avatar_synced: bool,
     avatar_custom_active: bool,
 
@@ -1645,6 +1648,9 @@ impl AgentSoulApp {
         let close_behavior = load_close_window_behavior(&prefs_dir);
         let skipped_update_version = load_skipped_update_version(&prefs_dir);
         let setup_wizard_completed_pref = load_setup_wizard_completed(&prefs_dir);
+        let spotlight_tour_completed = load_spotlight_tour_completed(&prefs_dir).unwrap_or(false);
+        let mut spotlight_tour = spotlight_tour::SpotlightTourState::default();
+        spotlight_tour.completed = spotlight_tour_completed;
         let theater_centered = load_theater_centered_pref(&prefs_dir);
         let mut setup_wizard = SetupWizardState::new(saved_theme);
         setup_wizard.low_power_lite_mode = low_power_lite_mode;
@@ -1765,6 +1771,7 @@ impl AgentSoulApp {
             setup_wizard_completed_pref,
             latest_setup_status: None,
             setup_wizard,
+            spotlight_tour,
             initial_avatar_synced: false,
             avatar_custom_active: false,
             update_ui: UpdateUiState::new(skipped_update_version),
@@ -4920,6 +4927,10 @@ impl AgentSoulApp {
         let recover_pet = ctx.input_mut(|i| i.consume_key(shift_ctrl, Key::R));
         if recover_pet {
             self.recover_floating_pet_window(ctx);
+            return;
+        }
+        // 交互式聚光灯新手指引激活时屏蔽全局快捷键（Esc 由指引自身接管）
+        if self.spotlight_tour.is_open() {
             return;
         }
         // v2.2 全局 Ctrl+K 唤起或取消 Command Palette（允许在任意输入焦点下秒开）
@@ -8538,6 +8549,42 @@ impl AgentSoulApp {
                                             if active {
                                                 active_tab_rect = Some(resp.rect);
                                             }
+                                            spotlight_tour::TourAnchors::merge_rect(
+                                                &mut self.spotlight_tour.anchors.top_nav,
+                                                resp.rect,
+                                            );
+                                            match tab {
+                                                WorkspaceTab::Chat => {
+                                                    self.spotlight_tour.anchors.tab_chat =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Stage | WorkspaceTab::Vital => {
+                                                    self.spotlight_tour.anchors.tab_stage =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Echo
+                                                | WorkspaceTab::Cognitive
+                                                | WorkspaceTab::DejaVu => {
+                                                    self.spotlight_tour.anchors.tab_echo =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Team | WorkspaceTab::Committee => {
+                                                    self.spotlight_tour.anchors.tab_team =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Events => {
+                                                    self.spotlight_tour.anchors.tab_events =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::PluginsHub => {
+                                                    self.spotlight_tour.anchors.tab_plugins =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Settings => {
+                                                    self.spotlight_tour.anchors.tab_settings =
+                                                        Some(resp.rect);
+                                                }
+                                            }
                                             if resp.clicked() {
                                                 self.switch_to_tab(tab);
                                             }
@@ -8703,6 +8750,7 @@ impl AgentSoulApp {
                     );
 
                     // 右侧独立槽位：极简工具区（严格限制在 slots.right，主题胶囊永远归位最左位，绝不穿透导航区）
+                    self.spotlight_tour.anchors.top_right_tools = Some(slots.right);
                     ui.allocate_new_ui(
                         egui::UiBuilder::new()
                             .max_rect(slots.right)
@@ -9295,6 +9343,42 @@ impl AgentSoulApp {
                                             if active {
                                                 active_tab_rect = Some(resp.rect);
                                             }
+                                            spotlight_tour::TourAnchors::merge_rect(
+                                                &mut self.spotlight_tour.anchors.top_nav,
+                                                resp.rect,
+                                            );
+                                            match tab {
+                                                WorkspaceTab::Chat => {
+                                                    self.spotlight_tour.anchors.tab_chat =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Stage | WorkspaceTab::Vital => {
+                                                    self.spotlight_tour.anchors.tab_stage =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Echo
+                                                | WorkspaceTab::Cognitive
+                                                | WorkspaceTab::DejaVu => {
+                                                    self.spotlight_tour.anchors.tab_echo =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Team | WorkspaceTab::Committee => {
+                                                    self.spotlight_tour.anchors.tab_team =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Events => {
+                                                    self.spotlight_tour.anchors.tab_events =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::PluginsHub => {
+                                                    self.spotlight_tour.anchors.tab_plugins =
+                                                        Some(resp.rect);
+                                                }
+                                                WorkspaceTab::Settings => {
+                                                    self.spotlight_tour.anchors.tab_settings =
+                                                        Some(resp.rect);
+                                                }
+                                            }
                                             if resp.clicked() {
                                                 self.switch_to_tab(tab);
                                             }
@@ -9357,6 +9441,7 @@ impl AgentSoulApp {
                     );
 
                     // ── 右侧独立槽位：工具组（严格右对齐 + 独立裁剪，主题胶囊永远归位最左位） ──
+                    self.spotlight_tour.anchors.top_right_tools = Some(slots.right);
                     ui.allocate_new_ui(
                         egui::UiBuilder::new()
                             .max_rect(slots.right)
@@ -9983,6 +10068,7 @@ impl AgentSoulApp {
         let mut open_web_clicked = false;
         let mut open_lingxi_clicked = false;
         let mut open_setup_wizard_clicked = false;
+        let mut open_spotlight_tour_clicked = false;
         let mut open_feedback_clicked = false;
         let mut toggle_lite_mode_clicked: Option<bool> = None;
         let mut update_pill_clicked: Option<UpdatePillClick> = None;
@@ -10004,6 +10090,7 @@ impl AgentSoulApp {
             )
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect().expand2(vec2(12.0, 2.0));
+                self.spotlight_tour.anchors.bottom_status = Some(bar_rect);
                 let top_line_col = if is_paper {
                     tp.hairline
                 } else if is_astrolabe {
@@ -10171,6 +10258,19 @@ impl AgentSoulApp {
                         open_setup_wizard_clicked = true;
                     }
                     render_micro_dot(ui);
+                    let tour_pill_resp = render_bottom_link_pill(
+                        ui,
+                        IconKind::Sparkles,
+                        "界面指引",
+                        tp.accent_primary,
+                        self.elapsed,
+                    )
+                    .on_hover_text("启动聚光灯交互式界面指引，快速认识各核心功能区");
+                    self.spotlight_tour.anchors.bottom_tour_btn = Some(tour_pill_resp.rect);
+                    if tour_pill_resp.clicked() {
+                        open_spotlight_tour_clicked = true;
+                    }
+                    render_micro_dot(ui);
                     if render_bottom_link_pill(
                         ui,
                         IconKind::CeladonLeaf,
@@ -10302,6 +10402,12 @@ impl AgentSoulApp {
         }
         if open_setup_wizard_clicked {
             self.open_setup_wizard();
+        }
+        if open_spotlight_tour_clicked {
+            self.switch_to_tab(WorkspaceTab::Chat);
+            self.chat.left_rail_open = true;
+            self.chat.show_archived = false;
+            self.spotlight_tour.start_now();
         }
         if let Some(enable_lite) = toggle_lite_mode_clicked {
             self.set_low_power_lite_mode(ctx, enable_lite, true);
@@ -13137,6 +13243,8 @@ impl eframe::App for AgentSoulApp {
         let profile_start = self.frame_profiler.begin_frame();
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         self.elapsed += dt;
+        self.spotlight_tour.anchors.reset_frame();
+        spotlight_tour::reset_ctx_anchors(ctx);
         self.v22_tex_cache.begin_frame();
         if !self.low_power_lite_mode {
             self.v22_tex_cache.poll_async_uploads(ctx);
@@ -15598,6 +15706,7 @@ impl eframe::App for AgentSoulApp {
                 || self.palette_state.open
                 || self.settings.wizard_open
                 || self.update_ui.modal_open
+                || self.spotlight_tour.is_open()
                 || self.focused_dim.is_some();
             let is_paper_theme = matches!(
                 cur_theme_fg,
@@ -15741,6 +15850,118 @@ impl eframe::App for AgentSoulApp {
                 self.elapsed,
             ) {
                 self.handle_setup_wizard_action(ctx, wiz_act);
+            }
+
+            // ── 交互式聚光灯新手指引（首次使用时询问，确认后手把手高亮实操 + 箭头说明 + 拦截暗区点击） ──
+            if self.tab == WorkspaceTab::Chat {
+                self.spotlight_tour.anchors.left_rail = self.chat.last_left_rail_rect;
+                self.spotlight_tour.anchors.composer = self.chat.last_composer_rect;
+                self.spotlight_tour.anchors.chat_header_bar = self.chat.last_chat_header_rect;
+                self.spotlight_tour.anchors.chat_center_area = self.chat.last_chat_center_rect;
+                self.spotlight_tour.anchors.new_session_btn =
+                    self.chat.left_rail_ui.last_new_session_rect;
+                self.spotlight_tour.anchors.workspace_toolbar =
+                    self.chat.left_rail_ui.last_workspace_toolbar_rect;
+            }
+            let other_modal_open = self.setup_wizard.open
+                || self.settings.wizard_open
+                || self.update_ui.modal_open
+                || self.github_feedback.open
+                || self.close_prompt_open
+                || self.palette_state.open
+                || self.kernel_diag_open;
+            self.spotlight_tour.maybe_prompt_first_time(other_modal_open);
+            let observed = spotlight_tour::TourObserved {
+                active_tab: match self.tab {
+                    WorkspaceTab::Chat => spotlight_tour::TourTabId::Chat,
+                    WorkspaceTab::Stage | WorkspaceTab::Vital => spotlight_tour::TourTabId::Stage,
+                    WorkspaceTab::Echo | WorkspaceTab::Cognitive | WorkspaceTab::DejaVu => {
+                        spotlight_tour::TourTabId::Echo
+                    }
+                    WorkspaceTab::Team | WorkspaceTab::Committee => spotlight_tour::TourTabId::Team,
+                    WorkspaceTab::Events => spotlight_tour::TourTabId::Events,
+                    WorkspaceTab::PluginsHub => spotlight_tour::TourTabId::PluginsHub,
+                    WorkspaceTab::Settings => spotlight_tour::TourTabId::Settings,
+                },
+            };
+            match spotlight_tour::render_spotlight_tour(
+                ctx,
+                &mut self.spotlight_tour,
+                observed,
+                self.elapsed,
+            ) {
+                spotlight_tour::SpotlightAction::MarkCompleted => {
+                    let _ = save_spotlight_tour_completed(&self.prefs_dir, true);
+                }
+                spotlight_tour::SpotlightAction::EnsureChatWorkspace => {
+                    self.switch_to_tab(WorkspaceTab::Chat);
+                    self.chat.left_rail_open = true;
+                    self.chat.show_archived = false;
+                }
+                spotlight_tour::SpotlightAction::SyncView { tab, sub_view } => {
+                    let target_ws_tab = match tab {
+                        spotlight_tour::TourTabId::Chat => WorkspaceTab::Chat,
+                        spotlight_tour::TourTabId::Stage => WorkspaceTab::Stage,
+                        spotlight_tour::TourTabId::Echo => WorkspaceTab::Echo,
+                        spotlight_tour::TourTabId::Team => WorkspaceTab::Team,
+                        spotlight_tour::TourTabId::Events => WorkspaceTab::Events,
+                        spotlight_tour::TourTabId::PluginsHub => WorkspaceTab::PluginsHub,
+                        spotlight_tour::TourTabId::Settings => WorkspaceTab::Settings,
+                    };
+                    self.switch_to_tab(target_ws_tab);
+                    if target_ws_tab == WorkspaceTab::Chat {
+                        self.chat.left_rail_open = true;
+                    }
+                    match sub_view {
+                        spotlight_tour::TourSubView::None => {}
+                        spotlight_tour::TourSubView::StageLive2D => {
+                            self.stage_sub_tab = StageSubTab::Live2D;
+                        }
+                        spotlight_tour::TourSubView::StageVital => {
+                            self.stage_sub_tab = StageSubTab::Vital;
+                        }
+                        spotlight_tour::TourSubView::EchoHub => {
+                            self.memory_view_tab = MemoryViewTab::Echo;
+                        }
+                        spotlight_tour::TourSubView::EchoCognitive => {
+                            self.memory_view_tab = MemoryViewTab::Cognitive;
+                        }
+                        spotlight_tour::TourSubView::EchoDejaVu => {
+                            self.memory_view_tab = MemoryViewTab::DejaVu;
+                        }
+                        spotlight_tour::TourSubView::EventsAurabotQq => {
+                            self.events.sub_tab = EventsSubTab::AurabotQq;
+                        }
+                        spotlight_tour::TourSubView::EventsWaker => {
+                            self.events.sub_tab = EventsSubTab::Waker;
+                        }
+                        spotlight_tour::TourSubView::EventsQuestions => {
+                            self.events.sub_tab = EventsSubTab::Questions;
+                        }
+                        spotlight_tour::TourSubView::PluginsWorkshop => {
+                            self.plugins_hub_tab = PluginsHubSubTab::Plugins;
+                        }
+                        spotlight_tour::TourSubView::PluginsDualCore => {
+                            self.plugins_hub_tab = PluginsHubSubTab::DualCore;
+                        }
+                        spotlight_tour::TourSubView::PluginsFederation => {
+                            self.plugins_hub_tab = PluginsHubSubTab::Federation;
+                        }
+                        spotlight_tour::TourSubView::SettingsModel => {
+                            self.settings.sub_tab = settings_panel::SettingsSubTab::ModelAndCore;
+                        }
+                        spotlight_tour::TourSubView::SettingsTheme => {
+                            self.settings.sub_tab = settings_panel::SettingsSubTab::ThemeCenter;
+                        }
+                        spotlight_tour::TourSubView::SettingsMobile => {
+                            self.settings.sub_tab = settings_panel::SettingsSubTab::MobilePairing;
+                        }
+                        spotlight_tour::TourSubView::SettingsSoulArk => {
+                            self.settings.sub_tab = settings_panel::SettingsSubTab::SoulArk;
+                        }
+                    }
+                }
+                spotlight_tour::SpotlightAction::None => {}
             }
         }
 
@@ -15898,6 +16119,7 @@ fn render_frameless_subtab_bar<T: Copy + Eq>(
         });
 
     let bar_rect = inner.response.rect;
+    spotlight_tour::record_module_subtab_rect(ui.ctx(), bar_rect);
     let bar_cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 10 });
     ui.painter().set(
         bg_slot,

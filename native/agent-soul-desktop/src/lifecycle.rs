@@ -1008,6 +1008,8 @@ pub fn save_close_window_behavior(
 pub struct DesktopSetupPrefs {
     #[serde(default, alias = "setup_wizard_completed")]
     pub setup_wizard_completed: Option<bool>,
+    #[serde(default, alias = "spotlight_tour_completed")]
+    pub spotlight_tour_completed: Option<bool>,
 }
 
 /// 读取 `desktop-prefs.json` 中 AgentSoul 本体 5 步新手向导完成状态（缺失或损坏时返回 `None`）。
@@ -1023,6 +1025,24 @@ pub fn save_setup_wizard_completed(data_dir: &Path, completed: bool) -> Result<(
     mutate_desktop_prefs(data_dir, |obj| {
         obj.insert(
             "setupWizardCompleted".to_string(),
+            serde_json::Value::Bool(completed),
+        );
+    })
+}
+
+/// 读取 `desktop-prefs.json` 中交互式聚光灯新手指引完成状态（缺失时返回 `None`，视为首次使用）。
+pub fn load_spotlight_tour_completed(data_dir: &Path) -> Option<bool> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let prefs = serde_json::from_str::<DesktopSetupPrefs>(&raw).ok()?;
+    prefs.spotlight_tour_completed
+}
+
+/// 持久化交互式聚光灯新手指引完成/跳过状态到 `desktop-prefs.json`（保留其余既有键，原子落盘）。
+pub fn save_spotlight_tour_completed(data_dir: &Path, completed: bool) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "spotlightTourCompleted".to_string(),
             serde_json::Value::Bool(completed),
         );
     })

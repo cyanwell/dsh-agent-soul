@@ -1171,8 +1171,10 @@ pub struct ChatPanelState {
     asset_cache: TextureLruCache,
     last_composer_height: f32,
     last_focus_height: f32,
-    #[cfg(test)]
     pub(crate) last_composer_rect: Option<Rect>,
+    pub(crate) last_left_rail_rect: Option<Rect>,
+    pub(crate) last_chat_header_rect: Option<Rect>,
+    pub(crate) last_chat_center_rect: Option<Rect>,
     #[cfg(test)]
     pub(crate) last_focus_rect: Option<Rect>,
 }
@@ -1304,8 +1306,10 @@ impl Default for ChatPanelState {
             asset_cache: TextureLruCache::new(),
             last_composer_height: 152.0,
             last_focus_height: 0.0,
-            #[cfg(test)]
             last_composer_rect: None,
+            last_left_rail_rect: None,
+            last_chat_header_rect: None,
+            last_chat_center_rect: None,
             #[cfg(test)]
             last_focus_rect: None,
         }
@@ -4748,8 +4752,9 @@ pub fn render_chat_panel_with_companion(
         ui.spacing_mut().item_spacing.x = 0.0;
 
         // ── 1. 左栏：会话树 + 底部 Hub 入口 ───────────────────────────────────
+        state.last_left_rail_rect = None;
         if show_left {
-            ui.allocate_ui_with_layout(vec2(left_w, total_h), Layout::top_down(Align::Min), |ui| {
+            let rail_resp = ui.allocate_ui_with_layout(vec2(left_w, total_h), Layout::top_down(Align::Min), |ui| {
                 if is_structural {
                     // 01 玄曜 / 03 天青 / 08 白昼温室：告别厚圆角外框，通栏干净底面
                     let left_fill = match cur_theme {
@@ -4831,6 +4836,7 @@ pub fn render_chat_panel_with_companion(
                     );
                 }
             });
+            state.last_left_rail_rect = Some(rail_resp.response.rect);
 
             // 左分割线：建筑风绘制极细 0.65px/1px 架构竖线，拖拽或悬停高亮调节
             let (spl_r, spl_resp) =
@@ -5409,6 +5415,7 @@ fn render_center_column(
             }
         });
     let hrect = hdr_inner.response.rect;
+    state.last_chat_header_rect = Some(hrect);
     ui.painter().line_segment(
         [
             pos2(hrect.left() + 4.0, hrect.bottom()),
@@ -5505,6 +5512,11 @@ fn render_center_column(
     let max_reserve = (remaining_h - 88.0).max(120.0);
     let composer_reserve = (comp_h_est + focus_h_est + inter_gap).clamp(110.0, max_reserve);
     let scroll_h = (remaining_h - composer_reserve).max(80.0);
+    let avail_center = ui.available_rect_before_wrap();
+    state.last_chat_center_rect = Some(Rect::from_min_size(
+        avail_center.min,
+        vec2(avail_center.width().max(120.0), scroll_h),
+    ));
 
     // 计算居中杂志版心
     let content_col_w = (center_w - 24.0).clamp(280.0, 860.0);
@@ -6108,10 +6120,7 @@ fn render_center_column(
         );
     });
     let measured_comp_h = comp_resp.response.rect.height();
-    #[cfg(test)]
-    {
-        state.last_composer_rect = Some(comp_resp.response.rect);
-    }
+    state.last_composer_rect = Some(comp_resp.response.rect);
     if measured_comp_h >= 60.0 {
         state.last_composer_height = measured_comp_h.clamp(84.0, 320.0);
     }
