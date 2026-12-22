@@ -363,6 +363,7 @@ pub enum ApiEvent {
     EchoV3Recall(Result<serde_json::Value, String>),
     PulseReview(Result<serde_json::Value, String>),
     EchoV3Action(Result<serde_json::Value, String>),
+    GenesisReport(Result<serde_json::Value, String>),
     EchoV31Overview(Result<EchoV31OverviewResponse, String>),
     EchoV31HygieneScan(Result<EchoV31HygieneScanResponse, String>),
     EchoV31HygienePurify(Result<EchoV31HygienePurifyResponse, String>),
@@ -7329,6 +7330,24 @@ impl ApiHub {
             )
             .await;
             let _ = tx.send(ApiEvent::EchoV3Action(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn genesis_report(&self, run: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let (method, path, body) = if run {
+                (Method::POST, "/api/echo/genesis/run", Some(b"{}".to_vec()))
+            } else {
+                (Method::GET, "/api/echo/genesis/report", None)
+            };
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg, method, path, body, Duration::from_secs(45),
+            ).await;
+            let _ = tx.send(ApiEvent::GenesisReport(res));
             notify_repaint(&repaint);
         });
     }

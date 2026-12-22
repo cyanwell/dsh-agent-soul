@@ -66,6 +66,7 @@ import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { diagnoseEventSidecar } from '../memory/echo-event-sidecar.mjs';
 import { buildTopicCardFromLedger } from '../memory/echo-topic-card.mjs';
 import { getLastTurnEchoReceipt } from '../memory/echo-kernel.mjs';
+import { readGenesisReport, runGenesisReport } from '../memory/genesis-report.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SNIPPET_CHARS = 280;
@@ -99,6 +100,7 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
+  '/api/echo/genesis/report',
   '/api/echo/vault/status',
   '/api/echo/vault/history',
   '/api/echo/vault/proposals',
@@ -121,6 +123,7 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/kernel/recall': '交互式触发 ECHO v3 神经反射弧透视召回（L0/L1/L2）',
   'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant)',
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化（可选双序 LLM 判官盲评，强制脱敏且单轮 ≤ 20 题）',
+  'POST /api/echo/genesis/run': '手动运行内置开发集并保存最近一次创生实验报告',
   'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
   'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限（默认关闭）',
   'POST /api/echo/vault/approve': '受发布票与主体签认保护的 GeneVault 事务化激活（支持 expectedActiveEpoch CAS）',
@@ -1777,6 +1780,35 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       sendJson(res, 200, Object.assign(result, { ms: Date.now() - t0 }));
     } catch (e) {
       sendJson(res, 400, { ok: false, code: e.code || 'FITNESS_ACTION_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    }
+    return true;
+  }
+
+  if (p === '/api/echo/genesis/run' || p === '/api/echo/genesis/report') {
+    const run = p.endsWith('/run');
+    if (run) {
+      const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下无法运行创生实验' });
+      if (!body) return true;
+      if (Object.keys(body).length) {
+        sendJson(res, 400, { ok: false, error: '创生实验仅支持内置开发题，不接受自定义参数' });
+        return true;
+      }
+    } else {
+      if (!isGetOrHead) return rejectMethod(res, 'GET');
+      if (!checkAuth(req, res, url, deps)) return true;
+    }
+    const dir = deps.dataDir || deps.config?.dataDir;
+    if (!dir) {
+      sendJson(res, 503, { ok: false, error: '实验数据目录未配置' }, isHead);
+      return true;
+    }
+    try {
+      const report = await (run ? runGenesisReport(dir) : readGenesisReport(dir));
+      sendJson(res, 200, { ok: true, report }, isHead);
+    } catch (error) {
+      const busy = error.code === 'GENESIS_BUSY';
+      sendJson(res, busy ? 409 : 500, { ok: false,
+        error: busy ? '实验正在运行，请稍后刷新报告' : run ? '创生实验未完成，请检查内置题库和数据目录' : '无法读取实验报告，请重新运行实验' }, isHead);
     }
     return true;
   }
