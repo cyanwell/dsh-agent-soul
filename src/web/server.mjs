@@ -5650,7 +5650,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         }
 
         if (text || images.length) {
-          const framePayload = { text };
+          const framePayload = { text, inputOrigin: 'chat' };
           if (images.length) framePayload.images = images;
           if (continueTurn) framePayload.continueTurn = true;
           store.append(sessionId, FRAME.USER, framePayload);
