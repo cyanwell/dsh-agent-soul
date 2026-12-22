@@ -2917,10 +2917,16 @@ export function createEchoMemoryKernel(options = {}) {
           embedder: embedder || options.embedder || null,
         });
         // v3.2.0 双榜门禁：Dev 榜搜索 + Holdout 榜验真
-        evalFn = defaultEvaluator.devCount > 0 && defaultEvaluator.holdoutCount > 0
-          ? defaultEvaluator.evaluateDev
-          : defaultEvaluator.evaluateGenome;
-        if (typeof holdoutFn !== 'function' && defaultEvaluator.holdoutCount > 0) {
+        evalFn = defaultEvaluator.evaluateDev;
+        if (typeof holdoutFn !== 'function') {
+          if (!defaultEvaluator.holdoutCount) {
+            return {
+              ok: false, promoted: false, code: 'INSUFFICIENT_HOLDOUT',
+              error: '独立留出题为空，无法验证候选效果。请补充题库后重试。',
+              evaluatorSource: defaultEvaluator.source,
+              queryCount: defaultEvaluator.queryCount, holdoutCount: 0,
+            };
+          }
           holdoutFn = defaultEvaluator.evaluateHoldout;
         }
         if (typeof pickJudgeCases !== 'function') {
@@ -3028,6 +3034,11 @@ export function createEchoMemoryKernel(options = {}) {
       });
       if (result && result.ok === false && result.code === 'EVOLUTION_BUSY') {
         return { triggered: false, reason: 'busy' };
+      }
+      if (result?.ok === false) {
+        darwinPolicy.lastAutoError = result.error || result.code;
+        try { persistDarwinPolicy(); } catch {}
+        return { triggered: false, reason: 'error', error: darwinPolicy.lastAutoError, code: result.code };
       }
       darwinPolicy.lastAutoError = null;
       try { persistDarwinPolicy(); } catch {}
