@@ -2931,7 +2931,7 @@ fn render_settings_sidebar(
     theme_action: &mut Option<crate::theme_center::ThemeCenterAction>,
 ) {
     let tp = active_palette();
-    ui.allocate_ui_with_layout(
+    let sb_resp = ui.allocate_ui_with_layout(
         vec2(196.0, ui.available_height().max(240.0)),
         Layout::top_down(Align::Min),
         |ui| {
@@ -3016,6 +3016,7 @@ fn render_settings_sidebar(
             });
         },
     );
+    crate::spotlight_tour::record_module_subtab_rect(ui.ctx(), sb_resp.response.rect);
 }
 
 #[allow(clippy::too_many_arguments)]

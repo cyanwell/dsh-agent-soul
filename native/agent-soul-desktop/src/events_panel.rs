@@ -1601,34 +1601,38 @@ fn render_events_toolbar(ui: &mut Ui, api: &ApiHub, state: &mut EventsPanelState
         .iter()
         .map(|tab| (tab.label_zh(), state.sub_tab == *tab, tab.accent()))
         .collect();
-    let chosen = crate::ui_kit::compact_toolbar_header(
-        ui,
-        &tp,
-        IconKind::Butterfly,
-        "灵犀",
-        &tabs,
-        tp.accent_highlight,
-        elapsed,
-        |ui| {
-            if action_pill_button(
-                ui,
-                Some(IconKind::RefreshSync),
-                if state.refreshing {
-                    "同步中"
-                } else {
-                    "刷新"
-                },
-                tp.accent_secondary,
-                true,
-                elapsed,
-            )
-            .clicked()
-            {
-                state.refresh_all(api);
-            }
-            render_presence_lease_compact_pill(ui, state);
-        },
-    );
+    let mut chosen = None;
+    let tb_resp = ui.scope(|ui| {
+        chosen = crate::ui_kit::compact_toolbar_header(
+            ui,
+            &tp,
+            IconKind::Butterfly,
+            "灵犀",
+            &tabs,
+            tp.accent_highlight,
+            elapsed,
+            |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    if state.refreshing {
+                        "同步中"
+                    } else {
+                        "刷新"
+                    },
+                    tp.accent_secondary,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.refresh_all(api);
+                }
+                render_presence_lease_compact_pill(ui, state);
+            },
+        );
+    });
+    crate::spotlight_tour::record_module_subtab_rect(ui.ctx(), tb_resp.response.rect);
     if let Some(idx) = chosen {
         if let Some(tab) = EventsSubTab::ALL.get(idx).copied() {
             state.sub_tab = tab;

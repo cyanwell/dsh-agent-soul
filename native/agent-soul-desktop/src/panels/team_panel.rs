@@ -218,32 +218,35 @@ pub fn render_team_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             // 左栏：IM 群聊与联系人列表（独立柔和侧栏底板与右分隔线）
-            ui.allocate_ui_with_layout(
+            let left_r = ui.allocate_ui_with_layout(
                 vec2(left_w, avail_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     render_left_channels_column(ui, api, state, elapsed);
                 },
             );
+            crate::spotlight_tour::record_team_left_rect(ui.ctx(), left_r.response.rect);
 
             // 中栏：IM 群聊顶栏 + 可折叠三档发起工坊 + 群聊消息流 + 底部 IM 工具栏输入区
-            ui.allocate_ui_with_layout(
+            let center_r = ui.allocate_ui_with_layout(
                 vec2(center_w, avail_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     render_center_chat_column(ui, api, state, avail_h, elapsed, false);
                 },
             );
+            crate::spotlight_tour::record_team_center_rect(ui.ctx(), center_r.response.rect);
 
             // 右栏：可折叠「群信息」抽屉（成员名册 · 源码 Diff · 日志与轨迹）
             if show_right {
-                ui.allocate_ui_with_layout(
+                let right_r = ui.allocate_ui_with_layout(
                     vec2(right_w, avail_h),
                     Layout::top_down(Align::Min),
                     |ui| {
                         render_right_inspector_drawer(ui, api, state, elapsed);
                     },
                 );
+                crate::spotlight_tour::record_team_right_rect(ui.ctx(), right_r.response.rect);
             }
         });
     } else if avail_w >= 760.0 {
