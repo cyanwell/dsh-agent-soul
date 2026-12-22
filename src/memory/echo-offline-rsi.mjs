@@ -12,6 +12,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { openDatabase } from '../db/engine.mjs';
+import { loadConfig } from '../config.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 export const PROFILE_SCHEMA_VERSION = 'echo-v43-calibrated-profile/1.0';
 
@@ -873,40 +876,72 @@ function buildDomainComparison(baseEval, candEval) {
  * 一次性 Locked Holdout 封印账本：
  *   记录已解封的 holdoutSealId，任何试图重复解封同一 holdout 的调用立即抛出 HOLDOUT_ALREADY_UNSEALED。
  */
-export function createHoldoutSealLedger() {
-  const unsealed = new Map();
+export function createHoldoutSealLedger({ dataDir } = {}) {
+  // Resolve lazily: importing the search module or running dev/val must not write files.
+  let file;
+  function access(write, fn) {
+    if (write && readonlyEnabled()) {
+      throw makeCodedError('Read-only mode cannot consume a holdout', 'HOLDOUT_READONLY');
+    }
+    if (!file) {
+      const root = dataDir === undefined ? loadConfig().dataDir : dataDir;
+      if (!root || !path.isAbsolute(root)) {
+        throw makeCodedError('Absolute dataDir required', 'INVALID_HOLDOUT_DIRECTORY');
+      }
+      file = path.join(root, 'genesis', 'holdout.sqlite');
+    }
+    if (!write && !fs.existsSync(file)) return null;
+    if (write) fs.mkdirSync(path.dirname(file), { recursive: true });
+    const db = openDatabase(file, { readOnly: !write });
+    try {
+      db.exec('PRAGMA busy_timeout=5000');
+      if (write) {
+        db.exec(`PRAGMA synchronous=FULL;
+          CREATE TABLE IF NOT EXISTS seals (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS sources (digest TEXT PRIMARY KEY, seal TEXT NOT NULL);`);
+      }
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  }
+  function getRecord(id) {
+    const row = access(false, db => db.prepare('SELECT record FROM seals WHERE id=?').get(String(id).trim()));
+    return row ? JSON.parse(row.record) : null;
+  }
   return {
-    isUnsealed(holdoutSealId) {
-      return unsealed.has(String(holdoutSealId || ''));
-    },
-    getRecord(holdoutSealId) {
-      const rec = unsealed.get(String(holdoutSealId || ''));
-      return rec ? { ...rec } : null;
-    },
-    markUnsealed(holdoutSealId, meta = {}) {
+    isUnsealed: id => getRecord(id) !== null,
+    getRecord,
+    markUnsealed(holdoutSealId, meta = {}, sourceKeys = []) {
       const id = String(holdoutSealId || '').trim();
       if (!id) throw makeCodedError('holdoutSealId must be non-empty', 'INVALID_HOLDOUT_SEAL_ID', RangeError);
-      if (unsealed.has(id)) {
-        throw makeCodedError(
-          `Locked holdout "${id}" was already unsealed once; repeated evaluation is strictly forbidden to prevent holdout overfitting`,
-          'HOLDOUT_ALREADY_UNSEALED',
-        );
-      }
-      const record = Object.freeze({
-        holdoutSealId: id,
-        unsealedAt: new Date().toISOString(),
-        ...meta,
+      const record = Object.freeze({ ...meta, holdoutSealId: id, unsealedAt: new Date().toISOString() });
+      const digests = new Set(sourceKeys.map(key => sha256Hex('source/v1:' + key)));
+      return access(true, db => {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const reject = () => {
+            throw makeCodedError('Holdout seal or source already consumed', 'HOLDOUT_ALREADY_UNSEALED');
+          };
+          const seal = db.prepare('INSERT INTO seals VALUES (?, ?) ON CONFLICT(id) DO NOTHING');
+          if (!seal.run(id, JSON.stringify(record)).changes) reject();
+          const claim = db.prepare('INSERT INTO sources VALUES (?, ?) ON CONFLICT(digest) DO NOTHING');
+          for (const digest of digests) {
+            if (!claim.run(digest, id).changes) reject();
+          }
+          db.exec('COMMIT');
+          return record;
+        } catch (error) {
+          if (db.isTransaction) db.exec('ROLLBACK');
+          throw error;
+        }
       });
-      unsealed.set(id, record);
-      return record;
     },
     size() {
-      return unsealed.size;
+      return access(false, db => db.prepare('SELECT count(*) AS n FROM seals').get().n) ?? 0;
     },
   };
 }
-
-const DEFAULT_HOLDOUT_LEDGER = createHoldoutSealLedger();
 
 /**
  * 仅在 val 晋级门通过且配置哈希冻结后，对 lockedHoldout 执行一次性终检。
@@ -921,7 +956,8 @@ export async function evaluateLockedHoldoutOnce({
   evaluator,
   parameterSpecs = RSI_PARAMETER_SPECS,
   gateOptions = {},
-  holdoutLedger = DEFAULT_HOLDOUT_LEDGER,
+  holdoutLedger = createHoldoutSealLedger(),
+  sourceClusters = [],
 }) {
   if (!valGateResult || valGateResult.promoted !== true) {
     throw makeCodedError(
@@ -943,10 +979,15 @@ export async function evaluateLockedHoldoutOnce({
     );
   }
 
-  // 先标记再执行：即便评估抛错也绝不允许反复重测刷 holdout！
+  if (!Array.isArray(lockedHoldout) || !lockedHoldout.length) {
+    throw makeCodedError('Empty locked holdout', 'INSUFFICIENT_HOLDOUT');
+  }
+  // Keep both source identities and the partitioner's keys (which may use original indices).
+  const sources = [...sourceClusters, ...lockedHoldout.map(defaultClusterKeyFn)];
+  // Commit before exposing any samples to the evaluator. Never refund after a crash.
   const sealRecord = holdoutLedger.markUnsealed(holdoutSealId, {
     candidateConfigHash: computedHash,
-  });
+  }, sources);
 
   const baseEval = await evaluator(safeBase, lockedHoldout, {
     split: 'lockedHoldout',
@@ -1004,7 +1045,7 @@ export async function runSafeOfflineRsiSearch({
   gateOptions = {},
   maxValCandidates = 8,
   unlockHoldout = false,
-  holdoutLedger = DEFAULT_HOLDOUT_LEDGER,
+  holdoutLedger = createHoldoutSealLedger(),
 } = {}) {
   if (typeof evaluator !== 'function') {
     throw makeCodedError('evaluator must be a function', 'INVALID_EVALUATOR', TypeError);
@@ -1184,6 +1225,7 @@ export async function runSafeOfflineRsiSearch({
   if (unlockHoldout === true && selected) {
     holdoutReport = await evaluateLockedHoldoutOnce({
       holdoutSealId: partition.holdoutSealId,
+      sourceClusters: partition.clusters.lockedHoldout,
       lockedHoldout: partition.lockedHoldout,
       baselineParams: baseParams,
       candidateParams: selected.params,
@@ -1202,6 +1244,7 @@ export async function runSafeOfflineRsiSearch({
     }
     return evaluateLockedHoldoutOnce({
       holdoutSealId: partition.holdoutSealId,
+      sourceClusters: partition.clusters.lockedHoldout,
       lockedHoldout: partition.lockedHoldout,
       baselineParams: baseParams,
       candidateParams: selected.params,

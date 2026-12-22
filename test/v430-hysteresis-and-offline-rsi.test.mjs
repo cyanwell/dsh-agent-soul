@@ -469,7 +469,7 @@ test('3c. evaluateClusterPromotionGate：簇级经验 Bernstein + PAC-Bayes 晋�
 // 4. 混合寻优 + Pareto Archive + Locked Holdout 防重复解封
 // ============================================================================
 
-test('4. runSafeOfflineRsiSearch：仅在 dev 搜索、Pareto 前沿无支配、val 过门后一次性解封 lockedHoldout 且禁止重复解封', async () => {
+test('4. runSafeOfflineRsiSearch：仅在 dev 搜索、Pareto 前沿无支配、val 过门后一次性解封 lockedHoldout 且禁止重复解封', async (t) => {
   // 构造 480 个独立簇（dev ~ 240, val ~ 120, lockedHoldout ~ 120）确保统计检验严格有效
   const dataset = [];
   for (let c = 0; c < 480; c += 1) {
@@ -517,7 +517,8 @@ test('4. runSafeOfflineRsiSearch：仅在 dev 搜索、Pareto 前沿无支配、
     };
   };
 
-  const ledger = createHoldoutSealLedger();
+  const dataDir = makeTmpDir(t);
+  const ledger = createHoldoutSealLedger({ dataDir });
   const res = await runSafeOfflineRsiSearch({
     dataset,
     evaluator,
@@ -568,6 +569,8 @@ test('4. runSafeOfflineRsiSearch：仅在 dev 搜索、Pareto 前沿无支配、
   assert.equal(splitTouches.lockedHoldout, 2, '终检仅允许评估一次 baseline + 一次 candidate');
   assert.equal(holdoutReport.promoted, true);
   assert.equal(holdoutReport.candidateConfigHash, res.selectedCandidate.configHash);
+  assert.equal(createHoldoutSealLedger({ dataDir }).getRecord(res.holdoutSealId).candidateConfigHash,
+    res.selectedCandidate.configHash);
 
   // 第二次试图重复解封同一个 lockedHoldout -> 必须立即硬拦截报错！
   await assert.rejects(
@@ -591,7 +594,7 @@ test('4. runSafeOfflineRsiSearch：仅在 dev 搜索、Pareto 前沿无支配、
     },
     seed: 9001,
     iterations: 6,
-    holdoutLedger: createHoldoutSealLedger(),
+    holdoutLedger: createHoldoutSealLedger({ dataDir }),
   });
   assert.equal(flatRes.selectedCandidate, null);
   await assert.rejects(
