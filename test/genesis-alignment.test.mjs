@@ -43,9 +43,11 @@ test('all splits retain the complete baseline and expose only the tested winner'
   baselineGenome.negationBoost = 1.42;
   const original = structuredClone(baselineGenome);
   const hashes = new Map();
+  const gateOptions = { minEffect: 0.01 };
+  const dataset = Array.from({ length: 480 }, (_, i) => ({ id: String(i), clusterId: 'c' + i }));
   const result = await runEchoGenomeRsiSearch({
     baselineGenome, holdoutLedger: createHoldoutSealLedger({ dataDir }),
-    dataset: Array.from({ length: 480 }, (_, i) => ({ id: String(i), clusterId: 'c' + i })),
+    dataset, gateOptions,
     evaluator(genome, items, meta) {
       assert.deepEqual(genome, validateAndClampGenome(genome));
       assert.deepEqual({ ...genome, rrfK: 73 }, original);
@@ -56,13 +58,20 @@ test('all splits retain the complete baseline and expose only the tested winner'
       seen.add(meta.split);
       hashes.set(meta.genomeHash, seen);
       const accuracy = genome.rrfK === 73 ? 0.1 : 0.95;
-      return { clusterScores: Object.fromEntries(items.map(x => [x.clusterId, accuracy])),
+      const clusterScores = Object.fromEntries(items.map(x => [x.clusterId, accuracy]));
+      if (meta.split === 'lockedHoldout') {
+        assert.ok(items.length && items.every(item => item.clusterId === 'c' + item.id));
+        if (meta.isBaseline) items.splice(0);
+      }
+      return { clusterScores,
         metrics: { accuracy, provenance: 1, tokens: 100, latencyMs: 10 } };
     },
   });
   assert.equal(result.promotedGenome, null);
   assert.ok(result.selectedCandidate);
   baselineGenome.negationBoost = 1.1;
+  gateOptions.minEffect = 1;
+  for (const item of dataset) item.id = 'replaced';
   assert.throws(() => { result.baselineParams.rrfK = 39; }, TypeError);
   await result.unsealHoldoutOnce();
   assert.equal(result.promoted, true);
